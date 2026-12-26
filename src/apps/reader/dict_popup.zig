@@ -185,51 +185,52 @@ pub const DictPopup = struct {
         const r = self.bounds.clampTo(canvas.width(), canvas.height());
         if (r.w < 48 or r.h < 48) return false;
 
-        const bg: os.Gray = if (dark_mode) os.BLACK else os.WHITE;
-        const fg: os.Gray = if (dark_mode) os.WHITE else os.BLACK;
-        const muted: os.Gray = if (dark_mode) os.LIGHT_GRAY else os.DARK_GRAY;
-        const header_bg: os.Gray = if (dark_mode) os.DARK_GRAY else os.LIGHT_GRAY;
+        const bg: os.Gray = if (dark_mode) canvas4.BLACK else canvas4.WHITE;
+        const fg: os.Gray = if (dark_mode) canvas4.WHITE else canvas4.BLACK;
+        const muted: os.Gray = if (dark_mode) canvas4.SILVER else canvas4.SLATE;
+        const header_bg: os.Gray = if (dark_mode) canvas4.INK_SOFT else canvas4.PAPER_WARM;
+        const border: os.Gray = if (dark_mode) canvas4.WHITE else canvas4.BLACK;
 
-        canvas.fillRect(r, bg);
-        canvas.strokeRect(r, 3, fg);
-        canvas.fillRect(os.Rect.init(r.x + 3, r.y + 3, r.w -| 6, 44), header_bg);
-        canvas.drawHLine(r.x + 3, r.y + 47, r.w -| 6, fg);
+        canvas4.drawCardElevated(canvas, r.x, r.y, r.w, r.h, 12, bg, border, 3);
+        canvas4.fillRoundedRect(canvas, r.x + 2, r.y + 2, r.w -| 4, 48, 10, header_bg);
+        canvas.drawHLine(r.x + 2, r.y + 50, r.w -| 4, border);
 
-        var hdr_buf: [80]u8 = undefined;
-        const hdr = if (self.entry.found)
-            std.fmt.bufPrint(&hdr_buf, "{s} ({s})", .{
-                self.entry.headword(),
-                self.entry.pos.abbrev(),
-            }) catch self.entry.headword()
-        else
-            self.queryWord();
+        const title = if (self.entry.found) self.entry.headword() else self.queryWord();
+        const pos_txt = if (self.entry.found) self.entry.pos.abbrev() else "";
+        const badge_w: u16 = if (pos_txt.len > 0 and r.w >= 180) 64 else 0;
 
-        const max_hdr_chars: usize = (r.w -| 28) / 12;
-        const hdr_end = canvas4.utf8SafeLen(hdr[0..@min(hdr.len, max_hdr_chars)]);
-        canvas.drawText(r.x + 14, r.y + 16, hdr[0..hdr_end], fg, 2);
-
-        const body = if (self.entry.found) self.entry.definition() else "NO DEFINITION FOUND";
-        const max_body_chars: usize = @max((r.w -| 28) / 12, 1);
-        var y: u16 = r.y + 62;
-        var off: usize = 0;
-        while (off < body.len and @as(u32, y) + 18 < @as(u32, r.y) + @as(u32, r.h) -| 10) {
-            while (off < body.len and body[off] == ' ') : (off += 1) {}
-            if (off >= body.len) break;
-            const raw_end = @min(off + max_body_chars, body.len);
-            var end = off + canvas4.utf8SafeLen(body[off..raw_end]);
-            if (end < body.len and body[end] != ' ') {
-                if (std.mem.lastIndexOfScalar(u8, body[off..end], ' ')) |sp| {
-                    if (sp > 0) end = off + sp;
-                }
-            }
-            if (end <= off) {
-                const seq = std.unicode.utf8ByteSequenceLength(body[off]) catch 1;
-                end = @min(off + seq, body.len);
-            }
-            canvas.drawText(r.x + 14, y, body[off..end], if (self.entry.found) fg else muted, 2);
-            off = end;
-            y +|= 22;
+        canvas4.drawTextAligned(
+            canvas,
+            .{ .x = r.x + 16, .y = r.y + 8, .w = r.w -| (32 + badge_w), .h = 36 },
+            title,
+            .left,
+            fg,
+            header_bg,
+            .{ .scale = 2, .bold = true, .aa = true },
+        );
+        if (badge_w > 0) {
+            canvas4.fillRoundedRect(canvas, r.x + r.w -| (badge_w + 14), r.y + 12, badge_w, 26, 13, fg);
+            canvas4.drawTextAligned(
+                canvas,
+                .{ .x = r.x + r.w -| (badge_w + 14), .y = r.y + 12, .w = badge_w, .h = 26 },
+                pos_txt,
+                .center,
+                bg,
+                fg,
+                .{ .scale = 1, .bold = true, .aa = false },
+            );
         }
+
+        const body = if (self.entry.found) self.entry.definition() else "No definition found.";
+        _ = canvas4.drawTextWrapped(
+            canvas,
+            .{ .x = r.x + 16, .y = r.y + 62, .w = r.w -| 32, .h = r.h -| 74 },
+            body,
+            .left,
+            if (self.entry.found) fg else muted,
+            bg,
+            .{ .scale = 2, .aa = true, .line_height = 32 },
+        );
         return true;
     }
 

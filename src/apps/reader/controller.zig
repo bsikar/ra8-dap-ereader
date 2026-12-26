@@ -565,9 +565,67 @@ pub const ReaderController = struct {
                 return true;
             }
         }
-        // Display/RTL row (y = 440..486): tap right half toggles rtl_default
-        if (y >= 440 and y <= 486 and x >= w / 2) {
-            self.settings.rtl_default = !self.settings.rtl_default;
+        // Display/RTL row (y = 440..486): left half cycles GC16 cadence, right half toggles rtl_default.
+        if (y >= 440 and y <= 486) {
+            if (x >= w / 2) {
+                self.settings.rtl_default = !self.settings.rtl_default;
+                self.settings_dirty = true;
+                self.markDirty(.gc16_full);
+                return true;
+            }
+            if (x >= 24) {
+                const next_cad: u8 = if (self.settings.gc16_cadence <= 1)
+                    6
+                else if (self.settings.gc16_cadence <= 6)
+                    12
+                else
+                    1;
+                self.updateGc16Cadence(next_cad);
+                self.markDirty(.gc16_full);
+                return true;
+            }
+        }
+        // Page Layout card (Stage 4B): Margins (y = 554..596) & Line Spacing (y = 612..654) across x = 240..w-40.
+        if (w >= 420 and x >= 240 and x <= w -| 40) {
+            const ctrl_w: u16 = (w -| 40) -| 240;
+            const slot: usize = @min((@as(usize, x - 240) * 3) / @max(ctrl_w, 1), 2);
+            if (y >= 554 and y <= 596) {
+                const presets = [_]u16{ 24, 48, 80 };
+                self.settings.setUniformMargins(presets[slot]);
+                self.settings_dirty = true;
+                self.markDirty(.gc16_full);
+                return true;
+            }
+            if (y >= 612 and y <= 654) {
+                const spacings = [_]u16{ 115, 135, 165 };
+                self.settings.line_spacing_pct = spacings[slot];
+                self.settings_dirty = true;
+                self.markDirty(.gc16_full);
+                return true;
+            }
+        }
+        // E-Ink Refresh Mode card (Stage 4B, y = 740..822, x = 40..w-40): GC16 Crisp / DU Balanced / A2 Turbo.
+        if (w >= 420 and y >= 740 and y <= 822 and x >= 40 and x <= w -| 40) {
+            const band_w: u16 = (w -| 40) -| 40;
+            const slot: usize = @min((@as(usize, x - 40) * 3) / @max(band_w, 1), 2);
+            switch (slot) {
+                0 => {
+                    self.settings.setGc16Cadence(1);
+                    self.settings.fast_du_turns = false;
+                    self.settings.a2_for_scroll = false;
+                },
+                1 => {
+                    self.settings.setGc16Cadence(6);
+                    self.settings.fast_du_turns = true;
+                    self.settings.a2_for_scroll = true;
+                },
+                else => {
+                    self.settings.setGc16Cadence(15);
+                    self.settings.fast_du_turns = true;
+                    self.settings.a2_for_scroll = true;
+                },
+            }
+            self.cadence_dirty = true;
             self.settings_dirty = true;
             self.markDirty(.gc16_full);
             return true;
@@ -899,4 +957,48 @@ test "controller persistPosition sends real KOSync doc hash and skips unset book
     const long_utf8: []const u8 = &long_utf8_buf;
     ctrl.setChapterHeading(long_utf8);
     try std.testing.expectEqual(@as(usize, 79), ctrl.chapterHeading().len);
+}
+
+test "controller Stage 4B settings hitboxes: margins, line spacing, refresh mode, and theme toggle" {
+    var ctrl = ReaderController.init();
+    ctrl.setViewport(1072, 1448);
+    ctrl.navigate(.settings);
+
+    // Margins presets (y = 554..596, x = 240..1032): Compact (24), Wide (80), Medium (48).
+    try std.testing.expect(ctrl.handleTap(300, 575));
+    try std.testing.expectEqual(@as(u16, 24), ctrl.settings.margins.left);
+    try std.testing.expect(ctrl.handleTap(920, 575));
+    try std.testing.expectEqual(@as(u16, 80), ctrl.settings.margins.left);
+    try std.testing.expect(ctrl.handleTap(620, 575));
+    try std.testing.expectEqual(@as(u16, 48), ctrl.settings.margins.left);
+
+    // Line spacing presets (y = 612..654): 115%, 165%, 135%.
+    try std.testing.expect(ctrl.handleTap(300, 632));
+    try std.testing.expectEqual(@as(u16, 115), ctrl.settings.line_spacing_pct);
+    try std.testing.expect(ctrl.handleTap(920, 632));
+    try std.testing.expectEqual(@as(u16, 165), ctrl.settings.line_spacing_pct);
+    try std.testing.expect(ctrl.handleTap(620, 632));
+    try std.testing.expectEqual(@as(u16, 135), ctrl.settings.line_spacing_pct);
+
+    // Refresh mode cards (y = 740..822, x = 40..1032): GC16 Crisp, A2 Turbo, DU Balanced.
+    try std.testing.expect(ctrl.handleTap(180, 780));
+    try std.testing.expectEqual(@as(u8, 1), ctrl.settings.gc16_cadence);
+    try std.testing.expect(!ctrl.settings.fast_du_turns);
+
+    try std.testing.expect(ctrl.handleTap(880, 780));
+    try std.testing.expectEqual(@as(u8, 15), ctrl.settings.gc16_cadence);
+    try std.testing.expect(ctrl.settings.fast_du_turns);
+    try std.testing.expect(ctrl.settings.a2_for_scroll);
+
+    try std.testing.expect(ctrl.handleTap(520, 780));
+    try std.testing.expectEqual(@as(u8, 6), ctrl.settings.gc16_cadence);
+    try std.testing.expect(ctrl.settings.fast_du_turns);
+
+    // Light/Dark toggle pill in header (y < 64, x = w-152..w-16) and A-/A+ preserved.
+    try std.testing.expect(ctrl.handleTap(1000, 32));
+    try std.testing.expect(ctrl.theme_toggle_requested);
+    try std.testing.expect(ctrl.handleTap(1072 - 60, 195));
+    try std.testing.expectEqual(@as(u8, 18), ctrl.settings.font_size_pt);
+    try std.testing.expect(ctrl.handleTap(1072 - 150, 195));
+    try std.testing.expectEqual(@as(u8, 16), ctrl.settings.font_size_pt);
 }

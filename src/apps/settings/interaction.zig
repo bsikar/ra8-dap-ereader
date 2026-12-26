@@ -234,7 +234,7 @@ pub fn PowerBudgetBridge(comptime PowerDrv: type) type {
 
 /// Panel diagnostics view exposing VCOM calibration, ghosting grade, and refresh wear.
 pub const DisplayDiagnosticsView = struct {
-    optimal_vcom_mv: u16 = 1500,
+    optimal_vcom_mv: ?u16 = null,
     global_ghosting_score: u32 = 0,
     mean_tile_energy_x10: u16 = 0,
     tiles_needing_gc16: u16 = 0,
@@ -250,7 +250,7 @@ pub fn DisplayDiagnosticsBridge(comptime DispDrv: type) type {
         pub fn sample(
             ghost: DispDrv.diagnostics.GhostingTelemetry,
             wear: *const DispDrv.diagnostics.WearCounters,
-            optimal_vcom_mv: u16,
+            optimal_vcom_mv: ?u16,
             rated_refreshes: u32,
         ) DisplayDiagnosticsView {
             return .{

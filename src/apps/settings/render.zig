@@ -11,6 +11,7 @@ const ui_gfx = @import("ui_gfx");
 const settings_app = @import("app.zig");
 const device = @import("device.zig");
 const layout = @import("layout.zig");
+const details = @import("render_details.zig");
 
 const Rect = ui_gfx.Rect;
 const Color = ui_gfx.Color;
@@ -22,17 +23,17 @@ const menu_sections = [_]settings_app.Section{
 };
 const waveform_prefs = [_]device.RefreshPreference{ .quality_gc16, .balanced_gc4, .fast_du, .ultra_a2 };
 
-const BufFmt = struct {
+pub const BufFmt = struct {
     buf: [64]u8 = undefined,
     len: usize = 0,
 
-    fn str(self: *BufFmt, s: []const u8) void {
+    pub fn str(self: *BufFmt, s: []const u8) void {
         const n = @min(s.len, self.buf.len - self.len);
         @memcpy(self.buf[self.len..][0..n], s[0..n]);
         self.len += n;
     }
 
-    fn u32Dec(self: *BufFmt, val: u32) void {
+    pub fn u32Dec(self: *BufFmt, val: u32) void {
         var tmp: [10]u8 = undefined;
         var v = val;
         var i: usize = tmp.len;
@@ -47,17 +48,17 @@ const BufFmt = struct {
         self.str(tmp[i..]);
     }
 
-    fn i32Dec(self: *BufFmt, val: i32) void {
+    pub fn i32Dec(self: *BufFmt, val: i32) void {
         if (val < 0) self.str("-");
         self.u32Dec(@intCast(@abs(val)));
     }
 
-    fn dec2(self: *BufFmt, val: u32) void {
+    pub fn dec2(self: *BufFmt, val: u32) void {
         if (val < 10) self.str("0");
         self.u32Dec(val);
     }
 
-    fn slice(self: *const BufFmt) []const u8 {
+    pub fn slice(self: *const BufFmt) []const u8 {
         return self.buf[0..self.len];
     }
 };
@@ -87,20 +88,20 @@ fn renderDraw(app: *const settings_app.SettingsApp, ctx: RenderCtx) RenderStats 
         .bluetooth => drawBluetooth(app, ctx, &lo),
         .display => drawDisplay(app, ctx, &lo),
         .power => drawPower(app, ctx, &lo),
-        .storage => drawStorage(app, ctx, &lo),
-        .thermal => drawThermal(app, ctx, &lo),
-        .ota => drawOta(app, ctx, &lo),
-        .about => drawAbout(app, ctx, &lo),
-        .factory_reset => drawFactoryReset(app, ctx, &lo),
+        .storage => details.drawStorage(app, ctx, &lo),
+        .thermal => details.drawThermal(app, ctx, &lo),
+        .ota => details.drawOta(app, ctx, &lo),
+        .about => details.drawAbout(app, ctx, &lo),
+        .factory_reset => details.drawFactoryReset(app, ctx, &lo),
     }
     return .{ .section = app.section, .dark_mode = ctx.theme.is_dark };
 }
 
-fn txt(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, s: []const u8, al: ui_gfx.TextAlign, fg: Color, bg: Color) void {
+pub fn txt(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, s: []const u8, al: ui_gfx.TextAlign, fg: Color, bg: Color) void {
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(role), r, s, al, fg, bg);
 }
 
-fn drawPillBtn(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, text: []const u8, filled: bool, bg_surface: Color) void {
+pub fn drawPillBtn(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, text: []const u8, filled: bool, bg_surface: Color) void {
     if (r.w < 8 or r.h < 8) return;
     const rad = @min(ctx.theme.radius_pill, r.h / 2);
     const fill_c = if (filled) ctx.theme.accent else bg_surface;
@@ -110,7 +111,7 @@ fn drawPillBtn(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, text: []const u8,
     txt(ctx, r.insetXY(8, 0), role, text, .center, fg_c, fill_c);
 }
 
-fn ditherTone(ctx: RenderCtx, level: enum { soft, mid, strong }) u8 {
+pub fn ditherTone(ctx: RenderCtx, level: enum { soft, mid, strong }) u8 {
     return if (ctx.theme.is_dark) switch (level) {
         .soft => 44,
         .mid => 104,
@@ -122,7 +123,7 @@ fn ditherTone(ctx: RenderCtx, level: enum { soft, mid, strong }) u8 {
     };
 }
 
-fn drawTelemetryBar(ctx: RenderCtx, r: Rect, permille: u16, dither_fill: bool, marker_pm: ?u16) void {
+pub fn drawTelemetryBar(ctx: RenderCtx, r: Rect, permille: u16, dither_fill: bool, marker_pm: ?u16) void {
     if (r.w < 12 or r.h < 8) return;
     const rad = r.h / 2;
     ui_gfx.fillRoundedRect(ctx.surf, r, rad, ctx.theme.track);
@@ -176,26 +177,53 @@ fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section,
             break :blk bf.slice();
         },
         .power => blk: {
-            bf.u32Dec(@min(app.power.soc_pct, 100));
-            bf.str("% \xC2\xB7 ");
-            if (app.power.pd_watts > 0) {
-                bf.u32Dec(app.power.pd_voltage.volts());
-                bf.str("V PD");
-            } else {
-                bf.str(app.power.charge_state.label());
+            if (app.power.soc_pct) |soc| {
+                bf.u32Dec(@min(soc, 100));
+                bf.str("%");
+                if (app.power.pd_watts) |pw| {
+                    if (pw > 0) {
+                        if (app.power.pdVolts()) |pv| {
+                            bf.str(" \xC2\xB7 ");
+                            bf.u32Dec(pv);
+                            bf.str("V PD");
+                        }
+                        break :blk bf.slice();
+                    }
+                }
+                if (app.power.charge_state) |cs| {
+                    bf.str(" \xC2\xB7 ");
+                    bf.str(cs.label());
+                }
+                break :blk bf.slice();
             }
-            break :blk bf.slice();
+            if (app.power.pd_watts) |pw| {
+                if (pw > 0) {
+                    bf.str("-- \xC2\xB7 ");
+                    bf.u32Dec(pw);
+                    bf.str("W PD");
+                    break :blk bf.slice();
+                }
+            }
+            break :blk "--";
         },
-        .storage => if (app.storage.sd_mounted) blk: {
+        .storage => if (!app.storage.sd_present)
+            "No SD card"
+        else if (!app.storage.sd_mounted)
+            "SD ejected"
+        else if (!app.storage.stats_valid)
+            "SD mounted"
+        else blk: {
             bf.u32Dec(app.storage.sdFreeMib() / 1024);
             bf.str(" GiB free");
             break :blk bf.slice();
-        } else "SD Ejected",
+        },
         .thermal => blk: {
             var tbuf: [16]u8 = undefined;
-            bf.str(device.ThermalTelemetry.formatTempC(app.thermal.peakTempDc(), &tbuf));
-            bf.str(" \xC2\xB7 ");
-            bf.str(app.thermal.tier.label());
+            bf.str(device.ThermalTelemetry.formatOptTempC(app.thermal.peakTempDc(), &tbuf));
+            if (app.thermal.tier) |tier| {
+                bf.str(" \xC2\xB7 ");
+                bf.str(tier.label());
+            }
             break :blk bf.slice();
         },
         .ota => if (app.ota.state == .up_to_date) "Up to date" else "Check",
@@ -249,8 +277,8 @@ fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const
             cur_x = cur_x +| 36;
         }
         switch (sec) {
-            .wifi => ui_gfx.drawWifiIcon(ctx.surf, cur_x, icon_y, icon_sz, if (app.wifi.enabled) 3 else 0, th.ink, row_bg),
-            .power => ui_gfx.drawBatteryIcon(ctx.surf, cur_x, icon_y, icon_sz, @min(app.power.soc_pct, 100), app.power.charge_state.isCharging(), th.ink, row_bg),
+            .wifi => ui_gfx.drawWifiIcon(ctx.surf, cur_x, icon_y, icon_sz, app.wifi.connectedSignalBars(), th.ink, row_bg),
+            .power => ui_gfx.drawBatteryIcon(ctx.surf, cur_x, icon_y, icon_sz, @min(app.power.soc_pct orelse 0, 100), app.power.isCharging(), th.ink, row_bg),
             .display => ui_gfx.drawIcon(ctx.surf, if (app.display.dark_mode) .moon else .sun, cur_x, icon_y, icon_sz, th.ink, row_bg),
             else => ui_gfx.drawIcon(ctx.surf, sectionIcon(sec), cur_x, icon_y, icon_sz, th.ink, row_bg),
         }
@@ -275,27 +303,40 @@ fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const
         txt(ctx, lo.root_summary_label, .caption, "SYSTEM OVERVIEW", .left, th.muted, th.bg);
         ui_gfx.drawCardElevated(ctx.surf, sr, th.radius_card, th.surface, th.border, 1);
 
-        const soc = @min(app.power.soc_pct, 100);
+        const soc_icon: u8 = @min(app.power.soc_pct orelse 0, 100);
         var b0: BufFmt = .{};
-        b0.u32Dec(soc);
-        b0.str("%");
+        if (app.power.soc_pct) |soc| {
+            b0.u32Dec(@min(soc, 100));
+            b0.str("%");
+        } else {
+            b0.str("--");
+        }
         var b1: BufFmt = .{};
-        b1.u32Dec(app.power.pack_mv);
-        b1.str(" mV \xC2\xB7 ");
-        b1.u32Dec(app.power.pd_watts);
-        b1.str("W");
+        if (app.power.pack_mv) |mv| {
+            b1.u32Dec(mv);
+            b1.str(" mV");
+        } else {
+            b1.str("-- mV");
+        }
+        b1.str(" \xC2\xB7 ");
+        if (app.power.pd_watts) |pw| {
+            b1.u32Dec(pw);
+            b1.str("W");
+        } else {
+            b1.str("--");
+        }
         var b2: [16]u8 = undefined;
         const cells = [_]struct { lbl: []const u8, val: []const u8, sub: []const u8, kind: ui_gfx.IconKind }{
             .{ .lbl = "BATTERY", .val = b0.slice(), .sub = b1.slice(), .kind = .battery },
             .{ .lbl = "WAVEFORM", .val = app.display.refresh_pref.shortCode(), .sub = if (app.display.dark_mode) "Dark" else "Light", .kind = if (app.display.dark_mode) .moon else .sun },
-            .{ .lbl = "TEMPERATURE", .val = device.ThermalTelemetry.formatTempC(app.thermal.peakTempDc(), &b2), .sub = app.thermal.tier.label(), .kind = .thermal },
+            .{ .lbl = "TEMPERATURE", .val = device.ThermalTelemetry.formatOptTempC(app.thermal.peakTempDc(), &b2), .sub = if (app.thermal.tier) |t| t.label() else "--", .kind = .thermal },
             .{ .lbl = "FIRMWARE", .val = app.about.firmware_ver, .sub = if (app.about.active_slot == .bank_a) "Bank A" else "Bank B", .kind = .info },
         };
         for (cells, 0..) |cell, idx| {
             const cr = lo.root_summary_cells[idx];
             if (idx > 0) ctx.surf.vline(cr.x, cr.y +| 20, cr.h -| 40, th.border);
             if (idx == 0) {
-                ui_gfx.drawBatteryIcon(ctx.surf, cr.x +| 16, cr.y +| 16, 26, soc, app.power.charge_state.isCharging(), th.ink, th.surface);
+                ui_gfx.drawBatteryIcon(ctx.surf, cr.x +| 16, cr.y +| 16, 26, soc_icon, app.power.isCharging(), th.ink, th.surface);
             } else {
                 ui_gfx.drawIcon(ctx.surf, cell.kind, cr.x +| 16, cr.y +| 16, 26, th.ink, th.surface);
             }
@@ -310,7 +351,7 @@ fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Lay
     const th = ctx.theme;
     const tc = lo.wifi_toggle_card;
     ui_gfx.drawCardElevated(ctx.surf, tc, th.radius_card, th.surface, th.border, 1);
-    ui_gfx.drawWifiIcon(ctx.surf, tc.x +| 16, tc.y +| 18, 32, if (app.wifi.enabled) 3 else 0, th.ink, th.surface);
+    ui_gfx.drawWifiIcon(ctx.surf, tc.x +| 16, tc.y +| 18, 32, app.wifi.connectedSignalBars(), th.ink, th.surface);
     txt(ctx, Rect.init(tc.x +| 60, tc.y, tc.w -| 180, tc.h), .body, "Wi-Fi", .left, th.ink, th.surface);
     if (!lo.wifi_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.wifi_toggle.x, lo.wifi_toggle.y, app.wifi.enabled, th.accent, th.surface);
 
@@ -325,14 +366,51 @@ fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Lay
         .auth_failed => "AUTH FAILED",
     };
     drawPillBtn(ctx, Rect.init(sc.x +| 14, sc.y +| 12, @min(176, sc.w -| 28), 32), .caption, st_lbl, app.wifi.state == .connected, th.bg);
-    if (app.wifi.state == .connected and sc.w > 420) {
+    if (sc.w > 340) {
         var ibf: BufFmt = .{};
-        ibf.str(app.wifi.connectedSsid());
-        ibf.str(" \xC2\xB7 ");
-        ibf.str(app.wifi.ipv4());
-        txt(ctx, Rect.init(sc.x +| 202, sc.y, sc.w -| 218, sc.h), .body, ibf.slice(), .right, th.muted, th.bg);
+        if (app.wifi.state == .connected) {
+            if (app.wifi.rssi_dbm) |r| {
+                ibf.i32Dec(r);
+                ibf.str(" dBm");
+            } else {
+                ibf.str("-- dBm");
+            }
+            ibf.str(" \xC2\xB7 SNR ");
+            if (app.wifi.snrDb()) |snr| {
+                ibf.u32Dec(snr);
+                ibf.str(" dB");
+            } else {
+                ibf.str("-- dB");
+            }
+            if (app.wifi.link_rate_mbps) |mbps| {
+                ibf.str(" \xC2\xB7 ");
+                ibf.u32Dec(mbps);
+                ibf.str(" Mbps");
+            } else if (app.wifi.ipv4().len > 0) {
+                ibf.str(" \xC2\xB7 ");
+                ibf.str(app.wifi.ipv4());
+            }
+        } else {
+            ibf.str("-- dBm \xC2\xB7 SNR -- dB");
+        }
+        txt(ctx, Rect.init(sc.x +| 202, sc.y, sc.w -| 218, sc.h), if (lo.compact) .caption else .body, ibf.slice(), .right, th.muted, th.bg);
     }
     ui_gfx.drawRule(ctx.surf, sc.x, sc.bottom() +| 12, sc.w, th.border, false);
+
+    if (app.wifi.ap_count == 0) {
+        const er = lo.wifiApRow(0);
+        if (!er.isEmpty()) {
+            ui_gfx.drawCardElevated(ctx.surf, er, th.radius_card, th.bg, th.border, 0);
+            const msg = if (!app.wifi.enabled)
+                "Wi-Fi is off"
+            else if (app.wifi.state == .scanning)
+                "Scanning for networks..."
+            else
+                "No networks found";
+            txt(ctx, er.insetXY(20, 0), .body, msg, .center, th.muted, th.bg);
+        }
+        return;
+    }
 
     var i: usize = 0;
     while (i < app.wifi.ap_count) : (i += 1) {
@@ -352,9 +430,26 @@ fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Lay
         rbf.str(" \xC2\xB7 ");
         rbf.i32Dec(ap.rssi_dbm);
         rbf.str(" dBm");
+        if (ap.snrDb()) |snr| {
+            rbf.str(" \xC2\xB7 SNR ");
+            rbf.u32Dec(snr);
+            rbf.str(" dB");
+        }
         if (ap.saved) rbf.str(" \xC2\xB7 Saved");
         txt(ctx, Rect.init(rr.x +| 60, rr.y +| 38, txt_w, 24), .caption, rbf.slice(), .left, th.muted, row_bg);
         if (pill_w > 0) drawPillBtn(ctx, Rect.init(rr.right() -| (pill_w +| 14), rr.y +| 18, pill_w, 32), .caption, ap.security.label(), sel, row_bg);
+    }
+}
+
+fn drawSignalBars(ctx: RenderCtx, x: u16, y: u16, bars: u8) void {
+    const th = ctx.theme;
+    var b: u8 = 0;
+    while (b < 4) : (b += 1) {
+        const bh: u16 = 6 + @as(u16, b) * 5;
+        const bx: u16 = x +| @as(u16, b) * 7;
+        const by: u16 = y +| (21 -| bh);
+        const c = if (b < bars) th.ink else th.track;
+        ui_gfx.fillRoundedRect(ctx.surf, Rect.init(bx, by, 5, bh), 1, c);
     }
 }
 
@@ -366,6 +461,21 @@ fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *cons
     txt(ctx, Rect.init(tc.x +| 60, tc.y, tc.w -| 180, tc.h), .body, "Bluetooth Audio", .left, th.ink, th.surface);
     if (!lo.bt_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.bt_toggle.x, lo.bt_toggle.y, app.bt.enabled, th.accent, th.surface);
 
+    if (app.bt.device_count == 0) {
+        const er = lo.btDeviceRow(0);
+        if (!er.isEmpty()) {
+            ui_gfx.drawCardElevated(ctx.surf, er, th.radius_card, th.bg, th.border, 0);
+            const msg = if (!app.bt.enabled)
+                "Bluetooth is off"
+            else if (app.bt.discovering)
+                "Searching for devices..."
+            else
+                "No paired devices";
+            txt(ctx, er.insetXY(20, 0), .body, msg, .center, th.muted, th.bg);
+        }
+        return;
+    }
+
     var i: usize = 0;
     while (i < app.bt.device_count) : (i += 1) {
         const rr = lo.btDeviceRow(i);
@@ -376,16 +486,42 @@ fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *cons
         ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, if (conn) th.border_strong else th.border, if (conn) th.card_elevation else 1);
         ui_gfx.drawIcon(ctx.surf, .bluetooth, rr.x +| 16, rr.y +| 22, 30, th.ink, row_bg);
         const pill_w: u16 = if (rr.w > 340) 156 else 0;
-        const txt_w = rr.w -| (76 +| pill_w);
+        const bars_w: u16 = if (rr.w > 420) 36 else 0;
+        const txt_w = rr.w -| (76 +| pill_w +| bars_w);
         txt(ctx, Rect.init(rr.x +| 58, rr.y +| 8, txt_w, 32), .body, dev.name(), .left, th.ink, row_bg);
         var cbf: BufFmt = .{};
         cbf.str(dev.preferred_codec.label());
+        if (dev.bitrate_kbps) |kbps| {
+            cbf.str(" ");
+            cbf.u32Dec(kbps);
+            cbf.str("k");
+        }
+        cbf.str(" \xC2\xB7 ");
+        if (dev.rssi_dbm) |r| {
+            cbf.i32Dec(r);
+            cbf.str(" dBm");
+        } else {
+            cbf.str("-- dBm");
+        }
+        if (dev.snr_db) |snr| {
+            cbf.str(" \xC2\xB7 SNR ");
+            cbf.u32Dec(snr);
+            cbf.str(" dB");
+        }
+        if (dev.link_quality_pct) |lq| {
+            cbf.str(" \xC2\xB7 LQ ");
+            cbf.u32Dec(lq);
+            cbf.str("%");
+        }
         if (dev.battery_pct) |bp| {
-            cbf.str(" \xC2\xB7 Battery ");
+            cbf.str(" \xC2\xB7 ");
             cbf.u32Dec(@min(bp, 100));
             cbf.str("%");
         }
         txt(ctx, Rect.init(rr.x +| 58, rr.y +| 42, txt_w, 24), .caption, cbf.slice(), .left, th.muted, row_bg);
+        if (bars_w > 0) {
+            drawSignalBars(ctx, rr.right() -| (pill_w +| bars_w +| 16), rr.y +| 26, dev.signalBars());
+        }
         if (pill_w > 0) {
             const st_lbl = switch (dev.state) {
                 .connected => "CONNECTED",
@@ -552,30 +688,45 @@ fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
 
 fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
-    const soc: u8 = @min(app.power.soc_pct, 100);
-    const charging = app.power.charge_state.isCharging();
+    const soc_icon: u8 = @min(app.power.soc_pct orelse 0, 100);
+    const charging = app.power.isCharging();
 
     const hc = lo.power_hero_card;
     ui_gfx.drawCardElevated(ctx.surf, hc, th.radius_card, th.surface, th.border_strong, th.card_elevation);
-    ui_gfx.drawBatteryIcon(ctx.surf, hc.x +| 20, hc.y +| 18, 48, soc, charging, th.ink, th.surface);
+    ui_gfx.drawBatteryIcon(ctx.surf, hc.x +| 20, hc.y +| 18, 48, soc_icon, charging, th.ink, th.surface);
 
     var soc_bf: BufFmt = .{};
-    soc_bf.u32Dec(soc);
-    soc_bf.str("%");
+    if (app.power.soc_pct) |soc| {
+        soc_bf.u32Dec(@min(soc, 100));
+        soc_bf.str("%");
+    } else {
+        soc_bf.str("--");
+    }
     txt(ctx, Rect.init(hc.x +| 80, hc.y +| 14, 130, 52), .display, soc_bf.slice(), .left, th.ink, th.surface);
 
     if (hc.w > 460) {
         var mv_bf: BufFmt = .{};
-        mv_bf.u32Dec(app.power.pack_mv);
-        mv_bf.str(" mV \xC2\xB7 ");
-        mv_bf.i32Dec(app.power.current_ma);
-        mv_bf.str(" mA");
+        if (app.power.pack_mv) |mv| {
+            mv_bf.u32Dec(mv);
+            mv_bf.str(" mV");
+        } else {
+            mv_bf.str("-- mV");
+        }
+        mv_bf.str(" \xC2\xB7 ");
+        if (app.power.current_ma) |ma| {
+            mv_bf.i32Dec(ma);
+            mv_bf.str(" mA");
+        } else {
+            mv_bf.str("-- mA");
+        }
         txt(ctx, Rect.init(hc.x +| 216, hc.y +| 24, hc.w -| 456, 34), .body, mv_bf.slice(), .left, th.muted, th.surface);
-        drawPillBtn(ctx, Rect.init(hc.right() -| 228, hc.y +| 22, 208, 38), .caption, app.power.charge_state.label(), charging, th.surface);
+        const cs_lbl = if (app.power.charge_state) |cs| cs.label() else "--";
+        drawPillBtn(ctx, Rect.init(hc.right() -| 228, hc.y +| 22, 208, 38), .caption, cs_lbl, charging, th.surface);
     }
 
     const sb = lo.power_soc_bar;
-    drawTelemetryBar(ctx, sb, @as(u16, soc) * 10, false, 800);
+    const soc_pm: u16 = if (app.power.soc_pct) |soc| @as(u16, @min(soc, 100)) * 10 else 0;
+    drawTelemetryBar(ctx, sb, soc_pm, false, 800);
     if (sb.w > 220) {
         const tick_x: u16 = sb.x +| 1 +| @as(u16, @intCast((@as(u32, sb.w -| 2) * 800) / 1000)) -| 24;
         txt(ctx, Rect.init(tick_x, sb.bottom() +| 6, 48, 20), .caption, "80%", .center, th.muted, th.surface);
@@ -583,14 +734,27 @@ fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const La
 
     var pd_bf: BufFmt = .{};
     pd_bf.str("USB-C PD: ");
-    pd_bf.u32Dec(app.power.pd_voltage.volts());
-    pd_bf.str("V / ");
-    pd_bf.u32Dec(app.power.pd_watts);
-    pd_bf.str("W");
-    drawPillBtn(ctx, Rect.init(sb.x, hc.y +| 140, @min(300, sb.w), 38), .caption, pd_bf.slice(), app.power.pd_watts > 0, th.surface);
+    const pd_active = (app.power.pd_watts orelse 0) > 0;
+    if (app.power.pd_watts) |pw| {
+        if (app.power.pdVolts()) |pv| {
+            pd_bf.u32Dec(pv);
+            pd_bf.str("V / ");
+        }
+        pd_bf.u32Dec(pw);
+        pd_bf.str("W");
+    } else {
+        pd_bf.str("--");
+    }
+    drawPillBtn(ctx, Rect.init(sb.x, hc.y +| 140, @min(300, sb.w), 38), .caption, pd_bf.slice(), pd_active, th.surface);
     if (sb.w > 620) {
-        const hv_ready = app.power.pd_watts >= 20 or app.power.desktop_amp_capable;
-        drawPillBtn(ctx, Rect.init(sb.right() -| 300, hc.y +| 140, 300, 38), .caption, if (hv_ready) "HV AMP +/-12V READY" else "HV AMP: NEEDS 20W PD", hv_ready, th.surface);
+        const hv_ready = app.power.desktop_amp_capable or (app.power.pd_watts orelse 0) >= 20;
+        const hv_lbl = if (hv_ready)
+            "HV AMP +/-12V READY"
+        else if (app.power.pd_watts != null)
+            "HV AMP: NEEDS 20W PD"
+        else
+            "HV AMP: LOCKED";
+        drawPillBtn(ctx, Rect.init(sb.right() -| 300, hc.y +| 140, 300, 38), .caption, hv_lbl, hv_ready, th.surface);
     }
 
     const lc = lo.power_limit_card;
@@ -606,45 +770,70 @@ fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const La
         txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "BATTERY HEALTH & POWER", .left, th.muted, th.surface);
         ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 32, inner.w, th.border, false);
 
-        const v_clamped = std.math.clamp(app.power.pack_mv, device.PowerStatus.min_2s_mv, device.PowerStatus.max_2s_mv);
-        const v_pm: u16 = @intCast((@as(u32, v_clamped - device.PowerStatus.min_2s_mv) * 1000) / (device.PowerStatus.max_2s_mv - device.PowerStatus.min_2s_mv));
         var vbf: BufFmt = .{};
-        vbf.u32Dec(app.power.pack_mv);
-        vbf.str(" mV (6.0-8.4V)");
+        const v_pm: u16 = if (app.power.pack_mv) |mv| blk: {
+            vbf.u32Dec(mv);
+            vbf.str(" mV (6.0-8.4V)");
+            const vc = std.math.clamp(mv, device.PowerStatus.min_2s_mv, device.PowerStatus.max_2s_mv);
+            break :blk @intCast((@as(u32, vc - device.PowerStatus.min_2s_mv) * 1000) / (device.PowerStatus.max_2s_mv - device.PowerStatus.min_2s_mv));
+        } else blk: {
+            vbf.str("-- mV");
+            break :blk 0;
+        };
         txt(ctx, Rect.init(inner.x, inner.y +| 48, hw, 30), .body, "Pack Voltage", .left, th.ink, th.surface);
         txt(ctx, Rect.init(inner.x +| hw, inner.y +| 48, hw, 30), .body, vbf.slice(), .right, th.ink, th.surface);
         drawTelemetryBar(ctx, Rect.init(inner.x, inner.y +| 86, inner.w, 22), v_pm, false, null);
 
-        const health = @min(app.power.health_pct, 100);
         var hbf: BufFmt = .{};
-        hbf.u32Dec(health);
-        hbf.str("% Nominal");
+        const h_pm: u16 = if (app.power.health_pct) |hp| blk: {
+            const clamped = @min(hp, 100);
+            hbf.u32Dec(clamped);
+            hbf.str("% Nominal");
+            break :blk @as(u16, clamped) * 10;
+        } else blk: {
+            hbf.str("--");
+            break :blk 0;
+        };
         txt(ctx, Rect.init(inner.x, inner.y +| 132, hw, 30), .body, "Pack Health", .left, th.ink, th.surface);
         txt(ctx, Rect.init(inner.x +| hw, inner.y +| 132, hw, 30), .body, hbf.slice(), .right, th.ink, th.surface);
-        drawTelemetryBar(ctx, Rect.init(inner.x, inner.y +| 170, inner.w, 22), @as(u16, health) * 10, true, null);
+        drawTelemetryBar(ctx, Rect.init(inner.x, inner.y +| 170, inner.w, 22), h_pm, true, null);
 
         if (tc.h >= 340) {
             var dbf: BufFmt = .{};
-            dbf.u32Dec(app.power.cell_delta_mv);
-            dbf.str(" mV (");
-            dbf.str(if (app.power.cell_delta_mv <= 30) "Balanced)" else "Check)");
+            const d_pm: u16 = if (app.power.cell_delta_mv) |dmv| blk: {
+                dbf.u32Dec(dmv);
+                dbf.str(" mV (");
+                dbf.str(if (dmv <= 30) "Balanced)" else "Check)");
+                break :blk @min(dmv *| 10, 1000);
+            } else blk: {
+                dbf.str("--");
+                break :blk 0;
+            };
             txt(ctx, Rect.init(inner.x, inner.y +| 216, hw, 30), .body, "Cell Balance Delta", .left, th.ink, th.surface);
             txt(ctx, Rect.init(inner.x +| hw, inner.y +| 216, hw, 30), .body, dbf.slice(), .right, th.ink, th.surface);
-            drawTelemetryBar(ctx, Rect.init(inner.x, inner.y +| 254, inner.w, 22), @min(app.power.cell_delta_mv *| 10, 1000), true, 300);
+            drawTelemetryBar(ctx, Rect.init(inner.x, inner.y +| 254, inner.w, 22), d_pm, true, 300);
         }
 
         if (tc.h >= 460) {
             ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 306, inner.w, th.border, false);
             var cy_bf: BufFmt = .{};
-            cy_bf.u32Dec(app.power.cycle_count);
-            cy_bf.str(" Cycles");
+            if (app.power.cycle_count) |cc| {
+                cy_bf.u32Dec(cc);
+                cy_bf.str(" Cycles");
+            } else {
+                cy_bf.str("--");
+            }
             var rt_bf: BufFmt = .{};
-            rt_bf.u32Dec(app.power.time_to_empty_min / 60);
-            rt_bf.str("h ");
-            rt_bf.u32Dec(app.power.time_to_empty_min % 60);
-            rt_bf.str("m (");
-            rt_bf.u32Dec(app.power.time_to_empty_min);
-            rt_bf.str(" min)");
+            if (app.power.time_to_empty_min) |tte| {
+                rt_bf.u32Dec(tte / 60);
+                rt_bf.str("h ");
+                rt_bf.u32Dec(tte % 60);
+                rt_bf.str("m (");
+                rt_bf.u32Dec(tte);
+                rt_bf.str(" min)");
+            } else {
+                rt_bf.str("--");
+            }
             txt(ctx, Rect.init(inner.x, inner.y +| 324, hw, 24), .caption, "CHARGE CYCLES", .left, th.muted, th.surface);
             txt(ctx, Rect.init(inner.x, inner.y +| 352, hw, 36), .heading, cy_bf.slice(), .left, th.ink, th.surface);
             txt(ctx, Rect.init(inner.x +| hw, inner.y +| 324, hw, 24), .caption, "ESTIMATED RUNTIME", .right, th.muted, th.surface);
@@ -654,244 +843,29 @@ fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const La
         if (!lo.power_amp_card.isEmpty()) {
             const ac = lo.power_amp_card;
             ui_gfx.drawCardElevated(ctx.surf, ac, th.radius_card, th.bg, th.border, 1);
-            const pd_pm: u16 = @intCast((@as(u32, @min(app.power.pd_watts, 45)) * 1000) / 45);
-            ui_gfx.drawArcGauge(ctx.surf, @as(i32, ac.x) + 66, @as(i32, ac.y) + 74, 42, 8, -135, 270, pd_pm, th.accent, th.track, th.bg);
             var wbf: BufFmt = .{};
-            wbf.u32Dec(app.power.pd_watts);
-            wbf.str("W");
+            const pd_pm: u16 = if (app.power.pd_watts) |pw| blk: {
+                wbf.u32Dec(pw);
+                wbf.str("W");
+                break :blk @intCast((@as(u32, @min(pw, 45)) * 1000) / 45);
+            } else blk: {
+                wbf.str("--");
+                break :blk 0;
+            };
+            ui_gfx.drawArcGauge(ctx.surf, @as(i32, ac.x) + 66, @as(i32, ac.y) + 74, 42, 8, -135, 270, pd_pm, th.accent, th.track, th.bg);
             txt(ctx, Rect.init(ac.x +| 28, ac.y +| 56, 76, 36), .caption, wbf.slice(), .center, th.ink, th.bg);
 
-            const amp_ready = app.power.pd_watts >= 20 or app.power.desktop_amp_capable;
+            const amp_ready = app.power.desktop_amp_capable or (app.power.pd_watts orelse 0) >= 20;
             txt(ctx, Rect.init(ac.x +| 132, ac.y +| 22, ac.w -| 148, 34), .body, "Desktop Amp (+/-12V)", .left, th.ink, th.bg);
-            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 60, ac.w -| 148, 28), .body, if (amp_ready) "USB-C PD Ready (>= 20W)" else "Portable Mode (Needs 20W PD)", .left, th.muted, th.bg);
+            const amp_sub = if (amp_ready)
+                "USB-C PD Ready (>= 20W)"
+            else if (app.power.pd_watts != null)
+                "Portable Mode (Needs 20W PD)"
+            else
+                "Locked (Awaiting PD telemetry)";
+            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 60, ac.w -| 148, 28), .body, amp_sub, .left, th.muted, th.bg);
             txt(ctx, Rect.init(ac.x +| 132, ac.y +| 98, ac.w -| 148, 24), .caption, "Continuous pack limit: 3.0 A", .left, th.muted, th.bg);
         }
-    }
-}
-
-fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
-    const th = ctx.theme;
-    const sd = lo.storage_sd_card;
-    const sd_total = app.storage.sd_total_mib;
-    const sd_used = @min(app.storage.sdUsedMib(), sd_total);
-    const sd_pct: u16 = if (sd_total > 0) @intCast((@as(u64, sd_used) * 1000) / sd_total) else 0;
-
-    ui_gfx.drawCardElevated(ctx.surf, sd, th.radius_card, th.surface, th.border, th.card_elevation);
-    ui_gfx.drawIcon(ctx.surf, .storage, sd.x +| 20, sd.y +| 18, 32, th.ink, th.surface);
-    txt(ctx, Rect.init(sd.x +| 64, sd.y +| 16, sd.w -| 240, 36), .body, if (app.storage.sd_mounted) "microSD Storage" else "microSD Ejected", .left, th.ink, th.surface);
-    if (sd.w > 320) drawPillBtn(ctx, Rect.init(sd.right() -| 168, sd.y +| 18, 148, 32), .caption, if (app.storage.sd_mounted) "MOUNTED" else "EJECTED", app.storage.sd_mounted, th.surface);
-
-    const sb = lo.storage_sd_bar;
-    if (sb.w > 24) {
-        ui_gfx.fillRoundedRect(ctx.surf, sb, 10, th.track);
-        if (sd_total > 0) {
-            const iw: u64 = sb.w -| 2;
-            const segs = [_]struct { mib: u64, dg: ?u8, tint: Color }{
-                .{ .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
-                .{ .mib = app.storage.sd_audio_mib, .dg = ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
-                .{ .mib = app.storage.sd_photos_mib, .dg = ditherTone(ctx, .mid), .tint = Color.blend4(th.accent, th.track, 7) },
-                .{ .mib = @as(u64, app.storage.sd_apps_mib) + app.storage.sd_other_mib, .dg = ditherTone(ctx, .soft), .tint = Color.blend4(th.accent, th.track, 4) },
-            };
-            var cur_x: u16 = sb.x +| 1;
-            var rem: u64 = iw;
-            for (segs) |sg| {
-                const sw: u16 = @intCast(@min((sg.mib * iw) / sd_total, rem));
-                if (sw > 0) {
-                    const sr = Rect.init(cur_x, sb.y +| 1, sw, sb.h -| 2);
-                    if (sg.dg != null) {
-                        ui_gfx.fillRectDither(ctx.surf, sr, sg.dg.?);
-                    } else {
-                        ctx.surf.fillRect(sr, sg.tint);
-                    }
-                    cur_x = cur_x +| sw;
-                    rem -= sw;
-                }
-            }
-        }
-        ui_gfx.strokeRoundedRect(ctx.surf, sb, 10, 1, th.border_strong);
-    }
-
-    var sdbf: BufFmt = .{};
-    sdbf.u32Dec(sd_used);
-    sdbf.str(" MiB Used (");
-    sdbf.u32Dec(sd_pct / 10);
-    sdbf.str(".");
-    sdbf.u32Dec(sd_pct % 10);
-    sdbf.str("%) \xC2\xB7 ");
-    sdbf.u32Dec(app.storage.sdFreeMib());
-    sdbf.str(" MiB Free");
-    txt(ctx, Rect.init(sb.x, sb.bottom() +| 12, sb.w, 28), .body, sdbf.slice(), .left, th.ink, th.surface);
-
-    if (sb.w >= 380 and sd.h >= 240) {
-        const items = [_]struct { lbl: []const u8, mib: u32, dg: ?u8, tint: Color }{
-            .{ .lbl = "BOOKS", .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
-            .{ .lbl = "AUDIO", .mib = app.storage.sd_audio_mib, .dg = ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
-            .{ .lbl = "PHOTOS", .mib = app.storage.sd_photos_mib, .dg = ditherTone(ctx, .mid), .tint = Color.blend4(th.accent, th.track, 7) },
-            .{ .lbl = "OTHER", .mib = app.storage.sd_apps_mib +| app.storage.sd_other_mib, .dg = ditherTone(ctx, .soft), .tint = Color.blend4(th.accent, th.track, 4) },
-        };
-        const leg_area = Rect.init(sb.x, sd.y +| 170, sb.w, 68);
-        for (items, 0..) |item, idx| {
-            const cell = leg_area.gridCell(4, 1, @intCast(idx), 0, 8, 0);
-            const sw_r = Rect.init(cell.x, cell.y +| 4, 18, 18);
-            if (item.dg != null) ui_gfx.fillRectDither(ctx.surf, sw_r, item.dg.?) else ctx.surf.fillRect(sw_r, item.tint);
-            ui_gfx.strokeRoundedRect(ctx.surf, sw_r, 3, 1, th.border_strong);
-            txt(ctx, Rect.init(cell.x +| 24, cell.y, cell.w -| 24, 24), .caption, item.lbl, .left, th.muted, th.surface);
-            var mbf: BufFmt = .{};
-            mbf.u32Dec(item.mib);
-            mbf.str(" MiB");
-            txt(ctx, Rect.init(cell.x, cell.y +| 32, cell.w, 28), .body, mbf.slice(), .left, th.ink, th.surface);
-        }
-    }
-
-    if (!lo.storage_nor_card.isEmpty()) {
-        const nc = lo.storage_nor_card;
-        const nor_total = app.storage.nor_total_mib;
-        const nor_used = @min(app.storage.nor_used_mib, nor_total);
-        const nor_pct: u16 = if (nor_total > 0) @intCast((@as(u64, nor_used) * 1000) / nor_total) else 0;
-        ui_gfx.drawCardElevated(ctx.surf, nc, th.radius_card, th.surface, th.border, th.card_elevation);
-        txt(ctx, Rect.init(nc.x +| 20, nc.y +| 18, nc.w -| 210, 34), .body, "Octal NOR Flash (64 MiB)", .left, th.ink, th.surface);
-        var nbf: BufFmt = .{};
-        nbf.u32Dec(nor_used);
-        nbf.str(" / ");
-        nbf.u32Dec(nor_total);
-        nbf.str(" MiB");
-        txt(ctx, Rect.init(nc.right() -| 190, nc.y +| 18, 170, 34), .body, nbf.slice(), .right, th.muted, th.surface);
-        drawTelemetryBar(ctx, Rect.init(nc.x +| 20, nc.y +| 70, nc.w -| 40, 26), nor_pct, false, null);
-        var fbf: BufFmt = .{};
-        fbf.u32Dec(app.storage.norFreeMib());
-        fbf.str(" MiB Available for Firmware & Assets");
-        txt(ctx, Rect.init(nc.x +| 20, nc.y +| 112, nc.w -| 40, 26), .caption, fbf.slice(), .left, th.muted, th.surface);
-    }
-}
-
-fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
-    const th = ctx.theme;
-    const bn = lo.thermal_banner;
-    ui_gfx.drawCardElevated(ctx.surf, bn, th.radius_card, th.surface, th.border_strong, th.card_elevation);
-    ui_gfx.drawIcon(ctx.surf, .thermal, bn.x +| 20, bn.y +| 24, 40, th.ink, th.surface);
-    txt(ctx, Rect.init(bn.x +| 72, bn.y +| 14, bn.w -| 260, 24), .caption, "THERMAL TIER", .left, th.muted, th.surface);
-    txt(ctx, Rect.init(bn.x +| 72, bn.y +| 40, bn.w -| 260, 36), .body, app.thermal.tier.label(), .left, th.ink, th.surface);
-    if (bn.w > 340) {
-        var pk: [16]u8 = undefined;
-        txt(ctx, Rect.init(bn.right() -| 200, bn.y +| 20, 180, 52), .display, device.ThermalTelemetry.formatTempC(app.thermal.peakTempDc(), &pk), .right, th.ink, th.surface);
-    }
-
-    const temps = [_]struct { lbl: []const u8, sub: []const u8, dc: i16 }{
-        .{ .lbl = "Mainboard", .sub = "Logic & Processor", .dc = app.thermal.board_temp_dc },
-        .{ .lbl = "Headphone Amp", .sub = "Output Stage", .dc = app.thermal.amp_temp_dc },
-        .{ .lbl = "Display Power", .sub = "Panel Controller", .dc = app.thermal.epd_pmic_temp_dc },
-        .{ .lbl = "Battery Pack", .sub = "Cell Thermistor", .dc = app.thermal.battery_temp_dc },
-    };
-    for (temps, 0..) |row, idx| {
-        const cr = lo.thermal_cards[idx];
-        if (cr.isEmpty()) continue;
-        ui_gfx.drawCardElevated(ctx.surf, cr, th.radius_card, th.bg, th.border, 1);
-        txt(ctx, Rect.init(cr.x +| 20, cr.y +| 12, cr.w -| 190, 30), .body, row.lbl, .left, th.ink, th.bg);
-        if (cr.h >= 92) txt(ctx, Rect.init(cr.x +| 20, cr.y +| 42, cr.w -| 190, 22), .caption, row.sub, .left, th.muted, th.bg);
-        var tbuf: [16]u8 = undefined;
-        txt(ctx, Rect.init(cr.right() -| 176, cr.y +| 14, 156, 36), .body, device.ThermalTelemetry.formatTempC(row.dc, &tbuf), .right, th.ink, th.bg);
-        const clamped_dc: i32 = std.math.clamp(@as(i32, row.dc), 0, 800);
-        const pm: u16 = @intCast((@as(u32, @intCast(clamped_dc)) * 1000) / 800);
-        drawTelemetryBar(ctx, Rect.init(cr.x +| 20, cr.bottom() -| 30, cr.w -| 40, 18), pm, true, 750);
-    }
-}
-
-fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
-    const th = ctx.theme;
-    const lbl = switch (app.ota.state) {
-        .idle => "Ready to Check for Updates",
-        .checking => "Checking Update Manifest...",
-        .up_to_date => "Firmware is Up to Date",
-        .update_available => "Update Available",
-        .downloading => "Downloading Inactive Bank...",
-        .verifying_signature => "Verifying Ed25519 Signature...",
-        .ready_to_reboot => "Ready to Reboot & Swap Bank",
-        .rebooting => "Rebooting...",
-        .failed => "Update Failed",
-    };
-    const sc = lo.ota_status_card;
-    ui_gfx.drawCardElevated(ctx.surf, sc, th.radius_card, th.surface, th.border, th.card_elevation);
-    ui_gfx.drawIcon(ctx.surf, .ota, sc.x +| 20, sc.y +| 16, 32, th.ink, th.surface);
-    txt(ctx, Rect.init(sc.x +| 64, sc.y +| 14, sc.w -| 84, 36), .body, lbl, .left, th.ink, th.surface);
-    drawTelemetryBar(ctx, Rect.init(sc.x +| 20, sc.y +| 68, sc.w -| 40, 24), @as(u16, @min(app.ota.download_pct, 100)) * 10, true, null);
-
-    if (!lo.ota_action_btn.isEmpty()) {
-        const btn_lbl = switch (app.ota.state) {
-            .update_available => "DOWNLOAD & APPLY",
-            .ready_to_reboot => "REBOOT & SWAP",
-            else => "CHECK / APPLY",
-        };
-        drawPillBtn(ctx, lo.ota_action_btn, .body, btn_lbl, true, th.bg);
-    }
-
-    if (!lo.ota_safety_card.isEmpty()) {
-        const sf = lo.ota_safety_card;
-        const inner = sf.insetXY(24, 20);
-        ui_gfx.drawCardElevated(ctx.surf, sf, th.radius_card, th.bg, th.border, 1);
-        txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "DUAL-BANK OTA SAFETY", .left, th.muted, th.bg);
-        ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 30, inner.w, th.border, false);
-        txt(ctx, Rect.init(inner.x, inner.y +| 44, inner.w, 30), .body, if (app.about.active_slot == .bank_a) "Active Slot: Bank A" else "Active Slot: Bank B", .left, th.ink, th.bg);
-        txt(ctx, Rect.init(inner.x, inner.y +| 86, inner.w, 30), .body, "Verification: Ed25519 Signed Manifest", .left, th.muted, th.bg);
-        txt(ctx, Rect.init(inner.x, inner.y +| 128, inner.w, 30), .body, if (app.power.allowsOtaUpdate()) "Battery Guard: OK (>= 20% or Charging)" else "Battery Guard: Blocked (< 20%)", .left, th.ink, th.bg);
-    }
-}
-
-fn drawAbout(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
-    const th = ctx.theme;
-    const pc = lo.about_plate_card;
-    ui_gfx.drawCardElevated(ctx.surf, pc, th.radius_card, th.surface, th.border_strong, th.card_elevation);
-    ui_gfx.drawIcon(ctx.surf, .info, pc.x +| 20, pc.y +| 24, 36, th.ink, th.surface);
-    txt(ctx, Rect.init(pc.x +| 70, pc.y +| 20, pc.w -| 220, 38), .heading, app.about.board_name, .left, th.ink, th.surface);
-    var sbf: BufFmt = .{};
-    sbf.str("SDRAM ");
-    sbf.u32Dec(app.about.sdram_mib);
-    sbf.str(" MiB \xC2\xB7 Octal NOR ");
-    sbf.u32Dec(app.about.nor_mib);
-    sbf.str(" MiB");
-    txt(ctx, Rect.init(pc.x +| 70, pc.y +| 68, pc.w -| 96, 28), .body, sbf.slice(), .left, th.muted, th.surface);
-    txt(ctx, Rect.init(pc.x +| 70, pc.y +| 104, pc.w -| 96, 24), .caption, "ED060KHE 1072x1448 \xC2\xB7 300 PPI \xC2\xB7 16-Gray", .left, th.muted, th.surface);
-    if (pc.w > 360) drawPillBtn(ctx, Rect.init(pc.right() -| 152, pc.y +| 20, 132, 36), .caption, if (app.about.active_slot == .bank_a) "BANK A" else "BANK B", true, th.surface);
-
-    if (!lo.about_fw_card.isEmpty()) {
-        const fc = lo.about_fw_card;
-        const inner = fc.insetXY(24, 20);
-        const hw = inner.w / 2;
-        ui_gfx.drawCardElevated(ctx.surf, fc, th.radius_card, th.bg, th.border, 1);
-        txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "SUBSYSTEM FIRMWARE VERSIONS", .left, th.muted, th.bg);
-        const rows = [_]struct { lbl: []const u8, ver: []const u8 }{
-            .{ .lbl = "Main OS Firmware", .ver = app.about.firmware_ver },
-            .{ .lbl = "ESP32-C6 Wi-Fi Link", .ver = app.about.c6_fw_ver },
-            .{ .lbl = "FSC-BT1058 Bluetooth", .ver = app.about.bt_fw_ver },
-            .{ .lbl = "XMOS XU316 USB Audio", .ver = app.about.xu316_fw_ver },
-        };
-        for (rows, 0..) |row, idx| {
-            const ry: u16 = inner.y +| 36 +| @as(u16, @intCast(idx)) *| 56;
-            if (ry +| 40 > fc.bottom()) break;
-            ui_gfx.drawRule(ctx.surf, inner.x, ry, inner.w, th.border, false);
-            txt(ctx, Rect.init(inner.x, ry +| 12, hw, 32), .body, row.lbl, .left, th.ink, th.bg);
-            txt(ctx, Rect.init(inner.x +| hw, ry +| 12, hw, 32), .body, row.ver, .right, th.ink, th.bg);
-        }
-    }
-}
-
-fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
-    const th = ctx.theme;
-    txt(ctx, lo.reset_desc, .body, "Erase user settings, Wi-Fi credentials, and pairing keys", .left, th.muted, th.bg);
-
-    const kc = lo.reset_keep_sd_card;
-    ui_gfx.drawCardElevated(ctx.surf, kc, th.radius_card, th.surface, th.border, 1);
-    txt(ctx, Rect.init(kc.x +| 20, kc.y, kc.w -| 140, kc.h), .body, "Keep microSD Media", .left, th.ink, th.surface);
-    if (!lo.reset_keep_sd_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.reset_keep_sd_toggle.x, lo.reset_keep_sd_toggle.y, app.reset.keep_sd_media, th.accent, th.surface);
-
-    if ((app.reset.stage == .warning_prompt or app.reset.stage == .final_confirmation) and !lo.reset_modal.isEmpty()) {
-        const mr = lo.reset_modal;
-        ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.danger, 3);
-        ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 3, th.danger);
-        ui_gfx.drawIcon(ctx.surf, .reset, mr.x +| (mr.w / 2) -| 18, mr.y +| 24, 36, th.danger, th.surface);
-        const prompt = if (app.reset.stage == .warning_prompt) "PROCEED TO FACTORY RESET?" else "FINAL CONFIRM: ERASE NOW?";
-        txt(ctx, Rect.init(mr.x +| 20, mr.y +| 80, mr.w -| 40, 44), if (lo.compact) .body else .heading, prompt, .center, th.ink, th.surface);
-        const sub = if (app.reset.keep_sd_media) "microSD books and audio will be preserved" else "All internal settings and SD media will be wiped";
-        txt(ctx, Rect.init(mr.x +| 20, mr.y +| 140, mr.w -| 40, 34), .body, sub, .center, th.muted, th.surface);
     }
 }
 
@@ -902,18 +876,43 @@ test "settings renderer draws distinct framebuffers across sections and full/com
     };
 
     var s = settings_app.SettingsApp.init();
-    s.wifi.setEnabled(true);
-    try s.wifi.addScanResult("StudioNet", -54, 6, .wpa3, true);
-    s.bt.setEnabled(true);
-    try s.bt.addDevice(1, "Focal Bathys", .ldac, .connected);
 
-    // 1. Gray4 E-Ink (1072x1408) Light & Dark
+    // 1. Gray4 E-Ink (1072x1408): unpolled honest defaults vs live telemetry & Light/Dark
     const g4_buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(1072, .gray4) * 1408);
     defer std.testing.allocator.free(g4_buf);
     var g4_surf = ui_gfx.Surface.init(1072, 1408, g4_buf, .gray4);
 
+    // Unpolled boot state (null telemetry, 0 networks, 0 BT devices, no SD) renders cleanly.
+    for (sections) |sec| {
+        s.section = sec;
+        _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
+    }
+    s.section = .root_menu;
+    _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
+    const crc_unpolled = g4_surf.crc32();
+
+    // Populate test-only live telemetry fixtures.
+    s.wifi.setEnabled(true);
+    try s.wifi.addScanResult("StudioNet", -54, 6, .wpa3, true);
+    _ = s.wifi.connectSelected();
+    s.wifi.onConnected("192.0.2.10");
+    s.handleAction(.{ .update_wifi_radio = .{ .rssi_dbm = -54, .noise_floor_dbm = -92, .channel = 6, .link_rate_mbps = 72 } });
+    s.bt.setEnabled(true);
+    try s.bt.addDevice(1, "Focal Bathys", .ldac, .connected);
+    s.handleAction(.{ .update_bt_radio = .{ .device_id = 1, .telemetry = .{ .rssi_dbm = -62, .snr_db = 28, .link_quality_pct = 94, .bitrate_kbps = 990, .battery_pct = 85 } } });
+    s.handleAction(.{ .update_power = .{
+        .soc_pct = 82,
+        .pack_mv = 7800,
+        .current_ma = -280,
+        .health_pct = 100,
+        .charge_state = .discharging,
+        .pd_watts = 0,
+    } });
+    s.handleAction(.{ .update_thermal = .{ .amp_temp_dc = 340, .battery_temp_dc = 260, .tier = .normal } });
+
     _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
     const crc_root_light = g4_surf.crc32();
+    try std.testing.expect(crc_unpolled != crc_root_light);
 
     s.handleAction(.display_toggle_dark_mode);
     _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_dark });
@@ -960,6 +959,9 @@ test "settings renderer survives narrow canvases and clamped extreme storage/sli
     try s.wifi.addScanResult("EdgeAP", -65, 1, .wpa3, true);
     s.bt.setEnabled(true);
     try s.bt.addDevice(1, "Headphones", .ldac, .connected);
+    s.storage.sd_present = true;
+    s.storage.sd_mounted = true;
+    s.storage.stats_valid = true;
     s.storage.nor_total_mib = 64;
     s.storage.nor_used_mib = std.math.maxInt(u32);
     s.storage.sd_total_mib = 128;
@@ -967,6 +969,8 @@ test "settings renderer survives narrow canvases and clamped extreme storage/sli
     s.display.frontlight_warm_pct = 255;
     s.display.frontlight_cool_pct = 255;
     s.power.soc_pct = 255;
+    s.power.pack_mv = 12000;
+    s.power.cell_delta_mv = 9999;
     s.ota.download_pct = 255;
     s.reset.stage = .final_confirmation;
 

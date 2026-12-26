@@ -10,15 +10,15 @@ const device = @import("device.zig");
 pub const max_ver_len: usize = 32;
 
 pub const AboutInfo = struct {
-    firmware_ver: []const u8 = "1.0.0",
+    firmware_ver: []const u8 = "0.1.0",
     board_name: []const u8 = "RA8P1 ereader",
     active_slot: enum(u8) { bank_a, bank_b } = .bank_a,
-    c6_fw_ver: []const u8 = "1.2.0",
-    bt_fw_ver: []const u8 = "2.4.1",
-    xu316_fw_ver: []const u8 = "1.0.3",
+    c6_fw_ver: ?[]const u8 = null,
+    bt_fw_ver: ?[]const u8 = null,
+    xu316_fw_ver: ?[]const u8 = null,
     sdram_mib: u16 = 64,
     nor_mib: u16 = 64,
-    uptime_s: u64 = 0,
+    uptime_s: ?u64 = null,
 };
 
 pub const OtaState = enum(u8) {
@@ -150,19 +150,34 @@ pub const FactoryResetStage = enum(u8) {
     final_confirmation,
     erasing,
     reboot_pending,
+    unavailable,
+};
+
+pub const WipeHook = struct {
+    ctx: *anyopaque,
+    eraseAndReboot: *const fn (ctx: *anyopaque, keep_sd_media: bool) bool,
 };
 
 pub const FactoryResetController = struct {
     stage: FactoryResetStage = .idle,
     keep_sd_media: bool = true,
     wipe_executed: bool = false,
+    wipe_hook: ?WipeHook = null,
+    last_error: ?[]const u8 = null,
 
     pub fn init() FactoryResetController {
         return .{};
     }
 
+    pub fn attachWipeHook(self: *FactoryResetController, hook: WipeHook) void {
+        self.wipe_hook = hook;
+        if (self.stage == .unavailable) self.stage = .idle;
+        self.last_error = null;
+    }
+
     pub fn begin(self: *FactoryResetController) void {
-        if (self.stage == .idle) {
+        if (self.stage == .idle or self.stage == .unavailable) {
+            self.last_error = null;
             self.stage = .warning_prompt;
         }
     }
@@ -181,18 +196,58 @@ pub const FactoryResetController = struct {
 
     pub fn confirmErase(self: *FactoryResetController) bool {
         if (self.stage != .final_confirmation) return false;
+        const hook = self.wipe_hook orelse {
+            self.stage = .unavailable;
+            self.wipe_executed = false;
+            self.last_error = "Hardware reset hook unavailable";
+            return false;
+        };
         self.stage = .erasing;
+        if (!hook.eraseAndReboot(hook.ctx, self.keep_sd_media)) {
+            self.stage = .unavailable;
+            self.wipe_executed = false;
+            self.last_error = "Hardware reset failed";
+            return false;
+        }
         self.wipe_executed = true;
+        self.last_error = null;
         self.stage = .reboot_pending;
         return true;
     }
 
     pub fn cancel(self: *FactoryResetController) void {
-        if (self.stage == .warning_prompt or self.stage == .final_confirmation) {
+        if (self.stage == .warning_prompt or self.stage == .final_confirmation or self.stage == .unavailable) {
             self.stage = .idle;
+            self.last_error = null;
         }
     }
 };
+
+const TestWipeSink = struct {
+    called: bool = false,
+    keep_sd_seen: bool = true,
+    succeed: bool = true,
+
+    fn eraseAndReboot(raw: *anyopaque, keep_sd_media: bool) bool {
+        const self: *TestWipeSink = @ptrCast(@alignCast(raw));
+        self.called = true;
+        self.keep_sd_seen = keep_sd_media;
+        return self.succeed;
+    }
+
+    fn hook(self: *TestWipeSink) WipeHook {
+        return .{ .ctx = self, .eraseAndReboot = eraseAndReboot };
+    }
+};
+
+test "about defaults use real 0.1.0 firmware version and null unqueried coprocessors" {
+    const about = AboutInfo{};
+    try std.testing.expectEqualStrings("0.1.0", about.firmware_ver);
+    try std.testing.expectEqual(@as(?[]const u8, null), about.c6_fw_ver);
+    try std.testing.expectEqual(@as(?[]const u8, null), about.bt_fw_ver);
+    try std.testing.expectEqual(@as(?[]const u8, null), about.xu316_fw_ver);
+    try std.testing.expectEqual(@as(?u64, null), about.uptime_s);
+}
 
 test "ota update flow enforces network, battery guard, and signature verification" {
     var ota = OtaController.init();
@@ -231,7 +286,7 @@ test "ota update flow enforces network, battery guard, and signature verificatio
     try std.testing.expect(ota.reboot_requested);
 }
 
-test "factory reset requires multi-step confirmation and allows cancel before erase" {
+test "factory reset fails honestly without wipe hook and succeeds with platform hook" {
     var reset = FactoryResetController.init();
     try std.testing.expect(!reset.confirmErase());
     reset.begin();
@@ -239,13 +294,24 @@ test "factory reset requires multi-step confirmation and allows cancel before er
     reset.toggleKeepSdMedia();
     try std.testing.expect(!reset.keep_sd_media);
     try std.testing.expect(reset.advanceToFinalConfirm());
+
+    // Without a hardware wipe hook attached, confirmErase must fail honestly.
+    try std.testing.expect(!reset.confirmErase());
+    try std.testing.expect(!reset.wipe_executed);
+    try std.testing.expectEqual(FactoryResetStage.unavailable, reset.stage);
+    try std.testing.expectEqualStrings("Hardware reset hook unavailable", reset.last_error.?);
+
     reset.cancel();
     try std.testing.expectEqual(FactoryResetStage.idle, reset.stage);
-    try std.testing.expect(!reset.wipe_executed);
 
+    // With a platform hook attached, multi-step erase succeeds honestly.
+    var sink = TestWipeSink{};
+    reset.attachWipeHook(sink.hook());
     reset.begin();
     try std.testing.expect(reset.advanceToFinalConfirm());
     try std.testing.expect(reset.confirmErase());
+    try std.testing.expect(sink.called);
+    try std.testing.expect(!sink.keep_sd_seen);
     try std.testing.expect(reset.wipe_executed);
     try std.testing.expectEqual(FactoryResetStage.reboot_pending, reset.stage);
 }
@@ -282,7 +348,9 @@ test "system ota and factory reset fault injection: out-of-order transitions and
     try std.testing.expect(!ota.reboot_requested);
 
     // Factory reset rejects skipped stages and freezes keep_sd_media/cancel after erase.
+    var sink = TestWipeSink{};
     var fr = FactoryResetController.init();
+    fr.attachWipeHook(sink.hook());
     try std.testing.expect(!fr.advanceToFinalConfirm());
     try std.testing.expect(!fr.confirmErase());
     fr.begin();

@@ -4,6 +4,7 @@
 //! Hardware-facing device settings and telemetry models for the Settings app:
 //! Display refresh/frontlight, 2S battery health & BQ25798/MAX17261/TPS25751S
 //! power/PD status, SD/NOR storage usage, and TMP1075 thermal telemetry.
+//! All live hardware telemetry fields default to `null` / absent until polled.
 
 const std = @import("std");
 
@@ -117,6 +118,15 @@ pub const PdVoltage = enum(u8) {
             .v20 => 20,
         };
     }
+
+    pub fn fromMv(mv: u16) PdVoltage {
+        if (mv >= 18_000) return .v20;
+        if (mv >= 14_000) return .v15;
+        if (mv >= 11_000) return .v12;
+        if (mv >= 8_000) return .v9;
+        if (mv >= 4_500) return .v5;
+        return .none;
+    }
 };
 
 pub const PowerStatus = struct {
@@ -124,68 +134,100 @@ pub const PowerStatus = struct {
     pub const min_2s_mv: u16 = 6000;
     pub const max_2s_mv: u16 = 8400;
 
-    soc_pct: u8 = 80,
-    pack_mv: u16 = 7800,
-    cell_delta_mv: u16 = 12,
-    current_ma: i16 = -240,
-    health_pct: u8 = 99,
-    cycle_count: u16 = 14,
-    time_to_empty_min: u16 = 720,
-    charge_state: ChargeState = .discharging,
+    soc_pct: ?u8 = null,
+    pack_mv: ?u16 = null,
+    cell_delta_mv: ?u16 = null,
+    current_ma: ?i16 = null,
+    health_pct: ?u8 = null,
+    cycle_count: ?u16 = null,
+    time_to_empty_min: ?u16 = null,
+    charge_state: ?ChargeState = null,
     charge_limit_80_pct: bool = false,
     pd_voltage: PdVoltage = .none,
-    pd_watts: u16 = 0,
+    pd_mv: ?u16 = null,
+    pd_watts: ?u16 = null,
     desktop_amp_capable: bool = false,
 
+    pub fn isCharging(self: *const PowerStatus) bool {
+        return if (self.charge_state) |cs| cs.isCharging() else false;
+    }
+
+    pub fn pdVolts(self: *const PowerStatus) ?u8 {
+        if (self.pd_mv) |mv| return @intCast(mv / 1000);
+        if (self.pd_voltage != .none) return self.pd_voltage.volts();
+        if (self.pd_watts != null) return 0;
+        return null;
+    }
+
     pub fn isLowBatteryWarning(self: *const PowerStatus) bool {
-        return !self.charge_state.isCharging() and self.soc_pct <= 15;
+        if (self.isCharging()) return false;
+        const soc = self.soc_pct orelse return false;
+        return soc <= 15;
     }
 
     pub fn isCriticalBattery(self: *const PowerStatus) bool {
-        return !self.charge_state.isCharging() and self.soc_pct <= 8;
+        if (self.isCharging()) return false;
+        const soc = self.soc_pct orelse return false;
+        return soc <= 8;
     }
 
+    /// Fail-closed OTA battery guard: requires known SoC >= 20% or active charging (and no charger fault).
     pub fn allowsOtaUpdate(self: *const PowerStatus) bool {
-        if (self.charge_state == .fault) return false;
-        return self.soc_pct >= 20 or self.charge_state.isCharging();
+        if (self.charge_state) |cs| {
+            if (cs == .fault) return false;
+            if (cs.isCharging()) return true;
+        }
+        const soc = self.soc_pct orelse return false;
+        return soc >= 20;
     }
 
     pub fn updateTelemetry(self: *PowerStatus, incoming: PowerStatus) void {
         const keep_limit = self.charge_limit_80_pct;
         self.* = incoming;
         self.charge_limit_80_pct = keep_limit;
-        self.soc_pct = @min(self.soc_pct, 100);
-        self.health_pct = @min(self.health_pct, 100);
-        self.desktop_amp_capable = (self.pd_watts >= 20 and self.pd_voltage != .none);
+        if (self.soc_pct) |v| self.soc_pct = @min(v, 100);
+        if (self.health_pct) |v| self.health_pct = @min(v, 100);
+        if (self.pd_mv) |mv| {
+            if (self.pd_voltage == .none) self.pd_voltage = PdVoltage.fromMv(mv);
+        } else if (self.pd_voltage != .none) {
+            self.pd_mv = @as(u16, self.pd_voltage.volts()) * 1000;
+        }
+        const watts = self.pd_watts orelse 0;
+        const mv = self.pd_mv orelse (@as(u16, self.pd_voltage.volts()) * 1000);
+        self.desktop_amp_capable = incoming.desktop_amp_capable or (watts >= 20 and mv >= 9000);
     }
 };
 
 pub const StorageInfo = struct {
-    sd_present: bool = true,
-    sd_mounted: bool = true,
-    sd_total_mib: u32 = 122_880,
-    sd_books_mib: u32 = 4_200,
-    sd_audio_mib: u32 = 42_500,
-    sd_photos_mib: u32 = 640,
-    sd_apps_mib: u32 = 128,
-    sd_other_mib: u32 = 512,
-    nor_total_mib: u32 = 64,
-    nor_used_mib: u32 = 22,
+    sd_present: bool = false,
+    sd_mounted: bool = false,
+    stats_valid: bool = false,
+    sd_total_mib: u32 = 0,
+    sd_books_mib: u32 = 0,
+    sd_audio_mib: u32 = 0,
+    sd_photos_mib: u32 = 0,
+    sd_apps_mib: u32 = 0,
+    sd_other_mib: u32 = 0,
+    nor_total_mib: ?u32 = null,
+    nor_used_mib: ?u32 = null,
 
     pub fn sdUsedMib(self: *const StorageInfo) u32 {
+        if (!self.stats_valid or !self.sd_mounted) return 0;
         const sum = @as(u64, self.sd_books_mib) + self.sd_audio_mib +
             self.sd_photos_mib + self.sd_apps_mib + self.sd_other_mib;
         return @intCast(@min(sum, self.sd_total_mib));
     }
 
     pub fn sdFreeMib(self: *const StorageInfo) u32 {
-        if (!self.sd_mounted) return 0;
+        if (!self.stats_valid or !self.sd_mounted) return 0;
         const used = self.sdUsedMib();
         return self.sd_total_mib - used;
     }
 
-    pub fn norFreeMib(self: *const StorageInfo) u32 {
-        return self.nor_total_mib - @min(self.nor_used_mib, self.nor_total_mib);
+    pub fn norFreeMib(self: *const StorageInfo) ?u32 {
+        const total = self.nor_total_mib orelse return null;
+        const used = self.nor_used_mib orelse return null;
+        return total - @min(used, total);
     }
 
     pub fn safeEjectSd(self: *StorageInfo) bool {
@@ -212,14 +254,33 @@ pub const ThermalTier = enum(u8) {
 };
 
 pub const ThermalTelemetry = struct {
-    board_temp_dc: i16 = 310,
-    amp_temp_dc: i16 = 345,
-    epd_pmic_temp_dc: i16 = 290,
-    battery_temp_dc: i16 = 305,
-    tier: ThermalTier = .normal,
+    board_temp_dc: ?i16 = null,
+    amp_temp_dc: ?i16 = null,
+    epd_pmic_temp_dc: ?i16 = null,
+    battery_temp_dc: ?i16 = null,
+    tier: ?ThermalTier = null,
 
-    pub fn peakTempDc(self: *const ThermalTelemetry) i16 {
-        return @max(@max(self.board_temp_dc, self.amp_temp_dc), @max(self.epd_pmic_temp_dc, self.battery_temp_dc));
+    pub fn anyValid(self: *const ThermalTelemetry) bool {
+        return self.board_temp_dc != null or
+            self.amp_temp_dc != null or
+            self.epd_pmic_temp_dc != null or
+            self.battery_temp_dc != null;
+    }
+
+    pub fn peakTempDc(self: *const ThermalTelemetry) ?i16 {
+        const vals = [_]?i16{
+            self.board_temp_dc,
+            self.amp_temp_dc,
+            self.epd_pmic_temp_dc,
+            self.battery_temp_dc,
+        };
+        var best: ?i16 = null;
+        for (vals) |v_opt| {
+            if (v_opt) |v| {
+                best = if (best) |cur| @max(cur, v) else v;
+            }
+        }
+        return best;
     }
 
     pub fn formatTempC(temp_dc: i16, out: []u8) []const u8 {
@@ -232,7 +293,39 @@ pub const ThermalTelemetry = struct {
         }
         return std.fmt.bufPrint(out, "{d}.{d} C", .{ whole, frac }) catch out[0..0];
     }
+
+    pub fn formatOptTempC(temp_dc: ?i16, out: []u8) []const u8 {
+        return if (temp_dc) |v| formatTempC(v, out) else "--.- C";
+    }
 };
+
+test "honest defaults: unpolled power, storage, and thermal telemetry start null/absent" {
+    const pwr = PowerStatus{};
+    try std.testing.expectEqual(@as(?u8, null), pwr.soc_pct);
+    try std.testing.expectEqual(@as(?u16, null), pwr.pack_mv);
+    try std.testing.expectEqual(@as(?u16, null), pwr.cell_delta_mv);
+    try std.testing.expectEqual(@as(?i16, null), pwr.current_ma);
+    try std.testing.expectEqual(@as(?u8, null), pwr.health_pct);
+    try std.testing.expectEqual(@as(?u16, null), pwr.cycle_count);
+    try std.testing.expectEqual(@as(?u16, null), pwr.time_to_empty_min);
+    try std.testing.expectEqual(@as(?ChargeState, null), pwr.charge_state);
+    try std.testing.expect(!pwr.allowsOtaUpdate());
+    try std.testing.expect(!pwr.desktop_amp_capable);
+
+    const st = StorageInfo{};
+    try std.testing.expect(!st.sd_present);
+    try std.testing.expect(!st.sd_mounted);
+    try std.testing.expect(!st.stats_valid);
+    try std.testing.expectEqual(@as(u32, 0), st.sdUsedMib());
+    try std.testing.expectEqual(@as(u32, 0), st.sdFreeMib());
+    try std.testing.expectEqual(@as(?u32, null), st.norFreeMib());
+
+    const th = ThermalTelemetry{};
+    try std.testing.expect(!th.anyValid());
+    try std.testing.expectEqual(@as(?i16, null), th.peakTempDc());
+    var tbuf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("--.- C", ThermalTelemetry.formatOptTempC(th.peakTempDc(), &tbuf));
+}
 
 test "display, 2S power/PD health, SD/NOR storage math, and thermal formatting" {
     var disp = DisplaySettings{};
@@ -259,22 +352,36 @@ test "display, 2S power/PD health, SD/NOR storage math, and thermal formatting" 
         .soc_pct = 12,
         .pack_mv = 7400,
         .charge_state = .fast_charge,
-        .pd_voltage = .v15,
+        .pd_mv = 15_000,
         .pd_watts = 30,
     });
     try std.testing.expect(pwr.allowsOtaUpdate());
     try std.testing.expect(pwr.desktop_amp_capable);
+    try std.testing.expectEqual(PdVoltage.v15, pwr.pd_voltage);
 
-    var st = StorageInfo{};
+    var st = StorageInfo{
+        .sd_present = true,
+        .sd_mounted = true,
+        .stats_valid = true,
+        .sd_total_mib = 122_880,
+        .sd_books_mib = 4_200,
+        .sd_audio_mib = 42_500,
+        .sd_photos_mib = 640,
+        .sd_apps_mib = 128,
+        .sd_other_mib = 512,
+        .nor_total_mib = 64,
+        .nor_used_mib = 22,
+    };
     try std.testing.expectEqual(@as(u32, 47_980), st.sdUsedMib());
     try std.testing.expectEqual(@as(u32, 74_900), st.sdFreeMib());
-    try std.testing.expectEqual(@as(u32, 42), st.norFreeMib());
+    try std.testing.expectEqual(@as(?u32, 42), st.norFreeMib());
     try std.testing.expect(st.safeEjectSd());
     try std.testing.expectEqual(@as(u32, 0), st.sdFreeMib());
 
-    const th = ThermalTelemetry{ .amp_temp_dc = 582 };
+    const th = ThermalTelemetry{ .amp_temp_dc = 582, .battery_temp_dc = 260, .tier = .normal };
+    try std.testing.expect(th.anyValid());
     var tbuf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("58.2 C", ThermalTelemetry.formatTempC(th.peakTempDc(), &tbuf));
+    try std.testing.expectEqualStrings("58.2 C", ThermalTelemetry.formatOptTempC(th.peakTempDc(), &tbuf));
 }
 
 test "device boundary hardening: charger fault blocks OTA and formatTempC handles minInt(i16)" {

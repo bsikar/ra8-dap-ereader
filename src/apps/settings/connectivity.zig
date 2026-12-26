@@ -35,16 +35,35 @@ pub const WifiState = enum(u8) {
     auth_failed,
 };
 
+pub const WifiRadioTelemetry = struct {
+    rssi_dbm: ?i8 = null,
+    noise_floor_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
+    channel: ?u8 = null,
+    link_rate_mbps: ?u16 = null,
+};
+
 pub const WifiAp = struct {
     ssid_buf: [max_ssid_len]u8 = @splat(0),
     ssid_len: u8 = 0,
     rssi_dbm: i8 = -70,
+    noise_floor_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
     channel: u8 = 1,
     security: WifiSecurity = .wpa2,
     saved: bool = false,
 
     pub fn ssid(self: *const WifiAp) []const u8 {
         return self.ssid_buf[0..self.ssid_len];
+    }
+
+    pub fn snrDb(self: *const WifiAp) ?u8 {
+        if (self.snr_db) |s| return s;
+        if (self.noise_floor_dbm) |nf| {
+            const diff: i16 = @as(i16, self.rssi_dbm) - @as(i16, nf);
+            return @intCast(@max(diff, 0));
+        }
+        return null;
     }
 
     pub fn signalBars(self: *const WifiAp) u8 {
@@ -67,9 +86,23 @@ pub const WifiSettings = struct {
     ipv4_buf: [max_ip_len]u8 = @splat(0),
     ipv4_len: u8 = 0,
     connected_rssi_dbm: i8 = 0,
+    rssi_dbm: ?i8 = null,
+    noise_floor_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
+    channel: ?u8 = null,
+    link_rate_mbps: ?u16 = null,
 
     pub fn init() WifiSettings {
         return .{};
+    }
+
+    fn clearRadioTelemetry(self: *WifiSettings) void {
+        self.connected_rssi_dbm = 0;
+        self.rssi_dbm = null;
+        self.noise_floor_dbm = null;
+        self.snr_db = null;
+        self.channel = null;
+        self.link_rate_mbps = null;
     }
 
     pub fn setEnabled(self: *WifiSettings, on: bool) void {
@@ -78,7 +111,7 @@ pub const WifiSettings = struct {
             self.state = .off;
             self.connected_ssid_len = 0;
             self.ipv4_len = 0;
-            self.connected_rssi_dbm = 0;
+            self.clearRadioTelemetry();
         } else if (self.state == .off) {
             self.state = .disconnected;
         }
@@ -124,6 +157,11 @@ pub const WifiSettings = struct {
         const ap = &self.aps[self.selected_index];
         self.connected_ssid_len = copyBounded(max_ssid_len, &self.connected_ssid_buf, ap.ssid());
         self.connected_rssi_dbm = ap.rssi_dbm;
+        self.rssi_dbm = ap.rssi_dbm;
+        self.noise_floor_dbm = ap.noise_floor_dbm;
+        self.snr_db = ap.snr_db;
+        self.channel = ap.channel;
+        self.link_rate_mbps = null;
         return true;
     }
 
@@ -136,12 +174,22 @@ pub const WifiSettings = struct {
         }
     }
 
+    pub fn updateRadioTelemetry(self: *WifiSettings, telemetry: WifiRadioTelemetry) void {
+        if (!self.enabled) return;
+        self.rssi_dbm = telemetry.rssi_dbm;
+        self.connected_rssi_dbm = telemetry.rssi_dbm orelse 0;
+        self.noise_floor_dbm = telemetry.noise_floor_dbm;
+        self.snr_db = telemetry.snr_db;
+        self.channel = telemetry.channel;
+        self.link_rate_mbps = telemetry.link_rate_mbps;
+    }
+
     pub fn onAuthFailed(self: *WifiSettings) void {
         if (!self.enabled) return;
         self.state = .auth_failed;
         self.connected_ssid_len = 0;
         self.ipv4_len = 0;
-        self.connected_rssi_dbm = 0;
+        self.clearRadioTelemetry();
     }
 
     pub fn disconnect(self: *WifiSettings) void {
@@ -149,7 +197,7 @@ pub const WifiSettings = struct {
         self.state = .disconnected;
         self.connected_ssid_len = 0;
         self.ipv4_len = 0;
-        self.connected_rssi_dbm = 0;
+        self.clearRadioTelemetry();
     }
 
     pub fn forgetSelected(self: *WifiSettings) void {
@@ -167,6 +215,26 @@ pub const WifiSettings = struct {
 
     pub fn ipv4(self: *const WifiSettings) []const u8 {
         return self.ipv4_buf[0..self.ipv4_len];
+    }
+
+    pub fn snrDb(self: *const WifiSettings) ?u8 {
+        if (!self.enabled or self.state != .connected) return null;
+        if (self.snr_db) |s| return s;
+        if (self.rssi_dbm != null and self.noise_floor_dbm != null) {
+            const diff: i16 = @as(i16, self.rssi_dbm.?) - @as(i16, self.noise_floor_dbm.?);
+            return @intCast(@max(diff, 0));
+        }
+        return null;
+    }
+
+    /// Returns 0..3 signal bars derived strictly from live connected RSSI (`0` when null/disconnected/off).
+    pub fn connectedSignalBars(self: *const WifiSettings) u8 {
+        if (!self.enabled or self.state != .connected) return 0;
+        const rssi = self.rssi_dbm orelse return 0;
+        if (rssi >= -55) return 3;
+        if (rssi >= -67) return 2;
+        if (rssi >= -80) return 1;
+        return 0;
     }
 };
 
@@ -195,16 +263,40 @@ pub const BtPairState = enum(u8) {
     connected,
 };
 
+pub const BtRadioTelemetry = struct {
+    rssi_dbm: ?i8 = null,
+    tx_power_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
+    link_quality_pct: ?u8 = null,
+    bitrate_kbps: ?u16 = null,
+    battery_pct: ?u8 = null,
+};
+
 pub const BtDevice = struct {
     id: u32 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     preferred_codec: BtCodec = .ldac,
     state: BtPairState = .discovered,
+    rssi_dbm: ?i8 = null,
+    tx_power_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
+    link_quality_pct: ?u8 = null,
+    bitrate_kbps: ?u16 = null,
     battery_pct: ?u8 = null,
 
     pub fn name(self: *const BtDevice) []const u8 {
         return self.name_buf[0..self.name_len];
+    }
+
+    /// Returns 0..4 BLE/BT signal bars strictly from live RSSI (`0` when unmeasured).
+    pub fn signalBars(self: *const BtDevice) u8 {
+        const rssi = self.rssi_dbm orelse return 0;
+        if (rssi >= -58) return 4;
+        if (rssi >= -70) return 3;
+        if (rssi >= -82) return 2;
+        if (rssi >= -92) return 1;
+        return 0;
     }
 };
 
@@ -215,22 +307,80 @@ pub const BluetoothSettings = struct {
     device_count: usize = 0,
     selected_index: usize = 0,
     active_codec: BtCodec = .ldac,
+    rssi_dbm: ?i8 = null,
+    tx_power_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
+    link_quality_pct: ?u8 = null,
+    bitrate_kbps: ?u16 = null,
 
     pub fn init() BluetoothSettings {
         return .{};
+    }
+
+    fn clearRadioTelemetry(self: *BluetoothSettings) void {
+        self.rssi_dbm = null;
+        self.tx_power_dbm = null;
+        self.snr_db = null;
+        self.link_quality_pct = null;
+        self.bitrate_kbps = null;
     }
 
     pub fn setEnabled(self: *BluetoothSettings, on: bool) void {
         self.enabled = on;
         if (!on) {
             self.discovering = false;
+            self.clearRadioTelemetry();
             for (self.devices[0..self.device_count]) |*dev| {
                 if (dev.state == .connected) {
                     dev.state = .paired;
                 } else if (dev.state == .pairing) {
                     dev.state = .discovered;
                 }
+                dev.rssi_dbm = null;
+                dev.tx_power_dbm = null;
+                dev.snr_db = null;
+                dev.link_quality_pct = null;
+                dev.bitrate_kbps = null;
             }
+        }
+    }
+
+    pub fn updateRadioTelemetry(self: *BluetoothSettings, device_id: ?u32, telemetry: BtRadioTelemetry) void {
+        if (!self.enabled) return;
+        const clamped_lq: ?u8 = if (telemetry.link_quality_pct) |lq| @min(lq, 100) else null;
+        const clamped_bat: ?u8 = if (telemetry.battery_pct) |bp| @min(bp, 100) else null;
+        var target: ?*BtDevice = null;
+        for (self.devices[0..self.device_count]) |*dev| {
+            if (device_id) |id| {
+                if (dev.id == id) {
+                    target = dev;
+                    break;
+                }
+            } else if (dev.state == .connected) {
+                target = dev;
+                break;
+            }
+        }
+        if (target) |dev| {
+            dev.rssi_dbm = telemetry.rssi_dbm;
+            dev.tx_power_dbm = telemetry.tx_power_dbm;
+            dev.snr_db = telemetry.snr_db;
+            dev.link_quality_pct = clamped_lq;
+            dev.bitrate_kbps = telemetry.bitrate_kbps;
+            if (clamped_bat != null) dev.battery_pct = clamped_bat;
+            if (dev.state == .connected) {
+                self.rssi_dbm = telemetry.rssi_dbm;
+                self.tx_power_dbm = telemetry.tx_power_dbm;
+                self.snr_db = telemetry.snr_db;
+                self.link_quality_pct = clamped_lq;
+                self.bitrate_kbps = telemetry.bitrate_kbps;
+            }
+        } else if (device_id == null) {
+            self.rssi_dbm = telemetry.rssi_dbm;
+            self.tx_power_dbm = telemetry.tx_power_dbm;
+            self.snr_db = telemetry.snr_db;
+            self.link_quality_pct = clamped_lq;
+            self.bitrate_kbps = telemetry.bitrate_kbps;
         }
     }
 
@@ -301,6 +451,11 @@ pub const BluetoothSettings = struct {
             if (dev.id == device_id) {
                 if (dev.state == .connected) {
                     dev.state = .paired;
+                    dev.rssi_dbm = null;
+                    dev.snr_db = null;
+                    dev.link_quality_pct = null;
+                    dev.bitrate_kbps = null;
+                    self.clearRadioTelemetry();
                     return true;
                 }
                 if (dev.state == .pairing) {
@@ -491,4 +646,60 @@ test "connectivity disconnect storms preserve wifi ipv4/rssi and single-connecte
         try std.testing.expect(bt.connectedDevice() == null);
         try std.testing.expect(!bt.onDisconnected(target));
     }
+}
+
+test "honest wifi SNR and BLE signal telemetry defaults null and computes live SNR/bars" {
+    var wifi = WifiSettings.init();
+    try std.testing.expectEqual(@as(?i8, null), wifi.rssi_dbm);
+    try std.testing.expectEqual(@as(?i8, null), wifi.noise_floor_dbm);
+    try std.testing.expectEqual(@as(?u8, null), wifi.snrDb());
+    try std.testing.expectEqual(@as(?u8, null), wifi.channel);
+    try std.testing.expectEqual(@as(?u16, null), wifi.link_rate_mbps);
+    try std.testing.expectEqual(@as(u8, 0), wifi.connectedSignalBars());
+
+    wifi.setEnabled(true);
+    try std.testing.expectEqual(@as(u8, 0), wifi.connectedSignalBars());
+    try wifi.addScanResult("StudioNet", -54, 6, .wpa3, true);
+    try std.testing.expect(wifi.connectSelected());
+    wifi.onConnected("192.0.2.50");
+    wifi.updateRadioTelemetry(.{
+        .rssi_dbm = -54,
+        .noise_floor_dbm = -92,
+        .channel = 6,
+        .link_rate_mbps = 72,
+    });
+    try std.testing.expectEqual(@as(?u8, 38), wifi.snrDb());
+    try std.testing.expectEqual(@as(u8, 3), wifi.connectedSignalBars());
+    try std.testing.expectEqual(@as(?u16, 72), wifi.link_rate_mbps);
+
+    wifi.disconnect();
+    try std.testing.expectEqual(@as(?u8, null), wifi.snrDb());
+    try std.testing.expectEqual(@as(u8, 0), wifi.connectedSignalBars());
+
+    var bt = BluetoothSettings.init();
+    try std.testing.expectEqual(@as(?i8, null), bt.rssi_dbm);
+    try std.testing.expectEqual(@as(?u8, null), bt.snr_db);
+    try std.testing.expectEqual(@as(?u8, null), bt.link_quality_pct);
+    bt.setEnabled(true);
+    try bt.addDevice(42, "Focal Bathys", .ldac, .connected);
+    try std.testing.expectEqual(@as(u8, 0), bt.devices[0].signalBars());
+
+    bt.updateRadioTelemetry(42, .{
+        .rssi_dbm = -62,
+        .tx_power_dbm = 4,
+        .snr_db = 28,
+        .link_quality_pct = 94,
+        .bitrate_kbps = 990,
+        .battery_pct = 85,
+    });
+    try std.testing.expectEqual(@as(u8, 3), bt.devices[0].signalBars());
+    try std.testing.expectEqual(@as(?i8, -62), bt.rssi_dbm);
+    try std.testing.expectEqual(@as(?u8, 28), bt.snr_db);
+    try std.testing.expectEqual(@as(?u8, 94), bt.link_quality_pct);
+    try std.testing.expectEqual(@as(?u16, 990), bt.bitrate_kbps);
+    try std.testing.expectEqual(@as(?u8, 85), bt.devices[0].battery_pct);
+
+    try std.testing.expect(bt.onDisconnected(42));
+    try std.testing.expectEqual(@as(?i8, null), bt.rssi_dbm);
+    try std.testing.expectEqual(@as(u8, 0), bt.devices[0].signalBars());
 }

@@ -77,6 +77,11 @@ pub const Action = union(enum) {
     update_power: device.PowerStatus,
     update_thermal: device.ThermalTelemetry,
     update_storage: device.StorageInfo,
+    update_wifi_radio: connectivity.WifiRadioTelemetry,
+    update_bt_radio: struct {
+        device_id: ?u32 = null,
+        telemetry: connectivity.BtRadioTelemetry,
+    },
 };
 
 pub const SettingsApp = struct {
@@ -240,6 +245,14 @@ pub const SettingsApp = struct {
                 self.storage = st;
                 self.dirty_refresh = .fast_du;
             },
+            .update_wifi_radio => |wt| {
+                self.wifi.updateRadioTelemetry(wt);
+                self.dirty_refresh = .fast_du;
+            },
+            .update_bt_radio => |bt_upd| {
+                self.bt.updateRadioTelemetry(bt_upd.device_id, bt_upd.telemetry);
+                self.dirty_refresh = .fast_du;
+            },
         }
     }
 
@@ -259,6 +272,7 @@ test "settings navigation across wifi, bt, display, power, storage, thermal, ota
     s.wifi.onConnected("198.51.100.12");
 
     s.handleAction(.{ .open_section = .ota });
+    s.handleAction(.{ .update_power = .{ .soc_pct = 80, .pack_mv = 7800, .charge_state = .discharging } });
     s.handleAction(.ota_check);
     s.ota.onCheckComplete(true, "1.2.0", 1500);
     s.handleAction(.ota_apply);
@@ -306,18 +320,43 @@ test "settings exercises bluetooth, power 80% limit, storage eject, thermal, and
     try std.testing.expect(s.power.desktop_amp_capable);
 
     s.handleAction(.{ .open_section = .storage });
+    s.handleAction(.{ .update_storage = .{
+        .sd_present = true,
+        .sd_mounted = true,
+        .stats_valid = true,
+        .sd_total_mib = 122_880,
+    } });
     s.handleAction(.storage_safe_eject_sd);
     try std.testing.expect(!s.storage.sd_mounted);
 
     s.handleAction(.{ .open_section = .thermal });
     s.handleAction(.{ .update_thermal = .{ .amp_temp_dc = 620, .tier = .hot_disable_desktop_amp } });
-    try std.testing.expectEqual(device.ThermalTier.hot_disable_desktop_amp, s.thermal.tier);
+    try std.testing.expectEqual(@as(?device.ThermalTier, .hot_disable_desktop_amp), s.thermal.tier);
 
+    // Without a wipe hook attached, factory reset refuses to fake a wipe.
     s.handleAction(.{ .open_section = .factory_reset });
     s.handleAction(.factory_reset_begin);
     s.handleAction(.factory_reset_toggle_keep_sd);
     s.handleAction(.factory_reset_advance);
     s.handleAction(.factory_reset_confirm);
-    try std.testing.expect(s.reset.wipe_executed);
+    try std.testing.expect(!s.reset.wipe_executed);
+    try std.testing.expectEqual(system.FactoryResetStage.unavailable, s.reset.stage);
     try std.testing.expect(!s.reset.keep_sd_media);
+
+    // With a wipe hook attached, factory reset executes cleanly.
+    const MockWipe = struct {
+        ran: bool = false,
+        fn run(raw: *anyopaque, _: bool) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ran = true;
+            return true;
+        }
+    };
+    var mock_wipe = MockWipe{};
+    s.reset.attachWipeHook(.{ .ctx = &mock_wipe, .eraseAndReboot = MockWipe.run });
+    s.handleAction(.factory_reset_begin);
+    s.handleAction(.factory_reset_advance);
+    s.handleAction(.factory_reset_confirm);
+    try std.testing.expect(mock_wipe.ran);
+    try std.testing.expect(s.reset.wipe_executed);
 }

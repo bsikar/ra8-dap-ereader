@@ -1,0 +1,291 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Detail section renderers (Storage, Thermal, OTA, About, Factory Reset) for
+//! the System Settings app using `ui_gfx.RenderCtx` and `layout.Layout`.
+
+const std = @import("std");
+const ui_gfx = @import("ui_gfx");
+const settings_app = @import("app.zig");
+const device = @import("device.zig");
+const layout = @import("layout.zig");
+const render = @import("render.zig");
+
+const Rect = ui_gfx.Rect;
+const Color = ui_gfx.Color;
+const RenderCtx = ui_gfx.RenderCtx;
+const Layout = layout.Layout;
+const BufFmt = render.BufFmt;
+
+pub fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+    const th = ctx.theme;
+    const sd = lo.storage_sd_card;
+    const sd_has_stats = app.storage.sd_mounted and app.storage.stats_valid and app.storage.sd_total_mib > 0;
+    const sd_total = app.storage.sd_total_mib;
+    const sd_used = @min(app.storage.sdUsedMib(), sd_total);
+    const sd_pct: u16 = if (sd_has_stats) @intCast((@as(u64, sd_used) * 1000) / sd_total) else 0;
+
+    ui_gfx.drawCardElevated(ctx.surf, sd, th.radius_card, th.surface, th.border, th.card_elevation);
+    ui_gfx.drawIcon(ctx.surf, .storage, sd.x +| 20, sd.y +| 18, 32, th.ink, th.surface);
+    const sd_title = if (!app.storage.sd_present)
+        "No SD card"
+    else if (app.storage.sd_mounted)
+        "microSD Storage"
+    else
+        "microSD Ejected";
+    render.txt(ctx, Rect.init(sd.x +| 64, sd.y +| 16, sd.w -| 240, 36), .body, sd_title, .left, th.ink, th.surface);
+    if (sd.w > 320) {
+        const pill_lbl = if (!app.storage.sd_present) "ABSENT" else if (app.storage.sd_mounted) "MOUNTED" else "EJECTED";
+        render.drawPillBtn(ctx, Rect.init(sd.right() -| 168, sd.y +| 18, 148, 32), .caption, pill_lbl, app.storage.sd_mounted, th.surface);
+    }
+
+    const sb = lo.storage_sd_bar;
+    if (sb.w > 24) {
+        ui_gfx.fillRoundedRect(ctx.surf, sb, 10, th.track);
+        if (sd_has_stats) {
+            const iw: u64 = sb.w -| 2;
+            const segs = [_]struct { mib: u64, dg: ?u8, tint: Color }{
+                .{ .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
+                .{ .mib = app.storage.sd_audio_mib, .dg = render.ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
+                .{ .mib = app.storage.sd_photos_mib, .dg = render.ditherTone(ctx, .mid), .tint = Color.blend4(th.accent, th.track, 7) },
+                .{ .mib = @as(u64, app.storage.sd_apps_mib) + app.storage.sd_other_mib, .dg = render.ditherTone(ctx, .soft), .tint = Color.blend4(th.accent, th.track, 4) },
+            };
+            var cur_x: u16 = sb.x +| 1;
+            var rem: u64 = iw;
+            for (segs) |sg| {
+                const sw: u16 = @intCast(@min((sg.mib * iw) / sd_total, rem));
+                if (sw > 0) {
+                    const sr = Rect.init(cur_x, sb.y +| 1, sw, sb.h -| 2);
+                    if (sg.dg != null) {
+                        ui_gfx.fillRectDither(ctx.surf, sr, sg.dg.?);
+                    } else {
+                        ctx.surf.fillRect(sr, sg.tint);
+                    }
+                    cur_x = cur_x +| sw;
+                    rem -= sw;
+                }
+            }
+        }
+        ui_gfx.strokeRoundedRect(ctx.surf, sb, 10, 1, th.border_strong);
+    }
+
+    var sdbf: BufFmt = .{};
+    if (sd_has_stats) {
+        sdbf.u32Dec(sd_used);
+        sdbf.str(" MiB Used (");
+        sdbf.u32Dec(sd_pct / 10);
+        sdbf.str(".");
+        sdbf.u32Dec(sd_pct % 10);
+        sdbf.str("%) \xC2\xB7 ");
+        sdbf.u32Dec(app.storage.sdFreeMib());
+        sdbf.str(" MiB Free");
+    } else if (!app.storage.sd_present) {
+        sdbf.str("No SD card inserted");
+    } else if (!app.storage.sd_mounted) {
+        sdbf.str("Card ejected \xC2\xB7 Safe to remove");
+    } else {
+        sdbf.str("-- \xC2\xB7 Volume stats not queried");
+    }
+    render.txt(ctx, Rect.init(sb.x, sb.bottom() +| 12, sb.w, 28), .body, sdbf.slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
+
+    if (sb.w >= 380 and sd.h >= 240) {
+        const items = [_]struct { lbl: []const u8, mib: u32, dg: ?u8, tint: Color }{
+            .{ .lbl = "BOOKS", .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
+            .{ .lbl = "AUDIO", .mib = app.storage.sd_audio_mib, .dg = render.ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
+            .{ .lbl = "PHOTOS", .mib = app.storage.sd_photos_mib, .dg = render.ditherTone(ctx, .mid), .tint = Color.blend4(th.accent, th.track, 7) },
+            .{ .lbl = "OTHER", .mib = app.storage.sd_apps_mib +| app.storage.sd_other_mib, .dg = render.ditherTone(ctx, .soft), .tint = Color.blend4(th.accent, th.track, 4) },
+        };
+        const leg_area = Rect.init(sb.x, sd.y +| 170, sb.w, 68);
+        for (items, 0..) |item, idx| {
+            const cell = leg_area.gridCell(4, 1, @intCast(idx), 0, 8, 0);
+            const sw_r = Rect.init(cell.x, cell.y +| 4, 18, 18);
+            if (item.dg != null) ui_gfx.fillRectDither(ctx.surf, sw_r, item.dg.?) else ctx.surf.fillRect(sw_r, item.tint);
+            ui_gfx.strokeRoundedRect(ctx.surf, sw_r, 3, 1, th.border_strong);
+            render.txt(ctx, Rect.init(cell.x +| 24, cell.y, cell.w -| 24, 24), .caption, item.lbl, .left, th.muted, th.surface);
+            var mbf: BufFmt = .{};
+            if (sd_has_stats) {
+                mbf.u32Dec(item.mib);
+                mbf.str(" MiB");
+            } else {
+                mbf.str("--");
+            }
+            render.txt(ctx, Rect.init(cell.x, cell.y +| 32, cell.w, 28), .body, mbf.slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
+        }
+    }
+
+    if (!lo.storage_nor_card.isEmpty()) {
+        const nc = lo.storage_nor_card;
+        ui_gfx.drawCardElevated(ctx.surf, nc, th.radius_card, th.surface, th.border, th.card_elevation);
+        render.txt(ctx, Rect.init(nc.x +| 20, nc.y +| 18, nc.w -| 210, 34), .body, "Octal NOR Flash", .left, th.ink, th.surface);
+        var nbf: BufFmt = .{};
+        var fbf: BufFmt = .{};
+        var nor_pct: u16 = 0;
+        if (app.storage.nor_total_mib != null and app.storage.nor_used_mib != null) {
+            const nor_total = app.storage.nor_total_mib.?;
+            const nor_used = @min(app.storage.nor_used_mib.?, nor_total);
+            nor_pct = if (nor_total > 0) @intCast((@as(u64, nor_used) * 1000) / nor_total) else 0;
+            nbf.u32Dec(nor_used);
+            nbf.str(" / ");
+            nbf.u32Dec(nor_total);
+            nbf.str(" MiB");
+            fbf.u32Dec(app.storage.norFreeMib() orelse 0);
+            fbf.str(" MiB Available for Firmware & Assets");
+        } else {
+            nbf.str("--");
+            fbf.str("Flash usage not queried");
+        }
+        render.txt(ctx, Rect.init(nc.right() -| 190, nc.y +| 18, 170, 34), .body, nbf.slice(), .right, th.muted, th.surface);
+        render.drawTelemetryBar(ctx, Rect.init(nc.x +| 20, nc.y +| 70, nc.w -| 40, 26), nor_pct, false, null);
+        render.txt(ctx, Rect.init(nc.x +| 20, nc.y +| 112, nc.w -| 40, 26), .caption, fbf.slice(), .left, th.muted, th.surface);
+    }
+}
+
+pub fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+    const th = ctx.theme;
+    const bn = lo.thermal_banner;
+    ui_gfx.drawCardElevated(ctx.surf, bn, th.radius_card, th.surface, th.border_strong, th.card_elevation);
+    ui_gfx.drawIcon(ctx.surf, .thermal, bn.x +| 20, bn.y +| 24, 40, th.ink, th.surface);
+    render.txt(ctx, Rect.init(bn.x +| 72, bn.y +| 14, bn.w -| 260, 24), .caption, "THERMAL TIER", .left, th.muted, th.surface);
+    const tier_lbl = if (app.thermal.tier) |t| t.label() else if (app.thermal.anyValid()) "Normal" else "--";
+    render.txt(ctx, Rect.init(bn.x +| 72, bn.y +| 40, bn.w -| 260, 36), .body, tier_lbl, .left, th.ink, th.surface);
+    if (bn.w > 340) {
+        var pk: [16]u8 = undefined;
+        render.txt(ctx, Rect.init(bn.right() -| 200, bn.y +| 20, 180, 52), .display, device.ThermalTelemetry.formatOptTempC(app.thermal.peakTempDc(), &pk), .right, th.ink, th.surface);
+    }
+
+    const temps = [_]struct { lbl: []const u8, sub: []const u8, dc: ?i16 }{
+        .{ .lbl = "Mainboard", .sub = "Logic & Processor", .dc = app.thermal.board_temp_dc },
+        .{ .lbl = "Headphone Amp", .sub = "Output Stage", .dc = app.thermal.amp_temp_dc },
+        .{ .lbl = "Display Power", .sub = "Panel Controller", .dc = app.thermal.epd_pmic_temp_dc },
+        .{ .lbl = "Battery Pack", .sub = "Cell Thermistor", .dc = app.thermal.battery_temp_dc },
+    };
+    for (temps, 0..) |row, idx| {
+        const cr = lo.thermal_cards[idx];
+        if (cr.isEmpty()) continue;
+        ui_gfx.drawCardElevated(ctx.surf, cr, th.radius_card, th.bg, th.border, 1);
+        render.txt(ctx, Rect.init(cr.x +| 20, cr.y +| 12, cr.w -| 190, 30), .body, row.lbl, .left, th.ink, th.bg);
+        if (cr.h >= 92) render.txt(ctx, Rect.init(cr.x +| 20, cr.y +| 42, cr.w -| 190, 22), .caption, row.sub, .left, th.muted, th.bg);
+        var tbuf: [16]u8 = undefined;
+        render.txt(ctx, Rect.init(cr.right() -| 176, cr.y +| 14, 156, 36), .body, device.ThermalTelemetry.formatOptTempC(row.dc, &tbuf), .right, if (row.dc != null) th.ink else th.muted, th.bg);
+        const pm: u16 = if (row.dc) |dc| blk: {
+            const clamped_dc: i32 = std.math.clamp(@as(i32, dc), 0, 800);
+            break :blk @intCast((@as(u32, @intCast(clamped_dc)) * 1000) / 800);
+        } else 0;
+        render.drawTelemetryBar(ctx, Rect.init(cr.x +| 20, cr.bottom() -| 30, cr.w -| 40, 18), pm, true, 750);
+    }
+}
+
+pub fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+    const th = ctx.theme;
+    const lbl = switch (app.ota.state) {
+        .idle => "Ready to Check for Updates",
+        .checking => "Checking Update Manifest...",
+        .up_to_date => "Firmware is Up to Date",
+        .update_available => "Update Available",
+        .downloading => "Downloading Inactive Bank...",
+        .verifying_signature => "Verifying Ed25519 Signature...",
+        .ready_to_reboot => "Ready to Reboot & Swap Bank",
+        .rebooting => "Rebooting...",
+        .failed => "Update Failed",
+    };
+    const sc = lo.ota_status_card;
+    ui_gfx.drawCardElevated(ctx.surf, sc, th.radius_card, th.surface, th.border, th.card_elevation);
+    ui_gfx.drawIcon(ctx.surf, .ota, sc.x +| 20, sc.y +| 16, 32, th.ink, th.surface);
+    render.txt(ctx, Rect.init(sc.x +| 64, sc.y +| 14, sc.w -| 84, 36), .body, lbl, .left, th.ink, th.surface);
+    render.drawTelemetryBar(ctx, Rect.init(sc.x +| 20, sc.y +| 68, sc.w -| 40, 24), @as(u16, @min(app.ota.download_pct, 100)) * 10, true, null);
+
+    if (!lo.ota_action_btn.isEmpty()) {
+        const btn_lbl = switch (app.ota.state) {
+            .update_available => "DOWNLOAD & APPLY",
+            .ready_to_reboot => "REBOOT & SWAP",
+            else => "CHECK / APPLY",
+        };
+        render.drawPillBtn(ctx, lo.ota_action_btn, .body, btn_lbl, true, th.bg);
+    }
+
+    if (!lo.ota_safety_card.isEmpty()) {
+        const sf = lo.ota_safety_card;
+        const inner = sf.insetXY(24, 20);
+        ui_gfx.drawCardElevated(ctx.surf, sf, th.radius_card, th.bg, th.border, 1);
+        render.txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "DUAL-BANK OTA SAFETY", .left, th.muted, th.bg);
+        ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 30, inner.w, th.border, false);
+        render.txt(ctx, Rect.init(inner.x, inner.y +| 44, inner.w, 30), .body, if (app.about.active_slot == .bank_a) "Active Slot: Bank A" else "Active Slot: Bank B", .left, th.ink, th.bg);
+        render.txt(ctx, Rect.init(inner.x, inner.y +| 86, inner.w, 30), .body, "Verification: Ed25519 Signed Manifest", .left, th.muted, th.bg);
+        const guard_s = if (app.power.allowsOtaUpdate())
+            "Battery Guard: OK (>= 20% or Charging)"
+        else if (app.power.soc_pct == null)
+            "Battery Guard: Awaiting battery telemetry"
+        else
+            "Battery Guard: Blocked (< 20%)";
+        render.txt(ctx, Rect.init(inner.x, inner.y +| 128, inner.w, 30), .body, guard_s, .left, th.ink, th.bg);
+    }
+}
+
+pub fn drawAbout(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+    const th = ctx.theme;
+    const pc = lo.about_plate_card;
+    ui_gfx.drawCardElevated(ctx.surf, pc, th.radius_card, th.surface, th.border_strong, th.card_elevation);
+    ui_gfx.drawIcon(ctx.surf, .info, pc.x +| 20, pc.y +| 24, 36, th.ink, th.surface);
+    render.txt(ctx, Rect.init(pc.x +| 70, pc.y +| 20, pc.w -| 220, 38), .heading, app.about.board_name, .left, th.ink, th.surface);
+    var sbf: BufFmt = .{};
+    sbf.str("SDRAM ");
+    sbf.u32Dec(app.about.sdram_mib);
+    sbf.str(" MiB \xC2\xB7 Octal NOR ");
+    sbf.u32Dec(app.about.nor_mib);
+    sbf.str(" MiB");
+    render.txt(ctx, Rect.init(pc.x +| 70, pc.y +| 68, pc.w -| 96, 28), .body, sbf.slice(), .left, th.muted, th.surface);
+    render.txt(ctx, Rect.init(pc.x +| 70, pc.y +| 104, pc.w -| 96, 24), .caption, "ED060KHE 1072x1448 \xC2\xB7 300 PPI \xC2\xB7 16-Gray", .left, th.muted, th.surface);
+    if (pc.w > 360) render.drawPillBtn(ctx, Rect.init(pc.right() -| 152, pc.y +| 20, 132, 36), .caption, if (app.about.active_slot == .bank_a) "BANK A" else "BANK B", true, th.surface);
+
+    if (!lo.about_fw_card.isEmpty()) {
+        const fc = lo.about_fw_card;
+        const inner = fc.insetXY(24, 20);
+        const hw = inner.w / 2;
+        ui_gfx.drawCardElevated(ctx.surf, fc, th.radius_card, th.bg, th.border, 1);
+        render.txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "SUBSYSTEM FIRMWARE VERSIONS", .left, th.muted, th.bg);
+        const rows = [_]struct { lbl: []const u8, ver: []const u8 }{
+            .{ .lbl = "Main OS Firmware", .ver = app.about.firmware_ver },
+            .{ .lbl = "ESP32-C6 Wi-Fi Link", .ver = app.about.c6_fw_ver orelse "--" },
+            .{ .lbl = "FSC-BT1058 Bluetooth", .ver = app.about.bt_fw_ver orelse "--" },
+            .{ .lbl = "XMOS XU316 USB Audio", .ver = app.about.xu316_fw_ver orelse "--" },
+        };
+        for (rows, 0..) |row, idx| {
+            const ry: u16 = inner.y +| 36 +| @as(u16, @intCast(idx)) *| 56;
+            if (ry +| 40 > fc.bottom()) break;
+            ui_gfx.drawRule(ctx.surf, inner.x, ry, inner.w, th.border, false);
+            render.txt(ctx, Rect.init(inner.x, ry +| 12, hw, 32), .body, row.lbl, .left, th.ink, th.bg);
+            render.txt(ctx, Rect.init(inner.x +| hw, ry +| 12, hw, 32), .body, row.ver, .right, th.ink, th.bg);
+        }
+    }
+}
+
+pub fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+    const th = ctx.theme;
+    render.txt(ctx, lo.reset_desc, .body, "Erase user settings, Wi-Fi credentials, and pairing keys", .left, th.muted, th.bg);
+
+    const kc = lo.reset_keep_sd_card;
+    ui_gfx.drawCardElevated(ctx.surf, kc, th.radius_card, th.surface, th.border, 1);
+    render.txt(ctx, Rect.init(kc.x +| 20, kc.y, kc.w -| 140, kc.h), .body, "Keep microSD Media", .left, th.ink, th.surface);
+    if (!lo.reset_keep_sd_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.reset_keep_sd_toggle.x, lo.reset_keep_sd_toggle.y, app.reset.keep_sd_media, th.accent, th.surface);
+
+    if ((app.reset.stage == .warning_prompt or app.reset.stage == .final_confirmation or app.reset.stage == .unavailable) and !lo.reset_modal.isEmpty()) {
+        const mr = lo.reset_modal;
+        ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.danger, 3);
+        ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 3, th.danger);
+        ui_gfx.drawIcon(ctx.surf, .reset, mr.x +| (mr.w / 2) -| 18, mr.y +| 24, 36, th.danger, th.surface);
+        const prompt = switch (app.reset.stage) {
+            .warning_prompt => "PROCEED TO FACTORY RESET?",
+            .final_confirmation => "FINAL CONFIRM: ERASE NOW?",
+            .unavailable => "RESET UNAVAILABLE",
+            else => "",
+        };
+        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 80, mr.w -| 40, 44), if (lo.compact) .body else .heading, prompt, .center, th.ink, th.surface);
+        const sub = if (app.reset.stage == .unavailable)
+            (app.reset.last_error orelse "Hardware reset hook unavailable")
+        else if (app.reset.keep_sd_media)
+            "microSD books and audio will be preserved"
+        else
+            "All internal settings and SD media will be wiped";
+        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 140, mr.w -| 40, 34), .body, sub, .center, th.muted, th.surface);
+    }
+}

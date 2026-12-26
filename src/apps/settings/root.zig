@@ -28,8 +28,10 @@ pub const Action = app.Action;
 pub const WifiSettings = connectivity.WifiSettings;
 pub const WifiState = connectivity.WifiState;
 pub const WifiSecurity = connectivity.WifiSecurity;
+pub const WifiRadioTelemetry = connectivity.WifiRadioTelemetry;
 pub const BluetoothSettings = connectivity.BluetoothSettings;
 pub const BtCodec = connectivity.BtCodec;
+pub const BtRadioTelemetry = connectivity.BtRadioTelemetry;
 pub const BtPairState = connectivity.BtPairState;
 pub const DisplaySettings = device.DisplaySettings;
 pub const RefreshPreference = device.RefreshPreference;
@@ -44,6 +46,7 @@ pub const OtaController = system.OtaController;
 pub const OtaState = system.OtaState;
 pub const FactoryResetController = system.FactoryResetController;
 pub const FactoryResetStage = system.FactoryResetStage;
+pub const WipeHook = system.WipeHook;
 
 test {
     @import("std").testing.refAllDecls(@This());

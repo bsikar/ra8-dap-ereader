@@ -157,6 +157,53 @@ comptime {
     if (@sizeOf(TelemetryIpcBridge) != 32) @compileError("TelemetryIpcBridge must fit one 32B cacheline");
 }
 
+pub const hw_services_mirror_magic: u32 = 0x5241_3853;
+pub const hw_services_mirror_offset: u32 = 0xC0;
+pub const HwServicesIpcMirror = extern struct {
+    magic: u32 = hw_services_mirror_magic,
+    seq: u32 = 0,
+    sd_present: u8 = 0,
+    sd_mounted: u8 = 0,
+    sd_stats_valid: u8 = 0,
+    sd_safe_ejected: u8 = 0,
+    sd_total_mib: u32 = 0,
+    sd_free_mib: u32 = 0,
+    sd_free_kb: u32 = 0,
+    sd_photos_count: u16 = 0,
+    sd_books_count: u16 = 0,
+    sd_music_count: u16 = 0,
+    sd_state_loaded_mask: u16 = 0,
+    wifi_connected: u8 = 0,
+    wifi_rssi_dbm: i8 = 0,
+    wifi_noise_dbm: i8 = 0,
+    wifi_snr_db: u8 = 0,
+    wifi_channel: u8 = 0,
+    wifi_valid: u8 = 0,
+    wifi_rate_mbps: u16 = 0,
+    bt_connected: u8 = 0,
+    bt_rssi_dbm: i8 = 0,
+    bt_tx_power_dbm: i8 = 0,
+    bt_snr_db: u8 = 0,
+    bt_lq_pct: u8 = 0,
+    bt_peer_batt_pct: u8 = 0xFF,
+    bt_bitrate_kbps: u16 = 0,
+    bt_valid: u8 = 0,
+    cam_backend_ready: u8 = 0,
+    cam_has_preview: u8 = 0,
+    cam_captures_saved: u8 = 0,
+    cam_exposure_us: u32 = 0,
+    cam_iso: u16 = 0,
+    fl_cool_lvl: u8 = 0,
+    fl_warm_lvl: u8 = 0,
+    recent_count: u8 = 0,
+    cam_aperture_tenths: u8 = 0,
+    sd_saves_count: u16 = 0,
+};
+
+comptime {
+    if (@sizeOf(HwServicesIpcMirror) != 64) @compileError("HwServicesIpcMirror must fit two 32B cachelines");
+}
+
 pub const audio_mirror_offset: u32 = 0x80;
 pub const AudioIpcMirror = extern struct {
     magic: u32 = mailbox_magic,

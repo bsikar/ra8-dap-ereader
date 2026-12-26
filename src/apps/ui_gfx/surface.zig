@@ -19,12 +19,24 @@ pub const BAYER_4X4: [4][4]u8 = .{
     .{ 15, 7, 13, 5 },
 };
 
+const bayer_lut: [256]u8 = blk: {
+    var t: [256]u8 = undefined;
+    for (0..256) |i| {
+        const scaled: u16 = @as(u16, @intCast(i)) * 15;
+        const base: u8 = @intCast(scaled / 255);
+        const rem: u16 = scaled % 255;
+        const thr: u8 = if (rem == 0 or base == 15) 0 else @intCast((rem * 16) / 255);
+        t[i] = (base << 4) | (thr & 0x0F);
+    }
+    break :blk t;
+};
+
 /// Quantizes 8-bit grayscale (`0..255`) to 4-bit E-Ink (`0..15`) via ordered 4x4 Bayer dithering.
-pub fn bayerGray4(x: u16, y: u16, gray8: u8) u4 {
-    const scaled: u16 = @as(u16, gray8) * 15;
-    const base: u4 = @intCast(scaled / 255);
-    const rem: u16 = scaled % 255;
-    return if (rem == 0 or base == 15) base else if ((rem * 16) / 255 > BAYER_4X4[y & 3][x & 3]) base + 1 else base;
+pub inline fn bayerGray4(x: u16, y: u16, gray8: u8) u4 {
+    const entry = bayer_lut[gray8];
+    const base: u4 = @truncate(entry >> 4);
+    const thr: u8 = entry & 0x0F;
+    return if (thr > BAYER_4X4[y & 3][x & 3]) base + 1 else base;
 }
 
 pub const Color = packed struct(u32) {

@@ -575,65 +575,90 @@ pub const Renderer = struct {
         surf.fillRect(Rect.init(r.right() -| t, r.bottom() -| l, t, l), color);
     }
 
-    fn sampleBufferedSharpened(app: *const cam_app.CameraApp, sx_fp: u32, sy_fp: u32, lut: *const [256]u8) u8 {
+    fn buildSharpenedRow(app: *const cam_app.CameraApp, y: usize, out: *[cam_app.CameraApp.preview_w]u8) void {
         const pw: usize = cam_app.CameraApp.preview_w;
         const ph: usize = cam_app.CameraApp.preview_h;
-        const x0: usize = @min(sx_fp >> 8, pw - 1);
-        const y0: usize = @min(sy_fp >> 8, ph - 1);
-        const x1: usize = @min(x0 + 1, pw - 1);
-        const y1: usize = @min(y0 + 1, ph - 1);
-        const fx: u32 = sx_fp & 0xFF;
-        const fy: u32 = sy_fp & 0xFF;
-        const ix: u32 = 256 - fx;
-        const iy: u32 = 256 - fy;
-
-        const row0 = y0 * pw;
-        const row1 = y1 * pw;
-        const p00: u32 = app.preview_luma[row0 + x0];
-        const p10: u32 = app.preview_luma[row0 + x1];
-        const p01: u32 = app.preview_luma[row1 + x0];
-        const p11: u32 = app.preview_luma[row1 + x1];
-
-        const top: u32 = (p00 * ix + p10 * fx) >> 8;
-        const bot: u32 = (p01 * ix + p11 * fx) >> 8;
-        const interp: i32 = @intCast((top * iy + bot * fy) >> 8);
-
-        // Lightweight 5-tap unsharp edge boost (0 B extra RAM) for live IMX708 sensor frames.
-        const xl = if (x0 > 0) x0 - 1 else 0;
-        const xr = @min(x0 + 1, pw - 1);
-        const yu = if (y0 > 0) y0 - 1 else 0;
-        const yd = @min(y0 + 1, ph - 1);
-        const avg4: i32 = @intCast((@as(u32, app.preview_luma[row0 + xl]) +
-            @as(u32, app.preview_luma[row0 + xr]) +
-            @as(u32, app.preview_luma[yu * pw + x0]) +
-            @as(u32, app.preview_luma[yd * pw + x0])) >> 2);
-        const detail: i32 = @as(i32, @intCast(p00)) - avg4;
-        const sharp: u8 = @intCast(std.math.clamp(interp + @divTrunc(detail * 3, 8), 0, 255));
-        return lut[sharp];
+        const row = y * pw;
+        const yu = (if (y > 0) y - 1 else 0) * pw;
+        const yd = @min(y + 1, ph - 1) * pw;
+        var x: usize = 0;
+        while (x < pw) : (x += 1) {
+            const xl = if (x > 0) x - 1 else 0;
+            const xr = @min(x + 1, pw - 1);
+            const p: i32 = app.preview_luma[row + x];
+            const avg4: i32 = @intCast((@as(u32, app.preview_luma[row + xl]) +
+                @as(u32, app.preview_luma[row + xr]) +
+                @as(u32, app.preview_luma[yu + x]) +
+                @as(u32, app.preview_luma[yd + x])) >> 2);
+            const detail = p - avg4;
+            out[x] = @intCast(std.math.clamp(p + @divTrunc(detail * 3, 8), 0, 255));
+        }
     }
 
     noinline fn drawBufferedPreview(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect) void {
         if (dst.isEmpty()) return;
-        if (surf.pixels == null) {
-            surf.markDirtyLocal(dst);
-            return;
-        }
+        surf.markDirtyLocal(dst);
+        if (surf.pixels == null) return;
         const lut = buildFilterLut(app.sensor_ctrl.mono_filter, app.sensor_ctrl.ev_thirds);
         const pw: u32 = cam_app.CameraApp.preview_w;
         const ph: u32 = cam_app.CameraApp.preview_h;
         var row_buf: [1088]u8 = undefined;
+        var srow0: [cam_app.CameraApp.preview_w]u8 = undefined;
+        var srow1: [cam_app.CameraApp.preview_w]u8 = undefined;
+        var cached_y0: usize = std.math.maxInt(usize);
         const draw_w: u16 = @min(dst.w, @as(u16, @intCast(row_buf.len)));
         const x_denom: u32 = @max(@as(u32, draw_w) -| 1, 1);
         const y_denom: u32 = @max(@as(u32, dst.h) -| 1, 1);
+        const sx_step_q16: u32 = ((pw - 1) << 16) / x_denom;
+        const sy_step_q16: u32 = ((ph - 1) << 16) / y_denom;
+        var sy_q16: u32 = 0;
         var dy: u16 = 0;
         while (dy < dst.h) : (dy += 1) {
-            const sy_fp: u32 = (@as(u32, dy) * ((ph - 1) << 8)) / y_denom;
+            const sy_fp: u32 = sy_q16 >> 8;
+            const y0: usize = @min(sy_fp >> 8, ph - 1);
+            const y1: usize = @min(y0 + 1, ph - 1);
+            if (y0 != cached_y0) {
+                buildSharpenedRow(app, y0, &srow0);
+                if (y1 != y0) buildSharpenedRow(app, y1, &srow1) else srow1 = srow0;
+                cached_y0 = y0;
+            }
+            const fy: u32 = sy_fp & 0xFF;
+            const iy: u32 = 256 - fy;
+            var sx_q16: u32 = 0;
             var dx: u16 = 0;
             while (dx < draw_w) : (dx += 1) {
-                const sx_fp: u32 = (@as(u32, dx) * ((pw - 1) << 8)) / x_denom;
-                row_buf[dx] = sampleBufferedSharpened(app, sx_fp, sy_fp, &lut);
+                const sx_fp: u32 = sx_q16 >> 8;
+                const x0: usize = @min(sx_fp >> 8, pw - 1);
+                const x1: usize = @min(x0 + 1, pw - 1);
+                const fx: u32 = sx_fp & 0xFF;
+                const ix: u32 = 256 - fx;
+                const top: u32 = (@as(u32, srow0[x0]) * ix + @as(u32, srow0[x1]) * fx) >> 8;
+                const bot: u32 = (@as(u32, srow1[x0]) * ix + @as(u32, srow1[x1]) * fx) >> 8;
+                row_buf[dx] = lut[(top * iy + bot * fy) >> 8];
+                sx_q16 += sx_step_q16;
             }
-            surf.blitGray8Dither(Rect.init(dst.x, dst.y +| dy, draw_w, 1), row_buf[0..draw_w], draw_w);
+            const py: u16 = dst.y +| dy;
+            const gy: u16 = surf.clip.y +| py;
+            if (surf.format == .gray4 and py < surf.clip.h and gy < surf.fb_h and
+                ((surf.clip.x +| dst.x) & 1) == 0 and (draw_w & 1) == 0 and
+                surf.clip.x +| dst.x +| draw_w <= surf.fb_w)
+            {
+                const buf = surf.pixels.?;
+                const row_off: usize = @as(usize, gy) * surf.stride_bytes + ((surf.clip.x +| dst.x) >> 1);
+                const pairs: usize = draw_w >> 1;
+                if (row_off + pairs <= buf.len) {
+                    var p: usize = 0;
+                    while (p < pairs) : (p += 1) {
+                        const px0: u16 = dst.x +| @as(u16, @intCast(p << 1));
+                        const g0: u8 = ui_gfx.bayerGray4(px0, py, row_buf[p << 1]);
+                        const g1: u8 = ui_gfx.bayerGray4(px0 + 1, py, row_buf[(p << 1) + 1]);
+                        buf[row_off + p] = (g0 << 4) | g1;
+                    }
+                }
+            } else {
+                surf.blitGray8Dither(Rect.init(dst.x, py, draw_w, 1), row_buf[0..draw_w], draw_w);
+            }
+            sy_q16 += sy_step_q16;
         }
     }
 

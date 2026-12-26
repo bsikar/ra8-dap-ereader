@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const board = @import("board/root.zig");
+pub const hw_services_mod = @import("hw_services.zig");
 
 pub const firmware_name = "ra8-dap-ereader";
 pub const firmware_version = build_options.firmware_version;
@@ -362,6 +363,15 @@ const FullSystem = struct {
     tls_pins: fw_os_security.tls_pinning.TlsPinTable = .{},
     buttons: fw_os.input_buttons.ButtonInputProcessor = .{},
     last_telemetry: board.telemetry.HardwareTelemetry = .{},
+    hw_services: hw_services_mod.HwServices(
+        fw_os,
+        fw_drv_comms,
+        settings_mod,
+        camera_mod,
+        dap_mod,
+        launcher_mod,
+        reader_mod,
+    ) = .{},
     telemetry_seq: u32 = 0,
     board_handles: ?board.board_init.Cpu0BoardHandles = null,
 
@@ -642,6 +652,40 @@ const FullSystem = struct {
         _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
     }
 
+    pub fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {
+        self.hw_services.attach(
+            mmio,
+            &self.runtime,
+            &self.settings_app.inner,
+            &self.camera_app.inner,
+            &self.dap_app.inner,
+            &self.launcher_app.inner,
+            &self.reader_app,
+        );
+    }
+
+    pub fn pollFastHardwareServices(self: *FullSystem, uptime_ms: u64) void {
+        self.hw_services.pollFast(
+            &self.runtime,
+            uptime_ms,
+            &self.settings_app.inner,
+            &self.camera_app.inner,
+            &self.launcher_app.inner,
+        );
+    }
+
+    pub fn pollHardwareServices(self: *FullSystem, uptime_ms: u64) void {
+        self.hw_services.poll(
+            &self.runtime,
+            uptime_ms,
+            &self.settings_app.inner,
+            &self.camera_app.inner,
+            &self.dap_app.inner,
+            &self.launcher_app.inner,
+            &self.reader_app,
+        );
+    }
+
     pub fn deinit(self: *FullSystem) void {
         self.runtime.deinit();
     }
@@ -832,6 +876,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
         cpu0_system_storage.attachAudioIpc(hw_chan, snap_ro);
         // Poll real RIIC2/RIIC1 hardware telemetry BEFORE Frame 1 renders so status bar & apps are live at boot.
         cpu0_system_storage.pollHardwareTelemetry(mmio, cpu0_clock.now_ms);
+        cpu0_system_storage.attachHardwareServices(mmio);
 
         const mb_base = board.ipc_layout.mailbox_header.base;
         const cpu1_ready_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
@@ -839,16 +884,19 @@ pub fn bootCpu0() callconv(.c) noreturn {
 
         while (true) {
             _ = cpu0_system_storage.pollTouchHardware();
+            cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
             const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
             cpu0_system_storage.serviceAudioIpc(cpu1_ready);
             const dt_ms = cpu0_clock.sampleDtMs(mmio, 16);
             _ = cpu0_system_storage.tick(if (dt_ms > 0) dt_ms else 1);
+            cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
             const therm_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n);
             const therm_alert_now = !therm_pin.readHigh();
             if ((cpu0_system_storage.tick_count & 15) == 0 or
                 therm_alert_now != cpu0_system_storage.last_telemetry.therm_alert_active)
             {
                 cpu0_system_storage.pollHardwareTelemetry(mmio, cpu0_clock.now_ms);
+                cpu0_system_storage.pollHardwareServices(cpu0_clock.now_ms);
             }
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
         }

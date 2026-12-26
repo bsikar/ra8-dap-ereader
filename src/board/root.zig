@@ -31,6 +31,11 @@ pub const board_selftest = @import("board_selftest.zig");
 pub const bringup = @import("bringup.zig");
 pub const board_init = @import("board_init.zig");
 pub const deep_hardening = @import("deep_hardening.zig");
+pub const sdhi_mmio = @import("sdhi_mmio.zig");
+pub const sd_storage = @import("sd_storage.zig");
+pub const wifi_c6_driver = @import("wifi_c6_driver.zig");
+pub const bt_fsc_driver = @import("bt_fsc_driver.zig");
+pub const camera_ceu_driver = @import("camera_ceu_driver.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.
@@ -70,4 +75,9 @@ test {
     _ = bringup;
     _ = board_init;
     _ = deep_hardening;
+    _ = sdhi_mmio;
+    _ = sd_storage;
+    _ = wifi_c6_driver;
+    _ = bt_fsc_driver;
+    _ = camera_ceu_driver;
 }

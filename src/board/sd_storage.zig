@@ -557,6 +557,19 @@ pub fn SdStorageService(comptime Comms: type) type {
         }
         /// Atomically write one or more byte slices into `dir_path`/`file_name_83`
         /// via temp staging, read-back CRC-32 check, and single-sector rename.
+        fn joinPath(dir_path: []const u8, name: []const u8, out: []u8) ?[]const u8 {
+            const need_slash = dir_path.len == 0 or dir_path[dir_path.len - 1] != '/';
+            const total = dir_path.len + @as(usize, @intFromBool(need_slash)) + name.len;
+            if (total > out.len) return null;
+            @memcpy(out[0..dir_path.len], dir_path);
+            var pos = dir_path.len;
+            if (need_slash) {
+                out[pos] = '/';
+                pos += 1;
+            }
+            @memcpy(out[pos .. pos + name.len], name);
+            return out[0..total];
+        }
         fn writeAtomicChunks(
             self: *Self,
             dir_path: []const u8,
@@ -565,6 +578,14 @@ pub fn SdStorageService(comptime Comms: type) type {
         ) StorageError!Comms.CommitReceipt {
             _ = try self.ensureDir(dir_path);
             const v = try self.volume();
+            const clus_bytes: u32 = @as(u32, v.bpb.sectors_per_cluster) * @as(u32, SECTOR_SIZE);
+            var full_path_buf: [128]u8 = undefined;
+            const prev_clus: u32 = blk: {
+                const full_p = joinPath(dir_path, file_name_83, &full_path_buf) orelse break :blk 0;
+                const old_ent = v.statPath(full_p) catch break :blk 0;
+                if (old_ent.is_dir or old_ent.file_size == 0) break :blk 0;
+                break :blk @intCast((old_ent.file_size + clus_bytes - 1) / clus_bytes);
+            };
             const pre_free = self.cached_free_clusters;
             const seq = self.temp_seq;
             self.temp_seq +%= 1;
@@ -576,12 +597,9 @@ pub fn SdStorageService(comptime Comms: type) type {
             }
             const receipt = writer.commit(.{ .verify_readback = true }) catch |err|
                 return mapAtomicToStorage(err);
-            const clus_bytes: u32 = @as(u32, v.bpb.sectors_per_cluster) * @as(u32, SECTOR_SIZE);
             const used_clus: u32 = if (receipt.bytes_written == 0) 0 else @intCast((receipt.bytes_written + clus_bytes - 1) / clus_bytes);
-            self.cached_free_clusters = if (receipt.replaced_existing)
-                try scanFreeClustersBatched(v)
-            else
-                pre_free -| used_clus;
+            const freed_clus: u32 = if (receipt.replaced_existing) prev_clus else 0;
+            self.cached_free_clusters = @min((pre_free +| freed_clus) -| used_clus, v.bpb.total_clusters);
             try writeFsInfoFreeClusters(v, self.cached_free_clusters);
             _ = self.blk.flushAll() catch |err| return mapSdToStorage(err);
             _ = self.refreshStats();

@@ -12,6 +12,7 @@ pub const mcp_http_e2e = @import("mcp_http_e2e.zig");
 pub const mcp_main = @import("mcp_main.zig");
 pub const rewind_e2e = @import("rewind_e2e.zig");
 pub const scenarios = @import("scenarios.zig");
+pub const sd_persistence_e2e = @import("sd_persistence_e2e.zig");
 
 test {
     std.testing.refAllDecls(@This());

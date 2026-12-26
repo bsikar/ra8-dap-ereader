@@ -33,6 +33,7 @@ pub const HitResult = enum(u8) {
     display_refresh_swatch,
     display_dark_toggle,
     power_limit_80_toggle,
+    storage_safe_eject,
     ota_action_button,
     factory_reset_keep_sd_toggle,
 };
@@ -75,6 +76,7 @@ pub const TouchController = struct {
             .bluetooth => handleBluetooth(app, &lo, input),
             .display => handleDisplay(app, &lo, input),
             .power => handlePower(app, &lo, input),
+            .storage => handleStorage(app, &lo, input),
             .ota => handleOta(app, &lo, input),
             .factory_reset => handleFactoryReset(app, &lo, input),
             else => .none,
@@ -156,6 +158,18 @@ pub const TouchController = struct {
                     return .display_refresh_swatch;
                 }
             }
+        }
+        return .none;
+    }
+
+    fn handleStorage(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
+        if (input.kind != .tap or !app.storage.sd_mounted) return .none;
+        const sd = lo.storage_sd_card;
+        if (sd.w <= 320) return .none;
+        const eject_pill = ui_gfx.Rect.init(sd.right() -| 168, sd.y +| 18, 148, 32);
+        if (eject_pill.contains(input.x, input.y)) {
+            app.handleAction(.storage_safe_eject_sd);
+            return .storage_safe_eject;
         }
         return .none;
     }

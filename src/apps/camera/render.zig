@@ -1,15 +1,17 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Display-agnostic concrete Leica M11 Monochrom rangefinder renderer for the
-//! first-party rear Camera app (RPi Cam 3 SC1223 / Sony IMX708 + DW9807 VCM AF
-//! + TPS61052 flash). Takes concrete `ui_gfx.RenderCtx` (zero `anytype`, zero
-//! raw `u4` pixel coupling), baked 4-bit AA Liberation 2 typography, and
-//! single-source-of-truth geometry from `src/apps/camera/layout.zig`.
+//! Concrete E-Paper rangefinder renderer for the first-party rear Camera app
+//! (RPi Cam 3 SC1223 / Sony IMX708 + DW9807 VCM AF + TPS61052 flash).
+//! Takes concrete `ui_gfx.RenderCtx`, baked 4-bit AA Liberation 2 typography,
+//! and single-source-of-truth geometry from `src/apps/camera/layout.zig`.
+//! Renders strictly real sensor preview buffers, live AE telemetry, and real
+//! stored photo thumbnails -- never fabricated placeholder images or fake stats.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const cam_app = @import("app.zig");
+const cam_gallery = @import("gallery.zig");
 const cam_layout = @import("layout.zig");
 const cam_sensor = @import("sensor.zig");
 
@@ -56,55 +58,55 @@ pub const Renderer = struct {
         // 1. Top monochrome rangefinder exposure HUD strip
         drawExposureHud(app, ctx, lo);
 
-        // 2. Full-bleed IMX708 Bayer-dithered viewfinder
+        // 2. Full-bleed IMX708 viewfinder (live preview buffer or honest standby)
         const vf = lo.viewfinder;
         if (vf.w >= 32 and vf.h >= 32) {
             if (app.has_preview) {
-                drawPreviewFrame(app, surf, vf);
-            } else {
-                ui_gfx.fillRectDither(surf, vf, 216);
-            }
+                drawBufferedPreview(app, surf, vf);
 
-            // Rule-of-thirds dashed grid + double-halo Leica corner framing ticks
-            if (vf.w >= 96 and vf.h >= 96) {
-                const third_x = vf.w / 3;
-                const third_y = vf.h / 3;
-                const grid_hi = if (th.is_dark) th.ink else th.bg;
-                const grid_lo = if (th.is_dark) th.bg else th.muted;
-                drawDashedVLine(surf, vf.x +| third_x, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
-                drawDashedVLine(surf, vf.x +| third_x * 2, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
-                drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y, vf.w -| 48, grid_hi, grid_lo);
-                drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y * 2, vf.w -| 48, grid_hi, grid_lo);
+                // Rule-of-thirds dashed grid + double-halo corner framing ticks
+                if (vf.w >= 96 and vf.h >= 96) {
+                    const third_x = vf.w / 3;
+                    const third_y = vf.h / 3;
+                    const grid_hi = if (th.is_dark) th.ink else th.bg;
+                    const grid_lo = if (th.is_dark) th.bg else th.muted;
+                    drawDashedVLine(surf, vf.x +| third_x, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
+                    drawDashedVLine(surf, vf.x +| third_x * 2, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
+                    drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y, vf.w -| 48, grid_hi, grid_lo);
+                    drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y * 2, vf.w -| 48, grid_hi, grid_lo);
 
-                if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
-                    const tick_hi = if (th.is_dark) th.ink else th.bg;
-                    const tick_lo = if (th.is_dark) th.bg else th.ink;
-                    drawCornerTicks(surf, lo.vf_frame, 38, 4, tick_hi);
-                    drawCornerTicks(surf, lo.vf_frame.inset(1), 36, 2, tick_lo);
+                    if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
+                        const tick_hi = if (th.is_dark) th.ink else th.bg;
+                        const tick_lo = if (th.is_dark) th.bg else th.ink;
+                        drawCornerTicks(surf, lo.vf_frame, 38, 4, tick_hi);
+                        drawCornerTicks(surf, lo.vf_frame.inset(1), 36, 2, tick_lo);
+                    }
                 }
+
+                // Live 32-bin luminance histogram widget (only drawn when live pixels exist)
+                if (!lo.vf_histogram.isEmpty()) {
+                    drawHistogramWidget(app, ctx, lo.vf_histogram);
+                    stats.histogram_drawn = true;
+                }
+
+                // Precision AA focus reticle + AF status pill
+                drawFocusReticle(app, ctx, lo);
+                stats.af_box_drawn = true;
+            } else {
+                drawStandbyViewfinder(app, ctx, lo);
             }
 
-            // Live 32-bin luminance histogram widget (top-right inside viewfinder)
-            if (!lo.vf_histogram.isEmpty()) {
-                drawHistogramWidget(app, ctx, lo.vf_histogram);
-                stats.histogram_drawn = true;
-            }
-
-            // Precision AA focus reticle + AF LOCK pill
-            drawFocusReticle(app, ctx, lo);
-            stats.af_box_drawn = true;
-
-            // Compact Leica -2..0..+2 EV bias scale (bottom-left)
+            // Compact -2..0..+2 EV bias scale (real user EV setting)
             if (!lo.vf_ev_scale.isEmpty()) {
                 drawEvScale(app, ctx, lo.vf_ev_scale);
             }
 
-            // Resolution & active monochrome filter micro-badge (bottom-right)
+            // Resolution & active monochrome filter micro-badge
             if (!lo.vf_spec_badge.isEmpty()) {
                 drawSpecBadge(app, ctx, lo.vf_spec_badge);
             }
 
-            // Thermal or SD notice banner (top-left, clear of histogram)
+            // Status / error notice banner (top-left, clear of histogram)
             if (app.notice != .none and !lo.vf_notice.isEmpty()) {
                 drawNoticeBanner(app.notice, ctx, lo.vf_notice);
             }
@@ -121,6 +123,39 @@ pub const Renderer = struct {
         }
 
         return stats;
+    }
+
+    fn drawStandbyViewfinder(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
+        const surf = ctx.surf;
+        const th = ctx.theme;
+        const vf = lo.viewfinder;
+        surf.fillRect(vf, th.surface_alt);
+
+        // Subtle rangefinder corner framing ticks around standby frame
+        if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
+            drawCornerTicks(surf, lo.vf_frame, 36, 2, th.muted);
+        }
+
+        if (vf.w >= 160 and vf.h >= 140) {
+            const cy: u16 = vf.y +| (vf.h / 2);
+            const icon_s: u16 = 48;
+            ui_gfx.drawIcon(surf, .camera, vf.x +| (vf.w -| icon_s) / 2, cy -| 68, icon_s, th.muted, th.surface_alt);
+            const title_r = Rect.init(vf.x +| 24, cy -| 8, vf.w -| 48, 38);
+            const sub_r = Rect.init(vf.x +| 24, cy +| 34, vf.w -| 48, 28);
+            const title_font = if (vf.w >= 400) ctx.font(.heading) else ctx.font(.body);
+            const title_txt = if (!app.sensor_ctrl.thermal.allowsCamera())
+                "Thermal Shutdown"
+            else
+                "No Sensor Signal";
+            const sub_txt = if (!app.sensor_ctrl.thermal.allowsCamera())
+                "Camera rails powered off"
+            else if (!app.sensor_ctrl.backend_attached)
+                "Camera Standby"
+            else
+                "Waiting for sensor frame";
+            ui_gfx.drawTextAligned(surf, title_font, title_r, title_txt, .center, th.ink, th.surface_alt);
+            ui_gfx.drawTextAligned(surf, ctx.font(.caption), sub_r, sub_txt, .center, th.muted, th.surface_alt);
+        }
     }
 
     fn drawExposureHud(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -162,11 +197,7 @@ pub const Renderer = struct {
         }
         if (!lo.hud_exposure.isEmpty()) {
             var exp_buf: [48]u8 = undefined;
-            const exp_str = std.fmt.bufPrint(
-                &exp_buf,
-                "{s} \xC2\xB7 f/2.0 \xC2\xB7 ISO 400",
-                .{app.sensor_ctrl.shutterLabel()},
-            ) catch "1/250s \xC2\xB7 f/2.0 \xC2\xB7 ISO 400";
+            const exp_str = app.sensor_ctrl.formatExposure(&exp_buf);
             ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_exposure, exp_str, .center, hud_sub, hud_bg);
         }
         if (!lo.hud_ev_pill.isEmpty()) {
@@ -207,7 +238,6 @@ pub const Renderer = struct {
             ui_gfx.strokeCircleAA(surf, rcx, rcy, 15, 3, outer_col, th.muted);
             ui_gfx.strokeCircleAA(surf, rcx, rcy, 14, 2, inner_col, outer_col);
 
-            // Open-center rangefinder split crosshair arms with dark halo
             surf.fillRect(Rect.init(cux -| 28, cuy -| 2, 11, 4), inner_col);
             surf.fillRect(Rect.init(cux +| 17, cuy -| 2, 11, 4), inner_col);
             surf.fillRect(Rect.init(cux -| 2, cuy -| 28, 4, 11), inner_col);
@@ -394,7 +424,9 @@ pub const Renderer = struct {
         const msg = switch (notice) {
             .none => return,
             .saved_ok => "PHOTO SAVED TO SD",
-            .sd_not_mounted => "SD CARD NOT MOUNTED",
+            .sensor_unavailable => "NO CAMERA SENSOR",
+            .capture_unavailable => "CAPTURE UNAVAILABLE",
+            .sd_not_mounted => "NO SD CARD",
             .storage_full => "SD STORAGE FULL",
             .gallery_full => "GALLERY INDEX FULL",
             .flash_thermal_locked => "FLASH THERMAL LOCKOUT",
@@ -441,17 +473,23 @@ pub const Renderer = struct {
         surf.fillRect(lo.deck_bar, th.surface);
         ui_gfx.drawRule(surf, lo.deck_bar.x, lo.deck_bar.y, lo.deck_bar.w, th.border, false);
 
-        // Left: Gallery card with live miniature Bayer preview swatch + capture count
+        // Left: Gallery card (only draws thumbnail if latest saved photo has real thumbnail data)
         if (!lo.deck_gallery_card.isEmpty()) {
             const gc = lo.deck_gallery_card;
             ui_gfx.drawCardElevated(surf, gc, th.radius_card, th.bg, th.border_strong, @min(th.card_elevation, 1));
             var text_area = gc.insetXY(10, 12);
             if (gc.w >= 164) {
                 const thumb_r = Rect.init(gc.x +| 14, gc.y +| (gc.h -| 52) / 2, 52, 52);
-                if (app.has_preview) {
-                    drawPreviewFrame(app, surf, thumb_r);
+                if (app.gal.current()) |cur| {
+                    if (cur.hasThumbnail()) {
+                        drawGray8Scaled(surf, thumb_r, cur.thumbnail.?, cur.thumb_w, cur.thumb_h);
+                    } else {
+                        surf.fillRect(thumb_r, th.surface_alt);
+                        ui_gfx.drawIcon(surf, .camera, thumb_r.x +| 14, thumb_r.y +| 14, 24, th.muted, th.surface_alt);
+                    }
                 } else {
-                    ui_gfx.fillRoundedRectDither(surf, thumb_r, 6, 200);
+                    surf.fillRect(thumb_r, th.surface_alt);
+                    ui_gfx.drawIcon(surf, .camera, thumb_r.x +| 14, thumb_r.y +| 14, 24, th.muted, th.surface_alt);
                 }
                 surf.strokeRect(thumb_r, 2, th.border_strong);
                 text_area = Rect.init(thumb_r.right() +| 10, gc.y +| 12, gc.right() -| (thumb_r.right() +| 18), gc.h -| 24);
@@ -463,7 +501,7 @@ pub const Renderer = struct {
             ui_gfx.drawTextAligned(surf, ctx.font(.caption), top_l.rest, cstr, .left, th.muted, th.bg);
         }
 
-        // Center: Sculpted Leica M11 Monochrom AA double-ring circular shutter trigger
+        // Center: Sculpted circular shutter trigger
         if (!lo.deck_shutter_ring.isEmpty()) {
             const sr = lo.deck_shutter_ring;
             const sh_cx: i32 = sr.x +| sr.w / 2;
@@ -574,31 +612,13 @@ pub const Renderer = struct {
         return lut[sharp];
     }
 
-    noinline fn drawSyntheticPreview(surf: *Surface, dst: Rect, lut: *const [256]u8) void {
-        const params = cam_app.Scene.FrameParams.init(dst.w, dst.h);
-        var strip = cam_app.Scene.ColumnStrip{};
-        var tile_buf: [cam_app.Scene.tile_w * cam_app.Scene.tile_h]u8 = undefined;
-
-        var bx: u16 = 0;
-        while (bx < dst.w) : (bx += cam_app.Scene.tile_w) {
-            const tw: u16 = @min(@as(u16, cam_app.Scene.tile_w), dst.w - bx);
-            cam_app.Scene.prepareStrip(&params, bx, tw, &strip);
-
-            var by: u16 = 0;
-            while (by < dst.h) : (by += cam_app.Scene.tile_h) {
-                const th: u16 = @min(@as(u16, cam_app.Scene.tile_h), dst.h - by);
-                cam_app.Scene.renderTile(&params, &strip, bx, by, tw, th, lut, &tile_buf);
-                const tile_len: usize = @as(usize, tw) * th;
-                surf.blitGray8Dither(
-                    Rect.init(dst.x +| bx, dst.y +| by, tw, th),
-                    tile_buf[0..tile_len],
-                    tw,
-                );
-            }
+    noinline fn drawBufferedPreview(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect) void {
+        if (dst.isEmpty()) return;
+        if (surf.pixels == null) {
+            surf.markDirtyLocal(dst);
+            return;
         }
-    }
-
-    noinline fn drawBufferedPreview(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect, lut: *const [256]u8) void {
+        const lut = buildFilterLut(app.sensor_ctrl.mono_filter, app.sensor_ctrl.ev_thirds);
         const pw: u32 = cam_app.CameraApp.preview_w;
         const ph: u32 = cam_app.CameraApp.preview_h;
         var row_buf: [1088]u8 = undefined;
@@ -611,23 +631,31 @@ pub const Renderer = struct {
             var dx: u16 = 0;
             while (dx < draw_w) : (dx += 1) {
                 const sx_fp: u32 = (@as(u32, dx) * ((pw - 1) << 8)) / x_denom;
-                row_buf[dx] = sampleBufferedSharpened(app, sx_fp, sy_fp, lut);
+                row_buf[dx] = sampleBufferedSharpened(app, sx_fp, sy_fp, &lut);
             }
             surf.blitGray8Dither(Rect.init(dst.x, dst.y +| dy, draw_w, 1), row_buf[0..draw_w], draw_w);
         }
     }
 
-    fn drawPreviewFrame(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect) void {
-        if (dst.isEmpty()) return;
+    fn drawGray8Scaled(surf: *Surface, dst: Rect, src: []const u8, src_w: u16, src_h: u16) void {
+        if (dst.isEmpty() or src_w == 0 or src_h == 0) return;
+        if (src.len < @as(usize, src_w) * src_h) return;
         if (surf.pixels == null) {
             surf.markDirtyLocal(dst);
             return;
         }
-
-        const lut = buildFilterLut(app.sensor_ctrl.mono_filter, app.sensor_ctrl.ev_thirds);
-        switch (app.preview_source) {
-            .synthetic => drawSyntheticPreview(surf, dst, &lut),
-            .buffer => drawBufferedPreview(app, surf, dst, &lut),
+        var row_buf: [1088]u8 = undefined;
+        const draw_w: u16 = @min(dst.w, @as(u16, @intCast(row_buf.len)));
+        var dy: u16 = 0;
+        while (dy < dst.h) : (dy += 1) {
+            const sy: usize = (@as(u32, dy) * src_h) / dst.h;
+            const row_off = sy * src_w;
+            var dx: u16 = 0;
+            while (dx < draw_w) : (dx += 1) {
+                const sx: usize = (@as(u32, dx) * src_w) / draw_w;
+                row_buf[dx] = src[row_off + sx];
+            }
+            surf.blitGray8Dither(Rect.init(dst.x, dst.y +| dy, draw_w, 1), row_buf[0..draw_w], draw_w);
         }
     }
 
@@ -673,7 +701,7 @@ pub const Renderer = struct {
             }
         }
 
-        // Main framed photograph + Leica EXIF plate
+        // Main framed photograph + EXIF plate (only draws real entry thumbnail, never viewfinder buffer)
         if (app.gal.current()) |p| {
             const pc = lo.gal_photo_card;
             if (!pc.isEmpty()) {
@@ -681,8 +709,21 @@ pub const Renderer = struct {
                 const inner = pc.inset(18);
                 const split = inner.splitBottom(@min(@as(u16, 86), inner.h / 3));
                 const img_r = split.rest.splitBottom(@min(@as(u16, 12), split.rest.h)).rest;
-                if (app.has_preview and img_r.w >= 48 and img_r.h >= 48) {
-                    drawPreviewFrame(app, surf, img_r);
+                if (img_r.w >= 48 and img_r.h >= 48) {
+                    if (p.hasThumbnail()) {
+                        drawGray8Scaled(surf, img_r, p.thumbnail.?, p.thumb_w, p.thumb_h);
+                    } else {
+                        surf.fillRect(img_r, th.surface_alt);
+                        ui_gfx.drawTextAligned(
+                            surf,
+                            ctx.font(.body),
+                            img_r.insetXY(16, 0),
+                            "Preview unavailable",
+                            .center,
+                            th.muted,
+                            th.surface_alt,
+                        );
+                    }
                     surf.strokeRect(img_r, 2, th.border_strong);
                 }
                 const meta_rows = split.bottom.splitTop(split.bottom.h / 2);
@@ -709,7 +750,7 @@ pub const Renderer = struct {
             );
         }
 
-        // Bottom Leica contact-sheet filmstrip
+        // Bottom contact-sheet filmstrip (honest per-entry thumbnail or placeholder)
         if (!lo.gal_strip.isEmpty() and app.gal.count > 0) {
             const vis = @min(app.gal.count, lo.gal_thumb_count);
             for (0..vis) |idx| {
@@ -719,13 +760,17 @@ pub const Renderer = struct {
                 const bg = if (selected) th.accent else th.bg;
                 const fg = if (selected) th.accent_fg else th.ink;
                 ui_gfx.drawCardElevated(surf, tr, @min(th.radius_card, 10), bg, th.border_strong, if (selected) th.card_elevation else 1);
-                if (app.has_preview) {
-                    const mini = Rect.init(tr.x +| 10, tr.y +| 10, tr.w -| 20, tr.h -| 40);
-                    drawPreviewFrame(app, surf, mini);
-                    surf.strokeRect(mini, 1, if (selected) th.accent_fg else th.border_strong);
+                const mini = Rect.init(tr.x +| 10, tr.y +| 10, tr.w -| 20, tr.h -| 40);
+                const entry = &app.gal.entries[idx];
+                if (entry.hasThumbnail()) {
+                    drawGray8Scaled(surf, mini, entry.thumbnail.?, entry.thumb_w, entry.thumb_h);
+                } else {
+                    surf.fillRect(mini, th.surface_alt);
+                    ui_gfx.drawTextAligned(surf, ctx.font(.caption), mini, "--", .center, th.muted, th.surface_alt);
                 }
+                surf.strokeRect(mini, 1, if (selected) th.accent_fg else th.border_strong);
                 var idbuf: [16]u8 = undefined;
-                const idlbl = std.fmt.bufPrint(&idbuf, "#{d:0>3}", .{app.gal.entries[idx].id}) catch "#001";
+                const idlbl = std.fmt.bufPrint(&idbuf, "#{d:0>3}", .{entry.id}) catch "#001";
                 ui_gfx.drawTextAligned(
                     surf,
                     ctx.font(.caption),
@@ -771,14 +816,42 @@ pub const Renderer = struct {
     }
 };
 
-test "camera renderer produces distinct framebuffers for viewfinder, af-lock, filters, gallery, and delete modal" {
+fn testGradientFrame() [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 {
+    var out: [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 = undefined;
+    for (0..cam_app.CameraApp.preview_h) |y| {
+        for (0..cam_app.CameraApp.preview_w) |x| {
+            const g: usize = ((x * 200) / cam_app.CameraApp.preview_w) + ((y * 55) / cam_app.CameraApp.preview_h);
+            out[y * cam_app.CameraApp.preview_w + x] = @intCast(@min(g, 255));
+        }
+    }
+    return out;
+}
+
+fn testSinkWrite(_: ?*anyopaque, req: cam_gallery.CaptureRequest) cam_gallery.CaptureError!u32 {
+    return req.resolution.estimatedJpegKb();
+}
+
+test "camera renderer draws honest standby without sensor signal and full viewfinder when live frame arrives" {
     const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(1072, .gray4) * 1408);
     defer std.testing.allocator.free(buf);
     var surf = Surface.init(1072, 1408, buf, .gray4);
     const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
 
+    // Default standby: no preview signal -> no fake histogram or AF reticle.
     var cam = cam_app.CameraApp.init();
     cam.onEnter();
+    const s_standby = Renderer.draw(&cam, ctx);
+    try std.testing.expect(!s_standby.histogram_drawn);
+    try std.testing.expect(!s_standby.af_box_drawn);
+    const crc_standby = surf.crc32();
+
+    // Attach backend + live preview frame -> full viewfinder + histogram + AF + capture + gallery + modal.
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+    cam.onEnter();
+    const frame = testGradientFrame();
+    cam.setPreviewFrame(&frame);
     const s1 = Renderer.draw(&cam, ctx);
     try std.testing.expect(s1.af_box_drawn);
     try std.testing.expect(s1.histogram_drawn);
@@ -805,6 +878,7 @@ test "camera renderer produces distinct framebuffers for viewfinder, af-lock, fi
     const crc_del = surf.crc32();
 
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    try std.testing.expect(crc_standby != crc_vf);
     try std.testing.expect(crc_vf != crc_red);
     try std.testing.expect(crc_red != crc_af);
     try std.testing.expect(crc_af != crc_gal);
@@ -818,7 +892,12 @@ test "camera renderer renders cleanly on both full and compact gray4 E-Paper vie
     };
 
     var cam = cam_app.CameraApp.init();
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
     cam.onEnter();
+    const frame = testGradientFrame();
+    cam.setPreviewFrame(&frame);
     cam.handleAction(.{ .tap_focus = .{ .x_pct = 42, .y_pct = 58 } });
     cam.handleAction(.{ .af_complete = .{ .locked = true, .score = 910, .dac_code = 580 } });
     cam.handleAction(.{ .shutter_press = 42 });
@@ -847,7 +926,12 @@ test "camera renderer renders cleanly on both full and compact gray4 E-Paper vie
 
 test "camera renderer handles narrow canvases and out-of-range EV/AF ROI without panicking" {
     var cam = cam_app.CameraApp.init();
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
     cam.onEnter();
+    const frame = testGradientFrame();
+    cam.setPreviewFrame(&frame);
     cam.notice = .flash_thermal_locked;
 
     const dims = [_]struct { w: u16, h: u16 }{
@@ -884,34 +968,7 @@ test "camera renderer handles narrow canvases and out-of-range EV/AF ROI without
     }
 }
 
-test "camera viewfinder blits non-flat synthesized IMX708 preview with multiple gray shades" {
-    const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(1072, .gray4) * 1408);
-    defer std.testing.allocator.free(buf);
-    var surf = Surface.init(1072, 1408, buf, .gray4);
-    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
-
-    var cam = cam_app.CameraApp.init();
-    cam.onEnter();
-    try std.testing.expect(cam.has_preview);
-    _ = Renderer.draw(&cam, ctx);
-    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
-
-    var seen: [16]bool = @splat(false);
-    var y: u16 = 120;
-    while (y < 1100) : (y += 32) {
-        var x: u16 = 60;
-        while (x < 1000) : (x += 32) {
-            seen[surf.getPixel(x, y).toGray4()] = true;
-        }
-    }
-    var distinct: usize = 0;
-    for (seen) |v| {
-        if (v) distinct += 1;
-    }
-    try std.testing.expect(distinct >= 5);
-}
-
-test "camera renderer distinguishes native synthetic vs sharpened live-sensor buffer and all 4 optical filters" {
+test "camera viewfinder blits live preview buffer with multiple gray shades and all 4 optical filters" {
     const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(480, .gray4) * 800);
     defer std.testing.allocator.free(buf);
     var surf = Surface.init(480, 800, buf, .gray4);
@@ -919,8 +976,10 @@ test "camera renderer distinguishes native synthetic vs sharpened live-sensor bu
 
     var cam = cam_app.CameraApp.init();
     cam.onEnter();
+    const frame = testGradientFrame();
+    cam.setPreviewFrame(&frame);
+    try std.testing.expect(cam.has_preview);
 
-    // All 4 optical filters must produce distinct native-resolution viewfinders via the 256B LUT.
     const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red };
     var crcs: [4]u32 = undefined;
     for (filters, 0..) |flt, i| {
@@ -934,17 +993,18 @@ test "camera renderer distinguishes native synthetic vs sharpened live-sensor bu
         }
     }
 
-    // Live-sensor `.buffer` path renders via sharpened bilinear + same LUT and differs from native `.synthetic`.
-    cam.handleAction(.{ .set_mono_filter = .standard });
-    var live: [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 = undefined;
-    for (0..cam_app.CameraApp.preview_h) |y| {
-        for (0..cam_app.CameraApp.preview_w) |x| {
-            live[y * cam_app.CameraApp.preview_w + x] = if ((x / 16 + y / 16) % 2 == 0) 40 else 210;
+    var seen: [16]bool = @splat(false);
+    var y: u16 = 120;
+    while (y < 520) : (y += 24) {
+        var x: u16 = 40;
+        while (x < 440) : (x += 24) {
+            seen[surf.getPixel(x, y).toGray4()] = true;
         }
     }
-    cam.setPreviewFrame(&live);
-    _ = Renderer.draw(&cam, ctx);
-    const crc_live = surf.crc32();
-    try std.testing.expect(crc_live != crcs[0]);
+    var distinct: usize = 0;
+    for (seen) |v| {
+        if (v) distinct += 1;
+    }
+    try std.testing.expect(distinct >= 5);
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 }

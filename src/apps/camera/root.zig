@@ -27,12 +27,15 @@ pub const SensorState = sensor.SensorState;
 pub const PreviewMode = sensor.PreviewMode;
 pub const CaptureResolution = sensor.CaptureResolution;
 pub const AfState = sensor.AfState;
+pub const AeTelemetry = sensor.AeTelemetry;
 pub const FlashMode = sensor.FlashMode;
 pub const MonoFilter = sensor.MonoFilter;
 pub const ThermalStatus = sensor.ThermalStatus;
 pub const SensorController = sensor.SensorController;
 pub const PhotoEntry = gallery.PhotoEntry;
 pub const StorageStatus = gallery.StorageStatus;
+pub const CaptureRequest = gallery.CaptureRequest;
+pub const CaptureSink = gallery.CaptureSink;
 pub const Gallery = gallery.Gallery;
 
 test {

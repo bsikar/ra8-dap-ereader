@@ -259,9 +259,16 @@ pub fn IspAeAdapter(comptime CamDrv: type) type {
     };
 }
 
+fn testInteractionSinkWrite(_: ?*anyopaque, req: @import("gallery.zig").CaptureRequest) @import("gallery.zig").CaptureError!u32 {
+    return req.resolution.estimatedJpegKb();
+}
+
 test "camera interaction maps tap-to-focus ROI, deck shutter/flash/gallery, pinch zoom, and delete modal" {
     var cam = cam_app.CameraApp.init();
     var zoom = PreviewZoom{};
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testInteractionSinkWrite });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
     cam.onEnter();
 
     // Tap center of viewfinder -> AF ROI ~50%, 50%

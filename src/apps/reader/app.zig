@@ -81,8 +81,9 @@ pub const ReaderApp = struct {
         chapter_xhtml: []const u8,
         spine_index: u16,
     ) epub_mod.EpubError!usize {
-        const pkg = try epub_mod.parseOpf(opf_xml);
-        self.epub_pkg = pkg;
+        self.epub_pkg = .{};
+        try epub_mod.parseOpfInto(opf_xml, &self.epub_pkg.?);
+        const pkg = &self.epub_pkg.?;
         const cfg = epub_mod.ReflowConfig.fromSettings(
             self.ctrl.settings,
             self.ctrl.engine.viewport_w,
@@ -152,8 +153,9 @@ pub const ReaderApp = struct {
         const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return error.InvalidOpf;
 
         const opf_xml = try archive.readEntryByName(archive_bytes, opf_path, scratch_buf);
-        const pkg = try epub_mod.parseOpf(opf_xml);
-        self.epub_pkg = pkg;
+        self.epub_pkg = .{};
+        try epub_mod.parseOpfInto(opf_xml, &self.epub_pkg.?);
+        const pkg = &self.epub_pkg.?;
 
         var cfg = epub_mod.ReflowConfig.fromSettings(
             self.ctrl.settings,
@@ -202,27 +204,26 @@ pub const ReaderApp = struct {
         self.ctrl.engine.current_chapter = @intCast(chosen_spine);
         self.populatePageTextFromXhtml(chosen_xhtml, 0, cfg);
 
-        // Parse NCX table of contents if listed in manifest.
-        var ncx_buf: [64 * 1024]u8 = undefined;
-        for (pkg.manifest[0..pkg.manifest_count]) |*m| {
-            if (!m.is_ncx or m.href().len == 0) continue;
+        // Parse NCX table of contents if listed in manifest (uncapped by manifest cache).
+        if (pkg.ncxHref()) |ncx_href| {
+            var ncx_buf: [64 * 1024]u8 = undefined;
             var ncx_path_buf: [160]u8 = undefined;
-            const ncx_path = zip_mod.resolveOpfHref(opf_path, m.href(), &ncx_path_buf) orelse break;
-            if (archive.readEntryByName(archive_bytes, ncx_path, &ncx_buf)) |ncx_xml| {
-                var nav_pts: [epub_mod.MAX_TOC_POINTS]epub_mod.TocNavPoint = undefined;
-                const n = epub_mod.parseNcx(ncx_xml, &nav_pts) catch 0;
-                const stride: u32 = @max(ch_pages, 4);
-                for (0..n) |i| {
-                    const pt = nav_pts[i];
-                    const ch_idx: u16 = if (pkg.findSpineByHref(pt.src())) |si| @intCast(si) else @intCast(i);
-                    const est_pg: u32 = @min(@as(u32, ch_idx) * stride, total_pages -| 1);
-                    self.ctrl.engine.addTocEntry(pt.label(), ch_idx, est_pg, pt.depth) catch break;
-                    if (ch_idx == chosen_spine) {
-                        self.ctrl.setChapterHeading(pt.label());
+            if (zip_mod.resolveOpfHref(opf_path, ncx_href, &ncx_path_buf)) |ncx_path| {
+                if (archive.readEntryByName(archive_bytes, ncx_path, &ncx_buf)) |ncx_xml| {
+                    var nav_pts: [epub_mod.MAX_TOC_POINTS]epub_mod.TocNavPoint = undefined;
+                    const n = epub_mod.parseNcx(ncx_xml, &nav_pts) catch 0;
+                    const stride: u32 = @max(ch_pages, 4);
+                    for (0..n) |i| {
+                        const pt = nav_pts[i];
+                        const ch_idx: u16 = if (pkg.findSpineByHref(pt.src())) |si| @intCast(si) else @intCast(i);
+                        const est_pg: u32 = @min(@as(u32, ch_idx) * stride, total_pages -| 1);
+                        self.ctrl.engine.addTocEntry(pt.label(), ch_idx, est_pg, pt.depth) catch break;
+                        if (ch_idx == chosen_spine) {
+                            self.ctrl.setChapterHeading(pt.label());
+                        }
                     }
-                }
-            } else |_| {}
-            break;
+                } else |_| {}
+            }
         }
 
         self.ctrl.screen = .reading;
@@ -708,7 +709,7 @@ test "ReaderApp parses >64-manifest-item EPUB and populates real reflowed page t
     const pages = try app.loadEpubChapter(42, opf_buf[0..pos], ncx, xhtml, 0);
     try std.testing.expect(pages >= 1);
     try std.testing.expect(app.epub_pkg != null);
-    try std.testing.expectEqual(@as(usize, 77), app.epub_pkg.?.manifest_count);
+    try std.testing.expectEqual(@as(u32, 77), app.epub_pkg.?.total_manifest_count);
     try std.testing.expect(app.ctrl.page_line_count >= 1);
     try std.testing.expect(app.ctrl.engine.toc_count == 1);
 

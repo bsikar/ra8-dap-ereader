@@ -6,6 +6,7 @@
 //! TOC jumping with return history, progress save/resume, and E-Ink refresh planning.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const settings_mod = @import("settings.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
@@ -293,7 +294,7 @@ pub const ReaderEngine = struct {
             .page_index = @min(page_index, self.total_pages - 1),
             .depth = @min(depth, 3),
         };
-        const n = utf8SafeLen(title_text[0..@min(title_text.len, MAX_TOC_TITLE_LEN)]);
+        const n = canvas4.utf8SafeLen(title_text[0..@min(title_text.len, MAX_TOC_TITLE_LEN)]);
         @memcpy(entry.title_buf[0..n], title_text[0..n]);
         entry.title_len = @intCast(n);
         self.toc[self.toc_count] = entry;
@@ -573,20 +574,6 @@ pub const ReaderEngine = struct {
         }
     }
 };
-
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(slice[end - 1]) catch return end - 1;
-    if ((end - 1) + expected <= slice.len) return slice.len;
-    return end - 1;
-}
 
 test "reader LTR EPUB tap zones, swipe, hardware buttons, and GC16 cadence" {
     var settings = ReaderSettings.defaults();

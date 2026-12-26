@@ -296,7 +296,7 @@ pub const ReaderSettings = struct {
         if (norm.a2_for_scroll) flags |= 1 << 6;
         out[23] = flags;
 
-        const crc = ieeeCrc32(out[0..28]);
+        const crc = std.hash.Crc32.hash(out[0..28]);
         std.mem.writeInt(u32, out[28..32], crc, .little);
         return ENCODED_LEN;
     }
@@ -307,7 +307,7 @@ pub const ReaderSettings = struct {
         const ver = std.mem.readInt(u16, data[4..6], .little);
         if (ver != SETTINGS_VERSION) return error.UnsupportedVersion;
         const expected_crc = std.mem.readInt(u32, data[28..32], .little);
-        if (ieeeCrc32(data[0..28]) != expected_crc) return error.ChecksumMismatch;
+        if (std.hash.Crc32.hash(data[0..28]) != expected_crc) return error.ChecksumMismatch;
 
         const flags = data[23];
         var s = ReaderSettings{
@@ -339,18 +339,6 @@ pub const ReaderSettings = struct {
         return s;
     }
 };
-
-fn ieeeCrc32(bytes: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (bytes) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    return ~crc;
-}
 
 test "settings defaults and clamping bounds" {
     var s = ReaderSettings.defaults();
@@ -464,6 +452,6 @@ test "settings version, enum errors, and frontlight delta clamping" {
     // Invalid enum with recomputed CRC
     _ = try ReaderSettings.defaults().encode(&buf);
     buf[6] = 250;
-    std.mem.writeInt(u32, buf[28..32], ieeeCrc32(buf[0..28]), .little);
+    std.mem.writeInt(u32, buf[28..32], std.hash.Crc32.hash(buf[0..28]), .little);
     try std.testing.expectError(error.InvalidEnumValue, ReaderSettings.decode(&buf));
 }

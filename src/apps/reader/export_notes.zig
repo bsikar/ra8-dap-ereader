@@ -6,6 +6,7 @@
 //! fidelity, and adversarial truncated-input safety. Freestanding Zig.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const ann_mod = @import("annotations.zig");
 
 pub const AnnotationManager = ann_mod.AnnotationManager;
@@ -189,7 +190,7 @@ pub fn importMarkdown(md: []const u8, book_id: u32, mgr: *AnnotationManager) Exp
                 if (std.mem.startsWith(u8, line, "> ")) {
                     const q = line[2..];
                     const n = @min(q.len, pending_quote.len);
-                    const safe = utf8SafeLen(q[0..n]);
+                    const safe = canvas4.utf8SafeLen(q[0..n]);
                     @memcpy(pending_quote[0..safe], q[0..safe]);
                     pending_quote_len = safe;
                     pending_hl_id = null;
@@ -355,7 +356,7 @@ fn unescapeJsonString(raw: []const u8, out: []u8) ExportError![]const u8 {
         }
         i += 1;
     }
-    return out[0..utf8SafeLen(out[0..out_i])];
+    return out[0..canvas4.utf8SafeLen(out[0..out_i])];
 }
 
 fn extractJsonArray(json: []const u8, comptime key: []const u8) ExportError!?[]const u8 {
@@ -476,20 +477,6 @@ fn isOnlyWhitespaceAndCommas(s: []const u8) bool {
         if (c != ' ' and c != '\t' and c != '\r' and c != '\n' and c != ',') return false;
     }
     return true;
-}
-
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(slice[end - 1]) catch return end - 1;
-    if (expected <= slice.len - (end - 1)) return slice.len;
-    return end - 1;
 }
 
 test "export_notes JSON round-trip preserves quotes, newlines, backslashes, and UTF-8" {

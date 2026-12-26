@@ -141,7 +141,7 @@ pub const StorageTextSource = struct {
 
     fn readTextImpl(ctx: *anyopaque, _: u32, text_offset: u32, out: []u8) StorageError!usize {
         const self: *const StorageTextSource = @ptrCast(@alignCast(ctx));
-        const off = self.base_offset + text_offset;
+        const off = std.math.add(u64, self.base_offset, text_offset) catch return 0;
         const cap = self.storage.capacity();
         if (off >= cap) return 0;
         const n: usize = @intCast(@min(@as(u64, out.len), cap - off));
@@ -151,43 +151,20 @@ pub const StorageTextSource = struct {
 
 // --- IEEE 802.3 CRC-32 ---
 
-const crc32_table: [256]u32 = blk: {
-    @setEvalBranchQuota(4000);
-    var table: [256]u32 = undefined;
-    for (0..256) |i| {
-        var c: u32 = @intCast(i);
-        for (0..8) |_| {
-            if ((c & 1) != 0) {
-                c = 0xEDB88320 ^ (c >> 1);
-            } else {
-                c >>= 1;
-            }
-        }
-        table[i] = c;
-    }
-    break :blk table;
-};
-
 pub const Crc32 = struct {
-    state: u32 = 0xFFFF_FFFF,
+    inner: std.hash.Crc32 = std.hash.Crc32.init(),
 
     pub fn update(self: *Crc32, bytes: []const u8) void {
-        var s = self.state;
-        for (bytes) |b| {
-            s = crc32_table[@as(u8, @truncate(s)) ^ b] ^ (s >> 8);
-        }
-        self.state = s;
+        self.inner.update(bytes);
     }
 
     pub fn final(self: Crc32) u32 {
-        return ~self.state;
+        return self.inner.final();
     }
 };
 
 pub fn crc32(bytes: []const u8) u32 {
-    var h = Crc32{};
-    h.update(bytes);
-    return h.final();
+    return std.hash.Crc32.hash(bytes);
 }
 
 // --- Unsigned LEB128 varint codecs ---
@@ -346,7 +323,8 @@ pub const SliceStorage = struct {
     fn writeImpl(ctx: *anyopaque, offset: u64, data: []const u8) StorageError!usize {
         const self: *SliceStorage = @ptrCast(@alignCast(ctx));
         if (self.read_only) return error.ReadOnly;
-        if (offset + data.len > self.buf.len) return error.OutOfBounds;
+        const cap: u64 = self.buf.len;
+        if (offset > cap or data.len > cap - offset) return error.OutOfBounds;
         const off: usize = @intCast(offset);
         if (self.nor_flash_mode) {
             for (data, 0..) |b, i| {
@@ -362,7 +340,8 @@ pub const SliceStorage = struct {
     fn eraseImpl(ctx: *anyopaque, offset: u64, len: u64) StorageError!void {
         const self: *SliceStorage = @ptrCast(@alignCast(ctx));
         if (self.read_only) return error.ReadOnly;
-        if (offset + len > self.buf.len) return error.OutOfBounds;
+        const cap: u64 = self.buf.len;
+        if (offset > cap or len > cap - offset) return error.OutOfBounds;
         const off: usize = @intCast(offset);
         const n: usize = @intCast(len);
         @memset(self.buf[off .. off + n], 0xFF);
@@ -582,4 +561,23 @@ test "inline storage varint u64 boundary round-trip and overflow refusal" {
     try std.testing.expectError(error.BufferTooSmall, encodeVarintU64(128, buf[0..1]));
     const bad_overflow = [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02 };
     try std.testing.expectError(error.Overflow, decodeVarintU64(&bad_overflow));
+}
+
+test "StorageTextSource and SliceStorage reject u64 offset addition overflow safely" {
+    var backing: [64]u8 = @splat(0xAA);
+    var slice_store = SliceStorage.initErased(&backing, 32);
+    const st = slice_store.storage();
+
+    const max_u64 = std.math.maxInt(u64);
+    try std.testing.expectError(error.OutOfBounds, st.write(max_u64 - 1, "ABCD"));
+    try std.testing.expectError(error.OutOfBounds, st.write(max_u64, "A"));
+    try std.testing.expectError(error.OutOfBounds, st.erase(max_u64 - 1, 8));
+    try std.testing.expectError(error.OutOfBounds, st.erase(max_u64, 1));
+
+    const src = StorageTextSource{
+        .storage = st,
+        .base_offset = max_u64 - 2,
+    };
+    var out: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try src.textSource().readText(0, 10, &out));
 }

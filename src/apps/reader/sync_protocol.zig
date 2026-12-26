@@ -6,6 +6,7 @@
 //! strict bounds checks, UTF-8 safe truncation, and SHA-256 verification hook.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const sync_mod = @import("sync.zig");
 const epub_mod = @import("epub_adapter.zig");
 
@@ -235,7 +236,7 @@ pub fn decodeKosyncJson(json: []const u8) ProtocolError!KosyncPayload {
     if (doc.len == 0) return error.MissingField;
     p.document_len = copyJsonUnescapedUtf8(&p.document_buf, doc) catch return error.InvalidJson;
 
-    const pct_raw = extractJsonNumber(trimmed, "percentage") orelse return error.MissingField;
+    const pct_raw = (try extractJsonNumber(trimmed, "percentage")) orelse return error.MissingField;
     p.progress_permille = try parseUnitIntervalPermille(pct_raw);
 
     if (extractJsonString(trimmed, "progress")) |prog| {
@@ -247,7 +248,7 @@ pub fn decodeKosyncJson(json: []const u8) ProtocolError!KosyncPayload {
     if (extractJsonString(trimmed, "device")) |dev| {
         p.device_len = copyJsonUnescapedUtf8(&p.device_buf, dev) catch return error.InvalidJson;
     }
-    if (extractJsonNumber(trimmed, "timestamp")) |ts_raw| {
+    if (try extractJsonNumber(trimmed, "timestamp")) |ts_raw| {
         p.timestamp_s = std.fmt.parseInt(u64, ts_raw, 10) catch return error.InvalidJson;
     }
     return p;
@@ -395,71 +396,213 @@ fn constTimeEq32(a: [32]u8, b: [32]u8) bool {
 }
 
 fn parseUnitIntervalPermille(raw: []const u8) ProtocolError!u16 {
-    if (raw.len == 0 or raw[0] == '-') return error.OutOfRange;
-    if (std.mem.indexOfScalar(u8, raw, '.')) |dot| {
-        const int_part = std.fmt.parseInt(u32, raw[0..dot], 10) catch return error.InvalidJson;
-        if (int_part > 1) return error.OutOfRange;
-        const frac_s = raw[dot + 1 ..];
-        if (frac_s.len == 0) return error.InvalidJson;
-        var frac_pm: u32 = 0;
-        var mult: u32 = 100;
-        for (frac_s) |c| {
+    if (raw.len == 0) return error.InvalidJson;
+    if (raw[0] == '-') return error.OutOfRange;
+
+    const exp_idx = std.mem.indexOfAny(u8, raw, "eE");
+    const mantissa = if (exp_idx) |ei| raw[0..ei] else raw;
+    var exp: i32 = 0;
+    if (exp_idx) |ei| {
+        const exp_str = raw[ei + 1 ..];
+        if (exp_str.len == 0) return error.InvalidJson;
+        var sign: i32 = 1;
+        var pos: usize = 0;
+        if (exp_str[0] == '-') {
+            sign = -1;
+            pos = 1;
+        } else if (exp_str[0] == '+') {
+            pos = 1;
+        }
+        if (pos >= exp_str.len) return error.InvalidJson;
+        var mag: i32 = 0;
+        for (exp_str[pos..]) |c| {
             if (!std.ascii.isDigit(c)) return error.InvalidJson;
-            if (mult > 0) {
-                frac_pm += @as(u32, c - '0') * mult;
-                mult /= 10;
+            if (mag < 10_000) mag = mag * 10 + @as(i32, c - '0');
+        }
+        exp = sign * mag;
+    }
+
+    if (mantissa.len == 0) return error.InvalidJson;
+    var digits: [64]u8 = undefined;
+    var dlen: usize = 0;
+    var seen_dot = false;
+    var int_digits: usize = 0;
+    var frac_digits: usize = 0;
+    var any_nonzero = false;
+    var first_nz_pos: i32 = 0;
+    var digit_idx: i32 = 0;
+
+    for (mantissa) |c| {
+        if (c == '.') {
+            if (seen_dot or int_digits == 0) return error.InvalidJson;
+            seen_dot = true;
+            continue;
+        }
+        if (!std.ascii.isDigit(c)) return error.InvalidJson;
+        if (!seen_dot) {
+            int_digits += 1;
+        } else {
+            frac_digits += 1;
+        }
+        if (c != '0' or any_nonzero) {
+            if (!any_nonzero) {
+                any_nonzero = true;
+                first_nz_pos = digit_idx;
+            }
+            if (dlen < digits.len) {
+                digits[dlen] = c - '0';
+                dlen += 1;
             }
         }
-        const total = int_part * 1000 + frac_pm;
-        if (total > 1000) return error.OutOfRange;
-        return @intCast(total);
+        digit_idx += 1;
     }
-    const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidJson;
-    if (val > 1) return error.OutOfRange;
-    return @intCast(val * 1000);
-}
+    if (int_digits == 0 or (seen_dot and frac_digits == 0)) return error.InvalidJson;
+    if (!any_nonzero) return 0;
 
-fn findJsonValueStart(json: []const u8, comptime key: []const u8) ?usize {
-    const pat = "\"" ++ key ++ "\"";
-    var cur: usize = 0;
-    while (cur < json.len) {
-        const rel = std.mem.indexOf(u8, json[cur..], pat) orelse return null;
-        var pos = cur + rel + pat.len;
-        while (pos < json.len and (json[pos] == ' ' or json[pos] == '\t' or json[pos] == '\r' or json[pos] == '\n')) : (pos += 1) {}
-        if (pos < json.len and json[pos] == ':') {
-            pos += 1;
-            while (pos < json.len and (json[pos] == ' ' or json[pos] == '\t' or json[pos] == '\r' or json[pos] == '\n')) : (pos += 1) {}
-            return pos;
+    // Order of magnitude of leading nonzero digit: value is in [10^mag, 10^(mag+1)).
+    const mag: i32 = (@as(i32, @intCast(int_digits)) - 1 - first_nz_pos) + exp;
+    if (mag > 0) return error.OutOfRange;
+    if (mag == 0) {
+        if (digits[0] != 1) return error.OutOfRange;
+        for (digits[1..dlen]) |d| {
+            if (d != 0) return error.OutOfRange;
         }
-        cur = cur + rel + pat.len;
+        return 1000;
     }
-    return null;
+
+    // mag <= -1: value < 1. Leading nonzero digit sits at decimal place `p = -mag` (1=tenths, 2=hundredths, 3=thousandths).
+    var pm: u32 = 0;
+    for (digits[0..dlen], 0..) |d, idx| {
+        const place: i32 = -mag + @as(i32, @intCast(idx));
+        if (place == 1) {
+            pm += @as(u32, d) * 100;
+        } else if (place == 2) {
+            pm += @as(u32, d) * 10;
+        } else if (place == 3) {
+            pm += @as(u32, d);
+        } else if (place > 3) {
+            break;
+        }
+    }
+    return @intCast(pm);
 }
 
-fn extractJsonString(json: []const u8, comptime key: []const u8) ?[]const u8 {
-    var pos = findJsonValueStart(json, key) orelse return null;
-    if (pos >= json.len or json[pos] != '"') return null;
-    pos += 1;
-    const start = pos;
+fn isJsonSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn skipJsonWs(json: []const u8, start: usize) usize {
+    var pos = start;
+    while (pos < json.len and isJsonSpace(json[pos])) : (pos += 1) {}
+    return pos;
+}
+
+fn skipJsonString(json: []const u8, start: usize) ?usize {
+    if (start >= json.len or json[start] != '"') return null;
+    var pos = start + 1;
     while (pos < json.len) : (pos += 1) {
         if (json[pos] == '\\') {
             if (json.len - pos <= 1) return null;
             pos += 1;
             continue;
         }
-        if (json[pos] == '"') return json[start..pos];
+        if (json[pos] == '"') return pos + 1;
     }
     return null;
 }
 
-fn extractJsonNumber(json: []const u8, comptime key: []const u8) ?[]const u8 {
-    var pos = findJsonValueStart(json, key) orelse return null;
-    const start = pos;
+fn skipJsonValue(json: []const u8, start: usize) ?usize {
+    const pos0 = skipJsonWs(json, start);
+    if (pos0 >= json.len) return null;
+    const ch = json[pos0];
+    if (ch == '"') return skipJsonString(json, pos0);
+    if (ch == '{' or ch == '[') {
+        var depth: usize = 0;
+        var pos = pos0;
+        while (pos < json.len) {
+            const c = json[pos];
+            if (c == '"') {
+                pos = skipJsonString(json, pos) orelse return null;
+                continue;
+            }
+            if (c == '{' or c == '[') {
+                depth += 1;
+            } else if (c == '}' or c == ']') {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) return pos + 1;
+            }
+            pos += 1;
+        }
+        return null;
+    }
+    var pos = pos0;
     while (pos < json.len) : (pos += 1) {
         const c = json[pos];
-        if (!std.ascii.isDigit(c) and c != '.' and c != '-') break;
+        if (c == ',' or c == '}' or c == ']' or isJsonSpace(c)) break;
     }
-    if (pos == start) return null;
+    return if (pos > pos0) pos else null;
+}
+
+fn findJsonValueStart(json: []const u8, comptime key: []const u8) ?usize {
+    var pos = skipJsonWs(json, 0);
+    if (pos >= json.len or json[pos] != '{') return null;
+    pos += 1;
+
+    while (pos < json.len) {
+        pos = skipJsonWs(json, pos);
+        if (pos >= json.len or json[pos] == '}') return null;
+        if (json[pos] != '"') return null;
+        const key_end = skipJsonString(json, pos) orelse return null;
+        const raw_key = json[pos + 1 .. key_end - 1];
+        pos = skipJsonWs(json, key_end);
+        if (pos >= json.len or json[pos] != ':') return null;
+        pos = skipJsonWs(json, pos + 1);
+        if (pos >= json.len) return null;
+
+        if (std.mem.eql(u8, raw_key, key)) return pos;
+
+        pos = skipJsonValue(json, pos) orelse return null;
+        pos = skipJsonWs(json, pos);
+        if (pos < json.len and json[pos] == ',') {
+            pos += 1;
+            continue;
+        }
+        return null;
+    }
+    return null;
+}
+
+fn extractJsonString(json: []const u8, comptime key: []const u8) ?[]const u8 {
+    const pos = findJsonValueStart(json, key) orelse return null;
+    const end = skipJsonString(json, pos) orelse return null;
+    return json[pos + 1 .. end - 1];
+}
+
+fn extractJsonNumber(json: []const u8, comptime key: []const u8) ProtocolError!?[]const u8 {
+    const start = findJsonValueStart(json, key) orelse return null;
+    var pos = start;
+    if (pos < json.len and json[pos] == '-') pos += 1;
+    const int_start = pos;
+    while (pos < json.len and std.ascii.isDigit(json[pos])) : (pos += 1) {}
+    if (pos == int_start) return error.InvalidJson;
+    if (pos < json.len and json[pos] == '.') {
+        pos += 1;
+        const frac_start = pos;
+        while (pos < json.len and std.ascii.isDigit(json[pos])) : (pos += 1) {}
+        if (pos == frac_start) return error.InvalidJson;
+    }
+    if (pos < json.len and (json[pos] == 'e' or json[pos] == 'E')) {
+        pos += 1;
+        if (pos < json.len and (json[pos] == '+' or json[pos] == '-')) pos += 1;
+        const exp_start = pos;
+        while (pos < json.len and std.ascii.isDigit(json[pos])) : (pos += 1) {}
+        if (pos == exp_start) return error.InvalidJson;
+    }
+    if (pos < json.len) {
+        const delim = json[pos];
+        if (!isJsonSpace(delim) and delim != ',' and delim != '}') return error.InvalidJson;
+    }
     return json[start..pos];
 }
 
@@ -505,7 +648,7 @@ fn copyJsonUnescapedUtf8(dst: []u8, src: []const u8) ProtocolError!u8 {
         }
         i += 1;
     }
-    return @intCast(utf8SafeLen(dst[0..out_i]));
+    return @intCast(canvas4.utf8SafeLen(dst[0..out_i]));
 }
 
 fn isXmlTagDelim(c: u8) bool {
@@ -589,28 +732,14 @@ fn copyUnescapedUtf8(dst: []u8, src: []const u8) u8 {
         out_i += 1;
         i += 1;
     }
-    return @intCast(utf8SafeLen(dst[0..out_i]));
+    return @intCast(canvas4.utf8SafeLen(dst[0..out_i]));
 }
 
 fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
     const n = @min(dst.len, src.len);
-    const safe = utf8SafeLen(src[0..n]);
+    const safe = canvas4.utf8SafeLen(src[0..n]);
     @memcpy(dst[0..safe], src[0..safe]);
     return @intCast(safe);
-}
-
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(slice[end - 1]) catch return end - 1;
-    if (expected <= slice.len - (end - 1)) return slice.len;
-    return end - 1;
 }
 
 fn appendLit(out: []u8, pos: usize, lit: []const u8) ProtocolError!usize {
@@ -753,4 +882,30 @@ test "sync_protocol subtraction-safe JSON/XML escape bounds and encode buffer gu
     const snap = sync_mod.ProgressSnapshot.make(1, "doc", 1, 500, 100, "dev");
     var tiny: [12]u8 = undefined;
     try std.testing.expectError(error.BufferTooSmall, encodeKosyncJson(snap, &tiny));
+}
+
+test "KOSync JSON scanner blocks key-shadowing, rejects trailing junk, and parses scientific notation" {
+    // 1. Key-shadowing inside string values and nested objects must not hijack top-level keys.
+    const shadowed =
+        \\{"device":"fake \"percentage\":0.99","meta":{"percentage":0.88,"document":"evil"},"document":"real_doc","percentage":0.25,"timestamp":1700000100}
+    ;
+    const dec = try decodeKosyncJson(shadowed);
+    try std.testing.expectEqualStrings("real_doc", dec.document());
+    try std.testing.expectEqual(@as(u16, 250), dec.progress_permille);
+    try std.testing.expectEqual(@as(u64, 1700000100), dec.timestamp_s);
+
+    // 2. Trailing junk after JSON numbers must fail with InvalidJson.
+    try std.testing.expectError(error.InvalidJson, decodeKosyncJson("{\"document\":\"x\",\"percentage\":0.5junk}"));
+    try std.testing.expectError(error.InvalidJson, decodeKosyncJson("{\"document\":\"x\",\"percentage\":0.5,\"timestamp\":123abc}"));
+
+    // 3. Scientific notation in percentage parses accurately into permille.
+    const sci1 = try decodeKosyncJson("{\"document\":\"x\",\"percentage\":5e-1}");
+    try std.testing.expectEqual(@as(u16, 500), sci1.progress_permille);
+    const sci2 = try decodeKosyncJson("{\"document\":\"x\",\"percentage\":2.5E-1}");
+    try std.testing.expectEqual(@as(u16, 250), sci2.progress_permille);
+    const sci3 = try decodeKosyncJson("{\"document\":\"x\",\"percentage\":1e0}");
+    try std.testing.expectEqual(@as(u16, 1000), sci3.progress_permille);
+    const sci4 = try decodeKosyncJson("{\"document\":\"x\",\"percentage\":1e-3}");
+    try std.testing.expectEqual(@as(u16, 1), sci4.progress_permille);
+    try std.testing.expectError(error.OutOfRange, decodeKosyncJson("{\"document\":\"x\",\"percentage\":1.5e0}"));
 }

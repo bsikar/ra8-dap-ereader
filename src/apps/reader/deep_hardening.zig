@@ -245,15 +245,7 @@ test "stats overflow clamping, WPM ring-gap corruption rejection, and settings d
     forged[26] = 0;
     forged[27] = 3;
     const payload_end = st_len - 4;
-    var crc: u32 = 0xFFFF_FFFF;
-    for (forged[0..payload_end]) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    std.mem.writeInt(u32, forged[payload_end..][0..4], ~crc, .little);
+    std.mem.writeInt(u32, forged[payload_end..][0..4], std.hash.Crc32.hash(forged[0..payload_end]), .little);
     try std.testing.expectError(error.CorruptPayload, stats_mod.ReadingStats.deserialize(forged[0..st_len]));
 
     // Settings bit-flip & truncation matrix.
@@ -318,15 +310,7 @@ test "StateStore and FBK1 atomic corruption recovery and multi-book position pre
     const stats_off: usize = 16 + set_len + ann_len;
     fbk[stats_off] ^= 0xFF;
     const fbk_payload_end = sum.bytes_written - 4;
-    var crc: u32 = 0xFFFF_FFFF;
-    for (fbk[0..fbk_payload_end]) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    std.mem.writeInt(u32, fbk[fbk_payload_end..][0..4], ~crc, .little);
+    std.mem.writeInt(u32, fbk[fbk_payload_end..][0..4], std.hash.Crc32.hash(fbk[0..fbk_payload_end]), .little);
 
     var target = app_mod.ReaderApp.create();
     target.ctrl.settings.font_size_pt = 14;

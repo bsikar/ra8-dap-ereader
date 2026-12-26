@@ -242,7 +242,7 @@ pub const ReadingStats = struct {
             pos += 4;
         }
 
-        const crc = ieeeCrc32(out[0..pos]);
+        const crc = std.hash.Crc32.hash(out[0..pos]);
         std.mem.writeInt(u32, out[pos..][0..4], crc, .little);
         pos += 4;
         return pos;
@@ -256,7 +256,7 @@ pub const ReadingStats = struct {
 
         const payload_end = data.len - 4;
         const expected_crc = std.mem.readInt(u32, data[payload_end..][0..4], .little);
-        if (ieeeCrc32(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
+        if (std.hash.Crc32.hash(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
 
         var st = ReadingStats.init();
         st.daily_goal_minutes = std.math.clamp(std.mem.readInt(u16, data[6..8], .little), 1, 600);
@@ -336,18 +336,6 @@ pub const ReadingStats = struct {
         if (streak > self.longest_streak_days) self.longest_streak_days = streak;
     }
 };
-
-fn ieeeCrc32(bytes: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (bytes) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    return ~crc;
-}
 
 test "reading stats session WPM, ETA, daily goal, and multi-day streak" {
     var st = ReadingStats.init();

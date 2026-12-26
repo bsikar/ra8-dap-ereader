@@ -6,6 +6,7 @@
 //! overlay, OPDS/LAN/KOSync/USB-MSC sync, and reader settings.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const settings_mod = @import("settings.zig");
 const library_mod = @import("library.zig");
 const reader_mod = @import("reader.zig");
@@ -108,7 +109,7 @@ pub const ReaderController = struct {
     }
 
     pub fn setChapterHeading(self: *ReaderController, title: []const u8) void {
-        const n = @min(title.len, self.chapter_heading_buf.len);
+        const n = canvas4.utf8SafeLen(title[0..@min(title.len, self.chapter_heading_buf.len)]);
         @memcpy(self.chapter_heading_buf[0..n], title[0..n]);
         self.chapter_heading_len = @intCast(n);
     }
@@ -589,15 +590,53 @@ pub const ReaderController = struct {
             self.saved_position_count += 1;
         }
 
-        const snap = ProgressSnapshot.make(
-            pos.book_id,
-            "",
-            pos.page_index,
-            pos.progress_permille,
-            pos.timestamp_s,
-            "ereader",
-        );
-        self.sync.kosync.enqueueLocalProgress(snap) catch {};
+        var doc_hash_buf: [sync_mod.MAX_DOC_HASH_LEN]u8 = undefined;
+        if (self.resolveBookDocHash(pos.book_id, &doc_hash_buf)) |doc_hash| {
+            const snap = ProgressSnapshot.make(
+                pos.book_id,
+                doc_hash,
+                pos.page_index,
+                pos.progress_permille,
+                pos.timestamp_s,
+                "ereader",
+            );
+            self.sync.kosync.enqueueLocalProgress(snap) catch {};
+        }
+    }
+
+    fn resolveBookDocHash(self: *const ReaderController, book_id: u32, out: *[sync_mod.MAX_DOC_HASH_LEN]u8) ?[]const u8 {
+        const book = self.shelf.findBook(book_id) orelse return null;
+        var has_explicit = false;
+        for (book.content_hash) |b| {
+            if (b != 0) {
+                has_explicit = true;
+                break;
+            }
+        }
+        var digest16: [16]u8 = undefined;
+        if (has_explicit) {
+            digest16 = book.content_hash;
+        } else {
+            if (book.title().len == 0 and book.path().len == 0) return null;
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update(book.path());
+            hasher.update("\x00");
+            hasher.update(book.title());
+            hasher.update("\x00");
+            hasher.update(book.author());
+            var sz_le: [8]u8 = undefined;
+            std.mem.writeInt(u64, &sz_le, book.file_size_bytes, .little);
+            hasher.update(&sz_le);
+            var full: [32]u8 = undefined;
+            hasher.final(&full);
+            digest16 = full[0..16].*;
+        }
+        const hex = "0123456789abcdef";
+        for (digest16, 0..) |b, i| {
+            out[i * 2] = hex[b >> 4];
+            out[i * 2 + 1] = hex[b & 0x0F];
+        }
+        return out[0..32];
     }
 
     fn applyWinningSnapshot(self: *ReaderController, win: ProgressSnapshot) void {
@@ -796,4 +835,68 @@ test "controller grid tap, TOC tap, pinch zoom, and NPU tick/suspend/resume" {
     ctrl.onResume();
     try std.testing.expectEqual(RefreshHint.gc16_full, ctrl.takePendingRefresh());
     try std.testing.expectEqual(RefreshHint.none, ctrl.takePendingRefresh());
+}
+
+test "controller persistPosition sends real KOSync doc hash and skips unset books" {
+    const sync_proto = @import("sync_protocol.zig");
+    var ctrl = ReaderController.init();
+    ctrl.setClockSec(5000);
+
+    // 1. Explicit 16-byte content_hash encodes as exact 32-hex document hash.
+    const explicit_hash: [16]u8 = .{
+        0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67,
+        0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x20, 0x30, 0x40,
+    };
+    _ = try ctrl.shelf.addBook(.{
+        .id = 201,
+        .title = "Alice",
+        .author = "Carroll",
+        .format = .epub,
+        .total_pages = 50,
+        .content_hash = explicit_hash,
+    });
+    try ctrl.openBookById(201);
+    try std.testing.expect(ctrl.handleButton(.page_next));
+    try std.testing.expectEqual(@as(usize, 1), ctrl.sync.kosync.dirty_count);
+    try std.testing.expectEqualStrings("deadbeef0123456789abcdef10203040", ctrl.sync.kosync.dirty_queue[0].docHash());
+
+    var json_buf: [256]u8 = undefined;
+    const enc = try sync_proto.encodeKosyncJson(ctrl.sync.kosync.dirty_queue[0], &json_buf);
+    const dec = try sync_proto.decodeKosyncJson(enc);
+    try std.testing.expectEqualStrings("deadbeef0123456789abcdef10203040", dec.document());
+
+    // 2. Book with metadata but zero content_hash derives deterministic 32-hex hash (never "").
+    ctrl.sync.kosync.dirty_count = 0;
+    _ = try ctrl.shelf.addBook(.{
+        .id = 202,
+        .title = "Dune",
+        .author = "Frank Herbert",
+        .format = .epub,
+        .total_pages = 100,
+    });
+    try ctrl.openBookById(202);
+    try std.testing.expect(ctrl.handleButton(.page_next));
+    try std.testing.expectEqual(@as(usize, 1), ctrl.sync.kosync.dirty_count);
+    try std.testing.expectEqual(@as(usize, 32), ctrl.sync.kosync.dirty_queue[0].docHash().len);
+
+    // 3. Book with empty metadata and zero content_hash skips KOSync enqueue.
+    ctrl.sync.kosync.dirty_count = 0;
+    _ = try ctrl.shelf.addBook(.{
+        .id = 203,
+        .title = "",
+        .author = "",
+        .path = "",
+        .format = .epub,
+        .total_pages = 10,
+    });
+    try ctrl.openBookById(203);
+    try std.testing.expect(ctrl.handleButton(.page_next));
+    try std.testing.expectEqual(@as(usize, 0), ctrl.sync.kosync.dirty_count);
+
+    // 4. setChapterHeading truncates multi-byte UTF-8 cleanly at codepoint boundary.
+    var long_utf8_buf: [82]u8 = @splat('a');
+    @memcpy(long_utf8_buf[79..82], "\xE2\x80\x94");
+    const long_utf8: []const u8 = &long_utf8_buf;
+    ctrl.setChapterHeading(long_utf8);
+    try std.testing.expectEqual(@as(usize, 79), ctrl.chapterHeading().len);
 }

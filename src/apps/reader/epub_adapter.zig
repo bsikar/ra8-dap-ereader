@@ -8,20 +8,21 @@
 //! with deterministic byte-offset bookmark mapping.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const settings_mod = @import("settings.zig");
+const opf_mod = @import("epub_opf.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 
-pub const MAX_MANIFEST_ITEMS: usize = 256;
-pub const MAX_SPINE_ITEMS: usize = 64;
-pub const MAX_TOC_POINTS: usize = 64;
+pub const MAX_MANIFEST_ITEMS = opf_mod.MAX_MANIFEST_ITEMS;
+pub const MAX_SPINE_ITEMS = opf_mod.MAX_SPINE_ITEMS;
+pub const MAX_TOC_POINTS = opf_mod.MAX_TOC_POINTS;
 pub const MAX_CHAPTER_PAGES: usize = 256;
 pub const MAX_LINE_BYTES: usize = 128;
-pub const MAX_ID_LEN: usize = 48;
-pub const MAX_HREF_LEN: usize = 96;
-pub const MAX_META_LEN: usize = 96;
-pub const MAX_XML_NESTING_DEPTH: usize = 64;
-const MAX_NCX_LOOKAHEAD: usize = 4096;
+pub const MAX_ID_LEN = opf_mod.MAX_ID_LEN;
+pub const MAX_HREF_LEN = opf_mod.MAX_HREF_LEN;
+pub const MAX_META_LEN = opf_mod.MAX_META_LEN;
+pub const MAX_XML_NESTING_DEPTH = opf_mod.MAX_XML_NESTING_DEPTH;
 
 pub const EpubError = error{
     InvalidOpf,
@@ -34,98 +35,22 @@ pub const EpubError = error{
     MalformedTag,
 };
 
-pub const ManifestItem = struct {
-    id_buf: [MAX_ID_LEN]u8 = @splat(0),
-    id_len: u8 = 0,
-    href_buf: [MAX_HREF_LEN]u8 = @splat(0),
-    href_len: u8 = 0,
-    is_xhtml: bool = false,
-    is_ncx: bool = false,
+pub const ManifestItem = opf_mod.ManifestItem;
+pub const SpineEntry = opf_mod.SpineEntry;
+pub const OpfPackage = opf_mod.OpfPackage;
+pub const TocNavPoint = opf_mod.TocNavPoint;
+pub const OpfSummary = opf_mod.OpfSummary;
+pub const ResolvedManifestItem = opf_mod.ResolvedManifestItem;
+pub const parseOpfMetadata = opf_mod.parseOpfMetadata;
+pub const findManifestItemInOpf = opf_mod.findManifestItemInOpf;
+pub const resolveSpineHrefInOpf = opf_mod.resolveSpineHrefInOpf;
+pub const parseOpfInto = opf_mod.parseOpfInto;
+pub const parseOpf = opf_mod.parseOpf;
+pub const parseNcx = opf_mod.parseNcx;
 
-    pub fn id(self: *const ManifestItem) []const u8 {
-        return self.id_buf[0..self.id_len];
-    }
-
-    pub fn href(self: *const ManifestItem) []const u8 {
-        return self.href_buf[0..self.href_len];
-    }
-};
-
-pub const SpineEntry = struct {
-    idref_buf: [MAX_ID_LEN]u8 = @splat(0),
-    idref_len: u8 = 0,
-    href_buf: [MAX_HREF_LEN]u8 = @splat(0),
-    href_len: u8 = 0,
-    manifest_index: ?u16 = null,
-
-    pub fn idref(self: *const SpineEntry) []const u8 {
-        return self.idref_buf[0..self.idref_len];
-    }
-
-    pub fn href(self: *const SpineEntry) []const u8 {
-        return self.href_buf[0..self.href_len];
-    }
-};
-
-pub const OpfPackage = struct {
-    title_buf: [MAX_META_LEN]u8 = @splat(0),
-    title_len: u8 = 0,
-    author_buf: [MAX_META_LEN]u8 = @splat(0),
-    author_len: u8 = 0,
-    lang_buf: [16]u8 = @splat(0),
-    lang_len: u8 = 0,
-    rtl_progression: bool = false,
-    manifest: [MAX_MANIFEST_ITEMS]ManifestItem = @splat(.{}),
-    manifest_count: usize = 0,
-    total_manifest_count: u32 = 0,
-    spine: [MAX_SPINE_ITEMS]SpineEntry = @splat(.{}),
-    spine_count: usize = 0,
-    total_spine_count: u32 = 0,
-    truncated: bool = false,
-
-    pub fn title(self: *const OpfPackage) []const u8 {
-        return self.title_buf[0..self.title_len];
-    }
-
-    pub fn author(self: *const OpfPackage) []const u8 {
-        return self.author_buf[0..self.author_len];
-    }
-
-    pub fn language(self: *const OpfPackage) []const u8 {
-        return self.lang_buf[0..self.lang_len];
-    }
-
-    pub fn findManifestById(self: *const OpfPackage, target_id: []const u8) ?usize {
-        for (0..self.manifest_count) |i| {
-            if (std.mem.eql(u8, self.manifest[i].id(), target_id)) return i;
-        }
-        return null;
-    }
-
-    pub fn findSpineByHref(self: *const OpfPackage, target_href: []const u8) ?usize {
-        const clean = stripFragment(target_href);
-        for (0..self.spine_count) |i| {
-            if (std.mem.eql(u8, self.spine[i].href(), clean)) return i;
-        }
-        return null;
-    }
-};
-
-pub const TocNavPoint = struct {
-    depth: u8 = 0,
-    label_buf: [MAX_META_LEN]u8 = @splat(0),
-    label_len: u8 = 0,
-    src_buf: [MAX_HREF_LEN]u8 = @splat(0),
-    src_len: u8 = 0,
-
-    pub fn label(self: *const TocNavPoint) []const u8 {
-        return self.label_buf[0..self.label_len];
-    }
-
-    pub fn src(self: *const TocNavPoint) []const u8 {
-        return self.src_buf[0..self.src_len];
-    }
-};
+const isSelfClosingTag = opf_mod.isSelfClosingTag;
+const isTagDelimiter = opf_mod.isTagDelimiter;
+const isAsciiSpace = opf_mod.isAsciiSpace;
 
 pub const ReflowConfig = struct {
     viewport_w: u16 = settings_mod.DISPLAY_WIDTH_PX,
@@ -163,6 +88,9 @@ pub const ReflowLine = struct {
     len: u8 = 0,
     start_byte: u32 = 0,
     end_byte: u32 = 0,
+    word_end_byte: u32 = 0,
+    split_root_byte: u32 = 0,
+    split_line_offset: u16 = 0,
     is_paragraph_end: bool = false,
 
     pub fn text(self: *const ReflowLine) []const u8 {
@@ -174,6 +102,9 @@ pub const PageSpan = struct {
     start_byte: u32 = 0,
     end_byte: u32 = 0,
     line_count: u16 = 0,
+    stream_start_byte: u32 = 0,
+    stream_end_byte: u32 = 0,
+    skip_lines: u16 = 0,
 };
 
 pub const ChapterLocation = struct {
@@ -218,229 +149,6 @@ pub const LineSink = struct {
     }
 };
 
-pub const OpfSummary = struct {
-    title_buf: [MAX_META_LEN]u8 = @splat(0),
-    title_len: u8 = 0,
-    author_buf: [MAX_META_LEN]u8 = @splat(0),
-    author_len: u8 = 0,
-    lang_buf: [16]u8 = @splat(0),
-    lang_len: u8 = 0,
-    rtl_progression: bool = false,
-    manifest_count: u32 = 0,
-    spine_count: u32 = 0,
-
-    pub fn title(self: *const OpfSummary) []const u8 {
-        return self.title_buf[0..self.title_len];
-    }
-
-    pub fn author(self: *const OpfSummary) []const u8 {
-        return self.author_buf[0..self.author_len];
-    }
-
-    pub fn language(self: *const OpfSummary) []const u8 {
-        return self.lang_buf[0..self.lang_len];
-    }
-};
-
-/// Lightweight O(1)-RAM OPF metadata scanner with no manifest/spine entry cap.
-pub fn parseOpfMetadata(xml: []const u8) EpubError!OpfSummary {
-    if (std.mem.indexOf(u8, xml, "<package") == null) return error.InvalidOpf;
-    var sum = OpfSummary{};
-
-    if (extractTagDecoded(xml, "dc:title") orelse extractTagDecoded(xml, "title")) |t| {
-        sum.title_len = copyDecoded(&sum.title_buf, t);
-    }
-    if (extractTagDecoded(xml, "dc:creator") orelse extractTagDecoded(xml, "creator")) |a| {
-        sum.author_len = copyDecoded(&sum.author_buf, a);
-    }
-    if (extractTagDecoded(xml, "dc:language") orelse extractTagDecoded(xml, "language")) |l| {
-        sum.lang_len = copyDecoded(&sum.lang_buf, l);
-    }
-
-    if (std.mem.indexOf(u8, xml, "<spine")) |sp_start| {
-        if (std.mem.indexOfScalar(u8, xml[sp_start..], '>')) |sp_end| {
-            const spine_tag = xml[sp_start .. sp_start + sp_end + 1];
-            if (extractAttr(spine_tag, "page-progression-direction")) |dir| {
-                sum.rtl_progression = std.ascii.eqlIgnoreCase(dir, "rtl");
-            }
-        }
-    }
-
-    var cursor: usize = 0;
-    while (cursor < xml.len) {
-        const rel = std.mem.indexOf(u8, xml[cursor..], "<item") orelse break;
-        const start = cursor + rel;
-        if (xml.len - start > 5 and isTagDelimiter(xml[start + 5])) {
-            const end_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse return error.MalformedTag;
-            sum.manifest_count += 1;
-            cursor = start + end_rel + 1;
-        } else if (std.mem.startsWith(u8, xml[start..], "<itemref") and xml.len - start > 8 and isTagDelimiter(xml[start + 8])) {
-            const end_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse return error.MalformedTag;
-            sum.spine_count += 1;
-            cursor = start + end_rel + 1;
-        } else {
-            cursor = start + 5;
-        }
-    }
-
-    if (sum.spine_count == 0) return error.InvalidOpf;
-    return sum;
-}
-
-/// Parses an EPUB `.opf` package document into bounded metadata, manifest, and spine.
-pub fn parseOpf(xml: []const u8) EpubError!OpfPackage {
-    if (std.mem.indexOf(u8, xml, "<package") == null) return error.InvalidOpf;
-    var pkg = OpfPackage{};
-
-    if (extractTagDecoded(xml, "dc:title") orelse extractTagDecoded(xml, "title")) |t| {
-        pkg.title_len = copyDecoded(&pkg.title_buf, t);
-    }
-    if (extractTagDecoded(xml, "dc:creator") orelse extractTagDecoded(xml, "creator")) |a| {
-        pkg.author_len = copyDecoded(&pkg.author_buf, a);
-    }
-    if (extractTagDecoded(xml, "dc:language") orelse extractTagDecoded(xml, "language")) |l| {
-        pkg.lang_len = copyDecoded(&pkg.lang_buf, l);
-    }
-
-    // Parse <manifest> <item .../> tags.
-    var cursor: usize = 0;
-    while (cursor < xml.len) {
-        const rel = std.mem.indexOf(u8, xml[cursor..], "<item") orelse break;
-        const start = cursor + rel;
-        if (xml.len - start > 5 and !isTagDelimiter(xml[start + 5])) {
-            cursor = start + 5;
-            continue;
-        }
-        const end_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse return error.MalformedTag;
-        const tag = xml[start .. start + end_rel + 1];
-        cursor = start + end_rel + 1;
-
-        const id_val = extractAttr(tag, "id") orelse continue;
-        const href_val = extractAttr(tag, "href") orelse continue;
-        if (id_val.len == 0 or href_val.len == 0) continue;
-        if (pkg.findManifestById(id_val) != null) continue;
-        pkg.total_manifest_count += 1;
-        const media = extractAttr(tag, "media-type") orelse "";
-        var item = ManifestItem{
-            .is_xhtml = std.mem.indexOf(u8, media, "xhtml") != null or std.mem.indexOf(u8, media, "html") != null,
-            .is_ncx = std.mem.indexOf(u8, media, "dtbncx") != null,
-        };
-        item.id_len = copyUtf8Trunc(&item.id_buf, id_val);
-        item.href_len = copyUtf8Trunc(&item.href_buf, href_val);
-        if (pkg.manifest_count < MAX_MANIFEST_ITEMS) {
-            pkg.manifest[pkg.manifest_count] = item;
-            pkg.manifest_count += 1;
-        } else {
-            pkg.truncated = true;
-            if (item.is_xhtml or item.is_ncx) {
-                var r: usize = pkg.manifest_count;
-                while (r > 0) {
-                    r -= 1;
-                    if (!pkg.manifest[r].is_xhtml and !pkg.manifest[r].is_ncx) {
-                        pkg.manifest[r] = item;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Check spine page-progression-direction="rtl".
-    if (std.mem.indexOf(u8, xml, "<spine")) |sp_start| {
-        if (std.mem.indexOfScalar(u8, xml[sp_start..], '>')) |sp_end| {
-            const spine_tag = xml[sp_start .. sp_start + sp_end + 1];
-            if (extractAttr(spine_tag, "page-progression-direction")) |dir| {
-                pkg.rtl_progression = std.ascii.eqlIgnoreCase(dir, "rtl");
-            }
-        }
-    }
-
-    // Parse <itemref idref="..."/> entries.
-    cursor = 0;
-    while (cursor < xml.len) {
-        const rel = std.mem.indexOf(u8, xml[cursor..], "<itemref") orelse break;
-        const start = cursor + rel;
-        if (xml.len - start > 8 and !isTagDelimiter(xml[start + 8])) {
-            cursor = start + 8;
-            continue;
-        }
-        const end_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse return error.MalformedTag;
-        const tag = xml[start .. start + end_rel + 1];
-        cursor = start + end_rel + 1;
-
-        const idref = extractAttr(tag, "idref") orelse continue;
-        if (idref.len == 0) continue;
-        pkg.total_spine_count += 1;
-        if (pkg.spine_count >= MAX_SPINE_ITEMS) {
-            pkg.truncated = true;
-            continue;
-        }
-
-        var entry = SpineEntry{};
-        entry.idref_len = copyUtf8Trunc(&entry.idref_buf, idref);
-        if (pkg.findManifestById(idref)) |midx| {
-            entry.manifest_index = @intCast(midx);
-            entry.href_len = copyUtf8Trunc(&entry.href_buf, pkg.manifest[midx].href());
-        }
-        pkg.spine[pkg.spine_count] = entry;
-        pkg.spine_count += 1;
-    }
-
-    if (pkg.spine_count == 0) return error.InvalidOpf;
-    return pkg;
-}
-
-/// Parses an EPUB NCX table of contents (`<navPoint>` tree) into `out_toc`.
-pub fn parseNcx(xml: []const u8, out_toc: []TocNavPoint) EpubError!usize {
-    if (std.mem.indexOf(u8, xml, "<navMap") == null) return error.InvalidNcx;
-    var count: usize = 0;
-    var depth: usize = 0;
-    var cursor: usize = 0;
-
-    while (cursor < xml.len) {
-        const lt = std.mem.indexOfScalar(u8, xml[cursor..], '<') orelse break;
-        const start = cursor + lt;
-        const gt_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse return error.MalformedTag;
-        const tag = xml[start .. start + gt_rel + 1];
-        cursor = start + gt_rel + 1;
-
-        if (std.mem.startsWith(u8, tag, "</navPoint")) {
-            if (depth > 0) depth -= 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, tag, "<navPoint") and (tag.len > 9 and isTagDelimiter(tag[9]))) {
-            if (depth >= MAX_XML_NESTING_DEPTH) return error.MalformedTag;
-            const cur_depth: u8 = @intCast(@min(depth, 3));
-            if (!isSelfClosingTag(tag)) depth += 1;
-            if (count >= out_toc.len) continue;
-
-            // Search ahead within bounded window to prevent O(N^2) DoS on unclosed navPoints.
-            const look_len = @min(xml.len - cursor, MAX_NCX_LOOKAHEAD);
-            const look_win = xml[cursor .. cursor + look_len];
-            const next_open = std.mem.indexOf(u8, look_win, "<navPoint") orelse look_len;
-            const next_close = std.mem.indexOf(u8, look_win, "</navPoint") orelse look_len;
-            const span = look_win[0..@min(next_open, next_close)];
-
-            var pt = TocNavPoint{ .depth = cur_depth };
-            if (extractTagDecoded(span, "text")) |lbl| {
-                pt.label_len = copyDecoded(&pt.label_buf, lbl);
-            }
-            if (std.mem.indexOf(u8, span, "<content")) |c_rel| {
-                if (std.mem.indexOfScalar(u8, span[c_rel..], '>')) |c_end| {
-                    const ctag = span[c_rel .. c_rel + c_end + 1];
-                    if (extractAttr(ctag, "src")) |src_raw| {
-                        pt.src_len = copyUtf8Trunc(&pt.src_buf, stripFragment(src_raw));
-                    }
-                }
-            }
-            out_toc[count] = pt;
-            count += 1;
-        }
-    }
-    return count;
-}
-
-/// Decodes an XML/HTML entity body (between `&` and `;`) into UTF-8 bytes in `out`.
 pub fn decodeEntity(body: []const u8, out: []u8) usize {
     if (body.len == 0 or out.len == 0) return 0;
     if (std.mem.eql(u8, body, "amp")) return writeSlice(out, "&");
@@ -478,21 +186,18 @@ pub fn decodeEntity(body: []const u8, out: []u8) usize {
     return 0;
 }
 
-/// Streams XHTML into word-wrapped lines, emitting each line to `sink` without
-/// allocating heap memory or buffering the whole document.
-pub fn streamReflowXhtml(
-    xhtml: []const u8,
-    cfg: ReflowConfig,
-    sink: LineSink,
-) u32 {
-    const max_cols = cfg.charsPerLine();
+/// Streams XHTML into word-wrapped lines without allocating or buffering full chapters.
+pub fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u32 {
+    const max_cols = @min(cfg.charsPerLine(), MAX_LINE_BYTES);
     var line = ReflowLine{};
     var word_buf: [MAX_LINE_BYTES]u8 = @splat(0);
+    var word_src_start: [MAX_LINE_BYTES]u32 = @splat(0);
+    var word_src_end: [MAX_LINE_BYTES]u32 = @splat(0);
     var word_len: usize = 0;
     var word_start_byte: u32 = 0;
     var emitted: u32 = 0;
-
     var skip_depth: usize = 0;
+
     var i: usize = 0;
     while (i < xhtml.len) {
         const b = xhtml[i];
@@ -510,16 +215,16 @@ pub fn streamReflowXhtml(
             const gt_rel = std.mem.indexOfScalar(u8, xhtml[i..], '>') orelse break;
             const tag = xhtml[i .. i + gt_rel + 1];
             const tag_end: u32 = @intCast(i + gt_rel + 1);
-
             if (isSkippedContainerOpen(tag) and !isSelfClosingTag(tag)) {
                 if (skip_depth < MAX_XML_NESTING_DEPTH) skip_depth += 1;
             } else if (isSkippedContainerClose(tag)) {
                 if (skip_depth > 0) skip_depth -= 1;
             } else if (skip_depth == 0 and isBlockBreakTag(tag)) {
-                flushWord(&line, &word_buf, &word_len, word_start_byte, tag_end, max_cols, sink, &emitted);
+                flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
                 if (line.len > 0) {
                     line.is_paragraph_end = true;
                     line.end_byte = tag_end;
+                    line.word_end_byte = @max(line.word_end_byte, tag_end);
                     sink.emit(&line);
                     emitted += 1;
                     line = .{};
@@ -528,34 +233,28 @@ pub fn streamReflowXhtml(
             i = tag_end;
             continue;
         }
-
         if (skip_depth > 0) {
             i += 1;
             continue;
         }
-
         if (isAsciiSpace(b)) {
-            flushWord(&line, &word_buf, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
+            flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
             i += 1;
             continue;
         }
-        // Ideographic space U+3000 (E3 80 80) breaks CJK words cleanly.
         if (b == 0xE3 and xhtml.len - i > 2 and xhtml[i + 1] == 0x80 and xhtml[i + 2] == 0x80) {
-            flushWord(&line, &word_buf, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
+            flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
             i += 3;
             continue;
         }
-
-        if (word_len == 0) {
-            word_start_byte = @intCast(i);
-        }
+        if (word_len == 0) word_start_byte = @intCast(i);
 
         if (b == '&') {
             if (std.mem.indexOfScalar(u8, xhtml[i .. i + @min(@as(usize, 12), xhtml.len - i)], ';')) |semi_rel| {
                 var dec_buf: [8]u8 = undefined;
                 const dlen = decodeEntity(xhtml[i + 1 .. i + semi_rel], &dec_buf);
                 if (dlen > 0) {
-                    appendWordBytes(&line, &word_buf, &word_len, &word_start_byte, dec_buf[0..dlen], @intCast(i + semi_rel + 1), max_cols, sink, &emitted);
+                    appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, dec_buf[0..dlen], @intCast(i), @intCast(i + semi_rel + 1), max_cols, sink, &emitted);
                     i += semi_rel + 1;
                     continue;
                 }
@@ -564,21 +263,22 @@ pub fn streamReflowXhtml(
 
         const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
         if (seq_len == 1) {
-            appendWordBytes(&line, &word_buf, &word_len, &word_start_byte, xhtml[i .. i + 1], @intCast(i + 1), max_cols, sink, &emitted);
+            appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, xhtml[i .. i + 1], @intCast(i), @intCast(i + 1), max_cols, sink, &emitted);
             i += 1;
         } else if (seq_len > 1 and seq_len <= xhtml.len - i and (std.unicode.utf8Decode(xhtml[i .. i + seq_len]) catch null) != null) {
-            appendWordBytes(&line, &word_buf, &word_len, &word_start_byte, xhtml[i .. i + seq_len], @intCast(i + seq_len), max_cols, sink, &emitted);
+            appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, xhtml[i .. i + seq_len], @intCast(i), @intCast(i + seq_len), max_cols, sink, &emitted);
             i += seq_len;
         } else {
-            appendWordBytes(&line, &word_buf, &word_len, &word_start_byte, "?", @intCast(i + 1), max_cols, sink, &emitted);
+            appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, "?", @intCast(i), @intCast(i + 1), max_cols, sink, &emitted);
             i += 1;
         }
     }
 
-    flushWord(&line, &word_buf, &word_len, word_start_byte, @intCast(xhtml.len), max_cols, sink, &emitted);
+    flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(xhtml.len), max_cols, sink, &emitted);
     if (line.len > 0) {
         line.is_paragraph_end = true;
         line.end_byte = @intCast(xhtml.len);
+        line.word_end_byte = @max(line.word_end_byte, line.end_byte);
         sink.emit(&line);
         emitted += 1;
     }
@@ -595,21 +295,27 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
         fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.index.total_lines += 1;
+            const s_end = @max(line.end_byte, line.word_end_byte);
             if (self.lines_in_cur_page == 0) {
                 if (self.index.page_count >= MAX_CHAPTER_PAGES) {
                     self.index.truncated = true;
                     return;
                 }
+                const s_start = if (line.split_line_offset > 0) line.split_root_byte else line.start_byte;
                 self.index.pages[self.index.page_count] = .{
                     .start_byte = line.start_byte,
                     .end_byte = line.end_byte,
                     .line_count = 1,
+                    .stream_start_byte = s_start,
+                    .stream_end_byte = s_end,
+                    .skip_lines = line.split_line_offset,
                 };
                 self.index.page_count += 1;
                 self.lines_in_cur_page = 1;
             } else {
                 const slot = &self.index.pages[self.index.page_count - 1];
                 slot.end_byte = line.end_byte;
+                slot.stream_end_byte = @max(slot.stream_end_byte, s_end);
                 slot.line_count +|= 1;
                 self.lines_in_cur_page += 1;
             }
@@ -628,7 +334,7 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
 }
 
 /// Renders a single reflowed page (`page_index`) directly into `out_lines` by streaming
-/// only that page's byte span (zero full-chapter line buffering!).
+/// only that page's byte span (zero full-chapter line buffering, zero split-word duplication).
 pub fn extractPageLines(
     xhtml: []const u8,
     page_index_table: *const ChapterPageIndex,
@@ -638,48 +344,70 @@ pub fn extractPageLines(
 ) EpubError!usize {
     if (page_index >= page_index_table.page_count) return error.PageOutOfRange;
     const span = page_index_table.pages[page_index];
-    const start: usize = @min(span.start_byte, xhtml.len);
-    const end: usize = @min(span.end_byte, xhtml.len);
-    if (start >= end) return 0;
+    if (span.start_byte >= span.end_byte) return 0;
+    const s_start: usize = @min(if (span.skip_lines > 0) span.stream_start_byte else span.start_byte, xhtml.len);
+    const s_end: usize = @min(if (span.stream_end_byte >= span.end_byte) span.stream_end_byte else span.end_byte, xhtml.len);
+    if (s_start >= s_end) return 0;
 
+    const max_take: usize = if (span.line_count > 0) @min(out_lines.len, span.line_count) else out_lines.len;
     const Collector = struct {
         out: []ReflowLine,
+        max_take: usize,
+        skip_rem: u16,
         count: usize = 0,
         base_offset: u32,
 
         fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.count >= self.out.len) return;
+            if (self.skip_rem > 0) {
+                self.skip_rem -= 1;
+                return;
+            }
+            if (self.count >= self.max_take) return;
             var copy = line.*;
             copy.start_byte +|= self.base_offset;
             copy.end_byte +|= self.base_offset;
+            copy.word_end_byte +|= self.base_offset;
+            copy.split_root_byte +|= self.base_offset;
             self.out[self.count] = copy;
             self.count += 1;
         }
     };
 
-    var col = Collector{ .out = out_lines, .base_offset = @intCast(start) };
-    _ = streamReflowXhtml(xhtml[start..end], cfg, .{ .ctx = &col, .emit_fn = Collector.onLine });
+    var col = Collector{
+        .out = out_lines,
+        .max_take = max_take,
+        .skip_rem = span.skip_lines,
+        .base_offset = @intCast(s_start),
+    };
+    _ = streamReflowXhtml(xhtml[s_start..s_end], cfg, .{ .ctx = &col, .emit_fn = Collector.onLine });
     return col.count;
 }
 
 fn appendWordBytes(
     line: *ReflowLine,
     word_buf: *[MAX_LINE_BYTES]u8,
+    word_src_start: *[MAX_LINE_BYTES]u32,
+    word_src_end: *[MAX_LINE_BYTES]u32,
     word_len: *usize,
     word_start_byte: *u32,
     bytes: []const u8,
-    cur_end_byte: u32,
+    src_start: u32,
+    src_end: u32,
     max_cols: usize,
     sink: LineSink,
     emitted: *u32,
 ) void {
     if (bytes.len > MAX_LINE_BYTES -| word_len.*) {
-        flushWord(line, word_buf, word_len, word_start_byte.*, cur_end_byte, max_cols, sink, emitted);
-        word_start_byte.* = cur_end_byte -| @as(u32, @intCast(bytes.len));
+        flushWord(line, word_buf, word_src_start, word_src_end, word_len, word_start_byte.*, src_start, max_cols, sink, emitted);
+        word_start_byte.* = src_start;
     }
     const n = @min(bytes.len, MAX_LINE_BYTES -| word_len.*);
-    @memcpy(word_buf[word_len.* .. word_len.* + n], bytes[0..n]);
+    for (0..n) |k| {
+        word_buf[word_len.* + k] = bytes[k];
+        word_src_start[word_len.* + k] = src_start;
+        word_src_end[word_len.* + k] = src_end;
+    }
     word_len.* += n;
 }
 
@@ -698,6 +426,30 @@ fn stripSoftHyphens(src: []const u8, dst: []u8) usize {
             continue;
         }
         dst[out_i] = src[i];
+        out_i += 1;
+        i += 1;
+    }
+    return out_i;
+}
+
+fn stripSoftHyphensWithOffsets(
+    src: []const u8,
+    src_start: []const u32,
+    src_end: []const u32,
+    dst: []u8,
+    dst_start: []u32,
+    dst_end: []u32,
+) usize {
+    var out_i: usize = 0;
+    var i: usize = 0;
+    while (i < src.len and out_i < dst.len) {
+        if (src[i] == 0xC2 and src.len - i > 1 and src[i + 1] == 0xAD) {
+            i += 2;
+            continue;
+        }
+        dst[out_i] = src[i];
+        dst_start[out_i] = src_start[i];
+        dst_end[out_i] = src_end[i];
         out_i += 1;
         i += 1;
     }
@@ -728,6 +480,8 @@ fn findHyphenBreak(word: []const u8, avail: usize) ?HyphenBreak {
 fn flushWord(
     line: *ReflowLine,
     word_buf: *[MAX_LINE_BYTES]u8,
+    word_src_start: *[MAX_LINE_BYTES]u32,
+    word_src_end: *[MAX_LINE_BYTES]u32,
     word_len: *usize,
     word_start_byte: u32,
     word_end_byte: u32,
@@ -736,14 +490,27 @@ fn flushWord(
     emitted: *u32,
 ) void {
     if (word_len.* == 0) return;
+    const orig_len = word_len.*;
     var rem_buf: [MAX_LINE_BYTES]u8 = @splat(0);
-    @memcpy(rem_buf[0..word_len.*], word_buf[0..word_len.*]);
-    var rem: []const u8 = rem_buf[0..word_len.*];
+    var rem_s: [MAX_LINE_BYTES]u32 = @splat(0);
+    var rem_e: [MAX_LINE_BYTES]u32 = @splat(0);
+    @memcpy(rem_buf[0..orig_len], word_buf[0..orig_len]);
+    @memcpy(rem_s[0..orig_len], word_src_start[0..orig_len]);
+    @memcpy(rem_e[0..orig_len], word_src_end[0..orig_len]);
+    var rem: []const u8 = rem_buf[0..orig_len];
+    var rem_start_slice: []const u32 = rem_s[0..orig_len];
+    var rem_end_slice: []const u32 = rem_e[0..orig_len];
     word_len.* = 0;
 
+    var cur_word_start: u32 = word_start_byte;
+    var split_root_byte: u32 = 0;
+    var split_line_offset: u16 = 0;
+
     var clean_buf: [MAX_LINE_BYTES]u8 = @splat(0);
+    var clean_s: [MAX_LINE_BYTES]u32 = @splat(0);
+    var clean_e: [MAX_LINE_BYTES]u32 = @splat(0);
     while (rem.len > 0) {
-        const clean_len = stripSoftHyphens(rem, &clean_buf);
+        const clean_len = stripSoftHyphensWithOffsets(rem, rem_start_slice, rem_end_slice, &clean_buf, &clean_s, &clean_e);
         if (clean_len == 0) break;
 
         const sep: usize = if (line.len > 0) 1 else 0;
@@ -751,7 +518,9 @@ fn flushWord(
 
         if (clean_len <= avail) {
             if (line.len == 0) {
-                line.start_byte = word_start_byte;
+                line.start_byte = cur_word_start;
+                line.split_root_byte = split_root_byte;
+                line.split_line_offset = split_line_offset;
             } else {
                 line.buf[line.len] = ' ';
                 line.len += 1;
@@ -759,11 +528,15 @@ fn flushWord(
             @memcpy(line.buf[line.len .. line.len + clean_len], clean_buf[0..clean_len]);
             line.len += @intCast(clean_len);
             line.end_byte = word_end_byte;
+            line.word_end_byte = word_end_byte;
             break;
         }
 
         if (avail >= 2) {
             if (findHyphenBreak(rem, avail)) |brk| {
+                if (split_line_offset == 0) {
+                    split_root_byte = if (line.len > 0) line.start_byte else cur_word_start;
+                }
                 var part_buf: [MAX_LINE_BYTES]u8 = @splat(0);
                 var plen = stripSoftHyphens(rem[0..brk.prefix_end], &part_buf);
                 if (brk.append_hyphen and plen < part_buf.len) {
@@ -771,7 +544,9 @@ fn flushWord(
                     plen += 1;
                 }
                 if (line.len == 0) {
-                    line.start_byte = word_start_byte;
+                    line.start_byte = cur_word_start;
+                    line.split_root_byte = split_root_byte;
+                    line.split_line_offset = split_line_offset;
                 } else {
                     line.buf[line.len] = ' ';
                     line.len += 1;
@@ -779,11 +554,17 @@ fn flushWord(
                 const copy_n = @min(plen, max_cols -| line.len);
                 @memcpy(line.buf[line.len .. line.len + copy_n], part_buf[0..copy_n]);
                 line.len += @intCast(copy_n);
-                line.end_byte = word_end_byte;
+                const next_start_byte: u32 = if (brk.next_start < rem_start_slice.len) rem_start_slice[brk.next_start] else word_end_byte;
+                line.end_byte = if (brk.append_hyphen) next_start_byte else rem_end_slice[brk.prefix_end - 1];
+                line.word_end_byte = word_end_byte;
                 sink.emit(line);
                 emitted.* += 1;
                 line.* = .{};
+                split_line_offset += 1;
                 rem = rem[brk.next_start..];
+                rem_start_slice = rem_start_slice[brk.next_start..];
+                rem_end_slice = rem_end_slice[brk.next_start..];
+                cur_word_start = next_start_byte;
                 continue;
             }
         }
@@ -795,23 +576,32 @@ fn flushWord(
             continue;
         }
 
-        // Single unbreakable token longer than max_cols: split cleanly on UTF-8 boundary.
-        var cut = utf8SafeLen(clean_buf[0..@min(clean_len, max_cols)]);
+        var cut = canvas4.utf8SafeLen(clean_buf[0..@min(clean_len, max_cols)]);
         if (cut == 0) {
             const seq = std.unicode.utf8ByteSequenceLength(clean_buf[0]) catch 1;
             cut = @min(seq, clean_len);
         }
-        line.start_byte = word_start_byte;
+        if (split_line_offset == 0) split_root_byte = cur_word_start;
+        line.start_byte = cur_word_start;
+        line.split_root_byte = split_root_byte;
+        line.split_line_offset = split_line_offset;
         @memcpy(line.buf[0..cut], clean_buf[0..cut]);
         line.len = @intCast(cut);
-        line.end_byte = word_end_byte;
+        line.end_byte = if (cut < clean_len) clean_e[cut - 1] else word_end_byte;
+        line.word_end_byte = word_end_byte;
         if (cut < clean_len) {
             sink.emit(line);
             emitted.* += 1;
             line.* = .{};
+            split_line_offset += 1;
             const tail_len = clean_len - cut;
             @memcpy(rem_buf[0..tail_len], clean_buf[cut..clean_len]);
+            @memcpy(rem_s[0..tail_len], clean_s[cut..clean_len]);
+            @memcpy(rem_e[0..tail_len], clean_e[cut..clean_len]);
             rem = rem_buf[0..tail_len];
+            rem_start_slice = rem_s[0..tail_len];
+            rem_end_slice = rem_e[0..tail_len];
+            cur_word_start = rem_s[0];
         } else {
             break;
         }
@@ -824,13 +614,6 @@ fn isSkippedContainerOpen(tag: []const u8) bool {
 
 fn isSkippedContainerClose(tag: []const u8) bool {
     return startsWithTag(tag, "</head") or startsWithTag(tag, "</style") or startsWithTag(tag, "</script");
-}
-
-fn isSelfClosingTag(tag: []const u8) bool {
-    if (tag.len < 3 or tag[tag.len - 1] != '>') return false;
-    var j: usize = tag.len - 1;
-    while (j > 0 and isAsciiSpace(tag[j - 1])) : (j -= 1) {}
-    return j > 0 and tag[j - 1] == '/';
 }
 
 fn isBlockBreakTag(tag: []const u8) bool {
@@ -846,111 +629,6 @@ fn startsWithTag(tag: []const u8, comptime prefix: []const u8) bool {
         if (std.ascii.toLower(tag[idx]) != ch) return false;
     }
     return tag.len == prefix.len or isTagDelimiter(tag[prefix.len]);
-}
-
-fn isTagDelimiter(ch: u8) bool {
-    return ch == '>' or ch == '/' or isAsciiSpace(ch);
-}
-
-fn isAsciiSpace(ch: u8) bool {
-    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
-}
-
-fn stripFragment(href: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, href, '#')) |hash| return href[0..hash];
-    return href;
-}
-
-fn extractAttr(tag: []const u8, comptime attr_name: []const u8) ?[]const u8 {
-    const dq = attr_name ++ "=\"";
-    var cur: usize = 0;
-    while (cur < tag.len) {
-        const rel = std.mem.indexOf(u8, tag[cur..], dq) orelse break;
-        const pos = cur + rel;
-        if (pos == 0 or isAsciiSpace(tag[pos - 1])) {
-            const s = pos + dq.len;
-            const e = std.mem.indexOfScalar(u8, tag[s..], '"') orelse return null;
-            return tag[s .. s + e];
-        }
-        cur = pos + 1;
-    }
-    const sq = attr_name ++ "='";
-    cur = 0;
-    while (cur < tag.len) {
-        const rel = std.mem.indexOf(u8, tag[cur..], sq) orelse break;
-        const pos = cur + rel;
-        if (pos == 0 or isAsciiSpace(tag[pos - 1])) {
-            const s = pos + sq.len;
-            const e = std.mem.indexOfScalar(u8, tag[s..], '\'') orelse return null;
-            return tag[s .. s + e];
-        }
-        cur = pos + 1;
-    }
-    return null;
-}
-
-fn extractTagDecoded(xml: []const u8, comptime tag_name: []const u8) ?[]const u8 {
-    const open_prefix = "<" ++ tag_name;
-    const close_tag = "</" ++ tag_name ++ ">";
-    var cursor: usize = 0;
-    while (cursor < xml.len) {
-        const rel = std.mem.indexOf(u8, xml[cursor..], open_prefix) orelse return null;
-        const start = cursor + rel;
-        const after_name = start + open_prefix.len;
-        if (after_name >= xml.len or !isTagDelimiter(xml[after_name])) {
-            cursor = after_name;
-            continue;
-        }
-        const gt_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse return null;
-        const body_start = start + gt_rel + 1;
-        const close_rel = std.mem.indexOf(u8, xml[body_start..], close_tag) orelse return null;
-        return std.mem.trim(u8, xml[body_start .. body_start + close_rel], " \t\r\n");
-    }
-    return null;
-}
-
-fn copyDecoded(dst: []u8, src: []const u8) u8 {
-    var out_i: usize = 0;
-    var i: usize = 0;
-    while (i < src.len and out_i < dst.len) {
-        if (src[i] == '&') {
-            if (std.mem.indexOfScalar(u8, src[i .. i + @min(@as(usize, 12), src.len - i)], ';')) |semi| {
-                const wrote = decodeEntity(src[i + 1 .. i + semi], dst[out_i..]);
-                if (wrote > 0) {
-                    out_i += wrote;
-                    i += semi + 1;
-                    continue;
-                }
-            }
-        }
-        dst[out_i] = src[i];
-        out_i += 1;
-        i += 1;
-    }
-    return @intCast(utf8SafeLen(dst[0..out_i]));
-}
-
-fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
-    const max_n = @min(dst.len, src.len);
-    const safe_n = utf8SafeLen(src[0..max_n]);
-    @memcpy(dst[0..safe_n], src[0..safe_n]);
-    return @intCast(safe_n);
-}
-
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    // Walk back over trailing UTF-8 continuation bytes (10xxxxxx).
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const lead = slice[end - 1];
-    const expected: usize = std.unicode.utf8ByteSequenceLength(lead) catch return end - 1;
-    if (expected <= slice.len - (end - 1)) return slice.len;
-    return end - 1;
 }
 
 fn writeSlice(dst: []u8, s: []const u8) usize {
@@ -1088,6 +766,145 @@ test "epub_adapter subtraction-safe EOF bounds for OPF tags, UTF-8, soft hyphens
     try std.testing.expect(findHyphenBreak("ab\xC2\xADcd", 3) != null);
 
     // utf8SafeLen handles truncated multi-byte sequences cleanly.
-    try std.testing.expectEqual(@as(usize, 2), utf8SafeLen("hi\xE2\x82"));
-    try std.testing.expectEqual(@as(usize, 5), utf8SafeLen("hi\xE2\x82\xAC"));
+    try std.testing.expectEqual(@as(usize, 2), canvas4.utf8SafeLen("hi\xE2\x82"));
+    try std.testing.expectEqual(@as(usize, 5), canvas4.utf8SafeLen("hi\xE2\x82\xAC"));
+}
+
+test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and opens last chapter across bundled corpus" {
+    const zip_mod = @import("zip_reader.zig");
+    const books = [_]struct { path: []const u8, min_spine: usize }{
+        .{ .path = "content/library/Alice's Adventures in Wonderland - Lewis Carroll.epub", .min_spine = 12 },
+        .{ .path = "content/library/Pride and Prejudice - Jane Austen.epub", .min_spine = 65 },
+        .{ .path = "content/library/Anna Karenina - Leo Tolstoy.epub", .min_spine = 250 },
+        .{ .path = "content/library/Les Miserables - Victor Hugo.epub", .min_spine = 420 },
+    };
+
+    const scratch = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(scratch);
+    const pkg = try std.testing.allocator.create(OpfPackage);
+    defer std.testing.allocator.destroy(pkg);
+
+    for (books) |tc| {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(
+            std.testing.io,
+            tc.path,
+            std.testing.allocator,
+            .limited(16 * 1024 * 1024),
+        );
+        defer std.testing.allocator.free(raw);
+
+        const archive = try zip_mod.ZipArchive.parse(raw);
+        var cont_buf: [1024]u8 = undefined;
+        const cont_xml = try archive.readEntryByName(raw, "META-INF/container.xml", &cont_buf);
+        const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return error.TestUnexpectedResult;
+        const opf_xml = try archive.readEntryByName(raw, opf_path, scratch);
+
+        try parseOpfInto(opf_xml, pkg);
+        try std.testing.expect(!pkg.truncated);
+        try std.testing.expectEqual(@as(usize, pkg.total_spine_count), pkg.spine_count);
+        try std.testing.expect(pkg.spine_count >= tc.min_spine);
+
+        // Zero empty hrefs across every spine entry.
+        for (0..pkg.spine_count) |si| {
+            try std.testing.expect(pkg.spine[si].href().len > 0);
+        }
+
+        // O(1)-RAM on-demand resolver agrees with last spine entry.
+        const last_idx = pkg.spine_count - 1;
+        const on_demand = (try resolveSpineHrefInOpf(opf_xml, last_idx)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(pkg.spine[last_idx].href(), on_demand);
+
+        // Open and reflow the very last spine chapter from the ZIP archive.
+        var ch_path_buf: [192]u8 = undefined;
+        const last_ch_path = zip_mod.resolveOpfHref(opf_path, pkg.spine[last_idx].href(), &ch_path_buf) orelse return error.TestUnexpectedResult;
+        const last_xhtml = try archive.readEntryByName(raw, last_ch_path, scratch);
+        try std.testing.expect(last_xhtml.len > 0);
+        const page_idx = indexChapterPages(last_xhtml, @intCast(last_idx), .{});
+        try std.testing.expect(page_idx.total_lines >= 1);
+    }
+
+    // Sweep all 64 bundled EPUBs: 0 truncated spines, 0 dropped items, 0 empty hrefs.
+    var lib_dir = try std.Io.Dir.cwd().openDir(std.testing.io, "content/library", .{ .iterate = true });
+    defer lib_dir.close(std.testing.io);
+    var it = lib_dir.iterate();
+    var swept: usize = 0;
+    while (try it.next(std.testing.io)) |dirent| {
+        if (!std.mem.endsWith(u8, dirent.name, ".epub")) continue;
+        const raw = try lib_dir.readFileAlloc(std.testing.io, dirent.name, std.testing.allocator, .limited(16 * 1024 * 1024));
+        defer std.testing.allocator.free(raw);
+        const archive = try zip_mod.ZipArchive.parse(raw);
+        var cont_buf: [1024]u8 = undefined;
+        const cont_xml = try archive.readEntryByName(raw, "META-INF/container.xml", &cont_buf);
+        const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return error.TestUnexpectedResult;
+        const opf_xml = try archive.readEntryByName(raw, opf_path, scratch);
+        try parseOpfInto(opf_xml, pkg);
+        try std.testing.expect(!pkg.truncated);
+        try std.testing.expectEqual(@as(usize, pkg.total_spine_count), pkg.spine_count);
+        for (0..pkg.spine_count) |si| {
+            try std.testing.expect(pkg.spine[si].href().len > 0);
+        }
+        swept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 64), swept);
+}
+
+test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries never duplicate" {
+    // 1 line per page forces every line wrap onto a fresh page boundary!
+    const cfg = ReflowConfig{
+        .viewport_w = 290,
+        .viewport_h = 80,
+        .margins = .{ .top = 10, .bottom = 10, .left = 10, .right = 10 },
+        .font_size_pt = 12,
+        .line_spacing_pct = 200,
+    };
+    try std.testing.expectEqual(@as(usize, 1), cfg.linesPerPage());
+
+    // Case 1: Explicit ASCII hyphenated word straddling Page 0 -> Page 1.
+    const ascii_xhtml = "<p>alpha beta gamma-delta epsilon</p>";
+    const idx1 = indexChapterPages(ascii_xhtml, 0, cfg);
+    try std.testing.expect(idx1.page_count >= 2);
+    var p0_lines: [4]ReflowLine = undefined;
+    var p1_lines: [4]ReflowLine = undefined;
+    const n0 = try extractPageLines(ascii_xhtml, &idx1, 0, cfg, &p0_lines);
+    const n1 = try extractPageLines(ascii_xhtml, &idx1, 1, cfg, &p1_lines);
+    try std.testing.expectEqual(@as(usize, 1), n0);
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expect(std.mem.endsWith(u8, p0_lines[0].text(), "gamma-"));
+    try std.testing.expect(std.mem.startsWith(u8, p1_lines[0].text(), "delta"));
+    try std.testing.expect(std.mem.indexOf(u8, p0_lines[0].text(), "delta") == null);
+    try std.testing.expect(std.mem.indexOf(u8, p1_lines[0].text(), "gamma") == null);
+
+    // Case 2: Soft-hyphen (&shy;) word straddling Page 0 -> Page 1.
+    const shy_xhtml = "<p>alpha beta gamma&shy;delta epsilon</p>";
+    const idx2 = indexChapterPages(shy_xhtml, 0, cfg);
+    try std.testing.expect(idx2.page_count >= 2);
+    const s0 = try extractPageLines(shy_xhtml, &idx2, 0, cfg, &p0_lines);
+    const s1 = try extractPageLines(shy_xhtml, &idx2, 1, cfg, &p1_lines);
+    try std.testing.expectEqual(@as(usize, 1), s0);
+    try std.testing.expectEqual(@as(usize, 1), s1);
+    try std.testing.expect(std.mem.endsWith(u8, p0_lines[0].text(), "gamma-"));
+    try std.testing.expect(std.mem.startsWith(u8, p1_lines[0].text(), "delta"));
+    try std.testing.expect(std.mem.indexOf(u8, p0_lines[0].text(), "delta") == null);
+    try std.testing.expect(std.mem.indexOf(u8, p1_lines[0].text(), "gamma") == null);
+
+    // Case 3: Unbreakable word longer than max_cols straddling Page 0 -> Page 1.
+    const long_xhtml = "<p>abcdefghijklmnopqrstuvwxyz012345</p>";
+    const idx3 = indexChapterPages(long_xhtml, 0, cfg);
+    try std.testing.expect(idx3.page_count >= 2);
+    const c0 = try extractPageLines(long_xhtml, &idx3, 0, cfg, &p0_lines);
+    const c1 = try extractPageLines(long_xhtml, &idx3, 1, cfg, &p1_lines);
+    try std.testing.expectEqual(@as(usize, 1), c0);
+    try std.testing.expectEqual(@as(usize, 1), c1);
+    var reassembled: [64]u8 = undefined;
+    var rlen: usize = 0;
+    for (0..idx3.page_count) |pi| {
+        var pl: [2]ReflowLine = undefined;
+        const cnt = try extractPageLines(long_xhtml, &idx3, @intCast(pi), cfg, &pl);
+        for (0..cnt) |li| {
+            const t = pl[li].text();
+            @memcpy(reassembled[rlen .. rlen + t.len], t);
+            rlen += t.len;
+        }
+    }
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz012345", reassembled[0..rlen]);
 }

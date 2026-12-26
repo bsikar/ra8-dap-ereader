@@ -146,10 +146,10 @@ pub const ZipArchive = struct {
             };
             if (name_slice.len > MAX_ENTRY_NAME_LEN) {
                 archive.truncated_entries = true;
+                continue;
             }
-            const copy_n = @min(name_slice.len, MAX_ENTRY_NAME_LEN);
-            @memcpy(entry.name_buf[0..copy_n], name_slice[0..copy_n]);
-            entry.name_len = @intCast(copy_n);
+            @memcpy(entry.name_buf[0..name_slice.len], name_slice);
+            entry.name_len = @intCast(name_slice.len);
             archive.entries[archive.entry_count] = entry;
             archive.entry_count += 1;
         }
@@ -648,15 +648,7 @@ fn readU32Le(data: []const u8, off: usize) u32 {
 }
 
 pub fn ieeeCrc32(bytes: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (bytes) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    return ~crc;
+    return std.hash.Crc32.hash(bytes);
 }
 
 test "zip_reader parses and inflates real Project Gutenberg EPUBs from content/library" {
@@ -872,4 +864,72 @@ test "zip_reader BitReader alignToByte underflow guard, readU16Le bounds, and ma
 
     var short_out: [4]u8 = undefined;
     try std.testing.expectError(error.OutputBufferTooSmall, inflateRaw(&fixed_rle, &short_out));
+}
+
+test "zip_reader skips entries with names exceeding MAX_ENTRY_NAME_LEN without inserting truncated prefix" {
+    var long_name_buf: [144]u8 = @splat('a');
+    @memcpy(long_name_buf[140..144], ".txt");
+    const long_name: []const u8 = &long_name_buf;
+    const ok_name = "ok.txt";
+    const ok_body = "hello";
+    const ok_crc = std.hash.Crc32.hash(ok_body);
+
+    var buf: [2048]u8 = @splat(0);
+    var p: usize = 0;
+
+    // LFH 1 (long_name, stored empty)
+    const lfh1_off: u32 = @intCast(p);
+    std.mem.writeInt(u32, buf[p..][0..4], LFH_SIG, .little);
+    std.mem.writeInt(u16, buf[p + 26 ..][0..2], @intCast(long_name.len), .little);
+    @memcpy(buf[p + 30 .. p + 30 + long_name.len], long_name);
+    p += 30 + long_name.len;
+
+    // LFH 2 (ok.txt, stored "hello")
+    const lfh2_off: u32 = @intCast(p);
+    std.mem.writeInt(u32, buf[p..][0..4], LFH_SIG, .little);
+    std.mem.writeInt(u32, buf[p + 14 ..][0..4], ok_crc, .little);
+    std.mem.writeInt(u32, buf[p + 18 ..][0..4], ok_body.len, .little);
+    std.mem.writeInt(u32, buf[p + 22 ..][0..4], ok_body.len, .little);
+    std.mem.writeInt(u16, buf[p + 26 ..][0..2], ok_name.len, .little);
+    @memcpy(buf[p + 30 .. p + 30 + ok_name.len], ok_name);
+    @memcpy(buf[p + 30 + ok_name.len .. p + 30 + ok_name.len + ok_body.len], ok_body);
+    p += 30 + ok_name.len + ok_body.len;
+
+    // Central Directory
+    const cd_off: u32 = @intCast(p);
+    // CDH 1 (long_name)
+    std.mem.writeInt(u32, buf[p..][0..4], CDH_SIG, .little);
+    std.mem.writeInt(u16, buf[p + 28 ..][0..2], @intCast(long_name.len), .little);
+    std.mem.writeInt(u32, buf[p + 42 ..][0..4], lfh1_off, .little);
+    @memcpy(buf[p + 46 .. p + 46 + long_name.len], long_name);
+    p += 46 + long_name.len;
+
+    // CDH 2 (ok.txt)
+    std.mem.writeInt(u32, buf[p..][0..4], CDH_SIG, .little);
+    std.mem.writeInt(u32, buf[p + 16 ..][0..4], ok_crc, .little);
+    std.mem.writeInt(u32, buf[p + 20 ..][0..4], ok_body.len, .little);
+    std.mem.writeInt(u32, buf[p + 24 ..][0..4], ok_body.len, .little);
+    std.mem.writeInt(u16, buf[p + 28 ..][0..2], ok_name.len, .little);
+    std.mem.writeInt(u32, buf[p + 42 ..][0..4], lfh2_off, .little);
+    @memcpy(buf[p + 46 .. p + 46 + ok_name.len], ok_name);
+    p += 46 + ok_name.len;
+    const cd_size: u32 = @as(u32, @intCast(p)) - cd_off;
+
+    // EOCD
+    std.mem.writeInt(u32, buf[p..][0..4], EOCD_SIG, .little);
+    std.mem.writeInt(u16, buf[p + 8 ..][0..2], 2, .little);
+    std.mem.writeInt(u16, buf[p + 10 ..][0..2], 2, .little);
+    std.mem.writeInt(u32, buf[p + 12 ..][0..4], cd_size, .little);
+    std.mem.writeInt(u32, buf[p + 16 ..][0..4], cd_off, .little);
+    p += 22;
+
+    const archive = try ZipArchive.parse(buf[0..p]);
+    try std.testing.expect(archive.truncated_entries);
+    try std.testing.expectEqual(@as(u32, 2), archive.total_file_count);
+    try std.testing.expectEqual(@as(usize, 1), archive.entry_count);
+    try std.testing.expect(archive.findEntry(long_name[0..MAX_ENTRY_NAME_LEN]) == null);
+    var out: [32]u8 = undefined;
+    try std.testing.expectError(error.EntryNotFound, archive.readEntryByName(buf[0..p], long_name[0..MAX_ENTRY_NAME_LEN], &out));
+    const got = try archive.readEntryByName(buf[0..p], ok_name, &out);
+    try std.testing.expectEqualStrings(ok_body, got);
 }

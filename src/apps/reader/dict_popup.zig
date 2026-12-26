@@ -8,6 +8,7 @@
 //! popup layout with `fw_os.Canvas` rendering.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const os = @import("fw_os");
 
 pub const MAX_WORD_LEN: usize = 48;
@@ -204,7 +205,7 @@ pub const DictPopup = struct {
             self.queryWord();
 
         const max_hdr_chars: usize = (r.w -| 28) / 12;
-        const hdr_end = utf8SafeLen(hdr[0..@min(hdr.len, max_hdr_chars)]);
+        const hdr_end = canvas4.utf8SafeLen(hdr[0..@min(hdr.len, max_hdr_chars)]);
         canvas.drawText(r.x + 14, r.y + 16, hdr[0..hdr_end], fg, 2);
 
         const body = if (self.entry.found) self.entry.definition() else "NO DEFINITION FOUND";
@@ -215,7 +216,7 @@ pub const DictPopup = struct {
             while (off < body.len and body[off] == ' ') : (off += 1) {}
             if (off >= body.len) break;
             const raw_end = @min(off + max_body_chars, body.len);
-            var end = off + utf8SafeLen(body[off..raw_end]);
+            var end = off + canvas4.utf8SafeLen(body[off..raw_end]);
             if (end < body.len and body[end] != ' ') {
                 if (std.mem.lastIndexOfScalar(u8, body[off..end], ' ')) |sp| {
                     if (sp > 0) end = off + sp;
@@ -336,22 +337,8 @@ fn computePopupRect(anchor_x: u16, anchor_y: u16, vp_w: u16, vp_h: u16) os.Rect 
     return os.Rect.init(x, y, pw, ph);
 }
 
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(slice[end - 1]) catch return end - 1;
-    if ((end - 1) + expected <= slice.len) return slice.len;
-    return end - 1;
-}
-
 fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

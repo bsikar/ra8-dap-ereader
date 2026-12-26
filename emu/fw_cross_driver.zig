@@ -10,7 +10,7 @@ const ra8 = @import("ra8");
 const fw_drv_sensors = @import("fw_drv_sensors");
 const fw_drv_audio = @import("fw_drv_audio");
 
-const board = @import("board.zig");
+const board = @import("parts");
 const e2e = @import("e2e_boot.zig");
 const mcp_main = @import("mcp_main.zig");
 const pins = board.pins;
@@ -20,7 +20,7 @@ const SensRiicAdapter = struct {
 
     fn write(ctx: *anyopaque, addr: u7, data: []const u8) fw_drv_sensors.bus.BusError!void {
         const self: *SensRiicAdapter = @ptrCast(@alignCast(ctx));
-        const dev = self.brd.wire.controller.devices.find(addr) orelse return error.Nack;
+        const dev = board.findI2cDevice(self.brd, addr) orelse return error.Nack;
         if (!dev.acks()) return error.Nack;
         for (data) |b| dev.write(b);
         dev.stop();
@@ -28,7 +28,7 @@ const SensRiicAdapter = struct {
 
     fn read(ctx: *anyopaque, addr: u7, out: []u8) fw_drv_sensors.bus.BusError!void {
         const self: *SensRiicAdapter = @ptrCast(@alignCast(ctx));
-        const dev = self.brd.wire.controller.devices.find(addr) orelse return error.Nack;
+        const dev = board.findI2cDevice(self.brd, addr) orelse return error.Nack;
         if (!dev.acks()) return error.Nack;
         const n = dev.read(out);
         dev.stop();
@@ -37,7 +37,7 @@ const SensRiicAdapter = struct {
 
     fn writeRead(ctx: *anyopaque, addr: u7, tx: []const u8, rx: []u8) fw_drv_sensors.bus.BusError!void {
         const self: *SensRiicAdapter = @ptrCast(@alignCast(ctx));
-        const dev = self.brd.wire.controller.devices.find(addr) orelse return error.Nack;
+        const dev = board.findI2cDevice(self.brd, addr) orelse return error.Nack;
         if (!dev.acks()) return error.Nack;
         for (tx) |b| dev.write(b);
         const n = dev.read(rx);
@@ -85,7 +85,7 @@ const AudioRiicAdapter = struct {
 
     fn write(ptr: *anyopaque, addr: u7, data: []const u8) fw_drv_audio.bus.I2cError!void {
         const self: *AudioRiicAdapter = @ptrCast(@alignCast(ptr));
-        const dev = self.brd.wire.controller.devices.find(addr) orelse return error.Nack;
+        const dev = board.findI2cDevice(self.brd, addr) orelse return error.Nack;
         if (!dev.acks()) return error.Nack;
         for (data) |b| dev.write(b);
         dev.stop();
@@ -93,7 +93,7 @@ const AudioRiicAdapter = struct {
 
     fn read(ptr: *anyopaque, addr: u7, out: []u8) fw_drv_audio.bus.I2cError!void {
         const self: *AudioRiicAdapter = @ptrCast(@alignCast(ptr));
-        const dev = self.brd.wire.controller.devices.find(addr) orelse return error.Nack;
+        const dev = board.findI2cDevice(self.brd, addr) orelse return error.Nack;
         if (!dev.acks()) return error.Nack;
         const n = dev.read(out);
         dev.stop();
@@ -102,7 +102,7 @@ const AudioRiicAdapter = struct {
 
     fn writeRead(ptr: *anyopaque, addr: u7, tx: []const u8, rx: []u8) fw_drv_audio.bus.I2cError!void {
         const self: *AudioRiicAdapter = @ptrCast(@alignCast(ptr));
-        const dev = self.brd.wire.controller.devices.find(addr) orelse return error.Nack;
+        const dev = board.findI2cDevice(self.brd, addr) orelse return error.Nack;
         if (!dev.acks()) return error.Nack;
         for (tx) |b| dev.write(b);
         const n = dev.read(rx);

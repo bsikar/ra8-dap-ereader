@@ -5,7 +5,7 @@
 const std = @import("std");
 const ra8 = @import("ra8");
 
-const board = @import("board.zig");
+const board = @import("parts");
 const e2e = @import("e2e_boot.zig");
 const mcp_main = @import("mcp_main.zig");
 const ics = board.ics;
@@ -17,7 +17,7 @@ fn riicWriteRead(
     tx: []const u8,
     rx: []u8,
 ) !void {
-    const dev = brd.wire.controller.devices.find(addr) orelse return error.DeviceNotFound;
+    const dev = board.findI2cDevice(brd, addr) orelse return error.DeviceNotFound;
     if (!dev.acks()) return error.Nack;
     for (tx) |b| dev.write(b);
     if (rx.len > 0) {

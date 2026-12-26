@@ -1,26 +1,24 @@
-# `bsikar/ra8-dap-ereader` Custom Emulator Parts (`emu/`)
+# `bsikar/ra8-dap-ereader` Emulator Harness & MCP Server (`emu/`)
 
-Custom virtual board plugin (`ereader`, aliases `ereader-rev1`, `ra8-dap-ereader`)
-for `bsikar/ra8-emulator` built against `ra8.board.CustomPart` and
-`ra8.board.BoardRegistry`.
+Host test harnesses, dual-core E2E suites, and the MCP server entrypoint
+(`ra8-dap-ereader-mcp`) that consume the top-level hardware virtual parts
+in [`parts/`](../parts/README.md) (`ereader`, aliases `ereader-rev1`,
+`ra8-dap-ereader`).
 
 ## Architecture
 
-- `emu/board.zig`: Custom `ereader` board (`base_mcu = "ra8p1"`), wiring the
-  Rev 1.1 GPIO pinmap, 15 MCU-visible I2C virtual ICs on RIIC, `FSC-BT1058` on
-  `SCI5`, `1072x1448` 16-gray Carta 1300 EPD panel, dual `TPS61165` frontlight,
-  `TT21100` multi-touch, `OPT4001` ALS, `LIS2DTW12` accelerometer, `DRV5032`
-  Hall cover (`COVER_INT_N`), `XU316` UAC2 bridge, `PCA9306` camera isolator,
-  `ESP32-C6` Wi-Fi bridge, `LTC2954` pushbutton controller, virtual microSD,
-  structured telemetry, safety-fault reporting, and live `control` knobs.
-- `emu/epd_panel.zig`: Packed 4-bit grayscale `1072x1448` (`ED060KHE`) virtual
-  EPD framebuffer, waveform refresh counters, dirty-rect tracking, HV readiness
-  enforcement, and frontlight brightness/CCT state.
-- `emu/ics/`: Standalone virtual IC models (`tps651851`, `tps61165`, `pca9306`,
-  `es9039q2m`, `tlv320adc5120`, `bq25798`, `max17261`, `tps25751s`, `tmp1075`,
-  `fsc_bt1058`, `amp_relay`, `camera` [`OV5640` + Rev 1.1 `IMX708`/`DW9807`/
-  `TPS61052`], `tt21100`, `opt4001`, `lis2dtw12`, `xu316`, `esp32_c6`,
-  `ltc2954`, `sdcard`).
+- [`parts/`](../parts/README.md): Top-level virtual PCB and hardware IC models
+  (`parts/board.zig`, `parts/board_controls.zig`, `parts/manifest.toml`,
+  `parts/root.zig`, `parts/epd_ed060khe.zig`, `parts/epd_spi_bridge.zig`,
+  `parts/sdcard.zig`, `parts/esp32_c6.zig`, `parts/fsc_bt1058.zig`,
+  `parts/es9039q2m.zig`, `parts/tlv320adc5120.zig`, `parts/amp_relay.zig`,
+  `parts/xu316.zig`, `parts/camera.zig`, `parts/pca9306.zig`,
+  `parts/tps651851.zig`, `parts/tps61165.zig`, `parts/tt21100.zig`,
+  `parts/max17261.zig`, `parts/tps25751s.zig`, `parts/bq25798.zig`,
+  `parts/tmp1075.zig`, `parts/opt4001.zig`, `parts/lis2dtw12.zig`,
+  `parts/ltc2954.zig`, `parts/i2c_bus.zig`) wired onto real MCU buses
+  (`RIIC0/1/2`, `SDHI1`, `SCI0`, `SCI5`, `SPI1`, `GPT10`, `CEU`, `SSIE1`,
+  `ADC_B`, `GPIO/IRQ`).
 - `emu/driver_parity.zig` & `emu/fw_cross_driver.zig`: Live `ra8p1`
   RIIC/GPIO parity suites proving `OPT4001`, `LIS2DTW12`, `DRV5032` Hall cover,
   and `XU316` work byte-identically with `fw_drv_sensors` and `fw_drv_audio`.

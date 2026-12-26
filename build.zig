@@ -42,14 +42,19 @@ pub fn build(b: *std.Build) void {
     });
 
     // Standalone tests (always available without external checkouts).
+    const parts_ics_mod = b.addModule("parts_ics", .{
+        .root_source_file = b.path("parts/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = parts_ics_mod })).step);
+
     const standalone_roots = [_][]const u8{
         "src/board/root.zig",
         "src/apps/dap/root.zig",
         "src/apps/camera/root.zig",
         "src/apps/settings/root.zig",
         "src/apps/launcher/root.zig",
-        "emu/ics/root.zig",
-        "emu/epd_panel.zig",
     };
     for (standalone_roots) |root_path| {
         const mod = b.createModule(.{
@@ -343,24 +348,38 @@ pub fn build(b: *std.Build) void {
         });
         if (ra8_dep) |dep| {
             const ra8_mod = dep.module("ra8");
+            const parts_mod = b.addModule("parts", .{
+                .root_source_file = b.path("parts/board.zig"),
+                .target = target,
+                .optimize = emu_optimize,
+                .imports = &.{.{ .name = "ra8", .module = ra8_mod }},
+            });
             const emu_root_mod = b.createModule(.{
                 .root_source_file = b.path("emu/root.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "ra8", .module = ra8_mod }},
+                .imports = &.{
+                    .{ .name = "ra8", .module = ra8_mod },
+                    .{ .name = "parts", .module = parts_mod },
+                },
             });
             const mcp_mod = b.createModule(.{
                 .root_source_file = b.path("emu/mcp_main.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "ra8", .module = ra8_mod }},
+                .imports = &.{
+                    .{ .name = "ra8", .module = ra8_mod },
+                    .{ .name = "parts", .module = parts_mod },
+                },
             });
 
             const test_emu = b.step("test-emu", "Run custom ereader emulator board integration tests");
+            const run_parts_tests = b.addRunArtifact(b.addTest(.{ .root_module = parts_mod }));
             const run_emu_tests = b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod }));
             run_emu_tests.step.dependOn(fs_step);
             const run_mcp_tests = b.addRunArtifact(b.addTest(.{ .root_module = mcp_mod }));
             run_mcp_tests.step.dependOn(fs_step);
+            test_emu.dependOn(&run_parts_tests.step);
             test_emu.dependOn(&run_emu_tests.step);
             test_emu.dependOn(&run_mcp_tests.step);
 
@@ -378,6 +397,12 @@ pub fn build(b: *std.Build) void {
             run_mcp_http.addArg("--mcp-http");
             mcp_http_step.dependOn(&run_mcp_http.step);
         }
+    } else {
+        _ = b.addModule("parts", .{
+            .root_source_file = b.path("parts/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
     }
 
     const fmt_check = b.addFmt(.{
@@ -385,6 +410,7 @@ pub fn build(b: *std.Build) void {
             b.path("build.zig"),
             b.path("build.zig.zon"),
             b.path("src"),
+            b.path("parts"),
             b.path("emu"),
             b.path("tests"),
         },

@@ -14,7 +14,7 @@
 const std = @import("std");
 const ra8 = @import("ra8");
 
-const board = @import("board.zig");
+const board = @import("parts");
 const e2e = @import("e2e_boot.zig");
 const mcp_main = @import("mcp_main.zig");
 const rewind = @import("rewind_e2e.zig");
@@ -30,7 +30,7 @@ fn hasFault(brd: *ra8.board.board.Board, code: []const u8) bool {
 }
 
 fn riicWriteRead(brd: *ra8.board.board.Board, addr: u7, tx: []const u8, rx: []u8) !void {
-    const dev = brd.wire.controller.devices.find(addr) orelse return error.DeviceNotFound;
+    const dev = board.findI2cDevice(brd, addr) orelse return error.DeviceNotFound;
     if (!dev.acks()) return error.Nack;
     for (tx) |b| dev.write(b);
     if (rx.len > 0) {
@@ -212,7 +212,7 @@ test "fault soak 4: BQ25798 I2C_PD_LOCAL brownout warning and XU316 live host-mu
     var out: [128]u8 = undefined;
 
     // BQ25798 (0x6B) must NOT be directly mounted on host RIIC; reachable only via TPS25751S 0x20 proxy.
-    try std.testing.expect(brd.wire.controller.devices.find(ics.bq25798.address) == null);
+    try std.testing.expect(board.findI2cDevice(brd, ics.bq25798.address) == null);
     var part: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try st.pd_a.proxyReadReg(ics.bq25798.address, ics.bq25798.reg.part_info, &part));
     try std.testing.expectEqual(ics.bq25798.default_part_info, part[0]);

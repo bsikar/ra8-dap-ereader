@@ -10,7 +10,7 @@
 const std = @import("std");
 const ra8 = @import("ra8");
 
-pub const board = @import("board.zig");
+pub const board = @import("parts");
 pub const epd_panel = board.epd_panel;
 pub const ics = board.ics;
 pub const scenarios = @import("scenarios.zig");
@@ -47,6 +47,10 @@ fn flagTakesValue(arg: []const u8) bool {
         "--elf",
         "--board",
         "--part",
+        "--parts-dir",
+        "--sd-image",
+        "--sd-new",
+        "--cam-image",
         "--config",
         "--log-level",
         "--origin",
@@ -55,6 +59,51 @@ fn flagTakesValue(arg: []const u8) bool {
         if (std.mem.eql(u8, arg, flag)) return true;
     }
     return false;
+}
+
+pub const CliAssets = struct {
+    parts_dir: ?[]const u8 = null,
+    sd_image: ?[]const u8 = null,
+    sd_writable: bool = false,
+    sd_new: ?[]const u8 = null,
+    cam_image: ?[]const u8 = null,
+};
+
+pub fn parseCliAssets(argv: []const []const u8) CliAssets {
+    var out: CliAssets = .{};
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--sd-writable")) {
+            out.sd_writable = true;
+            continue;
+        }
+        if (i + 1 < argv.len) {
+            if (std.mem.eql(u8, arg, "--parts-dir")) {
+                out.parts_dir = argv[i + 1];
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--sd-image")) {
+                out.sd_image = argv[i + 1];
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--sd-new")) {
+                out.sd_new = argv[i + 1];
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--cam-image")) {
+                out.cam_image = argv[i + 1];
+                i += 1;
+                continue;
+            }
+        }
+        if (flagTakesValue(arg)) i += 1;
+    }
+    return out;
 }
 
 pub fn detectTransportMode(argv: []const []const u8) TransportMode {
@@ -115,6 +164,7 @@ pub fn dispatchWithRegistry(
     registry: *const ra8.board.BoardRegistry,
 ) !u8 {
     const mode = detectTransportMode(argv);
+    const assets = parseCliAssets(argv);
     switch (mode) {
         .mcp_http => {
             if (@hasDecl(ra8, "serve") and @hasDecl(ra8.serve, "serveWithRegistry")) {
@@ -129,7 +179,7 @@ pub fn dispatchWithRegistry(
             if (@hasDecl(ra8, "mcp") and @hasDecl(ra8.mcp, "runWithRegistry")) {
                 return invokeRegistryRunner(ra8.mcp.runWithRegistry, allocator, io, env, argv, registry);
             }
-            try runRegistryProbe(allocator, io, registry, "mcp-http");
+            try runRegistryProbe(allocator, io, registry, "mcp-http", assets.parts_dir);
             return 0;
         },
         .stdio => {
@@ -139,10 +189,16 @@ pub fn dispatchWithRegistry(
             if (@hasDecl(ra8, "mcp") and @hasDecl(ra8.mcp, "cli") and @hasDecl(ra8.mcp.cli, "runWithRegistry")) {
                 return invokeRegistryRunner(ra8.mcp.cli.runWithRegistry, allocator, io, env, argv, registry);
             }
-            return mcp_server.runStdio(allocator, io, registry);
+            return mcp_server.runStdioWithOptions(allocator, io, registry, .{
+                .parts_dir = assets.parts_dir,
+                .sd_image = assets.sd_image,
+                .sd_writable = assets.sd_writable,
+                .sd_new = assets.sd_new,
+                .cam_image = assets.cam_image,
+            });
         },
         .probe => {
-            try runRegistryProbe(allocator, io, registry, "probe");
+            try runRegistryProbe(allocator, io, registry, "probe", assets.parts_dir);
             return 0;
         },
         .help => {
@@ -150,10 +206,16 @@ pub fn dispatchWithRegistry(
             var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
             try stdout_writer.interface.writeAll(
                 "usage: ra8-dap-ereader-mcp [--probe | --info | --mcp-http | --help]\n" ++
-                    "  (default)    Run MCP 2025-06-18 JSON-RPC 2.0 server over stdio\n" ++
-                    "  --probe      Print registered ereader board JSON metadata and exit\n" ++
-                    "  --mcp-http   Forward to streamable HTTP transport (when supported)\n" ++
-                    "  --help, -h   Show this help text and exit\n",
+                    "       [--parts-dir DIR] [--sd-image PATH [--sd-writable]] [--sd-new fat32[:LABEL]]\n" ++
+                    "       [--cam-image PATH]\n" ++
+                    "  (default)        Run MCP 2025-06-18 JSON-RPC 2.0 server over stdio\n" ++
+                    "  --probe          Print registered ereader board + parts/ manifest JSON metadata\n" ++
+                    "  --parts-dir DIR  Load declarative parts/manifest.toml (or parts.toml) metadata\n" ++
+                    "  --sd-image PATH  Mount host FAT32 microSD image on SDHI1 (--sd-writable to persist)\n" ++
+                    "  --sd-new SPEC    Create formatted FAT32 image (e.g. fat32:EREADER)\n" ++
+                    "  --cam-image PATH Load host PGM grayscale frame into virtual IMX708 CEU sensor\n" ++
+                    "  --mcp-http       Forward to streamable HTTP transport (when supported)\n" ++
+                    "  --help, -h       Show this help text and exit\n",
             );
             try stdout_writer.interface.flush();
             return 0;
@@ -166,11 +228,36 @@ pub fn formatProbeJson(
     registry: *const ra8.board.BoardRegistry,
     mode_label: []const u8,
 ) ![]u8 {
+    return formatProbeJsonWithPartsDir(allocator, null, registry, mode_label, null);
+}
+
+pub fn formatProbeJsonWithPartsDir(
+    allocator: std.mem.Allocator,
+    io: ?std.Io,
+    registry: *const ra8.board.BoardRegistry,
+    mode_label: []const u8,
+    parts_dir: ?[]const u8,
+) ![]u8 {
     const part = registry.find(board_part_name) orelse return error.UnknownPart;
+    var loaded_parts: ?ra8.rpc.parts_dir.Loaded = null;
+    defer if (loaded_parts) |*lp| lp.deinit(allocator);
+    if (parts_dir) |dir| {
+        if (io) |host_io| {
+            loaded_parts = try ra8.rpc.parts_dir.load(allocator, host_io, dir);
+        }
+    }
+
     const ProbePanel = struct {
         width: u32,
         height: u32,
         gray_levels: u32,
+    };
+    const ProbeManifest = struct {
+        dir: []const u8,
+        board_name: []const u8,
+        base_mcu: []const u8,
+        parts_count: usize,
+        sd_writable: bool,
     };
     const ProbePayload = struct {
         mode: []const u8,
@@ -178,6 +265,7 @@ pub fn formatProbeJson(
         part: []const u8,
         base_mcu: []const u8,
         panel: ?ProbePanel,
+        parts_manifest: ?ProbeManifest,
     };
     const payload: ProbePayload = .{
         .mode = mode_label,
@@ -188,6 +276,13 @@ pub fn formatProbeJson(
             .width = pd.width,
             .height = pd.height,
             .gray_levels = pd.gray_levels,
+        } else null,
+        .parts_manifest = if (loaded_parts) |*lp| .{
+            .dir = parts_dir.?,
+            .board_name = lp.manifest.board_name,
+            .base_mcu = lp.manifest.base_mcu,
+            .parts_count = lp.manifest.partItems().len,
+            .sd_writable = lp.manifest.sd_writable,
         } else null,
     };
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -202,8 +297,9 @@ fn runRegistryProbe(
     io: std.Io,
     registry: *const ra8.board.BoardRegistry,
     mode_label: []const u8,
+    parts_dir: ?[]const u8,
 ) !void {
-    const line = try formatProbeJson(allocator, registry, mode_label);
+    const line = try formatProbeJsonWithPartsDir(allocator, io, registry, mode_label, parts_dir);
     defer allocator.free(line);
     var stdout_buf: [1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
@@ -334,6 +430,37 @@ test "invokeRegistryRunner bridges both 4-arg void and 5-arg u8 runners and prop
         error.RunnerBoom,
         invokeRegistryRunner(Runners.run4Fail, std.testing.allocator, std.testing.io, &empty_env, &.{"bin"}, &reg),
     );
+}
+
+test "parseCliAssets and formatProbeJsonWithPartsDir validate parts/manifest.toml" {
+    const assets = parseCliAssets(&.{
+        "ra8-dap-ereader-mcp",
+        "--probe",
+        "--parts-dir",
+        "parts",
+        "--sd-image",
+        "sd.img",
+        "--sd-writable",
+        "--sd-new",
+        "fat32:BOOKS",
+        "--cam-image",
+        "scene.pgm",
+    });
+    try std.testing.expectEqualStrings("parts", assets.parts_dir.?);
+    try std.testing.expectEqualStrings("sd.img", assets.sd_image.?);
+    try std.testing.expect(assets.sd_writable);
+    try std.testing.expectEqualStrings("fat32:BOOKS", assets.sd_new.?);
+    try std.testing.expectEqualStrings("scene.pgm", assets.cam_image.?);
+
+    const reg = try buildRegistry();
+    const json_line = try formatProbeJsonWithPartsDir(std.testing.allocator, std.testing.io, &reg, "probe", "parts");
+    defer std.testing.allocator.free(json_line);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_line, .{});
+    defer parsed.deinit();
+    const pm = (parsed.value.object.get("parts_manifest") orelse return error.TestUnexpectedResult).object;
+    try std.testing.expectEqualStrings("ra8-dap-ereader", (pm.get("board_name") orelse return error.TestUnexpectedResult).string);
+    try std.testing.expectEqualStrings("ra8p1", (pm.get("base_mcu") orelse return error.TestUnexpectedResult).string);
+    try std.testing.expect((pm.get("parts_count") orelse return error.TestUnexpectedResult).integer >= 20);
 }
 
 test {

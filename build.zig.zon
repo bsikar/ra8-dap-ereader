@@ -7,13 +7,13 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .ra8_firmware = .{
-            .url = "https://github.com/bsikar/ra8-firmware/archive/refs/tags/v0.1.1.tar.gz",
-            .hash = "ra8_firmware-0.1.1-HagwjQQblQlSx8dh03nG0N_3o5lGUCXHuKbY1gt6W6GN",
+            .url = "https://github.com/bsikar/ra8-firmware/archive/ee6aa26b3105227b2f2c2ece8a56349c3ef0bf42.tar.gz",
+            .hash = "ra8_firmware-0.1.1-Hagwjeo8UgkLV3IRuPEckc0l8_-qLgkWMe8iPrS7daj7",
             .lazy = true,
         },
         .ra8_emulator = .{
-            .url = "https://github.com/bsikar/ra8-emulator/archive/refs/tags/v0.1.0.tar.gz",
-            .hash = "ra8_emulator-0.1.0-6kUoUxUPgQEOeSv4uIvbVhcBThg5mND2qS16Iz2oJU0G",
+            .url = "https://github.com/bsikar/ra8-emulator/archive/4f4e10df6bfb801c5ffefae005fe4d6ef39aba52.tar.gz",
+            .hash = "ra8_emulator-0.1.0-6kUoUyRbdgGqGDUonAmYSNBkA4h1iLYj9zYgLJo3svWz",
             .lazy = true,
         },
         .fw_rpc = .{
@@ -26,6 +26,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "parts",
         "emu",
         "LICENSE",
         "README.md",

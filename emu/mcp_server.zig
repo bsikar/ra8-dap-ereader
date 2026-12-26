@@ -9,7 +9,7 @@
 const std = @import("std");
 const ra8 = @import("ra8");
 
-const board = @import("board.zig");
+const board = @import("parts");
 const e2e_boot = @import("e2e_boot.zig");
 const epd_panel = board.epd_panel;
 const pins = board.pins;
@@ -18,24 +18,54 @@ const ipc_base: u32 = 0x2218_0000;
 const mirror_base: u32 = ipc_base + 0x80;
 const max_line_bytes: usize = 4 * 1024 * 1024;
 const max_elf_bytes: usize = 32 * 1024 * 1024;
+const max_sd_image_bytes: usize = 256 * 1024 * 1024;
+const max_cam_image_bytes: usize = 8 * 1024 * 1024;
+
+pub const RunOptions = struct {
+    parts_dir: ?[]const u8 = null,
+    sd_image: ?[]const u8 = null,
+    sd_writable: bool = false,
+    sd_new: ?[]const u8 = null,
+    cam_image: ?[]const u8 = null,
+};
 
 pub const LiveSession = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     registry: *const ra8.board.BoardRegistry,
+    options: RunOptions = .{},
     opened: ?ra8.session.harness.Harness = null,
     cpu1: ra8.session.cpu1.bringup.Cpu1 = .{},
     cpu1_loaded: bool = false,
     cpu0_started: bool = false,
     cpu0_elf_path: ?[]u8 = null,
     cpu1_elf_path: ?[]u8 = null,
+    sd_backing_path: ?[]u8 = null,
+    sd_writable: bool = false,
     total_rounds: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, registry: *const ra8.board.BoardRegistry) LiveSession {
-        return .{ .allocator = allocator, .io = io, .registry = registry };
+        return initWithOptions(allocator, io, registry, .{});
+    }
+
+    pub fn initWithOptions(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        registry: *const ra8.board.BoardRegistry,
+        options: RunOptions,
+    ) LiveSession {
+        return .{ .allocator = allocator, .io = io, .registry = registry, .options = options };
+    }
+
+    pub fn syncSdToHost(self: *LiveSession) void {
+        if (!self.sd_writable) return;
+        const path = self.sd_backing_path orelse return;
+        const op = &(self.opened orelse return);
+        ra8.host.disk_file.replace(self.io, std.Io.Dir.cwd(), path, &op.board().host_card) catch {};
     }
 
     pub fn reset(self: *LiveSession) void {
+        self.syncSdToHost();
         if (self.cpu1_loaded) {
             self.cpu1.close(self.allocator);
             self.cpu1 = .{};
@@ -53,8 +83,86 @@ pub const LiveSession = struct {
             self.allocator.free(p);
             self.cpu1_elf_path = null;
         }
+        if (self.sd_backing_path) |p| {
+            self.allocator.free(p);
+            self.sd_backing_path = null;
+        }
+        self.sd_writable = false;
         self.cpu0_started = false;
         self.total_rounds = 0;
+    }
+
+    pub fn attachSdCard(
+        self: *LiveSession,
+        image_path: ?[]const u8,
+        size_mb_in: u32,
+        format_fat32: bool,
+        label: []const u8,
+        writable: bool,
+    ) !void {
+        self.syncSdToHost();
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+        brd.host_card.release();
+
+        if (image_path != null and !format_fat32) {
+            const bytes = try ra8.host.disk_file.read(self.allocator, self.io, image_path.?, max_sd_image_bytes);
+            defer self.allocator.free(bytes);
+            try brd.host_card.loadBytes(bytes);
+        } else if (format_fat32) {
+            const mb = @max(size_mb_in, 64);
+            if (!brd.host_card.img.resize(mb * 2048)) return error.InvalidSdSize;
+            _ = try ra8.components.sd_card.format.apply(&brd.host_card.img, .fat32, label);
+            if (image_path) |p| {
+                if (writable) try ra8.host.disk_file.replace(self.io, std.Io.Dir.cwd(), p, &brd.host_card);
+            }
+        } else {
+            const mb = @max(size_mb_in, 32);
+            if (!brd.host_card.img.resize(mb * 2048)) return error.InvalidSdSize;
+        }
+
+        if (self.sd_backing_path) |old| self.allocator.free(old);
+        self.sd_backing_path = if (image_path) |p| try self.allocator.dupe(u8, p) else null;
+        self.sd_writable = writable and (self.sd_backing_path != null);
+        st.sd.setCardPresent(true);
+        st.sd.setBackingInfo(image_path orelse "", self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
+        st.sd.setMountedOnSdhi(true);
+        st.syncSdhiPresence();
+        st.syncInputsToGpio(&brd.pins);
+    }
+
+    pub fn ejectSdCard(self: *LiveSession, sync_to_disk: bool) !void {
+        if (sync_to_disk) self.syncSdToHost();
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+        if (self.sd_backing_path) |old| {
+            self.allocator.free(old);
+            self.sd_backing_path = null;
+        }
+        self.sd_writable = false;
+        st.sd.setCardPresent(false);
+        st.sd.setBackingInfo("", false, 0);
+        st.sd.setMountedOnSdhi(false);
+        st.syncSdhiPresence();
+        st.syncInputsToGpio(&brd.pins);
+    }
+
+    fn applyStartupAssets(self: *LiveSession) !void {
+        if (self.options.sd_new) |spec| {
+            const label = if (std.mem.indexOfScalar(u8, spec, ':')) |c| spec[c + 1 ..] else "EREADER";
+            try self.attachSdCard(self.options.sd_image, 64, true, label, self.options.sd_writable);
+        } else if (self.options.sd_image) |img_path| {
+            try self.attachSdCard(img_path, 64, false, "EREADER", self.options.sd_writable);
+        }
+        if (self.options.cam_image) |pgm_path| {
+            const op = &(self.opened orelse return);
+            const st = board.EreaderState.fromBoard(op.board()) orelse return;
+            const pgm = try ra8.host.disk_file.read(self.allocator, self.io, pgm_path, max_cam_image_bytes);
+            defer self.allocator.free(pgm);
+            try st.imx708.loadHostPgm(pgm);
+        }
     }
 
     pub fn deinit(self: *LiveSession) void {
@@ -124,6 +232,7 @@ pub const LiveSession = struct {
             self.cpu1_elf_path = try self.allocator.dupe(u8, p1);
         }
         self.cpu0_elf_path = try self.allocator.dupe(u8, cpu0_path);
+        try self.applyStartupAssets();
 
         return .{
             .cpu0_entry = elf0.entry_thumb,
@@ -297,12 +406,18 @@ pub const LiveSession = struct {
         try w.print(
             "\"touch\":{{\"report_pending\":{}}}," ++
                 "\"pmic\":{{\"seq_fault_count\":{d}}}," ++
+                "\"sd\":{{\"present\":{},\"mounted_sdhi\":{},\"writable\":{},\"capacity_blocks\":{d},\"held_blocks\":{d}}}," ++
                 "\"faults\":{{\"custom_mounted\":{},\"has_critical\":{},\"has_any\":{}}}," ++
                 "\"audio_ipc\":{{\"magic\":\"0x{x:0>8}\",\"snap_seq\":{d},\"playing\":{d},\"active_faults\":{d}," ++
                 "\"underrun_count\":{d},\"frames_rendered\":{d},\"rpc_peer_ready\":{d},\"watchdog_faulted\":{d}}}}}",
             .{
                 st.touch.report_pending,
                 st.pmic.seq_fault_count,
+                st.sd.card_present,
+                st.sd.mounted_on_sdhi,
+                self.sd_writable,
+                brd.host_card.capacity(),
+                brd.host_card.held(),
                 frep.custom_mounted,
                 frep.hasCritical(),
                 frep.hasAny(),
@@ -404,6 +519,9 @@ const tools_list_json =
     "{\"name\":\"ereader_peripheral_state\",\"description\":\"Inspect live ED060KHE EPD, TT21100 touch, TPS651851 PMIC, board faults, IPC mailbox, and AudioDaemon state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
     "{\"name\":\"ereader_capture_epd\",\"description\":\"Capture live 1072x1448 8-bit grayscale PNG of the ED060KHE visible framebuffer to disk and/or base64 image block.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"output_path\":{\"type\":\"string\"},\"include_base64\":{\"type\":\"boolean\"}}}}," ++
     "{\"name\":\"ereader_touch_tap\",\"description\":\"Inject a real TT21100 touch down/up tap at (x, y) and run CPU0/CPU1 through touch handling and EPD refresh.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"pressure\":{\"type\":\"integer\"},\"run_rounds\":{\"type\":\"integer\"}},\"required\":[\"x\",\"y\"]}}," ++
+    "{\"name\":\"ereader_sd_attach\",\"description\":\"Attach a host FAT32 microSD image or create a fresh formatted FAT32 card on SDHI1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"image_path\":{\"type\":\"string\"},\"size_mb\":{\"type\":\"integer\"},\"format_fat32\":{\"type\":\"boolean\"},\"label\":{\"type\":\"string\"},\"writable\":{\"type\":\"boolean\"}}}}," ++
+    "{\"name\":\"ereader_sd_eject\",\"description\":\"Eject the microSD card from SDHI1, optionally flushing writable changes atomically to disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sync_to_disk\":{\"type\":\"boolean\"}}}}," ++
+    "{\"name\":\"ereader_control\",\"description\":\"Invoke a custom ereader parts/board control knob (e.g. pd.contract, thermal.temp_mc, wifi.telemetry, bt.link, button.press).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}}," ++
     "{\"name\":\"ereader_reset\",\"description\":\"Tear down and reset the active ereader emulator session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" ++
     "]}";
 
@@ -664,6 +782,61 @@ fn handleToolCall(
         return formatToolTextResult(gpa, id, out.written(), false);
     }
 
+    if (std.mem.eql(u8, name, "ereader_sd_attach")) {
+        const img_path = getOptString(args, "image_path");
+        const size_raw = getOptInt(args, "size_mb") orelse 64;
+        if (size_raw < 1 or size_raw > 512) return formatJsonRpcError(gpa, id, -32602, "size_mb must be 1..512");
+        const fmt32 = getOptBool(args, "format_fat32") orelse (img_path == null);
+        const label = getOptString(args, "label") orelse "EREADER";
+        const writable = getOptBool(args, "writable") orelse false;
+        sess.attachSdCard(img_path, @intCast(size_raw), fmt32, label, writable) catch |err| {
+            var eb: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&eb, "sd_attach failed: {s}", .{@errorName(err)}) catch "sd_attach failed";
+            return formatToolTextResult(gpa, id, msg, true);
+        };
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try out.writer.writeAll("{\"attached\":true,\"state\":");
+        try sess.formatTelemetryJson(&out.writer);
+        try out.writer.writeByte('}');
+        return formatToolTextResult(gpa, id, out.written(), false);
+    }
+
+    if (std.mem.eql(u8, name, "ereader_sd_eject")) {
+        const sync = getOptBool(args, "sync_to_disk") orelse true;
+        sess.ejectSdCard(sync) catch |err| {
+            var eb: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&eb, "sd_eject failed: {s}", .{@errorName(err)}) catch "sd_eject failed";
+            return formatToolTextResult(gpa, id, msg, true);
+        };
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try out.writer.writeAll("{\"ejected\":true,\"state\":");
+        try sess.formatTelemetryJson(&out.writer);
+        try out.writer.writeByte('}');
+        return formatToolTextResult(gpa, id, out.written(), false);
+    }
+
+    if (std.mem.eql(u8, name, "ereader_control")) {
+        const cmd = getOptString(args, "cmd") orelse
+            return formatJsonRpcError(gpa, id, -32602, "missing required string param: cmd");
+        const arg = getOptString(args, "arg") orelse "";
+        const op = &(sess.opened orelse return formatToolTextResult(gpa, id, "no active session; call ereader_load_firmware first", true));
+        const mounted = if (op.board().custom_part) |*p| p else return formatToolTextResult(gpa, id, "missing custom part", true);
+        var ctl_buf: [256]u8 = undefined;
+        const reply = mounted.control(cmd, arg, &ctl_buf) catch |err| {
+            var eb: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&eb, "control failed: {s}", .{@errorName(err)}) catch "control failed";
+            return formatToolTextResult(gpa, id, msg, true);
+        };
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try out.writer.writeAll("{\"ok\":true,\"reply\":");
+        try std.json.Stringify.value(reply, .{}, &out.writer);
+        try out.writer.writeByte('}');
+        return formatToolTextResult(gpa, id, out.written(), false);
+    }
+
     var eb: [128]u8 = undefined;
     const msg = std.fmt.bufPrint(&eb, "Unknown tool: {s}", .{name}) catch "Unknown tool";
     return formatJsonRpcError(gpa, id, -32602, msg);
@@ -747,7 +920,16 @@ pub fn handleLine(sess: *LiveSession, line: []const u8) !?[]u8 {
 }
 
 pub fn runStdio(gpa: std.mem.Allocator, io: std.Io, registry: *const ra8.board.BoardRegistry) !u8 {
-    var sess = LiveSession.init(gpa, io, registry);
+    return runStdioWithOptions(gpa, io, registry, .{});
+}
+
+pub fn runStdioWithOptions(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    registry: *const ra8.board.BoardRegistry,
+    options: RunOptions,
+) !u8 {
+    var sess = LiveSession.initWithOptions(gpa, io, registry, options);
     defer sess.deinit();
 
     var rbuf: [8192]u8 = undefined;
@@ -816,11 +998,14 @@ test "mcp_server handles initialize, tools/list, error recovery, and gray4 PNG e
     // 2. notification returns null
     try std.testing.expect((try handleLine(&sess, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) == null);
 
-    // 3. tools/list returns all 8 ereader tools
+    // 3. tools/list returns all 11 ereader tools (including SD attach/eject + control)
     const r_list = (try handleLine(&sess, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")).?;
     defer gpa.free(r_list);
     try std.testing.expect(std.mem.indexOf(u8, r_list, "ereader_capture_epd") != null);
     try std.testing.expect(std.mem.indexOf(u8, r_list, "ereader_touch_tap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_list, "ereader_sd_attach") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_list, "ereader_sd_eject") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_list, "ereader_control") != null);
 
     // 4. malformed JSON & unknown tool return clean JSON-RPC errors without crashing
     const r_bad = (try handleLine(&sess, "{not valid json")).?;
@@ -844,4 +1029,49 @@ test "mcp_server handles initialize, tools/list, error recovery, and gray4 PNG e
     try std.testing.expect(std.mem.indexOf(u8, png, "IHDR") != null);
     try std.testing.expect(std.mem.indexOf(u8, png, "IDAT") != null);
     try std.testing.expect(std.mem.indexOf(u8, png, "IEND") != null);
+}
+
+test "mcp_server supports ereader_sd_attach (FAT32 format), ereader_sd_eject, and ereader_control" {
+    const gpa = std.testing.allocator;
+    var reg = ra8.board.BoardRegistry.init();
+    try board.register(&reg);
+    var sess = LiveSession.init(gpa, std.testing.io, &reg);
+    defer sess.deinit();
+
+    // Open minimal ARM session via LiveSession so SDHI1 + custom part are mounted.
+    const elf = @import("scenarios.zig").buildMinimalArmElf();
+    sess.opened = try ra8.session.openWithRegistry(
+        gpa,
+        std.testing.io,
+        .{ .elf_bytes = &elf, .history_frames = 0 },
+        &reg,
+        board.part_name,
+    );
+
+    // 1. Format and attach a fresh 64 MiB FAT32 card via MCP JSON-RPC.
+    const r_att = (try handleLine(
+        &sess,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"ereader_sd_attach\",\"arguments\":{\"size_mb\":64,\"format_fat32\":true,\"label\":\"EREADER\"}}}",
+    )).?;
+    defer gpa.free(r_att);
+    try std.testing.expect(std.mem.indexOf(u8, r_att, "\\\"attached\\\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_att, "\\\"mounted_sdhi\\\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_att, "\"isError\":false") != null);
+
+    // 2. Invoke a live parts/board control knob over MCP JSON-RPC.
+    const r_ctl = (try handleLine(
+        &sess,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"ereader_control\",\"arguments\":{\"cmd\":\"wifi.telemetry\",\"arg\":\"-55,-95,40,866\"}}}",
+    )).?;
+    defer gpa.free(r_ctl);
+    try std.testing.expect(std.mem.indexOf(u8, r_ctl, "\"isError\":false") != null);
+
+    // 3. Eject the SD card over MCP JSON-RPC.
+    const r_ej = (try handleLine(
+        &sess,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"ereader_sd_eject\",\"arguments\":{\"sync_to_disk\":false}}}",
+    )).?;
+    defer gpa.free(r_ej);
+    try std.testing.expect(std.mem.indexOf(u8, r_ej, "\\\"ejected\\\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_ej, "\\\"mounted_sdhi\\\":false") != null);
 }

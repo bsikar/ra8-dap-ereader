@@ -4,13 +4,13 @@ Copyright (c) 2026 Brighton Sikarskie
 
 Cross-layer hardware parity checker for `bsikar/ra8-dap-ereader`:
 - Verifies all I2C 7-bit device addresses across `src/board/i2c.zig`,
-  `emu/ics/*.zig`, and `docs/*.svg`
+  `parts/*.zig`, and `docs/*.svg`
 - Verifies `PCA9306` isolator rules and `BQ25798` (`0x6B`) isolation behind
-  `TPS25751S` (`0x20`) 4CC proxy across `src/board/`, `emu/`, and `docs/`
+  `TPS25751S` (`0x20`) 4CC proxy across `src/board/`, `parts/`, and `docs/`
 - Verifies `VBTBKR` slot partitioning (`BootControlBlock` words `0..5` vs
   `BackupSramStore` words `8..23`, plus optional `--fw-root` check)
 - Verifies 100% GPIO/IRQ `(port, pin)` parity between `src/board/pinmux.zig`,
-  `emu/board.zig`, and `docs/`
+  `parts/board.zig`, and `docs/`
 """
 
 from __future__ import annotations
@@ -129,7 +129,7 @@ def _check_i2c_parity(root: Path, report: ParityReport) -> dict[str, int]:
         return {}
     board_addrs = _parse_board_i2c_addrs(i2c_text)
 
-    emu_ics_dir = root / "emu" / "ics"
+    parts_dir = root / "parts"
     emu_cache: dict[str, dict[str, int]] = {}
     for board_key, emu_file, emu_const in I2C_PARITY_MAP:
         report.i2c_checked += 1
@@ -141,11 +141,11 @@ def _check_i2c_parity(root: Path, report: ParityReport) -> dict[str, int]:
             )
             continue
         if emu_file not in emu_cache:
-            fpath = emu_ics_dir / emu_file
+            fpath = parts_dir / emu_file
             if not fpath.is_file():
                 emu_cache[emu_file] = {}
             else:
-                txt = _read_ascii_or_error(fpath, "i2c", f"emu/ics/{emu_file}", report)
+                txt = _read_ascii_or_error(fpath, "i2c", f"parts/{emu_file}", report)
                 emu_cache[emu_file] = (
                     {m.group(1): int(m.group(2), 16) for m in EMU_ADDR_RE.finditer(txt)}
                     if txt is not None
@@ -154,7 +154,7 @@ def _check_i2c_parity(root: Path, report: ParityReport) -> dict[str, int]:
         emu_addrs = emu_cache[emu_file]
         if emu_const not in emu_addrs:
             report.findings.append(
-                ParityFinding("i2c", "error", f"emu/ics/{emu_file} missing {emu_const}")
+                ParityFinding("i2c", "error", f"parts/{emu_file} missing {emu_const}")
             )
             continue
         b_val = board_addrs[board_key]
@@ -165,7 +165,7 @@ def _check_i2c_parity(root: Path, report: ParityReport) -> dict[str, int]:
                     "i2c",
                     "error",
                     f"I2C address drift for {board_key}: board=0x{b_val:02X} vs "
-                    f"emu/ics/{emu_file}:{emu_const}=0x{e_val:02X}",
+                    f"parts/{emu_file}:{emu_const}=0x{e_val:02X}",
                 )
             )
 
@@ -270,10 +270,10 @@ def _check_isolator_and_proxy_rules(
                         )
                     )
 
-    pca_emu = root / "emu" / "ics" / "pca9306.zig"
+    pca_emu = root / "parts" / "pca9306.zig"
     if not pca_emu.is_file():
         report.findings.append(
-            ParityFinding("pca9306", "error", "missing emu/ics/pca9306.zig")
+            ParityFinding("pca9306", "error", "missing parts/pca9306.zig")
         )
 
 
@@ -359,12 +359,12 @@ def _check_pin_parity(
     pinmux_map: dict[str, tuple[int, int]],
     report: ParityReport,
 ) -> None:
-    emu_board = root / "emu" / "board.zig"
+    emu_board = root / "parts" / "board.zig"
     if not emu_board.is_file():
-        report.findings.append(ParityFinding("pins", "error", "missing emu/board.zig"))
+        report.findings.append(ParityFinding("pins", "error", "missing parts/board.zig"))
         return
 
-    emu_txt = _read_ascii_or_error(emu_board, "pins", "emu/board.zig", report)
+    emu_txt = _read_ascii_or_error(emu_board, "pins", "parts/board.zig", report)
     if emu_txt is None:
         return
     for m in EMU_PIN_RE.finditer(emu_txt):
@@ -376,7 +376,7 @@ def _check_pin_parity(
                 ParityFinding(
                     "pins",
                     "error",
-                    f"emu/board.zig pin {sig} ({_fmt_port_pin(*emu_pp)}) missing in src/board/pinmux.zig",
+                    f"parts/board.zig pin {sig} ({_fmt_port_pin(*emu_pp)}) missing in src/board/pinmux.zig",
                 )
             )
             continue
@@ -452,7 +452,7 @@ def _write_synthetic_repo(
     bad_vbtbkr: bool = False,
 ) -> Path:
     (root / "src" / "board").mkdir(parents=True)
-    (root / "emu" / "ics").mkdir(parents=True)
+    (root / "parts").mkdir(parents=True)
     (root / "docs").mkdir(parents=True)
     fw_root = root / "fw"
     (fw_root / "libs" / "drivers" / "fw_drv_rtc" / "src").mkdir(parents=True)
@@ -495,13 +495,13 @@ def _write_synthetic_repo(
     )
 
     for efile, lines in emu_files.items():
-        (root / "emu" / "ics" / efile).write_text(
+        (root / "parts" / efile).write_text(
             "\n".join(lines) + "\n", encoding="ascii"
         )
-    (root / "emu" / "ics" / "pca9306.zig").write_text("// isolator\n", encoding="ascii")
+    (root / "parts" / "pca9306.zig").write_text("// isolator\n", encoding="ascii")
 
     kill_pin = 8 if bad_pin else 7
-    (root / "emu" / "board.zig").write_text(
+    (root / "parts" / "board.zig").write_text(
         f"pub const power_kill_n: Pin = .{{ .port = 2, .pin = {kill_pin} }};\n"
         "pub const cam_pwr_en: Pin = .{ .port = 4, .pin = 15 };\n",
         encoding="ascii",
@@ -567,7 +567,7 @@ def run_selftest() -> int:
         (bad_bsp / "src" / "board" / "bsp_bindings.zig").write_text(
             "ProxyRequired\n", encoding="ascii"
         )
-        (bad_bsp / "emu" / "ics" / "pca9306.zig").unlink()
+        (bad_bsp / "parts" / "pca9306.zig").unlink()
         rep_bsp = run_parity_check(bad_bsp, fw_bsp)
         assert sum(1 for f in rep_bsp.errors if f.category == "pca9306") >= 3
 

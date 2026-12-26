@@ -3,7 +3,7 @@
 const std = @import("std");
 const ra8 = @import("ra8");
 
-const board = @import("board.zig");
+const board = @import("parts");
 const ics = board.ics;
 const pins = board.pins;
 
@@ -52,7 +52,7 @@ test "scenario 1: RIIC I2C discovery, TPS25751->BQ25798 4CC proxy, and SCI5 BT A
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
 
     // TPS651851 (0x68) sleeps until EPD_WAKEUP=1
-    const pmic_dev = brd.wire.controller.devices.find(ics.tps651851.address) orelse return error.TestUnexpectedResult;
+    const pmic_dev = board.findI2cDevice(brd, ics.tps651851.address) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!pmic_dev.acks());
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     try std.testing.expect(pmic_dev.acks());
@@ -63,7 +63,7 @@ test "scenario 1: RIIC I2C discovery, TPS25751->BQ25798 4CC proxy, and SCI5 BT A
     pmic_dev.stop();
 
     // ES9039Q2M (0x48) isolated until AUDIO_DIG_EN & AUDIO_AUX_EN high
-    const dac_dev = brd.wire.controller.devices.find(ics.es9039q2m.address) orelse return error.TestUnexpectedResult;
+    const dac_dev = board.findI2cDevice(brd, ics.es9039q2m.address) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!dac_dev.acks());
     board.driveGpioOutput(&brd.pins, pins.audio_dig_en, true);
     board.driveGpioOutput(&brd.pins, pins.audio_aux_en, true);
@@ -74,14 +74,14 @@ test "scenario 1: RIIC I2C discovery, TPS25751->BQ25798 4CC proxy, and SCI5 BT A
     dac_dev.stop();
 
     // MAX17261 (0x36) always-on
-    const fg_dev = brd.wire.controller.devices.find(ics.max17261.address) orelse return error.TestUnexpectedResult;
+    const fg_dev = board.findI2cDevice(brd, ics.max17261.address) orelse return error.TestUnexpectedResult;
     fg_dev.write(ics.max17261.reg.dev_name);
     try std.testing.expectEqual(@as(usize, 2), fg_dev.read(rx[0..2]));
     try std.testing.expectEqual(ics.max17261.default_dev_name, std.mem.readInt(u16, rx[0..2], .little));
     fg_dev.stop();
 
     // TPS25751S Port A (0x20) proxies BQ25798 (0x6B) PART_INFO via I2Cr 4CC
-    const pd_dev = brd.wire.controller.devices.find(ics.tps25751s.port_a_address) orelse return error.TestUnexpectedResult;
+    const pd_dev = board.findI2cDevice(brd, ics.tps25751s.port_a_address) orelse return error.TestUnexpectedResult;
     for ([_]u8{ ics.tps25751s.reg.data1, 3, ics.bq25798.address, ics.bq25798.reg.part_info, 1 }) |b| pd_dev.write(b);
     pd_dev.stop();
     for ([_]u8{ ics.tps25751s.reg.cmd1, 4, 'I', '2', 'C', 'r' }) |b| pd_dev.write(b);
@@ -231,7 +231,7 @@ test "scenario 4: U328 PCA9306 camera isolation violation, power-up recovery, an
     var ctl: [64]u8 = undefined;
 
     // Accessing IMX708 (0x1A) while CAM_PWR_EN is LOW violates U328 PCA9306 isolation
-    const imx_dev = brd.wire.controller.devices.find(ics.camera.imx708_address) orelse return error.TestUnexpectedResult;
+    const imx_dev = board.findI2cDevice(brd, ics.camera.imx708_address) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!imx_dev.acks());
     try std.testing.expect(hasFaultCode(&ra8.session.custom_part.faultReport(brd), "CAM_I2C_ISOLATION_VIOLATION"));
 
@@ -249,7 +249,7 @@ test "scenario 4: U328 PCA9306 camera isolation violation, power-up recovery, an
 
     // Configure AF target = 640 and sweep DW9807 via RIIC to converge onto peak sharpness
     _ = try mounted.control("cam.af_target", "640", &ctl);
-    const vcm_dev = brd.wire.controller.devices.find(ics.camera.dw9807_address) orelse return error.TestUnexpectedResult;
+    const vcm_dev = board.findI2cDevice(brd, ics.camera.dw9807_address) orelse return error.TestUnexpectedResult;
     vcm_dev.write(0x02);
     vcm_dev.write(0x00);
     vcm_dev.stop();
@@ -431,4 +431,100 @@ test "scenario 6: control validates strict schemas, refreshes GPIO/amp interlock
         .action = .down,
     }));
     try std.testing.expect(brd.pins.pinLevel(pins.tp_int_n.port, pins.tp_int_n.pin));
+}
+
+test "scenario 7: real MCU bus wiring (RIIC0/1/2 isolation, SCI0 Wi-Fi AT, SDHI1, CEU, SSIE1, ADC_B)" {
+    var reg = ra8.board.BoardRegistry.init();
+    try board.register(&reg);
+    const elf = buildMinimalArmElf();
+    var opened = try ra8.session.openWithRegistry(std.testing.allocator, std.testing.io, .{ .elf_bytes = &elf }, &reg, "ereader");
+    defer opened.deinit();
+
+    const brd = opened.board();
+    const mounted = if (brd.custom_part) |*p| p else return error.TestUnexpectedResult;
+    const st = board.EreaderState.fromBoard(brd) orelse return error.TestUnexpectedResult;
+    var out: [128]u8 = undefined;
+
+    // 1. Per-channel RIIC0/1/2 bus isolation (no flat cross-bus leakage).
+    try std.testing.expect(board.findI2cOnChannel(brd, 0, ics.es9039q2m.address) != null);
+    try std.testing.expect(board.findI2cOnChannel(brd, 1, ics.es9039q2m.address) == null);
+    try std.testing.expect(board.findI2cOnChannel(brd, 2, ics.es9039q2m.address) == null);
+    try std.testing.expect(board.findI2cOnChannel(brd, 1, ics.camera.imx708_address) != null);
+    try std.testing.expect(board.findI2cOnChannel(brd, 0, ics.camera.imx708_address) == null);
+    try std.testing.expect(board.findI2cOnChannel(brd, 2, ics.max17261.address) != null);
+    try std.testing.expect(board.findI2cOnChannel(brd, 0, ics.max17261.address) == null);
+
+    // 2. ESP32-C6 wired onto real SCI0 UART with live AT engine + telemetry.
+    board.driveGpioOutput(&brd.pins, pins.wifi_pwr_en, true);
+    board.driveGpioOutput(&brd.pins, pins.radio_reset_req_n, true);
+    const wifi_uart = brd.serial.channels[ics.esp32_c6.sci_channel].device orelse return error.TestUnexpectedResult;
+    _ = wifi_uart.feed('A');
+    _ = wifi_uart.feed('T');
+    try std.testing.expect(std.mem.indexOf(u8, wifi_uart.feed('\r'), "OK") != null);
+    _ = try mounted.control("wifi.telemetry", "-58,-96,36,866", &out);
+    try std.testing.expectEqual(@as(i8, -58), st.wifi.rssi_dbm);
+
+    // 3. CEU FrameSource attached to IMX708 virtual sensor:
+    //    dark in standby, live optical frame once MODE_SELECT (0x0100=1) is written over RIIC1.
+    try std.testing.expectEqualStrings("IMX708", brd.capture.source.label);
+    board.driveGpioOutput(&brd.pins, pins.cam_pwr_en, true);
+    var ceu_line: [64]u8 = @splat(0xAA);
+    brd.capture.source.frame(1000, .{ .width = 64, .lines = 32 });
+    brd.capture.source.fill(0, 0, &ceu_line);
+    for (ceu_line) |px| try std.testing.expectEqual(@as(u8, 0), px);
+
+    const imx_dev = board.findI2cOnChannel(brd, 1, ics.camera.imx708_address) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(imx_dev.acks());
+    imx_dev.write(0x01);
+    imx_dev.write(0x00);
+    imx_dev.write(0x01);
+    imx_dev.stop();
+
+    brd.capture.source.frame(2000, .{ .width = 64, .lines = 32 });
+    brd.capture.source.fill(0, 0, &ceu_line);
+    var non_zero: usize = 0;
+    for (ceu_line) |px| {
+        if (px != 0) non_zero += 1;
+    }
+    try std.testing.expect(non_zero > 0);
+
+    // 4. SSIE1 TX tap -> ES9039Q2M PCM meter + RX source -> TLV320ADC5120.
+    try std.testing.expect(brd.audio.channels[1].listener != null);
+    try std.testing.expect(brd.audio.channels[1].rx_source != null);
+    board.driveGpioOutput(&brd.pins, pins.audio_dig_en, true);
+    board.driveGpioOutput(&brd.pins, pins.audio_aux_en, true);
+    const tx_tap = brd.audio.channels[1].listener.?;
+    tx_tap.call(0x2000_0000);
+    tx_tap.call(0xE000_0000);
+    try std.testing.expect(st.dac.words_rx >= 2);
+    const rx_src = brd.audio.channels[1].rx_source.?;
+    try std.testing.expectEqual(@as(u32, 0), rx_src.next()); // asleep until SLEEP_CFG=0x81 over RIIC0
+    const adc_dev = board.findI2cOnChannel(brd, 0, ics.tlv320adc5120.address) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(adc_dev.acks());
+    adc_dev.write(ics.tlv320adc5120.reg.sleep_cfg);
+    adc_dev.write(0x81);
+    adc_dev.stop();
+    adc_dev.write(ics.tlv320adc5120.reg.in_ch_en);
+    adc_dev.write(0xC0);
+    adc_dev.stop();
+    _ = rx_src.next();
+    try std.testing.expect(st.adc.words_tx >= 1);
+
+    // 5. ADC_B ch 3 & 7 moisture channels reflect amp_relay divider voltages.
+    _ = try mounted.control("amp.moisture", "3300,1650", &out);
+    const sess = opened.session();
+    try sess.setRunBudget(.cpu0, 16);
+    _ = try sess.run(.cpu0, .run);
+    const adc3 = try ra8.board.custom_part.hooks.readAdcCodeOn(&brd.adc, 3);
+    const adc7 = try ra8.board.custom_part.hooks.readAdcCodeOn(&brd.adc, 7);
+    try std.testing.expect(adc3 > 3500);
+    try std.testing.expect(adc7 > 1800 and adc7 < 2300);
+
+    // 6. SDHI1 card mounted & SD_CD_N active-low presence tracks sd.present.
+    try std.testing.expect(st.sd.mounted_on_sdhi);
+    try std.testing.expect(!brd.pins.pinLevel(pins.sd_cd_n.port, pins.sd_cd_n.pin));
+    _ = try mounted.control("sd.present", "0", &out);
+    try std.testing.expect(brd.pins.pinLevel(pins.sd_cd_n.port, pins.sd_cd_n.pin));
+    _ = try mounted.control("sd.present", "1", &out);
+    try std.testing.expect(!brd.pins.pinLevel(pins.sd_cd_n.port, pins.sd_cd_n.pin));
 }

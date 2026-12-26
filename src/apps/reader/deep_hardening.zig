@@ -233,7 +233,7 @@ test "stats overflow clamping, WPM ring-gap corruption rejection, and settings d
 
     // Huge remaining pages & words per page clamps cleanly to maxInt(u32).
     const eta = st.estimateRemainingMinutes(std.math.maxInt(u32), std.math.maxInt(u16));
-    try std.testing.expectEqual(std.math.maxInt(u32), eta);
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), eta);
 
     // Corrupt WPM ring gap (count=2, head=5 with valid recomputed CRC) rejected as CorruptPayload!
     var st_buf: [512]u8 = undefined;

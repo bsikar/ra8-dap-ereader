@@ -9,6 +9,7 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const controller_mod = @import("controller.zig");
+const epub_mod = @import("epub_adapter.zig");
 const settings_mod = @import("settings.zig");
 const layout_mod = @import("layout.zig");
 const render_mod = @import("render.zig");
@@ -88,7 +89,10 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
 
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), title_r, entry.title(), .left, text_color, row_bg);
             var pg_buf: [24]u8 = undefined;
-            const pg_txt = std.fmt.bufPrint(&pg_buf, "p.{d}", .{@as(u64, entry.page_index) + 1}) catch "";
+            const pg_txt = if (entry.page_index == 0 and entry.chapter_index > 0)
+                std.fmt.bufPrint(&pg_buf, "Ch.{d}", .{@as(u32, entry.chapter_index) + 1}) catch ""
+            else
+                std.fmt.bufPrint(&pg_buf, "p.{d}", .{@as(u64, entry.page_index) + 1}) catch "";
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), page_r, pg_txt, .right, page_color, row_bg);
             ops += 3;
         }
@@ -372,18 +376,21 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
         ops += 5;
     }
 
-    // Section 6: Live Editorial Serif Preview.
+    // Section 6: Live Typography Preview honoring active font family, size, spacing, and margins.
     if (!lo.preview_card.isEmpty()) {
         ui_gfx.drawCardElevated(ctx.surf, lo.preview_card, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border, ctx.theme.card_elevation);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.preview_card.x +| 20, lo.preview_card.y +| 14, lo.preview_card.w -| 40, 22), "PREVIEW", .left, ctx.theme.muted, ctx.theme.bg);
+        const prev_hdr = std.fmt.bufPrint(&val_buf, "PREVIEW   {s}   {d} pt   {d}%", .{
+            s.font_family.label(),
+            s.font_size_pt,
+            s.line_spacing_pct,
+        }) catch "PREVIEW";
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.preview_card.x +| 20, lo.preview_card.y +| 14, lo.preview_card.w -| 40, 22), prev_hdr, .left, ctx.theme.muted, ctx.theme.bg);
         ui_gfx.drawRule(ctx.surf, lo.preview_card.x +| 20, lo.preview_card.y +| 40, lo.preview_card.w -| 40, ctx.theme.border, false);
 
-        const body_font = ctx.font(.book_body);
-        const base_lh = ui_gfx.lineHeight(body_font);
-        const target_step: u16 = @max((base_lh * s.line_spacing_pct) / 100, base_lh + 2);
-        const gap: u16 = target_step -| base_lh;
+        const body_font = epub_mod.bodyFontForFamily(s.font_family);
+        const pm = epub_mod.proseMetrics(lo.preview_body.w, body_font, s.font_size_pt, s.line_spacing_pct);
         const pad_x: u16 = @min(@max(s.margins.left / 2, 16), 60);
-        const sample = "The truth is rarely pure and never simple. Modern life would be very tedious if it were either.";
+        const sample = "The quick brown fox jumps over the lazy dog. Reading typography adapts to your selected face, spacing, and margins.";
         _ = ui_gfx.drawTextWrapped(
             ctx.surf,
             body_font,
@@ -392,7 +399,7 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
             .left,
             ctx.theme.ink,
             ctx.theme.bg,
-            gap,
+            pm.line_gap,
         );
         ops += 4;
     }
@@ -430,27 +437,53 @@ pub fn renderSyncModalCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     const card_w = lo.body.w;
     var buf: [96]u8 = undefined;
 
-    // LAN Drop card.
-    const lan_box = Rect.init(bx, y, card_w, 92);
+    // LAN Drop card (honest "Not configured" when stopped; real port/PIN only when active).
+    const lan_active = ctrl.sync.lan_drop.status != .stopped;
+    const lan_h: u16 = if (lan_active) 92 else 64;
+    const lan_box = Rect.init(bx, y, card_w, lan_h);
     ui_gfx.drawCardElevated(ctx.surf, lan_box, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border_strong, 1);
-    const lan_txt = std.fmt.bufPrint(&buf, "LAN Drop: {s}   Port {d}   PIN {d}", .{
-        @tagName(ctrl.sync.lan_drop.status),
-        ctrl.sync.lan_drop.port,
-        ctrl.sync.lan_drop.pin_code,
-    }) catch "";
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(lan_box.x +| 18, lan_box.y +| 12, lan_box.w -| 36, 30), lan_txt, .left, ctx.theme.ink, ctx.theme.surface);
-    const lan_pct: u16 = @as(u16, ctrl.sync.lan_drop.active_transfer.progressPercent()) * 10;
-    ui_gfx.drawProgressBar(ctx.surf, Rect.init(lan_box.x +| 18, lan_box.y +| 56, lan_box.w -| 36, 14), lan_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
-    y +|= 108;
-    ops += 3;
+    const lan_txt = if (lan_active)
+        std.fmt.bufPrint(&buf, "LAN Drop: {s}   Port {d}   PIN {d}", .{
+            @tagName(ctrl.sync.lan_drop.status),
+            ctrl.sync.lan_drop.port,
+            ctrl.sync.lan_drop.pin_code,
+        }) catch ""
+    else
+        "LAN Drop: Not configured";
+    ui_gfx.drawTextAligned(
+        ctx.surf,
+        ctx.font(.body),
+        Rect.init(lan_box.x +| 18, lan_box.y +| (if (lan_active) @as(u16, 12) else @as(u16, 16)), lan_box.w -| 36, 30),
+        lan_txt,
+        .left,
+        if (lan_active) ctx.theme.ink else ctx.theme.muted,
+        ctx.theme.surface,
+    );
+    if (lan_active) {
+        const lan_pct: u16 = @as(u16, ctrl.sync.lan_drop.active_transfer.progressPercent()) * 10;
+        ui_gfx.drawProgressBar(ctx.surf, Rect.init(lan_box.x +| 18, lan_box.y +| 56, lan_box.w -| 36, 14), lan_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
+        ops += 1;
+    }
+    y +|= lan_h +| 16;
+    ops += 2;
 
-    // USB-MSC & KOSync status card.
+    // USB-MSC & KOSync status card (honest disconnected state).
     const usb_box = Rect.init(bx, y, card_w, 64);
     ui_gfx.drawCardElevated(ctx.surf, usb_box, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
-    const usb_txt = std.fmt.bufPrint(&buf, "USB-MSC: {s}   KOSync Queued: {d}", .{
-        @tagName(ctrl.sync.usb_msc.state),
-        ctrl.sync.kosync.dirty_count,
-    }) catch "";
+    const usb_label = switch (ctrl.sync.usb_msc.state) {
+        .disconnected => "Not connected",
+        .host_mounted_locked => "Mounted by host",
+        .unmounted_needs_rescan => "Rescan pending",
+        .scanning => "Scanning",
+        .ready => "Ready",
+    };
+    const usb_txt = if (ctrl.sync.kosync.dirty_count > 0)
+        std.fmt.bufPrint(&buf, "USB: {s}   Sync Queued: {d}", .{
+            usb_label,
+            ctrl.sync.kosync.dirty_count,
+        }) catch ""
+    else
+        std.fmt.bufPrint(&buf, "USB: {s}   Sync: Not configured", .{usb_label}) catch "";
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(usb_box.x +| 18, usb_box.y +| 16, usb_box.w -| 36, 30), usb_txt, .left, ctx.theme.ink, ctx.theme.surface);
     y +|= 84;
     ops += 2;

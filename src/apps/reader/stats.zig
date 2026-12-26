@@ -10,7 +10,6 @@ const std = @import("std");
 pub const MAX_WPM_SAMPLES: usize = 16;
 pub const MAX_DAILY_LOG: usize = 30;
 pub const DEFAULT_GOAL_MINUTES: u16 = 30;
-pub const DEFAULT_WPM: u16 = 220;
 pub const MIN_VALID_WPM: u16 = 40;
 pub const MAX_VALID_WPM: u16 = 1200;
 pub const MAX_PAGE_TURN_DT_S: u32 = 300;
@@ -42,7 +41,7 @@ pub const SessionSummary = struct {
     duration_s: u32 = 0,
     pages_turned: u32 = 0,
     words_read: u32 = 0,
-    session_wpm: u16 = DEFAULT_WPM,
+    session_wpm: ?u16 = null,
 };
 
 pub const ReadingStats = struct {
@@ -129,7 +128,7 @@ pub const ReadingStats = struct {
     pub fn endSession(self: *ReadingStats, now_ts: u64) SessionSummary {
         if (!self.session_active) return .{};
         self.recordElapsed(now_ts);
-        const wpm: u16 = if (self.session_elapsed_s > 0 and self.session_words > 0)
+        const wpm: ?u16 = if (self.session_elapsed_s > 0 and self.session_words > 0)
             @intCast(std.math.clamp((@as(u64, self.session_words) * 60) / @as(u64, self.session_elapsed_s), MIN_VALID_WPM, MAX_VALID_WPM))
         else
             self.rollingWpm();
@@ -145,24 +144,34 @@ pub const ReadingStats = struct {
         return summary;
     }
 
-    /// Computes rolling words-per-minute across recent valid page turns.
-    pub fn rollingWpm(self: *const ReadingStats) u16 {
-        if (self.wpm_sample_count == 0) return DEFAULT_WPM;
+    /// Computes rolling words-per-minute across recent valid page turns, or `null` when unmeasured.
+    pub fn rollingWpm(self: *const ReadingStats) ?u16 {
+        if (self.wpm_sample_count == 0) return null;
         var sum_words: u64 = 0;
         var sum_sec: u64 = 0;
         for (self.wpm_samples[0..self.wpm_sample_count]) |s| {
             sum_words += s.words;
             sum_sec += s.elapsed_s;
         }
-        if (sum_sec == 0) return DEFAULT_WPM;
+        if (sum_sec == 0) return null;
         const wpm = (sum_words * 60) / sum_sec;
         return @intCast(std.math.clamp(wpm, MIN_VALID_WPM, MAX_VALID_WPM));
     }
 
-    /// Estimates remaining minutes to finish a book given remaining pages & words/page.
-    pub fn estimateRemainingMinutes(self: *const ReadingStats, remaining_pages: u32, avg_words_per_page: u16) u32 {
+    /// Formats rolling WPM honestly (`"-- WPM"` until real reading samples exist).
+    pub fn formatWpm(self: *const ReadingStats, out: []u8) []const u8 {
+        if (self.rollingWpm()) |wpm| {
+            return std.fmt.bufPrint(out, "{d} WPM", .{wpm}) catch "-- WPM";
+        }
+        return std.fmt.bufPrint(out, "-- WPM", .{}) catch "";
+    }
+
+    /// Estimates remaining minutes to finish a book given remaining pages & words/page,
+    /// returning `null` until real WPM samples have been recorded.
+    pub fn estimateRemainingMinutes(self: *const ReadingStats, remaining_pages: u32, avg_words_per_page: u16) ?u32 {
         if (remaining_pages == 0 or avg_words_per_page == 0) return 0;
-        const wpm: u64 = @max(self.rollingWpm(), MIN_VALID_WPM);
+        const measured = self.rollingWpm() orelse return null;
+        const wpm: u64 = @max(measured, MIN_VALID_WPM);
         const total_words: u64 = @as(u64, remaining_pages) * @as(u64, avg_words_per_page);
         const mins: u64 = (total_words +| (wpm - 1)) / wpm;
         return @intCast(@min(mins, std.math.maxInt(u32)));
@@ -339,6 +348,11 @@ pub const ReadingStats = struct {
 
 test "reading stats session WPM, ETA, daily goal, and multi-day streak" {
     var st = ReadingStats.init();
+    // Before any real reading samples, WPM and ETA are honestly null ("-- WPM").
+    try std.testing.expectEqual(@as(?u16, null), st.rollingWpm());
+    try std.testing.expectEqual(@as(?u32, null), st.estimateRemainingMinutes(60, 300));
+    var wpm_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("-- WPM", st.formatWpm(&wpm_buf));
     st.setDailyGoalMinutes(10); // 600s/day
 
     // Day 100: 10 minutes reading at 300 WPM (250 words / 50s per page x 12 pages)
@@ -349,7 +363,8 @@ test "reading stats session WPM, ETA, daily goal, and multi-day streak" {
     }
     const sum1 = st.endSession(day100 + 600);
     try std.testing.expectEqual(@as(u32, 12), sum1.pages_turned);
-    try std.testing.expectEqual(@as(u16, 300), st.rollingWpm());
+    try std.testing.expectEqual(@as(?u16, 300), st.rollingWpm());
+    try std.testing.expectEqualStrings("300 WPM", st.formatWpm(&wpm_buf));
     try std.testing.expectEqual(@as(u16, 1000), st.dailyGoalPermille(100));
     try std.testing.expectEqual(@as(u16, 1), st.currentStreakDays(100));
 
@@ -368,7 +383,7 @@ test "reading stats session WPM, ETA, daily goal, and multi-day streak" {
     try std.testing.expectEqual(@as(u16, 2), st.longest_streak_days);
 
     // Book ETA: 60 remaining pages * 300 words / 300 WPM = 60 minutes.
-    try std.testing.expectEqual(@as(u32, 60), st.estimateRemainingMinutes(60, 300));
+    try std.testing.expectEqual(@as(?u32, 60), st.estimateRemainingMinutes(60, 300));
 }
 
 test "reading stats CRC-32 serialize/deserialize round-trip and corruption check" {

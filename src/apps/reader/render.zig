@@ -41,28 +41,28 @@ pub const Palette = struct {
     pub fn forMode(mode: ThemeMode) Palette {
         return switch (mode) {
             .light => .{
-                .bg = os.WHITE,
-                .surface = os.LIGHT_GRAY,
-                .surface_alt = 14,
-                .fg = os.BLACK,
-                .fg_muted = os.DARK_GRAY,
-                .border = os.MID_GRAY,
-                .border_strong = os.BLACK,
-                .accent = os.DARK_GRAY,
-                .badge_bg = os.DARK_GRAY,
-                .badge_fg = os.WHITE,
+                .bg = canvas4.WHITE,
+                .surface = canvas4.PAPER_WARM,
+                .surface_alt = canvas4.PAPER_TINT,
+                .fg = canvas4.BLACK,
+                .fg_muted = canvas4.SLATE,
+                .border = canvas4.SILVER,
+                .border_strong = canvas4.BLACK,
+                .accent = canvas4.DARK_GRAY,
+                .badge_bg = canvas4.BLACK,
+                .badge_fg = canvas4.WHITE,
             },
             .dark => .{
-                .bg = os.BLACK,
-                .surface = os.DARK_GRAY,
-                .surface_alt = 2,
-                .fg = os.WHITE,
-                .fg_muted = os.LIGHT_GRAY,
-                .border = os.MID_GRAY,
-                .border_strong = os.WHITE,
-                .accent = os.LIGHT_GRAY,
-                .badge_bg = os.LIGHT_GRAY,
-                .badge_fg = os.BLACK,
+                .bg = canvas4.BLACK,
+                .surface = canvas4.INK_SOFT,
+                .surface_alt = canvas4.DARK_GRAY,
+                .fg = canvas4.WHITE,
+                .fg_muted = canvas4.SILVER,
+                .border = canvas4.MID_GRAY,
+                .border_strong = canvas4.WHITE,
+                .accent = canvas4.SILVER,
+                .badge_bg = canvas4.WHITE,
+                .badge_fg = canvas4.BLACK,
             },
         };
     }
@@ -135,49 +135,39 @@ const Painter = struct {
         self.stats.draw_ops += 1;
     }
 
-    /// Draws text truncated cleanly with "..." to fit `max_w` pixels inside canvas bounds.
+    /// Draws text using the audited 5x9 e-paper font truncated cleanly with "..." inside `max_w`.
     fn drawTextFit(self: *Painter, x: u16, y: u16, max_w: u16, text: []const u8, color: os.Gray, scale_in: u8) void {
-        const scale: u16 = if (scale_in == 0) 1 else scale_in;
-        const char_w: u16 = 6 * scale;
-        const char_h: u16 = 7 * scale;
-        if (x >= self.width() or y >= self.height()) return;
-        if (@as(u32, y) + @as(u32, char_h) > self.height()) return;
+        const scale: u8 = @max(scale_in, 1);
+        if (x >= self.width() or y >= self.height() or text.len == 0) return;
+        if (@as(u32, y) + @as(u32, 9 * @as(u16, scale)) > self.height()) return;
         const avail_w: u16 = @min(max_w, self.width() - x);
-        const max_chars: usize = avail_w / char_w;
-        if (max_chars == 0 or text.len == 0) return;
+        if (avail_w < 6 * @as(u16, scale)) return;
+        canvas4.drawTextFit(self.canvas, x, y, avail_w, text, color, scale, false);
+        self.stats.draw_ops += 1;
+    }
 
-        var buf: [128]u8 = undefined;
-        const slice = truncateText(text, @min(max_chars, buf.len), &buf);
-        const draw_w: u16 = @intCast(slice.len * char_w);
-        if (!self.checkBounds(os.Rect.init(x, y, draw_w, char_h))) return;
-        self.canvas.drawText(x, y, slice, color, @intCast(scale));
+    fn drawTextBoldFit(self: *Painter, x: u16, y: u16, max_w: u16, text: []const u8, color: os.Gray, scale_in: u8) void {
+        const scale: u8 = @max(scale_in, 1);
+        if (x >= self.width() or y >= self.height() or text.len == 0) return;
+        if (@as(u32, y) + @as(u32, 9 * @as(u16, scale)) > self.height()) return;
+        const avail_w: u16 = @min(max_w, self.width() - x);
+        if (avail_w < 6 * @as(u16, scale)) return;
+        canvas4.drawTextFit(self.canvas, x, y, avail_w, text, color, scale, true);
         self.stats.draw_ops += 1;
     }
 
     fn drawPill(self: *Painter, x: u16, y: u16, w: u16, h: u16, text: []const u8, filled: bool, scale: u8) void {
         const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
         if (rect.w < 8 or rect.h < 10) return;
-        if (filled) {
-            self.fillRect(rect, self.palette.badge_bg);
-            self.drawTextFit(rect.x + 6, rect.y + (rect.h -| (7 * @as(u16, @max(scale, 1)))) / 2, rect.w -| 12, text, self.palette.badge_fg, scale);
-        } else {
-            self.fillRect(rect, self.palette.surface_alt);
-            self.strokeRect(rect, 1, self.palette.border_strong);
-            self.drawTextFit(rect.x + 6, rect.y + (rect.h -| (7 * @as(u16, @max(scale, 1)))) / 2, rect.w -| 12, text, self.palette.fg, scale);
-        }
+        canvas4.drawPill(self.canvas, rect.x, rect.y, rect.w, rect.h, text, filled, self.palette.border_strong, self.palette.bg, scale);
+        self.stats.draw_ops += 1;
     }
 
     fn drawProgressBar(self: *Painter, x: u16, y: u16, w: u16, h: u16, permille: u16, rtl: bool) void {
         const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
-        if (rect.w < 4 or rect.h < 2) return;
-        self.fillRect(rect, self.palette.surface);
-        self.strokeRect(rect, 1, self.palette.border);
-        const clamped_p: u32 = @min(permille, 1000);
-        const fill_w: u16 = @intCast((@as(u32, rect.w) * clamped_p) / 1000);
-        if (fill_w > 0) {
-            const fx: u16 = if (rtl) rect.x + (rect.w - fill_w) else rect.x;
-            self.fillRect(os.Rect.init(fx, rect.y, fill_w, rect.h), self.palette.fg);
-        }
+        if (rect.w < 4 or rect.h < 4) return;
+        canvas4.drawProgressBar(self.canvas, rect.x, rect.y, rect.w, rect.h, permille, self.palette.fg, self.palette.surface, self.palette.border, rtl);
+        self.stats.draw_ops += 1;
     }
 };
 
@@ -452,13 +442,13 @@ pub fn renderSettingsSheet(ctrl: *const ReaderController, canvas: *os.Canvas, mo
     drawSettingsRow(&p, 24, y, row_w, fl_label);
     y += 58;
     const bar_w = row_w -| 268;
-    p.drawTextFit(24, y, 160, "BRIGHTNESS", p.palette.fg, 2);
-    p.drawProgressBar(200, y + 2, bar_w, 16, @as(u16, s.frontlight.brightness_pct) * 10, false);
+    p.drawTextBoldFit(24, y, 160, "BRIGHTNESS", p.palette.fg, 2);
+    canvas4.drawSlider(p.canvas, 200, y -| 4, bar_w, 26, s.frontlight.brightness_pct, p.palette.fg, p.palette.bg, p.palette.surface);
     const bp_txt = std.fmt.bufPrint(&val_buf, "{d}%", .{s.frontlight.brightness_pct}) catch "";
-    p.drawTextFit(200 +| bar_w +| 14, y, 76, bp_txt, p.palette.fg, 2);
+    p.drawTextBoldFit(200 +| bar_w +| 14, y, 76, bp_txt, p.palette.fg, 2);
     y += 36;
-    p.drawTextFit(24, y, 160, "WARMTH", p.palette.fg, 2);
-    p.drawProgressBar(200, y + 2, bar_w, 16, @as(u16, s.frontlight.warmth_pct) * 10, false);
+    p.drawTextBoldFit(24, y, 160, "WARMTH", p.palette.fg, 2);
+    canvas4.drawSlider(p.canvas, 200, y -| 4, bar_w, 26, s.frontlight.warmth_pct, p.palette.fg, p.palette.bg, p.palette.surface);
     const wp_txt = std.fmt.bufPrint(&val_buf, "{d}%", .{s.frontlight.warmth_pct}) catch "";
     p.drawTextFit(200 +| bar_w +| 14, y, 76, wp_txt, p.palette.fg, 2);
     y += 52;
@@ -661,11 +651,16 @@ fn drawReadingContents(p: *Painter, ctrl: *const ReaderController) void {
         }
     }
 
-    // Top HUD toolbar overlay when toggled.
+    // Top HUD toolbar overlay when toggled (6 equal-width rounded pill zones matching controller.zig).
     if (ctrl.engine.hud_visible) {
         p.fillRect(os.Rect.init(0, 0, w, 60), p.palette.surface);
         p.drawHLine(0, 59, w, p.palette.border_strong);
-        p.drawTextFit(20, 20, w -| 40, "BACK | TOC | ANNOT | TRANSLATE | SYNC | SETTINGS", p.palette.fg, 2);
+        const labels = [_][]const u8{ "< BACK", "TOC", "NOTES", "TRANS", "SYNC", "Aa" };
+        const zone_w: u16 = w / 6;
+        for (labels, 0..) |lbl, zi| {
+            const zx: u16 = @intCast(zi * @as(usize, zone_w));
+            p.drawPill(zx +| 8, 10, zone_w -| 16, 40, lbl, zi == 5, 2);
+        }
     }
 }
 
@@ -676,22 +671,26 @@ fn drawReflowRealText(p: *Painter, ctrl: *const ReaderController, page: os.Rect)
     var y: u16 = page.y + 30;
     const y_limit: u32 = @as(u32, page.y) + @as(u32, page.h) -| 20;
 
-    if (ctrl.chapterHeading().len > 0 and @as(u32, y) + 34 < y_limit) {
-        p.drawTextFit(page.x + pad_x, y, text_w, ctrl.chapterHeading(), p.palette.fg, 3);
-        y += 32;
-        p.drawHLine(page.x + pad_x, y, @min(text_w, 240), p.palette.border_strong);
-        y += 22;
+    if (ctrl.chapterHeading().len > 0 and @as(u32, y) + 42 < y_limit) {
+        p.drawTextBoldFit(page.x + pad_x, y, text_w, ctrl.chapterHeading(), p.palette.fg, 3);
+        y += 38;
+        canvas4.drawRule(p.canvas, page.x + pad_x, y, @min(text_w, 260), p.palette.border_strong, true);
+        y += 26;
     }
 
     const scale: u8 = if (ctrl.settings.font_size_pt >= 24) 3 else 2;
-    const line_step: u16 = @max((@as(u16, 7 * scale) * ctrl.settings.line_spacing_pct) / 100 + 8, 26);
-    const para_gap: u16 = 14;
+    const line_step: u16 = @max((@as(u16, 9 * scale) * ctrl.settings.line_spacing_pct) / 100 + 6, 30);
+    const para_gap: u16 = 16;
 
     for (ctrl.page_lines[0..ctrl.page_line_count]) |*ln| {
         const s_eff: u8 = if (ln.is_heading) 3 else scale;
-        const lh: u16 = 7 * @as(u16, s_eff);
+        const lh: u16 = 9 * @as(u16, s_eff);
         if (@as(u32, y) + lh > y_limit) break;
-        p.drawTextFit(page.x + pad_x, y, text_w, ln.text(), p.palette.fg, s_eff);
+        if (ln.is_heading) {
+            p.drawTextBoldFit(page.x + pad_x, y, text_w, ln.text(), p.palette.fg, s_eff);
+        } else {
+            p.drawTextFit(page.x + pad_x, y, text_w, ln.text(), p.palette.fg, s_eff);
+        }
         y +|= if (ln.is_heading) lh + 16 else line_step;
         if (ln.is_paragraph_end) y +|= para_gap;
     }
@@ -849,10 +848,23 @@ fn renderLibraryGrid(
         const cov_tw = cover.w -| 32;
         if (cover.h > 110 and cov_tw > 40) {
             const title_s = book.title();
-            const split_at = @min(title_s.len, @max(cov_tw / 12, 1));
-            p.drawTextFit(cov_tx, cover.y + 56, cov_tw, title_s[0..split_at], p.palette.fg, 2);
+            const max_chars = @min(title_s.len, @max(cov_tw / 12, 1));
+            const split_at = if (max_chars < title_s.len)
+                (std.mem.lastIndexOfScalar(u8, title_s[0..max_chars], ' ') orelse max_chars)
+            else
+                max_chars;
+            p.drawTextBoldFit(cov_tx, cover.y + 56, cov_tw, title_s[0..split_at], p.palette.fg, 2);
             if (title_s.len > split_at) {
-                p.drawTextFit(cov_tx, cover.y + 80, cov_tw, std.mem.trimStart(u8, title_s[split_at..], " "), p.palette.fg, 2);
+                const rest = std.mem.trimStart(u8, title_s[split_at..], " ");
+                const rest_max = @min(rest.len, @max(cov_tw / 12, 1));
+                const rest_split = if (rest_max < rest.len)
+                    (std.mem.lastIndexOfScalar(u8, rest[0..rest_max], ' ') orelse rest_max)
+                else
+                    rest_max;
+                p.drawTextFit(cov_tx, cover.y + 82, cov_tw, rest[0..rest_split], p.palette.fg, 2);
+                if (rest.len > rest_split) {
+                    p.drawTextFit(cov_tx, cover.y + 106, cov_tw, std.mem.trimStart(u8, rest[rest_split..], " "), p.palette.fg, 2);
+                }
             }
             p.drawHLine(cov_tx, cover.y + cover.h -| 44, @min(cov_tw, 120), p.palette.border_strong);
             p.drawTextFit(cov_tx, cover.y + cover.h -| 30, cov_tw, book.author(), p.palette.fg_muted, 2);
@@ -956,25 +968,6 @@ fn foldAsciiPunct(text: []const u8, out: []u8) usize {
         }
     }
     return n;
-}
-
-fn truncateText(text: []const u8, max_chars: usize, buf: []u8) []const u8 {
-    const cap = @min(max_chars, buf.len);
-    var folded: [160]u8 = undefined;
-    const flen = foldAsciiPunct(text, &folded);
-    const clean = folded[0..flen];
-    if (clean.len <= cap) {
-        @memcpy(buf[0..clean.len], clean);
-        return buf[0..clean.len];
-    }
-    if (cap <= 3) {
-        @memcpy(buf[0..cap], clean[0..cap]);
-        return buf[0..cap];
-    }
-    const keep = cap - 3;
-    @memcpy(buf[0..keep], clean[0..keep]);
-    @memcpy(buf[keep .. keep + 3], "...");
-    return buf[0 .. keep + 3];
 }
 
 fn clampRectTo(r: os.Rect, max_w: u16, max_h: u16) os.Rect {

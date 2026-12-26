@@ -1,10 +1,10 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! 1072x1448 16-gray E-Ink Canvas renderer for the first-party Settings app.
-//! Renders the root menu and every settings detail panel (Wi-Fi, Bluetooth,
-//! Display sliders/toggles, 2S Power/PD gauge, Storage bars, Thermal sensors,
-//! OTA progress bar, About specs, and Factory Reset confirmation dialog).
+//! 1072x1448 16-gray E-Paper renderer for the first-party Settings app.
+//! Renders a clean sectioned monochrome root menu with icons, live current
+//! values, and chevrons, plus detail panels for Wi-Fi, Bluetooth, Display,
+//! 2S Power, Storage, Thermal, OTA, About, and Factory Reset.
 
 const std = @import("std");
 const canvas4 = @import("canvas4");
@@ -33,217 +33,253 @@ pub fn Renderer(comptime Os: type) type {
         pub fn draw(app: *const settings_app.SettingsApp, canvas: *Os.Canvas) RenderStats {
             const w = canvas.width();
             const h = canvas.height();
-            const bg = if (app.display.dark_mode) Os.BLACK else Os.WHITE;
-            const fg = if (app.display.dark_mode) Os.WHITE else Os.BLACK;
-            const subtle = if (app.display.dark_mode) Os.DARK_GRAY else Os.LIGHT_GRAY;
+            const dark = app.display.dark_mode;
+            const bg: u4 = if (dark) canvas4.BLACK else canvas4.WHITE;
+            const fg: u4 = if (dark) canvas4.WHITE else canvas4.BLACK;
+            const muted: u4 = if (dark) canvas4.SILVER else canvas4.SLATE;
+            const surface: u4 = if (dark) canvas4.INK_SOFT else canvas4.PAPER_WARM;
+            const border: u4 = if (dark) canvas4.MID_GRAY else canvas4.SILVER;
 
             canvas.clear(bg);
-            canvas.fillRect(.{ .x = 0, .y = 0, .w = w, .h = 68 }, subtle);
-            canvas.drawHLine(0, 68, w, fg);
+            canvas.fillRect(.{ .x = 0, .y = 0, .w = w, .h = 68 }, surface);
+            canvas4.drawRule(canvas, 0, 68, w, fg, false);
             if (app.section != .root_menu) {
-                canvas.fillRect(.{ .x = 16, .y = 12, .w = 136, .h = 44 }, bg);
-                canvas.strokeRect(.{ .x = 16, .y = 12, .w = 136, .h = 44 }, 2, fg);
-                canvas.drawText(30, 26, "< BACK", fg, 2);
-                canvas.drawText(172, 24, app.section.title(), fg, 2);
+                // Exact interaction.zig header back pill: x=16..152, y=12..56
+                canvas4.drawPill(canvas, 16, 12, 136, 44, "< BACK", false, fg, bg, 2);
+                canvas4.drawTextBold(canvas, 174, 24, app.section.title(), fg, 2);
             } else {
-                canvas.drawText(24, 24, app.section.title(), fg, 2);
+                canvas4.drawTextBold(canvas, 28, 24, app.section.title(), fg, 2);
+                if (w > 260) {
+                    canvas4.drawPill(canvas, w - 180, 14, 152, 40, if (dark) "DARK MODE" else "E-PAPER", false, fg, bg, 1);
+                }
             }
 
             switch (app.section) {
-                .root_menu => drawRootMenu(app, canvas, w, fg, subtle),
-                .wifi => drawWifi(app, canvas, w, fg, bg, subtle),
-                .bluetooth => drawBluetooth(app, canvas, w, fg, bg, subtle),
-                .display => drawDisplay(app, canvas, w, fg, bg),
-                .power => drawPower(app, canvas, w, fg, bg),
-                .storage => drawStorage(app, canvas, w, fg),
-                .thermal => drawThermal(app, canvas, w, fg, subtle),
-                .ota => drawOta(app, canvas, w, fg, bg),
-                .about => drawAbout(app, canvas, fg),
-                .factory_reset => drawFactoryReset(app, canvas, w, h, fg, bg, subtle),
+                .root_menu => drawRootMenu(app, canvas, w, fg, bg, muted, surface, border),
+                .wifi => drawWifi(app, canvas, w, fg, bg, muted, surface, border),
+                .bluetooth => drawBluetooth(app, canvas, w, fg, bg, muted, surface, border),
+                .display => drawDisplay(app, canvas, w, fg, bg, muted, surface, border),
+                .power => drawPower(app, canvas, w, fg, bg, muted, surface, border),
+                .storage => drawStorage(app, canvas, w, fg, bg, surface),
+                .thermal => drawThermal(app, canvas, w, fg, muted, surface, border),
+                .ota => drawOta(app, canvas, w, fg, bg, surface),
+                .about => drawAbout(app, canvas, w, fg, muted, surface, border),
+                .factory_reset => drawFactoryReset(app, canvas, w, h, fg, bg, surface),
             }
 
-            return .{ .section = app.section, .dark_mode = app.display.dark_mode };
+            return .{ .section = app.section, .dark_mode = dark };
         }
 
-        fn drawToggle(canvas: *Os.Canvas, x: u16, y: u16, on: bool, fg: u4, bg: u4) void {
-            canvas.strokeRect(.{ .x = x, .y = y, .w = 96, .h = 44 }, 2, fg);
-            if (on) {
-                canvas.fillRect(.{ .x = x +| 2, .y = y +| 2, .w = 92, .h = 40 }, fg);
-                canvas.fillRect(.{ .x = x +| 52, .y = y +| 6, .w = 36, .h = 32 }, bg);
-            } else {
-                canvas.fillRect(.{ .x = x +| 6, .y = y +| 6, .w = 36, .h = 32 }, fg);
-            }
+        fn sectionIcon(sec: settings_app.Section) canvas4.IconKind {
+            return switch (sec) {
+                .wifi => .wifi,
+                .bluetooth => .bluetooth,
+                .display => .display,
+                .power => .battery,
+                .storage => .storage,
+                .thermal => .thermal,
+                .ota => .ota,
+                .about => .info,
+                .factory_reset => .reset,
+                .root_menu => .settings,
+            };
         }
 
-        fn drawSlider(canvas: *Os.Canvas, x: u16, y: u16, width_px: u16, pct: u8, fg: u4) void {
-            canvas.strokeRect(.{ .x = x, .y = y, .w = width_px, .h = 28 }, 2, fg);
-            const inner_w = width_px -| 4;
-            const fill_w: u16 = @intCast((@as(u32, @min(pct, 100)) * inner_w) / 100);
-            if (fill_w > 0) {
-                canvas.fillRect(.{ .x = x +| 2, .y = y +| 2, .w = fill_w, .h = 24 }, fg);
-            }
+        fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section, buf: []u8) []const u8 {
+            return switch (sec) {
+                .wifi => if (app.wifi.enabled) "On" else "Off",
+                .bluetooth => if (app.bt.enabled) "On" else "Off",
+                .display => std.fmt.bufPrint(buf, "{s}  {s}", .{
+                    app.display.refresh_pref.label(),
+                    if (app.display.dark_mode) "Dark" else "Light",
+                }) catch "",
+                .power => std.fmt.bufPrint(buf, "{d}%  {d}V PD", .{
+                    app.power.soc_pct,
+                    app.power.pd_voltage.volts(),
+                }) catch "",
+                .storage => if (app.storage.sd_mounted) "SD Mounted" else "SD Ejected",
+                .thermal => app.thermal.tier.label(),
+                .ota => if (app.ota.state == .up_to_date) "Up to date" else "Check",
+                .about => app.about.firmware_ver,
+                .factory_reset => "Reset",
+                .root_menu => "",
+            };
         }
 
-        fn drawRootMenu(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, subtle: u4) void {
-            for (menu_sections, 0..) |sec, idx| {
-                const y: u16 = @intCast(84 + idx * 96);
-                const selected = (idx == app.menu_index);
-                if (selected) {
-                    canvas.fillRect(.{ .x = 24, .y = y, .w = w -| 48, .h = 80 }, subtle);
+        fn drawRootMenu(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, muted: u4, surface: u4, border: u4) void {
+            for (menu_sections, 0..) |sec, i| {
+                // Exact interaction.zig row layout: y = 84 + i * 96, height = 84
+                const y: u16 = @intCast(84 + i * 96);
+                const sel = (i == app.menu_index);
+                const row_bg = if (sel) surface else bg;
+                canvas4.drawCard(canvas, 24, y, w -| 48, 82, 14, row_bg, if (sel) fg else border, if (sel) 2 else 1, false);
+                canvas4.drawIcon(canvas, sectionIcon(sec), 42, y +| 23, 36, fg, row_bg);
+                canvas4.drawTextBold(canvas, 96, y +| 30, sec.title(), fg, 2);
+
+                var vbuf: [48]u8 = undefined;
+                const val = sectionValue(app, sec, &vbuf);
+                if (w > 440 and val.len > 0) {
+                    const vw = canvas4.textWidth(val, 2);
+                    const vx: u16 = (w -| 84) -| @min(vw, 320);
+                    canvas4.drawTextFit(canvas, vx, y +| 30, 320, val, muted, 2, false);
                 }
-                canvas.strokeRect(.{ .x = 24, .y = y, .w = w -| 48, .h = 80 }, if (selected) 3 else 1, fg);
-                canvas.drawText(44, y + 28, sec.title(), fg, 2);
-            }
-        }
-
-        fn drawWifi(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, subtle: u4) void {
-            canvas.drawText(32, 100, "ESP32-C6 Wi-Fi Radio", fg, 2);
-            drawToggle(canvas, w -| 136, 88, app.wifi.enabled, fg, bg);
-
-            if (app.wifi.state == .connected) {
-                canvas.fillRect(.{ .x = 32, .y = 152, .w = w -| 64, .h = 72 }, subtle);
-                canvas.strokeRect(.{ .x = 32, .y = 152, .w = w -| 64, .h = 72 }, 2, fg);
-                canvas.drawText(48, 168, app.wifi.connectedSsid(), fg, 2);
-                canvas.drawText(48, 198, app.wifi.ipv4(), fg, 1);
-            }
-
-            for (app.wifi.aps[0..app.wifi.ap_count], 0..) |*ap, idx| {
-                if (idx >= 8) break;
-                const y: u16 = @intCast(248 + idx * 80);
-                const sel = (idx == app.wifi.selected_index);
-                canvas.strokeRect(.{ .x = 32, .y = y, .w = w -| 64, .h = 68 }, if (sel) 3 else 1, fg);
-                canvas.drawText(48, y + 22, ap.ssid(), fg, 2);
-                const bars = ap.signalBars();
-                for (0..4) |b| {
-                    const bx: u16 = (w -| 120) +| @as(u16, @intCast(b * 16));
-                    const bh: u16 = @intCast(10 + b * 8);
-                    const by: u16 = (y +| 52) -| bh;
-                    if (b < bars) {
-                        canvas.fillRect(.{ .x = bx, .y = by, .w = 10, .h = bh }, fg);
-                    } else {
-                        canvas.strokeRect(.{ .x = bx, .y = by, .w = 10, .h = bh }, 1, fg);
-                    }
+                if (w > 88) {
+                    canvas4.drawChevron(canvas, w -| 62, y +| 32, 16, .right, muted);
                 }
             }
         }
 
-        fn drawBluetooth(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, subtle: u4) void {
-            canvas.drawText(32, 100, "FSC-BT1058 Audio Radio", fg, 2);
-            drawToggle(canvas, w -| 136, 88, app.bt.enabled, fg, bg);
+        fn drawWifi(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, muted: u4, surface: u4, border: u4) void {
+            canvas4.drawCard(canvas, 24, 84, w -| 48, 68, 14, surface, border, 1, false);
+            canvas4.drawTextBold(canvas, 44, 108, "Wi-Fi Radio (ESP32-C6)", fg, 2);
+            canvas4.drawToggle(canvas, w -| 136, 94, app.wifi.enabled, fg, bg);
 
-            for (app.bt.devices[0..app.bt.device_count], 0..) |*dev, idx| {
-                if (idx >= 8) break;
-                const y: u16 = @intCast(172 + idx * 84);
-                const sel = (idx == app.bt.selected_index);
-                if (dev.state == .connected) {
-                    canvas.fillRect(.{ .x = 32, .y = y, .w = w -| 64, .h = 72 }, subtle);
+            canvas4.drawText(canvas, 32, 174, @tagName(app.wifi.state), muted, 2);
+            canvas4.drawRule(canvas, 24, 218, w -| 48, border, false);
+
+            var i: usize = 0;
+            while (i < app.wifi.ap_count) : (i += 1) {
+                const y: u16 = @intCast(248 + i * 80);
+                const ap = &app.wifi.aps[i];
+                const sel = (i == app.wifi.selected_index);
+                canvas4.drawCard(canvas, 24, y, w -| 48, 68, 12, if (sel) surface else bg, if (sel) fg else border, if (sel) 2 else 1, false);
+                canvas4.drawIcon(canvas, .wifi, 42, y +| 18, 30, fg, if (sel) surface else bg);
+                canvas4.drawTextBold(canvas, 84, y +| 24, ap.ssid(), fg, 2);
+                if (w > 260) {
+                    canvas4.drawPill(canvas, w - 200, y +| 18, 152, 32, ap.security.label(), false, fg, bg, 1);
                 }
-                canvas.strokeRect(.{ .x = 32, .y = y, .w = w -| 64, .h = 72 }, if (sel) 3 else 1, fg);
-                canvas.drawText(48, y + 18, dev.name(), fg, 2);
-                canvas.drawText(48, y + 48, dev.preferred_codec.label(), fg, 1);
             }
         }
 
-        fn drawDisplay(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4) void {
+        fn drawBluetooth(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, muted: u4, surface: u4, border: u4) void {
+            canvas4.drawCard(canvas, 24, 84, w -| 48, 68, 14, surface, border, 1, false);
+            canvas4.drawTextBold(canvas, 44, 108, "Bluetooth Audio (LDAC / aptX)", fg, 2);
+            canvas4.drawToggle(canvas, w -| 136, 94, app.bt.enabled, fg, bg);
+
+            var i: usize = 0;
+            while (i < app.bt.device_count) : (i += 1) {
+                const y: u16 = @intCast(184 + i * 84);
+                const dev = &app.bt.devices[i];
+                canvas4.drawCard(canvas, 24, y, w -| 48, 72, 12, if ((dev.state == .connected)) surface else bg, if ((dev.state == .connected)) fg else border, if ((dev.state == .connected)) 2 else 1, false);
+                canvas4.drawTextBold(canvas, 44, y +| 14, dev.name(), fg, 2);
+                canvas4.drawText(canvas, 44, y +| 44, dev.preferred_codec.label(), muted, 2);
+                if ((dev.state == .connected) and w > 240) {
+                    canvas4.drawPill(canvas, w - 216, y +| 18, 168, 36, "CONNECTED", true, fg, bg, 1);
+                }
+            }
+        }
+
+        fn drawDisplay(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, muted: u4, surface: u4, border: u4) void {
+            // Warm & Cool Frontlight Sliders (exact interaction.zig hitboxes: y=136 & y=236)
             var wbuf: [16]u8 = undefined;
             const wpct = std.fmt.bufPrint(&wbuf, "{d}%", .{app.display.frontlight_warm_pct}) catch "";
-            canvas.drawText(32, 96, "Warm Frontlight", fg, 2);
-            if (w > 140) canvas.drawText(w - 112, 96, wpct, fg, 2);
-            drawSlider(canvas, 32, 136, w -| 64, app.display.frontlight_warm_pct, fg);
+            canvas4.drawIcon(canvas, .warmth, 32, 92, 28, fg, bg);
+            canvas4.drawTextBold(canvas, 70, 96, "Warm Frontlight", fg, 2);
+            if (w > 140) canvas4.drawTextBold(canvas, w - 112, 96, wpct, fg, 2);
+            canvas4.drawSlider(canvas, 32, 136, w -| 64, 30, app.display.frontlight_warm_pct, fg, bg, surface);
 
             var cbuf: [16]u8 = undefined;
             const cpct = std.fmt.bufPrint(&cbuf, "{d}%", .{app.display.frontlight_cool_pct}) catch "";
-            canvas.drawText(32, 196, "Cool Frontlight", fg, 2);
-            if (w > 140) canvas.drawText(w - 112, 196, cpct, fg, 2);
-            drawSlider(canvas, 32, 236, w -| 64, app.display.frontlight_cool_pct, fg);
+            canvas4.drawIcon(canvas, .cool, 32, 192, 28, fg, bg);
+            canvas4.drawTextBold(canvas, 70, 196, "Cool Frontlight", fg, 2);
+            if (w > 140) canvas4.drawTextBold(canvas, w - 112, 196, cpct, fg, 2);
+            canvas4.drawSlider(canvas, 32, 236, w -| 64, 30, app.display.frontlight_cool_pct, fg, bg, surface);
 
-            canvas.drawText(32, 306, "Refresh Waveform", fg, 2);
+            // Refresh Waveform pill (exact interaction.zig hitbox: y=292..340)
+            canvas4.drawTextBold(canvas, 32, 306, "Refresh Waveform", fg, 2);
             if (w > 420) {
                 const px: u16 = w - 392;
-                canvas.strokeRect(.{ .x = px, .y = 292, .w = 360, .h = 48 }, 2, fg);
-                canvas.drawText(px + 20, 308, app.display.refresh_pref.label(), fg, 2);
+                canvas4.drawPill(canvas, px, 292, 360, 48, app.display.refresh_pref.label(), true, fg, bg, 2);
             }
 
-            canvas.drawText(32, 376, "Eclipse Dark Mode", fg, 2);
-            drawToggle(canvas, w -| 136, 364, app.display.dark_mode, fg, bg);
+            // Eclipse Dark Mode toggle (exact interaction.zig hitbox: y=364..408)
+            canvas4.drawTextBold(canvas, 32, 376, "Eclipse Dark Mode", fg, 2);
+            canvas4.drawToggle(canvas, w -| 136, 364, app.display.dark_mode, fg, bg);
 
+            // Panel telemetry card
             if (w > 120) {
-                canvas.strokeRect(.{ .x = 32, .y = 448, .w = w -| 64, .h = 148 }, 2, fg);
-                canvas.drawText(52, 468, "PANEL: ED060KHE 1072x1448 (300 PPI)", fg, 2);
+                canvas4.drawCard(canvas, 32, 448, w -| 64, 176, 16, surface, border, 2, false);
+                canvas4.drawTextBold(canvas, 56, 468, "E-PAPER PANEL SPECIFICATION", fg, 2);
+                canvas4.drawRule(canvas, 56, 498, w -| 112, border, false);
+                canvas4.drawText(canvas, 56, 514, "ED060KHE 1072x1448  (300 PPI, 16-Gray)", fg, 2);
                 var gbuf: [48]u8 = undefined;
-                const gstr = std.fmt.bufPrint(&gbuf, "GC16 CADENCE: EVERY {d} PAGES", .{app.display.gc16_cadence_pages}) catch "";
-                canvas.drawText(52, 508, gstr, fg, 2);
+                const gstr = std.fmt.bufPrint(&gbuf, "GC16 Anti-Ghost Cadence: Every {d} Pages", .{app.display.gc16_cadence_pages}) catch "";
+                canvas4.drawText(canvas, 56, 550, gstr, muted, 2);
                 var sbuf: [48]u8 = undefined;
-                const sstr = std.fmt.bufPrint(&sbuf, "AUTO-SLEEP: {d} SEC", .{app.display.sleep_timeout_s}) catch "";
-                canvas.drawText(52, 548, sstr, fg, 2);
+                const sstr = std.fmt.bufPrint(&sbuf, "Auto-Sleep Timeout: {d} sec", .{app.display.sleep_timeout_s}) catch "";
+                canvas4.drawText(canvas, 56, 584, sstr, muted, 2);
             }
         }
 
-        fn drawPower(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4) void {
+        fn drawPower(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, muted: u4, surface: u4, border: u4) void {
             var pbuf: [48]u8 = undefined;
-            const summary = std.fmt.bufPrint(&pbuf, "2S Battery {d}%  {d} mV", .{
+            const summary = std.fmt.bufPrint(&pbuf, "2S Battery  {d}%  ({d} mV)", .{
                 app.power.soc_pct,
                 app.power.pack_mv,
             }) catch "";
-            canvas.drawText(32, 96, summary, fg, 2);
-            drawSlider(canvas, 32, 140, w -| 64, app.power.soc_pct, fg);
-            canvas.drawText(32, 196, app.power.charge_state.label(), fg, 2);
+            canvas4.drawIcon(canvas, .battery, 32, 92, 32, fg, bg);
+            canvas4.drawTextBold(canvas, 76, 98, summary, fg, 2);
+            canvas4.drawProgressBar(canvas, 32, 144, w -| 64, 24, @as(u16, app.power.soc_pct) * 10, fg, surface, fg, false);
 
             var pdbuf: [48]u8 = undefined;
             const pd_str = std.fmt.bufPrint(&pdbuf, "USB-C PD: {d}V / {d}W", .{
                 app.power.pd_voltage.volts(),
                 app.power.pd_watts,
             }) catch "";
-            canvas.drawText(32, 244, pd_str, fg, 2);
+            canvas4.drawPill(canvas, 32, 192, 260, 40, app.power.charge_state.label(), false, fg, bg, 2);
+            if (w > 600) {
+                canvas4.drawPill(canvas, 312, 192, 320, 40, pd_str, true, fg, bg, 2);
+            }
 
-            canvas.drawText(32, 316, "80% Longevity Charge Limit", fg, 2);
-            drawToggle(canvas, w -| 136, 304, app.power.charge_limit_80_pct, fg, bg);
+            canvas4.drawTextBold(canvas, 32, 316, "80% Longevity Charge Limit", fg, 2);
+            canvas4.drawToggle(canvas, w -| 136, 304, app.power.charge_limit_80_pct, fg, bg);
 
             if (w > 120) {
-                canvas.strokeRect(.{ .x = 32, .y = 384, .w = w -| 64, .h = 200 }, 2, fg);
-                canvas.drawText(52, 404, "2S PACK & SAFETY TELEMETRY", fg, 2);
+                canvas4.drawCard(canvas, 32, 384, w -| 64, 212, 16, surface, border, 2, false);
+                canvas4.drawTextBold(canvas, 56, 404, "2S PACK & SAFETY TELEMETRY", fg, 2);
+                canvas4.drawRule(canvas, 56, 434, w -| 112, border, false);
                 var t1: [64]u8 = undefined;
-                const l1 = std.fmt.bufPrint(&t1, "CELL DELTA: {d} mV   HEALTH: {d}%", .{
+                const l1 = std.fmt.bufPrint(&t1, "Cell Delta: {d} mV   Pack Health: {d}%", .{
                     app.power.cell_delta_mv,
                     app.power.health_pct,
                 }) catch "";
-                canvas.drawText(52, 444, l1, fg, 2);
+                canvas4.drawText(canvas, 56, 452, l1, fg, 2);
                 var t2: [64]u8 = undefined;
-                const l2 = std.fmt.bufPrint(&t2, "CYCLES: {d}   EST RUNTIME: {d} MIN", .{
+                const l2 = std.fmt.bufPrint(&t2, "Charge Cycles: {d}   Est. Runtime: {d} min", .{
                     app.power.cycle_count,
                     app.power.time_to_empty_min,
                 }) catch "";
-                canvas.drawText(52, 484, l2, fg, 2);
+                canvas4.drawText(canvas, 56, 492, l2, muted, 2);
                 const amp_msg = if (app.power.pd_watts >= 20 or app.power.desktop_amp_capable)
-                    "DESKTOP HV AMP (+/-12V): PD READY"
+                    "Desktop HV Amp (+/-12V): USB-C PD Ready"
                 else
-                    "DESKTOP HV AMP (+/-12V): NEEDS PD >= 20W";
-                canvas.drawText(52, 524, amp_msg, fg, 2);
+                    "Desktop HV Amp (+/-12V): Needs PD >= 20W";
+                canvas4.drawTextBold(canvas, 56, 536, amp_msg, fg, 2);
             }
         }
 
-        fn drawStorage(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4) void {
+        fn drawStorage(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, surface: u4) void {
+            _ = bg;
             const sd_used = @min(app.storage.sdUsedMib(), app.storage.sd_total_mib);
-            const sd_pct: u8 = if (app.storage.sd_total_mib > 0)
-                @intCast((@as(u64, sd_used) * 100) / app.storage.sd_total_mib)
+            const sd_pct: u16 = if (app.storage.sd_total_mib > 0)
+                @intCast((@as(u64, sd_used) * 1000) / app.storage.sd_total_mib)
             else
                 0;
-            canvas.drawText(32, 96, if (app.storage.sd_mounted) "microSD Mounted" else "microSD Ejected", fg, 2);
-            drawSlider(canvas, 32, 140, w -| 64, sd_pct, fg);
+            canvas4.drawTextBold(canvas, 32, 96, if (app.storage.sd_mounted) "microSD Mounted" else "microSD Ejected", fg, 2);
+            canvas4.drawProgressBar(canvas, 32, 140, w -| 64, 24, sd_pct, fg, surface, fg, false);
 
             const nor_used = @min(app.storage.nor_used_mib, app.storage.nor_total_mib);
-            const nor_pct: u8 = if (app.storage.nor_total_mib > 0)
-                @intCast((@as(u64, nor_used) * 100) / app.storage.nor_total_mib)
+            const nor_pct: u16 = if (app.storage.nor_total_mib > 0)
+                @intCast((@as(u64, nor_used) * 1000) / app.storage.nor_total_mib)
             else
                 0;
-            canvas.drawText(32, 212, "Octal NOR (64 MiB)", fg, 2);
-            drawSlider(canvas, 32, 256, w -| 64, nor_pct, fg);
+            canvas4.drawTextBold(canvas, 32, 212, "Octal NOR (64 MiB)", fg, 2);
+            canvas4.drawProgressBar(canvas, 32, 256, w -| 64, 24, nor_pct, fg, surface, fg, false);
         }
 
-        fn drawThermal(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, subtle: u4) void {
-            canvas.fillRect(.{ .x = 32, .y = 92, .w = w -| 64, .h = 68 }, subtle);
-            canvas.strokeRect(.{ .x = 32, .y = 92, .w = w -| 64, .h = 68 }, 2, fg);
-            canvas.drawText(48, 114, app.thermal.tier.label(), fg, 2);
+        fn drawThermal(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, muted: u4, surface: u4, border: u4) void {
+            canvas4.drawCard(canvas, 32, 92, w -| 64, 68, 14, surface, fg, 2, false);
+            canvas4.drawTextBold(canvas, 52, 116, app.thermal.tier.label(), fg, 2);
 
             const temps = [_]struct { lbl: []const u8, dc: i16 }{
                 .{ .lbl = "Board TMP1075", .dc = app.thermal.board_temp_dc },
@@ -252,14 +288,15 @@ pub fn Renderer(comptime Os: type) type {
                 .{ .lbl = "2S Pack NTC", .dc = app.thermal.battery_temp_dc },
             };
             for (temps, 0..) |row, idx| {
-                const y: u16 = @intCast(196 + idx * 64);
+                const y: u16 = @intCast(192 + idx * 68);
                 var tbuf: [16]u8 = undefined;
-                canvas.drawText(36, y, row.lbl, fg, 2);
-                canvas.drawText(w -| 200, y, device.ThermalTelemetry.formatTempC(row.dc, &tbuf), fg, 2);
+                canvas4.drawText(canvas, 36, y, row.lbl, muted, 2);
+                canvas4.drawTextBold(canvas, w -| 200, y, device.ThermalTelemetry.formatTempC(row.dc, &tbuf), fg, 2);
+                canvas4.drawRule(canvas, 32, y +| 40, w -| 64, border, false);
             }
         }
 
-        fn drawOta(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4) void {
+        fn drawOta(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, bg: u4, surface: u4) void {
             const lbl = switch (app.ota.state) {
                 .idle => "Ready to Check for Updates",
                 .checking => "Checking Update Manifest...",
@@ -271,37 +308,37 @@ pub fn Renderer(comptime Os: type) type {
                 .rebooting => "Rebooting...",
                 .failed => "Update Failed",
             };
-            canvas.drawText(32, 100, lbl, fg, 2);
-            drawSlider(canvas, 32, 152, w -| 64, app.ota.download_pct, fg);
-            canvas.fillRect(.{ .x = 32, .y = 224, .w = 320, .h = 68 }, fg);
-            canvas.drawText(64, 248, "CHECK / APPLY", bg, 2);
+            canvas4.drawTextBold(canvas, 32, 100, lbl, fg, 2);
+            canvas4.drawProgressBar(canvas, 32, 152, w -| 64, 24, @as(u16, app.ota.download_pct) * 10, fg, surface, fg, false);
+            canvas4.drawPill(canvas, 32, 224, 320, 68, "CHECK / APPLY", true, fg, bg, 2);
         }
 
-        fn drawAbout(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, fg: u4) void {
-            canvas.drawText(32, 96, app.about.board_name, fg, 2);
-            canvas.drawText(32, 144, app.about.firmware_ver, fg, 2);
-            canvas.drawText(32, 192, app.about.c6_fw_ver, fg, 1);
-            canvas.drawText(32, 224, app.about.bt_fw_ver, fg, 1);
-            canvas.drawText(32, 256, app.about.xu316_fw_ver, fg, 1);
+        fn drawAbout(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, fg: u4, muted: u4, surface: u4, border: u4) void {
+            canvas4.drawCard(canvas, 32, 92, w -| 64, 224, 16, surface, border, 2, false);
+            canvas4.drawTextBold(canvas, 56, 114, app.about.board_name, fg, 2);
+            canvas4.drawText(canvas, 56, 154, app.about.firmware_ver, fg, 2);
+            canvas4.drawRule(canvas, 56, 190, w -| 112, border, false);
+            canvas4.drawText(canvas, 56, 208, app.about.c6_fw_ver, muted, 2);
+            canvas4.drawText(canvas, 56, 240, app.about.bt_fw_ver, muted, 2);
+            canvas4.drawText(canvas, 56, 272, app.about.xu316_fw_ver, muted, 2);
         }
 
-        fn drawFactoryReset(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, h: u16, fg: u4, bg: u4, subtle: u4) void {
-            canvas.drawText(32, 96, "Erase user settings and pairing keys", fg, 2);
-            canvas.drawText(32, 152, "Keep microSD Media", fg, 2);
-            drawToggle(canvas, w -| 136, 140, app.reset.keep_sd_media, fg, bg);
+        fn drawFactoryReset(app: *const settings_app.SettingsApp, canvas: *Os.Canvas, w: u16, h: u16, fg: u4, bg: u4, surface: u4) void {
+            canvas4.drawText(canvas, 32, 96, "Erase user settings and pairing keys", fg, 2);
+            canvas4.drawTextBold(canvas, 32, 152, "Keep microSD Media", fg, 2);
+            canvas4.drawToggle(canvas, w -| 136, 140, app.reset.keep_sd_media, fg, bg);
 
             if (app.reset.stage == .warning_prompt or app.reset.stage == .final_confirmation) {
                 const mw: u16 = @min(660, w -| 80);
                 const mh: u16 = 220;
                 const mx: u16 = (w -| mw) / 2;
                 const my: u16 = (h -| mh) / 2;
-                canvas.fillRect(.{ .x = mx, .y = my, .w = mw, .h = mh }, subtle);
-                canvas.strokeRect(.{ .x = mx, .y = my, .w = mw, .h = mh }, 4, fg);
+                canvas4.drawCard(canvas, mx, my, mw, mh, 18, surface, fg, 4, true);
                 const prompt = if (app.reset.stage == .warning_prompt)
                     "PROCEED TO FACTORY RESET?"
                 else
                     "FINAL CONFIRM: ERASE NOW?";
-                canvas.drawText(mx +| 28, my +| 40, prompt, fg, 2);
+                canvas4.drawTextCentered(canvas, .{ .x = mx +| 24, .y = my +| 50, .w = mw -| 48, .h = 48 }, prompt, fg, 2, true);
             }
         }
     };

@@ -1,10 +1,11 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! 1072x1448 16-gray E-Ink Canvas renderer for the first-party Audiophile DAP.
-//! Draws Music Library, Now Playing (cover art frame, codec badge, seek bar,
-//! transport controls, volume gauge, gapless pill), 10-band graphical EQ bars,
-//! Output/Amp switcher cards with lockout alert banner, and Mic Recorder VU.
+//! 1072x1448 16-gray E-Paper audiophile renderer for the first-party DAP.
+//! Draws Music Library (exact Track 0 hitbox preserved), Now Playing with true
+//! circular vinyl sleeve, format badges, rounded seek scrubber, and geometric
+//! vector transport deck, 10-band EQ with dB grid, Output/Amp stage cards, and
+//! Mic Recorder VU meter.
 
 const std = @import("std");
 const canvas4 = @import("canvas4");
@@ -23,11 +24,11 @@ pub fn Renderer(comptime Os: type) type {
         pub fn draw(app: *const dap_app.DapApp, canvas: *Os.Canvas) RenderStats {
             const w = canvas.width();
             const h = canvas.height();
-            canvas.clear(Os.WHITE);
+            canvas.clear(canvas4.WHITE);
 
-            // Top header band
-            canvas.fillRect(.{ .x = 0, .y = 0, .w = w, .h = 64 }, Os.LIGHT_GRAY);
-            canvas.drawHLine(0, 64, w, Os.BLACK);
+            // Top editorial header band
+            canvas.fillRect(.{ .x = 0, .y = 0, .w = w, .h = 64 }, canvas4.PAPER_WARM);
+            canvas4.drawRule(canvas, 0, 64, w, canvas4.BLACK, false);
             const title = switch (app.screen) {
                 .library => "MUSIC LIBRARY",
                 .now_playing => "NOW PLAYING",
@@ -35,13 +36,13 @@ pub fn Renderer(comptime Os: type) type {
                 .output_amp => "OUTPUT & AMP STAGE",
                 .recorder => "MIC RECORDER",
             };
-            canvas.drawText(24, 22, title, Os.BLACK, 2);
+            canvas4.drawTextBold(canvas, 28, 22, title, canvas4.BLACK, 2);
 
-            // Volume readout badge in header right
+            // Boxed dB volume indicator pill in header right
             var vbuf: [16]u8 = undefined;
             const vol_txt = app.dsp_state.volume.formatDb(&vbuf);
             if (w > 220) {
-                canvas.drawText(w - 200, 22, vol_txt, Os.BLACK, 2);
+                canvas4.drawPill(canvas, w - 196, 12, 172, 40, vol_txt, true, canvas4.BLACK, canvas4.WHITE, 2);
             }
 
             switch (app.screen) {
@@ -65,14 +66,15 @@ pub fn Renderer(comptime Os: type) type {
                 const tx: u16 = @intCast(@min(i * @as(usize, tab_w), std.math.maxInt(u16)));
                 const selected = (tab == app.browse_tab);
                 if (selected) {
-                    canvas.fillRect(.{ .x = tx, .y = 66, .w = tab_w, .h = 46 }, Os.BLACK);
-                    canvas.drawText(tx +| 8, 82, tab.label(), Os.WHITE, 1);
+                    canvas4.fillRoundedRect(canvas, tx +| 4, 70, tab_w -| 8, 38, 10, canvas4.BLACK);
+                    canvas4.drawTextCentered(canvas, .{ .x = tx +| 4, .y = 70, .w = tab_w -| 8, .h = 38 }, tab.label(), canvas4.WHITE, 1, true);
                 } else {
-                    canvas.strokeRect(.{ .x = tx, .y = 66, .w = tab_w, .h = 46 }, 1, Os.DARK_GRAY);
-                    canvas.drawText(tx +| 8, 82, tab.label(), Os.BLACK, 1);
+                    canvas4.strokeRoundedRect(canvas, tx +| 4, 70, tab_w -| 8, 38, 10, 1, canvas4.SILVER);
+                    canvas4.drawTextCentered(canvas, .{ .x = tx +| 4, .y = 70, .w = tab_w -| 8, .h = 38 }, tab.label(), canvas4.DARK_GRAY, 1, false);
                 }
             }
 
+            // Exact e2e_boot.zig / interaction.zig track row layout: list_top=128, row_h=88
             const row_h: u16 = 88;
             const list_top: u16 = 128;
             const list_bottom: u16 = h -| 96;
@@ -83,19 +85,31 @@ pub fn Renderer(comptime Os: type) type {
                 const ry: u16 = @intCast(ry_u32);
                 const tr = &app.lib.tracks[row_idx];
                 const is_sel = (row_idx == app.selected_index);
-                if (is_sel) {
-                    canvas.fillRect(.{ .x = 20, .y = ry, .w = w -| 40, .h = row_h - 8 }, Os.LIGHT_GRAY);
-                }
-                canvas.strokeRect(.{ .x = 20, .y = ry, .w = w -| 40, .h = row_h - 8 }, if (is_sel) 2 else 1, Os.BLACK);
-                canvas.drawText(36, ry +| 14, tr.title(), Os.BLACK, 2);
-                canvas.drawText(36, ry +| 48, tr.artist(), Os.DARK_GRAY, 1);
+                canvas4.drawCard(
+                    canvas,
+                    20,
+                    ry,
+                    w -| 40,
+                    row_h - 8,
+                    12,
+                    if (is_sel) canvas4.PAPER_WARM else canvas4.WHITE,
+                    if (is_sel) canvas4.BLACK else canvas4.SILVER,
+                    if (is_sel) 2 else 1,
+                    false,
+                );
+                // Mini disc emblem
+                canvas4.drawCircle(canvas, 56, @as(i32, @intCast(ry)) + 40, 18, canvas4.BLACK, true);
+                canvas4.drawCircle(canvas, 56, @as(i32, @intCast(ry)) + 40, 5, canvas4.WHITE, true);
+
+                canvas4.drawTextFit(canvas, 92, ry +| 14, w -| 410, tr.title(), canvas4.BLACK, 2, true);
+                canvas4.drawTextFit(canvas, 92, ry +| 46, w -| 410, tr.artist(), canvas4.SLATE, 2, false);
                 var bbuf: [32]u8 = undefined;
                 if (w > 340) {
-                    canvas.drawText(w - 300, ry +| 28, tr.formatBadge(&bbuf), Os.DARK_GRAY, 1);
+                    canvas4.drawPill(canvas, w - 300, ry +| 22, 260, 36, tr.formatBadge(&bbuf), is_sel, canvas4.BLACK, canvas4.WHITE, 1);
                 }
             }
             if (app.lib.track_count == 0) {
-                canvas.drawText(36, 160, "No audio tracks indexed", Os.MID_GRAY, 2);
+                canvas4.drawText(canvas, 36, 160, "No audio tracks indexed", canvas4.MID_GRAY, 2);
             }
         }
 
@@ -109,124 +123,130 @@ pub fn Renderer(comptime Os: type) type {
         fn drawNowPlaying(app: *const dap_app.DapApp, canvas: *Os.Canvas, w: u16, h: u16) void {
             const art_size: u16 = @min(440, w -| 80);
             const art_x: u16 = (w -| art_size) / 2;
-            const art_y: u16 = 92;
-            canvas.fillRect(.{ .x = art_x, .y = art_y, .w = art_size, .h = art_size }, Os.LIGHT_GRAY);
-            canvas.strokeRect(.{ .x = art_x, .y = art_y, .w = art_size, .h = art_size }, 3, Os.BLACK);
-            if (app.cover_art.available and art_size >= 160) {
-                // Stylized audiophile sleeve & concentric vinyl record graphic
-                canvas.strokeRect(.{ .x = art_x +| 14, .y = art_y +| 14, .w = art_size -| 28, .h = art_size -| 28 }, 2, Os.DARK_GRAY);
-                const ring1 = art_size -| 76;
-                const r1_off = (art_size -| ring1) / 2;
-                canvas.fillRect(.{ .x = art_x +| r1_off, .y = art_y +| r1_off, .w = ring1, .h = ring1 }, Os.BLACK);
-                const ring2 = art_size -| 132;
-                const r2_off = (art_size -| ring2) / 2;
-                canvas.strokeRect(.{ .x = art_x +| r2_off, .y = art_y +| r2_off, .w = ring2, .h = ring2 }, 2, Os.DARK_GRAY);
-                const ring3 = art_size -| 188;
-                const r3_off = (art_size -| ring3) / 2;
-                canvas.strokeRect(.{ .x = art_x +| r3_off, .y = art_y +| r3_off, .w = ring3, .h = ring3 }, 2, Os.MID_GRAY);
-                const lbl_s: u16 = @min(@as(u16, 148), art_size / 2);
-                const lbl_off = (art_size -| lbl_s) / 2;
-                canvas.fillRect(.{ .x = art_x +| lbl_off, .y = art_y +| lbl_off, .w = lbl_s, .h = lbl_s }, Os.WHITE);
-                canvas.strokeRect(.{ .x = art_x +| lbl_off, .y = art_y +| lbl_off, .w = lbl_s, .h = lbl_s }, 2, Os.BLACK);
-                canvas.drawText(art_x +| lbl_off +| 20, art_y +| lbl_off +| 24, "HI-RES", Os.BLACK, 2);
-                canvas.fillRect(.{ .x = art_x +| (art_size / 2) -| 8, .y = art_y +| (art_size / 2) -| 8, .w = 16, .h = 16 }, Os.BLACK);
-                canvas.drawText(art_x +| lbl_off +| 26, art_y +| lbl_off +| lbl_s -| 36, "MASTER", Os.DARK_GRAY, 2);
+            const art_y: u16 = 88;
+            canvas4.drawCard(canvas, art_x, art_y, art_size, art_size, 20, canvas4.PAPER_WARM, canvas4.BLACK, 3, true);
+            if (app.cover_art.available and art_size >= 180) {
+                // Monochrome audiophile sleeve with true circular concentric vinyl record
+                const cx: i32 = @intCast(art_x + art_size / 2);
+                const cy: i32 = @intCast(art_y + art_size / 2);
+                const outer_r: i32 = @intCast((art_size -| 48) / 2);
+                canvas4.drawCircle(canvas, cx, cy, outer_r, canvas4.BLACK, true);
+                // Concentric micro-grooves
+                canvas4.drawRing(canvas, cx, cy, outer_r - 16, 2, canvas4.DARK_GRAY);
+                canvas4.drawRing(canvas, cx, cy, outer_r - 36, 1, canvas4.MID_GRAY);
+                canvas4.drawRing(canvas, cx, cy, outer_r - 56, 2, canvas4.DARK_GRAY);
+                canvas4.drawRing(canvas, cx, cy, outer_r - 78, 1, canvas4.MID_GRAY);
+                // Circular center record label
+                const lbl_r: i32 = @max(@divTrunc(outer_r, 3) + 12, 46);
+                canvas4.drawCircle(canvas, cx, cy, lbl_r, canvas4.WHITE, true);
+                canvas4.drawRing(canvas, cx, cy, lbl_r, 3, canvas4.BLACK);
+                canvas4.drawTextCentered(canvas, .{ .x = @intCast(cx - lbl_r), .y = @intCast(cy - lbl_r + 14), .w = @intCast(lbl_r * 2), .h = 28 }, "HI-RES", canvas4.BLACK, 2, true);
+                canvas4.drawCircle(canvas, cx, cy, 10, canvas4.BLACK, true);
+                canvas4.drawCircle(canvas, cx, cy, 4, canvas4.WHITE, true);
+                canvas4.drawTextCentered(canvas, .{ .x = @intCast(cx - lbl_r), .y = @intCast(cy + 16), .w = @intCast(lbl_r * 2), .h = 28 }, "MASTER", canvas4.DARK_GRAY, 2, false);
             } else {
-                canvas.drawText(art_x +| 32, art_y +| (art_size / 2), "NO ARTWORK", Os.MID_GRAY, 2);
+                canvas4.drawIcon(canvas, .music, art_x +| (art_size -| 96) / 2, art_y +| (art_size -| 96) / 2, 96, canvas4.MID_GRAY, canvas4.PAPER_WARM);
             }
 
             const info_y: u16 = art_y +| art_size +| 28;
             if (app.currentTrack()) |tr| {
-                canvas.drawText(36, info_y, tr.title(), Os.BLACK, 3);
-                canvas.drawText(36, info_y +| 40, tr.artist(), Os.DARK_GRAY, 2);
-                canvas.drawText(36, info_y +| 72, tr.album(), Os.MID_GRAY, 2);
+                canvas4.drawTextFit(canvas, 36, info_y, w -| 72, tr.title(), canvas4.BLACK, 3, true);
+                canvas4.drawTextFit(canvas, 36, info_y +| 40, w -| 72, tr.artist(), canvas4.DARK_GRAY, 2, false);
+                canvas4.drawTextFit(canvas, 36, info_y +| 72, w -| 72, tr.album(), canvas4.SLATE, 2, false);
                 var bbuf: [40]u8 = undefined;
                 const badge = tr.formatBadge(&bbuf);
-                canvas.fillRect(.{ .x = 36, .y = info_y +| 106, .w = 340, .h = 40 }, Os.BLACK);
-                canvas.drawText(48, info_y +| 119, badge, Os.WHITE, 2);
+                canvas4.drawPill(canvas, 36, info_y +| 106, 344, 42, badge, true, canvas4.BLACK, canvas4.WHITE, 2);
             } else {
-                canvas.drawText(36, info_y, "Not Playing", Os.MID_GRAY, 3);
+                canvas4.drawTextBold(canvas, 36, info_y, "Not Playing", canvas4.MID_GRAY, 3);
             }
 
-            // Gapless + Output route pills (readable scale=2)
-            canvas.strokeRect(.{ .x = 396, .y = info_y +| 106, .w = 276, .h = 40 }, 2, Os.BLACK);
-            canvas.drawText(410, info_y +| 119, app.gapless_status.label(), Os.BLACK, 2);
+            // Gapless + Output route rounded pills
+            canvas4.drawPill(canvas, 396, info_y +| 106, 276, 42, app.gapless_status.label(), false, canvas4.BLACK, canvas4.WHITE, 2);
             if (w > 910) {
-                canvas.strokeRect(.{ .x = 692, .y = info_y +| 106, .w = 220, .h = 40 }, 2, Os.BLACK);
-                canvas.drawText(706, info_y +| 119, app.out_ctrl.route.label(), Os.BLACK, 2);
+                canvas4.drawPill(canvas, 688, info_y +| 106, 232, 42, app.out_ctrl.route.label(), false, canvas4.BLACK, canvas4.WHITE, 2);
             }
 
-            // Progress scrubber bar + MM:SS timestamps
-            const bar_y: u16 = @min(info_y +| 172, h -| 240);
+            // Smooth seek scrubber with circular knob + MM:SS timestamps
+            const bar_y: u16 = @min(info_y +| 174, h -| 244);
             const bar_w: u16 = w -| 72;
-            canvas.strokeRect(.{ .x = 36, .y = bar_y, .w = bar_w, .h = 20 }, 2, Os.BLACK);
-            if (app.duration_ms > 0 and bar_w > 4) {
-                const fill_w: u16 = @intCast((@as(u64, @min(app.position_ms, app.duration_ms)) * (bar_w - 4)) / app.duration_ms);
-                if (fill_w > 0) {
-                    canvas.fillRect(.{ .x = 38, .y = bar_y +| 2, .w = fill_w, .h = 16 }, Os.BLACK);
-                }
-            }
+            const pct: u8 = if (app.duration_ms > 0)
+                @intCast(@min((@as(u64, app.position_ms) * 100) / app.duration_ms, 100))
+            else
+                0;
+            canvas4.drawSlider(canvas, 36, bar_y, bar_w, 26, pct, canvas4.BLACK, canvas4.WHITE, canvas4.PAPER_TINT);
+
             var t_pos: [16]u8 = undefined;
             var t_dur: [16]u8 = undefined;
             const pos_s = formatMmSs(app.position_ms, &t_pos);
             const dur_s = formatMmSs(app.duration_ms, &t_dur);
-            canvas.drawText(36, bar_y +| 28, pos_s, Os.DARK_GRAY, 2);
+            canvas4.drawTextBold(canvas, 36, bar_y +| 34, pos_s, canvas4.DARK_GRAY, 2);
             if (w > 160) {
-                canvas.drawText(w - 116, bar_y +| 28, dur_s, Os.DARK_GRAY, 2);
+                canvas4.drawTextBold(canvas, w - 116, bar_y +| 34, dur_s, canvas4.DARK_GRAY, 2);
             }
 
-            // Centered transport controls row (total width 664: 200 + 32 + 200 + 32 + 200)
-            const ctrl_y: u16 = bar_y +| 68;
+            // Centered geometric vector transport deck (exact interaction.zig hitboxes: 200+32+200+32+200)
+            const ctrl_y: u16 = bar_y +| 72;
             const row_w: u16 = 664;
             const start_x: u16 = if (w > row_w) (w - row_w) / 2 else 36;
-            const play_label = if (app.playback == .playing) "PAUSE" else "PLAY";
-            canvas.strokeRect(.{ .x = start_x, .y = ctrl_y, .w = 200, .h = 68 }, 2, Os.BLACK);
-            canvas.drawText(start_x +| 72, ctrl_y +| 26, "PREV", Os.BLACK, 2);
-            canvas.fillRect(.{ .x = start_x +| 232, .y = ctrl_y, .w = 200, .h = 68 }, Os.BLACK);
-            canvas.drawText(start_x +| 296, ctrl_y +| 26, play_label, Os.WHITE, 2);
-            canvas.strokeRect(.{ .x = start_x +| 464, .y = ctrl_y, .w = 200, .h = 68 }, 2, Os.BLACK);
-            canvas.drawText(start_x +| 536, ctrl_y +| 26, "NEXT", Os.BLACK, 2);
+            const is_playing = (app.playback == .playing);
+
+            canvas4.drawCard(canvas, start_x, ctrl_y, 200, 68, 18, canvas4.WHITE, canvas4.BLACK, 2, false);
+            canvas4.drawIcon(canvas, .prev, start_x +| 34, ctrl_y +| 18, 32, canvas4.BLACK, canvas4.WHITE);
+            canvas4.drawTextBold(canvas, start_x +| 82, ctrl_y +| 26, "PREV", canvas4.BLACK, 2);
+
+            canvas4.drawCard(canvas, start_x +| 232, ctrl_y, 200, 68, 18, canvas4.BLACK, canvas4.BLACK, 2, true);
+            canvas4.drawIcon(canvas, if (is_playing) .pause else .play, start_x +| 262, ctrl_y +| 18, 32, canvas4.WHITE, canvas4.BLACK);
+            canvas4.drawTextBold(canvas, start_x +| 308, ctrl_y +| 26, if (is_playing) "PAUSE" else "PLAY", canvas4.WHITE, 2);
+
+            canvas4.drawCard(canvas, start_x +| 464, ctrl_y, 200, 68, 18, canvas4.WHITE, canvas4.BLACK, 2, false);
+            canvas4.drawTextBold(canvas, start_x +| 500, ctrl_y +| 26, "NEXT", canvas4.BLACK, 2);
+            canvas4.drawIcon(canvas, .next, start_x +| 590, ctrl_y +| 18, 32, canvas4.BLACK, canvas4.WHITE);
         }
 
         fn drawEqEditor(app: *const dap_app.DapApp, canvas: *Os.Canvas, w: u16, h: u16) void {
-            // Labeled Preset / Crossfeed / Loudness status strip
+            // Crisp labeled Preset / Crossfeed / Loudness / EQ toggle pill strip
             var pbuf: [32]u8 = undefined;
             var xbuf: [32]u8 = undefined;
             var lbuf: [32]u8 = undefined;
             const p_str = std.fmt.bufPrint(&pbuf, "PRESET: {s}", .{app.dsp_state.preset.label()}) catch "";
             const x_str = std.fmt.bufPrint(&xbuf, "XFEED: {s}", .{app.dsp_state.crossfeed.label()}) catch "";
             const l_str = std.fmt.bufPrint(&lbuf, "R128: {s}", .{app.dsp_state.loudness.label()}) catch "";
-            canvas.drawText(28, 84, p_str, Os.BLACK, 2);
-            if (w > 600) {
-                canvas.drawText(300, 84, x_str, Os.DARK_GRAY, 2);
-                canvas.drawText(580, 84, l_str, Os.DARK_GRAY, 2);
+            canvas4.drawPill(canvas, 24, 78, 256, 38, p_str, false, canvas4.BLACK, canvas4.PAPER_WARM, 2);
+            if (w > 640) {
+                canvas4.drawPill(canvas, 296, 78, 260, 38, x_str, false, canvas4.DARK_GRAY, canvas4.WHITE, 2);
+                canvas4.drawPill(canvas, 572, 78, 276, 38, l_str, false, canvas4.DARK_GRAY, canvas4.WHITE, 2);
             }
             const eq_flag = if (app.dsp_state.eq_enabled) "EQ ON" else "EQ BYPASS";
             if (w > 200) {
-                canvas.fillRect(.{ .x = w - 168, .y = 76, .w = 140, .h = 34 }, if (app.dsp_state.eq_enabled) Os.BLACK else Os.LIGHT_GRAY);
-                canvas.drawText(w - 148, 86, eq_flag, if (app.dsp_state.eq_enabled) Os.WHITE else Os.BLACK, 2);
+                canvas4.drawPill(canvas, w - 180, 78, 156, 38, eq_flag, app.dsp_state.eq_enabled, canvas4.BLACK, canvas4.WHITE, 2);
             }
 
-            // 10 vertical ISO frequency band bars around 0 dB center line with Y-axis dB scale
+            // 10-band graphical EQ chart with +12 / +6 / 0 / -6 / -12 dB reference grid
             const chart_top: u16 = 148;
             const chart_h: u16 = @min(560, h -| 340);
             const mid_y: u16 = chart_top + chart_h / 2;
+            const q1_y: u16 = chart_top + chart_h / 4;
+            const q3_y: u16 = chart_top + (chart_h * 3) / 4;
             const margin_l: u16 = 92;
             const margin_r: u16 = 32;
             const usable_w: u16 = w -| (margin_l + margin_r);
             const col_w: u16 = usable_w / @as(u16, dap_dsp.eq_band_count);
 
-            canvas.drawText(16, chart_top +| 4, "+12dB", Os.DARK_GRAY, 2);
-            canvas.drawText(36, mid_y -| 7, "0dB", Os.BLACK, 2);
-            canvas.drawText(16, chart_top +| chart_h -| 18, "-12dB", Os.DARK_GRAY, 2);
+            canvas4.drawTextBold(canvas, 14, chart_top +| 4, "+12dB", canvas4.SLATE, 2);
+            canvas4.drawText(canvas, 26, q1_y -| 7, "+6dB", canvas4.MID_GRAY, 1);
+            canvas4.drawTextBold(canvas, 34, mid_y -| 7, "0dB", canvas4.BLACK, 2);
+            canvas4.drawText(canvas, 26, q3_y -| 7, "-6dB", canvas4.MID_GRAY, 1);
+            canvas4.drawTextBold(canvas, 14, chart_top +| chart_h -| 18, "-12dB", canvas4.SLATE, 2);
 
-            canvas.strokeRect(.{ .x = margin_l, .y = chart_top, .w = usable_w, .h = chart_h }, 2, Os.BLACK);
-            canvas.drawHLine(margin_l, mid_y, usable_w, Os.MID_GRAY);
+            canvas4.drawCard(canvas, margin_l, chart_top, usable_w, chart_h, 14, canvas4.WHITE, canvas4.BLACK, 2, false);
+            canvas4.drawRule(canvas, margin_l +| 8, q1_y, usable_w -| 16, canvas4.PAPER_TINT, false);
+            canvas4.drawRule(canvas, margin_l +| 8, q3_y, usable_w -| 16, canvas4.PAPER_TINT, false);
+            canvas.fillRect(.{ .x = margin_l +| 4, .y = mid_y, .w = usable_w -| 8, .h = 2 }, canvas4.MID_GRAY);
 
-            const half_h: u16 = (chart_h / 2) -| 12;
+            const half_h: u16 = (chart_h / 2) -| 16;
             for (0..dap_dsp.eq_band_count) |b| {
-                const bx: u16 = margin_l +| @as(u16, @intCast(b)) *| col_w +| 8;
-                const bw: u16 = col_w -| 16;
+                const bx: u16 = margin_l +| @as(u16, @intCast(b)) *| col_w +| 12;
+                const bw: u16 = col_w -| 24;
                 const gain: i32 = std.math.clamp(
                     @as(i32, app.dsp_state.bands_half_db[b]),
                     -@as(i32, dap_dsp.eq_max_half_db),
@@ -236,17 +256,24 @@ pub fn Renderer(comptime Os: type) type {
                 const selected = (b == app.dsp_state.selected_band);
 
                 if (selected) {
-                    canvas.strokeRect(.{ .x = bx -| 4, .y = chart_top +| 4, .w = bw +| 8, .h = chart_h -| 8 }, 2, Os.BLACK);
+                    canvas4.fillRoundedRect(canvas, bx -| 6, chart_top +| 6, bw +| 12, chart_h -| 12, 8, canvas4.PAPER_WARM);
+                    canvas4.strokeRoundedRect(canvas, bx -| 6, chart_top +| 6, bw +| 12, chart_h -| 12, 8, 2, canvas4.BLACK);
                 }
+                const cap_y: i32 = @as(i32, @intCast(mid_y)) - pix;
+                const bar_col: u4 = if (selected) canvas4.BLACK else canvas4.DARK_GRAY;
                 if (pix > 0) {
                     const ph: u16 = @intCast(pix);
-                    canvas.fillRect(.{ .x = bx, .y = mid_y -| ph, .w = bw, .h = ph }, if (selected) Os.BLACK else Os.DARK_GRAY);
+                    canvas4.fillRoundedRect(canvas, bx, mid_y -| ph, bw, ph, 6, bar_col);
                 } else if (pix < 0) {
                     const ph: u16 = @intCast(-pix);
-                    canvas.fillRect(.{ .x = bx, .y = mid_y, .w = bw, .h = ph }, if (selected) Os.BLACK else Os.DARK_GRAY);
+                    canvas4.fillRoundedRect(canvas, bx, mid_y, bw, ph, 6, bar_col);
                 } else {
-                    canvas.fillRect(.{ .x = bx, .y = mid_y -| 2, .w = bw, .h = 4 }, Os.BLACK);
+                    canvas4.fillRoundedRect(canvas, bx, mid_y -| 3, bw, 6, 3, canvas4.BLACK);
                 }
+                // Slider handle cap on active band
+                const bcx: i32 = @intCast(bx + bw / 2);
+                canvas4.drawCircle(canvas, bcx, cap_y, if (selected) 10 else 6, canvas4.WHITE, true);
+                canvas4.drawRing(canvas, bcx, cap_y, if (selected) 10 else 6, 3, canvas4.BLACK);
 
                 var fbuf: [8]u8 = undefined;
                 const hz = dap_dsp.eq_band_hz[b];
@@ -254,7 +281,7 @@ pub fn Renderer(comptime Os: type) type {
                     std.fmt.bufPrint(&fbuf, "{d}k", .{hz / 1000}) catch ""
                 else
                     std.fmt.bufPrint(&fbuf, "{d}", .{hz}) catch "";
-                canvas.drawText(bx +| 2, chart_top +| chart_h +| 16, flbl, Os.BLACK, 2);
+                canvas4.drawTextCentered(canvas, .{ .x = bx -| 6, .y = chart_top +| chart_h +| 14, .w = bw +| 12, .h = 26 }, flbl, canvas4.BLACK, 2, selected);
             }
 
             // Selected band detail card below EQ chart
@@ -265,21 +292,20 @@ pub fn Renderer(comptime Os: type) type {
                 const sign: []const u8 = if (g_half > 0) "+" else if (g_half < 0) "-" else " ";
                 const abs_h: u32 = @intCast(if (g_half < 0) -g_half else g_half);
                 var dbuf: [64]u8 = undefined;
-                const dstr = std.fmt.bufPrint(&dbuf, "SELECTED: {d} HZ   GAIN: {s}{d}.{d} DB", .{
+                const dstr = std.fmt.bufPrint(&dbuf, "SELECTED: {d} Hz   GAIN: {s}{d}.{d} dB", .{
                     dap_dsp.eq_band_hz[sb],
                     sign,
                     abs_h / 2,
                     (abs_h % 2) * 5,
                 }) catch "";
-                canvas.fillRect(.{ .x = 32, .y = card_y, .w = w -| 64, .h = 96 }, Os.LIGHT_GRAY);
-                canvas.strokeRect(.{ .x = 32, .y = card_y, .w = w -| 64, .h = 96 }, 2, Os.BLACK);
-                canvas.drawText(52, card_y +| 20, dstr, Os.BLACK, 2);
-                canvas.drawText(52, card_y +| 56, "DRAG ANY BAND BAR VERTICALLY TO ADJUST (+/-12 DB)", Os.DARK_GRAY, 2);
+                canvas4.drawCard(canvas, 32, card_y, w -| 64, 98, 16, canvas4.PAPER_WARM, canvas4.BLACK, 2, false);
+                canvas4.drawTextBold(canvas, 56, card_y +| 20, dstr, canvas4.BLACK, 2);
+                canvas4.drawText(canvas, 56, card_y +| 56, "Drag any frequency band vertically to adjust (+/-12.0 dB)", canvas4.SLATE, 2);
             }
         }
 
         fn drawOutputAmp(app: *const dap_app.DapApp, canvas: *Os.Canvas, w: u16, h: u16) void {
-            canvas.drawText(32, 86, "OUTPUT ROUTE (OMRON K404/K405 BBM)", Os.DARK_GRAY, 2);
+            canvas4.drawTextBold(canvas, 32, 86, "OUTPUT ROUTE (OMRON K404/K405 BBM)", canvas4.DARK_GRAY, 2);
             const routes = [_]dap_out.OutputRoute{ .se_3_5mm, .bal_4_4mm, .bluetooth, .usb_dac };
             const card_w: u16 = (w -| 100) / 2;
             for (routes, 0..) |r, idx| {
@@ -288,93 +314,86 @@ pub fn Renderer(comptime Os: type) type {
                 const cx: u16 = 32 +| col *| (card_w +| 36);
                 const cy: u16 = 120 +| row *| 124;
                 const active = (r == app.out_ctrl.route);
-                if (active) {
-                    canvas.fillRect(.{ .x = cx, .y = cy, .w = card_w, .h = 100 }, Os.BLACK);
-                    canvas.drawText(cx +| 24, cy +| 42, r.label(), Os.WHITE, 2);
-                } else {
-                    canvas.strokeRect(.{ .x = cx, .y = cy, .w = card_w, .h = 100 }, 2, Os.BLACK);
-                    canvas.drawText(cx +| 24, cy +| 42, r.label(), Os.BLACK, 2);
+                const bg = if (active) canvas4.BLACK else canvas4.WHITE;
+                const fg = if (active) canvas4.WHITE else canvas4.BLACK;
+                canvas4.drawCard(canvas, cx, cy, card_w, 100, 16, bg, canvas4.BLACK, 2, active);
+                canvas4.drawTextBold(canvas, cx +| 28, cy +| 40, r.label(), fg, 2);
+                if (active and card_w > 96) {
+                    canvas4.drawIcon(canvas, .check, cx +| card_w -| 56, cy +| 32, 34, canvas4.WHITE, canvas4.BLACK);
                 }
             }
 
-            // Portable vs Desktop amp mode selector cards
-            canvas.drawText(32, 384, "AMPLIFIER POWER STAGE", Os.DARK_GRAY, 2);
+            canvas4.drawTextBold(canvas, 32, 384, "AMPLIFIER POWER STAGE", canvas4.DARK_GRAY, 2);
             const amp_y: u16 = 418;
             const modes = [_]dap_out.AmpMode{ .portable, .desktop };
             for (modes, 0..) |m, idx| {
                 const cx: u16 = 32 +| @as(u16, @intCast(idx)) *| (card_w +| 36);
                 const active = (m == app.out_ctrl.amp_mode);
-                if (active) {
-                    canvas.fillRect(.{ .x = cx, .y = amp_y, .w = card_w, .h = 108 }, Os.BLACK);
-                    canvas.drawText(cx +| 20, amp_y +| 46, m.label(), Os.WHITE, 2);
-                } else {
-                    canvas.strokeRect(.{ .x = cx, .y = amp_y, .w = card_w, .h = 108 }, 2, Os.BLACK);
-                    canvas.drawText(cx +| 20, amp_y +| 46, m.label(), Os.BLACK, 2);
+                const bg = if (active) canvas4.BLACK else canvas4.WHITE;
+                const fg = if (active) canvas4.WHITE else canvas4.BLACK;
+                canvas4.drawCard(canvas, cx, amp_y, card_w, 108, 16, bg, canvas4.BLACK, 2, active);
+                canvas4.drawTextBold(canvas, cx +| 24, amp_y +| 44, m.label(), fg, 2);
+                if (active and card_w > 96) {
+                    canvas4.drawIcon(canvas, .check, cx +| card_w -| 56, amp_y +| 36, 34, canvas4.WHITE, canvas4.BLACK);
                 }
             }
 
-            // Lockout alert banner when PD/thermal/SE safety guard blocks Desktop mode
             const tel_y: u16 = if (app.out_ctrl.active_lockout != .none) blk: {
-                canvas.fillRect(.{ .x = 32, .y = 552, .w = w -| 64, .h = 76 }, Os.LIGHT_GRAY);
-                canvas.strokeRect(.{ .x = 32, .y = 552, .w = w -| 64, .h = 76 }, 3, Os.BLACK);
-                canvas.drawText(48, 582, app.out_ctrl.active_lockout.bannerText(), Os.BLACK, 2);
+                canvas4.drawCard(canvas, 32, 552, w -| 64, 76, 14, canvas4.PAPER_TINT, canvas4.BLACK, 3, false);
+                canvas4.drawTextBold(canvas, 52, 580, app.out_ctrl.active_lockout.bannerText(), canvas4.BLACK, 2);
                 break :blk 652;
             } else 560;
 
-            // DAC / PD / Thermal / Safety Interlock Telemetry Card
-            if (tel_y + 200 < h -| 80 and w > 120) {
-                canvas.strokeRect(.{ .x = 32, .y = tel_y, .w = w -| 64, .h = 196 }, 2, Os.BLACK);
-                canvas.drawText(52, tel_y +| 20, "AUDIO STAGE & SAFETY TELEMETRY", Os.BLACK, 2);
-                canvas.drawText(52, tel_y +| 60, "DAC: ESS ES9039Q2M (32-BIT, 132 DB DNR)", Os.DARK_GRAY, 2);
+            if (tel_y + 210 < h -| 80 and w > 120) {
+                canvas4.drawCard(canvas, 32, tel_y, w -| 64, 204, 16, canvas4.PAPER_WARM, canvas4.BLACK, 2, false);
+                canvas4.drawTextBold(canvas, 56, tel_y +| 20, "AUDIO STAGE & SAFETY TELEMETRY", canvas4.BLACK, 2);
+                canvas4.drawRule(canvas, 56, tel_y +| 50, w -| 112, canvas4.SILVER, false);
+                canvas4.drawText(canvas, 56, tel_y +| 66, "DAC: ESS ES9039Q2M  (32-bit, 132 dB DNR, Min-Phase)", canvas4.BLACK, 2);
                 const rail_txt = if (app.out_ctrl.amp_mode == .desktop)
-                    "ACTIVE RAIL: LT8582 +/-12.0V BAL (8x BUF634A)"
+                    "Active Rail: LT8582 +/-12.0V BAL (8x BUF634A, 2.5W @ 32 ohm)"
                 else
-                    "ACTIVE RAIL: LT3042/LT3094 +/-5.0V QUIET IEM";
-                canvas.drawText(52, tel_y +| 98, rail_txt, Os.DARK_GRAY, 2);
+                    "Active Rail: LT3042/LT3094 +/-5.0V Quiet IEM Stage";
+                canvas4.drawText(canvas, 56, tel_y +| 104, rail_txt, canvas4.SLATE, 2);
                 const pd_txt = if (app.out_ctrl.env.pd_desktop_capable)
-                    "USB-C PD: >= 20W DESKTOP READY | 5-INPUT AND OK"
+                    "USB-C PD: >= 20W Desktop Ready  |  5-Input Safety AND OK"
                 else
-                    "USB-C PD: BATTERY / < 20W (HV LOCKED TO PORTABLE)";
-                canvas.drawText(52, tel_y +| 136, pd_txt, Os.DARK_GRAY, 2);
+                    "USB-C PD: Battery / < 20W  (HV Interlock -> Portable)";
+                canvas4.drawText(canvas, 56, tel_y +| 142, pd_txt, canvas4.SLATE, 2);
             }
         }
 
         fn drawRecorder(app: *const dap_app.DapApp, canvas: *Os.Canvas, w: u16, h: u16) void {
             _ = h;
-            canvas.drawText(36, 96, app.recorder.source.label(), Os.BLACK, 2);
+            canvas4.drawTextBold(canvas, 36, 96, app.recorder.source.label(), canvas4.BLACK, 2);
             const state_txt = switch (app.recorder.state) {
                 .idle => "IDLE",
                 .recording => "RECORDING",
                 .paused => "PAUSED",
                 .saved => "SAVED",
             };
-            canvas.drawText(36, 136, state_txt, Os.DARK_GRAY, 2);
+            canvas4.drawPill(canvas, 36, 136, 180, 38, state_txt, app.recorder.state == .recording, canvas4.BLACK, canvas4.WHITE, 2);
 
-            // Live VU level meter (-96.0 .. 0.0 dBFS)
             const meter_w: u16 = w -| 72;
-            canvas.strokeRect(.{ .x = 36, .y = 200, .w = meter_w, .h = 44 }, 2, Os.BLACK);
             const clamped: i32 = std.math.clamp(app.recorder.peak_dbfs_tenths, -960, 0);
             const norm: u32 = @intCast(clamped + 960);
-            const fill_w: u16 = @intCast((norm * (meter_w -| 4)) / 960);
-            if (fill_w > 0) {
-                canvas.fillRect(.{ .x = 38, .y = 202, .w = fill_w, .h = 40 }, Os.BLACK);
-            }
+            const pm: u16 = @intCast((norm * 1000) / 960);
+            canvas4.drawProgressBar(canvas, 36, 204, meter_w, 38, pm, canvas4.BLACK, canvas4.PAPER_TINT, canvas4.BLACK, false);
         }
 
         fn drawBottomNav(active: dap_app.Screen, canvas: *Os.Canvas, w: u16, h: u16) void {
             const nav_h: u16 = 76;
             const nav_y: u16 = h -| nav_h;
-            canvas.drawHLine(0, nav_y, w, Os.BLACK);
+            canvas.fillRect(.{ .x = 0, .y = nav_y, .w = w, .h = nav_h }, canvas4.WHITE);
+            canvas4.drawRule(canvas, 0, nav_y, w, canvas4.BLACK, false);
             const labels = [_][]const u8{ "LIB", "PLAY", "EQ", "AMP", "REC" };
             const slot_w: u16 = w / 5;
             for (labels, 0..) |lbl, i| {
                 const sx: u16 = @intCast(@min(i * @as(usize, slot_w), std.math.maxInt(u16)));
                 if (@backingInt(active) == i) {
-                    canvas.fillRect(.{ .x = sx, .y = nav_y +| 1, .w = slot_w, .h = nav_h - 1 }, Os.BLACK);
-                    canvas.drawText(sx +| 24, nav_y +| 28, lbl, Os.WHITE, 2);
+                    canvas.fillRect(.{ .x = sx, .y = nav_y +| 1, .w = slot_w, .h = nav_h - 1 }, canvas4.BLACK);
+                    canvas4.drawTextCentered(canvas, .{ .x = sx, .y = nav_y +| 1, .w = slot_w, .h = nav_h - 1 }, lbl, canvas4.WHITE, 2, true);
                 } else {
-                    canvas.fillRect(.{ .x = sx, .y = nav_y +| 1, .w = slot_w, .h = nav_h - 1 }, Os.WHITE);
-                    canvas.drawText(sx +| 24, nav_y +| 28, lbl, Os.BLACK, 2);
+                    canvas4.drawTextCentered(canvas, .{ .x = sx, .y = nav_y +| 1, .w = slot_w, .h = nav_h - 1 }, lbl, canvas4.DARK_GRAY, 2, false);
                 }
             }
         }

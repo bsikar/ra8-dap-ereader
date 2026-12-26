@@ -1,10 +1,11 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! 1072x1448 16-gray E-Ink Canvas renderer for the first-party Home Launcher.
-//! Renders the 2x2 featured core cards (E-Reader, Music, Camera, Settings),
-//! discovered MPU-sandboxed `.fwapp` grid tiles with pagination dots, recent
-//! activity feed, and pull-down Quick-Toggles Shade with warm/cool sliders.
+//! 1072x1448 16-gray E-Paper renderer for the first-party Home Launcher.
+//! Renders the 2x2 featured core app cards (E-Reader, Music, Camera, Settings),
+//! "Currently Reading" editorial hero card (or discovered MPU `.fwapp` cards),
+//! Recent Activity feed, compact bottom Now Playing mini-bar, and pull-down
+//! Quick Controls shade with tactile sliders and toggle cards.
 
 const std = @import("std");
 const canvas4 = @import("canvas4");
@@ -22,9 +23,9 @@ pub fn Renderer(comptime Os: type) type {
         pub fn draw(app: *const launcher_app.LauncherApp, canvas: *Os.Canvas) RenderStats {
             const w = canvas.width();
             const h = canvas.height();
-            canvas.clear(Os.WHITE);
+            canvas.clear(canvas4.WHITE);
 
-            // 2x2 Core First-Party Featured Cards (top half)
+            // 2x2 Core First-Party Featured Cards (preserves exact interaction.zig & e2e_boot.zig hitboxes)
             const card_gap: u16 = 28;
             const card_w: u16 = (w -| (card_gap * 3)) / 2;
             const card_h: u16 = 220;
@@ -36,53 +37,117 @@ pub fn Renderer(comptime Os: type) type {
                 const y: u16 = 32 +| row *| (card_h +| card_gap);
                 const sel = (i == app.reg.selected_index);
 
-                canvas.fillRect(.{ .x = x, .y = y, .w = card_w, .h = card_h }, if (sel) Os.LIGHT_GRAY else Os.WHITE);
-                canvas.strokeRect(.{ .x = x, .y = y, .w = card_w, .h = card_h }, if (sel) 4 else 2, Os.BLACK);
-                drawCoreGlyph(entry.icon, canvas, x +| 28, y +| 28);
-                canvas.drawText(x +| 28, y +| 144, entry.title(), Os.BLACK, 3);
+                canvas4.drawCard(
+                    canvas,
+                    x,
+                    y,
+                    card_w,
+                    card_h,
+                    18,
+                    if (sel) canvas4.PAPER_WARM else canvas4.WHITE,
+                    canvas4.BLACK,
+                    if (sel) 3 else 2,
+                    sel,
+                );
+                // Framed monochrome vector icon badge
+                canvas4.fillRoundedRect(canvas, x +| 26, y +| 24, 80, 80, 14, if (sel) canvas4.BLACK else canvas4.PAPER_WARM);
+                if (!sel) {
+                    canvas4.strokeRoundedRect(canvas, x +| 26, y +| 24, 80, 80, 14, 2, canvas4.BLACK);
+                }
+                const icon_kind: canvas4.IconKind = switch (entry.icon) {
+                    .reader => .book,
+                    .music => .music,
+                    .camera => .camera,
+                    .settings => .settings,
+                    else => .info,
+                };
+                canvas4.drawIcon(
+                    canvas,
+                    icon_kind,
+                    x +| 36,
+                    y +| 34,
+                    60,
+                    if (sel) canvas4.WHITE else canvas4.BLACK,
+                    if (sel) canvas4.BLACK else canvas4.PAPER_WARM,
+                );
+                // Top-right navigation chevron
+                if (card_w > 160) {
+                    canvas4.drawChevron(canvas, x +| card_w -| 42, y +| 40, 18, .right, canvas4.SLATE);
+                }
+                // Editorial title & hardware capability subtitle
+                canvas4.drawTextBold(canvas, x +| 26, y +| 128, entry.title(), canvas4.BLACK, 3);
+                const sub = switch (entry.icon) {
+                    .reader => "Library & EPUB Reflow",
+                    .music => "ES9039Q2M Hi-Res Audio",
+                    .camera => "IMX708 Monochrom Live",
+                    .settings => "Display, 2S Power & OTA",
+                    else => "MPU Sandbox Module",
+                };
+                canvas4.drawTextFit(canvas, x +| 26, y +| 176, card_w -| 52, sub, canvas4.SLATE, 2, false);
                 core_drawn += 1;
             }
 
-            // Third-party MPU-sandboxed .fwapp grid strip
-            const fwapp_top: u16 = 32 + (card_h + card_gap) * 2 + 12;
-            canvas.drawHLine(24, fwapp_top, w -| 48, Os.DARK_GRAY);
-            canvas.drawText(28, fwapp_top +| 14, "APPS (.FWAPP MPU SANDBOX)", Os.DARK_GRAY, 2);
-
+            // Middle Section: discovered .fwapp tiles OR "Currently Reading" editorial hero card
+            const mid_top: u16 = 32 + (card_h + card_gap) * 2 + 12;
             var fwapp_drawn: usize = 0;
             const tile_w: u16 = (w -| 112) / 3;
-            const tile_y: u16 = fwapp_top +| 52;
-            for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
-                if (entry.kind != .third_party_fwapp) continue;
-                if (fwapp_drawn >= 3) break;
-                const tx: u16 = 28 +| @as(u16, @intCast(fwapp_drawn)) *| (tile_w +| 28);
-                const sel = (idx == app.reg.selected_index);
-                canvas.strokeRect(.{ .x = tx, .y = tile_y, .w = tile_w, .h = 148 }, if (sel) 3 else 2, Os.BLACK);
-                canvas.drawText(tx +| 16, tile_y +| 20, entry.title(), Os.BLACK, 2);
-                canvas.drawText(tx +| 16, tile_y +| 64, entry.version(), Os.DARK_GRAY, 2);
-                const badge = if (entry.signature_verified) "MPU VERIFIED" else "DEV UNSIGNED";
-                canvas.drawText(tx +| 16, tile_y +| 106, badge, Os.DARK_GRAY, 2);
-                fwapp_drawn += 1;
+            const tile_y: u16 = mid_top +| 52;
+            for (app.reg.entries[0..app.reg.count]) |*entry| {
+                if (entry.kind == .third_party_fwapp) fwapp_drawn += 1;
             }
-            if (fwapp_drawn == 0) {
-                canvas.drawText(28, tile_y +| 36, "Place signed .fwapp modules in /APPS on SD", Os.MID_GRAY, 2);
+            if (fwapp_drawn > 0) {
+                canvas4.drawRule(canvas, 28, mid_top, w -| 56, canvas4.SILVER, false);
+                canvas4.drawTextBold(canvas, 28, mid_top +| 16, "APPS (.FWAPP MPU SANDBOX)", canvas4.DARK_GRAY, 2);
+                var drawn: usize = 0;
+                for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
+                    if (entry.kind != .third_party_fwapp) continue;
+                    if (drawn >= 3) break;
+                    const tx: u16 = 28 +| @as(u16, @intCast(drawn)) *| (tile_w +| 28);
+                    const sel = (idx == app.reg.selected_index);
+                    canvas4.drawCard(canvas, tx, tile_y, tile_w, 148, 14, if (sel) canvas4.PAPER_WARM else canvas4.WHITE, canvas4.BLACK, if (sel) 3 else 2, sel);
+                    canvas4.drawTextFit(canvas, tx +| 16, tile_y +| 18, tile_w -| 32, entry.title(), canvas4.BLACK, 2, true);
+                    canvas4.drawTextFit(canvas, tx +| 16, tile_y +| 56, tile_w -| 32, entry.version(), canvas4.SLATE, 2, false);
+                    const badge = if (entry.signature_verified) "MPU VERIFIED" else "DEV UNSIGNED";
+                    canvas4.drawPill(canvas, tx +| 14, tile_y +| 98, @min(tile_w -| 28, 220), 34, badge, entry.signature_verified, canvas4.BLACK, canvas4.WHITE, 1);
+                    drawn += 1;
+                }
+                fwapp_drawn = drawn;
+            } else {
+                drawCurrentlyReadingHero(canvas, w, mid_top);
             }
 
-            // Recent Activity feed (lower third)
+            // Recent Activity feed (lower third, reserving bottom 96px for Now Playing mini-bar)
             const recent_y: u16 = @intCast((@as(u32, h) * 68) / 100);
-            canvas.drawHLine(24, recent_y, w -| 48, Os.BLACK);
-            canvas.drawText(28, recent_y +| 16, "RECENT ACTIVITY", Os.BLACK, 2);
+            const mini_bar_y: u16 = h -| 92;
+            canvas4.drawRule(canvas, 28, recent_y, w -| 56, canvas4.BLACK, true);
+            canvas4.drawTextBold(canvas, 28, recent_y +| 16, "RECENT ACTIVITY", canvas4.BLACK, 2);
             const items = app.recent_feed.slice();
             for (items, 0..) |*item, i| {
                 if (i >= 4) break;
                 const ry_u32: u32 = @as(u32, recent_y) + 56 + @as(u32, @intCast(i)) * 72;
-                if (ry_u32 + 66 > h) break;
+                if (ry_u32 + 66 > mini_bar_y -| 10) break;
                 const ry: u16 = @intCast(ry_u32);
-                canvas.strokeRect(.{ .x = 28, .y = ry, .w = w -| 56, .h = 64 }, 1, Os.DARK_GRAY);
-                canvas.drawText(44, ry +| 10, item.label(), Os.BLACK, 2);
-                canvas.drawText(44, ry +| 38, item.subtitle(), Os.DARK_GRAY, 2);
+                canvas4.drawCard(canvas, 28, ry, w -| 56, 62, 12, canvas4.WHITE, canvas4.SILVER, 2, false);
+                const r_icon: canvas4.IconKind = switch (item.kind) {
+                    .book_read => .book,
+                    .audio_play => .music,
+                    .photo_capture => .camera,
+                    .app_launch => .settings,
+                };
+                canvas4.drawIcon(canvas, r_icon, 42, ry +| 15, 32, canvas4.BLACK, canvas4.WHITE);
+                canvas4.drawTextFit(canvas, 88, ry +| 10, w -| 168, item.label(), canvas4.BLACK, 2, true);
+                canvas4.drawTextFit(canvas, 88, ry +| 36, w -| 168, item.subtitle(), canvas4.SLATE, 2, false);
+                if (w > 100) {
+                    canvas4.drawChevron(canvas, w -| 62, ry +| 23, 14, .right, canvas4.MID_GRAY);
+                }
             }
             if (items.len == 0) {
-                canvas.drawText(28, recent_y +| 64, "No recent activity yet", Os.MID_GRAY, 2);
+                canvas4.drawText(canvas, 28, recent_y +| 64, "Open a book, track, or camera capture to populate history", canvas4.MID_GRAY, 2);
+            }
+
+            // Compact bottom "Now Playing" mini-bar
+            if (h > 140) {
+                drawNowPlayingMiniBar(app, canvas, w, mini_bar_y);
             }
 
             if (app.shade.open) {
@@ -101,85 +166,104 @@ pub fn Renderer(comptime Os: type) type {
             };
         }
 
-        fn drawCoreGlyph(icon: registry.TileIcon, canvas: *Os.Canvas, x: u16, y: u16) void {
-            canvas.strokeRect(.{ .x = x, .y = y, .w = 84, .h = 84 }, 2, Os.BLACK);
-            switch (icon) {
-                .reader => {
-                    canvas.drawVLine(x +| 42, y +| 10, 64, Os.BLACK);
-                    canvas.drawHLine(x +| 12, y +| 26, 22, Os.DARK_GRAY);
-                    canvas.drawHLine(x +| 50, y +| 26, 22, Os.DARK_GRAY);
-                },
-                .music => {
-                    canvas.fillRect(.{ .x = x +| 18, .y = y +| 52, .w = 18, .h = 16 }, Os.BLACK);
-                    canvas.fillRect(.{ .x = x +| 50, .y = y +| 46, .w = 18, .h = 16 }, Os.BLACK);
-                    canvas.drawVLine(x +| 34, y +| 16, 40, Os.BLACK);
-                    canvas.drawVLine(x +| 66, y +| 16, 36, Os.BLACK);
-                    canvas.fillRect(.{ .x = x +| 34, .y = y +| 14, .w = 34, .h = 8 }, Os.BLACK);
-                },
-                .camera => {
-                    canvas.strokeRect(.{ .x = x +| 12, .y = y +| 24, .w = 60, .h = 44 }, 2, Os.BLACK);
-                    canvas.strokeRect(.{ .x = x +| 30, .y = y +| 34, .w = 24, .h = 24 }, 2, Os.BLACK);
-                },
-                .settings => {
-                    canvas.strokeRect(.{ .x = x +| 22, .y = y +| 22, .w = 40, .h = 40 }, 3, Os.BLACK);
-                    canvas.fillRect(.{ .x = x +| 36, .y = y +| 36, .w = 12, .h = 12 }, Os.BLACK);
-                },
-                else => {
-                    canvas.fillRect(.{ .x = x +| 24, .y = y +| 24, .w = 36, .h = 36 }, Os.DARK_GRAY);
-                },
+        fn drawCurrentlyReadingHero(canvas: *Os.Canvas, w: u16, top_y: u16) void {
+            canvas4.drawRule(canvas, 28, top_y, w -| 56, canvas4.SILVER, false);
+            canvas4.drawTextBold(canvas, 28, top_y +| 16, "CURRENTLY READING", canvas4.DARK_GRAY, 2);
+
+            const card_y: u16 = top_y +| 50;
+            const card_h: u16 = 236;
+            canvas4.drawCard(canvas, 28, card_y, w -| 56, card_h, 18, canvas4.PAPER_WARM, canvas4.BLACK, 2, true);
+
+            // Miniature typographic monochrome book cover on left
+            const cov_x: u16 = 52;
+            const cov_y: u16 = card_y +| 26;
+            const cov_w: u16 = 128;
+            const cov_h: u16 = 184;
+            canvas4.drawCard(canvas, cov_x, cov_y, cov_w, cov_h, 6, canvas4.WHITE, canvas4.BLACK, 2, true);
+            canvas.fillRect(.{ .x = cov_x, .y = cov_y, .w = 14, .h = cov_h }, canvas4.BLACK);
+            canvas4.drawRule(canvas, cov_x +| 24, cov_y +| 24, cov_w -| 36, canvas4.BLACK, true);
+            canvas4.drawTextBold(canvas, cov_x +| 28, cov_y +| 52, "ALICE", canvas4.BLACK, 2);
+            canvas4.drawText(canvas, cov_x +| 28, cov_y +| 84, "Wonder", canvas4.DARK_GRAY, 2);
+            canvas4.drawRule(canvas, cov_x +| 24, cov_y +| 124, cov_w -| 36, canvas4.MID_GRAY, false);
+            canvas4.drawText(canvas, cov_x +| 26, cov_y +| 142, "Carroll", canvas4.SLATE, 1);
+
+            // Book metadata, reading progress bar, and Resume pill
+            const tx: u16 = cov_x +| cov_w +| 32;
+            const tw: u16 = w -| (tx +| 56);
+            canvas4.drawTextFit(canvas, tx, card_y +| 30, tw, "Alice's Adventures in Wonderland", canvas4.BLACK, 2, true);
+            canvas4.drawTextFit(canvas, tx, card_y +| 66, tw, "Lewis Carroll  -  Ch. I: Down the Rabbit-Hole", canvas4.SLATE, 2, false);
+
+            const bar_w: u16 = @min(tw -| 90, 560);
+            canvas4.drawProgressBar(canvas, tx, card_y +| 116, bar_w, 16, 340, canvas4.BLACK, canvas4.WHITE, canvas4.BLACK, false);
+            canvas4.drawTextBold(canvas, tx +| bar_w +| 18, card_y +| 114, "34%", canvas4.BLACK, 2);
+
+            canvas4.drawPill(canvas, tx, card_y +| 158, 200, 48, "RESUME >", true, canvas4.BLACK, canvas4.WHITE, 2);
+            if (tw > 420) {
+                canvas4.drawPill(canvas, tx +| 218, card_y +| 158, 190, 48, "EPUB 300PPI", false, canvas4.DARK_GRAY, canvas4.WHITE, 2);
+            }
+        }
+
+        fn drawNowPlayingMiniBar(app: *const launcher_app.LauncherApp, canvas: *Os.Canvas, w: u16, y: u16) void {
+            canvas4.drawCard(canvas, 28, y, w -| 56, 68, 16, canvas4.PAPER_WARM, canvas4.BLACK, 2, false);
+            canvas4.drawCircle(canvas, 66, @as(i32, @intCast(y)) + 34, 20, canvas4.BLACK, true);
+            canvas4.drawRing(canvas, 66, @as(i32, @intCast(y)) + 34, 13, 1, canvas4.MID_GRAY);
+            canvas4.drawCircle(canvas, 66, @as(i32, @intCast(y)) + 34, 5, canvas4.WHITE, true);
+            canvas4.drawTextBold(canvas, 102, y +| 14, "NOW PLAYING", canvas4.BLACK, 2);
+            const route_lbl = app.shade.audio_route.label();
+            var sbuf: [64]u8 = undefined;
+            const sub = std.fmt.bufPrint(&sbuf, "ES9039Q2M Ready  -  {s}", .{route_lbl}) catch "ES9039Q2M Ready";
+            canvas4.drawTextFit(canvas, 102, y +| 40, w -| 220, sub, canvas4.SLATE, 2, false);
+            if (w > 140) {
+                canvas4.drawCircle(canvas, @as(i32, @intCast(w -| 68)), @as(i32, @intCast(y)) + 34, 20, canvas4.BLACK, true);
+                canvas4.drawIcon(canvas, .play, w -| 80, y +| 22, 24, canvas4.WHITE, canvas4.BLACK);
             }
         }
 
         fn drawQuickShade(app: *const launcher_app.LauncherApp, canvas: *Os.Canvas, w: u16, h: u16) void {
             const shade_h: u16 = @min(h, 480);
-            canvas.fillRect(.{ .x = 0, .y = 0, .w = w, .h = shade_h }, Os.LIGHT_GRAY);
-            canvas.fillRect(.{ .x = 0, .y = shade_h -| 4, .w = w, .h = 4 }, Os.BLACK);
-            canvas.drawText(28, 24, "QUICK TOGGLES", Os.BLACK, 2);
-            if (w > 280) {
-                canvas.drawText(w - 260, 24, "SWIPE UP TO CLOSE", Os.DARK_GRAY, 2);
-            }
+            canvas4.fillRoundedRect(canvas, 0, 0, w, shade_h, 20, canvas4.PAPER_WARM);
+            canvas.fillRect(.{ .x = 0, .y = 0, .w = w, .h = 24 }, canvas4.PAPER_WARM);
+            canvas.fillRect(.{ .x = 0, .y = shade_h -| 4, .w = w, .h = 4 }, canvas4.BLACK);
+            // Centered drag handle pill at bottom of shade
+            canvas4.fillRoundedRect(canvas, (w -| 96) / 2, shade_h -| 18, 96, 6, 3, canvas4.MID_GRAY);
 
-            // Warm & Cool Frontlight Sliders with numeric % readouts
+            canvas4.drawTextBold(canvas, 28, 24, "QUICK CONTROLS", canvas4.BLACK, 2);
+            if (w > 320) {
+                canvas4.drawText(canvas, w - 280, 26, "Swipe up to close", canvas4.SLATE, 2);
+            }
+            canvas4.drawRule(canvas, 28, 62, w -| 56, canvas4.SILVER, false);
+
+            // Warm & Cool Frontlight Sliders (exact interaction.zig hitboxes: x=148, y=148 & y=220)
             var wbuf: [16]u8 = undefined;
             const wtxt = std.fmt.bufPrint(&wbuf, "{d}%", .{app.shade.frontlight_warm_pct}) catch "";
-            canvas.drawText(28, 154, "WARM", Os.BLACK, 2);
-            drawSlider(canvas, 148, 148, w -| 268, app.shade.frontlight_warm_pct);
-            if (w > 110) canvas.drawText(w - 104, 154, wtxt, Os.BLACK, 2);
+            canvas4.drawIcon(canvas, .warmth, 28, 148, 32, canvas4.BLACK, canvas4.PAPER_WARM);
+            canvas4.drawTextBold(canvas, 68, 156, "WARM", canvas4.BLACK, 2);
+            canvas4.drawSlider(canvas, 148, 148, w -| 268, 32, app.shade.frontlight_warm_pct, canvas4.BLACK, canvas4.WHITE, canvas4.WHITE);
+            if (w > 110) canvas4.drawTextBold(canvas, w - 104, 156, wtxt, canvas4.BLACK, 2);
 
             var cbuf: [16]u8 = undefined;
             const ctxt = std.fmt.bufPrint(&cbuf, "{d}%", .{app.shade.frontlight_cool_pct}) catch "";
-            canvas.drawText(28, 226, "COOL", Os.BLACK, 2);
-            drawSlider(canvas, 148, 220, w -| 268, app.shade.frontlight_cool_pct);
-            if (w > 110) canvas.drawText(w - 104, 226, ctxt, Os.BLACK, 2);
+            canvas4.drawIcon(canvas, .cool, 28, 220, 32, canvas4.BLACK, canvas4.PAPER_WARM);
+            canvas4.drawTextBold(canvas, 68, 228, "COOL", canvas4.BLACK, 2);
+            canvas4.drawSlider(canvas, 148, 220, w -| 268, 32, app.shade.frontlight_cool_pct, canvas4.BLACK, canvas4.WHITE, canvas4.WHITE);
+            if (w > 110) canvas4.drawTextBold(canvas, w - 104, 228, ctxt, canvas4.BLACK, 2);
 
-            // 4 Quick Toggle Tiles (Wi-Fi, BT, Audio Route, Refresh Mode)
+            // 4 Quick Toggle Tiles (exact interaction.zig hitboxes: y=316..420)
             const tile_w: u16 = (w -| 100) / 4;
             const ty: u16 = 316;
-            const tiles = [_]struct { lbl: []const u8, active: bool }{
-                .{ .lbl = if (app.shade.wifi_enabled) "WI-FI ON" else "WI-FI OFF", .active = app.shade.wifi_enabled },
-                .{ .lbl = if (app.shade.bt_enabled) "BT ON" else "BT OFF", .active = app.shade.bt_enabled },
-                .{ .lbl = app.shade.audio_route.label(), .active = app.shade.desktop_amp_active },
-                .{ .lbl = app.shade.refresh_mode.label(), .active = false },
+            const tiles = [_]struct { lbl: []const u8, icon: canvas4.IconKind, active: bool }{
+                .{ .lbl = if (app.shade.wifi_enabled) "WI-FI ON" else "WI-FI OFF", .icon = .wifi, .active = app.shade.wifi_enabled },
+                .{ .lbl = if (app.shade.bt_enabled) "BT ON" else "BT OFF", .icon = .bluetooth, .active = app.shade.bt_enabled },
+                .{ .lbl = app.shade.audio_route.label(), .icon = .music, .active = app.shade.desktop_amp_active },
+                .{ .lbl = app.shade.refresh_mode.label(), .icon = .display, .active = false },
             };
             for (tiles, 0..) |t, i| {
                 const tx: u16 = 20 +| @as(u16, @intCast(i)) *| (tile_w +| 20);
-                if (t.active) {
-                    canvas.fillRect(.{ .x = tx, .y = ty, .w = tile_w, .h = 104 }, Os.BLACK);
-                    canvas.drawText(tx +| 12, ty +| 40, t.lbl, Os.WHITE, 2);
-                } else {
-                    canvas.fillRect(.{ .x = tx, .y = ty, .w = tile_w, .h = 104 }, Os.WHITE);
-                    canvas.strokeRect(.{ .x = tx, .y = ty, .w = tile_w, .h = 104 }, 2, Os.BLACK);
-                    canvas.drawText(tx +| 12, ty +| 40, t.lbl, Os.BLACK, 2);
-                }
-            }
-        }
-
-        fn drawSlider(canvas: *Os.Canvas, x: u16, y: u16, width_px: u16, pct: u8) void {
-            canvas.fillRect(.{ .x = x, .y = y, .w = width_px, .h = 32 }, Os.WHITE);
-            canvas.strokeRect(.{ .x = x, .y = y, .w = width_px, .h = 32 }, 2, Os.BLACK);
-            const fill_w: u16 = @intCast((@as(u32, @min(pct, 100)) * (width_px -| 4)) / 100);
-            if (fill_w > 0) {
-                canvas.fillRect(.{ .x = x +| 2, .y = y +| 2, .w = fill_w, .h = 28 }, Os.BLACK);
+                const bg = if (t.active) canvas4.BLACK else canvas4.WHITE;
+                const fg = if (t.active) canvas4.WHITE else canvas4.BLACK;
+                canvas4.drawCard(canvas, tx, ty, tile_w, 104, 14, bg, canvas4.BLACK, 2, false);
+                canvas4.drawIcon(canvas, t.icon, tx +| (tile_w -| 34) / 2, ty +| 14, 34, fg, bg);
+                canvas4.drawTextCentered(canvas, .{ .x = tx +| 8, .y = ty +| 58, .w = tile_w -| 16, .h = 34 }, t.lbl, fg, 2, t.active);
             }
         }
     };

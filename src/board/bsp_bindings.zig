@@ -287,31 +287,43 @@ pub const Tps25751ProxyI2cBus = struct {
 
     pub fn write(self: *Tps25751ProxyI2cBus, addr: u7, data: []const u8) TransferError!void {
         try verifyTargetAllowed(addr);
-        var frame: [20]u8 = undefined;
-        const cap = @min(self.max_payload, frame.len - 3);
+        var frame: [22]u8 = undefined;
+        const cap = @min(self.max_payload, frame.len - 4);
         if (data.len == 0 or data.len > cap) return error.InvalidLength;
-        // Write DATA1 payload: [reg_data1, len, target_addr, tx_bytes...]
+        // TI TPS25751S 4CC I2Cw DATA1 payload: [reg_data1, smb_len, target_7bit, write_len, reg_addr, payload...]
         frame[0] = reg_data1;
-        frame[1] = @intCast(data.len + 1);
+        frame[1] = @intCast(data.len + 2);
         frame[2] = addr;
-        @memcpy(frame[3 .. 3 + data.len], data);
-        try self.upstream.write(pd_port_a_addr, frame[0 .. 3 + data.len]);
-        // Trigger 4CC command "I2Cw" on CMD1.
+        frame[3] = @intCast(data.len);
+        @memcpy(frame[4 .. 4 + data.len], data);
+        try self.upstream.write(pd_port_a_addr, frame[0 .. 4 + data.len]);
         try self.upstream.write(pd_port_a_addr, &.{ reg_cmd1, 4, 'I', '2', 'C', 'w' });
     }
 
-    pub fn read(self: *Tps25751ProxyI2cBus, addr: u7, out: []u8) TransferError!void {
+    fn readViaReg(self: *Tps25751ProxyI2cBus, addr: u7, reg_addr: u8, out: []u8) TransferError!void {
         try verifyTargetAllowed(addr);
-        const cap = @min(self.max_payload, 17);
+        var raw: [20]u8 = @splat(0);
+        const cap = @min(self.max_payload, raw.len - 2);
         if (out.len == 0 or out.len > cap) return error.InvalidLength;
-        try self.upstream.write(pd_port_a_addr, &.{ reg_data1, 2, addr, @intCast(out.len) });
+        // TI TPS25751S 4CC I2Cr DATA1 payload: [reg_data1, 3, target_7bit, reg_addr, read_len]
+        try self.upstream.write(pd_port_a_addr, &.{ reg_data1, 3, addr, reg_addr, @intCast(out.len) });
         try self.upstream.write(pd_port_a_addr, &.{ reg_cmd1, 4, 'I', '2', 'C', 'r' });
-        try self.upstream.writeRead(pd_port_a_addr, &.{reg_data1}, out);
+        // SMBus DATA1 readback format: [byte_count, status(0=ok), rx_bytes...]
+        try self.upstream.writeRead(pd_port_a_addr, &.{reg_data1}, raw[0 .. 2 + out.len]);
+        if (raw[0] < 1 + out.len or raw[1] != 0x00) return error.Nack;
+        @memcpy(out, raw[2 .. 2 + out.len]);
+    }
+
+    pub fn read(self: *Tps25751ProxyI2cBus, addr: u7, out: []u8) TransferError!void {
+        try self.readViaReg(addr, 0x00, out);
     }
 
     pub fn writeRead(self: *Tps25751ProxyI2cBus, addr: u7, tx: []const u8, rx: []u8) TransferError!void {
-        try self.write(addr, tx);
-        try self.read(addr, rx);
+        if (tx.len == 0) return error.InvalidLength;
+        if (tx.len > 1) {
+            try self.write(addr, tx);
+        }
+        try self.readViaReg(addr, tx[0], rx);
     }
 
     pub fn bind(self: *Tps25751ProxyI2cBus, comptime TargetI2c: type) TargetI2c {
@@ -529,6 +541,8 @@ const TestMmio = struct {
     tx_log: [32]u8 = @splat(0),
     tx_len: usize = 0,
     rx_byte: u8 = 0x5A,
+    rx_seq: []const u8 = &.{},
+    rx_seq_idx: usize = 0,
     now_val: u64 = 1234,
 
     fn bus(self: *TestMmio) hal_mmio.MmioBus {
@@ -553,7 +567,18 @@ const TestMmio = struct {
         const self: *TestMmio = @ptrCast(@alignCast(ptr));
         if ((addr & 0xFF) == hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre;
         if ((addr & 0xFF) == hal_mmio.riic.off_iccr2) return 0;
-        if ((addr & 0xFF) == hal_mmio.riic.off_icdrr) return self.rx_byte;
+        if ((addr & 0xFF) == hal_mmio.riic.off_icdrr) {
+            if (self.rx_seq.len > 0) {
+                if (self.rx_seq_idx == 0) {
+                    self.rx_seq_idx = 1;
+                    return 0x00;
+                }
+                const pos = self.rx_seq_idx - 1;
+                self.rx_seq_idx += 1;
+                return if (pos < self.rx_seq.len) self.rx_seq[pos] else self.rx_byte;
+            }
+            return self.rx_byte;
+        }
         return 0;
     }
     fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
@@ -617,8 +642,15 @@ test "BQ25798 direct I2C_PWR access is rejected and routed through TPS25751S 4CC
 
     var proxy = Tps25751ProxyI2cBus.init(&pwr_i2c);
     var rx: [1]u8 = .{0};
+    hw.rx_seq = &.{ 2, 0x00, 0x5A };
     try proxy.writeRead(i2c.addr.bq25798, &.{0x10}, &rx);
     try std.testing.expectEqual(@as(u8, 0x5A), rx[0]);
+    // Verify TI 4CC I2Cr framing on wire: [addr_w, reg_data1=0x09, len=3, bq=0x6B, reg=0x10, read_len=1].
+    try std.testing.expectEqual(@as(u8, 0x09), hw.tx_log[1]);
+    try std.testing.expectEqual(@as(u8, 3), hw.tx_log[2]);
+    try std.testing.expectEqual(@as(u8, i2c.addr.bq25798), hw.tx_log[3]);
+    try std.testing.expectEqual(@as(u8, 0x10), hw.tx_log[4]);
+    try std.testing.expectEqual(@as(u8, 1), hw.tx_log[5]);
     // First address byte on wire must target TPS25751 Port A (0x20), never BQ25798 directly.
     try std.testing.expectEqual(@as(u8, (@as(u8, i2c.addr.tps25751_port_a) << 1)), hw.tx_log[0]);
 }

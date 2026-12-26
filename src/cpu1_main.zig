@@ -154,9 +154,12 @@ const FullAudioCore = struct {
     pub fn tick(self: *FullAudioCore, dt_ms: u32, render_budget_frames: u32) void {
         self.now_ms +|= dt_ms;
         self.daemon.tick(self.now_ms, &self.rpc_tx_buf, render_budget_frames);
-        // Zero-DC watchdog health check on each render cycle.
-        const zero_probe = [_][2]f64{ .{ 0.0, 0.0 }, .{ 0.0, 0.0 } };
-        _ = self.watchdog.inspectFramesF64(&zero_probe);
+    }
+
+    /// Inspect real rendered stereo PCM frames through the DC-offset watchdog.
+    pub fn inspectRenderedFrames(self: *FullAudioCore, frames: []const [2]f64) bool {
+        if (frames.len == 0) return false;
+        return self.watchdog.inspectFramesF64(frames);
     }
 };
 
@@ -236,9 +239,68 @@ pub fn bootCpu1() callconv(.c) noreturn {
             cpacr_mmio.read32(board.startup.scb_cpacr_addr) | board.startup.cpacr_fpu_full_access,
         );
         cpacr_mmio.barrier();
+        const mmio = board.hal_mmio.HardwareMmio.bus();
+        const HardwareAmpGpio = struct {
+            var token: u8 = 0;
+
+            fn setDacMute(_: *anyopaque, muted: bool) bool {
+                const bus = board.hal_mmio.HardwareMmio.bus();
+                var pin = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.mute_relay_n);
+                pin.writeHigh(!muted);
+                return true;
+            }
+
+            fn setOutputRelay(_: *anyopaque, route: FullAudioCore.fw_os_audio.protocol.OutputRoute) bool {
+                const bus = board.hal_mmio.HardwareMmio.bus();
+                var pin = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.out_sel);
+                pin.writeHigh(route == .bal_4_4mm);
+                return true;
+            }
+
+            fn setAmpStage(_: *anyopaque, rail: FullAudioCore.fw_os_audio.protocol.AmpRailLevel) bool {
+                const bus = board.hal_mmio.HardwareMmio.bus();
+                var aux = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.aux_en);
+                var desk = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.desk_en);
+                var hv = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.hp_rail_sel);
+                const is_desk = rail == .desktop_8v5 or rail == .desktop_12v;
+                desk.writeHigh(is_desk);
+                hv.writeHigh(rail == .desktop_12v);
+                aux.writeHigh(rail != .off);
+                return true;
+            }
+
+            var reported_faults: u16 = FullAudioCore.fw_os_audio.protocol.FaultBits.none;
+
+            fn readFaults(_: *anyopaque) u16 {
+                const bus = board.hal_mmio.HardwareMmio.bus();
+                const therm_n = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.therm_alert_n);
+                const fault_n = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.fault_n);
+                var raw: u16 = FullAudioCore.fw_os_audio.protocol.FaultBits.none;
+                if (!therm_n.readHigh()) raw |= FullAudioCore.fw_os_audio.protocol.FaultBits.thermal_trip;
+                if (!fault_n.readHigh()) raw |= FullAudioCore.fw_os_audio.protocol.FaultBits.amp_ocp;
+                // Edge-report newly asserted hardware faults (and re-assert if cleared while pin
+                // stays physically low) so RouteController latches emergencyShutdown once without
+                // flooding the fw_rpc event ring on every tick.
+                const active = cpu1_core_storage.daemon.routing.active_faults;
+                reported_faults &= raw & active;
+                const newly_tripped = raw & ~reported_faults;
+                reported_faults |= newly_tripped;
+                return newly_tripped;
+            }
+
+            fn bind() FullAudioCore.fw_os_audio.AmpHardware {
+                return .{
+                    .ptr = @ptrCast(&token),
+                    .setDacMute = setDacMute,
+                    .setOutputRelay = setOutputRelay,
+                    .setAmpStage = setAmpStage,
+                    .readFaults = readFaults,
+                };
+            }
+        };
+
         const shared_snap: *FullAudioCore.fw_os_audio.SharedSnapshot = @ptrFromInt(board.ipc_layout.seqlock_audio_snapshot.base);
-        cpu1_core_storage.initInPlace(FullAudioCore.fw_os_audio.AmpHardware.noop(), shared_snap);
-        cpu1_core_storage.loadDefaultQueue();
+        cpu1_core_storage.initInPlace(HardwareAmpGpio.bind(), shared_snap);
 
         const hw_chan = board.ipc_transport.SharedRpcChannel.cpu1Hardware();
         if (hw_chan.tx.ctrl.capacity != board.ipc_transport.ring_capacity or
@@ -248,27 +310,55 @@ pub fn bootCpu1() callconv(.c) noreturn {
         }
         cpu1_core_storage.attachRpc(hw_chan);
 
-        cpu1_core_storage.initHardware(board.hal_mmio.HardwareMmio.bus(), .{
+        cpu1_core_storage.initHardware(mmio, .{
             .require_cpu0_magic = false,
         }) catch {};
 
-        // Publish healthy safety inputs (nominal temp, 90% battery) so route transitions work cleanly.
+        // Fail-closed safety defaults until CPU0 publishes real live RIIC2 telemetry.
         cpu1_core_storage.daemon.updateSafety(.{
-            .pd_desktop_capable = true,
-            .battery_soc_pct = 90,
-            .temp_deci_c = 280,
-            .thermal_tier = .normal,
+            .pd_desktop_capable = false,
+            .battery_soc_pct = 0,
+            .battery_discharge_ok = false,
+            .temp_deci_c = 850,
+            .thermal_tier = .hot_disable_desktop_amp,
         }, 0);
 
-        const mmio = board.hal_mmio.HardwareMmio.bus();
         const mb_base = board.ipc_layout.mailbox_header.base;
         const cpu1_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_heartbeat_ms");
-
+        const tel_ptr: *const volatile board.ipc_layout.TelemetryIpcBridge = @ptrFromInt(
+            mb_base + board.ipc_layout.telemetry_bridge_offset,
+        );
         const mirror_ptr: *volatile board.ipc_layout.AudioIpcMirror = @ptrFromInt(
             mb_base + board.ipc_layout.audio_mirror_offset,
         );
+        const therm_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n);
+        var last_tel_seq: u32 = 0;
 
         while (true) {
+            if (tel_ptr.magic == board.ipc_layout.mailbox_magic and tel_ptr.seq != last_tel_seq) {
+                last_tel_seq = tel_ptr.seq;
+                const therm_alert = (tel_ptr.therm_alert_active != 0) or !therm_pin.readHigh();
+                const temp_dc: i16 = if (tel_ptr.amp_temp_dc != board.telemetry.unknown_temp_dc)
+                    tel_ptr.amp_temp_dc
+                else
+                    850;
+                const soc: u8 = if (tel_ptr.soc_pct <= 100) tel_ptr.soc_pct else 0;
+                const tier: FullAudioCore.fw_os_audio.protocol.ThermalTier = if (temp_dc >= 850)
+                    .critical_shutdown
+                else if (therm_alert or temp_dc >= 650)
+                    .hot_disable_desktop_amp
+                else if (temp_dc >= 500)
+                    .warm_throttle
+                else
+                    .normal;
+                cpu1_core_storage.daemon.updateSafety(.{
+                    .pd_desktop_capable = tel_ptr.pd_desktop_capable != 0 and !therm_alert,
+                    .battery_soc_pct = soc,
+                    .battery_discharge_ok = soc > 5,
+                    .temp_deci_c = temp_dc,
+                    .thermal_tier = tier,
+                }, cpu1_core_storage.now_ms);
+            }
             cpu1_core_storage.tick(10, 480);
             const st = cpu1_core_storage.daemon.buildStatus();
             const tel = cpu1_core_storage.daemon.buildTelemetry();

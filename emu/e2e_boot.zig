@@ -425,75 +425,105 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
         try f.writeStreamingAll(std.testing.io, state.epd.visible);
     }
 
-    // 2. Drive the entire UI -> DAP -> AudioClient -> fw_rpc -> CPU1 AudioDaemon pipeline
-    // strictly through real TT21100 touch events (zero hardcoded demo auto-mutations in main.zig):
-    //   Step 0: Tap Launcher's Music/DAP tile (x=797, y=182) -> launches DAP & refreshes EPD.
-    //   Step 1: Tap DAP Library Track 0 row (x=300, y=210, viewport-local y=170 in 128..216) -> dispatches play().
-    const TouchStep = struct { x: u16, y: u16 };
-    const touch_steps = [_]TouchStep{
-        .{ .x = 797, .y = 182 }, // Launcher -> Music (DAP)
-        .{ .x = 300, .y = 210 }, // DAP Library -> play Track 0
-    };
-    const TapPhase = enum { ready, down_sent, up_sent };
-    var step_idx: usize = 0;
+    // 2. Verify honest live hardware telemetry was polled over RIIC2 at boot
+    //    (MAX17261 82%/7800mV/26C, TMP1075 34.0C, TPS25751S 0W fail-closed, BQ25798 not_charging via I2Cr).
+    const tel_base: u32 = ipc_base + 0x40;
+    try std.testing.expectEqual(@as(u32, 0x5241_3849), try readU32Le(sess, tel_base + 0x00));
+    const boot_tel_seq = try readU32Le(sess, tel_base + 0x04);
+    try std.testing.expect(boot_tel_seq >= 1);
+    try std.testing.expectEqual(@as(u8, 82), try readU8At(sess, tel_base + 0x08)); // MAX17261 SoC
+    try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, tel_base + 0x09)); // PD desktop fail-closed
+    try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, tel_base + 0x0A)); // P108 therm alert inactive
+    try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, tel_base + 0x0B)); // BQ25798 not_charging via I2Cr
+    try std.testing.expectEqual(@as(i16, 340), try readI16Le(sess, tel_base + 0x0C)); // TMP1075 34.0 C
+    try std.testing.expectEqual(@as(i16, 260), try readI16Le(sess, tel_base + 0x0E)); // MAX17261 26.0 C
+    try std.testing.expectEqual(@as(u16, 7800), try readU16Le(sess, tel_base + 0x12)); // 2S pack 7800 mV
+    try std.testing.expectEqual(@as(u16, 0), try readU16Le(sess, tel_base + 0x18)); // 0 W PD at boot
+    try std.testing.expect((try readU8At(sess, tel_base + 0x1B)) & 0x0F == 0x0F); // all 4 RIIC2 domains valid
+
+    // 3. Inject live virtual IC changes (64% SoC, 7600mV, 42.5 C, 15V/3A 45W PD -> BQ25798 fast_charge).
+    var ctl_buf: [128]u8 = undefined;
+    _ = try mounted.control("battery.set", "64,7600,1200", &ctl_buf);
+    _ = try mounted.control("thermal.temp_mc", "42500", &ctl_buf);
+    _ = try mounted.control("pd.contract", "15000,3000", &ctl_buf);
+
+    // 4. Drive Launcher -> Music/DAP via real TT21100 touch (honest empty library; zero fabricated tracks).
+    const TapPhase = enum { ready, down_sent, up_sent, done };
     var tap_phase: TapPhase = .ready;
     var ipc_rounds: usize = 0;
-    while (ipc_rounds < 40) : (ipc_rounds += 1) {
-        const peer_ready = (try readU32Le(sess, mirror_base + 0x18)) == 1;
-        if (step_idx < touch_steps.len and (step_idx == 0 or (peer_ready and state.epd.refresh_count >= 2))) {
-            const stp = touch_steps[step_idx];
-            if (tap_phase == .ready) {
-                try std.testing.expect(mounted.injectTouch(.{
-                    .id = 0,
-                    .action = .down,
-                    .x = stp.x,
-                    .y = stp.y,
-                    .pressure = 180,
-                }));
-                tap_phase = .down_sent;
-            }
+    while (ipc_rounds < 80) : (ipc_rounds += 1) {
+        if (tap_phase == .ready) {
+            try std.testing.expect(mounted.injectTouch(.{
+                .id = 0,
+                .action = .down,
+                .x = 797,
+                .y = 182,
+                .pressure = 180,
+            }));
+            tap_phase = .down_sent;
         }
 
         try sess.setRunBudget(.cpu0, 2_500_000);
         try std.testing.expectEqual(ra8.session.api.Ended.count, try sess.run(.cpu0, .cont));
 
         if (tap_phase == .down_sent and !state.touch.report_pending) {
-            const stp = touch_steps[step_idx];
-            _ = mounted.injectTouch(.{ .id = 0, .action = .up, .x = stp.x, .y = stp.y, .pressure = 0 });
+            _ = mounted.injectTouch(.{ .id = 0, .action = .up, .x = 797, .y = 182, .pressure = 0 });
             tap_phase = .up_sent;
         } else if (tap_phase == .up_sent and !state.touch.report_pending) {
-            tap_phase = .ready;
-            step_idx += 1;
+            tap_phase = .done;
         }
 
         try sess.setRunBudget(.cpu1, 250_000);
         try std.testing.expectEqual(ra8.session.api.Ended.count, try sess.run(.cpu1, .cont));
 
-        const st_play = try readU8At(sess, mirror_base + 0x08);
-        const frames = try readU32Le(sess, mirror_base + 0x14);
+        const cur_soc = try readU8At(sess, tel_base + 0x08);
+        const cur_amp_dc = try readI16Le(sess, tel_base + 0x0C);
+        const peer_ready = (try readU32Le(sess, mirror_base + 0x18)) == 1;
         const sseq = try readU32Le(sess, mirror_base + 0x04);
-        if (step_idx >= touch_steps.len and state.epd.refresh_count >= 2 and st_play == 1 and frames > 0 and sseq >= 2 and (sseq & 1) == 0) {
+        if (tap_phase == .done and state.epd.refresh_count >= 2 and peer_ready and cur_soc == 64 and cur_amp_dc == 425 and sseq >= 2 and (sseq & 1) == 0) {
             break;
         }
     }
 
-    // Verify touch triggered a real UI transition & second distinct EPD refresh.
+    // Verify injected live hardware telemetry flowed end-to-end over RIIC2 (incl. BQ25798 fast_charge over I2Cr).
+    try std.testing.expectEqual(@as(u8, 64), try readU8At(sess, tel_base + 0x08));
+    try std.testing.expectEqual(@as(u8, 1), try readU8At(sess, tel_base + 0x09)); // 45W PD desktop capable
+    try std.testing.expectEqual(@as(u8, 3), try readU8At(sess, tel_base + 0x0B)); // BQ25798 fast_charge via I2Cr
+    try std.testing.expectEqual(@as(i16, 425), try readI16Le(sess, tel_base + 0x0C)); // TMP1075 42.5 C
+    try std.testing.expectEqual(@as(u16, 15000), try readU16Le(sess, tel_base + 0x16)); // 15V PD
+    try std.testing.expectEqual(@as(u16, 45), try readU16Le(sess, tel_base + 0x18)); // 45W PD
+
+    // Verify touch triggered a real UI transition & second distinct EPD refresh, and CPU1 AudioDaemon
+    // completed live fw_rpc greet with honest stopped/empty state and zero faults prior to thermal trip.
     try std.testing.expect(state.epd.refresh_count >= 2);
     try std.testing.expect(state.epd.visibleCrc32() != launcher_crc);
-
-    // Verify CPU0 heartbeat kept advancing (zero faultSpin()) and CPU1 AudioDaemon executed
-    // user-driven RPC commands (greet + play via DAP Library touch) with zero faults.
-    try std.testing.expect((try readU32Le(sess, ipc_base + 0x0C)) > cpu0_hb_boot);
-    try std.testing.expect((try readU32Le(sess, ipc_base + 0x2C)) > cpu1_hb_boot);
     try std.testing.expectEqual(@as(u32, 0x5241_3849), try readU32Le(sess, mirror_base + 0x00));
     const snap_seq = try readU32Le(sess, mirror_base + 0x04);
     try std.testing.expect(snap_seq >= 2 and (snap_seq & 1) == 0);
-    try std.testing.expectEqual(@as(u8, 1), try readU8At(sess, mirror_base + 0x08)); // playing
+    try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, mirror_base + 0x08)); // honest stopped (no fake track)
     try std.testing.expectEqual(@as(u16, 0), try readU16Le(sess, mirror_base + 0x0E)); // active_faults == 0
     try std.testing.expectEqual(@as(u32, 0), try readU32Le(sess, mirror_base + 0x10)); // underrun_count == 0
-    try std.testing.expect((try readU32Le(sess, mirror_base + 0x14)) > 0); // frames_rendered > 0
     try std.testing.expectEqual(@as(u32, 1), try readU32Le(sess, mirror_base + 0x18)); // rpc_peer_ready == 1
     try std.testing.expectEqual(@as(u32, 0), try readU32Le(sess, mirror_base + 0x1C)); // watchdog_faulted == 0
+
+    // 5. Verify hardware thermal alert fail-closed lockout: TMP1075 82.0 C trips P108 AUDIO_THERM_ALERT_N LOW,
+    //    which BOTH CPU0 TelemetryIpcBridge and CPU1 HardwareAmpGpio latch immediately without fw_rpc storm.
+    const hb_before_th = try readU32Le(sess, ipc_base + 0x0C);
+    _ = try mounted.control("thermal.temp_mc", "82000", &ctl_buf);
+    var th_rounds: usize = 0;
+    while (th_rounds < 20) : (th_rounds += 1) {
+        try sess.setRunBudget(.cpu0, 2_500_000);
+        try std.testing.expectEqual(ra8.session.api.Ended.count, try sess.run(.cpu0, .cont));
+        try sess.setRunBudget(.cpu1, 250_000);
+        try std.testing.expectEqual(ra8.session.api.Ended.count, try sess.run(.cpu1, .cont));
+        if ((try readU8At(sess, tel_base + 0x0A)) == 1 and (try readU16Le(sess, mirror_base + 0x0E)) != 0) break;
+    }
+    try std.testing.expectEqual(@as(u8, 1), try readU8At(sess, tel_base + 0x0A)); // CPU0 therm_alert_active
+    try std.testing.expectEqual(@as(i16, 820), try readI16Le(sess, tel_base + 0x0C)); // TMP1075 82.0 C
+    try std.testing.expect((try readU16Le(sess, mirror_base + 0x0E)) != 0); // CPU1 latched thermal_trip fault
+    try std.testing.expect((try readU32Le(sess, ipc_base + 0x0C)) > hb_before_th); // CPU0 kept advancing (no livelock!)
+    try std.testing.expect((try readU32Le(sess, ipc_base + 0x2C)) > cpu1_hb_boot);
+    _ = try mounted.control("thermal.temp_mc", "34000", &ctl_buf);
 
     // Verify ereader custom board remains mounted and healthy with zero critical faults.
     const frep = ra8.session.custom_part.faultReport(brd);

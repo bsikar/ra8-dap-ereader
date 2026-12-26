@@ -15,7 +15,7 @@ const build_options = @import("build_options");
 pub const board = @import("board/root.zig");
 
 pub const firmware_name = "ra8-dap-ereader";
-pub const firmware_version = "0.1.0";
+pub const firmware_version = build_options.firmware_version;
 pub const full_stack_enabled = build_options.has_fw_libs;
 
 pub const System = if (full_stack_enabled) FullSystem else MinimalSystem;
@@ -361,7 +361,8 @@ const FullSystem = struct {
     sync_queue: fw_os_sync.sync_queue.SyncQueue(16) = .{},
     tls_pins: fw_os_security.tls_pinning.TlsPinTable = .{},
     buttons: fw_os.input_buttons.ButtonInputProcessor = .{},
-    status_bar: fw_os.status_bar.StatusBarController = .{},
+    last_telemetry: board.telemetry.HardwareTelemetry = .{},
+    telemetry_seq: u32 = 0,
     board_handles: ?board.board_init.Cpu0BoardHandles = null,
 
     audio_rpc_channel: board.ipc_transport.SharedRpcChannel = undefined,
@@ -380,14 +381,6 @@ const FullSystem = struct {
         initDefaultsInPlace(FullSystem, self);
         // Restore the 4 first-party Launcher app tiles (initDefaultsInPlace zeroes >64B structs).
         self.launcher_app.inner.reg = launcher_mod.registry.AppRegistry.initWithFirstParty();
-        // Seed one built-in reference track so DAP Library touches can initiate real playback.
-        self.dap_app.inner.lib.addTrack(.{
-            .id = 1,
-            .title = "Blue in Green",
-            .artist = "Miles Davis",
-            .album = "Kind of Blue",
-            .duration_ms = 200_000,
-        }) catch {};
         self.runtime = fw_os.Os.init(.{});
         _ = try self.runtime.registerApp(self.launcher_app.asApp());
         _ = try self.runtime.registerApp(self.reader_app.asApp());
@@ -500,13 +493,132 @@ const FullSystem = struct {
 
         _ = self.audio_client.poll() catch {};
         var st: fw_os_audio.AudioStatus = undefined;
-        _ = self.audio_client.pollStatus(&st);
+        if (self.audio_client.pollStatus(&st)) {
+            const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
+            Bridge.syncFromStatus(&self.dap_app.inner, st);
+            _ = self.runtime.services.audio.poll();
+        }
 
         if (self.audio_client.isReady() and self.dap_app.inner.last_command.kind != .none) {
             const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
             Bridge.flushCommand(&self.dap_app.inner, &self.audio_client) catch return;
             self.dap_app.inner.last_command.kind = .none;
         }
+    }
+
+    /// Poll live RIIC2/RIIC1 hardware sensors (`TMP1075`, `MAX17261`, `TPS25751S`,
+    /// `BQ25798` via `I2Cr` proxy, `TPS651851`) and push real readings into CPU1's
+    /// `TelemetryIpcBridge`, `fw_os` services/status bar, `SettingsApp`, and `DapApp`.
+    pub fn pollHardwareTelemetry(self: *FullSystem, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) void {
+        const hw = board.telemetry.pollHardware(mmio);
+        self.last_telemetry = hw;
+        self.telemetry_seq +|= 1;
+        hw.writeToIpcBridge(mmio, self.telemetry_seq);
+
+        // 1. Update fw_os status bar clock from real elapsed uptime (honest 00:00+, never hardcoded 12:00).
+        const total_min = uptime_ms / 60_000;
+        const next_hour: u8 = @intCast((total_min / 60) % 24);
+        const next_min: u8 = @intCast(total_min % 60);
+        if (next_hour != self.runtime.clock_hour or next_min != self.runtime.clock_minute) {
+            self.runtime.setClock(next_hour, next_min);
+        }
+
+        // 2. Push live power telemetry into fw_os PowerService (drives top status bar battery %).
+        if (hw.soc_pct != null or hw.pack_mv != null or hw.pd_polled) {
+            const pack_mv = hw.pack_mv orelse 0;
+            _ = self.runtime.services.power.updateStatus(.{
+                .battery_pct = hw.soc_pct orelse 0,
+                .voltage_mv = pack_mv,
+                .current_ma = hw.current_ma orelse 0,
+                .charging = hw.isCharging(),
+                .usb_connected = hw.pd_connected,
+                .pd_negotiated_mv = hw.pd_mv orelse 0,
+                .pd_negotiated_ma = hw.pd_ma orelse 0,
+                .pd_desktop_ready = hw.pd_desktop_ready,
+                .cell1_mv = pack_mv / 2,
+                .cell2_mv = pack_mv - (pack_mv / 2),
+            });
+        }
+
+        // 3. Push live thermal telemetry into fw_os ThermalService.
+        if (hw.amp_temp_dc != null or hw.battery_temp_dc != null or hw.therm_alert_active) {
+            const amp_dc = hw.amp_temp_dc orelse 0;
+            const bat_dc = hw.battery_temp_dc orelse 0;
+            var th = fw_os.ThermalStatus.classify(amp_dc, bat_dc, amp_dc);
+            if (hw.therm_alert_active) {
+                th.state = .hot;
+                th.desktop_amp_locked_out = true;
+            }
+            _ = self.runtime.services.thermal.updateStatus(th);
+        }
+
+        // 4. Push live telemetry into SettingsApp (power + thermal).
+        var pwr = self.settings_app.inner.power;
+        if (hw.soc_pct) |soc| pwr.soc_pct = soc;
+        if (hw.pack_mv) |mv| pwr.pack_mv = mv;
+        if (hw.current_ma) |ma| pwr.current_ma = ma;
+        if (hw.health_pct) |hp| pwr.health_pct = hp;
+        if (hw.tte_min) |tte| pwr.time_to_empty_min = tte;
+        if (hw.charge_phase) |ph| {
+            pwr.charge_state = switch (ph) {
+                .not_charging => .discharging,
+                .trickle, .precharge => .trickle,
+                .fast_charge => .fast_charge,
+                .taper, .topoff => .taper,
+                .charge_done => .full,
+                .fault => .fault,
+            };
+        }
+        if (hw.pd_polled) {
+            const mv = hw.pd_mv orelse 0;
+            pwr.pd_voltage = if (!hw.pd_connected or mv < 4500)
+                .none
+            else if (mv >= 19_000)
+                .v20
+            else if (mv >= 14_000)
+                .v15
+            else if (mv >= 11_000)
+                .v12
+            else if (mv >= 8500)
+                .v9
+            else
+                .v5;
+            pwr.pd_watts = hw.pd_watts orelse 0;
+            pwr.desktop_amp_capable = hw.pd_desktop_ready and !hw.therm_alert_active;
+        }
+        self.settings_app.inner.handleAction(.{ .update_power = pwr });
+
+        var therm = self.settings_app.inner.thermal;
+        if (hw.amp_temp_dc) |t| therm.amp_temp_dc = t;
+        if (hw.battery_temp_dc) |t| therm.battery_temp_dc = t;
+        if (hw.epd_pmic_temp_dc) |t| therm.epd_pmic_temp_dc = t;
+        const peak = hw.peakTempDc() orelse 0;
+        therm.tier = if (peak >= 850)
+            .critical_shutdown
+        else if (hw.therm_alert_active or peak >= 650)
+            .hot_disable_desktop_amp
+        else if (peak >= 500)
+            .warm_throttle
+        else
+            .normal;
+        self.settings_app.inner.handleAction(.{ .update_thermal = therm });
+
+        // 5. Push live PD + thermal state into DapApp output controller.
+        var env = self.dap_app.inner.out_ctrl.env;
+        if (hw.amp_temp_dc) |t| env.board_temp_dc = t;
+        if (hw.pd_polled) {
+            env.pd_desktop_capable = hw.pd_desktop_ready and !hw.therm_alert_active;
+            env.pd_contract_watts = hw.pd_watts orelse 0;
+        }
+        env.thermal_tier = if (peak >= 850)
+            .critical_shutdown
+        else if (hw.therm_alert_active or peak >= 650)
+            .hot_disable_desktop_amp
+        else if (peak >= 500)
+            .warm_throttle
+        else
+            .normal;
+        _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
     }
 
     pub fn deinit(self: *FullSystem) void {
@@ -531,27 +643,62 @@ var cpu0_data_init_sentinel: u32 = 0x5241_3830;
 
 const FreestandingClock = struct {
     now_ms: u64 = 1,
+    last_agt: u16 = 32_767,
+    sub_ticks: u32 = 0,
+    mmio_valid: bool = false,
 
     fn start(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus) void {
         _ = board.hal_mmio.timers.startAgtPeriodic(mmio, 0, 32_767, 0x40, 0x00);
+        if (board.hal_mmio.timers.agtBase(0)) |base| {
+            self.last_agt = mmio.read16(base + board.hal_mmio.timers.off_agt);
+            self.mmio_valid = true;
+        }
         if (self.now_ms == 0) self.now_ms = 1;
     }
 
-    fn advance(self: *FreestandingClock, dt_ms: u32) void {
-        self.now_ms +|= dt_ms;
+    /// Read real elapsed time from AGT0 (32.768 kHz LOCO down-counter); falls back
+    /// cleanly to `fallback_dt_ms` only when AGT0 is halted on minimal mock harnesses.
+    fn sampleDtMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, fallback_dt_ms: u32) u32 {
+        if (self.mmio_valid) {
+            if (board.hal_mmio.timers.agtBase(0)) |base| {
+                const cur = mmio.read16(base + board.hal_mmio.timers.off_agt);
+                if (cur != self.last_agt) {
+                    const delta: u32 = if (self.last_agt >= cur)
+                        @as(u32, self.last_agt - cur)
+                    else
+                        (32_768 - @as(u32, cur)) + @as(u32, self.last_agt);
+                    self.last_agt = cur;
+                    self.sub_ticks +|= delta;
+                    const ms: u32 = (self.sub_ticks * 1000) / 32_768;
+                    if (ms > 0) {
+                        self.sub_ticks -|= (ms * 32_768) / 1000;
+                        self.now_ms +|= ms;
+                        return ms;
+                    }
+                    return 0;
+                }
+            }
+        }
+        self.now_ms +|= fallback_dt_ms;
+        return fallback_dt_ms;
     }
 
     fn nowMs(ptr: *anyopaque) u64 {
         const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
+        if (self.mmio_valid) {
+            _ = self.sampleDtMs(board.hal_mmio.HardwareMmio.bus(), 0);
+        }
         return self.now_ms;
     }
 
     fn delayMs(ptr: *anyopaque, ms: u32) void {
         const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
-        var i: u32 = 0;
-        while (i < ms) : (i += 1) {
-            self.now_ms +|= 1;
+        const target = self.now_ms +| ms;
+        var spins: u32 = 0;
+        while (self.now_ms < target and spins < 4096) : (spins += 1) {
+            _ = self.sampleDtMs(board.hal_mmio.HardwareMmio.bus(), 1);
         }
+        if (self.now_ms < target) self.now_ms = target;
     }
 };
 
@@ -657,12 +804,14 @@ pub fn bootCpu0() callconv(.c) noreturn {
             faultSpin();
         }
 
+        const mmio = board.hal_mmio.HardwareMmio.bus();
         cpu0_system_storage.attachFreestandingDisplay();
         cpu0_system_storage.enableTouchHardware();
         const snap_ro: *const FullSystem.fw_os_audio.SharedSnapshot = @ptrFromInt(board.ipc_layout.seqlock_audio_snapshot.base);
         cpu0_system_storage.attachAudioIpc(hw_chan, snap_ro);
+        // Poll real RIIC2/RIIC1 hardware telemetry BEFORE Frame 1 renders so status bar & apps are live at boot.
+        cpu0_system_storage.pollHardwareTelemetry(mmio, cpu0_clock.now_ms);
 
-        const mmio = board.hal_mmio.HardwareMmio.bus();
         const mb_base = board.ipc_layout.mailbox_header.base;
         const cpu1_ready_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
         const cpu0_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu0_heartbeat_ms");
@@ -671,8 +820,15 @@ pub fn bootCpu0() callconv(.c) noreturn {
             _ = cpu0_system_storage.pollTouchHardware();
             const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
             cpu0_system_storage.serviceAudioIpc(cpu1_ready);
-            _ = cpu0_system_storage.tick(16);
-            cpu0_clock.advance(16);
+            const dt_ms = cpu0_clock.sampleDtMs(mmio, 16);
+            _ = cpu0_system_storage.tick(if (dt_ms > 0) dt_ms else 1);
+            const therm_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n);
+            const therm_alert_now = !therm_pin.readHigh();
+            if ((cpu0_system_storage.tick_count & 15) == 0 or
+                therm_alert_now != cpu0_system_storage.last_telemetry.therm_alert_active)
+            {
+                cpu0_system_storage.pollHardwareTelemetry(mmio, cpu0_clock.now_ms);
+            }
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
         }
     }

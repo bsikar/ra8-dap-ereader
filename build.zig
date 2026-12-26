@@ -25,6 +25,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "has_fw_libs", true);
+    build_options.addOption([]const u8, "firmware_version", "0.1.0");
     const opts_mod = build_options.createModule();
 
     const test_step = b.step("test", "Run host unit and integration tests for ra8-dap-ereader");

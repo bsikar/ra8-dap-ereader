@@ -1201,7 +1201,7 @@ test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries 
     try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz012345", reassembled[0..rlen]);
 }
 
-test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping, and OLED safety" {
+test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping, and compact viewport safety" {
     const zip_mod = @import("zip_reader.zig");
     const raw = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -1247,16 +1247,16 @@ test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping
     const avg_fill_pm = fill_sum / body_non_last;
     try std.testing.expect(avg_fill_pm >= 920);
 
-    // Compact 480x800 OLED reflow stays strictly in-bounds with valid UTF-8.
-    const cfg_oled = ReflowConfig.fromSettings(ReaderSettings.defaults(), 480, 800);
-    const idx_oled = indexChapterPages(ch1, 0, cfg_oled);
-    try std.testing.expect(idx_oled.page_count >= 10);
+    // Compact 480x800 reflow stays strictly in-bounds with valid UTF-8.
+    const cfg_cmp = ReflowConfig.fromSettings(ReaderSettings.defaults(), 480, 800);
+    const idx_cmp = indexChapterPages(ch1, 0, cfg_cmp);
+    try std.testing.expect(idx_cmp.page_count >= 10);
     var po: [42]ReflowLine = undefined;
-    const no = try extractPageLines(ch1, &idx_oled, 0, cfg_oled, &po);
+    const no = try extractPageLines(ch1, &idx_cmp, 0, cfg_cmp, &po);
     try std.testing.expect(no >= 8);
-    const oled_w = cfg_oled.contentTextWidth();
+    const cmp_w = cfg_cmp.contentTextWidth();
     for (po[0..no]) |*ln| {
-        const eff_w: u16 = oled_w -| (if (ln.is_indented) cfg_oled.first_line_indent_px else 0);
+        const eff_w: u16 = cmp_w -| (if (ln.is_indented) cfg_cmp.first_line_indent_px else 0);
         try std.testing.expect(ui_gfx.measureText(.serif_26, ln.text()) <= eff_w);
         try std.testing.expect(std.unicode.utf8ValidateSlice(ln.text()));
     }

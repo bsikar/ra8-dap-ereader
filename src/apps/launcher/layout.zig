@@ -3,7 +3,7 @@
 //!
 //! Single-source-of-truth responsive layout engine for the Home Launcher.
 //! Computes named `ui_gfx.Rect` regions for every visual element and touch
-//! hitbox across both 1072x1408 E-Paper and compact 480x800 OLED viewports.
+//! hitbox across both 1072x1408 E-Paper and compact 480x800 viewports.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
@@ -458,8 +458,8 @@ test "launcher Layout.compute(1072, 1408) preserves frozen hitboxes with zero ov
     try expectPairwiseDisjoint(&.{ lo.shade_cool_icon, lo.shade_cool_label, lo.shade_cool_slider, lo.shade_cool_pct });
 }
 
-test "launcher Layout.compute(480, 800) compact OLED viewport has valid non-overlapping rects and zero OOB" {
-    const lo = Layout.compute(480, 800, ui_gfx.Theme.oled_color.pad_screen);
+test "launcher Layout.compute(480, 800) compact viewport has valid non-overlapping rects and zero OOB" {
+    const lo = Layout.compute(480, 800, ui_gfx.Theme.epaper_light.pad_screen);
     try std.testing.expect(lo.compact);
 
     const home_siblings = [_]Rect{

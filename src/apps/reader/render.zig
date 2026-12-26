@@ -5,7 +5,7 @@
 //! views (Kindle Oasis / Boox aesthetic): real 4-bit AA Liberation Serif 26px prose,
 //! single-source-of-truth `layout.zig` geometry, elevated hardcover book cards with
 //! Bayer tonal gradients, floating 6-icon HUD, zoom minimap, manga translate overlay,
-//! and semantic Light / Dark / OLED themes. Zero `anytype`, zero raw `u4`, zero heap.
+//! and semantic Light / Dark E-Paper themes. Zero `anytype`, zero raw `u4`, zero heap.
 
 const std = @import("std");
 const os = @import("fw_os");
@@ -967,7 +967,7 @@ test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
     try std.testing.expect(std.hash.Crc32.hash(fb_light) != std.hash.Crc32.hash(fb_dark));
 }
 
-test "Stage 5B multi-format rendering: gray4 epaper_light/dark and rgb565 oled_color at 480x800" {
+test "Stage 5B rendering: gray4 epaper_light/dark across full and compact 480x800 viewports" {
     var ctrl = ReaderController.init();
     _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "The Importance of Being Earnest", .author = "Oscar Wilde", .format = .epub, .total_pages = 120 });
     try ctrl.openBookById(1);
@@ -992,13 +992,13 @@ test "Stage 5B multi-format rendering: gray4 epaper_light/dark and rgb565 oled_c
         }
     }
 
-    // 2. RGB565 OLED Color at 480x800.
-    const rgb_bytes = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .rgb565) * 800);
-    defer std.testing.allocator.free(rgb_bytes);
+    // 2. Compact 480x800 gray4 E-Paper dark theme.
+    const cmp_bytes = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .gray4) * 800);
+    defer std.testing.allocator.free(cmp_bytes);
     for (screens) |scr| {
         ctrl.screen = scr;
-        var surf = ui_gfx.Surface.init(480, 800, rgb_bytes, .rgb565);
-        const st = renderScreenCtx(&ctrl, .{ .surf = &surf, .theme = &ui_gfx.Theme.oled_color });
+        var surf = ui_gfx.Surface.init(480, 800, cmp_bytes, .gray4);
+        const st = renderScreenCtx(&ctrl, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_dark });
         try std.testing.expectEqual(@as(u32, 0), st.oob_draws);
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
         try std.testing.expect(st.draw_ops > 5);

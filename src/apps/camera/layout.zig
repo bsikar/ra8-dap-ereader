@@ -3,7 +3,7 @@
 //!
 //! Single-source-of-truth responsive geometry (`Layout.compute`) shared by both
 //! `src/apps/camera/render.zig` and `src/apps/camera/interaction.zig`.
-//! Scales cleanly from `1072x1408` E-Paper down to `480x800` compact OLED and
+//! Scales cleanly from `1072x1408` E-Paper down to `480x800` compact and
 //! narrow fault-injection canvases without overlapping siblings or OOB rects.
 
 const std = @import("std");
@@ -329,7 +329,7 @@ fn expectDisjointGroup(rects: []const Rect) !void {
 test "camera Layout.compute(1072, 1408) and (480, 800) have zero sibling overlaps and zero OOB" {
     const viewports = [_]struct { w: u16, h: u16, theme: *const Theme }{
         .{ .w = 1072, .h = 1408, .theme = &Theme.epaper_light },
-        .{ .w = 480, .h = 800, .theme = &Theme.oled_color },
+        .{ .w = 480, .h = 800, .theme = &Theme.epaper_dark },
     };
 
     for (viewports) |vp| {

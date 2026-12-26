@@ -172,8 +172,8 @@ pub const Renderer = struct {
         if (!lo.hud_ev_pill.isEmpty()) {
             var ev_buf: [16]u8 = undefined;
             const ev_str = app.sensor_ctrl.formatEv(&ev_buf);
-            const ev_fill = if (th.profile.supports_color) th.accent else hud_fg;
-            const ev_ink = if (th.profile.supports_color) th.accent_fg else hud_bg;
+            const ev_fill = hud_fg;
+            const ev_ink = hud_bg;
             const r = @min(th.radius_pill, lo.hud_ev_pill.h / 2);
             ui_gfx.fillRoundedRect(surf, lo.hud_ev_pill, r, ev_fill);
             ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_ev_pill.insetXY(6, 0), ev_str, .center, ev_ink, ev_fill);
@@ -194,7 +194,7 @@ pub const Renderer = struct {
             else => 2,
         };
         const outer_col = if (th.is_dark) th.ink else th.bg;
-        const inner_col = if (locked and th.profile.supports_color) th.accent else if (th.is_dark) th.bg else th.ink;
+        const inner_col = if (th.is_dark) th.bg else th.ink;
 
         drawCornerTicks(surf, box, 28, af_thick + 2, outer_col);
         drawCornerTicks(surf, box.inset(1), 26, af_thick, inner_col);
@@ -402,8 +402,7 @@ pub const Renderer = struct {
             .photo_deleted => "PHOTO DELETED",
         };
         const th = ctx.theme;
-        const is_warn = notice != .saved_ok and notice != .photo_deleted;
-        const fill = if (is_warn and th.profile.supports_color) th.danger else th.accent;
+        const fill = th.accent;
         const fg = th.accent_fg;
         const border = if (th.is_dark) th.ink else th.bg;
         ui_gfx.drawCard(ctx.surf, rect, @min(th.radius_card, 12), fill, border, 2, false);
@@ -667,9 +666,9 @@ pub const Renderer = struct {
                 const r = @min(th.radius_pill, dp.h / 2);
                 var cbuf: [24]u8 = undefined;
                 const cnt = if (app.gal.count > 0) "DELETE" else std.fmt.bufPrint(&cbuf, "{d} PHOTOS", .{app.gal.count}) catch "0";
-                const del_fg = if (app.gal.count > 0 and th.profile.supports_color) th.danger else th.ink;
+                const del_fg = th.ink;
                 ui_gfx.fillRoundedRect(surf, dp, r, th.bg);
-                ui_gfx.strokeRoundedRect(surf, dp, r, 2, if (app.gal.count > 0 and th.profile.supports_color) th.danger else th.border_strong);
+                ui_gfx.strokeRoundedRect(surf, dp, r, 2, th.border_strong);
                 ui_gfx.drawTextAligned(surf, ctx.font(.caption), dp.insetXY(8, 0), cnt, .center, del_fg, th.bg);
             }
         }
@@ -760,7 +759,7 @@ pub const Renderer = struct {
                     ui_gfx.strokeRoundedRect(surf, lo.gal_modal_cancel, cr, 2, th.border_strong);
                     ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.gal_modal_cancel, "CANCEL", .center, th.ink, th.bg);
 
-                    const del_bg = if (th.profile.supports_color) th.danger else th.accent;
+                    const del_bg = th.accent;
                     ui_gfx.fillRoundedRect(surf, lo.gal_modal_confirm, cr, del_bg);
                     ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.gal_modal_confirm, "DELETE", .center, th.accent_fg, del_bg);
                 }
@@ -812,10 +811,10 @@ test "camera renderer produces distinct framebuffers for viewfinder, af-lock, fi
     try std.testing.expect(crc_gal != crc_del);
 }
 
-test "camera renderer renders cleanly on both gray4 epaper_light and rgb565 oled_color viewports" {
+test "camera renderer renders cleanly on both full and compact gray4 E-Paper viewports" {
     const cases = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, theme: *const ui_gfx.Theme }{
         .{ .w = 1072, .h = 1408, .fmt = .gray4, .theme = &ui_gfx.Theme.epaper_light },
-        .{ .w = 480, .h = 800, .fmt = .rgb565, .theme = &ui_gfx.Theme.oled_color },
+        .{ .w = 480, .h = 800, .fmt = .gray4, .theme = &ui_gfx.Theme.epaper_dark },
     };
 
     var cam = cam_app.CameraApp.init();
@@ -913,10 +912,10 @@ test "camera viewfinder blits non-flat synthesized IMX708 preview with multiple 
 }
 
 test "camera renderer distinguishes native synthetic vs sharpened live-sensor buffer and all 4 optical filters" {
-    const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(480, .rgb565) * 800);
+    const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(480, .gray4) * 800);
     defer std.testing.allocator.free(buf);
-    var surf = Surface.init(480, 800, buf, .rgb565);
-    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.oled_color };
+    var surf = Surface.init(480, 800, buf, .gray4);
+    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
 
     var cam = cam_app.CameraApp.init();
     cam.onEnter();

@@ -1,8 +1,8 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Semantic display-agnostic theme palette for `ra8-dap-ereader` (`epaper_light`,
-//! `epaper_dark`, and full-color `oled_color` presets).
+//! Semantic theme palette for `ra8-dap-ereader` (`epaper_light` and
+//! `epaper_dark` E-Paper presets).
 
 const surface = @import("surface.zig");
 const font_data = @import("font_data.zig");
@@ -16,12 +16,6 @@ pub const FontRole = enum(u8) {
     display,
     book_body,
     book_heading,
-};
-
-pub const DisplayProfile = struct {
-    is_epaper: bool,
-    supports_color: bool,
-    dpi: u16,
 };
 
 pub const Theme = struct {
@@ -43,7 +37,6 @@ pub const Theme = struct {
     pad_screen: u16 = 28,
     card_elevation: u8 = 2,
     prefer_borders: bool = true,
-    profile: DisplayProfile = .{ .is_epaper = true, .supports_color = false, .dpi = 300 },
     is_dark: bool = false,
 
     /// Maps semantic typography roles to concrete baked fonts (1-file change for future font swaps).
@@ -77,7 +70,6 @@ pub const Theme = struct {
         .pad_screen = 28,
         .card_elevation = 2,
         .prefer_borders = true,
-        .profile = .{ .is_epaper = true, .supports_color = false, .dpi = 300 },
         .is_dark = false,
     };
 
@@ -101,31 +93,6 @@ pub const Theme = struct {
         .pad_screen = 28,
         .card_elevation = 1,
         .prefer_borders = true,
-        .profile = .{ .is_epaper = true, .supports_color = false, .dpi = 300 },
-        .is_dark = true,
-    };
-
-    /// Full-color OLED/LCD theme demonstrating display-agnostic RGB565/ARGB8888 support.
-    pub const oled_color = Theme{
-        .bg = Color.fromRgb(14, 17, 22),
-        .surface = Color.fromRgb(24, 29, 36),
-        .surface_alt = Color.fromRgb(34, 41, 51),
-        .ink = Color.fromRgb(244, 246, 248),
-        .ink_soft = Color.fromRgb(210, 216, 224),
-        .muted = Color.fromRgb(140, 152, 168),
-        .border = Color.fromRgb(56, 66, 80),
-        .border_strong = Color.fromRgb(118, 132, 150),
-        .accent = Color.fromRgb(232, 168, 73),
-        .accent_fg = Color.fromRgb(14, 17, 22),
-        .track = Color.fromRgb(46, 54, 66),
-        .danger = Color.fromRgb(224, 82, 82),
-        .shadow_tint = Color.fromRgb(6, 8, 12),
-        .radius_card = 16,
-        .radius_pill = 22,
-        .pad_screen = 24,
-        .card_elevation = 2,
-        .prefer_borders = false,
-        .profile = .{ .is_epaper = false, .supports_color = true, .dpi = 400 },
         .is_dark = true,
     };
 };

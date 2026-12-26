@@ -95,7 +95,7 @@ fn drawCoreAppCard(
 ) void {
     if (card.isEmpty()) return;
     const th = ctx.theme;
-    const card_bg = if (sel) th.surface else if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+    const card_bg = if (sel) th.surface else if (!th.is_dark) th.bg else th.surface;
     const card_border = if (sel) th.border_strong else th.border;
     const elev: u8 = if (sel) @min(th.card_elevation +| 1, 3) else if (th.card_elevation > 0) 1 else 0;
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, card_bg, card_border, elev);
@@ -191,7 +191,7 @@ fn drawFwappSection(
         const tile = lo.fwapp_tiles[drawn];
         if (!tile.isEmpty()) {
             const sel = (idx == app.reg.selected_index);
-            const bg = if (sel) th.surface else if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+            const bg = if (sel) th.surface else if (!th.is_dark) th.bg else th.surface;
             ui_gfx.drawCardElevated(ctx.surf, tile, th.radius_card, bg, if (sel) th.border_strong else th.border, if (sel) th.card_elevation else 1);
             const inner = tile.insetXY(16, 14);
             const s1 = inner.splitTop(30);
@@ -218,7 +218,7 @@ fn drawCurrentlyReadingHero(
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, "CURRENTLY READING", .left, th.muted, th.bg);
 
     if (lo.hero_card.isEmpty()) return;
-    const card_bg = if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+    const card_bg = if (!th.is_dark) th.bg else th.surface;
     ui_gfx.drawCardElevated(ctx.surf, lo.hero_card, th.radius_card, card_bg, th.border_strong, th.card_elevation);
 
     const book_title = if (latest_book) |b| b.label() else "Alice's Adventures in Wonderland";
@@ -276,11 +276,7 @@ fn drawSculptedBookCover(ctx: RenderCtx, cov: Rect, title: []const u8) void {
     // Subtle layered offset shadow + page-block edge
     if (th.card_elevation >= 1) {
         const sh_r = Rect.init(cov.x +| 5, cov.y +| 6, cov.w, cov.h);
-        if (th.profile.supports_color) {
-            ui_gfx.fillRoundedRect(ctx.surf, sh_r, cov_r, th.shadow_tint);
-        } else {
-            ui_gfx.fillRoundedRectDither(ctx.surf, sh_r, cov_r, if (th.is_dark) 24 else 196);
-        }
+        ui_gfx.fillRoundedRectDither(ctx.surf, sh_r, cov_r, if (th.is_dark) 24 else 196);
     }
     const pages = Rect.init(cov.x +| 4, cov.y +| 3, cov.w -| 4, cov.h -| 4);
     ui_gfx.fillRoundedRect(ctx.surf, pages, cov_r, th.surface);
@@ -288,9 +284,7 @@ fn drawSculptedBookCover(ctx: RenderCtx, cov: Rect, title: []const u8) void {
 
     // Main cover panel with soft vertical tonal gradient
     const face = Rect.init(cov.x, cov.y, cov.w -| 4, cov.h);
-    if (th.profile.supports_color) {
-        ui_gfx.fillRoundedRect(ctx.surf, face, cov_r, th.surface_alt);
-    } else if (th.is_dark) {
+    if (th.is_dark) {
         ui_gfx.drawGradientBand(ctx.surf, face, 54, 30, true);
     } else {
         ui_gfx.drawGradientBand(ctx.surf, face, 248, 218, true);
@@ -346,7 +340,7 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_right, rtxt, .right, th.muted, th.bg);
     }
 
-    const row_bg = if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+    const row_bg = if (!th.is_dark) th.bg else th.surface;
     for (items, 0..) |*item, i| {
         if (i >= lo.recent_rows.len) break;
         const row = lo.recent_rows[i];
@@ -479,22 +473,14 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
 
     // Soft edge drop shadow beneath the shade
     if (!lo.shade_shadow.isEmpty()) {
-        if (th.profile.supports_color) {
-            ui_gfx.fillRoundedRect(ctx.surf, lo.shade_shadow, 0, th.shadow_tint);
-        } else {
-            ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, if (th.is_dark) 48 else 176, th.bg.toGray8(), true);
-        }
+        ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, if (th.is_dark) 48 else 176, th.bg.toGray8(), true);
     }
 
-    // Paper/glass shade sheet + tinted top header band
+    // Paper shade sheet + tinted top header band
     ui_gfx.fillRoundedRect(ctx.surf, panel, th.radius_pill, th.bg);
     ctx.surf.fillRect(Rect.init(panel.x, panel.y, panel.w, @min(th.radius_pill +| 4, panel.h)), th.bg);
     if (!lo.shade_header_band.isEmpty()) {
-        if (th.profile.supports_color) {
-            ctx.surf.fillRect(lo.shade_header_band, th.surface);
-        } else {
-            ui_gfx.fillRectDither(ctx.surf, lo.shade_header_band, th.surface.toGray8());
-        }
+        ui_gfx.fillRectDither(ctx.surf, lo.shade_header_band, th.surface.toGray8());
         ui_gfx.drawRule(ctx.surf, lo.margin_x, lo.shade_header_band.bottom(), panel.w -| (lo.margin_x *| 2), th.border, false);
     }
     ctx.surf.fillRect(Rect.init(panel.x, panel.bottom() -| 3, panel.w, 3), th.border_strong);
@@ -563,7 +549,7 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
     for (tiles, 0..) |t, i| {
         const r = lo.shade_toggles[i];
         if (r.isEmpty()) continue;
-        const bg = if (t.active) th.accent else if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+        const bg = if (t.active) th.accent else if (!th.is_dark) th.bg else th.surface;
         const fg = if (t.active) th.accent_fg else th.ink;
         const sub_fg = if (t.active) Color.blend4(th.accent_fg, th.accent, 11) else th.muted;
         const border = if (t.active) th.accent else th.border_strong;
@@ -624,7 +610,7 @@ fn drawShadeSliderRow(
 
 fn fillSoftBadge(ctx: RenderCtx, r: Rect, radius: u16) void {
     const th = ctx.theme;
-    if (th.profile.supports_color or th.is_dark) {
+    if (th.is_dark) {
         ui_gfx.fillRoundedRect(ctx.surf, r, radius, th.surface_alt);
     } else {
         ui_gfx.fillRoundedRectDither(ctx.surf, r, radius, th.surface.toGray8());
@@ -752,7 +738,7 @@ test "launcher renderer draws 2x2 core cards, fwapp tiles, recent feed, and quic
     try std.testing.expect(crc_with_fwapp != crc_shade);
 }
 
-test "launcher renderer supports gray4 epaper_light/epaper_dark and rgb565 oled_color with zero OOB" {
+test "launcher renderer supports gray4 epaper_light/epaper_dark across full and compact viewports with zero OOB" {
     var home = launcher_app.LauncherApp.init();
     home.handleAction(.{ .record_activity = .{
         .kind = .book_read,
@@ -774,7 +760,7 @@ test "launcher renderer supports gray4 epaper_light/epaper_dark and rgb565 oled_
     const cases = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, th: *const ui_gfx.Theme }{
         .{ .w = 1072, .h = 1408, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_light },
         .{ .w = 1072, .h = 1408, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_dark },
-        .{ .w = 480, .h = 800, .fmt = .rgb565, .th = &ui_gfx.Theme.oled_color },
+        .{ .w = 480, .h = 800, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_dark },
     };
 
     for (cases) |c| {

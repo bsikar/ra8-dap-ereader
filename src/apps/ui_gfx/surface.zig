@@ -1,17 +1,14 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Display-agnostic concrete rendering surface (`gray1`, `gray4`, `gray8`, `rgb565`,
-//! `argb8888`), `Color`, and `Rect` layout combinators for `ra8-dap-ereader`.
+//! Concrete rendering surface (`gray4`, `gray8`), `Color`, and `Rect`
+//! layout combinators for `ra8-dap-ereader`.
 
 const std = @import("std");
 
 pub const PixelFormat = enum(u8) {
-    gray1,
     gray4,
     gray8,
-    rgb565,
-    argb8888,
 };
 
 /// Ordered 4x4 Bayer threshold matrix (values 0..15) for smooth E-Ink/1-bit dithering.
@@ -74,38 +71,6 @@ pub const Color = packed struct(u32) {
 
     pub inline fn toGray4(self: Color) u4 {
         return @intCast((@as(u16, self.toGray8()) * 15 + 127) / 255);
-    }
-
-    pub inline fn toRgb565(self: Color) u16 {
-        const r5: u16 = @as(u16, self.r >> 3) << 11;
-        const g6: u16 = @as(u16, self.g >> 2) << 5;
-        const b5: u16 = self.b >> 3;
-        return r5 | g6 | b5;
-    }
-
-    pub inline fn fromRgb565(v: u16) Color {
-        const r5: u8 = @intCast((v >> 11) & 0x1F);
-        const g6: u8 = @intCast((v >> 5) & 0x3F);
-        const b5: u8 = @intCast(v & 0x1F);
-        return .{
-            .r = (r5 << 3) | (r5 >> 2),
-            .g = (g6 << 2) | (g6 >> 4),
-            .b = (b5 << 3) | (b5 >> 2),
-            .a = 255,
-        };
-    }
-
-    pub inline fn toArgb8888(self: Color) u32 {
-        return (@as(u32, self.a) << 24) | (@as(u32, self.r) << 16) | (@as(u32, self.g) << 8) | self.b;
-    }
-
-    pub inline fn fromArgb8888(v: u32) Color {
-        return .{
-            .a = @intCast((v >> 24) & 0xFF),
-            .r = @intCast((v >> 16) & 0xFF),
-            .g = @intCast((v >> 8) & 0xFF),
-            .b = @intCast(v & 0xFF),
-        };
     }
 
     /// Blends `fg` over `bg` using `alpha` in `0..255` (`0 = bg`, `255 = fg`).
@@ -278,11 +243,8 @@ pub const Surface = struct {
 
     pub fn bytesPerRow(w: u16, format: PixelFormat) u32 {
         return switch (format) {
-            .gray1 => (@as(u32, w) + 7) / 8,
             .gray4 => (@as(u32, w) + 1) / 2,
             .gray8 => @as(u32, w),
-            .rgb565 => @as(u32, w) * 2,
-            .argb8888 => @as(u32, w) * 4,
         };
     }
 
@@ -379,15 +341,6 @@ pub const Surface = struct {
         }
         const row_off: usize = @as(usize, gy) * self.stride_bytes;
         switch (self.format) {
-            .gray1 => {
-                const idx = row_off + (gx >> 3);
-                if (idx >= buf.len) {
-                    self.oob_writes += 1;
-                    return;
-                }
-                const mask: u8 = @as(u8, 0x80) >> @intCast(gx & 7);
-                if (color.toGray8() >= 128) buf[idx] |= mask else buf[idx] &= ~mask;
-            },
             .gray4 => {
                 const idx = row_off + (gx >> 1);
                 if (idx >= buf.len) {
@@ -405,28 +358,6 @@ pub const Surface = struct {
                 }
                 buf[idx] = color.toGray8();
             },
-            .rgb565 => {
-                const idx = row_off + @as(usize, gx) * 2;
-                if (idx + 1 >= buf.len) {
-                    self.oob_writes += 1;
-                    return;
-                }
-                const v = color.toRgb565();
-                buf[idx] = @truncate(v);
-                buf[idx + 1] = @truncate(v >> 8);
-            },
-            .argb8888 => {
-                const idx = row_off + @as(usize, gx) * 4;
-                if (idx + 3 >= buf.len) {
-                    self.oob_writes += 1;
-                    return;
-                }
-                const v = color.toArgb8888();
-                buf[idx] = @truncate(v);
-                buf[idx + 1] = @truncate(v >> 8);
-                buf[idx + 2] = @truncate(v >> 16);
-                buf[idx + 3] = @truncate(v >> 24);
-            },
         }
     }
 
@@ -435,12 +366,6 @@ pub const Surface = struct {
         if (gx >= self.fb_w or gy >= self.fb_h) return fallback;
         const row_off: usize = @as(usize, gy) * self.stride_bytes;
         return switch (self.format) {
-            .gray1 => blk: {
-                const idx = row_off + (gx >> 3);
-                if (idx >= buf.len) break :blk fallback;
-                const mask: u8 = @as(u8, 0x80) >> @intCast(gx & 7);
-                break :blk if ((buf[idx] & mask) != 0) Color.WHITE else Color.BLACK;
-            },
             .gray4 => blk: {
                 const idx = row_off + (gx >> 1);
                 if (idx >= buf.len) break :blk fallback;
@@ -451,18 +376,6 @@ pub const Surface = struct {
                 const idx = row_off + gx;
                 if (idx >= buf.len) break :blk fallback;
                 break :blk Color.fromGray8(buf[idx]);
-            },
-            .rgb565 => blk: {
-                const idx = row_off + @as(usize, gx) * 2;
-                if (idx + 1 >= buf.len) break :blk fallback;
-                const v: u16 = @as(u16, buf[idx]) | (@as(u16, buf[idx + 1]) << 8);
-                break :blk Color.fromRgb565(v);
-            },
-            .argb8888 => blk: {
-                const idx = row_off + @as(usize, gx) * 4;
-                if (idx + 3 >= buf.len) break :blk fallback;
-                const v: u32 = @as(u32, buf[idx]) | (@as(u32, buf[idx + 1]) << 8) | (@as(u32, buf[idx + 2]) << 16) | (@as(u32, buf[idx + 3]) << 24);
-                break :blk Color.fromArgb8888(v);
             },
         };
     }
@@ -508,7 +421,7 @@ pub const Surface = struct {
         if (cl.isEmpty()) return;
         self.markDirtyLocal(cl);
         if (self.pixels == null) return;
-        // Fast full-buffer memset when filling the entire gray4/gray8/gray1 surface.
+        // Fast full-buffer memset when filling the entire gray4/gray8 surface.
         if (self.clip.x == 0 and self.clip.y == 0 and cl.x == 0 and cl.y == 0 and cl.w == self.fb_w and cl.h == self.fb_h) {
             const buf = self.pixels.?;
             if (self.format == .gray4) {
@@ -518,10 +431,6 @@ pub const Surface = struct {
             }
             if (self.format == .gray8) {
                 @memset(buf, color.toGray8());
-                return;
-            }
-            if (self.format == .gray1) {
-                @memset(buf, if (color.toGray8() >= 128) 0xFF else 0x00);
                 return;
             }
         }
@@ -585,7 +494,7 @@ pub const Surface = struct {
         self.fillRect(Rect.init(x, y, 1, len), color);
     }
 
-    /// Blits an 8-bit grayscale buffer into `dst`, using 4x4 Bayer dithering on `gray4`/`gray1`.
+    /// Blits an 8-bit grayscale buffer into `dst`, using 4x4 Bayer dithering on `gray4`.
     pub fn blitGray8Dither(self: *Surface, dst: Rect, src: []const u8, src_stride: u16) void {
         const cl = dst.clamp(self.clip.w, self.clip.h);
         if (cl.isEmpty()) return;
@@ -601,9 +510,8 @@ pub const Surface = struct {
                 const px = cl.x +| dx;
                 const g8 = src[off + dx];
                 const col: Color = switch (self.format) {
-                    .gray1 => if (@as(u16, g8) * 16 > (@as(u16, BAYER_4X4[py & 3][px & 3]) + 1) * 255) Color.WHITE else Color.BLACK,
                     .gray4 => Color.fromGray4(bayerGray4(px, py, g8)),
-                    .gray8, .rgb565, .argb8888 => Color.fromGray8(g8),
+                    .gray8 => Color.fromGray8(g8),
                 };
                 self.writeAbsPixel(self.clip.x +| px, gy, col);
             }

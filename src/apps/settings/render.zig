@@ -3,7 +3,7 @@
 //!
 //! Concrete display-agnostic Dieter Rams / Braun Settings renderer powered by
 //! `ui_gfx.RenderCtx`, baked 4-bit AA Liberation 2 fonts, semantic `Theme`
-//! tokens (`epaper_light`, `epaper_dark`, `oled_color`), and single-source
+//! tokens (`epaper_light`, `epaper_dark`), and single-source
 //! `layout.Layout` geometry (zero `anytype`, zero raw `u4`).
 
 const std = @import("std");
@@ -131,11 +131,10 @@ fn drawTelemetryBar(ctx: RenderCtx, r: Rect, permille: u16, dither_fill: bool, m
     const fw: u16 = @intCast((@as(u32, iw) * clamped) / 1000);
     if (fw > 0 and r.h > 2) {
         const fill_r = Rect.init(r.x +| 1, r.y +| 1, fw, r.h -| 2);
-        if (dither_fill and !ctx.theme.profile.supports_color) {
+        if (dither_fill) {
             ui_gfx.fillRoundedRectDither(ctx.surf, fill_r, fill_r.h / 2, ditherTone(ctx, .strong));
         } else {
-            const fill_c = if (dither_fill) Color.blend4(ctx.theme.accent, ctx.theme.track, 11) else ctx.theme.accent;
-            ui_gfx.fillRoundedRect(ctx.surf, fill_r, fill_r.h / 2, fill_c);
+            ui_gfx.fillRoundedRect(ctx.surf, fill_r, fill_r.h / 2, ctx.theme.accent);
         }
     }
     ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 1, ctx.theme.border_strong);
@@ -699,7 +698,7 @@ fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
                 const sw: u16 = @intCast(@min((sg.mib * iw) / sd_total, rem));
                 if (sw > 0) {
                     const sr = Rect.init(cur_x, sb.y +| 1, sw, sb.h -| 2);
-                    if (sg.dg != null and !th.profile.supports_color) {
+                    if (sg.dg != null) {
                         ui_gfx.fillRectDither(ctx.surf, sr, sg.dg.?);
                     } else {
                         ctx.surf.fillRect(sr, sg.tint);
@@ -734,7 +733,7 @@ fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
         for (items, 0..) |item, idx| {
             const cell = leg_area.gridCell(4, 1, @intCast(idx), 0, 8, 0);
             const sw_r = Rect.init(cell.x, cell.y +| 4, 18, 18);
-            if (item.dg != null and !th.profile.supports_color) ui_gfx.fillRectDither(ctx.surf, sw_r, item.dg.?) else ctx.surf.fillRect(sw_r, item.tint);
+            if (item.dg != null) ui_gfx.fillRectDither(ctx.surf, sw_r, item.dg.?) else ctx.surf.fillRect(sw_r, item.tint);
             ui_gfx.strokeRoundedRect(ctx.surf, sw_r, 3, 1, th.border_strong);
             txt(ctx, Rect.init(cell.x +| 24, cell.y, cell.w -| 24, 24), .caption, item.lbl, .left, th.muted, th.surface);
             var mbf: BufFmt = .{};
@@ -896,7 +895,7 @@ fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *c
     }
 }
 
-test "settings renderer draws distinct framebuffers across sections, light/dark E-Ink, and rgb565 OLED" {
+test "settings renderer draws distinct framebuffers across sections and full/compact light/dark E-Ink" {
     const sections = [_]settings_app.Section{
         .root_menu, .wifi,    .bluetooth, .display, .power,
         .storage,   .thermal, .ota,       .about,   .factory_reset,
@@ -943,16 +942,16 @@ test "settings renderer draws distinct framebuffers across sections, light/dark 
     try std.testing.expect(crc_root_light != crc_power);
     try std.testing.expect(crc_power != crc_reset);
 
-    // 2. RGB565 OLED (480x800) with Theme.oled_color across all 10 sections
-    const rgb_buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .rgb565) * 800);
-    defer std.testing.allocator.free(rgb_buf);
-    var rgb_surf = ui_gfx.Surface.init(480, 800, rgb_buf, .rgb565);
+    // 2. Compact 480x800 gray4 E-Ink (epaper_dark) across all 10 sections
+    const cmp_buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .gray4) * 800);
+    defer std.testing.allocator.free(cmp_buf);
+    var cmp_surf = ui_gfx.Surface.init(480, 800, cmp_buf, .gray4);
     for (sections) |sec| {
         s.section = sec;
-        _ = draw(&s, .{ .surf = &rgb_surf, .theme = &ui_gfx.Theme.oled_color });
+        _ = draw(&s, .{ .surf = &cmp_surf, .theme = &ui_gfx.Theme.epaper_dark });
     }
-    try std.testing.expectEqual(@as(u32, 0), rgb_surf.oob_writes);
-    try std.testing.expect(rgb_surf.has_dirty);
+    try std.testing.expectEqual(@as(u32, 0), cmp_surf.oob_writes);
+    try std.testing.expect(cmp_surf.has_dirty);
 }
 
 test "settings renderer survives narrow canvases and clamped extreme storage/slider values" {

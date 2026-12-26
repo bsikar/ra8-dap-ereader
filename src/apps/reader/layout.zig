@@ -4,7 +4,7 @@
 //! Single-source-of-truth layout geometry for all E-Reader screens (`layout.zig`).
 //! Both `render.zig` / `render_sheets.zig` and `controller.zig` compute widget
 //! rectangles from this module so rendering and touch hit-testing can never drift.
-//! Scales cleanly from 1072x1448 E-Paper to compact 480x800 OLED viewports.
+//! Scales cleanly from 1072x1448 E-Paper to compact 480x800 viewports.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");

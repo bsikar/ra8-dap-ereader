@@ -4,7 +4,7 @@
 //! Single-source-of-truth responsive layout engine for the System Settings app.
 //! Computes named `ui_gfx.Rect` regions for both rendering (`render.zig`) and
 //! touch hit-testing (`interaction.zig`) across `1072x1408` E-Ink and compact
-//! (`480x800`) OLED viewports.
+//! (`480x800`) viewports.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");

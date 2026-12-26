@@ -60,12 +60,8 @@ fn pill(ctx: RenderCtx, r: Rect, role: FontRole, s: []const u8, filled: bool, fg
 
 fn fillAreaTone(ctx: RenderCtx, r: Rect, alpha_accent: u8) void {
     if (r.isEmpty()) return;
-    if (ctx.theme.profile.is_epaper) {
-        const blended = Color.blend(ctx.theme.accent, ctx.theme.bg, alpha_accent);
-        ui_gfx.fillRectDither(ctx.surf, r, blended.toGray8());
-    } else {
-        ctx.surf.fillRect(r, Color.blend(ctx.theme.accent, ctx.theme.bg, alpha_accent));
-    }
+    const blended = Color.blend(ctx.theme.accent, ctx.theme.bg, alpha_accent);
+    ui_gfx.fillRectDither(ctx.surf, r, blended.toGray8());
 }
 
 fn formatMmSs(ms: u32, buf: []u8) []const u8 {
@@ -89,11 +85,7 @@ fn formatHiResBadge(tr: *const dap_lib.TrackMeta, out: []u8) []const u8 {
 
 fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
     const th = ctx.theme;
-    if (th.profile.is_epaper) {
-        ui_gfx.fillRectDither(ctx.surf, lo.header, th.surface.toGray8());
-    } else {
-        ctx.surf.fillRect(lo.header, th.surface);
-    }
+    ui_gfx.fillRectDither(ctx.surf, lo.header, th.surface.toGray8());
     ctx.surf.fillRect(Rect.init(lo.header.x, lo.header.bottom() -| 2, lo.header.w, 2), th.border_strong);
 
     const hdr_icon: ui_gfx.IconKind = switch (app.screen) {
@@ -213,11 +205,7 @@ fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rect) void {
     if (art.w < 120) return;
 
     const inner = art.inset(if (art.w >= 260) 14 else 8);
-    if (th.profile.is_epaper) {
-        ui_gfx.fillRoundedRectDither(ctx.surf, inner, @max(rad -| 4, 6), th.surface_alt.toGray8());
-    } else {
-        ui_gfx.fillRoundedRect(ctx.surf, inner, @max(rad -| 4, 6), th.surface_alt);
-    }
+    ui_gfx.fillRoundedRectDither(ctx.surf, inner, @max(rad -| 4, 6), th.surface_alt.toGray8());
     ui_gfx.strokeRoundedRect(ctx.surf, inner, @max(rad -| 4, 6), 1, th.border);
 
     // Industrial corner registration ticks
@@ -243,7 +231,7 @@ fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rect) void {
         return;
     }
 
-    // Authentic deep vinyl body with subtle rim on dark/OLED + anisotropic quadrant sheen
+    // Authentic deep vinyl body with subtle rim on dark theme + anisotropic quadrant sheen
     const vinyl_black = Color.fromRgb(16, 18, 22);
     const groove_a = Color.fromRgb(40, 44, 50);
     const groove_b = Color.fromRgb(64, 68, 76);
@@ -896,7 +884,7 @@ fn drawBottomNav(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layo
     }
 }
 
-test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_dark) and rgb565 (oled_color) with zero OOB" {
+test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_dark) across full and compact viewports with zero OOB" {
     var dap = dap_app.DapApp.init();
     try dap.lib.addTrack(.{
         .id = 1,
@@ -913,7 +901,7 @@ test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_da
     const configs = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, th: ui_gfx.Theme }{
         .{ .w = 1072, .h = 1344, .fmt = .gray4, .th = ui_gfx.Theme.epaper_light },
         .{ .w = 1072, .h = 1344, .fmt = .gray4, .th = ui_gfx.Theme.epaper_dark },
-        .{ .w = 480, .h = 760, .fmt = .rgb565, .th = ui_gfx.Theme.oled_color },
+        .{ .w = 480, .h = 760, .fmt = .gray4, .th = ui_gfx.Theme.epaper_dark },
     };
 
     for (configs) |cfg| {

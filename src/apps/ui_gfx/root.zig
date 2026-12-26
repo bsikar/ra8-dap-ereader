@@ -24,7 +24,6 @@ pub const bayerGray4 = surface.bayerGray4;
 
 pub const Theme = theme.Theme;
 pub const FontRole = theme.FontRole;
-pub const DisplayProfile = theme.DisplayProfile;
 
 /// Lightweight per-frame render context passed to app renderers (future global UI
 /// parameters like font-scale multiplier or high-contrast flags are a 1-field edit).
@@ -106,25 +105,21 @@ test "ui_gfx Rect layout combinators and Color conversions" {
     try std.testing.expect(c0.intersect(c1).isEmpty());
     try std.testing.expectEqual(@as(u16, 50), Rect.init(10, 10, 100, 100).intersect(Rect.init(60, 60, 100, 100)).w);
 
-    // Exact Gray4 roundtrip across all 16 levels + RGB565/ARGB8888 conversions.
+    // Exact Gray4 roundtrip across all 16 levels + Gray8 conversion.
     var g: u5 = 0;
     while (g < 16) : (g += 1) {
         const g4: u4 = @intCast(g);
         try std.testing.expectEqual(g4, Color.fromGray4(g4).toGray4());
     }
-    const accent = Theme.oled_color.accent;
-    try std.testing.expectEqual(accent.toArgb8888(), Color.fromArgb8888(accent.toArgb8888()).toArgb8888());
-    const r565 = Color.fromRgb565(accent.toRgb565());
-    try std.testing.expect(@abs(@as(i16, r565.r) - accent.r) <= 8);
-    try std.testing.expect(@abs(@as(i16, r565.g) - accent.g) <= 4);
+    try std.testing.expectEqual(@as(u8, 128), Color.fromGray8(128).toGray8());
 }
 
-test "ui_gfx renders across all 4 PixelFormats (gray1, gray4, rgb565, argb8888) and all 3 Themes" {
-    const formats = [_]PixelFormat{ .gray1, .gray4, .rgb565, .argb8888 };
-    const themes = [_]Theme{ Theme.epaper_light, Theme.epaper_dark, Theme.oled_color };
+test "ui_gfx renders across gray4 and gray8 PixelFormats and epaper_light/epaper_dark Themes" {
+    const formats = [_]PixelFormat{ .gray4, .gray8 };
+    const themes = [_]Theme{ Theme.epaper_light, Theme.epaper_dark };
     const w: u16 = 192;
     const h: u16 = 160;
-    var buf: [192 * 160 * 4]u8 = undefined;
+    var buf: [192 * 160]u8 = undefined;
 
     for (formats) |fmt| {
         const needed: usize = Surface.bytesPerRow(w, fmt) * h;
@@ -149,7 +144,6 @@ test "ui_gfx renders across all 4 PixelFormats (gray1, gray4, rgb565, argb8888) 
             try std.testing.expect(ctx.surf.has_dirty);
             try std.testing.expectEqual(FontId.serif_26, ctx.font(.book_body));
             try std.testing.expectEqual(FontId.sans_34_bold, ctx.font(.heading));
-            try std.testing.expectEqual(th.profile.supports_color, !th.profile.is_epaper);
         }
     }
 }

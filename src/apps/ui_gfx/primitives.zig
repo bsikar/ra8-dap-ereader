@@ -93,9 +93,8 @@ fn sdfBox16(px: i32, py: i32, r: Rect, rad: u16) i32 {
 
 inline fn ditherColorAt(surf: *const Surface, x: u16, y: u16, gray8: u8) Color {
     return switch (surf.format) {
-        .gray1 => if (@as(u16, gray8) * 16 > (@as(u16, BAYER_4X4[y & 3][x & 3]) + 1) * 255) Color.WHITE else Color.BLACK,
         .gray4 => Color.fromGray4(bayerGray4(x, y, gray8)),
-        .gray8, .rgb565, .argb8888 => Color.fromGray8(gray8),
+        .gray8 => Color.fromGray8(gray8),
     };
 }
 
@@ -103,7 +102,7 @@ inline fn ditherColorAt(surf: *const Surface, x: u16, y: u16, gray8: u8) Color {
 pub fn fillRectDither(surf: *Surface, rect: Rect, gray8: u8) void {
     const c = rect.clamp(surf.width(), surf.height());
     if (c.isEmpty()) return;
-    if (surf.format != .gray1 and (surf.format != .gray4 or (gray8 % 17) == 0)) {
+    if (surf.format != .gray4 or (gray8 % 17) == 0) {
         surf.fillRect(c, Color.fromGray8(gray8));
         return;
     }
@@ -290,7 +289,7 @@ pub fn strokeRoundedRect(surf: *Surface, rect: Rect, radius: u16, thickness: u16
 
 /// Smooth perimeter-only Q4 SDF drop shadow blending translucent black over the canvas.
 /// Skips the interior covered by `rect` (~40x fewer pixels), produces smooth speckle-free
-/// E-Ink grayscale steps, zero bright halo on dark E-Ink, and hue-preserving OLED darkening.
+/// E-Ink grayscale steps and zero bright halo on dark E-Ink.
 noinline fn drawDropShadow(surf: *Surface, rect: Rect, radius: u16, elevation: u8) void {
     if (rect.isEmpty() or elevation == 0) return;
     const elev: u16 = @min(elevation, 3);
@@ -774,16 +773,12 @@ test "SDF rounded-rect AA corners, speckle-free shadow, and zero dark-mode halo"
     drawChevron(&surf, 134, 14, 20, .right, Color.BLACK, Color.WHITE);
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 
-    // 5. Color OLED (rgb565) elevated card darkens slate bg cleanly without neutral-gray halo.
-    var fb565: [120 * 100 * 2]u8 = undefined;
-    var s565 = Surface.init(120, 100, &fb565, .rgb565);
-    const oled_bg = Color.fromRgb(24, 30, 42);
-    const oled_card = Color.fromRgb(36, 44, 58);
-    const oled_border = Color.fromRgb(118, 132, 150);
-    s565.clear(oled_bg);
-    drawCardElevated(&s565, Rect.init(16, 16, 80, 56), 14, oled_card, oled_border, 2);
-    const sh_px = s565.getPixel(56, 73);
-    try std.testing.expect(sh_px.toGray8() <= oled_bg.toGray8());
-    try std.testing.expect(sh_px.b >= sh_px.r);
-    try std.testing.expectEqual(@as(u32, 0), s565.oob_writes);
+    // 5. Gray8 elevated card darkens paper background cleanly without bright halo.
+    var fb8: [120 * 100]u8 = undefined;
+    var s8 = Surface.init(120, 100, &fb8, .gray8);
+    s8.clear(Color.WHITE);
+    drawCardElevated(&s8, Rect.init(16, 16, 80, 56), 14, Color.PAPER_WARM, Color.BLACK, 2);
+    const sh_px = s8.getPixel(56, 73);
+    try std.testing.expect(sh_px.toGray8() < Color.WHITE.toGray8());
+    try std.testing.expectEqual(@as(u32, 0), s8.oob_writes);
 }

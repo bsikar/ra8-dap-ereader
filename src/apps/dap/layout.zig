@@ -6,7 +6,7 @@
 //! combinators so rendered controls and touch hitboxes never drift.
 //! Preserves exact frozen `1072x1344` E2E/unit-test hitboxes (incl. Library
 //! Track 0 `x=20..w-20, y=128..216` for `emu/e2e_boot.zig`) and adapts cleanly
-//! down to compact OLED viewports (`480x760`).
+//! down to compact viewports (`480x760`).
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
@@ -257,7 +257,7 @@ pub const Layout = struct {
             return;
         }
 
-        // Compact responsive Now Playing (e.g. 480x760 OLED)
+        // Compact responsive Now Playing (e.g. 480x760)
         const inner = body.insetXY(16, 10);
         if (inner.w < 120 or inner.h < 220) return;
 

@@ -19,6 +19,7 @@ pub const e2e_boot = @import("e2e_boot.zig");
 pub const rewind_e2e = @import("rewind_e2e.zig");
 pub const mcp_http_e2e = @import("mcp_http_e2e.zig");
 pub const fault_soak = @import("fault_soak.zig");
+pub const mcp_server = @import("mcp_server.zig");
 
 pub const board_part_name = board.part_name;
 
@@ -26,6 +27,7 @@ pub const TransportMode = enum {
     stdio,
     mcp_http,
     probe,
+    help,
 };
 
 pub fn buildRegistry() !ra8.board.BoardRegistry {
@@ -70,6 +72,9 @@ pub fn detectTransportMode(argv: []const []const u8) TransportMode {
             std.mem.eql(u8, arg, "serve"))
         {
             return .mcp_http;
+        }
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return .help;
         }
         if (std.mem.eql(u8, arg, "--probe") or std.mem.eql(u8, arg, "--info")) {
             return .probe;
@@ -134,11 +139,23 @@ pub fn dispatchWithRegistry(
             if (@hasDecl(ra8, "mcp") and @hasDecl(ra8.mcp, "cli") and @hasDecl(ra8.mcp.cli, "runWithRegistry")) {
                 return invokeRegistryRunner(ra8.mcp.cli.runWithRegistry, allocator, io, env, argv, registry);
             }
-            try runRegistryProbe(allocator, io, registry, "stdio");
-            return 0;
+            return mcp_server.runStdio(allocator, io, registry);
         },
         .probe => {
             try runRegistryProbe(allocator, io, registry, "probe");
+            return 0;
+        },
+        .help => {
+            var stdout_buf: [1024]u8 = undefined;
+            var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
+            try stdout_writer.interface.writeAll(
+                "usage: ra8-dap-ereader-mcp [--probe | --info | --mcp-http | --help]\n" ++
+                    "  (default)    Run MCP 2025-06-18 JSON-RPC 2.0 server over stdio\n" ++
+                    "  --probe      Print registered ereader board JSON metadata and exit\n" ++
+                    "  --mcp-http   Forward to streamable HTTP transport (when supported)\n" ++
+                    "  --help, -h   Show this help text and exit\n",
+            );
+            try stdout_writer.interface.flush();
             return 0;
         },
     }
@@ -317,4 +334,8 @@ test "invokeRegistryRunner bridges both 4-arg void and 5-arg u8 runners and prop
         error.RunnerBoom,
         invokeRegistryRunner(Runners.run4Fail, std.testing.allocator, std.testing.io, &empty_env, &.{"bin"}, &reg),
     );
+}
+
+test {
+    _ = mcp_server;
 }

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const launcher_app = @import("app.zig");
+const layout = @import("layout.zig");
 
 pub const TouchKind = enum(u8) { tap, drag, swipe_down, swipe_up };
 
@@ -30,10 +31,13 @@ pub const HitResult = enum(u8) {
     now_playing_launch,
 };
 
-/// Pixel-accurate touch controller matching `src/apps/launcher/render.zig`.
+/// Pixel-accurate touch controller driven by single-source-of-truth `layout.zig`.
 pub const TouchController = struct {
     pub fn handleTouch(app: *launcher_app.LauncherApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         if (vw == 0 or vh == 0) return .none;
+        const lo = layout.Layout.computeDefault(vw, vh);
+        const px: i32 = input.x;
+        const py: i32 = input.y;
 
         // Top-edge swipe down opens QuickShade
         if (!app.shade.open and input.kind == .swipe_down and input.y < 140) {
@@ -42,49 +46,45 @@ pub const TouchController = struct {
         }
 
         if (app.shade.open) {
-            if (input.kind == .swipe_up or (input.kind == .tap and input.y > 480)) {
+            if (input.kind == .swipe_up or (input.kind == .tap and input.y >= lo.shade_panel.bottom())) {
                 app.handleAction(.shade_close);
                 return .shade_closed;
             }
-            const sw: u16 = vw -| 268;
-            if (sw > 0 and input.x >= 148) {
-                const clamped_dx: u32 = @min(@as(u32, input.x - 148), @as(u32, sw));
-                if (input.y +| 12 >= 148 and input.y <= 192) {
-                    const pct: u8 = @intCast(@min((clamped_dx * 100) / sw, 100));
-                    app.handleAction(.{ .shade_set_warm = pct });
-                    return .shade_warm_slider;
-                }
-                if (input.y +| 12 >= 220 and input.y <= 264) {
-                    const pct: u8 = @intCast(@min((clamped_dx * 100) / sw, 100));
-                    app.handleAction(.{ .shade_set_cool = pct });
-                    return .shade_cool_slider;
-                }
+            const slider_px: i32 = @min(px, @as(i32, vw) - 1);
+            if (lo.shade_warm_hit.contains(slider_px, py) and lo.shade_warm_slider.w > 0) {
+                const dx: u32 = @min(@as(u32, input.x -| lo.shade_warm_slider.x), @as(u32, lo.shade_warm_slider.w));
+                const pct: u8 = @intCast(@min((dx * 100) / lo.shade_warm_slider.w, 100));
+                app.handleAction(.{ .shade_set_warm = pct });
+                return .shade_warm_slider;
             }
-            if (input.kind == .tap and input.y >= 316 and input.y <= 420) {
-                const slot = @min((@as(usize, input.x) * 4) / vw, 3);
-                switch (slot) {
-                    0 => app.handleAction(.shade_toggle_wifi),
-                    1 => app.handleAction(.shade_toggle_bt),
-                    2 => app.handleAction(.shade_cycle_audio_route),
-                    else => app.handleAction(.shade_cycle_refresh_mode),
+            if (lo.shade_cool_hit.contains(slider_px, py) and lo.shade_cool_slider.w > 0) {
+                const dx: u32 = @min(@as(u32, input.x -| lo.shade_cool_slider.x), @as(u32, lo.shade_cool_slider.w));
+                const pct: u8 = @intCast(@min((dx * 100) / lo.shade_cool_slider.w, 100));
+                app.handleAction(.{ .shade_set_cool = pct });
+                return .shade_cool_slider;
+            }
+            if (input.kind == .tap) {
+                for (lo.shade_toggles, 0..) |tile_r, slot| {
+                    if (tile_r.contains(px, py)) {
+                        switch (slot) {
+                            0 => app.handleAction(.shade_toggle_wifi),
+                            1 => app.handleAction(.shade_toggle_bt),
+                            2 => app.handleAction(.shade_cycle_audio_route),
+                            else => app.handleAction(.shade_cycle_refresh_mode),
+                        }
+                        return .shade_toggle_tile;
+                    }
                 }
-                return .shade_toggle_tile;
             }
             return .none;
         }
 
         if (input.kind != .tap) return .none;
 
-        // 2x2 Featured Core Cards: card_gap=28, card_w=(vw-84)/2, card_h=220, top=32
-        const card_gap: u16 = 28;
-        const card_w: u16 = (vw -| (card_gap * 3)) / 2;
-        const card_h: u16 = 220;
-        for (0..@min(app.reg.count, 4)) |i| {
-            const col: u16 = @intCast(i % 2);
-            const row: u16 = @intCast(i / 2);
-            const cx: u16 = card_gap +| col *| (card_w +| card_gap);
-            const cy: u16 = 32 +| row *| (card_h +| card_gap);
-            if (input.x >= cx and input.x < cx +| card_w and input.y >= cy and input.y < cy +| card_h) {
+        // 2x2 Featured Core Cards (exact layout.zig rects incl. emu/e2e_boot.zig DAP tap)
+        for (lo.core_cards, 0..) |card_r, i| {
+            if (i >= app.reg.count) break;
+            if (card_r.contains(px, py)) {
                 app.handleAction(.{ .select_tile_index = i });
                 app.handleAction(.launch_selected);
                 return .core_card_launch;
@@ -92,45 +92,33 @@ pub const TouchController = struct {
         }
 
         // Third-party .fwapp 3-column strip (when registered) OR "Currently Reading" hero card
-        const mid_top: u16 = 32 + (card_h + card_gap) * 2 + 12;
-        const tile_w: u16 = (vw -| 112) / 3;
-        const tile_y: u16 = mid_top +| 52;
         if (app.reg.thirdPartyCount() > 0) {
-            if (input.y >= tile_y and input.y < tile_y +| 148) {
-                var slot_idx: usize = 0;
-                for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
-                    if (entry.kind != .third_party_fwapp) continue;
-                    if (slot_idx >= 3) break;
-                    const tx: u16 = 28 +| @as(u16, @intCast(slot_idx)) *| (tile_w +| 28);
-                    if (input.x >= tx and input.x < tx +| tile_w) {
-                        app.handleAction(.{ .select_tile_index = idx });
-                        app.handleAction(.launch_selected);
-                        return .fwapp_tile_launch;
-                    }
-                    slot_idx += 1;
+            var slot_idx: usize = 0;
+            for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
+                if (entry.kind != .third_party_fwapp) continue;
+                if (slot_idx >= lo.fwapp_tiles.len) break;
+                if (lo.fwapp_tiles[slot_idx].contains(px, py)) {
+                    app.handleAction(.{ .select_tile_index = idx });
+                    app.handleAction(.launch_selected);
+                    return .fwapp_tile_launch;
                 }
+                slot_idx += 1;
             }
-        } else {
-            const hero_y: u16 = mid_top +| 50;
-            if (input.x >= 28 and input.x < vw -| 28 and input.y >= hero_y and input.y < hero_y +| 286) {
-                app.handleAction(.{ .launch_app_id = "reader" });
-                return .hero_book_launch;
-            }
+        } else if (lo.hero_card.contains(px, py)) {
+            app.handleAction(.{ .launch_app_id = "reader" });
+            return .hero_book_launch;
         }
 
-        // Bottom "Now Playing" mini-bar: y = vh - 88..vh - 24 (launches DAP)
-        const mini_bar_y: u16 = vh -| 88;
-        if (vh > 140 and input.y >= mini_bar_y and input.x >= 28 and input.x < vw -| 28) {
+        // Bottom "Now Playing" mini-bar (launches DAP)
+        if (lo.mini_bar.contains(px, py)) {
             app.handleAction(.{ .launch_app_id = "dap" });
             return .now_playing_launch;
         }
 
-        // Recent Activity rows: recent_y = (vh * 68) / 100, items at recent_y + 56 + i*72
-        const recent_y: u16 = @intCast((@as(u32, vh) * 68) / 100);
-        const recent_top: u16 = recent_y +| 56;
-        if (input.y >= recent_top and input.y < mini_bar_y and input.x >= 28 and input.x < vw -| 28) {
-            const ridx = (input.y - recent_top) / 72;
-            if (ridx < app.recent_feed.count and ridx < 4) {
+        // Recent Activity rows
+        for (lo.recent_rows, 0..) |row_r, ridx| {
+            if (ridx >= app.recent_feed.count) break;
+            if (row_r.contains(px, py)) {
                 app.handleAction(.{ .launch_recent_index = ridx });
                 return .recent_item_launch;
             }

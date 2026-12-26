@@ -11,6 +11,7 @@ pub const max_apps: usize = 32;
 pub const max_id_len: usize = 32;
 pub const max_title_len: usize = 32;
 pub const max_ver_len: usize = 16;
+pub const default_app_version: []const u8 = "0.1.0";
 
 pub const AppKind = enum(u8) {
     first_party,
@@ -62,7 +63,7 @@ pub const AppEntry = struct {
 pub const FwappDescriptor = struct {
     id: []const u8,
     title: []const u8,
-    version: []const u8 = "1.0.0",
+    version: []const u8 = default_app_version,
     icon: TileIcon = .third_party,
     signature_verified: bool = true,
     storage_kb: u32 = 64,
@@ -88,10 +89,10 @@ pub const AppRegistry = struct {
 
     pub fn initWithFirstParty() AppRegistry {
         var reg: AppRegistry = .{};
-        reg.addFirstParty("reader", "E-Reader", "1.0.0", .reader);
-        reg.addFirstParty("dap", "Music", "1.0.0", .music);
-        reg.addFirstParty("camera", "Camera", "1.0.0", .camera);
-        reg.addFirstParty("settings", "Settings", "1.0.0", .settings);
+        reg.addFirstParty("reader", "E-Reader", default_app_version, .reader);
+        reg.addFirstParty("dap", "Music", default_app_version, .music);
+        reg.addFirstParty("camera", "Camera", default_app_version, .camera);
+        reg.addFirstParty("settings", "Settings", default_app_version, .settings);
         return reg;
     }
 
@@ -224,6 +225,9 @@ test "launcher registry ships 4 core apps, enforces fwapp signature policy, and 
     try std.testing.expectEqualStrings("dap", reg.entries[1].id());
     try std.testing.expectEqualStrings("camera", reg.entries[2].id());
     try std.testing.expectEqualStrings("settings", reg.entries[3].id());
+    for (reg.entries[0..4]) |*e| {
+        try std.testing.expectEqualStrings("0.1.0", e.version());
+    }
 
     // Unsigned third-party .fwapp is rejected unless dev mode enabled.
     try std.testing.expectError(error.UnsignedRejected, reg.registerFwapp(.{

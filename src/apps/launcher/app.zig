@@ -10,6 +10,36 @@ const registry = @import("registry.zig");
 const recent = @import("recent.zig");
 const quick_shade = @import("quick_shade.zig");
 
+pub const max_audio_text_len: usize = 64;
+
+/// Honest live audio snapshot synced from CPU1 `AudioStatus` (zero-init safe).
+pub const LiveAudioStatus = struct {
+    playing: bool = false,
+    title_buf: [max_audio_text_len]u8 = @splat(0),
+    title_len: u8 = 0,
+    artist_buf: [max_audio_text_len]u8 = @splat(0),
+    artist_len: u8 = 0,
+    route: quick_shade.AudioRoute = .se_3_5mm,
+    desktop_amp_active: bool = false,
+
+    pub fn title(self: *const LiveAudioStatus) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
+
+    pub fn artist(self: *const LiveAudioStatus) []const u8 {
+        return self.artist_buf[0..self.artist_len];
+    }
+};
+
+/// Input payload for `LauncherApp.syncAudioStatus` from `src/main.zig`.
+pub const AudioSyncUpdate = struct {
+    playing: bool = false,
+    title: []const u8 = "",
+    artist: []const u8 = "",
+    route: quick_shade.AudioRoute = .se_3_5mm,
+    desktop_amp_active: bool = false,
+};
+
 pub const RefreshHint = enum(u8) {
     none,
     fast_du,
@@ -65,12 +95,46 @@ pub const LauncherApp = struct {
     reg: registry.AppRegistry = registry.AppRegistry.initWithFirstParty(),
     recent_feed: recent.RecentActivity = recent.RecentActivity.init(),
     shade: quick_shade.QuickShade = quick_shade.QuickShade.init(),
+    live_audio: LiveAudioStatus = .{},
     pending_launch: LaunchIntent = .{},
     dirty_refresh: RefreshHint = .quality_gc16,
+    now_s: ?u64 = null,
     last_timestamp_s: u64 = 0,
 
     pub fn init() LauncherApp {
         return .{};
+    }
+
+    /// Updates the Launcher's live clock in seconds (e.g. `AppContext.uptime_ms / 1000`).
+    pub fn setNowSeconds(self: *LauncherApp, now_s: u64) void {
+        self.now_s = now_s;
+    }
+
+    /// Synchronizes live CPU1 `AudioStatus` into the Launcher mini-bar and route indicator.
+    pub fn syncAudioStatus(self: *LauncherApp, status: AudioSyncUpdate) void {
+        const title_n = @min(status.title.len, max_audio_text_len);
+        const artist_n = @min(status.artist.len, max_audio_text_len);
+        const changed = (self.live_audio.playing != status.playing) or
+            (self.live_audio.route != status.route) or
+            (self.live_audio.desktop_amp_active != status.desktop_amp_active) or
+            !std.mem.eql(u8, self.live_audio.title(), status.title[0..title_n]) or
+            !std.mem.eql(u8, self.live_audio.artist(), status.artist[0..artist_n]) or
+            !self.shade.audio_route_attached;
+
+        self.live_audio.playing = status.playing;
+        self.live_audio.route = status.route;
+        self.live_audio.desktop_amp_active = status.desktop_amp_active;
+        @memcpy(self.live_audio.title_buf[0..title_n], status.title[0..title_n]);
+        self.live_audio.title_len = @intCast(title_n);
+        @memcpy(self.live_audio.artist_buf[0..artist_n], status.artist[0..artist_n]);
+        self.live_audio.artist_len = @intCast(artist_n);
+        self.shade.audio_route = status.route;
+        self.shade.audio_route_attached = true;
+        self.shade.desktop_amp_active = status.desktop_amp_active;
+
+        if (changed and self.dirty_refresh == .none) {
+            self.dirty_refresh = .fast_du;
+        }
     }
 
     pub fn handleAction(self: *LauncherApp, action: Action) void {
@@ -85,16 +149,16 @@ pub const LauncherApp = struct {
             .launch_selected => {
                 if (self.reg.selected_index < self.reg.count) {
                     const id = self.reg.entries[self.reg.selected_index].id();
-                    self.emitLaunch(id);
+                    self.emitLaunch(id, self.now_s);
                 }
             },
             .launch_app_id => |id| {
-                self.emitLaunch(id);
+                self.emitLaunch(id, self.now_s);
             },
             .launch_recent_index => |idx| {
                 if (idx < self.recent_feed.count) {
                     const id = self.recent_feed.items[idx].appId();
-                    self.emitLaunch(id);
+                    self.emitLaunch(id, self.now_s);
                 }
             },
             .next_page => {
@@ -164,6 +228,8 @@ pub const LauncherApp = struct {
             },
             .shade_cycle_audio_route => {
                 self.shade.cycleAudioRoute();
+                self.live_audio.route = self.shade.audio_route;
+                self.live_audio.desktop_amp_active = self.shade.desktop_amp_active;
                 self.dirty_refresh = .fast_du;
             },
             .shade_cycle_refresh_mode => {
@@ -212,15 +278,20 @@ pub const LauncherApp = struct {
         return hint;
     }
 
-    fn emitLaunch(self: *LauncherApp, id: []const u8) void {
+    pub fn emitLaunchAt(self: *LauncherApp, id: []const u8, now_s: ?u64) void {
+        self.emitLaunch(id, now_s);
+    }
+
+    fn emitLaunch(self: *LauncherApp, id: []const u8, now_s: ?u64) void {
         const entry = self.reg.recordLaunch(id) orelse return;
         const n = @min(id.len, registry.max_id_len);
         @memcpy(self.pending_launch.app_id_buf[0..n], id[0..n]);
         self.pending_launch.app_id_len = @intCast(n);
         self.pending_launch.pending = true;
         self.shade.setOpen(false);
-        self.last_timestamp_s +|= 1;
-        self.recent_feed.record(.app_launch, entry.id(), entry.title(), "Opened", self.last_timestamp_s);
+        const ts = now_s orelse self.now_s orelse self.last_timestamp_s;
+        self.last_timestamp_s = ts;
+        self.recent_feed.record(.app_launch, entry.id(), entry.title(), "Opened", ts);
         self.dirty_refresh = .quality_gc16;
     }
 };
@@ -275,10 +346,41 @@ test "launcher hitTestGridTile rejects OOB coords, tiny viewports, zero grid, an
     try std.testing.expect(home.hitTestGridTile(100, 120, 1072, 1408) == null);
     home.reg.grid_rows = 3;
 
-    // Launch timestamp saturates at maxInt(u64) instead of wrapping/panicking.
+    // Launch timestamp saturates cleanly and honors real clock seconds when provided.
     home.last_timestamp_s = std.math.maxInt(u64);
     home.handleAction(.{ .launch_app_id = "reader" });
     try std.testing.expectEqual(std.math.maxInt(u64), home.last_timestamp_s);
     const reader_intent = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("reader", reader_intent);
+
+    home.setNowSeconds(42_000);
+    home.handleAction(.{ .launch_app_id = "dap" });
+    try std.testing.expectEqual(@as(u64, 42_000), home.last_timestamp_s);
+    try std.testing.expectEqual(@as(u64, 42_000), home.recent_feed.items[0].timestamp_s);
+    _ = home.consumeLaunchIntent();
+
+    // syncAudioStatus reflects real playback state and only dirties on actual changes.
+    _ = home.consumeRefreshHint();
+    home.syncAudioStatus(.{
+        .playing = true,
+        .title = "Blue in Green",
+        .artist = "Miles Davis",
+        .route = .bal_4_4mm,
+        .desktop_amp_active = true,
+    });
+    try std.testing.expect(home.live_audio.playing);
+    try std.testing.expectEqualStrings("Blue in Green", home.live_audio.title());
+    try std.testing.expectEqualStrings("Miles Davis", home.live_audio.artist());
+    try std.testing.expectEqual(quick_shade.AudioRoute.bal_4_4mm, home.live_audio.route);
+    try std.testing.expect(home.shade.audio_route_attached);
+    try std.testing.expectEqual(RefreshHint.fast_du, home.consumeRefreshHint());
+    // Idempotent repeat sync does not cause spurious refresh.
+    home.syncAudioStatus(.{
+        .playing = true,
+        .title = "Blue in Green",
+        .artist = "Miles Davis",
+        .route = .bal_4_4mm,
+        .desktop_amp_active = true,
+    });
+    try std.testing.expectEqual(RefreshHint.none, home.consumeRefreshHint());
 }

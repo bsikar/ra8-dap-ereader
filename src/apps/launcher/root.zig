@@ -25,6 +25,8 @@ pub const ScreenAngle = interaction.ScreenAngle;
 
 pub const LauncherApp = app.LauncherApp;
 pub const Action = app.Action;
+pub const LiveAudioStatus = app.LiveAudioStatus;
+pub const AudioSyncUpdate = app.AudioSyncUpdate;
 pub const AppRegistry = registry.AppRegistry;
 pub const AppEntry = registry.AppEntry;
 pub const AppKind = registry.AppKind;

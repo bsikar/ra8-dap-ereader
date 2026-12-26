@@ -35,7 +35,6 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
 
     const lo = layout.Layout.compute(w, h, ctx.theme.pad_screen);
     const latest_book = findLatestActivity(app, .book_read);
-    const latest_audio = findLatestActivity(app, .audio_play);
     const latest_photo = findLatestActivity(app, .photo_capture);
 
     // 1. 2x2 Tactile Core App Cards
@@ -61,9 +60,9 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
     // 3. Recent Activity Feed
     drawRecentActivity(app, ctx, &lo);
 
-    // 4. Bottom "Now Playing" Mini-Bar
+    // 4. Bottom Audio Status / Now Playing Mini-Bar (driven strictly by live_audio)
     if (!lo.mini_bar.isEmpty()) {
-        drawNowPlayingMiniBar(app, ctx, lo.mini_bar, lo.compact, latest_audio);
+        drawNowPlayingMiniBar(app, ctx, lo.mini_bar, lo.compact);
     }
 
     // 5. Pull-down Quick Controls Shade
@@ -221,12 +220,36 @@ fn drawCurrentlyReadingHero(
     const card_bg = if (!th.is_dark) th.bg else th.surface;
     ui_gfx.drawCardElevated(ctx.surf, lo.hero_card, th.radius_card, card_bg, th.border_strong, th.card_elevation);
 
-    const book_title = if (latest_book) |b| b.label() else "Alice's Adventures in Wonderland";
-    const book_sub = if (latest_book) |b|
-        (if (b.subtitle().len > 0) b.subtitle() else "Continue Reading")
-    else
-        "Lewis Carroll \xC2\xB7 Ch. I: Down the Rabbit-Hole";
-    const progress_pct: u8 = if (latest_book) |b| (parsePercent(b.subtitle()) orelse 34) else 34;
+    const title_font = if (lo.compact) ctx.font(.body) else ctx.font(.heading);
+    const sub_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
+    const pill_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
+
+    const book = latest_book orelse {
+        // Honest empty state: never fabricate a book cover, title, or progress percentage.
+        if (!lo.hero_cover.isEmpty()) {
+            const med_sz: u16 = @min(if (lo.compact) @as(u16, 60) else 96, @min(lo.hero_cover.w, lo.hero_cover.h));
+            const med = Rect.init(
+                lo.hero_cover.x +| (lo.hero_cover.w -| med_sz) / 2,
+                lo.hero_cover.y +| (lo.hero_cover.h -| med_sz) / 2,
+                med_sz,
+                med_sz,
+            );
+            fillSoftBadge(ctx, med, @min(th.radius_card, med_sz / 4));
+            const isz: u16 = @min(if (lo.compact) @as(u16, 28) else 44, med_sz -| 16);
+            ui_gfx.drawIcon(ctx.surf, .book, med.x +| (med.w -| isz) / 2, med.y +| (med.h -| isz) / 2, isz, th.muted, th.surface_alt);
+        }
+        if (lo.hero_body.isEmpty()) return;
+        ui_gfx.drawTextAligned(ctx.surf, title_font, lo.hero_title, "No book open", .left, th.ink, card_bg);
+        ui_gfx.drawTextAligned(ctx.surf, sub_font, lo.hero_subtitle, "Select a book in E-Reader to begin", .left, th.muted, card_bg);
+        if (!lo.hero_resume_pill.isEmpty()) {
+            drawThemedPill(ctx, lo.hero_resume_pill, pill_font, "Open E-Reader", true, card_bg);
+        }
+        return;
+    };
+
+    const book_title = book.label();
+    const book_sub = book.subtitle();
+    const progress_pct: ?u8 = parsePercent(book_sub);
 
     if (!lo.hero_cover.isEmpty()) {
         drawSculptedBookCover(ctx, lo.hero_cover, book_title);
@@ -234,36 +257,37 @@ fn drawCurrentlyReadingHero(
 
     if (lo.hero_body.isEmpty()) return;
 
-    const title_font = if (lo.compact) ctx.font(.body) else ctx.font(.heading);
-    const sub_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
     ui_gfx.drawTextAligned(ctx.surf, title_font, lo.hero_title, book_title, .left, th.ink, card_bg);
-    ui_gfx.drawTextAligned(ctx.surf, sub_font, lo.hero_subtitle, book_sub, .left, th.muted, card_bg);
-
-    // Crisp progress bar with AA head dot + tabular % readout
-    if (!lo.hero_progress_bar.isEmpty()) {
-        const bar = lo.hero_progress_bar;
-        const permille: u16 = @as(u16, progress_pct) * 10;
-        ui_gfx.drawProgressBar(ctx.surf, bar, permille, th.accent, th.track, th.border, false);
-        const fill_w: u16 = @intCast((@as(u32, bar.w -| 2) * permille) / 1000);
-        if (fill_w > 0) {
-            ui_gfx.fillCircleAA(
-                ctx.surf,
-                @as(i32, bar.x) + 1 + fill_w,
-                @as(i32, bar.y) + @as(i32, bar.h / 2),
-                @as(i32, @max(bar.h / 2, 5)),
-                th.accent,
-                card_bg,
-            );
-        }
+    if (book_sub.len > 0) {
+        ui_gfx.drawTextAligned(ctx.surf, sub_font, lo.hero_subtitle, book_sub, .left, th.muted, card_bg);
     }
-    if (!lo.hero_progress_pct.isEmpty()) {
-        var pbuf: [8]u8 = undefined;
-        const ptxt = std.fmt.bufPrint(&pbuf, "{d}%", .{progress_pct}) catch "0%";
-        ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), lo.hero_progress_pct, ptxt, .left, th.ink, card_bg);
+
+    // Only draw progress bar and % when a real parsed progress percentage exists.
+    if (progress_pct) |pct| {
+        if (!lo.hero_progress_bar.isEmpty()) {
+            const bar = lo.hero_progress_bar;
+            const permille: u16 = @as(u16, pct) * 10;
+            ui_gfx.drawProgressBar(ctx.surf, bar, permille, th.accent, th.track, th.border, false);
+            const fill_w: u16 = @intCast((@as(u32, bar.w -| 2) * permille) / 1000);
+            if (fill_w > 0) {
+                ui_gfx.fillCircleAA(
+                    ctx.surf,
+                    @as(i32, bar.x) + 1 + fill_w,
+                    @as(i32, bar.y) + @as(i32, bar.h / 2),
+                    @as(i32, @max(bar.h / 2, 5)),
+                    th.accent,
+                    card_bg,
+                );
+            }
+        }
+        if (!lo.hero_progress_pct.isEmpty()) {
+            var pbuf: [8]u8 = undefined;
+            const ptxt = std.fmt.bufPrint(&pbuf, "{d}%", .{pct}) catch "0%";
+            ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), lo.hero_progress_pct, ptxt, .left, th.ink, card_bg);
+        }
     }
 
     // Action pill: clean Resume CTA
-    const pill_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
     if (!lo.hero_resume_pill.isEmpty()) {
         drawThemedPill(ctx, lo.hero_resume_pill, pill_font, "Resume", true, card_bg);
     }
@@ -396,13 +420,12 @@ fn drawNowPlayingMiniBar(
     ctx: RenderCtx,
     bar: Rect,
     compact: bool,
-    latest_audio: ?*const recent.RecentItem,
 ) void {
     const th = ctx.theme;
-    const dap_active = app.shade.desktop_amp_active or (latest_audio != null);
-    const route_lbl = app.shade.audio_route.label();
+    const live = &app.live_audio;
+    const route_lbl = live.route.label();
 
-    if (dap_active) {
+    if (live.playing) {
         ui_gfx.drawCardElevated(ctx.surf, bar, th.radius_pill, th.surface, th.border_strong, th.card_elevation);
         const inner = bar.insetXY(14, 6);
         const cy: i32 = @as(i32, bar.y) + @as(i32, bar.h / 2);
@@ -429,21 +452,20 @@ fn drawNowPlayingMiniBar(
             cur = bs.rest;
         }
 
-        const track_title = if (latest_audio) |a| a.label() else "Now Playing";
-        var sbuf: [72]u8 = undefined;
-        const sub = if (latest_audio) |a|
-            (if (a.subtitle().len > 0)
-                (std.fmt.bufPrint(&sbuf, "{s} \xC2\xB7 {s}", .{ a.subtitle(), route_lbl }) catch route_lbl)
-            else
-                route_lbl)
+        const track_title = if (live.title().len > 0) live.title() else "Audio playing";
+        var sbuf: [96]u8 = undefined;
+        const sub = if (live.artist().len > 0)
+            (std.fmt.bufPrint(&sbuf, "{s} \xC2\xB7 {s}", .{ live.artist(), route_lbl }) catch route_lbl)
+        else if (live.desktop_amp_active)
+            (std.fmt.bufPrint(&sbuf, "High Gain \xC2\xB7 {s}", .{route_lbl}) catch route_lbl)
         else
-            (std.fmt.bufPrint(&sbuf, "High Gain \xC2\xB7 {s}", .{route_lbl}) catch route_lbl);
+            route_lbl;
 
         const ts = cur.splitTop(cur.h * 55 / 100);
         ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), ts.top, track_title, .left, th.ink, th.surface);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), ts.rest, sub, .left, th.muted, th.surface);
     } else {
-        // Whisper-quiet standby audio dock (lightweight so it never competes with shell chrome)
+        // Honest idle audio dock when stopped/no playback is active
         const dock = bar.insetXY(0, if (compact) 2 else 6);
         ui_gfx.fillRoundedRect(ctx.surf, dock, @min(th.radius_pill, dock.h / 2), th.surface);
         ui_gfx.strokeRoundedRect(ctx.surf, dock, @min(th.radius_pill, dock.h / 2), 1, th.border);
@@ -461,7 +483,7 @@ fn drawNowPlayingMiniBar(
             cur = cs.rest;
         }
         var sbuf: [64]u8 = undefined;
-        const sub = std.fmt.bufPrint(&sbuf, "Ready \xC2\xB7 {s}", .{route_lbl}) catch "Ready";
+        const sub = std.fmt.bufPrint(&sbuf, "Audio idle \xC2\xB7 {s}", .{route_lbl}) catch "Audio idle";
         ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), cur, sub, .left, th.ink_soft, th.surface);
     }
 }
@@ -519,21 +541,32 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
     }{
         .{
             .title = "Wi-Fi",
-            .sub = if (app.shade.wifi_enabled) "ON" else "OFF",
+            .sub = if (app.shade.wifi_enabled)
+                (if (app.shade.radios_attached) "ON" else "PREF ON")
+            else
+                "OFF",
             .icon = .wifi,
             .active = app.shade.wifi_enabled,
             .is_wifi = true,
         },
         .{
             .title = "Bluetooth",
-            .sub = if (app.shade.bt_enabled) "ON" else "OFF",
+            .sub = if (app.shade.bt_enabled)
+                (if (app.shade.radios_attached) "ON" else "PREF ON")
+            else
+                "OFF",
             .icon = .bluetooth,
             .active = app.shade.bt_enabled,
             .is_wifi = false,
         },
         .{
             .title = app.shade.audio_route.label(),
-            .sub = if (app.shade.desktop_amp_active) "HIGH GAIN" else "OUTPUT",
+            .sub = if (app.shade.desktop_amp_active)
+                "HIGH GAIN"
+            else if (app.shade.audio_route_attached)
+                "OUTPUT"
+            else
+                "PREF",
             .icon = route_icon,
             .active = app.shade.desktop_amp_active,
             .is_wifi = false,
@@ -560,7 +593,8 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
             const ix = r.x +| (r.w -| isz) / 2;
             const iy = r.y +| 14;
             if (t.is_wifi) {
-                ui_gfx.drawWifiIcon(ctx.surf, ix, iy, isz, if (t.active) 3 else 1, fg, bg);
+                const wifi_bars: u8 = if (app.shade.radios_attached and t.active) 3 else 0;
+                ui_gfx.drawWifiIcon(ctx.surf, ix, iy, isz, wifi_bars, fg, bg);
             } else {
                 ui_gfx.drawIcon(ctx.surf, t.icon, ix, iy, isz, fg, bg);
             }
@@ -738,8 +772,29 @@ test "launcher renderer draws 2x2 core cards, fwapp tiles, recent feed, and quic
     try std.testing.expect(crc_with_fwapp != crc_shade);
 }
 
-test "launcher renderer supports gray4 epaper_light/epaper_dark across full and compact viewports with zero OOB" {
+test "launcher renderer supports honest empty hero, book progress, live audio, and compact viewports with zero OOB" {
+    const buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(1072, .gray4) * 1408);
+    defer std.testing.allocator.free(buf);
+    var surf = ui_gfx.Surface.init(1072, 1408, buf, .gray4);
+    const ctx_light = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
     var home = launcher_app.LauncherApp.init();
+    _ = draw(&home, ctx_light);
+    const crc_empty = surf.crc32();
+
+    // Book without a parsed % must render cleanly without fabricating a progress bar.
+    home.handleAction(.{ .record_activity = .{
+        .kind = .book_read,
+        .app_id = "reader",
+        .label = "Frankenstein",
+        .subtitle = "Letter IV",
+        .timestamp_s = 590,
+    } });
+    _ = draw(&home, ctx_light);
+    const crc_book_no_pct = surf.crc32();
+    try std.testing.expect(crc_book_no_pct != crc_empty);
+
+    // Book with a real parsed % draws the progress bar and updates pixels cleanly.
     home.handleAction(.{ .record_activity = .{
         .kind = .book_read,
         .app_id = "reader",
@@ -747,15 +802,22 @@ test "launcher renderer supports gray4 epaper_light/epaper_dark across full and 
         .subtitle = "68% - Letter IV",
         .timestamp_s = 600,
     } });
-    home.handleAction(.{ .record_activity = .{
-        .kind = .audio_play,
-        .app_id = "dap",
-        .label = "Blue in Green",
-        .subtitle = "FLAC 96kHz/24-bit",
-        .timestamp_s = 610,
-    } });
-    home.shade.audio_route = .bal_4_4mm;
-    home.shade.desktop_amp_active = true;
+    _ = draw(&home, ctx_light);
+    const crc_book_with_pct = surf.crc32();
+    try std.testing.expect(crc_book_with_pct != crc_book_no_pct);
+
+    // Live audio playback switches mini-bar from honest idle dock to active Now Playing.
+    home.syncAudioStatus(.{
+        .playing = true,
+        .title = "Blue in Green",
+        .artist = "Miles Davis",
+        .route = .bal_4_4mm,
+        .desktop_amp_active = true,
+    });
+    _ = draw(&home, ctx_light);
+    const crc_live_audio = surf.crc32();
+    try std.testing.expect(crc_live_audio != crc_book_with_pct);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 
     const cases = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, th: *const ui_gfx.Theme }{
         .{ .w = 1072, .h = 1408, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_light },
@@ -767,19 +829,19 @@ test "launcher renderer supports gray4 epaper_light/epaper_dark across full and 
         const bytes: usize = ui_gfx.Surface.bytesPerRow(c.w, c.fmt) * c.h;
         const fb = try std.testing.allocator.alloc(u8, bytes);
         defer std.testing.allocator.free(fb);
-        var surf = ui_gfx.Surface.init(c.w, c.h, fb, c.fmt);
-        const ctx = RenderCtx{ .surf = &surf, .theme = c.th };
+        var s = ui_gfx.Surface.init(c.w, c.h, fb, c.fmt);
+        const ctx = RenderCtx{ .surf = &s, .theme = c.th };
 
         home.shade.open = false;
         const s_home = draw(&home, ctx);
         try std.testing.expectEqual(@as(usize, 4), s_home.core_cards_drawn);
-        const crc_home = surf.crc32();
+        const crc_home = s.crc32();
 
         home.shade.open = true;
         const s_shade = draw(&home, ctx);
         try std.testing.expect(s_shade.shade_open);
-        try std.testing.expect(surf.crc32() != crc_home);
-        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        try std.testing.expect(s.crc32() != crc_home);
+        try std.testing.expectEqual(@as(u32, 0), s.oob_writes);
     }
 
     try std.testing.expectEqual(@as(?u8, 68), parsePercent("68% - Letter IV"));

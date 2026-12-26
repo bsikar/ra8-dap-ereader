@@ -43,6 +43,9 @@ pub fn Adapter(comptime Os: type) type {
         }
 
         pub fn onEvent(self: *Self, ctx: *Os.AppContext, ev: Os.Event) bool {
+            if (@hasField(Os.AppContext, "uptime_ms")) {
+                self.inner.setNowSeconds(ctx.uptime_ms / 1000);
+            }
             switch (ev) {
                 .button => |btn| {
                     if (!btn.pressed) return false;
@@ -97,6 +100,15 @@ pub fn Adapter(comptime Os: type) type {
                     if (hit == .none) return false;
                     if (hit == .shade_warm_slider or hit == .shade_cool_slider) {
                         ctx.setFrontlight(self.inner.shade.frontlight_warm_pct, self.inner.shade.frontlight_cool_pct);
+                    }
+                    if (hit == .shade_toggle_tile and @hasDecl(Os.AppContext, "requestRefresh")) {
+                        const mode: Os.RefreshMode = switch (self.inner.shade.refresh_mode) {
+                            .gc16 => .gc16,
+                            .gc4 => .gc4,
+                            .du => .du,
+                            .a2 => .a2,
+                        };
+                        ctx.requestRefresh(mode);
                     }
                     if (self.inner.consumeLaunchIntent()) |target_id| {
                         ctx.launchApp(target_id) catch {};
@@ -205,6 +217,7 @@ const MockOs = struct {
     };
     pub const AppContext = struct {
         viewport: Rect = .{ .x = 0, .y = 40, .w = 1072, .h = 1408 },
+        uptime_ms: u64 = 0,
         launched_buf: [32]u8 = @splat(0),
         launched_len: usize = 0,
         warm: u8 = 0,
@@ -235,9 +248,12 @@ test "launcher os_adapter launches tile via AppContext and controls quick shade 
     try adapter.init(&ctx);
     try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
 
-    // Tap core card 1 (Music/DAP) in top-right 2x2 card (x=550..1044, y=32..252).
+    // Tap core card 1 (Music/DAP) in top-right 2x2 card (x=550..1044, y=32..252) with real uptime.
+    ctx.uptime_ms = 123_456;
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 700, .y = 120 } }));
     try std.testing.expectEqualStrings("dap", ctx.launched_buf[0..ctx.launched_len]);
+    try std.testing.expectEqual(@as(u64, 123), adapter.inner.last_timestamp_s);
+    try std.testing.expectEqual(@as(u64, 123), adapter.inner.recent_feed.items[0].timestamp_s);
 
     // Swipe down opens quick toggles shade, sliders (y=148 warm, y=220 cool) & tiles (y=316..420) work.
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .swipe_down, .x = 500, .y = 60 } }));

@@ -496,6 +496,19 @@ const FullSystem = struct {
         if (self.audio_client.pollStatus(&st)) {
             const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
             Bridge.syncFromStatus(&self.dap_app.inner, st);
+            const cur_track = self.dap_app.inner.currentTrack();
+            self.launcher_app.inner.syncAudioStatus(.{
+                .playing = (st.state == .playing),
+                .title = if (cur_track) |tr| tr.title() else "",
+                .artist = if (cur_track) |tr| tr.artist() else "",
+                .route = switch (st.route) {
+                    .se_3_5mm => .se_3_5mm,
+                    .bal_4_4mm => .bal_4_4mm,
+                    .bluetooth => .bluetooth,
+                    .usb_dac => .usb_dac,
+                },
+                .desktop_amp_active = (st.amp_mode == .desktop),
+            });
             _ = self.runtime.services.audio.poll();
         }
 
@@ -552,64 +565,72 @@ const FullSystem = struct {
             _ = self.runtime.services.thermal.updateStatus(th);
         }
 
-        // 4. Push live telemetry into SettingsApp (power + thermal).
+        // 4. Push live telemetry into SettingsApp (power + thermal + uptime) and Launcher clock.
+        const uptime_s = uptime_ms / 1000;
+        self.settings_app.inner.about.uptime_s = uptime_s;
+        self.launcher_app.inner.setNowSeconds(uptime_s);
+
         var pwr = self.settings_app.inner.power;
-        if (hw.soc_pct) |soc| pwr.soc_pct = soc;
-        if (hw.pack_mv) |mv| pwr.pack_mv = mv;
-        if (hw.current_ma) |ma| pwr.current_ma = ma;
-        if (hw.health_pct) |hp| pwr.health_pct = hp;
-        if (hw.tte_min) |tte| pwr.time_to_empty_min = tte;
-        if (hw.charge_phase) |ph| {
-            pwr.charge_state = switch (ph) {
-                .not_charging => .discharging,
-                .trickle, .precharge => .trickle,
-                .fast_charge => .fast_charge,
-                .taper, .topoff => .taper,
-                .charge_done => .full,
-                .fault => .fault,
-            };
-        }
+        pwr.soc_pct = hw.soc_pct;
+        pwr.pack_mv = hw.pack_mv;
+        pwr.current_ma = hw.current_ma;
+        pwr.health_pct = hw.health_pct;
+        pwr.time_to_empty_min = hw.tte_min;
+        pwr.charge_state = if (hw.charge_phase) |ph| switch (ph) {
+            .not_charging => .discharging,
+            .trickle, .precharge => .trickle,
+            .fast_charge => .fast_charge,
+            .taper, .topoff => .taper,
+            .charge_done => .full,
+            .fault => .fault,
+        } else null;
         if (hw.pd_polled) {
-            const mv = hw.pd_mv orelse 0;
-            pwr.pd_voltage = if (!hw.pd_connected or mv < 4500)
+            pwr.pd_mv = if (hw.pd_connected) hw.pd_mv else 0;
+            pwr.pd_voltage = if (!hw.pd_connected)
                 .none
-            else if (mv >= 19_000)
-                .v20
-            else if (mv >= 14_000)
-                .v15
-            else if (mv >= 11_000)
-                .v12
-            else if (mv >= 8500)
-                .v9
             else
-                .v5;
-            pwr.pd_watts = hw.pd_watts orelse 0;
+                settings_mod.PdVoltage.fromMv(hw.pd_mv orelse 0);
+            pwr.pd_watts = if (hw.pd_connected) (hw.pd_watts orelse 0) else 0;
             pwr.desktop_amp_capable = hw.pd_desktop_ready and !hw.therm_alert_active;
+        } else {
+            pwr.pd_mv = null;
+            pwr.pd_voltage = .none;
+            pwr.pd_watts = null;
+            pwr.desktop_amp_capable = false;
         }
         self.settings_app.inner.handleAction(.{ .update_power = pwr });
 
         var therm = self.settings_app.inner.thermal;
-        if (hw.amp_temp_dc) |t| therm.amp_temp_dc = t;
-        if (hw.battery_temp_dc) |t| therm.battery_temp_dc = t;
-        if (hw.epd_pmic_temp_dc) |t| therm.epd_pmic_temp_dc = t;
-        const peak = hw.peakTempDc() orelse 0;
-        therm.tier = if (peak >= 850)
-            .critical_shutdown
-        else if (hw.therm_alert_active or peak >= 650)
+        therm.amp_temp_dc = hw.amp_temp_dc;
+        therm.battery_temp_dc = hw.battery_temp_dc;
+        therm.epd_pmic_temp_dc = hw.epd_pmic_temp_dc;
+        const peak_opt = hw.peakTempDc();
+        therm.tier = if (peak_opt) |peak|
+            (if (peak >= 850)
+                .critical_shutdown
+            else if (hw.therm_alert_active or peak >= 650)
+                .hot_disable_desktop_amp
+            else if (peak >= 500)
+                .warm_throttle
+            else
+                .normal)
+        else if (hw.therm_alert_active)
             .hot_disable_desktop_amp
-        else if (peak >= 500)
-            .warm_throttle
         else
-            .normal;
+            null;
         self.settings_app.inner.handleAction(.{ .update_thermal = therm });
 
         // 5. Push live PD + thermal state into DapApp output controller.
         var env = self.dap_app.inner.out_ctrl.env;
-        if (hw.amp_temp_dc) |t| env.board_temp_dc = t;
+        env.board_temp_dc = hw.amp_temp_dc;
         if (hw.pd_polled) {
             env.pd_desktop_capable = hw.pd_desktop_ready and !hw.therm_alert_active;
-            env.pd_contract_watts = hw.pd_watts orelse 0;
+            env.pd_watts = if (hw.pd_connected) (hw.pd_watts orelse 0) else 0;
+        } else {
+            env.pd_desktop_capable = false;
+            env.pd_watts = null;
         }
+        const peak = peak_opt orelse 0;
         env.thermal_tier = if (peak >= 850)
             .critical_shutdown
         else if (hw.therm_alert_active or peak >= 650)

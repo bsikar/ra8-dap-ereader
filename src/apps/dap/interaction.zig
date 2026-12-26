@@ -3,10 +3,11 @@
 //!
 //! Pure-Zig zero-heap touch hit-testing & `fw_drv_audio` Phase-2 action
 //! controller for the first-party Audiophile DAP app (1072x1448 layout).
-//! Covers library tabs/rows, Now Playing transport & scrubber seek, 10-band EQ
-//! bar drag, Output/Amp route/mode cards, ES9039Q2M 8 digital filters + H2/H3
-//! THD profile + DSD Native/DoP switching, CTIA 3-button dispatch,
-//! `WetJackGuard` safety lockout, and `BtAudioController` codec profile control.
+//! Covers library tabs/rows, Now Playing transport, scrubber seek, shuffle/repeat
+//! and volume controls, 10-band EQ bar drag + top Preset/XFEED/R128/Bypass pills
+//! + fine steppers + quick presets, Output/Amp route/mode cards, Recorder controls,
+//! ES9039Q2M 8 digital filters + H2/H3 THD profile + DSD Native/DoP switching,
+//! CTIA 3-button dispatch, `WetJackGuard` safety lockout, and `BtAudioController`.
 
 const std = @import("std");
 const dap_app = @import("app.zig");
@@ -83,6 +84,13 @@ pub const HitResult = enum(u8) {
     output_route_card,
     amp_mode_card,
     swipe_action,
+    transport_shuffle,
+    transport_repeat,
+    volume_control,
+    eq_control_pill,
+    eq_preset_pill,
+    eq_fine_adjust,
+    recorder_control,
 };
 
 /// Pixel-accurate touch controller matching `src/apps/dap/render.zig` geometry.
@@ -120,7 +128,7 @@ pub const TouchController = struct {
             .now_playing => handleNowPlayingTouch(app, vw, vh, input),
             .eq_editor => handleEqTouch(app, vw, vh, input),
             .output_amp => handleOutputAmpTouch(app, vw, input),
-            .recorder => .none,
+            .recorder => handleRecorderTouch(app, vw, vh, input),
         };
     }
 
@@ -132,7 +140,7 @@ pub const TouchController = struct {
             app.handleAction(.{ .select_browse_tab = @fromBackingInt(@intCast(idx)) });
             return .browse_tab;
         }
-        // Track rows: list_top = 128, row_h = 88, list_bottom = vh - 96
+        // Frozen track rows: list_top = 128, row_h = 88, list_bottom = vh - 96
         const list_top: u16 = 128;
         const list_bottom: u16 = vh -| 96;
         if (input.y >= list_top and input.y < list_bottom and input.x >= 20 and input.x < vw -| 20) {
@@ -148,8 +156,8 @@ pub const TouchController = struct {
 
     fn handleNowPlayingTouch(app: *dap_app.DapApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         const art_size: u16 = @min(440, vw -| 80);
-        const info_y: u16 = 92 + art_size + 28;
-        const bar_y: u16 = @min(info_y + 172, vh -| 240);
+        const info_y: u16 = 92 +| art_size +| 28;
+        const bar_y: u16 = @min(info_y +| 172, vh -| 240);
         const bar_w: u16 = vw -| 72;
 
         // Progress scrubber tap or drag (with generous +/- 16px touch target)
@@ -165,6 +173,18 @@ pub const TouchController = struct {
         const row_w: u16 = 664;
         const start_x: u16 = if (vw > row_w) (vw - row_w) / 2 else 36;
         if (input.y >= ctrl_y and input.y <= ctrl_y +| 68) {
+            if (vw >= 960 and start_x >= 140) {
+                const sh_x: u16 = start_x -| 116;
+                if (input.x >= sh_x and input.x <= sh_x +| 84) {
+                    app.handleAction(.toggle_shuffle);
+                    return .transport_shuffle;
+                }
+                const rp_x: u16 = start_x +| row_w +| 32;
+                if (input.x >= rp_x and input.x <= rp_x +| 84) {
+                    app.handleAction(.cycle_repeat);
+                    return .transport_repeat;
+                }
+            }
             if (input.x >= start_x and input.x <= start_x +| 200) {
                 app.handleAction(.prev_track);
                 return .transport_prev;
@@ -178,10 +198,56 @@ pub const TouchController = struct {
                 return .transport_next;
             }
         }
+
+        // Volume console tactile buttons (-2 dB | MUTE | +2 dB) matching render.zig
+        const vol_y: u16 = ctrl_y +| 106;
+        const nav_y: u16 = vh -| 76;
+        if (vol_y +| 260 < nav_y and vw >= 720) {
+            const rx: u16 = 36 +| 336;
+            const rw: u16 = (vw -| 72) -| 368;
+            const btn_y: u16 = vol_y +| 112;
+            if (rw >= 220 and input.y >= btn_y and input.y <= btn_y +| 52 and input.x >= rx and input.x < rx +| rw) {
+                const gap: u16 = 16;
+                const bw: u16 = (rw -| (gap * 2)) / 3;
+                if (input.x < rx +| bw) {
+                    app.handleAction(.{ .volume_down = 4 });
+                    return .volume_control;
+                }
+                if (input.x >= rx +| bw +| gap and input.x < rx +| (bw * 2) +| gap) {
+                    app.handleAction(.toggle_mute);
+                    return .volume_control;
+                }
+                if (input.x >= rx +| (bw +| gap) * 2) {
+                    app.handleAction(.{ .volume_up = 4 });
+                    return .volume_control;
+                }
+            }
+        }
         return .none;
     }
 
     fn handleEqTouch(app: *dap_app.DapApp, vw: u16, vh: u16, input: TouchInput) HitResult {
+        // Top control pills (y = 76..118): PRESET, XFEED, R128, EQ ON/BYPASS
+        if (input.kind == .tap and input.y >= 74 and input.y <= 120) {
+            if (input.x >= 24 and input.x <= 284) {
+                app.handleAction(.{ .apply_eq_preset = app.dsp_state.preset.nextPreset() });
+                return .eq_control_pill;
+            }
+            if (vw > 640 and input.x >= 298 and input.x <= 554) {
+                app.handleAction(.cycle_crossfeed);
+                return .eq_control_pill;
+            }
+            if (vw > 640 and input.x >= 568 and input.x <= 844) {
+                app.handleAction(.cycle_loudness);
+                return .eq_control_pill;
+            }
+            if (vw > 220 and input.x >= vw -| 196 and input.x <= vw -| 24) {
+                app.handleAction(.toggle_eq);
+                return .eq_control_pill;
+            }
+        }
+
+        // Frozen 10-band EQ chart drag hitbox: x=92..vw-32, y=148..148+chart_h
         const chart_top: u16 = 148;
         const chart_h: u16 = @min(560, vh -| 340);
         const margin_l: u16 = 92;
@@ -197,11 +263,54 @@ pub const TouchController = struct {
             const band: usize = @min((input.x - margin_l) / col_w, dap_dsp.eq_band_count - 1);
             const rel_y: i32 = @intCast(input.y - chart_top);
             const mid: i32 = @intCast(chart_h / 2);
-            const half_h: i32 = @max(mid - 12, 1);
+            const half_h: i32 = @max(mid - 22, 1);
             const gain_raw: i32 = @divTrunc((mid - rel_y) * dap_dsp.eq_max_half_db, half_h);
             const gain: i8 = @intCast(std.math.clamp(gain_raw, dap_dsp.eq_min_half_db, dap_dsp.eq_max_half_db));
             app.setEqBand(band, gain) catch return .none;
             return .eq_band_drag;
+        }
+
+        if (input.kind != .tap) return .none;
+        const card_y: u16 = chart_top +| chart_h +| 56;
+        const nav_y: u16 = vh -| 76;
+
+        // Fine-adjust steppers inside selected band card (-0.5 | 0 dB | +0.5)
+        if (card_y +| 128 < nav_y and vw >= 860 and input.y >= card_y +| 36 and input.y <= card_y +| 88) {
+            const bx = vw -| 396;
+            if (input.x >= bx and input.x <= bx +| 108) {
+                app.handleAction(.{ .eq_adjust_band = -1 });
+                return .eq_fine_adjust;
+            }
+            if (input.x >= bx +| 120 and input.x <= bx +| 220) {
+                const sb = @min(app.dsp_state.selected_band, dap_dsp.eq_band_count - 1);
+                app.setEqBand(sb, 0) catch return .none;
+                return .eq_fine_adjust;
+            }
+            if (input.x >= bx +| 232 and input.x <= bx +| 340) {
+                app.handleAction(.{ .eq_adjust_band = 1 });
+                return .eq_fine_adjust;
+            }
+        }
+
+        // Quick Preset Grid (2x4 pills)
+        const grid_y: u16 = card_y +| 148;
+        if (grid_y +| 156 < nav_y and vw >= 520) {
+            const quick_presets = [_]dap_dsp.EqPreset{
+                .flat,      .reference, .bass_boost, .vocal,
+                .classical, .jazz,      .rock,       .warm_tube,
+            };
+            const pill_gap: u16 = 16;
+            const pw: u16 = (vw -| 64 -| (pill_gap * 3)) / 4;
+            for (quick_presets, 0..) |pr, idx| {
+                const col: u16 = @intCast(idx % 4);
+                const row: u16 = @intCast(idx / 4);
+                const px = 32 +| col *| (pw +| pill_gap);
+                const py = grid_y +| 30 +| row *| 64;
+                if (input.x >= px and input.x < px +| pw and input.y >= py and input.y < py +| 50) {
+                    app.handleAction(.{ .apply_eq_preset = pr });
+                    return .eq_preset_pill;
+                }
+            }
         }
         return .none;
     }
@@ -211,7 +320,7 @@ pub const TouchController = struct {
         const card_w: u16 = (vw -| 100) / 2;
         if (card_w == 0) return .none;
 
-        // 4 Output Route cards: (32 + col*(card_w+36), 120 + row*124, card_w, 100)
+        // Frozen 4 Output Route cards: (32 + col*(card_w+36), 120 + row*124, card_w, 100)
         const routes = [_]dap_out.OutputRoute{ .se_3_5mm, .bal_4_4mm, .bluetooth, .usb_dac };
         for (routes, 0..) |r, idx| {
             const col: u16 = @intCast(idx % 2);
@@ -224,7 +333,7 @@ pub const TouchController = struct {
             }
         }
 
-        // Portable vs Desktop cards: y = 418..526
+        // Frozen Portable vs Desktop cards: y = 418..526
         const modes = [_]dap_out.AmpMode{ .portable, .desktop };
         for (modes, 0..) |m, idx| {
             const cx: u16 = 32 + @as(u16, @intCast(idx)) * (card_w + 36);
@@ -232,6 +341,32 @@ pub const TouchController = struct {
                 app.handleAction(.{ .select_amp_mode = m });
                 return .amp_mode_card;
             }
+        }
+        return .none;
+    }
+
+    fn handleRecorderTouch(app: *dap_app.DapApp, vw: u16, vh: u16, input: TouchInput) HitResult {
+        if (input.kind != .tap or vw < 560 or vh < 600) return .none;
+        if (input.y < 436 or input.y > 504) return .none;
+        const inner_w: u16 = vw -| 64;
+        const gap: u16 = 20;
+        const bw: u16 = (inner_w -| (gap * 2)) / 3;
+        if (input.x >= 32 and input.x < 32 +| bw) {
+            if (app.recorder.state == .recording) {
+                app.handleAction(.recorder_pause);
+            } else {
+                app.handleAction(.recorder_start);
+            }
+            return .recorder_control;
+        }
+        if (input.x >= 32 +| bw +| gap and input.x < 32 +| (bw * 2) +| gap) {
+            app.handleAction(.recorder_stop_save);
+            return .recorder_control;
+        }
+        if (input.x >= 32 +| (bw +| gap) * 2 and input.x < 32 +| inner_w) {
+            const next_src: dap_out.MicSource = if (app.recorder.source == .mems_im73a135) .inline_trrs_ctia else .mems_im73a135;
+            app.handleAction(.{ .recorder_select_source = next_src });
+            return .recorder_control;
         }
         return .none;
     }
@@ -340,9 +475,24 @@ test "dap interaction hits library tabs, rows, scrubber, transport, 10-band eq d
     try std.testing.expectEqual(HitResult.transport_play_pause, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 536, .y = bar_y + 92 }));
     try std.testing.expectEqual(dap_app.PlaybackState.paused, dap.playback);
 
-    // Bottom nav tap slot 2 -> EQ editor; drag band 0 near top -> positive boost.
+    // Stage 4 shuffle/repeat & volume console buttons on Now Playing.
+    try std.testing.expectEqual(HitResult.transport_shuffle, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 120, .y = bar_y + 92 }));
+    try std.testing.expect(dap.shuffle);
+    try std.testing.expectEqual(HitResult.transport_repeat, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 940, .y = bar_y + 92 }));
+    try std.testing.expectEqual(dap_app.RepeatMode.all, dap.repeat);
+    const step_before = dap.dsp_state.volume.step;
+    try std.testing.expectEqual(HitResult.volume_control, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 940, .y = bar_y + 312 }));
+    try std.testing.expectEqual(step_before + 4, dap.dsp_state.volume.step);
+
+    // Bottom nav tap slot 2 -> EQ editor; top pills + drag band 0 near top -> positive boost.
     try std.testing.expectEqual(HitResult.nav_tab, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 500, .y = 1310 }));
     try std.testing.expectEqual(dap_app.Screen.eq_editor, dap.screen);
+    try std.testing.expectEqual(HitResult.eq_control_pill, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 400, .y = 96 }));
+    try std.testing.expectEqual(dap_dsp.CrossfeedMode.subtle, dap.dsp_state.crossfeed);
+    try std.testing.expectEqual(HitResult.eq_control_pill, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 960, .y = 96 }));
+    try std.testing.expect(!dap.dsp_state.eq_enabled);
+    try std.testing.expectEqual(HitResult.eq_control_pill, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 960, .y = 96 }));
+    try std.testing.expect(dap.dsp_state.eq_enabled);
     try std.testing.expectEqual(HitResult.eq_band_drag, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .drag, .x = 120, .y = 180 }));
     try std.testing.expect(dap.dsp_state.bands_half_db[0] > 12);
 

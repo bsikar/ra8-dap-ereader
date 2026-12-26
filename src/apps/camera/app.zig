@@ -43,6 +43,8 @@ pub const Action = union(enum) {
     ev_down,
     cycle_flash_mode,
     cycle_preview_mode,
+    set_mono_filter: sensor.MonoFilter,
+    cycle_mono_filter,
     set_resolution: sensor.CaptureResolution,
     gallery_next,
     gallery_prev,
@@ -95,55 +97,141 @@ pub const CameraApp = struct {
         self.dirty_refresh = .fast_du;
     }
 
-    /// Synthesizes a realistic IMX708 grayscale preview scene (sky gradient,
-    /// mountain horizon, sunlit architecture & Bayer micro-dither) for bringup/preview.
+    /// Synthesizes a smooth Leica-monochrome alpine + sunlit pavilion preview scene
+    /// (atmospheric sky gradient, aspect-compensated circular sun with soft halation,
+    /// sub-pixel anti-aliased multi-layer ridges, architectural subject, and calm water).
     pub fn synthesizePreviewFrame(self: *CameraApp) void {
         const w: usize = preview_w;
         const h: usize = preview_h;
         for (0..h) |y| {
+            const y16: i32 = @as(i32, @intCast(y)) * 16;
+            const yi: i32 = @intCast(y);
             for (0..w) |x| {
-                // Distant mountain ridge profile across horizon
-                const ridge_raw: i32 = 58 - @as(i32, @intCast(((x * 3 + 17) % 44) / 3)) +
-                    (if (x > 30 and x < 105) -14 + @as(i32, @intCast((if (x > 68) x - 68 else 68 - x) / 3)) else 0);
-                const ridge: usize = @intCast(std.math.clamp(ridge_raw, 28, 72));
-                var luma: i32 = 0;
-                if (y < ridge) {
-                    // Bright sky gradient with soft sun disc near upper-right third
-                    luma = 232 - @as(i32, @intCast((y * 55) / @max(ridge, 1)));
-                    const dx: i32 = @as(i32, @intCast(x)) - 118;
-                    const dy: i32 = @as(i32, @intCast(y)) - 22;
-                    if (dx * dx + dy * dy < 140) luma = 252;
-                } else if (y < 76) {
-                    // Midground ridges with atmospheric perspective
-                    luma = 92 + @as(i32, @intCast(((y - ridge) * 45) / @max(76 - ridge, 1)));
-                } else {
-                    // Foreground ground plane with perspective convergence lines
-                    const dy_fg = y - 76;
-                    luma = 148 - @as(i32, @intCast((dy_fg * 64) / 44));
-                    if ((x + dy_fg / 2) % 18 == 0 or (x + 180 - dy_fg / 2) % 24 == 0) {
-                        luma -= 26;
-                    }
+                const xi: i32 = @intCast(x);
+
+                // Sub-pixel (1/16 px) smooth alpine silhouettes (zero sawtooth or stairsteps)
+                const far16 = ridgeFar16(xi);
+                const mid16 = ridgeMid16(xi);
+                const mid_slope16 = ridgeMid16(@min(xi + 2, @as(i32, @intCast(w - 1)))) -
+                    ridgeMid16(@max(xi - 2, 0));
+                const shore16: i32 = 84 * 16 + smoothPeak16(xi, 54, 72, 48);
+
+                // 1. Luminous atmospheric sky layer (deeper zenith -> bright horizon)
+                var sky_luma: i32 = 152 + @divTrunc(yi * 82, @max(@divTrunc(far16, 16), 24));
+                const cloud_dy = yi - 17;
+                if (cloud_dy > -9 and cloud_dy < 9) {
+                    const cw = smoothPeak16(xi, 46, 52, 192);
+                    sky_luma += @divTrunc(cw * (9 - @as(i32, @intCast(@abs(cloud_dy)))), 144);
                 }
-                // Crisp architectural focus target near center-left (AF subject)
-                if (x >= 54 and x <= 90 and y >= 42 and y <= 84) {
-                    luma = if (x < 72) 204 else 112;
-                    if (y == 42 or y == 84 or x == 54 or x == 90 or x == 72) luma = 28;
-                    // Window panes for high-contrast CDAF edge scoring
-                    if ((x >= 59 and x <= 67) or (x >= 77 and x <= 85)) {
-                        if ((y >= 50 and y <= 58) or (y >= 64 and y <= 74)) luma = 36;
-                    }
+                // Aspect-compensated smooth circular sun disc + soft atmospheric halation
+                // (160x120 -> 1072x1132 has y/x ~ 1.40, centered at x=96 clear of top-right histogram)
+                const dx10: i32 = (xi - 96) * 10;
+                const dy10: i32 = (yi - 22) * 14;
+                const dist: i32 = @intCast(std.math.sqrt(@as(u32, @intCast(dx10 * dx10 + dy10 * dy10))));
+                if (dist <= 50) {
+                    sky_luma = 254;
+                } else if (dist < 84) {
+                    const t = dist - 50;
+                    const limb = 254 - @divTrunc(t * 36, 34);
+                    sky_luma = @max(sky_luma, limb);
+                } else if (dist < 340) {
+                    const falloff = 340 - dist;
+                    sky_luma += @divTrunc(falloff * falloff, 3000);
                 }
-                // Subtle ordered 2x2 Bayer dither
-                const dither: i32 = switch (((y & 1) << 1) | (x & 1)) {
-                    0 => -6,
-                    1 => 6,
-                    2 => 2,
-                    else => -2,
-                };
-                self.preview_luma[y * w + x] = @intCast(std.math.clamp(luma + dither, 0, 255));
+                sky_luma = std.math.clamp(sky_luma, 0, 255);
+
+                // 2. Distant misty mountain layer (atmospheric haze lightening toward valley)
+                const far_depth = @max(y16 - far16, 0);
+                const far_span = @max(mid16 - far16, 16);
+                const far_luma: i32 = std.math.clamp(124 + @divTrunc(far_depth * 52, far_span), 0, 255);
+
+                // 3. Midground alpine slope with smooth continuous directional sunlight shading
+                const mid_depth = @max(y16 - mid16, 0);
+                const mid_span = @max(shore16 - mid16, 16);
+                const slope_shade: i32 = std.math.clamp(@divTrunc(mid_slope16 * 5, 4), -28, 28);
+                const mid_luma: i32 = std.math.clamp(72 + @divTrunc(mid_depth * 34, mid_span) + slope_shade, 0, 255);
+
+                // 4. Calm reflective lake foreground with soft solar shimmer column
+                const dy_w = @max(y16 - shore16, 0);
+                const w_span = @max(@as(i32, @intCast(h)) * 16 - shore16, 16);
+                var lake_luma: i32 = 166 - @divTrunc(dy_w * 78, w_span);
+                const sun_dx: i32 = @intCast(@abs(xi - 96));
+                const refl_w = 10 + @divTrunc(dy_w, 32);
+                if (sun_dx < refl_w) {
+                    const num = refl_w - sun_dx;
+                    const shimmer = @divTrunc(num * num * 48, @max(refl_w * refl_w, 1));
+                    lake_luma += shimmer;
+                }
+                if (dy_w < 64) {
+                    lake_luma -= @divTrunc((64 - dy_w) * 32, 64);
+                }
+                lake_luma = std.math.clamp(lake_luma, 0, 255);
+
+                // Sub-pixel anti-aliased layer compositing (24 sub-pixel = 1.5 src px smooth AA edge)
+                var luma: i32 = sky_luma;
+                luma = blendLayer(luma, far_luma, y16 - far16, 24);
+                luma = blendLayer(luma, mid_luma, y16 - mid16, 24);
+                luma = blendLayer(luma, lake_luma, y16 - shore16, 20);
+
+                // Sunlit minimalist lakeside architectural pavilion (lower-left golden third, AF target)
+                if (xi >= 36 and xi <= 78 and yi >= 66 and yi <= 86) {
+                    if (yi <= 68) {
+                        // Cantilevered dark architectural roof slab
+                        luma = 30;
+                    } else if (xi < 60) {
+                        // Bright sunlit concrete facade
+                        luma = 224 - @divTrunc(yi - 68, 2);
+                    } else {
+                        // Shaded concrete return wall
+                        luma = 106 - @divTrunc(yi - 68, 2);
+                    }
+                    if (xi == 36 or xi == 78 or xi == 60 or yi == 86) luma = 36;
+                    // Wide horizontal modernist gallery windows (high-contrast AF target)
+                    if (yi >= 73 and yi <= 80) {
+                        if ((xi >= 41 and xi <= 55) or (xi >= 64 and xi <= 74)) luma = 28;
+                    }
+                } else if (xi >= 36 and xi <= 78 and yi > 86 and yi <= 102) {
+                    // Soft inverted reflection of pavilion on calm water
+                    const refl_tone: i32 = if (xi < 60) 174 else 92;
+                    const fade = yi - 86;
+                    luma = @divTrunc(refl_tone * (16 - fade) + luma * fade, 16);
+                }
+
+                self.preview_luma[y * w + x] = @intCast(std.math.clamp(luma, 0, 255));
             }
         }
         self.has_preview = true;
+    }
+
+    fn blendLayer(below: i32, above: i32, delta16: i32, feather16: i32) i32 {
+        if (delta16 <= -feather16) return below;
+        if (delta16 >= feather16) return above;
+        const alpha: i32 = delta16 + feather16;
+        const span: i32 = feather16 * 2;
+        return @divTrunc(below * (span - alpha) + above * alpha, span);
+    }
+
+    fn ridgeFar16(x: i32) i32 {
+        const p1 = smoothPeak16(x, 30, 52, 240);
+        const p2 = smoothPeak16(x, 96, 62, 336);
+        const p3 = smoothPeak16(x, 150, 48, 208);
+        return std.math.clamp(58 * 16 - @max(@max(p1, p2), p3), 30 * 16, 60 * 16);
+    }
+
+    fn ridgeMid16(x: i32) i32 {
+        const p1 = smoothPeak16(x, 14, 48, 224);
+        const p2 = smoothPeak16(x, 76, 60, 272);
+        const p3 = smoothPeak16(x, 136, 56, 256);
+        return std.math.clamp(73 * 16 - @max(@max(p1, p2), p3), 48 * 16, 75 * 16);
+    }
+
+    fn smoothPeak16(x: i32, center: i32, half_width: i32, height16: i32) i32 {
+        const d: i32 = @intCast(@abs(x - center));
+        if (d >= half_width or half_width <= 0) return 0;
+        const num: i64 = @as(i64, half_width) * half_width - @as(i64, d) * d;
+        const den: i64 = @as(i64, half_width) * half_width;
+        const q: i64 = @divTrunc(num * 256, den);
+        return @intCast(@divTrunc(@as(i64, height16) * q * q, 65536));
     }
 
     /// Always cuts flash and powers down IMX708/DW9807 rails safely when backgrounded.
@@ -239,6 +327,14 @@ pub const CameraApp = struct {
             },
             .cycle_preview_mode => {
                 self.sensor_ctrl.preview_mode = self.sensor_ctrl.preview_mode.next();
+                self.dirty_refresh = .fast_du;
+            },
+            .set_mono_filter => |flt| {
+                self.sensor_ctrl.mono_filter = flt;
+                self.dirty_refresh = .fast_du;
+            },
+            .cycle_mono_filter => {
+                self.sensor_ctrl.mono_filter = self.sensor_ctrl.mono_filter.next();
                 self.dirty_refresh = .fast_du;
             },
             .set_resolution => |res| {

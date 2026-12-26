@@ -135,6 +135,51 @@ pub const FlashMode = enum(u8) {
     }
 };
 
+pub const MonoFilter = enum(u8) {
+    standard,
+    high_contrast,
+    yellow,
+    red,
+
+    pub fn label(self: MonoFilter) []const u8 {
+        return switch (self) {
+            .standard => "STD",
+            .high_contrast => "HI-CON",
+            .yellow => "YELLOW",
+            .red => "RED",
+        };
+    }
+
+    pub fn next(self: MonoFilter) MonoFilter {
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
+    }
+
+    /// Maps an 8-bit grayscale sensor sample through a continuous monotonic
+    /// monochrome optical/tonal filter curve and EV bias (zero spatial seams, zero float).
+    pub fn mapLuma(self: MonoFilter, raw_luma: u8, ev_thirds: i8, is_sky_band: bool) u8 {
+        _ = is_sky_band;
+        const clamped_ev: i32 = std.math.clamp(@as(i32, ev_thirds), ev_min_thirds, ev_max_thirds);
+        const base: i32 = std.math.clamp(@as(i32, raw_luma) + clamped_ev * 10, 0, 255);
+        const v: i32 = switch (self) {
+            .standard => 128 + @divTrunc((base - 128) * 108, 100),
+            .high_contrast => 128 + @divTrunc((base - 128) * 148, 100),
+            .yellow => blk: {
+                // Smooth Leica #8 Yellow: gently deepens upper midtones, brightens highlights
+                const sq: i32 = @divTrunc(base * base, 255);
+                break :blk @divTrunc(base * 7 + sq * 3, 10) + 6;
+            },
+            .red => blk: {
+                // Smooth Leica #25 Red (Ansel Adams dramatic monochrome):
+                // darkens mid-high sky smoothly while keeping specular sun pure white
+                const sq: i32 = @divTrunc(base * base, 255);
+                const cu: i32 = @divTrunc(sq * base, 255);
+                break :blk @divTrunc(base * 2 + sq * 5 + cu * 3, 10);
+            },
+        };
+        return @intCast(std.math.clamp(v, 0, 255));
+    }
+};
+
 pub const ThermalStatus = enum(u8) {
     normal,
     warm,
@@ -255,6 +300,7 @@ pub const SensorController = struct {
     rails: RailState = .{},
     preview_mode: PreviewMode = .du_4hz_dither,
     resolution: CaptureResolution = .hd_2304x1296,
+    mono_filter: MonoFilter = .standard,
     af_state: AfState = .idle,
     af_roi: AfRoi = .{},
     vcm_dac_code: u10 = 512,
@@ -366,6 +412,18 @@ pub const SensorController = struct {
             else => 7,
         };
         return std.fmt.bufPrint(out, "{c}{d}.{d} EV", .{ sign, whole, frac }) catch out[0..0];
+    }
+
+    pub fn shutterLabel(self: *const SensorController) []const u8 {
+        return switch (std.math.clamp(self.ev_thirds, ev_min_thirds, ev_max_thirds)) {
+            -6, -5 => "1/1000s",
+            -4, -3 => "1/500s",
+            -2, -1 => "1/320s",
+            0 => "1/250s",
+            1, 2 => "1/160s",
+            3, 4 => "1/125s",
+            else => "1/60s",
+        };
     }
 
     pub fn beginCapture(self: *SensorController) bool {

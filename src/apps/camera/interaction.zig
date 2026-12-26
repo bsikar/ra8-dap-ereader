@@ -32,6 +32,9 @@ pub const HitResult = enum(u8) {
     modal_cancel,
     modal_confirm_delete,
     pinch_zoom,
+    filter_select,
+    gallery_back,
+    gallery_delete_btn,
 };
 
 /// Digital pinch-zoom preview state (1.0x .. 4.0x in permille units).
@@ -128,11 +131,33 @@ pub const TouchController = struct {
             return .none;
         }
 
-        // Viewfinder framing box: (24, 88, vw - 48, vh - 244)
-        const vf_x: u16 = 24;
-        const vf_y: u16 = 88;
-        const vf_w: u16 = vw -| 48;
-        const vf_h: u16 = vh -| 244;
+        // Monochrome filter pill strip (vh >= 340, y in [vh - 204, vh - 136))
+        if (vh >= 340) {
+            const filter_y: u16 = vh -| 204;
+            if (input.y >= filter_y and input.y < bar_y) {
+                const gap: u16 = 16;
+                const pill_w: u16 = @min(@as(u16, 180), (vw -| 72) / 4);
+                if (pill_w >= 24) {
+                    const total_w: u16 = pill_w * 4 + gap * 3;
+                    const start_x: u16 = (vw -| total_w) / 2;
+                    const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red };
+                    for (filters, 0..) |flt, idx| {
+                        const px: u16 = start_x +| @as(u16, @intCast(idx)) *| (pill_w +| gap);
+                        if (input.x >= px and input.x < px +| pill_w) {
+                            app.handleAction(.{ .set_mono_filter = flt });
+                            return .filter_select;
+                        }
+                    }
+                }
+                return .none;
+            }
+        }
+
+        // Full-bleed viewfinder framing box: (0, 72, vw, vf_h)
+        const vf_x: u16 = 0;
+        const vf_y: u16 = 72;
+        const vf_w: u16 = vw;
+        const vf_h: u16 = if (vh >= 340) (vh -| 204) -| vf_y else vh -| 208;
         if (vf_w > 0 and vf_h > 0 and
             input.x >= vf_x and input.x < vf_x +| vf_w and
             input.y >= vf_y and input.y < vf_y +| vf_h)
@@ -175,6 +200,18 @@ pub const TouchController = struct {
             return .gallery_swipe;
         }
         if (input.kind == .tap) {
+            // Top bar actions: left Back to viewfinder, right Delete selected photo
+            if (input.y < 68) {
+                if (input.x < 220) {
+                    app.handleAction(.open_viewfinder);
+                    return .gallery_back;
+                }
+                if (input.x >= vw -| 220 and app.gal.count > 0) {
+                    app.handleAction(.gallery_request_delete);
+                    return .gallery_delete_btn;
+                }
+                return .none;
+            }
             const ph: u16 = vh -| 380;
             const strip_y: u16 = 92 +| ph +| 68;
             if (input.y >= strip_y and input.y < strip_y +| 96 and input.x >= 32) {
@@ -281,6 +318,20 @@ test "camera interaction maps tap-to-focus ROI, deck shutter/flash/gallery, pinc
     }));
     try std.testing.expectEqual(@as(usize, 1), cam.gal.count);
 
+    // Filter pill strip tap selects monochrome filters cleanly.
+    try std.testing.expectEqual(HitResult.filter_select, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = 400,
+        .y = 1235,
+    }));
+    try std.testing.expectEqual(cam_sensor.MonoFilter.high_contrast, cam.sensor_ctrl.mono_filter);
+    try std.testing.expectEqual(HitResult.filter_select, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = 800,
+        .y = 1235,
+    }));
+    try std.testing.expectEqual(cam_sensor.MonoFilter.red, cam.sensor_ctrl.mono_filter);
+
     try std.testing.expectEqual(HitResult.deck_gallery, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
         .kind = .tap,
         .x = 100,
@@ -288,7 +339,13 @@ test "camera interaction maps tap-to-focus ROI, deck shutter/flash/gallery, pinc
     }));
     try std.testing.expectEqual(cam_app.Screen.gallery, cam.screen);
 
-    cam.handleAction(.gallery_request_delete);
+    // Gallery top-right DELETE button opens delete modal; top-left BACK returns to viewfinder.
+    try std.testing.expectEqual(HitResult.gallery_delete_btn, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = 960,
+        .y = 32,
+    }));
+    try std.testing.expect(cam.gal.delete_confirm_pending);
     // Delete button at right side of centered 620x220 modal.
     try std.testing.expectEqual(HitResult.modal_confirm_delete, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
         .kind = .tap,
@@ -296,6 +353,13 @@ test "camera interaction maps tap-to-focus ROI, deck shutter/flash/gallery, pinc
         .y = 740,
     }));
     try std.testing.expectEqual(@as(usize, 0), cam.gal.count);
+
+    try std.testing.expectEqual(HitResult.gallery_back, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = 80,
+        .y = 32,
+    }));
+    try std.testing.expectEqual(cam_app.Screen.viewfinder, cam.screen);
 }
 
 test "camera interaction fault injection: zero zoom_permille, tiny frames, maxInt(u16) touch, and extreme EV AE bounds" {

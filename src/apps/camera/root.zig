@@ -26,6 +26,7 @@ pub const PreviewMode = sensor.PreviewMode;
 pub const CaptureResolution = sensor.CaptureResolution;
 pub const AfState = sensor.AfState;
 pub const FlashMode = sensor.FlashMode;
+pub const MonoFilter = sensor.MonoFilter;
 pub const ThermalStatus = sensor.ThermalStatus;
 pub const SensorController = sensor.SensorController;
 pub const PhotoEntry = gallery.PhotoEntry;

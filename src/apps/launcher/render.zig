@@ -138,7 +138,7 @@ fn drawCoreAppCard(
         }
     }
 
-    if (inner.w > med_sz + 72) {
+    if (inner.w > med_sz + 32) {
         const right_top = top_row.top.splitLeft(med_sz +| 10).rest;
         const chev_sz: u16 = if (compact) 12 else 16;
         const chev_s = right_top.splitRight(chev_sz +| 4);
@@ -151,16 +151,6 @@ fn drawCoreAppCard(
             if (sel) th.ink else th.muted,
             card_bg,
         );
-        if (!compact and chev_s.rest.w > 48) {
-            const kicker = switch (entry.icon) {
-                .reader => "LIBRARY",
-                .music => "HI-RES DAP",
-                .camera => "OPTICS",
-                .settings => "SYSTEM",
-                else => "SANDBOX",
-            };
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), chev_s.rest, kicker, .right, th.muted, card_bg);
-        }
     }
 
     // Proportional heading + live hardware/state subtitle
@@ -226,10 +216,6 @@ fn drawCurrentlyReadingHero(
     const th = ctx.theme;
     ui_gfx.drawRule(ctx.surf, lo.mid_header.x, lo.mid_rule_y, lo.mid_header.w, th.border, false);
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, "CURRENTLY READING", .left, th.muted, th.bg);
-    if (!lo.mid_header_right.isEmpty()) {
-        const spec = if (th.profile.is_epaper) "300 PPI E-PAPER" else "HI-DPI OLED";
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_right, spec, .right, th.muted, th.bg);
-    }
 
     if (lo.hero_card.isEmpty()) return;
     const card_bg = if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
@@ -237,7 +223,7 @@ fn drawCurrentlyReadingHero(
 
     const book_title = if (latest_book) |b| b.label() else "Alice's Adventures in Wonderland";
     const book_sub = if (latest_book) |b|
-        (if (b.subtitle().len > 0) b.subtitle() else "EPUB Library \xC2\xB7 Continue Reading")
+        (if (b.subtitle().len > 0) b.subtitle() else "Continue Reading")
     else
         "Lewis Carroll \xC2\xB7 Ch. I: Down the Rabbit-Hole";
     const progress_pct: u8 = if (latest_book) |b| (parsePercent(b.subtitle()) orelse 34) else 34;
@@ -247,7 +233,6 @@ fn drawCurrentlyReadingHero(
     }
 
     if (lo.hero_body.isEmpty()) return;
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.hero_kicker, "EPUB \xC2\xB7 IN PROGRESS", .left, th.muted, card_bg);
 
     const title_font = if (lo.compact) ctx.font(.body) else ctx.font(.heading);
     const sub_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
@@ -277,14 +262,10 @@ fn drawCurrentlyReadingHero(
         ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), lo.hero_progress_pct, ptxt, .left, th.ink, card_bg);
     }
 
-    // Action pills: solid Resume CTA + subtle format badge
+    // Action pill: clean Resume CTA
     const pill_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
     if (!lo.hero_resume_pill.isEmpty()) {
-        drawThemedPill(ctx, lo.hero_resume_pill, pill_font, "Resume Reading", true, card_bg);
-    }
-    if (!lo.hero_badge_pill.isEmpty()) {
-        const mode_lbl = if (th.profile.is_epaper) "GC16 Crisp" else "OLED Vivid";
-        drawThemedPill(ctx, lo.hero_badge_pill, pill_font, mode_lbl, false, card_bg);
+        drawThemedPill(ctx, lo.hero_resume_pill, pill_font, "Resume", true, card_bg);
     }
 }
 
@@ -341,24 +322,13 @@ fn drawSculptedBookCover(ctx: RenderCtx, cov: Rect, title: []const u8) void {
     const title_box = Rect.init(ix, rule_top_y +| 12, iw, face.h -| (rule_top_y -| face.y) -| 56);
     _ = ui_gfx.drawTextWrapped(ctx.surf, cover_font, title_box, title, .center, th.ink, th.surface_alt, 2);
 
-    // Minimalist medallion motif + footer caption
+    // Minimalist medallion motif + subtle footer rule
     if (face.h >= 150) {
         const mx: i32 = @as(i32, ix) + @as(i32, iw / 2);
-        const my: i32 = @as(i32, face.bottom()) - (if (face.w >= 110) @as(i32, 52) else 26);
+        const my: i32 = @as(i32, face.bottom()) - 34;
         ui_gfx.strokeCircleAA(ctx.surf, mx, my, 10, 1, th.muted, th.surface_alt);
         ui_gfx.fillCircleAA(ctx.surf, mx, my, 3, th.ink, th.surface_alt);
-        if (face.w >= 110) {
-            ui_gfx.drawRule(ctx.surf, ix, face.bottom() -| 34, iw, th.border, false);
-            ui_gfx.drawTextAligned(
-                ctx.surf,
-                ctx.font(.caption),
-                Rect.init(ix, face.bottom() -| 26, iw, 20),
-                "CLASSIC",
-                .center,
-                th.muted,
-                th.surface_alt,
-            );
-        }
+        ui_gfx.drawRule(ctx.surf, ix, face.bottom() -| 16, iw, th.border, false);
     }
 }
 
@@ -370,12 +340,9 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_left, "RECENT ACTIVITY", .left, th.ink, th.bg);
 
     const items = app.recent_feed.slice();
-    if (!lo.recent_header_right.isEmpty()) {
+    if (!lo.recent_header_right.isEmpty() and items.len > 0) {
         var rbuf: [24]u8 = undefined;
-        const rtxt = if (items.len > 0)
-            (std.fmt.bufPrint(&rbuf, "{d} RECENT", .{items.len}) catch "RECENT")
-        else
-            "HISTORY";
+        const rtxt = std.fmt.bufPrint(&rbuf, "{d} RECENT", .{items.len}) catch "RECENT";
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_right, rtxt, .right, th.muted, th.bg);
     }
 
@@ -426,8 +393,7 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
         const er = lo.recent_empty;
         ui_gfx.fillRoundedRect(ctx.surf, er, th.radius_card, th.surface);
         ui_gfx.strokeRoundedRect(ctx.surf, er, th.radius_card, 1, th.border);
-        const msg = if (lo.compact) "No recent activity yet" else "Open a book, track, or camera capture to populate history";
-        ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), er.insetXY(16, 6), msg, .center, th.muted, th.surface);
+        ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), er.insetXY(16, 6), "No recent activity", .center, th.muted, th.surface);
     }
 }
 
@@ -475,9 +441,9 @@ fn drawNowPlayingMiniBar(
             (if (a.subtitle().len > 0)
                 (std.fmt.bufPrint(&sbuf, "{s} \xC2\xB7 {s}", .{ a.subtitle(), route_lbl }) catch route_lbl)
             else
-                (std.fmt.bufPrint(&sbuf, "ES9039Q2M \xC2\xB7 {s}", .{route_lbl}) catch route_lbl))
+                route_lbl)
         else
-            (std.fmt.bufPrint(&sbuf, "Desktop +/-12V \xC2\xB7 {s}", .{route_lbl}) catch route_lbl);
+            (std.fmt.bufPrint(&sbuf, "High Gain \xC2\xB7 {s}", .{route_lbl}) catch route_lbl);
 
         const ts = cur.splitTop(cur.h * 55 / 100);
         ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), ts.top, track_title, .left, th.ink, th.surface);
@@ -501,10 +467,7 @@ fn drawNowPlayingMiniBar(
             cur = cs.rest;
         }
         var sbuf: [64]u8 = undefined;
-        const sub = if (compact)
-            (std.fmt.bufPrint(&sbuf, "ES9039Q2M \xC2\xB7 {s}", .{route_lbl}) catch "Audio Ready")
-        else
-            (std.fmt.bufPrint(&sbuf, "Audio Ready \xC2\xB7 ES9039Q2M \xC2\xB7 {s}", .{route_lbl}) catch "Audio Ready");
+        const sub = std.fmt.bufPrint(&sbuf, "Ready \xC2\xB7 {s}", .{route_lbl}) catch "Ready";
         ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), cur, sub, .left, th.ink_soft, th.surface);
     }
 }
@@ -541,18 +504,12 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
         ui_gfx.fillRoundedRect(ctx.surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
     }
 
-    // Header title + dismiss hint
+    // Header title
     const hdr_bg = th.surface;
     ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.body) else ctx.font(.heading), lo.shade_title, "Quick Controls", .left, th.ink, hdr_bg);
-    if (!lo.shade_dismiss_hint.isEmpty() and panel.w > 340) {
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_dismiss_hint, "SWIPE UP TO CLOSE", .right, th.muted, hdr_bg);
-    }
 
     // Frontlight section eyebrow
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_eyebrow_left, "FRONTLIGHT", .left, th.muted, th.bg);
-    if (!lo.shade_eyebrow_right.isEmpty()) {
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_eyebrow_right, "DUAL-TONE LED", .right, th.muted, th.bg);
-    }
 
     // Smooth Warm & Cool Frontlight Sliders
     drawShadeSliderRow(ctx, lo.shade_warm_icon, lo.shade_warm_label, lo.shade_warm_slider, lo.shade_warm_pct, lo.compact, .sun, "Warm", app.shade.frontlight_warm_pct);
@@ -576,28 +533,28 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
     }{
         .{
             .title = "Wi-Fi",
-            .sub = if (app.shade.wifi_enabled) "CONNECTED" else "OFF",
+            .sub = if (app.shade.wifi_enabled) "ON" else "OFF",
             .icon = .wifi,
             .active = app.shade.wifi_enabled,
             .is_wifi = true,
         },
         .{
             .title = "Bluetooth",
-            .sub = if (app.shade.bt_enabled) "ACTIVE" else "OFF",
+            .sub = if (app.shade.bt_enabled) "ON" else "OFF",
             .icon = .bluetooth,
             .active = app.shade.bt_enabled,
             .is_wifi = false,
         },
         .{
             .title = app.shade.audio_route.label(),
-            .sub = if (app.shade.desktop_amp_active) "+/-12V AMP" else "AUDIO OUT",
+            .sub = if (app.shade.desktop_amp_active) "HIGH GAIN" else "OUTPUT",
             .icon = route_icon,
             .active = app.shade.desktop_amp_active,
             .is_wifi = false,
         },
         .{
             .title = app.shade.refresh_mode.label(),
-            .sub = "E-INK MODE",
+            .sub = "REFRESH",
             .icon = .display,
             .active = false,
             .is_wifi = false,
@@ -720,32 +677,19 @@ fn formatCoreSubtitle(
     latest_photo: ?*const recent.RecentItem,
     buf: *[64]u8,
 ) []const u8 {
+    _ = app;
     return switch (icon) {
         .reader => if (latest_book) |b|
-            (std.fmt.bufPrint(buf, "Continue: {s}", .{b.label()}) catch "4 EPUBs \xC2\xB7 300 PPI Reflow")
+            (std.fmt.bufPrint(buf, "Continue: {s}", .{b.label()}) catch "Library & Books")
         else
-            "4 EPUBs \xC2\xB7 300 PPI Reflow",
-        .music => blk: {
-            const r = app.shade.audio_route.label();
-            break :blk if (app.shade.desktop_amp_active)
-                (std.fmt.bufPrint(buf, "ES9039Q2M \xC2\xB7 {s} HV", .{r}) catch "ES9039Q2M Hi-Res")
-            else
-                (std.fmt.bufPrint(buf, "ES9039Q2M \xC2\xB7 {s}", .{r}) catch "ES9039Q2M Hi-Res");
-        },
+            "Library & Books",
+        .music => "Hi-Res Audio",
         .camera => if (latest_photo) |p|
-            (std.fmt.bufPrint(buf, "Last: {s}", .{p.label()}) catch "IMX708 \xC2\xB7 Monochrom Live")
+            (std.fmt.bufPrint(buf, "Last: {s}", .{p.label()}) catch "Monochrome Camera")
         else
-            "IMX708 \xC2\xB7 Monochrom Live",
-        .settings => std.fmt.bufPrint(
-            buf,
-            "{s} \xC2\xB7 Light {d}%/{d}%",
-            .{
-                app.shade.refresh_mode.label(),
-                @min(app.shade.frontlight_warm_pct, 100),
-                @min(app.shade.frontlight_cool_pct, 100),
-            },
-        ) catch "Display, 2S Power & OTA",
-        else => "MPU Sandbox Module",
+            "Monochrome Camera",
+        .settings => "Display & System",
+        else => "App Module",
     };
 }
 

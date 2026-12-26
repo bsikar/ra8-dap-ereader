@@ -5,7 +5,7 @@
 //! export/import round-trip aligned with `packages/fw_library`. Freestanding Zig.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 
 pub const MAX_BOOKMARKS: usize = 64;
 pub const MAX_HIGHLIGHTS: usize = 128;
@@ -554,13 +554,13 @@ fn ensureRoom(buf: []const u8, pos: usize, needed: usize) AnnotationError!void {
 }
 
 fn copyTruncU8(dst: []u8, src: []const u8) u8 {
-    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }
 
 fn copyTruncU16(dst: []u8, src: []const u8) u16 {
-    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

@@ -10,6 +10,7 @@ pub const annotations = @import("annotations.zig");
 pub const translate_overlay = @import("translate_overlay.zig");
 pub const sync = @import("sync.zig");
 pub const controller = @import("controller.zig");
+pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
 pub const epub_opf = @import("epub_opf.zig");
 pub const epub_adapter = @import("epub_adapter.zig");
@@ -73,6 +74,7 @@ test {
     _ = translate_overlay;
     _ = sync;
     _ = controller;
+    _ = layout;
     _ = render;
     _ = epub_opf;
     _ = epub_adapter;

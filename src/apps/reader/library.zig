@@ -6,7 +6,7 @@
 //! aligned with `packages/fw_library`. Pure freestanding zero-heap Zig.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 
 pub const MAX_BOOKS: usize = 128;
 pub const MAX_COLLECTIONS: usize = 32;
@@ -507,7 +507,7 @@ fn comesBefore(shelf: *const LibraryShelf, a_idx: usize, b_idx: usize) bool {
 }
 
 fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

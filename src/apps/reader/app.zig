@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const os = @import("fw_os");
+const ui_gfx = @import("ui_gfx");
 const controller_mod = @import("controller.zig");
 const reader_mod = @import("reader.zig");
 const render_mod = @import("render.zig");
@@ -377,10 +378,16 @@ pub const ReaderApp = struct {
         if (hint == .none) return .none;
 
         self.frame_count +|= 1;
-        self.last_render_stats = render_mod.renderScreen(&self.ctrl, canvas, self.theme);
+        var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+        const rctx = ui_gfx.RenderCtx{
+            .surf = &surf,
+            .theme = render_mod.themeForMode(self.theme),
+        };
+        self.last_render_stats = render_mod.renderScreenCtx(&self.ctrl, rctx);
         if (self.dict_popup.visible) {
-            _ = self.dict_popup.render(canvas, self.theme == .dark);
+            _ = self.dict_popup.renderCtx(rctx);
         }
+        surf.commitToFwOsCanvas(canvas);
 
         const mode = mapRefreshHint(hint);
         canvas.requestRefresh(canvas.bounds(), mode);

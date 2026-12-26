@@ -5,7 +5,7 @@
 //! on-demand `<itemref idref="..."/>` manifest resolution.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const adapter = @import("epub_adapter.zig");
 
 pub const MAX_MANIFEST_ITEMS: usize = 64;
@@ -492,9 +492,9 @@ fn copyDecoded(dst: []u8, src: []const u8) u8 {
         out_i += 1;
         i += 1;
     }
-    return @intCast(canvas4.utf8SafeLen(dst[0..out_i]));
+    return @intCast(ui_gfx.utf8SafeLen(dst[0..out_i]));
 }
 
 fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
-    return canvas4.copyUtf8Trunc(dst, src);
+    return ui_gfx.copyUtf8Trunc(dst, src);
 }

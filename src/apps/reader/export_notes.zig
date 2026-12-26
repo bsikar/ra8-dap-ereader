@@ -6,7 +6,7 @@
 //! fidelity, and adversarial truncated-input safety. Freestanding Zig.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const ann_mod = @import("annotations.zig");
 
 pub const AnnotationManager = ann_mod.AnnotationManager;
@@ -190,7 +190,7 @@ pub fn importMarkdown(md: []const u8, book_id: u32, mgr: *AnnotationManager) Exp
                 if (std.mem.startsWith(u8, line, "> ")) {
                     const q = line[2..];
                     const n = @min(q.len, pending_quote.len);
-                    const safe = canvas4.utf8SafeLen(q[0..n]);
+                    const safe = ui_gfx.utf8SafeLen(q[0..n]);
                     @memcpy(pending_quote[0..safe], q[0..safe]);
                     pending_quote_len = safe;
                     pending_hl_id = null;
@@ -356,7 +356,7 @@ fn unescapeJsonString(raw: []const u8, out: []u8) ExportError![]const u8 {
         }
         i += 1;
     }
-    return out[0..canvas4.utf8SafeLen(out[0..out_i])];
+    return out[0..ui_gfx.utf8SafeLen(out[0..out_i])];
 }
 
 fn extractJsonArray(json: []const u8, comptime key: []const u8) ExportError!?[]const u8 {

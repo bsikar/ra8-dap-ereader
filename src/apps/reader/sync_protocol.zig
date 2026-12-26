@@ -6,7 +6,7 @@
 //! strict bounds checks, UTF-8 safe truncation, and SHA-256 verification hook.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const sync_mod = @import("sync.zig");
 const epub_mod = @import("epub_adapter.zig");
 
@@ -648,7 +648,7 @@ fn copyJsonUnescapedUtf8(dst: []u8, src: []const u8) ProtocolError!u8 {
         }
         i += 1;
     }
-    return @intCast(canvas4.utf8SafeLen(dst[0..out_i]));
+    return @intCast(ui_gfx.utf8SafeLen(dst[0..out_i]));
 }
 
 fn isXmlTagDelim(c: u8) bool {
@@ -732,12 +732,12 @@ fn copyUnescapedUtf8(dst: []u8, src: []const u8) u8 {
         out_i += 1;
         i += 1;
     }
-    return @intCast(canvas4.utf8SafeLen(dst[0..out_i]));
+    return @intCast(ui_gfx.utf8SafeLen(dst[0..out_i]));
 }
 
 fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
     const n = @min(dst.len, src.len);
-    const safe = canvas4.utf8SafeLen(src[0..n]);
+    const safe = ui_gfx.utf8SafeLen(src[0..n]);
     @memcpy(dst[0..safe], src[0..safe]);
     return @intCast(safe);
 }

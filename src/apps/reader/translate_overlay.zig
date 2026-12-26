@@ -7,7 +7,7 @@
 //! unavailable, thermal-throttled, or missing language packs.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 
 pub const MAX_BUBBLES: usize = 32;
 pub const MAX_SOURCE_TEXT_LEN: usize = 128;
@@ -400,10 +400,10 @@ pub const TranslateOverlay = struct {
             .confidence_pct = @min(confidence_pct, 100),
             .vertical_source = vertical_source,
         };
-        const sn = canvas4.utf8SafeLen(src[0..@min(src.len, MAX_SOURCE_TEXT_LEN)]);
+        const sn = ui_gfx.utf8SafeLen(src[0..@min(src.len, MAX_SOURCE_TEXT_LEN)]);
         @memcpy(b.source_buf[0..sn], src[0..sn]);
         b.source_len = @intCast(sn);
-        const dn = canvas4.utf8SafeLen(dst[0..@min(dst.len, MAX_TRANSLATED_TEXT_LEN)]);
+        const dn = ui_gfx.utf8SafeLen(dst[0..@min(dst.len, MAX_TRANSLATED_TEXT_LEN)]);
         @memcpy(b.translated_buf[0..dn], dst[0..dn]);
         b.translated_len = @intCast(dn);
         return b;
@@ -414,7 +414,7 @@ pub const TranslateOverlay = struct {
     }
 
     fn setStatusMsg(self: *TranslateOverlay, msg: []const u8) void {
-        const n = canvas4.utf8SafeLen(msg[0..@min(msg.len, MAX_STATUS_MSG_LEN)]);
+        const n = ui_gfx.utf8SafeLen(msg[0..@min(msg.len, MAX_STATUS_MSG_LEN)]);
         @memcpy(self.status_msg_buf[0..n], msg[0..n]);
         self.status_msg_len = @intCast(n);
     }

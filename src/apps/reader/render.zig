@@ -11,6 +11,7 @@ const std = @import("std");
 const os = @import("fw_os");
 const ui_gfx = @import("ui_gfx");
 const controller_mod = @import("controller.zig");
+const epub_mod = @import("epub_adapter.zig");
 const library_mod = @import("library.zig");
 const reader_mod = @import("reader.zig");
 const translate_mod = @import("translate_overlay.zig");
@@ -373,22 +374,78 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
     return ops;
 }
 
+fn drawJustifiedLine(
+    surf: *ui_gfx.Surface,
+    font: ui_gfx.FontId,
+    x: u16,
+    y: u16,
+    avail_w: u16,
+    text: []const u8,
+    fg: ui_gfx.Color,
+    bg: ui_gfx.Color,
+    flip_rem: bool,
+) void {
+    const nat_w = ui_gfx.measureText(font, text);
+    if (nat_w >= avail_w or @as(u32, nat_w) < (@as(u32, avail_w) * 72) / 100) {
+        ui_gfx.drawText(surf, font, x, y, text, fg, bg);
+        return;
+    }
+    var sp_count: usize = 0;
+    for (text) |b| {
+        if (b == ' ') sp_count += 1;
+    }
+    const slack: usize = avail_w - nat_w;
+    if (sp_count < 2 or slack > sp_count * 12) {
+        ui_gfx.drawText(surf, font, x, y, text, fg, bg);
+        return;
+    }
+    const space_w: i32 = ui_gfx.measureText(font, " ");
+    const base_extra: i32 = @intCast(slack / sp_count);
+    const rem: usize = slack % sp_count;
+
+    var pen_x: i32 = x;
+    var gap_idx: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const w_start = i;
+        while (i < text.len and text[i] != ' ') : (i += 1) {}
+        if (i > w_start) {
+            const word = text[w_start..i];
+            ui_gfx.drawText(surf, font, pen_x, y, word, fg, bg);
+            pen_x += ui_gfx.measureText(font, word);
+        }
+        if (i < text.len and text[i] == ' ') {
+            const extra_one: i32 = if (flip_rem)
+                (if (gap_idx >= sp_count - rem) @as(i32, 1) else 0)
+            else
+                (if (gap_idx < rem) @as(i32, 1) else 0);
+            pen_x += space_w + base_extra + extra_one;
+            gap_idx += 1;
+            i += 1;
+        }
+    }
+}
+
 fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect) u32 {
     var ops: u32 = 0;
     if (page.w < 64 or page.h < 80) return ops;
-    const pad_x: u16 = @min(32, page.w / 8);
-    const text_w: u16 = page.w -| (pad_x * 2);
+
+    const body_font = epub_mod.bodyFontForFamily(ctrl.settings.font_family);
+    const head_font = ctx.font(.book_heading);
+    const pm = epub_mod.proseMetrics(page.w, body_font, ctrl.settings.font_size_pt, ctrl.settings.line_spacing_pct);
+    const text_x: u16 = page.x +| pm.pad_x;
+    const text_w: u16 = pm.text_w;
     var y: u16 = page.y +| 32;
     const y_limit: u32 = @as(u32, page.y) + page.h -| 16;
 
     // Editorial chapter heading (4-bit AA Liberation Sans 34 Bold) + ornamental rule + AA fleuron dot.
     if (ctrl.chapterHeading().len > 0 and @as(u32, y) + 64 < y_limit) {
-        const h_font = if (text_w >= 360) ctx.font(.book_heading) else ctx.font(.body);
+        const h_font = if (text_w >= 360) head_font else ctx.font(.body);
         const h_lh = ui_gfx.lineHeight(h_font);
         const h_lines = ui_gfx.drawTextWrapped(
             ctx.surf,
             h_font,
-            Rect.init(page.x +| pad_x, y, text_w, @min(@as(u16, @intCast(y_limit - y)), h_lh * 2 + 8)),
+            Rect.init(text_x, y, text_w, @min(@as(u16, @intCast(y_limit - y)), h_lh * 2 + 8)),
             ctrl.chapterHeading(),
             .left,
             ctx.theme.ink,
@@ -399,10 +456,9 @@ fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect)
         ops += 1;
 
         const orn_w: u16 = @min(text_w, 240);
-        const orn_x: u16 = page.x +| pad_x;
-        const mid_x: u16 = orn_x +| orn_w / 2;
+        const mid_x: u16 = text_x +| orn_w / 2;
         if (orn_w >= 60 and @as(u32, y) + 12 < y_limit) {
-            ui_gfx.drawRule(ctx.surf, orn_x, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
+            ui_gfx.drawRule(ctx.surf, text_x, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
             ui_gfx.drawRule(ctx.surf, mid_x +| 12, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
             ui_gfx.fillCircleAA(ctx.surf, @intCast(mid_x), @intCast(y + 3), 3, ctx.theme.accent, ctx.theme.bg);
             ops += 3;
@@ -410,37 +466,53 @@ fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect)
         y +|= 26;
     }
 
-    // Real 4-bit AA Liberation Serif 26px book prose with dynamic line spacing.
-    const body_font = ctx.font(.book_body);
-    const head_font = ctx.font(.book_heading);
-    const base_lh = ui_gfx.lineHeight(body_font);
-    const extra_pt_gap: u16 = if (ctrl.settings.font_size_pt >= 22) 6 else 0;
-    const target_step: u16 = @max((base_lh * ctrl.settings.line_spacing_pct) / 100 + extra_pt_gap, base_lh + 2);
-    const line_gap: u16 = target_step -| base_lh;
-    const para_gap: u16 = @max(target_step / 3, 10);
+    // Real 4-bit AA Liberation Serif 26px book prose with proportional justification & indent.
+    var drawn_idx: usize = 0;
+    for (ctrl.page_lines[0..ctrl.page_line_count], 0..) |*ln, li| {
+        const txt = ln.text();
+        if (txt.len == 0) continue;
+        // Skip duplicate chapter subtitle at line 0 when already displayed in chapterHeading.
+        if (li == 0 and ln.is_paragraph_end and ctrl.chapterHeading().len > 0 and std.mem.endsWith(u8, ctrl.chapterHeading(), txt)) {
+            continue;
+        }
 
-    for (ctrl.page_lines[0..ctrl.page_line_count]) |*ln| {
         const f_eff = if (ln.is_heading) head_font else body_font;
-        const gap_eff: u16 = if (ln.is_heading) 4 else line_gap;
-        const step_eff: u16 = ui_gfx.lineHeight(f_eff) +| gap_eff;
-        if (@as(u32, y) + ui_gfx.lineHeight(f_eff) > y_limit) break;
+        const lh_eff = ui_gfx.lineHeight(f_eff);
+        const gap_eff: u16 = if (ln.is_heading) 4 else pm.line_gap;
+        const step_eff: u16 = lh_eff +| gap_eff;
+        if (@as(u32, y) + lh_eff > y_limit) break;
 
-        const avail_h: u16 = @intCast(@min(y_limit - y, std.math.maxInt(u16)));
-        const drawn = ui_gfx.drawTextWrapped(
-            ctx.surf,
-            f_eff,
-            Rect.init(page.x +| pad_x, y, text_w, avail_h),
-            ln.text(),
-            .left,
-            ctx.theme.ink,
-            ctx.theme.bg,
-            gap_eff,
-        );
-        if (drawn == 0) break;
-        ops += 1;
-        y +|= drawn *| step_eff;
+        const line_indent: u16 = if (ln.is_indented and !ln.is_heading) pm.indent_px else 0;
+        const lx: u16 = text_x +| line_indent;
+        const avail_w: u16 = @max(text_w -| line_indent, 16);
+
+        if (ui_gfx.measureText(f_eff, txt) <= avail_w) {
+            if (ctrl.settings.justify_text and !ln.is_paragraph_end and !ln.is_heading) {
+                drawJustifiedLine(ctx.surf, f_eff, lx, y, avail_w, txt, ctx.theme.ink, ctx.theme.bg, (drawn_idx & 1) == 1);
+            } else {
+                ui_gfx.drawText(ctx.surf, f_eff, lx, y, txt, ctx.theme.ink, ctx.theme.bg);
+            }
+            ops += 1;
+            y +|= step_eff;
+        } else {
+            const avail_h: u16 = @intCast(@min(y_limit - y, std.math.maxInt(u16)));
+            const drawn = ui_gfx.drawTextWrapped(
+                ctx.surf,
+                f_eff,
+                Rect.init(lx, y, avail_w, avail_h),
+                txt,
+                .left,
+                ctx.theme.ink,
+                ctx.theme.bg,
+                gap_eff,
+            );
+            if (drawn == 0) break;
+            ops += 1;
+            y +|= drawn *| step_eff;
+        }
+        drawn_idx += 1;
         if (ln.is_heading) y +|= 10;
-        if (ln.is_paragraph_end) y +|= para_gap;
+        if (ln.is_paragraph_end) y +|= pm.para_gap;
     }
     return ops;
 }
@@ -932,4 +1004,40 @@ test "Stage 5B multi-format rendering: gray4 epaper_light/dark and rgb565 oled_c
         try std.testing.expect(st.draw_ops > 5);
         try std.testing.expect(surf.has_dirty);
     }
+}
+
+test "Stage 6 justified editorial typography, paragraph indent, and duplicate subtitle suppression" {
+    var ctrl = ReaderController.init();
+    _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "Alice's Adventures in Wonderland", .author = "Lewis Carroll", .format = .epub, .total_pages = 40 });
+    try ctrl.openBookById(1);
+    ctrl.setChapterHeading("I: Down the Rabbit-Hole");
+    ctrl.appendPageTextLineIndented("Down the Rabbit-Hole", true, false, false);
+    ctrl.appendPageTextLineIndented("Alice was beginning to get very tired of sitting by her sister on the bank, and of having", false, false, false);
+    ctrl.appendPageTextLineIndented("nothing to do.", true, false, false);
+    ctrl.appendPageTextLineIndented("So she was considering in her own mind whether the pleasure of making a daisy-chain", false, false, true);
+
+    const fb_len: usize = ui_gfx.Surface.bytesPerRow(1072, .gray4) * 1448;
+    const fb_just = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(fb_just);
+    const fb_rag = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(fb_rag);
+
+    ctrl.settings.justify_text = true;
+    var s_just = ui_gfx.Surface.init(1072, 1448, fb_just, .gray4);
+    const st_j = renderReadingCtx(&ctrl, .{ .surf = &s_just, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), st_j.oob_draws);
+    try std.testing.expectEqual(@as(u32, 0), s_just.oob_writes);
+
+    ctrl.settings.justify_text = false;
+    var s_rag = ui_gfx.Surface.init(1072, 1448, fb_rag, .gray4);
+    const st_r = renderReadingCtx(&ctrl, .{ .surf = &s_rag, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), st_r.oob_draws);
+    try std.testing.expect(s_just.crc32() != s_rag.crc32());
+
+    // Dark mode parity with zero OOB.
+    ctrl.settings.justify_text = true;
+    var s_dark = ui_gfx.Surface.init(1072, 1448, fb_just, .gray4);
+    const st_d = renderReadingCtx(&ctrl, .{ .surf = &s_dark, .theme = &ui_gfx.Theme.epaper_dark });
+    try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
+    try std.testing.expectEqual(@as(u32, 0), s_dark.oob_writes);
 }

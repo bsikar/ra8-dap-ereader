@@ -36,13 +36,14 @@ pub const UserConflictChoice = sync_mod.UserConflictChoice;
 
 pub const MAX_SAVED_POSITIONS: usize = library_mod.MAX_BOOKS;
 pub const MAX_PAGE_TEXT_LINES: usize = 42;
-pub const MAX_PAGE_LINE_BYTES: usize = 96;
+pub const MAX_PAGE_LINE_BYTES: usize = 128;
 
 pub const PageTextLine = struct {
     buf: [MAX_PAGE_LINE_BYTES]u8 = @splat(0),
     len: u8 = 0,
     is_paragraph_end: bool = false,
     is_heading: bool = false,
+    is_indented: bool = false,
 
     pub fn text(self: *const PageTextLine) []const u8 {
         return self.buf[0..self.len];
@@ -120,12 +121,23 @@ pub const ReaderController = struct {
     }
 
     pub fn appendPageTextLine(self: *ReaderController, line: []const u8, is_paragraph_end: bool, is_heading: bool) void {
+        self.appendPageTextLineIndented(line, is_paragraph_end, is_heading, false);
+    }
+
+    pub fn appendPageTextLineIndented(
+        self: *ReaderController,
+        line: []const u8,
+        is_paragraph_end: bool,
+        is_heading: bool,
+        is_indented: bool,
+    ) void {
         if (self.page_line_count >= MAX_PAGE_TEXT_LINES) return;
         var slot = PageTextLine{
             .is_paragraph_end = is_paragraph_end,
             .is_heading = is_heading,
+            .is_indented = is_indented,
         };
-        const n = @min(line.len, MAX_PAGE_LINE_BYTES);
+        const n = ui_gfx.utf8SafeLen(line[0..@min(line.len, MAX_PAGE_LINE_BYTES)]);
         @memcpy(slot.buf[0..n], line[0..n]);
         slot.len = @intCast(n);
         self.page_lines[self.page_line_count] = slot;

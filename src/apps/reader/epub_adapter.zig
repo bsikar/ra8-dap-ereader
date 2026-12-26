@@ -52,21 +52,96 @@ const isSelfClosingTag = opf_mod.isSelfClosingTag;
 const isTagDelimiter = opf_mod.isTagDelimiter;
 const isAsciiSpace = opf_mod.isAsciiSpace;
 
+pub const ProseMetrics = struct {
+    pad_x: u16,
+    text_w: u16,
+    indent_px: u16,
+    line_height: u16,
+    line_step: u16,
+    line_gap: u16,
+    para_gap: u16,
+};
+
+pub fn bodyFontForFamily(family: settings_mod.FontFamily) ui_gfx.FontId {
+    return switch (family) {
+        .sans_serif, .monospace => .sans_24,
+        .serif, .dyslexic, .cjk_mincho => .serif_26,
+    };
+}
+
+pub fn proseMetrics(
+    page_w: u16,
+    font: ui_gfx.FontId,
+    font_size_pt: u8,
+    line_spacing_pct: u16,
+) ProseMetrics {
+    const pad_x: u16 = if (page_w >= 640) 32 else @min(20, page_w / 10);
+    const text_w: u16 = @max(page_w -| (pad_x * 2), 16);
+    const indent_px: u16 = if (text_w >= 480) 36 else if (text_w >= 240) 20 else 0;
+    const base_lh: u16 = @max(ui_gfx.lineHeight(font), 12);
+    const extra_pt_gap: u16 = if (font_size_pt >= 22) 6 else 0;
+    const pct: u32 = std.math.clamp(
+        line_spacing_pct,
+        settings_mod.MIN_LINE_SPACING_PCT,
+        settings_mod.MAX_LINE_SPACING_PCT,
+    );
+    const raw_step: u16 = @intCast((@as(u32, base_lh) * pct) / 100);
+    const line_step: u16 = @max(raw_step +| extra_pt_gap, base_lh +| 4);
+    const line_gap: u16 = line_step -| base_lh;
+    const para_gap: u16 = @max(line_step / 3, 12);
+    return .{
+        .pad_x = pad_x,
+        .text_w = text_w,
+        .indent_px = indent_px,
+        .line_height = base_lh,
+        .line_step = line_step,
+        .line_gap = line_gap,
+        .para_gap = para_gap,
+    };
+}
+
 pub const ReflowConfig = struct {
     viewport_w: u16 = settings_mod.DISPLAY_WIDTH_PX,
     viewport_h: u16 = settings_mod.DISPLAY_HEIGHT_PX,
     margins: settings_mod.Margins = .{},
     font_size_pt: u8 = settings_mod.DEFAULT_FONT_SIZE_PT,
     line_spacing_pct: u16 = settings_mod.DEFAULT_LINE_SPACING_PCT,
+    font: ?ui_gfx.FontId = null,
+    max_line_bytes: u8 = MAX_LINE_BYTES,
+    first_line_indent_px: u16 = 0,
+    heading_reserve_px: u16 = 0,
+    initial_indent: bool = false,
+    initial_after_heading: bool = true,
 
     pub fn fromSettings(s: ReaderSettings, viewport_w: u16, viewport_h: u16) ReflowConfig {
+        const vw = @max(viewport_w, 64);
+        const vh = @max(viewport_h, 64);
+        const m = s.margins.clamped();
+        const fid = bodyFontForFamily(s.font_family);
+        const pt = std.math.clamp(s.font_size_pt, settings_mod.MIN_FONT_SIZE_PT, settings_mod.MAX_FONT_SIZE_PT);
+        const lsp = std.math.clamp(s.line_spacing_pct, settings_mod.MIN_LINE_SPACING_PCT, settings_mod.MAX_LINE_SPACING_PCT);
+        const pm = proseMetrics(m.contentWidth(vw), fid, pt, lsp);
         return .{
-            .viewport_w = @max(viewport_w, 64),
-            .viewport_h = @max(viewport_h, 64),
-            .margins = s.margins.clamped(),
-            .font_size_pt = std.math.clamp(s.font_size_pt, settings_mod.MIN_FONT_SIZE_PT, settings_mod.MAX_FONT_SIZE_PT),
-            .line_spacing_pct = std.math.clamp(s.line_spacing_pct, settings_mod.MIN_LINE_SPACING_PCT, settings_mod.MAX_LINE_SPACING_PCT),
+            .viewport_w = vw,
+            .viewport_h = vh,
+            .margins = m,
+            .font_size_pt = pt,
+            .line_spacing_pct = lsp,
+            .font = fid,
+            .max_line_bytes = MAX_LINE_BYTES,
+            .first_line_indent_px = pm.indent_px,
+            .heading_reserve_px = 80,
+            .initial_indent = false,
+            .initial_after_heading = true,
         };
+    }
+
+    pub fn contentTextWidth(self: ReflowConfig) u16 {
+        const cw = self.margins.contentWidth(self.viewport_w);
+        if (self.font) |fid| {
+            return proseMetrics(cw, fid, self.font_size_pt, self.line_spacing_pct).text_w;
+        }
+        return cw;
     }
 
     pub fn charsPerLine(self: ReflowConfig) usize {
@@ -78,6 +153,16 @@ pub const ReflowConfig = struct {
 
     pub fn linesPerPage(self: ReflowConfig) usize {
         const ch: u32 = self.margins.contentHeight(self.viewport_h);
+        if (self.font) |fid| {
+            const pm = proseMetrics(
+                self.margins.contentWidth(self.viewport_w),
+                fid,
+                self.font_size_pt,
+                self.line_spacing_pct,
+            );
+            const usable_h: u32 = ch -| 48;
+            return @max(@as(usize, @intCast(usable_h / @max(@as(u32, pm.line_step), 14))), 1);
+        }
         const line_px: u32 = @max((@as(u32, self.font_size_pt) * 2 * @as(u32, self.line_spacing_pct)) / 100, 14);
         return @max(@as(usize, @intCast(ch / line_px)), 1);
     }
@@ -92,6 +177,11 @@ pub const ReflowLine = struct {
     split_root_byte: u32 = 0,
     split_line_offset: u16 = 0,
     is_paragraph_end: bool = false,
+    is_indented: bool = false,
+    is_heading: bool = false,
+    split_root_indented: bool = false,
+    after_heading_before: bool = false,
+    split_root_after_heading: bool = false,
 
     pub fn text(self: *const ReflowLine) []const u8 {
         return self.buf[0..self.len];
@@ -105,6 +195,8 @@ pub const PageSpan = struct {
     stream_start_byte: u32 = 0,
     stream_end_byte: u32 = 0,
     skip_lines: u16 = 0,
+    indent_first_line: bool = false,
+    after_heading: bool = false,
 };
 
 pub const ChapterLocation = struct {
@@ -186,16 +278,260 @@ pub fn decodeEntity(body: []const u8, out: []u8) usize {
     return 0;
 }
 
+const WrapState = struct {
+    line: ReflowLine = .{},
+    line_px: u16 = 0,
+    word_buf: [MAX_LINE_BYTES]u8 = @splat(0),
+    word_src_start: [MAX_LINE_BYTES]u32 = @splat(0),
+    word_src_end: [MAX_LINE_BYTES]u32 = @splat(0),
+    word_len: usize = 0,
+    word_start_byte: u32 = 0,
+    emitted: u32 = 0,
+    max_cols: usize,
+    max_bytes: usize,
+    font: ?ui_gfx.FontId,
+    text_w_px: u16,
+    indent_px: u16,
+    space_px: u16,
+    hyphen_px: u16,
+    next_line_indented: bool,
+    after_heading: bool,
+    in_heading: bool = false,
+    para_line_count: u16 = 0,
+    sink: LineSink,
+
+    fn init(cfg: ReflowConfig, sink: LineSink) WrapState {
+        const fid = cfg.font;
+        const tw: u16 = if (fid != null) cfg.contentTextWidth() else 0;
+        const ind: u16 = if (fid != null) @min(cfg.first_line_indent_px, tw / 3) else 0;
+        return .{
+            .max_cols = @min(cfg.charsPerLine(), MAX_LINE_BYTES),
+            .max_bytes = @min(@max(@as(usize, cfg.max_line_bytes), 12), MAX_LINE_BYTES),
+            .font = fid,
+            .text_w_px = tw,
+            .indent_px = ind,
+            .space_px = if (fid) |f| @max(ui_gfx.measureText(f, " "), 1) else 0,
+            .hyphen_px = if (fid) |f| @max(ui_gfx.measureText(f, "-"), 1) else 0,
+            .next_line_indented = (fid != null and ind > 0 and cfg.initial_indent),
+            .after_heading = cfg.initial_after_heading,
+            .sink = sink,
+        };
+    }
+
+    fn beginLine(
+        self: *WrapState,
+        start_byte: u32,
+        split_root_byte: u32,
+        split_line_offset: u16,
+        split_root_indented: bool,
+        split_root_after_heading: bool,
+    ) void {
+        self.line.start_byte = start_byte;
+        self.line.split_root_byte = split_root_byte;
+        self.line.split_line_offset = split_line_offset;
+        self.line.is_indented = (self.font != null and self.next_line_indented and !self.in_heading);
+        self.line.is_heading = self.in_heading;
+        self.line.after_heading_before = self.after_heading;
+        self.line.split_root_indented = if (split_line_offset > 0) split_root_indented else self.line.is_indented;
+        self.line.split_root_after_heading = if (split_line_offset > 0) split_root_after_heading else self.after_heading;
+        self.line_px = 0;
+    }
+
+    fn emitMidLine(self: *WrapState) void {
+        self.sink.emit(&self.line);
+        self.emitted += 1;
+        self.para_line_count +|= 1;
+        self.line = .{};
+        self.line_px = 0;
+        self.next_line_indented = false;
+    }
+
+    fn emitBlockEnd(self: *WrapState, end_byte: u32) void {
+        if (self.line.len == 0) return;
+        const short_block = (self.para_line_count == 0 and self.line.len <= 48);
+        const was_heading_or_title = self.in_heading or (self.after_heading and short_block);
+        self.line.is_paragraph_end = true;
+        self.line.end_byte = end_byte;
+        self.line.word_end_byte = @max(self.line.word_end_byte, end_byte);
+        self.sink.emit(&self.line);
+        self.emitted += 1;
+        self.line = .{};
+        self.line_px = 0;
+        self.para_line_count = 0;
+        self.after_heading = was_heading_or_title;
+        self.next_line_indented = (self.font != null and self.indent_px > 0 and !was_heading_or_title);
+    }
+
+    fn appendWordBytes(self: *WrapState, bytes: []const u8, src_start: u32, src_end: u32) void {
+        if (bytes.len > MAX_LINE_BYTES -| self.word_len) {
+            self.flushWord(src_start);
+            self.word_start_byte = src_start;
+        }
+        const n = @min(bytes.len, MAX_LINE_BYTES -| self.word_len);
+        for (0..n) |k| {
+            self.word_buf[self.word_len + k] = bytes[k];
+            self.word_src_start[self.word_len + k] = src_start;
+            self.word_src_end[self.word_len + k] = src_end;
+        }
+        self.word_len += n;
+    }
+
+    fn flushWord(self: *WrapState, word_end_byte: u32) void {
+        if (self.word_len == 0) return;
+        const orig_len = self.word_len;
+        var rem_buf: [MAX_LINE_BYTES]u8 = @splat(0);
+        var rem_s: [MAX_LINE_BYTES]u32 = @splat(0);
+        var rem_e: [MAX_LINE_BYTES]u32 = @splat(0);
+        @memcpy(rem_buf[0..orig_len], self.word_buf[0..orig_len]);
+        @memcpy(rem_s[0..orig_len], self.word_src_start[0..orig_len]);
+        @memcpy(rem_e[0..orig_len], self.word_src_end[0..orig_len]);
+        var rem: []const u8 = rem_buf[0..orig_len];
+        var rem_start_slice: []const u32 = rem_s[0..orig_len];
+        var rem_end_slice: []const u32 = rem_e[0..orig_len];
+        self.word_len = 0;
+
+        var cur_word_start: u32 = self.word_start_byte;
+        var split_root_byte: u32 = 0;
+        var split_line_offset: u16 = 0;
+        var split_root_indented: bool = false;
+        var split_root_after_heading: bool = false;
+
+        var clean_buf: [MAX_LINE_BYTES]u8 = @splat(0);
+        var clean_s: [MAX_LINE_BYTES]u32 = @splat(0);
+        var clean_e: [MAX_LINE_BYTES]u32 = @splat(0);
+
+        while (rem.len > 0) {
+            const clean_len = stripSoftHyphensWithOffsets(
+                rem,
+                rem_start_slice,
+                rem_end_slice,
+                &clean_buf,
+                &clean_s,
+                &clean_e,
+            );
+            if (clean_len == 0) break;
+
+            const sep: usize = if (self.line.len > 0) 1 else 0;
+            const limit_bytes: usize = if (self.font != null) self.max_bytes else self.max_cols;
+            const avail_bytes: usize = limit_bytes -| (self.line.len + sep);
+
+            const line_will_indent = if (self.line.len > 0)
+                self.line.is_indented
+            else
+                (self.font != null and self.next_line_indented and !self.in_heading);
+            const eff_max_px: u16 = if (self.font != null)
+                @max(self.text_w_px -| (if (line_will_indent) self.indent_px else 0), 16)
+            else
+                0;
+            const sep_px: u16 = if (self.line.len > 0) self.space_px else 0;
+            const avail_px: u16 = if (self.font != null) eff_max_px -| (self.line_px +| sep_px) else 0;
+            const word_px: u16 = if (self.font) |fid| ui_gfx.measureText(fid, clean_buf[0..clean_len]) else 0;
+
+            const fits = if (self.font != null)
+                (clean_len <= avail_bytes and word_px <= avail_px)
+            else
+                (clean_len <= avail_bytes);
+
+            if (fits) {
+                if (self.line.len == 0) {
+                    self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading);
+                } else {
+                    self.line.buf[self.line.len] = ' ';
+                    self.line.len += 1;
+                    self.line_px +|= self.space_px;
+                }
+                @memcpy(self.line.buf[self.line.len .. self.line.len + clean_len], clean_buf[0..clean_len]);
+                self.line.len += @intCast(clean_len);
+                self.line_px +|= word_px;
+                self.line.end_byte = word_end_byte;
+                self.line.word_end_byte = word_end_byte;
+                break;
+            }
+
+            if (avail_bytes >= 2) {
+                const brk_opt: ?HyphenBreak = if (self.font) |fid|
+                    findHyphenBreakPx(rem, avail_bytes, avail_px, fid, self.hyphen_px)
+                else
+                    findHyphenBreak(rem, avail_bytes);
+                if (brk_opt) |brk| {
+                    if (split_line_offset == 0) {
+                        split_root_byte = if (self.line.len > 0) self.line.start_byte else cur_word_start;
+                        split_root_indented = if (self.line.len > 0) self.line.is_indented else line_will_indent;
+                        split_root_after_heading = if (self.line.len > 0) self.line.after_heading_before else self.after_heading;
+                    }
+                    var part_buf: [MAX_LINE_BYTES]u8 = @splat(0);
+                    var plen = stripSoftHyphens(rem[0..brk.prefix_end], &part_buf);
+                    if (brk.append_hyphen and plen < part_buf.len) {
+                        part_buf[plen] = '-';
+                        plen += 1;
+                    }
+                    if (self.line.len == 0) {
+                        self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading);
+                    } else {
+                        self.line.buf[self.line.len] = ' ';
+                        self.line.len += 1;
+                    }
+                    const copy_n = @min(plen, limit_bytes -| self.line.len);
+                    @memcpy(self.line.buf[self.line.len .. self.line.len + copy_n], part_buf[0..copy_n]);
+                    self.line.len += @intCast(copy_n);
+                    const next_start_byte: u32 = if (brk.next_start < rem_start_slice.len) rem_start_slice[brk.next_start] else word_end_byte;
+                    self.line.end_byte = if (brk.append_hyphen) next_start_byte else rem_end_slice[brk.prefix_end - 1];
+                    self.line.word_end_byte = word_end_byte;
+                    self.emitMidLine();
+                    split_line_offset += 1;
+                    rem = rem[brk.next_start..];
+                    rem_start_slice = rem_start_slice[brk.next_start..];
+                    rem_end_slice = rem_end_slice[brk.next_start..];
+                    cur_word_start = next_start_byte;
+                    continue;
+                }
+            }
+
+            if (self.line.len > 0) {
+                self.emitMidLine();
+                continue;
+            }
+
+            var cut: usize = if (self.font) |fid|
+                fitPrefixPx(clean_buf[0..clean_len], limit_bytes, eff_max_px, fid)
+            else
+                ui_gfx.utf8SafeLen(clean_buf[0..@min(clean_len, limit_bytes)]);
+            if (cut == 0) {
+                const seq = std.unicode.utf8ByteSequenceLength(clean_buf[0]) catch 1;
+                cut = @min(seq, clean_len);
+            }
+            if (split_line_offset == 0) {
+                split_root_byte = cur_word_start;
+                split_root_indented = line_will_indent;
+                split_root_after_heading = self.after_heading;
+            }
+            self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading);
+            @memcpy(self.line.buf[0..cut], clean_buf[0..cut]);
+            self.line.len = @intCast(cut);
+            self.line_px = if (self.font) |fid| ui_gfx.measureText(fid, clean_buf[0..cut]) else 0;
+            self.line.end_byte = if (cut < clean_len) clean_e[cut - 1] else word_end_byte;
+            self.line.word_end_byte = word_end_byte;
+            if (cut < clean_len) {
+                self.emitMidLine();
+                split_line_offset += 1;
+                const tail_len = clean_len - cut;
+                @memcpy(rem_buf[0..tail_len], clean_buf[cut..clean_len]);
+                @memcpy(rem_s[0..tail_len], clean_s[cut..clean_len]);
+                @memcpy(rem_e[0..tail_len], clean_e[cut..clean_len]);
+                rem = rem_buf[0..tail_len];
+                rem_start_slice = rem_s[0..tail_len];
+                rem_end_slice = rem_e[0..tail_len];
+                cur_word_start = rem_s[0];
+            } else {
+                break;
+            }
+        }
+    }
+};
+
 /// Streams XHTML into word-wrapped lines without allocating or buffering full chapters.
 pub fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u32 {
-    const max_cols = @min(cfg.charsPerLine(), MAX_LINE_BYTES);
-    var line = ReflowLine{};
-    var word_buf: [MAX_LINE_BYTES]u8 = @splat(0);
-    var word_src_start: [MAX_LINE_BYTES]u32 = @splat(0);
-    var word_src_end: [MAX_LINE_BYTES]u32 = @splat(0);
-    var word_len: usize = 0;
-    var word_start_byte: u32 = 0;
-    var emitted: u32 = 0;
+    var ws = WrapState.init(cfg, sink);
     var skip_depth: usize = 0;
 
     var i: usize = 0;
@@ -219,15 +555,15 @@ pub fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u
                 if (skip_depth < MAX_XML_NESTING_DEPTH) skip_depth += 1;
             } else if (isSkippedContainerClose(tag)) {
                 if (skip_depth > 0) skip_depth -= 1;
-            } else if (skip_depth == 0 and isBlockBreakTag(tag)) {
-                flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
-                if (line.len > 0) {
-                    line.is_paragraph_end = true;
-                    line.end_byte = tag_end;
-                    line.word_end_byte = @max(line.word_end_byte, tag_end);
-                    sink.emit(&line);
-                    emitted += 1;
-                    line = .{};
+            } else if (skip_depth == 0) {
+                if (isHeadingOpenTag(tag) and !isSelfClosingTag(tag)) {
+                    ws.flushWord(@intCast(i));
+                    ws.emitBlockEnd(tag_end);
+                    ws.in_heading = true;
+                } else if (isBlockBreakTag(tag)) {
+                    ws.flushWord(@intCast(i));
+                    ws.emitBlockEnd(tag_end);
+                    if (isHeadingCloseTag(tag)) ws.in_heading = false;
                 }
             }
             i = tag_end;
@@ -238,23 +574,23 @@ pub fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u
             continue;
         }
         if (isAsciiSpace(b)) {
-            flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
+            ws.flushWord(@intCast(i));
             i += 1;
             continue;
         }
         if (b == 0xE3 and xhtml.len - i > 2 and xhtml[i + 1] == 0x80 and xhtml[i + 2] == 0x80) {
-            flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(i), max_cols, sink, &emitted);
+            ws.flushWord(@intCast(i));
             i += 3;
             continue;
         }
-        if (word_len == 0) word_start_byte = @intCast(i);
+        if (ws.word_len == 0) ws.word_start_byte = @intCast(i);
 
         if (b == '&') {
             if (std.mem.indexOfScalar(u8, xhtml[i .. i + @min(@as(usize, 12), xhtml.len - i)], ';')) |semi_rel| {
                 var dec_buf: [8]u8 = undefined;
                 const dlen = decodeEntity(xhtml[i + 1 .. i + semi_rel], &dec_buf);
                 if (dlen > 0) {
-                    appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, dec_buf[0..dlen], @intCast(i), @intCast(i + semi_rel + 1), max_cols, sink, &emitted);
+                    ws.appendWordBytes(dec_buf[0..dlen], @intCast(i), @intCast(i + semi_rel + 1));
                     i += semi_rel + 1;
                     continue;
                 }
@@ -263,45 +599,62 @@ pub fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u
 
         const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
         if (seq_len == 1) {
-            appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, xhtml[i .. i + 1], @intCast(i), @intCast(i + 1), max_cols, sink, &emitted);
+            ws.appendWordBytes(xhtml[i .. i + 1], @intCast(i), @intCast(i + 1));
             i += 1;
         } else if (seq_len > 1 and seq_len <= xhtml.len - i and (std.unicode.utf8Decode(xhtml[i .. i + seq_len]) catch null) != null) {
-            appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, xhtml[i .. i + seq_len], @intCast(i), @intCast(i + seq_len), max_cols, sink, &emitted);
+            ws.appendWordBytes(xhtml[i .. i + seq_len], @intCast(i), @intCast(i + seq_len));
             i += seq_len;
         } else {
-            appendWordBytes(&line, &word_buf, &word_src_start, &word_src_end, &word_len, &word_start_byte, "?", @intCast(i), @intCast(i + 1), max_cols, sink, &emitted);
+            ws.appendWordBytes("?", @intCast(i), @intCast(i + 1));
             i += 1;
         }
     }
 
-    flushWord(&line, &word_buf, &word_src_start, &word_src_end, &word_len, word_start_byte, @intCast(xhtml.len), max_cols, sink, &emitted);
-    if (line.len > 0) {
-        line.is_paragraph_end = true;
-        line.end_byte = @intCast(xhtml.len);
-        line.word_end_byte = @max(line.word_end_byte, line.end_byte);
-        sink.emit(&line);
-        emitted += 1;
-    }
-    return emitted;
+    ws.flushWord(@intCast(xhtml.len));
+    ws.emitBlockEnd(@intCast(xhtml.len));
+    return ws.emitted;
 }
 
 /// Builds a compact chapter-local page index (`PageSpan` table) by streaming XHTML once.
 pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig) ChapterPageIndex {
     const State = struct {
         index: ChapterPageIndex,
+        proportional: bool,
         lines_per_page: usize,
+        base_usable_h: u32,
+        heading_reserve_px: u32,
+        body_lh: u32,
+        head_lh: u32,
+        line_step: u32,
+        para_gap: u32,
         lines_in_cur_page: usize = 0,
+        cur_page_y: u32 = 0,
 
         fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.index.total_lines += 1;
             const s_end = @max(line.end_byte, line.word_end_byte);
+
+            if (self.proportional and self.lines_in_cur_page > 0) {
+                const page_h: u32 = if (self.index.page_count == 1)
+                    @max(self.base_usable_h -| self.heading_reserve_px, self.body_lh)
+                else
+                    self.base_usable_h;
+                const req_h: u32 = if (line.is_heading) self.head_lh else self.body_lh;
+                if (self.cur_page_y + req_h > page_h or self.lines_in_cur_page >= 40) {
+                    self.lines_in_cur_page = 0;
+                    self.cur_page_y = 0;
+                }
+            }
+
             if (self.lines_in_cur_page == 0) {
                 if (self.index.page_count >= MAX_CHAPTER_PAGES) {
                     self.index.truncated = true;
                     return;
                 }
                 const s_start = if (line.split_line_offset > 0) line.split_root_byte else line.start_byte;
+                const s_indent = if (line.split_line_offset > 0) line.split_root_indented else line.is_indented;
+                const s_after_h = if (line.split_line_offset > 0) line.split_root_after_heading else line.after_heading_before;
                 self.index.pages[self.index.page_count] = .{
                     .start_byte = line.start_byte,
                     .end_byte = line.end_byte,
@@ -309,9 +662,12 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
                     .stream_start_byte = s_start,
                     .stream_end_byte = s_end,
                     .skip_lines = line.split_line_offset,
+                    .indent_first_line = s_indent,
+                    .after_heading = s_after_h,
                 };
                 self.index.page_count += 1;
                 self.lines_in_cur_page = 1;
+                self.cur_page_y = 0;
             } else {
                 const slot = &self.index.pages[self.index.page_count - 1];
                 slot.end_byte = line.end_byte;
@@ -319,15 +675,47 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
                 slot.line_count +|= 1;
                 self.lines_in_cur_page += 1;
             }
-            if (self.lines_in_cur_page >= self.lines_per_page) {
+
+            if (self.proportional) {
+                const is_page0_title = (self.index.page_count == 1 and
+                    self.lines_in_cur_page <= 2 and
+                    line.is_paragraph_end and
+                    (line.is_heading or (line.after_heading_before and line.len <= 48)));
+                if (!is_page0_title) {
+                    const step: u32 = if (line.is_heading) (self.head_lh + 14) else self.line_step;
+                    self.cur_page_y += step;
+                    if (line.is_paragraph_end) self.cur_page_y += self.para_gap;
+                }
+            } else if (self.lines_in_cur_page >= self.lines_per_page) {
                 self.lines_in_cur_page = 0;
             }
         }
     };
 
+    const ch: u32 = cfg.margins.contentHeight(cfg.viewport_h);
+    const pm = if (cfg.font) |fid|
+        proseMetrics(cfg.margins.contentWidth(cfg.viewport_w), fid, cfg.font_size_pt, cfg.line_spacing_pct)
+    else
+        ProseMetrics{
+            .pad_x = 0,
+            .text_w = 0,
+            .indent_px = 0,
+            .line_height = 14,
+            .line_step = 18,
+            .line_gap = 4,
+            .para_gap = 8,
+        };
+
     var st = State{
         .index = .{ .spine_index = spine_index },
+        .proportional = cfg.font != null,
         .lines_per_page = cfg.linesPerPage(),
+        .base_usable_h = @max(ch -| 48, pm.line_height),
+        .heading_reserve_px = cfg.heading_reserve_px,
+        .body_lh = pm.line_height,
+        .head_lh = ui_gfx.lineHeight(.sans_34_bold),
+        .line_step = pm.line_step,
+        .para_gap = pm.para_gap,
     };
     _ = streamReflowXhtml(xhtml, cfg, .{ .ctx = &st, .emit_fn = State.onLine });
     return st.index;
@@ -380,35 +768,11 @@ pub fn extractPageLines(
         .skip_rem = span.skip_lines,
         .base_offset = @intCast(s_start),
     };
-    _ = streamReflowXhtml(xhtml[s_start..s_end], cfg, .{ .ctx = &col, .emit_fn = Collector.onLine });
+    var page_cfg = cfg;
+    page_cfg.initial_indent = span.indent_first_line;
+    page_cfg.initial_after_heading = span.after_heading;
+    _ = streamReflowXhtml(xhtml[s_start..s_end], page_cfg, .{ .ctx = &col, .emit_fn = Collector.onLine });
     return col.count;
-}
-
-fn appendWordBytes(
-    line: *ReflowLine,
-    word_buf: *[MAX_LINE_BYTES]u8,
-    word_src_start: *[MAX_LINE_BYTES]u32,
-    word_src_end: *[MAX_LINE_BYTES]u32,
-    word_len: *usize,
-    word_start_byte: *u32,
-    bytes: []const u8,
-    src_start: u32,
-    src_end: u32,
-    max_cols: usize,
-    sink: LineSink,
-    emitted: *u32,
-) void {
-    if (bytes.len > MAX_LINE_BYTES -| word_len.*) {
-        flushWord(line, word_buf, word_src_start, word_src_end, word_len, word_start_byte.*, src_start, max_cols, sink, emitted);
-        word_start_byte.* = src_start;
-    }
-    const n = @min(bytes.len, MAX_LINE_BYTES -| word_len.*);
-    for (0..n) |k| {
-        word_buf[word_len.* + k] = bytes[k];
-        word_src_start[word_len.* + k] = src_start;
-        word_src_end[word_len.* + k] = src_end;
-    }
-    word_len.* += n;
 }
 
 const HyphenBreak = struct {
@@ -477,135 +841,55 @@ fn findHyphenBreak(word: []const u8, avail: usize) ?HyphenBreak {
     return best;
 }
 
-fn flushWord(
-    line: *ReflowLine,
-    word_buf: *[MAX_LINE_BYTES]u8,
-    word_src_start: *[MAX_LINE_BYTES]u32,
-    word_src_end: *[MAX_LINE_BYTES]u32,
-    word_len: *usize,
-    word_start_byte: u32,
-    word_end_byte: u32,
-    max_cols: usize,
-    sink: LineSink,
-    emitted: *u32,
-) void {
-    if (word_len.* == 0) return;
-    const orig_len = word_len.*;
-    var rem_buf: [MAX_LINE_BYTES]u8 = @splat(0);
-    var rem_s: [MAX_LINE_BYTES]u32 = @splat(0);
-    var rem_e: [MAX_LINE_BYTES]u32 = @splat(0);
-    @memcpy(rem_buf[0..orig_len], word_buf[0..orig_len]);
-    @memcpy(rem_s[0..orig_len], word_src_start[0..orig_len]);
-    @memcpy(rem_e[0..orig_len], word_src_end[0..orig_len]);
-    var rem: []const u8 = rem_buf[0..orig_len];
-    var rem_start_slice: []const u32 = rem_s[0..orig_len];
-    var rem_end_slice: []const u32 = rem_e[0..orig_len];
-    word_len.* = 0;
-
-    var cur_word_start: u32 = word_start_byte;
-    var split_root_byte: u32 = 0;
-    var split_line_offset: u16 = 0;
-
-    var clean_buf: [MAX_LINE_BYTES]u8 = @splat(0);
-    var clean_s: [MAX_LINE_BYTES]u32 = @splat(0);
-    var clean_e: [MAX_LINE_BYTES]u32 = @splat(0);
-    while (rem.len > 0) {
-        const clean_len = stripSoftHyphensWithOffsets(rem, rem_start_slice, rem_end_slice, &clean_buf, &clean_s, &clean_e);
-        if (clean_len == 0) break;
-
-        const sep: usize = if (line.len > 0) 1 else 0;
-        const avail: usize = max_cols -| (line.len + sep);
-
-        if (clean_len <= avail) {
-            if (line.len == 0) {
-                line.start_byte = cur_word_start;
-                line.split_root_byte = split_root_byte;
-                line.split_line_offset = split_line_offset;
-            } else {
-                line.buf[line.len] = ' ';
-                line.len += 1;
+fn findHyphenBreakPx(
+    word: []const u8,
+    avail_bytes: usize,
+    avail_px: u16,
+    font: ui_gfx.FontId,
+    hyphen_px: u16,
+) ?HyphenBreak {
+    var best: ?HyphenBreak = null;
+    var vis_bytes: usize = 0;
+    var vis_px: u32 = 0;
+    var i: usize = 0;
+    while (i < word.len) {
+        if (word[i] == 0xC2 and word.len - i > 1 and word[i + 1] == 0xAD) {
+            if (vis_bytes > 0 and vis_bytes + 1 <= avail_bytes and vis_px + hyphen_px <= avail_px) {
+                best = .{ .prefix_end = i, .next_start = i + 2, .append_hyphen = true };
             }
-            @memcpy(line.buf[line.len .. line.len + clean_len], clean_buf[0..clean_len]);
-            line.len += @intCast(clean_len);
-            line.end_byte = word_end_byte;
-            line.word_end_byte = word_end_byte;
-            break;
-        }
-
-        if (avail >= 2) {
-            if (findHyphenBreak(rem, avail)) |brk| {
-                if (split_line_offset == 0) {
-                    split_root_byte = if (line.len > 0) line.start_byte else cur_word_start;
-                }
-                var part_buf: [MAX_LINE_BYTES]u8 = @splat(0);
-                var plen = stripSoftHyphens(rem[0..brk.prefix_end], &part_buf);
-                if (brk.append_hyphen and plen < part_buf.len) {
-                    part_buf[plen] = '-';
-                    plen += 1;
-                }
-                if (line.len == 0) {
-                    line.start_byte = cur_word_start;
-                    line.split_root_byte = split_root_byte;
-                    line.split_line_offset = split_line_offset;
-                } else {
-                    line.buf[line.len] = ' ';
-                    line.len += 1;
-                }
-                const copy_n = @min(plen, max_cols -| line.len);
-                @memcpy(line.buf[line.len .. line.len + copy_n], part_buf[0..copy_n]);
-                line.len += @intCast(copy_n);
-                const next_start_byte: u32 = if (brk.next_start < rem_start_slice.len) rem_start_slice[brk.next_start] else word_end_byte;
-                line.end_byte = if (brk.append_hyphen) next_start_byte else rem_end_slice[brk.prefix_end - 1];
-                line.word_end_byte = word_end_byte;
-                sink.emit(line);
-                emitted.* += 1;
-                line.* = .{};
-                split_line_offset += 1;
-                rem = rem[brk.next_start..];
-                rem_start_slice = rem_start_slice[brk.next_start..];
-                rem_end_slice = rem_end_slice[brk.next_start..];
-                cur_word_start = next_start_byte;
-                continue;
-            }
-        }
-
-        if (line.len > 0) {
-            sink.emit(line);
-            emitted.* += 1;
-            line.* = .{};
+            i += 2;
             continue;
         }
-
-        var cut = ui_gfx.utf8SafeLen(clean_buf[0..@min(clean_len, max_cols)]);
-        if (cut == 0) {
-            const seq = std.unicode.utf8ByteSequenceLength(clean_buf[0]) catch 1;
-            cut = @min(seq, clean_len);
+        const seq = @min(std.unicode.utf8ByteSequenceLength(word[i]) catch 1, word.len - i);
+        const ch_px: u32 = ui_gfx.measureText(font, word[i .. i + seq]);
+        vis_bytes += seq;
+        vis_px += ch_px;
+        if (vis_bytes > avail_bytes or vis_px > avail_px) break;
+        if (word[i] == '-' and vis_bytes > 1 and word.len - i > 1) {
+            best = .{ .prefix_end = i + 1, .next_start = i + 1, .append_hyphen = false };
         }
-        if (split_line_offset == 0) split_root_byte = cur_word_start;
-        line.start_byte = cur_word_start;
-        line.split_root_byte = split_root_byte;
-        line.split_line_offset = split_line_offset;
-        @memcpy(line.buf[0..cut], clean_buf[0..cut]);
-        line.len = @intCast(cut);
-        line.end_byte = if (cut < clean_len) clean_e[cut - 1] else word_end_byte;
-        line.word_end_byte = word_end_byte;
-        if (cut < clean_len) {
-            sink.emit(line);
-            emitted.* += 1;
-            line.* = .{};
-            split_line_offset += 1;
-            const tail_len = clean_len - cut;
-            @memcpy(rem_buf[0..tail_len], clean_buf[cut..clean_len]);
-            @memcpy(rem_s[0..tail_len], clean_s[cut..clean_len]);
-            @memcpy(rem_e[0..tail_len], clean_e[cut..clean_len]);
-            rem = rem_buf[0..tail_len];
-            rem_start_slice = rem_s[0..tail_len];
-            rem_end_slice = rem_e[0..tail_len];
-            cur_word_start = rem_s[0];
-        } else {
-            break;
-        }
+        i += seq;
     }
+    return best;
+}
+
+fn fitPrefixPx(clean: []const u8, max_bytes: usize, max_px: u16, font: ui_gfx.FontId) usize {
+    const byte_cap = @min(clean.len, max_bytes);
+    var cut: usize = 0;
+    var px: u32 = 0;
+    while (cut < byte_cap) {
+        const seq = @min(std.unicode.utf8ByteSequenceLength(clean[cut]) catch 1, clean.len - cut);
+        if (cut + seq > byte_cap) break;
+        const ch_px: u32 = ui_gfx.measureText(font, clean[cut .. cut + seq]);
+        if (cut > 0 and px + ch_px > max_px) break;
+        px += ch_px;
+        cut += seq;
+    }
+    if (cut == 0 and clean.len > 0) {
+        const seq = std.unicode.utf8ByteSequenceLength(clean[0]) catch 1;
+        return @min(seq, clean.len);
+    }
+    return cut;
 }
 
 fn isSkippedContainerOpen(tag: []const u8) bool {
@@ -614,6 +898,14 @@ fn isSkippedContainerOpen(tag: []const u8) bool {
 
 fn isSkippedContainerClose(tag: []const u8) bool {
     return startsWithTag(tag, "</head") or startsWithTag(tag, "</style") or startsWithTag(tag, "</script");
+}
+
+fn isHeadingOpenTag(tag: []const u8) bool {
+    return startsWithTag(tag, "<h1") or startsWithTag(tag, "<h2") or startsWithTag(tag, "<h3");
+}
+
+fn isHeadingCloseTag(tag: []const u8) bool {
+    return startsWithTag(tag, "</h1") or startsWithTag(tag, "</h2") or startsWithTag(tag, "</h3");
 }
 
 fn isBlockBreakTag(tag: []const u8) bool {
@@ -907,4 +1199,126 @@ test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries 
         }
     }
     try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz012345", reassembled[0..rlen]);
+}
+
+test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping, and OLED safety" {
+    const zip_mod = @import("zip_reader.zig");
+    const raw = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "content/library/Alice's Adventures in Wonderland - Lewis Carroll.epub",
+        std.testing.allocator,
+        .limited(16 * 1024 * 1024),
+    );
+    defer std.testing.allocator.free(raw);
+
+    const archive = try zip_mod.ZipArchive.parse(raw);
+    const scratch = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(scratch);
+    const ch1 = try archive.readEntryByName(raw, "epub/text/chapter-1.xhtml", scratch);
+
+    const cfg = ReflowConfig.fromSettings(ReaderSettings.defaults(), 1072, 1448);
+    try std.testing.expectEqual(@as(?ui_gfx.FontId, .serif_26), cfg.font);
+    const text_w = cfg.contentTextWidth();
+    try std.testing.expectEqual(@as(u16, 912), text_w);
+
+    const idx = indexChapterPages(ch1, 0, cfg);
+    try std.testing.expect(idx.page_count >= 4);
+
+    var p0: [42]ReflowLine = undefined;
+    const n0 = try extractPageLines(ch1, &idx, 0, cfg, &p0);
+    try std.testing.expect(n0 >= 20 and n0 <= 36);
+
+    var fill_sum: u64 = 0;
+    var body_non_last: u64 = 0;
+    var indented_count: usize = 0;
+    for (p0[0..n0]) |*ln| {
+        const eff_w: u16 = text_w -| (if (ln.is_indented) cfg.first_line_indent_px else 0);
+        const wpx = ui_gfx.measureText(.serif_26, ln.text());
+        try std.testing.expect(wpx <= eff_w);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(ln.text()));
+        if (ln.is_indented) indented_count += 1;
+        if (!ln.is_paragraph_end and !ln.is_heading) {
+            fill_sum += (@as(u64, wpx) * 1000) / @as(u64, eff_w);
+            body_non_last += 1;
+        }
+    }
+    try std.testing.expect(body_non_last >= 12);
+    try std.testing.expect(indented_count >= 2);
+    const avg_fill_pm = fill_sum / body_non_last;
+    try std.testing.expect(avg_fill_pm >= 920);
+
+    // Compact 480x800 OLED reflow stays strictly in-bounds with valid UTF-8.
+    const cfg_oled = ReflowConfig.fromSettings(ReaderSettings.defaults(), 480, 800);
+    const idx_oled = indexChapterPages(ch1, 0, cfg_oled);
+    try std.testing.expect(idx_oled.page_count >= 10);
+    var po: [42]ReflowLine = undefined;
+    const no = try extractPageLines(ch1, &idx_oled, 0, cfg_oled, &po);
+    try std.testing.expect(no >= 8);
+    const oled_w = cfg_oled.contentTextWidth();
+    for (po[0..no]) |*ln| {
+        const eff_w: u16 = oled_w -| (if (ln.is_indented) cfg_oled.first_line_indent_px else 0);
+        try std.testing.expect(ui_gfx.measureText(.serif_26, ln.text()) <= eff_w);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(ln.text()));
+    }
+}
+
+test "Audit #6 (Stage 6 proportional serif_26): hyphen, soft-hyphen, and overlong splits never duplicate" {
+    // 1 line per page with serif_26 proportional measurement (~232px column).
+    const cfg = ReflowConfig{
+        .viewport_w = 272,
+        .viewport_h = 100,
+        .margins = .{ .top = 10, .bottom = 10, .left = 10, .right = 10 },
+        .font_size_pt = 16,
+        .line_spacing_pct = 135,
+        .font = .serif_26,
+        .first_line_indent_px = 0,
+        .heading_reserve_px = 0,
+    };
+
+    var p0: [4]ReflowLine = undefined;
+    var p1: [4]ReflowLine = undefined;
+
+    // 1. ASCII hyphenated word straddling Page 0 -> Page 1.
+    const ascii_xhtml = "<p>alpha beta gamma-delta epsilon</p>";
+    const idx1 = indexChapterPages(ascii_xhtml, 0, cfg);
+    try std.testing.expect(idx1.page_count >= 2);
+    const n0 = try extractPageLines(ascii_xhtml, &idx1, 0, cfg, &p0);
+    const n1 = try extractPageLines(ascii_xhtml, &idx1, 1, cfg, &p1);
+    try std.testing.expectEqual(@as(usize, 1), n0);
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expect(std.mem.endsWith(u8, p0[0].text(), "gamma-"));
+    try std.testing.expect(std.mem.startsWith(u8, p1[0].text(), "delta"));
+    try std.testing.expect(std.mem.indexOf(u8, p0[0].text(), "delta") == null);
+    try std.testing.expect(std.mem.indexOf(u8, p1[0].text(), "gamma") == null);
+
+    // 2. Soft-hyphen (&shy;) word straddling Page 0 -> Page 1.
+    const shy_xhtml = "<p>alpha beta gamma&shy;delta epsilon</p>";
+    const idx2 = indexChapterPages(shy_xhtml, 0, cfg);
+    try std.testing.expect(idx2.page_count >= 2);
+    const s0 = try extractPageLines(shy_xhtml, &idx2, 0, cfg, &p0);
+    const s1 = try extractPageLines(shy_xhtml, &idx2, 1, cfg, &p1);
+    try std.testing.expectEqual(@as(usize, 1), s0);
+    try std.testing.expectEqual(@as(usize, 1), s1);
+    try std.testing.expect(std.mem.endsWith(u8, p0[0].text(), "gamma-"));
+    try std.testing.expect(std.mem.startsWith(u8, p1[0].text(), "delta"));
+    try std.testing.expect(std.mem.indexOf(u8, p0[0].text(), "delta") == null);
+    try std.testing.expect(std.mem.indexOf(u8, p1[0].text(), "gamma") == null);
+
+    // 3. Unbreakable long word straddling multiple pages reassembles losslessly.
+    const long_xhtml = "<p>abcdefghijklmnopqrstuvwxyz0123456789</p>";
+    const idx3 = indexChapterPages(long_xhtml, 0, cfg);
+    try std.testing.expect(idx3.page_count >= 2);
+    var reassembled: [64]u8 = undefined;
+    var rlen: usize = 0;
+    for (0..idx3.page_count) |pi| {
+        var pl: [2]ReflowLine = undefined;
+        const cnt = try extractPageLines(long_xhtml, &idx3, @intCast(pi), cfg, &pl);
+        for (0..cnt) |li| {
+            const t = pl[li].text();
+            try std.testing.expect(ui_gfx.measureText(.serif_26, t) <= cfg.contentTextWidth());
+            @memcpy(reassembled[rlen .. rlen + t.len], t);
+            rlen += t.len;
+        }
+    }
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz0123456789", reassembled[0..rlen]);
 }

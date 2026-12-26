@@ -6,6 +6,7 @@
 //! `DapApp`, and renders every DAP screen onto `fw_os.Canvas`.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const dap_app = @import("app.zig");
 const dap_interaction = @import("interaction.zig");
 const dap_render = @import("render.zig");
@@ -124,7 +125,9 @@ pub fn Adapter(comptime Os: type) type {
             _ = ctx;
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
-            _ = dap_render.Renderer(Os).draw(&self.inner, canvas);
+            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+            _ = dap_render.draw(&self.inner, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
+            surf.commitToFwOsCanvas(canvas);
             return switch (hint) {
                 .none => .none,
                 .fast_du => .du,

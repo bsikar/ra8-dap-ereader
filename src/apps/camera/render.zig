@@ -238,23 +238,29 @@ pub const Renderer = struct {
         }
     }
 
+    fn buildFilterLut(flt: cam_sensor.MonoFilter, ev_thirds: i8) [256]u8 {
+        var lut: [256]u8 = undefined;
+        for (0..256) |i| {
+            lut[i] = flt.mapLuma(@intCast(i), ev_thirds, false);
+        }
+        return lut;
+    }
+
     fn computeHistogram(app: *const cam_app.CameraApp) HistogramData {
         var hist = HistogramData{};
         if (!app.has_preview) return hist;
         const pw: usize = cam_app.CameraApp.preview_w;
         const ph: usize = cam_app.CameraApp.preview_h;
-        const flt = app.sensor_ctrl.mono_filter;
-        const ev = app.sensor_ctrl.ev_thirds;
+        const lut = buildFilterLut(app.sensor_ctrl.mono_filter, app.sensor_ctrl.ev_thirds);
 
         var sum: u64 = 0;
         var count: u64 = 0;
         var y: usize = 0;
         while (y < ph) : (y += 2) {
-            const is_sky = y < 60;
             const row_off = y * pw;
             var x: usize = 0;
             while (x < pw) : (x += 2) {
-                const mapped = flt.mapLuma(app.preview_luma[row_off + x], ev, is_sky);
+                const mapped = lut[app.preview_luma[row_off + x]];
                 const bin: usize = mapped >> 3;
                 hist.bins[bin] +|= 1;
                 sum += mapped;
@@ -532,7 +538,7 @@ pub const Renderer = struct {
         surf.fillRect(Rect.init(r.right() -| t, r.bottom() -| l, t, l), color);
     }
 
-    fn sampleBilinearFiltered(app: *const cam_app.CameraApp, sx_fp: u32, sy_fp: u32) u8 {
+    fn sampleBufferedSharpened(app: *const cam_app.CameraApp, sx_fp: u32, sy_fp: u32, lut: *const [256]u8) u8 {
         const pw: usize = cam_app.CameraApp.preview_w;
         const ph: usize = cam_app.CameraApp.preview_h;
         const x0: usize = @min(sx_fp >> 8, pw - 1);
@@ -544,26 +550,58 @@ pub const Renderer = struct {
         const ix: u32 = 256 - fx;
         const iy: u32 = 256 - fy;
 
-        const p00: u32 = app.preview_luma[y0 * pw + x0];
-        const p10: u32 = app.preview_luma[y0 * pw + x1];
-        const p01: u32 = app.preview_luma[y1 * pw + x0];
-        const p11: u32 = app.preview_luma[y1 * pw + x1];
+        const row0 = y0 * pw;
+        const row1 = y1 * pw;
+        const p00: u32 = app.preview_luma[row0 + x0];
+        const p10: u32 = app.preview_luma[row0 + x1];
+        const p01: u32 = app.preview_luma[row1 + x0];
+        const p11: u32 = app.preview_luma[row1 + x1];
 
         const top: u32 = (p00 * ix + p10 * fx) >> 8;
         const bot: u32 = (p01 * ix + p11 * fx) >> 8;
-        const interp: u8 = @intCast((top * iy + bot * fy) >> 8);
-        return app.sensor_ctrl.mono_filter.mapLuma(interp, app.sensor_ctrl.ev_thirds, y0 < 60);
+        const interp: i32 = @intCast((top * iy + bot * fy) >> 8);
+
+        // Lightweight 5-tap unsharp edge boost (0 B extra RAM) for live IMX708 sensor frames.
+        const xl = if (x0 > 0) x0 - 1 else 0;
+        const xr = @min(x0 + 1, pw - 1);
+        const yu = if (y0 > 0) y0 - 1 else 0;
+        const yd = @min(y0 + 1, ph - 1);
+        const avg4: i32 = @intCast((@as(u32, app.preview_luma[row0 + xl]) +
+            @as(u32, app.preview_luma[row0 + xr]) +
+            @as(u32, app.preview_luma[yu * pw + x0]) +
+            @as(u32, app.preview_luma[yd * pw + x0])) >> 2);
+        const detail: i32 = @as(i32, @intCast(p00)) - avg4;
+        const sharp: u8 = @intCast(std.math.clamp(interp + @divTrunc(detail * 3, 8), 0, 255));
+        return lut[sharp];
     }
 
-    fn drawPreviewFrame(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect) void {
+    noinline fn drawSyntheticPreview(surf: *Surface, dst: Rect, lut: *const [256]u8) void {
+        const params = cam_app.Scene.FrameParams.init(dst.w, dst.h);
+        var strip = cam_app.Scene.ColumnStrip{};
+        var tile_buf: [cam_app.Scene.tile_w * cam_app.Scene.tile_h]u8 = undefined;
+
+        var bx: u16 = 0;
+        while (bx < dst.w) : (bx += cam_app.Scene.tile_w) {
+            const tw: u16 = @min(@as(u16, cam_app.Scene.tile_w), dst.w - bx);
+            cam_app.Scene.prepareStrip(&params, bx, tw, &strip);
+
+            var by: u16 = 0;
+            while (by < dst.h) : (by += cam_app.Scene.tile_h) {
+                const th: u16 = @min(@as(u16, cam_app.Scene.tile_h), dst.h - by);
+                cam_app.Scene.renderTile(&params, &strip, bx, by, tw, th, lut, &tile_buf);
+                const tile_len: usize = @as(usize, tw) * th;
+                surf.blitGray8Dither(
+                    Rect.init(dst.x +| bx, dst.y +| by, tw, th),
+                    tile_buf[0..tile_len],
+                    tw,
+                );
+            }
+        }
+    }
+
+    noinline fn drawBufferedPreview(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect, lut: *const [256]u8) void {
         const pw: u32 = cam_app.CameraApp.preview_w;
         const ph: u32 = cam_app.CameraApp.preview_h;
-        if (dst.isEmpty()) return;
-        if (surf.pixels == null) {
-            surf.markDirtyLocal(dst);
-            return;
-        }
-
         var row_buf: [1088]u8 = undefined;
         const draw_w: u16 = @min(dst.w, @as(u16, @intCast(row_buf.len)));
         const x_denom: u32 = @max(@as(u32, draw_w) -| 1, 1);
@@ -574,9 +612,23 @@ pub const Renderer = struct {
             var dx: u16 = 0;
             while (dx < draw_w) : (dx += 1) {
                 const sx_fp: u32 = (@as(u32, dx) * ((pw - 1) << 8)) / x_denom;
-                row_buf[dx] = sampleBilinearFiltered(app, sx_fp, sy_fp);
+                row_buf[dx] = sampleBufferedSharpened(app, sx_fp, sy_fp, lut);
             }
             surf.blitGray8Dither(Rect.init(dst.x, dst.y +| dy, draw_w, 1), row_buf[0..draw_w], draw_w);
+        }
+    }
+
+    fn drawPreviewFrame(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect) void {
+        if (dst.isEmpty()) return;
+        if (surf.pixels == null) {
+            surf.markDirtyLocal(dst);
+            return;
+        }
+
+        const lut = buildFilterLut(app.sensor_ctrl.mono_filter, app.sensor_ctrl.ev_thirds);
+        switch (app.preview_source) {
+            .synthetic => drawSyntheticPreview(surf, dst, &lut),
+            .buffer => drawBufferedPreview(app, surf, dst, &lut),
         }
     }
 
@@ -858,4 +910,42 @@ test "camera viewfinder blits non-flat synthesized IMX708 preview with multiple 
         if (v) distinct += 1;
     }
     try std.testing.expect(distinct >= 5);
+}
+
+test "camera renderer distinguishes native synthetic vs sharpened live-sensor buffer and all 4 optical filters" {
+    const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(480, .rgb565) * 800);
+    defer std.testing.allocator.free(buf);
+    var surf = Surface.init(480, 800, buf, .rgb565);
+    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.oled_color };
+
+    var cam = cam_app.CameraApp.init();
+    cam.onEnter();
+
+    // All 4 optical filters must produce distinct native-resolution viewfinders via the 256B LUT.
+    const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red };
+    var crcs: [4]u32 = undefined;
+    for (filters, 0..) |flt, i| {
+        cam.handleAction(.{ .set_mono_filter = flt });
+        _ = Renderer.draw(&cam, ctx);
+        crcs[i] = surf.crc32();
+    }
+    for (0..4) |i| {
+        for (i + 1..4) |j| {
+            try std.testing.expect(crcs[i] != crcs[j]);
+        }
+    }
+
+    // Live-sensor `.buffer` path renders via sharpened bilinear + same LUT and differs from native `.synthetic`.
+    cam.handleAction(.{ .set_mono_filter = .standard });
+    var live: [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 = undefined;
+    for (0..cam_app.CameraApp.preview_h) |y| {
+        for (0..cam_app.CameraApp.preview_w) |x| {
+            live[y * cam_app.CameraApp.preview_w + x] = if ((x / 16 + y / 16) % 2 == 0) 40 else 210;
+        }
+    }
+    cam.setPreviewFrame(&live);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_live = surf.crc32();
+    try std.testing.expect(crc_live != crcs[0]);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 }

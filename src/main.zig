@@ -395,6 +395,7 @@ const FullSystem = struct {
         _ = try self.runtime.registerApp(self.camera_app.asApp());
         _ = try self.runtime.registerApp(self.settings_app.asApp());
         try self.runtime.launchApp("launcher");
+        self.runtime.compositor.setMiniPlayerSuppressed(true);
         _ = self.flight_recorder.record(0, .system, .info, 0x0001, @intCast(linked_library_count), "cpu0_init");
     }
 
@@ -514,6 +515,8 @@ const FullSystem = struct {
 
     pub fn tick(self: *FullSystem, dt_ms: u32) fw_os.TickResult {
         self.tick_count +|= 1;
+        const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+        self.runtime.compositor.setMiniPlayerSuppressed(on_launcher);
         return self.runtime.runTick(dt_ms);
     }
 

@@ -6,6 +6,7 @@
 //! Guarantees safe rail shutdown on `onSuspend`, `deinit`, and exit.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const cam_app = @import("app.zig");
 const cam_interaction = @import("interaction.zig");
 const cam_sensor = @import("sensor.zig");
@@ -142,7 +143,12 @@ pub fn Adapter(comptime Os: type) type {
             _ = ctx;
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
-            _ = cam_render.Renderer(Os).draw(&self.inner, canvas);
+            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+            _ = cam_render.Renderer.draw(&self.inner, .{
+                .surf = &surf,
+                .theme = &ui_gfx.Theme.epaper_light,
+            });
+            surf.commitToFwOsCanvas(canvas);
             return switch (hint) {
                 .none => .none,
                 .fast_du => .du,

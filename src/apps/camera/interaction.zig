@@ -6,7 +6,9 @@
 //! app (RPi Cam 3 SC1223 / Sony IMX708 + DW9807 + TPS61052).
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const cam_app = @import("app.zig");
+const cam_layout = @import("layout.zig");
 const cam_sensor = @import("sensor.zig");
 
 pub const TouchKind = enum(u8) { tap, swipe_left, swipe_right, pinch };
@@ -72,7 +74,7 @@ pub const PreviewZoom = struct {
     }
 };
 
-/// Pixel-accurate touch hit-tester matching `src/apps/camera/render.zig` layout.
+/// Pixel-accurate touch hit-tester powered strictly by `src/apps/camera/layout.zig`.
 pub const TouchController = struct {
     pub fn handleTouch(
         app: *cam_app.CameraApp,
@@ -82,17 +84,17 @@ pub const TouchController = struct {
         input: TouchInput,
     ) HitResult {
         if (vw == 0 or vh == 0) return .none;
+        const lo = cam_layout.Layout.compute(vw, vh, &ui_gfx.Theme.epaper_light);
         return switch (app.screen) {
-            .viewfinder => handleViewfinder(app, zoom, vw, vh, input),
-            .gallery => handleGallery(app, vw, vh, input),
+            .viewfinder => handleViewfinder(app, zoom, &lo, input),
+            .gallery => handleGallery(app, &lo, input),
         };
     }
 
     fn handleViewfinder(
         app: *cam_app.CameraApp,
         zoom: *PreviewZoom,
-        vw: u16,
-        vh: u16,
+        lo: *const cam_layout.Layout,
         input: TouchInput,
     ) HitResult {
         if (input.kind == .pinch) {
@@ -102,91 +104,69 @@ pub const TouchController = struct {
         }
         if (input.kind != .tap) return .none;
 
-        // Top HUD bar (y < 72): left/mid cycles preview mode, right steps EV
-        if (input.y < 72) {
-            if (input.x >= vw -| 220) {
-                app.handleAction(.ev_up);
-                return .hud_ev_step;
-            }
+        const px: i32 = input.x;
+        const py: i32 = input.y;
+
+        // Top HUD bar: right steps EV, left/mid cycles preview mode
+        if (lo.hud_ev_hit.contains(px, py)) {
+            app.handleAction(.ev_up);
+            return .hud_ev_step;
+        }
+        if (lo.hud_preview_hit.contains(px, py)) {
             app.handleAction(.cycle_preview_mode);
             return .hud_preview_cycle;
         }
 
-        // Bottom control deck (y >= vh - 136): Gallery (left), Shutter (center), Flash (right)
-        const bar_y: u16 = vh -| 136;
-        if (input.y >= bar_y) {
-            if (input.x < 220) {
-                app.handleAction(.open_gallery);
-                return .deck_gallery;
-            }
-            if (input.x >= vw -| 220) {
-                app.handleAction(.cycle_flash_mode);
-                return .deck_flash;
-            }
-            const sh_x: u16 = (vw -| 104) / 2;
-            if (input.x +| 24 >= sh_x and input.x <= sh_x +| 128) {
-                app.handleAction(.{ .shutter_press = input.timestamp_s });
-                return .deck_shutter;
+        // Bottom control deck: Gallery (left), Flash (right), Shutter (center)
+        if (lo.deck_gallery_hit.contains(px, py)) {
+            app.handleAction(.open_gallery);
+            return .deck_gallery;
+        }
+        if (lo.deck_flash_hit.contains(px, py)) {
+            app.handleAction(.cycle_flash_mode);
+            return .deck_flash;
+        }
+        if (lo.deck_shutter_hit.contains(px, py)) {
+            app.handleAction(.{ .shutter_press = input.timestamp_s });
+            return .deck_shutter;
+        }
+
+        // Monochrome filter pill strip (STD, HI-CON, YELLOW, RED)
+        if (lo.filter_bar.contains(px, py)) {
+            const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red };
+            for (lo.filter_pills, 0..) |pill_r, idx| {
+                if (pill_r.contains(px, py)) {
+                    app.handleAction(.{ .set_mono_filter = filters[idx] });
+                    return .filter_select;
+                }
             }
             return .none;
         }
 
-        // Monochrome filter pill strip (vh >= 340, y in [vh - 204, vh - 136))
-        if (vh >= 340) {
-            const filter_y: u16 = vh -| 204;
-            if (input.y >= filter_y and input.y < bar_y) {
-                const gap: u16 = 16;
-                const pill_w: u16 = @min(@as(u16, 180), (vw -| 72) / 4);
-                if (pill_w >= 24) {
-                    const total_w: u16 = pill_w * 4 + gap * 3;
-                    const start_x: u16 = (vw -| total_w) / 2;
-                    const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red };
-                    for (filters, 0..) |flt, idx| {
-                        const px: u16 = start_x +| @as(u16, @intCast(idx)) *| (pill_w +| gap);
-                        if (input.x >= px and input.x < px +| pill_w) {
-                            app.handleAction(.{ .set_mono_filter = flt });
-                            return .filter_select;
-                        }
-                    }
-                }
-                return .none;
-            }
-        }
-
-        // Full-bleed viewfinder framing box: (0, 72, vw, vf_h)
-        const vf_x: u16 = 0;
-        const vf_y: u16 = 72;
-        const vf_w: u16 = vw;
-        const vf_h: u16 = if (vh >= 340) (vh -| 204) -| vf_y else vh -| 208;
-        if (vf_w > 0 and vf_h > 0 and
-            input.x >= vf_x and input.x < vf_x +| vf_w and
-            input.y >= vf_y and input.y < vf_y +| vf_h)
-        {
-            const x_pct: u8 = @intCast(@min((@as(u32, input.x - vf_x) * 100) / vf_w, 100));
-            const y_pct: u8 = @intCast(@min((@as(u32, input.y - vf_y) * 100) / vf_h, 100));
+        // Full-bleed viewfinder tap-to-focus ROI
+        if (lo.viewfinder.contains(px, py)) {
+            const x_pct: u8 = @intCast(@min((@as(u32, input.x - lo.viewfinder.x) * 100) / lo.viewfinder.w, 100));
+            const y_pct: u8 = @intCast(@min((@as(u32, input.y - lo.viewfinder.y) * 100) / lo.viewfinder.h, 100));
             app.handleAction(.{ .tap_focus = .{ .x_pct = x_pct, .y_pct = y_pct } });
             return .viewfinder_af_roi;
         }
         return .none;
     }
 
-    fn handleGallery(app: *cam_app.CameraApp, vw: u16, vh: u16, input: TouchInput) HitResult {
-        // Two-step delete modal intercepts all taps when active (matching render.zig)
+    fn handleGallery(app: *cam_app.CameraApp, lo: *const cam_layout.Layout, input: TouchInput) HitResult {
+        const px: i32 = input.x;
+        const py: i32 = input.y;
+
+        // Two-step delete modal intercepts all taps when active
         if (app.gal.delete_confirm_pending) {
             if (input.kind != .tap) return .none;
-            const mw: u16 = @min(620, vw -| 80);
-            const mh: u16 = 220;
-            const mx: u16 = (vw -| mw) / 2;
-            const my: u16 = (vh -| mh) / 2;
-            if (input.y >= my +| 120 and input.y <= my +| 184) {
-                if (input.x >= mx +| 32 and input.x <= mx +| 252) {
-                    app.handleAction(.gallery_cancel_delete);
-                    return .modal_cancel;
-                }
-                if (input.x >= (mx +| mw) -| 252 and input.x <= (mx +| mw) -| 32) {
-                    app.handleAction(.gallery_confirm_delete);
-                    return .modal_confirm_delete;
-                }
+            if (lo.gal_modal_cancel.contains(px, py)) {
+                app.handleAction(.gallery_cancel_delete);
+                return .modal_cancel;
+            }
+            if (lo.gal_modal_confirm.contains(px, py)) {
+                app.handleAction(.gallery_confirm_delete);
+                return .modal_confirm_delete;
             }
             return .none;
         }
@@ -200,23 +180,16 @@ pub const TouchController = struct {
             return .gallery_swipe;
         }
         if (input.kind == .tap) {
-            // Top bar actions: left Back to viewfinder, right Delete selected photo
-            if (input.y < 68) {
-                if (input.x < 220) {
-                    app.handleAction(.open_viewfinder);
-                    return .gallery_back;
-                }
-                if (input.x >= vw -| 220 and app.gal.count > 0) {
-                    app.handleAction(.gallery_request_delete);
-                    return .gallery_delete_btn;
-                }
-                return .none;
+            if (lo.gal_back_hit.contains(px, py)) {
+                app.handleAction(.open_viewfinder);
+                return .gallery_back;
             }
-            const ph: u16 = vh -| 380;
-            const strip_y: u16 = 92 +| ph +| 68;
-            if (input.y >= strip_y and input.y < strip_y +| 96 and input.x >= 32) {
-                const idx = (input.x - 32) / 156;
-                if (idx < app.gal.count) {
+            if (lo.gal_delete_hit.contains(px, py) and app.gal.count > 0) {
+                app.handleAction(.gallery_request_delete);
+                return .gallery_delete_btn;
+            }
+            for (lo.gal_thumbs[0..lo.gal_thumb_count], 0..) |tr, idx| {
+                if (idx < app.gal.count and tr.contains(px, py)) {
                     app.gal.selected_index = idx;
                     app.dirty_refresh = .quality_gc16;
                     return .gallery_thumb;

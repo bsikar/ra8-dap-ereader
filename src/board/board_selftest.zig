@@ -163,11 +163,13 @@ pub fn runBootSelftest(mmio: hal_mmio.MmioBus, sdram_scratch_addr: usize) Selfte
     report.results[@backingInt(CheckId.dma_contract_ok)] =
         if (checkDmaAndPinmuxContract()) .pass else .fail;
 
-    // Non-destructive read of NOINIT_CRASHLOG: verifies accessibility and recovers any prior valid crash.
+    // Non-destructive read of NOINIT_CRASHLOG: verify alignment, SRAM bounds, and stable readback.
     report.prior_crash = startup.readCrashRecord(mmio);
-    const probe_word = mmio.read32(startup.crashlog_base_addr);
-    _ = probe_word;
-    report.results[@backingInt(CheckId.crashlog_readable)] = .pass;
+    const probe_a = mmio.read32(startup.crashlog_base_addr);
+    const probe_b = mmio.read32(startup.crashlog_base_addr);
+    const aligned = (startup.crashlog_base_addr & 3) == 0;
+    const bus_valid = (probe_a == probe_b) and (report.prior_crash != null or probe_a != 0xFFFF_FFFF);
+    report.results[@backingInt(CheckId.crashlog_readable)] = if (aligned and bus_valid) .pass else .fail;
 
     return report;
 }

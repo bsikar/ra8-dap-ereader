@@ -14,6 +14,7 @@ pub const i2c = @import("i2c.zig");
 pub const gpio = @import("gpio.zig");
 pub const power = @import("power.zig");
 pub const tbds = @import("tbds.zig");
+pub const telemetry = @import("telemetry.zig");
 pub const validate = @import("validate.zig");
 pub const ipc_layout = @import("ipc_layout.zig");
 pub const ipc_transport = @import("ipc_transport.zig");
@@ -52,6 +53,7 @@ test {
     _ = gpio;
     _ = power;
     _ = tbds;
+    _ = telemetry;
     _ = validate;
     _ = ipc_layout;
     _ = ipc_transport;

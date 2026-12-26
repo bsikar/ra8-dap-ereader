@@ -130,6 +130,33 @@ pub const SpscRingCtrl = extern struct {
 /// (cacheline 4, strictly inside the 256-byte `IPC_MAILBOX_HEADER` window).
 /// Written by CPU1 (`AudioDaemon`) alongside `SharedSnapshot` (`0x2218_0100`)
 /// for target-independent host/emulator inspection.
+/// ABI-stable little-endian live hardware telemetry bridge at `mailbox_header.base + 0x40`
+/// (cacheline 2, strictly inside the 256-byte `IPC_MAILBOX_HEADER` window).
+/// Written exclusively by CPU0 after polling live RIIC2/RIIC1 sensors; read by CPU1 safety logic.
+pub const telemetry_bridge_offset: u32 = 0x40;
+pub const TelemetryIpcBridge = extern struct {
+    magic: u32 = 0,
+    seq: u32 = 0,
+    soc_pct: u8 = 0xFF,
+    pd_desktop_capable: u8 = 0,
+    therm_alert_active: u8 = 0,
+    charge_phase: u8 = 0xFF,
+    amp_temp_dc: i16 = std.math.minInt(i16),
+    battery_temp_dc: i16 = std.math.minInt(i16),
+    epd_pmic_temp_dc: i16 = std.math.minInt(i16),
+    pack_mv: u16 = 0,
+    current_ma: i16 = 0,
+    pd_mv: u16 = 0,
+    pd_watts: u16 = 0,
+    health_pct: u8 = 0xFF,
+    valid_mask: u8 = 0,
+    _pad: [4]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(TelemetryIpcBridge) != 32) @compileError("TelemetryIpcBridge must fit one 32B cacheline");
+}
+
 pub const audio_mirror_offset: u32 = 0x80;
 pub const AudioIpcMirror = extern struct {
     magic: u32 = mailbox_magic,

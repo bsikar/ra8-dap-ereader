@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run host unit and integration tests for ra8-dap-ereader");
 
-    // Shared 4-bit grayscale canvas primitive used by all 5 first-party apps.
+    // Shared 4-bit grayscale canvas primitive (legacy Stage 4) + concrete display-agnostic ui_gfx (Stage 5).
     const canvas4_mod = b.createModule(.{
         .root_source_file = b.path("src/apps/canvas4.zig"),
         .target = target,
@@ -38,6 +38,16 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = canvas4_mod })).step);
     const canvas4_fs_mod = b.createModule(.{
         .root_source_file = b.path("src/apps/canvas4.zig"),
+    });
+
+    const ui_gfx_mod = b.createModule(.{
+        .root_source_file = b.path("src/apps/ui_gfx/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui_gfx_mod })).step);
+    const ui_gfx_fs_mod = b.createModule(.{
+        .root_source_file = b.path("src/apps/ui_gfx/root.zig"),
     });
 
     // Standalone tests (always available without external checkouts).
@@ -58,6 +68,7 @@ pub fn build(b: *std.Build) void {
         });
         if (std.mem.startsWith(u8, root_path, "src/apps/")) {
             mod.addImport("canvas4", canvas4_mod);
+            mod.addImport("ui_gfx", ui_gfx_mod);
         }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
@@ -135,6 +146,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         reader_mod.addImport("canvas4", canvas4_mod);
+        reader_mod.addImport("ui_gfx", ui_gfx_mod);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reader_mod })).step);
 
         // Cross-subsystem E2E suites covering all 12 reusable libs, BSP, and apps.
@@ -149,6 +161,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         launcher_e2e_mod.addImport("canvas4", canvas4_mod);
+        launcher_e2e_mod.addImport("ui_gfx", ui_gfx_mod);
         const e2e_specs = [_]struct { path: []const u8, imports: []const std.Build.Module.Import }{
             .{
                 .path = "tests/security_ota_e2e.zig",
@@ -250,6 +263,7 @@ pub fn build(b: *std.Build) void {
         cpu0_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
         cpu0_mod.addImport("canvas4", canvas4_mod);
+        cpu0_mod.addImport("ui_gfx", ui_gfx_mod);
 
         cpu1_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
@@ -301,6 +315,7 @@ pub fn build(b: *std.Build) void {
         cpu0_m85_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_m85_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
         cpu0_m85_mod.addImport("canvas4", canvas4_fs_mod);
+        cpu0_m85_mod.addImport("ui_gfx", ui_gfx_fs_mod);
 
         cpu1_m33_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_m33_mod.addImport("fw_os_audio", fw_os_audio_mod.?);

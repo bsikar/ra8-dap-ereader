@@ -50,14 +50,45 @@ fn atan2ClockDeg4(dx: i32, dy: i32) u16 {
     return if (ax >= ay) 1080 + oct else 1440 - oct;
 }
 
-fn cornerInset(r: u16, dy: u16) u16 {
-    if (r == 0 or dy >= r) return 0;
-    const ri: i32 = @intCast(r);
-    const dist: i32 = ri - 1 - @as(i32, @intCast(dy));
-    const rem: i32 = ri * ri - dist * dist;
-    if (rem <= 0) return r;
-    const inset: i32 = ri - @as(i32, @intCast(std.math.sqrt(@as(u32, @intCast(rem)))));
-    return if (inset > 0) @intCast(inset) else 0;
+inline fn cov16(v: i32) u5 {
+    return @intCast(@max(@min(v, 16), 0));
+}
+
+fn plot4(surf: *Surface, x0: u16, x1: u16, y0: u16, y1: u16, col: Color, bg: Color, cov: u5) void {
+    surf.blendPixelCov16(x0, y0, col, bg, cov);
+    surf.blendPixelCov16(x1, y0, col, bg, cov);
+    surf.blendPixelCov16(x0, y1, col, bg, cov);
+    surf.blendPixelCov16(x1, y1, col, bg, cov);
+}
+
+/// Signed distance in Q4 (1/16 px) to a corner of radius `r` at local top-left offset `(dx, dy)`.
+fn sdfCorner16(dx: u16, dy: u16, r: u16) i32 {
+    const r16: i32 = @as(i32, r) * 16;
+    const qx: i32 = r16 - @as(i32, dx) * 16 - 8;
+    const qy: i32 = r16 - @as(i32, dy) * 16 - 8;
+    if (qx > 0 and qy > 0) {
+        const uqx: u32 = @intCast(qx);
+        const uqy: u32 = @intCast(qy);
+        return @as(i32, @intCast(std.math.sqrt(uqx * uqx + uqy * uqy))) - r16;
+    }
+    return @max(qx, qy) - r16;
+}
+
+/// Signed distance in Q4 (1/16 px) to rounded-rect `r` with corner radius `rad` at pixel `(px, py)`.
+fn sdfBox16(px: i32, py: i32, r: Rect, rad: u16) i32 {
+    const hw16: i32 = @as(i32, r.w) * 8;
+    const hh16: i32 = @as(i32, r.h) * 8;
+    const r16: i32 = @as(i32, rad) * 16;
+    const ax: i32 = @intCast(@abs((px - @as(i32, r.x)) * 16 + 8 - hw16));
+    const ay: i32 = @intCast(@abs((py - @as(i32, r.y)) * 16 + 8 - hh16));
+    const qx: i32 = ax - (hw16 - r16);
+    const qy: i32 = ay - (hh16 - r16);
+    if (qx > 0 and qy > 0) {
+        const uqx: u32 = @intCast(qx);
+        const uqy: u32 = @intCast(qy);
+        return @as(i32, @intCast(std.math.sqrt(uqx * uqx + uqy * uqy))) - r16;
+    }
+    return @max(qx, qy) - r16;
 }
 
 inline fn ditherColorAt(surf: *const Surface, x: u16, y: u16, gray8: u8) Color {
@@ -124,62 +155,186 @@ pub fn fillRectDither(surf: *Surface, rect: Rect, gray8: u8) void {
     }
 }
 
-/// Fills a rounded rectangle with solid `color`.
-pub fn fillRoundedRect(surf: *Surface, rect: Rect, radius: u16, color: Color) void {
+/// Unified Q4 integer SDF rounded-rect fill/stroke rasterizer.
+/// Straight spans hit `surf.fillRect` (packed `.gray4` fast path); only the 4 symmetric
+/// corners run SDF coverage math, eliminating fill-through-border halos cleanly.
+noinline fn fillStrokeRoundedRect(surf: *Surface, rect: Rect, radius: u16, fill_opt: ?Color, border: Color, thickness: u16) void {
     if (rect.isEmpty()) return;
+    const t = thickness;
+    if (fill_opt == null and t == 0) return;
     const r = @min(radius, @min(rect.w / 2, rect.h / 2));
-    if (r <= 1) {
-        surf.fillRect(rect, color);
+    if (t > 0 and (t *| 2 >= rect.w or t *| 2 >= rect.h)) {
+        fillStrokeRoundedRect(surf, rect, r, border, border, 0);
         return;
     }
-    var row: u16 = 0;
-    while (row < r) : (row += 1) {
-        const ins = cornerInset(r, row);
-        const span = rect.w -| (ins * 2);
-        surf.fillRect(Rect.init(rect.x +| ins, rect.y +| row, span, 1), color);
-        surf.fillRect(Rect.init(rect.x +| ins, rect.y +| (rect.h - 1 - row), span, 1), color);
+    if (r == 0) {
+        if (fill_opt) |fill| {
+            surf.fillRect(if (t > 0) rect.inset(t) else rect, fill);
+        }
+        if (t > 0) surf.strokeRect(rect, t, border);
+        return;
     }
-    if (rect.h > r * 2) surf.fillRect(Rect.init(rect.x, rect.y +| r, rect.w, rect.h - r * 2), color);
+
+    const cx: u16 = @min(@max(r, t), rect.w / 2);
+    const cy: u16 = @min(@max(r, t), rect.h / 2);
+    const mid_w: u16 = rect.w -| (cx * 2);
+    const mid_h: u16 = rect.h -| (cy * 2);
+
+    if (t > 0) {
+        if (mid_w > 0) {
+            surf.fillRect(Rect.init(rect.x +| cx, rect.y, mid_w, t), border);
+            surf.fillRect(Rect.init(rect.x +| cx, rect.y +| (rect.h - t), mid_w, t), border);
+        }
+        if (mid_h > 0) {
+            surf.fillRect(Rect.init(rect.x, rect.y +| cy, t, mid_h), border);
+            surf.fillRect(Rect.init(rect.x +| (rect.w - t), rect.y +| cy, t, mid_h), border);
+        }
+    }
+    if (fill_opt) |fill| {
+        if (mid_h > 0 and rect.w > t * 2) {
+            surf.fillRect(Rect.init(rect.x +| t, rect.y +| cy, rect.w - t * 2, mid_h), fill);
+        }
+        if (mid_w > 0 and cy > t) {
+            surf.fillRect(Rect.init(rect.x +| cx, rect.y +| t, mid_w, cy - t), fill);
+            surf.fillRect(Rect.init(rect.x +| cx, rect.y +| (rect.h - cy), mid_w, cy - t), fill);
+        }
+    }
+
+    surf.markDirtyLocal(rect);
+    if (surf.pixels == null) return;
+    const t16: i32 = @as(i32, t) * 16;
+    const x_right: u16 = rect.x +| (rect.w - 1);
+    const y_bot: u16 = rect.y +| (rect.h - 1);
+    const rx_span: u16 = (rect.x +| rect.w) -| cx;
+
+    var dy: u16 = 0;
+    while (dy < cy) : (dy += 1) {
+        const y0 = rect.y +| dy;
+        const y1 = y_bot -| dy;
+        var dx: u16 = 0;
+        while (dx < cx) : (dx += 1) {
+            const sd16 = sdfCorner16(dx, dy, r);
+            const cov_out = cov16(8 - sd16);
+            if (cov_out == 0) continue;
+            const cov_in: u5 = if (t > 0) cov16(sd16 + t16 + 8) else 0;
+            const x0 = rect.x +| dx;
+            const x1 = x_right -| dx;
+
+            if (fill_opt) |fill| {
+                if (cov_out == 16 and cov_in == 0) {
+                    const rem = cx - dx;
+                    surf.fillRect(Rect.init(x0, y0, rem, 1), fill);
+                    surf.fillRect(Rect.init(rx_span, y0, rem, 1), fill);
+                    surf.fillRect(Rect.init(x0, y1, rem, 1), fill);
+                    surf.fillRect(Rect.init(rx_span, y1, rem, 1), fill);
+                    break;
+                }
+                const col = if (cov_in == 0) fill else if (cov_in == 16) border else Color.blendCov16(border, fill, cov_in);
+                plot4(surf, x0, x1, y0, y1, col, fill, cov_out);
+            } else {
+                const cov = @min(cov_out, cov_in);
+                if (cov == 0) {
+                    if (cov_in == 0) break;
+                    continue;
+                }
+                plot4(surf, x0, x1, y0, y1, border, Color.WHITE, cov);
+            }
+        }
+    }
 }
 
-/// Fills a rounded rectangle with ordered 4x4 Bayer-dithered 8-bit luminance (`0..255`).
+/// Fills a rounded rectangle with solid `color` and 4-bit SDF anti-aliased corners.
+pub fn fillRoundedRect(surf: *Surface, rect: Rect, radius: u16, color: Color) void {
+    fillStrokeRoundedRect(surf, rect, radius, color, color, 0);
+}
+
+/// Fills a rounded rectangle with ordered 4x4 Bayer-dithered 8-bit luminance (`0..255`) and AA corners.
 pub fn fillRoundedRectDither(surf: *Surface, rect: Rect, radius: u16, gray8: u8) void {
     if (rect.isEmpty()) return;
     const r = @min(radius, @min(rect.w / 2, rect.h / 2));
-    if (r <= 1) {
+    if (r == 0) {
         fillRectDither(surf, rect, gray8);
         return;
     }
-    var row: u16 = 0;
-    while (row < r) : (row += 1) {
-        const ins = cornerInset(r, row);
-        const span = rect.w -| (ins * 2);
-        fillRectDither(surf, Rect.init(rect.x +| ins, rect.y +| row, span, 1), gray8);
-        fillRectDither(surf, Rect.init(rect.x +| ins, rect.y +| (rect.h - 1 - row), span, 1), gray8);
-    }
     if (rect.h > r * 2) fillRectDither(surf, Rect.init(rect.x, rect.y +| r, rect.w, rect.h - r * 2), gray8);
+    if (rect.w > r * 2) {
+        fillRectDither(surf, Rect.init(rect.x +| r, rect.y, rect.w - r * 2, r), gray8);
+        fillRectDither(surf, Rect.init(rect.x +| r, rect.y +| (rect.h - r), rect.w - r * 2, r), gray8);
+    }
+    surf.markDirtyLocal(rect);
+    if (surf.pixels == null) return;
+    const x_right: u16 = rect.x +| (rect.w - 1);
+    const y_bot: u16 = rect.y +| (rect.h - 1);
+    var dy: u16 = 0;
+    while (dy < r) : (dy += 1) {
+        const y0 = rect.y +| dy;
+        const y1 = y_bot -| dy;
+        var dx: u16 = 0;
+        while (dx < r) : (dx += 1) {
+            const cov = cov16(8 - sdfCorner16(dx, dy, r));
+            if (cov == 0) continue;
+            const x0 = rect.x +| dx;
+            const x1 = x_right -| dx;
+            surf.blendPixelCov16(x0, y0, ditherColorAt(surf, x0, y0, gray8), Color.WHITE, cov);
+            surf.blendPixelCov16(x1, y0, ditherColorAt(surf, x1, y0, gray8), Color.WHITE, cov);
+            surf.blendPixelCov16(x0, y1, ditherColorAt(surf, x0, y1, gray8), Color.WHITE, cov);
+            surf.blendPixelCov16(x1, y1, ditherColorAt(surf, x1, y1, gray8), Color.WHITE, cov);
+        }
+    }
 }
 
-/// Strokes a rounded rectangle border of `thickness` pixels.
+/// Strokes a rounded rectangle border of `thickness` pixels with 4-bit SDF anti-aliased corners.
 pub fn strokeRoundedRect(surf: *Surface, rect: Rect, radius: u16, thickness: u16, color: Color) void {
-    if (rect.isEmpty()) return;
-    const t = @max(thickness, 1);
+    fillStrokeRoundedRect(surf, rect, radius, null, color, @max(thickness, 1));
+}
+
+/// Smooth perimeter-only Q4 SDF drop shadow blending translucent black over the canvas.
+/// Skips the interior covered by `rect` (~40x fewer pixels), produces smooth speckle-free
+/// E-Ink grayscale steps, zero bright halo on dark E-Ink, and hue-preserving OLED darkening.
+noinline fn drawDropShadow(surf: *Surface, rect: Rect, radius: u16, elevation: u8) void {
+    if (rect.isEmpty() or elevation == 0) return;
+    const elev: u16 = @min(elevation, 3);
     const r = @min(radius, @min(rect.w / 2, rect.h / 2));
-    if (r <= 1) {
-        surf.strokeRect(rect, t, color);
-        return;
-    }
-    var row: u16 = 0;
-    while (row < rect.h) : (row += 1) {
-        const dy: u16 = if (row < r) row else if (row >= rect.h - r) rect.h - 1 - row else r;
-        const ins = cornerInset(r, dy);
-        if (row < t or row >= rect.h -| t) {
-            surf.fillRect(Rect.init(rect.x +| ins, rect.y +| row, rect.w -| (ins * 2), 1), color);
-        } else {
-            const inner_ins = if (dy >= t) cornerInset(r -| t, dy -| t) else r;
-            const side_w = @min(@max(t, (inner_ins +| t) -| ins), rect.w -| (ins * 2));
-            surf.fillRect(Rect.init(rect.x +| ins, rect.y +| row, side_w, 1), color);
-            surf.fillRect(Rect.init((rect.x +| rect.w) -| (ins +| side_w), rect.y +| row, side_w, 1), color);
+    const ox: u16 = @max(elev / 2, 1);
+    const oy: u16 = elev;
+    const blur: u16 = elev + 2;
+    const max_cov: i32 = @as(i32, elev) + 2;
+    const srect = Rect.init(rect.x +| ox, rect.y +| oy, rect.w, rect.h);
+    const cw: i32 = surf.width();
+    const ch: i32 = surf.height();
+    const x0: i32 = @max(@as(i32, rect.x), 0);
+    const y0: i32 = @max(@as(i32, rect.y), 0);
+    const x1: i32 = @min(@as(i32, srect.x) + @as(i32, srect.w) + @as(i32, blur), cw);
+    const y1: i32 = @min(@as(i32, srect.y) + @as(i32, srect.h) + @as(i32, blur), ch);
+    if (x0 >= x1 or y0 >= y1) return;
+    surf.markDirtyLocal(Rect.init(@intCast(x0), @intCast(y0), @intCast(x1 - x0), @intCast(y1 - y0)));
+    if (surf.pixels == null) return;
+
+    const rx0: i32 = rect.x;
+    const ry0: i32 = rect.y;
+    const rx1: i32 = @as(i32, rect.x) + rect.w;
+    const ry1: i32 = @as(i32, rect.y) + rect.h;
+    const ri: i32 = r;
+    const blur16: i32 = @as(i32, blur) * 16;
+    const span16: i32 = blur16 + 8;
+
+    var py: i32 = y0;
+    while (py < y1) : (py += 1) {
+        const in_mid_y = py >= ry0 + ri and py < ry1 - ri;
+        const in_rect_y = py >= ry0 and py < ry1;
+        const skip_x0: i32 = if (in_mid_y) rx0 else if (in_rect_y) rx0 + ri else x1;
+        const skip_x1: i32 = if (in_mid_y) rx1 else if (in_rect_y) rx1 - ri else x1;
+        var px: i32 = x0;
+        while (px < x1) : (px += 1) {
+            if (px >= skip_x0 and px < skip_x1) {
+                px = skip_x1 - 1;
+                continue;
+            }
+            const sd16 = sdfBox16(px, py, srect, r);
+            if (sd16 >= blur16) continue;
+            const num: i32 = (blur16 - @max(sd16, -8)) * max_cov;
+            const cov = cov16(@divTrunc(num + @divTrunc(span16, 2), span16));
+            if (cov > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), Color.BLACK, Color.WHITE, cov);
         }
     }
 }
@@ -207,35 +362,20 @@ pub fn drawGradientBand(surf: *Surface, rect: Rect, start_gray8: u8, end_gray8: 
     }
 }
 
-/// Draws a rounded card with optional crisp ink offset shadow.
+/// Draws a rounded card with optional subtle AA drop shadow.
 pub fn drawCard(surf: *Surface, rect: Rect, radius: u16, fill: Color, border: Color, thickness: u16, shadow: bool) void {
-    if (shadow) fillRoundedRect(surf, Rect.init(rect.x +| 3, rect.y +| 3, rect.w, rect.h), radius, Color.SILVER);
-    fillRoundedRect(surf, rect, radius, fill);
-    if (thickness > 0) strokeRoundedRect(surf, rect, radius, thickness, border);
+    if (shadow) drawDropShadow(surf, rect, radius, 1);
+    fillStrokeRoundedRect(surf, rect, radius, fill, border, thickness);
 }
 
-/// Draws an elevated paper/glass card with layered Bayer drop shadow (`elevation` 0..3) and top highlight.
+/// Draws an elevated paper/glass card with smooth SDF drop shadow (`elevation` 0..3) and top highlight.
 pub fn drawCardElevated(surf: *Surface, rect: Rect, radius: u16, fill: Color, border: Color, elevation: u8) void {
     if (rect.isEmpty()) return;
     const luma = fill.toGray8();
     const dark = luma <= 80;
-    if (elevation >= 1) {
-        const off: u16 = @min(@as(u16, elevation) * 2, 6);
-        const r = @min(radius, @min(rect.w / 2, rect.h / 2));
-        if (elevation >= 2) {
-            const g_far: u8 = if (dark) 28 else 228;
-            fillRectDither(surf, Rect.init(rect.x +| r, rect.y +| rect.h, rect.w -| r, off + 2), g_far);
-            fillRectDither(surf, Rect.init(rect.x +| rect.w, rect.y +| r, off, rect.h -| r +| (off + 2)), g_far);
-        }
-        const ox = @max(off / 2, 1);
-        const oy = @max(off, 2);
-        const g_near: u8 = if (dark) 10 else 188;
-        fillRectDither(surf, Rect.init(rect.x +| r, rect.y +| rect.h, rect.w -| r, oy), g_near);
-        fillRectDither(surf, Rect.init(rect.x +| rect.w, rect.y +| r, ox, rect.h -| r +| oy), g_near);
-    }
-    fillRoundedRect(surf, rect, radius, fill);
+    if (elevation >= 1) drawDropShadow(surf, rect, radius, elevation);
     const bt: u16 = if (elevation >= 3) 2 else 1;
-    strokeRoundedRect(surf, rect, radius, bt, border);
+    fillStrokeRoundedRect(surf, rect, radius, fill, border, bt);
     if (!dark and luma < 250 and rect.w > radius * 2 + 4 and rect.h > 4) {
         const ins = @max(radius, 2);
         surf.hline(rect.x +| ins, rect.y +| bt, rect.w -| (ins * 2), Color.WHITE);
@@ -245,8 +385,11 @@ pub fn drawCardElevated(surf: *Surface, rect: Rect, radius: u16, fill: Color, bo
 /// Draws a rounded pill button/badge with centered AA text.
 pub fn drawPill(surf: *Surface, rect: Rect, font_id: FontId, text: []const u8, filled: bool, fg: Color, bg: Color) void {
     const r = rect.h / 2;
-    fillRoundedRect(surf, rect, r, if (filled) fg else bg);
-    if (!filled) strokeRoundedRect(surf, rect, r, 2, fg);
+    if (filled) {
+        fillRoundedRect(surf, rect, r, fg);
+    } else {
+        fillStrokeRoundedRect(surf, rect, r, bg, fg, 2);
+    }
     font.drawTextAligned(surf, font_id, rect, text, .center, if (filled) bg else fg, if (filled) fg else bg);
 }
 
@@ -256,8 +399,23 @@ pub fn drawRule(surf: *Surface, x: u16, y: u16, w: u16, color: Color, double_rul
     if (double_rule) surf.hline(x, y +| 4, w, color);
 }
 
+fn segDist2Q8(px: i32, py: i32, x0: i32, y0: i32, x1: i32, y1: i32, vx: i64, vy: i64, len2: i64) u64 {
+    const wx: i64 = @as(i64, px) - x0;
+    const wy: i64 = @as(i64, py) - y0;
+    if (len2 == 0) return @intCast((wx * wx + wy * wy) * 256);
+    const dot: i64 = wx * vx + wy * vy;
+    if (dot <= 0) return @intCast((wx * wx + wy * wy) * 256);
+    if (dot >= len2) {
+        const ux: i64 = @as(i64, px) - x1;
+        const uy: i64 = @as(i64, py) - y1;
+        return @intCast((ux * ux + uy * uy) * 256);
+    }
+    const cross: i64 = wx * vy - wy * vx;
+    return (@as(u64, @intCast(cross * cross)) * 256) / @as(u64, @intCast(len2));
+}
+
 /// Draws an anti-aliased line segment `(x0, y0) -> (x1, y1)` of `thickness` px (zero float).
-pub fn drawLineAA(surf: *Surface, x0: i32, y0: i32, x1: i32, y1: i32, thickness: u8, fg: Color, bg: Color) void {
+pub noinline fn drawLineAA(surf: *Surface, x0: i32, y0: i32, x1: i32, y1: i32, thickness: u8, fg: Color, bg: Color) void {
     const t: i32 = @max(thickness, 1);
     const cw: i32 = surf.width();
     const ch: i32 = surf.height();
@@ -272,26 +430,64 @@ pub fn drawLineAA(surf: *Surface, x0: i32, y0: i32, x1: i32, y1: i32, thickness:
     const pad: i32 = @divTrunc(t, 2) + 2;
     const hw16: i32 = t * 8;
     const xm = @abs(x1 - x0) >= @abs(y1 - y0);
-    var a: i32 = @max(@min(if (xm) x0 else y0, if (xm) x1 else y1) - pad, 0);
-    const a_hi = @min(@max(if (xm) x0 else y0, if (xm) x1 else y1) + pad, (if (xm) cw else ch) - 1);
+    const a_lo_seg: i32 = @min(if (xm) x0 else y0, if (xm) x1 else y1);
+    const a_hi_seg: i32 = @max(if (xm) x0 else y0, if (xm) x1 else y1);
+    var a: i32 = @max(a_lo_seg - pad, 0);
+    const a_hi = @min(a_hi_seg + pad, (if (xm) cw else ch) - 1);
     while (a <= a_hi) : (a += 1) {
-        const est: i32 = if (xm) y0 + @as(i32, @intCast(@divTrunc(@as(i64, a - x0) * vy, vx))) else x0 + @as(i32, @intCast(@divTrunc(@as(i64, a - y0) * vx, vy)));
+        const ac: i32 = @max(@min(a, a_hi_seg), a_lo_seg);
+        const est: i32 = if (xm) y0 + @as(i32, @intCast(@divTrunc(@as(i64, ac - x0) * vy, vx))) else x0 + @as(i32, @intCast(@divTrunc(@as(i64, ac - y0) * vx, vy)));
         var b: i32 = @max(est - pad - 1, 0);
         const b_hi = @min(est + pad + 1, (if (xm) ch else cw) - 1);
         while (b <= b_hi) : (b += 1) {
             const px = if (xm) a else b;
             const py = if (xm) b else a;
-            const wx: i64 = @as(i64, px) - x0;
-            const wy: i64 = @as(i64, py) - y0;
-            const dot: i64 = wx * vx + wy * vy;
-            const d2: u64 = if (dot <= 0)
-                @intCast((wx * wx + wy * wy) * 256)
-            else if (dot >= len2)
-                @intCast(((@as(i64, px) - x1) * (@as(i64, px) - x1) + (@as(i64, py) - y1) * (@as(i64, py) - y1)) * 256)
-            else
-                (@as(u64, @intCast((wx * vy - wy * vx) * (wx * vy - wy * vx))) * 256) / @as(u64, @intCast(len2));
-            const diff: i32 = hw16 + 8 - @as(i32, @intCast(std.math.sqrt(d2)));
-            if (diff > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), fg, bg, @intCast(@min(diff, 16)));
+            const d2 = segDist2Q8(px, py, x0, y0, x1, y1, vx, vy, len2);
+            const cov = cov16(hw16 + 8 - @as(i32, @intCast(std.math.sqrt(d2))));
+            if (cov > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), fg, bg, cov);
+        }
+    }
+}
+
+/// Draws a smooth anti-aliased filled triangle via integer Q4 signed edge distance.
+pub noinline fn fillTriangleAA(surf: *Surface, x0: i32, y0: i32, x1: i32, y1: i32, x2: i32, y2: i32, fg: Color, bg: Color) void {
+    const cw: i32 = surf.width();
+    const ch: i32 = surf.height();
+    if (cw == 0 or ch == 0) return;
+    const area2: i32 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (area2 == 0) return;
+    const vx = [3]i32{ x0, if (area2 > 0) x1 else x2, if (area2 > 0) x2 else x1 };
+    const vy = [3]i32{ y0, if (area2 > 0) y1 else y2, if (area2 > 0) y2 else y1 };
+    var ex: [3]i32 = undefined;
+    var ey: [3]i32 = undefined;
+    var len16: [3]i32 = undefined;
+    for (0..3) |i| {
+        const j = (i + 1) % 3;
+        ex[i] = vx[j] - vx[i];
+        ey[i] = vy[j] - vy[i];
+        const l2: u32 = @intCast((ex[i] * ex[i] + ey[i] * ey[i]) * 256);
+        len16[i] = @max(@as(i32, @intCast(std.math.sqrt(l2))), 1);
+    }
+    const bx0 = @max(@min(vx[0], @min(vx[1], vx[2])) - 1, 0);
+    const by0 = @max(@min(vy[0], @min(vy[1], vy[2])) - 1, 0);
+    const bx1 = @min(@max(vx[0], @max(vx[1], vx[2])) + 1, cw - 1);
+    const by1 = @min(@max(vy[0], @max(vy[1], vy[2])) + 1, ch - 1);
+    if (bx0 > bx1 or by0 > by1) return;
+
+    var py: i32 = by0;
+    while (py <= by1) : (py += 1) {
+        const py2: i32 = py * 2 + 1;
+        var px: i32 = bx0;
+        while (px <= bx1) : (px += 1) {
+            const px2: i32 = px * 2 + 1;
+            var min_d16: i32 = 16;
+            for (0..3) |i| {
+                const cross2: i32 = ex[i] * (py2 - vy[i] * 2) - ey[i] * (px2 - vx[i] * 2);
+                const d16: i32 = @divTrunc(cross2 * 128, len16[i]);
+                if (d16 < min_d16) min_d16 = d16;
+            }
+            const cov = cov16(min_d16 + 8);
+            if (cov > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), fg, bg, cov);
         }
     }
 }
@@ -306,29 +502,43 @@ pub fn strokeCircleAA(surf: *Surface, cx: i32, cy: i32, r: i32, thickness: i32, 
     if (r > 0 and thickness > 0) drawArcAA(surf, cx, cy, r, @min(thickness, r), 0, 360, fg, bg);
 }
 
-/// Draws an anti-aliased circular arc/ring/disk (`start_deg` 0 = 12 o'clock clockwise, `sweep_deg` 0..360).
-pub fn drawArcAA(surf: *Surface, cx: i32, cy: i32, r: i32, thickness: i32, start_deg: i16, sweep_deg: u16, fg: Color, bg: Color) void {
+/// Draws an anti-aliased circular arc/ring/disk (`start_deg` 0 = 12 o'clock clockwise, `sweep_deg` 0..360)
+/// with seamless inline Q4 round endcaps for all thicknesses >= 1.
+pub noinline fn drawArcAA(surf: *Surface, cx: i32, cy: i32, r: i32, thickness: i32, start_deg: i16, sweep_deg: u16, fg: Color, bg: Color) void {
     if (r <= 0 or thickness <= 0 or sweep_deg == 0) return;
+    const t_eff: i32 = @min(thickness, r);
     const full = sweep_deg >= 360;
-    const disk = full and thickness >= r;
+    const disk = full and t_eff >= r;
     const cw: i32 = surf.width();
     const ch: i32 = surf.height();
     const start4: u16 = @intCast(@mod(@as(i32, start_deg), 360) * 4);
     const sweep4: u16 = @as(u16, @min(sweep_deg, 360)) * 4;
-    const r_in: i32 = @max(r - thickness, 0);
+    const r_in: i32 = @max(r - t_eff, 0);
     const r_skip: i32 = if (disk) @max(r - 1, 0) else @max(r_in - 1, 0);
     const ro2: i64 = @as(i64, r + 1) * (r + 1);
     const rs2: i64 = @as(i64, r_skip) * r_skip;
+
+    const ht16: i32 = t_eff * 8;
+    const rm16: i32 = r * 16 - ht16;
+    const ed: i32 = @as(i32, start_deg) + sweep_deg;
+    const sx16: i32 = @divTrunc(rm16 * sinQ8(start_deg), 255);
+    const sy16: i32 = -@divTrunc(rm16 * cosQ8(start_deg), 255);
+    const ex16: i32 = @divTrunc(rm16 * sinQ8(ed), 255);
+    const ey16: i32 = -@divTrunc(rm16 * cosQ8(ed), 255);
+    const cap_r: i32 = ht16 + 8;
+    const cap_lim: u32 = @intCast(cap_r * cap_r);
+
     var dy: i32 = -(r + 1);
     while (dy <= r + 1) : (dy += 1) {
         const py = cy + dy;
         const dy2: i64 = @as(i64, dy) * dy;
         if (py < 0 or py >= ch or ro2 < dy2) continue;
-        const dx_o: i32 = @intCast(std.math.sqrt(@as(u64, @intCast(ro2 - dy2))));
-        const dx_s: i32 = if (r_skip > 0 and rs2 > dy2) @intCast(std.math.sqrt(@as(u64, @intCast(rs2 - dy2)))) else -1;
+        const dx_o: i32 = @intCast(std.math.sqrt(@as(u32, @intCast(ro2 - dy2))));
+        const dx_s: i32 = if (r_skip > 0 and rs2 > dy2) @intCast(std.math.sqrt(@as(u32, @intCast(rs2 - dy2)))) else -1;
         if (disk and dx_s >= 0 and @min(cx + dx_s, cw - 1) >= @max(cx - dx_s, 0)) {
             surf.fillRect(Rect.init(@intCast(@max(cx - dx_s, 0)), @intCast(py), @intCast(@min(cx + dx_s, cw - 1) - @max(cx - dx_s, 0) + 1), 1), fg);
         }
+        const dy16: i32 = dy * 16;
         var dx: i32 = -dx_o;
         while (dx <= dx_o) : (dx += 1) {
             if (dx_s >= 0 and dx >= -dx_s and dx <= dx_s) {
@@ -336,58 +546,79 @@ pub fn drawArcAA(surf: *Surface, cx: i32, cy: i32, r: i32, thickness: i32, start
                 continue;
             }
             const px = cx + dx;
-            if (px < 0 or px >= cw or (!full and (atan2ClockDeg4(dx, dy) + 1440 - start4) % 1440 > sweep4)) continue;
-            const d16: i32 = @intCast(std.math.sqrt(@as(u64, @intCast((@as(i64, dx) * dx + dy2) * 256))));
-            const cov_o = @max(@min(r * 16 + 8 - d16, 16), 0);
-            const cov: u5 = @intCast(if (disk) cov_o else @min(cov_o, @max(@min(d16 - (r_in * 16 - 8), 16), 0)));
+            if (px < 0 or px >= cw) continue;
+            const in_sweep = full or ((atan2ClockDeg4(dx, dy) + 1440 - start4) % 1440 <= sweep4);
+            var cov: u5 = 0;
+            if (in_sweep) {
+                const d16: i32 = @intCast(std.math.sqrt(@as(u32, @intCast((@as(i64, dx) * dx + dy2) * 256))));
+                const cov_o = cov16(r * 16 + 8 - d16);
+                cov = if (disk) cov_o else @min(cov_o, cov16(d16 - (r_in * 16 - 8)));
+            } else {
+                const dx16: i32 = dx * 16;
+                var cap_d2: u32 = cap_lim;
+                const dxs: i32 = dx16 - sx16;
+                const dys: i32 = dy16 - sy16;
+                if (@abs(dxs) < cap_r and @abs(dys) < cap_r) {
+                    cap_d2 = @intCast(dxs * dxs + dys * dys);
+                }
+                const dxe: i32 = dx16 - ex16;
+                const dye: i32 = dy16 - ey16;
+                if (@abs(dxe) < cap_r and @abs(dye) < cap_r) {
+                    cap_d2 = @min(cap_d2, @as(u32, @intCast(dxe * dxe + dye * dye)));
+                }
+                if (cap_d2 < cap_lim) {
+                    cov = cov16(cap_r - @as(i32, @intCast(std.math.sqrt(cap_d2))));
+                }
+            }
             if (cov > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), fg, bg, cov);
         }
     }
-    if (!full and thickness >= 3) {
-        const rm = r - @divTrunc(thickness, 2);
-        const cr = @divTrunc(thickness, 2);
-        const ed: i32 = @as(i32, start_deg) + sweep_deg;
-        fillCircleAA(surf, cx + @divTrunc(rm * sinQ8(start_deg), 255), cy - @divTrunc(rm * cosQ8(start_deg), 255), cr, fg, bg);
-        fillCircleAA(surf, cx + @divTrunc(rm * sinQ8(ed), 255), cy - @divTrunc(rm * cosQ8(ed), 255), cr, fg, bg);
-    }
 }
 
-/// Draws a complete anti-aliased rotary arc gauge (track + active `permille` 0..1000 fill).
+/// Draws a complete anti-aliased rotary arc gauge (halo-free split track + active `permille` 0..1000 fill).
 pub fn drawArcGauge(surf: *Surface, cx: i32, cy: i32, r: i32, thickness: i32, start_deg: i16, sweep_deg: u16, permille: u16, fg: Color, track: Color, bg: Color) void {
     if (r <= 0 or thickness <= 0 or sweep_deg == 0) return;
     const sw = @min(sweep_deg, 360);
-    drawArcAA(surf, cx, cy, r, thickness, start_deg, sw, track, bg);
     const active: u16 = @intCast((@as(u32, sw) * @min(permille, 1000) + 500) / 1000);
+    if (active < sw) {
+        const rem_start: i16 = @intCast(@mod(@as(i32, start_deg) + active, 360));
+        drawArcAA(surf, cx, cy, r, thickness, rem_start, sw - active, track, bg);
+    }
     if (active > 0) drawArcAA(surf, cx, cy, r, thickness, start_deg, active, fg, bg);
 }
 
 /// Draws a pill-ended progress bar supporting LTR and RTL fill directions.
 pub fn drawProgressBar(surf: *Surface, rect: Rect, permille: u16, fg: Color, track_bg: Color, border: Color, rtl: bool) void {
     if (rect.isEmpty()) return;
-    fillRoundedRect(surf, rect, rect.h / 2, track_bg);
-    strokeRoundedRect(surf, rect, rect.h / 2, 1, border);
+    fillStrokeRoundedRect(surf, rect, rect.h / 2, track_bg, border, 1);
     const iw = rect.w -| 2;
+    const ih = rect.h -| 2;
     const fw: u16 = @intCast((@as(u32, iw) * @min(permille, 1000)) / 1000);
-    if (fw > 0 and rect.h > 2) {
-        const fx = if (rtl) rect.x +| 1 +| (iw -| fw) else rect.x +| 1;
-        fillRoundedRect(surf, Rect.init(fx, rect.y +| 1, fw, rect.h -| 2), (rect.h -| 2) / 2, fg);
+    if (fw > 0 and ih > 0) {
+        const fh: u16 = @min(ih, @max(fw, 2));
+        const fy: u16 = rect.y +| 1 +| (ih -| fh) / 2;
+        const fx: u16 = if (rtl) rect.x +| 1 +| (iw -| fw) else rect.x +| 1;
+        fillRoundedRect(surf, Rect.init(fx, fy, fw, fh), fh / 2, fg);
     }
 }
 
-/// Draws a tactile slider track with filled range and crisp AA circular thumb knob.
+/// Draws a tactile slider track with filled range and crisp halo-free AA circular thumb knob.
 pub fn drawSlider(surf: *Surface, rect: Rect, pct: u8, fg: Color, bg: Color, track: Color) void {
     if (rect.isEmpty()) return;
     const th: u16 = @max(@min(rect.h / 3, 10), 6);
     const ty: u16 = rect.y +| (rect.h -| th) / 2;
     const track_r = Rect.init(rect.x, ty, rect.w, th);
-    fillRoundedRect(surf, track_r, th / 2, track);
-    strokeRoundedRect(surf, track_r, th / 2, 1, fg);
+    fillStrokeRoundedRect(surf, track_r, th / 2, track, fg, 1);
     const fw: u16 = @intCast((@as(u32, @min(pct, 100)) * rect.w) / 100);
-    if (fw > 0) fillRoundedRect(surf, Rect.init(rect.x, ty, fw, th), th / 2, fg);
+    if (fw > 0) {
+        const fh: u16 = @min(th, @max(fw, 2));
+        const fy: u16 = ty +| (th -| fh) / 2;
+        fillRoundedRect(surf, Rect.init(rect.x, fy, fw, fh), fh / 2, fg);
+    }
     const kr: i32 = @max(@as(i32, @intCast(rect.h / 2)) - 1, 10);
     const cx: i32 = @as(i32, rect.x) + fw;
     const cy: i32 = @as(i32, rect.y) + @as(i32, rect.h / 2);
-    fillCircleAA(surf, cx, cy, kr, bg, bg);
+    fillCircleAA(surf, cx, cy, kr - 1, bg, bg);
     strokeCircleAA(surf, cx, cy, kr, 3, fg, bg);
     fillCircleAA(surf, cx, cy, @max(@divTrunc(kr, 3), 3), fg, bg);
 }
@@ -395,24 +626,80 @@ pub fn drawSlider(surf: *Surface, rect: Rect, pct: u8, fg: Color, bg: Color, tra
 /// Draws a tactile pill toggle switch (`96x44` standard hitbox).
 pub fn drawToggle(surf: *Surface, x: u16, y: u16, on: bool, fg: Color, bg: Color) void {
     const r = Rect.init(x, y, 96, 44);
-    fillRoundedRect(surf, r, 22, if (on) fg else bg);
-    if (!on) strokeRoundedRect(surf, r, 22, 2, fg);
+    if (on) {
+        fillRoundedRect(surf, r, 22, fg);
+    } else {
+        fillStrokeRoundedRect(surf, r, 22, bg, fg, 2);
+    }
     fillCircleAA(surf, @as(i32, x) + (if (on) @as(i32, 72) else 24), @as(i32, y) + 22, if (on) 15 else 14, if (on) bg else fg, if (on) fg else bg);
 }
 
-/// Shared 0..16 normalized vector polyline helper for crisp geometric icons & chevrons.
-pub fn drawSegs16(surf: *Surface, ix: i32, iy: i32, si: i32, segs: []const [4]u8, t: u8, fg: Color, bg: Color) void {
-    for (segs) |sg| {
-        drawLineAA(
-            surf,
-            ix + @divTrunc(si * sg[0], 16),
-            iy + @divTrunc(si * sg[1], 16),
-            ix + @divTrunc(si * sg[2], 16),
-            iy + @divTrunc(si * sg[3], 16),
-            t,
-            fg,
-            bg,
-        );
+/// Shared 0..16 normalized vector polyline helper rendered single-pass via union SDF
+/// to prevent double-blended dark blobs at shared joints and crossings.
+pub noinline fn drawSegs16(surf: *Surface, ix: i32, iy: i32, si: i32, segs: []const [4]u8, t: u8, fg: Color, bg: Color) void {
+    if (segs.len == 0) return;
+    if (segs.len == 1 or segs.len > 12) {
+        for (segs) |sg| {
+            drawLineAA(
+                surf,
+                ix + @divTrunc(si * sg[0], 16),
+                iy + @divTrunc(si * sg[1], 16),
+                ix + @divTrunc(si * sg[2], 16),
+                iy + @divTrunc(si * sg[3], 16),
+                t,
+                fg,
+                bg,
+            );
+        }
+        return;
+    }
+    const cw: i32 = surf.width();
+    const ch: i32 = surf.height();
+    if (cw == 0 or ch == 0) return;
+    const ti: i32 = @max(t, 1);
+    const hw16: i32 = ti * 8;
+    const pad: i32 = @divTrunc(ti, 2) + 2;
+    const lim_d2: u64 = @intCast(@as(i64, hw16 + 8) * (hw16 + 8));
+
+    const Seg = struct { x0: i32, y0: i32, x1: i32, y1: i32, vx: i64, vy: i64, len2: i64 };
+    var pre: [12]Seg = undefined;
+    var min_x: i32 = cw;
+    var min_y: i32 = ch;
+    var max_x: i32 = -1;
+    var max_y: i32 = -1;
+    for (segs, 0..) |sg, i| {
+        const x0 = ix + @divTrunc(si * sg[0], 16);
+        const y0 = iy + @divTrunc(si * sg[1], 16);
+        const x1 = ix + @divTrunc(si * sg[2], 16);
+        const y1 = iy + @divTrunc(si * sg[3], 16);
+        const vx: i64 = @as(i64, x1) - x0;
+        const vy: i64 = @as(i64, y1) - y0;
+        pre[i] = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .vx = vx, .vy = vy, .len2 = vx * vx + vy * vy };
+        min_x = @min(min_x, @min(x0, x1));
+        min_y = @min(min_y, @min(y0, y1));
+        max_x = @max(max_x, @max(x0, x1));
+        max_y = @max(max_y, @max(y0, y1));
+    }
+    const bx0 = @max(min_x - pad, 0);
+    const by0 = @max(min_y - pad, 0);
+    const bx1 = @min(max_x + pad, cw - 1);
+    const by1 = @min(max_y + pad, ch - 1);
+    if (bx0 > bx1 or by0 > by1) return;
+
+    var py: i32 = by0;
+    while (py <= by1) : (py += 1) {
+        var px: i32 = bx0;
+        while (px <= bx1) : (px += 1) {
+            var best: u64 = lim_d2;
+            for (pre[0..segs.len]) |s| {
+                const d2 = segDist2Q8(px, py, s.x0, s.y0, s.x1, s.y1, s.vx, s.vy, s.len2);
+                if (d2 < best) best = d2;
+            }
+            if (best < lim_d2) {
+                const cov = cov16(hw16 + 8 - @as(i32, @intCast(std.math.sqrt(best))));
+                if (cov > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), fg, bg, cov);
+            }
+        }
     }
 }
 
@@ -426,4 +713,77 @@ pub fn drawChevron(surf: *Surface, x: u16, y: u16, size: u16, dir: ChevronDir, f
         .up => .{ .{ 2, 12, 8, 4 }, .{ 8, 4, 14, 12 } },
     };
     drawSegs16(surf, x, y, @max(@as(i32, size), 8), &segs, t, fg, bg);
+}
+
+test "SDF rounded-rect AA corners, speckle-free shadow, and zero dark-mode halo" {
+    var fb: [(160 * 120) / 2]u8 = undefined;
+    var surf = Surface.init(160, 120, &fb, .gray4);
+    surf.clear(Color.WHITE);
+
+    // 1. Rounded rect produces genuine 4-bit AA mid-tones on corners and solid straight interior.
+    fillRoundedRect(&surf, Rect.init(16, 16, 64, 48), 14, Color.BLACK);
+    var has_aa = false;
+    var y: u16 = 16;
+    while (y < 30) : (y += 1) {
+        var x: u16 = 16;
+        while (x < 30) : (x += 1) {
+            const g4 = surf.getPixel(x, y).toGray4();
+            if (g4 > 0 and g4 < 15) has_aa = true;
+        }
+    }
+    try std.testing.expect(has_aa);
+    try std.testing.expectEqual(@as(u4, 0), surf.getPixel(48, 16).toGray4());
+    try std.testing.expectEqual(@as(u4, 15), surf.getPixel(48, 15).toGray4());
+
+    // 2. Elevated card shadow fades monotonically without Bayer checkerboard oscillation.
+    surf.clear(Color.WHITE);
+    drawCardElevated(&surf, Rect.init(20, 20, 100, 60), 14, Color.PAPER_WARM, Color.BLACK, 2);
+    const s0 = surf.getPixel(70, 80).toGray4();
+    const s2 = surf.getPixel(70, 82).toGray4();
+    const s4 = surf.getPixel(70, 84).toGray4();
+    try std.testing.expect(s0 < 15 and s0 <= s2 and s2 <= s4);
+    // Horizontal uniformity across straight bottom shadow (no 4x4 Bayer speckle).
+    try std.testing.expectEqual(s2, surf.getPixel(71, 82).toGray4());
+    try std.testing.expectEqual(s2, surf.getPixel(72, 82).toGray4());
+    try std.testing.expectEqual(s2, surf.getPixel(73, 82).toGray4());
+
+    // 3. Dark mode elevated card emits ZERO bright-gray shadow halo on BLACK bg.
+    surf.clear(Color.BLACK);
+    drawCardElevated(&surf, Rect.init(20, 20, 100, 60), 14, Color.fromGray4(2), Color.WHITE, 2);
+    try std.testing.expectEqual(@as(u4, 0), surf.getPixel(70, 81).toGray4());
+    try std.testing.expectEqual(@as(u4, 0), surf.getPixel(70, 83).toGray4());
+    try std.testing.expectEqual(@as(u4, 0), surf.getPixel(122, 50).toGray4());
+
+    // 4. AA triangle, low-permille progress bar, slider, toggle, and round-capped thin arc.
+    surf.clear(Color.WHITE);
+    fillTriangleAA(&surf, 12, 12, 36, 24, 12, 36, Color.BLACK, Color.WHITE);
+    var tri_aa = false;
+    var ty: u16 = 12;
+    while (ty <= 36) : (ty += 1) {
+        var tx: u16 = 12;
+        while (tx <= 36) : (tx += 1) {
+            const g4 = surf.getPixel(tx, ty).toGray4();
+            if (g4 > 0 and g4 < 15) tri_aa = true;
+        }
+    }
+    try std.testing.expect(tri_aa);
+    drawProgressBar(&surf, Rect.init(10, 50, 120, 16), 15, Color.BLACK, Color.PAPER_WARM, Color.BLACK, false);
+    drawSlider(&surf, Rect.init(16, 76, 120, 28), 35, Color.BLACK, Color.WHITE, Color.LIGHT_GRAY);
+    drawToggle(&surf, 48, 4, false, Color.BLACK, Color.WHITE);
+    drawArcAA(&surf, 120, 28, 16, 2, -45, 90, Color.BLACK, Color.WHITE);
+    drawChevron(&surf, 134, 14, 20, .right, Color.BLACK, Color.WHITE);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+    // 5. Color OLED (rgb565) elevated card darkens slate bg cleanly without neutral-gray halo.
+    var fb565: [120 * 100 * 2]u8 = undefined;
+    var s565 = Surface.init(120, 100, &fb565, .rgb565);
+    const oled_bg = Color.fromRgb(24, 30, 42);
+    const oled_card = Color.fromRgb(36, 44, 58);
+    const oled_border = Color.fromRgb(118, 132, 150);
+    s565.clear(oled_bg);
+    drawCardElevated(&s565, Rect.init(16, 16, 80, 56), 14, oled_card, oled_border, 2);
+    const sh_px = s565.getPixel(56, 73);
+    try std.testing.expect(sh_px.toGray8() <= oled_bg.toGray8());
+    try std.testing.expect(sh_px.b >= sh_px.r);
+    try std.testing.expectEqual(@as(u32, 0), s565.oob_writes);
 }

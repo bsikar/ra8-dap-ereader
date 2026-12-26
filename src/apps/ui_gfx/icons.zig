@@ -62,22 +62,23 @@ pub fn drawBatteryIcon(surf: *Surface, x: u16, y: u16, size: u16, pct: u8, charg
         prim.fillRoundedRect(surf, Rect.init(bx +| pad, by +| pad, fw, bh -| pad * 2), 1, if (pct <= 15) Color.blend4(fg, bg, 10) else fg);
     }
     if (charging and size >= 20) {
-        prim.drawSegs16(surf, bx, by, bh, &.{ .{ 11, 2, 6, 8 }, .{ 6, 8, 10, 8 }, .{ 10, 8, 5, 14 } }, 2, if (pct >= 50) bg else fg, fg);
+        const bolt_x: i32 = @as(i32, bx) + @as(i32, (bw -| bh) / 2);
+        prim.drawSegs16(surf, bolt_x, by, bh, &.{ .{ 11, 2, 6, 8 }, .{ 6, 8, 10, 8 }, .{ 10, 8, 5, 14 } }, 2, if (pct >= 50) bg else fg, fg);
     }
 }
 
-/// Draws a transparent Wi-Fi signal arc icon (`bars` 0..3) using anti-aliased upper arcs.
+/// Draws a transparent Wi-Fi signal arc icon (`bars` 0..3) using anti-aliased round-capped upper arcs.
 pub fn drawWifiIcon(surf: *Surface, x: u16, y: u16, size: u16, bars: u8, fg: Color, bg: Color) void {
     if (size < 12) return;
     const s: i32 = size;
     const cx: i32 = @as(i32, x) + @divTrunc(s, 2);
-    const by: i32 = @as(i32, y) + @divTrunc(s * 4, 5);
+    const by: i32 = @as(i32, y) + @divTrunc(s * 13, 16);
     const tk: i32 = @max(@divTrunc(s, 12), 2);
     const muted = Color.blend4(fg, bg, 4);
-    prim.drawArcAA(surf, cx, by, @divTrunc(s * 9, 16), tk, -46, 92, if (bars >= 3) fg else muted, bg);
-    prim.drawArcAA(surf, cx, by, @divTrunc(s * 6, 16), tk, -46, 92, if (bars >= 2) fg else muted, bg);
-    prim.drawArcAA(surf, cx, by, @divTrunc(s * 3, 16), tk, -44, 88, if (bars >= 1) fg else muted, bg);
-    prim.fillCircleAA(surf, cx, by, @max(@divTrunc(s, 11), 2), if (bars >= 1) fg else muted, bg);
+    prim.drawArcAA(surf, cx, by, @divTrunc(s * 10, 16), tk, -45, 90, if (bars >= 3) fg else muted, bg);
+    prim.drawArcAA(surf, cx, by, @divTrunc(s * 7, 16), tk, -45, 90, if (bars >= 2) fg else muted, bg);
+    prim.drawArcAA(surf, cx, by, @divTrunc(s * 4, 16), tk, -43, 86, if (bars >= 1) fg else muted, bg);
+    prim.fillCircleAA(surf, cx, by, @max(@divTrunc(s, 12), 2), if (bars >= 1) fg else muted, bg);
 }
 
 fn drawRadialSpokes(surf: *Surface, cx: i32, cy: i32, r0: i32, r1: i32, t: u8, fg: Color, bg: Color) void {
@@ -93,14 +94,6 @@ fn drawRadialSpokes(surf: *Surface, cx: i32, cy: i32, r0: i32, r1: i32, t: u8, f
             fg,
             bg,
         );
-    }
-}
-
-fn drawTriH(surf: *Surface, x: u16, y: u16, h: u16, point_right: bool, fg: Color) void {
-    var row: u16 = 0;
-    while (row < h) : (row += 1) {
-        const w: u16 = @max((if (row < h / 2) row else h - 1 - row) + 2, 2);
-        surf.fillRect(Rect.init(if (point_right) x else x -| w, y +| row, w, 1), fg);
     }
 }
 
@@ -184,11 +177,11 @@ pub fn drawIcon(surf: *Surface, kind: IconKind, x: u16, y: u16, size: u16, fg: C
             prim.drawSegs16(surf, ix, iy, si, &.{ .{ 9, 3, 12, 5 }, .{ 12, 2, 12, 5 } }, t, fg, bg);
         },
         .play => {
-            const ht: u16 = s * 2 / 3;
-            var row: u16 = 0;
-            while (row < ht) : (row += 1) {
-                surf.fillRect(Rect.init(x +| s * 7 / 24, y +| (s -| ht) / 2 +| row, @max((if (row < ht / 2) row else ht - 1 - row) * 2 + 2, 2), 1), fg);
-            }
+            const ht: i32 = @divTrunc(si * 2, 3);
+            const wt: i32 = @max(@divTrunc(si * 7, 12), 6);
+            const px0: i32 = ix + @divTrunc(si * 7, 24);
+            const py0: i32 = iy + @divTrunc(si - ht, 2);
+            prim.fillTriangleAA(surf, px0, py0, px0 + wt, cy, px0, py0 + ht, fg, bg);
         },
         .pause => {
             const bw: u16 = @max(s / 5, 4);
@@ -201,7 +194,18 @@ pub fn drawIcon(surf: *Surface, kind: IconKind, x: u16, y: u16, size: u16, fg: C
             const py = y +| (s -| bh) / 2;
             const bw: u16 = @max(s / 8, 3);
             prim.fillRoundedRect(surf, Rect.init(if (kind == .prev) x +| s / 5 else x +| s * 4 / 5 -| bw, py, bw, bh), 1, fg);
-            drawTriH(surf, if (kind == .prev) x +| s * 4 / 5 else x +| s / 5, py, bh, kind == .next, fg);
+            const pyi: i32 = py;
+            const bhi: i32 = bh;
+            const bwi: i32 = bw;
+            if (kind == .prev) {
+                const tx_base: i32 = ix + @divTrunc(si * 4, 5);
+                const tx_tip: i32 = ix + @divTrunc(si, 5) + bwi + 1;
+                prim.fillTriangleAA(surf, tx_base, pyi, tx_base, pyi + bhi, tx_tip, pyi + @divTrunc(bhi, 2), fg, bg);
+            } else {
+                const tx_base: i32 = ix + @divTrunc(si, 5);
+                const tx_tip: i32 = ix + @divTrunc(si * 4, 5) - bwi - 1;
+                prim.fillTriangleAA(surf, tx_base, pyi, tx_tip, pyi + @divTrunc(bhi, 2), tx_base, pyi + bhi, fg, bg);
+            }
         },
         .check => prim.drawSegs16(surf, ix, iy, si, &.{ .{ 3, 9, 6, 12 }, .{ 6, 12, 13, 4 } }, @max(t, 3), fg, bg),
         .back => prim.drawChevron(surf, x, y, s, .left, fg, bg),
@@ -216,11 +220,12 @@ pub fn drawIcon(surf: *Surface, kind: IconKind, x: u16, y: u16, size: u16, fg: C
             const bx: u16 = x +| (s -| bw) / 2;
             const by: u16 = y +| s / 8;
             prim.fillRoundedRect(surf, Rect.init(bx, by, bw, bh), 2, fg);
-            var row: u16 = 0;
-            while (row < @max(bh / 4, 4)) : (row += 1) {
-                const cw = @min((row + 1) * 2, bw -| 4);
-                surf.fillRect(Rect.init(bx +| (bw -| cw) / 2, by +| bh -| 1 -| row, cw, 1), bg);
-            }
+            const nh: i32 = @max(@as(i32, bh / 4), 4);
+            const bxi: i32 = bx;
+            const byi: i32 = by;
+            const bwi: i32 = bw;
+            const bhi: i32 = bh;
+            prim.fillTriangleAA(surf, bxi + 2, byi + bhi + 1, bxi + bwi - 2, byi + bhi + 1, bxi + @divTrunc(bwi, 2), byi + bhi - nh, bg, fg);
         },
         .toc => for ([_]i32{ iy + @divTrunc(si, 4), cy, iy + @divTrunc(si * 3, 4) }) |ry| {
             prim.fillCircleAA(surf, ix + @divTrunc(si * 7, 32), ry, @max(@divTrunc(si, 12), 2), fg, bg);
@@ -229,7 +234,7 @@ pub fn drawIcon(surf: *Surface, kind: IconKind, x: u16, y: u16, size: u16, fg: C
         .sliders => for ([_]i32{ iy + @divTrunc(si, 4), cy, iy + @divTrunc(si * 3, 4) }, [_]i32{ ix + @divTrunc(si * 3, 8), ix + @divTrunc(si * 5, 8), ix + @divTrunc(si * 7, 16) }) |ry, kx| {
             const kr: i32 = @max(@divTrunc(si, 9), 3);
             surf.fillRect(Rect.init(x +| s / 8, @intCast(@max(ry - 1, 0)), s * 3 / 4, 2), fg);
-            prim.fillCircleAA(surf, kx, ry, kr, bg, bg);
+            prim.fillCircleAA(surf, kx, ry, kr - 1, bg, bg);
             prim.strokeCircleAA(surf, kx, ry, kr, @max(ti - 1, 2), fg, bg);
         },
         .jack_35, .jack_44 => {

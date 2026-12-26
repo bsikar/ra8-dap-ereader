@@ -25,14 +25,14 @@ pub const Section = enum(u8) {
     pub fn title(self: Section) []const u8 {
         return switch (self) {
             .root_menu => "Settings",
-            .wifi => "Wi-Fi (ESP32-C6)",
-            .bluetooth => "Bluetooth (FSC-BT1058)",
+            .wifi => "Wi-Fi",
+            .bluetooth => "Bluetooth",
             .display => "Display & Frontlight",
-            .power => "Power & 2S Battery",
-            .storage => "Storage (SD & NOR)",
-            .thermal => "Thermal Telemetry",
-            .ota => "System Update (OTA)",
-            .about => "About Device",
+            .power => "Power & Battery",
+            .storage => "Storage",
+            .thermal => "Thermal",
+            .ota => "System Update",
+            .about => "About",
             .factory_reset => "Factory Reset",
         };
     }

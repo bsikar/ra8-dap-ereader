@@ -146,11 +146,6 @@ fn drawTelemetryBar(ctx: RenderCtx, r: Rect, permille: u16, dither_fill: bool, m
     }
 }
 
-fn sectionIndex(sec: settings_app.Section) usize {
-    for (menu_sections, 0..) |m, idx| if (m == sec) return idx + 1;
-    return 0;
-}
-
 fn sectionIcon(sec: settings_app.Section) ui_gfx.IconKind {
     return switch (sec) {
         .wifi => .wifi,
@@ -227,24 +222,9 @@ fn drawHeader(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const L
             txt(ctx, Rect.init(br.x +| 36, br.y, br.w -| 44, br.h), .body, "BACK", .center, th.ink, th.bg);
         }
         txt(ctx, lo.header_sub_title, title_role, app.section.title(), .left, th.ink, th.surface);
-        if (!lo.header_sec_pill.isEmpty()) {
-            var bf: BufFmt = .{};
-            bf.str("SEC ");
-            bf.dec2(@intCast(sectionIndex(app.section)));
-            drawPillBtn(ctx, lo.header_sec_pill, .caption, bf.slice(), false, th.surface);
-        }
     } else {
         ui_gfx.drawIcon(ctx.surf, .settings, 26, 20, 28, th.ink, th.surface);
         txt(ctx, lo.header_root_title, title_role, app.section.title(), .left, th.ink, th.surface);
-        if (!lo.header_mode_pill.isEmpty()) {
-            const mp = lo.header_mode_pill;
-            const rad = @min(th.radius_pill, mp.h / 2);
-            ui_gfx.fillRoundedRect(ctx.surf, mp, rad, th.bg);
-            ui_gfx.strokeRoundedRect(ctx.surf, mp, rad, 2, th.border_strong);
-            ui_gfx.drawIcon(ctx.surf, if (th.is_dark) .moon else .sun, mp.x +| 10, mp.y +| 6, 24, th.ink, th.bg);
-            const lbl = if (th.profile.supports_color) "OLED COLOR" else if (th.is_dark) "DARK MODE" else "E-PAPER";
-            txt(ctx, Rect.init(mp.x +| 36, mp.y, mp.w -| 44, mp.h), .caption, lbl, .center, th.ink, th.bg);
-        }
     }
 }
 
@@ -293,7 +273,7 @@ fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const
     if (!lo.root_summary_card.isEmpty()) {
         const sr = lo.root_summary_card;
         ui_gfx.drawRule(ctx.surf, sr.x, lo.root_summary_label.y -| 12, sr.w, th.border, false);
-        txt(ctx, lo.root_summary_label, .caption, "SYSTEM TELEMETRY SNAPSHOT", .left, th.muted, th.bg);
+        txt(ctx, lo.root_summary_label, .caption, "SYSTEM OVERVIEW", .left, th.muted, th.bg);
         ui_gfx.drawCardElevated(ctx.surf, sr, th.radius_card, th.surface, th.border, 1);
 
         const soc = @min(app.power.soc_pct, 100);
@@ -307,10 +287,10 @@ fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const
         b1.str("W");
         var b2: [16]u8 = undefined;
         const cells = [_]struct { lbl: []const u8, val: []const u8, sub: []const u8, kind: ui_gfx.IconKind }{
-            .{ .lbl = "2S POWER", .val = b0.slice(), .sub = b1.slice(), .kind = .battery },
-            .{ .lbl = "WAVEFORM", .val = app.display.refresh_pref.shortCode(), .sub = if (app.display.dark_mode) "Eclipse Dark" else "Paper Light", .kind = if (app.display.dark_mode) .moon else .sun },
-            .{ .lbl = "PEAK TEMP", .val = device.ThermalTelemetry.formatTempC(app.thermal.peakTempDc(), &b2), .sub = app.thermal.tier.label(), .kind = .thermal },
-            .{ .lbl = "FIRMWARE", .val = app.about.firmware_ver, .sub = if (app.about.active_slot == .bank_a) "Active Bank A" else "Active Bank B", .kind = .info },
+            .{ .lbl = "BATTERY", .val = b0.slice(), .sub = b1.slice(), .kind = .battery },
+            .{ .lbl = "WAVEFORM", .val = app.display.refresh_pref.shortCode(), .sub = if (app.display.dark_mode) "Dark" else "Light", .kind = if (app.display.dark_mode) .moon else .sun },
+            .{ .lbl = "TEMPERATURE", .val = device.ThermalTelemetry.formatTempC(app.thermal.peakTempDc(), &b2), .sub = app.thermal.tier.label(), .kind = .thermal },
+            .{ .lbl = "FIRMWARE", .val = app.about.firmware_ver, .sub = if (app.about.active_slot == .bank_a) "Bank A" else "Bank B", .kind = .info },
         };
         for (cells, 0..) |cell, idx| {
             const cr = lo.root_summary_cells[idx];
@@ -324,11 +304,6 @@ fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 54, cr.w -| 32, 42), .heading, cell.val, .left, th.ink, th.surface);
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 104, cr.w -| 32, 26), .caption, cell.sub, .left, th.muted, th.surface);
         }
-        if (lo.root_footer_rule_y > 0) {
-            ui_gfx.drawRule(ctx.surf, sr.x, lo.root_footer_rule_y, sr.w, th.border, true);
-            txt(ctx, lo.root_footer_left, .caption, "ED060KHE 1072x1448 \xC2\xB7 300 PPI \xC2\xB7 16-GRAY", .left, th.muted, th.bg);
-            txt(ctx, lo.root_footer_right, .caption, "RA8P1 \xC2\xB7 2S LIPO \xC2\xB7 OCTAL NOR 64M", .right, th.muted, th.bg);
-        }
     }
 }
 
@@ -337,7 +312,7 @@ fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Lay
     const tc = lo.wifi_toggle_card;
     ui_gfx.drawCardElevated(ctx.surf, tc, th.radius_card, th.surface, th.border, 1);
     ui_gfx.drawWifiIcon(ctx.surf, tc.x +| 16, tc.y +| 18, 32, if (app.wifi.enabled) 3 else 0, th.ink, th.surface);
-    txt(ctx, Rect.init(tc.x +| 60, tc.y, tc.w -| 180, tc.h), .body, "Wi-Fi Radio (ESP32-C6)", .left, th.ink, th.surface);
+    txt(ctx, Rect.init(tc.x +| 60, tc.y, tc.w -| 180, tc.h), .body, "Wi-Fi", .left, th.ink, th.surface);
     if (!lo.wifi_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.wifi_toggle.x, lo.wifi_toggle.y, app.wifi.enabled, th.accent, th.surface);
 
     const sc = lo.wifi_status_card;
@@ -389,7 +364,7 @@ fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *cons
     const tc = lo.bt_toggle_card;
     ui_gfx.drawCardElevated(ctx.surf, tc, th.radius_card, th.surface, th.border, 1);
     ui_gfx.drawIcon(ctx.surf, .bluetooth, tc.x +| 16, tc.y +| 18, 32, th.ink, th.surface);
-    txt(ctx, Rect.init(tc.x +| 60, tc.y, tc.w -| 180, tc.h), .body, "Bluetooth Audio (LDAC / aptX)", .left, th.ink, th.surface);
+    txt(ctx, Rect.init(tc.x +| 60, tc.y, tc.w -| 180, tc.h), .body, "Bluetooth Audio", .left, th.ink, th.surface);
     if (!lo.bt_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.bt_toggle.x, lo.bt_toggle.y, app.bt.enabled, th.accent, th.surface);
 
     var i: usize = 0;
@@ -517,7 +492,7 @@ fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
     // 4 Tactile Bayer-Dithered Waveform Swatch Cards
     if (!lo.disp_swatches[0].isEmpty()) {
         ui_gfx.drawRule(ctx.surf, lo.disp_swatch_label.x, lo.disp_swatch_label.y -| 8, lo.disp_swatch_label.w, th.border, false);
-        txt(ctx, lo.disp_swatch_label, .caption, "WAVEFORM SWATCHES  \xC2\xB7  TAP TO APPLY", .left, th.muted, th.bg);
+        txt(ctx, lo.disp_swatch_label, .caption, "WAVEFORM", .left, th.muted, th.bg);
         for (waveform_prefs, 0..) |pref, idx| {
             const sw = lo.disp_swatches[idx];
             if (sw.isEmpty()) continue;
@@ -544,18 +519,18 @@ fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
         }
     }
 
-    // Panel Specification Card
+    // Display Settings Summary Card
     if (!lo.disp_spec_card.isEmpty()) {
         const sp = lo.disp_spec_card;
         const inner = sp.insetXY(24, 20);
         const hw = inner.w / 2;
         ui_gfx.drawCardElevated(ctx.surf, sp, th.radius_card, th.surface, th.border, th.card_elevation);
-        txt(ctx, Rect.init(inner.x, inner.y, inner.w, 22), .caption, "E-PAPER PANEL SPECIFICATION", .left, th.muted, th.surface);
-        txt(ctx, Rect.init(inner.x, inner.y +| 24, inner.w, 38), .heading, "ED060KHE \xC2\xB7 Carta 1300 (300 PPI)", .left, th.ink, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y, inner.w, 22), .caption, "REFRESH & SLEEP", .left, th.muted, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y +| 24, inner.w, 38), .heading, "1072 x 1448 \xC2\xB7 300 PPI", .left, th.ink, th.surface);
         ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 68, inner.w, th.border, false);
 
-        txt(ctx, Rect.init(inner.x, inner.y +| 82, hw, 30), .body, "Panel Geometry", .left, th.muted, th.surface);
-        txt(ctx, Rect.init(inner.x +| hw, inner.y +| 82, hw, 30), .body, "1072 x 1448 \xC2\xB7 16-Gray", .right, th.ink, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y +| 82, hw, 30), .body, "Grayscale Depth", .left, th.muted, th.surface);
+        txt(ctx, Rect.init(inner.x +| hw, inner.y +| 82, hw, 30), .body, "16-Level Monochrome", .right, th.ink, th.surface);
 
         var gbf: BufFmt = .{};
         gbf.str("Every ");
@@ -629,8 +604,7 @@ fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const La
         const inner = tc.insetXY(24, 20);
         const hw = inner.w / 2;
         ui_gfx.drawCardElevated(ctx.surf, tc, th.radius_card, th.surface, th.border, th.card_elevation);
-        txt(ctx, Rect.init(inner.x, inner.y, hw, 24), .caption, "2S PACK & SAFETY TELEMETRY", .left, th.muted, th.surface);
-        if (inner.w > 460) txt(ctx, Rect.init(inner.x +| hw, inner.y, hw, 24), .caption, "BQ25798 \xC2\xB7 MAX17261 \xC2\xB7 TPS25751S", .right, th.muted, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "BATTERY HEALTH & POWER", .left, th.muted, th.surface);
         ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 32, inner.w, th.border, false);
 
         const v_clamped = std.math.clamp(app.power.pack_mv, device.PowerStatus.min_2s_mv, device.PowerStatus.max_2s_mv);
@@ -689,9 +663,9 @@ fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const La
             txt(ctx, Rect.init(ac.x +| 28, ac.y +| 56, 76, 36), .caption, wbf.slice(), .center, th.ink, th.bg);
 
             const amp_ready = app.power.pd_watts >= 20 or app.power.desktop_amp_capable;
-            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 22, ac.w -| 148, 34), .body, "Desktop HV Amp (+/-12V Rail)", .left, th.ink, th.bg);
-            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 60, ac.w -| 148, 28), .body, if (amp_ready) "USB-C PD Ready (>= 20W Negotiated)" else "Portable Mode (Needs USB-C PD >= 20W)", .left, th.muted, th.bg);
-            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 98, ac.w -| 148, 24), .caption, "Rev 1.1 J201 Pack Current Cap: 3.0 A Continuous", .left, th.muted, th.bg);
+            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 22, ac.w -| 148, 34), .body, "Desktop Amp (+/-12V)", .left, th.ink, th.bg);
+            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 60, ac.w -| 148, 28), .body, if (amp_ready) "USB-C PD Ready (>= 20W)" else "Portable Mode (Needs 20W PD)", .left, th.muted, th.bg);
+            txt(ctx, Rect.init(ac.x +| 132, ac.y +| 98, ac.w -| 148, 24), .caption, "Continuous pack limit: 3.0 A", .left, th.muted, th.bg);
         }
     }
 }
@@ -804,10 +778,10 @@ fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
     }
 
     const temps = [_]struct { lbl: []const u8, sub: []const u8, dc: i16 }{
-        .{ .lbl = "Board TMP1075", .sub = "Mainboard Logic Zone", .dc = app.thermal.board_temp_dc },
-        .{ .lbl = "Headphone Amp", .sub = "Discrete +/-12V Stage", .dc = app.thermal.amp_temp_dc },
-        .{ .lbl = "EPD HV PMIC", .sub = "TPS651851 Panel Rail", .dc = app.thermal.epd_pmic_temp_dc },
-        .{ .lbl = "2S Pack NTC", .sub = "Battery Pack Thermistor", .dc = app.thermal.battery_temp_dc },
+        .{ .lbl = "Mainboard", .sub = "Logic & Processor", .dc = app.thermal.board_temp_dc },
+        .{ .lbl = "Headphone Amp", .sub = "Output Stage", .dc = app.thermal.amp_temp_dc },
+        .{ .lbl = "Display Power", .sub = "Panel Controller", .dc = app.thermal.epd_pmic_temp_dc },
+        .{ .lbl = "Battery Pack", .sub = "Cell Thermistor", .dc = app.thermal.battery_temp_dc },
     };
     for (temps, 0..) |row, idx| {
         const cr = lo.thermal_cards[idx];
@@ -857,7 +831,7 @@ fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layo
         ui_gfx.drawCardElevated(ctx.surf, sf, th.radius_card, th.bg, th.border, 1);
         txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "DUAL-BANK OTA SAFETY", .left, th.muted, th.bg);
         ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 30, inner.w, th.border, false);
-        txt(ctx, Rect.init(inner.x, inner.y +| 44, inner.w, 30), .body, if (app.about.active_slot == .bank_a) "Active Slot: Bank A (MRAM_APP_A)" else "Active Slot: Bank B (MRAM_APP_B)", .left, th.ink, th.bg);
+        txt(ctx, Rect.init(inner.x, inner.y +| 44, inner.w, 30), .body, if (app.about.active_slot == .bank_a) "Active Slot: Bank A" else "Active Slot: Bank B", .left, th.ink, th.bg);
         txt(ctx, Rect.init(inner.x, inner.y +| 86, inner.w, 30), .body, "Verification: Ed25519 Signed Manifest", .left, th.muted, th.bg);
         txt(ctx, Rect.init(inner.x, inner.y +| 128, inner.w, 30), .body, if (app.power.allowsOtaUpdate()) "Battery Guard: OK (>= 20% or Charging)" else "Battery Guard: Blocked (< 20%)", .left, th.ink, th.bg);
     }
@@ -876,6 +850,7 @@ fn drawAbout(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const La
     sbf.u32Dec(app.about.nor_mib);
     sbf.str(" MiB");
     txt(ctx, Rect.init(pc.x +| 70, pc.y +| 68, pc.w -| 96, 28), .body, sbf.slice(), .left, th.muted, th.surface);
+    txt(ctx, Rect.init(pc.x +| 70, pc.y +| 104, pc.w -| 96, 24), .caption, "ED060KHE 1072x1448 \xC2\xB7 300 PPI \xC2\xB7 16-Gray", .left, th.muted, th.surface);
     if (pc.w > 360) drawPillBtn(ctx, Rect.init(pc.right() -| 152, pc.y +| 20, 132, 36), .caption, if (app.about.active_slot == .bank_a) "BANK A" else "BANK B", true, th.surface);
 
     if (!lo.about_fw_card.isEmpty()) {

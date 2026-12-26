@@ -22,8 +22,6 @@ pub const Layout = struct {
     // Global Header
     header: Rect = .{},
     header_back: Rect = .{},
-    header_mode_pill: Rect = .{},
-    header_sec_pill: Rect = .{},
     header_root_title: Rect = .{},
     header_sub_title: Rect = .{},
 
@@ -32,9 +30,6 @@ pub const Layout = struct {
     root_summary_label: Rect = .{},
     root_summary_card: Rect = .{},
     root_summary_cells: [4]Rect = @splat(.{}),
-    root_footer_rule_y: u16 = 0,
-    root_footer_left: Rect = .{},
-    root_footer_right: Rect = .{},
 
     // Wi-Fi
     wifi_toggle_card: Rect = .{},
@@ -110,17 +105,8 @@ pub const Layout = struct {
         if (w >= 168 and h >= 68) {
             lo.header_back = Rect.init(16, 12, 136, 44).clamp(w, h);
         }
-        if (w >= 400 and h >= 68) {
-            const mp_w: u16 = if (w >= 640) 184 else 148;
-            lo.header_mode_pill = Rect.init(w -| (mp_w +| pad), 16, mp_w, 36).clamp(w, h);
-        }
-        if (w >= 640 and h >= 68) {
-            lo.header_sec_pill = Rect.init(w -| 156, 18, 128, 32).clamp(w, h);
-        }
-        const root_title_r: u16 = if (!lo.header_mode_pill.isEmpty()) lo.header_mode_pill.x -| 12 else w -| pad;
-        lo.header_root_title = Rect.init(66, 12, root_title_r -| 66, 44).clamp(w, h);
-        const sub_title_r: u16 = if (!lo.header_sec_pill.isEmpty()) lo.header_sec_pill.x -| 12 else w -| pad;
-        lo.header_sub_title = Rect.init(170, 12, sub_title_r -| 170, 44).clamp(w, h);
+        lo.header_root_title = Rect.init(66, 12, (w -| pad) -| 66, 44).clamp(w, h);
+        lo.header_sub_title = Rect.init(170, 12, (w -| pad) -| 170, 44).clamp(w, h);
 
         // Root menu (exact `y = 84 + i * 96, h = 82` at `h >= 1000`; fluid 9-row stack on compact viewports)
         const body = hdr_split.rest;
@@ -140,13 +126,6 @@ pub const Layout = struct {
             lo.root_summary_card = Rect.init(pad, 998, w -| (pad * 2), 148).clamp(w, h);
             for (&lo.root_summary_cells, 0..) |*cell, idx| {
                 cell.* = lo.root_summary_card.gridCell(4, 1, @intCast(idx), 0, 0, 0);
-            }
-            if (h >= 1260) {
-                lo.root_footer_rule_y = 1178;
-                const foot = Rect.init(pad +| 4, 1196, w -| (pad * 2 +| 8), 24).clamp(w, h);
-                const split = foot.splitLeft(foot.w / 2);
-                lo.root_footer_left = split.left;
-                lo.root_footer_right = split.rest;
             }
         }
 

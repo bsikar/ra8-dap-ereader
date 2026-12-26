@@ -209,11 +209,10 @@ pub const Layout = struct {
             lo.np_subtitle = Rect.init(36, info_y +| 48, text_w, 32);
 
             const badge_y: u16 = info_y +| 92;
-            if (w >= 900) {
-                const bx: u16 = (w -| 820) / 2;
+            if (w >= 720) {
+                const bx: u16 = (w -| 564) / 2;
                 lo.np_badges[0] = Rect.init(bx, badge_y, 340, 40);
-                lo.np_badges[1] = Rect.init(bx +| 356, badge_y, 244, 40);
-                lo.np_badges[2] = Rect.init(bx +| 616, badge_y, 204, 40);
+                lo.np_badges[1] = Rect.init(bx +| 360, badge_y, 204, 40);
             } else {
                 lo.np_badges[0] = Rect.init(36, badge_y, @min(text_w, 340), 38);
             }

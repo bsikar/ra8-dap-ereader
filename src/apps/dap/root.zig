@@ -33,6 +33,7 @@ pub const MusicLibrary = library.MusicLibrary;
 pub const EqPreset = dsp.EqPreset;
 pub const CrossfeedMode = dsp.CrossfeedMode;
 pub const LoudnessNorm = dsp.LoudnessNorm;
+pub const DacFilterPreset = dsp.DacFilterPreset;
 pub const VolumeControl = dsp.VolumeControl;
 pub const DspState = dsp.DspState;
 pub const OutputRoute = output.OutputRoute;
@@ -40,8 +41,10 @@ pub const AmpMode = output.AmpMode;
 pub const ThermalTier = output.ThermalTier;
 pub const LockoutReason = output.LockoutReason;
 pub const EnvironmentTelemetry = output.EnvironmentTelemetry;
+pub const AudioSignalTelemetry = output.AudioSignalTelemetry;
 pub const OutputController = output.OutputController;
 pub const MicSource = output.MicSource;
+pub const RecorderError = output.RecorderError;
 pub const MicRecorderStub = output.MicRecorderStub;
 
 test {

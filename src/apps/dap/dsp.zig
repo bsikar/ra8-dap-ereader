@@ -175,6 +175,48 @@ pub const VolumeControl = struct {
     }
 };
 
+pub const DacFilterPreset = enum(u3) {
+    minimum_phase = 0,
+    linear_phase_fast_apodizing = 1,
+    linear_phase_fast = 2,
+    linear_phase_fast_low_ripple = 3,
+    linear_phase_slow = 4,
+    minimum_phase_fast = 5,
+    minimum_phase_slow = 6,
+    minimum_phase_slow_low_dispersion = 7,
+
+    pub fn next(self: DacFilterPreset) DacFilterPreset {
+        return @fromBackingInt(@intCast(@as(u3, @truncate((@as(u8, @backingInt(self)) + 1) % 8))));
+    }
+
+    pub fn label(self: DacFilterPreset) []const u8 {
+        return switch (self) {
+            .minimum_phase => "Minimum Phase",
+            .linear_phase_fast_apodizing => "Linear Fast Apodizing",
+            .linear_phase_fast => "Linear Fast",
+            .linear_phase_fast_low_ripple => "Linear Low-Ripple",
+            .linear_phase_slow => "Linear Slow",
+            .minimum_phase_fast => "Min-Phase Fast",
+            .minimum_phase_slow => "Min-Phase Slow",
+            .minimum_phase_slow_low_dispersion => "Min-Phase Low-Disp",
+        };
+    }
+
+    /// Normalized filter magnitude attenuation curve across 10 frequency points (0.0..1.0 Fs).
+    pub fn rolloffAtten(self: DacFilterPreset) [10]u16 {
+        return switch (self) {
+            .linear_phase_fast_apodizing => .{ 8, 8, 18, 52, 86, 94, 95, 95, 95, 95 },
+            .linear_phase_fast => .{ 8, 8, 10, 26, 62, 88, 94, 95, 95, 95 },
+            .linear_phase_fast_low_ripple => .{ 8, 8, 11, 30, 66, 89, 94, 95, 95, 95 },
+            .linear_phase_slow => .{ 8, 14, 24, 38, 52, 66, 78, 88, 93, 95 },
+            .minimum_phase => .{ 8, 8, 14, 38, 72, 89, 93, 95, 95, 95 },
+            .minimum_phase_fast => .{ 8, 8, 12, 34, 68, 86, 92, 94, 95, 95 },
+            .minimum_phase_slow => .{ 8, 16, 28, 42, 56, 69, 80, 89, 93, 95 },
+            .minimum_phase_slow_low_dispersion => .{ 8, 12, 22, 36, 50, 64, 76, 86, 92, 95 },
+        };
+    }
+};
+
 pub const DspState = struct {
     eq_enabled: bool = true,
     preset: EqPreset = .flat,
@@ -182,6 +224,7 @@ pub const DspState = struct {
     selected_band: u8 = 0,
     crossfeed: CrossfeedMode = .off,
     loudness: LoudnessNorm = .off,
+    dac_filter: DacFilterPreset = .linear_phase_fast_apodizing,
     preamp_half_db: i8 = 0,
     volume: VolumeControl = .{},
 
@@ -233,6 +276,10 @@ pub const DspState = struct {
 
     pub fn cycleLoudness(self: *DspState) void {
         self.loudness = self.loudness.next();
+    }
+
+    pub fn cycleDacFilter(self: *DspState) void {
+        self.dac_filter = self.dac_filter.next();
     }
 
     pub fn resetEqFlat(self: *DspState) void {

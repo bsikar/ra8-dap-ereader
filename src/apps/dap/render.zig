@@ -121,6 +121,59 @@ fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layo
     }
 }
 
+fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row_idx: usize, is_sel: bool, primary: []const u8, secondary: []const u8, badge_txt: ?[]const u8, right_sub: ?[]const u8) bool {
+    const card = lo.libraryRowCard(row_idx);
+    if (card.isEmpty() or card.w < 32) return false;
+    const th = ctx.theme;
+    const bg = if (is_sel) th.surface else th.bg;
+    ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, bg, if (is_sel) th.border_strong else th.border, if (is_sel) th.card_elevation else 1);
+    if (is_sel) ui_gfx.fillRoundedRect(ctx.surf, Rect.init(card.x +| 1, card.y +| 10, 5, card.h -| 20), 2, th.accent);
+
+    const disc_r: i32 = if (lo.compact) 16 else 21;
+    const dcx: i32 = @as(i32, card.x) + disc_r + 16;
+    const dcy: i32 = @as(i32, card.y) + @as(i32, card.h / 2);
+    const disc_col = Color.fromRgb(18, 20, 24);
+    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, disc_r, disc_col, bg);
+    ui_gfx.strokeCircleAA(ctx.surf, dcx, dcy, @max(disc_r - 6, 4), 1, th.muted, disc_col);
+    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, @max(@divTrunc(disc_r, 3), 4), th.surface, disc_col);
+    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, 2, disc_col, th.surface);
+
+    const left_x: u16 = card.x +| @as(u16, @intCast(disc_r * 2)) +| 30;
+    const right_w: u16 = if (card.w > 460) 264 else if (card.w > 340) 140 else 0;
+    const text_w: u16 = (card.right() -| right_w) -| left_x -| 10;
+    txt(ctx, Rect.init(left_x, card.y +| 8, text_w, 30), .body, primary, .left, th.ink, bg);
+    txt(ctx, Rect.init(left_x, card.y +| 40, text_w, 22), .caption, secondary, .left, th.muted, bg);
+
+    if (right_w > 0) {
+        const rx = card.right() -| right_w -| 12;
+        if (right_w >= 200 and badge_txt != null) {
+            pill(ctx, Rect.init(rx, card.y +| 10, right_w, 30), .caption, badge_txt.?, is_sel, th.accent, if (is_sel) th.accent_fg else th.bg);
+            if (right_sub) |rs| txt(ctx, Rect.init(rx, card.y +| 44, right_w, 22), .caption, rs, .right, th.muted, bg);
+        } else if (right_sub) |rs| {
+            txt(ctx, Rect.init(rx, card.y +| 18, right_w, 26), .caption, rs, .right, th.muted, bg);
+        }
+    }
+    return true;
+}
+
+fn drawTrackListByIds(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout, ids: []const u32) usize {
+    var shown: usize = 0;
+    for (ids, 0..) |tid, row_idx| {
+        const tr = app.lib.findTrack(tid) orelse continue;
+        var sub_buf: [112]u8 = undefined;
+        const sub_str = std.fmt.bufPrint(&sub_buf, "{s} \xC2\xB7 {s}", .{ tr.artist(), tr.album() }) catch tr.artist();
+        var bbuf: [40]u8 = undefined;
+        var dbuf: [16]u8 = undefined;
+        const rsub = if (tr.is_audiobook)
+            (std.fmt.bufPrint(&dbuf, "{d}%", .{tr.progressPercent()}) catch "")
+        else
+            formatMmSs(tr.duration_ms, &dbuf);
+        if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, tr.title(), sub_str, formatHiResBadge(tr, &bbuf), rsub)) break;
+        shown += 1;
+    }
+    return shown;
+}
+
 fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
     const th = ctx.theme;
     const tabs = [_]dap_lib.BrowseTab{ .artists, .albums, .tracks, .folders, .cue_sheets, .playlists, .audiobooks };
@@ -142,58 +195,80 @@ fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout
         ui_gfx.drawRule(ctx.surf, lo.lib_list.x, lo.browse_rule_y, lo.lib_list.w, th.border, false);
     }
 
-    var row_idx: usize = 0;
-    while (row_idx < app.lib.track_count) : (row_idx += 1) {
-        const card = lo.libraryRowCard(row_idx);
-        if (card.isEmpty() or card.w < 32) break;
-        const tr = &app.lib.tracks[row_idx];
-        const is_sel = (row_idx == app.selected_index);
-        const bg = if (is_sel) th.surface else th.bg;
-        const bdr = if (is_sel) th.border_strong else th.border;
-
-        ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, bg, bdr, if (is_sel) th.card_elevation else 1);
-        if (is_sel) {
-            ui_gfx.fillRoundedRect(ctx.surf, Rect.init(card.x +| 1, card.y +| 10, 5, card.h -| 20), 2, th.accent);
-        }
-
-        // AA mini vinyl emblem
-        const disc_r: i32 = if (lo.compact) 16 else 21;
-        const dcx: i32 = @as(i32, card.x) + disc_r + 16;
-        const dcy: i32 = @as(i32, card.y) + @as(i32, card.h / 2);
-        const disc_col = Color.fromRgb(18, 20, 24);
-        ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, disc_r, disc_col, bg);
-        ui_gfx.strokeCircleAA(ctx.surf, dcx, dcy, @max(disc_r - 6, 4), 1, th.muted, disc_col);
-        ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, @max(@divTrunc(disc_r, 3), 4), th.surface, disc_col);
-        ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, 2, disc_col, th.surface);
-
-        const left_x: u16 = card.x +| @as(u16, @intCast(disc_r * 2)) +| 30;
-        const right_w: u16 = if (card.w > 460) 264 else if (card.w > 340) 140 else 0;
-        const text_w: u16 = (card.right() -| right_w) -| left_x -| 10;
-
-        txt(ctx, Rect.init(left_x, card.y +| 8, text_w, 30), .body, tr.title(), .left, th.ink, bg);
-        var sub_buf: [112]u8 = undefined;
-        const sub_str = std.fmt.bufPrint(&sub_buf, "{s} \xC2\xB7 {s}", .{ tr.artist(), tr.album() }) catch tr.artist();
-        txt(ctx, Rect.init(left_x, card.y +| 40, text_w, 22), .caption, sub_str, .left, th.muted, bg);
-
-        if (right_w > 0) {
-            const rx = card.right() -| right_w -| 12;
-            if (right_w >= 200) {
-                var bbuf: [40]u8 = undefined;
-                pill(ctx, Rect.init(rx, card.y +| 10, right_w, 30), .caption, formatHiResBadge(tr, &bbuf), is_sel, th.accent, if (is_sel) th.accent_fg else th.bg);
-                var dbuf: [16]u8 = undefined;
-                txt(ctx, Rect.init(rx, card.y +| 44, right_w, 22), .caption, formatMmSs(tr.duration_ms, &dbuf), .right, th.muted, bg);
-            } else {
-                var dbuf: [16]u8 = undefined;
-                txt(ctx, Rect.init(rx, card.y +| 18, right_w, 26), .caption, formatMmSs(tr.duration_ms, &dbuf), .right, th.muted, bg);
+    var item_count: usize = 0;
+    var tmp_ids: [dap_lib.max_tracks]u32 = undefined;
+    var tmp_names: [dap_lib.max_tracks][]const u8 = undefined;
+    switch (app.browse_tab) {
+        .artists => {
+            const n = app.lib.collectUniqueArtists(&tmp_names);
+            item_count = n;
+            for (tmp_names[0..n], 0..) |art, row_idx| {
+                const cnt = app.lib.collectTracksByArtist(art, &tmp_ids);
+                var sbuf: [32]u8 = undefined;
+                const sub = std.fmt.bufPrint(&sbuf, "{d} track(s)", .{cnt}) catch "";
+                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, art, sub, "ARTIST", null)) break;
             }
-        }
+        },
+        .albums => {
+            const n = app.lib.collectUniqueAlbums(null, &tmp_names);
+            item_count = n;
+            for (tmp_names[0..n], 0..) |alb, row_idx| {
+                const cnt = app.lib.collectTracksByAlbum(alb, &tmp_ids);
+                const first_art = if (cnt > 0) (if (app.lib.findTrack(tmp_ids[0])) |ft| ft.artist() else "") else "";
+                var sbuf: [80]u8 = undefined;
+                const sub = std.fmt.bufPrint(&sbuf, "{s} \xC2\xB7 {d} track(s)", .{ first_art, cnt }) catch first_art;
+                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, alb, sub, "ALBUM", null)) break;
+            }
+        },
+        .tracks => {
+            const n = app.lib.collectMusicTracks(&tmp_ids);
+            item_count = n;
+            _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
+        },
+        .folders => {
+            const n = app.lib.collectUniqueFolders(&tmp_names);
+            item_count = n;
+            for (tmp_names[0..n], 0..) |fld, row_idx| {
+                const cnt = app.lib.collectTracksByFolder(fld, &tmp_ids);
+                var sbuf: [32]u8 = undefined;
+                const sub = std.fmt.bufPrint(&sbuf, "{d} file(s)", .{cnt}) catch "";
+                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, fld, sub, "FOLDER", null)) break;
+            }
+        },
+        .cue_sheets => {
+            item_count = app.lib.cue_count;
+            for (app.lib.cue_sheets[0..app.lib.cue_count], 0..) |*c, row_idx| {
+                var sbuf: [32]u8 = undefined;
+                const sub = std.fmt.bufPrint(&sbuf, "{d} track(s)", .{c.track_count}) catch "";
+                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, c.title(), c.path(), "CUE", sub)) break;
+            }
+        },
+        .playlists => {
+            item_count = app.lib.playlist_count;
+            for (app.lib.playlists[0..app.lib.playlist_count], 0..) |*pl, row_idx| {
+                var sbuf: [32]u8 = undefined;
+                const sub = std.fmt.bufPrint(&sbuf, "{d} track(s)", .{pl.track_count}) catch "";
+                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, pl.name(), sub, "PLAYLIST", null)) break;
+            }
+        },
+        .audiobooks => {
+            const n = app.lib.collectAudiobooks(&tmp_ids);
+            item_count = n;
+            _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
+        },
     }
 
-    if (app.lib.track_count == 0 and !lo.lib_empty_card.isEmpty()) {
+    if (item_count == 0 and !lo.lib_empty_card.isEmpty()) {
         const ec = lo.lib_empty_card;
+        const empty_msg = switch (app.browse_tab) {
+            .cue_sheets => "No CUE sheets found",
+            .playlists => "No playlists created",
+            .audiobooks => "No audiobooks loaded",
+            else => "No audio files loaded",
+        };
         ui_gfx.drawCardElevated(ctx.surf, ec, th.radius_card, th.surface, th.border, 1);
         ui_gfx.drawIcon(ctx.surf, .vinyl, ec.x +| (ec.w -| 56) / 2, ec.y +| 22, 56, th.muted, th.surface);
-        txt(ctx, Rect.init(ec.x +| 16, ec.y +| 90, ec.w -| 32, 32), .body, "No audio tracks indexed", .center, th.muted, th.surface);
+        txt(ctx, Rect.init(ec.x +| 16, ec.y +| 90, ec.w -| 32, 32), .body, empty_msg, .center, th.muted, th.surface);
     }
 }
 
@@ -667,7 +742,7 @@ fn drawOutputAmp(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layo
             const csz: u16 = if (lo.compact) 20 else 32;
             ui_gfx.drawIcon(ctx.surf, .check, c.right() -| csz -| 16, c.y +| (c.h -| csz) / 2, csz, fg, bg);
         } else if (m == .desktop and desktop_locked and c.w > 220) {
-            pill(ctx, Rect.init(c.right() -| 104, c.y +| (c.h -| 30) / 2, 86, 30), .caption, "LOCKED", false, th.danger, th.surface);
+            pill(ctx, Rect.init(c.right() -| 122, c.y +| (c.h -| 30) / 2, 104, 30), .caption, "LOCKED", false, th.danger, th.surface);
         }
     }
 
@@ -680,16 +755,19 @@ fn drawOutputAmp(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layo
         txt(ctx, Rect.init(lk.x +| pill_w +| 24, lk.y +| 4, lk.w -| pill_w -| 36, lk.h -| 8), if (lo.compact) .caption else .body, app.out_ctrl.active_lockout.bannerText(), .left, th.ink, th.surface_alt);
     }
 
-    if (!lo.amp_dac_card.isEmpty()) drawDacFilterCard(ctx, lo.amp_dac_card, lo.compact);
+    if (!lo.amp_dac_card.isEmpty()) drawDacFilterCard(app, ctx, lo.amp_dac_card, lo.compact);
     if (!lo.amp_tel_card.isEmpty()) drawOutputTelemetryCard(app, ctx, lo.amp_tel_card, lo.compact);
 }
 
-fn drawDacFilterCard(ctx: RenderCtx, card: Rect, compact: bool) void {
+fn drawDacFilterCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: Rect, compact: bool) void {
     const th = ctx.theme;
+    const filt = app.dsp_state.dac_filter;
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, th.bg, th.border_strong, th.card_elevation);
-    txt(ctx, Rect.init(card.x +| 18, card.y +| 10, card.w / 2, 24), .caption, "DIGITAL FILTER \xC2\xB7 MIN-PHASE", .left, th.ink, th.bg);
+    txt(ctx, Rect.init(card.x +| 18, card.y +| 10, card.w / 2, 24), .caption, "DIGITAL FILTER", .left, th.ink, th.bg);
     if (card.w > 460) {
-        pill(ctx, Rect.init(card.right() -| 196, card.y +| 10, 176, 30), .caption, "132 dB DNR", true, th.accent, th.accent_fg);
+        pill(ctx, Rect.init(card.right() -| 280, card.y +| 10, 260, 30), .caption, filt.label(), true, th.accent, th.accent_fg);
+    } else if (card.w > 260) {
+        txt(ctx, Rect.init(card.x +| card.w / 2, card.y +| 10, card.w / 2 -| 18, 24), .caption, filt.label(), .right, th.ink_soft, th.bg);
     }
 
     const left_pad: u16 = if (compact) 48 else 72;
@@ -709,7 +787,7 @@ fn drawDacFilterCard(ctx: RenderCtx, card: Rect, compact: bool) void {
     while (dy +| 4 < plot.bottom()) : (dy += 8) ctx.surf.vline(nyq_x, dy, 4, th.muted);
 
     const curve_x = [_]u16{ 0, 38, 44, 48, 51, 54, 58, 66, 80, 100 };
-    const curve_a = [_]u16{ 8, 8, 12, 34, 68, 86, 92, 94, 95, 95 };
+    const curve_a = filt.rolloffAtten();
     var px_arr: [curve_x.len]i32 = undefined;
     var py_arr: [curve_x.len]i32 = undefined;
     for (curve_x, 0..) |cx_p, i| {
@@ -735,11 +813,17 @@ fn drawDacFilterCard(ctx: RenderCtx, card: Rect, compact: bool) void {
     txt(ctx, Rect.init(plot.right() -| 72, plot.bottom() +| 4, 72, 20), .caption, "1.0 Fs", .right, th.muted, th.bg);
 }
 
-fn drawTelemetryBarRow(ctx: RenderCtx, r: Rect, label: []const u8, val: []const u8, pm: u16) void {
+fn drawTelemetryKvRow(ctx: RenderCtx, x: u16, y: u16, w: u16, label: []const u8, val: []const u8, val_fg: Color) void {
     const th = ctx.theme;
-    txt(ctx, Rect.init(r.x, r.y, r.w / 2, 22), .caption, label, .left, th.ink_soft, th.surface);
-    txt(ctx, Rect.init(r.x +| r.w / 2, r.y, r.w -| r.w / 2, 22), .caption, val, .right, th.ink, th.surface);
-    ui_gfx.drawProgressBar(ctx.surf, Rect.init(r.x, r.y +| 24, r.w, @min(18, r.h -| 24)), pm, th.accent, th.bg, th.border_strong, false);
+    txt(ctx, Rect.init(x, y, w / 2, 24), .caption, label, .left, th.muted, th.surface);
+    txt(ctx, Rect.init(x +| w / 2, y, w -| w / 2, 24), .caption, val, .right, val_fg, th.surface);
+}
+
+fn formatDeciSigned(val: ?i16, unit: []const u8, empty: []const u8, buf: []u8) []const u8 {
+    const v = val orelse return empty;
+    const sign: []const u8 = if (v < 0) "-" else "";
+    const a: u32 = @intCast(@abs(@as(i32, v)));
+    return std.fmt.bufPrint(buf, "{s}{d}.{d} {s}", .{ sign, a / 10, a % 10, unit }) catch empty;
 }
 
 fn drawOutputTelemetryCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: Rect, compact: bool) void {
@@ -747,93 +831,114 @@ fn drawOutputTelemetryCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: Rec
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, th.surface, th.border_strong, th.card_elevation);
     const pad: u16 = if (compact) 14 else 24;
     const inner_w = card.w -| (pad * 2);
-    txt(ctx, Rect.init(card.x +| pad, card.y +| 12, inner_w / 2, 24), .caption, "OUTPUT TELEMETRY", .left, th.ink, th.surface);
-    const rail_pill = if (!app.out_ctrl.route.isAnalog()) "Digital" else if (app.out_ctrl.amp_mode == .desktop) "High Gain" else "Low/Mid Gain";
-    if (card.w > 340) {
-        pill(ctx, Rect.init(card.right() -| 164, card.y +| 10, 144, 28), .caption, rail_pill, true, th.accent, th.accent_fg);
-    }
-    ui_gfx.drawRule(ctx.surf, card.x +| pad, card.y +| 44, inner_w, th.border, false);
+    txt(ctx, Rect.init(card.x +| pad, card.y +| 12, inner_w / 2, 24), .caption, "OUTPUT & SIGNAL", .left, th.ink, th.surface);
 
     const is_analog = app.out_ctrl.route.isAnalog();
-    const is_bal = app.out_ctrl.route == .bal_4_4mm;
-    const is_desk = app.out_ctrl.amp_mode == .desktop and is_bal;
-    const vol_scale: u32 = if (app.dsp_state.volume.muted or !is_analog)
-        0
-    else
-        (@as(u32, @min(app.dsp_state.volume.step, dap_dsp.VolumeControl.max_step)) * 100) / dap_dsp.VolumeControl.max_step;
+    const rail_pill = if (!is_analog) "Digital" else if (app.out_ctrl.amp_mode == .desktop) "+/-12V Desktop" else "+/-8.5V Portable";
+    if (card.w > 340) pill(ctx, Rect.init(card.right() -| 196, card.y +| 10, 176, 28), .caption, rail_pill, true, th.accent, th.accent_fg);
+    ui_gfx.drawRule(ctx.surf, card.x +| pad, card.y +| 44, inner_w, th.border, false);
 
-    const max_vrms_t: u32 = if (!is_analog) 0 else if (is_desk) 89 else if (is_bal) 40 else 20;
-    const live_vrms_t: u32 = (max_vrms_t * vol_scale) / 100;
-    const max_mw: u32 = if (!is_analog) 0 else if (is_desk) 2500 else if (is_bal) 500 else 125;
-    const live_mw: u32 = (max_mw * vol_scale * vol_scale) / 10_000;
+    // Real volume attenuation bar
+    const vol = app.dsp_state.volume;
+    const vol_pm: u16 = if (vol.muted) 0 else @intCast((@as(u32, @min(vol.step, dap_dsp.VolumeControl.max_step)) * 1000) / dap_dsp.VolumeControl.max_step);
+    var vbuf: [16]u8 = undefined;
+    drawTelemetryKvRow(ctx, card.x +| pad, card.y +| 54, inner_w, "Volume Attenuation", vol.formatDb(&vbuf), th.ink);
+    ui_gfx.drawProgressBar(ctx.surf, Rect.init(card.x +| pad, card.y +| 82, inner_w, 16), vol_pm, th.accent, th.bg, th.border_strong, false);
 
-    const imp_txt = if (!is_analog) "Digital" else if (is_desk) "32-600 ohm" else if (is_bal) "32-300 ohm" else "16-64 ohm";
-    const imp_pm: u16 = if (!is_analog) 0 else if (is_desk) 920 else if (is_bal) 620 else 320;
-    var vbuf: [32]u8 = undefined;
-    const v_txt = std.fmt.bufPrint(&vbuf, "{d}.{d} Vrms", .{ live_vrms_t / 10, live_vrms_t % 10 }) catch "";
-    var pbuf: [32]u8 = undefined;
-    const p_txt = std.fmt.bufPrint(&pbuf, "{d} mW", .{live_mw}) catch "";
+    // Honest live audio SNR, clock lock, faults, BLE signal, PD, and thermal rows
+    const sig = app.out_ctrl.signal;
+    var rms_b: [20]u8 = undefined;
+    var snr_b: [20]u8 = undefined;
+    const rms_s = formatDeciSigned(sig.rms_dbfs_dc, "dBFS", "-- dBFS", &rms_b);
+    const snr_s = if (sig.measuredSnrDc()) |s| (std.fmt.bufPrint(&snr_b, "{d}.{d} dB", .{ s / 10, s % 10 }) catch "--.- dB") else "--.- dB";
+    var sig_b: [56]u8 = undefined;
+    const sig_txt = std.fmt.bufPrint(&sig_b, "{s}  \xC2\xB7  SNR {s}", .{ rms_s, snr_s }) catch "--";
 
-    const row_step: u16 = if (compact) 46 else 56;
-    drawTelemetryBarRow(ctx, Rect.init(card.x +| pad, card.y +| 52, inner_w, 42), "Impedance", imp_txt, imp_pm);
-    if (card.h >= 150) {
-        drawTelemetryBarRow(ctx, Rect.init(card.x +| pad, card.y +| 52 +| row_step, inner_w, 42), "Output Swing", v_txt, @intCast(@min((live_vrms_t * 1000) / 90, 1000)));
+    const clk_s = if (sig.clock_locked) |lk| (if (lk) "PLL Locked" else "Unlocked") else "--";
+    var clk_b: [56]u8 = undefined;
+    const clk_txt = std.fmt.bufPrint(&clk_b, "{s}  \xC2\xB7  {d} UR / {d} DC", .{ clk_s, sig.underrun_count, sig.dc_fault_count }) catch "--";
+
+    var bt_b: [56]u8 = undefined;
+    const route_k: []const u8 = if (app.out_ctrl.route == .bluetooth) "BLE Signal" else "Power Rail";
+    const route_v: []const u8 = if (app.out_ctrl.route == .bluetooth) blk: {
+        var rb: [16]u8 = undefined;
+        var sb: [16]u8 = undefined;
+        const r_s = if (sig.bt_rssi_dbm) |r| (std.fmt.bufPrint(&rb, "{d} dBm", .{r}) catch "-- dBm") else "-- dBm";
+        const s_s = if (sig.bt_snr_db) |s| (std.fmt.bufPrint(&sb, "{d} dB", .{s}) catch "-- dB") else "-- dB";
+        if (sig.bt_bitrate_kbps) |br| {
+            break :blk std.fmt.bufPrint(&bt_b, "{s} \xC2\xB7 SNR {s} \xC2\xB7 {d}k", .{ r_s, s_s, br }) catch "--";
+        }
+        break :blk std.fmt.bufPrint(&bt_b, "{s}  \xC2\xB7  SNR {s}", .{ r_s, s_s }) catch "--";
+    } else (if (!is_analog) "Digital Output" else app.out_ctrl.amp_mode.label());
+
+    var pdb: [20]u8 = undefined;
+    var tb: [20]u8 = undefined;
+    const pd_s = if (app.out_ctrl.env.pd_watts) |watts| (if (watts > 0) (std.fmt.bufPrint(&pdb, "{d}W PD", .{watts}) catch "--") else "Battery") else "--";
+    const t_s = formatDeciSigned(app.out_ctrl.env.board_temp_dc, "C", "--.- C", &tb);
+    var pt_b: [48]u8 = undefined;
+    const pt_txt = std.fmt.bufPrint(&pt_b, "{s}  \xC2\xB7  {s}", .{ pd_s, t_s }) catch "--";
+
+    const rows = [_]struct { k: []const u8, v: []const u8 }{
+        .{ .k = "Signal / SNR", .v = sig_txt },
+        .{ .k = "Clock / Faults", .v = clk_txt },
+        .{ .k = route_k, .v = route_v },
+        .{ .k = "Power / Temp", .v = pt_txt },
+    };
+    const row_step: u16 = if (compact) 28 else 38;
+    var ry: u16 = card.y +| (if (compact) @as(u16, 106) else 114);
+    for (rows) |row| {
+        if (ry +| 24 >= card.bottom()) break;
+        drawTelemetryKvRow(ctx, card.x +| pad, ry, inner_w, row.k, row.v, th.ink);
+        ry +|= row_step;
     }
-    if (card.h >= 210) {
-        drawTelemetryBarRow(ctx, Rect.init(card.x +| pad, card.y +| 52 +| row_step * 2, inner_w, 42), "Output Power", p_txt, @intCast(@min((live_mw * 1000) / 2500, 1000)));
-    }
-    if (card.h >= 276) {
-        ui_gfx.drawRule(ctx.surf, card.x +| pad, card.y +| 232, inner_w, th.border, false);
-        const temp_w: i32 = @divTrunc(@as(i32, app.out_ctrl.env.board_temp_dc), 10);
-        const temp_f: u32 = @intCast(@abs(@rem(@as(i32, app.out_ctrl.env.board_temp_dc), 10)));
-        var sbuf: [64]u8 = undefined;
-        const safety = if (app.out_ctrl.env.pd_desktop_capable)
-            std.fmt.bufPrint(&sbuf, "{d}W PD  \xC2\xB7  {d}.{d} C", .{ app.out_ctrl.env.pd_contract_watts, temp_w, temp_f }) catch ""
-        else
-            std.fmt.bufPrint(&sbuf, "Battery  \xC2\xB7  {d}.{d} C", .{ temp_w, temp_f }) catch "";
-        txt(ctx, Rect.init(card.x +| pad, card.y +| 246, inner_w, 24), .caption, safety, .left, th.ink_soft, th.surface);
+    if (app.out_ctrl.active_lockout != .none and ry +| 24 < card.bottom()) {
+        drawTelemetryKvRow(ctx, card.x +| pad, ry, inner_w, "Lockout", app.out_ctrl.active_lockout.bannerText(), th.danger);
     }
 }
 
 fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
     const th = ctx.theme;
+    const attached = app.recorder.backend_attached;
     if (!lo.rec_status_card.isEmpty()) {
         const sc = lo.rec_status_card;
         ui_gfx.drawCardElevated(ctx.surf, sc, th.radius_card, th.surface, th.border_strong, th.card_elevation);
         txt(ctx, Rect.init(sc.x +| 20, sc.y +| 14, sc.w -| 210, 32), if (lo.compact) .body else .heading, app.recorder.source.label(), .left, th.ink, th.surface);
-        const state_txt = switch (app.recorder.state) {
+        const state_txt = if (!attached) "UNAVAILABLE" else switch (app.recorder.state) {
             .idle => "IDLE",
             .recording => "RECORDING",
             .paused => "PAUSED",
             .saved => "SAVED",
         };
-        const is_rec = (app.recorder.state == .recording);
-        pill(ctx, Rect.init(sc.x +| 20, sc.y +| (sc.h -| 50), 156, 36), .caption, state_txt, is_rec, if (is_rec) th.danger else th.border_strong, if (is_rec) th.accent_fg else th.bg);
-
+        const is_rec = attached and (app.recorder.state == .recording);
+        pill(ctx, Rect.init(sc.x +| 20, sc.y +| (sc.h -| 50), 172, 36), .caption, state_txt, is_rec, if (is_rec) th.danger else th.border_strong, if (is_rec) th.accent_fg else th.bg);
         if (sc.w > 300) {
             var ebuf: [16]u8 = undefined;
-            txt(ctx, Rect.init(sc.right() -| 190, sc.y +| 12, 170, 42), if (lo.compact) .body else .display, formatMmSs(app.recorder.elapsed_ms, &ebuf), .right, th.ink, th.surface);
+            txt(ctx, Rect.init(sc.right() -| 190, sc.y +| 12, 170, 42), if (lo.compact) .body else .display, if (attached) formatMmSs(app.recorder.elapsed_ms, &ebuf) else "--:--", .right, if (attached) th.ink else th.muted, th.surface);
             var fbuf: [48]u8 = undefined;
-            const fmt_s = std.fmt.bufPrint(&fbuf, "WAV 48kHz/24-bit  \xC2\xB7  GAIN +{d} dB", .{app.recorder.gain_db}) catch "";
-            txt(ctx, Rect.init(sc.x +| 184, sc.y +| (sc.h -| 42), sc.w -| 204, 24), .caption, fmt_s, .right, th.muted, th.surface);
+            const status_sub = if (!attached) "Mic input not attached" else (std.fmt.bufPrint(&fbuf, "WAV 48kHz/24-bit  \xC2\xB7  GAIN +{d} dB", .{app.recorder.gain_db}) catch "");
+            txt(ctx, Rect.init(sc.x +| 200, sc.y +| (sc.h -| 42), sc.w -| 220, 24), .caption, status_sub, .right, th.muted, th.surface);
         }
     }
 
     if (!lo.rec_vu_card.isEmpty()) {
         const vc = lo.rec_vu_card;
-        const clamped: i32 = std.math.clamp(app.recorder.peak_dbfs_tenths, -960, 0);
-        const pm: u16 = @intCast((@as(u32, @intCast(clamped + 960)) * 1000) / 960);
         ui_gfx.drawCardElevated(ctx.surf, vc, th.radius_card, th.bg, th.border_strong, th.card_elevation);
         txt(ctx, Rect.init(vc.x +| 20, vc.y +| 14, vc.w / 2, 24), .caption, "INPUT PEAK LEVEL (DBFS)", .left, th.muted, th.bg);
         var pkbuf: [24]u8 = undefined;
-        const pk_abs: u32 = @intCast(@abs(clamped));
-        const pk_s = std.fmt.bufPrint(&pkbuf, "-{d}.{d} dBFS", .{ pk_abs / 10, pk_abs % 10 }) catch "";
-        txt(ctx, Rect.init(vc.right() -| 190, vc.y +| 12, 170, 28), .body, pk_s, .right, th.ink, th.bg);
+        var pm: u16 = 0;
+        var pk_s: []const u8 = "-- dBFS";
+        const has_pk = attached and app.recorder.peak_dbfs_tenths != null;
+        if (has_pk) {
+            const clamped: i32 = std.math.clamp(app.recorder.peak_dbfs_tenths.?, -960, 0);
+            pm = @intCast((@as(u32, @intCast(clamped + 960)) * 1000) / 960);
+            const pk_abs: u32 = @intCast(@abs(clamped));
+            pk_s = std.fmt.bufPrint(&pkbuf, "-{d}.{d} dBFS", .{ pk_abs / 10, pk_abs % 10 }) catch "-- dBFS";
+        }
+        txt(ctx, Rect.init(vc.right() -| 190, vc.y +| 12, 170, 28), .body, pk_s, .right, if (has_pk) th.ink else th.muted, th.bg);
 
         const meter_r = Rect.init(vc.x +| 20, vc.y +| 54, vc.w -| 40, if (lo.compact) 30 else 42);
         fillAreaTone(ctx, meter_r, 32);
         ui_gfx.drawProgressBar(ctx.surf, meter_r, pm, th.accent, th.surface_alt, th.border_strong, false);
-
         const db_marks = [_][]const u8{ "-96", "-60", "-36", "-18", "-6", "0 dB" };
         for (db_marks, 0..) |mk, mi| {
             const mx = meter_r.x +| @as(u16, @intCast((@as(u32, meter_r.w -| 44) * mi) / 5));
@@ -842,19 +947,20 @@ fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
     }
 
     if (!lo.rec_btns[0].isEmpty()) {
-        const is_rec = (app.recorder.state == .recording);
+        const is_rec = attached and (app.recorder.state == .recording);
         const br: FontRole = if (lo.compact) .caption else .body;
-        pill(ctx, lo.rec_btns[0], br, if (is_rec) "PAUSE" else "RECORD", is_rec, th.accent, if (is_rec) th.accent_fg else th.bg);
-        pill(ctx, lo.rec_btns[1], br, "STOP & SAVE", false, th.border_strong, th.surface);
+        const btn_fg = if (attached) th.border_strong else th.border;
+        pill(ctx, lo.rec_btns[0], br, if (is_rec) "PAUSE" else "RECORD", is_rec, if (is_rec) th.accent else btn_fg, if (is_rec) th.accent_fg else th.bg);
+        pill(ctx, lo.rec_btns[1], br, "STOP & SAVE", false, btn_fg, th.surface);
         pill(ctx, lo.rec_btns[2], .caption, if (app.recorder.source == .mems_im73a135) "SRC: MEMS" else "SRC: TRRS", false, th.muted, th.bg);
     }
 
     if (!lo.rec_footer.isEmpty()) {
-        var cbuf: [48]u8 = undefined;
-        const clip_s = std.fmt.bufPrint(&cbuf, "Saved Clips: {d}  \xC2\xB7  High-Pass Filter {s}", .{
+        var cbuf: [64]u8 = undefined;
+        const foot_s = if (!attached) "Mic input not attached" else (std.fmt.bufPrint(&cbuf, "Saved Clips: {d}  \xC2\xB7  High-Pass Filter {s}", .{
             app.recorder.saved_clips, if (app.recorder.hpf_enabled) "On" else "Off",
-        }) catch "";
-        txt(ctx, lo.rec_footer, .caption, clip_s, .center, th.muted, th.bg);
+        }) catch "");
+        txt(ctx, lo.rec_footer, .caption, foot_s, .center, th.muted, th.bg);
     }
 }
 
@@ -930,9 +1036,34 @@ test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_da
         _ = draw(&dap, ctx);
         const crc_out = surf.crc32();
 
+        // Changing DAC filter & populating live SNR / BLE telemetry updates rendered frame.
+        dap.handleAction(.cycle_dac_filter);
+        _ = draw(&dap, ctx);
+        const crc_out_filt = surf.crc32();
+        try std.testing.expect(crc_out != crc_out_filt);
+
+        dap.handleAction(.{ .select_output_route = .bluetooth });
+        dap.updateSignalTelemetry(.{
+            .rms_dbfs_dc = -142,
+            .noise_floor_dbfs_dc = -1107,
+            .clock_locked = true,
+            .underrun_count = 0,
+            .dc_fault_count = 0,
+            .bt_rssi_dbm = -58,
+            .bt_snr_db = 30,
+            .bt_bitrate_kbps = 990,
+        });
+        _ = draw(&dap, ctx);
+        const crc_out_ble = surf.crc32();
+        try std.testing.expect(crc_out_ble != crc_out_filt);
+
         dap.handleAction(.{ .open_screen = .recorder });
+        _ = draw(&dap, ctx);
+        const crc_rec_unattached = surf.crc32();
+
+        dap.recorder.attachBackend(true);
         dap.handleAction(.recorder_start);
-        dap.tick(1000);
+        dap.feedRecorderPeak(1000, -140);
         _ = draw(&dap, ctx);
         const crc_rec = surf.crc32();
 
@@ -941,24 +1072,38 @@ test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_da
         try std.testing.expect(crc_play != crc_eq);
         try std.testing.expect(crc_eq != crc_out);
         try std.testing.expect(crc_out != crc_rec);
+        try std.testing.expect(crc_rec_unattached != crc_rec);
     }
 }
 
-test "dap renderer handles narrow canvases (incl. EQ h<324) and extreme DSP/VU values safely" {
+test "dap renderer handles empty library, browse tab filtering, null telemetry, and narrow canvases safely" {
     var dap = dap_app.DapApp.init();
-    try dap.lib.addTrack(.{
-        .id = 1,
-        .title = "Short",
-        .artist = "Artist",
-        .album = "Album",
-        .duration_ms = 1000,
-        .has_cover_art = true,
-    });
+    var buf: [(1072 * 1344) / 2]u8 = undefined;
+    var surf = Surface.init(1072, 1344, &buf, .gray4);
+    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
+    // Empty library renders honest empty state without OOB.
+    _ = draw(&dap, ctx);
+    const crc_empty = surf.crc32();
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+    // Adding a music track updates Artists/Tracks views while Audiobooks stays empty.
+    try dap.lib.addTrack(.{ .id = 1, .title = "Short", .artist = "Artist", .album = "Album", .duration_ms = 1000, .has_cover_art = true });
+    _ = draw(&dap, ctx);
+    const crc_artists = surf.crc32();
+    try std.testing.expect(crc_artists != crc_empty);
+    dap.handleAction(.{ .select_browse_tab = .audiobooks });
+    _ = draw(&dap, ctx);
+    const crc_ab_empty = surf.crc32();
+    try std.testing.expect(crc_ab_empty != crc_artists);
+
+    // Narrow canvas & extreme values safety.
     dap.handleAction(.{ .play_track_id = 1 });
     dap.position_ms = 999_999;
     dap.dsp_state.bands_half_db[0] = std.math.minInt(i8);
     dap.dsp_state.bands_half_db[1] = std.math.maxInt(i8);
     dap.out_ctrl.active_lockout = .se_headphone_hv_blocked;
+    dap.recorder.attachBackend(true);
     dap.recorder.peak_dbfs_tenths = std.math.minInt(i16);
 
     const dims = [_]struct { w: u16, h: u16 }{
@@ -972,17 +1117,17 @@ test "dap renderer handles narrow canvases (incl. EQ h<324) and extreme DSP/VU v
 
     for (dims) |d| {
         const buf_len = Surface.bytesPerRow(d.w, .gray4) * d.h;
-        const buf = try std.testing.allocator.alloc(u8, buf_len);
-        defer std.testing.allocator.free(buf);
-        var surf = Surface.init(d.w, d.h, buf, .gray4);
-        const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+        const dbuf = try std.testing.allocator.alloc(u8, buf_len);
+        defer std.testing.allocator.free(dbuf);
+        var dsurf = Surface.init(d.w, d.h, dbuf, .gray4);
+        const dctx = RenderCtx{ .surf = &dsurf, .theme = &ui_gfx.Theme.epaper_light };
         for (screens) |scr| {
             dap.screen = scr;
-            _ = draw(&dap, ctx);
+            _ = draw(&dap, dctx);
         }
         dap.recorder.peak_dbfs_tenths = std.math.maxInt(i16);
         dap.screen = .recorder;
-        _ = draw(&dap, ctx);
-        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        _ = draw(&dap, dctx);
+        try std.testing.expectEqual(@as(u32, 0), dsurf.oob_writes);
     }
 }

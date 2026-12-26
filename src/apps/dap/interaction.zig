@@ -21,20 +21,7 @@ pub const TouchInput = struct {
     y: u16,
 };
 
-pub const DacFilterPreset = enum(u3) {
-    minimum_phase = 0,
-    linear_phase_fast_apodizing = 1,
-    linear_phase_fast = 2,
-    linear_phase_fast_low_ripple = 3,
-    linear_phase_slow = 4,
-    minimum_phase_fast = 5,
-    minimum_phase_slow = 6,
-    minimum_phase_slow_low_dispersion = 7,
-
-    pub fn next(self: DacFilterPreset) DacFilterPreset {
-        return @fromBackingInt(@intCast(@as(u3, @truncate((@as(u8, @backingInt(self)) + 1) % 8))));
-    }
-};
+pub const DacFilterPreset = dap_dsp.DacFilterPreset;
 
 pub const DsdTransportMode = enum(u8) {
     pcm,
@@ -89,6 +76,7 @@ pub const HitResult = enum(u8) {
     eq_preset_pill,
     eq_fine_adjust,
     recorder_control,
+    dac_filter_card,
 };
 
 /// Pixel-accurate touch controller strictly backed by `src/apps/dap/layout.zig`.
@@ -148,10 +136,67 @@ pub const TouchController = struct {
         }
         if (lo.lib_list.contains(px, py) and lo.lib_row_h > 0) {
             const row = (input.y - lo.lib_list.y) / lo.lib_row_h;
-            if (row < app.lib.track_count and lo.libraryRowHit(row).contains(px, py)) {
-                app.selected_index = row;
-                app.handleAction(.{ .play_track_id = app.lib.tracks[row].id });
-                return .library_track;
+            if (!lo.libraryRowHit(row).contains(px, py)) return .none;
+            switch (app.browse_tab) {
+                .artists => {
+                    var names: [dap_lib.max_tracks][]const u8 = undefined;
+                    const n = app.lib.collectUniqueArtists(&names);
+                    if (row < n) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_artist = names[row] });
+                        return .library_track;
+                    }
+                },
+                .albums => {
+                    var names: [dap_lib.max_tracks][]const u8 = undefined;
+                    const n = app.lib.collectUniqueAlbums(null, &names);
+                    if (row < n) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_album = names[row] });
+                        return .library_track;
+                    }
+                },
+                .tracks => {
+                    var ids: [dap_lib.max_tracks]u32 = undefined;
+                    const n = app.lib.collectMusicTracks(&ids);
+                    if (row < n) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_track_id = ids[row] });
+                        return .library_track;
+                    }
+                },
+                .folders => {
+                    var names: [dap_lib.max_tracks][]const u8 = undefined;
+                    const n = app.lib.collectUniqueFolders(&names);
+                    if (row < n) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_folder = names[row] });
+                        return .library_track;
+                    }
+                },
+                .cue_sheets => {
+                    if (row < app.lib.cue_count) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_cue_sheet = app.lib.cue_sheets[row].id });
+                        return .library_track;
+                    }
+                },
+                .playlists => {
+                    if (row < app.lib.playlist_count) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_playlist = app.lib.playlists[row].id });
+                        return .library_track;
+                    }
+                },
+                .audiobooks => {
+                    var ids: [dap_lib.max_tracks]u32 = undefined;
+                    const n = app.lib.collectAudiobooks(&ids);
+                    if (row < n) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_track_id = ids[row] });
+                        return .library_track;
+                    }
+                },
             }
         }
         return .none;
@@ -283,6 +328,10 @@ pub const TouchController = struct {
                 app.handleAction(.{ .select_amp_mode = m });
                 return .amp_mode_card;
             }
+        }
+        if (lo.amp_dac_card.contains(px, py)) {
+            app.handleAction(.cycle_dac_filter);
+            return .dac_filter_card;
         }
         return .none;
     }

@@ -98,7 +98,9 @@ pub const Action = union(enum) {
     next_browse_tab,
     prev_browse_tab,
     play_track_id: u32,
+    play_artist: []const u8,
     play_album: []const u8,
+    play_folder: []const u8,
     play_cue_sheet: u16,
     play_playlist: u16,
     toggle_play_pause,
@@ -119,9 +121,11 @@ pub const Action = union(enum) {
     toggle_eq,
     cycle_crossfeed,
     cycle_loudness,
+    cycle_dac_filter,
     select_output_route: output.OutputRoute,
     select_amp_mode: output.AmpMode,
     update_environment: output.EnvironmentTelemetry,
+    update_signal: output.AudioSignalTelemetry,
     recorder_start,
     recorder_pause,
     recorder_stop_save,
@@ -226,9 +230,19 @@ pub const DapApp = struct {
                 self.dirty_refresh = .fast_du;
             },
             .play_track_id => |tid| self.loadSingleAndPlay(tid),
+            .play_artist => |art| {
+                var ids: [max_queue_len]u32 = undefined;
+                const n = self.lib.collectTracksByArtist(art, &ids);
+                if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
+            },
             .play_album => |alb| {
                 var ids: [max_queue_len]u32 = undefined;
                 const n = self.lib.collectTracksByAlbum(alb, &ids);
+                if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
+            },
+            .play_folder => |fld| {
+                var ids: [max_queue_len]u32 = undefined;
+                const n = self.lib.collectTracksByFolder(fld, &ids);
                 if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
             },
             .play_cue_sheet => |cue_id| {
@@ -331,6 +345,11 @@ pub const DapApp = struct {
                 self.emit(.{ .kind = .sync_dsp });
                 self.dirty_refresh = .fast_du;
             },
+            .cycle_dac_filter => {
+                self.dsp_state.cycleDacFilter();
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+            },
             .select_output_route => |route| {
                 const res = self.out_ctrl.setRoute(route);
                 if (res.accepted) {
@@ -372,6 +391,10 @@ pub const DapApp = struct {
                 }
                 self.dirty_refresh = .fast_du;
             },
+            .update_signal => |sig| {
+                self.out_ctrl.signal = sig;
+                self.dirty_refresh = .fast_du;
+            },
             .recorder_start => {
                 self.recorder.start();
                 self.dirty_refresh = .fast_du;
@@ -392,8 +415,8 @@ pub const DapApp = struct {
     }
 
     pub fn tick(self: *DapApp, dt_ms: u32) void {
-        if (self.recorder.state == .recording) {
-            self.recorder.tick(dt_ms, -180);
+        if (self.recorder.backend_attached and self.recorder.state == .recording) {
+            self.recorder.tick(dt_ms, null);
         }
         if (self.playback != .playing or self.queue_len == 0) return;
 
@@ -410,6 +433,16 @@ pub const DapApp = struct {
         {
             self.gapless_status = .armed;
         }
+    }
+
+    pub fn updateSignalTelemetry(self: *DapApp, sig: output.AudioSignalTelemetry) void {
+        self.handleAction(.{ .update_signal = sig });
+    }
+
+    pub fn feedRecorderPeak(self: *DapApp, dt_ms: u32, measured_peak_tenths: i16) void {
+        if (!self.recorder.backend_attached or self.recorder.state != .recording) return;
+        self.recorder.tick(dt_ms, measured_peak_tenths);
+        self.dirty_refresh = .fast_du;
     }
 
     pub fn setEqBand(self: *DapApp, band: usize, half_db: i8) error{InvalidBand}!void {
@@ -612,12 +645,12 @@ test "dap end-to-end playback, gapless transition, eq, lockouts, and audiobook r
     // Output route safety cap + Desktop PD/thermal lockout flow.
     dap.handleAction(.{ .open_screen = .output_amp });
     dap.handleAction(.{ .select_output_route = .bal_4_4mm });
-    dap.handleAction(.{ .update_environment = .{ .pd_desktop_capable = true, .pd_contract_watts = 30, .thermal_tier = .normal } });
+    dap.handleAction(.{ .update_environment = .{ .pd_desktop_capable = true, .pd_watts = 30, .thermal_tier = .normal } });
     dap.handleAction(.{ .select_amp_mode = .desktop });
     try std.testing.expectEqual(output.AmpMode.desktop, dap.out_ctrl.amp_mode);
 
     // Thermal critical pauses playback and demotes amp.
-    dap.handleAction(.{ .update_environment = .{ .pd_desktop_capable = true, .pd_contract_watts = 30, .thermal_tier = .critical_shutdown } });
+    dap.handleAction(.{ .update_environment = .{ .pd_desktop_capable = true, .pd_watts = 30, .thermal_tier = .critical_shutdown } });
     try std.testing.expectEqual(output.AmpMode.portable, dap.out_ctrl.amp_mode);
     try std.testing.expectEqual(PlaybackState.paused, dap.playback);
 
@@ -675,8 +708,18 @@ test "dap cue sheet, playlist playback, repeat modes, prev-track restart, eq and
     try std.testing.expectEqual(dsp.LoudnessNorm.replaygain_track, dap.dsp_state.loudness);
 
     dap.handleAction(.{ .open_screen = .recorder });
+    // Unattached recorder refuses to record or inject fake VU readings on tick.
     dap.handleAction(.recorder_start);
     dap.tick(1_500);
+    try std.testing.expectEqual(output.RecorderState.idle, dap.recorder.state);
+    try std.testing.expectEqual(@as(?i16, null), dap.recorder.peak_dbfs_tenths);
+    // Attached recorder tracks real elapsed time and explicitly fed peak readings.
+    dap.recorder.attachBackend(true);
+    dap.handleAction(.recorder_start);
+    dap.tick(1_500);
+    try std.testing.expectEqual(@as(?i16, null), dap.recorder.peak_dbfs_tenths);
+    dap.feedRecorderPeak(500, -145);
+    try std.testing.expectEqual(@as(?i16, -145), dap.recorder.peak_dbfs_tenths);
     dap.handleAction(.recorder_stop_save);
     try std.testing.expectEqual(@as(u32, 1), dap.recorder.saved_clips);
 

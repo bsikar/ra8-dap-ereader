@@ -142,7 +142,7 @@ pub const ReadingLayout = struct {
         const label_y: u16 = fy +| 12;
         const label_h: u16 = @min(24, h -| label_y);
         const pct_w: u16 = @min(84, cw / 3);
-        const pg_w: u16 = @min(180, cw / 2);
+        const pg_w: u16 = @min(220, cw / 2);
 
         const footer_left = if (h > 48)
             Rect.init(m.left, label_y, if (rtl) pct_w else pg_w, label_h).clamp(w, h)

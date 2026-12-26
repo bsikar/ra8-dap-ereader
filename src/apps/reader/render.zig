@@ -171,30 +171,45 @@ pub fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, search_qu
     ops += 2;
 
     if (!lo.search_box.isEmpty()) {
-        const rad = @min(ctx.theme.radius_card, lo.search_box.h / 2);
-        ui_gfx.fillRoundedRect(ctx.surf, lo.search_box, rad, ctx.theme.bg);
-        ui_gfx.strokeRoundedRect(ctx.surf, lo.search_box, rad, 2, ctx.theme.border_strong);
+        if (search_query.len > 0) {
+            const rad = @min(ctx.theme.radius_card, lo.search_box.h / 2);
+            ui_gfx.fillRoundedRect(ctx.surf, lo.search_box, rad, ctx.theme.bg);
+            ui_gfx.strokeRoundedRect(ctx.surf, lo.search_box, rad, 2, ctx.theme.border_strong);
 
-        const lx: i32 = @as(i32, lo.search_box.x) + 22;
-        const ly: i32 = @as(i32, lo.search_box.y) + 19;
-        ui_gfx.strokeCircleAA(ctx.surf, lx, ly, 7, 2, ctx.theme.muted, ctx.theme.bg);
-        ui_gfx.drawLineAA(ctx.surf, lx + 5, ly + 5, lx + 10, ly + 10, 2, ctx.theme.muted, ctx.theme.bg);
+            const lx: i32 = @as(i32, lo.search_box.x) + 22;
+            const ly: i32 = @as(i32, lo.search_box.y) + 19;
+            ui_gfx.strokeCircleAA(ctx.surf, lx, ly, 7, 2, ctx.theme.muted, ctx.theme.bg);
+            ui_gfx.drawLineAA(ctx.surf, lx + 5, ly + 5, lx + 10, ly + 10, 2, ctx.theme.muted, ctx.theme.bg);
 
-        const prompt = if (search_query.len > 0) search_query else "Search library";
-        const pcolor = if (search_query.len > 0) ctx.theme.ink else ctx.theme.muted;
-        const tx = lo.search_box.x +| 40;
-        if (lo.search_box.right() > tx + 8) {
-            ui_gfx.drawTextAligned(
-                ctx.surf,
-                ctx.font(.body),
-                Rect.init(tx, lo.search_box.y +| 4, lo.search_box.right() -| tx -| 10, lo.search_box.h -| 8),
-                prompt,
-                .left,
-                pcolor,
-                ctx.theme.bg,
-            );
+            const tx = lo.search_box.x +| 40;
+            if (lo.search_box.right() > tx + 8) {
+                ui_gfx.drawTextAligned(
+                    ctx.surf,
+                    ctx.font(.body),
+                    Rect.init(tx, lo.search_box.y +| 4, lo.search_box.right() -| tx -| 10, lo.search_box.h -| 8),
+                    search_query,
+                    .left,
+                    ctx.theme.ink,
+                    ctx.theme.bg,
+                );
+            }
+            ops += 4;
+        } else {
+            ui_gfx.drawIcon(ctx.surf, .book, lo.search_box.x +| 4, lo.search_box.y +| 8, 26, ctx.theme.ink, ctx.theme.surface);
+            const tx = lo.search_box.x +| 40;
+            if (lo.search_box.right() > tx + 8) {
+                ui_gfx.drawTextAligned(
+                    ctx.surf,
+                    ctx.font(.body),
+                    Rect.init(tx, lo.search_box.y +| 4, lo.search_box.right() -| tx -| 10, lo.search_box.h -| 8),
+                    "Library",
+                    .left,
+                    ctx.theme.ink,
+                    ctx.theme.surface,
+                );
+            }
+            ops += 2;
         }
-        ops += 4;
     }
 
     const view_label = if (ctrl.shelf.view_mode == .grid) "Grid" else "List";
@@ -281,42 +296,47 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
     const lo = layout_mod.ReadingLayout.compute(w, h, ctrl.settings.margins, rtl);
 
     // Calm editorial running header: title only in LTR; compact RTL badge only when RTL active.
-    if (rtl and !lo.header_dir_pill.isEmpty()) {
-        ui_gfx.drawPill(ctx.surf, lo.header_dir_pill, ctx.font(.caption), "RTL", false, ctx.theme.border_strong, ctx.theme.bg);
-        ops += 1;
+    if (ctrl.engine.book_open) {
+        if (rtl and !lo.header_dir_pill.isEmpty()) {
+            ui_gfx.drawPill(ctx.surf, lo.header_dir_pill, ctx.font(.caption), "RTL", false, ctx.theme.border_strong, ctx.theme.bg);
+            ops += 1;
+        }
+
+        if (ctrl.shelf.findBook(ctrl.engine.book_id)) |book| {
+            ui_gfx.drawTextAligned(
+                ctx.surf,
+                ctx.font(.caption),
+                lo.header_title,
+                book.title(),
+                if (rtl) .right else .left,
+                ctx.theme.muted,
+                ctx.theme.bg,
+            );
+            ops += 1;
+        }
+
+        // Crisp vector bookmark ribbon when the active page is bookmarked.
+        if (ctrl.annotations.isPageBookmarked(ctrl.engine.book_id, ctrl.engine.current_page)) {
+            ui_gfx.drawIcon(ctx.surf, .bookmark, lo.bookmark_icon.x, lo.bookmark_icon.y, lo.bookmark_icon.w, ctx.theme.accent, ctx.theme.bg);
+            ops += 1;
+        }
     }
 
-    if (ctrl.shelf.findBook(ctrl.engine.book_id)) |book| {
-        ui_gfx.drawTextAligned(
-            ctx.surf,
-            ctx.font(.caption),
-            lo.header_title,
-            book.title(),
-            if (rtl) .right else .left,
-            ctx.theme.muted,
-            ctx.theme.bg,
-        );
-        ops += 1;
-    }
-
-    // Crisp vector bookmark ribbon when the active page is bookmarked.
-    if (ctrl.annotations.isPageBookmarked(ctrl.engine.book_id, ctrl.engine.current_page)) {
-        ui_gfx.drawIcon(ctx.surf, .bookmark, lo.bookmark_icon.x, lo.bookmark_icon.y, lo.bookmark_icon.w, ctx.theme.accent, ctx.theme.bg);
-        ops += 1;
-    }
-
-    // Clean airy paper frame (subtle top rule for Liberation Serif prose; crisp border for manga).
-    if (ctrl.engine.mode == .paged_reflow) {
+    // Clean airy paper frame: real reflow prose or honest empty-page notice (zero fake bars/panels).
+    if (!ctrl.engine.book_open) {
+        ui_gfx.drawRule(ctx.surf, lo.page_rect.x, lo.page_rect.y, lo.page_rect.w, ctx.theme.border, false);
+        ops += 1 + drawEmptyPageNotice(ctx, lo.page_rect, false, false);
+    } else if (ctrl.engine.mode == .paged_reflow) {
         ui_gfx.drawRule(ctx.surf, lo.page_rect.x, lo.page_rect.y, lo.page_rect.w, ctx.theme.border, false);
         ops += 1;
         if (ctrl.page_line_count > 0) {
             ops += drawReflowRealText(ctx, ctrl, lo.page_rect);
         } else {
-            ops += drawReflowPlaceholderLines(ctx, lo.page_rect, rtl);
+            ops += drawEmptyPageNotice(ctx, lo.page_rect, true, false);
         }
     } else {
         ctx.surf.strokeRect(lo.page_rect, 2, ctx.theme.border);
-        ops += 1 + drawMangaPanelFrames(ctx, lo.page_rect, ctrl.engine.mode == .longstrip);
+        ops += 1 + drawEmptyPageNotice(ctx, lo.page_rect, true, true);
     }
 
     // Zoom minimap when zoomed in.
@@ -329,28 +349,43 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
 
     // Footer progress bar (y = h - 42, h = 8: test-locked at y = 1410 for RTL/LTR symmetry).
     if (ctrl.settings.show_progress_bar and !lo.footer_bar.isEmpty()) {
-        ui_gfx.drawProgressBar(ctx.surf, lo.footer_bar, ctrl.engine.progressPermille(), ctx.theme.ink, ctx.theme.surface, ctx.theme.border, rtl);
-        var pg_buf: [32]u8 = undefined;
-        var pct_buf: [16]u8 = undefined;
-        const pg_txt = std.fmt.bufPrint(&pg_buf, "Page {d} of {d}", .{
-            @as(u64, ctrl.engine.current_page) + 1,
-            ctrl.engine.total_pages,
-        }) catch "";
-        const pct_txt = std.fmt.bufPrint(&pct_buf, "{d}%", .{
-            ctrl.engine.progressPermille() / 10,
-        }) catch "";
-
-        if (rtl) {
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, pct_txt, .left, ctx.theme.muted, ctx.theme.bg);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, pg_txt, .right, ctx.theme.muted, ctx.theme.bg);
+        if (!ctrl.engine.book_open) {
+            ui_gfx.drawProgressBar(ctx.surf, lo.footer_bar, 0, ctx.theme.ink, ctx.theme.surface, ctx.theme.border, rtl);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, "--", .left, ctx.theme.muted, ctx.theme.bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, "--", .right, ctx.theme.muted, ctx.theme.bg);
+            ops += 3;
         } else {
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, pg_txt, .left, ctx.theme.muted, ctx.theme.bg);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, pct_txt, .right, ctx.theme.muted, ctx.theme.bg);
+            ui_gfx.drawProgressBar(ctx.surf, lo.footer_bar, ctrl.engine.progressPermille(), ctx.theme.ink, ctx.theme.surface, ctx.theme.border, rtl);
+            var pg_buf: [48]u8 = undefined;
+            var pct_buf: [16]u8 = undefined;
+            const pg_txt = if (ctrl.engine.total_chapters > 1)
+                std.fmt.bufPrint(&pg_buf, "Ch. {d}/{d} \xC2\xB7 Page {d}/{d}", .{
+                    @as(u32, ctrl.engine.current_chapter) + 1,
+                    ctrl.engine.total_chapters,
+                    @as(u64, ctrl.engine.current_page) + 1,
+                    ctrl.engine.total_pages,
+                }) catch ""
+            else
+                std.fmt.bufPrint(&pg_buf, "Page {d} of {d}", .{
+                    @as(u64, ctrl.engine.current_page) + 1,
+                    ctrl.engine.total_pages,
+                }) catch "";
+            const pct_txt = std.fmt.bufPrint(&pct_buf, "{d}%", .{
+                ctrl.engine.progressPermille() / 10,
+            }) catch "";
+
+            if (rtl) {
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, pct_txt, .left, ctx.theme.muted, ctx.theme.bg);
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, pg_txt, .right, ctx.theme.muted, ctx.theme.bg);
+            } else {
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, pg_txt, .left, ctx.theme.muted, ctx.theme.bg);
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, pct_txt, .right, ctx.theme.muted, ctx.theme.bg);
+            }
+            if (!lo.footer_center.isEmpty() and ctrl.chapterHeading().len > 0) {
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_center, ctrl.chapterHeading(), .center, ctx.theme.muted, ctx.theme.bg);
+            }
+            ops += 4;
         }
-        if (!lo.footer_center.isEmpty() and ctrl.chapterHeading().len > 0) {
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_center, ctrl.chapterHeading(), .center, ctx.theme.muted, ctx.theme.bg);
-        }
-        ops += 4;
     }
 
     // Floating top Reading HUD toolbar (exact 6 slots from layout.zig).
@@ -517,36 +552,16 @@ fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect)
     return ops;
 }
 
-fn drawReflowPlaceholderLines(ctx: RenderCtx, page: Rect, rtl: bool) u32 {
-    var ops: u32 = 0;
-    if (page.w < 48 or page.h < 64) return ops;
-    var y: u16 = page.y +| 36;
-    var line_idx: u16 = 0;
-    while (@as(u32, y) + 32 < @as(u32, page.y) + page.h and line_idx < 18) : (line_idx += 1) {
-        const shrink: u16 = if ((line_idx % 5) == 4) page.w / 3 else if ((line_idx % 5) == 2) page.w / 10 else 0;
-        const lw: u16 = page.w -| (48 + shrink);
-        const lx: u16 = if (rtl) (page.right() -| 24 -| lw) else (page.x +| 24);
-        ui_gfx.fillRoundedRect(ctx.surf, Rect.init(lx, y, lw, 6), 3, ctx.theme.surface_alt);
-        ops += 1;
-        y +|= if ((line_idx % 5) == 4) 48 else 32;
-    }
-    return ops;
-}
-
-fn drawMangaPanelFrames(ctx: RenderCtx, page: Rect, is_longstrip: bool) u32 {
-    if (page.w < 64 or page.h < 96) return 0;
-    const inner = page.inset(14);
-    const half_h = inner.h / 2;
-    if (is_longstrip) {
-        ctx.surf.strokeRect(Rect.init(inner.x, inner.y, inner.w, half_h -| 8), 2, ctx.theme.border_strong);
-        ctx.surf.strokeRect(Rect.init(inner.x, inner.y +| half_h +| 4, inner.w, inner.h -| (half_h +| 4)), 2, ctx.theme.border_strong);
-        return 2;
-    }
-    const half_w = inner.w / 2;
-    ctx.surf.strokeRect(Rect.init(inner.x, inner.y, half_w -| 6, half_h -| 6), 2, ctx.theme.border_strong);
-    ctx.surf.strokeRect(Rect.init(inner.x +| half_w +| 6, inner.y, inner.w -| (half_w +| 6), half_h -| 6), 2, ctx.theme.border_strong);
-    ctx.surf.strokeRect(Rect.init(inner.x, inner.y +| half_h +| 6, inner.w, inner.h -| (half_h +| 6)), 2, ctx.theme.border_strong);
-    return 3;
+fn drawEmptyPageNotice(ctx: RenderCtx, page: Rect, book_open: bool, is_image_mode: bool) u32 {
+    if (page.w < 48 or page.h < 48) return 0;
+    const msg = if (!book_open)
+        "No book open"
+    else if (is_image_mode)
+        "Book file not loaded"
+    else
+        "No page content loaded";
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), page.insetXY(16, 16), msg, .center, ctx.theme.muted, ctx.theme.bg);
+    return 1;
 }
 
 fn drawZoomMinimap(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect, rtl: bool) u32 {
@@ -1040,4 +1055,38 @@ test "Stage 6 justified editorial typography, paragraph indent, and duplicate su
     const st_d = renderReadingCtx(&ctrl, .{ .surf = &s_dark, .theme = &ui_gfx.Theme.epaper_dark });
     try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
     try std.testing.expectEqual(@as(u32, 0), s_dark.oob_writes);
+}
+
+test "honest empty reading state and live settings preview font family switch" {
+    const fb_len: usize = ui_gfx.Surface.bytesPerRow(1072, .gray4) * 1448;
+    const fb = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(fb);
+
+    // 1. Reading view with !book_open renders honest empty state with zero OOB.
+    var ctrl = ReaderController.init();
+    ctrl.screen = .reading;
+    var s_empty = ui_gfx.Surface.init(1072, 1448, fb, .gray4);
+    const st_empty = renderScreenCtx(&ctrl, .{ .surf = &s_empty, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), st_empty.oob_draws);
+    try std.testing.expectEqual(@as(u32, 0), s_empty.oob_writes);
+
+    // 2. Settings preview card responds to font_family changes (.serif vs .sans_serif).
+    ctrl.screen = .settings;
+    ctrl.settings.font_family = .serif;
+    var s_serif = ui_gfx.Surface.init(1072, 1448, fb, .gray4);
+    _ = renderScreenCtx(&ctrl, .{ .surf = &s_serif, .theme = &ui_gfx.Theme.epaper_light });
+    const crc_serif = s_serif.crc32();
+
+    ctrl.settings.font_family = .sans_serif;
+    var s_sans = ui_gfx.Surface.init(1072, 1448, fb, .gray4);
+    _ = renderScreenCtx(&ctrl, .{ .surf = &s_sans, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expect(crc_serif != s_sans.crc32());
+    try std.testing.expectEqual(@as(u32, 0), s_sans.oob_writes);
+
+    // 3. Sync screen with stopped LAN drop / disconnected USB renders cleanly.
+    ctrl.screen = .sync;
+    var s_sync = ui_gfx.Surface.init(1072, 1448, fb, .gray4);
+    const st_sync = renderScreenCtx(&ctrl, .{ .surf = &s_sync, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), st_sync.oob_draws);
+    try std.testing.expectEqual(@as(u32, 0), s_sync.oob_writes);
 }

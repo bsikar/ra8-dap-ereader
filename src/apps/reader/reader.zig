@@ -192,6 +192,7 @@ pub const OpenBookParams = struct {
     book_id: u32,
     format: DocumentFormat,
     total_pages: u32,
+    total_chapters: u16 = 0,
     page_height_px: u32 = DISPLAY_HEIGHT_PX,
     rtl_override: ?bool = null,
     resume_pos: ?SavedPosition = null,
@@ -204,6 +205,7 @@ pub const ReaderEngine = struct {
     mode: ReadingMode = .paged_reflow,
     rtl_active: bool = false,
     total_pages: u32 = 1,
+    total_chapters: u16 = 0,
     current_page: u32 = 0,
     current_chapter: u16 = 0,
     page_height_px: u32 = DISPLAY_HEIGHT_PX,
@@ -229,6 +231,7 @@ pub const ReaderEngine = struct {
         self.book_id = params.book_id;
         self.format = params.format;
         self.total_pages = @max(params.total_pages, 1);
+        self.total_chapters = params.total_chapters;
         self.page_height_px = @max(params.page_height_px, 1);
         self.mode = ReadingMode.fromFormat(params.format, settings.rtl_default);
         self.rtl_active = if (params.rtl_override) |ov|
@@ -264,6 +267,7 @@ pub const ReaderEngine = struct {
         if (!self.book_open) return null;
         const snap = self.capturePosition(now_ts);
         self.book_open = false;
+        self.total_chapters = 0;
         self.hud_visible = false;
         self.zoom.reset();
         return snap;

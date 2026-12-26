@@ -52,6 +52,10 @@ pub const ReaderApp = struct {
     ctrl: ReaderController = ReaderController.init(),
     epub_pkg: ?OpfPackage = null,
     epub_pages: ChapterPageIndex = .{},
+    active_chapter_xhtml: ?[]const u8 = null,
+    active_chapter_book_id: u32 = 0,
+    active_chapter_spine: u16 = 0,
+    loaded_page_index: u32 = 0,
     cbz: CbzAdapter = CbzAdapter.init(true),
     lan_rx: LanDropReceiver = LanDropReceiver.init(0, null),
     book_search: InBookSearch = InBookSearch.init(),
@@ -97,8 +101,14 @@ pub const ReaderApp = struct {
             .book_id = book_id,
             .format = .epub,
             .total_pages = pages_u32,
+            .total_chapters = @intCast(@min(pkg.spine_count, std.math.maxInt(u16))),
             .rtl_override = if (pkg.rtl_progression) true else null,
         }, self.ctrl.settings);
+        self.ctrl.engine.current_chapter = spine_index;
+        self.active_chapter_xhtml = chapter_xhtml;
+        self.active_chapter_book_id = book_id;
+        self.active_chapter_spine = spine_index;
+        self.loaded_page_index = 0;
 
         if (ncx_xml) |ncx| {
             var nav_pts: [epub_mod.MAX_TOC_POINTS]epub_mod.TocNavPoint = undefined;
@@ -111,6 +121,7 @@ pub const ReaderApp = struct {
         }
 
         self.populatePageTextFromXhtml(chapter_xhtml, 0, cfg);
+        self.stats.beginSession(book_id, self.ctrl.now_ts);
         self.ctrl.screen = .reading;
         self.ctrl.needs_redraw = true;
         self.ctrl.pending_refresh = .gc16_full;
@@ -122,12 +133,16 @@ pub const ReaderApp = struct {
         if (self.cbz.page_count == 0) return error.EmptyArchive;
         self.cbz.sortNatural();
         const spreads = @max(self.cbz.spreadCount(), 1);
+        self.active_chapter_xhtml = null;
+        self.ctrl.clearPageText();
         self.ctrl.engine.openBook(.{
             .book_id = book_id,
             .format = if (self.cbz.rtl) .manga else .cbz,
             .total_pages = @intCast(spreads),
             .rtl_override = self.cbz.rtl,
         }, self.ctrl.settings);
+        self.loaded_page_index = 0;
+        self.stats.beginSession(book_id, self.ctrl.now_ts);
         self.ctrl.screen = .reading;
         self.ctrl.needs_redraw = true;
         self.ctrl.pending_refresh = .gc16_full;
@@ -191,20 +206,23 @@ pub const ReaderApp = struct {
         }
 
         const ch_pages: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
-        const total_pages: u32 = if (pkg.spine_count > 1)
-            @max(ch_pages, @as(u32, @intCast(pkg.spine_count)) * @max(ch_pages, 4))
-        else
-            ch_pages;
+        const total_chapters: u16 = @intCast(@min(pkg.spine_count, std.math.maxInt(u16)));
+        self.active_chapter_xhtml = null;
+        self.active_chapter_book_id = book_id;
+        self.active_chapter_spine = @intCast(chosen_spine);
+        self.loaded_page_index = 0;
+
         self.ctrl.engine.openBook(.{
             .book_id = book_id,
             .format = .epub,
-            .total_pages = total_pages,
+            .total_pages = ch_pages,
+            .total_chapters = total_chapters,
             .rtl_override = if (pkg.rtl_progression) true else null,
         }, self.ctrl.settings);
         self.ctrl.engine.current_chapter = @intCast(chosen_spine);
         self.populatePageTextFromXhtml(chosen_xhtml, 0, cfg);
 
-        // Parse NCX table of contents if listed in manifest (uncapped by manifest cache).
+        // Parse NCX table of contents if listed in manifest (honest chapter index, no fabricated page strides).
         if (pkg.ncxHref()) |ncx_href| {
             var ncx_buf: [64 * 1024]u8 = undefined;
             var ncx_path_buf: [160]u8 = undefined;
@@ -212,12 +230,10 @@ pub const ReaderApp = struct {
                 if (archive.readEntryByName(archive_bytes, ncx_path, &ncx_buf)) |ncx_xml| {
                     var nav_pts: [epub_mod.MAX_TOC_POINTS]epub_mod.TocNavPoint = undefined;
                     const n = epub_mod.parseNcx(ncx_xml, &nav_pts) catch 0;
-                    const stride: u32 = @max(ch_pages, 4);
                     for (0..n) |i| {
                         const pt = nav_pts[i];
                         const ch_idx: u16 = if (pkg.findSpineByHref(pt.src())) |si| @intCast(si) else @intCast(i);
-                        const est_pg: u32 = @min(@as(u32, ch_idx) * stride, total_pages -| 1);
-                        self.ctrl.engine.addTocEntry(pt.label(), ch_idx, est_pg, pt.depth) catch break;
+                        self.ctrl.engine.addTocEntry(pt.label(), ch_idx, 0, pt.depth) catch break;
                         if (ch_idx == chosen_spine) {
                             self.ctrl.setChapterHeading(pt.label());
                         }
@@ -226,10 +242,30 @@ pub const ReaderApp = struct {
             }
         }
 
+        self.stats.beginSession(book_id, self.ctrl.now_ts);
         self.ctrl.screen = .reading;
         self.ctrl.needs_redraw = true;
         self.ctrl.pending_refresh = .gc16_full;
         return self.epub_pages.page_count;
+    }
+
+    /// Binds a caller-owned chapter XHTML slice so page turns live-extract new page prose.
+    pub fn bindChapterXhtml(self: *ReaderApp, book_id: u32, spine_index: u16, chapter_xhtml: ?[]const u8) void {
+        self.active_chapter_xhtml = chapter_xhtml;
+        self.active_chapter_book_id = book_id;
+        self.active_chapter_spine = spine_index;
+    }
+
+    /// Re-extracts `ctrl.page_lines` for `ctrl.engine.current_page` from `chapter_xhtml`.
+    pub fn refreshCurrentPageFromXhtml(self: *ReaderApp, chapter_xhtml: []const u8) void {
+        const cfg = epub_mod.ReflowConfig.fromSettings(
+            self.ctrl.settings,
+            self.ctrl.engine.viewport_w,
+            self.ctrl.engine.viewport_h,
+        );
+        self.populatePageTextFromXhtml(chapter_xhtml, self.ctrl.engine.current_page, cfg);
+        self.loaded_page_index = self.ctrl.engine.current_page;
+        self.ctrl.needs_redraw = true;
     }
 
     fn isFrontMatterHref(href: []const u8) bool {
@@ -340,6 +376,10 @@ pub const ReaderApp = struct {
         self.ctrl.setViewport(ctx.viewport.w, ctx.viewport.h);
         self.ctrl.setClockSec(ctx.uptime_ms / 1000);
 
+        const prev_open = self.ctrl.engine.book_open;
+        const prev_book = self.ctrl.engine.book_id;
+        const prev_page = self.ctrl.engine.current_page;
+
         const handled: bool = switch (ev) {
             .touch => |t| self.handleTouch(ctx, t),
             .button => |b| self.handleButton(ctx, b),
@@ -365,6 +405,7 @@ pub const ReaderApp = struct {
             .service => false,
         };
 
+        self.syncPageAndStats(prev_open, prev_book, prev_page);
         self.syncHardwareSettings(ctx);
         return handled;
     }
@@ -490,6 +531,42 @@ pub const ReaderApp = struct {
         return dx <= 48 and dy <= 48;
     }
 
+    fn syncPageAndStats(self: *ReaderApp, prev_open: bool, prev_book: u32, prev_page: u32) void {
+        if (!self.ctrl.engine.book_open) {
+            if (prev_open) {
+                _ = self.stats.endSession(self.ctrl.now_ts);
+                self.active_chapter_xhtml = null;
+                self.ctrl.clearPageText();
+            }
+            return;
+        }
+        if (!prev_open or self.ctrl.engine.book_id != prev_book) {
+            self.stats.beginSession(self.ctrl.engine.book_id, self.ctrl.now_ts);
+            if (self.active_chapter_book_id != self.ctrl.engine.book_id) {
+                self.active_chapter_xhtml = null;
+            }
+            self.loaded_page_index = self.ctrl.engine.current_page;
+            return;
+        }
+        if (!self.stats.session_active or self.stats.session_book_id != self.ctrl.engine.book_id) {
+            self.stats.beginSession(self.ctrl.engine.book_id, self.ctrl.now_ts);
+        }
+        if (self.ctrl.engine.current_page != prev_page) {
+            const words = countPageWords(&self.ctrl);
+            self.stats.recordPageTurn(words, self.ctrl.now_ts);
+            if (self.active_chapter_xhtml) |xhtml| {
+                if (self.active_chapter_book_id == self.ctrl.engine.book_id and
+                    self.active_chapter_spine == self.ctrl.engine.current_chapter)
+                {
+                    self.refreshCurrentPageFromXhtml(xhtml);
+                    return;
+                }
+            }
+            self.ctrl.clearPageText();
+            self.loaded_page_index = self.ctrl.engine.current_page;
+        }
+    }
+
     fn syncHardwareSettings(self: *ReaderApp, ctx: *os.AppContext) void {
         if (self.ctrl.frontlight_dirty) {
             const fl = self.ctrl.settings.frontlight;
@@ -506,6 +583,23 @@ pub const ReaderApp = struct {
         }
     }
 };
+
+fn countPageWords(ctrl: *const ReaderController) u16 {
+    var words: u32 = 0;
+    for (ctrl.page_lines[0..ctrl.page_line_count]) |*ln| {
+        var in_word = false;
+        for (ln.text()) |b| {
+            const is_ws = (b == ' ' or b == '\t' or b == '\n' or b == '\r');
+            if (!is_ws and !in_word) {
+                words += 1;
+                in_word = true;
+            } else if (is_ws) {
+                in_word = false;
+            }
+        }
+    }
+    return @intCast(@min(words, std.math.maxInt(u16)));
+}
 
 fn mapRefreshHint(hint: RefreshHint) os.RefreshMode {
     return switch (hint) {
@@ -739,4 +833,60 @@ test "ReaderApp parses >64-manifest-item EPUB and populates real reflowed page t
         if (px == 0) ink_px += 1;
     }
     try std.testing.expect(ink_px > 500);
+}
+
+test "ReaderApp honest chapter pagination, live page-turn re-extraction, and real stats tracking" {
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+
+    var reader_app = ReaderApp.create();
+    _ = try runtime.registerApp(reader_app.asApp());
+    try runtime.launchApp("reader");
+    _ = runtime.runTick(16);
+
+    // Before any reading samples, WPM and ETA are honestly null.
+    try std.testing.expectEqual(@as(?u16, null), reader_app.stats.rollingWpm());
+    try std.testing.expectEqual(@as(?u32, null), reader_app.stats.estimateRemainingMinutes(10, 250));
+
+    // Build a 2-page chapter with distinct sentinel text on page 0 vs page 1.
+    const opf =
+        \\<package><metadata><dc:title>Honest Book</dc:title><dc:creator>Author</dc:creator></metadata>
+        \\<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/></manifest>
+        \\<spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>
+    ;
+    var xhtml_buf: [12288]u8 = undefined;
+    var pos: usize = 0;
+    const lead = "<html><body><p>Alpha opening paragraph on the very first page of this chapter.</p>";
+    @memcpy(xhtml_buf[pos .. pos + lead.len], lead);
+    pos += lead.len;
+    for (0..38) |_| {
+        const para = "<p>Middle prose sentence filling lines across the first page cleanly without truncation.</p>";
+        @memcpy(xhtml_buf[pos .. pos + para.len], para);
+        pos += para.len;
+    }
+    const tail = "<p>Omega closing paragraph appearing strictly on a later page of the chapter.</p></body></html>";
+    @memcpy(xhtml_buf[pos .. pos + tail.len], tail);
+    pos += tail.len;
+
+    const pages = try reader_app.loadEpubChapter(55, opf, null, xhtml_buf[0..pos], 0);
+    try std.testing.expect(pages >= 2);
+    // Honest chapter-local total_pages & real spine chapter count.
+    try std.testing.expectEqual(@as(u32, @intCast(pages)), reader_app.ctrl.engine.total_pages);
+    try std.testing.expectEqual(@as(u16, 2), reader_app.ctrl.engine.total_chapters);
+    try std.testing.expect(reader_app.stats.session_active);
+    try std.testing.expect(reader_app.ctrl.page_line_count > 0);
+
+    var p0_first: [128]u8 = undefined;
+    const p0_len = reader_app.ctrl.page_lines[0].len;
+    @memcpy(p0_first[0..p0_len], reader_app.ctrl.page_lines[0].text());
+
+    // Advance 60 seconds and turn to page 1 -> real page 1 prose re-extracted + real WPM recorded!
+    _ = runtime.runTick(60_000);
+    try std.testing.expect(runtime.pushButton(.{ .button = .page_next, .pressed = true }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@as(u32, 1), reader_app.ctrl.engine.current_page);
+    try std.testing.expect(reader_app.ctrl.page_line_count > 0);
+    try std.testing.expect(!std.mem.eql(u8, p0_first[0..p0_len], reader_app.ctrl.page_lines[0].text()));
+    try std.testing.expectEqual(@as(u64, 1), reader_app.stats.total_pages_read);
+    try std.testing.expect(reader_app.stats.rollingWpm() != null);
 }

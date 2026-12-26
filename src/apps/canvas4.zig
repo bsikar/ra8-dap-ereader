@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const self_mod = @This();
+const fast = @import("canvas4_fast.zig");
 
 pub const BLACK: u4 = 0;
 pub const INK: u4 = 0;
@@ -144,15 +145,11 @@ fn CanvasBaseType(comptime T: type) type {
 }
 
 inline fn safeFillRect(canvas: anytype, x: u16, y: u16, w: u16, h: u16, color: u4) void {
-    const cw = canvas.width();
-    const ch = canvas.height();
-    if (w == 0 or h == 0 or x >= cw or y >= ch) return;
-    canvas.fillRect(.{ .x = x, .y = y, .w = @min(w, cw - x), .h = @min(h, ch - y) }, color);
+    fast.fillRect(canvas, x, y, w, h, color);
 }
 
 inline fn safeSetPixel(canvas: anytype, x: u16, y: u16, color: u4) void {
-    if (x >= canvas.width() or y >= canvas.height()) return;
-    if (@hasDecl(CanvasBaseType(@TypeOf(canvas)), "setPixel")) canvas.setPixel(x, y, color) else canvas.fillRect(.{ .x = x, .y = y, .w = 1, .h = 1 }, color);
+    fast.setPixel(canvas, x, y, color);
 }
 
 inline fn safeGetPixel(canvas: anytype, x: u16, y: u16, fallback: u4) u4 {
@@ -433,14 +430,7 @@ pub fn bayerGray4(x: u16, y: u16, gray8: u8) u4 {
 
 /// Fills `r` with ordered 4x4 Bayer-dithered 8-bit luminance (`0..255`).
 pub fn fillRectDither(canvas: anytype, r: Rect, gray8: u8) void {
-    const c = clampRect(r, canvas.width(), canvas.height());
-    if (c.w == 0 or c.h == 0) return;
-    if ((gray8 % 17) == 0) return safeFillRect(canvas, c.x, c.y, c.w, c.h, @intCast(gray8 / 17));
-    var py: u16 = c.y;
-    while (py < c.y +| c.h) : (py += 1) {
-        var px: u16 = c.x;
-        while (px < c.x +| c.w) : (px += 1) safeSetPixel(canvas, px, py, bayerGray4(px, py, gray8));
-    }
+    fast.fillRectDither(canvas, r.x, r.y, r.w, r.h, gray8);
 }
 
 /// Fills a rounded rectangle with ordered 4x4 Bayer-dithered 8-bit luminance (`0..255`).
@@ -459,20 +449,7 @@ pub fn fillRoundedRectDither(canvas: anytype, x: u16, y: u16, w: u16, h: u16, ra
 
 /// Draws a smooth ordered-dithered luminance gradient across `r` (`vertical` top->bottom or horizontal left->right).
 pub fn drawGradientBand(canvas: anytype, r: Rect, start_gray8: u8, end_gray8: u8, vertical: bool) void {
-    const c = clampRect(r, canvas.width(), canvas.height());
-    if (c.w == 0 or c.h == 0) return;
-    if (start_gray8 == end_gray8) return fillRectDither(canvas, c, start_gray8);
-    const s0: i32 = start_gray8;
-    const diff: i32 = @as(i32, end_gray8) - s0;
-    const denom: i32 = @max(@as(i32, if (vertical) c.h else c.w) - 1, 1);
-    var dy: u16 = 0;
-    while (dy < c.h) : (dy += 1) {
-        var dx: u16 = 0;
-        while (dx < c.w) : (dx += 1) {
-            const g8: u8 = @intCast(@max(@min(s0 + @divTrunc(diff * @as(i32, if (vertical) dy else dx), denom), 255), 0));
-            safeSetPixel(canvas, c.x +| dx, c.y +| dy, bayerGray4(c.x +| dx, c.y +| dy, g8));
-        }
-    }
+    fast.drawGradientBand(canvas, r.x, r.y, r.w, r.h, start_gray8, end_gray8, vertical);
 }
 
 /// Blits an 8-bit grayscale buffer into `dst` using ordered 4x4 Bayer dithering.
@@ -1119,4 +1096,8 @@ test "canvas4 primitives, rounded cards, icons, sliders, toggles, clampRect, and
     try std.testing.expectEqual(@as(u16, 2), cl.h);
     try std.testing.expectEqual(@as(usize, 2), utf8SafeLen("hi\xE2\x82"));
     try std.testing.expectEqual(@as(usize, 5), utf8SafeLen("hi\xE2\x82\xAC"));
+}
+
+test {
+    _ = fast;
 }

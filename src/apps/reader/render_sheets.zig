@@ -135,7 +135,7 @@ pub fn renderAnnotationsDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx)
             ctx.surf,
             ctx.font(.caption),
             Rect.init(bx +| 4, y, bw -| 8, 26),
-            "No bookmarks yet. Long-press a page to bookmark.",
+            "No bookmarks",
             .left,
             ctx.theme.muted,
             ctx.theme.bg,
@@ -182,7 +182,7 @@ pub fn renderAnnotationsDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx)
                 ctx.surf,
                 ctx.font(.caption),
                 Rect.init(bx +| 4, y, bw -| 8, 26),
-                "No highlights saved for this book.",
+                "No highlights",
                 .left,
                 ctx.theme.muted,
                 ctx.theme.bg,
@@ -279,8 +279,8 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
     }
     ops += 4;
 
-    // Section 2: Dual Cool / Warm Frontlight.
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.fl_label, "DUAL COOL / WARM FRONTLIGHT", .left, ctx.theme.muted, ctx.theme.bg);
+    // Section 2: Frontlight.
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.fl_label, "FRONTLIGHT", .left, ctx.theme.muted, ctx.theme.bg);
     const fl_label = std.fmt.bufPrint(&val_buf, "Preset: {s} ({d}% Bright, {d}% Warm)", .{
         s.frontlight.preset.label(),
         s.frontlight.brightness_pct,
@@ -304,11 +304,11 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
         ops += 8;
     }
 
-    // Section 3: Display & Reading Direction.
+    // Section 3: Display & Direction.
     if (!lo.dir_row.isEmpty()) {
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.dir_label, "DISPLAY & READING DIRECTION", .left, ctx.theme.muted, ctx.theme.bg);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.dir_label, "DISPLAY & DIRECTION", .left, ctx.theme.muted, ctx.theme.bg);
         ui_gfx.drawCardElevated(ctx.surf, lo.dir_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
-        const cad_txt = std.fmt.bufPrint(&val_buf, "GC16: Every {d} pg", .{s.gc16_cadence}) catch "";
+        const cad_txt = std.fmt.bufPrint(&val_buf, "Full refresh: {d} pg", .{s.gc16_cadence}) catch "";
         ui_gfx.drawTextAligned(
             ctx.surf,
             ctx.font(.body),
@@ -350,13 +350,13 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
         ops += 10;
     }
 
-    // Section 5: E-Ink Refresh Mode.
+    // Section 5: Refresh Mode.
     if (!lo.refresh_card.isEmpty()) {
         ui_gfx.drawCardElevated(ctx.surf, lo.refresh_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.refresh_card.x +| 16, lo.refresh_card.y +| 10, lo.refresh_card.w -| 32, 22), "E-INK REFRESH MODE", .left, ctx.theme.muted, ctx.theme.surface);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.refresh_card.x +| 16, lo.refresh_card.y +| 10, lo.refresh_card.w -| 32, 22), "REFRESH MODE", .left, ctx.theme.muted, ctx.theme.surface);
 
         const active_rf: usize = if (!s.fast_du_turns or s.gc16_cadence <= 1) 0 else if (s.gc16_cadence <= 10) 1 else 2;
-        const rf_titles = [_][]const u8{ "GC16 Crisp", "DU Balanced", "A2 Turbo" };
+        const rf_titles = [_][]const u8{ "Crisp", "Balanced", "Fast" };
         const rf_subs = [_][]const u8{ "Full quality", "Every 6 pages", "Fast turns" };
         for (rf_titles, rf_subs, lo.refresh_cards, 0..) |ttl, sub, r, i| {
             if (r.isEmpty()) continue;
@@ -375,7 +375,7 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
     // Section 6: Live Editorial Serif Preview.
     if (!lo.preview_card.isEmpty()) {
         ui_gfx.drawCardElevated(ctx.surf, lo.preview_card, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border, ctx.theme.card_elevation);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.preview_card.x +| 20, lo.preview_card.y +| 14, lo.preview_card.w -| 40, 22), "LIVE PAGE PREVIEW", .left, ctx.theme.muted, ctx.theme.bg);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.preview_card.x +| 20, lo.preview_card.y +| 14, lo.preview_card.w -| 40, 22), "PREVIEW", .left, ctx.theme.muted, ctx.theme.bg);
         ui_gfx.drawRule(ctx.surf, lo.preview_card.x +| 20, lo.preview_card.y +| 40, lo.preview_card.w -| 40, ctx.theme.border, false);
 
         const body_font = ctx.font(.book_body);
@@ -418,7 +418,7 @@ pub fn renderSyncModalCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
         ctx.surf,
         ctx.font(.body),
         Rect.init(icon_x +| 36, 14, w -| (icon_x +| 52), 36),
-        "OPDS / LAN Drop / KOSync / USB",
+        "Sync & Transfer",
         .left,
         ctx.theme.ink,
         ctx.theme.surface,
@@ -456,7 +456,7 @@ pub fn renderSyncModalCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     ops += 2;
 
     // OPDS 1.2 feed entries.
-    const feed_hdr = if (ctrl.sync.opds.feedTitle().len > 0) ctrl.sync.opds.feedTitle() else "OPDS 1.2 CATALOG";
+    const feed_hdr = if (ctrl.sync.opds.feedTitle().len > 0) ctrl.sync.opds.feedTitle() else "CATALOG";
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(bx, y, card_w, 24), feed_hdr, .left, ctx.theme.muted, ctx.theme.bg);
     y +|= 28;
     ui_gfx.drawRule(ctx.surf, bx, y, card_w, ctx.theme.border, false);
@@ -464,7 +464,7 @@ pub fn renderSyncModalCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     ops += 2;
 
     if (ctrl.sync.opds.entry_count == 0) {
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(bx +| 4, y, card_w -| 8, 28), "No OPDS entries loaded.", .left, ctx.theme.muted, ctx.theme.bg);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(bx +| 4, y, card_w -| 8, 28), "No catalog entries", .left, ctx.theme.muted, ctx.theme.bg);
         ops += 1;
     } else {
         for (ctrl.sync.opds.entries[0..ctrl.sync.opds.entry_count]) |entry| {
@@ -501,7 +501,7 @@ pub fn renderKosyncConflictModalCtx(ctrl: *const ReaderController, ctx: RenderCt
     ui_gfx.drawCardElevated(ctx.surf, lo.modal, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border_strong, 3);
     ui_gfx.fillRoundedRect(ctx.surf, lo.header, @min(ctx.theme.radius_card, 14), ctx.theme.surface);
     ctx.surf.hline(lo.header.x, lo.header.bottom(), lo.header.w, ctx.theme.border_strong);
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.header.insetXY(22, 10), "KOSync Progress Conflict", .left, ctx.theme.ink, ctx.theme.surface);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.header.insetXY(22, 10), "Reading Progress Conflict", .left, ctx.theme.ink, ctx.theme.surface);
     ops += 4;
 
     const conf = ctrl.sync.kosync.pending_conflict;

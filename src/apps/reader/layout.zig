@@ -126,12 +126,11 @@ pub const ReadingLayout = struct {
         const page_rect = Rect.init(m.left, m.top, cw, ch).clamp(w, h);
 
         const header_y: u16 = @min(m.top / 3, 18);
-        const badge_w: u16 = @min(60, cw / 3);
-        const badge_x: u16 = if (rtl) m.left else (m.left +| cw -| badge_w);
-        const header_dir_pill = Rect.init(badge_x, header_y, badge_w, 24).clamp(w, h);
+        const badge_w: u16 = if (rtl) @min(60, cw / 3) else 0;
+        const header_dir_pill = if (rtl) Rect.init(m.left, header_y, badge_w, 24).clamp(w, h) else Rect{};
 
         const title_x: u16 = if (rtl) m.left +| badge_w +| 14 else m.left;
-        const title_w: u16 = cw -| (badge_w +| 20);
+        const title_w: u16 = if (rtl) cw -| (badge_w +| 20) else cw;
         const header_title = Rect.init(title_x, header_y, title_w, 24).clamp(w, h);
 
         const bm_x: u16 = if (rtl) m.left +| 2 else (m.left +| cw -| 28);

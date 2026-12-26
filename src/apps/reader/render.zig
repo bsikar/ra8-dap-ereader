@@ -179,7 +179,7 @@ pub fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, search_qu
         ui_gfx.strokeCircleAA(ctx.surf, lx, ly, 7, 2, ctx.theme.muted, ctx.theme.bg);
         ui_gfx.drawLineAA(ctx.surf, lx + 5, ly + 5, lx + 10, ly + 10, 2, ctx.theme.muted, ctx.theme.bg);
 
-        const prompt = if (search_query.len > 0) search_query else "Search library...";
+        const prompt = if (search_query.len > 0) search_query else "Search library";
         const pcolor = if (search_query.len > 0) ctx.theme.ink else ctx.theme.muted;
         const tx = lo.search_box.x +| 40;
         if (lo.search_box.right() > tx + 8) {
@@ -233,7 +233,7 @@ pub fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, search_qu
             ctx.surf,
             ctx.font(.body),
             Rect.init(32, lo.content.y +| 48, w -| 64, 36),
-            "No books match current filter",
+            "No books found",
             .center,
             ctx.theme.muted,
             ctx.theme.bg,
@@ -279,10 +279,11 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
     const rtl = ctrl.engine.rtl_active;
     const lo = layout_mod.ReadingLayout.compute(w, h, ctrl.settings.margins, rtl);
 
-    // Subtle editorial running header: book title + compact RTL/LTR pill.
-    const dir_tag = if (rtl) "RTL" else "LTR";
-    ui_gfx.drawPill(ctx.surf, lo.header_dir_pill, ctx.font(.caption), dir_tag, false, ctx.theme.border_strong, ctx.theme.bg);
-    ops += 1;
+    // Calm editorial running header: title only in LTR; compact RTL badge only when RTL active.
+    if (rtl and !lo.header_dir_pill.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, lo.header_dir_pill, ctx.font(.caption), "RTL", false, ctx.theme.border_strong, ctx.theme.bg);
+        ops += 1;
+    }
 
     if (ctrl.shelf.findBook(ctrl.engine.book_id)) |book| {
         ui_gfx.drawTextAligned(

@@ -6,7 +6,7 @@
 [![EIL: ra8-emulator](https://img.shields.io/badge/EIL-ra8--emulator-blueviolet)](https://github.com/bsikar/ra8-emulator)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Pure-Zig dual-core product firmware, RA8P1 board BSP, first-party `fw_os` apps, and virtual board plugin for the RA8P1 E-Reader and portable/desktop audiophile DAP ([bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader)). Built on all 12 reusable platform libraries from [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware), shared contracts from [bsikar/ra8-target-model](https://github.com/bsikar/ra8-target-model) and [bsikar/fw-rpc](https://github.com/bsikar/fw-rpc), emulated end-to-end via [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) and [bsikar/zig-mcp](https://github.com/bsikar/zig-mcp), and verified with [bsikar/ra8-ci](https://github.com/bsikar/ra8-ci).
+Pure-Zig dual-core product firmware, RA8P1 board BSP, first-party `fw_os` apps, and Rev 1.1 virtual hardware models (`parts/`) for the RA8P1 E-Reader and portable/desktop audiophile DAP ([bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader)). Built on all 12 reusable platform libraries from [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware), shared contracts from [bsikar/ra8-target-model](https://github.com/bsikar/ra8-target-model) and [bsikar/fw-rpc](https://github.com/bsikar/fw-rpc), emulated end-to-end via [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) and [bsikar/zig-mcp](https://github.com/bsikar/zig-mcp), and verified with [bsikar/ra8-ci](https://github.com/bsikar/ra8-ci).
 
 ## Architecture
 
@@ -18,7 +18,8 @@ Pure-Zig dual-core product firmware, RA8P1 board BSP, first-party `fw_os` apps, 
 | `src/cpu1_main.zig` | Cortex-M33 (`cpu1`, MRAM `0x020C_0000`) always-running `fw_os_audio` zero-heap DSP daemon wired via `board_init.initCpu1Board()` |
 | `src/board/` | RA8P1 BGA289 BSP (`pinmux`, `clocks`, `linker_scripts`, `hal_mmio`, `startup`, `power_modes`, `dma_channels`, `bsp_bindings`, `board_init`) |
 | `src/apps/` | First-party `fw_os` apps: `launcher`, `reader`, `dap`, `camera`, `settings` |
-| `emu/` | Custom `ereader` `BoardRegistry` plugin (15 virtual RIIC ICs, `1072x1448` EPD, `history_frames=240` rewind, `ra8-dap-ereader-mcp` stdio & `--mcp-http`) |
+| [`parts/`](parts/README.md) | Declarative Rev 1.1 virtual hardware (`parts/manifest.toml`, `parts/board.zig`): 25 IC/panel models wired onto `RIIC0/1/2`, `SDHI1`, `SCI0`, `SCI5`, `SPI1`, `GPT10`, `CEU`, `SSIE1`, `ADC_B`, and `GPIO` |
+| [`emu/`](emu/README.md) | Dual-core E2E boot, rewind (`history_frames=240`), fault-soak suites, and `ra8-dap-ereader-mcp` server (stdio & `--mcp-http`) consuming `parts/` |
 | `verify.zon` | Dual-core RA8P1 EIL verification contract for `ra8_verify` / `ra8_eil` |
 | `tools/` | Repository verification gates (`check_driver_parity.py`, `check_ereader_hygiene.py`, `gen_release_sbom.py`, `verify_library_manifest.py`) |
 | `content/library/` | 4 test EPUB fixtures (3 public-domain LFS books + 96-chapter synthetic stress fixture) |
@@ -51,10 +52,15 @@ zig build fmt-check
 zig build test -Dfw-root=../ra8-firmware
 zig build freestanding -Dfw-root=../ra8-firmware
 
-# Live dual-core virtual twin & MCP server (stdio / --mcp-http)
-zig build test-emu -Dwith-emu=true --fork=../ra8-emulator
-zig build mcp -Dwith-emu=true --fork=../ra8-emulator
-zig build mcp-http -Dwith-emu=true --fork=../ra8-emulator
+# Live dual-core virtual twin, parts/ catalog & persistent SD MCP server
+zig build test-emu -Dwith-emu=true
+zig build -Dwith-emu=true
+./zig-out/bin/ra8-dap-ereader-mcp --parts-dir parts --sd-image card.img --sd-writable
+./zig-out/bin/ra8-dap-ereader-mcp --mcp-http --parts-dir parts --sd-image card.img --sd-writable
+
+# Or run the standalone ra8_emulator CLI with declarative parts/ + writable SD
+ra8_emulator run --parts-dir parts --sd-image card.img --sd-writable \
+  zig-out/bin/ra8_dap_ereader_cpu0_m85.elf
 
 # Hardware parity, hygiene, deterministic SBOM, and EPUB library gates
 python3 tools/check_driver_parity.py --root . --fw-root ../ra8-firmware
@@ -62,6 +68,8 @@ python3 tools/check_ereader_hygiene.py --root .
 python3 tools/gen_release_sbom.py --root . --selftest
 python3 tools/verify_library_manifest.py --root .
 ```
+
+Pass `--fork=../ra8-emulator` to `zig build` when testing against a local [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) checkout. At runtime, `ra8-dap-ereader-mcp` exposes `ereader_sd_attach`, `ereader_sd_eject`, and `ereader_control` (alongside firmware boot, stepping, EPD PNG capture, and touch tools; see [`emu/README.md`](emu/README.md)).
 
 ## License
 

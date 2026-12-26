@@ -525,6 +525,39 @@ pub const Surface = struct {
                 return;
             }
         }
+        if (self.format == .gray4) {
+            const buf = self.pixels.?;
+            const g4: u8 = color.toGray4();
+            const pair: u8 = (g4 << 4) | g4;
+            const gx0: usize = self.clip.x +| cl.x;
+            const gx1: usize = @min(gx0 + cl.w, self.fb_w);
+            if (gx0 < gx1) {
+                var dy: u16 = 0;
+                while (dy < cl.h) : (dy += 1) {
+                    const gy: usize = self.clip.y +| cl.y +| dy;
+                    if (gy >= self.fb_h) break;
+                    const row_off = gy * self.stride_bytes;
+                    var x = gx0;
+                    if ((x & 1) == 1) {
+                        const idx = row_off + (x >> 1);
+                        if (idx < buf.len) buf[idx] = (buf[idx] & 0xF0) | g4;
+                        x += 1;
+                    }
+                    const even_end = gx1 & ~@as(usize, 1);
+                    if (x < even_end) {
+                        const b0 = row_off + (x >> 1);
+                        const b1 = row_off + (even_end >> 1);
+                        if (b1 <= buf.len) @memset(buf[b0..b1], pair);
+                        x = even_end;
+                    }
+                    if (x < gx1) {
+                        const idx = row_off + (x >> 1);
+                        if (idx < buf.len) buf[idx] = (buf[idx] & 0x0F) | (g4 << 4);
+                    }
+                }
+            }
+            return;
+        }
         var dy: u16 = 0;
         while (dy < cl.h) : (dy += 1) {
             const gy = self.clip.y +| cl.y +| dy;

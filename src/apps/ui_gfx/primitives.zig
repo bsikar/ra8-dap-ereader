@@ -77,6 +77,44 @@ pub fn fillRectDither(surf: *Surface, rect: Rect, gray8: u8) void {
         return;
     }
     surf.markDirtyLocal(c);
+    if (surf.format == .gray4) {
+        const buf = surf.pixels orelse return;
+        var tile: [4][4]u8 = undefined;
+        for (0..4) |ty| {
+            for (0..4) |tx| {
+                tile[ty][tx] = bayerGray4(@intCast(tx), @intCast(ty), gray8);
+            }
+        }
+        const gx0: usize = surf.clip.x +| c.x;
+        const gx1: usize = @min(gx0 + c.w, surf.fb_w);
+        if (gx0 < gx1) {
+            var dy: u16 = 0;
+            while (dy < c.h) : (dy += 1) {
+                const gy: usize = surf.clip.y +| c.y +| dy;
+                if (gy >= surf.fb_h) break;
+                const row_off = gy * surf.stride_bytes;
+                const trow = tile[gy & 3];
+                const p0: u8 = (trow[0] << 4) | trow[1];
+                const p1: u8 = (trow[2] << 4) | trow[3];
+                var x = gx0;
+                if ((x & 1) == 1) {
+                    const idx = row_off + (x >> 1);
+                    if (idx < buf.len) buf[idx] = (buf[idx] & 0xF0) | trow[x & 3];
+                    x += 1;
+                }
+                const even_end = gx1 & ~@as(usize, 1);
+                while (x < even_end) : (x += 2) {
+                    const idx = row_off + (x >> 1);
+                    if (idx < buf.len) buf[idx] = if ((x & 2) == 0) p0 else p1;
+                }
+                if (x < gx1) {
+                    const idx = row_off + (x >> 1);
+                    if (idx < buf.len) buf[idx] = (buf[idx] & 0x0F) | (trow[x & 3] << 4);
+                }
+            }
+        }
+        return;
+    }
     var py: u16 = c.y;
     while (py < c.y +| c.h) : (py += 1) {
         var px: u16 = c.x;
@@ -183,8 +221,17 @@ pub fn drawCardElevated(surf: *Surface, rect: Rect, radius: u16, fill: Color, bo
     const dark = luma <= 80;
     if (elevation >= 1) {
         const off: u16 = @min(@as(u16, elevation) * 2, 6);
-        if (elevation >= 2) fillRoundedRectDither(surf, Rect.init(rect.x +| off, rect.y +| (off + 2), rect.w, rect.h), radius, if (dark) 28 else 228);
-        fillRoundedRectDither(surf, Rect.init(rect.x +| @max(off / 2, 1), rect.y +| @max(off, 2), rect.w, rect.h), radius, if (dark) 10 else 188);
+        const r = @min(radius, @min(rect.w / 2, rect.h / 2));
+        if (elevation >= 2) {
+            const g_far: u8 = if (dark) 28 else 228;
+            fillRectDither(surf, Rect.init(rect.x +| r, rect.y +| rect.h, rect.w -| r, off + 2), g_far);
+            fillRectDither(surf, Rect.init(rect.x +| rect.w, rect.y +| r, off, rect.h -| r +| (off + 2)), g_far);
+        }
+        const ox = @max(off / 2, 1);
+        const oy = @max(off, 2);
+        const g_near: u8 = if (dark) 10 else 188;
+        fillRectDither(surf, Rect.init(rect.x +| r, rect.y +| rect.h, rect.w -| r, oy), g_near);
+        fillRectDither(surf, Rect.init(rect.x +| rect.w, rect.y +| r, ox, rect.h -| r +| oy), g_near);
     }
     fillRoundedRect(surf, rect, radius, fill);
     const bt: u16 = if (elevation >= 3) 2 else 1;

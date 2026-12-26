@@ -158,12 +158,11 @@ pub const ReaderApp = struct {
         try epub_mod.parseOpfInto(opf_xml, &self.epub_pkg.?);
         const pkg = &self.epub_pkg.?;
 
-        var cfg = epub_mod.ReflowConfig.fromSettings(
+        const cfg = epub_mod.ReflowConfig.fromSettings(
             self.ctrl.settings,
             self.ctrl.engine.viewport_w,
             self.ctrl.engine.viewport_h,
         );
-        cfg.font_size_pt = @max((cfg.font_size_pt * 3) / 4, 10);
 
         // Select first substantial prose spine item (skipping cover/imprint front-matter on multi-chapter EPUBs).
         var chosen_spine: usize = 0;
@@ -249,12 +248,12 @@ pub const ReaderApp = struct {
         for (tmp_lines[0..count], 0..) |*ln, idx| {
             const txt = ln.text();
             if (txt.len == 0) continue;
-            const is_hdr = (idx == 0 and ln.is_paragraph_end and txt.len <= 48);
+            const is_hdr = ln.is_heading or (idx == 0 and ln.is_paragraph_end and txt.len <= 48);
             if (is_hdr and self.ctrl.chapterHeading().len == 0) {
                 self.ctrl.setChapterHeading(txt);
                 continue;
             }
-            self.ctrl.appendPageTextLine(txt, ln.is_paragraph_end, is_hdr);
+            self.ctrl.appendPageTextLineIndented(txt, ln.is_paragraph_end, is_hdr, ln.is_indented);
         }
     }
 

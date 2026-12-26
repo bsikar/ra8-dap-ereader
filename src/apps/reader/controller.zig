@@ -6,7 +6,8 @@
 //! overlay, OPDS/LAN/KOSync/USB-MSC sync, and reader settings.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
+const layout_mod = @import("layout.zig");
 const settings_mod = @import("settings.zig");
 const library_mod = @import("library.zig");
 const reader_mod = @import("reader.zig");
@@ -109,7 +110,7 @@ pub const ReaderController = struct {
     }
 
     pub fn setChapterHeading(self: *ReaderController, title: []const u8) void {
-        const n = canvas4.utf8SafeLen(title[0..@min(title.len, self.chapter_heading_buf.len)]);
+        const n = ui_gfx.utf8SafeLen(title[0..@min(title.len, self.chapter_heading_buf.len)]);
         @memcpy(self.chapter_heading_buf[0..n], title[0..n]);
         self.chapter_heading_len = @intCast(n);
     }
@@ -167,22 +168,29 @@ pub const ReaderController = struct {
 
     pub fn handleTap(self: *ReaderController, x: u16, y: u16) bool {
         const w = @max(self.engine.viewport_w, 1);
+        const h = @max(self.engine.viewport_h, 1);
         switch (self.screen) {
             .reading => {
-                // Top HUD toolbar (y < 60) matching "BACK | TOC | ANNOT | TRANSLATE | SYNC | SETTINGS"
-                if (self.engine.hud_visible and y < 60) {
-                    const slot = (@as(usize, x) * 6) / w;
-                    switch (slot) {
-                        0 => self.closeCurrentBook(),
-                        1 => self.navigate(.toc),
-                        2 => self.navigate(.annotations),
-                        3 => {
-                            _ = self.toggleTranslateOverlay();
-                        },
-                        4 => self.navigate(.sync),
-                        else => self.navigate(.settings),
+                // Top HUD toolbar hit-tested strictly via ReadingLayout.hud_slots.
+                if (self.engine.hud_visible) {
+                    const lo = layout_mod.ReadingLayout.compute(w, h, self.settings.margins, self.engine.rtl_active);
+                    if (lo.hud_bar.contains(x, y)) {
+                        for (lo.hud_slots, 0..) |slot_r, slot| {
+                            if (!slot_r.contains(x, y)) continue;
+                            switch (slot) {
+                                0 => self.closeCurrentBook(),
+                                1 => self.navigate(.toc),
+                                2 => self.navigate(.annotations),
+                                3 => {
+                                    _ = self.toggleTranslateOverlay();
+                                },
+                                4 => self.navigate(.sync),
+                                else => self.navigate(.settings),
+                            }
+                            return true;
+                        }
+                        return true;
                     }
-                    return true;
                 }
                 if (self.translate.tapBubbleAt(x, y) != null) {
                     self.markDirty(.du_fast);
@@ -194,26 +202,28 @@ pub const ReaderController = struct {
             },
             .library => return self.handleLibraryTap(x, y),
             .toc => {
-                const drawer_w: u16 = @intCast(@min(@max((@as(u32, w) * 3) / 5, 280), @as(u32, w)));
-                const drawer_x: u16 = if (self.engine.rtl_active) (w - drawer_w) else 0;
-                if (x < drawer_x or x >= drawer_x +| drawer_w) {
+                const lo = layout_mod.TocLayout.compute(w, h, self.engine.rtl_active);
+                if (!lo.drawer.contains(x, y)) {
                     self.screen = if (self.engine.book_open) .reading else .library;
                     self.markDirty(.gc16_full);
                     return true;
                 }
-                if (y < 72) return true;
-                const row: usize = (y - 72) / 54;
-                if (row < self.engine.toc_count) {
-                    _ = self.engine.jumpToToc(row) catch return false;
-                    self.screen = .reading;
-                    self.afterReaderAction(.page_changed);
-                    return true;
+                if (lo.header.contains(x, y) or y < layout_mod.TocLayout.ROW_TOP) return true;
+                for (0..self.engine.toc_count) |row| {
+                    const row_r = lo.rowRect(row) orelse break;
+                    if (row_r.contains(x, y)) {
+                        _ = self.engine.jumpToToc(row) catch return false;
+                        self.screen = .reading;
+                        self.afterReaderAction(.page_changed);
+                        return true;
+                    }
                 }
                 return false;
             },
             .settings => return self.handleSettingsTap(x, y),
             .annotations, .sync => {
-                if (y < 64 and x >= 16 and x <= 144) {
+                const lo = layout_mod.DrawerHeaderLayout.compute(w, h);
+                if (lo.back_pill.contains(x, y)) {
                     self.screen = if (self.engine.book_open) .reading else .library;
                     self.markDirty(.gc16_full);
                     return true;
@@ -221,7 +231,8 @@ pub const ReaderController = struct {
                 return false;
             },
             .kosync_conflict => {
-                const choice: UserConflictChoice = if (x < w / 2) .keep_local else .use_remote;
+                const lo = layout_mod.ConflictLayout.compute(w, h);
+                const choice: UserConflictChoice = if (lo.left_half.contains(x, y)) .keep_local else .use_remote;
                 _ = self.resolveKosyncConflict(choice) catch return false;
                 return true;
             },
@@ -435,15 +446,16 @@ pub const ReaderController = struct {
     fn handleLibraryTap(self: *ReaderController, x: u16, y: u16) bool {
         const w = @max(self.engine.viewport_w, 1);
         const h = @max(self.engine.viewport_h, 1);
+        const lo = layout_mod.LibraryLayout.compute(w, h);
 
-        // Header row (y < 64): GRID/LIST pill (w-252..w-144) & SORT pill (w-132..w-16)
-        if (y < 64) {
-            if (x >= w -| 252 and x < w -| 144) {
+        // Header controls hit-tested via LibraryLayout.
+        if (lo.header.contains(x, y)) {
+            if (lo.view_pill.contains(x, y)) {
                 self.shelf.setViewMode(if (self.shelf.view_mode == .grid) .list else .grid);
                 self.markDirty(.gc16_full);
                 return true;
             }
-            if (x >= w -| 132 and x < w -| 16) {
+            if (lo.sort_pill.contains(x, y)) {
                 const next_sort: library_mod.SortKey = switch (self.shelf.sort_key) {
                     .recent => .title_asc,
                     .title_asc => .author_asc,
@@ -457,41 +469,36 @@ pub const ReaderController = struct {
             return false;
         }
 
-        // Collection tabs strip (y = 64..110) matching renderLibrary pill layout
-        if (y < 110) {
-            var tab_x: u16 = 16;
-            if (x >= tab_x and x < tab_x +| 72) {
+        // Collection tabs strip hit-tested via LibraryLayout.
+        if (lo.tabs_bar.contains(x, y)) {
+            if (lo.all_tab.contains(x, y)) {
                 self.shelf.setFilter(.all);
                 self.markDirty(.gc16_full);
                 return true;
             }
-            tab_x += 82;
+            var tab_x: u16 = lo.all_tab.right() +| 10;
             for (self.shelf.collections) |col| {
                 if (!col.active) continue;
-                const tab_w: u16 = @min(@as(u16, @intCast(col.name_len)) * 12 + 24, 180);
-                if (@as(u32, tab_x) + @as(u32, tab_w) + 16 > w) break;
-                if (x >= tab_x and x < tab_x +| tab_w) {
+                const tab_r = lo.collectionTabRect(tab_x, col.name_len) orelse break;
+                if (tab_r.contains(x, y)) {
                     self.shelf.setFilter(.{ .collection = col.id });
                     self.markDirty(.gc16_full);
                     return true;
                 }
-                tab_x += tab_w + 10;
+                tab_x = tab_r.right() +| 10;
             }
             return false;
         }
 
-        // Book shelf cards (content_top = 118, footer_h = 40) matching renderLibrary
-        const content_top: u16 = 118;
-        const footer_h: u16 = 40;
-        if (y < content_top or y >= h -| footer_h or self.shelf.book_count == 0) return false;
+        // Book shelf cards hit-tested via LibraryLayout.
+        if (!lo.content.contains(x, y) or self.shelf.book_count == 0) return false;
         var indices: [library_mod.MAX_BOOKS]usize = undefined;
         const visible = self.shelf.queryShelf("", &indices);
         if (visible == 0) return false;
 
-        const avail_h: u16 = h -| (content_top + footer_h);
-        const metrics = self.shelf.layoutMetrics(w -| 24, avail_h);
+        const metrics = lo.shelfMetrics(&self.shelf);
         const rel_x: u16 = x -| 12;
-        const rel_y: u16 = y - content_top;
+        const rel_y: u16 = y - lo.content.y;
         const cols: usize = @max(metrics.columns, 1);
         const col: usize = @min(rel_x / @max(metrics.cell_width_px, 1), cols - 1);
         const row: usize = rel_y / @max(metrics.cell_height_px, 1);
@@ -507,107 +514,100 @@ pub const ReaderController = struct {
 
     fn handleSettingsTap(self: *ReaderController, x: u16, y: u16) bool {
         const w = @max(self.engine.viewport_w, 1);
-        const row_w: u16 = w -| 48;
-        // Header: < BACK (16..144), LIGHT/DARK pill (w-152..w-16)
-        if (y < 64) {
-            if (x >= 16 and x <= 144) {
+        const h = @max(self.engine.viewport_h, 1);
+        const lo = layout_mod.SettingsLayout.compute(w, h);
+
+        if (lo.header.contains(x, y)) {
+            if (lo.back_pill.contains(x, y)) {
                 self.screen = if (self.engine.book_open) .reading else .library;
                 self.markDirty(.gc16_full);
                 return true;
             }
-            if (x >= w -| 152 and x <= w -| 16) {
+            if (lo.theme_pill.contains(x, y)) {
                 self.theme_toggle_requested = true;
                 self.markDirty(.gc16_full);
                 return true;
             }
             return false;
         }
-        // Font family pills: y = 114..154, x = 24 + i*188, w = 176
-        if (y >= 114 and y <= 154 and x >= 24) {
-            const idx = (x - 24) / 188;
-            const fonts = [_]settings_mod.FontFamily{ .serif, .sans_serif, .monospace, .dyslexic, .cjk_mincho };
-            if (idx < fonts.len) {
+
+        const fonts = [_]settings_mod.FontFamily{ .serif, .sans_serif, .monospace, .dyslexic, .cjk_mincho };
+        for (lo.font_pills, 0..) |r, idx| {
+            if (r.contains(x, y)) {
                 self.settings.font_family = fonts[idx];
                 self.settings_dirty = true;
                 self.markDirty(.gc16_full);
                 return true;
             }
         }
-        // Typography row (y = 172..218): A- (w-196..w-116) & A+ (w-108..w-28)
-        if (y >= 172 and y <= 218) {
-            if (x >= w -| 196 and x < w -| 116) {
-                self.settings.font_size_pt = @max(self.settings.font_size_pt -| 2, settings_mod.MIN_FONT_SIZE_PT);
-                self.settings_dirty = true;
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            if (x >= w -| 108 and x <= w -| 24) {
-                self.settings.font_size_pt = @min(self.settings.font_size_pt +| 2, settings_mod.MAX_FONT_SIZE_PT);
+
+        if (lo.font_dec_pill.contains(x, y)) {
+            self.settings.font_size_pt = @max(self.settings.font_size_pt -| 2, settings_mod.MIN_FONT_SIZE_PT);
+            self.settings_dirty = true;
+            self.markDirty(.gc16_full);
+            return true;
+        }
+        if (lo.font_inc_pill.contains(x, y)) {
+            self.settings.font_size_pt = @min(self.settings.font_size_pt +| 2, settings_mod.MAX_FONT_SIZE_PT);
+            self.settings_dirty = true;
+            self.markDirty(.gc16_full);
+            return true;
+        }
+
+        if (lo.bright_hit.contains(x, y) and lo.bright_hit.w > 0) {
+            const pct: u8 = @intCast(@min((@as(u32, x - lo.bright_hit.x) * 100) / lo.bright_hit.w, 100));
+            self.settings.frontlight.brightness_pct = pct;
+            self.frontlight_dirty = true;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        if (lo.warm_hit.contains(x, y) and lo.warm_hit.w > 0) {
+            const pct: u8 = @intCast(@min((@as(u32, x - lo.warm_hit.x) * 100) / lo.warm_hit.w, 100));
+            self.settings.frontlight.warmth_pct = pct;
+            self.frontlight_dirty = true;
+            self.markDirty(.du_fast);
+            return true;
+        }
+
+        if (lo.dir_rtl_hit.contains(x, y)) {
+            self.settings.rtl_default = !self.settings.rtl_default;
+            self.settings_dirty = true;
+            self.markDirty(.gc16_full);
+            return true;
+        }
+        if (lo.dir_cadence_hit.contains(x, y)) {
+            const next_cad: u8 = if (self.settings.gc16_cadence <= 1)
+                6
+            else if (self.settings.gc16_cadence <= 6)
+                12
+            else
+                1;
+            self.updateGc16Cadence(next_cad);
+            self.markDirty(.gc16_full);
+            return true;
+        }
+
+        const margin_presets = [_]u16{ 24, 48, 80 };
+        for (lo.margin_pills, 0..) |r, slot| {
+            if (r.contains(x, y)) {
+                self.settings.setUniformMargins(margin_presets[slot]);
                 self.settings_dirty = true;
                 self.markDirty(.gc16_full);
                 return true;
             }
         }
-        // Brightness bar (y = 316..352) & Warmth bar (y = 352..388): x = 200..200+(row_w-268)
-        const bar_w: u16 = row_w -| 268;
-        if (bar_w > 0 and x >= 200 and x <= 200 +| bar_w) {
-            const pct: u8 = @intCast(@min((@as(u32, x - 200) * 100) / bar_w, 100));
-            if (y >= 316 and y < 352) {
-                self.settings.frontlight.brightness_pct = pct;
-                self.frontlight_dirty = true;
-                self.markDirty(.du_fast);
-                return true;
-            }
-            if (y >= 352 and y <= 388) {
-                self.settings.frontlight.warmth_pct = pct;
-                self.frontlight_dirty = true;
-                self.markDirty(.du_fast);
-                return true;
-            }
-        }
-        // Display/RTL row (y = 440..486): left half cycles GC16 cadence, right half toggles rtl_default.
-        if (y >= 440 and y <= 486) {
-            if (x >= w / 2) {
-                self.settings.rtl_default = !self.settings.rtl_default;
-                self.settings_dirty = true;
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            if (x >= 24) {
-                const next_cad: u8 = if (self.settings.gc16_cadence <= 1)
-                    6
-                else if (self.settings.gc16_cadence <= 6)
-                    12
-                else
-                    1;
-                self.updateGc16Cadence(next_cad);
-                self.markDirty(.gc16_full);
-                return true;
-            }
-        }
-        // Page Layout card (Stage 4B): Margins (y = 554..596) & Line Spacing (y = 612..654) across x = 240..w-40.
-        if (w >= 420 and x >= 240 and x <= w -| 40) {
-            const ctrl_w: u16 = (w -| 40) -| 240;
-            const slot: usize = @min((@as(usize, x - 240) * 3) / @max(ctrl_w, 1), 2);
-            if (y >= 554 and y <= 596) {
-                const presets = [_]u16{ 24, 48, 80 };
-                self.settings.setUniformMargins(presets[slot]);
-                self.settings_dirty = true;
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            if (y >= 612 and y <= 654) {
-                const spacings = [_]u16{ 115, 135, 165 };
-                self.settings.line_spacing_pct = spacings[slot];
+        const spacing_presets = [_]u16{ 115, 135, 165 };
+        for (lo.spacing_pills, 0..) |r, slot| {
+            if (r.contains(x, y)) {
+                self.settings.line_spacing_pct = spacing_presets[slot];
                 self.settings_dirty = true;
                 self.markDirty(.gc16_full);
                 return true;
             }
         }
-        // E-Ink Refresh Mode card (Stage 4B, y = 740..822, x = 40..w-40): GC16 Crisp / DU Balanced / A2 Turbo.
-        if (w >= 420 and y >= 740 and y <= 822 and x >= 40 and x <= w -| 40) {
-            const band_w: u16 = (w -| 40) -| 40;
-            const slot: usize = @min((@as(usize, x - 40) * 3) / @max(band_w, 1), 2);
+
+        for (lo.refresh_cards, 0..) |r, slot| {
+            if (!r.contains(x, y)) continue;
             switch (slot) {
                 0 => {
                     self.settings.setGc16Cadence(1);

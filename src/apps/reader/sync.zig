@@ -6,7 +6,7 @@
 //! safe-eject library refresh hook. Freestanding zero-heap Zig.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 
 pub const MAX_OPDS_CATALOGS: usize = 8;
 pub const MAX_OPDS_ENTRIES: usize = 32;
@@ -598,11 +598,11 @@ fn copyUnescapedUtf8(dst: []u8, src: []const u8) u8 {
         out_i += 1;
         i += 1;
     }
-    return @intCast(canvas4.utf8SafeLen(dst[0..out_i]));
+    return @intCast(ui_gfx.utf8SafeLen(dst[0..out_i]));
 }
 
 fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

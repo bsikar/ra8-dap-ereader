@@ -6,7 +6,7 @@
 //! TOC jumping with return history, progress save/resume, and E-Ink refresh planning.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const settings_mod = @import("settings.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
@@ -294,7 +294,7 @@ pub const ReaderEngine = struct {
             .page_index = @min(page_index, self.total_pages - 1),
             .depth = @min(depth, 3),
         };
-        const n = canvas4.utf8SafeLen(title_text[0..@min(title_text.len, MAX_TOC_TITLE_LEN)]);
+        const n = ui_gfx.utf8SafeLen(title_text[0..@min(title_text.len, MAX_TOC_TITLE_LEN)]);
         @memcpy(entry.title_buf[0..n], title_text[0..n]);
         entry.title_len = @intCast(n);
         self.toc[self.toc_count] = entry;

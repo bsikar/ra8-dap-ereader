@@ -7,7 +7,7 @@
 //! O(1) RAM regardless of archive entry count. Freestanding Cortex-M85 safe.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const zip_mod = @import("zip_reader.zig");
 const epub_mod = @import("epub_adapter.zig");
 const library_mod = @import("library.zig");
@@ -136,7 +136,7 @@ fn fnvUpdate(seed: u64, bytes: []const u8) u64 {
 }
 
 fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

@@ -8,7 +8,7 @@
 //! with deterministic byte-offset bookmark mapping.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const settings_mod = @import("settings.zig");
 const opf_mod = @import("epub_opf.zig");
 
@@ -576,7 +576,7 @@ fn flushWord(
             continue;
         }
 
-        var cut = canvas4.utf8SafeLen(clean_buf[0..@min(clean_len, max_cols)]);
+        var cut = ui_gfx.utf8SafeLen(clean_buf[0..@min(clean_len, max_cols)]);
         if (cut == 0) {
             const seq = std.unicode.utf8ByteSequenceLength(clean_buf[0]) catch 1;
             cut = @min(seq, clean_len);
@@ -766,8 +766,8 @@ test "epub_adapter subtraction-safe EOF bounds for OPF tags, UTF-8, soft hyphens
     try std.testing.expect(findHyphenBreak("ab\xC2\xADcd", 3) != null);
 
     // utf8SafeLen handles truncated multi-byte sequences cleanly.
-    try std.testing.expectEqual(@as(usize, 2), canvas4.utf8SafeLen("hi\xE2\x82"));
-    try std.testing.expectEqual(@as(usize, 5), canvas4.utf8SafeLen("hi\xE2\x82\xAC"));
+    try std.testing.expectEqual(@as(usize, 2), ui_gfx.utf8SafeLen("hi\xE2\x82"));
+    try std.testing.expectEqual(@as(usize, 5), ui_gfx.utf8SafeLen("hi\xE2\x82\xAC"));
 }
 
 test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and opens last chapter across bundled corpus" {

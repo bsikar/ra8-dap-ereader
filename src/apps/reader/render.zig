@@ -1,74 +1,41 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Full 1072x1448 16-gray `fw_os.Canvas` editorial renderer for all E-Reader views:
-//! Kindle Oasis / Boox aesthetic with Stage 4A proportional 8x14 typography,
-//! elevated book cover cards with Bayer tonal gradients, clean book reading
-//! viewport (LTR/RTL, ornamental chapter headers, zoom minimap, floating icon HUD),
-//! offline Ethos-U55 manga translate bubble overlay, and sheets/modals.
-//! Zero heap allocation in production rendering.
+//! Concrete display-agnostic `ui_gfx.RenderCtx` editorial renderer for all E-Reader
+//! views (Kindle Oasis / Boox aesthetic): real 4-bit AA Liberation Serif 26px prose,
+//! single-source-of-truth `layout.zig` geometry, elevated hardcover book cards with
+//! Bayer tonal gradients, floating 6-icon HUD, zoom minimap, manga translate overlay,
+//! and semantic Light / Dark / OLED themes. Zero `anytype`, zero raw `u4`, zero heap.
 
 const std = @import("std");
 const os = @import("fw_os");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const controller_mod = @import("controller.zig");
 const library_mod = @import("library.zig");
 const reader_mod = @import("reader.zig");
-const annotations_mod = @import("annotations.zig");
 const translate_mod = @import("translate_overlay.zig");
 const sync_mod = @import("sync.zig");
-const settings_mod = @import("settings.zig");
+const layout_mod = @import("layout.zig");
 const sheets_mod = @import("render_sheets.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const Screen = controller_mod.Screen;
+pub const RenderCtx = ui_gfx.RenderCtx;
+pub const Rect = ui_gfx.Rect;
 
 pub const ThemeMode = enum(u8) {
     light = 0,
     dark = 1,
 };
 
-pub const Palette = struct {
-    bg: os.Gray,
-    surface: os.Gray,
-    surface_alt: os.Gray,
-    fg: os.Gray,
-    fg_muted: os.Gray,
-    border: os.Gray,
-    border_strong: os.Gray,
-    accent: os.Gray,
-    badge_bg: os.Gray,
-    badge_fg: os.Gray,
+pub const Palette = ui_gfx.Theme;
 
-    pub fn forMode(mode: ThemeMode) Palette {
-        return switch (mode) {
-            .light => .{
-                .bg = canvas4.WHITE,
-                .surface = canvas4.PAPER_WARM,
-                .surface_alt = canvas4.PAPER_TINT,
-                .fg = canvas4.BLACK,
-                .fg_muted = canvas4.SLATE,
-                .border = canvas4.SILVER,
-                .border_strong = canvas4.BLACK,
-                .accent = canvas4.DARK_GRAY,
-                .badge_bg = canvas4.BLACK,
-                .badge_fg = canvas4.WHITE,
-            },
-            .dark => .{
-                .bg = canvas4.BLACK,
-                .surface = canvas4.INK_SOFT,
-                .surface_alt = canvas4.DARK_GRAY,
-                .fg = canvas4.WHITE,
-                .fg_muted = canvas4.SILVER,
-                .border = canvas4.MID_GRAY,
-                .border_strong = canvas4.WHITE,
-                .accent = canvas4.SILVER,
-                .badge_bg = canvas4.WHITE,
-                .badge_fg = canvas4.BLACK,
-            },
-        };
-    }
-};
+pub fn themeForMode(mode: ThemeMode) *const ui_gfx.Theme {
+    return switch (mode) {
+        .light => &ui_gfx.Theme.epaper_light,
+        .dark => &ui_gfx.Theme.epaper_dark,
+    };
+}
 
 pub const RenderStats = struct {
     draw_ops: u32 = 0,
@@ -76,359 +43,210 @@ pub const RenderStats = struct {
     theme: ThemeMode = .light,
 };
 
-pub const Painter = struct {
-    canvas: *os.Canvas,
-    palette: Palette,
-    stats: RenderStats,
-
-    pub fn init(canvas: *os.Canvas, mode: ThemeMode) Painter {
-        return .{
-            .canvas = canvas,
-            .palette = Palette.forMode(mode),
-            .stats = .{ .theme = mode },
-        };
-    }
-
-    pub fn width(self: *const Painter) u16 {
-        return self.canvas.width();
-    }
-
-    pub fn height(self: *const Painter) u16 {
-        return self.canvas.height();
-    }
-
-    pub fn clear(self: *Painter) void {
-        self.canvas.clear(self.palette.bg);
-        self.stats.draw_ops += 1;
-    }
-
-    fn checkBounds(self: *Painter, r: os.Rect) bool {
-        if (r.w == 0 or r.h == 0) return false;
-        const x1: u32 = @as(u32, r.x) + @as(u32, r.w);
-        const y1: u32 = @as(u32, r.y) + @as(u32, r.h);
-        if (x1 > self.width() or y1 > self.height()) {
-            self.stats.oob_draws += 1;
-            return false;
-        }
-        return true;
-    }
-
-    pub fn fillRect(self: *Painter, r: os.Rect, color: os.Gray) void {
-        if (!self.checkBounds(r)) return;
-        self.canvas.fillRect(r, color);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn strokeRect(self: *Painter, r: os.Rect, thickness: u16, color: os.Gray) void {
-        if (!self.checkBounds(r)) return;
-        self.canvas.strokeRect(r, thickness, color);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawHLine(self: *Painter, x: u16, y: u16, len: u16, color: os.Gray) void {
-        if (!self.checkBounds(os.Rect.init(x, y, len, 1))) return;
-        self.canvas.drawHLine(x, y, len, color);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawVLine(self: *Painter, x: u16, y: u16, len: u16, color: os.Gray) void {
-        if (!self.checkBounds(os.Rect.init(x, y, 1, len))) return;
-        self.canvas.drawVLine(x, y, len, color);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn fillRoundedRect(self: *Painter, x: u16, y: u16, w: u16, h: u16, radius: u16, color: os.Gray) void {
-        const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
-        if (rect.w == 0 or rect.h == 0) return;
-        canvas4.fillRoundedRect(self.canvas, rect.x, rect.y, rect.w, rect.h, radius, color);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn strokeRoundedRect(self: *Painter, x: u16, y: u16, w: u16, h: u16, radius: u16, thickness: u16, color: os.Gray) void {
-        const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
-        if (rect.w == 0 or rect.h == 0) return;
-        canvas4.strokeRoundedRect(self.canvas, rect.x, rect.y, rect.w, rect.h, radius, thickness, color);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawCardElevated(self: *Painter, x: u16, y: u16, w: u16, h: u16, radius: u16, fill: os.Gray, border: os.Gray, elevation: u8) void {
-        const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
-        if (rect.w < 4 or rect.h < 4) return;
-        canvas4.drawCardElevated(self.canvas, rect.x, rect.y, rect.w, rect.h, radius, fill, border, elevation);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawGradientBand(self: *Painter, r: os.Rect, start_gray8: u8, end_gray8: u8, vertical: bool) void {
-        const rect = clampRectTo(r, self.width(), self.height());
-        if (rect.w == 0 or rect.h == 0) return;
-        canvas4.drawGradientBand(self.canvas, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h }, start_gray8, end_gray8, vertical);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn fillRectDither(self: *Painter, r: os.Rect, gray8: u8) void {
-        const rect = clampRectTo(r, self.width(), self.height());
-        if (rect.w == 0 or rect.h == 0) return;
-        canvas4.fillRectDither(self.canvas, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h }, gray8);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawRule(self: *Painter, x: u16, y: u16, w: u16, color: os.Gray, double_rule: bool) void {
-        const rect = clampRectTo(os.Rect.init(x, y, w, if (double_rule) 5 else 1), self.width(), self.height());
-        if (rect.w == 0) return;
-        canvas4.drawRule(self.canvas, rect.x, rect.y, rect.w, color, double_rule);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawIcon(self: *Painter, kind: canvas4.IconKind, x: u16, y: u16, size: u16, fg: os.Gray, bg: os.Gray) void {
-        if (size < 10 or x >= self.width() or y >= self.height()) return;
-        if (@as(u32, x) + size > self.width() or @as(u32, y) + size > self.height()) return;
-        canvas4.drawIcon(self.canvas, kind, x, y, size, fg, bg);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawTextAligned(
-        self: *Painter,
-        r: os.Rect,
-        text: []const u8,
-        align_h: canvas4.TextAlign,
-        color: os.Gray,
-        bg: os.Gray,
-        style: canvas4.FontStyle,
-    ) void {
-        if (text.len == 0) return;
-        const rect = clampRectTo(r, self.width(), self.height());
-        if (rect.w < 4 or rect.h < 8) return;
-        canvas4.drawTextAligned(
-            self.canvas,
-            .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h },
-            text,
-            align_h,
-            color,
-            bg,
-            style,
-        );
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawTextWrapped(
-        self: *Painter,
-        r: os.Rect,
-        text: []const u8,
-        align_h: canvas4.TextAlign,
-        color: os.Gray,
-        bg: os.Gray,
-        style: canvas4.FontStyle,
-    ) u16 {
-        if (text.len == 0) return 0;
-        const rect = clampRectTo(r, self.width(), self.height());
-        if (rect.w < 8 or rect.h < 14) return 0;
-        const lines = canvas4.drawTextWrapped(
-            self.canvas,
-            .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h },
-            text,
-            align_h,
-            color,
-            bg,
-            style,
-        );
-        if (lines > 0) self.stats.draw_ops += 1;
-        return lines;
-    }
-
-    pub fn drawPillProp(self: *Painter, x: u16, y: u16, w: u16, h: u16, text: []const u8, filled: bool, scale: u8) void {
-        const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
-        if (rect.w < 8 or rect.h < 14) return;
-        const bg = if (filled) self.palette.border_strong else self.palette.bg;
-        const fg = if (filled) self.palette.bg else self.palette.border_strong;
-        canvas4.fillRoundedRect(self.canvas, rect.x, rect.y, rect.w, rect.h, rect.h / 2, bg);
-        if (!filled) {
-            canvas4.strokeRoundedRect(self.canvas, rect.x, rect.y, rect.w, rect.h, rect.h / 2, 2, self.palette.border_strong);
-        }
-        const st = canvas4.FontStyle{ .scale = @max(scale, 1), .bold = filled, .aa = scale >= 2 };
-        const inner = os.Rect.init(rect.x +| 6, rect.y, rect.w -| 12, rect.h);
-        canvas4.drawTextAligned(self.canvas, .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = inner.h }, text, .center, fg, bg, st);
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawIconPill(
-        self: *Painter,
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
-        icon: canvas4.IconKind,
-        text: []const u8,
-        filled: bool,
-        scale: u8,
-    ) void {
-        const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
-        if (rect.w < 16 or rect.h < 16) return;
-        const bg = if (filled) self.palette.border_strong else self.palette.bg;
-        const fg = if (filled) self.palette.bg else self.palette.border_strong;
-        canvas4.fillRoundedRect(self.canvas, rect.x, rect.y, rect.w, rect.h, rect.h / 2, bg);
-        if (!filled) {
-            canvas4.strokeRoundedRect(self.canvas, rect.x, rect.y, rect.w, rect.h, rect.h / 2, 2, self.palette.border_strong);
-        }
-        const st = canvas4.FontStyle{ .scale = @max(scale, 1), .bold = filled, .aa = scale >= 2 };
-        const icon_sz: u16 = @min(@max(rect.h -| 18, 16), 24);
-        const tw = canvas4.measureTextPx(text, st);
-        const gap: u16 = 6;
-        const show_icon = rect.w >= icon_sz + tw + gap + 14;
-        if (show_icon) {
-            const total_w = icon_sz + gap + tw;
-            const sx = rect.x +| (rect.w -| total_w) / 2;
-            const iy = rect.y +| (rect.h -| icon_sz) / 2;
-            canvas4.drawIcon(self.canvas, icon, sx, iy, icon_sz, fg, bg);
-            canvas4.drawTextAligned(
-                self.canvas,
-                .{ .x = sx +| icon_sz +| gap, .y = rect.y, .w = rect.w -| (icon_sz +| gap +| 6), .h = rect.h },
-                text,
-                .left,
-                fg,
-                bg,
-                st,
-            );
-        } else {
-            canvas4.drawTextAligned(
-                self.canvas,
-                .{ .x = rect.x +| 6, .y = rect.y, .w = rect.w -| 12, .h = rect.h },
-                text,
-                .center,
-                fg,
-                bg,
-                st,
-            );
-        }
-        self.stats.draw_ops += 1;
-    }
-
-    pub fn drawProgressBar(self: *Painter, x: u16, y: u16, w: u16, h: u16, permille: u16, rtl: bool) void {
-        const rect = clampRectTo(os.Rect.init(x, y, w, h), self.width(), self.height());
-        if (rect.w < 4 or rect.h < 4) return;
-        canvas4.drawProgressBar(self.canvas, rect.x, rect.y, rect.w, rect.h, permille, self.palette.fg, self.palette.surface, self.palette.border, rtl);
-        self.stats.draw_ops += 1;
-    }
-};
-
-pub fn renderScreen(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
-    return switch (ctrl.screen) {
-        .library => renderLibrary(ctrl, canvas, mode, ""),
-        .reading => renderReading(ctrl, canvas, mode),
-        .toc => renderTocDrawer(ctrl, canvas, mode),
-        .annotations => renderAnnotationsDrawer(ctrl, canvas, mode),
-        .sync => renderSyncModal(ctrl, canvas, mode),
-        .settings => renderSettingsSheet(ctrl, canvas, mode),
-        .kosync_conflict => renderKosyncConflictModal(ctrl, canvas, mode),
+pub fn finishStats(ctx: RenderCtx, draw_ops: u32) RenderStats {
+    return .{
+        .draw_ops = draw_ops,
+        .oob_draws = ctx.surf.oob_writes,
+        .theme = if (ctx.theme.is_dark) .dark else .light,
     };
 }
 
-pub fn renderTocDrawer(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
-    return sheets_mod.renderTocDrawer(ctrl, canvas, mode);
+/// Concrete `ui_gfx.RenderCtx` dispatcher across all 7 E-Reader screens.
+pub fn renderScreenCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStats {
+    return switch (ctrl.screen) {
+        .library => renderLibraryCtx(ctrl, ctx, ""),
+        .reading => renderReadingCtx(ctrl, ctx),
+        .toc => sheets_mod.renderTocDrawerCtx(ctrl, ctx),
+        .annotations => sheets_mod.renderAnnotationsDrawerCtx(ctrl, ctx),
+        .sync => sheets_mod.renderSyncModalCtx(ctrl, ctx),
+        .settings => sheets_mod.renderSettingsSheetCtx(ctrl, ctx),
+        .kosync_conflict => sheets_mod.renderKosyncConflictModalCtx(ctrl, ctx),
+    };
 }
 
-pub fn renderAnnotationsDrawer(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
-    return sheets_mod.renderAnnotationsDrawer(ctrl, canvas, mode);
-}
-
-pub fn renderSettingsSheet(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
-    return sheets_mod.renderSettingsSheet(ctrl, canvas, mode);
-}
-
-pub fn renderSyncModal(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
-    return sheets_mod.renderSyncModal(ctrl, canvas, mode);
-}
-
-pub fn renderKosyncConflictModal(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
-    return sheets_mod.renderKosyncConflictModal(ctrl, canvas, mode);
+/// Backwards-compatible `fw_os.Canvas` adapter entrypoints.
+pub fn renderScreen(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = renderScreenCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) });
+    surf.commitToFwOsCanvas(canvas);
+    return st;
 }
 
 pub fn renderLibrary(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode, search_query: []const u8) RenderStats {
-    var p = Painter.init(canvas, mode);
-    p.clear();
-    const w = p.width();
-    const h = p.height();
-    if (w < 64 or h < 120) return p.stats;
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = renderLibraryCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) }, search_query);
+    surf.commitToFwOsCanvas(canvas);
+    return st;
+}
 
-    // Header + search bar row (y = 0..64; exact hitboxes for GRID/LIST and SORT pills).
-    p.fillRect(os.Rect.init(0, 0, w, 64), p.palette.surface);
-    p.drawHLine(0, 63, w, p.palette.border_strong);
+pub fn renderReading(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = renderReadingCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) });
+    surf.commitToFwOsCanvas(canvas);
+    return st;
+}
 
-    const search_w: u16 = w -| 280;
-    if (search_w >= 88) {
-        const srect = os.Rect.init(16, 11, search_w, 42);
-        p.fillRoundedRect(srect.x, srect.y, srect.w, srect.h, 12, p.palette.bg);
-        p.strokeRoundedRect(srect.x, srect.y, srect.w, srect.h, 12, 2, p.palette.border_strong);
+pub fn renderTocDrawer(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = sheets_mod.renderTocDrawerCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) });
+    surf.commitToFwOsCanvas(canvas);
+    return st;
+}
 
-        // Minimal AA magnifying-glass loupe icon inside the search bar.
-        const lx: i32 = @as(i32, srect.x) + 22;
-        const ly: i32 = @as(i32, srect.y) + 19;
-        canvas4.strokeCircleAA(p.canvas, lx, ly, 7, 2, p.palette.fg_muted, p.palette.bg);
-        canvas4.drawLineAA(p.canvas, lx + 5, ly + 5, lx + 10, ly + 10, 2, p.palette.fg_muted, p.palette.bg);
+pub fn renderAnnotationsDrawer(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = sheets_mod.renderAnnotationsDrawerCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) });
+    surf.commitToFwOsCanvas(canvas);
+    return st;
+}
+
+pub fn renderSettingsSheet(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = sheets_mod.renderSettingsSheetCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) });
+    surf.commitToFwOsCanvas(canvas);
+    return st;
+}
+
+pub fn renderSyncModal(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = sheets_mod.renderSyncModalCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) });
+    surf.commitToFwOsCanvas(canvas);
+    return st;
+}
+
+pub fn renderKosyncConflictModal(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
+    var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+    const st = sheets_mod.renderKosyncConflictModalCtx(ctrl, .{ .surf = &surf, .theme = themeForMode(mode) });
+    surf.commitToFwOsCanvas(canvas);
+    return st;
+}
+
+pub fn drawIconPill(
+    ctx: RenderCtx,
+    rect: Rect,
+    icon: ui_gfx.IconKind,
+    text: []const u8,
+    filled: bool,
+    font_id: ui_gfx.FontId,
+) void {
+    const cl = rect.clamp(ctx.surf.width(), ctx.surf.height());
+    if (cl.w < 16 or cl.h < 16) return;
+    const bg = if (filled) ctx.theme.accent else ctx.theme.bg;
+    const fg = if (filled) ctx.theme.accent_fg else ctx.theme.border_strong;
+    const rad = @min(ctx.theme.radius_pill, cl.h / 2);
+    ui_gfx.fillRoundedRect(ctx.surf, cl, rad, bg);
+    if (!filled) {
+        ui_gfx.strokeRoundedRect(ctx.surf, cl, rad, 2, ctx.theme.border_strong);
+    }
+
+    const icon_sz: u16 = @min(@max(cl.h -| 18, 16), 24);
+    const tw = ui_gfx.measureText(font_id, text);
+    const gap: u16 = 6;
+    if (cl.w >= icon_sz +| tw +| gap +| 14) {
+        const total_w = icon_sz +| gap +| tw;
+        const sx = cl.x +| (cl.w -| total_w) / 2;
+        const iy = cl.y +| (cl.h -| icon_sz) / 2;
+        ui_gfx.drawIcon(ctx.surf, icon, sx, iy, icon_sz, fg, bg);
+        const tx = sx +| icon_sz +| gap;
+        ui_gfx.drawTextAligned(ctx.surf, font_id, Rect.init(tx, cl.y, cl.right() -| tx -| 4, cl.h), text, .left, fg, bg);
+    } else {
+        ui_gfx.drawTextAligned(ctx.surf, font_id, cl.insetXY(6, 0), text, .center, fg, bg);
+    }
+}
+
+pub fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, search_query: []const u8) RenderStats {
+    var ops: u32 = 0;
+    ctx.surf.clear(ctx.theme.bg);
+    ops += 1;
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
+    if (w < 64 or h < 120) return finishStats(ctx, ops);
+
+    const lo = layout_mod.LibraryLayout.compute(w, h);
+
+    // Header + search bar row.
+    ctx.surf.fillRect(lo.header, ctx.theme.surface);
+    ctx.surf.hline(0, lo.header.bottom() -| 1, w, ctx.theme.border_strong);
+    ops += 2;
+
+    if (!lo.search_box.isEmpty()) {
+        const rad = @min(ctx.theme.radius_card, lo.search_box.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, lo.search_box, rad, ctx.theme.bg);
+        ui_gfx.strokeRoundedRect(ctx.surf, lo.search_box, rad, 2, ctx.theme.border_strong);
+
+        const lx: i32 = @as(i32, lo.search_box.x) + 22;
+        const ly: i32 = @as(i32, lo.search_box.y) + 19;
+        ui_gfx.strokeCircleAA(ctx.surf, lx, ly, 7, 2, ctx.theme.muted, ctx.theme.bg);
+        ui_gfx.drawLineAA(ctx.surf, lx + 5, ly + 5, lx + 10, ly + 10, 2, ctx.theme.muted, ctx.theme.bg);
 
         const prompt = if (search_query.len > 0) search_query else "Search library...";
-        const pcolor = if (search_query.len > 0) p.palette.fg else p.palette.fg_muted;
-        p.drawTextAligned(
-            os.Rect.init(srect.x + 40, srect.y + 4, srect.w -| 52, srect.h -| 8),
-            prompt,
-            .left,
-            pcolor,
-            p.palette.bg,
-            .{ .scale = 2, .aa = true },
-        );
+        const pcolor = if (search_query.len > 0) ctx.theme.ink else ctx.theme.muted;
+        const tx = lo.search_box.x +| 40;
+        if (lo.search_box.right() > tx + 8) {
+            ui_gfx.drawTextAligned(
+                ctx.surf,
+                ctx.font(.body),
+                Rect.init(tx, lo.search_box.y +| 4, lo.search_box.right() -| tx -| 10, lo.search_box.h -| 8),
+                prompt,
+                .left,
+                pcolor,
+                ctx.theme.bg,
+            );
+        }
+        ops += 4;
     }
 
     const view_label = if (ctrl.shelf.view_mode == .grid) "Grid" else "List";
-    p.drawPillProp(w -| 252, 12, 108, 40, view_label, true, 2);
-    p.drawPillProp(w -| 132, 12, 116, 40, sortLabel(ctrl.shelf.sort_key), false, 2);
+    ui_gfx.drawPill(ctx.surf, lo.view_pill, ctx.font(.body), view_label, true, ctx.theme.accent, ctx.theme.accent_fg);
+    ui_gfx.drawPill(ctx.surf, lo.sort_pill, ctx.font(.caption), sortLabel(ctrl.shelf.sort_key), false, ctx.theme.border_strong, ctx.theme.bg);
+    ops += 2;
 
-    // Collection tabs strip (y = 64..110; exact pill widths matching controller.zig).
-    p.fillRect(os.Rect.init(0, 64, w, 46), p.palette.bg);
-    p.drawHLine(0, 109, w, p.palette.border);
-    var tab_x: u16 = 16;
+    // Collection tabs strip.
+    ctx.surf.fillRect(lo.tabs_bar, ctx.theme.bg);
+    ctx.surf.hline(0, lo.tabs_bar.bottom() -| 1, w, ctx.theme.border);
     const all_active = ctrl.shelf.filter == .all;
-    p.drawPillProp(tab_x, 71, 72, 32, "All", all_active, 2);
-    tab_x += 82;
+    ui_gfx.drawPill(ctx.surf, lo.all_tab, ctx.font(.caption), "All", all_active, if (all_active) ctx.theme.accent else ctx.theme.border_strong, if (all_active) ctx.theme.accent_fg else ctx.theme.bg);
+    ops += 3;
 
+    var tab_x: u16 = lo.all_tab.right() +| 10;
     for (ctrl.shelf.collections) |col| {
         if (!col.active) continue;
-        const tab_w: u16 = @min(@as(u16, @intCast(col.name_len)) * 12 + 24, 180);
-        if (@as(u32, tab_x) + @as(u32, tab_w) + 16 > w) break;
+        const tab_r = lo.collectionTabRect(tab_x, col.name_len) orelse break;
         const active = switch (ctrl.shelf.filter) {
             .collection => |cid| cid == col.id,
             else => false,
         };
-        p.drawPillProp(tab_x, 71, tab_w, 32, col.name(), active, 1);
-        tab_x += tab_w + 10;
+        ui_gfx.drawPill(ctx.surf, tab_r, ctx.font(.caption), col.name(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+        tab_x = tab_r.right() +| 10;
+        ops += 1;
     }
 
-    // Book shelf cards (content_top = 118, footer_h = 40).
-    const content_top: u16 = 118;
-    const footer_h: u16 = 40;
-    const avail_h: u16 = h -| (content_top + footer_h);
+    // Book shelf cards (grid or list).
     var indices: [library_mod.MAX_BOOKS]usize = undefined;
     const total_visible = ctrl.shelf.queryShelf(search_query, &indices);
-    const metrics = ctrl.shelf.layoutMetrics(w -| 24, avail_h);
+    const metrics = lo.shelfMetrics(&ctrl.shelf);
     const per_page: usize = @max(metrics.items_per_page, 1);
     const start = std.math.mul(usize, ctrl.shelf.page_index, per_page) catch total_visible;
 
     if (total_visible == 0) {
-        p.drawTextAligned(
-            os.Rect.init(32, content_top + 48, w -| 64, 36),
+        ui_gfx.drawTextAligned(
+            ctx.surf,
+            ctx.font(.body),
+            Rect.init(32, lo.content.y +| 48, w -| 64, 36),
             "No books match current filter",
             .center,
-            p.palette.fg_muted,
-            p.palette.bg,
-            .{ .scale = 2, .aa = true },
+            ctx.theme.muted,
+            ctx.theme.bg,
         );
+        ops += 1;
     } else if (ctrl.shelf.view_mode == .grid) {
-        renderLibraryGrid(&p, ctrl, indices[0..total_visible], start, content_top, metrics);
+        ops += renderLibraryGrid(ctx, lo, ctrl, indices[0..total_visible], start, metrics);
     } else {
-        renderLibraryList(&p, ctrl, indices[0..total_visible], start, content_top, metrics);
+        ops += renderLibraryList(ctx, lo, ctrl, indices[0..total_visible], start, metrics);
     }
 
-    // Footer status strip (y = h - 40..h).
-    const fy = h -| footer_h;
-    p.drawHLine(0, fy, w, p.palette.border);
+    // Footer status strip.
+    ctx.surf.hline(0, lo.footer.y, w, ctx.theme.border);
     var left_buf: [32]u8 = undefined;
     var right_buf: [32]u8 = undefined;
     const total_pages: usize = @max((total_visible + per_page - 1) / per_page, 1);
@@ -440,81 +258,76 @@ pub fn renderLibrary(ctrl: *const ReaderController, canvas: *os.Canvas, mode: Th
         ctrl.shelf.page_index +| 1,
         total_pages,
     }) catch "";
-    p.drawTextAligned(os.Rect.init(24, fy + 8, (w -| 48) / 2, 26), left_txt, .left, p.palette.fg_muted, p.palette.bg, .{ .scale = 1, .bold = true, .aa = false });
-    p.drawTextAligned(os.Rect.init(w / 2, fy + 8, (w -| 48) / 2, 26), right_txt, .right, p.palette.fg_muted, p.palette.bg, .{ .scale = 1, .aa = false });
-    return p.stats;
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, left_txt, .left, ctx.theme.muted, ctx.theme.bg);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, right_txt, .right, ctx.theme.muted, ctx.theme.bg);
+    ops += 3;
+    return finishStats(ctx, ops);
 }
 
-pub fn renderReading(ctrl: *const ReaderController, canvas: *os.Canvas, mode: ThemeMode) RenderStats {
-    var p = Painter.init(canvas, mode);
-    p.clear();
-    drawReadingContents(&p, ctrl);
-    return p.stats;
+pub fn renderReadingCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStats {
+    ctx.surf.clear(ctx.theme.bg);
+    const ops = 1 + drawReadingContentsCtx(ctrl, ctx);
+    return finishStats(ctx, ops);
 }
 
-pub fn drawReadingContents(p: *Painter, ctrl: *const ReaderController) void {
-    const w = p.width();
-    const h = p.height();
-    if (w < 80 or h < 120) return;
+pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32 {
+    var ops: u32 = 0;
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
+    if (w < 80 or h < 120) return ops;
 
-    const m = ctrl.settings.margins.clamped();
-    const cw = m.contentWidth(w);
-    const ch = m.contentHeight(h);
     const rtl = ctrl.engine.rtl_active;
+    const lo = layout_mod.ReadingLayout.compute(w, h, ctrl.settings.margins, rtl);
 
     // Subtle editorial running header: book title + compact RTL/LTR pill.
-    const header_y: u16 = @min(m.top / 3, 18);
     const dir_tag = if (rtl) "RTL" else "LTR";
-    const badge_w: u16 = 60;
-    const badge_x: u16 = if (rtl) m.left else (m.left + cw -| badge_w);
-    p.drawPillProp(badge_x, header_y, badge_w, 24, dir_tag, false, 1);
+    ui_gfx.drawPill(ctx.surf, lo.header_dir_pill, ctx.font(.caption), dir_tag, false, ctx.theme.border_strong, ctx.theme.bg);
+    ops += 1;
 
     if (ctrl.shelf.findBook(ctrl.engine.book_id)) |book| {
-        const title_x: u16 = if (rtl) m.left + badge_w + 14 else m.left;
-        const title_w: u16 = cw -| (badge_w + 20);
-        p.drawTextAligned(
-            os.Rect.init(title_x, header_y, title_w, 24),
+        ui_gfx.drawTextAligned(
+            ctx.surf,
+            ctx.font(.caption),
+            lo.header_title,
             book.title(),
             if (rtl) .right else .left,
-            p.palette.fg_muted,
-            p.palette.bg,
-            .{ .scale = 1, .tracking = 1, .aa = false },
+            ctx.theme.muted,
+            ctx.theme.bg,
         );
+        ops += 1;
     }
 
     // Crisp vector bookmark ribbon when the active page is bookmarked.
     if (ctrl.annotations.isPageBookmarked(ctrl.engine.book_id, ctrl.engine.current_page)) {
-        const bm_x: u16 = if (rtl) m.left + 2 else (m.left + cw -| 28);
-        p.drawIcon(.bookmark, bm_x, m.top, 28, p.palette.fg, p.palette.bg);
+        ui_gfx.drawIcon(ctx.surf, .bookmark, lo.bookmark_icon.x, lo.bookmark_icon.y, lo.bookmark_icon.w, ctx.theme.accent, ctx.theme.bg);
+        ops += 1;
     }
 
-    // Clean airy paper frame (subtle top/bottom editorial hairlines for reflow prose; crisp frame for manga).
-    const page_rect = clampRectTo(os.Rect.init(m.left, m.top, cw, ch), w, h);
+    // Clean airy paper frame (subtle top rule for Liberation Serif prose; crisp border for manga).
     if (ctrl.engine.mode == .paged_reflow) {
-        p.drawRule(page_rect.x, page_rect.y, page_rect.w, p.palette.border, false);
+        ui_gfx.drawRule(ctx.surf, lo.page_rect.x, lo.page_rect.y, lo.page_rect.w, ctx.theme.border, false);
+        ops += 1;
         if (ctrl.page_line_count > 0) {
-            drawReflowRealText(p, ctrl, page_rect);
+            ops += drawReflowRealText(ctx, ctrl, lo.page_rect);
         } else {
-            drawReflowPlaceholderLines(p, page_rect, rtl);
+            ops += drawReflowPlaceholderLines(ctx, lo.page_rect, rtl);
         }
     } else {
-        p.strokeRect(page_rect, 2, p.palette.border);
-        drawMangaPanelFrames(p, page_rect, ctrl.engine.mode == .longstrip);
+        ctx.surf.strokeRect(lo.page_rect, 2, ctx.theme.border);
+        ops += 1 + drawMangaPanelFrames(ctx, lo.page_rect, ctrl.engine.mode == .longstrip);
     }
 
     // Zoom minimap when zoomed in.
     if (ctrl.engine.zoom.isZoomed()) {
-        drawZoomMinimap(p, ctrl, page_rect, rtl);
+        ops += drawZoomMinimap(ctx, ctrl, lo.page_rect, rtl);
     }
 
     // Offline Ethos-U55 manga translation bubble overlay + peek popup.
-    drawTranslateOverlay(p, ctrl);
+    ops += drawTranslateOverlay(ctx, ctrl);
 
     // Footer progress bar (y = h - 42, h = 8: test-locked at y = 1410 for RTL/LTR symmetry).
-    if (ctrl.settings.show_progress_bar and h > 48) {
-        const fy: u16 = h -| 42;
-        p.drawProgressBar(m.left, fy, cw, 8, ctrl.engine.progressPermille(), rtl);
-
+    if (ctrl.settings.show_progress_bar and !lo.footer_bar.isEmpty()) {
+        ui_gfx.drawProgressBar(ctx.surf, lo.footer_bar, ctrl.engine.progressPermille(), ctx.theme.ink, ctx.theme.surface, ctx.theme.border, rtl);
         var pg_buf: [32]u8 = undefined;
         var pct_buf: [16]u8 = undefined;
         const pg_txt = std.fmt.bufPrint(&pg_buf, "Page {d} of {d}", .{
@@ -525,150 +338,153 @@ pub fn drawReadingContents(p: *Painter, ctrl: *const ReaderController) void {
             ctrl.engine.progressPermille() / 10,
         }) catch "";
 
-        const label_y = fy + 12;
         if (rtl) {
-            p.drawTextAligned(os.Rect.init(m.left, label_y, 84, 24), pct_txt, .left, p.palette.fg_muted, p.palette.bg, .{ .scale = 1, .bold = true, .aa = false });
-            p.drawTextAligned(os.Rect.init(m.left + cw -| 180, label_y, 180, 24), pg_txt, .right, p.palette.fg_muted, p.palette.bg, .{ .scale = 1, .aa = false });
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, pct_txt, .left, ctx.theme.muted, ctx.theme.bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, pg_txt, .right, ctx.theme.muted, ctx.theme.bg);
         } else {
-            p.drawTextAligned(os.Rect.init(m.left, label_y, 180, 24), pg_txt, .left, p.palette.fg_muted, p.palette.bg, .{ .scale = 1, .aa = false });
-            p.drawTextAligned(os.Rect.init(m.left + cw -| 84, label_y, 84, 24), pct_txt, .right, p.palette.fg_muted, p.palette.bg, .{ .scale = 1, .bold = true, .aa = false });
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, pg_txt, .left, ctx.theme.muted, ctx.theme.bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, pct_txt, .right, ctx.theme.muted, ctx.theme.bg);
         }
-
-        // Centered subtle chapter/mode caption when there is comfortable width.
-        if (cw >= 460 and ctrl.chapterHeading().len > 0) {
-            p.drawTextAligned(
-                os.Rect.init(m.left + 190, label_y, cw -| 380, 24),
-                ctrl.chapterHeading(),
-                .center,
-                p.palette.fg_muted,
-                p.palette.bg,
-                .{ .scale = 1, .aa = false },
-            );
+        if (!lo.footer_center.isEmpty() and ctrl.chapterHeading().len > 0) {
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_center, ctrl.chapterHeading(), .center, ctx.theme.muted, ctx.theme.bg);
         }
+        ops += 4;
     }
 
-    // Floating top Reading HUD toolbar (y = 0..60; exact 6 equal-width slots matching controller.zig).
+    // Floating top Reading HUD toolbar (exact 6 slots from layout.zig).
     if (ctrl.engine.hud_visible) {
-        p.fillRect(os.Rect.init(0, 0, w, 60), p.palette.surface);
-        p.drawHLine(0, 59, w, p.palette.border_strong);
-        if (h > 66) {
-            const sh0: u8 = if (p.stats.theme == .dark) 26 else 184;
-            const sh1: u8 = if (p.stats.theme == .dark) 0 else 255;
-            p.drawGradientBand(os.Rect.init(0, 60, w, 6), sh0, sh1, true);
+        ctx.surf.fillRect(lo.hud_bar, ctx.theme.surface);
+        ctx.surf.hline(0, lo.hud_bar.bottom() -| 1, w, ctx.theme.border_strong);
+        if (!lo.hud_shadow.isEmpty()) {
+            const sh0: u8 = if (ctx.theme.is_dark) 26 else 184;
+            const sh1: u8 = if (ctx.theme.is_dark) 0 else 255;
+            ui_gfx.drawGradientBand(ctx.surf, lo.hud_shadow, sh0, sh1, true);
         }
-
         const labels = [_][]const u8{ "Back", "TOC", "Notes", "Trans", "Sync", "Aa" };
-        const icons = [_]canvas4.IconKind{ .back, .toc, .bookmark, .display, .wifi, .sliders };
-        const zone_w: u16 = w / 6;
+        const icons = [_]ui_gfx.IconKind{ .back, .toc, .bookmark, .display, .wifi, .sliders };
+        const hud_font = if (lo.hud_slots[0].w >= 130) ctx.font(.body) else ctx.font(.caption);
         for (labels, icons, 0..) |lbl, icon, zi| {
-            const zx: u16 = @intCast(zi * @as(usize, zone_w));
             const filled = (zi == 5) or (zi == 3 and ctrl.translate.enabled);
-            const hud_scale: u8 = if (zone_w >= 130) 2 else 1;
-            p.drawIconPill(zx +| 8, 10, zone_w -| 16, 40, icon, lbl, filled, hud_scale);
+            drawIconPill(ctx, lo.hudPillRect(zi), icon, lbl, filled, hud_font);
         }
+        ops += 9;
     }
+    return ops;
 }
 
-fn drawReflowRealText(p: *Painter, ctrl: *const ReaderController, page: os.Rect) void {
-    if (page.w < 64 or page.h < 80) return;
+fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect) u32 {
+    var ops: u32 = 0;
+    if (page.w < 64 or page.h < 80) return ops;
     const pad_x: u16 = @min(32, page.w / 8);
     const text_w: u16 = page.w -| (pad_x * 2);
-    var y: u16 = page.y + 34;
-    const y_limit: u32 = @as(u32, page.y) + @as(u32, page.h) -| 16;
+    var y: u16 = page.y +| 32;
+    const y_limit: u32 = @as(u32, page.y) + page.h -| 16;
 
-    // Editorial chapter heading with centered ornamental rule & AA fleuron dot.
+    // Editorial chapter heading (4-bit AA Liberation Sans 34 Bold) + ornamental rule + AA fleuron dot.
     if (ctrl.chapterHeading().len > 0 and @as(u32, y) + 64 < y_limit) {
-        const h_scale: u8 = if (text_w >= 480) 3 else 2;
-        const h_lh: u16 = 16 * @as(u16, h_scale);
-        const h_lines = p.drawTextWrapped(
-            os.Rect.init(page.x + pad_x, y, text_w, @min(@as(u16, @intCast(y_limit - y)), h_lh * 2 + 8)),
+        const h_font = if (text_w >= 360) ctx.font(.book_heading) else ctx.font(.body);
+        const h_lh = ui_gfx.lineHeight(h_font);
+        const h_lines = ui_gfx.drawTextWrapped(
+            ctx.surf,
+            h_font,
+            Rect.init(page.x +| pad_x, y, text_w, @min(@as(u16, @intCast(y_limit - y)), h_lh * 2 + 8)),
             ctrl.chapterHeading(),
             .left,
-            p.palette.fg,
-            p.palette.bg,
-            .{ .scale = h_scale, .bold = true, .aa = true, .line_height = h_lh },
+            ctx.theme.ink,
+            ctx.theme.bg,
+            4,
         );
-        y +|= @max(h_lines, 1) *| h_lh +| 10;
+        y +|= @max(h_lines, 1) *| (h_lh +| 4) +| 10;
+        ops += 1;
 
-        // Tapered ornamental chapter rule with centered diamond/dot.
         const orn_w: u16 = @min(text_w, 240);
-        const orn_x: u16 = page.x + pad_x;
-        const mid_x: u16 = orn_x + orn_w / 2;
+        const orn_x: u16 = page.x +| pad_x;
+        const mid_x: u16 = orn_x +| orn_w / 2;
         if (orn_w >= 60 and @as(u32, y) + 12 < y_limit) {
-            p.drawRule(orn_x, y + 3, (orn_w / 2) -| 12, p.palette.border_strong, false);
-            p.drawRule(mid_x + 12, y + 3, (orn_w / 2) -| 12, p.palette.border_strong, false);
-            canvas4.fillCircleAA(p.canvas, @intCast(mid_x), @intCast(y + 3), 3, p.palette.fg, p.palette.bg);
-            p.stats.draw_ops += 1;
+            ui_gfx.drawRule(ctx.surf, orn_x, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
+            ui_gfx.drawRule(ctx.surf, mid_x +| 12, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
+            ui_gfx.fillCircleAA(ctx.surf, @intCast(mid_x), @intCast(y + 3), 3, ctx.theme.accent, ctx.theme.bg);
+            ops += 3;
         }
-        y +|= 28;
+        y +|= 26;
     }
 
-    const scale: u8 = if (ctrl.settings.font_size_pt >= 22) 3 else 2;
-    const base_h: u16 = 14 * @as(u16, scale);
-    const line_step: u16 = @max((base_h * ctrl.settings.line_spacing_pct) / 100, 16 * @as(u16, scale));
-    const para_gap: u16 = @max(line_step / 3, 12);
+    // Real 4-bit AA Liberation Serif 26px book prose with dynamic line spacing.
+    const body_font = ctx.font(.book_body);
+    const head_font = ctx.font(.book_heading);
+    const base_lh = ui_gfx.lineHeight(body_font);
+    const extra_pt_gap: u16 = if (ctrl.settings.font_size_pt >= 22) 6 else 0;
+    const target_step: u16 = @max((base_lh * ctrl.settings.line_spacing_pct) / 100 + extra_pt_gap, base_lh + 2);
+    const line_gap: u16 = target_step -| base_lh;
+    const para_gap: u16 = @max(target_step / 3, 10);
 
     for (ctrl.page_lines[0..ctrl.page_line_count]) |*ln| {
-        const s_eff: u8 = if (ln.is_heading) @min(scale + 1, 3) else scale;
-        const lh_eff: u16 = if (ln.is_heading) 16 * @as(u16, s_eff) + 4 else line_step;
-        const min_h: u16 = 14 * @as(u16, s_eff);
-        if (@as(u32, y) + min_h > y_limit) break;
+        const f_eff = if (ln.is_heading) head_font else body_font;
+        const gap_eff: u16 = if (ln.is_heading) 4 else line_gap;
+        const step_eff: u16 = ui_gfx.lineHeight(f_eff) +| gap_eff;
+        if (@as(u32, y) + ui_gfx.lineHeight(f_eff) > y_limit) break;
 
         const avail_h: u16 = @intCast(@min(y_limit - y, std.math.maxInt(u16)));
-        const drawn = p.drawTextWrapped(
-            os.Rect.init(page.x + pad_x, y, text_w, avail_h),
+        const drawn = ui_gfx.drawTextWrapped(
+            ctx.surf,
+            f_eff,
+            Rect.init(page.x +| pad_x, y, text_w, avail_h),
             ln.text(),
             .left,
-            p.palette.fg,
-            p.palette.bg,
-            .{ .scale = s_eff, .bold = ln.is_heading, .aa = true, .line_height = lh_eff },
+            ctx.theme.ink,
+            ctx.theme.bg,
+            gap_eff,
         );
         if (drawn == 0) break;
-        y +|= drawn *| lh_eff;
+        ops += 1;
+        y +|= drawn *| step_eff;
         if (ln.is_heading) y +|= 10;
         if (ln.is_paragraph_end) y +|= para_gap;
     }
+    return ops;
 }
 
-fn drawReflowPlaceholderLines(p: *Painter, page: os.Rect, rtl: bool) void {
-    if (page.w < 48 or page.h < 64) return;
-    var y: u16 = page.y + 36;
+fn drawReflowPlaceholderLines(ctx: RenderCtx, page: Rect, rtl: bool) u32 {
+    var ops: u32 = 0;
+    if (page.w < 48 or page.h < 64) return ops;
+    var y: u16 = page.y +| 36;
     var line_idx: u16 = 0;
-    while (@as(u32, y) + 32 < @as(u32, page.y) + @as(u32, page.h) and line_idx < 18) : (line_idx += 1) {
+    while (@as(u32, y) + 32 < @as(u32, page.y) + page.h and line_idx < 18) : (line_idx += 1) {
         const shrink: u16 = if ((line_idx % 5) == 4) page.w / 3 else if ((line_idx % 5) == 2) page.w / 10 else 0;
         const lw: u16 = page.w -| (48 + shrink);
-        const lx: u16 = if (rtl) (page.x + page.w -| 24 -| lw) else (page.x + 24);
-        p.fillRoundedRect(lx, y, lw, 6, 3, p.palette.surface_alt);
-        y += if ((line_idx % 5) == 4) 48 else 32;
+        const lx: u16 = if (rtl) (page.right() -| 24 -| lw) else (page.x +| 24);
+        ui_gfx.fillRoundedRect(ctx.surf, Rect.init(lx, y, lw, 6), 3, ctx.theme.surface_alt);
+        ops += 1;
+        y +|= if ((line_idx % 5) == 4) 48 else 32;
     }
+    return ops;
 }
 
-fn drawMangaPanelFrames(p: *Painter, page: os.Rect, is_longstrip: bool) void {
-    if (page.w < 64 or page.h < 96) return;
-    const pad: u16 = 14;
-    const iw = page.w -| (pad * 2);
-    const ih = page.h -| (pad * 2);
-    const half_h = ih / 2;
+fn drawMangaPanelFrames(ctx: RenderCtx, page: Rect, is_longstrip: bool) u32 {
+    if (page.w < 64 or page.h < 96) return 0;
+    const inner = page.inset(14);
+    const half_h = inner.h / 2;
     if (is_longstrip) {
-        p.strokeRect(os.Rect.init(page.x + pad, page.y + pad, iw, half_h -| 8), 2, p.palette.border_strong);
-        p.strokeRect(os.Rect.init(page.x + pad, page.y + pad + half_h + 4, iw, ih -| (half_h + 4)), 2, p.palette.border_strong);
-    } else {
-        const half_w = iw / 2;
-        p.strokeRect(os.Rect.init(page.x + pad, page.y + pad, half_w -| 6, half_h -| 6), 2, p.palette.border_strong);
-        p.strokeRect(os.Rect.init(page.x + pad + half_w + 6, page.y + pad, iw -| (half_w + 6), half_h -| 6), 2, p.palette.border_strong);
-        p.strokeRect(os.Rect.init(page.x + pad, page.y + pad + half_h + 6, iw, ih -| (half_h + 6)), 2, p.palette.border_strong);
+        ctx.surf.strokeRect(Rect.init(inner.x, inner.y, inner.w, half_h -| 8), 2, ctx.theme.border_strong);
+        ctx.surf.strokeRect(Rect.init(inner.x, inner.y +| half_h +| 4, inner.w, inner.h -| (half_h +| 4)), 2, ctx.theme.border_strong);
+        return 2;
     }
+    const half_w = inner.w / 2;
+    ctx.surf.strokeRect(Rect.init(inner.x, inner.y, half_w -| 6, half_h -| 6), 2, ctx.theme.border_strong);
+    ctx.surf.strokeRect(Rect.init(inner.x +| half_w +| 6, inner.y, inner.w -| (half_w +| 6), half_h -| 6), 2, ctx.theme.border_strong);
+    ctx.surf.strokeRect(Rect.init(inner.x, inner.y +| half_h +| 6, inner.w, inner.h -| (half_h +| 6)), 2, ctx.theme.border_strong);
+    return 3;
 }
 
-fn drawZoomMinimap(p: *Painter, ctrl: *const ReaderController, page: os.Rect, rtl: bool) void {
+fn drawZoomMinimap(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect, rtl: bool) u32 {
     const map_w: u16 = 132;
     const map_h: u16 = 168;
-    if (page.w < map_w + 24 or page.h < map_h + 24) return;
-    const mx: u16 = if (rtl) (page.x + 14) else (page.x + page.w -| (map_w + 14));
-    const my: u16 = page.y + page.h -| (map_h + 14);
-    const box = os.Rect.init(mx, my, map_w, map_h);
+    if (page.w < map_w + 24 or page.h < map_h + 24) return 0;
+    const mx: u16 = if (rtl) (page.x +| 14) else (page.right() -| (map_w +| 14));
+    const my: u16 = page.bottom() -| (map_h +| 14);
+    const box = Rect.init(mx, my, map_w, map_h);
 
-    p.drawCardElevated(box.x, box.y, box.w, box.h, 10, p.palette.bg, p.palette.border_strong, 2);
+    ui_gfx.drawCardElevated(ctx.surf, box, @min(ctx.theme.radius_card, 10), ctx.theme.bg, ctx.theme.border_strong, ctx.theme.card_elevation);
 
     const scale: u32 = @max(ctrl.engine.zoom.scale_pct, 100);
     const vw: u16 = @max(@as(u16, @intCast((@as(u32, map_w - 12) * 100) / scale)), 10);
@@ -682,47 +498,38 @@ fn drawZoomMinimap(p: *Painter, ctrl: *const ReaderController, page: os.Rect, rt
     const vx_off: u16 = @intCast(@min((pan_x_u * @as(u64, map_w - 12)) / scaled_full_w, max_vx));
     const vy_off: u16 = @intCast(@min((pan_y_u * @as(u64, map_h - 32)) / scaled_full_h, max_vy));
 
-    p.fillRect(os.Rect.init(box.x + 6 + vx_off, box.y + 6 + vy_off, vw, vh), p.palette.surface);
-    p.strokeRect(os.Rect.init(box.x + 6 + vx_off, box.y + 6 + vy_off, vw, vh), 2, p.palette.fg);
+    const vp_r = Rect.init(box.x +| 6 +| vx_off, box.y +| 6 +| vy_off, vw, vh);
+    ctx.surf.fillRect(vp_r, ctx.theme.surface);
+    ctx.surf.strokeRect(vp_r, 2, ctx.theme.accent);
 
     var z_buf: [16]u8 = undefined;
     const z_txt = std.fmt.bufPrint(&z_buf, "{d}%", .{ctrl.engine.zoom.scale_pct}) catch "";
-    p.drawTextAligned(
-        os.Rect.init(box.x + 8, box.y + map_h -| 26, map_w -| 16, 22),
-        z_txt,
-        .center,
-        p.palette.fg,
-        p.palette.bg,
-        .{ .scale = 1, .bold = true, .aa = false },
-    );
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(box.x +| 8, box.bottom() -| 26, map_w -| 16, 22), z_txt, .center, ctx.theme.ink, ctx.theme.bg);
+    return 4;
 }
 
-fn drawTranslateOverlay(p: *Painter, ctrl: *const ReaderController) void {
-    if (!ctrl.translate.enabled) return;
-    const w = p.width();
-    const h = p.height();
+fn drawTranslateOverlay(ctx: RenderCtx, ctrl: *const ReaderController) u32 {
+    var ops: u32 = 0;
+    if (!ctrl.translate.enabled) return ops;
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
 
     if (ctrl.translate.status == .ready) {
         for (ctrl.translate.bubbles[0..ctrl.translate.bubble_count]) |b| {
-            const box = clampRectTo(os.Rect.init(b.box.x, b.box.y, b.box.w, b.box.h), w, h);
+            const box = Rect.init(b.box.x, b.box.y, b.box.w, b.box.h).clamp(w, h);
             if (box.w < 24 or box.h < 24) continue;
 
-            p.drawCardElevated(box.x, box.y, box.w, box.h, 8, p.palette.bg, p.palette.border_strong, 2);
-            _ = p.drawTextWrapped(
-                os.Rect.init(box.x + 8, box.y + 6, box.w -| 16, box.h -| 28),
-                b.translatedText(),
-                .left,
-                p.palette.fg,
-                p.palette.bg,
-                .{ .scale = 1, .aa = false },
-            );
+            ui_gfx.drawCardElevated(ctx.surf, box, @min(ctx.theme.radius_card, 8), ctx.theme.bg, ctx.theme.border_strong, ctx.theme.card_elevation);
+            _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.caption), Rect.init(box.x +| 8, box.y +| 6, box.w -| 16, box.h -| 28), b.translatedText(), .left, ctx.theme.ink, ctx.theme.bg, 2);
+            ops += 2;
 
             if (ctrl.translate.show_confidence_badges and box.h >= 34) {
                 const badge = b.badge();
-                p.drawPillProp(box.x + 6, box.y + box.h -| 22, @min(box.w -| 12, 58), 18, badge.label(), badge == .high, 1);
+                const filled = badge == .high;
+                ui_gfx.drawPill(ctx.surf, Rect.init(box.x +| 6, box.bottom() -| 22, @min(box.w -| 12, 58), 18), ctx.font(.caption), badge.label(), filled, if (filled) ctx.theme.accent else ctx.theme.border_strong, if (filled) ctx.theme.accent_fg else ctx.theme.bg);
+                ops += 1;
             }
 
-            // Original-text peek popup when user tapped this bubble.
             if (b.show_original) {
                 const pop_w: u16 = @min(@max(box.w, 220), w -| 16);
                 const pop_h: u16 = 60;
@@ -730,218 +537,137 @@ fn drawTranslateOverlay(p: *Painter, ctrl: *const ReaderController) void {
                 const pop_y: u16 = if (box.y >= pop_h + 8)
                     box.y - (pop_h + 6)
                 else
-                    @min(box.y +| box.h +| 6, h -| pop_h);
-                const pop = clampRectTo(os.Rect.init(pop_x, pop_y, pop_w, pop_h), w, h);
+                    @min(box.bottom() +| 6, h -| pop_h);
+                const pop = Rect.init(pop_x, pop_y, pop_w, pop_h).clamp(w, h);
                 if (pop.w >= 48 and pop.h >= 36) {
-                    p.drawCardElevated(pop.x, pop.y, pop.w, pop.h, 8, p.palette.surface, p.palette.border_strong, 2);
+                    ui_gfx.drawCardElevated(ctx.surf, pop, @min(ctx.theme.radius_card, 8), ctx.theme.surface, ctx.theme.border_strong, ctx.theme.card_elevation);
                     var hdr_buf: [32]u8 = undefined;
                     const hdr = std.fmt.bufPrint(&hdr_buf, "ORIG [{s}]", .{ctrl.translate.source_lang.isoCode()}) catch "ORIG";
-                    p.drawTextAligned(os.Rect.init(pop.x + 10, pop.y + 6, pop.w -| 20, 16), hdr, .left, p.palette.fg_muted, p.palette.surface, .{ .scale = 1, .bold = true, .aa = false });
-                    p.drawTextAligned(os.Rect.init(pop.x + 10, pop.y + 24, pop.w -| 20, 28), b.sourceText(), .left, p.palette.fg, p.palette.surface, .{ .scale = 2, .aa = true });
+                    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(pop.x +| 10, pop.y +| 4, pop.w -| 20, 18), hdr, .left, ctx.theme.muted, ctx.theme.surface);
+                    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(pop.x +| 10, pop.y +| 24, pop.w -| 20, 30), b.sourceText(), .left, ctx.theme.ink, ctx.theme.surface);
+                    ops += 3;
                 }
             }
         }
-        return;
+        return ops;
     }
 
-    // Fallback or active progress banner.
     if (w > 48 and h > 120) {
-        const banner = os.Rect.init(24, 68, w -| 48, 46);
-        p.drawCardElevated(banner.x, banner.y, banner.w, banner.h, 10, p.palette.surface, p.palette.border_strong, 2);
-        p.drawTextAligned(
-            os.Rect.init(banner.x + 16, banner.y + 8, banner.w -| 144, 30),
-            ctrl.translate.statusMessage(),
-            .left,
-            p.palette.fg,
-            p.palette.surface,
-            .{ .scale = 2, .aa = true },
-        );
+        const banner = Rect.init(24, 68, w -| 48, 46);
+        ui_gfx.drawCardElevated(ctx.surf, banner, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, ctx.theme.card_elevation);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(banner.x +| 16, banner.y +| 8, banner.w -| 144, 30), ctrl.translate.statusMessage(), .left, ctx.theme.ink, ctx.theme.surface);
+        ops += 2;
         if (ctrl.translate.status == .detecting_bubbles or ctrl.translate.status == .translating) {
-            p.drawProgressBar(banner.x + banner.w -| 116, banner.y + 17, 100, 12, @as(u16, ctrl.translate.progress_pct) * 10, false);
+            ui_gfx.drawProgressBar(ctx.surf, Rect.init(banner.right() -| 116, banner.y +| 17, 100, 12), @as(u16, ctrl.translate.progress_pct) * 10, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
+            ops += 1;
         }
     }
+    return ops;
 }
 
 fn renderLibraryGrid(
-    p: *Painter,
+    ctx: RenderCtx,
+    lo: layout_mod.LibraryLayout,
     ctrl: *const ReaderController,
     indices: []const usize,
     start: usize,
-    top: u16,
     metrics: library_mod.LayoutMetrics,
-) void {
-    const dark = p.stats.theme == .dark;
+) u32 {
+    var ops: u32 = 0;
+    const dark = ctx.theme.is_dark;
+    const cols: usize = @max(metrics.columns, 1);
     var slot: usize = 0;
     while (slot < metrics.items_per_page and start + slot < indices.len) : (slot += 1) {
         const book = &ctrl.shelf.books[indices[start + slot]];
-        const col: u32 = @intCast(slot % @max(metrics.columns, 1));
-        const row: u32 = @intCast(slot / @max(metrics.columns, 1));
-        const cx_u32: u32 = 12 + col * @as(u32, metrics.cell_width_px) + 10;
-        const cy_u32: u32 = @as(u32, top) + row * @as(u32, metrics.cell_height_px) + 8;
-        if (cx_u32 >= p.width() or cy_u32 >= p.height() -| 42) continue;
-        const cx: u16 = @intCast(cx_u32);
-        const cy: u16 = @intCast(cy_u32);
-        const cw: u16 = metrics.cell_width_px -| 20;
-        const ch: u16 = metrics.cell_height_px -| 16;
-        const card = clampRectTo(os.Rect.init(cx, cy, cw, ch), p.width(), p.height() -| 42);
+        const card = lo.gridCardRect(slot % cols, slot / cols, metrics);
         if (card.w < 48 or card.h < 64) continue;
 
-        p.drawCardElevated(card.x, card.y, card.w, card.h, 12, p.palette.bg, p.palette.border, 2);
+        ui_gfx.drawCardElevated(ctx.surf, card, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border, ctx.theme.card_elevation);
+        ops += 1;
 
         // Sculpted clothbound hardcover jacket with Bayer linen gradient & spine crease.
         const cover_h: u16 = (card.h * 68) / 100;
-        const cover = os.Rect.init(card.x + 12, card.y + 12, card.w -| 24, cover_h);
+        const cover = Rect.init(card.x +| 12, card.y +| 12, card.w -| 24, cover_h);
         if (cover.w >= 36 and cover.h >= 48) {
-            const g_top: u8 = if (dark) 52 else 242;
-            const g_bot: u8 = if (dark) 26 else 208;
-            p.drawGradientBand(cover, g_top, g_bot, true);
-            p.strokeRect(cover, 2, p.palette.border_strong);
+            ui_gfx.drawGradientBand(ctx.surf, cover, if (dark) 52 else 242, if (dark) 26 else 208, true);
+            ctx.surf.strokeRect(cover, 2, ctx.theme.border_strong);
 
-            // Cloth spine + subtle binding crease.
             const spine_w: u16 = @min(14, cover.w / 6);
-            p.fillRect(os.Rect.init(cover.x + 2, cover.y + 2, spine_w, cover.h -| 4), p.palette.border_strong);
+            ctx.surf.fillRect(Rect.init(cover.x +| 2, cover.y +| 2, spine_w, cover.h -| 4), ctx.theme.border_strong);
             if (cover.w > spine_w + 6) {
-                p.drawVLine(cover.x + spine_w + 5, cover.y + 4, cover.h -| 8, p.palette.border);
+                ctx.surf.vline(cover.x +| spine_w +| 5, cover.y +| 4, cover.h -| 8, ctx.theme.border);
             }
 
-            // Format pill + optional reading ribbon.
-            const cov_tx: u16 = cover.x + spine_w + 14;
-            const cov_tw: u16 = cover.w -| (spine_w + 24);
-            p.drawPillProp(cov_tx, cover.y + 12, @min(cov_tw, 78), 24, book.format.badge(), true, 1);
+            const cov_tx: u16 = cover.x +| spine_w +| 14;
+            const cov_tw: u16 = cover.w -| (spine_w +| 24);
+            ui_gfx.drawPill(ctx.surf, Rect.init(cov_tx, cover.y +| 12, @min(cov_tw, 78), 24), ctx.font(.caption), book.format.badge(), true, ctx.theme.accent, ctx.theme.accent_fg);
             if (book.progress_permille > 0 and cover.w >= 140) {
-                p.drawIcon(.bookmark, cover.x + cover.w -| 30, cover.y + 8, 22, p.palette.fg, p.palette.surface_alt);
+                ui_gfx.drawIcon(ctx.surf, .bookmark, cover.right() -| 30, cover.y +| 8, 22, ctx.theme.ink, ctx.theme.surface_alt);
             }
 
-            // Editorial wrapped title plate + double rule + author on cover.
             if (cover.h >= 120 and cov_tw >= 64) {
                 const title_box_h: u16 = cover.h -| 96;
-                _ = p.drawTextWrapped(
-                    os.Rect.init(cov_tx, cover.y + 48, cov_tw, title_box_h),
-                    book.title(),
-                    .left,
-                    p.palette.fg,
-                    p.palette.surface_alt,
-                    .{ .scale = 2, .bold = true, .aa = true, .line_height = 30 },
-                );
-                p.drawRule(cov_tx, cover.y + cover.h -| 44, @min(cov_tw, 112), p.palette.border_strong, true);
-                p.drawTextAligned(
-                    os.Rect.init(cov_tx, cover.y + cover.h -| 32, cov_tw, 24),
-                    book.author(),
-                    .left,
-                    p.palette.fg_muted,
-                    p.palette.surface_alt,
-                    .{ .scale = 1, .bold = true, .aa = false },
-                );
+                _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.book_body), Rect.init(cov_tx, cover.y +| 48, cov_tw, title_box_h), book.title(), .left, ctx.theme.ink, ctx.theme.surface_alt, 2);
+                ui_gfx.drawRule(ctx.surf, cov_tx, cover.bottom() -| 44, @min(cov_tw, 112), ctx.theme.border_strong, true);
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(cov_tx, cover.bottom() -| 32, cov_tw, 24), book.author(), .left, ctx.theme.muted, ctx.theme.surface_alt);
             }
+            ops += 6;
         }
 
-        // Metadata + sleek reading progress footer inside card.
-        const meta_y: u16 = cover.y + cover.h + 10;
+        const meta_y: u16 = cover.bottom() +| 10;
         const meta_w: u16 = card.w -| 24;
-        if (@as(u32, meta_y) + 54 <= @as(u32, card.y) + card.h) {
-            p.drawTextAligned(
-                os.Rect.init(card.x + 12, meta_y, meta_w, 28),
-                book.title(),
-                .left,
-                p.palette.fg,
-                p.palette.bg,
-                .{ .scale = 2, .bold = true, .aa = true },
-            );
-            p.drawTextAligned(
-                os.Rect.init(card.x + 12, meta_y + 30, meta_w, 20),
-                book.author(),
-                .left,
-                p.palette.fg_muted,
-                p.palette.bg,
-                .{ .scale = 1, .aa = false },
-            );
+        if (@as(u32, meta_y) + 54 <= card.bottom()) {
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(card.x +| 12, meta_y, meta_w, 28), book.title(), .left, ctx.theme.ink, ctx.theme.bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.x +| 12, meta_y +| 30, meta_w, 20), book.author(), .left, ctx.theme.muted, ctx.theme.bg);
+            ops += 2;
         }
         if (card.h >= 120) {
-            p.drawProgressBar(card.x + 12, card.y + card.h -| 22, card.w -| 78, 8, book.progress_permille, false);
+            ui_gfx.drawProgressBar(ctx.surf, Rect.init(card.x +| 12, card.bottom() -| 22, card.w -| 78, 8), book.progress_permille, ctx.theme.accent, ctx.theme.surface, ctx.theme.border, false);
             var pct_buf: [12]u8 = undefined;
             const pct_txt = std.fmt.bufPrint(&pct_buf, "{d}%", .{book.progressPercent()}) catch "";
-            p.drawTextAligned(
-                os.Rect.init(card.x + card.w -| 60, card.y + card.h -| 28, 48, 20),
-                pct_txt,
-                .right,
-                p.palette.fg,
-                p.palette.bg,
-                .{ .scale = 1, .bold = true, .aa = false },
-            );
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.right() -| 60, card.bottom() -| 28, 48, 20), pct_txt, .right, ctx.theme.ink, ctx.theme.bg);
+            ops += 2;
         }
     }
+    return ops;
 }
 
 fn renderLibraryList(
-    p: *Painter,
+    ctx: RenderCtx,
+    lo: layout_mod.LibraryLayout,
     ctrl: *const ReaderController,
     indices: []const usize,
     start: usize,
-    top: u16,
     metrics: library_mod.LayoutMetrics,
-) void {
-    const dark = p.stats.theme == .dark;
+) u32 {
+    var ops: u32 = 0;
+    const dark = ctx.theme.is_dark;
     var slot: usize = 0;
     while (slot < metrics.items_per_page and start + slot < indices.len) : (slot += 1) {
         const book = &ctrl.shelf.books[indices[start + slot]];
-        const ry_u32: u32 = @as(u32, top) + @as(u32, @intCast(slot)) * @as(u32, metrics.cell_height_px) + 6;
-        if (ry_u32 >= p.height() -| 42) break;
-        const ry: u16 = @intCast(ry_u32);
-        const row = clampRectTo(os.Rect.init(18, ry, p.width() -| 36, metrics.cell_height_px -| 12), p.width(), p.height() -| 42);
+        const row = lo.listRowRect(slot, metrics);
         if (row.w < 120 or row.h < 48) continue;
 
-        p.drawCardElevated(row.x, row.y, row.w, row.h, 12, p.palette.surface, p.palette.border, 1);
+        ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 12), ctx.theme.surface, ctx.theme.border, 1);
 
-        // Mini clothbound cover thumbnail.
-        const thumb = os.Rect.init(row.x + 12, row.y + 10, 56, row.h -| 20);
-        p.drawGradientBand(thumb, if (dark) 54 else 238, if (dark) 26 else 206, true);
-        p.strokeRect(thumb, 1, p.palette.border_strong);
-        p.fillRect(os.Rect.init(thumb.x + 1, thumb.y + 1, 7, thumb.h -| 2), p.palette.border_strong);
-        p.drawTextAligned(
-            os.Rect.init(thumb.x + 10, thumb.y, thumb.w -| 12, thumb.h),
-            book.format.badge(),
-            .center,
-            p.palette.fg,
-            p.palette.surface_alt,
-            .{ .scale = 1, .bold = true, .aa = false },
-        );
+        const thumb = Rect.init(row.x +| 12, row.y +| 10, 56, row.h -| 20);
+        ui_gfx.drawGradientBand(ctx.surf, thumb, if (dark) 54 else 238, if (dark) 26 else 206, true);
+        ctx.surf.strokeRect(thumb, 1, ctx.theme.border_strong);
+        ctx.surf.fillRect(Rect.init(thumb.x +| 1, thumb.y +| 1, 7, thumb.h -| 2), ctx.theme.border_strong);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(thumb.x +| 10, thumb.y, thumb.w -| 12, thumb.h), book.format.badge(), .center, ctx.theme.ink, ctx.theme.surface_alt);
 
-        p.drawTextAligned(
-            os.Rect.init(row.x + 84, row.y + 14, row.w -| 286, 32),
-            book.title(),
-            .left,
-            p.palette.fg,
-            p.palette.surface,
-            .{ .scale = 2, .bold = true, .aa = true },
-        );
-        p.drawTextAligned(
-            os.Rect.init(row.x + 84, row.y + 52, row.w -| 286, 24),
-            book.author(),
-            .left,
-            p.palette.fg_muted,
-            p.palette.surface,
-            .{ .scale = 2, .aa = true },
-        );
+        const text_w = row.w -| 286;
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(row.x +| 84, row.y +| 14, text_w, 32), book.title(), .left, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(row.x +| 84, row.y +| 52, text_w, 24), book.author(), .left, ctx.theme.muted, ctx.theme.surface);
 
-        p.drawProgressBar(row.x + row.w -| 184, row.y + row.h / 2 -| 4, 102, 8, book.progress_permille, false);
+        ui_gfx.drawProgressBar(ctx.surf, Rect.init(row.right() -| 184, row.y +| row.h / 2 -| 4, 102, 8), book.progress_permille, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
         var pct_buf: [12]u8 = undefined;
         const pct_txt = std.fmt.bufPrint(&pct_buf, "{d}%", .{book.progressPercent()}) catch "";
-        p.drawTextAligned(
-            os.Rect.init(row.x + row.w -| 76, row.y + row.h / 2 -| 10, 44, 20),
-            pct_txt,
-            .right,
-            p.palette.fg,
-            p.palette.surface,
-            .{ .scale = 1, .bold = true, .aa = false },
-        );
-        canvas4.drawChevron(p.canvas, row.x + row.w -| 24, row.y + row.h / 2 -| 8, 16, .right, p.palette.fg_muted);
-        p.stats.draw_ops += 1;
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(row.right() -| 76, row.y +| row.h / 2 -| 10, 44, 20), pct_txt, .right, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawChevron(ctx.surf, row.right() -| 24, row.y +| row.h / 2 -| 8, 16, .right, ctx.theme.muted, ctx.theme.surface);
+        ops += 8;
     }
-}
-
-fn clampRectTo(r: os.Rect, max_w: u16, max_h: u16) os.Rect {
-    const c = canvas4.clampRect(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, max_w, max_h);
-    return os.Rect.init(c.x, c.y, c.w, c.h);
+    return ops;
 }
 
 fn sortLabel(key: library_mod.SortKey) []const u8 {
@@ -1001,7 +727,6 @@ test "render all 1072x1448 views with zero OOB draws, non-empty pixels, and dete
     ctrl.engine.hud_visible = true;
     ctrl.engine.zoom.setScale(200, os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT);
 
-    // Prepare translate bubbles + original peek popup.
     ctrl.translate.enabled = true;
     ctrl.translate.status = .ready;
     ctrl.translate.bubbles[0] = translate_mod.TranslateOverlay.makeBubble(
@@ -1015,7 +740,6 @@ test "render all 1072x1448 views with zero OOB draws, non-empty pixels, and dete
     ctrl.translate.bubbles[0].show_original = true;
     ctrl.translate.bubble_count = 1;
 
-    // Prepare KOSync pending conflict.
     ctrl.sync.kosync.policy = .ask_user;
     _ = ctrl.sync.kosync.reconcile(
         sync_mod.ProgressSnapshot.make(1, "h1", 124, 500, 1000, "ereader"),
@@ -1038,14 +762,12 @@ test "render all 1072x1448 views with zero OOB draws, non-empty pixels, and dete
         try std.testing.expectEqual(@as(u32, 0), st1.oob_draws);
         try std.testing.expect(st1.draw_ops > 5);
 
-        // Verify non-empty (not solid white 0xFF).
         var non_white: usize = 0;
         for (fb1) |byte| {
             if (byte != 0xFF) non_white += 1;
         }
         try std.testing.expect(non_white > 100);
 
-        // Determinism: second render produces identical CRC-32.
         var d2 = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
         var c2 = os.Canvas{
             .pixels = fb2,
@@ -1060,7 +782,6 @@ test "render all 1072x1448 views with zero OOB draws, non-empty pixels, and dete
         try std.testing.expectEqual(std.hash.Crc32.hash(fb1), std.hash.Crc32.hash(fb2));
     }
 
-    // List view mode also renders cleanly with zero OOB.
     ctrl.shelf.setViewMode(.list);
     var dl = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
     var cl = os.Canvas{
@@ -1086,9 +807,8 @@ test "render RTL vs LTR progress bar and header badge symmetry" {
     var ctrl = ReaderController.init();
     _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "Book", .format = .epub, .total_pages = 100 });
     try ctrl.openBookById(1);
-    _ = try ctrl.engine.jumpToPage(24, false, ctrl.settings); // 25% progress
+    _ = try ctrl.engine.jumpToPage(24, false, ctrl.settings);
 
-    // LTR render
     ctrl.engine.setRtl(false);
     var d_ltr = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
     var c_ltr = os.Canvas{
@@ -1102,7 +822,6 @@ test "render RTL vs LTR progress bar and header badge symmetry" {
     const s_ltr = renderReading(&ctrl, &c_ltr, .light);
     try std.testing.expectEqual(@as(u32, 0), s_ltr.oob_draws);
 
-    // RTL render
     ctrl.engine.setRtl(true);
     var d_rtl = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
     var c_rtl = os.Canvas{
@@ -1116,9 +835,6 @@ test "render RTL vs LTR progress bar and header badge symmetry" {
     const s_rtl = renderReading(&ctrl, &c_rtl, .light);
     try std.testing.expectEqual(@as(u32, 0), s_rtl.oob_draws);
 
-    // Footer bar at y = 1448 - 42 + 4 = 1410:
-    // At 25% progress, LTR fills left side (x = m.left + 20) black while right side (x = m.left + cw - 20) stays light.
-    // In RTL, the exact mirror occurs!
     const m = ctrl.settings.margins.clamped();
     const cw = m.contentWidth(os.DISPLAY_WIDTH);
     const bar_y: u16 = os.DISPLAY_HEIGHT - 42 + 4;
@@ -1147,7 +863,6 @@ test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
     ctrl.translate.status = .fallback_no_npu;
     _ = ctrl.translate.requestPage(1, 0);
 
-    // Cropped viewport simulating status bar (40px) + mini-player bar (64px) active.
     const vp = os.Rect.init(0, os.STATUS_BAR_HEIGHT, os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT - os.STATUS_BAR_HEIGHT - os.MINI_PLAYER_HEIGHT);
 
     var dl = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
@@ -1174,8 +889,46 @@ test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
     const st_d = renderReading(&ctrl, &cd, .dark);
     try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
 
-    // Background corner pixel flips cleanly from WHITE (15) to BLACK (0).
     try std.testing.expectEqual(os.WHITE, cl.getPixel(4, 4));
     try std.testing.expectEqual(os.BLACK, cd.getPixel(4, 4));
     try std.testing.expect(std.hash.Crc32.hash(fb_light) != std.hash.Crc32.hash(fb_dark));
+}
+
+test "Stage 5B multi-format rendering: gray4 epaper_light/dark and rgb565 oled_color at 480x800" {
+    var ctrl = ReaderController.init();
+    _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "The Importance of Being Earnest", .author = "Oscar Wilde", .format = .epub, .total_pages = 120 });
+    try ctrl.openBookById(1);
+    ctrl.setChapterHeading("Act I");
+    ctrl.appendPageTextLine("Morning-room in Algernon's flat in Half-Moon Street.", true, false);
+    try ctrl.engine.addTocEntry("Act I", 0, 0, 0);
+    ctrl.engine.hud_visible = true;
+
+    const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict };
+
+    // 1. Gray4 E-Paper Light & Dark at 480x800.
+    const g4_bytes = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .gray4) * 800);
+    defer std.testing.allocator.free(g4_bytes);
+    for ([_]*const ui_gfx.Theme{ &ui_gfx.Theme.epaper_light, &ui_gfx.Theme.epaper_dark }) |th| {
+        for (screens) |scr| {
+            ctrl.screen = scr;
+            var surf = ui_gfx.Surface.init(480, 800, g4_bytes, .gray4);
+            const st = renderScreenCtx(&ctrl, .{ .surf = &surf, .theme = th });
+            try std.testing.expectEqual(@as(u32, 0), st.oob_draws);
+            try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+            try std.testing.expect(st.draw_ops > 5);
+        }
+    }
+
+    // 2. RGB565 OLED Color at 480x800.
+    const rgb_bytes = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .rgb565) * 800);
+    defer std.testing.allocator.free(rgb_bytes);
+    for (screens) |scr| {
+        ctrl.screen = scr;
+        var surf = ui_gfx.Surface.init(480, 800, rgb_bytes, .rgb565);
+        const st = renderScreenCtx(&ctrl, .{ .surf = &surf, .theme = &ui_gfx.Theme.oled_color });
+        try std.testing.expectEqual(@as(u32, 0), st.oob_draws);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        try std.testing.expect(st.draw_ops > 5);
+        try std.testing.expect(surf.has_dirty);
+    }
 }

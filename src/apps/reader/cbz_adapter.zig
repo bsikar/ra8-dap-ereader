@@ -6,7 +6,7 @@
 //! bounded lookahead page-preload window. Pure freestanding zero-heap Zig.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const reader_mod = @import("reader.zig");
 
 pub const MAX_CBZ_PAGES: usize = 512;
@@ -123,7 +123,7 @@ pub const CbzAdapter = struct {
             .width_px = width_px,
             .height_px = height_px,
         };
-        const n = canvas4.utf8SafeLen(filename[0..@min(filename.len, MAX_PAGE_NAME_LEN)]);
+        const n = ui_gfx.utf8SafeLen(filename[0..@min(filename.len, MAX_PAGE_NAME_LEN)]);
         @memcpy(entry.name_buf[0..n], filename[0..n]);
         entry.name_len = @intCast(n);
         self.pages[self.page_count] = entry;

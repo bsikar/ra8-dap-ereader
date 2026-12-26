@@ -8,7 +8,7 @@
 //! popup layout with `fw_os.Canvas` rendering.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const os = @import("fw_os");
 
 pub const MAX_WORD_LEN: usize = 48;
@@ -179,59 +179,56 @@ pub const DictPopup = struct {
         return true;
     }
 
-    /// Renders the dictionary popup card onto `canvas` with zero OOB draws.
-    pub fn render(self: *const DictPopup, canvas: *os.Canvas, dark_mode: bool) bool {
+    /// Renders the dictionary popup card onto concrete `ui_gfx.RenderCtx` with zero OOB draws.
+    pub fn renderCtx(self: *const DictPopup, ctx: ui_gfx.RenderCtx) bool {
         if (!self.visible or self.bounds.w < 48 or self.bounds.h < 48) return false;
-        const r = self.bounds.clampTo(canvas.width(), canvas.height());
+        const r = ui_gfx.Rect.init(self.bounds.x, self.bounds.y, self.bounds.w, self.bounds.h).clamp(ctx.surf.width(), ctx.surf.height());
         if (r.w < 48 or r.h < 48) return false;
 
-        const bg: os.Gray = if (dark_mode) canvas4.BLACK else canvas4.WHITE;
-        const fg: os.Gray = if (dark_mode) canvas4.WHITE else canvas4.BLACK;
-        const muted: os.Gray = if (dark_mode) canvas4.SILVER else canvas4.SLATE;
-        const header_bg: os.Gray = if (dark_mode) canvas4.INK_SOFT else canvas4.PAPER_WARM;
-        const border: os.Gray = if (dark_mode) canvas4.WHITE else canvas4.BLACK;
-
-        canvas4.drawCardElevated(canvas, r.x, r.y, r.w, r.h, 12, bg, border, 3);
-        canvas4.fillRoundedRect(canvas, r.x + 2, r.y + 2, r.w -| 4, 48, 10, header_bg);
-        canvas.drawHLine(r.x + 2, r.y + 50, r.w -| 4, border);
+        ui_gfx.drawCardElevated(ctx.surf, r, @min(ctx.theme.radius_card, 12), ctx.theme.bg, ctx.theme.border_strong, 3);
+        const hdr_r = ui_gfx.Rect.init(r.x +| 2, r.y +| 2, r.w -| 4, 48);
+        ui_gfx.fillRoundedRect(ctx.surf, hdr_r, @min(ctx.theme.radius_card, 10), ctx.theme.surface);
+        ctx.surf.hline(hdr_r.x, hdr_r.bottom(), hdr_r.w, ctx.theme.border_strong);
 
         const title = if (self.entry.found) self.entry.headword() else self.queryWord();
         const pos_txt = if (self.entry.found) self.entry.pos.abbrev() else "";
         const badge_w: u16 = if (pos_txt.len > 0 and r.w >= 180) 64 else 0;
 
-        canvas4.drawTextAligned(
-            canvas,
-            .{ .x = r.x + 16, .y = r.y + 8, .w = r.w -| (32 + badge_w), .h = 36 },
+        ui_gfx.drawTextAligned(
+            ctx.surf,
+            ctx.font(.body),
+            ui_gfx.Rect.init(r.x +| 16, r.y +| 8, r.w -| (32 +| badge_w), 36),
             title,
             .left,
-            fg,
-            header_bg,
-            .{ .scale = 2, .bold = true, .aa = true },
+            ctx.theme.ink,
+            ctx.theme.surface,
         );
         if (badge_w > 0) {
-            canvas4.fillRoundedRect(canvas, r.x + r.w -| (badge_w + 14), r.y + 12, badge_w, 26, 13, fg);
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = r.x + r.w -| (badge_w + 14), .y = r.y + 12, .w = badge_w, .h = 26 },
-                pos_txt,
-                .center,
-                bg,
-                fg,
-                .{ .scale = 1, .bold = true, .aa = false },
-            );
+            const badge_r = ui_gfx.Rect.init(r.right() -| (badge_w +| 14), r.y +| 12, badge_w, 26);
+            ui_gfx.drawPill(ctx.surf, badge_r, ctx.font(.caption), pos_txt, true, ctx.theme.accent, ctx.theme.accent_fg);
         }
 
         const body = if (self.entry.found) self.entry.definition() else "No definition found.";
-        _ = canvas4.drawTextWrapped(
-            canvas,
-            .{ .x = r.x + 16, .y = r.y + 62, .w = r.w -| 32, .h = r.h -| 74 },
+        _ = ui_gfx.drawTextWrapped(
+            ctx.surf,
+            ctx.font(.book_body),
+            ui_gfx.Rect.init(r.x +| 16, r.y +| 62, r.w -| 32, r.h -| 74),
             body,
             .left,
-            if (self.entry.found) fg else muted,
-            bg,
-            .{ .scale = 2, .aa = true, .line_height = 32 },
+            if (self.entry.found) ctx.theme.ink else ctx.theme.muted,
+            ctx.theme.bg,
+            4,
         );
         return true;
+    }
+
+    /// Backwards-compatible `fw_os.Canvas` render wrapper.
+    pub fn render(self: *const DictPopup, canvas: *os.Canvas, dark_mode: bool) bool {
+        var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+        const theme = if (dark_mode) &ui_gfx.Theme.epaper_dark else &ui_gfx.Theme.epaper_light;
+        const ok = self.renderCtx(.{ .surf = &surf, .theme = theme });
+        surf.commitToFwOsCanvas(canvas);
+        return ok;
     }
 
     fn lookupWithStemming(self: *const DictPopup, norm: []const u8) DictEntry {
@@ -339,7 +336,7 @@ fn computePopupRect(anchor_x: u16, anchor_y: u16, vp_w: u16, vp_h: u16) os.Rect 
 }
 
 fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

@@ -7,7 +7,7 @@
 //! UTF-8-safe context snippets with highlight spans.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
 const epub_mod = @import("epub_adapter.zig");
 const library_mod = @import("library.zig");
 
@@ -63,7 +63,7 @@ pub const InBookSearch = struct {
     pub fn startQuery(self: *InBookSearch, query: []const u8, options: SearchOptions) void {
         self.clear();
         const trimmed = std.mem.trim(u8, query, " \t\r\n");
-        const n = canvas4.utf8SafeLen(trimmed[0..@min(trimmed.len, MAX_QUERY_LEN)]);
+        const n = ui_gfx.utf8SafeLen(trimmed[0..@min(trimmed.len, MAX_QUERY_LEN)]);
         @memcpy(self.query_buf[0..n], trimmed[0..n]);
         self.query_len = @intCast(n);
         self.options = options;
@@ -298,7 +298,7 @@ fn buildSnippet(src: []const u8, match_off: u32, match_len: usize, strip_html: b
         last_space = false;
         i += 1;
     }
-    hit.snippet_len = @intCast(canvas4.utf8SafeLen(hit.snippet_buf[0..out_i]));
+    hit.snippet_len = @intCast(ui_gfx.utf8SafeLen(hit.snippet_buf[0..out_i]));
 }
 
 fn peekNextPlainByte(src: []const u8, start: usize, strip_html: bool) ?u8 {

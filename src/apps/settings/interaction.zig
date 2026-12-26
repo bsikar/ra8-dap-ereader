@@ -7,7 +7,6 @@
 
 const std = @import("std");
 const settings_app = @import("app.zig");
-const settings_ui = @import("ui_wiring.zig");
 
 pub const TouchKind = enum(u8) { tap, drag };
 
@@ -173,7 +172,7 @@ pub const TouchController = struct {
 
     /// Commits a validated WPA2/WPA3 passphrase from `VirtualKeyboard` and initiates connection.
     pub fn commitWifiPassphrase(app: *settings_app.SettingsApp, passphrase: []const u8) bool {
-        if (!settings_ui.validateWpaPassphrase(passphrase)) return false;
+        if (passphrase.len < 8 or passphrase.len > 63) return false;
         app.handleAction(.wifi_connect_selected);
         return app.wifi.state == .connecting;
     }

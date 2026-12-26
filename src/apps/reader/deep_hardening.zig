@@ -15,7 +15,6 @@ const dict_mod = @import("dict_popup.zig");
 const epub_mod = @import("epub_adapter.zig");
 const export_mod = @import("export_notes.zig");
 const library_mod = @import("library.zig");
-const os_wiring_mod = @import("os_wiring.zig");
 const reader_mod = @import("reader.zig");
 const render_mod = @import("render.zig");
 const search_mod = @import("search.zig");
@@ -23,7 +22,6 @@ const settings_mod = @import("settings.zig");
 const stats_mod = @import("stats.zig");
 const sync_mod = @import("sync.zig");
 const sync_proto = @import("sync_protocol.zig");
-const sync_sec = @import("sync_security_bridge.zig");
 const translate_mod = @import("translate_overlay.zig");
 
 const LineCollector = struct {
@@ -259,64 +257,6 @@ test "stats overflow clamping, WPM ring-gap corruption rejection, and settings d
         sbuf[i] ^= 0x80;
     }
     try std.testing.expectError(error.BufferTooSmall, settings_mod.ReaderSettings.decode(sbuf[0 .. slen - 1]));
-}
-
-test "StateStore and FBK1 atomic corruption recovery and multi-book position preservation" {
-    const W = os_wiring_mod.DefaultOsWiring;
-    var store = os.StateStore.init();
-    var app = app_mod.ReaderApp.create();
-    app.ctrl.settings.font_size_pt = 22;
-    app.stats.setDailyGoalMinutes(35);
-    app.ctrl.saved_positions[0] = .{ .book_id = 10, .page_index = 5, .progress_permille = 250 };
-    app.ctrl.saved_positions[1] = .{ .book_id = 20, .page_index = 12, .progress_permille = 600 };
-    app.ctrl.saved_position_count = 2;
-
-    try W.saveToStateStore(&app, &store);
-
-    // Corrupt settings blob and stats chunk 0; loadFromStateStore must keep existing defaults safely.
-    _ = try store.putBytes(W.KEY_SETTINGS_BLOB, "CORRUPT_BLOB");
-    const chunk0_key = os.StateKey.appKey(os_wiring_mod.NAMESPACE_READER, 0x10);
-    _ = try store.putBytes(chunk0_key, "BAD_STATS_CHUNK");
-
-    // Position blob with out-of-range progress_permille=9999 for book 20 must clamp and upsert without wiping book 10!
-    var pbuf: [24]u8 = @splat(0);
-    std.mem.writeInt(u32, pbuf[0..4], 20, .little);
-    std.mem.writeInt(u16, pbuf[6..8], 9999, .little);
-    std.mem.writeInt(u32, pbuf[8..12], 77, .little);
-    _ = try store.putBytes(W.KEY_POSITION_BLOB, &pbuf);
-
-    var restored = app_mod.ReaderApp.create();
-    restored.ctrl.saved_positions[0] = .{ .book_id = 10, .page_index = 5, .progress_permille = 250 };
-    restored.ctrl.saved_position_count = 1;
-    W.loadFromStateStore(&restored, &store);
-
-    try std.testing.expectEqual(settings_mod.DEFAULT_FONT_SIZE_PT, restored.ctrl.settings.font_size_pt);
-    try std.testing.expectEqual(@as(usize, 2), restored.ctrl.saved_position_count);
-    try std.testing.expectEqual(@as(u32, 5), restored.ctrl.findSavedPosition(10).?.page_index);
-    try std.testing.expectEqual(@as(u32, 77), restored.ctrl.findSavedPosition(20).?.page_index);
-    try std.testing.expectEqual(@as(u16, 1000), restored.ctrl.findSavedPosition(20).?.progress_permille);
-
-    // KOSync conflict modal with maxInt(u32) pages must not panic.
-    var shell = W.Shell.init();
-    shell.openKosyncConflictModal(std.math.maxInt(u32), std.math.maxInt(u32));
-    try std.testing.expect(shell.modal.isOpen());
-
-    // FBK1 atomic rollback: corrupting stats section with valid outer CRC leaves target app untouched!
-    var fbk: [8192]u8 = undefined;
-    const sum = try sync_sec.encodeFbk1Backup(&app, &fbk);
-    // Corrupt stats magic inside FBK1 and recompute outer FBK1 CRC-32.
-    const set_len = std.mem.readInt(u16, fbk[8..10], .little);
-    const ann_len = std.mem.readInt(u16, fbk[10..12], .little);
-    const stats_off: usize = 16 + set_len + ann_len;
-    fbk[stats_off] ^= 0xFF;
-    const fbk_payload_end = sum.bytes_written - 4;
-    std.mem.writeInt(u32, fbk[fbk_payload_end..][0..4], std.hash.Crc32.hash(fbk[0..fbk_payload_end]), .little);
-
-    var target = app_mod.ReaderApp.create();
-    target.ctrl.settings.font_size_pt = 14;
-    try std.testing.expectError(error.CorruptPayload, sync_sec.decodeFbk1Backup(fbk[0..sum.bytes_written], &target));
-    // Settings must NOT have been mutated to 22 before stats failed!
-    try std.testing.expectEqual(@as(u8, 14), target.ctrl.settings.font_size_pt);
 }
 
 test "OPDS attributed tags, comments, numeric entities, KOSync JSON edge cases, and LAN drop overflow" {

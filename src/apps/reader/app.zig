@@ -655,7 +655,7 @@ test "ReaderApp opens real Gutenberg EPUB archive, searches chapter, and opens d
 
     const epub_raw = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
-        "content/library/Frankenstein - Mary Shelley.epub",
+        "content/library/The Importance of Being Earnest - Oscar Wilde.epub",
         std.testing.allocator,
         .limited(4 * 1024 * 1024),
     );
@@ -667,7 +667,7 @@ test "ReaderApp opens real Gutenberg EPUB archive, searches chapter, and opens d
     const pages = try reader_app.openEpubArchive(42, epub_raw, scratch);
     try std.testing.expect(pages >= 1);
     try std.testing.expect(reader_app.epub_pkg != null);
-    try std.testing.expect(std.mem.indexOf(u8, reader_app.epub_pkg.?.title(), "Frankenstein") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reader_app.epub_pkg.?.title(), "Earnest") != null);
 
     // Run in-book search over a synthetic chapter slice and verify jump + dict popup render.
     const sample_ch = "<html><body><p>A solitary glacier loomed above Geneva.</p></body></html>";

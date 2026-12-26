@@ -9,26 +9,13 @@ pub const gallery = @import("gallery.zig");
 pub const app = @import("app.zig");
 pub const os_adapter = @import("os_adapter.zig");
 pub const render = @import("render.zig");
-pub const drivers = @import("drivers.zig");
-pub const pipeline_wiring = @import("pipeline_wiring.zig");
 pub const interaction = @import("interaction.zig");
-pub const workflow = @import("workflow.zig");
-pub const shell_integration = @import("shell_integration.zig");
 
 pub const Adapter = os_adapter.Adapter;
 pub const Renderer = render.Renderer;
-pub const CameraHardwareBridge = drivers.CameraHardwareBridge;
-pub const ThermalBridge = drivers.ThermalBridge;
-pub const ViewfinderPipelineBridge = pipeline_wiring.ViewfinderPipelineBridge;
-pub const PersistenceBridge = pipeline_wiring.PersistenceBridge;
-pub const UiShell = pipeline_wiring.UiShell;
 pub const TouchController = interaction.TouchController;
 pub const PreviewZoom = interaction.PreviewZoom;
 pub const IspAeAdapter = interaction.IspAeAdapter;
-pub const CameraExifWorkflow = workflow.CameraExifWorkflow;
-pub const ExifCaptureSummary = workflow.ExifCaptureSummary;
-pub const CameraShellBridge = shell_integration.CameraShellBridge;
-pub const ShutterChordOutcome = shell_integration.ShutterChordOutcome;
 
 pub const CameraApp = app.CameraApp;
 pub const Screen = app.Screen;

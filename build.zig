@@ -379,9 +379,12 @@ pub fn build(b: *std.Build) void {
             });
 
             const test_emu = b.step("test-emu", "Run custom ereader emulator board integration tests");
-            test_emu.dependOn(fs_step);
-            test_emu.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod })).step);
-            test_emu.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mcp_mod })).step);
+            const run_emu_tests = b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod }));
+            run_emu_tests.step.dependOn(fs_step);
+            const run_mcp_tests = b.addRunArtifact(b.addTest(.{ .root_module = mcp_mod }));
+            run_mcp_tests.step.dependOn(fs_step);
+            test_emu.dependOn(&run_emu_tests.step);
+            test_emu.dependOn(&run_mcp_tests.step);
 
             const mcp_exe = b.addExecutable(.{
                 .name = "ra8-ereader-mcp",

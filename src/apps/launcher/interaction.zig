@@ -26,6 +26,8 @@ pub const HitResult = enum(u8) {
     core_card_launch,
     fwapp_tile_launch,
     recent_item_launch,
+    hero_book_launch,
+    now_playing_launch,
 };
 
 /// Pixel-accurate touch controller matching `src/apps/launcher/render.zig`.
@@ -89,28 +91,44 @@ pub const TouchController = struct {
             }
         }
 
-        // Third-party .fwapp 3-column strip: tile_y = 32 + 248*2 + 12 + 52 = 592, h=148
+        // Third-party .fwapp 3-column strip (when registered) OR "Currently Reading" hero card
+        const mid_top: u16 = 32 + (card_h + card_gap) * 2 + 12;
         const tile_w: u16 = (vw -| 112) / 3;
-        const tile_y: u16 = 32 + (card_h + card_gap) * 2 + 64;
-        if (input.y >= tile_y and input.y < tile_y + 148) {
-            var slot_idx: usize = 0;
-            for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
-                if (entry.kind != .third_party_fwapp) continue;
-                if (slot_idx >= 3) break;
-                const tx: u16 = 28 +| @as(u16, @intCast(slot_idx)) *| (tile_w +| 28);
-                if (input.x >= tx and input.x < tx +| tile_w) {
-                    app.handleAction(.{ .select_tile_index = idx });
-                    app.handleAction(.launch_selected);
-                    return .fwapp_tile_launch;
+        const tile_y: u16 = mid_top +| 52;
+        if (app.reg.thirdPartyCount() > 0) {
+            if (input.y >= tile_y and input.y < tile_y +| 148) {
+                var slot_idx: usize = 0;
+                for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
+                    if (entry.kind != .third_party_fwapp) continue;
+                    if (slot_idx >= 3) break;
+                    const tx: u16 = 28 +| @as(u16, @intCast(slot_idx)) *| (tile_w +| 28);
+                    if (input.x >= tx and input.x < tx +| tile_w) {
+                        app.handleAction(.{ .select_tile_index = idx });
+                        app.handleAction(.launch_selected);
+                        return .fwapp_tile_launch;
+                    }
+                    slot_idx += 1;
                 }
-                slot_idx += 1;
             }
+        } else {
+            const hero_y: u16 = mid_top +| 50;
+            if (input.x >= 28 and input.x < vw -| 28 and input.y >= hero_y and input.y < hero_y +| 286) {
+                app.handleAction(.{ .launch_app_id = "reader" });
+                return .hero_book_launch;
+            }
+        }
+
+        // Bottom "Now Playing" mini-bar: y = vh - 88..vh - 24 (launches DAP)
+        const mini_bar_y: u16 = vh -| 88;
+        if (vh > 140 and input.y >= mini_bar_y and input.x >= 28 and input.x < vw -| 28) {
+            app.handleAction(.{ .launch_app_id = "dap" });
+            return .now_playing_launch;
         }
 
         // Recent Activity rows: recent_y = (vh * 68) / 100, items at recent_y + 56 + i*72
         const recent_y: u16 = @intCast((@as(u32, vh) * 68) / 100);
         const recent_top: u16 = recent_y +| 56;
-        if (input.y >= recent_top and input.x >= 28 and input.x < vw -| 28) {
+        if (input.y >= recent_top and input.y < mini_bar_y and input.x >= 28 and input.x < vw -| 28) {
             const ridx = (input.y - recent_top) / 72;
             if (ridx < app.recent_feed.count and ridx < 4) {
                 app.handleAction(.{ .launch_recent_index = ridx });
@@ -307,4 +325,35 @@ test "hall cover controller handles u64 timestamp saturation and extreme bounce 
     // Still inside debounce window even at maxInt(u64) without overflow.
     try std.testing.expectEqual(CoverAction.none, hall.onHallSensor(&home, false, std.math.maxInt(u64) - 1));
     try std.testing.expect(hall.asleep);
+}
+
+test "launcher touch preserves e2e_boot DAP center, launches hero book card, and handles now-playing bar" {
+    var home = launcher_app.LauncherApp.init();
+
+    // Exact emu/e2e_boot.zig screen tap (797, 182) -> viewport (797, 142) launches DAP.
+    try std.testing.expectEqual(HitResult.core_card_launch, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = 797,
+        .y = 142,
+    }));
+    const e2e_dap = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("dap", e2e_dap);
+
+    // Tapping Currently Reading hero card (when no .fwapp apps exist) launches reader.
+    try std.testing.expectEqual(HitResult.hero_book_launch, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = 340,
+        .y = 810,
+    }));
+    const hero_reader = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("reader", hero_reader);
+
+    // Tapping bottom Now Playing mini-bar launches DAP.
+    try std.testing.expectEqual(HitResult.now_playing_launch, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = 536,
+        .y = 1352,
+    }));
+    const bar_dap = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("dap", bar_dap);
 }

@@ -41,14 +41,13 @@ jobs:
           python3 tools/check_ereader_hygiene.py --selftest
           python3 tools/check_driver_parity.py --selftest
           python3 tools/gen_release_sbom.py --selftest
-          python3 tools/epub_compile/src/epub_compile.py --selftest
 
       - name: Enforce hygiene, EPUB manifest, parity & deterministic SBOM
         shell: bash
         run: |
           set -euo pipefail
           python3 tools/check_ereader_hygiene.py --root .
-          python3 tools/verify_library_manifest.py --root . --expected-count 64
+          python3 tools/verify_library_manifest.py --root . --expected-count 4
           python3 tools/check_driver_parity.py --root .
           sbom_path="${RUNNER_TEMP}/ra8-dap-ereader-sbom.json"
           python3 tools/gen_release_sbom.py --root . --verify --out "${sbom_path}"
@@ -148,17 +147,6 @@ jobs:
           python3 "${fw_root}/scripts/checks/check_freestanding_runtime.py" \
             --elf zig-out/bin/ra8_dap_ereader_cpu0_m85.elf \
             --elf zig-out/bin/ra8_dap_ereader_cpu1_m33.elf
-
-      - name: Verify imported book packages and host tools against ra8-firmware
-        shell: bash
-        run: |
-          set -euo pipefail
-          for pkg in fw_book fw_zoom fw_reflow; do
-            (cd "ra8-dap-ereader/packages/${pkg}" && zig build test -j1 --summary all)
-          done
-          for tool in image_pyramid rabook_imagepack; do
-            (cd "ra8-dap-ereader/tools/${tool}" && zig build test -j1 --summary all)
-          done
 
       - name: Validate verify.zon and run dual-core ra8_eil verification
         shell: bash

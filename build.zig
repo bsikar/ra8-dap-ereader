@@ -62,41 +62,6 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
 
-    // Imported standalone zero-dep book packages (fw_library, fw_reader).
-    const fw_library_mod = b.createModule(.{
-        .root_source_file = b.path("packages/fw_library/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const fw_reader_mod = b.createModule(.{
-        .root_source_file = b.path("packages/fw_reader/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fw_library_mod })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fw_reader_mod })).step);
-    const fw_library_suite_mod = b.createModule(.{
-        .root_source_file = b.path("packages/fw_library/tests/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "fw_library", .module = fw_library_mod }},
-    });
-    const fw_reader_suite_mod = b.createModule(.{
-        .root_source_file = b.path("packages/fw_reader/tests/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "fw_reader", .module = fw_reader_mod }},
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fw_library_suite_mod })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fw_reader_suite_mod })).step);
-
-    const fw_library_fs_mod = b.createModule(.{
-        .root_source_file = b.path("packages/fw_library/src/root.zig"),
-    });
-    const fw_reader_fs_mod = b.createModule(.{
-        .root_source_file = b.path("packages/fw_reader/src/root.zig"),
-    });
-
     // Wire all 12 reusable firmware libraries from -Dfw-root or pinned .ra8_firmware.
     const FwPathHelper = struct {
         fn resolve(builder: *std.Build, local_root: ?[]const u8, dep: ?*std.Build.Dependency, rel: []const u8) std.Build.LazyPath {
@@ -160,15 +125,13 @@ pub fn build(b: *std.Build) void {
 
     {
 
-        // Reader app unit tests (depends on fw_os + imported fw_library & fw_reader).
+        // Reader app unit tests (depends on fw_os + shared canvas4).
         const reader_mod = b.createModule(.{
             .root_source_file = b.path("src/apps/reader/root.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "fw_os", .module = fw_os_mod.? },
-                .{ .name = "fw_library", .module = fw_library_mod },
-                .{ .name = "fw_reader", .module = fw_reader_mod },
             },
         });
         reader_mod.addImport("canvas4", canvas4_mod);
@@ -274,8 +237,6 @@ pub fn build(b: *std.Build) void {
 
     if (fw_os_mod) |os_m| {
         cpu0_mod.addImport("fw_os", os_m);
-        cpu0_mod.addImport("fw_library", fw_library_mod);
-        cpu0_mod.addImport("fw_reader", fw_reader_mod);
         cpu0_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu0_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
         cpu0_mod.addImport("fw_os_security", fw_os_security_mod.?);
@@ -327,8 +288,6 @@ pub fn build(b: *std.Build) void {
     });
     if (fw_os_mod) |os_m| {
         cpu0_m85_mod.addImport("fw_os", os_m);
-        cpu0_m85_mod.addImport("fw_library", fw_library_fs_mod);
-        cpu0_m85_mod.addImport("fw_reader", fw_reader_fs_mod);
         cpu0_m85_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu0_m85_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
         cpu0_m85_mod.addImport("fw_os_security", fw_os_security_mod.?);
@@ -427,8 +386,6 @@ pub fn build(b: *std.Build) void {
             b.path("src"),
             b.path("emu"),
             b.path("tests"),
-            b.path("packages"),
-            b.path("tools"),
         },
         .check = true,
     });

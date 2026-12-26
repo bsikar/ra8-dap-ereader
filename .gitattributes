@@ -9,3 +9,4 @@
 *.py text eol=lf
 *.epub binary
 content/library/*.epub filter=lfs diff=lfs merge=lfs -text
+content/library/stress_many_chapters.epub -filter -diff -merge binary

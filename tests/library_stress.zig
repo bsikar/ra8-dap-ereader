@@ -1,8 +1,8 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Cross-subsystem 64-EPUB end-to-end stress suite for `bsikar/ra8-dap-ereader`:
-//! Sweeps all 64 real Git LFS EPUBs in `content/library/` through:
+//! Cross-subsystem EPUB fixture end-to-end stress suite for `bsikar/ra8-dap-ereader`:
+//! Sweeps the 4 bundled test EPUBs in `content/library/` (including the 96-chapter stress fixture) through:
 //! - `src/apps/reader` (`catalog_scanner`, `LibraryShelf`)
 //! - `fw_drv_display` (`blit`, `thumb_grid`, `compositor`)
 //! - `fw_os_sync` (`SyncQueue`, `backup_bundle` `'FBK1'`)
@@ -84,19 +84,20 @@ fn drawShelfViewportLayer(ctx_ptr: ?*anyopaque, surface: *blit.Surface, clip: bl
     ctx.drawn_cards = thumb_grid.drawCardGrid(surface, ctx.grid_cfg, ctx.cards, .area_box);
 }
 
-test "64-EPUB library E2E sweep across reader, display compositor/thumb_grid, sync, and sealed backup" {
+test "4-EPUB fixture corpus E2E sweep across reader, display compositor/thumb_grid, sync, and sealed backup" {
     const alloc = std.testing.allocator;
 
     var lib_dir = try std.Io.Dir.cwd().openDir(std.testing.io, "content/library", .{ .iterate = true });
     defer lib_dir.close(std.testing.io);
 
-    // Bounded 128 KiB O(1)-RAM OPF scratch reused across all 64 real EPUBs.
+    // Bounded 128 KiB O(1)-RAM OPF scratch reused across all bundled EPUB fixtures.
     const scratch = try alloc.alloc(u8, 128 * 1024);
     defer alloc.free(scratch);
 
     var shelf = reader.LibraryShelf{};
-    var catalog_entries: [64]reader.BookCatalogEntry = undefined;
+    var catalog_entries: [16]reader.BookCatalogEntry = undefined;
     var book_count: usize = 0;
+    var max_spine_count: usize = 0;
     var total_archive_bytes: u64 = 0;
 
     var queue = sync_queue.SyncQueue(128).init(.{});
@@ -110,7 +111,7 @@ test "64-EPUB library E2E sweep across reader, display compositor/thumb_grid, sy
     var it = lib_dir.iterate();
     while (try it.next(std.testing.io)) |dirent| {
         if (!std.mem.endsWith(u8, dirent.name, ".epub")) continue;
-        try std.testing.expect(book_count < 64);
+        try std.testing.expect(book_count < catalog_entries.len);
 
         const raw = try lib_dir.readFileAlloc(
             std.testing.io,
@@ -125,6 +126,7 @@ test "64-EPUB library E2E sweep across reader, display compositor/thumb_grid, sy
         try std.testing.expect(info.title().len > 0);
         try std.testing.expect(info.author().len > 0);
         try std.testing.expect(info.spine_count >= 1);
+        if (info.spine_count > max_spine_count) max_spine_count = info.spine_count;
         try std.testing.expect(info.zip_file_count >= 3);
         try std.testing.expect(info.book_id_64 != 0);
 
@@ -170,24 +172,25 @@ test "64-EPUB library E2E sweep across reader, display compositor/thumb_grid, sy
         book_count += 1;
     }
 
-    try std.testing.expectEqual(@as(usize, 64), book_count);
-    try std.testing.expectEqual(@as(usize, 64), shelf.book_count);
-    try std.testing.expect(total_archive_bytes > 20 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 4), book_count);
+    try std.testing.expectEqual(@as(usize, 4), shelf.book_count);
+    try std.testing.expect(max_spine_count >= 96);
+    try std.testing.expect(total_archive_bytes > 10 * 1024 * 1024);
 
-    // Verify SyncQueue coalesced all 64 progress turns and retained 64 progress + 32 bookmarks = 96 entries.
-    try std.testing.expectEqual(@as(usize, 96), queue.count());
-    try std.testing.expectEqual(@as(usize, 32), queue.protectedCount());
-    try std.testing.expectEqual(@as(u64, 64), queue.coalesced_count);
+    // Verify SyncQueue coalesced all 4 progress turns and retained 4 progress + 4 bookmarks = 8 entries.
+    try std.testing.expectEqual(@as(usize, 8), queue.count());
+    try std.testing.expectEqual(@as(usize, 4), queue.protectedCount());
+    try std.testing.expectEqual(@as(u64, 4), queue.coalesced_count);
 
     // Round-trip SyncQueue CRC-32 persistence.
     const q_wire = try alloc.alloc(u8, 24 * 1024);
     defer alloc.free(q_wire);
     const q_serialized = try queue.serialize(q_wire);
     const q_restored = try sync_queue.SyncQueue(128).deserialize(q_serialized, .{});
-    try std.testing.expectEqual(@as(usize, 96), q_restored.count());
-    try std.testing.expectEqual(@as(usize, 32), q_restored.protectedCount());
+    try std.testing.expectEqual(@as(usize, 8), q_restored.count());
+    try std.testing.expectEqual(@as(usize, 4), q_restored.protectedCount());
 
-    // Render all 64 scanned books across 11 pages of 3x2 cards via fw_drv_display compositor + thumb_grid.
+    // Render all 4 scanned fixture books onto a 3x2 card page via fw_drv_display compositor + thumb_grid.
     const fb_bytes = try alloc.alloc(u8, blit.packedStride(viewport_w) * viewport_h);
     defer alloc.free(fb_bytes);
     @memset(fb_bytes, 0xFF);
@@ -261,9 +264,9 @@ test "64-EPUB library E2E sweep across reader, display compositor/thumb_grid, sy
         total_cards_rendered += draw_ctx.drawn_cards;
     }
 
-    try std.testing.expectEqual(@as(usize, 64), total_cards_rendered);
-    try std.testing.expectEqual(@as(usize, 11), page_idx);
-    try std.testing.expect(page_crcs[0] != page_crcs[1]);
+    try std.testing.expectEqual(@as(usize, 4), total_cards_rendered);
+    try std.testing.expectEqual(@as(usize, 1), page_idx);
+    try std.testing.expect(page_crcs[0] != 0);
 
     // Verify Dark-mode single-pass inversion and card hit-testing on the last page.
     comp.theme = .dark;
@@ -312,7 +315,7 @@ test "64-EPUB library E2E sweep across reader, display compositor/thumb_grid, sy
     try std.testing.expectEqual(@as(u32, 7), hdr.backup_epoch);
     try std.testing.expectEqual(@as(u32, @intCast(fbk_archive.len)), hdr.payload_len);
 
-    // Unseal and verify every single one of the 64 'FBK1' book sections round-trips intact.
+    // Unseal and verify every single one of the 4 'FBK1' book sections round-trips intact.
     const plain_buf = try alloc.alloc(u8, fbk_archive.len);
     defer alloc.free(plain_buf);
     const unsealed = try sealed_backup.unsealWithKeyStore(
@@ -337,7 +340,7 @@ test "64-EPUB library E2E sweep across reader, display compositor/thumb_grid, sy
         try std.testing.expect(std.mem.indexOf(u8, sec.payload, "spine=") != null);
         sec_count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 64), sec_count);
+    try std.testing.expectEqual(@as(usize, 4), sec_count);
 
     // Adversarial checks: rollback rejection, ciphertext tamper rejection, and secret exclusion.
     try std.testing.expectError(

@@ -59,6 +59,7 @@ pub const Action = union(enum) {
     bt_pair_selected,
     bt_unpair_selected,
     display_cycle_refresh,
+    display_set_refresh: device.RefreshPreference,
     display_set_warm: u8,
     display_set_cool: u8,
     display_set_gc16_cadence: u8,
@@ -166,6 +167,10 @@ pub const SettingsApp = struct {
             .display_cycle_refresh => {
                 self.display.refresh_pref = self.display.refresh_pref.next();
                 self.dirty_refresh = .fast_du;
+            },
+            .display_set_refresh => |pref| {
+                self.display.refresh_pref = pref;
+                self.dirty_refresh = if (pref == .quality_gc16) .quality_gc16 else .fast_du;
             },
             .display_set_warm => |pct| {
                 self.display.setWarmPct(pct);

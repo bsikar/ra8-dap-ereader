@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const settings_app = @import("app.zig");
+const device = @import("device.zig");
 
 pub const TouchKind = enum(u8) { tap, drag };
 
@@ -27,6 +28,7 @@ pub const HitResult = enum(u8) {
     display_warm_slider,
     display_cool_slider,
     display_refresh_pill,
+    display_refresh_swatch,
     display_dark_toggle,
     power_limit_80_toggle,
     ota_action_button,
@@ -136,6 +138,15 @@ pub const TouchController = struct {
         if (input.kind == .tap and hitToggle(input.x, input.y, vw, 364)) {
             app.handleAction(.display_toggle_dark_mode);
             return .display_dark_toggle;
+        }
+        if (input.kind == .tap and vw >= 360 and input.x >= 32 and input.x < vw -| 32 and input.y >= 456 and input.y <= 676) {
+            const prefs = [_]device.RefreshPreference{ .quality_gc16, .balanced_gc4, .fast_du, .ultra_a2 };
+            const inner_w: u32 = vw -| 64;
+            if (inner_w > 0) {
+                const slot: usize = @min((@as(u32, input.x - 32) * prefs.len) / inner_w, prefs.len - 1);
+                app.handleAction(.{ .display_set_refresh = prefs[slot] });
+                return .display_refresh_swatch;
+            }
         }
         return .none;
     }
@@ -261,12 +272,16 @@ test "settings interaction hits menu rows, toggles, display sliders, ota button,
     try std.testing.expect(TouchController.commitWifiPassphrase(&s, "secure-passphrase-123"));
     try std.testing.expectEqual(@import("connectivity.zig").WifiState.connecting, s.wifi.state);
 
-    // Display sliders & Eclipse dark mode toggle.
+    // Display sliders, waveform swatch cards & Eclipse dark mode toggle.
     s.handleAction(.{ .open_section = .display });
     try std.testing.expectEqual(HitResult.display_warm_slider, TouchController.handleTouch(&s, 1072, .{ .kind = .drag, .x = 536, .y = 148 }));
     try std.testing.expect(s.display.frontlight_warm_pct >= 48 and s.display.frontlight_warm_pct <= 52);
     try std.testing.expectEqual(HitResult.display_dark_toggle, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 960, .y = 380 }));
     try std.testing.expect(s.display.dark_mode);
+    try std.testing.expectEqual(HitResult.display_refresh_swatch, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 640, .y = 560 }));
+    try std.testing.expectEqual(device.RefreshPreference.fast_du, s.display.refresh_pref);
+    try std.testing.expectEqual(HitResult.display_refresh_swatch, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 920, .y = 560 }));
+    try std.testing.expectEqual(device.RefreshPreference.ultra_a2, s.display.refresh_pref);
 
     // Power 80% longevity charge limit toggle.
     s.handleAction(.{ .open_section = .power });

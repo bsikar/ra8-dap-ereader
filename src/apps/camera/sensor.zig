@@ -115,6 +115,14 @@ pub const AfRoi = struct {
     y_pct: u8 = 50,
 };
 
+/// Live IMX708 auto-exposure telemetry populated by the sensor driver.
+/// All fields default to `null` until real AE registers are read.
+pub const AeTelemetry = struct {
+    exposure_us: ?u32 = null,
+    iso: ?u16 = null,
+    aperture_tenths: ?u8 = null,
+};
+
 pub const FlashMode = enum(u8) {
     off,
     auto,
@@ -297,6 +305,7 @@ pub const SensorController = struct {
     pub const max_log_entries: usize = 32;
 
     state: SensorState = .off,
+    backend_attached: bool = false,
     rails: RailState = .{},
     preview_mode: PreviewMode = .du_4hz_dither,
     resolution: CaptureResolution = .hd_2304x1296,
@@ -306,6 +315,7 @@ pub const SensorController = struct {
     vcm_dac_code: u10 = 512,
     af_score: u16 = 0,
     ev_thirds: i8 = 0,
+    ae: AeTelemetry = .{},
     flash: FlashController = .{},
     thermal: ThermalStatus = .normal,
     low_light_detected: bool = false,
@@ -318,10 +328,25 @@ pub const SensorController = struct {
         return .{};
     }
 
-    pub fn powerUp(self: *SensorController) error{ThermalCritical}!void {
+    pub fn attachBackend(self: *SensorController, attached: bool) void {
+        self.backend_attached = attached;
+        if (!attached) {
+            self.safeShutdown();
+            self.ae = .{};
+        }
+    }
+
+    pub fn updateAe(self: *SensorController, ae: AeTelemetry) void {
+        self.ae = ae;
+    }
+
+    pub fn powerUp(self: *SensorController) error{ ThermalCritical, BackendUnavailable }!void {
         if (!self.thermal.allowsCamera()) {
             self.safeShutdown();
             return error.ThermalCritical;
+        }
+        if (!self.backend_attached) {
+            return error.BackendUnavailable;
         }
         if (self.state != .off and self.state != .fault) return;
         self.seq_log_len = 0;
@@ -375,7 +400,7 @@ pub const SensorController = struct {
     }
 
     pub fn triggerAutofocus(self: *SensorController, x_pct: u8, y_pct: u8) bool {
-        if (self.state != .previewing) return false;
+        if (!self.backend_attached or self.state != .previewing) return false;
         self.af_roi = .{
             .x_pct = std.math.clamp(x_pct, 10, 90),
             .y_pct = std.math.clamp(y_pct, 10, 90),
@@ -387,7 +412,7 @@ pub const SensorController = struct {
     }
 
     pub fn completeAutofocus(self: *SensorController, locked: bool, sharpness_score: u16, dac_code: u10) void {
-        if (self.state != .focusing) return;
+        if (!self.backend_attached or self.state != .focusing) return;
         self.af_state = if (locked) .locked else .failed;
         self.af_score = sharpness_score;
         self.vcm_dac_code = dac_code;
@@ -414,19 +439,43 @@ pub const SensorController = struct {
         return std.fmt.bufPrint(out, "{c}{d}.{d} EV", .{ sign, whole, frac }) catch out[0..0];
     }
 
-    pub fn shutterLabel(self: *const SensorController) []const u8 {
-        return switch (std.math.clamp(self.ev_thirds, ev_min_thirds, ev_max_thirds)) {
-            -6, -5 => "1/1000s",
-            -4, -3 => "1/500s",
-            -2, -1 => "1/320s",
-            0 => "1/250s",
-            1, 2 => "1/160s",
-            3, 4 => "1/125s",
-            else => "1/60s",
-        };
+    /// Formats real live AE telemetry (exposure, optional aperture, ISO).
+    /// Returns `"-- \xC2\xB7 --"` when no live IMX708 AE values have been reported.
+    pub fn formatExposure(self: *const SensorController, out: []u8) []const u8 {
+        var exp_buf: [16]u8 = undefined;
+        const exp_str: []const u8 = if (self.ae.exposure_us) |us| blk: {
+            if (us == 0) break :blk "--";
+            if (us >= 1_000_000) {
+                const whole = us / 1_000_000;
+                const tenths = (us % 1_000_000) / 100_000;
+                break :blk if (tenths == 0)
+                    std.fmt.bufPrint(&exp_buf, "{d}s", .{whole}) catch "--"
+                else
+                    std.fmt.bufPrint(&exp_buf, "{d}.{d}s", .{ whole, tenths }) catch "--";
+            }
+            const denom = @max((@as(u64, 1_000_000) + us / 2) / us, 1);
+            break :blk std.fmt.bufPrint(&exp_buf, "1/{d}s", .{denom}) catch "--";
+        } else "--";
+
+        var iso_buf: [16]u8 = undefined;
+        const iso_str: []const u8 = if (self.ae.iso) |iso|
+            std.fmt.bufPrint(&iso_buf, "ISO {d}", .{iso}) catch "--"
+        else
+            "--";
+
+        if (self.ae.aperture_tenths) |ap| {
+            return std.fmt.bufPrint(out, "{s} \xC2\xB7 f/{d}.{d} \xC2\xB7 {s}", .{
+                exp_str,
+                ap / 10,
+                ap % 10,
+                iso_str,
+            }) catch out[0..0];
+        }
+        return std.fmt.bufPrint(out, "{s} \xC2\xB7 {s}", .{ exp_str, iso_str }) catch out[0..0];
     }
 
     pub fn beginCapture(self: *SensorController) bool {
+        if (!self.backend_attached) return false;
         if (self.state != .previewing and self.state != .focusing) return false;
         if (!self.rails.isFullyActive()) return false;
         self.state = .capturing;
@@ -480,6 +529,14 @@ pub const SensorController = struct {
 
 test "imx708+dw9807 power sequencing, safe rail shutdown order, af, ev, and tps61052 flash thermal lockout" {
     var sensor = SensorController.init();
+    // Unattached backend honestly refuses powerUp, AF, capture, and reports placeholder AE.
+    try std.testing.expectError(error.BackendUnavailable, sensor.powerUp());
+    try std.testing.expect(!sensor.triggerAutofocus(50, 50));
+    try std.testing.expect(!sensor.beginCapture());
+    var ae_buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("-- \xC2\xB7 --", sensor.formatExposure(&ae_buf));
+
+    sensor.attachBackend(true);
     try sensor.powerUp();
     try std.testing.expectEqual(SensorState.previewing, sensor.state);
     try std.testing.expect(sensor.rails.isFullyActive());
@@ -491,6 +548,10 @@ test "imx708+dw9807 power sequencing, safe rail shutdown order, af, ev, and tps6
         .imx708_init_stream,
         .dw9807_vcm_ready,
     }, sensor.sequenceLog());
+
+    // Real AE telemetry formats honestly once populated.
+    sensor.updateAe(.{ .exposure_us = 4000, .iso = 400, .aperture_tenths = 20 });
+    try std.testing.expectEqualStrings("1/250s \xC2\xB7 f/2.0 \xC2\xB7 ISO 400", sensor.formatExposure(&ae_buf));
 
     // Grayscale viewfinder cadence tick.
     try std.testing.expect(!sensor.tick(100));
@@ -560,6 +621,7 @@ test "camera sensor fault injection: thermal critical powerUp, huge dt_ms wrap, 
     try std.testing.expect(!cam.rails.isPowered());
 
     // Normal powerUp + extreme dt_ms must not overflow preview or strobe timers.
+    cam.attachBackend(true);
     cam.updateThermal(.normal);
     try cam.powerUp();
     cam.preview_accum_ms = 100;

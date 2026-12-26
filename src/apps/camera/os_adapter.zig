@@ -243,11 +243,18 @@ const MockOs = struct {
     };
 };
 
+fn testAdapterSinkWrite(_: ?*anyopaque, req: @import("gallery.zig").CaptureRequest) @import("gallery.zig").CaptureError!u32 {
+    return req.resolution.estimatedJpegKb();
+}
+
 test "camera os_adapter handles shutter button, tap-to-focus, gallery, and safe rail shutdown on home/suspend" {
     var adapter = Adapter(MockOs){};
     var ctx = MockOs.AppContext{};
     var canvas = MockOs.Canvas{};
 
+    adapter.inner.sensor_ctrl.attachBackend(true);
+    adapter.inner.gal.attachCaptureSink(.{ .write_fn = testAdapterSinkWrite });
+    adapter.inner.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
     try adapter.init(&ctx);
     try std.testing.expect(adapter.inner.sensor_ctrl.rails.isFullyActive());
     try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
@@ -275,6 +282,7 @@ test "camera os_adapter handles shutter button, tap-to-focus, gallery, and safe 
 test "camera os_adapter fault injection: OOB maxInt(u16) touch coords, zero viewport, and focus_lost/gained rails" {
     var adapter = Adapter(MockOs){};
     var ctx = MockOs.AppContext{ .viewport = .{ .x = 0, .y = 0, .w = 0, .h = 0 } };
+    adapter.inner.sensor_ctrl.attachBackend(true);
     try adapter.init(&ctx);
 
     // Zero viewport must never divide by zero.

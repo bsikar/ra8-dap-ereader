@@ -21,21 +21,44 @@ pub const PhotoEntry = struct {
     ev_thirds: i8 = 0,
     flash_fired: bool = false,
     timestamp_s: u64 = 0,
+    thumbnail: ?[]const u8 = null,
+    thumb_w: u16 = 0,
+    thumb_h: u16 = 0,
 
     pub fn path(self: *const PhotoEntry) []const u8 {
         return self.path_buf[0..self.path_len];
     }
+
+    pub fn hasThumbnail(self: *const PhotoEntry) bool {
+        const t = self.thumbnail orelse return false;
+        return self.thumb_w > 0 and self.thumb_h > 0 and t.len >= @as(usize, self.thumb_w) * self.thumb_h;
+    }
 };
 
 pub const StorageStatus = struct {
-    sd_mounted: bool = true,
-    free_kb: u32 = 512_000,
+    sd_mounted: bool = false,
+    free_kb: u32 = 0,
 };
 
 pub const CaptureError = error{
+    CaptureUnavailable,
     SdNotMounted,
     StorageFull,
     GalleryFull,
+};
+
+pub const CaptureRequest = struct {
+    path: []const u8,
+    resolution: sensor.CaptureResolution,
+    ev_thirds: i8,
+    flash_fired: bool,
+    timestamp_s: u64,
+};
+
+/// Real capture + FAT32 SD write callback required to persist photos honestly.
+pub const CaptureSink = struct {
+    ctx: ?*anyopaque = null,
+    write_fn: *const fn (ctx: ?*anyopaque, req: CaptureRequest) CaptureError!u32,
 };
 
 pub const Gallery = struct {
@@ -45,9 +68,14 @@ pub const Gallery = struct {
     selected_index: usize = 0,
     delete_confirm_pending: bool = false,
     storage: StorageStatus = .{},
+    capture_sink: ?CaptureSink = null,
 
     pub fn init() Gallery {
         return .{};
+    }
+
+    pub fn attachCaptureSink(self: *Gallery, sink: ?CaptureSink) void {
+        self.capture_sink = sink;
     }
 
     pub fn saveCapture(
@@ -58,20 +86,19 @@ pub const Gallery = struct {
         timestamp_s: u64,
     ) CaptureError!*const PhotoEntry {
         if (!self.storage.sd_mounted) return error.SdNotMounted;
-        const size_kb = res.estimatedJpegKb();
-        if (self.storage.free_kb < min_free_kb_for_capture or self.storage.free_kb < size_kb) {
+        const sink = self.capture_sink orelse return error.CaptureUnavailable;
+        const est_kb = res.estimatedJpegKb();
+        if (self.storage.free_kb < min_free_kb_for_capture or self.storage.free_kb < est_kb) {
             return error.StorageFull;
         }
         if (self.count >= max_photos) return error.GalleryFull;
 
         const id = self.next_photo_id;
-        self.next_photo_id = if (id == std.math.maxInt(u32)) 1 else id + 1;
-
         var entry: PhotoEntry = .{
             .id = id,
             .width = res.width(),
             .height = res.height(),
-            .size_kb = size_kb,
+            .size_kb = 0,
             .ev_thirds = ev_thirds,
             .flash_fired = flash_fired,
             .timestamp_s = timestamp_s,
@@ -79,10 +106,21 @@ pub const Gallery = struct {
         const formatted = std.fmt.bufPrint(&entry.path_buf, "/DCIM/RA8CAM/IMG_{d:0>4}.JPG", .{id}) catch "";
         entry.path_len = @intCast(formatted.len);
 
+        const written_kb = try sink.write_fn(sink.ctx, .{
+            .path = entry.path(),
+            .resolution = res,
+            .ev_thirds = ev_thirds,
+            .flash_fired = flash_fired,
+            .timestamp_s = timestamp_s,
+        });
+        if (written_kb > self.storage.free_kb) return error.StorageFull;
+
+        entry.size_kb = written_kb;
+        self.next_photo_id = if (id == std.math.maxInt(u32)) 1 else id + 1;
         self.entries[self.count] = entry;
         self.selected_index = self.count;
         self.count += 1;
-        self.storage.free_kb -= size_kb;
+        self.storage.free_kb -= written_kb;
         self.delete_confirm_pending = false;
         return &self.entries[self.count - 1];
     }
@@ -135,18 +173,30 @@ pub const Gallery = struct {
     }
 };
 
+fn testCaptureSinkWrite(_: ?*anyopaque, req: CaptureRequest) CaptureError!u32 {
+    return req.resolution.estimatedJpegKb();
+}
+
 test "gallery capture save to SD, error guards, browse wrap, and two-step delete" {
     var gal = Gallery.init();
-    gal.storage.sd_mounted = false;
+    // Default storage is honestly unmounted (0 KB free).
+    try std.testing.expect(!gal.storage.sd_mounted);
+    try std.testing.expectEqual(@as(u32, 0), gal.storage.free_kb);
     try std.testing.expectError(error.SdNotMounted, gal.saveCapture(.binned_1536x864, 0, false, 100));
 
+    // Mounted SD without a capture sink honestly refuses capture.
     gal.storage.sd_mounted = true;
+    gal.storage.free_kb = 10_000;
+    try std.testing.expectError(error.CaptureUnavailable, gal.saveCapture(.binned_1536x864, 0, false, 100));
+
+    gal.attachCaptureSink(.{ .write_fn = testCaptureSinkWrite });
     gal.storage.free_kb = 1000;
     try std.testing.expectError(error.StorageFull, gal.saveCapture(.binned_1536x864, 0, false, 100));
 
     gal.storage.free_kb = 10_000;
     const p1 = try gal.saveCapture(.binned_1536x864, 0, false, 100);
     try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.JPG", p1.path());
+    try std.testing.expect(!p1.hasThumbnail());
     const p2 = try gal.saveCapture(.full_4608x2592, 3, true, 105);
     try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0002.JPG", p2.path());
     try std.testing.expectEqual(@as(usize, 2), gal.count);
@@ -173,6 +223,7 @@ test "gallery capture save to SD, error guards, browse wrap, and two-step delete
 
 test "camera gallery fault injection: unmounted SD, storage full, gallery full, delete guards, and u32 bounds" {
     var gal = Gallery.init();
+    gal.attachCaptureSink(.{ .write_fn = testCaptureSinkWrite });
     // Empty gallery operations stay safe.
     try std.testing.expect(gal.current() == null);
     gal.nextPhoto();

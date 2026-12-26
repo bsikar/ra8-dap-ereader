@@ -161,8 +161,73 @@ const FullAudioCore = struct {
 };
 
 var cpu1_core_storage: AudioCore = undefined;
+/// Non-zero `.data` sentinel verified after `board.startup.initDataAndBss` at reset.
+var cpu1_data_init_sentinel: u32 = 0x5241_3831;
+
+fn initCpu1RuntimeMemory() void {
+    if (builtin.os.tag != .freestanding) return;
+    const syms = struct {
+        extern var g_ra8_cpu1_data_start: u8;
+        extern var g_ra8_cpu1_data_end: u8;
+        extern const g_ra8_cpu1_data_load: u8;
+        extern var g_ra8_cpu1_bss_start: u8;
+        extern var g_ra8_cpu1_bss_end: u8;
+    };
+    const data_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu1_data_start);
+    const data_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu1_data_end);
+    const data_load: [*]const u8 = @ptrCast(&syms.g_ra8_cpu1_data_load);
+    const bss_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu1_bss_start);
+    const bss_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu1_bss_end);
+    const data_len = @intFromPtr(data_end) - @intFromPtr(data_start);
+    const bss_len = @intFromPtr(bss_end) - @intFromPtr(bss_start);
+    board.startup.initDataAndBss(
+        data_start[0..data_len],
+        data_load[0..data_len],
+        bss_start[0..bss_len],
+    ) catch faultSpin();
+}
+
+fn currentSp() u32 {
+    if (builtin.cpu.arch == .thumb) {
+        return asm ("mov %[out], sp"
+            : [out] "=r" (-> u32),
+        );
+    }
+    return 0;
+}
+
+fn trapCpu1Fault(kind: board.startup.FaultKind) noreturn {
+    const mmio = board.hal_mmio.HardwareMmio.bus();
+    const pc: u32 = @truncate(@intFromPtr(&trapCpu1Fault));
+    const lr: u32 = @truncate(@returnAddress());
+    _ = board.startup.faultTrap(mmio, .cpu1_m33, kind, 0, pc, lr, currentSp());
+    faultSpin();
+}
+
+fn cpu1NmiHandler() callconv(.c) noreturn {
+    trapCpu1Fault(.nmi);
+}
+fn cpu1HardFaultHandler() callconv(.c) noreturn {
+    trapCpu1Fault(.hard_fault);
+}
+fn cpu1MemManageHandler() callconv(.c) noreturn {
+    trapCpu1Fault(.mem_manage);
+}
+fn cpu1BusFaultHandler() callconv(.c) noreturn {
+    trapCpu1Fault(.bus_fault);
+}
+fn cpu1UsageFaultHandler() callconv(.c) noreturn {
+    trapCpu1Fault(.usage_fault);
+}
+fn cpu1SecureFaultHandler() callconv(.c) noreturn {
+    trapCpu1Fault(.secure_fault);
+}
 
 pub fn bootCpu1() callconv(.c) noreturn {
+    initCpu1RuntimeMemory();
+    if (cpu1_data_init_sentinel != 0x5241_3831) {
+        trapCpu1Fault(.hard_fault);
+    }
     if (full_stack_enabled) {
         // Enable Armv8-M FPU (CP10/CP11) before any VFP/f64 init runs.
         const cpacr_mmio = board.hal_mmio.HardwareMmio.bus();
@@ -234,12 +299,12 @@ const cpu1_initial_sp: usize = board.linker_contract.sram_cpu1_audio.base + boar
 const cpu1_vector_table = [16]*const anyopaque{
     @ptrFromInt(cpu1_initial_sp),
     @ptrCast(&bootCpu1),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
+    @ptrCast(&cpu1NmiHandler),
+    @ptrCast(&cpu1HardFaultHandler),
+    @ptrCast(&cpu1MemManageHandler),
+    @ptrCast(&cpu1BusFaultHandler),
+    @ptrCast(&cpu1UsageFaultHandler),
+    @ptrCast(&cpu1SecureFaultHandler),
     @ptrCast(&faultSpin),
     @ptrCast(&faultSpin),
     @ptrCast(&faultSpin),

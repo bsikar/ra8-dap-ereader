@@ -25,6 +25,7 @@ const clocks = @import("clocks.zig");
 const dma_channels = @import("dma_channels.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
+const i2c = @import("i2c.zig");
 const ipc_layout = @import("ipc_layout.zig");
 const linker_contract = @import("linker_contract.zig");
 const memory_map = @import("memory_map.zig");
@@ -185,6 +186,7 @@ pub const Cpu0InitConfig = struct {
     ospi_require_jedec: bool = true,
     cpu1_vtor_addr: u32 = linker_contract.mram_cpu1_audio_dsp.base,
     cpu1_release_poll_limit: u32 = 100_000,
+    epd_pwrgood_poll_limit: u32 = 256,
     bringup_policy: bringup.Policy = .{},
     crash_loop_threshold: u16 = default_crash_loop_threshold,
     /// Caller hint when resuming directly from Software Standby WFI.
@@ -496,9 +498,27 @@ const HardwareBringupCtx = struct {
         if (self.cfg.probes.initEpdHv) |f| {
             return f(self.cfg.probes.ptr, self.mmio);
         }
-        // Sequence TPS651851 HV rails in strict datasheet order: WAKEUP -> PWRUP -> VCOM_CTRL.
+        // Sequence TPS651851 HV rails in strict datasheet order:
+        // WAKEUP -> PWRUP -> wait bounded EPD_PWRGOOD -> VCOM_CTRL.
         driveGpio(self.mmio, gpio.epd.wakeup, true);
         driveGpio(self.mmio, gpio.epd.pwrup, true);
+        self.mmio.barrier();
+        const pwrgood = bsp_bindings.HardwareGpioPin.init(self.mmio, gpio.epd.pwrgood);
+        const limit = @max(self.cfg.epd_pwrgood_poll_limit, 1);
+        var wait_i: u32 = 0;
+        var settled = false;
+        while (wait_i < limit) : (wait_i += 1) {
+            if (pwrgood.readHigh()) {
+                settled = true;
+                break;
+            }
+        }
+        if (!settled) {
+            driveGpio(self.mmio, gpio.epd.pwrup, false);
+            driveGpio(self.mmio, gpio.epd.wakeup, false);
+            self.mmio.barrier();
+            return .{ .fault = .epd_hv_fault };
+        }
         driveGpio(self.mmio, gpio.epd.vcom_ctrl, true);
         self.mmio.barrier();
         return .ok;
@@ -602,6 +622,76 @@ fn classifyBootAndUpdateControl(
 }
 
 /// Unified Cortex-M85 (CPU0) board initialization entrypoint ready for `src/main.zig`.
+const HardwareBootProbes = struct {
+    var ctx_token: u8 = 0;
+
+    fn probePdChargerProxy(_: ?*anyopaque, mmio: hal_mmio.MmioBus) bringup.StepOutcome {
+        const wet_n = bsp_bindings.HardwareGpioPin.init(mmio, gpio.power.wet_port_fault_n);
+        if (!wet_n.readHigh()) return .{ .fault = .wet_port_fault };
+        var pwr_bus = bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr) orelse return .{ .fault = .pd_proxy_failed };
+        var mode_buf: [5]u8 = @splat(0);
+        pwr_bus.writeRead(i2c.addr.tps25751_port_a, &.{0x03}, &mode_buf) catch {
+            return .{ .fault = .pd_proxy_failed };
+        };
+        if (mode_buf[0] != 4 or (mode_buf[1] | mode_buf[2] | mode_buf[3] | mode_buf[4]) == 0) {
+            return .{ .fault = .pd_proxy_failed };
+        }
+        return .ok;
+    }
+
+    fn checkFuelGaugePor(_: ?*anyopaque, mmio: hal_mmio.MmioBus, min_vbat_mv: u16) bringup.StepOutcome {
+        var pwr_bus = bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr) orelse return .{ .fault = .fuel_gauge_comm_failed };
+        var dev_id_buf: [2]u8 = @splat(0);
+        pwr_bus.writeRead(i2c.addr.max17261, &.{0x21}, &dev_id_buf) catch {
+            return .{ .fault = .fuel_gauge_comm_failed };
+        };
+        const dev_id = std.mem.readInt(u16, &dev_id_buf, .little);
+        if (dev_id == 0 or dev_id == 0xFFFF) return .{ .fault = .fuel_gauge_comm_failed };
+
+        var vcell_buf: [2]u8 = @splat(0);
+        pwr_bus.writeRead(i2c.addr.max17261, &.{0x09}, &vcell_buf) catch {
+            return .{ .fault = .fuel_gauge_comm_failed };
+        };
+        const vcell_raw = std.mem.readInt(u16, &vcell_buf, .little);
+        // MAX17261 VCell LSB = 78.125 uV = 625 / 8000 mV; 2S pack = 2 * cell_mv.
+        const cell_mv: u32 = @intCast((@as(u64, vcell_raw) * 625) / 8000);
+        const pack_mv: u32 = cell_mv * 2;
+        if (pack_mv < min_vbat_mv) return .{ .fault = .battery_undervoltage };
+        return .ok;
+    }
+
+    fn checkThermalGate(_: ?*anyopaque, mmio: hal_mmio.MmioBus, max_temp_c: i16) bringup.StepOutcome {
+        var pwr_bus = bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr) orelse return .{ .fault = .thermal_sensor_failed };
+        var id_buf: [2]u8 = @splat(0);
+        pwr_bus.writeRead(i2c.addr.tmp1075, &.{0x0F}, &id_buf) catch {
+            return .{ .fault = .thermal_sensor_failed };
+        };
+        const die_id = std.mem.readInt(u16, &id_buf, .big);
+        if ((die_id & 0xFF00) != 0x7500) return .{ .fault = .thermal_sensor_failed };
+
+        var temp_buf: [2]u8 = @splat(0);
+        pwr_bus.writeRead(i2c.addr.tmp1075, &.{0x00}, &temp_buf) catch {
+            return .{ .fault = .thermal_sensor_failed };
+        };
+        const raw_u16 = std.mem.readInt(u16, &temp_buf, .big);
+        const raw_signed: i16 = @bitCast(raw_u16);
+        const temp_c: i32 = @divTrunc(@as(i32, raw_signed >> 4), 16);
+        if (temp_c > max_temp_c) return .{ .fault = .over_temperature_abort };
+        return .ok;
+    }
+};
+
+/// Real I2C_PWR (`RIIC2`) hardware boot probes for `TPS25751S` (`0x20`),
+/// `MAX17261` (`0x36`), and `TMP1075` (`0x49`).
+pub fn hardwareProbes() PlatformProbes {
+    return .{
+        .ptr = @ptrCast(&HardwareBootProbes.ctx_token),
+        .probePdChargerProxy = HardwareBootProbes.probePdChargerProxy,
+        .checkFuelGaugePor = HardwareBootProbes.checkFuelGaugePor,
+        .checkThermalGate = HardwareBootProbes.checkThermalGate,
+    };
+}
+
 pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError!Cpu0BoardHandles {
     if (cfg.core_config.core != .cpu0_m85) return error.StartupFailed;
     startup.initCoreRegisters(mmio, cfg.core_config) catch return error.StartupFailed;
@@ -614,14 +704,10 @@ pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError
     const classified = classifyBootAndUpdateControl(reset, prior_crash, existing_ctrl, cfg);
     writeBootControl(mmio, &classified.ctrl);
 
-    // 2. Program CPU0 PMSAv8 non-cacheable IPC SRAM + RO snapshot MPU regions.
-    const cpu0_regions = [_]ipc_layout.Pmsav8Region{
-        ipc_layout.cpu0_ipc_mpu_region,
-        ipc_layout.cpu0_snapshot_ro_mpu_region,
-    };
+    // 2. Program CPU0 strictly non-overlapping 3-region PMSAv8 IPC SRAM MPU split.
     if (!hal_mmio.pmsav8_mpu.loadRegions(
         mmio,
-        &cpu0_regions,
+        &ipc_layout.cpu0_ipc_mpu_regions,
         hal_mmio.pmsav8_mpu.default_mair0,
         hal_mmio.pmsav8_mpu.default_mair1,
     )) {
@@ -770,7 +856,10 @@ test "cold boot orchestrates CPU0 + CPU1 end-to-end with selftest, MPU, mailbox,
     try std.testing.expectEqual(@as(u16, 0), cpu0.boot_control.consecutive_crash_boots);
     try std.testing.expectEqual(linker_contract.mram_app_slot_a.base, hw.vtor);
     try std.testing.expect((hw.cpacr & startup.cpacr_fpu_full_access) == startup.cpacr_fpu_full_access);
-    try std.testing.expectEqual(@as(usize, 2), hw.mpu_regions_written);
+    try std.testing.expectEqual(@as(usize, 3), hw.mpu_regions_written);
+    try std.testing.expectEqual(@as(usize, 5), hw.mpu_slots_cleared);
+    try std.testing.expect(hw.pinHigh(gpio.epd.pwrgood));
+    try std.testing.expect(hw.pinHigh(gpio.epd.vcom_ctrl));
     try std.testing.expect(hw.ospi_xip_enabled);
     try std.testing.expect(hw.pinHigh(gpio.power.kill_n));
     try std.testing.expectEqual(linker_contract.mram_cpu1_audio_dsp.base, hw.cpu1_initvtor);
@@ -953,6 +1042,8 @@ const FakeBoardHw = struct {
     mpu_ctrl: u32 = 0,
     mpu_mair0: u32 = 0,
     mpu_regions_written: usize = 0,
+    mpu_slots_cleared: usize = 0,
+    epd_pwrgood_fault: bool = false,
     rstsr0: u8 = sysc_regs.rstsr0_porf,
     rstsr1: u32 = 0,
     rstsr2: u8 = 0,
@@ -1107,6 +1198,13 @@ const FakeBoardHw = struct {
             if ((rel % hal_mmio.port_io.port_stride) == hal_mmio.port_io.off_pcntr3) {
                 const bank = rel / hal_mmio.port_io.port_stride;
                 s.port_state[bank] = (s.port_state[bank] | @as(u16, @truncate(val))) & ~@as(u16, @truncate(val >> 16));
+                const pg_ok = !s.epd_pwrgood_fault and s.pinHigh(gpio.epd.wakeup) and s.pinHigh(gpio.epd.pwrup);
+                const pg_bit: u16 = @as(u16, 1) << gpio.epd.pwrgood.port.pin;
+                if (pg_ok) {
+                    s.port_state[gpio.epd.pwrgood.port.bank] |= pg_bit;
+                } else {
+                    s.port_state[gpio.epd.pwrgood.port.bank] &= ~pg_bit;
+                }
             }
             return;
         }
@@ -1115,7 +1213,9 @@ const FakeBoardHw = struct {
             startup.scb_cpacr_addr => s.cpacr = val,
             hal_mmio.pmsav8_mpu.base_addr + hal_mmio.pmsav8_mpu.off_ctrl => s.mpu_ctrl = val,
             hal_mmio.pmsav8_mpu.base_addr + hal_mmio.pmsav8_mpu.off_mair0 => s.mpu_mair0 = val,
-            hal_mmio.pmsav8_mpu.base_addr + hal_mmio.pmsav8_mpu.off_rlar => s.mpu_regions_written += 1,
+            hal_mmio.pmsav8_mpu.base_addr + hal_mmio.pmsav8_mpu.off_rlar => {
+                if ((val & 1) != 0) s.mpu_regions_written += 1 else s.mpu_slots_cleared += 1;
+            },
             memory_map.sdram.base + 0x0010_0000 => s.sdram_scratch = val,
             hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cmctlch1 => s.ospi_xip_enabled = (val & sdram_ospi_init.nor_xip.cmctl_xipen) != 0,
             cpu_ctrl.base + cpu_ctrl.off_cpu1_initvtor => s.cpu1_initvtor = val,
@@ -1194,4 +1294,133 @@ test "VBTBKR words 0..5 stay strictly disjoint from RTC backup slots 8..23 and d
     var spy: DpsifrSpy = .{};
     clearLpmWakeState(spy.bus(), true);
     try std.testing.expectEqual(@as(u8, 0b11_1111), spy.cleared_mask);
+}
+
+test "EPD_PWRGOOD timeout aborts HV bringup before asserting VCOM_CTRL and rolls back rails" {
+    var hw: FakeBoardHw = .{ .epd_pwrgood_fault = true };
+    const res = try initCpu0Board(hw.bus(), .{ .epd_pwrgood_poll_limit = 8 });
+    try std.testing.expect(!res.isReady());
+    try std.testing.expectEqual(bringup.Phase.safe_halted, res.bringup_phase);
+    const fr = res.fault_report orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(bringup.Step.epd_hv_init, fr.failed_step);
+    try std.testing.expectEqual(bringup.FaultCode.epd_hv_fault, fr.fault_code);
+    try std.testing.expect(!hw.pinHigh(gpio.epd.vcom_ctrl));
+    try std.testing.expect(!hw.pinHigh(gpio.epd.pwrup));
+    try std.testing.expect(!hw.pinHigh(gpio.epd.wakeup));
+}
+
+test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and fails closed on faults" {
+    const MockI2cPwr = struct {
+        wet_port_n: bool = true,
+        pd_nack: bool = false,
+        vcell_raw: u16 = 49920,
+        temp_raw: u16 = 0x2200,
+        active_addr: u7 = 0,
+        reg_ptr: u8 = 0,
+        tx_index: usize = 0,
+        rx_stage: [8]u8 = @splat(0),
+        rx_pos: usize = 0,
+        rx_primed: bool = false,
+        nack_flag: bool = false,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == hal_mmio.riic.off_iccr2) return 0;
+            if (off == hal_mmio.riic.off_icsr2) {
+                return if (s.nack_flag) hal_mmio.riic.icsr2_nackf else hal_mmio.riic.icsr2_tdre;
+            }
+            if (off == hal_mmio.riic.off_icdrr) {
+                if (!s.rx_primed) {
+                    s.rx_primed = true;
+                    return 0xFF;
+                }
+                const b = if (s.rx_pos < s.rx_stage.len) s.rx_stage[s.rx_pos] else 0;
+                s.rx_pos += 1;
+                return b;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == hal_mmio.riic.off_iccr2) {
+                if ((val & hal_mmio.riic.iccr2_st) != 0) {
+                    s.tx_index = 0;
+                    s.rx_pos = 0;
+                    s.rx_primed = false;
+                    s.nack_flag = false;
+                }
+                return;
+            }
+            if (off == hal_mmio.riic.off_icdrt) {
+                if (s.tx_index == 0) {
+                    s.active_addr = @truncate(val >> 1);
+                    const is_read = (val & 1) != 0;
+                    if (s.active_addr == i2c.addr.tps25751_port_a and s.pd_nack) {
+                        s.nack_flag = true;
+                    } else if (is_read) {
+                        s.stageRead();
+                    }
+                } else if (s.tx_index == 1) {
+                    s.reg_ptr = val;
+                }
+                s.tx_index += 1;
+            }
+        }
+        fn stageRead(s: *@This()) void {
+            s.rx_stage = @splat(0);
+            if (s.active_addr == i2c.addr.tps25751_port_a and s.reg_ptr == 0x03) {
+                s.rx_stage[0] = 4;
+                s.rx_stage[1] = 'A';
+                s.rx_stage[2] = 'P';
+                s.rx_stage[3] = 'P';
+                s.rx_stage[4] = ' ';
+            } else if (s.active_addr == i2c.addr.max17261 and s.reg_ptr == 0x21) {
+                s.rx_stage[0] = 0x33;
+                s.rx_stage[1] = 0x40;
+            } else if (s.active_addr == i2c.addr.max17261 and s.reg_ptr == 0x09) {
+                s.rx_stage[0] = @truncate(s.vcell_raw & 0xFF);
+                s.rx_stage[1] = @truncate(s.vcell_raw >> 8);
+            } else if (s.active_addr == i2c.addr.tmp1075 and s.reg_ptr == 0x0F) {
+                s.rx_stage[0] = 0x75;
+                s.rx_stage[1] = 0x00;
+            } else if (s.active_addr == i2c.addr.tmp1075 and s.reg_ptr == 0x00) {
+                s.rx_stage[0] = @truncate(s.temp_raw >> 8);
+                s.rx_stage[1] = @truncate(s.temp_raw & 0xFF);
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const p0_pcntr2 = hal_mmio.port_io.port0_base + hal_mmio.port_io.off_pcntr2;
+            if (addr == p0_pcntr2 and s.wet_port_n) {
+                return @as(u32, 1) << gpio.power.wet_port_fault_n.port.pin;
+            }
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(_: *anyopaque) void {}
+    };
+
+    const probes = hardwareProbes();
+    var ok_hw: MockI2cPwr = .{};
+    try std.testing.expectEqual(bringup.StepOutcome.ok, probes.probePdChargerProxy.?(probes.ptr, ok_hw.bus()));
+    try std.testing.expectEqual(bringup.StepOutcome.ok, probes.checkFuelGaugePor.?(probes.ptr, ok_hw.bus(), 6000));
+    try std.testing.expectEqual(bringup.StepOutcome.ok, probes.checkThermalGate.?(probes.ptr, ok_hw.bus(), 55));
+
+    var pd_fail: MockI2cPwr = .{ .pd_nack = true };
+    try std.testing.expectEqual(bringup.StepOutcome{ .fault = .pd_proxy_failed }, probes.probePdChargerProxy.?(probes.ptr, pd_fail.bus()));
+    var wet_fail: MockI2cPwr = .{ .wet_port_n = false };
+    try std.testing.expectEqual(bringup.StepOutcome{ .fault = .wet_port_fault }, probes.probePdChargerProxy.?(probes.ptr, wet_fail.bus()));
+    var uv_fail: MockI2cPwr = .{ .vcell_raw = 32000 };
+    try std.testing.expectEqual(bringup.StepOutcome{ .fault = .battery_undervoltage }, probes.checkFuelGaugePor.?(probes.ptr, uv_fail.bus(), 6000));
+    var hot_fail: MockI2cPwr = .{ .temp_raw = 0x5000 };
+    try std.testing.expectEqual(bringup.StepOutcome{ .fault = .over_temperature_abort }, probes.checkThermalGate.?(probes.ptr, hot_fail.bus(), 55));
 }

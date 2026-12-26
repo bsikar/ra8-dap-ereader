@@ -27,7 +27,22 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "has_fw_libs", true);
     const opts_mod = build_options.createModule();
 
-    const test_step = b.step("test", "Run host unit and integration tests for ra8-ereader");
+    const test_step = b.step("test", "Run host unit and integration tests for ra8-dap-ereader");
+
+    // Shared 4-bit grayscale canvas primitive (wired when src/apps/canvas4.zig is present).
+    const has_canvas4 = if (std.Io.Dir.cwd().access(b.graph.io, "src/apps/canvas4.zig", .{})) true else |_| false;
+    const canvas4_mod: ?*std.Build.Module = if (has_canvas4) blk: {
+        const m = b.createModule(.{
+            .root_source_file = b.path("src/apps/canvas4.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
+        break :blk m;
+    } else null;
+    const canvas4_fs_mod: ?*std.Build.Module = if (has_canvas4) b.createModule(.{
+        .root_source_file = b.path("src/apps/canvas4.zig"),
+    }) else null;
 
     // Standalone tests (always available without external checkouts).
     const standalone_roots = [_][]const u8{
@@ -45,6 +60,11 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
+        if (canvas4_mod) |c4| {
+            if (std.mem.startsWith(u8, root_path, "src/apps/")) {
+                mod.addImport("canvas4", c4);
+            }
+        }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
 
@@ -157,6 +177,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "fw_reader", .module = fw_reader_mod },
             },
         });
+        if (canvas4_mod) |c4| reader_mod.addImport("canvas4", c4);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reader_mod })).step);
 
         // Cross-subsystem E2E suites covering all 12 reusable libs, BSP, and apps.
@@ -170,6 +191,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
+        if (canvas4_mod) |c4| launcher_e2e_mod.addImport("canvas4", c4);
         const e2e_specs = [_]struct { path: []const u8, imports: []const std.Build.Module.Import }{
             .{
                 .path = "tests/security_ota_e2e.zig",
@@ -272,6 +294,7 @@ pub fn build(b: *std.Build) void {
         cpu0_mod.addImport("fw_drv_sensors", fw_drv_sensors_mod.?);
         cpu0_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
+        if (canvas4_mod) |c4| cpu0_mod.addImport("canvas4", c4);
 
         cpu1_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
@@ -324,6 +347,7 @@ pub fn build(b: *std.Build) void {
         cpu0_m85_mod.addImport("fw_drv_sensors", fw_drv_sensors_mod.?);
         cpu0_m85_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_m85_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
+        if (canvas4_fs_mod) |c4| cpu0_m85_mod.addImport("canvas4", c4);
 
         cpu1_m33_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_m33_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
@@ -335,7 +359,7 @@ pub fn build(b: *std.Build) void {
     const cpu1_ld = ld_files.add("ra8p1_cpu1_m33.ld", linker_scripts.ra8p1_cpu1_m33_ld);
 
     const cpu0_elf = b.addExecutable(.{
-        .name = "ra8_ereader_cpu0_m85.elf",
+        .name = "ra8_dap_ereader_cpu0_m85.elf",
         .root_module = cpu0_m85_mod,
     });
     cpu0_elf.entry = .{ .symbol_name = "_start" };
@@ -344,7 +368,7 @@ pub fn build(b: *std.Build) void {
     cpu0_elf.link_function_sections = true;
     cpu0_elf.link_data_sections = true;
     const cpu1_elf = b.addExecutable(.{
-        .name = "ra8_ereader_cpu1_m33.elf",
+        .name = "ra8_dap_ereader_cpu1_m33.elf",
         .root_module = cpu1_m33_mod,
     });
     cpu1_elf.entry = .{ .symbol_name = "_start" };
@@ -387,15 +411,15 @@ pub fn build(b: *std.Build) void {
             test_emu.dependOn(&run_mcp_tests.step);
 
             const mcp_exe = b.addExecutable(.{
-                .name = "ra8-ereader-mcp",
+                .name = "ra8-dap-ereader-mcp",
                 .root_module = mcp_mod,
             });
             b.installArtifact(mcp_exe);
 
-            const mcp_step = b.step("mcp", "Run ra8-ereader MCP server (stdio)");
+            const mcp_step = b.step("mcp", "Run ra8-dap-ereader MCP server (stdio)");
             mcp_step.dependOn(&b.addRunArtifact(mcp_exe).step);
 
-            const mcp_http_step = b.step("mcp-http", "Run ra8-ereader MCP server (--mcp-http)");
+            const mcp_http_step = b.step("mcp-http", "Run ra8-dap-ereader MCP server (--mcp-http)");
             const run_mcp_http = b.addRunArtifact(mcp_exe);
             run_mcp_http.addArg("--mcp-http");
             mcp_http_step.dependOn(&run_mcp_http.step);

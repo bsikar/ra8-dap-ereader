@@ -183,9 +183,22 @@ pub const EpdPanel = struct {
         } else if (x0 < x1 and y0 < y1) {
             var y = y0;
             while (y < y1) : (y += 1) {
-                const row_start_byte = (y * width + x0) >> 1;
-                const row_end_byte = (y * width + x1 + 1) >> 1;
-                @memcpy(self.visible[row_start_byte..row_end_byte], self.staging[row_start_byte..row_end_byte]);
+                const row_base = y * width;
+                var cur_x = x0;
+                if ((cur_x & 1) != 0) {
+                    const idx = (row_base + cur_x) >> 1;
+                    self.visible[idx] = (self.visible[idx] & 0xF0) | (self.staging[idx] & 0x0F);
+                    cur_x += 1;
+                }
+                const mid_start_byte = (row_base + cur_x) >> 1;
+                const mid_end_byte = (row_base + x1) >> 1;
+                if (mid_end_byte > mid_start_byte) {
+                    @memcpy(self.visible[mid_start_byte..mid_end_byte], self.staging[mid_start_byte..mid_end_byte]);
+                }
+                if ((x1 & 1) != 0 and x1 > cur_x) {
+                    const idx = (row_base + x1 - 1) >> 1;
+                    self.visible[idx] = (self.visible[idx] & 0x0F) | (self.staging[idx] & 0xF0);
+                }
             }
             self.partial_refresh_count +|= 1;
         } else {
@@ -264,4 +277,39 @@ test "EpdPanel Rect.unionWith and commitRefresh handle u16 overflow, OOB dirty r
     try std.testing.expect(panel.commitRefresh(.gc16, true));
     try std.testing.expectEqual(std.math.maxInt(u32), panel.refresh_count);
     try std.testing.expectEqual(std.math.maxInt(u32), panel.full_refresh_count);
+}
+
+test "EpdPanel partial refresh preserves outer nibbles at odd x0 and odd x1 boundaries" {
+    var panel = try EpdPanel.init(std.testing.allocator);
+    defer panel.deinit(std.testing.allocator);
+
+    // Paint visible glass uniformly with gray=0x2 (0x22 per byte), then stage gray=0xD (0xDD).
+    panel.clear(0x2);
+    try std.testing.expect(panel.commitRefresh(.gc16, true));
+    panel.clear(0xD);
+
+    // Commit an odd-x0, odd-x1 partial rect [3..9) x [2..4):
+    // byte 1 holds pixels (2, 3) -> must become 0x2D (pixel 2 untouched, pixel 3 updated).
+    // bytes 2..4 hold pixels (4..7) -> must become 0xDD.
+    // byte 4 holds pixels (8, 9) -> must become 0xD2 (pixel 8 updated, pixel 9 untouched).
+    panel.dirty = .{ .x = 3, .y = 2, .w = 6, .h = 2 };
+    try std.testing.expect(panel.commitRefresh(.du, true));
+
+    for ([_]usize{ 2, 3 }) |y| {
+        const base = (y * width) >> 1;
+        try std.testing.expectEqual(@as(u8, 0x22), panel.visible[base + 0]);
+        try std.testing.expectEqual(@as(u8, 0x2D), panel.visible[base + 1]);
+        try std.testing.expectEqual(@as(u8, 0xDD), panel.visible[base + 2]);
+        try std.testing.expectEqual(@as(u8, 0xDD), panel.visible[base + 3]);
+        try std.testing.expectEqual(@as(u8, 0xD2), panel.visible[base + 4]);
+        try std.testing.expectEqual(@as(u8, 0x22), panel.visible[base + 5]);
+    }
+
+    // Single odd pixel [5..6) on row 6 must touch only low nibble of byte 2.
+    panel.dirty = .{ .x = 5, .y = 6, .w = 1, .h = 1 };
+    try std.testing.expect(panel.commitRefresh(.a2, true));
+    const row6 = (6 * width) >> 1;
+    try std.testing.expectEqual(@as(u8, 0x22), panel.visible[row6 + 1]);
+    try std.testing.expectEqual(@as(u8, 0x2D), panel.visible[row6 + 2]);
+    try std.testing.expectEqual(@as(u8, 0x22), panel.visible[row6 + 3]);
 }

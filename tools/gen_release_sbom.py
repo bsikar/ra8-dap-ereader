@@ -2,7 +2,7 @@
 """SPDX-License-Identifier: MIT
 Copyright (c) 2026 Brighton Sikarskie
 
-Deterministic JSON SBOM generator for `bsikar/ra8-ereader`:
+Deterministic JSON SBOM generator for `bsikar/ra8-dap-ereader`:
 - Parses pinned ZON package metadata and dependencies from `build.zig.zon`
 - Computes sorted SHA-256 inventory of all EPUBs in `content/library/`
 - Produces bit-for-bit reproducible pure-ASCII JSON with zero host paths,
@@ -32,6 +32,23 @@ DEP_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 ARCHIVE_SHA_RE = re.compile(r"/archive/([0-9a-fA-F]{7,40})\.tar\.gz$")
+ARCHIVE_TAG_RE = re.compile(r"/archive/(refs/tags/[A-Za-z0-9._+-]+)\.tar\.gz$")
+
+
+def _parse_archive_ref(dep_name: str, url: str) -> tuple[str, str, str]:
+    """Return `(ref, ref_kind, commit_sha)` from a GitHub archive URL or raise ValueError."""
+    if not url:
+        raise ValueError(f"dependency '{dep_name}' is missing .url")
+    sha_m = ARCHIVE_SHA_RE.search(url)
+    if sha_m:
+        sha = sha_m.group(1)
+        return sha, "commit", sha
+    tag_m = ARCHIVE_TAG_RE.search(url)
+    if tag_m:
+        return tag_m.group(1), "tag", ""
+    raise ValueError(
+        f"dependency '{dep_name}' has unrecognized archive URL (expected commit SHA or refs/tags/<tag>): {url!r}"
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -82,14 +99,19 @@ def parse_build_zig_zon(zon_path: Path) -> dict[str, Any]:
             body = m.group(2)
             fields = dict(ZON_FIELD_RE.findall(body))
             url = fields.get("url", "")
-            sha_m = ARCHIVE_SHA_RE.search(url)
+            dep_hash = fields.get("hash", "")
+            if not dep_hash:
+                raise ValueError(f"dependency '{dep_name}' is missing .hash")
+            ref, ref_kind, commit_sha = _parse_archive_ref(dep_name, url)
             lazy = ".lazy = true" in body
             deps_list.append(
                 {
-                    "commit_sha": sha_m.group(1) if sha_m else "",
-                    "hash": fields.get("hash", ""),
+                    "commit_sha": commit_sha,
+                    "hash": dep_hash,
                     "lazy": lazy,
                     "name": dep_name,
+                    "ref": ref,
+                    "ref_kind": ref_kind,
                     "url": url,
                 }
             )
@@ -172,7 +194,7 @@ def run_selftest() -> int:
         (root / "content" / "library").mkdir(parents=True)
         (root / "build.zig.zon").write_text(
             ".{\n"
-            "    .name = .ra8_ereader,\n"
+            "    .name = .ra8_dap_ereader,\n"
             '    .version = "0.1.0",\n'
             "    .fingerprint = 0x4e70fdedeb02cab0,\n"
             '    .minimum_zig_version = "0.17.0",\n'
@@ -180,6 +202,11 @@ def run_selftest() -> int:
             "        .fw_rpc = .{\n"
             '            .url = "https://github.com/bsikar/fw-rpc/archive/60d778d5cb6b7fb1805764ffa97de42a7718a3e3.tar.gz",\n'
             '            .hash = "fw_rpc-0.1.0-test",\n'
+            "            .lazy = true,\n"
+            "        },\n"
+            "        .ra8_firmware = .{\n"
+            '            .url = "https://github.com/bsikar/ra8-firmware/archive/refs/tags/v0.1.1.tar.gz",\n'
+            '            .hash = "ra8_firmware-0.1.1-test",\n'
             "            .lazy = true,\n"
             "        },\n"
             "    },\n"
@@ -198,12 +225,22 @@ def run_selftest() -> int:
 
         parsed = json.loads(s1)
         assert parsed["schema_version"] == SCHEMA_VERSION
-        assert parsed["package"]["name"] == "ra8_ereader"
-        assert len(parsed["dependencies"]) == 1
+        assert parsed["package"]["name"] == "ra8_dap_ereader"
+        assert len(parsed["dependencies"]) == 2
+        assert parsed["dependencies"][0]["name"] == "fw_rpc"
+        assert parsed["dependencies"][0]["ref_kind"] == "commit"
+        assert (
+            parsed["dependencies"][0]["ref"]
+            == "60d778d5cb6b7fb1805764ffa97de42a7718a3e3"
+        )
         assert (
             parsed["dependencies"][0]["commit_sha"]
             == "60d778d5cb6b7fb1805764ffa97de42a7718a3e3"
         )
+        assert parsed["dependencies"][1]["name"] == "ra8_firmware"
+        assert parsed["dependencies"][1]["ref_kind"] == "tag"
+        assert parsed["dependencies"][1]["ref"] == "refs/tags/v0.1.1"
+        assert parsed["dependencies"][1]["commit_sha"] == ""
         assert parsed["content_library"]["count"] == 2
         assert (
             parsed["content_library"]["entries"][0]["path"]
@@ -246,7 +283,7 @@ def run_selftest() -> int:
         empty_lib_root.mkdir()
         (empty_lib_root / "build.zig.zon").write_text(
             ".{\n"
-            "    .name = .ra8_ereader,\n"
+            "    .name = .ra8_dap_ereader,\n"
             '    .version = "0.2.0",\n'
             "    .dependencies = .{\n"
             '        .zeta = .{ .url = "https://example.com/archive/aaaaaaa.tar.gz", .hash = "z" },\n'
@@ -274,6 +311,19 @@ def run_selftest() -> int:
         (bad_root / "build.zig.zon").write_bytes(b'.{ .name = .x, .version = "\xff" }')
         with contextlib.redirect_stderr(io.StringIO()):
             assert main(["--root", str(bad_root)]) == 1
+        # Unrecognized URL or missing hash must fail cleanly.
+        (bad_root / "build.zig.zon").write_text(
+            '.{ .name = .x, .version = "0.1.0", .dependencies = .{ .bad = .{ .url = "https://example.com/bad.zip", .hash = "h" } } }\n',
+            encoding="ascii",
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main(["--root", str(bad_root)]) == 1
+        (bad_root / "build.zig.zon").write_text(
+            '.{ .name = .x, .version = "0.1.0", .dependencies = .{ .bad = .{ .url = "https://example.com/archive/refs/tags/v1.0.0.tar.gz" } } }\n',
+            encoding="ascii",
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main(["--root", str(bad_root)]) == 1
 
     print("gen_release_sbom.py --selftest: ALL PASS")
     return 0
@@ -281,7 +331,7 @@ def run_selftest() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate deterministic JSON SBOM for ra8-ereader."
+        description="Generate deterministic JSON SBOM for ra8-dap-ereader."
     )
     parser.add_argument(
         "--root",
@@ -299,6 +349,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify existing SBOM JSON file matches freshly generated SBOM",
     )
     parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Validate non-empty dependency refs/hashes and deterministic generation",
+    )
+    parser.add_argument(
         "--selftest", action="store_true", help="Run built-in self-tests"
     )
     args = parser.parse_args(argv)
@@ -307,7 +362,20 @@ def main(argv: list[str] | None = None) -> int:
         return run_selftest()
 
     try:
-        rendered = format_sbom_json(generate_sbom(args.root))
+        sbom = generate_sbom(args.root)
+        rendered = format_sbom_json(sbom)
+        if args.verify:
+            rendered_again = format_sbom_json(generate_sbom(args.root))
+            if rendered != rendered_again:
+                raise ValueError("non-deterministic SBOM output across consecutive runs")
+            deps = sbom.get("dependencies", [])
+            if not deps:
+                raise ValueError("SBOM contains zero dependencies")
+            for dep in deps:
+                if not dep.get("ref") or not dep.get("hash"):
+                    raise ValueError(
+                        f"dependency '{dep.get('name', '?')}' missing non-empty ref or hash"
+                    )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"gen_release_sbom: {exc}", file=sys.stderr)
         return 1

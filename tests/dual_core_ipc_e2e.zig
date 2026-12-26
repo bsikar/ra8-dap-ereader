@@ -338,7 +338,9 @@ const PowerLossFat32Disk = struct {
 test "E2E 1: dual-core IPC mailbox/ring wrap framing and CRC-32 torn-frame rejection" {
     try ipc_layout.validateAll();
     try testing.expectEqual(@as(u32, 0x5241_3849), ipc_layout.mailbox_magic);
-    try testing.expect(ipc_layout.cpu0_ipc_mpu_region.execute_never);
+    for (ipc_layout.cpu0_ipc_mpu_regions) |r| {
+        try testing.expect(r.execute_never);
+    }
     try testing.expect(ipc_layout.cpu1_ipc_mpu_region.execute_never);
 
     var mbox = ipc_layout.MailboxHeader{};

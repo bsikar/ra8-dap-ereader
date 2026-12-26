@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Brighton Sikarskie
 //
-// RFC 0002 unified verification contract for bsikar/ra8-ereader (RA8P1 dual-core
+// RFC 0002 unified verification contract for bsikar/ra8-dap-ereader (RA8P1 dual-core
 // Cortex-M85 cpu0 OS/UI + Cortex-M33 cpu1 audiophile audio daemon).
 .{
     .schema_version = 1,
@@ -16,8 +16,8 @@
             "HV_ON_SE_VIOLATION",
         },
         .hil_timeout_s = 30,
-        .elf_rel = "zig-out/bin/ra8_ereader_cpu0_m85.elf",
-        .cpu1_elf_rel = "zig-out/bin/ra8_ereader_cpu1_m33.elf",
+        .elf_rel = "zig-out/bin/ra8_dap_ereader_cpu0_m85.elf",
+        .cpu1_elf_rel = "zig-out/bin/ra8_dap_ereader_cpu1_m33.elf",
         .fixtures = .{
             .sd_card = .{ .blank = .{ .size_mib = 64, .fs = .fat32 } },
         },

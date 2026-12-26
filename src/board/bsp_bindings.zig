@@ -241,10 +241,18 @@ pub const HardwareRiicBus = struct {
         const sr = self.mmio.read8(base + hal_mmio.riic.off_icsr2);
         if ((sr & hal_mmio.riic.icsr2_nackf) != 0) return error.Nack;
         if ((sr & hal_mmio.riic.icsr2_al) != 0) return error.ArbitrationLost;
-        for (out) |*slot| {
+        if (out.len == 0) {
+            self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+            return;
+        }
+        // HUM Ch 39.3.4: mandatory dummy ICDRR read to prime the receive shift clock.
+        _ = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
+        for (out, 0..) |*slot, idx| {
+            if (idx + 1 == out.len) {
+                self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+            }
             slot.* = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
         }
-        self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
     }
 
     pub fn writeRead(self: *HardwareRiicBus, addr: u7, tx: []const u8, rx: []u8) TransferError!void {

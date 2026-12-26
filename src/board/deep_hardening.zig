@@ -396,6 +396,12 @@ const TraceMmio = struct {
 
     fn r32(ptr: *anyopaque, addr: usize) u32 {
         const s: *TraceMmio = @ptrCast(@alignCast(ptr));
+        if (s.auto_board_ready) {
+            const p5_pcntr2 = hal_mmio.port_io.port0_base +
+                @as(usize, gpio.epd.pwrgood.port.bank) * hal_mmio.port_io.port_stride +
+                hal_mmio.port_io.off_pcntr2;
+            if (addr == p5_pcntr2) return @as(u32, 1) << gpio.epd.pwrgood.port.pin;
+        }
         if (addr == hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf0) return s.ospi_jedec_word;
         if (addr >= ipc_layout.mailbox_header.base and addr < ipc_layout.mailbox_header.base + 256) {
             return s.mailbox_words[(addr - ipc_layout.mailbox_header.base) / 4];

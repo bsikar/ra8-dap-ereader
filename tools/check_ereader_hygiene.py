@@ -2,7 +2,7 @@
 """SPDX-License-Identifier: MIT
 Copyright (c) 2026 Brighton Sikarskie
 
-Repository hygiene gate for `bsikar/ra8-ereader`:
+Repository hygiene gate for `bsikar/ra8-dap-ereader`:
 - `<= 1000` production lines for `.zig` (lines before first top-level `test`)
   and `<= 1000` total lines for `.py` scripts
 - Zero `pub ` declarations after the first top-level `test` block in `.zig`
@@ -385,7 +385,7 @@ def run_selftest() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check ra8-ereader repository hygiene."
+        description="Check ra8-dap-ereader repository hygiene."
     )
     parser.add_argument(
         "--root",

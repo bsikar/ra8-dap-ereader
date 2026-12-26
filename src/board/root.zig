@@ -35,11 +35,11 @@ pub const deep_hardening = @import("deep_hardening.zig");
 // generated linker script, and DMA channel assignment is consistent on import.
 comptime {
     @setEvalBranchQuota(250_000);
-    validate.validateAll() catch |err| @compileError("ra8-ereader BSP invariant failed: " ++ @errorName(err));
-    ipc_layout.validateAll() catch |err| @compileError("ra8-ereader IPC layout invariant failed: " ++ @errorName(err));
-    linker_contract.validateAll() catch |err| @compileError("ra8-ereader linker contract invariant failed: " ++ @errorName(err));
-    linker_scripts.validateAll() catch |err| @compileError("ra8-ereader linker script invariant failed: " ++ @errorName(err));
-    dma_channels.validateAll() catch |err| @compileError("ra8-ereader DMA channel invariant failed: " ++ @errorName(err));
+    validate.validateAll() catch |err| @compileError("ra8-dap-ereader BSP invariant failed: " ++ @errorName(err));
+    ipc_layout.validateAll() catch |err| @compileError("ra8-dap-ereader IPC layout invariant failed: " ++ @errorName(err));
+    linker_contract.validateAll() catch |err| @compileError("ra8-dap-ereader linker contract invariant failed: " ++ @errorName(err));
+    linker_scripts.validateAll() catch |err| @compileError("ra8-dap-ereader linker script invariant failed: " ++ @errorName(err));
+    dma_channels.validateAll() catch |err| @compileError("ra8-dap-ereader DMA channel invariant failed: " ++ @errorName(err));
 }
 
 test {

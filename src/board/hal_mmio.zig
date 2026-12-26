@@ -434,15 +434,37 @@ pub const pmsav8_mpu = struct {
     pub const default_mair0: u32 = 0x0004_44FF;
     pub const default_mair1: u32 = 0x0000_0000;
 
-    /// Disable MPU, load MAIR0/1 + validated `Pmsav8Region` descriptors, enable MemManage fault + MPU.
+    /// Disable MPU, validate non-overlapping `Pmsav8Region` descriptors, clear unused slots,
+    /// load MAIR0/1 + descriptors, and enable MemManage fault + MPU.
     pub fn loadRegions(mmio: MmioBus, regions: []const ipc_layout.Pmsav8Region, mair0: u32, mair1: u32) bool {
-        for (regions) |r| {
+        const mpu_type = mmio.read32(base_addr + off_type);
+        const dregion_raw: u32 = (mpu_type >> 8) & 0xFF;
+        const slot_count: u8 = if (dregion_raw == 0) 8 else @intCast(@min(dregion_raw, 16));
+
+        var used_mask: u16 = 0;
+        for (regions, 0..) |r, i| {
             if (!r.isValid()) return false;
+            if (r.region_index >= slot_count) return false;
+            const slot_bit: u16 = @as(u16, 1) << @intCast(r.region_index);
+            if ((used_mask & slot_bit) != 0) return false;
+            used_mask |= slot_bit;
+            for (regions[i + 1 ..]) |other| {
+                if (ipc_layout.regionsOverlap(r, other)) return false;
+            }
         }
         mmio.barrier();
         mmio.write32(base_addr + off_ctrl, 0);
         mmio.write32(base_addr + off_mair0, mair0);
         mmio.write32(base_addr + off_mair1, mair1);
+        var slot: u8 = 0;
+        while (slot < slot_count) : (slot += 1) {
+            const slot_bit: u16 = @as(u16, 1) << @intCast(slot);
+            if ((used_mask & slot_bit) == 0) {
+                mmio.write32(base_addr + off_rnr, slot);
+                mmio.write32(base_addr + off_rbar, 0);
+                mmio.write32(base_addr + off_rlar, 0);
+            }
+        }
         for (regions) |r| {
             mmio.write32(base_addr + off_rnr, r.region_index);
             mmio.write32(base_addr + off_rbar, r.rbar());
@@ -563,18 +585,48 @@ test "RIIC, SCI5, OSPI0, GPT10 frontlight, AGT0, and PMSAv8 MPU register glue em
     try std.testing.expect(!timers.setFrontlightPwm(mock.bus(), 1000, 1001, 0));
     try std.testing.expect(timers.startAgtPeriodic(mock.bus(), 0, 32_767, 0x40, 0x00));
 
-    // PMSAv8 MPU loader programming CPU0 IPC region + snapshot RO region.
+    // PMSAv8 MPU loader programming non-overlapping 3-way CPU0 IPC split and clearing unused slots.
     var mpu_mock: MockMmio = .{};
-    const regions = [_]ipc_layout.Pmsav8Region{
-        ipc_layout.cpu0_ipc_mpu_region,
-        ipc_layout.cpu0_snapshot_ro_mpu_region,
-    };
-    try std.testing.expect(pmsav8_mpu.loadRegions(mpu_mock.bus(), &regions, pmsav8_mpu.default_mair0, pmsav8_mpu.default_mair1));
+    try std.testing.expect(pmsav8_mpu.loadRegions(
+        mpu_mock.bus(),
+        &ipc_layout.cpu0_ipc_mpu_regions,
+        pmsav8_mpu.default_mair0,
+        pmsav8_mpu.default_mair1,
+    ));
     try std.testing.expectEqual(@as(usize, 2), mpu_mock.barrier_count);
     try std.testing.expectEqual(@as(usize, pmsav8_mpu.base_addr + pmsav8_mpu.off_ctrl), mpu_mock.ops[0].addr);
     try std.testing.expectEqual(@as(u32, 0), mpu_mock.ops[0].val);
     try std.testing.expectEqual(@as(usize, pmsav8_mpu.base_addr + pmsav8_mpu.off_ctrl), mpu_mock.ops[mpu_mock.op_count - 1].addr);
     try std.testing.expectEqual(pmsav8_mpu.ctrl_enable | pmsav8_mpu.ctrl_privdefena, mpu_mock.ops[mpu_mock.op_count - 1].val);
+    var cleared_rlar: usize = 0;
+    var enabled_rlar: usize = 0;
+    for (mpu_mock.ops[0..mpu_mock.op_count]) |op| {
+        if (op.addr == pmsav8_mpu.base_addr + pmsav8_mpu.off_rlar) {
+            if (op.val == 0) cleared_rlar += 1 else enabled_rlar += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), cleared_rlar);
+    try std.testing.expectEqual(@as(usize, 3), enabled_rlar);
+
+    // Reject overlapping enabled PMSAv8 descriptors without touching MPU registers.
+    var overlap_mock: MockMmio = .{};
+    const overlapping = [_]ipc_layout.Pmsav8Region{
+        ipc_layout.cpu1_ipc_mpu_region,
+        ipc_layout.cpu0_snapshot_ro_mpu_region,
+    };
+    try std.testing.expect(!pmsav8_mpu.loadRegions(overlap_mock.bus(), &overlapping, pmsav8_mpu.default_mair0, 0));
+    try std.testing.expectEqual(@as(usize, 0), overlap_mock.op_count);
+
+    // Reject duplicate region_index without touching MPU registers.
+    var dup_mock: MockMmio = .{};
+    var dup_second = ipc_layout.cpu0_snapshot_ro_mpu_region;
+    dup_second.region_index = ipc_layout.cpu0_ipc_mailbox_mpu_region.region_index;
+    const dup_regions = [_]ipc_layout.Pmsav8Region{
+        ipc_layout.cpu0_ipc_mailbox_mpu_region,
+        dup_second,
+    };
+    try std.testing.expect(!pmsav8_mpu.loadRegions(dup_mock.bus(), &dup_regions, pmsav8_mpu.default_mair0, 0));
+    try std.testing.expectEqual(@as(usize, 0), dup_mock.op_count);
 
     // Reject unaligned PMSAv8 region cleanly without touching MPU registers.
     var bad_mock: MockMmio = .{};

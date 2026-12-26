@@ -249,6 +249,14 @@ const SharedBoardHw = struct {
             if ((rel % hal_mmio.port_io.port_stride) == hal_mmio.port_io.off_pcntr3) {
                 const bank = rel / hal_mmio.port_io.port_stride;
                 s.port_state[bank] = (s.port_state[bank] | @as(u16, @truncate(val))) & ~@as(u16, @truncate(val >> 16));
+                const w_high = ((s.port_state[board.gpio.epd.wakeup.port.bank] >> board.gpio.epd.wakeup.port.pin) & 1) != 0;
+                const p_high = ((s.port_state[board.gpio.epd.pwrup.port.bank] >> board.gpio.epd.pwrup.port.pin) & 1) != 0;
+                const pg_bit: u16 = @as(u16, 1) << board.gpio.epd.pwrgood.port.pin;
+                if (w_high and p_high) {
+                    s.port_state[board.gpio.epd.pwrgood.port.bank] |= pg_bit;
+                } else {
+                    s.port_state[board.gpio.epd.pwrgood.port.bank] &= ~pg_bit;
+                }
             }
             return;
         }

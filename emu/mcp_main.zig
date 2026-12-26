@@ -1,5 +1,5 @@
 //! Ergonomic MCP server entrypoint (`zig build mcp` / `zig build mcp-http`)
-//! for `bsikar/ra8-ereader`.
+//! for `bsikar/ra8-dap-ereader`.
 //!
 //! Registers the custom `ereader` board part in `ra8.board.BoardRegistry` and
 //! forwards straight to `RA8EMU-1508` (`runWithRegistry`) for stdio or
@@ -209,10 +209,10 @@ test "mcp_main builds BoardRegistry with ereader and detects stdio vs mcp-http m
     const part = reg.find("ereader") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("ra8p1", part.base_mcu);
 
-    try std.testing.expectEqual(TransportMode.stdio, detectTransportMode(&.{"ra8-ereader-mcp"}));
-    try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-ereader-mcp", "--mcp-http" }));
-    try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-ereader-mcp", "serve" }));
-    try std.testing.expectEqual(TransportMode.probe, detectTransportMode(&.{ "ra8-ereader-mcp", "--probe" }));
+    try std.testing.expectEqual(TransportMode.stdio, detectTransportMode(&.{"ra8-dap-ereader-mcp"}));
+    try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--mcp-http" }));
+    try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "serve" }));
+    try std.testing.expectEqual(TransportMode.probe, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--probe" }));
 }
 
 test {
@@ -221,28 +221,28 @@ test {
 
 test "detectTransportMode handles empty argv, value-taking flags, and -- separator safely" {
     try std.testing.expectEqual(TransportMode.stdio, detectTransportMode(&.{}));
-    try std.testing.expectEqual(TransportMode.stdio, detectTransportMode(&.{"ra8-ereader-mcp"}));
-    try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-ereader-mcp", "--http" }));
-    try std.testing.expectEqual(TransportMode.probe, detectTransportMode(&.{ "ra8-ereader-mcp", "--info" }));
+    try std.testing.expectEqual(TransportMode.stdio, detectTransportMode(&.{"ra8-dap-ereader-mcp"}));
+    try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--http" }));
+    try std.testing.expectEqual(TransportMode.probe, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--info" }));
 
     // Values passed to value-taking flags must not hijack transport mode detection.
     try std.testing.expectEqual(
         TransportMode.stdio,
-        detectTransportMode(&.{ "ra8-ereader-mcp", "--token", "serve", "--elf", "--probe" }),
+        detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--token", "serve", "--elf", "--probe" }),
     );
     try std.testing.expectEqual(
         TransportMode.mcp_http,
-        detectTransportMode(&.{ "ra8-ereader-mcp", "--token", "--probe", "--mcp-http" }),
+        detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--token", "--probe", "--mcp-http" }),
     );
     // Arguments after POSIX `--` end-of-options separator are positional, not mode flags.
     try std.testing.expectEqual(
         TransportMode.stdio,
-        detectTransportMode(&.{ "ra8-ereader-mcp", "--", "--mcp-http", "--probe" }),
+        detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--", "--mcp-http", "--probe" }),
     );
     // Trailing value flag with missing argument does not overrun argv.
     try std.testing.expectEqual(
         TransportMode.stdio,
-        detectTransportMode(&.{ "ra8-ereader-mcp", "--token" }),
+        detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--token" }),
     );
 }
 

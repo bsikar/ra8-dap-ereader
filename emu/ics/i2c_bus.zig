@@ -1,4 +1,4 @@
-//! Shared I2C bus primitives and Rev 1 bus IDs for `bsikar/ra8-ereader`.
+//! Shared I2C bus primitives and Rev 1 bus IDs for `bsikar/ra8-dap-ereader`.
 const std = @import("std");
 
 pub const BusId = enum(u8) {

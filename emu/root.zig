@@ -1,4 +1,4 @@
-//! Root namespace for `bsikar/ra8-ereader/emu/`.
+//! Root namespace for `bsikar/ra8-dap-ereader/emu/`.
 const std = @import("std");
 
 pub const board = @import("board.zig");

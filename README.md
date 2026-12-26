@@ -1,16 +1,16 @@
-# ra8-ereader
+# ra8-dap-ereader
 
-[![ci](https://img.shields.io/github/actions/workflow/status/bsikar/ra8-ereader/ci.yml?branch=main&label=ci)](https://github.com/bsikar/ra8-ereader/actions/workflows/ci.yml)
+[![ci](https://img.shields.io/github/actions/workflow/status/bsikar/ra8-dap-ereader/ci.yml?branch=main&label=ci)](https://github.com/bsikar/ra8-dap-ereader/actions/workflows/ci.yml)
 ![Zig 0.17.0](https://img.shields.io/badge/Zig-0.17.0-f7a41d)
 ![RA8P1 (CM85+CM33)](https://img.shields.io/badge/RA8P1-CM85%2BCM33-informational)
 [![EIL: ra8-emulator](https://img.shields.io/badge/EIL-ra8--emulator-blueviolet)](https://github.com/bsikar/ra8-emulator)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Pure-Zig dual-core product firmware, RA8P1 board BSP, first-party `fw_os` apps, and virtual board plugin for the RA8P1 E-Reader and portable/desktop audiophile DAP ([bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader)). Built on all 12 reusable platform libraries from [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware), shared contracts from [bsikar/ra8-target-model](https://github.com/bsikar/ra8-target-model) and [bsikar/fw-rpc](https://github.com/bsikar/fw-rpc), emulated end-to-end via [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) and [bsikar/zig-mcp](https://github.com/bsikar/zig-mcp), and verified with [bsikar/ra8-ci](https://github.com/bsikar/ra8-ci).
+Pure-Zig dual-core product firmware, RA8P1 board BSP, first-party `fw_os` apps, and virtual board plugin for the RA8P1 E-Reader and portable/desktop audiophile DAP ([bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader)). Built on all 12 reusable platform libraries from [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware), shared contracts from [bsikar/ra8-target-model](https://github.com/bsikar/ra8-target-model) and [bsikar/fw-rpc](https://github.com/bsikar/fw-rpc), emulated end-to-end via [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) and [bsikar/zig-mcp](https://github.com/bsikar/zig-mcp), and verified with [bsikar/ra8-ci](https://github.com/bsikar/ra8-ci).
 
 ## Architecture
 
-<img src="docs/architecture.svg" alt="Dual-core RA8P1 architecture: Cortex-M85 running fw_os apps and hardware drivers, Cortex-M33 running the always-on fw_os_audio DSP daemon over lock-free IPC, and the emu/ virtual board plugin wired into ra8-emulator and ra8-ereader-mcp" width="100%">
+<img src="docs/architecture.svg" alt="Dual-core RA8P1 architecture: Cortex-M85 running fw_os apps and hardware drivers, Cortex-M33 running the always-on fw_os_audio DSP daemon over lock-free IPC, and the emu/ virtual board plugin wired into ra8-emulator and ra8-dap-ereader-mcp" width="100%">
 
 | Path | Role |
 | :--- | :--- |
@@ -18,7 +18,7 @@ Pure-Zig dual-core product firmware, RA8P1 board BSP, first-party `fw_os` apps, 
 | `src/cpu1_main.zig` | Cortex-M33 (`cpu1`, MRAM `0x020C_0000`) always-running `fw_os_audio` zero-heap DSP daemon wired via `board_init.initCpu1Board()` |
 | `src/board/` | RA8P1 BGA289 BSP (`pinmux`, `clocks`, `linker_scripts`, `hal_mmio`, `startup`, `power_modes`, `dma_channels`, `bsp_bindings`, `board_init`) |
 | `src/apps/` | First-party `fw_os` apps: `launcher`, `reader`, `dap`, `camera`, `settings` |
-| `emu/` | Custom `ereader` `BoardRegistry` plugin (15 virtual RIIC ICs, `1072x1448` EPD, `history_frames=240` rewind, `ra8-ereader-mcp` stdio & `--mcp-http`) |
+| `emu/` | Custom `ereader` `BoardRegistry` plugin (15 virtual RIIC ICs, `1072x1448` EPD, `history_frames=240` rewind, `ra8-dap-ereader-mcp` stdio & `--mcp-http`) |
 | `verify.zon` | Dual-core RA8P1 EIL verification contract for `ra8_verify` / `ra8_eil` |
 | `packages/` | 12 book, comic, reflow, library, and reader packages (`fw_book`, `fw_comic`, `fw_epub`, `fw_fmt`, `fw_jof`, `fw_library`, `fw_longstrip`, `fw_rabook_compile`, `fw_rabook_import`, `fw_reader`, `fw_reflow`, `fw_zoom`) |
 | `tools/` | Verification gates (`check_driver_parity.py`, `check_ereader_hygiene.py`, `gen_release_sbom.py`, `verify_library_manifest.py`) and 8 companion book host tools (`cache_bench`, `cbz2jof`, `epub_compile`, `image_pyramid`, `mkbookimg`, `rabook_imagepack`, `rabook_viewer`, `reader_vmem`) |

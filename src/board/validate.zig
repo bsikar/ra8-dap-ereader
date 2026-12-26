@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Compile-time and runtime board integrity invariants for `ra8-ereader`.
+//! Compile-time and runtime board integrity invariants for `ra8-dap-ereader`.
 //! Verifies zero duplicate balls/ports/signals/IRQs, zero overlap with dedicated
 //! (power/GND/MIPI PHY/USBHS PHY/DCDC) balls, I2C 7-bit address uniqueness per bus,
 //! voltage domain validity, GPIO-to-pinmux consistency, and memory map soundness.

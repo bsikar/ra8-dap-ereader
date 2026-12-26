@@ -2,7 +2,7 @@
 """SPDX-License-Identifier: MIT
 Copyright (c) 2026 Brighton Sikarskie
 
-Cross-layer hardware parity checker for `bsikar/ra8-ereader`:
+Cross-layer hardware parity checker for `bsikar/ra8-dap-ereader`:
 - Verifies all I2C 7-bit device addresses across `src/board/i2c.zig`,
   `emu/ics/*.zig`, and `docs/*.svg`
 - Verifies `PCA9306` isolator rules and `BQ25798` (`0x6B`) isolation behind
@@ -612,7 +612,7 @@ def run_selftest() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check BSP/EMU/Docs hardware parity for ra8-ereader."
+        description="Check BSP/EMU/Docs hardware parity for ra8-dap-ereader."
     )
     parser.add_argument(
         "--root",

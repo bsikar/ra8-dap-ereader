@@ -1,5 +1,5 @@
 //! Custom `ereader` board definition (`ra8.board.CustomPart`) for
-//! `bsikar/ra8-ereader`.
+//! `bsikar/ra8-dap-ereader`.
 //!
 //! Layers the full Rev 1.1 hardware topology on top of the `ra8p1` base MCU:
 //! - 1072x1448 16-gray Carta 1300 (`ED060KHE`) virtual EPD panel + dual
@@ -30,7 +30,7 @@ const sci = ra8.chip.periph.sci;
 const spi = ra8.chip.periph.spi;
 
 pub const part_name = "ereader";
-pub const part_aliases = [_][]const u8{ "ereader-rev1", "ra8-ereader" };
+pub const part_aliases = [_][]const u8{ "ereader-rev1", "ra8-dap-ereader" };
 
 /// Authoritative RA8P1 BGA-289 pin mapping from `bsikar/ra8-hardware`
 /// `specs/ra8p1_pinmux.json` (Rev 1.1). Port indices: P0..P9 = 0..9,
@@ -914,7 +914,7 @@ test "ereader part spec registers cleanly under canonical name and aliases" {
     try std.testing.expectEqual(@as(usize, 1), reg.count());
     try std.testing.expect(reg.contains("ereader"));
     try std.testing.expect(reg.contains("ereader-rev1"));
-    try std.testing.expect(reg.contains("ra8-ereader"));
+    try std.testing.expect(reg.contains("ra8-dap-ereader"));
     const spec = reg.find("ereader") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("ra8p1", spec.base_mcu);
 }

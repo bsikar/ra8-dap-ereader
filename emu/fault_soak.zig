@@ -1,5 +1,5 @@
 //! Automated dual-core virtual-twin fault-injection & soak test suite for
-//! `bsikar/ra8-ereader` (`emu/` Phase 5).
+//! `bsikar/ra8-dap-ereader` (`emu/` Phase 5).
 //!
 //! Exercises end-to-end fault injection, hardware safety interlocks, and clean
 //! recovery across:

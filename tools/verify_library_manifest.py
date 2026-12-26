@@ -468,7 +468,7 @@ def run_selftest() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify ra8-ereader EPUB library manifest."
+        description="Verify ra8-dap-ereader EPUB library manifest."
     )
     parser.add_argument(
         "--root",

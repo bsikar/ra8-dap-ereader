@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 640" width="1160" role="img" aria-label="ra8-ereader Rev 1.1 audiophile signal path: CPU1 fw_os_audio zero-heap DSP pipeline, XU316 UAC2 bridge with USB2512B hub, FSC-BT1058 Bluetooth, dual MCLK bank, ES9039Q2M DAC, portable and desktop headphone amplifier stages, Omron K404/K405 break-before-make relays, and TLV320ADC5120 capture path">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 640" width="1160" role="img" aria-label="ra8-dap-ereader Rev 1.1 audiophile signal path: CPU1 fw_os_audio zero-heap DSP pipeline, XU316 UAC2 bridge with USB2512B hub, FSC-BT1058 Bluetooth, dual MCLK bank, ES9039Q2M DAC, portable and desktop headphone amplifier stages, Omron K404/K405 break-before-make relays, and TLV320ADC5120 capture path">
   <defs>
     <marker id="aInk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#1b1f24"/>

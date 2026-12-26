@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Cross-subsystem Media & DSP End-to-End Test Suite for `bsikar/ra8-ereader`.
+//! Cross-subsystem Media & DSP End-to-End Test Suite for `bsikar/ra8-dap-ereader`.
 //!
 //! Exercises live integration across three reusable `bsikar/ra8-firmware` libs:
 //! - `fw_drv_audio`: Q2.30 10-band `ParametricEq` -> `ReplayGainLimiter` ->

@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Cross-subsystem 64-EPUB end-to-end stress suite for `bsikar/ra8-ereader`:
+//! Cross-subsystem 64-EPUB end-to-end stress suite for `bsikar/ra8-dap-ereader`:
 //! Sweeps all 64 real Git LFS EPUBs in `content/library/` through:
 //! - `src/apps/reader` (`catalog_scanner`, `LibraryShelf`)
 //! - `fw_drv_display` (`blit`, `thumb_grid`, `compositor`)

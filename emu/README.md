@@ -1,6 +1,6 @@
-# `bsikar/ra8-ereader` Custom Emulator Parts (`emu/`)
+# `bsikar/ra8-dap-ereader` Custom Emulator Parts (`emu/`)
 
-Custom virtual board plugin (`ereader`, aliases `ereader-rev1`, `ra8-ereader`)
+Custom virtual board plugin (`ereader`, aliases `ereader-rev1`, `ra8-dap-ereader`)
 for `bsikar/ra8-emulator` built against `ra8.board.CustomPart` and
 `ra8.board.BoardRegistry`.
 
@@ -27,8 +27,8 @@ for `bsikar/ra8-emulator` built against `ra8.board.CustomPart` and
 - `emu/scenarios.zig`: End-to-end Rev 1.1 safety-invariant & recovery test
   suite running through `ra8.session.openWithRegistry`.
 - `emu/e2e_boot.zig`: Live dual-core boot test loading real compiled
-  `zig-out/bin/ra8_ereader_cpu0_m85.elf` (Cortex-M85) and
-  `zig-out/bin/ra8_ereader_cpu1_m33.elf` (Cortex-M33), executing real
+  `zig-out/bin/ra8_dap_ereader_cpu0_m85.elf` (Cortex-M85) and
+  `zig-out/bin/ra8_dap_ereader_cpu1_m33.elf` (Cortex-M33), executing real
   instructions on both cores, verifying `1072x1448` EPD framebuffer, telemetry,
   `faultReport`, and `mcp_main.zig` compatibility with `RA8EMU-1508`
   (`runWithRegistry`) and `RA8EMU-1509` (`serveWithRegistry`).

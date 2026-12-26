@@ -1,4 +1,4 @@
-//! Virtual I2C/UART/GPIO/SDIO/Wi-Fi IC models for `bsikar/ra8-ereader`.
+//! Virtual I2C/UART/GPIO/SDIO/Wi-Fi IC models for `bsikar/ra8-dap-ereader`.
 const std = @import("std");
 
 pub const i2c_bus = @import("i2c_bus.zig");

@@ -1,8 +1,8 @@
-//! Live dual-core E2E boot test for `bsikar/ra8-ereader` on `ra8-emulator`
+//! Live dual-core E2E boot test for `bsikar/ra8-dap-ereader` on `ra8-emulator`
 //! (`ra8p1` + custom `ereader` part via `ra8.session.openWithRegistry`).
 //!
-//! Loads the real compiled `zig-out/bin/ra8_ereader_cpu0_m85.elf` (Cortex-M85)
-//! and `zig-out/bin/ra8_ereader_cpu1_m33.elf` (Cortex-M33) when built via
+//! Loads the real compiled `zig-out/bin/ra8_dap_ereader_cpu0_m85.elf` (Cortex-M85)
+//! and `zig-out/bin/ra8_dap_ereader_cpu1_m33.elf` (Cortex-M33) when built via
 //! `zig build freestanding` (falling back cleanly to deterministic ARMv8-M
 //! Thumb-2 fixtures when run standalone without prebuilt ELFs), boots both
 //! cores live, executes real instructions, verifies `1072x1448` EPD
@@ -19,8 +19,8 @@ const pins = board.pins;
 
 const elf_mod = ra8.board.image.elf;
 
-pub const cpu0_elf_path = "zig-out/bin/ra8_ereader_cpu0_m85.elf";
-pub const cpu1_elf_path = "zig-out/bin/ra8_ereader_cpu1_m33.elf";
+pub const cpu0_elf_path = "zig-out/bin/ra8_dap_ereader_cpu0_m85.elf";
+pub const cpu1_elf_path = "zig-out/bin/ra8_dap_ereader_cpu1_m33.elf";
 
 pub const cpu0_vector_vaddr: u32 = 0x0200_0000;
 pub const cpu0_initial_sp: u32 = 0x2204_0000;
@@ -143,7 +143,7 @@ pub fn ensureCortexMVectorTable(
 }
 
 /// Deterministic ARMv8-M Thumb-2 counter-loop fallback ELF when prebuilt
-/// `zig-out/bin/ra8_ereader_cpu*.elf` artifacts are not present on disk.
+/// `zig-out/bin/ra8_dap_ereader_cpu*.elf` artifacts are not present on disk.
 pub fn buildThumbCounterElf(allocator: std.mem.Allocator, vector_vaddr: u32, initial_sp: u32) !LoadedBootElf {
     const out = try allocator.alloc(u8, 256);
     @memset(out, 0);
@@ -257,7 +257,7 @@ test "e2e boot: live cpu0 Cortex-M85 ELF boots on ra8p1 + ereader, executes inst
     // ra8-emulator builds prior to external CustomPart attachment support (PR #2359).
     sess.history = null;
 
-    // Execute 2000 live Cortex-M85 instructions from ra8_ereader_cpu0_m85.elf!
+    // Execute 2000 live Cortex-M85 instructions from ra8_dap_ereader_cpu0_m85.elf!
     try sess.setRunBudget(.cpu0, 2000);
     const ended0 = try sess.run(.cpu0, .run);
     try std.testing.expectEqual(ra8.session.api.Ended.count, ended0);
@@ -425,37 +425,54 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
         try f.writeStreamingAll(std.testing.io, state.epd.visible);
     }
 
-    // 2. Inject a real TT21100 touch on Launcher's Music (DAP) tile (2x2 card 1: x=550..1044, y=72..292).
-    try std.testing.expect(mounted.injectTouch(.{
-        .id = 0,
-        .action = .down,
-        .x = 797,
-        .y = 182,
-        .pressure = 180,
-    }));
-
-    // Run CPU0 + CPU1 interleaved so CPU0 polls TT21100 over RIIC0, switches Launcher -> DAP,
-    // flushes a new EPD frame over SPI0, and completes live AudioClient <-> AudioDaemon RPC IPC!
-    var touch_released = false;
+    // 2. Drive the entire UI -> DAP -> AudioClient -> fw_rpc -> CPU1 AudioDaemon pipeline
+    // strictly through real TT21100 touch events (zero hardcoded demo auto-mutations in main.zig):
+    //   Step 0: Tap Launcher's Music/DAP tile (x=797, y=182) -> launches DAP & refreshes EPD.
+    //   Step 1: Tap DAP Library Track 0 row (x=300, y=210, viewport-local y=170 in 128..216) -> dispatches play().
+    const TouchStep = struct { x: u16, y: u16 };
+    const touch_steps = [_]TouchStep{
+        .{ .x = 797, .y = 182 }, // Launcher -> Music (DAP)
+        .{ .x = 300, .y = 210 }, // DAP Library -> play Track 0
+    };
+    const TapPhase = enum { ready, down_sent, up_sent };
+    var step_idx: usize = 0;
+    var tap_phase: TapPhase = .ready;
     var ipc_rounds: usize = 0;
-    while (ipc_rounds < 50) : (ipc_rounds += 1) {
+    while (ipc_rounds < 40) : (ipc_rounds += 1) {
+        const peer_ready = (try readU32Le(sess, mirror_base + 0x18)) == 1;
+        if (step_idx < touch_steps.len and (step_idx == 0 or (peer_ready and state.epd.refresh_count >= 2))) {
+            const stp = touch_steps[step_idx];
+            if (tap_phase == .ready) {
+                try std.testing.expect(mounted.injectTouch(.{
+                    .id = 0,
+                    .action = .down,
+                    .x = stp.x,
+                    .y = stp.y,
+                    .pressure = 180,
+                }));
+                tap_phase = .down_sent;
+            }
+        }
+
         try sess.setRunBudget(.cpu0, 2_500_000);
         try std.testing.expectEqual(ra8.session.api.Ended.count, try sess.run(.cpu0, .cont));
 
-        if (!touch_released and !state.touch.report_pending) {
-            _ = mounted.injectTouch(.{ .id = 0, .action = .up, .x = 797, .y = 182, .pressure = 0 });
-            touch_released = true;
+        if (tap_phase == .down_sent and !state.touch.report_pending) {
+            const stp = touch_steps[step_idx];
+            _ = mounted.injectTouch(.{ .id = 0, .action = .up, .x = stp.x, .y = stp.y, .pressure = 0 });
+            tap_phase = .up_sent;
+        } else if (tap_phase == .up_sent and !state.touch.report_pending) {
+            tap_phase = .ready;
+            step_idx += 1;
         }
 
         try sess.setRunBudget(.cpu1, 250_000);
         try std.testing.expectEqual(ra8.session.api.Ended.count, try sess.run(.cpu1, .cont));
 
         const st_play = try readU8At(sess, mirror_base + 0x08);
-        const route = try readU8At(sess, mirror_base + 0x09);
-        const eq_p = try readU8At(sess, mirror_base + 0x0B);
-        const vol = try readI16Le(sess, mirror_base + 0x0C);
         const frames = try readU32Le(sess, mirror_base + 0x14);
-        if (state.epd.refresh_count >= 2 and st_play == 1 and route == 1 and eq_p == 2 and vol == -24 and frames > 0) {
+        const sseq = try readU32Le(sess, mirror_base + 0x04);
+        if (step_idx >= touch_steps.len and state.epd.refresh_count >= 2 and st_play == 1 and frames > 0 and sseq >= 2 and (sseq & 1) == 0) {
             break;
         }
     }
@@ -465,16 +482,13 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
     try std.testing.expect(state.epd.visibleCrc32() != launcher_crc);
 
     // Verify CPU0 heartbeat kept advancing (zero faultSpin()) and CPU1 AudioDaemon executed
-    // live RPC commands (greet, play, volume=-24, eq=vocal, output_route=bal_4_4mm) with zero faults.
+    // user-driven RPC commands (greet + play via DAP Library touch) with zero faults.
     try std.testing.expect((try readU32Le(sess, ipc_base + 0x0C)) > cpu0_hb_boot);
     try std.testing.expect((try readU32Le(sess, ipc_base + 0x2C)) > cpu1_hb_boot);
     try std.testing.expectEqual(@as(u32, 0x5241_3849), try readU32Le(sess, mirror_base + 0x00));
-    const snap_seq = try readU32Le(sess, ipc_base + 0x100);
+    const snap_seq = try readU32Le(sess, mirror_base + 0x04);
     try std.testing.expect(snap_seq >= 2 and (snap_seq & 1) == 0);
     try std.testing.expectEqual(@as(u8, 1), try readU8At(sess, mirror_base + 0x08)); // playing
-    try std.testing.expectEqual(@as(u8, 1), try readU8At(sess, mirror_base + 0x09)); // bal_4_4mm
-    try std.testing.expectEqual(@as(u8, 2), try readU8At(sess, mirror_base + 0x0B)); // vocal EQ
-    try std.testing.expectEqual(@as(i16, -24), try readI16Le(sess, mirror_base + 0x0C)); // -12.0 dB
     try std.testing.expectEqual(@as(u16, 0), try readU16Le(sess, mirror_base + 0x0E)); // active_faults == 0
     try std.testing.expectEqual(@as(u32, 0), try readU32Le(sess, mirror_base + 0x10)); // underrun_count == 0
     try std.testing.expect((try readU32Le(sess, mirror_base + 0x14)) > 0); // frames_rendered > 0
@@ -523,7 +537,7 @@ test "mcp_main compatibility with RA8EMU-1508 runWithRegistry (4-arg) and RA8EMU
         std.testing.allocator,
         std.testing.io,
         &empty_env,
-        &.{"ra8-ereader-mcp"},
+        &.{"ra8-dap-ereader-mcp"},
         &reg,
     );
     try std.testing.expectEqual(@as(u8, 0), code_stdio);
@@ -534,7 +548,7 @@ test "mcp_main compatibility with RA8EMU-1508 runWithRegistry (4-arg) and RA8EMU
         std.testing.allocator,
         std.testing.io,
         &empty_env,
-        &.{ "ra8-ereader-mcp", "--mcp-http" },
+        &.{ "ra8-dap-ereader-mcp", "--mcp-http" },
         &reg,
     );
     try std.testing.expectEqual(@as(u8, 0), code_http);

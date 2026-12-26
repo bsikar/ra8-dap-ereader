@@ -1,6 +1,6 @@
 # Bring-Up & Debug Runbook
 
-Practical bring-up, hardware verification, emulator debugging, and crash-triage guide for the RA8P1 E-Reader and audiophile DAP (`bsikar/ra8-ereader`).
+Practical bring-up, hardware verification, emulator debugging, and crash-triage guide for the RA8P1 E-Reader and audiophile DAP (`bsikar/ra8-dap-ereader`).
 
 ## 1. Dual-Core Cold-Boot Sequence (`src/board/board_init.zig`)
 
@@ -116,7 +116,7 @@ python3 tools/verify_library_manifest.py --root .
 
 ### Live Virtual-Board Fault Injection (`emu/board.zig` `Mounted.control`)
 
-Use `ra8-ereader-mcp` (stdio or Mode-3 `--mcp-http` with Bearer auth and SSE keepalive) alongside `history_frames = 240` time-travel rewind to reproduce hardware faults deterministically:
+Use `ra8-dap-ereader-mcp` (stdio or Mode-3 `--mcp-http` with Bearer auth and SSE keepalive) alongside `history_frames = 240` time-travel rewind to reproduce hardware faults deterministically:
 
 | Knob | Argument | Fault / Scenario Tested |
 | :--- | :--- | :--- |

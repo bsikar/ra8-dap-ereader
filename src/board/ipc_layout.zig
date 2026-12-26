@@ -220,11 +220,22 @@ pub const Pmsav8Region = struct {
     }
 };
 
-/// Canonical PMSAv8 MPU descriptor for CPU0 (Cortex-M85) viewing the 64 KiB IPC SRAM.
-pub const cpu0_ipc_mpu_region: Pmsav8Region = .{
+/// Return true if two enabled PMSAv8 MPU regions overlap in address space.
+/// Armv8-M PMSAv8 forbids overlapping enabled regions (causes MemManage/UNPREDICTABLE).
+pub fn regionsOverlap(a: Pmsav8Region, b: Pmsav8Region) bool {
+    if (!a.enabled or !b.enabled) return false;
+    const a_start: u64 = a.base;
+    const a_end: u64 = a_start + @as(u64, a.size);
+    const b_start: u64 = b.base;
+    const b_end: u64 = b_start + @as(u64, b.size);
+    return a_start < b_end and b_start < a_end;
+}
+
+/// CPU0 PMSAv8 Region 4: Mailbox header + audio mirror (`0x2218_0000..0x2218_00FF`, RW, XN).
+pub const cpu0_ipc_mailbox_mpu_region: Pmsav8Region = .{
     .region_index = 4,
-    .base = region_base,
-    .size = region_size,
+    .base = mailbox_header.base,
+    .size = mailbox_header.size,
     .shareability = .outer_shareable,
     .access = .rw_priv_only,
     .execute_never = true,
@@ -232,25 +243,44 @@ pub const cpu0_ipc_mpu_region: Pmsav8Region = .{
     .enabled = true,
 };
 
-/// Canonical PMSAv8 MPU descriptor for CPU1 (Cortex-M33) viewing the 64 KiB IPC SRAM.
-pub const cpu1_ipc_mpu_region: Pmsav8Region = .{
-    .region_index = 4,
-    .base = region_base,
-    .size = region_size,
-    .shareability = .outer_shareable,
-    .access = .rw_priv_only,
-    .execute_never = true,
-    .mair_attr_index = 1,
-    .enabled = true,
-};
-
-/// Optional strict read-only M85 view of the M33-owned SeqLock audio snapshot subregion.
+/// CPU0 PMSAv8 Region 5: M33-owned SeqLock audio snapshot (`0x2218_0100..0x2218_02FF`, RO, XN).
 pub const cpu0_snapshot_ro_mpu_region: Pmsav8Region = .{
     .region_index = 5,
     .base = seqlock_audio_snapshot.base,
     .size = seqlock_audio_snapshot.size,
     .shareability = .outer_shareable,
     .access = .ro_priv_only,
+    .execute_never = true,
+    .mair_attr_index = 1,
+    .enabled = true,
+};
+
+/// CPU0 PMSAv8 Region 6: RPC rings + PCM staging + reserved tail (`0x2218_0300..0x2218_FFFF`, RW, XN).
+pub const cpu0_ipc_rings_mpu_region: Pmsav8Region = .{
+    .region_index = 6,
+    .base = seqlock_audio_snapshot.base + seqlock_audio_snapshot.size,
+    .size = (region_base + region_size) - (seqlock_audio_snapshot.base + seqlock_audio_snapshot.size),
+    .shareability = .outer_shareable,
+    .access = .rw_priv_only,
+    .execute_never = true,
+    .mair_attr_index = 1,
+    .enabled = true,
+};
+
+/// Strictly non-overlapping 3-region PMSAv8 partition covering the full 64 KiB IPC SRAM on CPU0.
+pub const cpu0_ipc_mpu_regions = [_]Pmsav8Region{
+    cpu0_ipc_mailbox_mpu_region,
+    cpu0_snapshot_ro_mpu_region,
+    cpu0_ipc_rings_mpu_region,
+};
+
+/// Canonical PMSAv8 MPU descriptor for CPU1 (Cortex-M33) viewing the 64 KiB IPC SRAM (RW).
+pub const cpu1_ipc_mpu_region: Pmsav8Region = .{
+    .region_index = 4,
+    .base = region_base,
+    .size = region_size,
+    .shareability = .outer_shareable,
+    .access = .rw_priv_only,
     .execute_never = true,
     .mair_attr_index = 1,
     .enabled = true,
@@ -323,14 +353,21 @@ pub fn validateAll() LayoutError!void {
         return error.StructLayoutMismatch;
     }
 
-    // Verify PMSAv8 MPU descriptors are strictly valid and non-executable.
-    const mpu_regions = [_]Pmsav8Region{
-        cpu0_ipc_mpu_region,
-        cpu1_ipc_mpu_region,
-        cpu0_snapshot_ro_mpu_region,
-    };
-    for (mpu_regions) |m| {
+    // Verify PMSAv8 MPU descriptors are strictly valid, non-executable, non-overlapping,
+    // and partition the full 64 KiB IPC SRAM cleanly on CPU0.
+    var cpu0_total: u64 = 0;
+    for (cpu0_ipc_mpu_regions, 0..) |m, i| {
         if (!m.isValid() or !m.execute_never) return error.InvalidMpuDescriptor;
+        cpu0_total += m.size;
+        for (cpu0_ipc_mpu_regions[i + 1 ..]) |other| {
+            if (m.region_index == other.region_index or regionsOverlap(m, other)) {
+                return error.SubRegionOverlap;
+            }
+        }
+    }
+    if (cpu0_total != region_size) return error.ParentSizeMismatch;
+    if (!cpu1_ipc_mpu_region.isValid() or !cpu1_ipc_mpu_region.execute_never) {
+        return error.InvalidMpuDescriptor;
     }
 }
 
@@ -338,14 +375,24 @@ comptime {
     validateAll() catch |err| @compileError("ipc_layout invariant failed: " ++ @errorName(err));
 }
 
-test "ipc layout comptime and runtime validation passes with exact PMSAv8 encodings" {
+test "ipc layout comptime and runtime validation passes with exact non-overlapping PMSAv8 split" {
     try validateAll();
-    try std.testing.expectEqual(@as(u32, 0x2218_0011), cpu0_ipc_mpu_region.rbar());
-    try std.testing.expectEqual(@as(u32, 0x2218_FFE3), cpu0_ipc_mpu_region.rlar());
-    try std.testing.expectEqual(cpu0_ipc_mpu_region.rbar(), cpu1_ipc_mpu_region.rbar());
-    try std.testing.expectEqual(cpu0_ipc_mpu_region.rlar(), cpu1_ipc_mpu_region.rlar());
+    // CPU0 3-way split: [0x2218_0000..0x2218_00FF] RW, [0x2218_0100..0x2218_02FF] RO, [0x2218_0300..0x2218_FFFF] RW.
+    try std.testing.expectEqual(@as(u32, 0x2218_0011), cpu0_ipc_mailbox_mpu_region.rbar());
+    try std.testing.expectEqual(@as(u32, 0x2218_00E3), cpu0_ipc_mailbox_mpu_region.rlar());
     try std.testing.expectEqual(@as(u32, 0x2218_0115), cpu0_snapshot_ro_mpu_region.rbar());
     try std.testing.expectEqual(@as(u32, 0x2218_02E3), cpu0_snapshot_ro_mpu_region.rlar());
+    try std.testing.expectEqual(@as(u32, 0x2218_0311), cpu0_ipc_rings_mpu_region.rbar());
+    try std.testing.expectEqual(@as(u32, 0x2218_FFE3), cpu0_ipc_rings_mpu_region.rlar());
+    // Pairwise non-overlap across all 3 CPU0 regions.
+    try std.testing.expect(!regionsOverlap(cpu0_ipc_mailbox_mpu_region, cpu0_snapshot_ro_mpu_region));
+    try std.testing.expect(!regionsOverlap(cpu0_ipc_mailbox_mpu_region, cpu0_ipc_rings_mpu_region));
+    try std.testing.expect(!regionsOverlap(cpu0_snapshot_ro_mpu_region, cpu0_ipc_rings_mpu_region));
+    // CPU1 single RW region covers full 64 KiB IPC SRAM.
+    try std.testing.expectEqual(@as(u32, 0x2218_0011), cpu1_ipc_mpu_region.rbar());
+    try std.testing.expectEqual(@as(u32, 0x2218_FFE3), cpu1_ipc_mpu_region.rlar());
+    // Overlap detector catches overlapping enabled descriptors cleanly.
+    try std.testing.expect(regionsOverlap(cpu1_ipc_mpu_region, cpu0_snapshot_ro_mpu_region));
 }
 
 test "ipc negative checks reject unaligned, non-power-of-two, overlapping, and OOB subregions" {

@@ -5,7 +5,7 @@
 //! When a Mode-3 `-Dmcp=true` `ra8_emulator` binary is present on disk
 //! (`/tmp/agy-prod/ra8-mcp-http-bin/bin/ra8_emulator`), spawns it live on an
 //! ephemeral loopback port booting the real MRAM
-//! `zig-out/bin/ra8_ereader_cpu0_m85.elf` and verifies the full HTTP/1.1 + SSE
+//! `zig-out/bin/ra8_dap_ereader_cpu0_m85.elf` and verifies the full HTTP/1.1 + SSE
 //! protocol over real TCP sockets. Always also runs an in-process
 //! `serveWithRegistry` contract check so CI stays green everywhere.
 const std = @import("std");
@@ -15,7 +15,7 @@ const e2e = @import("e2e_boot.zig");
 const mcp_main = @import("mcp_main.zig");
 
 const default_mcp_http_bin = "/tmp/agy-prod/ra8-mcp-http-bin/bin/ra8_emulator";
-const test_token = "ra8-ereader-e2e-token-0123456789abcdef";
+const test_token = "ra8-dap-ereader-e2e-token-0123456789abcdef";
 const max_http_response_bytes: usize = 1024 * 1024;
 
 const HttpResponse = struct {
@@ -164,7 +164,7 @@ test "mcp-http contract: RFC 9728 metadata, Bearer auth, and serveWithRegistry a
     const reg = try mcp_main.buildRegistry();
     try std.testing.expectEqual(
         mcp_main.TransportMode.mcp_http,
-        mcp_main.detectTransportMode(&.{ "ra8-ereader-mcp", "--mcp-http", "--port", "8080" }),
+        mcp_main.detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--mcp-http", "--port", "8080" }),
     );
     const empty_env: std.process.Environ.Map = .init(std.testing.allocator);
     const MockHttpRunner = struct {
@@ -188,7 +188,7 @@ test "mcp-http contract: RFC 9728 metadata, Bearer auth, and serveWithRegistry a
         std.testing.allocator,
         std.testing.io,
         &empty_env,
-        &.{ "ra8-ereader-mcp", "--mcp-http", "--sse-keepalive-ms", "20000" },
+        &.{ "ra8-dap-ereader-mcp", "--mcp-http", "--sse-keepalive-ms", "20000" },
         &reg,
     );
     try std.testing.expectEqual(@as(u8, 0), rc);
@@ -273,7 +273,7 @@ test "e2e mode-3 --mcp-http: live PR #2358 server serves well-known, 401 auth, i
 
     // 2. Authorized POST /mcp initialize -> 200 + Mcp-Session-Id
     const init_body =
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ra8-ereader-e2e\",\"version\":\"0.1.0\"}}}";
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ra8-dap-ereader-e2e\",\"version\":\"0.1.0\"}}}";
     const init_req = try std.fmt.allocPrint(
         gpa,
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}",

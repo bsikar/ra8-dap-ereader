@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Dual-core Flash/MRAM, ITCM, DTCM, SRAM, 64 MiB SDRAM (`IS42S16320F-6BLI`),
-//! and 64 MiB Octal SPI NOR (`IS25LX512M-JHLE`) partition contract for `ra8-ereader`.
+//! and 64 MiB Octal SPI NOR (`IS25LX512M-JHLE`) partition contract for `ra8-dap-ereader`.
 //!
 //! Enforces compile-time non-overlap, alignment, parent-window containment,
 //! A/B slot symmetry, EPD framebuffer capacity, and IPC mailbox agreement.

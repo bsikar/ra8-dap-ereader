@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Brighton Sikarskie
 
-//! Cortex-M85 (cpu0) primary OS and application entrypoint for `ra8-ereader`.
+//! Cortex-M85 (cpu0) primary OS and application entrypoint for `ra8-dap-ereader`.
 //! Wires `board.board_init.initCpu0Board()`, all 12 reusable `ra8-firmware`
 //! libraries (`fw_os`, `fw_os_audio`, `fw_os_security`, `fw_os_sync`,
 //! `fw_os_diagnostics`, `fw_drv_{audio,display,power,camera,sensors,comms,rtc}`),
@@ -14,7 +14,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const board = @import("board/root.zig");
 
-pub const firmware_name = "ra8-ereader";
+pub const firmware_name = "ra8-dap-ereader";
 pub const firmware_version = "0.1.0";
 pub const full_stack_enabled = build_options.has_fw_libs;
 
@@ -370,7 +370,6 @@ const FullSystem = struct {
     audio_client: fw_os_audio.AudioClient = undefined,
     audio_ipc_attached: bool = false,
     audio_ipc_greeted: bool = false,
-    audio_ipc_demo_stage: u8 = 0,
 
     touch_down: bool = false,
     touch_events_seen: u32 = 0,
@@ -381,6 +380,14 @@ const FullSystem = struct {
         initDefaultsInPlace(FullSystem, self);
         // Restore the 4 first-party Launcher app tiles (initDefaultsInPlace zeroes >64B structs).
         self.launcher_app.inner.reg = launcher_mod.registry.AppRegistry.initWithFirstParty();
+        // Seed one built-in reference track so DAP Library touches can initiate real playback.
+        self.dap_app.inner.lib.addTrack(.{
+            .id = 1,
+            .title = "Blue in Green",
+            .artist = "Miles Davis",
+            .album = "Kind of Blue",
+            .duration_ms = 200_000,
+        }) catch {};
         self.runtime = fw_os.Os.init(.{});
         _ = try self.runtime.registerApp(self.launcher_app.asApp());
         _ = try self.runtime.registerApp(self.reader_app.asApp());
@@ -424,7 +431,6 @@ const FullSystem = struct {
         );
         self.audio_ipc_attached = true;
         self.audio_ipc_greeted = false;
-        self.audio_ipc_demo_stage = 0;
         self.runtime.services.audio.backend = AudioBackendGlue.bind(&self.audio_client);
     }
 
@@ -482,7 +488,7 @@ const FullSystem = struct {
         return false;
     }
 
-    /// Service `AudioClient` RPC handshake, commands, and lock-free `SharedSnapshot` polling.
+    /// Service `AudioClient` RPC handshake, user-driven DAP commands, and lock-free `SharedSnapshot` polling.
     pub fn serviceAudioIpc(self: *FullSystem, cpu1_ready: bool) void {
         if (!self.audio_ipc_attached or !cpu1_ready) return;
 
@@ -495,24 +501,10 @@ const FullSystem = struct {
         var st: fw_os_audio.AudioStatus = undefined;
         _ = self.audio_client.pollStatus(&st);
 
-        // Once the RPC handshake completes and Music/DAP is launched, dispatch
-        // real audio RPC commands over 0x2218_0000 in break-before-make safe order:
-        // Stage 0: volume (-12 dB), 10-band vocal EQ, and 4.4mm balanced route switch.
-        // Stage 1: once the relay transition settles onto bal_4_4mm, start playback.
-        if (self.audio_client.isReady()) {
-            const active_id = if (self.runtime.apps.activeApp()) |a| a.id else "";
-            if (self.audio_ipc_demo_stage == 0 and std.mem.eql(u8, active_id, "dap")) {
-                _ = self.audio_client.setVolumeHalfDb(-24) catch {};
-                _ = self.audio_client.setEq(true, .vocal, .{ 0, 0, 2, 4, 4, 2, 0, 0, 0, 0 }) catch {};
-                _ = self.audio_client.setOutputRoute(.bal_4_4mm) catch {};
-                self.audio_ipc_demo_stage = 1;
-            } else if (self.audio_ipc_demo_stage == 1 and
-                st.route == .bal_4_4mm and
-                !self.audio_client.telemetry().transition_active)
-            {
-                _ = self.audio_client.play() catch {};
-                self.audio_ipc_demo_stage = 2;
-            }
+        if (self.audio_client.isReady() and self.dap_app.inner.last_command.kind != .none) {
+            const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
+            Bridge.flushCommand(&self.dap_app.inner, &self.audio_client) catch return;
+            self.dap_app.inner.last_command.kind = .none;
         }
     }
 
@@ -531,8 +523,102 @@ const FullSystem = struct {
 };
 
 var cpu0_system_storage: System = undefined;
+/// Non-zero `.data` sentinel verified after `board.startup.initDataAndBss` at reset.
+var cpu0_data_init_sentinel: u32 = 0x5241_3830;
+
+const FreestandingClock = struct {
+    now_ms: u64 = 1,
+
+    fn start(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus) void {
+        _ = board.hal_mmio.timers.startAgtPeriodic(mmio, 0, 32_767, 0x40, 0x00);
+        if (self.now_ms == 0) self.now_ms = 1;
+    }
+
+    fn advance(self: *FreestandingClock, dt_ms: u32) void {
+        self.now_ms +|= dt_ms;
+    }
+
+    fn nowMs(ptr: *anyopaque) u64 {
+        const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
+        return self.now_ms;
+    }
+
+    fn delayMs(ptr: *anyopaque, ms: u32) void {
+        const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
+        var i: u32 = 0;
+        while (i < ms) : (i += 1) {
+            self.now_ms +|= 1;
+        }
+    }
+};
+
+var cpu0_clock: FreestandingClock = .{};
+
+fn initCpu0RuntimeMemory() void {
+    if (builtin.os.tag != .freestanding) return;
+    const syms = struct {
+        extern var g_ra8_cpu0_data_start: u8;
+        extern var g_ra8_cpu0_data_end: u8;
+        extern const g_ra8_cpu0_data_load: u8;
+        extern var g_ra8_cpu0_bss_start: u8;
+        extern var g_ra8_cpu0_bss_end: u8;
+    };
+    const data_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_data_start);
+    const data_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_data_end);
+    const data_load: [*]const u8 = @ptrCast(&syms.g_ra8_cpu0_data_load);
+    const bss_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_bss_start);
+    const bss_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_bss_end);
+    const data_len = @intFromPtr(data_end) - @intFromPtr(data_start);
+    const bss_len = @intFromPtr(bss_end) - @intFromPtr(bss_start);
+    board.startup.initDataAndBss(
+        data_start[0..data_len],
+        data_load[0..data_len],
+        bss_start[0..bss_len],
+    ) catch faultSpin();
+}
+
+fn currentSp() u32 {
+    if (builtin.cpu.arch == .thumb) {
+        return asm ("mov %[out], sp"
+            : [out] "=r" (-> u32),
+        );
+    }
+    return 0;
+}
+
+fn trapCpu0Fault(kind: board.startup.FaultKind) noreturn {
+    const mmio = board.hal_mmio.HardwareMmio.bus();
+    const boot_count: u32 = if (cpu0_system_storage.board_handles) |h| h.boot_control.total_boots else 0;
+    const pc: u32 = @truncate(@intFromPtr(&trapCpu0Fault));
+    const lr: u32 = @truncate(@returnAddress());
+    _ = board.startup.faultTrap(mmio, .cpu0_m85, kind, boot_count, pc, lr, currentSp());
+    faultSpin();
+}
+
+fn cpu0NmiHandler() callconv(.c) noreturn {
+    trapCpu0Fault(.nmi);
+}
+fn cpu0HardFaultHandler() callconv(.c) noreturn {
+    trapCpu0Fault(.hard_fault);
+}
+fn cpu0MemManageHandler() callconv(.c) noreturn {
+    trapCpu0Fault(.mem_manage);
+}
+fn cpu0BusFaultHandler() callconv(.c) noreturn {
+    trapCpu0Fault(.bus_fault);
+}
+fn cpu0UsageFaultHandler() callconv(.c) noreturn {
+    trapCpu0Fault(.usage_fault);
+}
+fn cpu0SecureFaultHandler() callconv(.c) noreturn {
+    trapCpu0Fault(.secure_fault);
+}
 
 pub fn bootCpu0() callconv(.c) noreturn {
+    initCpu0RuntimeMemory();
+    if (cpu0_data_init_sentinel != 0x5241_3830) {
+        trapCpu0Fault(.hard_fault);
+    }
     if (full_stack_enabled) {
         // Enable Armv8-M FPU (CP10/CP11) before any VFP/f64 init runs.
         const cpacr_mmio = board.hal_mmio.HardwareMmio.bus();
@@ -541,6 +627,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
             cpacr_mmio.read32(board.startup.scb_cpacr_addr) | board.startup.cpacr_fpu_full_access,
         );
         cpacr_mmio.barrier();
+        cpu0_clock.start(cpacr_mmio);
         cpu0_system_storage.init() catch faultSpin();
 
         // Ensure shared-SRAM RPC rings are initialized before releasing CPU1.
@@ -556,6 +643,10 @@ pub fn bootCpu0() callconv(.c) noreturn {
             .ospi_require_jedec = false,
             .sdram_poll_limit = 64,
             .cpu1_release_poll_limit = 64,
+            .probes = board.board_init.hardwareProbes(),
+            .clock_ctx = @ptrCast(&cpu0_clock),
+            .clock_now_ms = FreestandingClock.nowMs,
+            .clock_delay_ms = FreestandingClock.delayMs,
         }) catch faultSpin();
         if (cpu0_system_storage.board_handles) |h| {
             if (!h.isReady()) faultSpin();
@@ -573,14 +664,13 @@ pub fn bootCpu0() callconv(.c) noreturn {
         const cpu1_ready_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
         const cpu0_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu0_heartbeat_ms");
 
-        var uptime_ms: u32 = 0;
         while (true) {
             _ = cpu0_system_storage.pollTouchHardware();
             const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
             cpu0_system_storage.serviceAudioIpc(cpu1_ready);
             _ = cpu0_system_storage.tick(16);
-            uptime_ms +%= 16;
-            mmio.write32(cpu0_hb_addr, uptime_ms);
+            cpu0_clock.advance(16);
+            mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
         }
     }
     while (true) {}
@@ -595,12 +685,12 @@ const cpu0_initial_sp: usize = board.linker_contract.dtcm_stack_hot.base + board
 const cpu0_vector_table = [16]*const anyopaque{
     @ptrFromInt(cpu0_initial_sp),
     @ptrCast(&bootCpu0),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
+    @ptrCast(&cpu0NmiHandler),
+    @ptrCast(&cpu0HardFaultHandler),
+    @ptrCast(&cpu0MemManageHandler),
+    @ptrCast(&cpu0BusFaultHandler),
+    @ptrCast(&cpu0UsageFaultHandler),
+    @ptrCast(&cpu0SecureFaultHandler),
     @ptrCast(&faultSpin),
     @ptrCast(&faultSpin),
     @ptrCast(&faultSpin),
@@ -621,7 +711,7 @@ comptime {
 pub fn main() void {}
 
 test "firmware identity and board BSP invariants" {
-    try std.testing.expectEqualStrings("ra8-ereader", firmware_name);
+    try std.testing.expectEqualStrings("ra8-dap-ereader", firmware_name);
     try std.testing.expectEqualStrings("0.1.0", firmware_version);
     try std.testing.expectEqual(@as(usize, 199), board.pinmux.entries.len);
     try std.testing.expectEqual(@as(usize, 90), board.dedicated.balls.len);

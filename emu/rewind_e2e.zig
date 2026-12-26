@@ -1,8 +1,8 @@
-//! Live `history_frames = 240` rewind & restore E2E test for `bsikar/ra8-ereader`
+//! Live `history_frames = 240` rewind & restore E2E test for `bsikar/ra8-dap-ereader`
 //! against `bsikar/ra8-emulator` PR `#2359` (`feat/custom-part-sdk-v2`), plus
 //! `verify.zon` contract alignment checks.
 //!
-//! Boots the real compiled MRAM `ra8_ereader_cpu0_m85.elf` with full default
+//! Boots the real compiled MRAM `ra8_dap_ereader_cpu0_m85.elf` with full default
 //! rewind history (`history_frames = 240`, zero history workaround), steps and
 //! runs real Cortex-M85 instructions, rewinds via `History.restore(...)`, and
 //! verifies that PC rewinds cleanly while all 12 custom RIIC ICs + SCI5 UART +

@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! End-to-end cross-library integration tests for `bsikar/ra8-ereader` wiring:
+//! End-to-end cross-library integration tests for `bsikar/ra8-dap-ereader` wiring:
 //! - `fw_drv_comms.{http_client,tls_pin,wifi_policy,fat32,fat32_atomic}`
 //! - `fw_os_sync.{opds_catalog,kosync_codec,sync_journal,sync_scheduler,backup_bundle}`
 //! - `fw_os_security.{tls_pinning,sealed_backup}`

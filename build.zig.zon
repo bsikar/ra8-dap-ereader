@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Brighton Sikarskie
 .{
-    .name = .ra8_ereader,
+    .name = .ra8_dap_ereader,
     .version = "0.1.0",
-    .fingerprint = 0x4e70fdedeb02cab0,
+    .fingerprint = 0x7db01e2cabb8b85a,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .ra8_firmware = .{
@@ -19,16 +19,6 @@
         .fw_rpc = .{
             .url = "https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.1.tar.gz",
             .hash = "fw_rpc-0.1.1-FrPYnQHOAwDyvDyQLxeru8JaArmWVj7fZ4jUsfML8DmT",
-            .lazy = true,
-        },
-        .ra8_target_model = .{
-            .url = "https://github.com/bsikar/ra8-target-model/archive/refs/tags/v0.1.1.tar.gz",
-            .hash = "ra8_target_model-0.1.1-Pd-ljWMkAQB3WgHm2xANpaF7g1Sav7v14LuJUKaCknQD",
-            .lazy = true,
-        },
-        .zig_mcp = .{
-            .url = "https://github.com/bsikar/zig-mcp/archive/refs/tags/v0.1.1.tar.gz",
-            .hash = "zig_mcp-0.1.1-2onSfCRGAwCun_xD53R1cmqxHE58XO_NFuYSnt5JeObF",
             .lazy = true,
         },
     },

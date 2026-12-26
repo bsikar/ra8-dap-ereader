@@ -1,13 +1,15 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap touch hit-testing, `fw_drv_power` P3 power-budget/J201
-//! runtime telemetry view, and `fw_drv_display` P4 VCOM/ghosting/wear
-//! diagnostics view for the first-party System Settings app.
+//! Pure-Zig zero-heap touch hit-testing driven strictly by `layout.Layout`,
+//! plus `fw_drv_power` P3 power-budget/J201 runtime telemetry view and
+//! `fw_drv_display` P4 VCOM/ghosting/wear diagnostics view.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const settings_app = @import("app.zig");
 const device = @import("device.zig");
+const layout = @import("layout.zig");
 
 pub const TouchKind = enum(u8) { tap, drag };
 
@@ -47,57 +49,65 @@ const menu_sections = [_]settings_app.Section{
     .factory_reset,
 };
 
-/// Pixel-accurate touch hit-tester matching `src/apps/settings/render.zig`.
+const waveform_prefs = [_]device.RefreshPreference{
+    .quality_gc16,
+    .balanced_gc4,
+    .fast_du,
+    .ultra_a2,
+};
+
+/// Single-source-of-truth touch hit-tester sharing `layout.Layout` with `render.zig`.
 pub const TouchController = struct {
     pub fn handleTouch(app: *settings_app.SettingsApp, vw: u16, input: TouchInput) HitResult {
-        if (vw == 0) return .none;
-        if (app.section != .root_menu and input.kind == .tap and input.y < 68 and input.x >= 16 and input.x <= 152) {
+        return handleTouchInViewport(app, vw, 1408, input);
+    }
+
+    pub fn handleTouchInViewport(app: *settings_app.SettingsApp, vw: u16, vh: u16, input: TouchInput) HitResult {
+        if (vw == 0 or vh == 0) return .none;
+        const lo = layout.Layout.compute(vw, vh);
+        if (app.section != .root_menu and input.kind == .tap and lo.header_back.contains(input.x, input.y)) {
             app.handleAction(.back);
             return .header_back;
         }
         return switch (app.section) {
-            .root_menu => handleRootMenu(app, vw, input),
-            .wifi => handleWifi(app, vw, input),
-            .bluetooth => handleBluetooth(app, vw, input),
-            .display => handleDisplay(app, vw, input),
-            .power => handlePower(app, vw, input),
-            .ota => handleOta(app, input),
-            .factory_reset => handleFactoryReset(app, vw, input),
+            .root_menu => handleRootMenu(app, &lo, input),
+            .wifi => handleWifi(app, &lo, input),
+            .bluetooth => handleBluetooth(app, &lo, input),
+            .display => handleDisplay(app, &lo, input),
+            .power => handlePower(app, &lo, input),
+            .ota => handleOta(app, &lo, input),
+            .factory_reset => handleFactoryReset(app, &lo, input),
             else => .none,
         };
     }
 
-    fn hitToggle(x: u16, y: u16, vw: u16, toggle_y: u16) bool {
-        const tx: u16 = vw -| 136;
-        return x >= tx and x <= tx +| 96 and y >= toggle_y and y <= toggle_y +| 44;
+    fn sliderPct(hit_rect: ui_gfx.Rect, track_rect: ui_gfx.Rect, x: u16, y: u16) ?u8 {
+        if (track_rect.w == 0 or !hit_rect.contains(x, y)) return null;
+        const rel: u32 = x -| track_rect.x;
+        return @intCast(@min((rel * 100) / track_rect.w, 100));
     }
 
-    fn hitSliderPct(x: u16, y: u16, vw: u16, slider_y: u16) ?u8 {
-        const sw: u16 = vw -| 64;
-        if (sw == 0 or y +| 12 < slider_y or y > slider_y +| 40 or x < 32 or x > 32 +| sw) return null;
-        return @intCast(@min((@as(u32, x - 32) * 100) / sw, 100));
-    }
-
-    fn handleRootMenu(app: *settings_app.SettingsApp, vw: u16, input: TouchInput) HitResult {
-        if (input.kind != .tap or input.x < 24 or input.x > vw -| 24 or input.y < 84) return .none;
-        const row = (input.y - 84) / 96;
-        if (row < menu_sections.len) {
-            app.menu_index = row;
-            app.handleAction(.{ .open_section = menu_sections[row] });
-            return .menu_row;
+    fn handleRootMenu(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
+        if (input.kind != .tap) return .none;
+        for (lo.menu_rows, 0..) |row_r, row| {
+            if (row_r.contains(input.x, input.y)) {
+                app.menu_index = row;
+                app.handleAction(.{ .open_section = menu_sections[row] });
+                return .menu_row;
+            }
         }
         return .none;
     }
 
-    fn handleWifi(app: *settings_app.SettingsApp, vw: u16, input: TouchInput) HitResult {
+    fn handleWifi(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
         if (input.kind != .tap) return .none;
-        if (hitToggle(input.x, input.y, vw, 88)) {
+        if (lo.wifi_toggle.contains(input.x, input.y)) {
             app.handleAction(.wifi_toggle);
             return .wifi_toggle;
         }
-        if (input.y >= 248 and input.x >= 32 and input.x <= vw -| 32) {
-            const idx = (input.y - 248) / 80;
-            if (idx < app.wifi.ap_count) {
+        var idx: usize = 0;
+        while (idx < app.wifi.ap_count) : (idx += 1) {
+            if (lo.wifiApRow(idx).contains(input.x, input.y)) {
                 app.handleAction(.{ .wifi_select = idx });
                 return .wifi_ap_row;
             }
@@ -105,15 +115,15 @@ pub const TouchController = struct {
         return .none;
     }
 
-    fn handleBluetooth(app: *settings_app.SettingsApp, vw: u16, input: TouchInput) HitResult {
+    fn handleBluetooth(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
         if (input.kind != .tap) return .none;
-        if (hitToggle(input.x, input.y, vw, 88)) {
+        if (lo.bt_toggle.contains(input.x, input.y)) {
             app.handleAction(.bt_toggle);
             return .bt_toggle;
         }
-        if (input.y >= 172 and input.x >= 32 and input.x <= vw -| 32) {
-            const idx = (input.y - 172) / 84;
-            if (idx < app.bt.device_count) {
+        var idx: usize = 0;
+        while (idx < app.bt.device_count) : (idx += 1) {
+            if (lo.btDeviceRow(idx).contains(input.x, input.y)) {
                 app.handleAction(.{ .bt_select = idx });
                 app.handleAction(.bt_pair_selected);
                 return .bt_device_row;
@@ -122,45 +132,44 @@ pub const TouchController = struct {
         return .none;
     }
 
-    fn handleDisplay(app: *settings_app.SettingsApp, vw: u16, input: TouchInput) HitResult {
-        if (hitSliderPct(input.x, input.y, vw, 136)) |pct| {
+    fn handleDisplay(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
+        if (sliderPct(lo.disp_warm_hit, lo.disp_warm_slider, input.x, input.y)) |pct| {
             app.handleAction(.{ .display_set_warm = pct });
             return .display_warm_slider;
         }
-        if (hitSliderPct(input.x, input.y, vw, 236)) |pct| {
+        if (sliderPct(lo.disp_cool_hit, lo.disp_cool_slider, input.x, input.y)) |pct| {
             app.handleAction(.{ .display_set_cool = pct });
             return .display_cool_slider;
         }
-        if (input.kind == .tap and vw > 420 and input.x >= vw - 392 and input.x <= vw - 32 and input.y >= 292 and input.y <= 340) {
+        if (input.kind == .tap and lo.disp_refresh_pill.contains(input.x, input.y)) {
             app.handleAction(.display_cycle_refresh);
             return .display_refresh_pill;
         }
-        if (input.kind == .tap and hitToggle(input.x, input.y, vw, 364)) {
+        if (input.kind == .tap and lo.disp_dark_toggle.contains(input.x, input.y)) {
             app.handleAction(.display_toggle_dark_mode);
             return .display_dark_toggle;
         }
-        if (input.kind == .tap and vw >= 360 and input.x >= 32 and input.x < vw -| 32 and input.y >= 456 and input.y <= 676) {
-            const prefs = [_]device.RefreshPreference{ .quality_gc16, .balanced_gc4, .fast_du, .ultra_a2 };
-            const inner_w: u32 = vw -| 64;
-            if (inner_w > 0) {
-                const slot: usize = @min((@as(u32, input.x - 32) * prefs.len) / inner_w, prefs.len - 1);
-                app.handleAction(.{ .display_set_refresh = prefs[slot] });
-                return .display_refresh_swatch;
+        if (input.kind == .tap) {
+            for (lo.disp_swatches, 0..) |sw, idx| {
+                if (sw.contains(input.x, input.y)) {
+                    app.handleAction(.{ .display_set_refresh = waveform_prefs[idx] });
+                    return .display_refresh_swatch;
+                }
             }
         }
         return .none;
     }
 
-    fn handlePower(app: *settings_app.SettingsApp, vw: u16, input: TouchInput) HitResult {
-        if (input.kind == .tap and hitToggle(input.x, input.y, vw, 304)) {
+    fn handlePower(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
+        if (input.kind == .tap and lo.power_limit_toggle.contains(input.x, input.y)) {
             app.handleAction(.power_toggle_charge_limit_80);
             return .power_limit_80_toggle;
         }
         return .none;
     }
 
-    fn handleOta(app: *settings_app.SettingsApp, input: TouchInput) HitResult {
-        if (input.kind == .tap and input.x >= 32 and input.x <= 352 and input.y >= 224 and input.y <= 292) {
+    fn handleOta(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
+        if (input.kind == .tap and lo.ota_action_btn.contains(input.x, input.y)) {
             if (app.ota.state == .update_available) {
                 app.handleAction(.ota_apply);
             } else if (app.ota.state == .ready_to_reboot) {
@@ -173,8 +182,8 @@ pub const TouchController = struct {
         return .none;
     }
 
-    fn handleFactoryReset(app: *settings_app.SettingsApp, vw: u16, input: TouchInput) HitResult {
-        if (input.kind == .tap and hitToggle(input.x, input.y, vw, 140)) {
+    fn handleFactoryReset(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
+        if (input.kind == .tap and lo.reset_keep_sd_toggle.contains(input.x, input.y)) {
             app.handleAction(.factory_reset_toggle_keep_sd);
             return .factory_reset_keep_sd_toggle;
         }
@@ -287,4 +296,22 @@ test "settings interaction hits menu rows, toggles, display sliders, ota button,
     s.handleAction(.{ .open_section = .power });
     try std.testing.expectEqual(HitResult.power_limit_80_toggle, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 960, .y = 320 }));
     try std.testing.expect(s.power.charge_limit_80_pct);
+
+    // Compact 480x800 viewport touch hit via single-source Layout.
+    s.handleAction(.back);
+    const compact_lo = layout.Layout.compute(480, 800);
+    const disp_row = compact_lo.menu_rows[2];
+    try std.testing.expectEqual(HitResult.menu_row, TouchController.handleTouchInViewport(&s, 480, 800, .{
+        .kind = .tap,
+        .x = disp_row.x + 20,
+        .y = disp_row.y + 10,
+    }));
+    try std.testing.expectEqual(settings_app.Section.display, s.section);
+    const sw1 = compact_lo.disp_swatches[1];
+    try std.testing.expectEqual(HitResult.display_refresh_swatch, TouchController.handleTouchInViewport(&s, 480, 800, .{
+        .kind = .tap,
+        .x = sw1.x + 12,
+        .y = sw1.y + 12,
+    }));
+    try std.testing.expectEqual(device.RefreshPreference.balanced_gc4, s.display.refresh_pref);
 }

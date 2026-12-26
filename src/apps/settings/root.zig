@@ -8,11 +8,14 @@ pub const device = @import("device.zig");
 pub const system = @import("system.zig");
 pub const app = @import("app.zig");
 pub const os_adapter = @import("os_adapter.zig");
+pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
 pub const interaction = @import("interaction.zig");
 
 pub const Adapter = os_adapter.Adapter;
+pub const Layout = layout.Layout;
 pub const Renderer = render.Renderer;
+pub const draw = render.draw;
 pub const TouchController = interaction.TouchController;
 pub const PowerBudgetView = interaction.PowerBudgetView;
 pub const PowerBudgetBridge = interaction.PowerBudgetBridge;

@@ -7,10 +7,12 @@
 pub const sensor = @import("sensor.zig");
 pub const gallery = @import("gallery.zig");
 pub const app = @import("app.zig");
+pub const layout = @import("layout.zig");
 pub const os_adapter = @import("os_adapter.zig");
 pub const render = @import("render.zig");
 pub const interaction = @import("interaction.zig");
 
+pub const Layout = layout.Layout;
 pub const Adapter = os_adapter.Adapter;
 pub const Renderer = render.Renderer;
 pub const TouchController = interaction.TouchController;

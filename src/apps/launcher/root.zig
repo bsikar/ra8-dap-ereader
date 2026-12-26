@@ -8,12 +8,14 @@ pub const recent = @import("recent.zig");
 pub const quick_shade = @import("quick_shade.zig");
 pub const app = @import("app.zig");
 pub const os_adapter = @import("os_adapter.zig");
+pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
 pub const ui_wiring = @import("ui_wiring.zig");
 pub const interaction = @import("interaction.zig");
 
 pub const Adapter = os_adapter.Adapter;
-pub const Renderer = render.Renderer;
+pub const Layout = layout.Layout;
+pub const draw = render.draw;
 pub const PersistenceBridge = ui_wiring.PersistenceBridge;
 pub const UiShell = ui_wiring.UiShell;
 pub const TouchController = interaction.TouchController;

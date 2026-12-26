@@ -7,6 +7,7 @@
 //! app grid, recent activity strip, and pull-down quick-toggles shade.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const launcher_app = @import("app.zig");
 const launcher_interaction = @import("interaction.zig");
 const launcher_registry = @import("registry.zig");
@@ -115,7 +116,13 @@ pub fn Adapter(comptime Os: type) type {
             _ = ctx;
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
-            _ = launcher_render.Renderer(Os).draw(&self.inner, canvas);
+            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+            const rctx = ui_gfx.RenderCtx{
+                .surf = &surf,
+                .theme = &ui_gfx.Theme.epaper_light,
+            };
+            _ = launcher_render.draw(&self.inner, rctx);
+            surf.commitToFwOsCanvas(canvas);
             if (self.inner.shade.consumeManualRefresh()) {
                 return .gc16;
             }

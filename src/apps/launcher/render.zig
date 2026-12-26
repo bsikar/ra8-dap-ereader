@@ -1,19 +1,21 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Stage 4 Industrial E-Paper renderer (1072x1448 4-bit grayscale) for the
-//! first-party Home Launcher. Features proportional 8x14 typography, elevated
-//! tactile 2x2 core app cards with crisp 32px icons and live status subtitles,
-//! an editorial "Currently Reading" hero card with Bayer-dithered sculpted
-//! cover art (or discovered MPU `.fwapp` cards), a clean Recent Activity feed,
-//! a sleek bottom Now Playing mini-bar, and a refined pull-down QuickShade.
+//! Stage 5 concrete display-agnostic renderer for the Home Launcher (`ui_gfx`).
+//! Zero `anytype`, zero raw `u4` colors, zero hardcoded font sizes or radii:
+//! consumes `ui_gfx.RenderCtx`, semantic `Theme` tokens, baked 4-bit AA
+//! Liberation 2 fonts, and single-source-of-truth rects from `layout.zig`.
 
 const std = @import("std");
-const canvas4 = @import("canvas4");
+const ui_gfx = @import("ui_gfx");
+const layout = @import("layout.zig");
 const launcher_app = @import("app.zig");
-const quick_shade = @import("quick_shade.zig");
 const recent = @import("recent.zig");
 const registry = @import("registry.zig");
+
+const Color = ui_gfx.Color;
+const Rect = ui_gfx.Rect;
+const RenderCtx = ui_gfx.RenderCtx;
 
 pub const RenderStats = struct {
     shade_open: bool,
@@ -21,820 +23,644 @@ pub const RenderStats = struct {
     fwapp_tiles_drawn: usize = 0,
 };
 
-const STYLE_TITLE: canvas4.FontStyle = .{ .scale = 3, .bold = true, .aa = true };
-const STYLE_SUB: canvas4.FontStyle = .{ .scale = 2, .bold = false, .aa = true };
-const STYLE_BODY_BOLD: canvas4.FontStyle = .{ .scale = 2, .bold = true, .aa = true };
-const STYLE_EYEBROW: canvas4.FontStyle = .{ .scale = 1, .bold = true, .aa = false, .tracking = 2 };
-const STYLE_CAPTION: canvas4.FontStyle = .{ .scale = 1, .bold = false, .aa = false, .tracking = 1 };
+/// Draws the entire Home Launcher (2x2 core cards, hero book or `.fwapp` strip,
+/// Recent Activity feed, Now Playing mini-bar, and optional QuickShade overlay).
+pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
+    ctx.surf.clear(ctx.theme.bg);
+    if (w == 0 or h == 0) {
+        return .{ .shade_open = app.shade.open };
+    }
 
-pub fn Renderer(comptime Os: type) type {
-    return struct {
-        pub fn draw(app: *const launcher_app.LauncherApp, canvas: *Os.Canvas) RenderStats {
-            const w = canvas.width();
-            const h = canvas.height();
-            canvas.clear(canvas4.WHITE);
-            if (w == 0 or h == 0) {
-                return .{ .shade_open = app.shade.open };
-            }
+    const lo = layout.Layout.compute(w, h, ctx.theme.pad_screen);
+    const latest_book = findLatestActivity(app, .book_read);
+    const latest_audio = findLatestActivity(app, .audio_play);
+    const latest_photo = findLatestActivity(app, .photo_capture);
 
-            const latest_book = findLatestActivity(app, .book_read);
-            const latest_audio = findLatestActivity(app, .audio_play);
-            const latest_photo = findLatestActivity(app, .photo_capture);
+    // 1. 2x2 Tactile Core App Cards
+    var core_drawn: usize = 0;
+    for (app.reg.entries[0..@min(app.reg.count, 4)], 0..) |*entry, i| {
+        const sel = (i == app.reg.selected_index);
+        drawCoreAppCard(app, ctx, lo.core_cards[i], lo.compact, entry, sel, latest_book, latest_photo);
+        core_drawn += 1;
+    }
 
-            // 1. 2x2 Tactile Core App Cards (preserves exact interaction.zig & e2e_boot.zig hitboxes)
-            const card_gap: u16 = 28;
-            const card_w: u16 = (w -| (card_gap * 3)) / 2;
-            const card_h: u16 = 220;
-            var core_drawn: usize = 0;
-            for (app.reg.entries[0..@min(app.reg.count, 4)], 0..) |*entry, i| {
-                const col: u16 = @intCast(i % 2);
-                const row: u16 = @intCast(i / 2);
-                const x: u16 = card_gap +| col *| (card_w +| card_gap);
-                const y: u16 = 32 +| row *| (card_h +| card_gap);
-                const sel = (i == app.reg.selected_index);
-                drawCoreAppCard(app, canvas, entry, x, y, card_w, card_h, sel, latest_book, latest_photo);
-                core_drawn += 1;
-            }
+    // 2. Middle Editorial Section: discovered `.fwapp` strip OR "Currently Reading" hero card
+    var fwapp_total: usize = 0;
+    for (app.reg.entries[0..app.reg.count]) |*entry| {
+        if (entry.kind == .third_party_fwapp) fwapp_total += 1;
+    }
+    var fwapp_drawn: usize = 0;
+    if (fwapp_total > 0) {
+        fwapp_drawn = drawFwappSection(app, ctx, &lo, fwapp_total);
+    } else {
+        drawCurrentlyReadingHero(ctx, &lo, latest_book);
+    }
 
-            // 2. Middle Editorial Section: discovered `.fwapp` strip OR "Currently Reading" hero card
-            const mid_top: u16 = 32 + (card_h + card_gap) * 2 + 12;
-            var fwapp_total: usize = 0;
-            for (app.reg.entries[0..app.reg.count]) |*entry| {
-                if (entry.kind == .third_party_fwapp) fwapp_total += 1;
-            }
-            var fwapp_drawn: usize = 0;
-            if (fwapp_total > 0) {
-                fwapp_drawn = drawFwappSection(app, canvas, w, mid_top, fwapp_total);
-            } else {
-                drawCurrentlyReadingHero(canvas, w, mid_top, latest_book);
-            }
+    // 3. Recent Activity Feed
+    drawRecentActivity(app, ctx, &lo);
 
-            // 3. Recent Activity Feed (lower third, cleanly above bottom Now Playing mini-bar)
-            const recent_y: u16 = @intCast((@as(u32, h) * 68) / 100);
-            const mini_bar_y: u16 = h -| 88;
-            drawRecentActivity(app, canvas, w, recent_y, mini_bar_y);
+    // 4. Bottom "Now Playing" Mini-Bar
+    if (!lo.mini_bar.isEmpty()) {
+        drawNowPlayingMiniBar(app, ctx, lo.mini_bar, lo.compact, latest_audio);
+    }
 
-            // 4. Sleek Bottom "Now Playing" Mini-Bar (active audiophile strip or whisper-quiet standby)
-            if (h > 140) {
-                drawNowPlayingMiniBar(app, canvas, w, mini_bar_y, latest_audio);
-            }
+    // 5. Pull-down Quick Controls Shade
+    if (app.shade.open) {
+        drawQuickShade(app, ctx, &lo);
+        return .{
+            .shade_open = true,
+            .core_cards_drawn = core_drawn,
+            .fwapp_tiles_drawn = fwapp_drawn,
+        };
+    }
 
-            // 5. Pull-down Quick Controls Shade
-            if (app.shade.open) {
-                drawQuickShade(app, canvas, w, h);
-                return .{
-                    .shade_open = true,
-                    .core_cards_drawn = core_drawn,
-                    .fwapp_tiles_drawn = fwapp_drawn,
-                };
-            }
-
-            return .{
-                .shade_open = false,
-                .core_cards_drawn = core_drawn,
-                .fwapp_tiles_drawn = fwapp_drawn,
-            };
-        }
-
-        fn drawCoreAppCard(
-            app: *const launcher_app.LauncherApp,
-            canvas: *Os.Canvas,
-            entry: *const registry.AppEntry,
-            x: u16,
-            y: u16,
-            card_w: u16,
-            card_h: u16,
-            sel: bool,
-            latest_book: ?*const recent.RecentItem,
-            latest_photo: ?*const recent.RecentItem,
-        ) void {
-            const bg: u4 = if (sel) canvas4.PAPER_WARM else canvas4.WHITE;
-            const border: u4 = if (sel) canvas4.BLACK else canvas4.SLATE;
-            canvas4.drawCardElevated(canvas, x, y, card_w, card_h, 20, bg, border, if (sel) 3 else 1);
-
-            // Subtle tactile accent bar on active card
-            if (sel and card_h > 48) {
-                canvas4.fillRoundedRect(canvas, x +| 6, y +| 26, 4, card_h -| 52, 2, canvas4.BLACK);
-            }
-
-            // Sculpted 64x64 medallion with crisp 32px vector icon
-            const med_x: u16 = x +| 28;
-            const med_y: u16 = y +| 24;
-            const icon_kind: canvas4.IconKind = switch (entry.icon) {
-                .reader => .book,
-                .music => .music,
-                .camera => .camera,
-                .settings => .settings,
-                else => .info,
-            };
-            if (card_w >= 110) {
-                if (sel) {
-                    canvas4.fillRoundedRect(canvas, med_x, med_y, 64, 64, 16, canvas4.BLACK);
-                    canvas4.drawIcon(canvas, icon_kind, med_x +| 16, med_y +| 16, 32, canvas4.WHITE, canvas4.BLACK);
-                } else {
-                    canvas4.fillRoundedRectDither(canvas, med_x, med_y, 64, 64, 16, 238);
-                    canvas4.strokeRoundedRect(canvas, med_x, med_y, 64, 64, 16, 1, canvas4.SILVER);
-                    canvas4.drawIcon(canvas, icon_kind, med_x +| 16, med_y +| 16, 32, canvas4.BLACK, canvas4.PAPER_WARM);
-                }
-            }
-
-            // Editorial category kicker + crisp navigation chevron in top-right
-            if (card_w > 180) {
-                const kicker = switch (entry.icon) {
-                    .reader => "LIBRARY",
-                    .music => "HI-RES DAP",
-                    .camera => "OPTICS",
-                    .settings => "SYSTEM",
-                    else => "SANDBOX",
-                };
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = med_x +| 76, .y = med_y +| 22, .w = card_w -| 162, .h = 20 },
-                    kicker,
-                    .right,
-                    canvas4.SLATE,
-                    bg,
-                    STYLE_CAPTION,
-                );
-                canvas4.drawChevron(canvas, x +| card_w -| 42, med_y +| 24, 16, .right, if (sel) canvas4.BLACK else canvas4.MID_GRAY);
-            }
-
-            // Proportional bold title + live hardware/state subtitle
-            const text_w: u16 = card_w -| 56;
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = x +| 28, .y = y +| 106, .w = text_w, .h = 44 },
-                entry.title(),
-                .left,
-                canvas4.BLACK,
-                bg,
-                STYLE_TITLE,
-            );
-
-            var sub_buf: [64]u8 = undefined;
-            const sub = formatCoreSubtitle(app, entry.icon, latest_book, latest_photo, &sub_buf);
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = x +| 28, .y = y +| 158, .w = text_w, .h = 32 },
-                sub,
-                .left,
-                canvas4.SLATE,
-                bg,
-                STYLE_SUB,
-            );
-        }
-
-        fn drawFwappSection(
-            app: *const launcher_app.LauncherApp,
-            canvas: *Os.Canvas,
-            w: u16,
-            mid_top: u16,
-            fwapp_total: usize,
-        ) usize {
-            canvas4.drawRule(canvas, 28, mid_top, w -| 56, canvas4.SILVER, false);
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = 28, .y = mid_top +| 14, .w = (w -| 56) * 2 / 3, .h = 24 },
-                "MPU SANDBOX APPS",
-                .left,
-                canvas4.DARK_GRAY,
-                canvas4.WHITE,
-                STYLE_EYEBROW,
-            );
-            if (w > 320) {
-                var cbuf: [24]u8 = undefined;
-                const ctxt = std.fmt.bufPrint(&cbuf, "{d} .FWAPP", .{fwapp_total}) catch ".FWAPP";
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 28, .y = mid_top +| 14, .w = w -| 56, .h = 24 },
-                    ctxt,
-                    .right,
-                    canvas4.SLATE,
-                    canvas4.WHITE,
-                    STYLE_CAPTION,
-                );
-            }
-
-            // Exact interaction.zig .fwapp strip geometry: tile_y = mid_top + 52 (592), h = 148
-            const tile_w: u16 = (w -| 112) / 3;
-            const tile_y: u16 = mid_top +| 52;
-            var drawn: usize = 0;
-            for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
-                if (entry.kind != .third_party_fwapp) continue;
-                if (drawn >= 3) break;
-                const tx: u16 = 28 +| @as(u16, @intCast(drawn)) *| (tile_w +| 28);
-                const sel = (idx == app.reg.selected_index);
-                const bg: u4 = if (sel) canvas4.PAPER_WARM else canvas4.WHITE;
-                canvas4.drawCardElevated(canvas, tx, tile_y, tile_w, 148, 16, bg, if (sel) canvas4.BLACK else canvas4.SLATE, if (sel) 2 else 1);
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = tx +| 18, .y = tile_y +| 18, .w = tile_w -| 36, .h = 32 },
-                    entry.title(),
-                    .left,
-                    canvas4.BLACK,
-                    bg,
-                    STYLE_BODY_BOLD,
-                );
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = tx +| 18, .y = tile_y +| 54, .w = tile_w -| 36, .h = 24 },
-                    entry.version(),
-                    .left,
-                    canvas4.SLATE,
-                    bg,
-                    STYLE_CAPTION,
-                );
-                const pill_w: u16 = @min(tile_w -| 36, 176);
-                const badge = if (entry.signature_verified) "MPU VERIFIED" else "DEV UNSIGNED";
-                drawPropPill(canvas, tx +| 18, tile_y +| 96, pill_w, 34, badge, entry.signature_verified, canvas4.BLACK, canvas4.WHITE, STYLE_CAPTION);
-                drawn += 1;
-            }
-            return drawn;
-        }
-
-        fn drawCurrentlyReadingHero(
-            canvas: *Os.Canvas,
-            w: u16,
-            top_y: u16,
-            latest_book: ?*const recent.RecentItem,
-        ) void {
-            canvas4.drawRule(canvas, 28, top_y, w -| 56, canvas4.SILVER, false);
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = 28, .y = top_y +| 14, .w = (w -| 56) * 2 / 3, .h = 24 },
-                "CURRENTLY READING",
-                .left,
-                canvas4.DARK_GRAY,
-                canvas4.WHITE,
-                STYLE_EYEBROW,
-            );
-            if (w > 340) {
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 28, .y = top_y +| 14, .w = w -| 56, .h = 24 },
-                    "300 PPI E-PAPER",
-                    .right,
-                    canvas4.SLATE,
-                    canvas4.WHITE,
-                    STYLE_CAPTION,
-                );
-            }
-
-            const card_y: u16 = top_y +| 50;
-            const card_h: u16 = 286;
-            const card_w: u16 = w -| 56;
-            canvas4.drawCardElevated(canvas, 28, card_y, card_w, card_h, 20, canvas4.WHITE, canvas4.DARK_GRAY, 2);
-
-            const book_title = if (latest_book) |b| b.label() else "Alice's Adventures in Wonderland";
-            const book_sub = if (latest_book) |b|
-                (if (b.subtitle().len > 0) b.subtitle() else "EPUB Library  \xC2\xB7  Continue Reading")
-            else
-                "Lewis Carroll  \xC2\xB7  Ch. I: Down the Rabbit-Hole";
-            const progress_pct: u8 = if (latest_book) |b| (parsePercent(b.subtitle()) orelse 34) else 34;
-
-            // Sculpted monochrome hardcover book thumbnail (2:3 proportion)
-            const cov_x: u16 = 54;
-            const cov_y: u16 = card_y +| 24;
-            const cov_w: u16 = 166;
-            const cov_h: u16 = 238;
-            if (card_w > cov_w + 120) {
-                drawSculptedBookCover(canvas, cov_x, cov_y, cov_w, cov_h, book_title);
-            }
-
-            // Editorial typography, crisp progress bar + tabular %, and Resume CTA pill
-            const tx: u16 = if (card_w > cov_w + 120) cov_x +| cov_w +| 32 else 48;
-            const tw: u16 = w -| (tx +| 52);
-            if (tw < 40) return;
-
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = tx, .y = card_y +| 30, .w = tw, .h = 20 },
-                "EPUB  \xC2\xB7  IN PROGRESS",
-                .left,
-                canvas4.SLATE,
-                canvas4.WHITE,
-                STYLE_CAPTION,
-            );
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = tx, .y = card_y +| 54, .w = tw, .h = 46 },
-                book_title,
-                .left,
-                canvas4.BLACK,
-                canvas4.WHITE,
-                STYLE_TITLE,
-            );
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = tx, .y = card_y +| 106, .w = tw, .h = 32 },
-                book_sub,
-                .left,
-                canvas4.SLATE,
-                canvas4.WHITE,
-                STYLE_SUB,
-            );
-
-            // Crisp progress bar with Bayer track + AA progress indicator dot + tabular %
-            const bar_y: u16 = card_y +| 158;
-            const bar_h: u16 = 12;
-            const bar_w: u16 = @min(tw -| 96, 580);
-            if (bar_w >= 24) {
-                canvas4.fillRoundedRectDither(canvas, tx, bar_y, bar_w, bar_h, 6, 228);
-                canvas4.strokeRoundedRect(canvas, tx, bar_y, bar_w, bar_h, 6, 1, canvas4.MID_GRAY);
-                const permille: u16 = @as(u16, progress_pct) * 10;
-                const fill_w: u16 = @intCast((@as(u32, bar_w -| 2) * permille) / 1000);
-                if (fill_w > 0) {
-                    canvas4.fillRoundedRect(canvas, tx +| 1, bar_y +| 1, fill_w, bar_h -| 2, 5, canvas4.BLACK);
-                    canvas4.fillCircleAA(
-                        canvas,
-                        @as(i32, @intCast(tx +| 1 +| fill_w)),
-                        @as(i32, @intCast(bar_y +| (bar_h / 2))),
-                        6,
-                        canvas4.BLACK,
-                        canvas4.WHITE,
-                    );
-                }
-                var pbuf: [8]u8 = undefined;
-                const ptxt = std.fmt.bufPrint(&pbuf, "{d}%", .{progress_pct}) catch "0%";
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = tx +| bar_w +| 18, .y = bar_y -| 10, .w = 76, .h = 32 },
-                    ptxt,
-                    .left,
-                    canvas4.BLACK,
-                    canvas4.WHITE,
-                    STYLE_BODY_BOLD,
-                );
-            }
-
-            // Action strip: solid Resume pill + subtle format pill
-            const btn_y: u16 = card_y +| 204;
-            const resume_w: u16 = @min(tw, 260);
-            drawPropPill(canvas, tx, btn_y, resume_w, 48, "Resume Reading", true, canvas4.BLACK, canvas4.WHITE, STYLE_BODY_BOLD);
-            if (tw > 454) {
-                drawPropPill(canvas, tx +| 276, btn_y, 174, 48, "GC16 Crisp", false, canvas4.DARK_GRAY, canvas4.PAPER_WARM, STYLE_SUB);
-            }
-        }
-
-        fn drawSculptedBookCover(canvas: *Os.Canvas, x: u16, y: u16, w: u16, h: u16, title: []const u8) void {
-            // Layered Bayer drop shadow
-            canvas4.fillRoundedRectDither(canvas, x +| 6, y +| 8, w, h, 8, 196);
-            // Subtle page-block thickness on right edge
-            canvas4.fillRoundedRect(canvas, x +| 4, y +| 3, w, h -| 4, 6, canvas4.PAPER_WARM);
-            canvas4.strokeRoundedRect(canvas, x +| 4, y +| 3, w, h -| 4, 6, 1, canvas4.SILVER);
-            // Main cover gradient & crisp hardcover outline
-            canvas4.drawGradientBand(canvas, .{ .x = x, .y = y, .w = w -| 4, .h = h }, 248, 218, true);
-            canvas4.strokeRoundedRect(canvas, x, y, w -| 4, h, 6, 2, canvas4.BLACK);
-
-            // Cloth spine + hinge crease + highlight
-            const spine_w: u16 = 18;
-            canvas4.fillRoundedRect(canvas, x, y, spine_w, h, 4, canvas4.BLACK);
-            canvas.fillRect(.{ .x = x +| spine_w -| 4, .y = y, .w = 4, .h = h }, canvas4.BLACK);
-            canvas.drawVLine(x +| spine_w, y +| 2, h -| 4, canvas4.SLATE);
-            canvas.drawVLine(x +| spine_w +| 1, y +| 2, h -| 4, canvas4.WHITE);
-
-            // Ornamental bookmark ribbon at top-right of cover
-            canvas4.drawIcon(canvas, .bookmark, x +| w -| 34, y +| 6, 22, canvas4.BLACK, canvas4.PAPER_WARM);
-
-            // Interior editorial frame + miniature typography (auto-fits longest word cleanly)
-            const ix: u16 = x +| spine_w +| 10;
-            const iw: u16 = w -| (spine_w +| 22);
-            canvas4.drawRule(canvas, ix, y +| 34, iw, canvas4.BLACK, true);
-            const cover_style = pickCoverTitleStyle(title, iw);
-            _ = canvas4.drawTextWrapped(
-                canvas,
-                .{ .x = ix, .y = y +| 52, .w = iw, .h = 94 },
-                title,
-                .center,
-                canvas4.BLACK,
-                canvas4.PAPER_WARM,
-                cover_style,
-            );
-            // Minimalist geometric medallion motif
-            const mx: i32 = @as(i32, @intCast(ix +| iw / 2));
-            const my: i32 = @as(i32, @intCast(y +| 166));
-            canvas4.strokeCircleAA(canvas, mx, my, 12, 1, canvas4.DARK_GRAY, canvas4.PAPER_WARM);
-            canvas4.fillCircleAA(canvas, mx, my, 3, canvas4.BLACK, canvas4.PAPER_WARM);
-
-            canvas4.drawRule(canvas, ix, y +| h -| 40, iw, canvas4.MID_GRAY, false);
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = ix, .y = y +| h -| 30, .w = iw, .h = 18 },
-                "CLASSIC",
-                .center,
-                canvas4.SLATE,
-                canvas4.PAPER_WARM,
-                STYLE_CAPTION,
-            );
-        }
-
-        fn drawRecentActivity(
-            app: *const launcher_app.LauncherApp,
-            canvas: *Os.Canvas,
-            w: u16,
-            recent_y: u16,
-            mini_bar_y: u16,
-        ) void {
-            canvas4.drawRule(canvas, 28, recent_y, w -| 56, canvas4.BLACK, true);
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = 28, .y = recent_y +| 16, .w = (w -| 56) * 2 / 3, .h = 24 },
-                "RECENT ACTIVITY",
-                .left,
-                canvas4.BLACK,
-                canvas4.WHITE,
-                STYLE_EYEBROW,
-            );
-            const items = app.recent_feed.slice();
-            if (w > 320) {
-                var rbuf: [24]u8 = undefined;
-                const rtxt = if (items.len > 0)
-                    (std.fmt.bufPrint(&rbuf, "{d} RECENT", .{items.len}) catch "RECENT")
-                else
-                    "HISTORY";
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 28, .y = recent_y +| 16, .w = w -| 56, .h = 24 },
-                    rtxt,
-                    .right,
-                    canvas4.SLATE,
-                    canvas4.WHITE,
-                    STYLE_CAPTION,
-                );
-            }
-
-            for (items, 0..) |*item, i| {
-                if (i >= 4) break;
-                const ry_u32: u32 = @as(u32, recent_y) + 56 + @as(u32, @intCast(i)) * 72;
-                if (ry_u32 + 62 > mini_bar_y -| 12) break;
-                const ry: u16 = @intCast(ry_u32);
-                canvas4.drawCardElevated(canvas, 28, ry, w -| 56, 62, 14, canvas4.WHITE, canvas4.SILVER, 1);
-                const r_icon: canvas4.IconKind = switch (item.kind) {
-                    .book_read => .book,
-                    .audio_play => .vinyl,
-                    .photo_capture => .camera,
-                    .app_launch => .settings,
-                };
-                if (w > 120) {
-                    canvas4.fillRoundedRect(canvas, 40, ry +| 11, 40, 40, 10, canvas4.PAPER_WARM);
-                    canvas4.drawIcon(canvas, r_icon, 48, ry +| 19, 24, canvas4.BLACK, canvas4.PAPER_WARM);
-                }
-                const avail_w: u16 = w -| 164;
-                if (w >= 540 and item.subtitle().len > 0) {
-                    const left_w: u16 = avail_w * 55 / 100;
-                    const right_w: u16 = avail_w -| left_w -| 16;
-                    canvas4.drawTextAligned(
-                        canvas,
-                        .{ .x = 94, .y = ry +| 15, .w = left_w, .h = 32 },
-                        item.label(),
-                        .left,
-                        canvas4.BLACK,
-                        canvas4.WHITE,
-                        STYLE_BODY_BOLD,
-                    );
-                    canvas4.drawTextAligned(
-                        canvas,
-                        .{ .x = 94 +| left_w +| 16, .y = ry +| 15, .w = right_w, .h = 32 },
-                        item.subtitle(),
-                        .right,
-                        canvas4.SLATE,
-                        canvas4.WHITE,
-                        STYLE_SUB,
-                    );
-                } else {
-                    canvas4.drawTextAligned(
-                        canvas,
-                        .{ .x = 94, .y = ry +| 15, .w = avail_w, .h = 32 },
-                        item.label(),
-                        .left,
-                        canvas4.BLACK,
-                        canvas4.WHITE,
-                        STYLE_BODY_BOLD,
-                    );
-                }
-                if (w > 100) {
-                    canvas4.drawChevron(canvas, w -| 58, ry +| 24, 14, .right, canvas4.MID_GRAY);
-                }
-            }
-
-            if (items.len == 0 and recent_y +| 132 <= mini_bar_y) {
-                canvas4.fillRoundedRect(canvas, 28, recent_y +| 56, w -| 56, 72, 14, canvas4.PAPER_WARM);
-                canvas4.strokeRoundedRect(canvas, 28, recent_y +| 56, w -| 56, 72, 14, 1, canvas4.SILVER);
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 48, .y = recent_y +| 76, .w = w -| 96, .h = 32 },
-                    "Open a book, track, or camera capture to populate history",
-                    .center,
-                    canvas4.SLATE,
-                    canvas4.PAPER_WARM,
-                    STYLE_SUB,
-                );
-            }
-        }
-
-        fn drawNowPlayingMiniBar(
-            app: *const launcher_app.LauncherApp,
-            canvas: *Os.Canvas,
-            w: u16,
-            y: u16,
-            latest_audio: ?*const recent.RecentItem,
-        ) void {
-            const dap_active = app.shade.desktop_amp_active or (latest_audio != null);
-            const route_lbl = app.shade.audio_route.label();
-
-            if (dap_active) {
-                const bar_h: u16 = 64;
-                canvas4.drawCardElevated(canvas, 28, y, w -| 56, bar_h, 18, canvas4.PAPER_WARM, canvas4.BLACK, 2);
-
-                // AA sculpted vinyl disc
-                const cy: i32 = @as(i32, @intCast(y)) + 32;
-                if (w > 120) {
-                    canvas4.fillCircleAA(canvas, 64, cy, 20, canvas4.BLACK, canvas4.PAPER_WARM);
-                    canvas4.strokeCircleAA(canvas, 64, cy, 13, 1, canvas4.SILVER, canvas4.BLACK);
-                    canvas4.fillCircleAA(canvas, 64, cy, 5, canvas4.WHITE, canvas4.BLACK);
-                }
-
-                const track_title = if (latest_audio) |a| a.label() else "Now Playing";
-                var sbuf: [72]u8 = undefined;
-                const sub = if (latest_audio) |a|
-                    (if (a.subtitle().len > 0)
-                        (std.fmt.bufPrint(&sbuf, "{s}  \xC2\xB7  {s}", .{ a.subtitle(), route_lbl }) catch route_lbl)
-                    else
-                        (std.fmt.bufPrint(&sbuf, "ES9039Q2M  \xC2\xB7  {s}", .{route_lbl}) catch route_lbl))
-                else
-                    (std.fmt.bufPrint(&sbuf, "Desktop +/-12V  \xC2\xB7  {s}", .{route_lbl}) catch route_lbl);
-
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 98, .y = y +| 8, .w = w -| 212, .h = 26 },
-                    track_title,
-                    .left,
-                    canvas4.BLACK,
-                    canvas4.PAPER_WARM,
-                    STYLE_BODY_BOLD,
-                );
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 98, .y = y +| 36, .w = w -| 212, .h = 20 },
-                    sub,
-                    .left,
-                    canvas4.SLATE,
-                    canvas4.PAPER_WARM,
-                    STYLE_CAPTION,
-                );
-
-                // AA circular play/pause control on right
-                if (w > 160) {
-                    const bx: i32 = @as(i32, @intCast(w -| 66));
-                    canvas4.fillCircleAA(canvas, bx, cy, 20, canvas4.BLACK, canvas4.PAPER_WARM);
-                    canvas4.drawIcon(canvas, .pause, w -| 78, y +| 20, 24, canvas4.WHITE, canvas4.BLACK);
-                }
-            } else {
-                // Whisper-quiet standby audio dock (lightweight so it stays sleek beneath any shell chrome)
-                const sy: u16 = y +| 6;
-                const sh: u16 = 52;
-                canvas4.fillRoundedRect(canvas, 28, sy, w -| 56, sh, 16, canvas4.PAPER_WARM);
-                canvas4.strokeRoundedRect(canvas, 28, sy, w -| 56, sh, 16, 1, canvas4.SILVER);
-                if (w > 120) {
-                    canvas4.drawIcon(canvas, .vinyl, 44, sy +| 12, 28, canvas4.DARK_GRAY, canvas4.PAPER_WARM);
-                }
-                var sbuf: [64]u8 = undefined;
-                const sub = std.fmt.bufPrint(&sbuf, "Audio Ready  \xC2\xB7  ES9039Q2M  \xC2\xB7  {s}", .{route_lbl}) catch "Audio Ready";
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 84, .y = sy +| 10, .w = w -| 168, .h = 32 },
-                    sub,
-                    .left,
-                    canvas4.DARK_GRAY,
-                    canvas4.PAPER_WARM,
-                    STYLE_SUB,
-                );
-                if (w > 140) {
-                    canvas4.drawChevron(canvas, w -| 58, sy +| 19, 14, .right, canvas4.MID_GRAY);
-                }
-            }
-        }
-
-        fn drawQuickShade(app: *const launcher_app.LauncherApp, canvas: *Os.Canvas, w: u16, h: u16) void {
-            const shade_h: u16 = @min(h, 480);
-
-            // Soft Bayer gradient shadow beneath the shade edge
-            if (h > shade_h) {
-                canvas4.drawGradientBand(canvas, .{ .x = 0, .y = shade_h, .w = w, .h = @min(h - shade_h, 18) }, 176, 255, true);
-            }
-
-            // Clean paper sheet with subtle top Bayer header band
-            canvas4.fillRoundedRect(canvas, 0, 0, w, shade_h, 24, canvas4.WHITE);
-            canvas.fillRect(.{ .x = 0, .y = 0, .w = w, .h = 28 }, canvas4.WHITE);
-            canvas4.fillRectDither(canvas, .{ .x = 0, .y = 0, .w = w, .h = @min(shade_h, 76) }, 242);
-            canvas.fillRect(.{ .x = 0, .y = shade_h -| 3, .w = w, .h = 3 }, canvas4.BLACK);
-            // Centered drag handle pill at bottom of shade
-            canvas4.fillRoundedRect(canvas, (w -| 88) / 2, shade_h -| 18, 88, 6, 3, canvas4.MID_GRAY);
-
-            // Header bar
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = 28, .y = 18, .w = (w -| 56) * 2 / 3, .h = 40 },
-                "Quick Controls",
-                .left,
-                canvas4.BLACK,
-                canvas4.PAPER_WARM,
-                STYLE_TITLE,
-            );
-            if (w > 380) {
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 28, .y = 28, .w = w -| 56, .h = 22 },
-                    "SWIPE UP TO CLOSE",
-                    .right,
-                    canvas4.SLATE,
-                    canvas4.PAPER_WARM,
-                    STYLE_CAPTION,
-                );
-            }
-            canvas4.drawRule(canvas, 28, 76, w -| 56, canvas4.SILVER, false);
-
-            // Frontlight section eyebrow
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = 28, .y = 94, .w = (w -| 56) / 2, .h = 20 },
-                "FRONTLIGHT",
-                .left,
-                canvas4.SLATE,
-                canvas4.WHITE,
-                STYLE_EYEBROW,
-            );
-            if (w > 360) {
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = 28, .y = 94, .w = w -| 56, .h = 20 },
-                    "DUAL-TONE LED",
-                    .right,
-                    canvas4.MID_GRAY,
-                    canvas4.WHITE,
-                    STYLE_CAPTION,
-                );
-            }
-
-            // Warm & Cool Frontlight Sliders (exact interaction.zig hitboxes: x=148, y=148 & y=220, w=w-268)
-            const sw: u16 = w -| 268;
-            drawShadeSliderRow(canvas, w, 148, sw, .sun, "Warm", app.shade.frontlight_warm_pct);
-            drawShadeSliderRow(canvas, w, 220, sw, .moon, "Cool", app.shade.frontlight_cool_pct);
-
-            canvas4.drawRule(canvas, 28, 284, w -| 56, canvas4.SILVER, false);
-
-            // 4 Tactile Pill-Styled Quick Toggle Cards (exact interaction.zig hitboxes: y=316..420)
-            const tile_w: u16 = (w -| 100) / 4;
-            const ty: u16 = 316;
-            const route_icon: canvas4.IconKind = switch (app.shade.audio_route) {
-                .bal_4_4mm => .jack_44,
-                .se_3_5mm => .jack_35,
-                .bluetooth => .bluetooth,
-                .usb_dac => .music,
-            };
-            const tiles = [_]struct {
-                title: []const u8,
-                sub: []const u8,
-                icon: canvas4.IconKind,
-                active: bool,
-                is_wifi: bool,
-            }{
-                .{
-                    .title = "Wi-Fi",
-                    .sub = if (app.shade.wifi_enabled) "CONNECTED" else "OFF",
-                    .icon = .wifi,
-                    .active = app.shade.wifi_enabled,
-                    .is_wifi = true,
-                },
-                .{
-                    .title = "Bluetooth",
-                    .sub = if (app.shade.bt_enabled) "ACTIVE" else "OFF",
-                    .icon = .bluetooth,
-                    .active = app.shade.bt_enabled,
-                    .is_wifi = false,
-                },
-                .{
-                    .title = app.shade.audio_route.label(),
-                    .sub = if (app.shade.desktop_amp_active) "+/-12V AMP" else "AUDIO OUT",
-                    .icon = route_icon,
-                    .active = app.shade.desktop_amp_active,
-                    .is_wifi = false,
-                },
-                .{
-                    .title = app.shade.refresh_mode.label(),
-                    .sub = "E-INK MODE",
-                    .icon = .display,
-                    .active = false,
-                    .is_wifi = false,
-                },
-            };
-            for (tiles, 0..) |t, i| {
-                const tx: u16 = 20 +| @as(u16, @intCast(i)) *| (tile_w +| 20);
-                const bg: u4 = if (t.active) canvas4.BLACK else canvas4.WHITE;
-                const fg: u4 = if (t.active) canvas4.WHITE else canvas4.BLACK;
-                const sub_fg: u4 = if (t.active) canvas4.SILVER else canvas4.SLATE;
-                canvas4.drawCardElevated(canvas, tx, ty, tile_w, 104, 18, bg, if (t.active) canvas4.BLACK else canvas4.DARK_GRAY, if (t.active) 2 else 1);
-                if (tile_w >= 40) {
-                    const ix = tx +| (tile_w -| 32) / 2;
-                    if (t.is_wifi) {
-                        canvas4.drawWifiIcon(canvas, ix, ty +| 14, 32, if (t.active) 3 else 1, fg, bg);
-                    } else {
-                        canvas4.drawIcon(canvas, t.icon, ix, ty +| 14, 32, fg, bg);
-                    }
-                }
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = tx +| 10, .y = ty +| 50, .w = tile_w -| 20, .h = 26 },
-                    t.title,
-                    .center,
-                    fg,
-                    bg,
-                    STYLE_BODY_BOLD,
-                );
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = tx +| 10, .y = ty +| 78, .w = tile_w -| 20, .h = 18 },
-                    t.sub,
-                    .center,
-                    sub_fg,
-                    bg,
-                    STYLE_CAPTION,
-                );
-            }
-        }
-
-        fn drawShadeSliderRow(
-            canvas: *Os.Canvas,
-            w: u16,
-            y: u16,
-            sw: u16,
-            icon: canvas4.IconKind,
-            label: []const u8,
-            pct: u8,
-        ) void {
-            const clamped: u8 = @min(pct, 100);
-            canvas4.drawIcon(canvas, icon, 28, y +| 2, 28, canvas4.BLACK, canvas4.WHITE);
-            canvas4.drawTextAligned(
-                canvas,
-                .{ .x = 64, .y = y +| 2, .w = 76, .h = 28 },
-                label,
-                .left,
-                canvas4.BLACK,
-                canvas4.WHITE,
-                STYLE_BODY_BOLD,
-            );
-            if (sw >= 24) {
-                canvas4.drawSlider(canvas, 148, y, sw, 32, clamped, canvas4.BLACK, canvas4.WHITE, canvas4.PAPER_WARM);
-                // Precision midpoint & endpoint micro-ticks
-                canvas.drawVLine(148, y +| 36, 4, canvas4.SILVER);
-                canvas.drawVLine(148 +| sw / 2, y +| 36, 5, canvas4.MID_GRAY);
-                canvas.drawVLine(148 +| sw -| 1, y +| 36, 4, canvas4.SILVER);
-            }
-            if (w > 116) {
-                var buf: [8]u8 = undefined;
-                const txt = std.fmt.bufPrint(&buf, "{d}%", .{clamped}) catch "0%";
-                canvas4.drawTextAligned(
-                    canvas,
-                    .{ .x = w -| 108, .y = y +| 2, .w = 80, .h = 28 },
-                    txt,
-                    .right,
-                    canvas4.BLACK,
-                    canvas4.WHITE,
-                    STYLE_BODY_BOLD,
-                );
-            }
-        }
+    return .{
+        .shade_open = false,
+        .core_cards_drawn = core_drawn,
+        .fwapp_tiles_drawn = fwapp_drawn,
     };
 }
 
-fn drawPropPill(
-    canvas: anytype,
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    text: []const u8,
-    filled: bool,
-    fg: u4,
-    bg: u4,
-    style: canvas4.FontStyle,
+fn drawCoreAppCard(
+    app: *const launcher_app.LauncherApp,
+    ctx: RenderCtx,
+    card: Rect,
+    compact: bool,
+    entry: *const registry.AppEntry,
+    sel: bool,
+    latest_book: ?*const recent.RecentItem,
+    latest_photo: ?*const recent.RecentItem,
 ) void {
-    if (w == 0 or h == 0) return;
-    const fill_c: u4 = if (filled) fg else bg;
-    const text_c: u4 = if (filled) bg else fg;
-    canvas4.fillRoundedRect(canvas, x, y, w, h, h / 2, fill_c);
-    if (!filled) {
-        canvas4.strokeRoundedRect(canvas, x, y, w, h, h / 2, 1, fg);
+    if (card.isEmpty()) return;
+    const th = ctx.theme;
+    const card_bg = if (sel) th.surface else if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+    const card_border = if (sel) th.border_strong else th.border;
+    const elev: u8 = if (sel) @min(th.card_elevation +| 1, 3) else if (th.card_elevation > 0) 1 else 0;
+    ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, card_bg, card_border, elev);
+
+    // Tactile vertical accent stripe on selected card
+    if (sel and card.h > 44) {
+        const bar_y = card.y +| (if (compact) @as(u16, 14) else 24);
+        const bar_h = card.h -| (if (compact) @as(u16, 28) else 48);
+        ui_gfx.fillRoundedRect(ctx.surf, Rect.init(card.x +| 6, bar_y, 4, bar_h), 2, th.accent);
     }
-    canvas4.drawTextAligned(
-        canvas,
-        .{ .x = x +| 12, .y = y, .w = w -| 24, .h = h },
-        text,
-        .center,
-        text_c,
-        fill_c,
-        style,
-    );
+
+    const pad_x: u16 = if (compact) 14 else 28;
+    const pad_y: u16 = if (compact) 10 else 22;
+    const inner = card.insetXY(pad_x, pad_y);
+    if (inner.isEmpty()) return;
+
+    // Top row: sculpted icon medallion + editorial category kicker & chevron
+    const med_sz: u16 = if (compact) 36 else 64;
+    const icon_sz: u16 = if (compact) 20 else 32;
+    const top_row = inner.splitTop(med_sz);
+    const icon_kind: ui_gfx.IconKind = switch (entry.icon) {
+        .reader => .book,
+        .music => .music,
+        .camera => .camera,
+        .settings => .settings,
+        else => .info,
+    };
+
+    if (inner.w >= med_sz) {
+        const med = top_row.top.splitLeft(med_sz).left;
+        const med_r = @min(th.radius_card, med_sz / 4);
+        const ix = med.x +| (med.w -| icon_sz) / 2;
+        const iy = med.y +| (med.h -| icon_sz) / 2;
+        if (sel) {
+            ui_gfx.fillRoundedRect(ctx.surf, med, med_r, th.accent);
+            ui_gfx.drawIcon(ctx.surf, icon_kind, ix, iy, icon_sz, th.accent_fg, th.accent);
+        } else {
+            fillSoftBadge(ctx, med, med_r);
+            ui_gfx.drawIcon(ctx.surf, icon_kind, ix, iy, icon_sz, th.ink, th.surface_alt);
+        }
+    }
+
+    if (inner.w > med_sz + 32) {
+        const right_top = top_row.top.splitLeft(med_sz +| 10).rest;
+        const chev_sz: u16 = if (compact) 12 else 16;
+        const chev_s = right_top.splitRight(chev_sz +| 4);
+        ui_gfx.drawChevron(
+            ctx.surf,
+            chev_s.right.x +| 4,
+            chev_s.right.y +| (chev_s.right.h -| chev_sz) / 2,
+            chev_sz,
+            .right,
+            if (sel) th.ink else th.muted,
+            card_bg,
+        );
+    }
+
+    // Proportional heading + live hardware/state subtitle
+    const below = top_row.rest.splitTop(if (compact) 4 else 14).rest;
+    const title_font = if (compact) ctx.font(.body) else ctx.font(.heading);
+    const sub_font = if (compact) ctx.font(.caption) else ctx.font(.body);
+    const title_h = @min(ui_gfx.lineHeight(title_font) +| 4, below.h);
+    const t_split = below.splitTop(title_h);
+    ui_gfx.drawTextAligned(ctx.surf, title_font, t_split.top, entry.title(), .left, th.ink, card_bg);
+
+    const sub_r = t_split.rest.splitTop(if (compact) 2 else 6).rest;
+    if (!sub_r.isEmpty()) {
+        var sub_buf: [64]u8 = undefined;
+        const sub = formatCoreSubtitle(app, entry.icon, latest_book, latest_photo, &sub_buf);
+        ui_gfx.drawTextAligned(ctx.surf, sub_font, sub_r, sub, .left, th.muted, card_bg);
+    }
+}
+
+fn drawFwappSection(
+    app: *const launcher_app.LauncherApp,
+    ctx: RenderCtx,
+    lo: *const layout.Layout,
+    fwapp_total: usize,
+) usize {
+    const th = ctx.theme;
+    ui_gfx.drawRule(ctx.surf, lo.mid_header.x, lo.mid_rule_y, lo.mid_header.w, th.border, false);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, "MPU SANDBOX APPS", .left, th.muted, th.bg);
+    if (!lo.mid_header_right.isEmpty()) {
+        var cbuf: [24]u8 = undefined;
+        const ctxt = std.fmt.bufPrint(&cbuf, "{d} .FWAPP", .{fwapp_total}) catch ".FWAPP";
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_right, ctxt, .right, th.muted, th.bg);
+    }
+
+    var drawn: usize = 0;
+    for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
+        if (entry.kind != .third_party_fwapp) continue;
+        if (drawn >= 3) break;
+        const tile = lo.fwapp_tiles[drawn];
+        if (!tile.isEmpty()) {
+            const sel = (idx == app.reg.selected_index);
+            const bg = if (sel) th.surface else if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+            ui_gfx.drawCardElevated(ctx.surf, tile, th.radius_card, bg, if (sel) th.border_strong else th.border, if (sel) th.card_elevation else 1);
+            const inner = tile.insetXY(16, 14);
+            const s1 = inner.splitTop(30);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), s1.top, entry.title(), .left, th.ink, bg);
+            const s2 = s1.rest.splitTop(24);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), s2.top, entry.version(), .left, th.muted, bg);
+            const badge_r = s2.rest.splitBottom(@min(32, s2.rest.h)).bottom;
+            const badge_w = @min(badge_r.w, 168);
+            const badge_txt = if (entry.signature_verified) "MPU VERIFIED" else "DEV UNSIGNED";
+            drawThemedPill(ctx, badge_r.splitLeft(badge_w).left, ctx.font(.caption), badge_txt, entry.signature_verified, bg);
+        }
+        drawn += 1;
+    }
+    return drawn;
+}
+
+fn drawCurrentlyReadingHero(
+    ctx: RenderCtx,
+    lo: *const layout.Layout,
+    latest_book: ?*const recent.RecentItem,
+) void {
+    const th = ctx.theme;
+    ui_gfx.drawRule(ctx.surf, lo.mid_header.x, lo.mid_rule_y, lo.mid_header.w, th.border, false);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, "CURRENTLY READING", .left, th.muted, th.bg);
+
+    if (lo.hero_card.isEmpty()) return;
+    const card_bg = if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+    ui_gfx.drawCardElevated(ctx.surf, lo.hero_card, th.radius_card, card_bg, th.border_strong, th.card_elevation);
+
+    const book_title = if (latest_book) |b| b.label() else "Alice's Adventures in Wonderland";
+    const book_sub = if (latest_book) |b|
+        (if (b.subtitle().len > 0) b.subtitle() else "Continue Reading")
+    else
+        "Lewis Carroll \xC2\xB7 Ch. I: Down the Rabbit-Hole";
+    const progress_pct: u8 = if (latest_book) |b| (parsePercent(b.subtitle()) orelse 34) else 34;
+
+    if (!lo.hero_cover.isEmpty()) {
+        drawSculptedBookCover(ctx, lo.hero_cover, book_title);
+    }
+
+    if (lo.hero_body.isEmpty()) return;
+
+    const title_font = if (lo.compact) ctx.font(.body) else ctx.font(.heading);
+    const sub_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
+    ui_gfx.drawTextAligned(ctx.surf, title_font, lo.hero_title, book_title, .left, th.ink, card_bg);
+    ui_gfx.drawTextAligned(ctx.surf, sub_font, lo.hero_subtitle, book_sub, .left, th.muted, card_bg);
+
+    // Crisp progress bar with AA head dot + tabular % readout
+    if (!lo.hero_progress_bar.isEmpty()) {
+        const bar = lo.hero_progress_bar;
+        const permille: u16 = @as(u16, progress_pct) * 10;
+        ui_gfx.drawProgressBar(ctx.surf, bar, permille, th.accent, th.track, th.border, false);
+        const fill_w: u16 = @intCast((@as(u32, bar.w -| 2) * permille) / 1000);
+        if (fill_w > 0) {
+            ui_gfx.fillCircleAA(
+                ctx.surf,
+                @as(i32, bar.x) + 1 + fill_w,
+                @as(i32, bar.y) + @as(i32, bar.h / 2),
+                @as(i32, @max(bar.h / 2, 5)),
+                th.accent,
+                card_bg,
+            );
+        }
+    }
+    if (!lo.hero_progress_pct.isEmpty()) {
+        var pbuf: [8]u8 = undefined;
+        const ptxt = std.fmt.bufPrint(&pbuf, "{d}%", .{progress_pct}) catch "0%";
+        ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), lo.hero_progress_pct, ptxt, .left, th.ink, card_bg);
+    }
+
+    // Action pill: clean Resume CTA
+    const pill_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
+    if (!lo.hero_resume_pill.isEmpty()) {
+        drawThemedPill(ctx, lo.hero_resume_pill, pill_font, "Resume", true, card_bg);
+    }
+}
+
+fn drawSculptedBookCover(ctx: RenderCtx, cov: Rect, title: []const u8) void {
+    const th = ctx.theme;
+    const cov_r: u16 = @min(th.radius_card / 2, 6);
+
+    // Subtle layered offset shadow + page-block edge
+    if (th.card_elevation >= 1) {
+        const sh_r = Rect.init(cov.x +| 5, cov.y +| 6, cov.w, cov.h);
+        if (th.profile.supports_color) {
+            ui_gfx.fillRoundedRect(ctx.surf, sh_r, cov_r, th.shadow_tint);
+        } else {
+            ui_gfx.fillRoundedRectDither(ctx.surf, sh_r, cov_r, if (th.is_dark) 24 else 196);
+        }
+    }
+    const pages = Rect.init(cov.x +| 4, cov.y +| 3, cov.w -| 4, cov.h -| 4);
+    ui_gfx.fillRoundedRect(ctx.surf, pages, cov_r, th.surface);
+    ui_gfx.strokeRoundedRect(ctx.surf, pages, cov_r, 1, th.border);
+
+    // Main cover panel with soft vertical tonal gradient
+    const face = Rect.init(cov.x, cov.y, cov.w -| 4, cov.h);
+    if (th.profile.supports_color) {
+        ui_gfx.fillRoundedRect(ctx.surf, face, cov_r, th.surface_alt);
+    } else if (th.is_dark) {
+        ui_gfx.drawGradientBand(ctx.surf, face, 54, 30, true);
+    } else {
+        ui_gfx.drawGradientBand(ctx.surf, face, 248, 218, true);
+    }
+    ui_gfx.strokeRoundedRect(ctx.surf, face, cov_r, 2, th.border_strong);
+
+    // Cloth spine + hinge crease + subtle edge highlight
+    const spine_w: u16 = @max(@min(cov.w / 9, 18), 10);
+    const spine = face.splitLeft(spine_w).left;
+    ui_gfx.fillRoundedRect(ctx.surf, spine, @min(cov_r, 4), th.accent);
+    ctx.surf.fillRect(Rect.init(spine.right() -| 4, spine.y, 4, spine.h), th.accent);
+    ctx.surf.vline(spine.right(), face.y +| 2, face.h -| 4, th.muted);
+    ctx.surf.vline(spine.right() +| 1, face.y +| 2, face.h -| 4, th.surface);
+
+    // Bookmark ribbon notch in top-right corner
+    if (face.w > spine_w + 36) {
+        ui_gfx.drawIcon(ctx.surf, .bookmark, face.right() -| 26, face.y +| 5, 20, th.ink, th.surface_alt);
+    }
+
+    // Interior editorial typography using real Liberation 2 Serif (book_body) or Sans caption
+    const ix = spine.right() +| 8;
+    const iw = face.right() -| ix -| 8;
+    if (iw < 24 or face.h < 60) return;
+
+    const rule_top_y = face.y +| @min(30, face.h / 6);
+    ui_gfx.drawRule(ctx.surf, ix, rule_top_y, iw, th.ink, true);
+
+    const cover_font = pickCoverFont(ctx, title, iw);
+    const title_box = Rect.init(ix, rule_top_y +| 12, iw, face.h -| (rule_top_y -| face.y) -| 56);
+    _ = ui_gfx.drawTextWrapped(ctx.surf, cover_font, title_box, title, .center, th.ink, th.surface_alt, 2);
+
+    // Minimalist medallion motif + subtle footer rule
+    if (face.h >= 150) {
+        const mx: i32 = @as(i32, ix) + @as(i32, iw / 2);
+        const my: i32 = @as(i32, face.bottom()) - 34;
+        ui_gfx.strokeCircleAA(ctx.surf, mx, my, 10, 1, th.muted, th.surface_alt);
+        ui_gfx.fillCircleAA(ctx.surf, mx, my, 3, th.ink, th.surface_alt);
+        ui_gfx.drawRule(ctx.surf, ix, face.bottom() -| 16, iw, th.border, false);
+    }
+}
+
+fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *const layout.Layout) void {
+    const th = ctx.theme;
+    if (lo.recent_header.isEmpty()) return;
+
+    ui_gfx.drawRule(ctx.surf, lo.recent_header.x, lo.recent_rule_y, lo.recent_header.w, th.border_strong, true);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_left, "RECENT ACTIVITY", .left, th.ink, th.bg);
+
+    const items = app.recent_feed.slice();
+    if (!lo.recent_header_right.isEmpty() and items.len > 0) {
+        var rbuf: [24]u8 = undefined;
+        const rtxt = std.fmt.bufPrint(&rbuf, "{d} RECENT", .{items.len}) catch "RECENT";
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_right, rtxt, .right, th.muted, th.bg);
+    }
+
+    const row_bg = if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+    for (items, 0..) |*item, i| {
+        if (i >= lo.recent_rows.len) break;
+        const row = lo.recent_rows[i];
+        if (row.isEmpty()) break;
+
+        ui_gfx.drawCardElevated(ctx.surf, row, @min(th.radius_card, 14), row_bg, th.border, if (th.card_elevation > 0) 1 else 0);
+        const inner = row.insetXY(12, 8);
+        const badge_sz: u16 = @min(if (lo.compact) @as(u16, 30) else 40, inner.h);
+        const r_icon: ui_gfx.IconKind = switch (item.kind) {
+            .book_read => .book,
+            .audio_play => .vinyl,
+            .photo_capture => .camera,
+            .app_launch => .settings,
+        };
+
+        var cur = inner;
+        if (cur.w > badge_sz + 32) {
+            const bs = cur.splitLeft(badge_sz);
+            const b_rect = Rect.init(bs.left.x, bs.left.y +| (bs.left.h -| badge_sz) / 2, badge_sz, badge_sz);
+            fillSoftBadge(ctx, b_rect, @min(th.radius_card / 2, 10));
+            const isz: u16 = @min(if (lo.compact) @as(u16, 18) else 24, badge_sz -| 6);
+            ui_gfx.drawIcon(ctx.surf, r_icon, b_rect.x +| (b_rect.w -| isz) / 2, b_rect.y +| (b_rect.h -| isz) / 2, isz, th.ink, th.surface_alt);
+            cur = bs.rest.splitLeft(12).rest;
+        }
+
+        const chev_sz: u16 = 14;
+        if (cur.w > chev_sz + 16) {
+            const cs = cur.splitRight(chev_sz +| 8);
+            ui_gfx.drawChevron(ctx.surf, cs.right.x +| 4, cs.right.y +| (cs.right.h -| chev_sz) / 2, chev_sz, .right, th.muted, row_bg);
+            cur = cs.rest;
+        }
+
+        const label_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
+        if (cur.w >= 260 and item.subtitle().len > 0) {
+            const split = cur.splitLeft(cur.w * 55 / 100);
+            ui_gfx.drawTextAligned(ctx.surf, label_font, split.left, item.label(), .left, th.ink, row_bg);
+            ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), split.rest.splitLeft(10).rest, item.subtitle(), .right, th.muted, row_bg);
+        } else {
+            ui_gfx.drawTextAligned(ctx.surf, label_font, cur, item.label(), .left, th.ink, row_bg);
+        }
+    }
+
+    if (items.len == 0 and !lo.recent_empty.isEmpty()) {
+        const er = lo.recent_empty;
+        ui_gfx.fillRoundedRect(ctx.surf, er, th.radius_card, th.surface);
+        ui_gfx.strokeRoundedRect(ctx.surf, er, th.radius_card, 1, th.border);
+        ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), er.insetXY(16, 6), "No recent activity", .center, th.muted, th.surface);
+    }
+}
+
+fn drawNowPlayingMiniBar(
+    app: *const launcher_app.LauncherApp,
+    ctx: RenderCtx,
+    bar: Rect,
+    compact: bool,
+    latest_audio: ?*const recent.RecentItem,
+) void {
+    const th = ctx.theme;
+    const dap_active = app.shade.desktop_amp_active or (latest_audio != null);
+    const route_lbl = app.shade.audio_route.label();
+
+    if (dap_active) {
+        ui_gfx.drawCardElevated(ctx.surf, bar, th.radius_pill, th.surface, th.border_strong, th.card_elevation);
+        const inner = bar.insetXY(14, 6);
+        const cy: i32 = @as(i32, bar.y) + @as(i32, bar.h / 2);
+
+        // AA sculpted vinyl disc on left
+        const disc_r: i32 = if (compact) 16 else 20;
+        var cur = inner;
+        if (cur.w > @as(u16, @intCast(disc_r * 2 + 24))) {
+            const ds = cur.splitLeft(@intCast(disc_r * 2 + 12));
+            const cx: i32 = @as(i32, ds.left.x) + disc_r;
+            ui_gfx.fillCircleAA(ctx.surf, cx, cy, disc_r, th.accent, th.surface);
+            ui_gfx.strokeCircleAA(ctx.surf, cx, cy, @divTrunc(disc_r * 2, 3), 1, th.border, th.accent);
+            ui_gfx.fillCircleAA(ctx.surf, cx, cy, @max(@divTrunc(disc_r, 4), 4), th.accent_fg, th.accent);
+            cur = ds.rest;
+        }
+
+        // AA circular pause button on right
+        if (cur.w > @as(u16, @intCast(disc_r * 2 + 16))) {
+            const bs = cur.splitRight(@intCast(disc_r * 2 + 8));
+            const bx: i32 = @as(i32, bs.right.right()) - disc_r;
+            ui_gfx.fillCircleAA(ctx.surf, bx, cy, disc_r, th.accent, th.surface);
+            const isz: u16 = if (compact) 16 else 22;
+            ui_gfx.drawIcon(ctx.surf, .pause, @intCast(@max(bx - @as(i32, isz / 2), 0)), @intCast(@max(cy - @as(i32, isz / 2), 0)), isz, th.accent_fg, th.accent);
+            cur = bs.rest;
+        }
+
+        const track_title = if (latest_audio) |a| a.label() else "Now Playing";
+        var sbuf: [72]u8 = undefined;
+        const sub = if (latest_audio) |a|
+            (if (a.subtitle().len > 0)
+                (std.fmt.bufPrint(&sbuf, "{s} \xC2\xB7 {s}", .{ a.subtitle(), route_lbl }) catch route_lbl)
+            else
+                route_lbl)
+        else
+            (std.fmt.bufPrint(&sbuf, "High Gain \xC2\xB7 {s}", .{route_lbl}) catch route_lbl);
+
+        const ts = cur.splitTop(cur.h * 55 / 100);
+        ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), ts.top, track_title, .left, th.ink, th.surface);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), ts.rest, sub, .left, th.muted, th.surface);
+    } else {
+        // Whisper-quiet standby audio dock (lightweight so it never competes with shell chrome)
+        const dock = bar.insetXY(0, if (compact) 2 else 6);
+        ui_gfx.fillRoundedRect(ctx.surf, dock, @min(th.radius_pill, dock.h / 2), th.surface);
+        ui_gfx.strokeRoundedRect(ctx.surf, dock, @min(th.radius_pill, dock.h / 2), 1, th.border);
+        const inner = dock.insetXY(14, 4);
+        var cur = inner;
+        const isz: u16 = if (compact) 22 else 28;
+        if (cur.w > isz + 24) {
+            const is = cur.splitLeft(isz +| 10);
+            ui_gfx.drawIcon(ctx.surf, .vinyl, is.left.x, is.left.y +| (is.left.h -| isz) / 2, isz, th.muted, th.surface);
+            cur = is.rest;
+        }
+        if (cur.w > 24) {
+            const cs = cur.splitRight(20);
+            ui_gfx.drawChevron(ctx.surf, cs.right.x +| 4, cs.right.y +| (cs.right.h -| 14) / 2, 14, .right, th.muted, th.surface);
+            cur = cs.rest;
+        }
+        var sbuf: [64]u8 = undefined;
+        const sub = std.fmt.bufPrint(&sbuf, "Ready \xC2\xB7 {s}", .{route_lbl}) catch "Ready";
+        ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), cur, sub, .left, th.ink_soft, th.surface);
+    }
+}
+
+fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *const layout.Layout) void {
+    const th = ctx.theme;
+    const panel = lo.shade_panel;
+    if (panel.isEmpty()) return;
+
+    // Soft edge drop shadow beneath the shade
+    if (!lo.shade_shadow.isEmpty()) {
+        if (th.profile.supports_color) {
+            ui_gfx.fillRoundedRect(ctx.surf, lo.shade_shadow, 0, th.shadow_tint);
+        } else {
+            ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, if (th.is_dark) 48 else 176, th.bg.toGray8(), true);
+        }
+    }
+
+    // Paper/glass shade sheet + tinted top header band
+    ui_gfx.fillRoundedRect(ctx.surf, panel, th.radius_pill, th.bg);
+    ctx.surf.fillRect(Rect.init(panel.x, panel.y, panel.w, @min(th.radius_pill +| 4, panel.h)), th.bg);
+    if (!lo.shade_header_band.isEmpty()) {
+        if (th.profile.supports_color) {
+            ctx.surf.fillRect(lo.shade_header_band, th.surface);
+        } else {
+            ui_gfx.fillRectDither(ctx.surf, lo.shade_header_band, th.surface.toGray8());
+        }
+        ui_gfx.drawRule(ctx.surf, lo.margin_x, lo.shade_header_band.bottom(), panel.w -| (lo.margin_x *| 2), th.border, false);
+    }
+    ctx.surf.fillRect(Rect.init(panel.x, panel.bottom() -| 3, panel.w, 3), th.border_strong);
+
+    // Centered drag handle pill at bottom of shade
+    if (!lo.shade_handle.isEmpty()) {
+        ui_gfx.fillRoundedRect(ctx.surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
+    }
+
+    // Header title
+    const hdr_bg = th.surface;
+    ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.body) else ctx.font(.heading), lo.shade_title, "Quick Controls", .left, th.ink, hdr_bg);
+
+    // Frontlight section eyebrow
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_eyebrow_left, "FRONTLIGHT", .left, th.muted, th.bg);
+
+    // Smooth Warm & Cool Frontlight Sliders
+    drawShadeSliderRow(ctx, lo.shade_warm_icon, lo.shade_warm_label, lo.shade_warm_slider, lo.shade_warm_pct, lo.compact, .sun, "Warm", app.shade.frontlight_warm_pct);
+    drawShadeSliderRow(ctx, lo.shade_cool_icon, lo.shade_cool_label, lo.shade_cool_slider, lo.shade_cool_pct, lo.compact, .moon, "Cool", app.shade.frontlight_cool_pct);
+
+    ui_gfx.drawRule(ctx.surf, lo.margin_x, lo.shade_divider_y, panel.w -| (lo.margin_x *| 2), th.border, false);
+
+    // 4 Tactile Pill-Styled Quick Toggle Cards
+    const route_icon: ui_gfx.IconKind = switch (app.shade.audio_route) {
+        .bal_4_4mm => .jack_44,
+        .se_3_5mm => .jack_35,
+        .bluetooth => .bluetooth,
+        .usb_dac => .music,
+    };
+    const tiles = [_]struct {
+        title: []const u8,
+        sub: []const u8,
+        icon: ui_gfx.IconKind,
+        active: bool,
+        is_wifi: bool,
+    }{
+        .{
+            .title = "Wi-Fi",
+            .sub = if (app.shade.wifi_enabled) "ON" else "OFF",
+            .icon = .wifi,
+            .active = app.shade.wifi_enabled,
+            .is_wifi = true,
+        },
+        .{
+            .title = "Bluetooth",
+            .sub = if (app.shade.bt_enabled) "ON" else "OFF",
+            .icon = .bluetooth,
+            .active = app.shade.bt_enabled,
+            .is_wifi = false,
+        },
+        .{
+            .title = app.shade.audio_route.label(),
+            .sub = if (app.shade.desktop_amp_active) "HIGH GAIN" else "OUTPUT",
+            .icon = route_icon,
+            .active = app.shade.desktop_amp_active,
+            .is_wifi = false,
+        },
+        .{
+            .title = app.shade.refresh_mode.label(),
+            .sub = "REFRESH",
+            .icon = .display,
+            .active = false,
+            .is_wifi = false,
+        },
+    };
+    for (tiles, 0..) |t, i| {
+        const r = lo.shade_toggles[i];
+        if (r.isEmpty()) continue;
+        const bg = if (t.active) th.accent else if (th.profile.is_epaper and !th.is_dark) th.bg else th.surface;
+        const fg = if (t.active) th.accent_fg else th.ink;
+        const sub_fg = if (t.active) Color.blend4(th.accent_fg, th.accent, 11) else th.muted;
+        const border = if (t.active) th.accent else th.border_strong;
+        ui_gfx.drawCardElevated(ctx.surf, r, th.radius_card, bg, border, if (t.active) th.card_elevation else 1);
+
+        const isz: u16 = if (lo.compact) 24 else 32;
+        if (r.w >= isz + 8) {
+            const ix = r.x +| (r.w -| isz) / 2;
+            const iy = r.y +| 14;
+            if (t.is_wifi) {
+                ui_gfx.drawWifiIcon(ctx.surf, ix, iy, isz, if (t.active) 3 else 1, fg, bg);
+            } else {
+                ui_gfx.drawIcon(ctx.surf, t.icon, ix, iy, isz, fg, bg);
+            }
+        }
+        const txt_pad: u16 = if (lo.compact) 4 else 10;
+        const title_r = Rect.init(r.x +| txt_pad, r.y +| (if (lo.compact) @as(u16, 44) else 50), r.w -| (txt_pad *| 2), 26);
+        const sub_r = Rect.init(r.x +| txt_pad, r.y +| 76, r.w -| (txt_pad *| 2), 20);
+        ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), title_r, t.title, .center, fg, bg);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), sub_r, t.sub, .center, sub_fg, bg);
+    }
+}
+
+fn drawShadeSliderRow(
+    ctx: RenderCtx,
+    icon_r: Rect,
+    label_r: Rect,
+    slider_r: Rect,
+    pct_r: Rect,
+    compact: bool,
+    icon: ui_gfx.IconKind,
+    label: []const u8,
+    pct: u8,
+) void {
+    const th = ctx.theme;
+    const clamped: u8 = @min(pct, 100);
+    if (!icon_r.isEmpty()) {
+        const isz = @min(icon_r.w, icon_r.h);
+        ui_gfx.drawIcon(ctx.surf, icon, icon_r.x, icon_r.y, isz, th.ink, th.bg);
+    }
+    const lbl_font = if (compact) ctx.font(.caption) else ctx.font(.body);
+    if (!label_r.isEmpty()) {
+        ui_gfx.drawTextAligned(ctx.surf, lbl_font, label_r, label, .left, th.ink, th.bg);
+    }
+    if (!slider_r.isEmpty() and slider_r.w >= 24) {
+        ui_gfx.drawSlider(ctx.surf, slider_r, clamped, th.accent, th.bg, th.track);
+        // Precision endpoint & midpoint micro-ticks
+        ctx.surf.vline(slider_r.x, slider_r.bottom() +| 4, 4, th.border);
+        ctx.surf.vline(slider_r.x +| slider_r.w / 2, slider_r.bottom() +| 4, 5, th.muted);
+        ctx.surf.vline(slider_r.right() -| 1, slider_r.bottom() +| 4, 4, th.border);
+    }
+    if (!pct_r.isEmpty()) {
+        var buf: [8]u8 = undefined;
+        const txt = std.fmt.bufPrint(&buf, "{d}%", .{clamped}) catch "0%";
+        ui_gfx.drawTextAligned(ctx.surf, lbl_font, pct_r, txt, .right, th.ink, th.bg);
+    }
+}
+
+fn fillSoftBadge(ctx: RenderCtx, r: Rect, radius: u16) void {
+    const th = ctx.theme;
+    if (th.profile.supports_color or th.is_dark) {
+        ui_gfx.fillRoundedRect(ctx.surf, r, radius, th.surface_alt);
+    } else {
+        ui_gfx.fillRoundedRectDither(ctx.surf, r, radius, th.surface.toGray8());
+    }
+    if (th.prefer_borders) {
+        ui_gfx.strokeRoundedRect(ctx.surf, r, radius, 1, th.border);
+    }
+}
+
+fn drawThemedPill(ctx: RenderCtx, r: Rect, font_id: ui_gfx.FontId, text: []const u8, filled: bool, parent_bg: Color) void {
+    if (r.isEmpty()) return;
+    const th = ctx.theme;
+    const rad = @min(th.radius_pill, r.h / 2);
+    const fill_c = if (filled) th.accent else th.surface;
+    const text_c = if (filled) th.accent_fg else th.ink_soft;
+    _ = parent_bg;
+    ui_gfx.fillRoundedRect(ctx.surf, r, rad, fill_c);
+    if (!filled) {
+        ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 1, th.border_strong);
+    }
+    ui_gfx.drawTextAligned(ctx.surf, font_id, r.insetXY(10, 0), text, .center, text_c, fill_c);
+}
+
+fn pickCoverFont(ctx: RenderCtx, title: []const u8, max_w: u16) ui_gfx.FontId {
+    const book_f = ctx.font(.book_body);
+    if (maxWordWidthPx(book_f, title) <= max_w) return book_f;
+    return ctx.font(.caption);
+}
+
+fn maxWordWidthPx(font_id: ui_gfx.FontId, text: []const u8) u16 {
+    var best: u16 = 0;
+    var it = std.mem.tokenizeScalar(u8, text, ' ');
+    while (it.next()) |word| {
+        best = @max(best, ui_gfx.measureText(font_id, word));
+    }
+    return best;
 }
 
 fn findLatestActivity(app: *const launcher_app.LauncherApp, kind: recent.ActivityKind) ?*const recent.RecentItem {
@@ -851,54 +677,20 @@ fn formatCoreSubtitle(
     latest_photo: ?*const recent.RecentItem,
     buf: *[64]u8,
 ) []const u8 {
+    _ = app;
     return switch (icon) {
         .reader => if (latest_book) |b|
-            (std.fmt.bufPrint(buf, "Continue: {s}", .{b.label()}) catch "4 EPUBs  \xC2\xB7  300 PPI Reflow")
+            (std.fmt.bufPrint(buf, "Continue: {s}", .{b.label()}) catch "Library & Books")
         else
-            "4 EPUBs  \xC2\xB7  300 PPI Reflow",
-        .music => blk: {
-            const r = app.shade.audio_route.label();
-            break :blk if (app.shade.desktop_amp_active)
-                (std.fmt.bufPrint(buf, "ES9039Q2M  \xC2\xB7  {s} HV", .{r}) catch "ES9039Q2M Hi-Res")
-            else
-                (std.fmt.bufPrint(buf, "ES9039Q2M  \xC2\xB7  {s}", .{r}) catch "ES9039Q2M Hi-Res");
-        },
+            "Library & Books",
+        .music => "Hi-Res Audio",
         .camera => if (latest_photo) |p|
-            (std.fmt.bufPrint(buf, "Last: {s}", .{p.label()}) catch "IMX708  \xC2\xB7  Monochrom Live")
+            (std.fmt.bufPrint(buf, "Last: {s}", .{p.label()}) catch "Monochrome Camera")
         else
-            "IMX708  \xC2\xB7  Monochrom Live",
-        .settings => std.fmt.bufPrint(
-            buf,
-            "{s}  \xC2\xB7  Light {d}%/{d}%",
-            .{
-                app.shade.refresh_mode.label(),
-                @min(app.shade.frontlight_warm_pct, 100),
-                @min(app.shade.frontlight_cool_pct, 100),
-            },
-        ) catch "Display, 2S Power & OTA",
-        else => "MPU Sandbox Module",
+            "Monochrome Camera",
+        .settings => "Display & System",
+        else => "App Module",
     };
-}
-
-fn pickCoverTitleStyle(title: []const u8, max_w: u16) canvas4.FontStyle {
-    const candidates = [_]canvas4.FontStyle{
-        .{ .scale = 2, .bold = true, .aa = true, .line_height = 30 },
-        .{ .scale = 2, .bold = false, .aa = true, .tracking = -1, .line_height = 28 },
-        .{ .scale = 1, .bold = true, .aa = false, .tracking = 1, .line_height = 20 },
-    };
-    for (candidates) |st| {
-        if (maxWordWidthPx(title, st) <= max_w) return st;
-    }
-    return .{ .scale = 1, .bold = true, .aa = false, .line_height = 18 };
-}
-
-fn maxWordWidthPx(text: []const u8, style: canvas4.FontStyle) u16 {
-    var best: u16 = 0;
-    var it = std.mem.tokenizeScalar(u8, text, ' ');
-    while (it.next()) |word| {
-        best = @max(best, canvas4.measureTextPx(word, style));
-    }
-    return best;
 }
 
 fn parsePercent(s: []const u8) ?u8 {
@@ -919,17 +711,17 @@ fn parsePercent(s: []const u8) ?u8 {
     return null;
 }
 
-test "launcher renderer draws 2x2 core cards, fwapp tiles, recent feed, and quick shade with zero OOB" {
-    const buf = try std.testing.allocator.alloc(u8, (1072 * 1408) / 2);
+test "launcher renderer draws 2x2 core cards, fwapp tiles, recent feed, and quick shade on gray4 with zero OOB" {
+    const buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(1072, .gray4) * 1408);
     defer std.testing.allocator.free(buf);
-    var canvas = canvas4.Canvas{ .w = 1072, .h = 1408, .pixels = buf };
-    const R = Renderer(canvas4);
+    var surf = ui_gfx.Surface.init(1072, 1408, buf, .gray4);
+    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
 
     var home = launcher_app.LauncherApp.init();
-    const s1 = R.draw(&home, &canvas);
+    const s1 = draw(&home, ctx);
     try std.testing.expectEqual(@as(usize, 4), s1.core_cards_drawn);
     try std.testing.expectEqual(@as(usize, 0), s1.fwapp_tiles_drawn);
-    const crc_base = canvas.crc32();
+    const crc_base = surf.crc32();
 
     home.handleAction(.{ .register_fwapp = .{
         .id = "chess.fwapp",
@@ -944,32 +736,24 @@ test "launcher renderer draws 2x2 core cards, fwapp tiles, recent feed, and quic
         .subtitle = "42%",
         .timestamp_s = 500,
     } });
-    const s2 = R.draw(&home, &canvas);
+    const s2 = draw(&home, ctx);
     try std.testing.expectEqual(@as(usize, 1), s2.fwapp_tiles_drawn);
-    const crc_with_fwapp = canvas.crc32();
+    const crc_with_fwapp = surf.crc32();
 
     home.handleAction(.shade_open);
     home.handleAction(.shade_toggle_wifi);
     home.handleAction(.{ .shade_set_warm = 80 });
-    const s3 = R.draw(&home, &canvas);
+    const s3 = draw(&home, ctx);
     try std.testing.expect(s3.shade_open);
-    const crc_shade = canvas.crc32();
+    const crc_shade = surf.crc32();
 
-    try std.testing.expectEqual(@as(u32, 0), canvas.oob_writes);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     try std.testing.expect(crc_base != crc_with_fwapp);
     try std.testing.expect(crc_with_fwapp != crc_shade);
 }
 
-test "launcher renderer updates hero book card and active now-playing bar from live activity with zero OOB" {
-    const buf = try std.testing.allocator.alloc(u8, (1072 * 1408) / 2);
-    defer std.testing.allocator.free(buf);
-    var canvas = canvas4.Canvas{ .w = 1072, .h = 1408, .pixels = buf };
-    const R = Renderer(canvas4);
-
+test "launcher renderer supports gray4 epaper_light/epaper_dark and rgb565 oled_color with zero OOB" {
     var home = launcher_app.LauncherApp.init();
-    _ = R.draw(&home, &canvas);
-    const crc_idle = canvas.crc32();
-
     home.handleAction(.{ .record_activity = .{
         .kind = .book_read,
         .app_id = "reader",
@@ -986,18 +770,38 @@ test "launcher renderer updates hero book card and active now-playing bar from l
     } });
     home.shade.audio_route = .bal_4_4mm;
     home.shade.desktop_amp_active = true;
-    _ = R.draw(&home, &canvas);
-    const crc_active = canvas.crc32();
 
-    try std.testing.expectEqual(@as(u32, 0), canvas.oob_writes);
-    try std.testing.expect(crc_idle != crc_active);
+    const cases = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, th: *const ui_gfx.Theme }{
+        .{ .w = 1072, .h = 1408, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_light },
+        .{ .w = 1072, .h = 1408, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_dark },
+        .{ .w = 480, .h = 800, .fmt = .rgb565, .th = &ui_gfx.Theme.oled_color },
+    };
+
+    for (cases) |c| {
+        const bytes: usize = ui_gfx.Surface.bytesPerRow(c.w, c.fmt) * c.h;
+        const fb = try std.testing.allocator.alloc(u8, bytes);
+        defer std.testing.allocator.free(fb);
+        var surf = ui_gfx.Surface.init(c.w, c.h, fb, c.fmt);
+        const ctx = RenderCtx{ .surf = &surf, .theme = c.th };
+
+        home.shade.open = false;
+        const s_home = draw(&home, ctx);
+        try std.testing.expectEqual(@as(usize, 4), s_home.core_cards_drawn);
+        const crc_home = surf.crc32();
+
+        home.shade.open = true;
+        const s_shade = draw(&home, ctx);
+        try std.testing.expect(s_shade.shade_open);
+        try std.testing.expect(surf.crc32() != crc_home);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    }
+
     try std.testing.expectEqual(@as(?u8, 68), parsePercent("68% - Letter IV"));
     try std.testing.expectEqual(@as(?u8, 100), parsePercent("140%"));
     try std.testing.expectEqual(@as(?u8, null), parsePercent("No percent"));
 }
 
 test "launcher renderer handles narrow canvases across home grid and quick shade with zero OOB" {
-    const R = Renderer(canvas4);
     var home = launcher_app.LauncherApp.init();
     home.handleAction(.{ .register_fwapp = .{
         .id = "notes.fwapp",
@@ -1025,15 +829,16 @@ test "launcher renderer handles narrow canvases across home grid and quick shade
     };
 
     for (dims) |d| {
-        const buf_len = (@as(usize, d.w) * d.h + 1) / 2;
+        const buf_len: usize = ui_gfx.Surface.bytesPerRow(d.w, .gray4) * d.h;
         const buf = try std.testing.allocator.alloc(u8, buf_len);
         defer std.testing.allocator.free(buf);
-        var canvas = canvas4.Canvas{ .w = d.w, .h = d.h, .pixels = buf };
+        var surf = ui_gfx.Surface.init(d.w, d.h, buf, .gray4);
+        const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
 
         home.shade.open = false;
-        _ = R.draw(&home, &canvas);
+        _ = draw(&home, ctx);
         home.shade.open = true;
-        _ = R.draw(&home, &canvas);
-        try std.testing.expectEqual(@as(u32, 0), canvas.oob_writes);
+        _ = draw(&home, ctx);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     }
 }

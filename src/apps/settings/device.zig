@@ -17,8 +17,26 @@ pub const RefreshPreference = enum(u8) {
         return switch (self) {
             .quality_gc16 => "GC16 Crisp",
             .balanced_gc4 => "GC4 Balanced",
-            .fast_du => "DU Fast",
-            .ultra_a2 => "A2 Rapid",
+            .fast_du => "DU4 Fast",
+            .ultra_a2 => "A2 Turbo",
+        };
+    }
+
+    pub fn shortCode(self: RefreshPreference) []const u8 {
+        return switch (self) {
+            .quality_gc16 => "GC16",
+            .balanced_gc4 => "GC4",
+            .fast_du => "DU4",
+            .ultra_a2 => "A2",
+        };
+    }
+
+    pub fn subtitle(self: RefreshPreference) []const u8 {
+        return switch (self) {
+            .quality_gc16 => "16-Gray Books",
+            .balanced_gc4 => "4-Gray Smooth",
+            .fast_du => "Fast Text UI",
+            .ultra_a2 => "8Hz Max Speed",
         };
     }
 

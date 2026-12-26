@@ -21,6 +21,10 @@ entrypoint consuming the top-level Rev 1.1 virtual hardware catalog in
   `zig-out/bin/ra8_dap_ereader_cpu1_m33.elf` (Cortex-M33), verifying
   `1072x1448` EPD framebuffer output, telemetry, `faultReport`, and
   `mcp_main.zig` registry runners (`runWithRegistry` / `serveWithRegistry`).
+- `emu/sd_persistence_e2e.zig`: Live `SDHI1` + FAT32 cold-reboot persistence,
+  detached-SD honesty, safe-eject vs unsafe hot-eject fault detection,
+  `IMX708`/`CEU` PGM camera save, `ESP32-C6` (`SCI0`) & `FSC-BT1058` (`SCI5`)
+  AT radio telemetry, and `GPT10` frontlight PWM E2E suite.
 - `emu/rewind_e2e.zig`: Live `history_frames = 240` capture, rewind, and
   restore E2E test plus `verify.zon` contract alignment checks.
 - `emu/mcp_http_e2e.zig`: Live `--mcp-http` E2E test verifying RFC 9728

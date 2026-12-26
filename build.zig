@@ -29,17 +29,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run host unit and integration tests for ra8-dap-ereader");
 
-    // Shared 4-bit grayscale canvas primitive (legacy Stage 4) + concrete display-agnostic ui_gfx (Stage 5).
-    const canvas4_mod = b.createModule(.{
-        .root_source_file = b.path("src/apps/canvas4.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = canvas4_mod })).step);
-    const canvas4_fs_mod = b.createModule(.{
-        .root_source_file = b.path("src/apps/canvas4.zig"),
-    });
-
+    // Shared concrete display-agnostic graphics/font/icon engine (ui_gfx).
     const ui_gfx_mod = b.createModule(.{
         .root_source_file = b.path("src/apps/ui_gfx/root.zig"),
         .target = target,
@@ -67,7 +57,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         if (std.mem.startsWith(u8, root_path, "src/apps/")) {
-            mod.addImport("canvas4", canvas4_mod);
             mod.addImport("ui_gfx", ui_gfx_mod);
         }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
@@ -136,7 +125,7 @@ pub fn build(b: *std.Build) void {
 
     {
 
-        // Reader app unit tests (depends on fw_os + shared canvas4).
+        // Reader app unit tests (depends on fw_os + shared ui_gfx).
         const reader_mod = b.createModule(.{
             .root_source_file = b.path("src/apps/reader/root.zig"),
             .target = target,
@@ -145,7 +134,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "fw_os", .module = fw_os_mod.? },
             },
         });
-        reader_mod.addImport("canvas4", canvas4_mod);
         reader_mod.addImport("ui_gfx", ui_gfx_mod);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reader_mod })).step);
 
@@ -160,7 +148,6 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
-        launcher_e2e_mod.addImport("canvas4", canvas4_mod);
         launcher_e2e_mod.addImport("ui_gfx", ui_gfx_mod);
         const e2e_specs = [_]struct { path: []const u8, imports: []const std.Build.Module.Import }{
             .{
@@ -262,7 +249,6 @@ pub fn build(b: *std.Build) void {
         cpu0_mod.addImport("fw_drv_sensors", fw_drv_sensors_mod.?);
         cpu0_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
-        cpu0_mod.addImport("canvas4", canvas4_mod);
         cpu0_mod.addImport("ui_gfx", ui_gfx_mod);
 
         cpu1_mod.addImport("fw_rpc", fw_rpc_mod);
@@ -291,7 +277,7 @@ pub fn build(b: *std.Build) void {
     const cpu0_m85_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = m85_target,
-        .optimize = .ReleaseFast,
+        .optimize = .ReleaseSmall,
         .imports = &.{.{ .name = "build_options", .module = opts_mod }},
     });
     const cpu1_m33_mod = b.createModule(.{
@@ -314,7 +300,6 @@ pub fn build(b: *std.Build) void {
         cpu0_m85_mod.addImport("fw_drv_sensors", fw_drv_sensors_mod.?);
         cpu0_m85_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_m85_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
-        cpu0_m85_mod.addImport("canvas4", canvas4_fs_mod);
         cpu0_m85_mod.addImport("ui_gfx", ui_gfx_fs_mod);
 
         cpu1_m33_mod.addImport("fw_rpc", fw_rpc_mod);

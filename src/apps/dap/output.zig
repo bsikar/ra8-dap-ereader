@@ -78,9 +78,9 @@ pub const LockoutReason = enum(u8) {
 
 pub const EnvironmentTelemetry = struct {
     pd_desktop_capable: bool = false,
-    pd_contract_watts: u16 = 0,
+    pd_watts: ?u16 = null,
     thermal_tier: ThermalTier = .normal,
-    board_temp_dc: i16 = 300,
+    board_temp_dc: ?i16 = null,
     bt_connected: bool = false,
     usb_host_attached: bool = false,
     se_jack_inserted: bool = false,
@@ -94,10 +94,34 @@ pub const SwitchResult = struct {
     demoted_to_portable: bool = false,
 };
 
+pub const AudioSignalTelemetry = struct {
+    rms_dbfs_dc: ?i16 = null,
+    peak_dbfs_dc: ?i16 = null,
+    noise_floor_dbfs_dc: ?i16 = null,
+    snr_db_dc: ?u16 = null,
+    clock_locked: ?bool = null,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    bt_rssi_dbm: ?i8 = null,
+    bt_snr_db: ?u8 = null,
+    bt_bitrate_kbps: ?u16 = null,
+
+    /// Returns measured SNR in tenths of dB (`snr_db_dc` if explicitly provided,
+    /// otherwise `rms_dbfs_dc - noise_floor_dbfs_dc` clamped >= 0 when both are live).
+    pub fn measuredSnrDc(self: *const AudioSignalTelemetry) ?u16 {
+        if (self.snr_db_dc) |s| return s;
+        const rms = self.rms_dbfs_dc orelse return null;
+        const floor = self.noise_floor_dbfs_dc orelse return null;
+        const diff: i32 = @as(i32, rms) - @as(i32, floor);
+        return if (diff <= 0) 0 else @intCast(@min(diff, std.math.maxInt(u16)));
+    }
+};
+
 pub const OutputController = struct {
     route: OutputRoute = .se_3_5mm,
     amp_mode: AmpMode = .portable,
     env: EnvironmentTelemetry = .{},
+    signal: AudioSignalTelemetry = .{},
     active_lockout: LockoutReason = .none,
     switch_count: u32 = 0,
     mute_transitions: u32 = 0,
@@ -275,31 +299,57 @@ pub const RecorderState = enum(u8) {
     saved,
 };
 
-/// Inline/MEMS microphone recorder stub backed by TLV320ADC5120 on hardware.
+pub const RecorderError = enum(u8) {
+    none,
+    backend_unavailable,
+    inline_mic_absent,
+    busy_recording,
+};
+
+/// Inline/MEMS microphone recorder backed by TLV320ADC5120 + WAV writer on hardware.
+/// Defaults to `backend_attached = false` and `peak_dbfs_tenths = null` so the UI
+/// honestly reports unavailability until a real ADC + storage sink is attached.
 pub const MicRecorderStub = struct {
     pub const max_gain_db: u8 = 42;
     pub const max_clip_ms: u32 = 3_600_000;
 
+    backend_attached: bool = false,
     source: MicSource = .mems_im73a135,
     state: RecorderState = .idle,
+    last_error: RecorderError = .none,
     sample_rate_hz: u32 = 48_000,
     gain_db: u8 = 18,
     hpf_enabled: bool = true,
     inline_mic_detected: bool = false,
     elapsed_ms: u32 = 0,
-    peak_dbfs_tenths: i16 = -600,
+    peak_dbfs_tenths: ?i16 = null,
     saved_clips: u32 = 0,
 
     pub fn init() MicRecorderStub {
         return .{};
     }
 
+    pub fn attachBackend(self: *MicRecorderStub, attached: bool) void {
+        self.backend_attached = attached;
+        if (!attached) {
+            self.state = .idle;
+            self.peak_dbfs_tenths = null;
+        } else if (self.last_error == .backend_unavailable) {
+            self.last_error = .none;
+        }
+    }
+
     pub fn selectSource(self: *MicRecorderStub, src: MicSource) error{ InlineMicAbsent, BusyRecording }!void {
-        if (self.state == .recording) return error.BusyRecording;
+        if (self.state == .recording) {
+            self.last_error = .busy_recording;
+            return error.BusyRecording;
+        }
         if (src == .inline_trrs_ctia and !self.inline_mic_detected) {
+            self.last_error = .inline_mic_absent;
             return error.InlineMicAbsent;
         }
         self.source = src;
+        self.last_error = .none;
     }
 
     pub fn setInlineDetected(self: *MicRecorderStub, detected: bool) void {
@@ -318,10 +368,17 @@ pub const MicRecorderStub = struct {
     }
 
     pub fn start(self: *MicRecorderStub) void {
+        if (!self.backend_attached) {
+            self.state = .idle;
+            self.peak_dbfs_tenths = null;
+            self.last_error = .backend_unavailable;
+            return;
+        }
         if (self.state == .idle or self.state == .saved) {
             self.elapsed_ms = 0;
-            self.peak_dbfs_tenths = -600;
+            self.peak_dbfs_tenths = null;
         }
+        self.last_error = .none;
         self.state = .recording;
     }
 
@@ -331,42 +388,68 @@ pub const MicRecorderStub = struct {
         }
     }
 
-    pub fn tick(self: *MicRecorderStub, dt_ms: u32, measured_peak_tenths: i16) void {
-        if (self.state != .recording) return;
+    pub fn tick(self: *MicRecorderStub, dt_ms: u32, measured_peak_tenths: ?i16) void {
+        if (!self.backend_attached or self.state != .recording) return;
         const next_ms = @as(u64, self.elapsed_ms) + dt_ms;
         self.elapsed_ms = @intCast(@min(next_ms, max_clip_ms));
-        self.peak_dbfs_tenths = std.math.clamp(measured_peak_tenths, -960, 0);
+        if (measured_peak_tenths) |pk| {
+            self.peak_dbfs_tenths = std.math.clamp(pk, -960, 0);
+        }
     }
 
     pub fn stopAndSave(self: *MicRecorderStub) bool {
+        if (!self.backend_attached) {
+            self.state = .idle;
+            self.last_error = .backend_unavailable;
+            return false;
+        }
         if (self.state != .recording and self.state != .paused) return false;
-        self.state = .saved;
         if (self.elapsed_ms > 0) {
+            self.state = .saved;
             self.saved_clips +|= 1;
+            self.last_error = .none;
             return true;
         }
+        self.state = .idle;
         return false;
     }
 };
 
 test "desktop amp lockouts for 3.5mm SE, missing PD, and thermal trip with auto-demotion" {
     var out = OutputController.init();
+    // Honest defaults: no fabricated temperature, PD wattage, or audio/BLE signal telemetry.
+    try std.testing.expectEqual(@as(?i16, null), out.env.board_temp_dc);
+    try std.testing.expectEqual(@as(?u16, null), out.env.pd_watts);
+    try std.testing.expectEqual(@as(?u16, null), out.signal.measuredSnrDc());
+    try std.testing.expectEqual(@as(?bool, null), out.signal.clock_locked);
+    try std.testing.expectEqual(@as(?i8, null), out.signal.bt_rssi_dbm);
+
+    // Computed SNR from live RMS and noise floor + explicit SNR override + BLE telemetry.
+    out.signal.rms_dbfs_dc = -142;
+    out.signal.noise_floor_dbfs_dc = -1107;
+    try std.testing.expectEqual(@as(?u16, 965), out.signal.measuredSnrDc());
+    out.signal.snr_db_dc = 1024;
+    try std.testing.expectEqual(@as(?u16, 1024), out.signal.measuredSnrDc());
+    out.signal.bt_rssi_dbm = -58;
+    out.signal.bt_snr_db = 30;
+    out.signal.bt_bitrate_kbps = 990;
+    try std.testing.expectEqual(@as(?i8, -58), out.signal.bt_rssi_dbm);
 
     // 3.5mm SE blocks desktop +/-12V even with PD active.
-    _ = out.updateEnvironment(.{ .pd_desktop_capable = true, .pd_contract_watts = 30, .thermal_tier = .normal });
+    _ = out.updateEnvironment(.{ .pd_desktop_capable = true, .pd_watts = 30, .thermal_tier = .normal });
     const se_res = out.setAmpMode(.desktop);
     try std.testing.expect(!se_res.accepted);
     try std.testing.expectEqual(LockoutReason.se_headphone_hv_blocked, se_res.lockout);
 
     // 4.4mm BAL without PD blocks desktop mode cleanly.
     _ = out.setRoute(.bal_4_4mm);
-    _ = out.updateEnvironment(.{ .pd_desktop_capable = false, .pd_contract_watts = 0, .thermal_tier = .normal });
+    _ = out.updateEnvironment(.{ .pd_desktop_capable = false, .pd_watts = 0, .thermal_tier = .normal });
     const pd_res = out.setAmpMode(.desktop);
     try std.testing.expect(!pd_res.accepted);
     try std.testing.expectEqual(LockoutReason.pd_contract_required, pd_res.lockout);
 
     // 4.4mm BAL with PD >= 20W and normal thermal enables desktop mode.
-    _ = out.updateEnvironment(.{ .pd_desktop_capable = true, .pd_contract_watts = 45, .thermal_tier = .normal });
+    _ = out.updateEnvironment(.{ .pd_desktop_capable = true, .pd_watts = 45, .thermal_tier = .normal });
     const ok_res = out.setAmpMode(.desktop);
     try std.testing.expect(ok_res.accepted);
     try std.testing.expect(ok_res.requires_mute_transition);
@@ -375,7 +458,7 @@ test "desktop amp lockouts for 3.5mm SE, missing PD, and thermal trip with auto-
     // Thermal hot trip automatically demotes back to portable with mute transition.
     const hot_res = out.updateEnvironment(.{
         .pd_desktop_capable = true,
-        .pd_contract_watts = 45,
+        .pd_watts = 45,
         .thermal_tier = .hot_disable_desktop_amp,
     });
     try std.testing.expect(hot_res.demoted_to_portable);
@@ -383,7 +466,7 @@ test "desktop amp lockouts for 3.5mm SE, missing PD, and thermal trip with auto-
     try std.testing.expectEqual(LockoutReason.thermal_hot_lockout, out.active_lockout);
 
     // Switching from desktop BAL to 3.5mm SE auto-demotes safely.
-    _ = out.updateEnvironment(.{ .pd_desktop_capable = true, .pd_contract_watts = 45, .thermal_tier = .normal });
+    _ = out.updateEnvironment(.{ .pd_desktop_capable = true, .pd_watts = 45, .thermal_tier = .normal });
     try std.testing.expect(out.setAmpMode(.desktop).accepted);
     const sw = out.setRoute(.se_3_5mm);
     try std.testing.expect(sw.accepted);
@@ -391,8 +474,18 @@ test "desktop amp lockouts for 3.5mm SE, missing PD, and thermal trip with auto-
     try std.testing.expectEqual(AmpMode.portable, out.amp_mode);
 }
 
-test "inline and MEMS mic recorder stub flow" {
+test "inline and MEMS mic recorder honest unattached refusal and attached flow" {
     var rec = MicRecorderStub.init();
+    // Unattached backend honestly refuses to record or save and exposes null peak.
+    try std.testing.expect(!rec.backend_attached);
+    try std.testing.expectEqual(@as(?i16, null), rec.peak_dbfs_tenths);
+    rec.start();
+    try std.testing.expectEqual(RecorderState.idle, rec.state);
+    try std.testing.expectEqual(RecorderError.backend_unavailable, rec.last_error);
+    try std.testing.expect(!rec.stopAndSave());
+
+    // Once backend is attached, recording and peak telemetry work end-to-end.
+    rec.attachBackend(true);
     try std.testing.expectError(error.InlineMicAbsent, rec.selectSource(.inline_trrs_ctia));
     rec.setInlineDetected(true);
     try rec.selectSource(.inline_trrs_ctia);
@@ -401,6 +494,7 @@ test "inline and MEMS mic recorder stub flow" {
     rec.start();
     try std.testing.expectError(error.BusyRecording, rec.selectSource(.mems_im73a135));
     rec.tick(2500, -125);
+    try std.testing.expectEqual(@as(?i16, -125), rec.peak_dbfs_tenths);
     rec.pause();
     try std.testing.expect(rec.stopAndSave());
     try std.testing.expectEqual(@as(u32, 1), rec.saved_clips);
@@ -434,13 +528,14 @@ test "dap output fault injection: critical thermal mute from portable, counter s
 
     // Recorder bounds: zero-length save returns false, huge dt_ms clamps to max_clip_ms, saved_clips saturates.
     var rec = MicRecorderStub.init();
+    rec.attachBackend(true);
     try std.testing.expect(!rec.stopAndSave());
     rec.start();
     try std.testing.expect(!rec.stopAndSave());
     rec.start();
     rec.tick(std.math.maxInt(u32), 500);
     try std.testing.expectEqual(MicRecorderStub.max_clip_ms, rec.elapsed_ms);
-    try std.testing.expectEqual(@as(i16, 0), rec.peak_dbfs_tenths);
+    try std.testing.expectEqual(@as(?i16, 0), rec.peak_dbfs_tenths);
     rec.saved_clips = std.math.maxInt(u32);
     try std.testing.expect(rec.stopAndSave());
     try std.testing.expectEqual(std.math.maxInt(u32), rec.saved_clips);

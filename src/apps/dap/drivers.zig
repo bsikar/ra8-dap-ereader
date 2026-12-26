@@ -135,6 +135,12 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                 .no_pd_power => .pd_contract_required,
                 .thermal_limit => .thermal_hot_lockout,
             };
+            if (@hasField(AudioMod.AudioStatus, "underrun_count")) {
+                app.out_ctrl.signal.underrun_count = status.underrun_count;
+            }
+            if (@hasField(AudioMod.AudioStatus, "active_faults")) {
+                app.out_ctrl.signal.dc_fault_count = status.active_faults;
+            }
         }
     };
 }
@@ -147,7 +153,7 @@ pub fn PowerThermalBridge(comptime PowerDrv: type) type {
             app: *dap_app.DapApp,
             contract: PowerDrv.tps25751s.Contract,
             tier: PowerDrv.tmp1075.ThermalTier,
-            board_temp_dc: i16,
+            board_temp_dc: ?i16,
         ) void {
             const mapped_tier: dap_out.ThermalTier = switch (tier) {
                 .normal => .normal,
@@ -157,7 +163,7 @@ pub fn PowerThermalBridge(comptime PowerDrv: type) type {
             };
             var env = app.out_ctrl.env;
             env.pd_desktop_capable = contract.desktop_amp_capable;
-            env.pd_contract_watts = @intCast(@min(contract.power_mw / 1000, 240));
+            env.pd_watts = @intCast(@min(contract.power_mw / 1000, 240));
             env.thermal_tier = mapped_tier;
             env.board_temp_dc = board_temp_dc;
             app.handleAction(.{ .update_environment = env });
@@ -286,7 +292,8 @@ test "dap PowerThermalBridge preserves jack/BT/USB attachment flags and clamps e
 
     const Bridge = PowerThermalBridge(FakePowerDrv);
     Bridge.applyTelemetry(&dap, .{ .desktop_amp_capable = true, .power_mw = 999_999 }, .normal, 310);
-    try std.testing.expectEqual(@as(u16, 240), dap.out_ctrl.env.pd_contract_watts);
+    try std.testing.expectEqual(@as(?u16, 240), dap.out_ctrl.env.pd_watts);
+    try std.testing.expectEqual(@as(?i16, 310), dap.out_ctrl.env.board_temp_dc);
     try std.testing.expect(dap.out_ctrl.env.bt_connected);
     try std.testing.expect(dap.out_ctrl.env.usb_host_attached);
     try std.testing.expect(dap.out_ctrl.env.bal_jack_inserted);

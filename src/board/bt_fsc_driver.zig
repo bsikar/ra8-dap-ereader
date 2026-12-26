@@ -1,0 +1,1024 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Zero-heap freestanding Feasycom FSC-BT1058 (QCC5181) Bluetooth Audio AT
+//! client driver over RA8P1 `SCI5` (`BT_UART_TX/RX/RTS/CTS`) or any mockable
+//! `ByteTransport`.
+//!
+//! Parses `AT+VER`, `AT+PLIST`, `AT+SCAN`, `AT+CODEC`, `AT+RSSI`, and
+//! `AT+LINKSTAT` responses from `parts/fsc_bt1058.zig` into honest optional
+//! telemetry (`?i8`, `?u8`, `?u16`, `?[]const u8`). Unattached, disconnected,
+//! or malformed replies leave optional fields `null` with zero fabricated
+//! fallback numbers.
+
+const std = @import("std");
+const hal_mmio = @import("hal_mmio.zig");
+
+pub const sci_channel: u8 = hal_mmio.sci.bt_channel;
+pub const max_name_len: usize = 40;
+pub const max_addr_len: usize = 17;
+pub const max_codec_len: usize = 20;
+pub const max_fw_ver_len: usize = 48;
+pub const max_paired_devices: usize = 16;
+pub const max_scan_peers: usize = 16;
+pub const max_response_bytes: usize = 1024;
+pub const max_cmd_bytes: usize = 128;
+
+pub const Error = error{
+    NotAttached,
+    IoFailed,
+    Timeout,
+    CommandRejected,
+    MalformedResponse,
+    ResponseTooLarge,
+    InvalidArgument,
+};
+
+/// Freestanding zero-heap byte transport (mockable on host, SCI5 on silicon).
+pub const ByteTransport = struct {
+    ptr: *anyopaque,
+    writeFn: *const fn (*anyopaque, data: []const u8) Error!usize,
+    readFn: *const fn (*anyopaque, out: []u8) Error!usize,
+
+    pub fn writeAll(self: ByteTransport, data: []const u8) Error!void {
+        var sent: usize = 0;
+        while (sent < data.len) {
+            const n = try self.writeFn(self.ptr, data[sent..]);
+            if (n == 0) return error.Timeout;
+            sent += n;
+        }
+    }
+
+    pub fn read(self: ByteTransport, out: []u8) Error!usize {
+        return self.readFn(self.ptr, out);
+    }
+};
+
+/// Direct `hal_mmio` RA8P1 `SCI5` UART helper implementing `ByteTransport`.
+pub const Sci5Transport = struct {
+    mmio: hal_mmio.MmioBus,
+    channel: u8 = sci_channel,
+    poll_limit: u32 = 4096,
+
+    pub fn init(mmio: hal_mmio.MmioBus) Sci5Transport {
+        return .{ .mmio = mmio, .channel = sci_channel };
+    }
+
+    pub fn configure(self: *const Sci5Transport, brr: u8, hw_flow_ctrl: bool) bool {
+        return hal_mmio.sci.configureAsyncUart(self.mmio, self.channel, brr, hw_flow_ctrl);
+    }
+
+    pub fn transport(self: *Sci5Transport) ByteTransport {
+        return .{
+            .ptr = self,
+            .writeFn = writeImpl,
+            .readFn = readImpl,
+        };
+    }
+
+    fn writeImpl(raw: *anyopaque, data: []const u8) Error!usize {
+        const self: *Sci5Transport = @ptrCast(@alignCast(raw));
+        var written: usize = 0;
+        for (data) |byte| {
+            if (!hal_mmio.sci.writeByteBlocking(self.mmio, self.channel, byte, self.poll_limit)) {
+                return if (written > 0) written else error.Timeout;
+            }
+            written += 1;
+        }
+        return written;
+    }
+
+    fn readImpl(raw: *anyopaque, out: []u8) Error!usize {
+        const self: *Sci5Transport = @ptrCast(@alignCast(raw));
+        const base = hal_mmio.sci.base(self.channel) orelse return error.IoFailed;
+        var count: usize = 0;
+        while (count < out.len and (self.mmio.read32(base + hal_mmio.sci.off_csr) & hal_mmio.sci.csr_rdrf) != 0) : (count += 1) {
+            out[count] = @truncate(self.mmio.read32(base + hal_mmio.sci.off_rdr));
+        }
+        return count;
+    }
+};
+
+pub const BtCodec = enum(u8) {
+    unknown = 0,
+    sbc = 1,
+    aac = 2,
+    aptx = 3,
+    aptx_hd = 4,
+    aptx_adaptive = 5,
+    aptx_lossless = 6,
+    ldac = 7,
+
+    pub fn parse(raw: []const u8) BtCodec {
+        const tok = trimQuotesAndSpace(raw);
+        if (isPlaceholder(tok)) return .unknown;
+        if (std.ascii.eqlIgnoreCase(tok, "sbc")) return .sbc;
+        if (std.ascii.eqlIgnoreCase(tok, "aac")) return .aac;
+        if (std.ascii.eqlIgnoreCase(tok, "aptx")) return .aptx;
+        if (std.ascii.eqlIgnoreCase(tok, "aptx_hd") or std.ascii.eqlIgnoreCase(tok, "aptx hd")) return .aptx_hd;
+        if (std.ascii.eqlIgnoreCase(tok, "aptx_adaptive") or std.ascii.eqlIgnoreCase(tok, "aptx adaptive")) return .aptx_adaptive;
+        if (std.ascii.eqlIgnoreCase(tok, "aptx_lossless") or std.ascii.eqlIgnoreCase(tok, "aptx lossless")) return .aptx_lossless;
+        if (std.ascii.eqlIgnoreCase(tok, "ldac")) return .ldac;
+        return .unknown;
+    }
+
+    pub fn label(self: BtCodec) ?[]const u8 {
+        return switch (self) {
+            .unknown => null,
+            .sbc => "SBC",
+            .aac => "AAC",
+            .aptx => "aptX",
+            .aptx_hd => "aptX_HD",
+            .aptx_adaptive => "aptX_Adaptive",
+            .aptx_lossless => "aptX_Lossless",
+            .ldac => "LDAC",
+        };
+    }
+};
+
+/// Single paired Bluetooth peer entry parsed from `AT+PLIST`.
+pub const PairedDevice = struct {
+    index: u8 = 0,
+    addr_buf: [max_addr_len]u8 = @splat(0),
+    addr_len: u8 = 0,
+    name_buf: [max_name_len]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    pub fn addr(self: *const PairedDevice) []const u8 {
+        return self.addr_buf[0..self.addr_len];
+    }
+
+    pub fn name(self: *const PairedDevice) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+/// Single discovered Bluetooth peer entry parsed from `AT+SCAN`.
+pub const ScanPeer = struct {
+    addr_buf: [max_addr_len]u8 = @splat(0),
+    addr_len: u8 = 0,
+    rssi_dbm: ?i8 = null,
+    name_buf: [max_name_len]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    pub fn addr(self: *const ScanPeer) []const u8 {
+        return self.addr_buf[0..self.addr_len];
+    }
+
+    pub fn name(self: *const ScanPeer) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+/// Borrowed optional telemetry view matching `SettingsApp` & `DapApp` BT fields.
+pub const TelemetryView = struct {
+    connected: bool = false,
+    peer_addr: ?[]const u8 = null,
+    peer_name: ?[]const u8 = null,
+    codec: ?[]const u8 = null,
+    codec_kind: BtCodec = .unknown,
+    rssi_dbm: ?i8 = null,
+    tx_power_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
+    link_quality_pct: ?u8 = null,
+    bitrate_kbps: ?u16 = null,
+    sample_rate_hz: ?u32 = null,
+    peer_battery_pct: ?u8 = null,
+    fw_version: ?[]const u8 = null,
+};
+
+/// Owned zero-heap FSC-BT1058 telemetry snapshot.
+/// Every optional field defaults to `null` until parsed from live AT replies.
+pub const BtTelemetry = struct {
+    connected: bool = false,
+    peer_addr_buf: [max_addr_len]u8 = @splat(0),
+    peer_addr_len: u8 = 0,
+    peer_name_buf: [max_name_len]u8 = @splat(0),
+    peer_name_len: u8 = 0,
+    codec_buf: [max_codec_len]u8 = @splat(0),
+    codec_len: u8 = 0,
+    codec_kind: BtCodec = .unknown,
+    rssi_dbm: ?i8 = null,
+    tx_power_dbm: ?i8 = null,
+    snr_db: ?u8 = null,
+    link_quality_pct: ?u8 = null,
+    bitrate_kbps: ?u16 = null,
+    sample_rate_hz: ?u32 = null,
+    peer_battery_pct: ?u8 = null,
+    fw_version_buf: [max_fw_ver_len]u8 = @splat(0),
+    fw_version_len: u8 = 0,
+
+    pub fn peerAddr(self: *const BtTelemetry) ?[]const u8 {
+        if (self.peer_addr_len == 0) return null;
+        return self.peer_addr_buf[0..self.peer_addr_len];
+    }
+
+    pub fn peerName(self: *const BtTelemetry) ?[]const u8 {
+        if (self.peer_name_len == 0) return null;
+        return self.peer_name_buf[0..self.peer_name_len];
+    }
+
+    pub fn codec(self: *const BtTelemetry) ?[]const u8 {
+        if (self.codec_len == 0) return null;
+        return self.codec_buf[0..self.codec_len];
+    }
+
+    pub fn fwVersion(self: *const BtTelemetry) ?[]const u8 {
+        if (self.fw_version_len == 0) return null;
+        return self.fw_version_buf[0..self.fw_version_len];
+    }
+
+    pub fn view(self: *const BtTelemetry) TelemetryView {
+        return .{
+            .connected = self.connected,
+            .peer_addr = self.peerAddr(),
+            .peer_name = self.peerName(),
+            .codec = self.codec(),
+            .codec_kind = self.codec_kind,
+            .rssi_dbm = self.rssi_dbm,
+            .tx_power_dbm = self.tx_power_dbm,
+            .snr_db = self.snr_db,
+            .link_quality_pct = self.link_quality_pct,
+            .bitrate_kbps = self.bitrate_kbps,
+            .sample_rate_hz = self.sample_rate_hz,
+            .peer_battery_pct = self.peer_battery_pct,
+            .fw_version = self.fwVersion(),
+        };
+    }
+
+    pub fn clearLinkState(self: *BtTelemetry) void {
+        self.connected = false;
+        self.peer_addr_len = 0;
+        self.peer_name_len = 0;
+        self.codec_len = 0;
+        self.codec_kind = .unknown;
+        self.rssi_dbm = null;
+        self.tx_power_dbm = null;
+        self.snr_db = null;
+        self.link_quality_pct = null;
+        self.bitrate_kbps = null;
+        self.sample_rate_hz = null;
+        self.peer_battery_pct = null;
+    }
+};
+
+fn trimQuotesAndSpace(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
+        s = s[1 .. s.len - 1];
+    }
+    return s;
+}
+
+fn isPlaceholder(tok: []const u8) bool {
+    return tok.len == 0 or
+        std.mem.eql(u8, tok, "-") or
+        std.mem.eql(u8, tok, "--") or
+        std.ascii.eqlIgnoreCase(tok, "none") or
+        std.ascii.eqlIgnoreCase(tok, "null") or
+        std.ascii.eqlIgnoreCase(tok, "na") or
+        std.ascii.eqlIgnoreCase(tok, "n/a");
+}
+
+fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
+    const n = @min(src.len, N);
+    if (n > 0) @memcpy(dst[0..n], src[0..n]);
+    return @intCast(n);
+}
+
+fn stripAtPrefix(line: []const u8, prefix: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len <= prefix.len) return null;
+    if (!std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
+    const sep = trimmed[prefix.len];
+    if (sep != '=' and sep != ':') return null;
+    return std.mem.trim(u8, trimmed[prefix.len + 1 ..], " \t");
+}
+
+fn parseOptI8(raw: []const u8) ?i8 {
+    const tok = trimQuotesAndSpace(raw);
+    if (isPlaceholder(tok)) return null;
+    return std.fmt.parseInt(i8, tok, 10) catch null;
+}
+
+fn parseOptU8(raw: []const u8) ?u8 {
+    const tok = trimQuotesAndSpace(raw);
+    if (isPlaceholder(tok)) return null;
+    return std.fmt.parseInt(u8, tok, 10) catch null;
+}
+
+fn parseOptPct(raw: []const u8) ?u8 {
+    const val = parseOptU8(raw) orelse return null;
+    if (val > 100) return null;
+    return val;
+}
+
+fn parseOptU16NonZero(raw: []const u8) ?u16 {
+    const tok = trimQuotesAndSpace(raw);
+    if (isPlaceholder(tok)) return null;
+    const v = std.fmt.parseInt(u16, tok, 10) catch return null;
+    return if (v > 0) v else null;
+}
+
+fn parseOptU32NonZero(raw: []const u8) ?u32 {
+    const tok = trimQuotesAndSpace(raw);
+    if (isPlaceholder(tok)) return null;
+    const v = std.fmt.parseInt(u32, tok, 10) catch return null;
+    return if (v > 0) v else null;
+}
+
+fn parseConnectedToken(raw: []const u8) ?bool {
+    const tok = trimQuotesAndSpace(raw);
+    if (tok.len == 0) return null;
+    if (std.mem.eql(u8, tok, "1") or
+        std.ascii.eqlIgnoreCase(tok, "connected") or
+        std.ascii.eqlIgnoreCase(tok, "streaming") or
+        std.ascii.eqlIgnoreCase(tok, "true"))
+    {
+        return true;
+    }
+    if (std.mem.eql(u8, tok, "0") or
+        std.ascii.eqlIgnoreCase(tok, "disconnected") or
+        std.ascii.eqlIgnoreCase(tok, "idle") or
+        std.ascii.eqlIgnoreCase(tok, "none") or
+        std.ascii.eqlIgnoreCase(tok, "false"))
+    {
+        return false;
+    }
+    return null;
+}
+
+fn setCodecField(out: *BtTelemetry, raw: []const u8) void {
+    const tok = trimQuotesAndSpace(raw);
+    if (isPlaceholder(tok)) {
+        out.codec_len = 0;
+        out.codec_kind = .unknown;
+        return;
+    }
+    out.codec_len = copyBounded(max_codec_len, &out.codec_buf, tok);
+    out.codec_kind = BtCodec.parse(tok);
+}
+
+/// Parse `+VER=FSC-BT1058,QCC5181,V1.4.2` into `out.fw_version_buf`.
+pub fn parseVerLine(line: []const u8, out: *BtTelemetry) bool {
+    const payload = stripAtPrefix(line, "+VER") orelse return false;
+    const clean = trimQuotesAndSpace(payload);
+    if (isPlaceholder(clean)) return false;
+    out.fw_version_len = copyBounded(max_fw_ver_len, &out.fw_version_buf, clean);
+    return true;
+}
+
+/// Parse `+PLIST=<idx>,<addr12hex>,<name>` into a `PairedDevice`.
+pub fn parsePlistLine(line: []const u8) ?PairedDevice {
+    const payload = stripAtPrefix(line, "+PLIST") orelse return null;
+    if (payload.len == 0 or isPlaceholder(payload)) return null;
+
+    var it = std.mem.splitScalar(u8, payload, ',');
+    const idx_str = it.next() orelse return null;
+    const addr_str = trimQuotesAndSpace(it.next() orelse return null);
+    const name_raw = it.rest();
+    const name_str = trimQuotesAndSpace(name_raw);
+
+    const idx = parseOptU8(idx_str) orelse return null;
+    if (isPlaceholder(addr_str)) return null;
+
+    var dev: PairedDevice = .{ .index = idx };
+    dev.addr_len = copyBounded(max_addr_len, &dev.addr_buf, addr_str);
+    if (!isPlaceholder(name_str)) {
+        dev.name_len = copyBounded(max_name_len, &dev.name_buf, name_str);
+    }
+    return dev;
+}
+
+/// Parse `+SCAN=<addr12hex>,<rssi_dbm>,<name>` into a `ScanPeer`.
+pub fn parseScanLine(line: []const u8) ?ScanPeer {
+    const payload = stripAtPrefix(line, "+SCAN") orelse return null;
+    if (payload.len == 0 or isPlaceholder(payload)) return null;
+
+    var it = std.mem.splitScalar(u8, payload, ',');
+    const addr_str = trimQuotesAndSpace(it.next() orelse return null);
+    const rssi_str = it.next() orelse return null;
+    const name_str = trimQuotesAndSpace(it.rest());
+    if (isPlaceholder(addr_str)) return null;
+
+    var peer: ScanPeer = .{
+        .rssi_dbm = parseOptI8(rssi_str),
+    };
+    peer.addr_len = copyBounded(max_addr_len, &peer.addr_buf, addr_str);
+    if (!isPlaceholder(name_str)) {
+        peer.name_len = copyBounded(max_name_len, &peer.name_buf, name_str);
+    }
+    return peer;
+}
+
+/// Parse `+CODEC=<label>,<bitrate_kbps>,<sample_rate_hz>` or `+CODEC=NONE`.
+pub fn parseCodecLine(line: []const u8, out: *BtTelemetry) bool {
+    const payload = stripAtPrefix(line, "+CODEC") orelse return false;
+    if (payload.len == 0) return false;
+
+    const trimmed = trimQuotesAndSpace(payload);
+    if (isPlaceholder(trimmed)) {
+        out.codec_len = 0;
+        out.codec_kind = .unknown;
+        out.bitrate_kbps = null;
+        out.sample_rate_hz = null;
+        return true;
+    }
+
+    var fields: [3][]const u8 = @splat("");
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, payload, ',');
+    while (it.next()) |part| {
+        if (count >= fields.len) break;
+        fields[count] = trimQuotesAndSpace(part);
+        count += 1;
+    }
+    if (count == 0 or isPlaceholder(fields[0])) return false;
+    // Reject obvious numeric garbage when codec label has no ASCII letters.
+    if (!hasAlpha(fields[0])) return false;
+
+    setCodecField(out, fields[0]);
+    if (count >= 2) out.bitrate_kbps = parseOptU16NonZero(fields[1]);
+    if (count >= 3) out.sample_rate_hz = parseOptU32NonZero(fields[2]);
+    return true;
+}
+
+/// Parse `+RSSI=<rssi_dbm>,<tx_power_dbm>,<snr_db>,<link_quality_pct>` or `+RSSI=NONE`.
+pub fn parseRssiLine(line: []const u8, out: *BtTelemetry) bool {
+    const payload = stripAtPrefix(line, "+RSSI") orelse return false;
+    if (payload.len == 0) return false;
+
+    const trimmed = trimQuotesAndSpace(payload);
+    if (isPlaceholder(trimmed)) {
+        out.rssi_dbm = null;
+        out.tx_power_dbm = null;
+        out.snr_db = null;
+        out.link_quality_pct = null;
+        return true;
+    }
+
+    var fields: [4][]const u8 = @splat("");
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, payload, ',');
+    while (it.next()) |part| {
+        if (count >= fields.len) break;
+        fields[count] = trimQuotesAndSpace(part);
+        count += 1;
+    }
+    if (count == 0) return false;
+    const rssi = parseOptI8(fields[0]) orelse return false;
+    out.rssi_dbm = rssi;
+    if (count >= 2) out.tx_power_dbm = parseOptI8(fields[1]);
+    if (count >= 3) out.snr_db = parseOptU8(fields[2]);
+    if (count >= 4) out.link_quality_pct = parseOptPct(fields[3]);
+    return true;
+}
+
+/// Parse `+LINKSTAT=CONNECTED,<addr12hex>,<name>,<rssi_dbm>,<tx_power_dbm>,<snr_db>,<link_quality_pct>,<codec>,<bitrate_kbps>,<peer_battery_pct_or_NA>`
+/// or `+LINKSTAT=DISCONNECTED`.
+pub fn parseLinkStatLine(line: []const u8, out: *BtTelemetry) bool {
+    const payload = stripAtPrefix(line, "+LINKSTAT") orelse return false;
+    if (payload.len == 0) return false;
+
+    var fields: [10][]const u8 = @splat("");
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, payload, ',');
+    while (it.next()) |part| {
+        if (count >= fields.len) break;
+        fields[count] = trimQuotesAndSpace(part);
+        count += 1;
+    }
+    if (count == 0) return false;
+
+    const conn = parseConnectedToken(fields[0]) orelse return false;
+    var parsed: BtTelemetry = .{
+        .connected = conn,
+        .fw_version_buf = out.fw_version_buf,
+        .fw_version_len = out.fw_version_len,
+        .sample_rate_hz = if (conn) out.sample_rate_hz else null,
+    };
+    if (!conn) {
+        out.* = parsed;
+        return true;
+    }
+
+    if (count >= 2 and !isPlaceholder(fields[1])) {
+        parsed.peer_addr_len = copyBounded(max_addr_len, &parsed.peer_addr_buf, fields[1]);
+    }
+    if (count >= 3 and !isPlaceholder(fields[2])) {
+        parsed.peer_name_len = copyBounded(max_name_len, &parsed.peer_name_buf, fields[2]);
+    }
+    if (count >= 4) parsed.rssi_dbm = parseOptI8(fields[3]);
+    if (count >= 5) parsed.tx_power_dbm = parseOptI8(fields[4]);
+    if (count >= 6) parsed.snr_db = parseOptU8(fields[5]);
+    if (count >= 7) parsed.link_quality_pct = parseOptPct(fields[6]);
+    if (count >= 8) setCodecField(&parsed, fields[7]);
+    if (count >= 9) parsed.bitrate_kbps = parseOptU16NonZero(fields[8]);
+    if (count >= 10) parsed.peer_battery_pct = parseOptPct(fields[9]);
+
+    out.* = parsed;
+    return true;
+}
+
+/// Zero-heap freestanding FSC-BT1058 Bluetooth AT client driver.
+pub const BtFscDriver = struct {
+    transport: ?ByteTransport = null,
+    read_polls: u32 = 64,
+    rx_buf: [max_response_bytes]u8 = @splat(0),
+    telemetry: BtTelemetry = .{},
+
+    pub fn init(transport: ?ByteTransport) BtFscDriver {
+        return .{ .transport = transport };
+    }
+
+    pub fn attach(self: *BtFscDriver, transport: ?ByteTransport) void {
+        self.transport = transport;
+        if (transport == null) {
+            self.telemetry = .{};
+        }
+    }
+
+    /// Send an AT command over SCI5 / `ByteTransport` and read until `OK` or `ERROR`.
+    pub fn exchangeCommand(self: *BtFscDriver, cmd: []const u8) Error![]const u8 {
+        const xport = self.transport orelse return error.NotAttached;
+        if (cmd.len == 0 or cmd.len + 2 > max_cmd_bytes) return error.InvalidArgument;
+
+        var tx_buf: [max_cmd_bytes]u8 = undefined;
+        @memcpy(tx_buf[0..cmd.len], cmd);
+        var tx_len = cmd.len;
+        if (!std.mem.endsWith(u8, cmd, "\n")) {
+            tx_buf[tx_len] = '\r';
+            tx_buf[tx_len + 1] = '\n';
+            tx_len += 2;
+        }
+        try xport.writeAll(tx_buf[0..tx_len]);
+
+        var rx_len: usize = 0;
+        var idle_polls: u32 = 0;
+        while (idle_polls < self.read_polls) {
+            if (rx_len >= self.rx_buf.len) return error.ResponseTooLarge;
+            const n = try xport.read(self.rx_buf[rx_len..]);
+            if (n == 0) {
+                idle_polls += 1;
+                continue;
+            }
+            idle_polls = 0;
+            rx_len += n;
+            const slice = self.rx_buf[0..rx_len];
+            if (findTerminalStatus(slice)) |is_ok| {
+                if (!is_ok) return error.CommandRejected;
+                return slice;
+            }
+        }
+        return error.Timeout;
+    }
+
+    /// Query `AT+VER` and populate `telemetry.fwVersion()`.
+    pub fn queryVersion(self: *BtFscDriver) Error![]const u8 {
+        const resp = try self.exchangeCommand("AT+VER");
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (parseVerLine(line, &self.telemetry)) {
+                return self.telemetry.fwVersion() orelse error.MalformedResponse;
+            }
+        }
+        return error.MalformedResponse;
+    }
+
+    /// Query `AT+PLIST` and fill `out` with paired devices.
+    pub fn queryPairedList(self: *BtFscDriver, out: []PairedDevice) Error!usize {
+        const resp = try self.exchangeCommand("AT+PLIST");
+        var count: usize = 0;
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (count >= out.len) break;
+            if (parsePlistLine(line)) |dev| {
+                out[count] = dev;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Query `AT+SCAN` and fill `out` with discovered Bluetooth peers.
+    pub fn scanPeers(self: *BtFscDriver, out: []ScanPeer) Error!usize {
+        const resp = try self.exchangeCommand("AT+SCAN");
+        var count: usize = 0;
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (count >= out.len) break;
+            if (parseScanLine(line)) |peer| {
+                out[count] = peer;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Query `AT+CODEC` and update codec, bitrate, and sample rate fields.
+    pub fn queryCodec(self: *BtFscDriver) Error!BtTelemetry {
+        const resp = try self.exchangeCommand("AT+CODEC");
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (parseCodecLine(line, &self.telemetry)) return self.telemetry;
+        }
+        return error.MalformedResponse;
+    }
+
+    /// Query `AT+RSSI` and update RSSI, TX power, SNR, and link quality fields.
+    pub fn queryRssi(self: *BtFscDriver) Error!BtTelemetry {
+        const resp = try self.exchangeCommand("AT+RSSI");
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (parseRssiLine(line, &self.telemetry)) return self.telemetry;
+        }
+        return error.MalformedResponse;
+    }
+
+    /// Query `AT+LINKSTAT` and update full link telemetry snapshot.
+    pub fn queryLinkStat(self: *BtFscDriver) Error!BtTelemetry {
+        const resp = try self.exchangeCommand("AT+LINKSTAT");
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (parseLinkStatLine(line, &self.telemetry)) return self.telemetry;
+        }
+        return error.MalformedResponse;
+    }
+
+    /// Connect A2DP to a 12-hex-digit BT peer address (`AT+A2DPCONN=<addr>`).
+    pub fn connectA2dp(self: *BtFscDriver, addr_hex: []const u8) Error!void {
+        if (addr_hex.len == 0 or addr_hex.len > max_addr_len or !isHexOrColon(addr_hex)) {
+            return error.InvalidArgument;
+        }
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+A2DPCONN={s}", .{addr_hex}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+    }
+
+    /// Disconnect A2DP (`AT+A2DPDISC`) and clear cached link telemetry.
+    pub fn disconnectA2dp(self: *BtFscDriver) Error!void {
+        _ = try self.exchangeCommand("AT+A2DPDISC");
+        self.telemetry.clearLinkState();
+    }
+
+    /// Non-throwing poller for UI/runtime loops.
+    /// Queries `AT+VER` (once), `AT+LINKSTAT`, and `AT+CODEC` (when connected).
+    /// Returns clean all-`null`/disconnected `BtTelemetry` if unattached or failing.
+    pub fn pollTelemetry(self: *BtFscDriver) BtTelemetry {
+        if (self.transport == null) {
+            self.telemetry = .{};
+            return self.telemetry;
+        }
+        if (self.telemetry.fw_version_len == 0) {
+            _ = self.queryVersion() catch {};
+        }
+        const st = self.queryLinkStat() catch {
+            self.telemetry.clearLinkState();
+            return self.telemetry;
+        };
+        if (st.connected) {
+            _ = self.queryCodec() catch {};
+        }
+        return self.telemetry;
+    }
+};
+
+fn hasAlpha(s: []const u8) bool {
+    for (s) |ch| {
+        if (std.ascii.isAlphabetic(ch)) return true;
+    }
+    return false;
+}
+
+fn isHexOrColon(s: []const u8) bool {
+    for (s) |ch| {
+        if (!std.ascii.isHex(ch) and ch != ':') return false;
+    }
+    return true;
+}
+
+fn findTerminalStatus(buf: []const u8) ?bool {
+    var it = std.mem.splitScalar(u8, buf, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (std.mem.eql(u8, line, "OK")) return true;
+        if (std.mem.eql(u8, line, "ERROR")) return false;
+    }
+    return null;
+}
+
+const MockBtUart = struct {
+    connected: bool = true,
+    peer_addr: []const u8 = "001122334455",
+    peer_name: []const u8 = "Focal Bathys",
+    rssi_dbm: i8 = -62,
+    tx_power_dbm: i8 = 4,
+    snr_db: u8 = 28,
+    link_quality_pct: u8 = 94,
+    codec: []const u8 = "LDAC",
+    bitrate_kbps: u16 = 990,
+    sample_rate_hz: u32 = 96_000,
+    peer_battery_pct: ?u8 = 85,
+    malformed_reply: ?[]const u8 = null,
+    silent: bool = false,
+
+    cmd_buf: [128]u8 = @splat(0),
+    cmd_len: usize = 0,
+    reply_buf: [512]u8 = @splat(0),
+    reply_len: usize = 0,
+    reply_pos: usize = 0,
+
+    fn transport(self: *MockBtUart) ByteTransport {
+        return .{ .ptr = self, .writeFn = writeFn, .readFn = readFn };
+    }
+
+    fn writeFn(ptr: *anyopaque, data: []const u8) Error!usize {
+        const self: *MockBtUart = @ptrCast(@alignCast(ptr));
+        for (data) |b| {
+            if (b == '\r' or b == '\n') {
+                if (self.cmd_len > 0) {
+                    self.handleCmd(self.cmd_buf[0..self.cmd_len]);
+                    self.cmd_len = 0;
+                }
+            } else if (self.cmd_len < self.cmd_buf.len) {
+                self.cmd_buf[self.cmd_len] = b;
+                self.cmd_len += 1;
+            }
+        }
+        return data.len;
+    }
+
+    fn readFn(ptr: *anyopaque, out: []u8) Error!usize {
+        const self: *MockBtUart = @ptrCast(@alignCast(ptr));
+        if (self.silent or self.reply_pos >= self.reply_len) return 0;
+        const avail = self.reply_len - self.reply_pos;
+        const n = @min(avail, out.len);
+        @memcpy(out[0..n], self.reply_buf[self.reply_pos .. self.reply_pos + n]);
+        self.reply_pos += n;
+        return n;
+    }
+
+    fn setReply(self: *MockBtUart, s: []const u8) void {
+        const n = @min(s.len, self.reply_buf.len);
+        @memcpy(self.reply_buf[0..n], s[0..n]);
+        self.reply_len = n;
+        self.reply_pos = 0;
+    }
+
+    fn handleCmd(self: *MockBtUart, cmd: []const u8) void {
+        if (self.malformed_reply) |m| {
+            self.setReply(m);
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "AT+VER")) {
+            self.setReply("\r\n+VER=FSC-BT1058,QCC5181,V1.4.2\r\nOK\r\n");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "AT+PLIST")) {
+            self.setReply(
+                "\r\n+PLIST=0,001122334455,Focal Bathys\r\n" ++
+                    "+PLIST=1,AABBCCDDEEFF,Sennheiser HD 660S2 BT\r\n" ++
+                    "OK\r\n",
+            );
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "AT+SCAN")) {
+            self.setReply("\r\n+SCAN=001122334455,-58,Focal Bathys\r\nOK\r\n");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "AT+CODEC")) {
+            if (!self.connected) {
+                self.setReply("\r\n+CODEC=NONE\r\nOK\r\n");
+                return;
+            }
+            const formatted = std.fmt.bufPrint(
+                &self.reply_buf,
+                "\r\n+CODEC={s},{d},{d}\r\nOK\r\n",
+                .{ self.codec, self.bitrate_kbps, self.sample_rate_hz },
+            ) catch "\r\nERROR\r\n";
+            self.reply_len = formatted.len;
+            self.reply_pos = 0;
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "AT+RSSI")) {
+            if (!self.connected) {
+                self.setReply("\r\n+RSSI=NONE\r\nOK\r\n");
+                return;
+            }
+            const formatted = std.fmt.bufPrint(
+                &self.reply_buf,
+                "\r\n+RSSI={d},{d},{d},{d}\r\nOK\r\n",
+                .{ self.rssi_dbm, self.tx_power_dbm, self.snr_db, self.link_quality_pct },
+            ) catch "\r\nERROR\r\n";
+            self.reply_len = formatted.len;
+            self.reply_pos = 0;
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "AT+LINKSTAT")) {
+            if (!self.connected) {
+                self.setReply("\r\n+LINKSTAT=DISCONNECTED\r\nOK\r\n");
+                return;
+            }
+            var bat_buf: [8]u8 = undefined;
+            const bat_str = if (self.peer_battery_pct) |b|
+                std.fmt.bufPrint(&bat_buf, "{d}", .{b}) catch "NA"
+            else
+                "NA";
+            const formatted = std.fmt.bufPrint(
+                &self.reply_buf,
+                "\r\n+LINKSTAT=CONNECTED,{s},{s},{d},{d},{d},{d},{s},{d},{s}\r\nOK\r\n",
+                .{
+                    self.peer_addr,
+                    self.peer_name,
+                    self.rssi_dbm,
+                    self.tx_power_dbm,
+                    self.snr_db,
+                    self.link_quality_pct,
+                    self.codec,
+                    self.bitrate_kbps,
+                    bat_str,
+                },
+            ) catch "\r\nERROR\r\n";
+            self.reply_len = formatted.len;
+            self.reply_pos = 0;
+            return;
+        }
+        if (std.mem.startsWith(u8, cmd, "AT+A2DPCONN=")) {
+            self.connected = true;
+            self.setReply("\r\n+A2DPCONN=001122334455,Focal Bathys\r\nOK\r\n");
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "AT+A2DPDISC")) {
+            self.connected = false;
+            self.setReply("\r\n+A2DPDISC=OK\r\nOK\r\n");
+            return;
+        }
+        self.setReply("\r\nERROR\r\n");
+    }
+};
+
+test "FSC-BT1058 AT exchange parses VER, PLIST, SCAN, CODEC, RSSI, and LINKSTAT verbatim" {
+    var mock: MockBtUart = .{};
+    var drv = BtFscDriver.init(mock.transport());
+
+    const ver = try drv.queryVersion();
+    try std.testing.expectEqualStrings("FSC-BT1058,QCC5181,V1.4.2", ver);
+
+    var paired: [4]PairedDevice = @splat(.{});
+    const pcount = try drv.queryPairedList(&paired);
+    try std.testing.expectEqual(@as(usize, 2), pcount);
+    try std.testing.expectEqual(@as(u8, 0), paired[0].index);
+    try std.testing.expectEqualStrings("001122334455", paired[0].addr());
+    try std.testing.expectEqualStrings("Focal Bathys", paired[0].name());
+    try std.testing.expectEqual(@as(u8, 1), paired[1].index);
+    try std.testing.expectEqualStrings("Sennheiser HD 660S2 BT", paired[1].name());
+
+    var peers: [4]ScanPeer = @splat(.{});
+    const scount = try drv.scanPeers(&peers);
+    try std.testing.expectEqual(@as(usize, 1), scount);
+    try std.testing.expectEqual(@as(?i8, -58), peers[0].rssi_dbm);
+
+    const polled = drv.pollTelemetry();
+    const v = polled.view();
+    try std.testing.expect(v.connected);
+    try std.testing.expectEqualStrings("001122334455", v.peer_addr.?);
+    try std.testing.expectEqualStrings("Focal Bathys", v.peer_name.?);
+    try std.testing.expectEqualStrings("LDAC", v.codec.?);
+    try std.testing.expectEqual(BtCodec.ldac, v.codec_kind);
+    try std.testing.expectEqual(@as(?i8, -62), v.rssi_dbm);
+    try std.testing.expectEqual(@as(?i8, 4), v.tx_power_dbm);
+    try std.testing.expectEqual(@as(?u8, 28), v.snr_db);
+    try std.testing.expectEqual(@as(?u8, 94), v.link_quality_pct);
+    try std.testing.expectEqual(@as(?u16, 990), v.bitrate_kbps);
+    try std.testing.expectEqual(@as(?u32, 96_000), v.sample_rate_hz);
+    try std.testing.expectEqual(@as(?u8, 85), v.peer_battery_pct);
+    try std.testing.expectEqualStrings("FSC-BT1058,QCC5181,V1.4.2", v.fw_version.?);
+
+    // NA peer battery parses cleanly to null rather than fabricating 0% or 100%.
+    mock.peer_battery_pct = null;
+    mock.codec = "aptX_Lossless";
+    mock.bitrate_kbps = 1200;
+    const st_na = (try drv.queryLinkStat()).view();
+    try std.testing.expectEqual(@as(?u8, null), st_na.peer_battery_pct);
+    try std.testing.expectEqual(BtCodec.aptx_lossless, st_na.codec_kind);
+    try std.testing.expectEqual(@as(?u16, 1200), st_na.bitrate_kbps);
+
+    // AT+RSSI updates RF fields directly.
+    mock.rssi_dbm = -55;
+    mock.tx_power_dbm = 2;
+    mock.snr_db = 33;
+    mock.link_quality_pct = 98;
+    const r = (try drv.queryRssi()).view();
+    try std.testing.expectEqual(@as(?i8, -55), r.rssi_dbm);
+    try std.testing.expectEqual(@as(?i8, 2), r.tx_power_dbm);
+    try std.testing.expectEqual(@as(?u8, 33), r.snr_db);
+    try std.testing.expectEqual(@as(?u8, 98), r.link_quality_pct);
+}
+
+test "disconnected, unattached, and malformed BT replies return honest nulls" {
+    var drv = BtFscDriver.init(null);
+    try std.testing.expectError(error.NotAttached, drv.queryLinkStat());
+    const unattached = drv.pollTelemetry().view();
+    try std.testing.expect(!unattached.connected);
+    try std.testing.expectEqual(@as(?[]const u8, null), unattached.peer_name);
+    try std.testing.expectEqual(@as(?[]const u8, null), unattached.codec);
+    try std.testing.expectEqual(@as(?i8, null), unattached.rssi_dbm);
+    try std.testing.expectEqual(@as(?u8, null), unattached.snr_db);
+    try std.testing.expectEqual(@as(?u8, null), unattached.peer_battery_pct);
+    try std.testing.expectEqual(@as(?[]const u8, null), unattached.fw_version);
+
+    var mock: MockBtUart = .{ .connected = true };
+    drv.attach(mock.transport());
+    _ = drv.pollTelemetry();
+    try drv.disconnectA2dp();
+
+    const disc = (try drv.queryLinkStat()).view();
+    try std.testing.expect(!disc.connected);
+    try std.testing.expectEqual(@as(?[]const u8, null), disc.peer_name);
+    try std.testing.expectEqual(@as(?[]const u8, null), disc.codec);
+    try std.testing.expectEqual(@as(?i8, null), disc.rssi_dbm);
+    try std.testing.expectEqual(@as(?u8, null), disc.link_quality_pct);
+    try std.testing.expectEqual(@as(?u16, null), disc.bitrate_kbps);
+
+    // +CODEC=NONE and +RSSI=NONE succeed cleanly with null fields.
+    _ = try drv.queryCodec();
+    _ = try drv.queryRssi();
+    try std.testing.expectEqual(@as(?[]const u8, null), drv.telemetry.codec());
+    try std.testing.expectEqual(@as(?i8, null), drv.telemetry.rssi_dbm);
+
+    // Out-of-range percentage (>100) rejected to null rather than clamping to fake value.
+    mock.malformed_reply = "\r\n+LINKSTAT=CONNECTED,001122334455,Headset,-60,0,30,150,AAC,256,200\r\nOK\r\n";
+    const oob = (try drv.queryLinkStat()).view();
+    try std.testing.expectEqual(@as(?u8, null), oob.link_quality_pct);
+    try std.testing.expectEqual(@as(?u8, null), oob.peer_battery_pct);
+    try std.testing.expectEqual(BtCodec.aac, oob.codec_kind);
+
+    // Malformed / rejected / timed-out replies fail cleanly.
+    mock.malformed_reply = "\r\n+LINKSTAT=INVALID_STATE\r\nOK\r\n";
+    try std.testing.expectError(error.MalformedResponse, drv.queryLinkStat());
+    mock.malformed_reply = "\r\n+CODEC=12345\r\nOK\r\n";
+    try std.testing.expectError(error.MalformedResponse, drv.queryCodec());
+    mock.malformed_reply = "\r\nERROR\r\n";
+    try std.testing.expectError(error.CommandRejected, drv.queryVersion());
+
+    mock.malformed_reply = null;
+    mock.silent = true;
+    drv.read_polls = 4;
+    try std.testing.expectError(error.Timeout, drv.queryLinkStat());
+
+    // Invalid address injection rejected before transport.
+    try std.testing.expectError(error.InvalidArgument, drv.connectA2dp("BAD\r\nADDR"));
+}
+
+test "Sci5Transport drives RA8P1 SCI5 MMIO registers cleanly" {
+    const MockSci5 = struct {
+        tx: [24]u8 = @splat(0),
+        tx_len: usize = 0,
+        rx: []const u8 = "\r\n+VER=FSC-BT1058,QCC5181,V1.4.2\r\nOK\r\n",
+        rx_pos: usize = 0,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn bar(_: *anyopaque) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const base = hal_mmio.sci.base(sci_channel).?;
+            if (addr == base + hal_mmio.sci.off_csr) {
+                var flags: u32 = hal_mmio.sci.csr_tdre;
+                if (s.rx_pos < s.rx.len) flags |= hal_mmio.sci.csr_rdrf;
+                return flags;
+            }
+            if (addr == base + hal_mmio.sci.off_rdr and s.rx_pos < s.rx.len) {
+                const b = s.rx[s.rx_pos];
+                s.rx_pos += 1;
+                return b;
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const base = hal_mmio.sci.base(sci_channel).?;
+            if (addr == base + hal_mmio.sci.off_tdr and s.tx_len < s.tx.len) {
+                s.tx[s.tx_len] = @truncate(val);
+                s.tx_len += 1;
+            }
+        }
+    };
+
+    var hw: MockSci5 = .{};
+    var sci5 = Sci5Transport.init(hw.bus());
+    try std.testing.expect(sci5.configure(25, true));
+    var drv = BtFscDriver.init(sci5.transport());
+    const ver = try drv.queryVersion();
+    try std.testing.expectEqualStrings("AT+VER\r\n", hw.tx[0..hw.tx_len]);
+    try std.testing.expectEqualStrings("FSC-BT1058,QCC5181,V1.4.2", ver);
+}

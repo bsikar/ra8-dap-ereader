@@ -139,17 +139,22 @@ pub const Renderer = struct {
         if (hud.h < 72) return;
 
         if (!lo.hud_mark.isEmpty()) {
-            ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_mark, "IMX708", .left, hud_fg, hud_bg);
+            ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_mark, "MONO", .left, hud_fg, hud_bg);
         }
         if (!lo.hud_preview_pill.isEmpty()) {
             const r = @min(th.radius_pill, lo.hud_preview_pill.h / 2);
+            const mode_lbl = switch (app.sensor_ctrl.preview_mode) {
+                .du_4hz_dither => "LIVE",
+                .a2_8hz_fast => "FAST",
+                .gc16_1hz_detail => "CRISP",
+            };
             ui_gfx.fillRoundedRect(surf, lo.hud_preview_pill, r, hud_bg);
             ui_gfx.strokeRoundedRect(surf, lo.hud_preview_pill, r, 2, hud_fg);
             ui_gfx.drawTextAligned(
                 surf,
                 ctx.font(.caption),
                 lo.hud_preview_pill.insetXY(8, 0),
-                app.sensor_ctrl.preview_mode.label(),
+                mode_lbl,
                 .center,
                 hud_fg,
                 hud_bg,
@@ -480,11 +485,14 @@ pub const Renderer = struct {
             const sub_fg = if (lit) th.accent_fg else th.muted;
             ui_gfx.drawCardElevated(surf, fc, th.radius_card, bg, th.border_strong, @min(th.card_elevation, 1));
             const inner = fc.insetXY(10, 12);
-            const rows = inner.splitTop(inner.h * 3 / 5);
             const lbl_font = if (fc.w >= 164) ctx.font(.body) else ctx.font(.caption);
-            ui_gfx.drawTextAligned(surf, lbl_font, rows.top, app.sensor_ctrl.flash.mode.label(), .center, fg, bg);
-            const sub = if (app.sensor_ctrl.flash.thermal_locked) "THERMAL LOCK" else "TPS61052";
-            ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.rest, sub, .center, sub_fg, bg);
+            if (app.sensor_ctrl.flash.thermal_locked) {
+                const rows = inner.splitTop(inner.h * 3 / 5);
+                ui_gfx.drawTextAligned(surf, lbl_font, rows.top, app.sensor_ctrl.flash.mode.label(), .center, fg, bg);
+                ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.rest, "THERMAL LOCK", .center, sub_fg, bg);
+            } else {
+                ui_gfx.drawTextAligned(surf, lbl_font, inner, app.sensor_ctrl.flash.mode.label(), .center, fg, bg);
+            }
         }
     }
 

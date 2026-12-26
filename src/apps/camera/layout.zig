@@ -101,13 +101,13 @@ pub const Layout = struct {
             }
 
             const left_area = lo.hud_preview_hit.insetXY(hud_pad, 0);
-            const mark_w: u16 = if (compact) @min(@as(u16, 92), left_area.w) else @min(@as(u16, 112), left_area.w);
+            const mark_w: u16 = if (compact) @min(@as(u16, 84), left_area.w) else @min(@as(u16, 92), left_area.w);
             if (mark_w >= 48) {
                 const s_mark = left_area.splitLeft(mark_w);
                 lo.hud_mark = s_mark.left;
                 const after_mark = s_mark.rest.splitLeft(@min(@as(u16, 12), s_mark.rest.w)).rest;
-                const prev_pw: u16 = if (compact) @min(@as(u16, 176), after_mark.w) else @min(@as(u16, 216), after_mark.w);
-                if (w >= 380 and prev_pw >= 96) {
+                const prev_pw: u16 = if (compact) @min(@as(u16, 108), after_mark.w) else @min(@as(u16, 118), after_mark.w);
+                if (w >= 380 and prev_pw >= 72) {
                     const s_prev = after_mark.splitLeft(prev_pw);
                     lo.hud_preview_pill = Rect.init(s_prev.left.x, pill_y, s_prev.left.w, pill_h);
                     const after_prev = s_prev.rest.insetXY(8, 0);

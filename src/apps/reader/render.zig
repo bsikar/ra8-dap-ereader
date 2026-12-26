@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const os = @import("fw_os");
+const canvas4 = @import("canvas4");
 const controller_mod = @import("controller.zig");
 const library_mod = @import("library.zig");
 const reader_mod = @import("reader.zig");
@@ -977,8 +978,8 @@ fn truncateText(text: []const u8, max_chars: usize, buf: []u8) []const u8 {
 }
 
 fn clampRectTo(r: os.Rect, max_w: u16, max_h: u16) os.Rect {
-    if (r.x >= max_w or r.y >= max_h) return os.Rect.init(0, 0, 0, 0);
-    return os.Rect.init(r.x, r.y, @min(r.w, max_w - r.x), @min(r.h, max_h - r.y));
+    const c = canvas4.clampRect(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, max_w, max_h);
+    return os.Rect.init(c.x, c.y, c.w, c.h);
 }
 
 fn sortLabel(key: library_mod.SortKey) []const u8 {
@@ -1094,7 +1095,7 @@ test "render all 1072x1448 views with zero OOB draws, non-empty pixels, and dete
         };
         const st2 = renderScreen(&ctrl, &c2, .light);
         try std.testing.expectEqual(@as(u32, 0), st2.oob_draws);
-        try std.testing.expectEqual(framebufferCrc32(fb1), framebufferCrc32(fb2));
+        try std.testing.expectEqual(std.hash.Crc32.hash(fb1), std.hash.Crc32.hash(fb2));
     }
 
     // List view mode also renders cleanly with zero OOB.
@@ -1167,7 +1168,7 @@ test "render RTL vs LTR progress bar and header badge symmetry" {
 
     try std.testing.expectEqual(os.BLACK, c_rtl.getPixel(right_probe_x, bar_y));
     try std.testing.expect(c_rtl.getPixel(left_probe_x, bar_y) != os.BLACK);
-    try std.testing.expect(framebufferCrc32(fb_ltr) != framebufferCrc32(fb_rtl));
+    try std.testing.expect(std.hash.Crc32.hash(fb_ltr) != std.hash.Crc32.hash(fb_rtl));
 }
 
 test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
@@ -1214,17 +1215,5 @@ test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
     // Background corner pixel flips cleanly from WHITE (15) to BLACK (0).
     try std.testing.expectEqual(os.WHITE, cl.getPixel(4, 4));
     try std.testing.expectEqual(os.BLACK, cd.getPixel(4, 4));
-    try std.testing.expect(framebufferCrc32(fb_light) != framebufferCrc32(fb_dark));
-}
-
-fn framebufferCrc32(bytes: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (bytes) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    return ~crc;
+    try std.testing.expect(std.hash.Crc32.hash(fb_light) != std.hash.Crc32.hash(fb_dark));
 }

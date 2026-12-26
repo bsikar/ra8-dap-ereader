@@ -7,6 +7,7 @@
 //! UTF-8-safe context snippets with highlight spans.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const epub_mod = @import("epub_adapter.zig");
 const library_mod = @import("library.zig");
 
@@ -62,7 +63,7 @@ pub const InBookSearch = struct {
     pub fn startQuery(self: *InBookSearch, query: []const u8, options: SearchOptions) void {
         self.clear();
         const trimmed = std.mem.trim(u8, query, " \t\r\n");
-        const n = utf8SafeLen(trimmed[0..@min(trimmed.len, MAX_QUERY_LEN)]);
+        const n = canvas4.utf8SafeLen(trimmed[0..@min(trimmed.len, MAX_QUERY_LEN)]);
         @memcpy(self.query_buf[0..n], trimmed[0..n]);
         self.query_len = @intCast(n);
         self.options = options;
@@ -297,7 +298,7 @@ fn buildSnippet(src: []const u8, match_off: u32, match_len: usize, strip_html: b
         last_space = false;
         i += 1;
     }
-    hit.snippet_len = @intCast(utf8SafeLen(hit.snippet_buf[0..out_i]));
+    hit.snippet_len = @intCast(canvas4.utf8SafeLen(hit.snippet_buf[0..out_i]));
 }
 
 fn peekNextPlainByte(src: []const u8, start: usize, strip_html: bool) ?u8 {
@@ -369,20 +370,6 @@ fn startsWithTag(tag: []const u8, comptime prefix: []const u8) bool {
         if (std.ascii.toLower(tag[idx]) != ch) return false;
     }
     return tag.len == prefix.len or tag[prefix.len] == '>' or tag[prefix.len] == '/' or isAsciiSpace(tag[prefix.len]);
-}
-
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(slice[end - 1]) catch return end - 1;
-    if ((end - 1) + expected <= slice.len) return slice.len;
-    return end - 1;
 }
 
 test "in-book search strips HTML, decodes entities, honors whole-word, and maps pages" {

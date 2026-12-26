@@ -6,6 +6,7 @@
 //! safe-eject library refresh hook. Freestanding zero-heap Zig.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 
 pub const MAX_OPDS_CATALOGS: usize = 8;
 pub const MAX_OPDS_ENTRIES: usize = 32;
@@ -561,20 +562,6 @@ fn extractAttr(tag: []const u8, comptime attr_name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(slice[end - 1]) catch return end - 1;
-    if (expected <= slice.len - (end - 1)) return slice.len;
-    return end - 1;
-}
-
 fn copyUnescapedUtf8(dst: []u8, src: []const u8) u8 {
     var out_i: usize = 0;
     var i: usize = 0;
@@ -611,11 +598,11 @@ fn copyUnescapedUtf8(dst: []u8, src: []const u8) u8 {
         out_i += 1;
         i += 1;
     }
-    return @intCast(utf8SafeLen(dst[0..out_i]));
+    return @intCast(canvas4.utf8SafeLen(dst[0..out_i]));
 }
 
 fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

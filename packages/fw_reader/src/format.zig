@@ -205,20 +205,14 @@ pub fn asciiLower(ch: u8) u8 {
 
 /// Pure freestanding IEEE 802.3 CRC-32 (polynomial `0xEDB88320`).
 pub fn crc32Update(seed: u32, data: []const u8) u32 {
-    var crc: u32 = ~seed;
-    for (data) |byte| {
-        crc ^= byte;
-        inline for (0..8) |_| {
-            const mask = @as(u32, 0) -% (crc & 1);
-            crc = (crc >> 1) ^ (0xEDB88320 & mask);
-        }
-    }
-    return ~crc;
+    var h: std.hash.Crc32 = .{ .crc = ~seed };
+    h.update(data);
+    return h.final();
 }
 
-/// Convenience one-shot CRC-32.
+/// Pure freestanding IEEE 802.3 CRC-32 over a single byte slice.
 pub fn crc32(data: []const u8) u32 {
-    return crc32Update(0, data);
+    return std.hash.Crc32.hash(data);
 }
 
 test "detectFormat identifies all five format families by magic and hint" {

@@ -126,7 +126,6 @@ pub fn TileCache(comptime max_slots: usize, comptime max_tile_bytes: usize) type
     const hash_cap: usize = nextPow2(max_slots * 2);
     const hash_mask: usize = hash_cap - 1;
     const k_none: u16 = 0xFFFF;
-    const k_tombstone: u16 = 0xFFFE;
 
     const SlotMeta = struct {
         key: TileKey = .{ .doc_id = 0, .page_index = 0, .tile_x = 0, .tile_y = 0, .tile_w = 0, .tile_h = 0 },
@@ -420,7 +419,7 @@ pub fn TileCache(comptime max_slots: usize, comptime max_tile_bytes: usize) type
             while (probes < hash_cap) : (probes += 1) {
                 const entry = self.hash_table[pos];
                 if (entry == k_none) return k_none;
-                if (entry != k_tombstone and self.slots[entry].occupied and self.slots[entry].key.eql(key)) {
+                if (self.slots[entry].occupied and self.slots[entry].key.eql(key)) {
                     return entry;
                 }
                 pos = (pos + 1) & hash_mask;
@@ -432,8 +431,7 @@ pub fn TileCache(comptime max_slots: usize, comptime max_tile_bytes: usize) type
             var pos: usize = @intCast(key.hash() & hash_mask);
             var probes: usize = 0;
             while (probes < hash_cap) : (probes += 1) {
-                const entry = self.hash_table[pos];
-                if (entry == k_none or entry == k_tombstone) {
+                if (self.hash_table[pos] == k_none) {
                     self.hash_table[pos] = slot_idx;
                     return;
                 }
@@ -447,8 +445,22 @@ pub fn TileCache(comptime max_slots: usize, comptime max_tile_bytes: usize) type
             while (probes < hash_cap) : (probes += 1) {
                 const entry = self.hash_table[pos];
                 if (entry == k_none) return;
-                if (entry != k_tombstone and self.slots[entry].occupied and self.slots[entry].key.eql(key)) {
-                    self.hash_table[pos] = k_tombstone;
+                if (self.slots[entry].occupied and self.slots[entry].key.eql(key)) {
+                    // Backward-shift deletion (Knuth Algorithm R) eliminates tombstones.
+                    var hole: usize = pos;
+                    self.hash_table[hole] = k_none;
+                    var cur: usize = (hole + 1) & hash_mask;
+                    while (self.hash_table[cur] != k_none) : (cur = (cur + 1) & hash_mask) {
+                        const moved_idx = self.hash_table[cur];
+                        const home: usize = @intCast(self.slots[moved_idx].key.hash() & hash_mask);
+                        const dist_cur = (cur -% home) & hash_mask;
+                        const dist_hole = (hole -% home) & hash_mask;
+                        if (dist_hole < dist_cur) {
+                            self.hash_table[hole] = moved_idx;
+                            self.hash_table[cur] = k_none;
+                            hole = cur;
+                        }
+                    }
                     return;
                 }
                 pos = (pos + 1) & hash_mask;
@@ -539,4 +551,42 @@ test "inline tile_cache nextPow2 handles floor, exact powers, and non-powers" {
     try std.testing.expectEqual(@as(usize, 8), nextPow2(5));
     try std.testing.expectEqual(@as(usize, 64), nextPow2(64));
     try std.testing.expectEqual(@as(usize, 128), nextPow2(65));
+}
+
+test "TileCache backward-shift deletion eliminates tombstone buildup under heavy churn" {
+    const SmallCache = TileCache(8, 32);
+    var cache = SmallCache.init();
+
+    var page: u32 = 0;
+    while (page < 512) : (page += 1) {
+        const key: TileKey = .{
+            .doc_id = 1 + (page % 3),
+            .page_index = page,
+            .tile_x = 0,
+            .tile_y = 0,
+            .tile_w = 4,
+            .tile_h = 8,
+        };
+        var px: [32]u8 = @splat(@truncate(page));
+        try cache.put(key, &px, fmt.crc32(&px), false);
+
+        if (page >= 4 and (page % 5) == 0) {
+            _ = cache.invalidatePage(1 + ((page - 4) % 3), page - 4);
+        }
+    }
+
+    var live_buckets: usize = 0;
+    for (cache.hash_table) |entry| {
+        if (entry != 0xFFFF) {
+            try std.testing.expect(entry < 8);
+            try std.testing.expect(cache.slots[entry].occupied);
+            try std.testing.expect(cache.contains(cache.slots[entry].key));
+            live_buckets += 1;
+        }
+    }
+    try std.testing.expectEqual(cache.stats.active_slots, live_buckets);
+
+    const latest: TileKey = .{ .doc_id = 1 + (511 % 3), .page_index = 511, .tile_x = 0, .tile_y = 0, .tile_w = 4, .tile_h = 8 };
+    const got = cache.get(latest) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, @truncate(511)), got[0]);
 }

@@ -112,7 +112,7 @@ pub fn encodeFbk1Backup(app: *const app_mod.ReaderApp, out: []u8) BackupError!Ba
         p += 24;
     }
 
-    const crc = ieeeCrc32(out[0..p]);
+    const crc = std.hash.Crc32.hash(out[0..p]);
     std.mem.writeInt(u32, out[p..][0..4], crc, .little);
     p += 4;
 
@@ -134,7 +134,7 @@ pub fn decodeFbk1Backup(data: []const u8, app: *app_mod.ReaderApp) BackupError!R
 
     const payload_end = data.len - 4;
     const expected_crc = std.mem.readInt(u32, data[payload_end..][0..4], .little);
-    if (ieeeCrc32(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
+    if (std.hash.Crc32.hash(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
 
     const set_len: usize = std.mem.readInt(u16, data[8..10], .little);
     const ann_len: usize = std.mem.readInt(u16, data[10..12], .little);
@@ -504,18 +504,6 @@ fn fnv64(bytes: []const u8) u64 {
     return h;
 }
 
-fn ieeeCrc32(bytes: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (bytes) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    return ~crc;
-}
-
 test "FBK1 backup/restore round-trip excludes LAN PIN and secrets while preserving reader state" {
     var app = app_mod.ReaderApp.create();
     app.ctrl.settings.font_family = .dyslexic;
@@ -579,13 +567,13 @@ test "FBK1 encode exact buffer boundary and decode malformed header validation" 
     std.mem.writeInt(u16, bad_pos[4..6], FBK1_VERSION, .little);
     std.mem.writeInt(u16, bad_pos[6..8], FBK1_FLAG_EXCLUDES_SECRETS, .little);
     std.mem.writeInt(u16, bad_pos[14..16], 12, .little);
-    std.mem.writeInt(u32, bad_pos[28..32], ieeeCrc32(bad_pos[0..28]), .little);
+    std.mem.writeInt(u32, bad_pos[28..32], std.hash.Crc32.hash(bad_pos[0..28]), .little);
     try std.testing.expectError(error.CorruptPayload, decodeFbk1Backup(&bad_pos, &app));
 
     // Missing EXCLUDES_SECRETS flag rejected cleanly.
     var no_flag: [20]u8 = @splat(0);
     @memcpy(no_flag[0..4], &FBK1_MAGIC);
     std.mem.writeInt(u16, no_flag[4..6], FBK1_VERSION, .little);
-    std.mem.writeInt(u32, no_flag[16..20], ieeeCrc32(no_flag[0..16]), .little);
+    std.mem.writeInt(u32, no_flag[16..20], std.hash.Crc32.hash(no_flag[0..16]), .little);
     try std.testing.expectError(error.SecretsFlagMissing, decodeFbk1Backup(&no_flag, &app));
 }

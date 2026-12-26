@@ -8,6 +8,7 @@
 //! Gallery full/grid view with two-step delete confirmation dialog.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 const cam_app = @import("app.zig");
 const cam_sensor = @import("sensor.zig");
 
@@ -249,101 +250,11 @@ pub fn Renderer(comptime Os: type) type {
     };
 }
 
-const TestFbCanvas = struct {
-    pub const BLACK: u4 = 0;
-    pub const DARK_GRAY: u4 = 4;
-    pub const MID_GRAY: u4 = 8;
-    pub const LIGHT_GRAY: u4 = 12;
-    pub const WHITE: u4 = 15;
-    pub const Rect = struct { x: u16, y: u16, w: u16, h: u16 };
-
-    pub const Canvas = struct {
-        w: u16,
-        h: u16,
-        pixels: []u8,
-        oob_writes: u32 = 0,
-
-        pub fn width(self: *const Canvas) u16 {
-            return self.w;
-        }
-        pub fn height(self: *const Canvas) u16 {
-            return self.h;
-        }
-        pub fn clear(self: *Canvas, color: u4) void {
-            @memset(self.pixels, (@as(u8, color) << 4) | color);
-        }
-        pub fn setPixel(self: *Canvas, x: u16, y: u16, color: u4) void {
-            if (x >= self.w or y >= self.h) {
-                self.oob_writes += 1;
-                return;
-            }
-            const idx: usize = (@as(usize, y) * self.w + x) / 2;
-            if (idx >= self.pixels.len) {
-                self.oob_writes += 1;
-                return;
-            }
-            if ((x & 1) == 0) {
-                self.pixels[idx] = (self.pixels[idx] & 0x0F) | (@as(u8, color) << 4);
-            } else {
-                self.pixels[idx] = (self.pixels[idx] & 0xF0) | color;
-            }
-        }
-        pub fn fillRect(self: *Canvas, r: Rect, color: u4) void {
-            const x1 = @min(@as(u32, r.x) + r.w, self.w);
-            const y1 = @min(@as(u32, r.y) + r.h, self.h);
-            var y: u32 = r.y;
-            while (y < y1) : (y += 1) {
-                var x: u32 = r.x;
-                while (x < x1) : (x += 1) {
-                    self.setPixel(@intCast(x), @intCast(y), color);
-                }
-            }
-        }
-        pub fn strokeRect(self: *Canvas, r: Rect, thickness: u16, color: u4) void {
-            const t = @max(thickness, 1);
-            self.fillRect(.{ .x = r.x, .y = r.y, .w = r.w, .h = @min(t, r.h) }, color);
-            self.fillRect(.{ .x = r.x, .y = (r.y +| r.h) -| t, .w = r.w, .h = @min(t, r.h) }, color);
-            self.fillRect(.{ .x = r.x, .y = r.y, .w = @min(t, r.w), .h = r.h }, color);
-            self.fillRect(.{ .x = (r.x +| r.w) -| t, .y = r.y, .w = @min(t, r.w), .h = r.h }, color);
-        }
-        pub fn drawHLine(self: *Canvas, x: u16, y: u16, len: u16, color: u4) void {
-            self.fillRect(.{ .x = x, .y = y, .w = len, .h = 1 }, color);
-        }
-        pub fn drawVLine(self: *Canvas, x: u16, y: u16, len: u16, color: u4) void {
-            self.fillRect(.{ .x = x, .y = y, .w = 1, .h = len }, color);
-        }
-        pub fn drawText(self: *Canvas, x: u16, y: u16, text: []const u8, color: u4, scale: u8) void {
-            const s: u16 = @max(scale, 1);
-            for (text, 0..) |ch, i| {
-                const gx: u16 = x +| @as(u16, @intCast(@min(i, std.math.maxInt(u16)))) *| (6 * s);
-                if (gx >= self.w) break;
-                if (ch != ' ') {
-                    self.fillRect(.{ .x = gx, .y = y, .w = 4 * s, .h = 6 * s }, color);
-                }
-            }
-        }
-        pub fn blitGray8(self: *Canvas, dst: Rect, src: []const u8, src_stride: u16) void {
-            var dy: u16 = 0;
-            while (dy < dst.h) : (dy += 1) {
-                const off: usize = @as(usize, dy) * @as(usize, src_stride);
-                var dx: u16 = 0;
-                while (dx < dst.w) : (dx += 1) {
-                    if (off + dx >= src.len) break;
-                    self.setPixel(dst.x +| dx, dst.y +| dy, @truncate(src[off + dx] >> 4));
-                }
-            }
-        }
-        pub fn crc32(self: *const Canvas) u32 {
-            return std.hash.Crc32.hash(self.pixels);
-        }
-    };
-};
-
 test "camera renderer produces distinct framebuffers for viewfinder, af-lock, gallery, and delete modal" {
     const buf = try std.testing.allocator.alloc(u8, (1072 * 1408) / 2);
     defer std.testing.allocator.free(buf);
-    var canvas = TestFbCanvas.Canvas{ .w = 1072, .h = 1408, .pixels = buf };
-    const R = Renderer(TestFbCanvas);
+    var canvas = canvas4.Canvas{ .w = 1072, .h = 1408, .pixels = buf };
+    const R = Renderer(canvas4);
 
     var cam = cam_app.CameraApp.init();
     cam.onEnter();
@@ -374,7 +285,7 @@ test "camera renderer produces distinct framebuffers for viewfinder, af-lock, ga
 }
 
 test "camera renderer handles narrow canvases and out-of-range EV/AF ROI without panicking" {
-    const R = Renderer(TestFbCanvas);
+    const R = Renderer(canvas4);
     var cam = cam_app.CameraApp.init();
     cam.onEnter();
     cam.notice = .flash_thermal_locked;
@@ -390,7 +301,7 @@ test "camera renderer handles narrow canvases and out-of-range EV/AF ROI without
         const buf_len = (@as(usize, d.w) * d.h + 1) / 2;
         const buf = try std.testing.allocator.alloc(u8, buf_len);
         defer std.testing.allocator.free(buf);
-        var canvas = TestFbCanvas.Canvas{ .w = d.w, .h = d.h, .pixels = buf };
+        var canvas = canvas4.Canvas{ .w = d.w, .h = d.h, .pixels = buf };
 
         cam.screen = .viewfinder;
         cam.sensor_ctrl.ev_thirds = std.math.minInt(i8);
@@ -415,8 +326,8 @@ test "camera renderer handles narrow canvases and out-of-range EV/AF ROI without
 test "camera viewfinder blits non-flat synthesized IMX708 preview with multiple gray shades" {
     const buf = try std.testing.allocator.alloc(u8, (1072 * 1408) / 2);
     defer std.testing.allocator.free(buf);
-    var canvas = TestFbCanvas.Canvas{ .w = 1072, .h = 1408, .pixels = buf };
-    const R = Renderer(TestFbCanvas);
+    var canvas = canvas4.Canvas{ .w = 1072, .h = 1408, .pixels = buf };
+    const R = Renderer(canvas4);
 
     var cam = cam_app.CameraApp.init();
     cam.onEnter();

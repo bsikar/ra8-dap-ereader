@@ -1,6 +1,6 @@
 # E-Reader App (`src/apps/reader/`)
 
-First-party E-Reader application module for `bsikar/ra8-ereader`, built on `libs/os/fw_os/` with zero heap allocation in the steady-state tick loop and freestanding Cortex-M85 compatibility.
+First-party E-Reader application module for `bsikar/ra8-dap-ereader`, built on `libs/os/fw_os/` with zero heap allocation in the steady-state tick loop and freestanding Cortex-M85 compatibility.
 
 ## Module Layout
 
@@ -45,4 +45,4 @@ zig test src/apps/reader/reader.zig
 zig test src/apps/reader/controller.zig
 ```
 
-Full `fw_os.App` integration tests run with `fw_os` wired via `zig build test` in `bsikar/ra8-ereader`.
+Full `fw_os.App` integration tests run with `fw_os` wired via `zig build test` in `bsikar/ra8-dap-ereader`.

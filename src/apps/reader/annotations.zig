@@ -5,6 +5,7 @@
 //! export/import round-trip aligned with `packages/fw_library`. Freestanding Zig.
 
 const std = @import("std");
+const canvas4 = @import("canvas4");
 
 pub const MAX_BOOKMARKS: usize = 64;
 pub const MAX_HIGHLIGHTS: usize = 128;
@@ -356,7 +357,7 @@ pub const AnnotationManager = struct {
         }
 
         try ensureRoom(out, pos, 4);
-        const crc = ieeeCrc32(out[0..pos]);
+        const crc = std.hash.Crc32.hash(out[0..pos]);
         std.mem.writeInt(u32, out[pos..][0..4], crc, .little);
         pos += 4;
         return pos;
@@ -370,7 +371,7 @@ pub const AnnotationManager = struct {
 
         const payload_end = data.len - 4;
         const expected_crc = std.mem.readInt(u32, data[payload_end..][0..4], .little);
-        if (ieeeCrc32(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
+        if (std.hash.Crc32.hash(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
 
         var mgr = AnnotationManager.init();
         var pos: usize = 6;
@@ -552,28 +553,14 @@ fn ensureRoom(buf: []const u8, pos: usize, needed: usize) AnnotationError!void {
     if (pos > buf.len or needed > buf.len - pos) return error.BufferTooSmall;
 }
 
-fn utf8SafeLen(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) {
-        end -= 1;
-        cont += 1;
-    }
-    if (end == 0) return 0;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(slice[end - 1]) catch return end - 1;
-    if (expected <= slice.len - (end - 1)) return slice.len;
-    return end - 1;
-}
-
 fn copyTruncU8(dst: []u8, src: []const u8) u8 {
-    const n = utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }
 
 fn copyTruncU16(dst: []u8, src: []const u8) u16 {
-    const n = utf8SafeLen(src[0..@min(dst.len, src.len)]);
+    const n = canvas4.utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }
@@ -609,18 +596,6 @@ fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) AnnotationError
         }
     }
     return pos;
-}
-
-fn ieeeCrc32(bytes: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (bytes) |b| {
-        crc ^= @as(u32, b);
-        for (0..8) |_| {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    return ~crc;
 }
 
 test "bookmark toggle and highlight CRUD" {
@@ -745,7 +720,7 @@ test "annotations ensureRoom overflow safety and valid-CRC truncated record reje
     std.mem.writeInt(u16, trunc_bm[4..6], WIRE_VERSION, .little);
     std.mem.writeInt(u32, trunc_bm[6..10], 1, .little);
     std.mem.writeInt(u16, trunc_bm[10..12], 1, .little);
-    std.mem.writeInt(u32, trunc_bm[18..22], ieeeCrc32(trunc_bm[0..18]), .little);
+    std.mem.writeInt(u32, trunc_bm[18..22], std.hash.Crc32.hash(trunc_bm[0..18]), .little);
     try std.testing.expectError(error.CorruptPayload, AnnotationManager.deserialize(&trunc_bm));
 
     // Valid-CRC frame claiming 1 highlight with truncated payload rejected as CorruptPayload.
@@ -754,6 +729,6 @@ test "annotations ensureRoom overflow safety and valid-CRC truncated record reje
     std.mem.writeInt(u16, trunc_hl[4..6], WIRE_VERSION, .little);
     std.mem.writeInt(u32, trunc_hl[6..10], 1, .little);
     std.mem.writeInt(u16, trunc_hl[12..14], 1, .little);
-    std.mem.writeInt(u32, trunc_hl[18..22], ieeeCrc32(trunc_hl[0..18]), .little);
+    std.mem.writeInt(u32, trunc_hl[18..22], std.hash.Crc32.hash(trunc_hl[0..18]), .little);
     try std.testing.expectError(error.CorruptPayload, AnnotationManager.deserialize(&trunc_hl));
 }

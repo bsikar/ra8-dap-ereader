@@ -6,6 +6,7 @@
 //! and renders each settings section cleanly on the 1072x1448 E-Ink canvas.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const settings_app = @import("app.zig");
 const settings_interaction = @import("interaction.zig");
 const settings_render = @import("render.zig");
@@ -109,9 +110,10 @@ pub fn Adapter(comptime Os: type) type {
                         .move => .drag,
                         else => return false,
                     };
-                    const hit = settings_interaction.TouchController.handleTouch(
+                    const hit = settings_interaction.TouchController.handleTouchInViewport(
                         &self.inner,
                         ctx.viewport.w,
+                        ctx.viewport.h,
                         .{ .kind = kind, .x = t.x, .y = t.y },
                     );
                     if (hit == .none) return false;
@@ -136,7 +138,13 @@ pub fn Adapter(comptime Os: type) type {
             _ = ctx;
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
-            _ = settings_render.Renderer(Os).draw(&self.inner, canvas);
+            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+            const theme: *const ui_gfx.Theme = if (self.inner.display.dark_mode)
+                &ui_gfx.Theme.epaper_dark
+            else
+                &ui_gfx.Theme.epaper_light;
+            _ = settings_render.draw(&self.inner, .{ .surf = &surf, .theme = theme });
+            surf.commitToFwOsCanvas(canvas);
             return switch (hint) {
                 .none => .none,
                 .fast_du => .du,

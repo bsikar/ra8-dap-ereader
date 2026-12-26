@@ -1,0 +1,247 @@
+# Declarative Rev 1.1 hardware manifest for bsikar/ra8-dap-ereader.
+# Parsed by ra8-emulator src/board/parts_manifest.zig via `--parts-dir parts`.
+# Bus topology matches src/board/i2c.zig and src/board/pinmux.zig (v1.1.0):
+#   riic0 = I2C_SENS (IIC0_A: P410 SCL / P409 SDA)
+#   riic1 = IIC1_CAM (IIC1_A: P512 SCL / P511 SDA)
+#   riic2 = I2C_PWR  (IIC2_A: P709 SCL / P708 SDA)
+#   i2c_pd_local = private TPS25751S Port A I2Cc (proxied via riic2@0x20 4CC)
+
+[board]
+name = "ra8-dap-ereader"
+base_mcu = "ra8p1"
+sd_writable = true
+# Optional host assets (relative to this directory; overridden by CLI/MCP flags):
+# sd_image = "sdcard.img"
+# camera_image = "scene.pgm"
+# profile = "board.profile"
+
+[[part]]
+name = "ed060khe"
+kind = "custom"
+source = "epd_ed060khe.zig"
+bus = "spi:spi1"
+mpn = "E Ink ED060KHE Carta 1300"
+pins = "EPD_D0..D7(P914/P915/P903/P902/P910..P913),EPD_CKH(P515),EPD_SPH(P904),EPD_SPV(P513)"
+notes = "1072x1448 16-gray EPD panel driven via GLCDC/Port-9 in silicon and SPI1 frame bridge in emu"
+
+[[part]]
+name = "epd_spi_bridge"
+kind = "custom"
+source = "epd_spi_bridge.zig"
+bus = "spi:spi1"
+mpn = "Virtual SPI1 EPD Frame Bridge"
+notes = "Handles 0xF1..0xF4 full-frame RLE and 0xF5 partial-rect refresh protocol into ED060KHE"
+
+[[part]]
+name = "tps651851"
+kind = "custom"
+source = "tps651851.zig"
+bus = "i2c:riic2@0x68"
+mpn = "TPS651851RSLR"
+pins = "PERIPH_5V_EN(P501),EPD_WAKEUP(P905),EPD_PWRUP(P906),EPD_VCOM_CTRL(P907),EPD_PWRGOOD(P500),EPD_INT_N(P001)"
+isolator = "PCA9306DCUR (U301)"
+notes = "EPD HV PMIC (+22V/-20V/+15V/-15V/VCOM) on I2C_PWR (RIIC2)"
+
+[[part]]
+name = "tps61165"
+kind = "custom"
+source = "tps61165.zig"
+bus = "pwm:gpt10"
+mpn = "2x TPS61165DBVR"
+pins = "FL_COOL_PWM(P810/GTIOC10A),FL_WARM_PWM(P811/GTIOC10B)"
+notes = "Dual cool/warm frontlight LED boost driver synced live from GPT10 PWM (650mW combined cap)"
+
+[[part]]
+name = "tt21100"
+kind = "custom"
+source = "tt21100.zig"
+bus = "i2c:riic0@0x24"
+mpn = "TT21100-56LQI44"
+pins = "TP_PWR_EN(P502),TP_XRES_N(P703),TP_INT_N(P000/IRQ6-DS)"
+isolator = "PCA9306DCUR (U304)"
+notes = "Capacitive multi-touch controller on I2C_SENS (RIIC0), 1.8V translated"
+
+[[part]]
+name = "sdcard"
+kind = "custom"
+source = "sdcard.zig"
+bus = "sdhi:sdhi1"
+mpn = "microSD SDHI1 Slot + TMUX1511"
+pins = "SD_CLK(P400),SD_CMD(P401),SD_DAT0..3(P402..P405),SD_PWR_EN(P106),SD_IO_REQ(P414),SD_CD_N(P406/IRQ31),SD_READY(P407)"
+notes = "Host-backed FAT32 image via MountHost.sdhi with SD_UNSAFE_HOT_EJECT safety latch"
+
+[[part]]
+name = "esp32_c6"
+kind = "custom"
+source = "esp32_c6.zig"
+bus = "uart:sci0+sdhi:sdhi0"
+mpn = "ESP32-C6-MINI-1"
+pins = "TXD0_B(P603),RXD0_B(P602),SD0*_C(PD01..PD05/P111),WIFI_PWR_EN(P707),RADIO_RESET_REQ_N(P706),RADIO_BOOT(P601),RADIO_DATA_READY(P704/IRQ26),RADIO_HANDSHAKE(P705)"
+notes = "Wi-Fi 6 / BLE co-processor with SCI0 AT engine and live RSSI/noise-floor/SNR telemetry"
+
+[[part]]
+name = "fsc_bt1058"
+kind = "custom"
+source = "fsc_bt1058.zig"
+bus = "uart:sci5"
+mpn = "Feasycom FSC-BT1058 (QCC5181)"
+pins = "TXD5_C(PB03),RXD5_C(PB02),BT_PWR_EN(PB07),BT_RESET_N(PB04),BT_SYS_CTRL(PB01)"
+notes = "Bluetooth 5.4 LE Audio/LDAC/aptX module on SCI5 with 100ms SYS_CTRL sequence monitor"
+
+[[part]]
+name = "es9039q2m"
+kind = "custom"
+source = "es9039q2m.zig"
+bus = "i2c:riic0@0x48+ssie:ssie1"
+mpn = "ESS ES9039Q2M"
+pins = "AUDIO_DIG_EN(P712),AUDIO_AUX_EN(P107),AUDIO_FAULT_N(P008/IRQ12-DS),SSIDATA1_B(P700),SSILRCK1_B(P701),SSIBCK1_B(P702)"
+isolator = "PCA9306DCUR (U404 + U424)"
+notes = "Reference stereo DAC on I2C_SENS (RIIC0) + SSIE1 TX PCM analyzer (RMS/peak/SNR/DC-fault)"
+
+[[part]]
+name = "tlv320adc5120"
+kind = "custom"
+source = "tlv320adc5120.zig"
+bus = "i2c:riic0@0x4E+ssie:ssie1"
+mpn = "TI TLV320ADC5120IRTER"
+pins = "AUDIO_DIG_EN(P712),AUDIO_ADC_INT_N(P908),SSIDATA1_B(P700),SSILRCK1_B(P701),SSIBCK1_B(P702)"
+isolator = "PCA9306DCUR (U404)"
+notes = "2-ch 120dB audio ADC on I2C_SENS (RIIC0) + SSIE1 RX PCM capture source"
+
+[[part]]
+name = "amp_relay"
+kind = "custom"
+source = "amp_relay.zig"
+bus = "gpio+adc:an003,an007"
+mpn = "Omron K404/K405 + 2x OPA1622 + 8x BUF634A + LT8582"
+pins = "AUDIO_OUT_SEL(PC15),AUDIO_MUTE_RELAY_N(P600),AUDIO_AUX_EN(P107),AUDIO_AUX_PG(PC14),AUDIO_DESK_EN(P809),AUDIO_HP_RAIL_SEL(P812),AUDIO_GAIN_SEL(P606),AUDIO_SRC_SEL0/1(P304/P305),HP_JACK_DET_35_N(P009),HP_JACK_DET_44_N(P010),AUDIO_FAULT_N(P008),JACK35_MOIST_ADC(P003/AN003),JACK44_MOIST_ADC(P007/AN007)"
+notes = "Break-before-make relay safety monitor, 3.5mm HV lockout, and passive jack moisture ADC"
+
+[[part]]
+name = "xu316"
+kind = "custom"
+source = "xu316.zig"
+bus = "i2c:riic0@0x42"
+mpn = "XMOS XU316-1024-QF60B-C24"
+pins = "XU_CORE_EN(PB00),XU_RESET_N(P710),XU_CLK_SEL(P711),XU_INT_N(P012/IRQ15),USB_HUB_RESET_N(PD07)"
+isolator = "PCA9306DCUR (U404)"
+notes = "USB Audio Class 2.0 (UAC2) bridge control target on I2C_SENS (RIIC0)"
+
+[[part]]
+name = "imx708"
+kind = "custom"
+source = "camera.zig"
+bus = "i2c:riic1@0x1A+ceu:ceu0"
+mpn = "Sony IMX708 (RPi Cam 3 SC1223)"
+pins = "CAM_PWR_EN(P415),CAM_SHUTTER_N(P909/IRQ21-DS)"
+isolator = "PCA9306DCUR (U328)"
+notes = "Rear 12MP PDAF camera sensor on IIC1_CAM (RIIC1) + CEU FrameSource (legacy OV5640@0x3C unpopulated)"
+
+[[part]]
+name = "dw9807"
+kind = "custom"
+source = "camera.zig"
+bus = "i2c:riic1@0x0C"
+mpn = "Dongwoon DW9807"
+pins = "CAM_PWR_EN(P415)"
+isolator = "PCA9306DCUR (U328)"
+notes = "10-bit VCM autofocus actuator (0..1023) on IIC1_CAM (RIIC1)"
+
+[[part]]
+name = "tps61052"
+kind = "custom"
+source = "camera.zig"
+bus = "i2c:riic2@0x33"
+mpn = "TI TPS61052DRCT"
+pins = "FLASH_STROBE(P206)"
+notes = "Rear camera flash/torch LED boost driver on I2C_PWR (RIIC2)"
+
+[[part]]
+name = "pca9306"
+kind = "custom"
+source = "pca9306.zig"
+bus = "i2c:isolator"
+mpn = "TI PCA9306DCUR (U301/U304/U328/U404/U424)"
+pins = "PERIPH_5V_EN(P501),TP_PWR_EN(P502),CAM_PWR_EN(P415),AUDIO_DIG_EN(P712),AUDIO_AUX_EN(P107)"
+notes = "Zero-back-power I2C bus isolators guarding PMIC, Touch, Camera, and Audio domains"
+
+[[part]]
+name = "max17261"
+kind = "custom"
+source = "max17261.zig"
+bus = "i2c:riic2@0x36"
+mpn = "MAX17261METD+T"
+pins = "GAUGE_ALERT_N(P005/IRQ10)"
+notes = "2S ModelGauge m5 EZ fuel gauge (10mOhm sense) on I2C_PWR (RIIC2)"
+
+[[part]]
+name = "tps25751s_a"
+kind = "custom"
+source = "tps25751s.zig"
+bus = "i2c:riic2@0x20"
+mpn = "TI TPS25751SRSMR (Port A)"
+pins = "PD_PWR_GOOD(P411),PD_INT_N(P002/IRQ8-DS),WET_PORT_FAULT_N(P006/IRQ11-DS),VBUS_DET(P408),USB_OTG_A_EN(PC09)"
+notes = "USB-C PD + wet-port controller Port A on I2C_PWR (RIIC2) with I2Cr/I2Cw 4CC proxy to BQ25798"
+
+[[part]]
+name = "tps25751s_b"
+kind = "custom"
+source = "tps25751s.zig"
+bus = "i2c:riic2@0x21"
+mpn = "TI TPS25751SRSMR (Port B U201B)"
+pins = "PD_B_PWR_GOOD(PC05),PD_B_INT_N(P312/IRQ22),WET_PORT_B_FAULT_N(PC12/IRQ2),USB_OTG_B_EN(PC08)"
+notes = "Secondary USB-C PD + wet-port controller Port B on I2C_PWR (RIIC2)"
+
+[[part]]
+name = "bq25798"
+kind = "custom"
+source = "bq25798.zig"
+bus = "i2c:pd_local@0x6B"
+mpn = "TI BQ25798RQMR"
+pins = "CHG_CE_N(P308),CHG_INT_N(P004/IRQ9),CHG_STAT(P413)"
+notes = "2S NVDC buck-boost charger on private I2C_PD_LOCAL proxied via TPS25751S Port A (riic2@0x20)"
+
+[[part]]
+name = "tmp1075"
+kind = "custom"
+source = "tmp1075.zig"
+bus = "i2c:riic2@0x49"
+mpn = "TI TMP1075DGKR"
+pins = "AUDIO_THERM_ALERT_N(P108)"
+notes = "Audio hot-zone digital temperature sensor on I2C_PWR (RIIC2)"
+
+[[part]]
+name = "opt4001"
+kind = "custom"
+source = "opt4001.zig"
+bus = "i2c:riic0@0x44"
+mpn = "TI OPT4001DTSR"
+pins = "ALS_INT_N(P011/IRQ16)"
+notes = "Ambient light sensor with 4-bit measurement CRC on I2C_SENS (RIIC0)"
+
+[[part]]
+name = "lis2dtw12"
+kind = "custom"
+source = "lis2dtw12.zig"
+bus = "i2c:riic0@0x18"
+mpn = "ST LIS2DTW12TR"
+pins = "SENS_INT1(P306/IRQ28)"
+notes = "3-axis accelerometer (orientation, freefall, impact) on I2C_SENS (RIIC0)"
+
+[[part]]
+name = "ltc2954"
+kind = "custom"
+source = "ltc2954.zig"
+bus = "gpio"
+mpn = "ADI LTC2954ITS8-1"
+pins = "POWER_BUTTON_N(P303/IRQ29-DS),POWER_KILL_N(P207)"
+notes = "Always-on pushbutton power supervisor and emergency KILL# latch"
+
+[[part]]
+name = "drv5032"
+kind = "custom"
+source = "board.zig"
+bus = "gpio"
+mpn = "TI DRV5032"
+pins = "COVER_INT_N(P412/IRQ20-DS)"
+notes = "Hall-effect magnetic folio cover open/close wake sensor"

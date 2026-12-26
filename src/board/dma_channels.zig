@@ -114,7 +114,7 @@ pub const dmac_channels: [8]DmacAssignment = .{
         .owner = .cpu0_m85,
         .direction = .bidirectional,
         .width = .word,
-        .periph_reg_addr = 0x4033_2030, // SDHI0 SD_BUF0
+        .periph_reg_addr = 0x4025_2060, // SDHI0 SD_BUF0 (0x4025_2000 + 0x60)
     },
     .{
         .channel = 5,
@@ -124,7 +124,7 @@ pub const dmac_channels: [8]DmacAssignment = .{
         .owner = .cpu0_m85,
         .direction = .bidirectional,
         .width = .word,
-        .periph_reg_addr = 0x4033_2430, // SDHI1 SD_BUF0
+        .periph_reg_addr = 0x4025_2460, // SDHI1 SD_BUF0 (0x4025_2400 + 0x60)
     },
     .{
         .channel = 6,
@@ -258,6 +258,11 @@ test "static DMAC0 and DTC0 tables have zero conflicts and clean M85/M33 ownersh
 
     const pwr_i2c_tx = findDtcByName("RIIC2_PWR_TX") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 0x4025_E212), pwr_i2c_tx.periph_reg_addr);
+
+    const sdhi0 = findDmacByName("SDHI0_ESP32_SDIO") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0x4025_2060), sdhi0.periph_reg_addr);
+    const sdhi1 = findDmacByName("SDHI1_MICROSD") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0x4025_2460), sdhi1.periph_reg_addr);
 }
 
 test "negative DMAC and DTC validators reject duplicate channels, OOB slots, and misaligned regs" {

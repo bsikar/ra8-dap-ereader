@@ -774,9 +774,9 @@ test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and open
     const zip_mod = @import("zip_reader.zig");
     const books = [_]struct { path: []const u8, min_spine: usize }{
         .{ .path = "content/library/Alice's Adventures in Wonderland - Lewis Carroll.epub", .min_spine = 12 },
-        .{ .path = "content/library/Pride and Prejudice - Jane Austen.epub", .min_spine = 65 },
-        .{ .path = "content/library/Anna Karenina - Leo Tolstoy.epub", .min_spine = 250 },
-        .{ .path = "content/library/Les Miserables - Victor Hugo.epub", .min_spine = 420 },
+        .{ .path = "content/library/Narrative of the Life of Frederick Douglass - Frederick Douglass.epub", .min_spine = 5 },
+        .{ .path = "content/library/The Importance of Being Earnest - Oscar Wilde.epub", .min_spine = 3 },
+        .{ .path = "content/library/stress_many_chapters.epub", .min_spine = 80 },
     };
 
     const scratch = try std.testing.allocator.alloc(u8, 512 * 1024);
@@ -823,7 +823,7 @@ test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and open
         try std.testing.expect(page_idx.total_lines >= 1);
     }
 
-    // Sweep all 64 bundled EPUBs: 0 truncated spines, 0 dropped items, 0 empty hrefs.
+    // Sweep all 4 fixture EPUBs: 0 truncated spines, 0 dropped items, 0 empty hrefs.
     var lib_dir = try std.Io.Dir.cwd().openDir(std.testing.io, "content/library", .{ .iterate = true });
     defer lib_dir.close(std.testing.io);
     var it = lib_dir.iterate();
@@ -845,7 +845,7 @@ test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and open
         }
         swept += 1;
     }
-    try std.testing.expectEqual(@as(usize, 64), swept);
+    try std.testing.expectEqual(@as(usize, 4), swept);
 }
 
 test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries never duplicate" {

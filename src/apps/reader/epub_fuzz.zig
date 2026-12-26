@@ -315,7 +315,7 @@ test "deterministic PRNG fuzzing across ZIP, DEFLATE, OPF, NCX, XHTML, OPDS, JSO
     // Real-EPUB corpus bit-flip and truncation fuzzing (128 deterministic mutations, zero panics).
     const orig = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
-        "content/library/A Doll's House - Henrik Ibsen.epub",
+        "content/library/The Importance of Being Earnest - Oscar Wilde.epub",
         std.testing.allocator,
         .limited(4 * 1024 * 1024),
     );

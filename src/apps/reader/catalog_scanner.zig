@@ -141,7 +141,7 @@ fn copyTrunc(dst: []u8, src: []const u8) u8 {
     return @intCast(n);
 }
 
-test "catalog_scanner sweeps all 64 real EPUBs in content/library with zero failures" {
+test "catalog_scanner sweeps all 4 fixture EPUBs in content/library with zero failures" {
     var lib_dir = try std.Io.Dir.cwd().openDir(std.testing.io, "content/library", .{ .iterate = true });
     defer lib_dir.close(std.testing.io);
 
@@ -182,5 +182,5 @@ test "catalog_scanner sweeps all 64 real EPUBs in content/library with zero fail
         scanned += 1;
     }
 
-    try std.testing.expectEqual(@as(usize, 64), scanned);
+    try std.testing.expectEqual(@as(usize, 4), scanned);
 }

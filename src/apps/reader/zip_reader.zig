@@ -656,9 +656,9 @@ test "zip_reader parses and inflates real Project Gutenberg EPUBs from content/l
         path: []const u8,
         expected_title_substr: []const u8,
     }{
-        .{ .path = "content/library/A Doll's House - Henrik Ibsen.epub", .expected_title_substr = "Doll" },
-        .{ .path = "content/library/Frankenstein - Mary Shelley.epub", .expected_title_substr = "Frankenstein" },
-        .{ .path = "content/library/Dracula - Bram Stoker.epub", .expected_title_substr = "Dracula" },
+        .{ .path = "content/library/Alice's Adventures in Wonderland - Lewis Carroll.epub", .expected_title_substr = "Alice" },
+        .{ .path = "content/library/Narrative of the Life of Frederick Douglass - Frederick Douglass.epub", .expected_title_substr = "Douglass" },
+        .{ .path = "content/library/The Importance of Being Earnest - Oscar Wilde.epub", .expected_title_substr = "Earnest" },
     };
 
     const scratch = try std.testing.allocator.alloc(u8, 256 * 1024);
@@ -669,7 +669,7 @@ test "zip_reader parses and inflates real Project Gutenberg EPUBs from content/l
             std.testing.io,
             tc.path,
             std.testing.allocator,
-            .limited(4 * 1024 * 1024),
+            .limited(16 * 1024 * 1024),
         );
         defer std.testing.allocator.free(raw);
 

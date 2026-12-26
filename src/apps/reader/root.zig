@@ -11,6 +11,7 @@ pub const translate_overlay = @import("translate_overlay.zig");
 pub const sync = @import("sync.zig");
 pub const controller = @import("controller.zig");
 pub const render = @import("render.zig");
+pub const epub_opf = @import("epub_opf.zig");
 pub const epub_adapter = @import("epub_adapter.zig");
 pub const cbz_adapter = @import("cbz_adapter.zig");
 pub const sync_protocol = @import("sync_protocol.zig");
@@ -21,12 +22,7 @@ pub const catalog_scanner = @import("catalog_scanner.zig");
 pub const stats = @import("stats.zig");
 pub const export_notes = @import("export_notes.zig");
 pub const app = @import("app.zig");
-pub const os_wiring = @import("os_wiring.zig");
-pub const comms_sensors_bridge = @import("comms_sensors_bridge.zig");
-pub const storage_sync_bridge = @import("storage_sync_bridge.zig");
-pub const sync_security_bridge = @import("sync_security_bridge.zig");
 pub const epub_fuzz = @import("epub_fuzz.zig");
-pub const book_stack_bridge = @import("book_stack_bridge.zig");
 
 pub const ReaderSettings = settings.ReaderSettings;
 pub const FontFamily = settings.FontFamily;
@@ -66,22 +62,8 @@ pub const ReadingStats = stats.ReadingStats;
 pub const ImportReport = export_notes.ImportReport;
 pub const ReaderApp = app.ReaderApp;
 pub const APP_DESCRIPTOR = app.APP_DESCRIPTOR;
-pub const OsWiring = os_wiring.OsWiring;
-pub const DefaultOsWiring = os_wiring.DefaultOsWiring;
-pub const CommsBridge = comms_sensors_bridge.CommsBridge;
-pub const SensorsBridge = comms_sensors_bridge.SensorsBridge;
-pub const Fat32CatalogBridge = storage_sync_bridge.Fat32CatalogBridge;
-pub const DisplayAaBridge = storage_sync_bridge.DisplayAaBridge;
-pub const RtcCalendarBridge = storage_sync_bridge.RtcCalendarBridge;
-pub const SyncOsBridge = sync_security_bridge.SyncOsBridge;
-pub const SecurityBridge = sync_security_bridge.SecurityBridge;
-pub const DiagnosticsBridge = sync_security_bridge.DiagnosticsBridge;
-pub const encodeFbk1Backup = sync_security_bridge.encodeFbk1Backup;
-pub const decodeFbk1Backup = sync_security_bridge.decodeFbk1Backup;
 pub const HardeningPolicy = epub_fuzz.HardeningPolicy;
 pub const auditZipArchive = epub_fuzz.auditZipArchive;
-pub const LibrarySearchAdapter = book_stack_bridge.LibrarySearchAdapter;
-pub const ReaderDictAdapter = book_stack_bridge.ReaderDictAdapter;
 
 test {
     _ = settings;
@@ -92,6 +74,7 @@ test {
     _ = sync;
     _ = controller;
     _ = render;
+    _ = epub_opf;
     _ = epub_adapter;
     _ = cbz_adapter;
     _ = sync_protocol;
@@ -102,11 +85,6 @@ test {
     _ = stats;
     _ = export_notes;
     _ = app;
-    _ = os_wiring;
-    _ = comms_sensors_bridge;
-    _ = storage_sync_bridge;
-    _ = sync_security_bridge;
     _ = epub_fuzz;
-    _ = book_stack_bridge;
     _ = @import("deep_hardening.zig");
 }

@@ -405,11 +405,11 @@ test "in-book search strips HTML, decodes entities, honors whole-word, and maps 
     try std.testing.expectEqual(@as(u32, 7), lib_hits[0].book_id);
 }
 
-test "in-book search runs directly over real inflated Frankenstein EPUB chapter" {
+test "in-book search runs directly over real inflated Importance of Being Earnest EPUB chapter" {
     const zip_mod = @import("zip_reader.zig");
     const raw = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
-        "content/library/Frankenstein - Mary Shelley.epub",
+        "content/library/The Importance of Being Earnest - Oscar Wilde.epub",
         std.testing.allocator,
         .limited(4 * 1024 * 1024),
     );
@@ -426,7 +426,7 @@ test "in-book search runs directly over real inflated Frankenstein EPUB chapter"
     const pkg = try epub_mod.parseOpf(opf);
 
     var search = InBookSearch.init();
-    search.startQuery("Geneva", .{ .whole_word = true, .case_sensitive = false });
+    search.startQuery("Algernon", .{ .whole_word = true, .case_sensitive = false });
 
     var total_hits: usize = 0;
     var path_buf: [160]u8 = undefined;

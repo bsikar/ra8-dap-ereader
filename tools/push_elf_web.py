@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import http.server
 import io
 import json
@@ -38,7 +39,8 @@ from typing import Any
 
 ELF_MAGIC = b"\x7fELF"
 MAX_ELF_BYTES = 16 * 1024 * 1024
-MAX_SD_BYTES = 32 * 1024 * 1024
+MAX_SD_BYTES = (1 << 32) - 1  # FAT32 max file size (4 GiB - 1)
+SD_STREAM_CHUNK_BYTES = 64 * 1024
 DEFAULT_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT_S = 30.0
 USER_AGENT = "ra8-push-elf-web/1.0"
@@ -164,8 +166,8 @@ def parse_sd_spec(spec: str) -> SdUploadItem:
     return SdUploadItem(local_path=Path(local_raw), remote_path=remote)
 
 
-def validate_sd_file(item: SdUploadItem, max_bytes: int = MAX_SD_BYTES) -> bytes:
-    """Read and validate a local file destined for virtual microSD."""
+def validate_sd_file(item: SdUploadItem, max_bytes: int = MAX_SD_BYTES) -> int:
+    """Validate a local file destined for virtual microSD and return its size without loading it into RAM."""
     validate_sd_remote_path(item.remote_path)
     if not item.local_path.exists():
         raise ValidationError(f"SD source file not found: {item.local_path}")
@@ -175,14 +177,9 @@ def validate_sd_file(item: SdUploadItem, max_bytes: int = MAX_SD_BYTES) -> bytes
     size = item.local_path.stat().st_size
     if size > max_bytes:
         raise ValidationError(
-            f"{item.local_path}: SD file size {size} bytes exceeds limit of {max_bytes} bytes (32 MiB)"
+            f"{item.local_path}: SD file size {size} bytes exceeds limit of {max_bytes} bytes"
         )
-    data = item.local_path.read_bytes()
-    if len(data) > max_bytes:
-        raise ValidationError(
-            f"{item.local_path}: SD file size {len(data)} bytes exceeds limit of {max_bytes} bytes (32 MiB)"
-        )
-    return data
+    return size
 
 
 def _build_opener(url: str) -> urllib.request.OpenerDirector:
@@ -230,21 +227,66 @@ def upload_sd_file(
     base_url: str,
     token: str | None,
     item: SdUploadItem,
-    data: bytes,
+    size: int | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
+    chunk_size: int = SD_STREAM_CHUNK_BYTES,
 ) -> bytes:
-    """Upload a validated file to `POST /api/sd/upload?path=...`."""
-    query = urllib.parse.urlencode({"path": item.remote_path})
-    url = f"{base_url}/api/sd/upload?{query}"
-    _, _, resp_body = _request(
-        method="POST",
-        url=url,
-        token=token,
-        body=data,
-        content_type="application/octet-stream",
-        timeout=timeout,
+    """Stream a validated file in 64 KiB chunks to `POST /api/sd/upload?path=...` via `http.client`."""
+    file_size = item.local_path.stat().st_size if size is None else size
+    query = urllib.parse.urlencode(
+        {"path": item.remote_path}, quote_via=urllib.parse.quote
     )
-    return resp_body
+    url = f"{base_url}/api/sd/upload?{query}"
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    if not host:
+        raise ValidationError(f"invalid target URL: {base_url!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    conn_cls = (
+        http.client.HTTPSConnection
+        if parsed.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    conn = conn_cls(host, port, timeout=timeout)
+    try:
+        conn.putrequest("POST", target)
+        conn.putheader("User-Agent", USER_AGENT)
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(file_size))
+        conn.putheader("Connection", "close")
+        if token:
+            conn.putheader("Authorization", f"Bearer {token}")
+        conn.endheaders()
+
+        remaining = file_size
+        with item.local_path.open("rb") as fp:
+            while remaining > 0:
+                chunk = fp.read(min(chunk_size, remaining))
+                if not chunk:
+                    raise ValidationError(
+                        f"{item.local_path}: file shrank during upload ({file_size - remaining}/{file_size} bytes)"
+                    )
+                conn.send(chunk)
+                remaining -= len(chunk)
+
+        resp = conn.getresponse()
+        resp_body = resp.read()
+        if resp.status >= 400:
+            err_text = resp_body.decode("utf-8", errors="replace").strip()
+            detail = f": {err_text}" if err_text else ""
+            raise UploadHttpError(
+                f"POST {url} failed with HTTP {resp.status}{detail}",
+                status=resp.status,
+            )
+        return resp_body
+    except (http.client.HTTPException, OSError) as exc:
+        raise UploadHttpError(f"POST {url} connection error: {exc}") from exc
+    finally:
+        conn.close()
 
 
 def upload_elf(
@@ -260,7 +302,8 @@ def upload_elf(
     if slot not in ("cpu0", "cpu1"):
         raise ValidationError(f"unsupported ELF slot: {slot!r}")
     query = urllib.parse.urlencode(
-        {"slot": slot, "name": name, "reboot": "1" if reboot else "0"}
+        {"slot": slot, "name": name, "reboot": "1" if reboot else "0"},
+        quote_via=urllib.parse.quote,
     )
     url = f"{base_url}/api/elf?{query}"
     _, _, resp_body = _request(
@@ -326,10 +369,10 @@ def execute_push(args: argparse.Namespace) -> int:
         )
 
     # Validate everything locally before making any HTTP calls.
-    sd_payloads: list[tuple[SdUploadItem, bytes]] = []
+    sd_items: list[tuple[SdUploadItem, int]] = []
     for spec in sd_specs:
         item = parse_sd_spec(spec)
-        sd_payloads.append((item, validate_sd_file(item)))
+        sd_items.append((item, validate_sd_file(item)))
 
     elf_payloads: list[tuple[str, str, bytes]] = []
     if args.cpu0:
@@ -339,10 +382,10 @@ def execute_push(args: argparse.Namespace) -> int:
         name1, data1 = validate_elf_file(Path(args.cpu1))
         elf_payloads.append(("cpu1", name1, data1))
 
-    # 1. Push SD files first so they are present when firmware boots.
-    for item, data in sd_payloads:
-        upload_sd_file(base_url, token, item, data, timeout=args.timeout)
-        print(f"sd: uploaded {item.local_path} -> {item.remote_path} ({len(data)} bytes)")
+    # 1. Stream SD files first so they are present when firmware boots.
+    for item, size in sd_items:
+        upload_sd_file(base_url, token, item, size=size, timeout=args.timeout)
+        print(f"sd: uploaded {item.local_path} -> {item.remote_path} ({size} bytes)")
 
     # 2. Push ELFs; when both cores are provided, reboot once on the final upload.
     for idx, (slot, name, data) in enumerate(elf_payloads):
@@ -556,7 +599,29 @@ def run_selftest() -> int:
             except ValidationError:
                 pass
 
-            # 6. Local SD path traversal, leading slash, backslash, NUL, and size cap rejected.
+            # 6. Multi-chunk (> 64 KiB) streaming upload verification via http.client.
+            recorded.clear()
+            big_book = tmp / "manga_vol01.epub"
+            big_bytes = bytes((i * 37 + 11) & 0xFF for i in range(256 * 1024 + 137))
+            big_book.write_bytes(big_bytes)
+            rc_big, out_big, err_big = run_captured(
+                [
+                    "--url",
+                    base_url,
+                    "--token",
+                    expected_token,
+                    "--sd",
+                    f"{big_book}:BOOKS/manga_vol01.epub",
+                ]
+            )
+            assert rc_big == 0, f"expected rc=0 for streamed SD upload, got {rc_big}: {err_big}"
+            assert str(len(big_bytes)) in out_big
+            assert len(recorded) == 1
+            assert recorded[0]["body"] == big_bytes
+            assert MAX_SD_BYTES == (1 << 32) - 1
+
+            # 7. Local SD path traversal, leading slash, backslash, NUL, and size cap rejected.
+            recorded.clear()
             bad_remote_paths = [
                 "../escape.txt",
                 "BOOKS/../../escape.txt",
@@ -633,7 +698,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="LOCAL:REMOTE_PATH",
-        help="Upload local file to virtual SD relative path (repeatable, <= 32 MiB)",
+        help="Upload local file to virtual SD relative path (repeatable, streamed in 64 KiB chunks up to 4 GiB-1)",
     )
     parser.add_argument(
         "--no-reboot",

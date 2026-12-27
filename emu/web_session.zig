@@ -33,6 +33,8 @@ pub const audio_ring_frames: usize = 32_768;
 
 pub const validateSdRelPath = web_sd.validateSdRelPath;
 pub const writeJsonEscaped = web_sd.writeJsonEscaped;
+pub const StreamReadError = web_sd.StreamReadError;
+pub const StreamReadFn = web_sd.StreamReadFn;
 
 pub const ElfSlot = enum {
     cpu0,
@@ -251,6 +253,8 @@ pub const WebSession = struct {
     sd_image_path: ?[]u8 = null,
     sd_writable: bool = false,
     initial_sd_loaded: bool = false,
+    sd_upload_mutex: std.Io.Mutex = .init,
+    disk_sd: ?*web_sd.DiskCard = null,
 
     cpu0_insns_per_ms: u64 = 250_000,
     cpu1_insns_per_ms: u64 = 20_000,
@@ -324,6 +328,9 @@ pub const WebSession = struct {
             self.setNameBuf(.cpu1, std.fs.path.basename(p));
         }
 
+        if (self.sd_image_path) |p| {
+            self.disk_sd = try web_sd.DiskCard.open(allocator, opts.io, p, opts.sd_writable);
+        }
         try self.rebootLocked();
         return self;
     }
@@ -337,6 +344,10 @@ pub const WebSession = struct {
     fn deinitInner(self: *WebSession) void {
         self.syncSdToHostLocked();
         self.closeLiveLocked();
+        if (self.disk_sd) |dc| {
+            dc.deinit();
+            self.disk_sd = null;
+        }
         if (self.cpu0_elf_bytes) |b| self.allocator.free(b);
         if (self.cpu1_elf_bytes) |b| self.allocator.free(b);
         if (self.sd_image_path) |p| self.allocator.free(p);
@@ -487,7 +498,9 @@ pub const WebSession = struct {
         const op = &(self.opened orelse return error.NoSession);
         const brd = op.board();
         const mounted = if (brd.custom_part) |*p| p else return error.NoBoardState;
-        return mounted.control(cmd, arg, out_buf);
+        const res = try mounted.control(cmd, arg, out_buf);
+        if (self.disk_sd != null) self.bindDiskSdToBoardLocked();
+        return res;
     }
 
     pub fn refreshCount(self: *WebSession) u64 {
@@ -613,14 +626,99 @@ pub const WebSession = struct {
         return out;
     }
 
+    pub fn maxSdUploadBytes(self: *const WebSession) u64 {
+        return if (self.disk_sd) |dc| dc.maxUploadBytes() else max_sd_file_bytes;
+    }
+
+    pub fn isSdDiskBacked(self: *const WebSession) bool {
+        return self.disk_sd != null;
+    }
+
+    /// Stream a file into the virtual FAT32 microSD volume in 64 KiB chunks.
+    /// Disk-backed sessions write directly to the sparse host image via `pwrite`
+    /// with zero multi-GB RAM buffer; in-memory sessions stay capped at 32 MiB.
+    pub fn uploadSdStream(
+        self: *WebSession,
+        rel_path: []const u8,
+        content_len: u64,
+        reader_ctx: *anyopaque,
+        read_fn: StreamReadFn,
+    ) !void {
+        try validateSdRelPath(rel_path);
+        if (content_len > self.maxSdUploadBytes()) return error.SdFileTooLarge;
+
+        self.sd_upload_mutex.lockUncancelable(self.io);
+        defer self.sd_upload_mutex.unlock(self.io);
+
+        if (self.disk_sd) |dc| {
+            const hooks: web_sd.LockHooks = .{
+                .ctx = self,
+                .lock = struct {
+                    fn f(ctx: *anyopaque) void {
+                        const s: *WebSession = @ptrCast(@alignCast(ctx));
+                        s.mutex.lockUncancelable(s.io);
+                    }
+                }.f,
+                .unlock = struct {
+                    fn f(ctx: *anyopaque) void {
+                        const s: *WebSession = @ptrCast(@alignCast(ctx));
+                        s.mutex.unlock(s.io);
+                    }
+                }.f,
+            };
+            try web_sd.upsertFileStreaming(dc.store(), rel_path, content_len, reader_ctx, read_fn, hooks);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.opened) |*op| {
+                const brd = op.board();
+                if (board.EreaderState.fromBoard(brd)) |st| {
+                    st.sd.setCardPresent(true);
+                    self.bindDiskSdToBoardLocked();
+                    st.syncInputsToGpio(&brd.pins);
+                }
+            }
+            return;
+        }
+
+        const n_bytes: usize = @intCast(content_len);
+        const buf = try self.allocator.alloc(u8, n_bytes);
+        defer self.allocator.free(buf);
+        var filled: usize = 0;
+        while (filled < n_bytes) {
+            const take = @min(web_sd.stream_chunk_bytes, n_bytes - filled);
+            const got = try read_fn(reader_ctx, buf[filled .. filled + take]);
+            if (got == 0) return error.TruncatedBody;
+            filled += got;
+        }
+        try self.uploadSdMem(rel_path, buf);
+    }
+
     /// Upload a file into the virtual FAT32 microSD volume with strict path traversal
-    /// rejection (`..`, leading `/`, `\`, NUL, > 32 MiB), preserving any existing
-    /// files already on the virtual SD card (including firmware-written `/STATE/*`
-    /// and `/DCIM/*` artifacts).
+    /// rejection, preserving existing files already on the virtual SD card.
     pub fn uploadSdFile(self: *WebSession, rel_path: []const u8, bytes: []const u8) !void {
         try validateSdRelPath(rel_path);
-        if (bytes.len > max_sd_file_bytes) return error.SdFileTooLarge;
+        if (bytes.len > self.maxSdUploadBytes()) return error.SdFileTooLarge;
 
+        if (self.disk_sd != null) {
+            const SliceStream = struct {
+                data: []const u8,
+                off: usize = 0,
+                fn read(ctx: *anyopaque, dst: []u8) StreamReadError!usize {
+                    const s: *@This() = @ptrCast(@alignCast(ctx));
+                    if (s.off >= s.data.len) return 0;
+                    const n = @min(dst.len, s.data.len - s.off);
+                    @memcpy(dst[0..n], s.data[s.off .. s.off + n]);
+                    s.off += n;
+                    return n;
+                }
+            };
+            var ss: SliceStream = .{ .data = bytes };
+            return self.uploadSdStream(rel_path, bytes.len, &ss, SliceStream.read);
+        }
+        return self.uploadSdMem(rel_path, bytes);
+    }
+
+    fn uploadSdMem(self: *WebSession, rel_path: []const u8, bytes: []const u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -633,11 +731,7 @@ pub const WebSession = struct {
         brd.host_card.past_end = 0;
 
         st.sd.setCardPresent(true);
-        st.sd.setBackingInfo(
-            self.sd_image_path orelse "",
-            self.sd_writable,
-            @as(u64, brd.host_card.capacity()) * 512,
-        );
+        st.sd.setBackingInfo(self.sd_image_path orelse "", self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
         st.syncSdhiPresence();
         st.syncInputsToGpio(&brd.pins);
         self.syncSdToHostLocked();
@@ -650,14 +744,8 @@ pub const WebSession = struct {
         const op = &(self.opened orelse return error.NoSession);
         const brd = op.board();
         const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
-        try web_sd.writeFilesJson(
-            self.allocator,
-            &brd.host_card.img,
-            st.sd.card_present,
-            st.sd.mounted_on_sdhi,
-            st.sd.capacity_bytes,
-            writer,
-        );
+        const store: web_sd.SectorStore = if (self.disk_sd) |dc| dc.store() else .{ .mem_ro = &brd.host_card.img };
+        try web_sd.writeStoreFilesJson(self.allocator, store, st.sd.card_present, st.sd.mounted_on_sdhi, st.sd.capacity_bytes, writer);
     }
 
     pub fn listSdFilesJsonAlloc(self: *WebSession, allocator: std.mem.Allocator) ![]u8 {
@@ -678,65 +766,33 @@ pub const WebSession = struct {
         const brd = op.board();
         const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
         const sinfo = ra8.session.custom_part.sessionInfo(brd);
-        const sd_sum: web_sd.SdSummary = if (st.sd.card_present)
-            web_sd.summarizeImage(self.allocator, &brd.host_card.img)
-        else
-            .{};
+        const store: web_sd.SectorStore = if (self.disk_sd) |dc| dc.store() else .{ .mem_ro = &brd.host_card.img };
+        const sd_sum: web_sd.SdSummary = if (st.sd.card_present) web_sd.summarizeStore(self.allocator, store) else .{};
 
         try writer.writeAll("{\"board\":");
         try writeJsonEscaped(writer, sinfo.part_name);
-        try writer.print(
-            ",\"paused\":{},\"boot_generation\":{d},\"sim_time_ns\":{d},\"refresh_count\":{d}",
-            .{ self.paused, self.boot_generation, st.now_ns, st.epd.refresh_count },
-        );
-        try writer.print(
-            ",\"panel\":{{\"width\":{d},\"height\":{d}}}",
-            .{ panel_width, panel_height },
-        );
-        try writer.print(
-            ",\"frontlight\":{{\"cool_permille\":{d},\"warm_permille\":{d},\"enabled\":{}}}",
-            .{ st.epd.frontlight.cool_permille, st.epd.frontlight.warm_permille, st.epd.frontlight.enabled() },
-        );
+        try writer.print(",\"paused\":{},\"boot_generation\":{d},\"sim_time_ns\":{d},\"refresh_count\":{d}", .{ self.paused, self.boot_generation, st.now_ns, st.epd.refresh_count });
+        try writer.print(",\"panel\":{{\"width\":{d},\"height\":{d}}}", .{ panel_width, panel_height });
+        try writer.print(",\"frontlight\":{{\"cool_permille\":{d},\"warm_permille\":{d},\"enabled\":{}}}", .{ st.epd.frontlight.cool_permille, st.epd.frontlight.warm_permille, st.epd.frontlight.enabled() });
 
         const audio_snap = sinfo.audio orelse cp.AudioSnapshot{};
-        try writer.print(
-            ",\"audio_seq\":{d},\"audio\":{{\"seq\":{d},\"sample_rate_hz\":{d},\"muted\":{},\"volume_half_db\":{d},\"route\":",
-            .{
-                self.audio_tap.total_frames,
-                self.audio_tap.total_frames,
-                audio_snap.sample_rate_hz,
-                audio_snap.muted,
-                audio_snap.volume_half_db,
-            },
-        );
+        try writer.print(",\"audio_seq\":{d},\"audio\":{{\"seq\":{d},\"sample_rate_hz\":{d},\"muted\":{},\"volume_half_db\":{d},\"route\":", .{
+            self.audio_tap.total_frames, self.audio_tap.total_frames, audio_snap.sample_rate_hz, audio_snap.muted, audio_snap.volume_half_db,
+        });
         try writeJsonEscaped(writer, audio_snap.route);
         try writer.writeAll(",\"amp_mode\":");
         try writeJsonEscaped(writer, audio_snap.amp_mode);
-        try writer.writeAll("}");
-
-        try writer.writeAll(",\"elfs\":{\"cpu0\":{\"loaded\":");
+        try writer.writeAll("},\"elfs\":{\"cpu0\":{\"loaded\":");
         try writer.print("{},\"name\":", .{self.cpu0_elf_bytes != null});
         try writeJsonEscaped(writer, self.cpu0Name());
-        try writer.print(
-            ",\"size\":{d},\"fallback\":{}}},\"cpu1\":{{\"loaded\":{},\"name\":",
-            .{
-                if (self.cpu0_elf_bytes) |b| b.len else 0,
-                self.cpu0_is_fallback,
-                self.cpu1_loaded,
-            },
-        );
+        try writer.print(",\"size\":{d},\"fallback\":{}}},\"cpu1\":{{\"loaded\":{},\"name\":", .{
+            if (self.cpu0_elf_bytes) |b| b.len else 0, self.cpu0_is_fallback, self.cpu1_loaded,
+        });
         try writeJsonEscaped(writer, self.cpu1Name());
         try writer.print(",\"size\":{d}}}}}", .{if (self.cpu1_elf_bytes) |b| b.len else 0});
-
         try writer.print(
-            ",\"sd\":{{\"present\":{},\"mounted\":{},\"capacity_bytes\":{d},\"file_count\":{d},\"total_bytes\":{d}}}",
-            .{
-                st.sd.card_present,
-                st.sd.mounted_on_sdhi,
-                st.sd.capacity_bytes,
-                sd_sum.file_count,
-                sd_sum.total_bytes,
-            },
+            ",\"sd\":{{\"present\":{},\"mounted\":{},\"capacity_bytes\":{d},\"file_count\":{d},\"total_bytes\":{d},\"max_upload_bytes\":{d},\"disk_backed\":{}}}",
+            .{ st.sd.card_present, st.sd.mounted_on_sdhi, st.sd.capacity_bytes, sd_sum.file_count, sd_sum.total_bytes, self.maxSdUploadBytes(), self.isSdDiskBacked() },
         );
 
         try web_sd.writeTelemetryAndFaultsJson(&sinfo.telemetry, &sinfo.faults, writer);
@@ -790,7 +846,26 @@ pub const WebSession = struct {
         self.cpu0_started = false;
     }
 
+    fn bindDiskSdToBoardLocked(self: *WebSession) void {
+        const dc = self.disk_sd orelse return;
+        const op = &(self.opened orelse return);
+        const st = board.EreaderState.fromBoard(op.board()) orelse return;
+        const ctrl = st.sdhi_ref orelse return;
+        if (st.sd.card_present) {
+            ctrl.card = dc.line();
+            st.sd.setMountedOnSdhi(true);
+            st.sd.setBackingInfo(self.sd_image_path orelse "", self.sd_writable, dc.capacityBytes());
+        } else {
+            ctrl.card = ra8.chip.periph.sdhi.line.absent;
+            st.sd.setMountedOnSdhi(false);
+        }
+    }
+
     fn syncSdToHostLocked(self: *WebSession) void {
+        if (self.disk_sd) |dc| {
+            dc.sync();
+            return;
+        }
         if (!self.sd_writable) return;
         const path = self.sd_image_path orelse return;
         const op = &(self.opened orelse return);
@@ -800,39 +875,29 @@ pub const WebSession = struct {
     fn rebootLocked(self: *WebSession) !void {
         var sd_snap: web_sd.ImageSnapshot = .{};
         defer sd_snap.deinit(self.allocator);
+        var disk_was_present: bool = true;
 
         if (self.opened) |*old_op| {
             const old_brd = old_op.board();
             if (board.EreaderState.fromBoard(old_brd)) |old_st| {
-                sd_snap = try web_sd.ImageSnapshot.capture(self.allocator, &old_brd.host_card.img, old_st.sd.card_present);
+                if (self.disk_sd != null) {
+                    disk_was_present = old_st.sd.card_present;
+                } else {
+                    sd_snap = try web_sd.ImageSnapshot.capture(self.allocator, &old_brd.host_card.img, old_st.sd.card_present);
+                }
             }
         }
 
         self.closeLiveLocked();
 
         const elf0 = if (self.cpu0_elf_bytes) |raw0|
-            try e2e_boot.ensureCortexMVectorTable(
-                self.allocator,
-                raw0,
-                e2e_boot.cpu0_vector_vaddr,
-                e2e_boot.cpu0_initial_sp,
-            )
+            try e2e_boot.ensureCortexMVectorTable(self.allocator, raw0, e2e_boot.cpu0_vector_vaddr, e2e_boot.cpu0_initial_sp)
         else
-            try e2e_boot.buildThumbCounterElf(
-                self.allocator,
-                e2e_boot.cpu0_vector_vaddr,
-                e2e_boot.cpu0_initial_sp,
-            );
+            try e2e_boot.buildThumbCounterElf(self.allocator, e2e_boot.cpu0_vector_vaddr, e2e_boot.cpu0_initial_sp);
         defer self.allocator.free(elf0.bytes);
         self.cpu0_is_fallback = !elf0.is_real_built_elf;
 
-        self.opened = try ra8.session.openWithRegistry(
-            self.allocator,
-            self.io,
-            .{ .elf_bytes = elf0.bytes, .history_frames = 0 },
-            self.registry,
-            board.part_name,
-        );
+        self.opened = try ra8.session.openWithRegistry(self.allocator, self.io, .{ .elf_bytes = elf0.bytes, .history_frames = 0 }, self.registry, board.part_name);
         errdefer self.closeLiveLocked();
 
         const op = &self.opened.?;
@@ -846,47 +911,29 @@ pub const WebSession = struct {
         self.audio_tap.prev_tap = brd.audio.channels[1].listener;
         self.audio_tap.ssie_ch = &brd.audio.channels[1];
         self.audio_tap.dac = &st.dac;
-        brd.audio.channels[1].listener = .{
-            .context = self.audio_tap,
-            .sample = AudioTapRing.tapThunk,
-        };
+        brd.audio.channels[1].listener = .{ .context = self.audio_tap, .sample = AudioTapRing.tapThunk };
 
         if (self.cpu1_elf_bytes) |raw1| {
-            const elf1 = try e2e_boot.ensureCortexMVectorTable(
-                self.allocator,
-                raw1,
-                e2e_boot.cpu1_vector_vaddr,
-                e2e_boot.cpu1_initial_sp,
-            );
+            const elf1 = try e2e_boot.ensureCortexMVectorTable(self.allocator, raw1, e2e_boot.cpu1_vector_vaddr, e2e_boot.cpu1_initial_sp);
             defer self.allocator.free(elf1.bytes);
             try self.cpu1.openBytes(self.allocator, op, elf1.bytes);
             self.cpu1_loaded = true;
         }
 
-        if (sd_snap.valid) {
+        if (self.disk_sd) |dc| {
+            self.initial_sd_loaded = true;
+            dc.resetBusState();
+            st.sd.setCardPresent(disk_was_present);
+            self.bindDiskSdToBoardLocked();
+            st.syncInputsToGpio(&brd.pins);
+        } else if (sd_snap.valid) {
             sd_snap.restore(&brd.host_card.img);
             brd.host_card.state = .idle;
             brd.host_card.past_end = 0;
             st.sd.setCardPresent(sd_snap.present);
-            st.sd.setBackingInfo(
-                self.sd_image_path orelse "",
-                self.sd_writable,
-                if (sd_snap.present) @as(u64, brd.host_card.capacity()) * 512 else 0,
-            );
+            st.sd.setBackingInfo("", self.sd_writable, if (sd_snap.present) @as(u64, brd.host_card.capacity()) * 512 else 0);
             st.syncSdhiPresence();
             st.syncInputsToGpio(&brd.pins);
-        } else if (!self.initial_sd_loaded) {
-            self.initial_sd_loaded = true;
-            if (self.sd_image_path) |img_path| {
-                const raw_img = try ra8.host.disk_file.read(self.allocator, self.io, img_path, 256 * 1024 * 1024);
-                defer self.allocator.free(raw_img);
-                brd.host_card.release();
-                try brd.host_card.loadBytes(raw_img);
-                st.sd.setCardPresent(true);
-                st.sd.setBackingInfo(img_path, self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
-                st.syncSdhiPresence();
-                st.syncInputsToGpio(&brd.pins);
-            }
         }
 
         self.boot_generation +|= 1;
@@ -1285,4 +1332,72 @@ test "web_session init failure and loadElf reboot rollback preserve prior ELF wi
     // Session remains healthy for subsequent reboots and ELF swaps with zero double-free.
     try ws.reboot();
     try ws.loadElf(.cpu0, "good_cpu0_v2.elf", good0.bytes, true);
+}
+
+test "web_session supports disk-backed sparse FAT32 SD image with streaming > 32 MiB upload and status metadata" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const img_dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(img_dir);
+    const img_path = try std.fmt.allocPrint(gpa, "{s}/session128.img", .{img_dir});
+    defer gpa.free(img_path);
+
+    const cap_bytes: u64 = 128 * 1024 * 1024;
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, img_path, .{ .read = true, .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, cap_bytes);
+    }
+
+    const ws = try WebSession.init(gpa, .{
+        .io = io,
+        .sd_image_path = img_path,
+        .sd_writable = true,
+        .cpu0_insns_per_ms = 500,
+        .tick_ms = 5,
+    });
+    defer ws.deinit();
+
+    try std.testing.expect(ws.isSdDiskBacked());
+    try std.testing.expectEqual(cap_bytes, ws.maxSdUploadBytes());
+
+    const StreamGen = struct {
+        pos: u64 = 0,
+        total: u64,
+        fn read(ctx: *anyopaque, dst: []u8) StreamReadError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.pos >= self.total) return 0;
+            const n: usize = @intCast(@min(@as(u64, dst.len), self.total - self.pos));
+            @memset(dst[0..n], 0x5A);
+            self.pos += n;
+            return n;
+        }
+    };
+    const big_len: u64 = 34 * 1024 * 1024;
+    var gen = StreamGen{ .total = big_len };
+    try ws.uploadSdStream("BOOKS/big_manga.epub", big_len, &gen, StreamGen.read);
+
+    // Toggle sd.present off/on and reboot: DiskCard remains attached and files persist on disk!
+    var ctl_buf: [64]u8 = undefined;
+    _ = try ws.control("sd.present", "0", &ctl_buf);
+    _ = try ws.control("sd.present", "1", &ctl_buf);
+    try ws.reboot();
+
+    const status = try ws.statusJsonAlloc(gpa);
+    defer gpa.free(status);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, status, .{});
+    defer parsed.deinit();
+    const sd_obj = parsed.value.object.get("sd").?.object;
+    try std.testing.expect(sd_obj.get("disk_backed").?.bool);
+    try std.testing.expectEqual(@as(i64, @intCast(cap_bytes)), sd_obj.get("max_upload_bytes").?.integer);
+    try std.testing.expectEqual(@as(i64, @intCast(cap_bytes)), sd_obj.get("capacity_bytes").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), sd_obj.get("file_count").?.integer);
+    try std.testing.expectEqual(@as(i64, @intCast(big_len)), sd_obj.get("total_bytes").?.integer);
+
+    const list = try ws.listSdFilesJsonAlloc(gpa);
+    defer gpa.free(list);
+    try std.testing.expect(std.mem.indexOf(u8, list, "BOOKS/big_manga.epub") != null);
 }

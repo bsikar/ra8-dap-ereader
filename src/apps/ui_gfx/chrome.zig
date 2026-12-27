@@ -90,7 +90,7 @@ pub fn drawTopBar(
     if (back_rect) |br_raw| {
         const br = br_raw.clamp(w, bar_h);
         if (br.w >= 24 and br.h >= 20) {
-            drawBackPill(ctx, br, "BACK");
+            drawBackPill(ctx, br, "Back");
             title_x0 = @max(title_x0, br.right() +| 16);
         }
     }
@@ -136,11 +136,7 @@ pub fn drawModalFrame(ctx: RenderCtx, rect: Rect, title: []const u8, subtitle: ?
     if (r.w < 40 or r.h < 48) return;
 
     const th = ctx.theme;
-    const scrim_g8: u8 = 196;
-    if (r.y > 0) prim.fillRectDither(ctx.surf, Rect.init(0, 0, w, r.y), scrim_g8);
-    if (r.bottom() < h) prim.fillRectDither(ctx.surf, Rect.init(0, r.bottom(), w, h - r.bottom()), scrim_g8);
-    if (r.x > 0) prim.fillRectDither(ctx.surf, Rect.init(0, r.y, r.x, r.h), scrim_g8);
-    if (r.right() < w) prim.fillRectDither(ctx.surf, Rect.init(r.right(), r.y, w - r.right(), r.h), scrim_g8);
+    prim.fillRectScrim(ctx.surf, Rect.init(0, 0, w, h));
 
     const rad = @min(th.radius_card, @min(r.w / 4, r.h / 4));
     prim.drawCardElevated(ctx.surf, r, rad, th.bg, th.border_strong, th.card_elevation);

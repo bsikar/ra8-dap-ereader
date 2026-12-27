@@ -91,9 +91,9 @@ pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx
             const iw: u64 = bar_in.w;
             const segs = [_]struct { mib: u64, dg: ?u8, tint: Color }{
                 .{ .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
-                .{ .mib = app.storage.sd_audio_mib, .dg = render.ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
-                .{ .mib = app.storage.sd_photos_mib, .dg = render.ditherTone(ctx, .mid), .tint = Color.blend4(th.accent, th.track, 7) },
-                .{ .mib = @as(u64, app.storage.sd_apps_mib) + app.storage.sd_other_mib, .dg = render.ditherTone(ctx, .soft), .tint = Color.blend4(th.accent, th.track, 4) },
+                .{ .mib = app.storage.sd_audio_mib, .dg = 76, .tint = Color.blend4(th.accent, th.track, 11) },
+                .{ .mib = app.storage.sd_photos_mib, .dg = 132, .tint = Color.blend4(th.accent, th.track, 7) },
+                .{ .mib = @as(u64, app.storage.sd_apps_mib) + app.storage.sd_other_mib, .dg = 172, .tint = Color.blend4(th.accent, th.track, 5) },
             };
             var cur_x: u16 = bar_in.x;
             var rem: u64 = iw;
@@ -131,25 +131,33 @@ pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx
     if (app.storage.sd_present and sb.w >= 380 and sd.h >= 240) {
         const items = [_]struct { lbl: []const u8, mib: u32, dg: ?u8, tint: Color }{
             .{ .lbl = "BOOKS", .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
-            .{ .lbl = "AUDIO", .mib = app.storage.sd_audio_mib, .dg = render.ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
-            .{ .lbl = "PHOTOS", .mib = app.storage.sd_photos_mib, .dg = render.ditherTone(ctx, .mid), .tint = Color.blend4(th.accent, th.track, 7) },
-            .{ .lbl = "OTHER", .mib = app.storage.sd_apps_mib +| app.storage.sd_other_mib, .dg = render.ditherTone(ctx, .soft), .tint = Color.blend4(th.accent, th.track, 4) },
+            .{ .lbl = "AUDIO", .mib = app.storage.sd_audio_mib, .dg = 76, .tint = Color.blend4(th.accent, th.track, 11) },
+            .{ .lbl = "PHOTOS", .mib = app.storage.sd_photos_mib, .dg = 132, .tint = Color.blend4(th.accent, th.track, 7) },
+            .{ .lbl = "OTHER", .mib = app.storage.sd_apps_mib +| app.storage.sd_other_mib, .dg = 172, .tint = Color.blend4(th.accent, th.track, 5) },
         };
-        const leg_area = Rect.init(sb.x, sd.y +| 170, sb.w, 68);
+        var mib_bufs: [4]BufFmt = .{ .{}, .{}, .{}, .{} };
+        var col_w: u16 = 96;
         for (items, 0..) |item, idx| {
-            const cell = leg_area.gridCell(4, 1, @intCast(idx), 0, 12, 0);
-            const sw_r = Rect.init(cell.x, cell.y +| 4, 18, 18);
+            if (sd_has_stats) {
+                mib_bufs[idx].u32Dec(item.mib);
+                mib_bufs[idx].str(" MiB");
+            } else {
+                mib_bufs[idx].str("--");
+            }
+            const lbl_w: u16 = 24 +| ui_gfx.measureText(ctx.font(.caption), item.lbl) +| 4;
+            const val_w: u16 = ui_gfx.measureText(ctx.font(.body), mib_bufs[idx].slice()) +| 4;
+            col_w = @max(col_w, @max(lbl_w, val_w));
+        }
+        col_w = @min(col_w, sb.w / 4);
+        const span_w: u32 = sb.w -| col_w;
+        const leg_y: u16 = sd.y +| 170;
+        for (items, 0..) |item, idx| {
+            const cx: u16 = sb.x +| @as(u16, @intCast((span_w * idx) / 3));
+            const sw_r = Rect.init(cx, leg_y +| 4, 18, 18);
             if (item.dg != null) ui_gfx.fillRectDither(ctx.surf, sw_r, item.dg.?) else ctx.surf.fillRect(sw_r, item.tint);
             ui_gfx.strokeRoundedRect(ctx.surf, sw_r, 3, 1, th.border_strong);
-            render.txt(ctx, Rect.init(cell.x +| 24, cell.y, cell.w -| 24, 24), .caption, item.lbl, .left, th.muted, th.surface);
-            var mbf: BufFmt = .{};
-            if (sd_has_stats) {
-                mbf.u32Dec(item.mib);
-                mbf.str(" MiB");
-            } else {
-                mbf.str("--");
-            }
-            render.txt(ctx, Rect.init(cell.x, cell.y +| 32, cell.w, 28), .body, mbf.slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
+            render.txt(ctx, Rect.init(cx +| 24, leg_y, col_w -| 24, 24), .caption, item.lbl, .left, th.muted, th.surface);
+            render.txt(ctx, Rect.init(cx, leg_y +| 32, col_w, 28), .body, mib_bufs[idx].slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
         }
     }
 
@@ -240,9 +248,9 @@ pub noinline fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
 
     if (!lo.ota_action_btn.isEmpty()) {
         const btn_lbl = switch (app.ota.state) {
-            .update_available => "DOWNLOAD & APPLY",
-            .ready_to_reboot => "REBOOT & SWAP",
-            else => "CHECK / APPLY",
+            .update_available => "Download & Apply",
+            .ready_to_reboot => "Reboot & Swap",
+            else => "Check / Apply",
         };
         render.drawPillBtn(ctx, lo.ota_action_btn, .body, btn_lbl, true, th.bg);
     }
@@ -314,7 +322,7 @@ pub noinline fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: Rend
 
     const modal_open = app.reset.stage == .warning_prompt or app.reset.stage == .final_confirmation or app.reset.stage == .unavailable;
     if (!modal_open and !lo.reset_action_btn.isEmpty()) {
-        render.drawPillBtn(ctx, lo.reset_action_btn, .body, "BEGIN FACTORY RESET", true, th.bg);
+        render.drawPillBtn(ctx, lo.reset_action_btn, .body, "Begin Factory Reset", true, th.bg);
     }
 
     if (modal_open and !lo.reset_modal.isEmpty()) {
@@ -337,11 +345,11 @@ pub noinline fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: Rend
             "All internal settings and SD media will be wiped";
         render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 116, mr.w -| 40, 34), .body, sub, .center, th.muted, th.surface);
         if (!lo.reset_modal_cancel.isEmpty() and !lo.reset_modal_confirm.isEmpty()) {
-            render.drawPillBtn(ctx, lo.reset_modal_cancel, .caption, "CANCEL", false, th.bg);
+            render.drawPillBtn(ctx, lo.reset_modal_cancel, .caption, "Cancel", false, th.bg);
             const confirm_lbl = switch (app.reset.stage) {
-                .warning_prompt => "CONTINUE",
-                .final_confirmation => "ERASE NOW",
-                else => "DISMISS",
+                .warning_prompt => "Continue",
+                .final_confirmation => "Erase Now",
+                else => "Dismiss",
             };
             render.drawPillBtn(ctx, lo.reset_modal_confirm, .caption, confirm_lbl, true, th.surface);
         }

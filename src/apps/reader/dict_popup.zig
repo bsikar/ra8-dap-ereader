@@ -223,7 +223,7 @@ pub const DictPopup = struct {
         if (self.word_rect.w >= 4 and self.word_rect.h >= 8) {
             const wr = ui_gfx.Rect.init(self.word_rect.x, self.word_rect.y, self.word_rect.w, self.word_rect.h).clamp(sw, sh);
             if (!wr.isEmpty()) {
-                const frame = ui_gfx.Rect.init(wr.x -| 4, wr.y -| 2, wr.w +| 8, wr.h +| 4).clamp(sw, sh);
+                const frame = ui_gfx.Rect.init(wr.x -| 3, wr.y -| 2, wr.w +| 6, wr.h +| 4).clamp(sw, sh);
                 ui_gfx.strokeRoundedRect(ctx.surf, frame, 5, 1, ctx.theme.border_strong);
                 if (wr.bottom() + 2 < sh) {
                     ctx.surf.hline(wr.x, wr.bottom() +| 1, wr.w, ctx.theme.ink);
@@ -232,13 +232,15 @@ pub const DictPopup = struct {
             }
         }
 
-        // 2. 2px pure-white outer halo around card + drop shadow so prose glyphs never collide.
+        // 2. Crisp 2px pure-white outer halo enclosing both the card and its drop shadow
+        // (elevation=2 shadow extends +5px right, +6px bottom -> +7px/+8px outer halo bounds).
         const rad: u16 = @min(ctx.theme.radius_card, 12);
-        const halo = ui_gfx.Rect.init(r.x -| 2, r.y -| 2, r.w +| 7, r.h +| 7).clamp(sw, sh);
-        ui_gfx.fillRoundedRect(ctx.surf, halo, rad +| 2, ctx.theme.bg);
+        const halo = ui_gfx.Rect.init(r.x -| 2, r.y -| 2, r.w +| 9, r.h +| 10).clamp(sw, sh);
+        ui_gfx.fillRoundedRect(ctx.surf, halo, rad +| 4, ctx.theme.bg);
 
-        // 3. ONE unified elevated rounded card.
-        ui_gfx.drawCardElevated(ctx.surf, r, rad, ctx.theme.bg, ctx.theme.border_strong, 3);
+        // 3. ONE unified elevated rounded card with crisp 2px border.
+        ui_gfx.drawCardElevated(ctx.surf, r, rad, ctx.theme.bg, ctx.theme.border_strong, 2);
+        ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 2, ctx.theme.border_strong);
         const hdr_h: u16 = 44;
         const hdr_r = ui_gfx.Rect.init(r.x +| 2, r.y +| 2, r.w -| 4, hdr_h);
         ui_gfx.fillRoundedRect(ctx.surf, hdr_r, @min(rad, 10), ctx.theme.surface);
@@ -617,7 +619,10 @@ pub noinline fn hitTestProseWordRect(ctrl: *const controller_mod.ReaderControlle
                 if (dist < best_dist) {
                     best_dist = dist;
                     best = word;
-                    best_rect = ui_gfx.Rect.init(pen, y, ww, lh_eff);
+                    const tb = trimWordPunctBounds(word);
+                    const lead_w: u16 = if (tb.start > 0) epub_mod.measureProseText(f_eff, word[0..tb.start], line_mono, line_bold) else 0;
+                    const core_w: u16 = if (tb.end > tb.start) epub_mod.measureProseText(f_eff, word[tb.start..tb.end], line_mono, line_bold) else ww;
+                    best_rect = ui_gfx.Rect.init(pen +| lead_w, y, core_w, lh_eff);
                 }
                 pen +|= ww;
             }
@@ -628,6 +633,61 @@ pub noinline fn hitTestProseWordRect(ctrl: *const controller_mod.ReaderControlle
         y = row_bot +| (if (ln.is_heading) @as(u16, 10) else 0);
     }
     return null;
+}
+
+fn isAsciiWordPunct(c: u8) bool {
+    return switch (c) {
+        ',', '.', ';', ':', '"', '\'', '(', ')', '[', ']', '{', '}', '!', '?', '-', '_' => true,
+        else => false,
+    };
+}
+
+fn matchUtf8PunctPrefix(s: []const u8) usize {
+    if (s.len >= 3 and s[0] == 0xE2 and s[1] == 0x80) {
+        // Curly quotes (U+2018..U+201D), en/em dashes (U+2013/2014), ellipsis (U+2026).
+        if (s[2] == 0x98 or s[2] == 0x99 or s[2] == 0x9C or s[2] == 0x9D or s[2] == 0x93 or s[2] == 0x94 or s[2] == 0xA6) return 3;
+    }
+    if (s.len >= 2 and s[0] == 0xC2 and (s[1] == 0xAB or s[1] == 0xBB)) return 2;
+    return 0;
+}
+
+fn matchUtf8PunctSuffix(s: []const u8) usize {
+    if (s.len >= 3 and s[s.len - 3] == 0xE2 and s[s.len - 2] == 0x80) {
+        const b = s[s.len - 1];
+        if (b == 0x98 or b == 0x99 or b == 0x9C or b == 0x9D or b == 0x93 or b == 0x94 or b == 0xA6) return 3;
+    }
+    if (s.len >= 2 and s[s.len - 2] == 0xC2 and (s[s.len - 1] == 0xAB or s[s.len - 1] == 0xBB)) return 2;
+    return 0;
+}
+
+fn trimWordPunctBounds(raw: []const u8) struct { start: usize, end: usize } {
+    var s: usize = 0;
+    var e: usize = raw.len;
+    while (s < e) {
+        if (isAsciiWordPunct(raw[s])) {
+            s += 1;
+            continue;
+        }
+        const n = matchUtf8PunctPrefix(raw[s..e]);
+        if (n > 0) {
+            s += n;
+            continue;
+        }
+        break;
+    }
+    while (e > s) {
+        if (isAsciiWordPunct(raw[e - 1])) {
+            e -= 1;
+            continue;
+        }
+        const n = matchUtf8PunctSuffix(raw[s..e]);
+        if (n > 0) {
+            e -= n;
+            continue;
+        }
+        break;
+    }
+    return .{ .start = s, .end = e };
 }
 
 fn cleanTappedWord(raw: []const u8, out: *[48]u8) ?[]const u8 {
@@ -733,4 +793,10 @@ test "dict_popup unified card shrink-to-fit height, descender clearance, and lex
     var surf = ui_gfx.Surface.init(1072, 1408, &fb, .gray4);
     try std.testing.expect(popup.renderCtx(.{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light }));
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+    // Trailing comma + curly right quote trimmed cleanly from highlighted word bounds.
+    const tb = trimWordPunctBounds("book,\xE2\x80\x9D");
+    try std.testing.expectEqualStrings("book", "book,\xE2\x80\x9D"[tb.start..tb.end]);
+    const tb2 = trimWordPunctBounds("\xE2\x80\x9CWhat?!");
+    try std.testing.expectEqualStrings("What", "\xE2\x80\x9CWhat?!"[tb2.start..tb2.end]);
 }

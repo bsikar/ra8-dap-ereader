@@ -67,6 +67,7 @@ pub const attachedCjkAtlas = font.attachedCjkAtlas;
 
 pub const ChevronDir = primitives.ChevronDir;
 pub const fillRectDither = primitives.fillRectDither;
+pub const fillRectScrim = primitives.fillRectScrim;
 pub const fillRoundedRect = primitives.fillRoundedRect;
 pub const fillRoundedRectDither = primitives.fillRoundedRectDither;
 pub const strokeRoundedRect = primitives.strokeRoundedRect;

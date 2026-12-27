@@ -424,13 +424,8 @@ fn drawModalFrame(ctx: RenderCtx, card: Rect) void {
     const th = ctx.theme;
     const w = ctx.surf.width();
     const h = ctx.surf.height();
-    const r = card.clamp(w, h);
-    // 25% Bayer dither scrim over background outside modal card
-    const scrim_g8: u8 = 196;
-    if (r.y > 0) ui_gfx.fillRectDither(ctx.surf, Rect.init(0, 0, w, r.y), scrim_g8);
-    if (r.bottom() < h) ui_gfx.fillRectDither(ctx.surf, Rect.init(0, r.bottom(), w, h - r.bottom()), scrim_g8);
-    if (r.x > 0) ui_gfx.fillRectDither(ctx.surf, Rect.init(0, r.y, r.x, r.h), scrim_g8);
-    if (r.right() < w) ui_gfx.fillRectDither(ctx.surf, Rect.init(r.right(), r.y, w - r.right(), r.h), scrim_g8);
+    // Sparse 31% Bayer scrim across entire viewport (including rounded card outer corners)
+    ui_gfx.fillRectScrim(ctx.surf, Rect.init(0, 0, w, h));
 
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, th.bg, th.border_strong, 3);
     ui_gfx.strokeRoundedRect(ctx.surf, card, th.radius_card, 3, th.border_strong);
@@ -544,7 +539,7 @@ fn drawInfoModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layo
         }
     }
 
-    drawPillBtn(ctx, lo.info_close_btn, .body, "CLOSE", true, true, th.bg);
+    drawPillBtn(ctx, lo.info_close_btn, .body, "Close", true, true, th.bg);
 }
 
 fn drawTextInputModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -590,8 +585,8 @@ fn drawTextInputModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const
 
     drawPillBtn(ctx, lo.input_clear_btn, .caption, "CLR", false, true, th.surface);
     drawPillBtn(ctx, lo.input_del_btn, .caption, "DEL", false, true, th.surface);
-    drawPillBtn(ctx, lo.input_cancel_btn, .caption, "CANCEL", false, true, th.bg);
-    drawPillBtn(ctx, lo.input_confirm_btn, .caption, "SAVE", true, true, th.bg);
+    drawPillBtn(ctx, lo.input_cancel_btn, .caption, "Cancel", false, true, th.bg);
+    drawPillBtn(ctx, lo.input_confirm_btn, .caption, "Save", true, true, th.bg);
 }
 
 fn drawMoveModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -637,8 +632,8 @@ fn drawMoveModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layo
         txt(ctx, lo.move_page_label, .caption, plbl, .center, th.muted, th.bg);
     }
 
-    drawPillBtn(ctx, lo.move_cancel_btn, .caption, "CANCEL", false, true, th.bg);
-    drawPillBtn(ctx, lo.move_confirm_btn, .caption, "MOVE HERE", true, app.move_target_count > 0, th.bg);
+    drawPillBtn(ctx, lo.move_cancel_btn, .caption, "Cancel", false, true, th.bg);
+    drawPillBtn(ctx, lo.move_confirm_btn, .caption, "Move Here", true, app.move_target_count > 0, th.bg);
 }
 
 fn drawDeleteModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -662,8 +657,8 @@ fn drawDeleteModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const La
         txt(ctx, lo.delete_warn_rect, .caption, "This cannot be undone.", .center, th.muted, th.bg);
     }
 
-    drawPillBtn(ctx, lo.delete_cancel_btn, .body, "CANCEL", false, true, th.bg);
-    drawPillBtn(ctx, lo.delete_confirm_btn, .body, "DELETE", true, true, th.bg);
+    drawPillBtn(ctx, lo.delete_cancel_btn, .body, "Cancel", false, true, th.bg);
+    drawPillBtn(ctx, lo.delete_confirm_btn, .body, "Delete", true, true, th.bg);
 }
 
 const ContrastStats = struct {

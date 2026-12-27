@@ -229,27 +229,21 @@ fn drawHeader(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout)
     ui_gfx.drawRule(ctx.surf, 0, lo.header_bar.bottom() -| 1, lo.header_bar.w, th.border_strong, false);
 
     if (!lo.header_back_pill.isEmpty()) {
-        const bp = lo.header_back_pill;
-        const rad = @min(th.radius_pill, bp.h / 2);
-        ui_gfx.fillRoundedRect(ctx.surf, bp, rad, th.bg);
-        ui_gfx.strokeRoundedRect(ctx.surf, bp, rad, 2, th.border_strong);
-        const icon_sz: u16 = if (lo.compact) 16 else 20;
-        ui_gfx.drawIcon(ctx.surf, .back, bp.x +| 10, bp.y +| (bp.h -| icon_sz) / 2, icon_sz, th.ink, th.bg);
-        txt(ctx, Rect.init(bp.x +| icon_sz +| 12, bp.y, bp.w -| icon_sz -| 18, bp.h), .caption, "BACK", .center, th.ink, th.bg);
+        ui_gfx.chrome.drawBackPill(ctx, lo.header_back_pill, "Back");
     }
 
     if (!lo.header_title.isEmpty()) {
         const role: ui_gfx.FontRole = if (lo.compact) .body else .heading;
-        txt(ctx, lo.header_title, role, files_app.FilesApp.display_name, .center, th.ink, th.surface);
+        txt(ctx, lo.header_title, role, files_app.FilesApp.display_name, .left, th.ink, th.surface);
     }
 
     if (!lo.header_new_pill.isEmpty()) {
-        drawPillBtn(ctx, lo.header_new_pill, .caption, "NEW", false, app.sd_mounted, th.bg);
+        drawPillBtn(ctx, lo.header_new_pill, .caption, "New", true, app.sd_mounted, th.bg);
     }
 
     if (!lo.header_sort_pill.isEmpty()) {
         const lbl = if (lo.compact) app.sort_mode.shortLabel() else app.sort_mode.pillLabel();
-        drawPillBtn(ctx, lo.header_sort_pill, .caption, lbl, true, true, th.bg);
+        drawPillBtn(ctx, lo.header_sort_pill, .caption, lbl, false, true, th.bg);
     }
 }
 
@@ -260,14 +254,22 @@ fn drawBreadcrumb(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Lay
     ui_gfx.drawRule(ctx.surf, 0, lo.breadcrumb_bar.bottom() -| 1, lo.breadcrumb_bar.w, th.border, false);
 
     if (!lo.breadcrumb_path.isEmpty()) {
-        var el_buf: [files_app.max_path_len + 4]u8 = undefined;
+        var raw_buf: [files_app.max_path_len + 16]u8 = undefined;
+        var rw = ui_gfx.fmt.SliceWriter.init(&raw_buf);
+        if (app.isAtRoot()) {
+            rw.writeSlice("SD Card /");
+        } else {
+            rw.writeSlice("SD Card ");
+            rw.writeSlice(app.currentPath());
+        }
+        var el_buf: [files_app.max_path_len + 20]u8 = undefined;
         const role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
-        const path_txt = formatEllipsis(ctx.font(role), app.currentPath(), lo.breadcrumb_path.w, &el_buf);
+        const path_txt = formatEllipsis(ctx.font(role), rw.written(), lo.breadcrumb_path.w, &el_buf);
         txt(ctx, lo.breadcrumb_path, role, path_txt, .left, th.ink, th.bg);
     }
 
     if (!lo.breadcrumb_up_pill.isEmpty()) {
-        drawPillBtn(ctx, lo.breadcrumb_up_pill, .caption, "UP", false, !app.isAtRoot(), th.bg);
+        drawPillBtn(ctx, lo.breadcrumb_up_pill, .caption, "Up", false, !app.isAtRoot(), th.bg);
     }
 }
 
@@ -319,19 +321,23 @@ fn drawFileList(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layou
 
         if (!row.meta_rect.isEmpty()) {
             var meta_buf: [48]u8 = undefined;
-            const meta = if (row.size_rect.isEmpty())
-                std.fmt.bufPrint(&meta_buf, "{s} \xC2\xB7 {s}", .{ entry.kind.label(), sz_str }) catch entry.kind.label()
-            else
-                entry.kind.label();
+            const kind_lbl = if (entry.is_dir) "Folder" else entry.kind.label();
+            const meta = if (!entry.is_dir and row.size_rect.isEmpty()) blk: {
+                var mw = ui_gfx.fmt.SliceWriter.init(&meta_buf);
+                mw.writeSlice(kind_lbl);
+                mw.writeDotSep();
+                mw.writeSlice(sz_str);
+                break :blk mw.written();
+            } else kind_lbl;
             txt(ctx, row.meta_rect, .caption, meta, .left, th.muted, card_bg);
         }
 
-        if (!row.size_rect.isEmpty()) {
+        if (!entry.is_dir and !row.size_rect.isEmpty()) {
             txt(ctx, row.size_rect, .caption, sz_str, .right, th.ink_soft, card_bg);
         }
 
         if (!row.action_btn.isEmpty()) {
-            drawPillBtn(ctx, row.action_btn, .body, "...", false, true, th.bg);
+            drawDotsActionBtn(ctx, row.action_btn);
         }
         drawn += 1;
     }
@@ -399,8 +405,33 @@ fn drawToast(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) 
     txt(ctx, tr.insetXY(14, 0), .caption, app.toast.label(), .center, th.accent_fg, th.accent);
 }
 
+fn drawDotsActionBtn(ctx: RenderCtx, r: Rect) void {
+    if (r.w < 24 or r.h < 16) return;
+    const th = ctx.theme;
+    const rad = @min(th.radius_pill, r.h / 2);
+    ui_gfx.fillRoundedRect(ctx.surf, r, rad, th.bg);
+    ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 2, th.border_strong);
+    const cx: i32 = @as(i32, r.x) + @as(i32, r.w / 2);
+    const cy: i32 = @as(i32, r.y) + @as(i32, r.h / 2);
+    const step: i32 = if (r.w >= 60) 11 else 8;
+    const dot_r: i32 = if (r.w >= 60) 3 else 2;
+    ui_gfx.fillCircleAA(ctx.surf, cx - step, cy, dot_r, th.ink, th.bg);
+    ui_gfx.fillCircleAA(ctx.surf, cx, cy, dot_r, th.ink, th.bg);
+    ui_gfx.fillCircleAA(ctx.surf, cx + step, cy, dot_r, th.ink, th.bg);
+}
+
 fn drawModalFrame(ctx: RenderCtx, card: Rect) void {
     const th = ctx.theme;
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
+    const r = card.clamp(w, h);
+    // 25% Bayer dither scrim over background outside modal card
+    const scrim_g8: u8 = 196;
+    if (r.y > 0) ui_gfx.fillRectDither(ctx.surf, Rect.init(0, 0, w, r.y), scrim_g8);
+    if (r.bottom() < h) ui_gfx.fillRectDither(ctx.surf, Rect.init(0, r.bottom(), w, h - r.bottom()), scrim_g8);
+    if (r.x > 0) ui_gfx.fillRectDither(ctx.surf, Rect.init(0, r.y, r.x, r.h), scrim_g8);
+    if (r.right() < w) ui_gfx.fillRectDither(ctx.surf, Rect.init(r.right(), r.y, w - r.right(), r.h), scrim_g8);
+
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, th.bg, th.border_strong, 3);
     ui_gfx.strokeRoundedRect(ctx.surf, card, th.radius_card, 3, th.border_strong);
 }
@@ -423,21 +454,53 @@ fn drawActionSheet(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const La
     }
     if (!lo.sheet_subtitle.isEmpty()) {
         var sz_buf: [24]u8 = undefined;
-        const sub = if (entry) |e| files_app.formatSize(&sz_buf, e.size_bytes, e.is_dir) else "";
+        const sub = if (entry) |e|
+            (if (e.is_dir) "Folder" else files_app.formatSize(&sz_buf, e.size_bytes, false))
+        else
+            "";
         txt(ctx, lo.sheet_subtitle, .caption, sub, .center, th.muted, th.bg);
     }
 
+    if (lo.sheet_divider_y > lo.sheet_card.y and lo.sheet_divider_y < lo.sheet_card.bottom()) {
+        const pad_x: u16 = if (lo.compact) 18 else 28;
+        ui_gfx.drawRule(ctx.surf, lo.sheet_card.x +| pad_x, lo.sheet_divider_y, lo.sheet_card.w -| (pad_x *| 2), th.border, false);
+    }
+
     const labels = [6][]const u8{
-        if (is_dir) "ENTER FOLDER" else "OPEN",
-        "RENAME",
-        "MOVE",
-        "DELETE",
-        "INFO",
-        "CANCEL",
+        if (is_dir) "Open Folder" else "Open",
+        "Rename",
+        "Move",
+        "Delete",
+        "Info",
+        "Cancel",
     };
     for (lo.sheet_btns, 0..) |btn, i| {
         if (btn.isEmpty()) continue;
-        drawPillBtn(ctx, btn, .body, labels[i], i == 0, true, th.surface);
+        if (i == 0) {
+            drawPillBtn(ctx, btn, .body, labels[i], true, true, th.bg);
+        } else if (i == 3) {
+            // Visually separated destructive Delete action with trash icon + bold outline
+            const rad = @min(th.radius_pill, btn.h / 2);
+            ui_gfx.fillRoundedRect(ctx.surf, btn, rad, th.bg);
+            ui_gfx.strokeRoundedRect(ctx.surf, btn, rad, 2, th.border_strong);
+            const isz: u16 = if (lo.compact) 18 else 22;
+            const tw = ui_gfx.measureText(ctx.font(.body), labels[i]);
+            const gw = @min(isz +| 10 +| tw, btn.w -| 16);
+            const gx = btn.x +| (btn.w -| gw) / 2;
+            ui_gfx.drawIcon(ctx.surf, .trash, gx, btn.y +| (btn.h -| isz) / 2, isz, th.ink, th.bg);
+            txt(ctx, Rect.init(gx +| isz +| 10, btn.y, btn.right() -| (gx +| isz +| 18), btn.h), .body, labels[i], .left, th.ink, th.bg);
+        } else if (i == 5) {
+            // Secondary Cancel styling separated by 12px top gap
+            const rad = @min(th.radius_pill, btn.h / 2);
+            ui_gfx.fillRoundedRect(ctx.surf, btn, rad, th.bg);
+            ui_gfx.strokeRoundedRect(ctx.surf, btn, rad, 1, th.border);
+            txt(ctx, btn.insetXY(8, 0), .body, labels[i], .center, th.muted, th.bg);
+        } else {
+            const rad = @min(th.radius_pill, btn.h / 2);
+            ui_gfx.fillRoundedRect(ctx.surf, btn, rad, th.surface);
+            ui_gfx.strokeRoundedRect(ctx.surf, btn, rad, 1, th.border_strong);
+            txt(ctx, btn.insetXY(8, 0), .body, labels[i], .center, th.ink, th.surface);
+        }
     }
 }
 

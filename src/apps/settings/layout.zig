@@ -16,12 +16,13 @@ pub const thermal_count: usize = 4;
 
 pub const Layout = struct {
     viewport: Rect = .{},
-    pad: u16 = 24,
+    pad: u16 = 28,
     compact: bool = false,
 
     // Global Header
     header: Rect = .{},
     header_back: Rect = .{},
+    header_home: Rect = .{},
     header_root_title: Rect = .{},
     header_sub_title: Rect = .{},
 
@@ -35,11 +36,13 @@ pub const Layout = struct {
     wifi_toggle_card: Rect = .{},
     wifi_toggle: Rect = .{},
     wifi_status_card: Rect = .{},
+    wifi_section_label: Rect = .{},
     wifi_ap_list: Rect = .{},
 
     // Bluetooth
     bt_toggle_card: Rect = .{},
     bt_toggle: Rect = .{},
+    bt_section_label: Rect = .{},
     bt_dev_list: Rect = .{},
 
     // Display & Frontlight
@@ -64,6 +67,7 @@ pub const Layout = struct {
 
     // Storage
     storage_sd_card: Rect = .{},
+    storage_eject_pill: Rect = .{},
     storage_sd_bar: Rect = .{},
     storage_nor_card: Rect = .{},
 
@@ -84,7 +88,10 @@ pub const Layout = struct {
     reset_desc: Rect = .{},
     reset_keep_sd_card: Rect = .{},
     reset_keep_sd_toggle: Rect = .{},
+    reset_action_btn: Rect = .{},
     reset_modal: Rect = .{},
+    reset_modal_cancel: Rect = .{},
+    reset_modal_confirm: Rect = .{},
 
     pub fn compute(w: u16, h: u16) Layout {
         var lo = Layout{};
@@ -92,19 +99,25 @@ pub const Layout = struct {
 
         const root = Rect.init(0, 0, w, h);
         const compact = (w < 640 or h < 1000);
-        const pad: u16 = if (w >= 640) 24 else 16;
+        const pad: u16 = if (w >= 640) 28 else 16;
         lo.viewport = root;
         lo.pad = pad;
         lo.compact = compact;
 
-        // Global header (`y=0..68`, exact back hitbox `x=16..152, y=12..56`)
+        // Global header (`y=0..68`, standardized back pill `x=pad, y=14, h=40`)
         const hdr_split = root.splitTop(68);
         lo.header = hdr_split.top;
-        if (w >= 168 and h >= 68) {
-            lo.header_back = Rect.init(16, 12, 136, 44).clamp(w, h);
+        if (w >= 180 and h >= 68) {
+            lo.header_back = Rect.init(pad, 14, 136, 40).clamp(w, h);
         }
-        lo.header_root_title = Rect.init(66, 12, (w -| pad) -| 66, 44).clamp(w, h);
-        lo.header_sub_title = Rect.init(170, 12, (w -| pad) -| 170, 44).clamp(w, h);
+        if (w >= 320 and h >= 68) {
+            lo.header_home = Rect.init(w -| (pad +| 120), 14, 120, 40).clamp(w, h);
+        }
+        const root_title_x: u16 = pad +| 40;
+        const root_title_end: u16 = if (!lo.header_home.isEmpty()) lo.header_home.x -| 12 else w -| pad;
+        lo.header_root_title = Rect.init(root_title_x, 12, root_title_end -| root_title_x, 44).clamp(w, h);
+        const sub_title_x: u16 = lo.header_back.right() +| 16;
+        lo.header_sub_title = Rect.init(sub_title_x, 12, (w -| pad) -| sub_title_x, 44).clamp(w, h);
 
         // Root menu (exact `y = 84 + i * 96, h = 82` at `h >= 1140`; fluid 11-row stack on shorter viewports).
         // Rows 0..8 keep their legacy geometry; Apps (9) and Task Manager (10) are appended below.
@@ -130,71 +143,76 @@ pub const Layout = struct {
 
         const toggle_w: u16 = 96;
         const toggle_h: u16 = 44;
-        const toggle_x: u16 = if (w >= 640) w -| 136 else w -| (pad +| toggle_w +| 12);
         const card_w: u16 = w -| (pad * 2);
+        const toggle_x: u16 = if (w >= 640) w -| (pad +| toggle_w +| 16) else w -| (pad +| toggle_w +| 12);
 
         // Wi-Fi
         lo.wifi_toggle_card = Rect.init(pad, 82, card_w, 68).clamp(w, h);
         if (w >= 200 and h >= 140) lo.wifi_toggle = Rect.init(toggle_x, 94, toggle_w, toggle_h).clamp(w, h);
         lo.wifi_status_card = Rect.init(pad, 166, card_w, 56).clamp(w, h);
-        if (h > 264) lo.wifi_ap_list = Rect.init(pad, 248, card_w, h -| 264).clamp(w, h);
+        if (h > 260) lo.wifi_section_label = Rect.init(pad, 238, card_w, 22).clamp(w, h);
+        if (h > 290) lo.wifi_ap_list = Rect.init(pad, 266, card_w, h -| 282).clamp(w, h);
 
         // Bluetooth
         lo.bt_toggle_card = Rect.init(pad, 82, card_w, 68).clamp(w, h);
         if (w >= 200 and h >= 140) lo.bt_toggle = Rect.init(toggle_x, 94, toggle_w, toggle_h).clamp(w, h);
-        if (h > 192) lo.bt_dev_list = Rect.init(pad, 176, card_w, h -| 192).clamp(w, h);
+        if (h > 190) lo.bt_section_label = Rect.init(pad, 166, card_w, 22).clamp(w, h);
+        if (h > 216) lo.bt_dev_list = Rect.init(pad, 194, card_w, h -| 210).clamp(w, h);
 
-        // Display & Frontlight (preserves exact `1072x1408` slider/pill/swatch hitboxes)
-        const fl_pad: u16 = if (w >= 640) 16 else 12;
-        const s_pad: u16 = if (w >= 640) 32 else 20;
-        lo.disp_fl_card = Rect.init(fl_pad, 80, w -| (fl_pad * 2), 198).clamp(w, h);
+        // Display & Frontlight (consistent x=pad cards + preserved slider/swatch hitboxes)
+        const s_pad: u16 = if (w >= 640) pad +| 16 else 20;
+        lo.disp_fl_card = Rect.init(pad, 80, card_w, 198).clamp(w, h);
         lo.disp_warm_slider = Rect.init(s_pad, 136, w -| (s_pad * 2), 30).clamp(w, h);
         lo.disp_warm_hit = Rect.init(s_pad, 124, w -| (s_pad * 2), 52).clamp(w, h);
         lo.disp_cool_slider = Rect.init(s_pad, 236, w -| (s_pad * 2), 30).clamp(w, h);
         lo.disp_cool_hit = Rect.init(s_pad, 224, w -| (s_pad * 2), 52).clamp(w, h);
 
-        lo.disp_refresh_row = Rect.init(s_pad, 292, w -| (s_pad * 2), 48).clamp(w, h);
+        lo.disp_refresh_row = Rect.init(pad, 292, card_w, 48).clamp(w, h);
         if (w > 420) {
             const pw: u16 = if (w >= 640) 360 else @min(184, w / 2 -| 16);
-            const px: u16 = if (w >= 640) w -| 392 else w -| (s_pad +| pw);
+            const px: u16 = w -| (pad +| pw);
             lo.disp_refresh_pill = Rect.init(px, 292, pw, 48).clamp(w, h);
         }
 
         if (w >= 360 and h >= 680) {
-            lo.disp_swatch_label = Rect.init(s_pad, 430, w -| (s_pad * 2), 20).clamp(w, h);
+            lo.disp_swatch_label = Rect.init(pad, 430, card_w, 20).clamp(w, h);
             if (w >= 640) {
-                const sw_grid = Rect.init(32, 456, w -| 64, 220).clamp(w, h);
+                const sw_grid = Rect.init(pad, 456, card_w, 220).clamp(w, h);
                 for (&lo.disp_swatches, 0..) |*sw, idx| {
                     sw.* = sw_grid.gridCell(4, 1, @intCast(idx), 0, 16, 0);
                 }
             } else {
                 const sw_h: u16 = @min(h -| 472, 316);
-                const sw_grid = Rect.init(s_pad, 456, w -| (s_pad * 2), sw_h).clamp(w, h);
+                const sw_grid = Rect.init(pad, 456, card_w, sw_h).clamp(w, h);
                 for (&lo.disp_swatches, 0..) |*sw, idx| {
                     sw.* = sw_grid.gridCell(2, 2, @intCast(idx % 2), @intCast(idx / 2), 12, 12);
                 }
             }
         }
         if (h >= 1050 and w > 240) {
-            lo.disp_spec_card = Rect.init(32, 704, w -| 64, 336).clamp(w, h);
+            lo.disp_spec_card = Rect.init(pad, 704, card_w, 336).clamp(w, h);
         }
 
         // Power & 2S Battery (preserves exact `hitToggle(304)` on 1072x1408)
-        lo.power_hero_card = Rect.init(pad, 82, card_w, 194).clamp(w, h);
-        lo.power_soc_bar = Rect.init(pad +| 20, 164, w -| ((pad +| 20) * 2), 28).clamp(w, h);
+        lo.power_hero_card = Rect.init(pad, 82, card_w, 202).clamp(w, h);
+        lo.power_soc_bar = Rect.init(pad +| 20, 152, w -| ((pad +| 20) * 2), 24).clamp(w, h);
         lo.power_limit_card = Rect.init(pad, 292, card_w, 68).clamp(w, h);
-        if (w >= 200 and h >= 352) lo.power_limit_toggle = Rect.init(toggle_x, 304, toggle_w, toggle_h).clamp(w, h);
+        const pwr_toggle_x: u16 = if (w >= 640) (lo.power_limit_card.right() -| (20 +| toggle_w)) else toggle_x;
+        if (w >= 200 and h >= 352) lo.power_limit_toggle = Rect.init(pwr_toggle_x, 304, toggle_w, toggle_h).clamp(w, h);
         if (w > 240 and h > 420) {
-            const th: u16 = @min(632, h -| 400);
+            const th: u16 = @min(596, h -| 400);
             lo.power_telemetry_card = Rect.init(pad, 384, card_w, th).clamp(w, h);
-            if (th >= 600) {
-                lo.power_amp_card = Rect.init(pad +| 24, 838, w -| ((pad +| 24) * 2), 146).clamp(w, h);
+            if (th >= 560) {
+                lo.power_amp_card = Rect.init(pad +| 24, 818, w -| ((pad +| 24) * 2), 142).clamp(w, h);
             }
         }
 
-        // Storage
+        // Storage (unified 26px capsule bar height + single-source eject pill rect)
         lo.storage_sd_card = Rect.init(pad, 84, card_w, @min(286, h -| 100)).clamp(w, h);
-        lo.storage_sd_bar = Rect.init(pad +| 20, 158, w -| ((pad +| 20) * 2), 34).clamp(w, h);
+        if (lo.storage_sd_card.w > 320) {
+            lo.storage_eject_pill = Rect.init(lo.storage_sd_card.right() -| 168, lo.storage_sd_card.y +| 18, 148, 32).clamp(w, h);
+        }
+        lo.storage_sd_bar = Rect.init(pad +| 20, 158, w -| ((pad +| 20) * 2), 26).clamp(w, h);
         if (h > 410) {
             lo.storage_nor_card = Rect.init(pad, 394, card_w, @min(172, h -| 410)).clamp(w, h);
         }
@@ -212,10 +230,10 @@ pub const Layout = struct {
             }
         }
 
-        // OTA (preserves exact action hitbox `x=32..352, y=224..292`)
+        // OTA (preserves exact action hitbox `y=224..292`, aligned to x=pad)
         lo.ota_status_card = Rect.init(pad, 84, card_w, 120).clamp(w, h);
         if (w > 80 and h >= 296) {
-            lo.ota_action_btn = Rect.init(32, 224, @min(320, w -| 64), 68).clamp(w, h);
+            lo.ota_action_btn = Rect.init(pad, 224, @min(320, card_w), 68).clamp(w, h);
         }
         if (w > 240 and h > 340) {
             lo.ota_safety_card = Rect.init(pad, 320, card_w, @min(212, h -| 336)).clamp(w, h);
@@ -227,16 +245,27 @@ pub const Layout = struct {
             lo.about_fw_card = Rect.init(pad, 260, card_w, @min(296, h -| 276)).clamp(w, h);
         }
 
-        // Factory Reset (preserves exact `hitToggle(140)`)
+        // Factory Reset (preserves exact `hitToggle(140)` + touch action & modal buttons)
         lo.reset_desc = Rect.init(pad +| 8, 88, w -| ((pad +| 8) * 2), 32).clamp(w, h);
         lo.reset_keep_sd_card = Rect.init(pad, 130, card_w, 66).clamp(w, h);
         if (w >= 200 and h >= 190) lo.reset_keep_sd_toggle = Rect.init(toggle_x, 140, toggle_w, toggle_h).clamp(w, h);
-        if (w > 120 and h > 260) {
+        if (w >= 240 and h >= 276) {
+            lo.reset_action_btn = Rect.init(pad, 214, @min(360, card_w), 56).clamp(w, h);
+        }
+        if (w > 120 and h > 290) {
             const mw: u16 = @min(660, w -| 80);
-            const mh: u16 = @min(232, h -| 240);
+            const mh: u16 = @min(264, h -| 296);
             const mx: u16 = (w -| mw) / 2;
-            const my: u16 = @max((h -| mh) / 2, 212);
+            const my: u16 = @max((h -| mh) / 2, 286);
             lo.reset_modal = Rect.init(mx, my, mw, mh).clamp(w, h);
+            if (lo.reset_modal.w >= 240 and lo.reset_modal.h >= 216) {
+                const bpad: u16 = if (lo.reset_modal.w >= 480) 36 else 18;
+                const bgap: u16 = 20;
+                const bw: u16 = (lo.reset_modal.w -| (bpad * 2 +| bgap)) / 2;
+                const by: u16 = lo.reset_modal.bottom() -| 68;
+                lo.reset_modal_cancel = Rect.init(lo.reset_modal.x +| bpad, by, bw, 48).clamp(w, h);
+                lo.reset_modal_confirm = Rect.init(lo.reset_modal.right() -| (bpad +| bw), by, bw, 48).clamp(w, h);
+            }
         }
 
         return lo;
@@ -244,16 +273,16 @@ pub const Layout = struct {
 
     pub fn wifiApRow(self: *const Layout, idx: usize) Rect {
         if (self.wifi_ap_list.isEmpty()) return .{};
-        const y: u16 = self.wifi_ap_list.y +| @as(u16, @intCast(@min(idx, 64))) *| 80;
-        if (y +| 68 > self.viewport.h) return .{};
-        return Rect.init(self.wifi_ap_list.x, y, self.wifi_ap_list.w, 68);
+        const y: u16 = self.wifi_ap_list.y +| @as(u16, @intCast(@min(idx, 64))) *| 82;
+        if (y +| 72 > self.viewport.h) return .{};
+        return Rect.init(self.wifi_ap_list.x, y, self.wifi_ap_list.w, 72);
     }
 
     pub fn btDeviceRow(self: *const Layout, idx: usize) Rect {
         if (self.bt_dev_list.isEmpty()) return .{};
-        const y: u16 = self.bt_dev_list.y +| @as(u16, @intCast(@min(idx, 64))) *| 84;
-        if (y +| 74 > self.viewport.h) return .{};
-        return Rect.init(self.bt_dev_list.x, y, self.bt_dev_list.w, 74);
+        const y: u16 = self.bt_dev_list.y +| @as(u16, @intCast(@min(idx, 64))) *| 82;
+        if (y +| 72 > self.viewport.h) return .{};
+        return Rect.init(self.bt_dev_list.x, y, self.bt_dev_list.w, 72);
     }
 };
 
@@ -284,9 +313,9 @@ test "settings Layout.compute(1072, 1408) and (480, 800) have zero sibling overl
         const lo = Layout.compute(vp.w, vp.h);
         const bounds = Rect.init(0, 0, vp.w, vp.h);
         if (vp.h == 1408) {
-            // Legacy rows keep their exact geometry (emu E2E taps rows by coordinate).
-            try std.testing.expectEqual(Rect.init(24, 468, 1024, 82), lo.menu_rows[4]);
-            try std.testing.expectEqual(Rect.init(24, 1044, 1024, 82), lo.menu_rows[10]);
+            // Consistent x=28 card margin while preserving exact row Y coordinates for emu E2E taps.
+            try std.testing.expectEqual(Rect.init(28, 468, 1016, 82), lo.menu_rows[4]);
+            try std.testing.expectEqual(Rect.init(28, 1044, 1016, 82), lo.menu_rows[10]);
         }
         // Header & root menu rows
         try expectInside(bounds, lo.header);

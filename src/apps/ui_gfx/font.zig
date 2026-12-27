@@ -315,11 +315,18 @@ inline fn alignX(r: Rect, content_w: u16, align_h: TextAlign) i32 {
     };
 }
 
-/// Draws single-line AA text aligned inside `rect` (vertically centered, elided with ellipsis).
+/// Draws single-line AA text aligned inside `rect` (vertically centered with optical
+/// ascent/descent compensation so ALL-CAPS pill labels sit dead-center, elided with ellipsis).
 pub fn drawTextAligned(surf: *Surface, font: FontId, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color) void {
     if (rect.isEmpty() or text.len == 0) return;
-    const lh = lineHeight(font);
-    const ty: i32 = if (rect.h > lh) @as(i32, rect.y) + @as(i32, (rect.h - lh) / 2) else rect.y;
+    const hdr = font_data.faceHeader(font);
+    const lh = hdr.line_height;
+    const descent: u16 = lh -| hdr.ascent;
+    const ty: i32 = if (rect.h > lh) blk: {
+        const slack = rect.h - lh;
+        const opt_shift: u16 = @min((descent +| 2) / 3, (slack +| 1) / 2);
+        break :blk @as(i32, rect.y) + @as(i32, slack / 2) + @as(i32, opt_shift);
+    } else rect.y;
     drawTextClipped(surf, font, alignX(rect, measureText(font, text), align_h), ty, rect.w, text, fg, bg);
 }
 

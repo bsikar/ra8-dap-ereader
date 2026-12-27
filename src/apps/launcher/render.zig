@@ -92,7 +92,7 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
     };
 }
 
-fn drawCoreAppCard(
+noinline fn drawCoreAppCard(
     app: *const launcher_app.LauncherApp,
     ctx: RenderCtx,
     card: Rect,
@@ -109,15 +109,14 @@ fn drawCoreAppCard(
     const elev: u8 = if (sel) @min(th.card_elevation +| 1, 3) else if (th.card_elevation > 0) 1 else 0;
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, card_bg, card_border, elev);
 
-    // Tactile vertical accent stripe on selected card
-    if (sel and card.h > 44) {
-        const bar_y = card.y +| (if (compact) @as(u16, 14) else 24);
-        const bar_h = card.h -| (if (compact) @as(u16, 28) else 48);
-        ui_gfx.fillRoundedRect(ctx.surf, Rect.init(card.x +| 6, bar_y, 4, bar_h), 2, th.accent);
-    }
-
     const pad_x: u16 = if (compact) 14 else 28;
     const pad_y: u16 = if (compact) 10 else 22;
+
+    // Tactile vertical accent stripe aligned cleanly to icon/subtitle vertical padding
+    if (sel and card.h > pad_y * 2 + 12) {
+        ui_gfx.fillRoundedRect(ctx.surf, Rect.init(card.x +| 6, card.y +| pad_y, 4, card.h -| (pad_y * 2)), 2, th.accent);
+    }
+
     const inner = card.insetXY(pad_x, pad_y);
     if (inner.isEmpty()) return;
 
@@ -130,7 +129,7 @@ fn drawCoreAppCard(
         .music => .music,
         .camera => .camera,
         .settings => .settings,
-        .folder => .storage,
+        .folder => .folder,
         else => .info,
     };
 
@@ -206,10 +205,10 @@ fn drawFilesAppCard(
         const iy = badge.y +| (badge.h -| isz) / 2;
         if (sel) {
             ui_gfx.fillRoundedRect(ctx.surf, badge, @min(th.radius_card, badge_sz / 4), th.accent);
-            ui_gfx.drawIcon(ctx.surf, .storage, ix, iy, isz, th.accent_fg, th.accent);
+            ui_gfx.drawIcon(ctx.surf, .folder, ix, iy, isz, th.accent_fg, th.accent);
         } else {
             fillSoftBadge(ctx, badge, @min(th.radius_card, badge_sz / 4));
-            ui_gfx.drawIcon(ctx.surf, .storage, ix, iy, isz, th.ink, th.surface_alt);
+            ui_gfx.drawIcon(ctx.surf, .folder, ix, iy, isz, th.ink, th.surface_alt);
         }
         cur = bs.rest.splitLeft(if (compact) 10 else 16).rest;
     }
@@ -241,8 +240,10 @@ fn drawFwappSection(
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, "MPU SANDBOX APPS", .left, th.muted, th.bg);
     if (!lo.mid_header_right.isEmpty()) {
         var cbuf: [24]u8 = undefined;
-        const ctxt = std.fmt.bufPrint(&cbuf, "{d} .FWAPP", .{fwapp_total}) catch ".FWAPP";
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_right, ctxt, .right, th.muted, th.bg);
+        var cw = ui_gfx.fmt.SliceWriter.init(&cbuf);
+        cw.writeUint(fwapp_total);
+        cw.writeSlice(" .FWAPP");
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_right, cw.written(), .right, th.muted, th.bg);
     }
 
     var drawn: usize = 0;
@@ -269,7 +270,7 @@ fn drawFwappSection(
     return drawn;
 }
 
-fn drawCurrentlyReadingHero(
+noinline fn drawCurrentlyReadingHero(
     ctx: RenderCtx,
     lo: *const layout.Layout,
     latest_book: ?*const recent.RecentItem,
@@ -280,7 +281,15 @@ fn drawCurrentlyReadingHero(
 
     if (lo.hero_card.isEmpty()) return;
     const card_bg = th.bg;
-    ui_gfx.drawCardElevated(ctx.surf, lo.hero_card, th.radius_card, card_bg, th.border_strong, th.card_elevation);
+    const has_book = latest_book != null;
+    ui_gfx.drawCardElevated(
+        ctx.surf,
+        lo.hero_card,
+        th.radius_card,
+        card_bg,
+        if (has_book) th.border_strong else th.border,
+        if (has_book) th.card_elevation else 1,
+    );
 
     const title_font = if (lo.compact) ctx.font(.body) else ctx.font(.heading);
     const sub_font = if (lo.compact) ctx.font(.caption) else ctx.font(.body);
@@ -301,10 +310,19 @@ fn drawCurrentlyReadingHero(
             ui_gfx.drawIcon(ctx.surf, .book, med.x +| (med.w -| isz) / 2, med.y +| (med.h -| isz) / 2, isz, th.muted, th.surface_alt);
         }
         if (lo.hero_body.isEmpty()) return;
-        ui_gfx.drawTextAligned(ctx.surf, title_font, lo.hero_title, "No book open", .left, th.ink, card_bg);
-        ui_gfx.drawTextAligned(ctx.surf, sub_font, lo.hero_subtitle, "Select a book in E-Reader to begin", .left, th.muted, card_bg);
-        if (!lo.hero_resume_pill.isEmpty()) {
-            drawThemedPill(ctx, lo.hero_resume_pill, pill_font, "Open E-Reader", true, card_bg);
+        const hb = lo.hero_body;
+        const t_h: u16 = if (lo.compact) 32 else 42;
+        const s_h: u16 = if (lo.compact) 24 else 30;
+        const g1: u16 = if (lo.compact) 4 else 8;
+        const g2: u16 = if (lo.compact) 10 else 22;
+        const p_h: u16 = if (!lo.hero_resume_pill.isEmpty()) lo.hero_resume_pill.h else 0;
+        const block_h: u16 = t_h +| g1 +| s_h +| (if (p_h > 0) g2 +| p_h else 0);
+        const start_y: u16 = hb.y +| (hb.h -| block_h) / 2;
+        ui_gfx.drawTextAligned(ctx.surf, title_font, Rect.init(hb.x, start_y, hb.w, t_h), "No book open", .left, th.ink, card_bg);
+        ui_gfx.drawTextAligned(ctx.surf, sub_font, Rect.init(hb.x, start_y +| t_h +| g1, hb.w, s_h), "Select a book in E-Reader to begin", .left, th.muted, card_bg);
+        if (p_h > 0) {
+            const cta_r = Rect.init(hb.x, start_y +| t_h +| g1 +| s_h +| g2, lo.hero_resume_pill.w, p_h);
+            drawThemedPill(ctx, cta_r, pill_font, "Open E-Reader", true, card_bg);
         }
         return;
     };
@@ -344,7 +362,7 @@ fn drawCurrentlyReadingHero(
         }
         if (!lo.hero_progress_pct.isEmpty()) {
             var pbuf: [8]u8 = undefined;
-            const ptxt = std.fmt.bufPrint(&pbuf, "{d}%", .{pct}) catch "0%";
+            const ptxt = ui_gfx.fmt.fmtPercent(&pbuf, pct);
             ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), lo.hero_progress_pct, ptxt, .left, th.ink, card_bg);
         }
     }
@@ -408,18 +426,37 @@ fn drawSculptedBookCover(ctx: RenderCtx, cov: Rect, title: []const u8) void {
     }
 }
 
-fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *const layout.Layout) void {
+fn recentItemIcon(item: *const recent.RecentItem) ui_gfx.IconKind {
+    return switch (item.kind) {
+        .book_read => .book,
+        .audio_play => .vinyl,
+        .photo_capture => .camera,
+        .app_launch => blk: {
+            const aid = item.appId();
+            if (std.mem.eql(u8, aid, "files")) break :blk .folder;
+            if (std.mem.eql(u8, aid, "reader")) break :blk .book;
+            if (std.mem.eql(u8, aid, "dap")) break :blk .music;
+            if (std.mem.eql(u8, aid, "camera")) break :blk .camera;
+            if (std.mem.eql(u8, aid, "settings")) break :blk .settings;
+            break :blk .info;
+        },
+    };
+}
+
+noinline fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *const layout.Layout) void {
     const th = ctx.theme;
     if (lo.recent_header.isEmpty()) return;
 
-    ui_gfx.drawRule(ctx.surf, lo.recent_header.x, lo.recent_rule_y, lo.recent_header.w, th.border_strong, true);
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_left, "RECENT ACTIVITY", .left, th.ink, th.bg);
+    ui_gfx.drawRule(ctx.surf, lo.recent_header.x, lo.recent_rule_y, lo.recent_header.w, th.border, false);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_left, "RECENT ACTIVITY", .left, th.muted, th.bg);
 
     const items = app.recent_feed.slice();
     if (!lo.recent_header_right.isEmpty() and items.len > 0) {
         var rbuf: [24]u8 = undefined;
-        const rtxt = std.fmt.bufPrint(&rbuf, "{d} RECENT", .{items.len}) catch "RECENT";
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_right, rtxt, .right, th.muted, th.bg);
+        var rw = ui_gfx.fmt.SliceWriter.init(&rbuf);
+        rw.writeUint(items.len);
+        rw.writeSlice(" RECENT");
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_right, rw.written(), .right, th.muted, th.bg);
     }
 
     const row_bg = th.bg;
@@ -431,12 +468,7 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
         ui_gfx.drawCardElevated(ctx.surf, row, @min(th.radius_card, 14), row_bg, th.border, if (th.card_elevation > 0) 1 else 0);
         const inner = row.insetXY(12, 8);
         const badge_sz: u16 = @min(if (lo.compact) @as(u16, 30) else 40, inner.h);
-        const r_icon: ui_gfx.IconKind = switch (item.kind) {
-            .book_read => .book,
-            .audio_play => .vinyl,
-            .photo_capture => .camera,
-            .app_launch => .settings,
-        };
+        const r_icon = recentItemIcon(item);
 
         var cur = inner;
         if (cur.w > badge_sz + 32) {
@@ -450,8 +482,8 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
 
         const chev_sz: u16 = 14;
         if (cur.w > chev_sz + 16) {
-            const cs = cur.splitRight(chev_sz +| 8);
-            ui_gfx.drawChevron(ctx.surf, cs.right.x +| 4, cs.right.y +| (cs.right.h -| chev_sz) / 2, chev_sz, .right, th.muted, row_bg);
+            const cs = cur.splitRight(chev_sz +| 10);
+            ui_gfx.drawChevron(ctx.surf, cs.right.right() -| chev_sz, cs.right.y +| (cs.right.h -| chev_sz) / 2, chev_sz, .right, th.muted, row_bg);
             cur = cs.rest;
         }
 
@@ -459,7 +491,7 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
         if (cur.w >= 260 and item.subtitle().len > 0) {
             const split = cur.splitLeft(cur.w * 55 / 100);
             ui_gfx.drawTextAligned(ctx.surf, label_font, split.left, item.label(), .left, th.ink, row_bg);
-            ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), split.rest.splitLeft(10).rest, item.subtitle(), .right, th.muted, row_bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), split.rest.splitLeft(10).rest, item.subtitle(), .right, th.muted, row_bg);
         } else {
             ui_gfx.drawTextAligned(ctx.surf, label_font, cur, item.label(), .left, th.ink, row_bg);
         }
@@ -473,7 +505,7 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
     }
 }
 
-fn drawNowPlayingMiniBar(
+noinline fn drawNowPlayingMiniBar(
     app: *const launcher_app.LauncherApp,
     ctx: RenderCtx,
     bar: Rect,
@@ -484,7 +516,8 @@ fn drawNowPlayingMiniBar(
     const route_lbl = live.route.label();
 
     if (live.playing) {
-        ui_gfx.drawCardElevated(ctx.surf, bar, th.radius_pill, th.surface, th.border_strong, th.card_elevation);
+        const bar_rad = @min(th.radius_pill, bar.h / 2);
+        ui_gfx.drawCardElevated(ctx.surf, bar, bar_rad, th.surface, th.border_strong, th.card_elevation);
         const inner = bar.insetXY(14, 6);
         const cy: i32 = @as(i32, bar.y) + @as(i32, bar.h / 2);
 
@@ -495,7 +528,7 @@ fn drawNowPlayingMiniBar(
             const ds = cur.splitLeft(@intCast(disc_r * 2 + 12));
             const cx: i32 = @as(i32, ds.left.x) + disc_r;
             ui_gfx.fillCircleAA(ctx.surf, cx, cy, disc_r, th.accent, th.surface);
-            ui_gfx.strokeCircleAA(ctx.surf, cx, cy, @divTrunc(disc_r * 2, 3), 1, th.border, th.accent);
+            ui_gfx.strokeCircleAA(ctx.surf, cx, cy, @divTrunc(disc_r * 2, 3), 2, th.border, th.accent);
             ui_gfx.fillCircleAA(ctx.surf, cx, cy, @max(@divTrunc(disc_r, 4), 4), th.accent_fg, th.accent);
             cur = ds.rest;
         }
@@ -512,27 +545,39 @@ fn drawNowPlayingMiniBar(
 
         const track_title = if (live.title().len > 0) live.title() else "Audio playing";
         var sbuf: [96]u8 = undefined;
-        const sub = if (live.artist().len > 0)
-            (std.fmt.bufPrint(&sbuf, "{s} \xC2\xB7 {s}", .{ live.artist(), route_lbl }) catch route_lbl)
-        else if (live.desktop_amp_active)
-            (std.fmt.bufPrint(&sbuf, "High Gain \xC2\xB7 {s}", .{route_lbl}) catch route_lbl)
-        else
-            route_lbl;
+        var sw = ui_gfx.fmt.SliceWriter.init(&sbuf);
+        const sub = if (live.artist().len > 0) blk: {
+            sw.writeSlice(live.artist());
+            sw.writeDotSep();
+            sw.writeSlice(route_lbl);
+            break :blk sw.written();
+        } else if (live.desktop_amp_active) blk: {
+            sw.writeSlice("High Gain");
+            sw.writeDotSep();
+            sw.writeSlice(route_lbl);
+            break :blk sw.written();
+        } else route_lbl;
 
         const ts = cur.splitTop(cur.h * 55 / 100);
         ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), ts.top, track_title, .left, th.ink, th.surface);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), ts.rest, sub, .left, th.muted, th.surface);
     } else {
-        // Honest idle audio dock when stopped/no playback is active
+        // Honest idle audio dock with smooth AA concentric disc icon
         const dock = bar.insetXY(0, if (compact) 2 else 6);
-        ui_gfx.fillRoundedRect(ctx.surf, dock, @min(th.radius_pill, dock.h / 2), th.surface);
-        ui_gfx.strokeRoundedRect(ctx.surf, dock, @min(th.radius_pill, dock.h / 2), 1, th.border);
+        const dock_rad = @min(th.radius_pill, dock.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, dock, dock_rad, th.surface);
+        ui_gfx.strokeRoundedRect(ctx.surf, dock, dock_rad, 1, th.border);
         const inner = dock.insetXY(14, 4);
         var cur = inner;
         const isz: u16 = if (compact) 22 else 28;
         if (cur.w > isz + 24) {
             const is = cur.splitLeft(isz +| 10);
-            ui_gfx.drawIcon(ctx.surf, .vinyl, is.left.x, is.left.y +| (is.left.h -| isz) / 2, isz, th.muted, th.surface);
+            const disc_r: i32 = @max(@as(i32, isz / 2) - 1, 8);
+            const cx: i32 = @as(i32, is.left.x) + @as(i32, isz / 2);
+            const cy: i32 = @as(i32, is.left.y) + @as(i32, is.left.h / 2);
+            ui_gfx.strokeCircleAA(ctx.surf, cx, cy, disc_r, 2, th.muted, th.surface);
+            ui_gfx.strokeCircleAA(ctx.surf, cx, cy, @max(@divTrunc(disc_r, 2), 4), 2, th.muted, th.surface);
+            ui_gfx.fillCircleAA(ctx.surf, cx, cy, 2, th.muted, th.surface);
             cur = is.rest;
         }
         if (cur.w > 24) {
@@ -541,36 +586,44 @@ fn drawNowPlayingMiniBar(
             cur = cs.rest;
         }
         var sbuf: [64]u8 = undefined;
-        const sub = std.fmt.bufPrint(&sbuf, "Audio idle \xC2\xB7 {s}", .{route_lbl}) catch "Audio idle";
-        ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), cur, sub, .left, th.ink_soft, th.surface);
+        var sw = ui_gfx.fmt.SliceWriter.init(&sbuf);
+        sw.writeSlice("Audio idle");
+        sw.writeDotSep();
+        sw.writeSlice(route_lbl);
+        ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), cur, sw.written(), .left, th.ink_soft, th.surface);
     }
 }
 
-fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *const layout.Layout) void {
+noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *const layout.Layout) void {
     const th = ctx.theme;
     const panel = lo.shade_panel;
     if (panel.isEmpty()) return;
 
-    // Soft edge drop shadow beneath the shade
+    // 25% Bayer scrim over viewport below QuickShade + smooth drop shadow
+    if (panel.bottom() < ctx.surf.height()) {
+        const below_r = Rect.init(0, panel.bottom(), ctx.surf.width(), ctx.surf.height() - panel.bottom());
+        ui_gfx.fillRectDither(ctx.surf, below_r, 196);
+    }
     if (!lo.shade_shadow.isEmpty()) {
-        ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, 176, th.bg.toGray8(), true);
+        ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, 176, 196, true);
     }
 
-    // Paper shade sheet + tinted top header band
-    ui_gfx.fillRoundedRect(ctx.surf, panel, th.radius_pill, th.bg);
-    ctx.surf.fillRect(Rect.init(panel.x, panel.y, panel.w, @min(th.radius_pill +| 4, panel.h)), th.bg);
+    // Paper shade sheet with smooth rounded bottom corners + flush top header band
+    const shade_rad: u16 = @min(@as(u16, 24), panel.h / 4);
+    ui_gfx.fillRoundedRect(ctx.surf, panel, shade_rad, th.bg);
+    ui_gfx.strokeRoundedRect(ctx.surf, panel, shade_rad, 2, th.border_strong);
+    ctx.surf.fillRect(Rect.init(panel.x, panel.y, panel.w, @min(shade_rad +| 4, panel.h)), th.bg);
     if (!lo.shade_header_band.isEmpty()) {
         ui_gfx.fillRectDither(ctx.surf, lo.shade_header_band, th.surface.toGray8());
         ui_gfx.drawRule(ctx.surf, lo.margin_x, lo.shade_header_band.bottom(), panel.w -| (lo.margin_x *| 2), th.border, false);
     }
-    ctx.surf.fillRect(Rect.init(panel.x, panel.bottom() -| 3, panel.w, 3), th.border_strong);
 
     // Centered drag handle pill at bottom of shade
     if (!lo.shade_handle.isEmpty()) {
         ui_gfx.fillRoundedRect(ctx.surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
     }
 
-    // Header title + tactile Clean Refresh (GC16) action tile
+    // Header title + centered Clean Refresh (GC16) pill + compact `x` close pill
     const hdr_bg = th.surface;
     ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.body) else ctx.font(.heading), lo.shade_title, "Quick Controls", .left, th.ink, hdr_bg);
     const cr_tile = interaction.cleanRefreshTileRect(lo);
@@ -578,14 +631,25 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
         const cr_rad = @min(th.radius_pill, cr_tile.h / 2);
         ui_gfx.fillRoundedRect(ctx.surf, cr_tile, cr_rad, th.bg);
         ui_gfx.strokeRoundedRect(ctx.surf, cr_tile, cr_rad, 2, th.border_strong);
-        const icon_sz: u16 = if (lo.compact) 18 else 22;
-        const icon_x: u16 = cr_tile.x +| 12;
-        const icon_y: u16 = cr_tile.y +| (cr_tile.h -| icon_sz) / 2;
-        ui_gfx.drawIcon(ctx.surf, .display, icon_x, icon_y, icon_sz, th.ink, th.bg);
-        const lbl_x: u16 = icon_x +| icon_sz +| 6;
-        const lbl_w: u16 = cr_tile.right() -| lbl_x -| 8;
+        const icon_sz: u16 = if (lo.compact) 16 else 20;
         const cr_lbl = if (lo.compact) "CLEAN GC16" else "Clean Refresh";
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lbl_x, cr_tile.y, lbl_w, cr_tile.h), cr_lbl, .center, th.ink, th.bg);
+        const lbl_w = ui_gfx.measureText(ctx.font(.caption), cr_lbl);
+        const gap_ic: u16 = 8;
+        const group_w = @min(icon_sz +| gap_ic +| lbl_w, cr_tile.w -| 16);
+        const gx: u16 = cr_tile.x +| (cr_tile.w -| group_w) / 2;
+        const icon_y: u16 = cr_tile.y +| (cr_tile.h -| icon_sz) / 2;
+        ui_gfx.drawIcon(ctx.surf, .refresh, gx, icon_y, icon_sz, th.ink, th.bg);
+        const tx: u16 = gx +| icon_sz +| gap_ic;
+        const tw: u16 = cr_tile.right() -| tx -| 8;
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(tx, cr_tile.y, tw, cr_tile.h), cr_lbl, .left, th.ink, th.bg);
+    }
+    const close_r = interaction.shadeClosePillRect(lo);
+    if (!close_r.isEmpty()) {
+        const c_rad = @min(th.radius_pill, close_r.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, close_r, c_rad, th.bg);
+        ui_gfx.strokeRoundedRect(ctx.surf, close_r, c_rad, 2, th.border_strong);
+        const c_sz: u16 = if (lo.compact) 14 else 18;
+        ui_gfx.drawIcon(ctx.surf, .close, close_r.x +| (close_r.w -| c_sz) / 2, close_r.y +| (close_r.h -| c_sz) / 2, c_sz, th.ink, th.bg);
     }
 
     // Frontlight section eyebrow
@@ -633,12 +697,7 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
         },
         .{
             .title = app.shade.audio_route.label(),
-            .sub = if (app.shade.desktop_amp_active)
-                "HIGH GAIN"
-            else if (app.shade.audio_route_attached)
-                "OUTPUT"
-            else
-                "PREF",
+            .sub = if (app.shade.desktop_amp_active) "HIGH GAIN" else "OUTPUT",
             .icon = route_icon,
             .active = app.shade.desktop_amp_active,
             .is_wifi = false,
@@ -646,7 +705,7 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
         .{
             .title = app.shade.refresh_mode.label(),
             .sub = "REFRESH",
-            .icon = .display,
+            .icon = .refresh,
             .active = false,
             .is_wifi = false,
         },
@@ -661,14 +720,16 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
         ui_gfx.drawCardElevated(ctx.surf, r, th.radius_card, bg, border, if (t.active) th.card_elevation else 1);
 
         const isz: u16 = if (lo.compact) 24 else 32;
+        const icon_fg = if (t.active) th.accent_fg else th.muted;
         if (r.w >= isz + 8) {
             const ix = r.x +| (r.w -| isz) / 2;
             const iy = r.y +| 14;
             if (t.is_wifi) {
-                const wifi_bars: u8 = if (app.shade.radios_attached and t.active) 3 else 0;
-                ui_gfx.drawWifiIcon(ctx.surf, ix, iy, isz, wifi_bars, fg, bg);
+                // Consistent OFF tone matching Bluetooth OFF (`th.muted` across all 3 arcs when OFF).
+                const wifi_bars: u8 = if (!t.active or app.shade.radios_attached) 3 else 0;
+                ui_gfx.drawWifiIcon(ctx.surf, ix, iy, isz, wifi_bars, icon_fg, bg);
             } else {
-                ui_gfx.drawIcon(ctx.surf, t.icon, ix, iy, isz, fg, bg);
+                ui_gfx.drawIcon(ctx.surf, t.icon, ix, iy, isz, icon_fg, bg);
             }
         }
         const txt_pad: u16 = if (lo.compact) 4 else 10;
@@ -702,14 +763,10 @@ fn drawShadeSliderRow(
     }
     if (!slider_r.isEmpty() and slider_r.w >= 24) {
         ui_gfx.drawSlider(ctx.surf, slider_r, clamped, th.accent, th.bg, th.track);
-        // Precision endpoint & midpoint micro-ticks
-        ctx.surf.vline(slider_r.x, slider_r.bottom() +| 4, 4, th.border);
-        ctx.surf.vline(slider_r.x +| slider_r.w / 2, slider_r.bottom() +| 4, 5, th.muted);
-        ctx.surf.vline(slider_r.right() -| 1, slider_r.bottom() +| 4, 4, th.border);
     }
     if (!pct_r.isEmpty()) {
         var buf: [8]u8 = undefined;
-        const txt = std.fmt.bufPrint(&buf, "{d}%", .{clamped}) catch "0%";
+        const txt = ui_gfx.fmt.fmtPercent(&buf, clamped);
         ui_gfx.drawTextAligned(ctx.surf, lbl_font, pct_r, txt, .right, th.ink, th.bg);
     }
 }
@@ -722,7 +779,7 @@ fn fillSoftBadge(ctx: RenderCtx, r: Rect, radius: u16) void {
     }
 }
 
-fn drawThemedPill(ctx: RenderCtx, r: Rect, font_id: ui_gfx.FontId, text: []const u8, filled: bool, parent_bg: Color) void {
+noinline fn drawThemedPill(ctx: RenderCtx, r: Rect, font_id: ui_gfx.FontId, text: []const u8, filled: bool, parent_bg: Color) void {
     if (r.isEmpty()) return;
     const th = ctx.theme;
     const rad = @min(th.radius_pill, r.h / 2);
@@ -767,15 +824,19 @@ fn formatCoreSubtitle(
 ) []const u8 {
     _ = app;
     return switch (icon) {
-        .reader => if (latest_book) |b|
-            (std.fmt.bufPrint(buf, "Continue: {s}", .{b.label()}) catch "Library & Books")
-        else
-            "Library & Books",
+        .reader => if (latest_book) |b| blk: {
+            var w = ui_gfx.fmt.SliceWriter.init(buf);
+            w.writeSlice("Continue: ");
+            w.writeSlice(b.label());
+            break :blk w.written();
+        } else "Library & Books",
         .music => "Hi-Res Audio",
-        .camera => if (latest_photo) |p|
-            (std.fmt.bufPrint(buf, "Last: {s}", .{p.label()}) catch "Monochrome Camera")
-        else
-            "Monochrome Camera",
+        .camera => if (latest_photo) |p| blk: {
+            var w = ui_gfx.fmt.SliceWriter.init(buf);
+            w.writeSlice("Last: ");
+            w.writeSlice(p.label());
+            break :blk w.written();
+        } else "Monochrome Camera",
         .settings => "Display & System",
         .folder => "SD Card & Folders",
         else => "App Module",

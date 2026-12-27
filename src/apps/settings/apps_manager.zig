@@ -119,10 +119,11 @@ pub const BuiltinApp = struct {
 };
 
 pub const BUILTIN_APPS = [_]BuiltinApp{
-    .{ .id = "launcher", .name = "Home Launcher", .version = "0.1.0", .icon = .toc },
+    .{ .id = "launcher", .name = "Home Launcher", .version = "0.1.0", .icon = .home },
     .{ .id = "reader", .name = "E-Reader", .version = "0.1.0", .icon = .book },
     .{ .id = "dap", .name = "Music", .version = "0.1.0", .icon = .music },
     .{ .id = "camera", .name = "Camera", .version = "0.1.0", .icon = .camera },
+    .{ .id = "files", .name = "Files", .version = "0.1.0", .icon = .folder },
     .{ .id = "settings", .name = "Settings", .version = "0.1.0", .icon = .settings },
 };
 
@@ -546,7 +547,7 @@ pub const AppsManager = struct {
 
 pub const Layout = struct {
     viewport: Rect = .{},
-    pad: u16 = 24,
+    pad: u16 = 28,
     compact: bool = false,
     header: Rect = .{},
     header_back: Rect = .{},
@@ -571,29 +572,31 @@ pub const Layout = struct {
         var lo = Layout{};
         if (w == 0 or h == 0) return lo;
         const compact = (w < 640 or h < 1000);
-        const pad: u16 = if (w >= 640) 24 else 16;
+        const pad: u16 = if (w >= 640) 28 else 16;
         const card_w: u16 = w -| (pad *| 2);
         lo.viewport = Rect.init(0, 0, w, h);
         lo.pad = pad;
         lo.compact = compact;
         lo.header = Rect.init(0, 0, w, 68).clamp(w, h);
-        if (w >= 168 and h >= 68) lo.header_back = Rect.init(16, 12, 136, 44).clamp(w, h);
-        lo.header_title = Rect.init(170, 12, (w -| pad) -| 170, 44).clamp(w, h);
+        if (w >= 180 and h >= 68) lo.header_back = Rect.init(pad, 14, 136, 40).clamp(w, h);
+        const title_x: u16 = lo.header_back.right() +| 16;
+        lo.header_title = Rect.init(title_x, 12, (w -| pad) -| title_x, 44).clamp(w, h);
         const tab_band = Rect.init(pad, 80, card_w, 48).clamp(w, h);
         lo.tab_installed = tab_band.gridCell(2, 1, 0, 0, 12, 0);
         lo.tab_install_sd = tab_band.gridCell(2, 1, 1, 0, 12, 0);
-        const pager_h: u16 = 52;
+        const pager_h: u16 = if (compact) 62 else 72;
         const list_top: u16 = 144;
-        const list_bot: u16 = h -| (pager_h +| 16);
+        const list_bot: u16 = h -| (pager_h +| 12);
         if (list_bot > list_top) {
             lo.list_area = Rect.init(pad, list_top, card_w, list_bot -| list_top);
             lo.rows_per_page = @max(@as(usize, lo.list_area.h / @as(u16, if (compact) 74 else 88)), 1);
         }
         if (h > pager_h +| 144) {
-            lo.pager_bar = Rect.init(pad, h -| (pager_h +| 12), card_w, pager_h).clamp(w, h);
-            const bw: u16 = if (compact) 112 else 144;
-            lo.pager_prev = Rect.init(lo.pager_bar.x, lo.pager_bar.y +| 4, bw, 44);
-            lo.pager_next = Rect.init(lo.pager_bar.right() -| bw, lo.pager_bar.y +| 4, bw, 44);
+            lo.pager_bar = Rect.init(0, h -| pager_h, w, pager_h).clamp(w, h);
+            const bw: u16 = if (compact) 108 else 144;
+            const py: u16 = lo.pager_bar.y +| (lo.pager_bar.h -| 44) / 2;
+            lo.pager_prev = Rect.init(pad, py, bw, 44);
+            lo.pager_next = Rect.init(w -| (pad +| bw), py, bw, 44);
         }
         lo.dev_card = Rect.init(pad, 144, card_w, 72).clamp(w, h);
         if (lo.dev_card.w >= 200) {
@@ -701,6 +704,7 @@ pub fn handleTouch(mgr: *AppsManager, vw: u16, vh: u16, x: u16, y: u16) HitResul
                 const row_r = lo.installedRow(idx - start);
                 if (!row_r.contains(x, y)) continue;
                 if (idx < BUILTIN_APPS.len) {
+                    if (std.mem.eql(u8, BUILTIN_APPS[idx].id, "settings")) return .none;
                     _ = mgr.launchById(BUILTIN_APPS[idx].id);
                     return .installed_launch;
                 }
@@ -748,17 +752,12 @@ pub fn draw(mgr: *const AppsManager, ctx: RenderCtx) void {
     ctx.surf.fillRect(lo.header, th.surface);
     ui_gfx.drawRule(ctx.surf, 0, lo.header.bottom() -| 1, lo.header.w, th.border_strong, false);
     if (!lo.header_back.isEmpty()) {
-        const br = lo.header_back;
-        const rad = @min(th.radius_pill, br.h / 2);
-        ui_gfx.fillRoundedRect(ctx.surf, br, rad, th.bg);
-        ui_gfx.strokeRoundedRect(ctx.surf, br, rad, 2, th.border_strong);
-        ui_gfx.drawIcon(ctx.surf, .back, br.x +| 10, br.y +| 10, 24, th.ink, th.bg);
-        txt(ctx, Rect.init(br.x +| 36, br.y, br.w -| 44, br.h), .body, "BACK", .center, th.ink, th.bg);
+        ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "BACK");
     }
     txt(ctx, lo.header_title, if (lo.compact) .body else .heading, "Apps Manager", .left, th.ink, th.surface);
 
     drawPillBtn(ctx, lo.tab_installed, .body, "Installed", mgr.tab == .installed, th.bg);
-    drawPillBtn(ctx, lo.tab_install_sd, .body, if (lo.compact) "Install /APPS/" else "Install from /APPS/", mgr.tab == .install_from_sd, th.bg);
+    drawPillBtn(ctx, lo.tab_install_sd, .body, "Install from SD", mgr.tab == .install_from_sd, th.bg);
 
     switch (mgr.tab) {
         .installed => drawInstalledTab(mgr, ctx, &lo),
@@ -795,14 +794,22 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         var sbuf: [64]u8 = undefined;
         if (is_builtin) {
             const b = BUILTIN_APPS[idx];
+            const is_current = std.mem.eql(u8, b.id, "settings");
             txt(ctx, Rect.init(text_x, row.y +| 8, text_w, 30), .body, b.name, .left, th.ink, row_bg);
-            const sub = fmt.print(&sbuf, "BUILT-IN  v{s}  ({s})", .{ b.version, b.id });
+            const sub = fmt.print(&sbuf, "Built-in \xC2\xB7 v{s}", .{b.version});
             txt(ctx, Rect.init(text_x, row.y +| 40, text_w, 22), .caption, sub, .left, th.muted, row_bg);
-            drawPillBtn(ctx, launch_r, .caption, "LAUNCH", false, row_bg);
+            if (is_current) {
+                const rad = @min(th.radius_pill, launch_r.h / 2);
+                ui_gfx.fillRoundedRect(ctx.surf, launch_r, rad, th.surface);
+                ui_gfx.strokeRoundedRect(ctx.surf, launch_r, rad, 1, th.border);
+                txt(ctx, launch_r.insetXY(6, 0), .caption, "CURRENT", .center, th.muted, th.surface);
+            } else {
+                drawPillBtn(ctx, launch_r, .caption, "LAUNCH", false, row_bg);
+            }
         } else {
             const u = &mgr.user_apps[idx - BUILTIN_APPS.len];
             txt(ctx, Rect.init(text_x, row.y +| 8, text_w, 30), .body, u.name(), .left, th.ink, row_bg);
-            const sub = fmt.print(&sbuf, "{s}  v{s}  {d} B", .{ u.signature_status.badge(), u.version(), u.size_bytes });
+            const sub = fmt.print(&sbuf, "{s} \xC2\xB7 v{s}", .{ u.signature_status.badge(), u.version() });
             txt(ctx, Rect.init(text_x, row.y +| 40, text_w, 22), .caption, sub, .left, th.muted, row_bg);
             drawPillBtn(ctx, launch_r, .caption, "LAUNCH", true, row_bg);
             drawPillBtn(ctx, lo.rowUninstallBtn(row), .caption, "UNINSTALL", false, row_bg);
@@ -810,16 +817,22 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
     }
 
     if (!lo.pager_bar.isEmpty()) {
-        if (page > 0) drawPillBtn(ctx, lo.pager_prev, .caption, "PREV", false, th.bg);
-        if (page < max_page) drawPillBtn(ctx, lo.pager_next, .caption, "NEXT", false, th.bg);
+        ctx.surf.fillRect(lo.pager_bar, th.surface);
+        ui_gfx.drawRule(ctx.surf, 0, lo.pager_bar.y, lo.pager_bar.w, th.border_strong, false);
+        if (page > 0) drawPillBtn(ctx, lo.pager_prev, .caption, "Prev", false, th.bg);
+        if (page < max_page) drawPillBtn(ctx, lo.pager_next, .caption, "Next", false, th.bg);
         var pbuf: [64]u8 = undefined;
         const info = if (mgr.status != .none)
             mgr.status.title()
-        else
-            fmt.print(&pbuf, "{d} Built-in, {d}/{d} .fwapp  (Page {d}/{d})", .{
+        else if (max_page > 0)
+            fmt.print(&pbuf, "{d} Built-in \xC2\xB7 {d}/{d} User Apps \xC2\xB7 Page {d}/{d}", .{
                 BUILTIN_APPS.len, mgr.user_app_count, MAX_USER_APPS, page + 1, max_page + 1,
+            })
+        else
+            fmt.print(&pbuf, "{d} Built-in \xC2\xB7 {d}/{d} User Apps", .{
+                BUILTIN_APPS.len, mgr.user_app_count, MAX_USER_APPS,
             });
-        txt(ctx, lo.pager_bar.insetXY(148, 0), .caption, info, .center, th.muted, th.bg);
+        txt(ctx, lo.pager_bar.insetXY(164, 0), .caption, info, .center, th.ink, th.surface);
     }
 }
 
@@ -1048,21 +1061,25 @@ test "apps_manager honors No SD card, empty /APPS/, signature required, review s
     try std.testing.expectEqual(StatusBanner.install_failed, mgr.status);
     try std.testing.expectEqualStrings("INSTALL FAILED", mgr.status.title());
 
-    // 5. Real install succeeds -> user app appears in Installed tab alongside 5 built-in apps
+    // 5. Real install succeeds -> user app appears in Installed tab alongside 6 built-in apps
     backend.fail_install = false;
     try std.testing.expect(mgr.confirmInstallModal());
     try std.testing.expectEqual(@as(usize, 1), mgr.user_app_count);
-    try std.testing.expectEqual(@as(usize, 6), mgr.totalInstalledCount());
+    try std.testing.expectEqual(@as(usize, 7), mgr.totalInstalledCount());
     try std.testing.expect(mgr.modal == .none);
 
-    // Switch back to Installed tab, launch built-in app 1 (reader) and uninstall user app via modal
+    // Switch back to Installed tab, launch built-in app 1 (reader), verify active Settings row is non-launchable, and uninstall user app via modal
     try std.testing.expectEqual(HitResult.tab_installed, handleTouch(&mgr, 1072, 1408, lo.tab_installed.x + 20, lo.tab_installed.y + 12));
     const r1 = lo.installedRow(1);
     const l1 = lo.rowLaunchBtn(r1, false);
     try std.testing.expectEqual(HitResult.installed_launch, handleTouch(&mgr, 1072, 1408, l1.x + 10, l1.y + 10));
     try std.testing.expectEqualStrings("reader", backend.last_launched[0..backend.last_launched_len]);
 
-    const u0_row = lo.installedRow(5);
+    const r_set = lo.installedRow(5);
+    const l_set = lo.rowLaunchBtn(r_set, false);
+    try std.testing.expectEqual(HitResult.none, handleTouch(&mgr, 1072, 1408, l_set.x + 10, l_set.y + 10));
+
+    const u0_row = lo.installedRow(6);
     const un_btn = lo.rowUninstallBtn(u0_row);
     try std.testing.expectEqual(HitResult.installed_uninstall, handleTouch(&mgr, 1072, 1408, un_btn.x + 10, un_btn.y + 10));
     try std.testing.expect(mgr.modal == .confirm_uninstall);

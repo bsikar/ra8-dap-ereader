@@ -289,7 +289,7 @@ pub fn strokeRoundedRect(surf: *Surface, rect: Rect, radius: u16, thickness: u16
 
 /// Smooth perimeter-only Q4 SDF drop shadow blending translucent black over the canvas.
 /// Skips the interior covered by `rect` (~40x fewer pixels), produces smooth speckle-free
-/// E-Ink grayscale steps and zero bright halo on dark E-Ink.
+/// E-Ink grayscale steps and zero bright halo on inverted surfaces.
 noinline fn drawDropShadow(surf: *Surface, rect: Rect, radius: u16, elevation: u8) void {
     if (rect.isEmpty() or elevation == 0) return;
     const elev: u16 = @min(elevation, 3);
@@ -381,9 +381,9 @@ pub fn drawCardElevated(surf: *Surface, rect: Rect, radius: u16, fill: Color, bo
     }
 }
 
-/// Draws a rounded pill button/badge with centered AA text.
+/// Draws a rounded pill button/badge with centered AA text and true semicircular endcaps.
 pub fn drawPill(surf: *Surface, rect: Rect, font_id: FontId, text: []const u8, filled: bool, fg: Color, bg: Color) void {
-    const r = rect.h / 2;
+    const r = @min(rect.h / 2, @as(u16, 36));
     if (filled) {
         fillRoundedRect(surf, rect, r, fg);
     } else {
@@ -602,20 +602,25 @@ pub fn drawProgressBar(surf: *Surface, rect: Rect, permille: u16, fg: Color, tra
 }
 
 /// Draws a tactile slider track with filled range and crisp halo-free AA circular thumb knob.
+/// Insets track endpoints by the thumb knob radius so 0%/100% thumbs stay strictly inside `rect`.
 pub fn drawSlider(surf: *Surface, rect: Rect, pct: u8, fg: Color, bg: Color, track: Color) void {
     if (rect.isEmpty()) return;
     const th: u16 = @max(@min(rect.h / 3, 10), 6);
     const ty: u16 = rect.y +| (rect.h -| th) / 2;
-    const track_r = Rect.init(rect.x, ty, rect.w, th);
+    const kr: i32 = @max(@as(i32, @intCast(rect.h / 2)) - 1, 10);
+    const kr_u: u16 = @intCast(kr);
+    const inset_x: u16 = if (rect.w > kr_u *| 2 +| 8) kr_u else 0;
+    const tx0: u16 = rect.x +| inset_x;
+    const tw: u16 = rect.w -| (inset_x *| 2);
+    const track_r = Rect.init(tx0, ty, tw, th);
     fillStrokeRoundedRect(surf, track_r, th / 2, track, fg, 1);
-    const fw: u16 = @intCast((@as(u32, @min(pct, 100)) * rect.w) / 100);
+    const fw: u16 = @intCast((@as(u32, @min(pct, 100)) * tw) / 100);
     if (fw > 0) {
         const fh: u16 = @min(th, @max(fw, 2));
         const fy: u16 = ty +| (th -| fh) / 2;
-        fillRoundedRect(surf, Rect.init(rect.x, fy, fw, fh), fh / 2, fg);
+        fillRoundedRect(surf, Rect.init(tx0, fy, fw, fh), fh / 2, fg);
     }
-    const kr: i32 = @max(@as(i32, @intCast(rect.h / 2)) - 1, 10);
-    const cx: i32 = @as(i32, rect.x) + fw;
+    const cx: i32 = @as(i32, tx0) + fw;
     const cy: i32 = @as(i32, rect.y) + @as(i32, rect.h / 2);
     fillCircleAA(surf, cx, cy, kr - 1, bg, bg);
     strokeCircleAA(surf, cx, cy, kr, 3, fg, bg);
@@ -630,7 +635,7 @@ pub fn drawToggle(surf: *Surface, x: u16, y: u16, on: bool, fg: Color, bg: Color
     } else {
         fillStrokeRoundedRect(surf, r, 22, bg, fg, 2);
     }
-    fillCircleAA(surf, @as(i32, x) + (if (on) @as(i32, 72) else 24), @as(i32, y) + 22, if (on) 15 else 14, if (on) bg else fg, if (on) fg else bg);
+    fillCircleAA(surf, @as(i32, x) + (if (on) @as(i32, 72) else 24), @as(i32, y) + 22, 15, if (on) bg else fg, if (on) fg else bg);
 }
 
 /// Shared 0..16 normalized vector polyline helper rendered single-pass via union SDF
@@ -714,7 +719,7 @@ pub fn drawChevron(surf: *Surface, x: u16, y: u16, size: u16, dir: ChevronDir, f
     drawSegs16(surf, x, y, @max(@as(i32, size), 8), &segs, t, fg, bg);
 }
 
-test "SDF rounded-rect AA corners, speckle-free shadow, and zero dark-mode halo" {
+test "SDF rounded-rect AA corners, speckle-free shadow, and zero inverted-surface halo" {
     var fb: [(160 * 120) / 2]u8 = undefined;
     var surf = Surface.init(160, 120, &fb, .gray4);
     surf.clear(Color.WHITE);
@@ -746,7 +751,7 @@ test "SDF rounded-rect AA corners, speckle-free shadow, and zero dark-mode halo"
     try std.testing.expectEqual(s2, surf.getPixel(72, 82).toGray4());
     try std.testing.expectEqual(s2, surf.getPixel(73, 82).toGray4());
 
-    // 3. Dark mode elevated card emits ZERO bright-gray shadow halo on BLACK bg.
+    // 3. Inverted-surface elevated card emits ZERO bright-gray shadow halo on BLACK bg.
     surf.clear(Color.BLACK);
     drawCardElevated(&surf, Rect.init(20, 20, 100, 60), 14, Color.fromGray4(2), Color.WHITE, 2);
     try std.testing.expectEqual(@as(u4, 0), surf.getPixel(70, 81).toGray4());

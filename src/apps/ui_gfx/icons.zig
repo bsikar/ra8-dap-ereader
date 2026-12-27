@@ -1,9 +1,10 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! 31 crisp display-agnostic monochrome/tinted vector icons (24px/32px+) + dynamic
+//! 37 crisp display-agnostic monochrome/tinted vector icons (24px/32px+) + dynamic
 //! battery charge fill and Wi-Fi signal strength helpers for `ui_gfx`.
 
+const std = @import("std");
 const surface = @import("surface.zig");
 const prim = @import("primitives.zig");
 
@@ -43,6 +44,12 @@ pub const IconKind = enum(u8) {
     sliders,
     jack_35,
     jack_44,
+    folder,
+    home,
+    refresh,
+    chip,
+    trash,
+    close,
 };
 
 /// Draws a battery icon with proportional charge fill (`pct` 0..100) and optional charging bolt.
@@ -152,9 +159,39 @@ pub fn drawIcon(surf: *Surface, kind: IconKind, x: u16, y: u16, size: u16, fg: C
             drawRadialSpokes(surf, cx, cy, rc + @max(@divTrunc(si, 10), 3), @divTrunc(si * 7, 16), @max(t -| 1, 2), fg, bg);
         },
         .cool, .moon => {
-            const rm = @max(@divTrunc(si * 3, 8), 5);
-            prim.fillCircleAA(surf, cx, cy, rm, fg, bg);
-            prim.fillCircleAA(surf, cx + @divTrunc(si, 6), cy - @divTrunc(si, 10), @max(@divTrunc(rm * 4, 5), 4), bg, bg);
+            // Outlined crescent moon matching `.sun` stroke weight (`ti`) via pure integer Q4 SDF.
+            const r1: i32 = @max(@divTrunc(si * 3, 8), 5);
+            const r2: i32 = @max(@divTrunc(r1 * 4, 5), 4);
+            const ox: i32 = cx + @max(@divTrunc(si, 5), 3);
+            const oy: i32 = cy - @max(@divTrunc(si, 8), 2);
+            const hw16: i32 = @max(ti, 2) * 8;
+            const r1_16: i32 = r1 * 16;
+            const r2_16: i32 = r2 * 16;
+            const cw: i32 = surf.width();
+            const ch: i32 = surf.height();
+            const x0: i32 = @max(cx - r1 - ti - 1, 0);
+            const y0: i32 = @max(cy - r1 - ti - 1, 0);
+            const x1: i32 = @min(cx + r1 + ti + 1, cw - 1);
+            const y1: i32 = @min(cy + r1 + ti + 1, ch - 1);
+            var py: i32 = y0;
+            while (py <= y1) : (py += 1) {
+                var px: i32 = x0;
+                while (px <= x1) : (px += 1) {
+                    const dx1: i64 = px - cx;
+                    const dy1: i64 = py - cy;
+                    const d1: i32 = @as(i32, @intCast(std.math.sqrt(@as(u64, @intCast((dx1 * dx1 + dy1 * dy1) * 256))))) - r1_16;
+                    const dx2: i64 = px - ox;
+                    const dy2: i64 = py - oy;
+                    const d2: i32 = r2_16 - @as(i32, @intCast(std.math.sqrt(@as(u64, @intCast((dx2 * dx2 + dy2 * dy2) * 256)))));
+                    const sd: i32 = @max(d1, d2);
+                    const abs_sd: i32 = if (sd < 0) -sd else sd;
+                    const cov_i: i32 = hw16 + 8 - abs_sd;
+                    if (cov_i > 0) {
+                        const cov: u5 = @intCast(@min(cov_i, 16));
+                        surf.blendPixelCov16(@intCast(px), @intCast(py), fg, bg, cov);
+                    }
+                }
+            }
         },
         .battery => drawBatteryIcon(surf, x, y, s, 75, false, fg, bg),
         .storage => {
@@ -256,6 +293,67 @@ pub fn drawIcon(surf: *Surface, kind: IconKind, x: u16, y: u16, size: u16, fg: C
             } else {
                 prim.fillCircleAA(surf, cx, sy, @max(@as(i32, sw / 2), 2), fg, bg);
             }
+        },
+        .folder => {
+            const tab_w: u16 = s * 5 / 12;
+            const tab_h: u16 = @max(s / 6, 4);
+            const bx: u16 = x +| s / 10;
+            const by: u16 = y +| s / 6;
+            const bw: u16 = s -| s / 5;
+            const bh: u16 = s * 2 / 3;
+            prim.fillRoundedRect(surf, Rect.init(bx, by, tab_w, tab_h +| 3), 2, fg);
+            prim.fillRoundedRect(surf, Rect.init(bx, by +| tab_h, bw, bh -| tab_h), 3, bg);
+            prim.strokeRoundedRect(surf, Rect.init(bx, by +| tab_h, bw, bh -| tab_h), 3, t, fg);
+        },
+        .home => {
+            prim.drawSegs16(surf, ix, iy, si, &.{
+                .{ 2, 8, 8, 2 },
+                .{ 8, 2, 14, 8 },
+                .{ 4, 7, 4, 14 },
+                .{ 12, 7, 12, 14 },
+                .{ 4, 14, 12, 14 },
+            }, t, fg, bg);
+            prim.strokeRoundedRect(surf, Rect.init(x +| s * 3 / 8, y +| s * 9 / 16, @max(s / 4, 4), @max(s * 5 / 16, 4)), 1, @max(t -| 1, 1), fg);
+        },
+        .refresh => {
+            const rr = @max(@divTrunc(si * 3, 8), 4);
+            prim.drawArcAA(surf, cx, cy, rr, ti, -50, 125, fg, bg);
+            prim.drawArcAA(surf, cx, cy, rr, ti, 130, 125, fg, bg);
+            prim.drawSegs16(surf, ix, iy, si, &.{
+                .{ 11, 2, 13, 6 },
+                .{ 10, 6, 13, 6 },
+                .{ 5, 14, 3, 10 },
+                .{ 6, 10, 3, 10 },
+            }, @max(t -| 1, 2), fg, bg);
+        },
+        .chip => {
+            const pad_c: u16 = @max(s / 4, 4);
+            const body_s: u16 = s -| (pad_c *| 2);
+            prim.strokeRoundedRect(surf, Rect.init(x +| pad_c, y +| pad_c, body_s, body_s), 3, t, fg);
+            if (body_s >= 10) {
+                const die_p: u16 = pad_c +| body_s / 4;
+                prim.strokeRoundedRect(surf, Rect.init(x +| die_p, y +| die_p, body_s / 2, body_s / 2), 1, 1, fg);
+            }
+            prim.drawSegs16(surf, ix, iy, si, &.{
+                .{ 5, 1, 5, 4 },   .{ 8, 1, 8, 4 },   .{ 11, 1, 11, 4 },
+                .{ 5, 12, 5, 15 }, .{ 8, 12, 8, 15 }, .{ 11, 12, 11, 15 },
+                .{ 1, 5, 4, 5 },   .{ 1, 8, 4, 8 },   .{ 1, 11, 4, 11 },
+                .{ 12, 5, 15, 5 }, .{ 12, 8, 15, 8 }, .{ 12, 11, 15, 11 },
+            }, @max(t -| 1, 1), fg, bg);
+        },
+        .trash => {
+            prim.drawSegs16(surf, ix, iy, si, &.{
+                .{ 3, 4, 13, 4 },
+                .{ 6, 2, 10, 2 },
+                .{ 4, 4, 5, 14 },
+                .{ 12, 4, 11, 14 },
+                .{ 5, 14, 11, 14 },
+                .{ 7, 7, 7, 12 },
+                .{ 9, 7, 9, 12 },
+            }, @max(t -| 1, 2), fg, bg);
+        },
+        .close => {
+            prim.drawSegs16(surf, ix, iy, si, &.{ .{ 4, 4, 12, 12 }, .{ 12, 4, 4, 12 } }, t, fg, bg);
         },
     }
 }

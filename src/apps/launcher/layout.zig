@@ -240,8 +240,8 @@ pub const Layout = struct {
         else
             .{};
 
-        // 5. Pull-down Quick Controls Shade (exact 1072x1408: y=0..480, sliders x=148 y=148/220, tiles y=316..420)
-        const shade_max_h: u16 = if (compact) 368 else 480;
+        // 5. Pull-down Quick Controls Shade (clears core_cards[2..3].bottom() = 500; sliders x=148 y=148/220)
+        const shade_max_h: u16 = if (compact) 368 else 508;
         const shade_h: u16 = @min(h, shade_max_h);
         const sh_split = root.splitTop(shade_h);
         const shade_panel = sh_split.top;
@@ -270,7 +270,7 @@ pub const Layout = struct {
         const div_y: u16 = if (compact) 204 else 284;
         const shade_divider_y: u16 = @min(div_y, shade_h);
 
-        const tile_margin: u16 = if (compact) margin_x else 20;
+        const tile_margin: u16 = margin_x;
         const tile_gap: u16 = if (compact) 10 else 20;
         const tile_y: u16 = if (compact) 220 else 316;
         const tile_h: u16 = 104;

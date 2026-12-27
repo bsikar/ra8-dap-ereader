@@ -17,7 +17,40 @@ const RenderCtx = ui_gfx.RenderCtx;
 const Layout = layout.Layout;
 const BufFmt = render.BufFmt;
 
-pub fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+noinline fn fillCapsuleSegment(surf: *ui_gfx.Surface, bar_in: Rect, seg_x: u16, seg_w: u16, dg: ?u8, tint: Color) void {
+    if (bar_in.isEmpty() or seg_w == 0) return;
+    const r: i32 = @intCast(bar_in.h / 2);
+    const sx0: u16 = @max(seg_x, bar_in.x);
+    const sx1: u16 = @min(seg_x +| seg_w, bar_in.right());
+    if (sx1 <= sx0) return;
+
+    var dy: u16 = 0;
+    while (dy < bar_in.h) : (dy += 1) {
+        const py = bar_in.y +| dy;
+        var dx_cap: u16 = 0;
+        if (r > 0) {
+            const dist_y: i32 = if (@as(i32, dy) < r) r - @as(i32, dy) - 1 else if (@as(i32, dy) >= @as(i32, bar_in.h) - r) @as(i32, dy) - (@as(i32, bar_in.h) - r) else 0;
+            if (dist_y > 0 and dist_y < r) {
+                const rad2: u32 = @intCast(r * r - dist_y * dist_y);
+                const chord: i32 = @intCast(std.math.sqrt(rad2));
+                dx_cap = @intCast(@max(r - chord, 0));
+            } else if (dist_y >= r) {
+                dx_cap = @intCast(r);
+            }
+        }
+        const row_x0: u16 = @max(sx0, bar_in.x +| dx_cap);
+        const row_x1: u16 = @min(sx1, bar_in.right() -| dx_cap);
+        if (row_x1 <= row_x0) continue;
+        const span = Rect.init(row_x0, py, row_x1 - row_x0, 1);
+        if (dg) |g8| {
+            ui_gfx.fillRectDither(surf, span, g8);
+        } else {
+            surf.fillRect(span, tint);
+        }
+    }
+}
+
+pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const sd = lo.storage_sd_card;
     const sd_has_stats = app.storage.sd_mounted and app.storage.stats_valid and app.storage.sd_total_mib > 0;
@@ -33,40 +66,47 @@ pub fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *co
         "microSD Storage"
     else
         "microSD Ejected";
-    render.txt(ctx, Rect.init(sd.x +| 64, sd.y +| 16, sd.w -| 240, 36), .body, sd_title, .left, th.ink, th.surface);
-    if (sd.w > 320) {
-        const pill_lbl = if (!app.storage.sd_present) "ABSENT" else if (app.storage.sd_mounted) "MOUNTED" else "EJECTED";
-        render.drawPillBtn(ctx, Rect.init(sd.right() -| 168, sd.y +| 18, 148, 32), .caption, pill_lbl, app.storage.sd_mounted, th.surface);
+    const right_reserve: u16 = if (app.storage.sd_mounted and sd.w > 460) 300 else 188;
+    render.txt(ctx, Rect.init(sd.x +| 64, sd.y +| 16, sd.w -| (64 +| right_reserve), 36), .body, sd_title, .left, th.ink, th.surface);
+    if (!lo.storage_eject_pill.isEmpty()) {
+        if (app.storage.sd_mounted) {
+            if (sd.w > 460) {
+                const badge_w: u16 = 112;
+                const badge_r = Rect.init(lo.storage_eject_pill.x -| (badge_w +| 12), lo.storage_eject_pill.y, badge_w, lo.storage_eject_pill.h);
+                render.drawStatusBadge(ctx, badge_r, "Mounted", true);
+            }
+            render.drawPillBtn(ctx, lo.storage_eject_pill, .caption, "Eject", false, th.bg);
+        } else {
+            const pill_lbl = if (!app.storage.sd_present) "Absent" else "Ejected";
+            render.drawStatusBadge(ctx, lo.storage_eject_pill, pill_lbl, false);
+        }
     }
 
     const sb = lo.storage_sd_bar;
     if (sb.w > 24) {
-        ui_gfx.fillRoundedRect(ctx.surf, sb, 10, th.track);
+        const cap_r = sb.h / 2;
+        ui_gfx.fillRoundedRect(ctx.surf, sb, cap_r, th.track);
         if (sd_has_stats) {
-            const iw: u64 = sb.w -| 2;
+            const bar_in = sb.inset(1);
+            const iw: u64 = bar_in.w;
             const segs = [_]struct { mib: u64, dg: ?u8, tint: Color }{
                 .{ .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
                 .{ .mib = app.storage.sd_audio_mib, .dg = render.ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
                 .{ .mib = app.storage.sd_photos_mib, .dg = render.ditherTone(ctx, .mid), .tint = Color.blend4(th.accent, th.track, 7) },
                 .{ .mib = @as(u64, app.storage.sd_apps_mib) + app.storage.sd_other_mib, .dg = render.ditherTone(ctx, .soft), .tint = Color.blend4(th.accent, th.track, 4) },
             };
-            var cur_x: u16 = sb.x +| 1;
+            var cur_x: u16 = bar_in.x;
             var rem: u64 = iw;
             for (segs) |sg| {
                 const sw: u16 = @intCast(@min((sg.mib * iw) / sd_total, rem));
                 if (sw > 0) {
-                    const sr = Rect.init(cur_x, sb.y +| 1, sw, sb.h -| 2);
-                    if (sg.dg != null) {
-                        ui_gfx.fillRectDither(ctx.surf, sr, sg.dg.?);
-                    } else {
-                        ctx.surf.fillRect(sr, sg.tint);
-                    }
+                    fillCapsuleSegment(ctx.surf, bar_in, cur_x, sw, sg.dg, sg.tint);
                     cur_x = cur_x +| sw;
                     rem -= sw;
                 }
             }
         }
-        ui_gfx.strokeRoundedRect(ctx.surf, sb, 10, 1, th.border_strong);
+        ui_gfx.strokeRoundedRect(ctx.surf, sb, cap_r, 1, th.border_strong);
     }
 
     var sdbf: BufFmt = .{};
@@ -84,11 +124,11 @@ pub fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *co
     } else if (!app.storage.sd_mounted) {
         sdbf.str("Card ejected \xC2\xB7 Safe to remove");
     } else {
-        sdbf.str("-- \xC2\xB7 Volume stats not queried");
+        sdbf.str("Mounted \xC2\xB7 Volume stats pending");
     }
     render.txt(ctx, Rect.init(sb.x, sb.bottom() +| 12, sb.w, 28), .body, sdbf.slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
 
-    if (sb.w >= 380 and sd.h >= 240) {
+    if (app.storage.sd_present and sb.w >= 380 and sd.h >= 240) {
         const items = [_]struct { lbl: []const u8, mib: u32, dg: ?u8, tint: Color }{
             .{ .lbl = "BOOKS", .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
             .{ .lbl = "AUDIO", .mib = app.storage.sd_audio_mib, .dg = render.ditherTone(ctx, .strong), .tint = Color.blend4(th.accent, th.track, 11) },
@@ -97,7 +137,7 @@ pub fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *co
         };
         const leg_area = Rect.init(sb.x, sd.y +| 170, sb.w, 68);
         for (items, 0..) |item, idx| {
-            const cell = leg_area.gridCell(4, 1, @intCast(idx), 0, 8, 0);
+            const cell = leg_area.gridCell(4, 1, @intCast(idx), 0, 12, 0);
             const sw_r = Rect.init(cell.x, cell.y +| 4, 18, 18);
             if (item.dg != null) ui_gfx.fillRectDither(ctx.surf, sw_r, item.dg.?) else ctx.surf.fillRect(sw_r, item.tint);
             ui_gfx.strokeRoundedRect(ctx.surf, sw_r, 3, 1, th.border_strong);
@@ -116,31 +156,35 @@ pub fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *co
     if (!lo.storage_nor_card.isEmpty()) {
         const nc = lo.storage_nor_card;
         ui_gfx.drawCardElevated(ctx.surf, nc, th.radius_card, th.surface, th.border, th.card_elevation);
-        render.txt(ctx, Rect.init(nc.x +| 20, nc.y +| 18, nc.w -| 210, 34), .body, "Octal NOR Flash", .left, th.ink, th.surface);
-        var nbf: BufFmt = .{};
-        var fbf: BufFmt = .{};
-        var nor_pct: u16 = 0;
+        ui_gfx.drawIcon(ctx.surf, .chip, nc.x +| 20, nc.y +| 18, 32, th.ink, th.surface);
+        render.txt(ctx, Rect.init(nc.x +| 64, nc.y +| 18, nc.w -| 254, 34), .body, "Octal NOR Flash", .left, th.ink, th.surface);
         if (app.storage.nor_total_mib != null and app.storage.nor_used_mib != null) {
             const nor_total = app.storage.nor_total_mib.?;
             const nor_used = @min(app.storage.nor_used_mib.?, nor_total);
-            nor_pct = if (nor_total > 0) @intCast((@as(u64, nor_used) * 1000) / nor_total) else 0;
+            const nor_pct: u16 = if (nor_total > 0) @intCast((@as(u64, nor_used) * 1000) / nor_total) else 0;
+            var nbf: BufFmt = .{};
             nbf.u32Dec(nor_used);
             nbf.str(" / ");
             nbf.u32Dec(nor_total);
             nbf.str(" MiB");
+            var fbf: BufFmt = .{};
             fbf.u32Dec(app.storage.norFreeMib() orelse 0);
             fbf.str(" MiB Available for Firmware & Assets");
+            render.txt(ctx, Rect.init(nc.right() -| 190, nc.y +| 18, 170, 34), .body, nbf.slice(), .right, th.muted, th.surface);
+            render.drawTelemetryBar(ctx, Rect.init(nc.x +| 20, nc.y +| 70, nc.w -| 40, 26), nor_pct, false, null);
+            render.txt(ctx, Rect.init(nc.x +| 20, nc.y +| 112, nc.w -| 40, 26), .caption, fbf.slice(), .left, th.muted, th.surface);
         } else {
-            nbf.str("--");
-            fbf.str("Flash usage not queried");
+            var cbf: BufFmt = .{};
+            cbf.u32Dec(app.about.nor_mib);
+            cbf.str(" MiB");
+            render.txt(ctx, Rect.init(nc.right() -| 190, nc.y +| 18, 170, 34), .body, cbf.slice(), .right, th.muted, th.surface);
+            render.txt(ctx, Rect.init(nc.x +| 64, nc.y +| 68, nc.w -| 84, 30), .body, "System firmware, fonts & UI assets", .left, th.muted, th.surface);
+            render.txt(ctx, Rect.init(nc.x +| 64, nc.y +| 104, nc.w -| 84, 24), .caption, "Managed by dual-bank bootloader", .left, th.muted, th.surface);
         }
-        render.txt(ctx, Rect.init(nc.right() -| 190, nc.y +| 18, 170, 34), .body, nbf.slice(), .right, th.muted, th.surface);
-        render.drawTelemetryBar(ctx, Rect.init(nc.x +| 20, nc.y +| 70, nc.w -| 40, 26), nor_pct, false, null);
-        render.txt(ctx, Rect.init(nc.x +| 20, nc.y +| 112, nc.w -| 40, 26), .caption, fbf.slice(), .left, th.muted, th.surface);
     }
 }
 
-pub fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+pub noinline fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const bn = lo.thermal_banner;
     ui_gfx.drawCardElevated(ctx.surf, bn, th.radius_card, th.surface, th.border_strong, th.card_elevation);
@@ -175,7 +219,7 @@ pub fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *co
     }
 }
 
-pub fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+pub noinline fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const lbl = switch (app.ota.state) {
         .idle => "Ready to Check for Updates",
@@ -221,7 +265,7 @@ pub fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
     }
 }
 
-pub fn drawAbout(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+pub noinline fn drawAbout(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const pc = lo.about_plate_card;
     ui_gfx.drawCardElevated(ctx.surf, pc, th.radius_card, th.surface, th.border_strong, th.card_elevation);
@@ -259,7 +303,7 @@ pub fn drawAbout(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *cons
     }
 }
 
-pub fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
+pub noinline fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     render.txt(ctx, lo.reset_desc, .body, "Erase user settings, Wi-Fi credentials, and pairing keys", .left, th.muted, th.bg);
 
@@ -268,24 +312,38 @@ pub fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
     render.txt(ctx, Rect.init(kc.x +| 20, kc.y, kc.w -| 140, kc.h), .body, "Keep microSD Media", .left, th.ink, th.surface);
     if (!lo.reset_keep_sd_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.reset_keep_sd_toggle.x, lo.reset_keep_sd_toggle.y, app.reset.keep_sd_media, th.accent, th.surface);
 
-    if ((app.reset.stage == .warning_prompt or app.reset.stage == .final_confirmation or app.reset.stage == .unavailable) and !lo.reset_modal.isEmpty()) {
+    const modal_open = app.reset.stage == .warning_prompt or app.reset.stage == .final_confirmation or app.reset.stage == .unavailable;
+    if (!modal_open and !lo.reset_action_btn.isEmpty()) {
+        render.drawPillBtn(ctx, lo.reset_action_btn, .body, "BEGIN FACTORY RESET", true, th.bg);
+    }
+
+    if (modal_open and !lo.reset_modal.isEmpty()) {
         const mr = lo.reset_modal;
         ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.danger, 3);
         ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 3, th.danger);
-        ui_gfx.drawIcon(ctx.surf, .reset, mr.x +| (mr.w / 2) -| 18, mr.y +| 24, 36, th.danger, th.surface);
+        ui_gfx.drawIcon(ctx.surf, .reset, mr.x +| (mr.w / 2) -| 18, mr.y +| 20, 36, th.danger, th.surface);
         const prompt = switch (app.reset.stage) {
             .warning_prompt => "PROCEED TO FACTORY RESET?",
             .final_confirmation => "FINAL CONFIRM: ERASE NOW?",
             .unavailable => "RESET UNAVAILABLE",
             else => "",
         };
-        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 80, mr.w -| 40, 44), if (lo.compact) .body else .heading, prompt, .center, th.ink, th.surface);
+        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 68, mr.w -| 40, 40), if (lo.compact) .body else .heading, prompt, .center, th.ink, th.surface);
         const sub = if (app.reset.stage == .unavailable)
             (app.reset.last_error orelse "Hardware reset hook unavailable")
         else if (app.reset.keep_sd_media)
             "microSD books and audio will be preserved"
         else
             "All internal settings and SD media will be wiped";
-        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 140, mr.w -| 40, 34), .body, sub, .center, th.muted, th.surface);
+        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 116, mr.w -| 40, 34), .body, sub, .center, th.muted, th.surface);
+        if (!lo.reset_modal_cancel.isEmpty() and !lo.reset_modal_confirm.isEmpty()) {
+            render.drawPillBtn(ctx, lo.reset_modal_cancel, .caption, "CANCEL", false, th.bg);
+            const confirm_lbl = switch (app.reset.stage) {
+                .warning_prompt => "CONTINUE",
+                .final_confirmation => "ERASE NOW",
+                else => "DISMISS",
+            };
+            render.drawPillBtn(ctx, lo.reset_modal_confirm, .caption, confirm_lbl, true, th.surface);
+        }
     }
 }

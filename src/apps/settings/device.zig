@@ -7,6 +7,7 @@
 //! All live hardware telemetry fields default to `null` / absent until polled.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 
 pub const RefreshPreference = enum(u8) {
     quality_gc16,
@@ -283,14 +284,10 @@ pub const ThermalTelemetry = struct {
     }
 
     pub fn formatTempC(temp_dc: i16, out: []u8) []const u8 {
-        const neg = temp_dc < 0;
-        const abs_dc: u16 = @abs(temp_dc);
-        const whole = abs_dc / 10;
-        const frac = abs_dc % 10;
-        if (neg) {
-            return std.fmt.bufPrint(out, "-{d}.{d} C", .{ whole, frac }) catch out[0..0];
-        }
-        return std.fmt.bufPrint(out, "{d}.{d} C", .{ whole, frac }) catch out[0..0];
+        var w = ui_gfx.fmt.SliceWriter.init(out);
+        w.writeSignedDeci(temp_dc, false);
+        w.writeSlice(" C");
+        return if (w.overflowed) out[0..0] else w.written();
     }
 
     pub fn formatOptTempC(temp_dc: ?i16, out: []u8) []const u8 {

@@ -217,7 +217,7 @@ test "ui_gfx baked Liberation 2 AA fonts decode, measure, wrap, and align cleanl
     try std.testing.expectEqual(@as(usize, 5), utf8SafeLen("hi\xE2\x82\xAC"));
 }
 
-test "ui_gfx zero-copy fw_os.Canvas adapter, subSurface, and all 31 icons" {
+test "ui_gfx zero-copy fw_os.Canvas adapter, subSurface, and all 37 icons" {
     const FakeFwCanvas = struct {
         const FakeFormat = enum(u8) { gray4_packed = 0, gray8 = 1 };
         const FakeRect = struct { x: u16, y: u16, w: u16, h: u16 };

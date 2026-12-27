@@ -10,31 +10,36 @@ const std = @import("std");
 pub const SliceWriter = struct {
     buf: []u8,
     len: usize = 0,
+    overflowed: bool = false,
 
     pub inline fn init(buf: []u8) SliceWriter {
-        return .{ .buf = buf, .len = 0 };
+        return .{ .buf = buf, .len = 0, .overflowed = false };
     }
 
     pub inline fn remaining(self: *const SliceWriter) usize {
         return self.buf.len - self.len;
     }
 
-    pub inline fn writeByte(self: *SliceWriter, b: u8) void {
+    pub noinline fn writeByte(self: *SliceWriter, b: u8) void {
         if (self.len < self.buf.len) {
             self.buf[self.len] = b;
             self.len += 1;
+        } else {
+            self.overflowed = true;
         }
     }
 
-    pub fn writeSlice(self: *SliceWriter, s: []const u8) void {
-        const n = @min(s.len, self.remaining());
+    pub noinline fn writeSlice(self: *SliceWriter, s: []const u8) void {
+        const rem = self.remaining();
+        if (s.len > rem) self.overflowed = true;
+        const n = @min(s.len, rem);
         if (n > 0) {
             @memcpy(self.buf[self.len..][0..n], s[0..n]);
             self.len += n;
         }
     }
 
-    pub fn writeUint(self: *SliceWriter, val: u64) void {
+    pub noinline fn writeUint(self: *SliceWriter, val: u64) void {
         var tmp: [20]u8 = undefined;
         var v = val;
         var i: usize = tmp.len;
@@ -49,21 +54,110 @@ pub const SliceWriter = struct {
         self.writeSlice(tmp[i..]);
     }
 
-    pub fn writeInt(self: *SliceWriter, val: i64) void {
+    pub noinline fn writeUintPad(self: *SliceWriter, val: u64, min_width: usize, pad_ch: u8) void {
+        var tmp: [20]u8 = undefined;
+        var v = val;
+        var i: usize = tmp.len;
+        if (v == 0) {
+            i -= 1;
+            tmp[i] = '0';
+        } else {
+            while (v > 0) : (v /= 10) {
+                i -= 1;
+                tmp[i] = @intCast('0' + (v % 10));
+            }
+        }
+        const digits = tmp.len - i;
+        if (digits < min_width) {
+            var p: usize = 0;
+            while (p < min_width - digits) : (p += 1) {
+                self.writeByte(pad_ch);
+            }
+        }
+        self.writeSlice(tmp[i..]);
+    }
+
+    pub noinline fn writeInt(self: *SliceWriter, val: i64) void {
         if (val < 0) self.writeByte('-');
         self.writeUint(@abs(val));
     }
 
-    pub fn writeDeciUnsigned(self: *SliceWriter, abs_tenths: u64) void {
+    pub noinline fn writeDeciUnsigned(self: *SliceWriter, abs_tenths: u64) void {
         self.writeUint(abs_tenths / 10);
         self.writeByte('.');
         self.writeByte(@intCast('0' + (abs_tenths % 10)));
     }
 
+    pub noinline fn writeSignedDeci(self: *SliceWriter, tenths: i64, plus_sign: bool) void {
+        if (tenths < 0) {
+            self.writeByte('-');
+        } else if (plus_sign and tenths > 0) {
+            self.writeByte('+');
+        }
+        self.writeDeciUnsigned(@abs(tenths));
+    }
+
+    pub noinline fn writeMmSs(self: *SliceWriter, total_s: u64) void {
+        self.writeUint(total_s / 60);
+        self.writeByte(':');
+        self.writeUintPad(total_s % 60, 2, '0');
+    }
+
+    pub noinline fn writeDotSep(self: *SliceWriter) void {
+        self.writeSlice(" \xC2\xB7 ");
+    }
+
+    pub noinline fn writeHexByteLower(self: *SliceWriter, b: u8) void {
+        const hex = "0123456789abcdef";
+        self.writeByte(hex[b >> 4]);
+        self.writeByte(hex[b & 0x0F]);
+    }
+
+    pub noinline fn writeJsonEscaped(self: *SliceWriter, s: []const u8) void {
+        for (s) |ch| {
+            switch (ch) {
+                '"' => self.writeSlice("\\\""),
+                '\\' => self.writeSlice("\\\\"),
+                '\n' => self.writeSlice("\\n"),
+                '\r' => self.writeSlice("\\r"),
+                '\t' => self.writeSlice("\\t"),
+                0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F => {
+                    self.writeSlice("\\u00");
+                    self.writeHexByteLower(ch);
+                },
+                else => self.writeByte(ch),
+            }
+        }
+    }
+
     pub inline fn written(self: *const SliceWriter) []u8 {
         return self.buf[0..self.len];
     }
+
+    pub fn writtenStrict(self: *const SliceWriter) error{BufferTooSmall}![]u8 {
+        if (self.overflowed) return error.BufferTooSmall;
+        return self.buf[0..self.len];
+    }
 };
+
+/// Parses an unsigned base-10 or base-16 integer with overflow checking (zero `std.fmt` monomorphization).
+pub noinline fn parseUint(s: []const u8, base: u8) ?u64 {
+    if (s.len == 0 or (base != 10 and base != 16)) return null;
+    var acc: u64 = 0;
+    for (s) |ch| {
+        const d: u8 = if (ch >= '0' and ch <= '9')
+            ch - '0'
+        else if (base == 16 and ch >= 'a' and ch <= 'f')
+            ch - 'a' + 10
+        else if (base == 16 and ch >= 'A' and ch <= 'F')
+            ch - 'A' + 10
+        else
+            return null;
+        acc = std.math.mul(u64, acc, base) catch return null;
+        acc = std.math.add(u64, acc, d) catch return null;
+    }
+    return acc;
+}
 
 /// Formats an unsigned integer in base 10 into `buf`.
 pub fn fmtUint(buf: []u8, val: u64) []u8 {
@@ -289,4 +383,30 @@ test "joinPath and truncateEllipsis handle slashes, limits, and UTF-8" {
     try std.testing.expectEqualStrings("", truncateEllipsis(&buf, "hello", 0));
     // UTF-8 safe truncation does not split 3-byte euro sign (0xE2 0x82 0xAC).
     try std.testing.expectEqualStrings("ab...", truncateEllipsis(&buf, "ab\xE2\x82\xACdef", 7));
+}
+
+test "SliceWriter padding, mm:ss, json escaping, parseUint, and strict overflow detection" {
+    var buf: [64]u8 = undefined;
+    var w = SliceWriter.init(&buf);
+    w.writeUintPad(7, 4, '0');
+    w.writeDotSep();
+    w.writeMmSs(125);
+    w.writeByte(' ');
+    w.writeSignedDeci(35, true);
+    try std.testing.expectEqualStrings("0007 \xC2\xB7 2:05 +3.5", try w.writtenStrict());
+
+    var jbuf: [32]u8 = undefined;
+    var jw = SliceWriter.init(&jbuf);
+    jw.writeJsonEscaped("a\"b\x07\n");
+    try std.testing.expectEqualStrings("a\\\"b\\u0007\\n", try jw.writtenStrict());
+
+    var tiny: [3]u8 = undefined;
+    var tw = SliceWriter.init(&tiny);
+    tw.writeSlice("abcd");
+    try std.testing.expectError(error.BufferTooSmall, tw.writtenStrict());
+
+    try std.testing.expectEqual(@as(?u64, 42), parseUint("42", 10));
+    try std.testing.expectEqual(@as(?u64, 0xCAFE), parseUint("CaFe", 16));
+    try std.testing.expectEqual(@as(?u64, null), parseUint("", 10));
+    try std.testing.expectEqual(@as(?u64, null), parseUint("12z", 10));
 }

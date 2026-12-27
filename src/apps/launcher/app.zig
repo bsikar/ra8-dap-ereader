@@ -6,6 +6,7 @@
 //! recent activity feed, and pull-down quick-toggles shade.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const registry = @import("registry.zig");
 const recent = @import("recent.zig");
 const quick_shade = @import("quick_shade.zig");
@@ -146,8 +147,8 @@ pub const LauncherApp = struct {
 
     /// Synchronizes live CPU1 `AudioStatus` into the Launcher mini-bar and route indicator.
     pub fn syncAudioStatus(self: *LauncherApp, status: AudioSyncUpdate) void {
-        const title_n = @min(status.title.len, max_audio_text_len);
-        const artist_n = @min(status.artist.len, max_audio_text_len);
+        const title_n = ui_gfx.utf8SafeLen(status.title[0..@min(status.title.len, max_audio_text_len)]);
+        const artist_n = ui_gfx.utf8SafeLen(status.artist[0..@min(status.artist.len, max_audio_text_len)]);
         const changed = (self.live_audio.playing != status.playing) or
             (self.live_audio.route != status.route) or
             (self.live_audio.desktop_amp_active != status.desktop_amp_active) or

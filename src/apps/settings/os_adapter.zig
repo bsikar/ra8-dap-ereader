@@ -105,8 +105,8 @@ pub fn Adapter(comptime Os: type) type {
                             }
                             return false;
                         },
-                        .play_pause => {
-                            if (self.inner.section == .root_menu) {
+                        .play_pause, .shutter => {
+                            if (self.inner.section == .root_menu and self.inner.menu_index < menu_sections.len) {
                                 self.inner.handleAction(.{ .open_section = menu_sections[self.inner.menu_index] });
                                 return true;
                             }
@@ -146,6 +146,12 @@ pub fn Adapter(comptime Os: type) type {
                         .{ .kind = kind, .x = t.x, .y = t.y },
                     );
                     if (hit == .none) return false;
+                    if (hit == .header_home) {
+                        self.inner.reset.cancel();
+                        self.inner.apps.dismissModal();
+                        ctx.goHome() catch {};
+                        return true;
+                    }
                     if (hit == .display_warm_slider or hit == .display_cool_slider) {
                         ctx.setFrontlight(self.inner.display.frontlight_warm_pct, self.inner.display.frontlight_cool_pct);
                     }

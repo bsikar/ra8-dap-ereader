@@ -24,7 +24,6 @@ pub const Tab = enum(u8) {
     tasks = 0,
     power_rails = 1,
     memory = 2,
-
     pub fn label(self: Tab) []const u8 {
         return switch (self) {
             .tasks => "Tasks",
@@ -34,17 +33,13 @@ pub const Tab = enum(u8) {
     }
 };
 
-pub const EntrySource = enum(u8) {
-    settings_system_monitor = 0,
-    quick_shade_tasks = 1,
-};
+pub const EntrySource = enum(u8) { settings_system_monitor = 0, quick_shade_tasks = 1 };
 
 pub const AppState = enum(u8) {
     active = 0,
     paused = 1,
     suspended = 2,
     stopped = 3,
-
     pub fn label(self: AppState) []const u8 {
         return switch (self) {
             .active => "ACTIVE",
@@ -58,7 +53,6 @@ pub const AppState = enum(u8) {
 pub const TaskKind = enum(u8) {
     built_in = 0,
     fwapp = 1,
-
     pub fn label(self: TaskKind) []const u8 {
         return switch (self) {
             .built_in => "SYS",
@@ -73,7 +67,6 @@ pub const AudioDaemonState = enum(u8) {
     playing = 2,
     paused = 3,
     fault = 4,
-
     pub fn label(self: AudioDaemonState) []const u8 {
         return switch (self) {
             .offline => "OFFLINE",
@@ -90,7 +83,6 @@ pub const PowerProfile = enum(u8) {
     performance = 0,
     balanced = 1,
     ultra_battery = 2,
-
     pub fn shortLabel(self: PowerProfile) []const u8 {
         return switch (self) {
             .performance => "Perf",
@@ -98,7 +90,6 @@ pub const PowerProfile = enum(u8) {
             .ultra_battery => "Ultra",
         };
     }
-
     pub fn fullLabel(self: PowerProfile) []const u8 {
         return switch (self) {
             .performance => "Performance (10m sleep)",
@@ -163,22 +154,8 @@ pub const TaskEntry = struct {
     last_active_uptime_s: ?u32 = null,
     can_stop: bool = true,
 
-    pub fn init(
-        app_id: []const u8,
-        app_title: []const u8,
-        kind: TaskKind,
-        state: AppState,
-        static_ram_kib: u16,
-        last_active_uptime_s: ?u32,
-        can_stop: bool,
-    ) TaskEntry {
-        var entry: TaskEntry = .{
-            .kind = kind,
-            .state = state,
-            .static_ram_kib = static_ram_kib,
-            .last_active_uptime_s = last_active_uptime_s,
-            .can_stop = can_stop,
-        };
+    pub fn init(app_id: []const u8, app_title: []const u8, kind: TaskKind, state: AppState, static_ram_kib: u16, last_active_uptime_s: ?u32, can_stop: bool) TaskEntry {
+        var entry: TaskEntry = .{ .kind = kind, .state = state, .static_ram_kib = static_ram_kib, .last_active_uptime_s = last_active_uptime_s, .can_stop = can_stop };
         entry.id_len = copyTrunc(&entry.id_buf, app_id);
         entry.title_len = copyTrunc(&entry.title_buf, app_title);
         return entry;
@@ -190,6 +167,23 @@ pub const TaskEntry = struct {
 
     pub fn title(self: *const TaskEntry) []const u8 {
         return self.title_buf[0..self.title_len];
+    }
+
+    pub fn displayTitle(self: *const TaskEntry) []const u8 {
+        const aid = self.id();
+        if (std.mem.eql(u8, aid, "launcher")) return "Home Launcher";
+        if (std.mem.eql(u8, aid, "reader")) return "E-Reader";
+        if (std.mem.eql(u8, aid, "dap")) return "Music";
+        if (std.mem.eql(u8, aid, "camera")) return "Camera";
+        if (std.mem.eql(u8, aid, "files")) return "Files";
+        if (std.mem.eql(u8, aid, "settings")) return "Settings";
+        return self.title();
+    }
+
+    pub fn isProtectedSystem(self: *const TaskEntry) bool {
+        if (!self.can_stop) return true;
+        const aid = self.id();
+        return std.mem.eql(u8, aid, "launcher") or std.mem.eql(u8, aid, "settings");
     }
 };
 
@@ -301,24 +295,19 @@ pub const TaskManagerApp = struct {
     pub fn init() TaskManagerApp {
         return .{};
     }
-
     pub fn openFrom(self: *TaskManagerApp, source: EntrySource, initial_tab: Tab) void {
         self.entry_source = source;
         self.active_tab = initial_tab;
         self.back_requested = false;
     }
-
     pub fn attachHook(self: *TaskManagerApp, hook: TaskControlHook) void {
         self.hook = hook;
     }
-
     pub fn clearTasks(self: *TaskManagerApp) void {
         self.task_count = 0;
         self.selected_task = 0;
         self.scroll_offset = 0;
     }
-
-    /// Register or update a task by `entry.id()`. Returns `false` if table is full.
     pub fn registerTask(self: *TaskManagerApp, entry: TaskEntry) bool {
         if (entry.id_len == 0) return false;
         for (self.tasks[0..self.task_count]) |*existing| {
@@ -332,26 +321,21 @@ pub const TaskManagerApp = struct {
         self.task_count += 1;
         return true;
     }
-
     pub fn updateCpuTelemetry(self: *TaskManagerApp, active_pct: ?u8, wfi_pct: ?u8, audio_state: AudioDaemonState) void {
         self.cpu0_active_pct = if (active_pct) |v| @min(v, 100) else null;
         self.cpu0_wfi_pct = if (wfi_pct) |v| @min(v, 100) else if (self.cpu0_active_pct) |a| (100 - a) else null;
         self.audio_daemon_state = audio_state;
     }
-
     pub fn updatePowerTelemetry(self: *TaskManagerApp, pwr: PowerTelemetry) void {
         self.power = pwr;
         if (self.power.soc_pct) |s| self.power.soc_pct = @min(s, 100);
     }
-
     pub fn updateMemoryTelemetry(self: *TaskManagerApp, mem: MemoryTelemetry) void {
         self.memory = mem;
     }
-
     pub fn selectTab(self: *TaskManagerApp, tab: Tab) void {
         self.active_tab = tab;
     }
-
     pub fn runningTaskCount(self: *const TaskManagerApp) usize {
         var n: usize = 0;
         for (self.tasks[0..self.task_count]) |t| {
@@ -359,17 +343,15 @@ pub const TaskManagerApp = struct {
         }
         return n;
     }
-
     pub fn statusMessage(self: *const TaskManagerApp) []const u8 {
         return self.status_buf[0..self.status_len];
     }
-
     fn setStatus(self: *TaskManagerApp, msg: []const u8) void {
         self.status_len = copyTrunc(&self.status_buf, msg);
     }
 
     pub fn switchTask(self: *TaskManagerApp, idx: usize) bool {
-        if (idx >= self.task_count) return false;
+        if (idx >= self.task_count or self.tasks[idx].state == .active) return false;
         const target_id = self.tasks[idx].id();
         const ok = if (self.hook) |h| (if (h.switch_app) |f| f(h.ctx, target_id) else true) else true;
         if (!ok) {
@@ -377,11 +359,7 @@ pub const TaskManagerApp = struct {
             return false;
         }
         for (self.tasks[0..self.task_count], 0..) |*t, i| {
-            if (i == idx) {
-                t.state = .active;
-            } else if (t.state == .active) {
-                t.state = .paused;
-            }
+            if (i == idx) t.state = .active else if (t.state == .active) t.state = .paused;
         }
         self.selected_task = idx;
         self.setStatus("Switched task");
@@ -390,13 +368,14 @@ pub const TaskManagerApp = struct {
 
     pub fn suspendTask(self: *TaskManagerApp, idx: usize) bool {
         if (idx >= self.task_count) return false;
-        const target_id = self.tasks[idx].id();
-        const ok = if (self.hook) |h| (if (h.suspend_app) |f| f(h.ctx, target_id) else true) else true;
+        const t = &self.tasks[idx];
+        if (t.state == .suspended or t.state == .stopped or (t.state == .active and t.isProtectedSystem())) return false;
+        const ok = if (self.hook) |h| (if (h.suspend_app) |f| f(h.ctx, t.id()) else true) else true;
         if (!ok) {
             self.setStatus("Suspend rejected");
             return false;
         }
-        self.tasks[idx].state = .suspended;
+        t.state = .suspended;
         self.selected_task = idx;
         self.setStatus("Task suspended");
         return true;
@@ -404,7 +383,7 @@ pub const TaskManagerApp = struct {
 
     pub fn stopTask(self: *TaskManagerApp, idx: usize) bool {
         if (idx >= self.task_count) return false;
-        if (!self.tasks[idx].can_stop) {
+        if (self.tasks[idx].isProtectedSystem()) {
             self.setStatus("Protected system task");
             return false;
         }
@@ -485,20 +464,21 @@ pub const Layout = struct {
         if (w == 0 or h == 0) return lo;
         const root = Rect.init(0, 0, w, h);
         const compact = (w < 640 or h < 1000);
-        const pad: u16 = if (w >= 640) 24 else 14;
+        const pad: u16 = if (w >= 640) 28 else 14;
         const card_w: u16 = w -| (pad * 2);
 
         lo.viewport = root;
         lo.pad = pad;
         lo.compact = compact;
 
-        // Global header (`y=0..68`)
+        // Global header (`y=0..68`, standardized back pill `x=pad, y=14, h=40`)
         const hdr_split = root.splitTop(68);
         lo.header = hdr_split.top;
-        if (w >= 168 and h >= 68) {
-            lo.header_back = Rect.init(16, 12, 132, 44).clamp(w, h);
+        if (w >= 180 and h >= 68) {
+            lo.header_back = Rect.init(pad, 14, 136, 40).clamp(w, h);
         }
-        lo.header_title = Rect.init(164, 12, (w -| pad) -| 164, 44).clamp(w, h);
+        const title_x: u16 = lo.header_back.right() +| 16;
+        lo.header_title = Rect.init(title_x, 12, (w -| pad) -| title_x, 44).clamp(w, h);
 
         // 3-tab segmented bar (`Tasks | Power & Rails | Memory`)
         const tab_y: u16 = lo.header.bottom() +| 12;
@@ -530,36 +510,21 @@ pub const Layout = struct {
         const gap: u16 = if (compact) 10 else 16;
         const hero_h: u16 = if (compact) 136 else 196;
         lo.power_hero_card = Rect.init(body.x, body.y, body.w, @min(hero_h, body.h)).clamp(w, h);
-
         const prof_y: u16 = lo.power_hero_card.bottom() +| gap;
         const prof_h: u16 = if (compact) 104 else 146;
         if (prof_y +| 40 <= h) {
             lo.profile_card = Rect.init(body.x, prof_y, body.w, @min(prof_h, h -| prof_y)).clamp(w, h);
-            const pill_row = Rect.init(
-                lo.profile_card.x +| 16,
-                lo.profile_card.y +| (if (compact) @as(u16, 44) else 54),
-                lo.profile_card.w -| 32,
-                if (compact) 44 else 52,
-            ).clamp(w, h);
-            for (&lo.profile_pills, 0..) |*pr, idx| {
-                pr.* = pill_row.gridCell(3, 1, @intCast(idx), 0, 12, 0);
-            }
+            const pill_row = Rect.init(lo.profile_card.x +| 16, lo.profile_card.y +| (if (compact) @as(u16, 44) else 54), lo.profile_card.w -| 32, if (compact) 44 else 52).clamp(w, h);
+            for (&lo.profile_pills, 0..) |*pr, idx| pr.* = pill_row.gridCell(3, 1, @intCast(idx), 0, 12, 0);
         }
-
         const lim_y: u16 = lo.profile_card.bottom() +| gap;
         const lim_h: u16 = if (compact) 68 else 82;
         if (lim_y +| 48 <= h) {
             lo.charge_limit_card = Rect.init(body.x, lim_y, body.w, @min(lim_h, h -| lim_y)).clamp(w, h);
             if (lo.charge_limit_card.w >= 160 and lo.charge_limit_card.h >= 48) {
-                lo.charge_limit_toggle = Rect.init(
-                    lo.charge_limit_card.right() -| 114,
-                    lo.charge_limit_card.y +| (lo.charge_limit_card.h -| 44) / 2,
-                    96,
-                    44,
-                ).clamp(w, h);
+                lo.charge_limit_toggle = Rect.init(lo.charge_limit_card.right() -| 114, lo.charge_limit_card.y +| (lo.charge_limit_card.h -| 44) / 2, 96, 44).clamp(w, h);
             }
         }
-
         const btn_h: u16 = if (compact) 52 else 64;
         const rails_y: u16 = lo.charge_limit_card.bottom() +| gap;
         const btn_y: u16 = if (h > pad +| btn_h) h -| (pad +| btn_h) else rails_y;
@@ -568,15 +533,8 @@ pub const Layout = struct {
         if (rails_h >= 96) {
             lo.rails_card = Rect.init(body.x, rails_y, body.w, rails_h).clamp(w, h);
             const grid_top: u16 = lo.rails_card.y +| (if (compact) @as(u16, 36) else 52);
-            const grid_r = Rect.init(
-                lo.rails_card.x +| 16,
-                grid_top,
-                lo.rails_card.w -| 32,
-                lo.rails_card.bottom() -| (grid_top +| 14),
-            ).clamp(w, h);
-            for (&lo.rail_chips, 0..) |*chip, idx| {
-                chip.* = grid_r.gridCell(3, 3, @intCast(idx % 3), @intCast(idx / 3), 10, 10);
-            }
+            const grid_r = Rect.init(lo.rails_card.x +| 16, grid_top, lo.rails_card.w -| 32, lo.rails_card.bottom() -| (grid_top +| 14)).clamp(w, h);
+            for (&lo.rail_chips, 0..) |*chip, idx| chip.* = grid_r.gridCell(3, 3, @intCast(idx % 3), @intCast(idx / 3), 10, 10);
         }
         const sleep_y: u16 = lo.rails_card.bottom() +| gap;
         if (sleep_y +| btn_h <= h and !lo.rails_card.isEmpty()) {
@@ -701,12 +659,7 @@ fn drawHeader(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) voi
     ctx.surf.fillRect(lo.header, th.surface);
     ui_gfx.drawRule(ctx.surf, 0, lo.header.bottom() -| 1, lo.header.w, th.border_strong, false);
     if (!lo.header_back.isEmpty()) {
-        const br = lo.header_back;
-        const rad = @min(th.radius_pill, br.h / 2);
-        ui_gfx.fillRoundedRect(ctx.surf, br, rad, th.bg);
-        ui_gfx.strokeRoundedRect(ctx.surf, br, rad, 2, th.border_strong);
-        ui_gfx.drawIcon(ctx.surf, .back, br.x +| 10, br.y +| 10, 24, th.ink, th.bg);
-        txt(ctx, Rect.init(br.x +| 36, br.y, br.w -| 42, br.h), .body, "BACK", .center, th.ink, th.bg);
+        ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "BACK");
     }
     const role: ui_gfx.FontRole = if (lo.compact) .body else .heading;
     txt(ctx, lo.header_title, role, TaskManagerApp.app_title, .left, th.ink, th.surface);
@@ -725,32 +678,52 @@ fn drawTabs(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) void 
     }
 }
 
+const BtnStyle = enum(u8) { primary, secondary, disabled };
+
+fn drawRowActionBtn(ctx: RenderCtx, r: Rect, label: []const u8, style: BtnStyle, bg_surface: Color) void {
+    if (r.w < 8 or r.h < 8) return;
+    const th = ctx.theme;
+    const rad = @min(th.radius_pill, r.h / 2);
+    const fill_c = switch (style) {
+        .primary => th.accent,
+        .secondary => bg_surface,
+        .disabled => th.surface,
+    };
+    const fg_c = switch (style) {
+        .primary => th.accent_fg,
+        .secondary => th.ink,
+        .disabled => th.muted,
+    };
+    ui_gfx.fillRoundedRect(ctx.surf, r, rad, fill_c);
+    if (style != .primary) ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 1, th.border);
+    txt(ctx, r.insetXY(6, 0), .caption, label, .center, fg_c, fill_c);
+}
+
 fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const sc = lo.cpu_summary_card;
     ui_gfx.drawCardElevated(ctx.surf, sc, th.radius_card, th.surface, th.border_strong, th.card_elevation);
 
-    var act_b: [8]u8 = undefined;
-    var wfi_b: [8]u8 = undefined;
-    var cpu_b: [48]u8 = undefined;
-    const act_s = if (app.cpu0_active_pct) |a| fmtBuf(&act_b, "{d}%", .{a}) else "--";
-    const wfi_s = if (app.cpu0_wfi_pct) |wf| fmtBuf(&wfi_b, "{d}%", .{wf}) else "--";
-    const cpu_s = fmtBuf(&cpu_b, "CPU0 Active: {s} \xC2\xB7 WFI: {s}", .{ act_s, wfi_s });
-
     const inner = sc.insetXY(18, 12);
-    txt(ctx, Rect.init(inner.x, inner.y, inner.w -| 180, 30), if (lo.compact) .caption else .body, cpu_s, .left, th.ink, th.surface);
-
     var cnt_b: [24]u8 = undefined;
     const cnt_s = fmtBuf(&cnt_b, "{d}/{d} Active", .{ app.runningTaskCount(), app.task_count });
     txt(ctx, Rect.init(inner.right() -| 176, inner.y, 176, 30), .caption, cnt_s, .right, th.muted, th.surface);
 
-    const cpu_pm: u16 = if (app.cpu0_active_pct) |a| @as(u16, @min(a, 100)) * 10 else 0;
-    const bar_y: u16 = inner.y +| (if (lo.compact) @as(u16, 32) else 42);
-    ui_gfx.drawProgressBar(ctx.surf, Rect.init(inner.x, bar_y, inner.w, if (lo.compact) 14 else 18), cpu_pm, th.accent, th.track, th.border_strong, false);
-
     var c1_b: [36]u8 = undefined;
     const c1_s = fmtBuf(&c1_b, "CPU1 AudioDaemon: {s}", .{app.audio_daemon_state.label()});
-    txt(ctx, Rect.init(inner.x, bar_y +| (if (lo.compact) @as(u16, 20) else 30), inner.w, 26), .caption, c1_s, .left, th.muted, th.surface);
+
+    if (app.cpu0_active_pct) |act| {
+        var cpu_b: [48]u8 = undefined;
+        const wfi = app.cpu0_wfi_pct orelse (100 -| act);
+        const cpu_s = fmtBuf(&cpu_b, "CPU0 Active: {d}% \xC2\xB7 WFI: {d}%", .{ act, wfi });
+        txt(ctx, Rect.init(inner.x, inner.y, inner.w -| 180, 30), if (lo.compact) .caption else .body, cpu_s, .left, th.ink, th.surface);
+        const bar_y: u16 = inner.y +| (if (lo.compact) @as(u16, 32) else 42);
+        ui_gfx.drawProgressBar(ctx.surf, Rect.init(inner.x, bar_y, inner.w, if (lo.compact) 14 else 18), @as(u16, @min(act, 100)) * 10, th.accent, th.track, th.border_strong, false);
+        txt(ctx, Rect.init(inner.x, bar_y +| (if (lo.compact) @as(u16, 20) else 30), inner.w, 26), .caption, c1_s, .left, th.muted, th.surface);
+    } else {
+        txt(ctx, Rect.init(inner.x, inner.y, inner.w -| 180, 30), if (lo.compact) .caption else .body, "CPU0: Sampling...", .left, th.muted, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y +| (if (lo.compact) @as(u16, 36) else 48), inner.w, 26), .caption, c1_s, .left, th.muted, th.surface);
+    }
 
     if (app.task_count == 0) {
         if (lo.visible_rows > 0) {
@@ -766,28 +739,54 @@ fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) v
         const idx = app.scroll_offset + vis;
         const task = &app.tasks[idx];
         const rr = lo.task_rows[vis];
+        const is_active = (task.state == .active);
         const sel = (idx == app.selected_task);
-        const row_bg = if (sel) th.surface else th.bg;
-        ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, if (sel) th.border_strong else th.border, if (sel) th.card_elevation else 1);
+        const row_bg = if (is_active) th.surface else th.bg;
+        const row_border = if (is_active or sel) th.border_strong else th.border;
+        ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, row_border, if (is_active) th.card_elevation else 1);
+        if (is_active and rr.h > 28) {
+            ui_gfx.fillRoundedRect(ctx.surf, Rect.init(rr.x +| 6, rr.y +| 16, 4, rr.h -| 32), 2, th.accent);
+        }
 
-        const info_w: u16 = if (lo.compact) rr.w -| 24 else rr.w -| 452;
-        const title_r = Rect.init(rr.x +| 16, rr.y +| (if (lo.compact) @as(u16, 8) else 18), info_w -| 132, 30);
-        txt(ctx, title_r, if (lo.compact) .caption else .body, task.title(), .left, th.ink, row_bg);
-        drawPillBtn(ctx, Rect.init(title_r.right() +| 8, title_r.y +| 2, 118, 26), .caption, task.state.label(), task.state == .active, row_bg);
+        const info_x: u16 = rr.x +| (if (is_active) @as(u16, 20) else 16);
+        const info_w: u16 = if (lo.compact) rr.w -| 32 else rr.w -| 456;
+        const title_role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
+        const disp_title = task.displayTitle();
+        const st_lbl = task.state.label();
+        const pill_w: u16 = @min(@max(ui_gfx.measureText(ctx.font(.caption), st_lbl) +| 28, 104), info_w / 2);
+        const title_w: u16 = @min(ui_gfx.measureText(ctx.font(title_role), disp_title) +| 6, info_w -| (pill_w +| 12));
+        const stack_y: u16 = if (lo.compact) rr.y +| 8 else rr.y +| (rr.h -| 64) / 2;
+        const title_r = Rect.init(info_x, stack_y, title_w, 30);
+        txt(ctx, title_r, title_role, disp_title, .left, th.ink, row_bg);
+
+        const st_r = Rect.init(title_r.right() +| 10, stack_y +| 1, pill_w, 28);
+        const st_rad = @min(th.radius_pill, st_r.h / 2);
+        if (is_active) {
+            ui_gfx.fillRoundedRect(ctx.surf, st_r, st_rad, th.accent);
+            txt(ctx, st_r.insetXY(8, 0), .caption, st_lbl, .center, th.accent_fg, th.accent);
+        } else {
+            ui_gfx.fillRoundedRect(ctx.surf, st_r, st_rad, th.surface);
+            ui_gfx.strokeRoundedRect(ctx.surf, st_r, st_rad, 1, th.border);
+            txt(ctx, st_r.insetXY(8, 0), .caption, st_lbl, .center, th.muted, th.surface);
+        }
 
         var up_b: [16]u8 = undefined;
         var meta_b: [56]u8 = undefined;
-        const meta_s = fmtBuf(&meta_b, "{s} \xC2\xB7 {d} KiB \xC2\xB7 Up {s}", .{
-            task.kind.label(),
-            task.static_ram_kib,
-            formatOptUptime(task.last_active_uptime_s, &up_b),
-        });
-        txt(ctx, Rect.init(rr.x +| 16, title_r.bottom() +| (if (lo.compact) @as(u16, 4) else 14), info_w, 24), .caption, meta_s, .left, th.muted, row_bg);
+        const up_val = task.last_active_uptime_s orelse 0;
+        const meta_s = if (up_val > 0)
+            fmtBuf(&meta_b, "{s} \xC2\xB7 {d} KiB \xC2\xB7 Up {s}", .{ task.kind.label(), task.static_ram_kib, formatOptUptime(up_val, &up_b) })
+        else
+            fmtBuf(&meta_b, "{s} \xC2\xB7 {d} KiB", .{ task.kind.label(), task.static_ram_kib });
+        txt(ctx, Rect.init(info_x, title_r.bottom() +| (if (lo.compact) @as(u16, 4) else 10), info_w, 24), .caption, meta_s, .left, th.muted, row_bg);
 
         const btns = lo.taskRowButtons(vis);
-        drawPillBtn(ctx, btns.switch_btn, .caption, "SWITCH", task.state == .active, row_bg);
-        drawPillBtn(ctx, btns.suspend_btn, .caption, "SUSPEND", task.state == .suspended, row_bg);
-        drawPillBtn(ctx, btns.stop_btn, .caption, "STOP", false, row_bg);
+        const protected = task.isProtectedSystem();
+        const sw_lbl: []const u8 = if (is_active) "CURRENT" else if (task.state == .stopped) "LAUNCH" else "RESUME";
+        const sw_st: BtnStyle = if (is_active) .disabled else .primary;
+        const susp_st: BtnStyle = if (task.state == .suspended or task.state == .stopped or (is_active and protected)) .disabled else .secondary;
+        drawRowActionBtn(ctx, btns.switch_btn, sw_lbl, sw_st, row_bg);
+        drawRowActionBtn(ctx, btns.suspend_btn, "SUSPEND", susp_st, row_bg);
+        if (!protected) drawRowActionBtn(ctx, btns.stop_btn, "STOP", if (task.state == .stopped) .disabled else .secondary, row_bg);
     }
 }
 

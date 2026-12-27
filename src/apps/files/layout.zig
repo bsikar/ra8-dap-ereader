@@ -69,9 +69,11 @@ pub const Layout = struct {
     toast_rect: Rect = .{},
 
     // Action Sheet modal: [OPEN/ENTER, RENAME, MOVE, DELETE, INFO, CANCEL]
+    // Visually ordered: Open Folder, Rename, Move, Info | divider | Delete | +12px | Cancel
     sheet_card: Rect = .{},
     sheet_title: Rect = .{},
     sheet_subtitle: Rect = .{},
+    sheet_divider_y: u16 = 0,
     sheet_btns: [6]Rect = @splat(.{}),
 
     // Item Info modal
@@ -134,13 +136,13 @@ pub const Layout = struct {
         lo.footer_bar = s_foot.bottom;
         lo.list_area = s_foot.rest;
 
-        // 2. Header bar controls: BACK | Files | NEW | SORT
+        // 2. Header bar controls: Back | Files | New | Sort: Name
         if (lo.header_bar.h >= 48 and w >= 220) {
-            const pill_h: u16 = if (lo.compact) 38 else 44;
+            const pill_h: u16 = if (lo.compact) 36 else 40;
             const pill_y: u16 = lo.header_bar.y +| (lo.header_bar.h -| pill_h) / 2;
             const gap: u16 = if (lo.compact) 8 else 12;
 
-            const back_w: u16 = if (lo.compact) @min(@as(u16, 94), w / 4) else @min(@as(u16, 134), w / 5);
+            const back_w: u16 = if (lo.compact) @min(@as(u16, 94), w / 4) else @min(@as(u16, 136), w / 5);
             const sort_w: u16 = if (lo.compact) @min(@as(u16, 108), w / 4) else @min(@as(u16, 178), w / 4);
             const new_w: u16 = if (lo.compact) @min(@as(u16, 74), w / 5) else @min(@as(u16, 108), w / 6);
 
@@ -150,7 +152,7 @@ pub const Layout = struct {
             if (new_x > lo.header_back_pill.right() +| gap) {
                 lo.header_new_pill = Rect.init(new_x, pill_y, new_w, pill_h);
             }
-            const title_l = lo.header_back_pill.right() +| gap;
+            const title_l = lo.header_back_pill.right() +| (if (lo.compact) @as(u16, 10) else 16);
             const title_r = if (!lo.header_new_pill.isEmpty())
                 lo.header_new_pill.x -| gap
             else
@@ -293,9 +295,11 @@ pub const Layout = struct {
         const mw: u16 = @min(@as(u16, 620), w -| 40);
         const btn_h: u16 = if (lo.compact) 46 else 56;
         const gap: u16 = if (lo.compact) 8 else 10;
+        const div_extra: u16 = if (lo.compact) 12 else 18;
+        const cancel_extra: u16 = 12;
         const pad_x: u16 = if (lo.compact) 18 else 28;
         const hdr_h: u16 = if (lo.compact) 68 else 80;
-        const mh: u16 = @min(hdr_h +| 6 * btn_h +| 5 * gap +| 28, h -| 32);
+        const mh: u16 = @min(hdr_h +| 6 * btn_h +| 5 * gap +| div_extra +| cancel_extra +| 28, h -| 32);
         const mx: u16 = (w -| mw) / 2;
         const my: u16 = (h -| mh) / 2;
         lo.sheet_card = Rect.init(mx, my, mw, mh);
@@ -304,11 +308,21 @@ pub const Layout = struct {
 
         const list_top = my +| hdr_h;
         const avail_h = (my +| mh) -| list_top -| 16;
-        const eff_btn_h: u16 = @min(btn_h, (avail_h -| 5 * gap) / 6);
+        const total_gaps = 5 * gap +| div_extra +| cancel_extra;
+        const eff_btn_h: u16 = @min(btn_h, (avail_h -| total_gaps) / 6);
         if (eff_btn_h >= 24) {
-            for (0..6) |i| {
-                const by = list_top +| @as(u16, @intCast(i)) *| (eff_btn_h +| gap);
-                lo.sheet_btns[i] = Rect.init(mx +| pad_x, by, mw -| pad_x * 2, eff_btn_h);
+            // Visual order: Open [0], Rename [1], Move [2], Info [4] | divider | Delete [3] | +12px | Cancel [5]
+            const visual_order = [6]usize{ 0, 1, 2, 4, 3, 5 };
+            var cur_y: u16 = list_top;
+            for (visual_order, 0..) |btn_idx, slot| {
+                if (slot == 4) {
+                    lo.sheet_divider_y = cur_y +| (div_extra / 2);
+                    cur_y = cur_y +| div_extra;
+                } else if (slot == 5) {
+                    cur_y = cur_y +| cancel_extra;
+                }
+                lo.sheet_btns[btn_idx] = Rect.init(mx +| pad_x, cur_y, mw -| pad_x * 2, eff_btn_h);
+                cur_y = cur_y +| eff_btn_h +| gap;
             }
         }
     }

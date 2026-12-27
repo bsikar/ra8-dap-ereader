@@ -36,6 +36,29 @@ fn drawOutlinePill(ctx: RenderCtx, r: Rect, role: FontRole, label: []const u8, f
     font.drawTextAligned(ctx.surf, ctx.font(role), r.insetXY(8, 0), label, .center, fg_c, fill_c);
 }
 
+/// Draws a standardized cross-app Back / Home navigation pill (`h=40`, true semicircular endcaps,
+/// `.caption` label) so every app header shares identical visual rhythm.
+pub fn drawBackPill(ctx: RenderCtx, rect: Rect, label: []const u8) void {
+    const br = rect.clamp(ctx.surf.width(), ctx.surf.height());
+    if (br.w < 24 or br.h < 20) return;
+    const th = ctx.theme;
+    const rad = @min(th.radius_pill, br.h / 2);
+    prim.fillRoundedRect(ctx.surf, br, rad, th.bg);
+    prim.strokeRoundedRect(ctx.surf, br, rad, 2, th.border_strong);
+    const icon_sz: u16 = @min(@max(br.h -| 20, 14), 22);
+    const iy: u16 = br.y +| (br.h -| icon_sz) / 2;
+    if (br.w >= 76 and label.len > 0) {
+        const ix: u16 = br.x +| 12;
+        icons.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
+        const lbl_x = ix +| icon_sz +| 4;
+        const lbl_r = Rect.init(lbl_x, br.y, br.right() -| (lbl_x +| 8), br.h);
+        font.drawTextAligned(ctx.surf, ctx.font(.caption), lbl_r, label, .center, th.ink, th.bg);
+    } else {
+        const ix: u16 = br.x +| (br.w -| icon_sz) / 2;
+        icons.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
+    }
+}
+
 /// Draws a standard top navigation bar with optional left back pill, title, and right action pill.
 pub fn drawTopBar(
     ctx: RenderCtx,
@@ -67,21 +90,7 @@ pub fn drawTopBar(
     if (back_rect) |br_raw| {
         const br = br_raw.clamp(w, bar_h);
         if (br.w >= 24 and br.h >= 20) {
-            const rad = @min(th.radius_pill, br.h / 2);
-            prim.fillRoundedRect(ctx.surf, br, rad, th.bg);
-            prim.strokeRoundedRect(ctx.surf, br, rad, 2, th.border_strong);
-            const icon_sz: u16 = @min(@max(br.h -| 20, 14), 22);
-            const iy: u16 = br.y +| (br.h -| icon_sz) / 2;
-            if (br.w >= 76) {
-                const ix: u16 = br.x +| 12;
-                icons.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
-                const lbl_x = ix +| icon_sz +| 4;
-                const lbl_r = Rect.init(lbl_x, br.y, br.right() -| (lbl_x +| 8), br.h);
-                font.drawTextAligned(ctx.surf, ctx.font(.caption), lbl_r, "BACK", .center, th.ink, th.bg);
-            } else {
-                const ix: u16 = br.x +| (br.w -| icon_sz) / 2;
-                icons.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
-            }
+            drawBackPill(ctx, br, "BACK");
             title_x0 = @max(title_x0, br.right() +| 16);
         }
     }

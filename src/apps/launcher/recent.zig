@@ -5,6 +5,7 @@
 //! tracks, photos, and launched `.fwapp` modules).
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 
 pub const max_recent_items: usize = 8;
 pub const max_app_id_len: usize = 32;
@@ -58,8 +59,8 @@ pub const RecentActivity = struct {
         subtitle_str: []const u8,
         timestamp_s: u64,
     ) void {
-        const id_key = app_id[0..@min(app_id.len, max_app_id_len)];
-        const label_key = label_str[0..@min(label_str.len, max_label_len)];
+        const id_key = app_id[0..ui_gfx.utf8SafeLen(app_id[0..@min(app_id.len, max_app_id_len)])];
+        const label_key = label_str[0..ui_gfx.utf8SafeLen(label_str[0..@min(label_str.len, max_label_len)])];
         var existing_idx: ?usize = null;
         for (self.items[0..self.count], 0..) |*it, idx| {
             if (std.mem.eql(u8, it.appId(), id_key) and std.mem.eql(u8, it.label(), label_key)) {
@@ -102,7 +103,7 @@ pub const RecentActivity = struct {
 };
 
 fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
-    const n: usize = @min(src.len, N);
+    const n: usize = ui_gfx.utf8SafeLen(src[0..@min(src.len, N)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

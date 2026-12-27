@@ -54,9 +54,9 @@ pub const SortMode = enum(u8) {
 
     pub fn pillLabel(self: SortMode) []const u8 {
         return switch (self) {
-            .name => "SORT: Name",
-            .size => "SORT: Size",
-            .entry_type => "SORT: Type",
+            .name => "Sort: Name",
+            .size => "Sort: Size",
+            .entry_type => "Sort: Type",
         };
     }
 };

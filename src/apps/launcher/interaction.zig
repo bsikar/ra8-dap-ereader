@@ -33,13 +33,29 @@ pub const HitResult = enum(u8) {
     now_playing_launch,
 };
 
+/// Single-source-of-truth rect for the compact `x` dismiss pill in the QuickShade header.
+pub fn shadeClosePillRect(lo: *const layout.Layout) layout.Rect {
+    const slot = lo.shade_dismiss_hint;
+    if (slot.isEmpty() or slot.w < 36 or slot.h < 24) return .{};
+    const close_w: u16 = @min(slot.w, if (lo.compact) @as(u16, 36) else 44);
+    return layout.Rect.init(slot.right() -| close_w, slot.y, close_w, slot.h);
+}
+
 /// Single-source-of-truth rect for the QuickShade Clean Refresh (GC16) tile
 /// inside `lo.shade_dismiss_hint` (shared by `render.zig` and `TouchController`).
 pub fn cleanRefreshTileRect(lo: *const layout.Layout) layout.Rect {
     const slot = lo.shade_dismiss_hint;
     if (slot.isEmpty() or slot.w < 64 or slot.h < 24) return .{};
-    const tile_w: u16 = @min(slot.w, if (lo.compact) @as(u16, 152) else 224);
-    return layout.Rect.init(slot.right() -| tile_w, slot.y, tile_w, slot.h);
+    const close_r = shadeClosePillRect(lo);
+    const gap: u16 = if (lo.compact) 6 else 10;
+    const right_edge: u16 = if (!close_r.isEmpty() and close_r.x > slot.x +| gap +| 64)
+        close_r.x -| gap
+    else
+        slot.right();
+    const avail_w: u16 = right_edge -| slot.x;
+    if (avail_w < 64) return .{};
+    const tile_w: u16 = @min(avail_w, if (lo.compact) @as(u16, 136) else 212);
+    return layout.Rect.init(right_edge -| tile_w, slot.y, tile_w, slot.h);
 }
 
 /// Pixel-accurate touch controller driven by single-source-of-truth `layout.zig`.
@@ -97,6 +113,10 @@ pub const TouchController = struct {
                 return .shade_cool_slider;
             }
             if (input.kind == .tap) {
+                if (shadeClosePillRect(&lo).contains(px, py)) {
+                    app.handleAction(.shade_close);
+                    return .shade_closed;
+                }
                 if (cleanRefreshTileRect(&lo).contains(px, py)) {
                     app.handleAction(.shade_clean_refresh);
                     return .shade_clean_refresh_tile;
@@ -400,16 +420,24 @@ test "launcher touch preserves e2e_boot DAP center, launches hero book card, and
     const bar_dap = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("dap", bar_dap);
 
-    // QuickShade Clean Refresh tile + long-press on Wi-Fi, Bluetooth, Audio Route, and Frontlight.
+    // QuickShade Clean Refresh tile + header close pill + long-press on Wi-Fi, Bluetooth, Audio Route, and Frontlight.
     const lo = layout.Layout.computeDefault(1072, 1408);
     home.handleAction(.shade_open);
     const cr = cleanRefreshTileRect(&lo);
+    const cp = shadeClosePillRect(&lo);
+    try std.testing.expect(!cp.isEmpty() and cr.intersect(cp).isEmpty());
     try std.testing.expectEqual(HitResult.shade_clean_refresh_tile, TouchController.handleTouch(&home, 1072, 1408, .{
         .kind = .tap,
         .x = cr.x + cr.w / 2,
         .y = cr.y + cr.h / 2,
     }));
     try std.testing.expect(home.shade.consumeManualRefresh());
+    try std.testing.expectEqual(HitResult.shade_closed, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = cp.x + cp.w / 2,
+        .y = cp.y + cp.h / 2,
+    }));
+    try std.testing.expect(!home.shade.open);
 
     const lp_cases = [_]struct { r: layout.Rect, expected: launcher_app.SettingsSection }{
         .{ .r = lo.shade_toggles[0], .expected = .wifi },

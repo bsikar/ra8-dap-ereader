@@ -10,9 +10,11 @@ const std = @import("std");
 const os = @import("fw_os");
 const ui_gfx = @import("ui_gfx");
 const controller_mod = @import("controller.zig");
+const layout_mod = @import("layout.zig");
 const library_mod = @import("library.zig");
 const reader_mod = @import("reader.zig");
 const render_mod = @import("render.zig");
+const sheets_mod = @import("render_sheets.zig");
 const translate_mod = @import("translate_overlay.zig");
 const epub_mod = @import("epub_adapter.zig");
 const cbz_mod = @import("cbz_adapter.zig");
@@ -81,7 +83,6 @@ pub const ReaderApp = struct {
     stats: ReadingStats = ReadingStats.init(),
     book_loader: ?BookLoaderHook = null,
     state_changed_hook: ?StateChangedHook = null,
-    theme: ThemeMode = .light,
     initialized: bool = false,
     frame_count: u32 = 0,
     last_render_stats: RenderStats = .{},
@@ -594,18 +595,6 @@ pub const ReaderApp = struct {
         return found;
     }
 
-    pub fn setThemeMode(self: *ReaderApp, mode: ThemeMode) void {
-        if (self.theme != mode) {
-            self.theme = mode;
-            self.ctrl.needs_redraw = true;
-            self.ctrl.pending_refresh = .gc16_full;
-        }
-    }
-
-    pub fn setDarkMode(self: *ReaderApp, enabled: bool) void {
-        self.setThemeMode(if (enabled) .dark else .light);
-    }
-
     pub fn init(self: *ReaderApp, ctx: *os.AppContext) anyerror!void {
         self.ctrl.setViewport(ctx.viewport.w, ctx.viewport.h);
         self.ctrl.setClockSec(ctx.uptime_ms / 1000);
@@ -673,9 +662,13 @@ pub const ReaderApp = struct {
 
         self.frame_count +|= 1;
         var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-        const rctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = render_mod.themeForMode(self.theme) };
+        const rctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
         self.last_render_stats = render_mod.renderScreenCtx(&self.ctrl, rctx);
-        if (self.dict_popup.visible) _ = self.dict_popup.renderCtx(rctx);
+        if (self.dict_popup.visible) {
+            _ = self.dict_popup.renderCtx(rctx);
+            const pb = self.dict_popup.bounds;
+            _ = sheets_mod.drawDictActionBarCtx(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), rctx);
+        }
         surf.commitToFwOsCanvas(canvas);
         const mode = mapRefreshHint(hint);
         canvas.requestRefresh(canvas.bounds(), mode);
@@ -702,6 +695,26 @@ pub const ReaderApp = struct {
         self.initialized = false;
     }
 
+    fn handleDictPopupTap(self: *ReaderApp, x: u16, y: u16) bool {
+        const pb = self.dict_popup.bounds;
+        const bar = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h);
+        for (bar.pills, 0..) |r, idx| {
+            if (!r.contains(x, y)) continue;
+            if ((idx == 0 or idx == 1) and self.ctrl.engine.book_open and self.dict_popup.queryWord().len > 0) {
+                _ = self.ctrl.annotations.addHighlight(.{ .book_id = self.ctrl.engine.book_id, .chapter_index = self.ctrl.engine.current_chapter, .page_index = self.ctrl.engine.current_page }, .yellow, self.dict_popup.queryWord(), if (idx == 1) "Quick note" else "", self.ctrl.now_ts) catch {};
+                self.ctrl.settings_dirty = true;
+            }
+            self.dict_popup.close();
+            self.ctrl.needs_redraw = true;
+            self.ctrl.pending_refresh = .gc16_full;
+            return true;
+        }
+        _ = self.dict_popup.handleTap(x, y);
+        self.ctrl.needs_redraw = true;
+        self.ctrl.pending_refresh = .du_fast;
+        return true;
+    }
+
     fn handleTouch(self: *ReaderApp, ctx: *os.AppContext, t: os.TouchEvent) bool {
         return switch (t.action) {
             .tap => blk: {
@@ -709,27 +722,34 @@ pub const ReaderApp = struct {
                 self.last_tap_ms = ctx.uptime_ms;
                 self.last_tap_x = t.x;
                 self.last_tap_y = t.y;
-                if (self.dict_popup.visible) {
-                    _ = self.dict_popup.handleTap(t.x, t.y);
-                    self.ctrl.needs_redraw = true;
-                    self.ctrl.pending_refresh = .du_fast;
-                    break :blk true;
-                }
+                if (self.dict_popup.visible) break :blk self.handleDictPopupTap(t.x, t.y);
                 if (is_double and self.ctrl.screen == .reading) break :blk self.ctrl.handleDoubleTap(t.x, t.y);
                 if (self.ctrl.screen == .library) {
+                    if (self.ctrl.book_sheet.visible) {
+                        const slo = layout_mod.BookActionSheetLayout.compute(self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h, self.ctrl.book_sheet.showing_info);
+                        if (!self.ctrl.book_sheet.showing_info and slo.action_pills[0].contains(t.x, t.y)) {
+                            const bid = self.ctrl.book_sheet.book_id;
+                            self.ctrl.closeBookActionSheet();
+                            break :blk self.openBookFromLibrary(bid);
+                        }
+                        break :blk self.ctrl.handleTap(t.x, t.y);
+                    }
                     if (self.ctrl.hitTestLibraryBook(t.x, t.y)) |book_id| break :blk self.openBookFromLibrary(book_id);
                 }
-                const ok = self.ctrl.handleTap(t.x, t.y);
-                if (self.ctrl.theme_toggle_requested) {
-                    self.ctrl.theme_toggle_requested = false;
-                    self.setThemeMode(if (self.theme == .dark) .light else .dark);
-                }
-                break :blk ok;
+                break :blk self.ctrl.handleTap(t.x, t.y);
             },
             .long_press => if (self.ctrl.screen == .reading) blk: {
-                _ = self.ctrl.toggleCurrentPageBookmark("Quick Bookmark") catch false;
-                break :blk true;
-            } else false,
+                var word_buf: [48]u8 = undefined;
+                if (render_mod.hitTestProseWord(&self.ctrl, t.x, t.y, &word_buf)) |word| {
+                    _ = self.lookupWord(word, t.x, t.y);
+                    break :blk true;
+                }
+                if (self.ctrl.page_line_count == 0) {
+                    _ = self.ctrl.toggleCurrentPageBookmark("Quick Bookmark") catch false;
+                    break :blk true;
+                }
+                break :blk false;
+            } else if (self.ctrl.screen == .library) self.ctrl.handleLibraryLongPress(t.x, t.y) else false,
             .swipe_left => self.ctrl.handleSwipe(.left),
             .swipe_right => self.ctrl.handleSwipe(.right),
             .swipe_up => self.ctrl.handleSwipe(.up),
@@ -782,6 +802,10 @@ pub const ReaderApp = struct {
                     break :blk true;
                 }
                 if (self.ctrl.screen == .library) {
+                    if (self.ctrl.book_sheet.visible) {
+                        self.ctrl.closeBookActionSheet();
+                        break :blk true;
+                    }
                     ctx.goHome() catch {};
                     break :blk true;
                 }
@@ -846,6 +870,7 @@ pub const ReaderApp = struct {
         if (chapter_changed and self.ctrl.engine.current_chapter == self.active_chapter_spine) return;
         if (page_changed) {
             self.stats.recordPageTurn(countPageWords(&self.ctrl), self.ctrl.now_ts);
+            self.updateReadingEta();
             if (self.active_chapter_xhtml) |xhtml| {
                 if (self.active_chapter_book_id == self.ctrl.engine.book_id and self.active_chapter_spine == self.ctrl.engine.current_chapter) {
                     self.refreshCurrentPageFromXhtml(xhtml);
@@ -858,7 +883,13 @@ pub const ReaderApp = struct {
             self.notifyStateChanged();
             return;
         }
+        self.updateReadingEta();
         if (chapter_changed or self.ctrl.annotations.bookmark_count != prev_bm_count) self.notifyStateChanged();
+    }
+
+    fn updateReadingEta(self: *ReaderApp) void {
+        const rem_pages = self.ctrl.engine.total_pages -| (self.ctrl.engine.current_page +| 1);
+        self.ctrl.est_minutes_left = self.stats.estimateRemainingMinutes(rem_pages, @max(countPageWords(&self.ctrl), 200));
     }
 
     fn syncHardwareSettings(self: *ReaderApp, ctx: *os.AppContext) void {
@@ -1004,7 +1035,7 @@ test "ReaderApp integrates cleanly with fw_os.Os lifecycle, events, and renderin
     try std.testing.expectEqual(translate_mod.OverlayStatus.fallback_no_npu, reader_app.ctrl.translate.status);
 }
 
-test "ReaderApp renders all screens in Light and Dark themes with zero OOB draws" {
+test "ReaderApp renders all screens in Light theme with zero OOB draws" {
     var runtime = os.Os.init(.{});
     defer runtime.deinit();
 
@@ -1040,14 +1071,12 @@ test "ReaderApp renders all screens in Light and Dark themes with zero OOB draws
     _ = runtime.runTick(100);
     try std.testing.expect(reader_app.ctrl.engine.zoom.isZoomed());
 
-    // Switch to Dark theme and render all screens.
-    reader_app.setThemeMode(.dark);
     for ([_]Screen{ .library, .reading, .toc, .annotations, .sync, .settings, .kosync_conflict }) |scr| {
         reader_app.ctrl.navigate(scr);
         const tick = runtime.runTick(16);
         try std.testing.expect(tick.flushed);
         try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
-        try std.testing.expectEqual(ThemeMode.dark, reader_app.last_render_stats.theme);
+        try std.testing.expectEqual(ThemeMode.light, reader_app.last_render_stats.theme);
     }
 
     _ = reader_app.ctrl.toggleTranslateOverlay();
@@ -1394,7 +1423,6 @@ test "ReaderApp syncLibraryFromSd, BookLoaderHook live EPUB/TXT loading, error h
 }
 
 test "ReaderApp live KOReader formatting reflow, 3-tab touches, StateChangedHook, and v2 settings persistence" {
-    const layout_mod = @import("layout.zig");
     const settings_mod = @import("settings.zig");
 
     var runtime = os.Os.init(.{});
@@ -1481,23 +1509,68 @@ test "ReaderApp live KOReader formatting reflow, 3-tab touches, StateChangedHook
     try std.testing.expectEqual(settings_mod.TextAlignment.left, reader_app.ctrl.settings.text_align);
     try std.testing.expect(reader_app.epub_pages.page_count > pages_before_layout);
 
-    // 3. Display tab: GC16=12, Footer=Hidden, StatusBar=Hide, TapZones=Left-Handed, Dark Mode=On.
+    // 3. Display tab: GC16=12, Footer=Compact, StatusBar=Hide, TapZones=One-Hand Left (no dark mode row).
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = lo.tab_pills[2].x + 10, .y = lo.tab_pills[2].y + 10 + sb_h }));
     _ = runtime.runTick(16);
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = lo.gc16_pills[3].x + 10, .y = lo.gc16_pills[3].y + 10 + sb_h }));
     _ = runtime.runTick(16);
-    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = lo.footer_pills[2].x + 10, .y = lo.footer_pills[2].y + 10 + sb_h }));
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = lo.footer_pills[1].x + 10, .y = lo.footer_pills[1].y + 10 + sb_h }));
     _ = runtime.runTick(16);
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = lo.status_bar_pills[1].x + 10, .y = lo.status_bar_pills[1].y + 10 + sb_h }));
     _ = runtime.runTick(16);
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = lo.tap_zone_pills[1].x + 10, .y = lo.tap_zone_pills[1].y + 10 + sb_h }));
     _ = runtime.runTick(16);
-    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = lo.dark_mode_row.x + 20, .y = lo.dark_mode_row.y + 20 + sb_h }));
-    _ = runtime.runTick(16);
-    try std.testing.expectEqual(ThemeMode.dark, reader_app.theme);
     try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
 
     // 4. Verify persisted v2 settings payload decodes identically for cold reboot!
     const restored = try settings_mod.ReaderSettings.decode(&tracker.last_encoded);
     try std.testing.expectEqual(reader_app.ctrl.settings, restored);
+}
+
+test "ReaderApp long-press word opens dict popup with Highlight/Note and library long-press opens Book Action Sheet" {
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+
+    var reader_app = ReaderApp.create();
+    _ = try reader_app.ctrl.shelf.addBook(.{ .id = 701, .title = "Frankenstein", .author = "Mary Shelley", .format = .epub, .total_pages = 30 });
+    _ = try runtime.registerApp(reader_app.asApp());
+    try runtime.launchApp("reader");
+    _ = runtime.runTick(16);
+
+    const sb_h: u16 = os.STATUS_BAR_HEIGHT;
+
+    // 1. Long-press book card in Library -> Book Action Sheet opens -> Back dismisses cleanly.
+    try std.testing.expect(runtime.pushTouch(.{ .action = .long_press, .x = 120, .y = 220 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(reader_app.ctrl.book_sheet.visible);
+    try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
+    try std.testing.expect(runtime.pushButton(.{ .button = .back, .pressed = true }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(!reader_app.ctrl.book_sheet.visible);
+    try std.testing.expectEqual(Screen.library, reader_app.ctrl.screen);
+
+    // 2. Open book with prose containing "Solitude" -> long-press word -> DictPopup + Highlight/Note bar!
+    try reader_app.ctrl.openBookById(701);
+    reader_app.ctrl.setChapterHeading("Chapter 1");
+    reader_app.ctrl.appendPageTextLineIndented("Solitude surrounded the glacier beneath the tempest.", true, false, false);
+    _ = runtime.runTick(16);
+
+    try std.testing.expect(runtime.pushTouch(.{ .action = .long_press, .x = 100, .y = 175 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(reader_app.dict_popup.visible);
+    try std.testing.expectEqualStrings("solitude", reader_app.dict_popup.entry.headword());
+    try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
+
+    // Tap Highlight pill in DictActionBar -> adds highlight annotation and closes popup.
+    const pb = reader_app.dict_popup.bounds;
+    const dbar = layout_mod.DictActionBarLayout.compute(
+        ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h),
+        reader_app.ctrl.engine.viewport_w,
+        reader_app.ctrl.engine.viewport_h,
+    );
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = dbar.pills[0].x + 12, .y = dbar.pills[0].y + 12 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(!reader_app.dict_popup.visible);
+    try std.testing.expectEqual(@as(usize, 1), reader_app.ctrl.annotations.highlight_count);
+    try std.testing.expectEqualStrings("solitude", reader_app.ctrl.annotations.highlights[0].quote());
 }

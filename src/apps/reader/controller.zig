@@ -60,6 +60,28 @@ pub const Screen = enum(u8) {
     kosync_conflict = 6,
 };
 
+pub const BookAction = enum(u8) {
+    open = 0,
+    bookmark = 1,
+    info = 2,
+    delete = 3,
+
+    pub fn label(self: BookAction) []const u8 {
+        return switch (self) {
+            .open => "Open",
+            .bookmark => "Bookmark",
+            .info => "Info",
+            .delete => "Delete",
+        };
+    }
+};
+
+pub const BookActionSheetState = struct {
+    visible: bool = false,
+    book_id: u32 = 0,
+    showing_info: bool = false,
+};
+
 pub const ControllerError = error{
     BookNotFound,
     NoBookOpen,
@@ -92,8 +114,10 @@ pub const ReaderController = struct {
     cadence_dirty: bool = true,
     settings_dirty: bool = false,
     reflow_dirty: bool = false,
-    theme_toggle_requested: bool = false,
     settings_tab: layout_mod.SettingsTab = .typography,
+    book_sheet: BookActionSheetState = .{},
+    est_minutes_left: ?u32 = null,
+    battery_pct: u8 = 100,
     now_ts: u64 = 0,
 
     pub fn init() ReaderController {
@@ -204,9 +228,9 @@ pub const ReaderController = struct {
         const h = @max(self.engine.viewport_h, 1);
         switch (self.screen) {
             .reading => {
+                const lo = layout_mod.ReadingLayout.computeForSettings(w, h, self.settings, self.engine.rtl_active);
                 // Top HUD toolbar hit-tested strictly via ReadingLayout.hud_slots.
                 if (self.engine.hud_visible) {
-                    const lo = layout_mod.ReadingLayout.compute(w, h, self.settings.margins, self.engine.rtl_active);
                     if (lo.hud_bar.contains(x, y)) {
                         for (lo.hud_slots, 0..) |slot_r, slot| {
                             if (!slot_r.contains(x, y)) continue;
@@ -224,10 +248,22 @@ pub const ReaderController = struct {
                         }
                         return true;
                     }
+                } else if (self.engine.book_open and !lo.dogear_zone.isEmpty() and lo.dogear_zone.contains(x, y)) {
+                    _ = self.toggleCurrentPageBookmark("Dog-Ear Bookmark") catch return false;
+                    return true;
+                }
+                if (self.engine.book_open and !lo.footer_hit.isEmpty() and lo.footer_hit.contains(x, y)) {
+                    _ = self.settings.cycleFooterInfoMode();
+                    self.settings_dirty = true;
+                    self.markDirty(.du_fast);
+                    return true;
                 }
                 if (self.translate.tapBubbleAt(x, y) != null) {
                     self.markDirty(.du_fast);
                     return true;
+                }
+                if (self.engine.book_open and self.settings.tap_zone_layout == settings_mod.TapZoneLayout.one_hand_left) {
+                    return self.handleOneHandLeftTap(x, y);
                 }
                 const action = self.engine.handleTap(x, y, self.settings);
                 self.afterReaderAction(action);
@@ -330,6 +366,10 @@ pub const ReaderController = struct {
                 return false;
             },
             .library => {
+                if (btn == .back and self.book_sheet.visible) {
+                    self.closeBookActionSheet();
+                    return true;
+                }
                 if (btn == .page_next) {
                     self.shelf.page_index +|= 1;
                     self.markDirty(.du_fast);
@@ -502,9 +542,104 @@ pub const ReaderController = struct {
         self.markDirty(self.engine.last_refresh_hint);
     }
 
+    pub fn openBookActionSheet(self: *ReaderController, book_id: u32) bool {
+        if (self.shelf.findBook(book_id) == null) return false;
+        self.book_sheet = .{ .visible = true, .book_id = book_id, .showing_info = false };
+        self.markDirty(.du_fast);
+        return true;
+    }
+
+    pub fn closeBookActionSheet(self: *ReaderController) void {
+        if (!self.book_sheet.visible) return;
+        self.book_sheet = .{};
+        self.markDirty(.gc16_full);
+    }
+
+    pub fn handleLibraryLongPress(self: *ReaderController, x: u16, y: u16) bool {
+        if (self.screen != .library) return false;
+        const book_id = self.hitTestLibraryBook(x, y) orelse return false;
+        return self.openBookActionSheet(book_id);
+    }
+
+    fn deleteBookFromLibrary(self: *ReaderController, book_id: u32) void {
+        if (self.engine.book_open and self.engine.book_id == book_id) _ = self.engine.closeBook(self.now_ts);
+        self.shelf.removeBook(book_id) catch return;
+        for (0..self.saved_position_count) |i| {
+            if (self.saved_positions[i].book_id != book_id) continue;
+            std.mem.copyForwards(SavedPosition, self.saved_positions[i .. self.saved_position_count - 1], self.saved_positions[i + 1 .. self.saved_position_count]);
+            self.saved_position_count -= 1;
+            break;
+        }
+        self.setStatusNotice("Book removed from library");
+        self.settings_dirty = true;
+        self.markDirty(.gc16_full);
+    }
+
+    fn handleOneHandLeftTap(self: *ReaderController, x: u16, y: u16) bool {
+        const w: u32 = @max(self.engine.viewport_w, 1);
+        const h: u32 = @max(self.engine.viewport_h, 1);
+        const x_pct: u32 = (@as(u32, x) * 100) / w;
+        if (@as(u32, y) * 10 < h or x_pct >= 75) {
+            self.engine.hud_visible = !self.engine.hud_visible;
+            self.engine.last_refresh_hint = if (self.engine.hud_visible) .du_fast else .gc16_full;
+            self.afterReaderAction(.hud_toggled);
+            return true;
+        }
+        if (self.engine.hud_visible) self.engine.hud_visible = false;
+        const thumb_next = (x_pct < 45);
+        const go_next = if (self.engine.rtl_active) !thumb_next else thumb_next;
+        const step: i32 = @intCast(@max((h * 3) / 4, 1));
+        const action: ReaderAction = if (self.engine.mode == .longstrip)
+            self.engine.scrollVertical(if (thumb_next) step else -step, self.settings)
+        else if (go_next) self.engine.nextPage(self.settings) else self.engine.prevPage(self.settings);
+        self.afterReaderAction(action);
+        return action != .none;
+    }
+
+    fn handleBookSheetTap(self: *ReaderController, w: u16, h: u16, x: u16, y: u16) bool {
+        const slo = layout_mod.BookActionSheetLayout.compute(w, h, self.book_sheet.showing_info);
+        if (!slo.sheet.contains(x, y)) {
+            self.closeBookActionSheet();
+            return true;
+        }
+        if (self.book_sheet.showing_info) {
+            if (slo.close_pill.contains(x, y)) self.closeBookActionSheet();
+            return true;
+        }
+        const bid = self.book_sheet.book_id;
+        for (slo.action_pills, 0..) |r, idx| {
+            if (!r.contains(x, y)) continue;
+            switch (idx) {
+                0 => {
+                    self.closeBookActionSheet();
+                    self.openBookById(bid) catch return false;
+                },
+                1 => {
+                    if (self.shelf.findBook(bid)) |b| {
+                        const added = self.annotations.toggleBookmark(b.id, 0, b.current_page, b.title(), self.now_ts) catch false;
+                        self.setStatusNotice(if (added) "Bookmarked" else "Bookmark removed");
+                        self.settings_dirty = true;
+                    }
+                    self.closeBookActionSheet();
+                },
+                2 => {
+                    self.book_sheet.showing_info = true;
+                    self.markDirty(.du_fast);
+                },
+                else => {
+                    self.deleteBookFromLibrary(bid);
+                    self.closeBookActionSheet();
+                },
+            }
+            return true;
+        }
+        return true;
+    }
+
     fn handleLibraryTap(self: *ReaderController, x: u16, y: u16) bool {
         const w = @max(self.engine.viewport_w, 1);
         const h = @max(self.engine.viewport_h, 1);
+        if (self.book_sheet.visible) return self.handleBookSheetTap(w, h, x, y);
         const lo = layout_mod.LibraryLayout.compute(w, h);
 
         // Header controls hit-tested via LibraryLayout.
@@ -600,12 +735,6 @@ pub const ReaderController = struct {
                 self.markDirty(.gc16_full);
                 return true;
             }
-            if (lo.theme_pill.contains(x, y)) {
-                self.theme_toggle_requested = true;
-                self.settings_dirty = true;
-                self.markDirty(.gc16_full);
-                return true;
-            }
             return false;
         }
 
@@ -645,43 +774,28 @@ pub const ReaderController = struct {
                 }
             },
             .layout => {
-                if (lo.margin_h_row.dec_pill.contains(x, y)) {
-                    self.settings.stepMarginH(-1);
+                const margin_presets = [_]settings_mod.MarginPreset{ .narrow, .balanced, .wide };
+                for (lo.margin_preset_pills, 0..) |r, idx| {
+                    if (!r.contains(x, y)) continue;
+                    self.settings.applyMarginPreset(margin_presets[idx]);
                     self.markFormattingChanged();
                     return true;
                 }
-                if (lo.margin_h_row.inc_pill.contains(x, y)) {
-                    self.settings.stepMarginH(1);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (lo.margin_v_row.dec_pill.contains(x, y)) {
-                    self.settings.stepMarginV(-1);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (lo.margin_v_row.inc_pill.contains(x, y)) {
-                    self.settings.stepMarginV(1);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (lo.line_space_row.dec_pill.contains(x, y)) {
-                    self.settings.stepLineSpacingPreset(-1);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (lo.line_space_row.inc_pill.contains(x, y)) {
-                    self.settings.stepLineSpacingPreset(1);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (lo.para_gap_row.dec_pill.contains(x, y)) {
-                    self.settings.stepParaSpacing(-1);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (lo.para_gap_row.inc_pill.contains(x, y)) {
-                    self.settings.stepParaSpacing(1);
+                const step_rows = [_]struct { row: layout_mod.StepperRow, kind: u8 }{
+                    .{ .row = lo.margin_h_row, .kind = 0 },
+                    .{ .row = lo.margin_v_row, .kind = 1 },
+                    .{ .row = lo.line_space_row, .kind = 2 },
+                    .{ .row = lo.para_gap_row, .kind = 3 },
+                };
+                for (step_rows) |sr| {
+                    const dir: i8 = if (sr.row.dec_pill.contains(x, y)) -1 else if (sr.row.inc_pill.contains(x, y)) 1 else 0;
+                    if (dir == 0) continue;
+                    switch (sr.kind) {
+                        0 => self.settings.stepMarginH(dir),
+                        1 => self.settings.stepMarginV(dir),
+                        2 => self.settings.stepLineSpacingPreset(dir),
+                        else => self.settings.stepParaSpacing(dir),
+                    }
                     self.markFormattingChanged();
                     return true;
                 }
@@ -719,7 +833,7 @@ pub const ReaderController = struct {
                         return true;
                     }
                 }
-                const zones = [_]settings_mod.TapZoneLayout{ .standard, .left_handed, .one_hand_right };
+                const zones = [_]settings_mod.TapZoneLayout{ .standard, .one_hand_left, .one_hand_right, .edges_only };
                 for (lo.tap_zone_pills, 0..) |r, idx| {
                     if (r.contains(x, y)) {
                         self.settings.tap_zone_layout = zones[idx];
@@ -727,12 +841,6 @@ pub const ReaderController = struct {
                         self.markDirty(.gc16_full);
                         return true;
                     }
-                }
-                if (lo.dark_mode_row.contains(x, y)) {
-                    self.theme_toggle_requested = true;
-                    self.settings_dirty = true;
-                    self.markDirty(.gc16_full);
-                    return true;
                 }
                 if (lo.rtl_row.contains(x, y)) {
                     self.settings.rtl_default = !self.settings.rtl_default;
@@ -1095,12 +1203,23 @@ test "controller 3-tab KOReader settings hitboxes: Typography, Layout, Display, 
     try std.testing.expect(ctrl.handleTap(lo.bold_row.x + 20, lo.bold_row.y + 20));
     try std.testing.expect(ctrl.settings.font_bold);
 
-    // Tab 1: Layout (H-Margin, V-Margin, Line Spacing, Paragraph Gap, Alignment).
+    // Tab 1: Layout (Margin Presets, H-Margin, V-Margin, Line Spacing, Paragraph Gap, Alignment).
     try std.testing.expect(ctrl.handleTap(lo.tab_pills[1].x + 10, lo.tab_pills[1].y + 10));
     try std.testing.expectEqual(layout_mod.SettingsTab.layout, ctrl.settings_tab);
 
-    try std.testing.expect(ctrl.handleTap(lo.margin_h_row.inc_pill.x + 10, lo.margin_h_row.inc_pill.y + 10));
+    // 1-tap Margin Presets: Narrow 24/32, Balanced 56/56, Wide 96/80.
+    try std.testing.expect(ctrl.handleTap(lo.margin_preset_pills[0].x + 10, lo.margin_preset_pills[0].y + 10));
+    try std.testing.expectEqual(@as(u16, 24), ctrl.settings.margins.left);
+    try std.testing.expectEqual(@as(u16, 32), ctrl.settings.margins.top);
+    try std.testing.expect(ctrl.handleTap(lo.margin_preset_pills[2].x + 10, lo.margin_preset_pills[2].y + 10));
+    try std.testing.expectEqual(@as(u16, 96), ctrl.settings.margins.left);
+    try std.testing.expectEqual(@as(u16, 80), ctrl.settings.margins.top);
+    try std.testing.expect(ctrl.handleTap(lo.margin_preset_pills[1].x + 10, lo.margin_preset_pills[1].y + 10));
     try std.testing.expectEqual(@as(u16, 56), ctrl.settings.margins.left);
+    try std.testing.expectEqual(@as(u16, 56), ctrl.settings.margins.top);
+
+    try std.testing.expect(ctrl.handleTap(lo.margin_h_row.inc_pill.x + 10, lo.margin_h_row.inc_pill.y + 10));
+    try std.testing.expectEqual(@as(u16, 64), ctrl.settings.margins.left);
     try std.testing.expect(ctrl.handleTap(lo.margin_v_row.dec_pill.x + 10, lo.margin_v_row.dec_pill.y + 10));
     try std.testing.expectEqual(@as(u16, 48), ctrl.settings.margins.top);
     try std.testing.expect(ctrl.handleTap(lo.line_space_row.inc_pill.x + 10, lo.line_space_row.inc_pill.y + 10));
@@ -1111,7 +1230,7 @@ test "controller 3-tab KOReader settings hitboxes: Typography, Layout, Display, 
     try std.testing.expectEqual(settings_mod.TextAlignment.left, ctrl.settings.text_align);
     try std.testing.expect(!ctrl.settings.isJustified());
 
-    // Tab 2: Display (GC16, Footer, Status Bar, Tap Zones, Dark Mode).
+    // Tab 2: Display (GC16, Footer, Status Bar, Tap Zones - no dark mode row).
     try std.testing.expect(ctrl.handleTap(lo.tab_pills[2].x + 10, lo.tab_pills[2].y + 10));
     try std.testing.expectEqual(layout_mod.SettingsTab.display, ctrl.settings_tab);
 
@@ -1119,25 +1238,81 @@ test "controller 3-tab KOReader settings hitboxes: Typography, Layout, Display, 
     try std.testing.expectEqual(@as(u8, 12), ctrl.settings.gc16_cadence);
     try std.testing.expect(ctrl.handleTap(lo.footer_pills[2].x + 10, lo.footer_pills[2].y + 10));
     try std.testing.expectEqual(settings_mod.FooterStyle.hidden, ctrl.settings.effectiveFooterStyle());
+    try std.testing.expect(ctrl.handleTap(lo.footer_pills[0].x + 10, lo.footer_pills[0].y + 10));
+    try std.testing.expectEqual(settings_mod.FooterStyle.full, ctrl.settings.effectiveFooterStyle());
     try std.testing.expect(ctrl.handleTap(lo.status_bar_pills[1].x + 10, lo.status_bar_pills[1].y + 10));
     try std.testing.expect(!ctrl.settings.show_status_bar);
     try std.testing.expect(ctrl.handleTap(lo.tap_zone_pills[1].x + 10, lo.tap_zone_pills[1].y + 10));
-    try std.testing.expectEqual(settings_mod.TapZoneLayout.left_handed, ctrl.settings.tap_zone_layout);
-    try std.testing.expect(ctrl.handleTap(lo.dark_mode_row.x + 20, lo.dark_mode_row.y + 20));
-    try std.testing.expect(ctrl.theme_toggle_requested);
+    try std.testing.expectEqual(settings_mod.TapZoneLayout.one_hand_left, ctrl.settings.tap_zone_layout);
 
-    // Active tap-zone routing: Left-Handed advances forward on LEFT tap in LTR!
+    // Active One-Hand Left thumb tap-zone routing: 0..45% next, 45..75% prev, 75..100% HUD!
     _ = try ctrl.shelf.addBook(.{ .id = 301, .title = "TapZone Book", .format = .epub, .total_pages = 20 });
     try ctrl.openBookById(301);
-    try std.testing.expect(ctrl.handleTap(120, 700));
+    try std.testing.expect(ctrl.handleTap(120, 700)); // 11% -> next
     try std.testing.expectEqual(@as(u32, 1), ctrl.engine.current_page);
+    try std.testing.expect(ctrl.handleTap(620, 700)); // 58% -> prev
+    try std.testing.expectEqual(@as(u32, 0), ctrl.engine.current_page);
+    try std.testing.expect(ctrl.handleTap(920, 700)); // 86% -> HUD toggle
+    try std.testing.expect(ctrl.engine.hud_visible);
+    ctrl.engine.hud_visible = false;
 
     // One-Hand Right: left 0..25% toggles HUD, 25..55% goes prev, 55..100% goes next.
     ctrl.settings.tap_zone_layout = .one_hand_right;
+    try std.testing.expect(ctrl.handleTap(750, 700));
+    try std.testing.expectEqual(@as(u32, 1), ctrl.engine.current_page);
     try std.testing.expect(ctrl.handleTap(120, 700));
     try std.testing.expect(ctrl.engine.hud_visible);
     try std.testing.expect(ctrl.handleTap(430, 700));
     try std.testing.expectEqual(@as(u32, 0), ctrl.engine.current_page);
-    try std.testing.expect(ctrl.handleTap(750, 700));
-    try std.testing.expectEqual(@as(u32, 1), ctrl.engine.current_page);
+
+    // Top-right dog-ear corner tap toggles bookmark on active page.
+    const rlo = layout_mod.ReadingLayout.computeForSettings(1072, 1448, ctrl.settings, false);
+    try std.testing.expect(ctrl.handleTap(rlo.dogear_zone.x + 12, rlo.dogear_zone.y + 12));
+    try std.testing.expect(ctrl.annotations.isPageBookmarked(301, 0));
+    try std.testing.expect(ctrl.handleTap(rlo.dogear_zone.x + 12, rlo.dogear_zone.y + 12));
+    try std.testing.expect(!ctrl.annotations.isPageBookmarked(301, 0));
+
+    // Footer tap cycles Page X/Y -> % -> ~N min left -> Clock + Battery -> Page X/Y.
+    try std.testing.expectEqual(settings_mod.FooterInfoMode.page_count, ctrl.settings.footer_info_mode);
+    try std.testing.expect(ctrl.handleTap(rlo.footer_hit.x + 20, rlo.footer_hit.y + 10));
+    try std.testing.expectEqual(settings_mod.FooterInfoMode.percent, ctrl.settings.footer_info_mode);
+    try std.testing.expect(ctrl.handleTap(rlo.footer_hit.x + 20, rlo.footer_hit.y + 10));
+    try std.testing.expectEqual(settings_mod.FooterInfoMode.time_left, ctrl.settings.footer_info_mode);
+    try std.testing.expect(ctrl.handleTap(rlo.footer_hit.x + 20, rlo.footer_hit.y + 10));
+    try std.testing.expectEqual(settings_mod.FooterInfoMode.clock_battery, ctrl.settings.footer_info_mode);
+    try std.testing.expect(ctrl.handleTap(rlo.footer_hit.x + 20, rlo.footer_hit.y + 10));
+    try std.testing.expectEqual(settings_mod.FooterInfoMode.page_count, ctrl.settings.footer_info_mode);
+}
+
+test "controller library long-press Book Action Sheet (Open / Bookmark / Info / Delete)" {
+    var ctrl = ReaderController.init();
+    ctrl.setViewport(1072, 1448);
+    _ = try ctrl.shelf.addBook(.{ .id = 401, .title = "Frankenstein", .author = "Mary Shelley", .format = .epub, .total_pages = 180 });
+    _ = try ctrl.shelf.addBook(.{ .id = 402, .title = "Dracula", .author = "Bram Stoker", .format = .epub, .total_pages = 240 });
+
+    // Long-press on first card opens Book Action Sheet.
+    try std.testing.expect(ctrl.handleLibraryLongPress(120, 220));
+    try std.testing.expect(ctrl.book_sheet.visible);
+    const target_id = ctrl.book_sheet.book_id;
+    const slo = layout_mod.BookActionSheetLayout.compute(1072, 1448, false);
+
+    // 1. Tap Bookmark action -> toggles bookmark and dismisses sheet.
+    try std.testing.expect(ctrl.handleTap(slo.action_pills[1].x + 20, slo.action_pills[1].y + 10));
+    try std.testing.expect(!ctrl.book_sheet.visible);
+    try std.testing.expect(ctrl.annotations.isPageBookmarked(target_id, 0));
+
+    // 2. Re-open -> tap Info -> switches to info view -> tap Close dismisses.
+    try std.testing.expect(ctrl.handleLibraryLongPress(120, 220));
+    try std.testing.expect(ctrl.handleTap(slo.action_pills[2].x + 20, slo.action_pills[2].y + 10));
+    try std.testing.expect(ctrl.book_sheet.visible and ctrl.book_sheet.showing_info);
+    const ilo = layout_mod.BookActionSheetLayout.compute(1072, 1448, true);
+    try std.testing.expect(ctrl.handleTap(ilo.close_pill.x + 20, ilo.close_pill.y + 10));
+    try std.testing.expect(!ctrl.book_sheet.visible);
+
+    // 3. Re-open -> tap Delete -> removes book from shelf.
+    try std.testing.expect(ctrl.handleLibraryLongPress(120, 220));
+    try std.testing.expect(ctrl.handleTap(slo.action_pills[3].x + 20, slo.action_pills[3].y + 10));
+    try std.testing.expect(!ctrl.book_sheet.visible);
+    try std.testing.expectEqual(@as(usize, 1), ctrl.shelf.book_count);
+    try std.testing.expect(ctrl.shelf.findBook(target_id) == null);
 }

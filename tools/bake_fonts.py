@@ -6,11 +6,15 @@ Deterministic offline 4-bit antialiased font packer for `ra8-dap-ereader` `ui_gf
 Bakes Liberation 2 TrueType fonts (SIL Open Font License 1.1) into a compact
 byte-aligned nibble-RLE binary (`src/apps/ui_gfx/fonts_pack.bin`) for `@embedFile`.
 
-Baked faces (96 glyphs each: printable ASCII 0x20..0x7E + U+00B7 middle dot):
-  0: sans_18      - LiberationSans-Regular.ttf @ 18 px
-  1: sans_24      - LiberationSans-Regular.ttf @ 24 px
-  2: sans_34_bold - LiberationSans-Bold.ttf    @ 34 px
-  3: serif_26     - LiberationSerif-Regular.ttf @ 26 px
+Baked faces (103 glyphs each: printable ASCII 0x20..0x7E + U+00B7 middle dot +
+U+2018/2019/201C/201D smart quotes + U+2013 en-dash + U+2014 em-dash + U+2026 ellipsis):
+  0: sans_18      - LiberationSans-Regular.ttf  @ 18 px
+  1: sans_24      - LiberationSans-Regular.ttf  @ 24 px
+  2: sans_34_bold - LiberationSans-Bold.ttf     @ 34 px
+  3: serif_20     - LiberationSerif-Regular.ttf @ 20 px
+  4: serif_24     - LiberationSerif-Regular.ttf @ 24 px
+  5: serif_28     - LiberationSerif-Regular.ttf @ 28 px
+  6: serif_34     - LiberationSerif-Regular.ttf @ 34 px
 """
 
 from __future__ import annotations
@@ -25,17 +29,38 @@ from PIL import Image, ImageDraw, ImageFont
 
 DEFAULT_FONT_DIR = Path("/usr/share/fonts/truetype/liberation2")
 DEFAULT_OUT = Path("src/apps/ui_gfx/fonts_pack.bin")
-MAX_PACK_BYTES = 45 * 1024
+MAX_PACK_BYTES = 72 * 1024
 
 # Exact face list matching `ui_gfx.FontId` enum order.
 FACES: list[tuple[str, str, int]] = [
     ("sans_18", "LiberationSans-Regular.ttf", 18),
     ("sans_24", "LiberationSans-Regular.ttf", 24),
     ("sans_34_bold", "LiberationSans-Bold.ttf", 34),
-    ("serif_26", "LiberationSerif-Regular.ttf", 26),
+    ("serif_20", "LiberationSerif-Regular.ttf", 20),
+    ("serif_24", "LiberationSerif-Regular.ttf", 24),
+    ("serif_28", "LiberationSerif-Regular.ttf", 28),
+    ("serif_34", "LiberationSerif-Regular.ttf", 34),
 ]
 
-CODEPOINTS: list[int] = list(range(0x20, 0x7F)) + [0x00B7]
+# 95 printable ASCII (0x20..0x7E) + 8 typographic punctuation glyphs (103 total):
+#   idx 95 (0x7F): U+00B7 middle dot
+#   idx 96 (0x80): U+2018 left single quote
+#   idx 97 (0x81): U+2019 right single quote
+#   idx 98 (0x82): U+201C left double quote
+#   idx 99 (0x83): U+201D right double quote
+#   idx 100 (0x84): U+2013 en-dash
+#   idx 101 (0x85): U+2014 em-dash
+#   idx 102 (0x86): U+2026 horizontal ellipsis
+CODEPOINTS: list[int] = list(range(0x20, 0x7F)) + [
+    0x00B7,
+    0x2018,
+    0x2019,
+    0x201C,
+    0x201D,
+    0x2013,
+    0x2014,
+    0x2026,
+]
 
 
 def encode_rle4(alphas: list[int]) -> bytes:
@@ -132,7 +157,7 @@ def decode_rle4(data: bytes, total_pixels: int) -> list[int]:
 
 
 def bake_face(ttf_path: Path, px_size: int) -> tuple[tuple[int, int, int, int], list[tuple[int, int, int, int, int, int]], bytes]:
-    """Rasterizes all 96 codepoints of a TTF face into tight 4-bit AA RLE glyphs."""
+    """Rasterizes all 103 codepoints of a TTF face into tight 4-bit AA RLE glyphs."""
     font = ImageFont.truetype(str(ttf_path), size=px_size)
     ascent, descent = font.getmetrics()
     line_height = ascent + descent

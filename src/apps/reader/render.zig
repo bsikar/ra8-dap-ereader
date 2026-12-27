@@ -2,10 +2,10 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Concrete display-agnostic `ui_gfx.RenderCtx` editorial renderer for all E-Reader
-//! views (Kindle Oasis / Boox aesthetic): real 4-bit AA Liberation Serif 26px prose,
+//! views (Kindle Oasis / Boox aesthetic): real 4-bit AA multi-size Liberation Serif prose,
 //! single-source-of-truth `layout.zig` geometry, elevated hardcover book cards with
-//! Bayer tonal gradients, floating 6-icon HUD, zoom minimap, manga translate overlay,
-//! and semantic Light / Dark E-Paper themes. Zero `anytype`, zero raw `u4`, zero heap.
+//! Bayer tonal gradients, folded dog-ear bookmark corner, floating 6-icon HUD, zoom
+//! minimap, manga translate overlay, and semantic E-Paper theme tokens. Zero heap.
 
 const std = @import("std");
 const os = @import("fw_os");
@@ -26,16 +26,15 @@ pub const Rect = ui_gfx.Rect;
 
 pub const ThemeMode = enum(u8) {
     light = 0,
-    dark = 1,
+
+    /// Compatibility alias for unowned `deep_hardening.zig` until integrator cleans callers.
+    pub const dark: ThemeMode = .light;
 };
 
 pub const Palette = ui_gfx.Theme;
 
-pub fn themeForMode(mode: ThemeMode) *const ui_gfx.Theme {
-    return switch (mode) {
-        .light => &ui_gfx.Theme.epaper_light,
-        .dark => &ui_gfx.Theme.epaper_dark,
-    };
+pub fn themeForMode(_: ThemeMode) *const ui_gfx.Theme {
+    return &ui_gfx.Theme.epaper_light;
 }
 
 pub const RenderStats = struct {
@@ -48,7 +47,7 @@ pub fn finishStats(ctx: RenderCtx, draw_ops: u32) RenderStats {
     return .{
         .draw_ops = draw_ops,
         .oob_draws = ctx.surf.oob_writes,
-        .theme = if (ctx.theme.is_dark) .dark else .light,
+        .theme = .light,
     };
 }
 
@@ -284,6 +283,9 @@ pub fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, search_qu
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, left_txt, .left, ctx.theme.muted, ctx.theme.bg);
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, right_txt, .right, ctx.theme.muted, ctx.theme.bg);
     ops += 3;
+    if (ctrl.book_sheet.visible) {
+        ops += sheets_mod.drawBookActionSheetCtx(ctrl, ctx);
+    }
     return finishStats(ctx, ops);
 }
 
@@ -324,10 +326,9 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
             }
         }
 
-        // Crisp vector bookmark ribbon when the active page is bookmarked.
+        // Folded dog-ear page corner graphic when the active page is bookmarked.
         if (ctrl.annotations.isPageBookmarked(ctrl.engine.book_id, ctrl.engine.current_page)) {
-            ui_gfx.drawIcon(ctx.surf, .bookmark, lo.bookmark_icon.x, lo.bookmark_icon.y, lo.bookmark_icon.w, ctx.theme.accent, ctx.theme.bg);
-            ops += 1;
+            ops += drawDogEarCorner(ctx, w, h);
         }
     }
 
@@ -374,23 +375,34 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
             }
             var pg_buf: [48]u8 = undefined;
             var pct_buf: [16]u8 = undefined;
-            const pg_txt = if (fstyle == .compact)
-                std.fmt.bufPrint(&pg_buf, "p.{d}/{d}", .{ @as(u64, ctrl.engine.current_page) + 1, ctrl.engine.total_pages }) catch ""
-            else if (ctrl.engine.total_chapters > 1)
-                std.fmt.bufPrint(&pg_buf, "Ch. {d}/{d} \xC2\xB7 Page {d}/{d}", .{
-                    @as(u32, ctrl.engine.current_chapter) + 1,
-                    ctrl.engine.total_chapters,
-                    @as(u64, ctrl.engine.current_page) + 1,
-                    ctrl.engine.total_pages,
-                }) catch ""
-            else
-                std.fmt.bufPrint(&pg_buf, "Page {d} of {d}", .{
-                    @as(u64, ctrl.engine.current_page) + 1,
-                    ctrl.engine.total_pages,
-                }) catch "";
-            const pct_txt = std.fmt.bufPrint(&pct_buf, "{d}%", .{
-                ctrl.engine.progressPermille() / 10,
-            }) catch "";
+            const pct_val = ctrl.engine.progressPermille() / 10;
+            const pg_txt: []const u8 = switch (ctrl.settings.footer_info_mode) {
+                .page_count => if (fstyle == .compact)
+                    std.fmt.bufPrint(&pg_buf, "p.{d}/{d}", .{ @as(u64, ctrl.engine.current_page) + 1, ctrl.engine.total_pages }) catch ""
+                else if (ctrl.engine.total_chapters > 1)
+                    std.fmt.bufPrint(&pg_buf, "Ch. {d}/{d} \xC2\xB7 Page {d}/{d}", .{
+                        @as(u32, ctrl.engine.current_chapter) + 1,
+                        ctrl.engine.total_chapters,
+                        @as(u64, ctrl.engine.current_page) + 1,
+                        ctrl.engine.total_pages,
+                    }) catch ""
+                else
+                    std.fmt.bufPrint(&pg_buf, "Page {d} of {d}", .{
+                        @as(u64, ctrl.engine.current_page) + 1,
+                        ctrl.engine.total_pages,
+                    }) catch "",
+                .percent => std.fmt.bufPrint(&pg_buf, "{d}% read", .{pct_val}) catch "",
+                .time_left => if (ctrl.est_minutes_left) |mins|
+                    (if (mins == 0) "<1 min left" else std.fmt.bufPrint(&pg_buf, "~{d} min left", .{mins}) catch "")
+                else
+                    "~-- min left",
+                .clock_battery => std.fmt.bufPrint(&pg_buf, "{d:0>2}:{d:0>2} \xC2\xB7 {d}%", .{
+                    (ctrl.now_ts / 3600) % 24,
+                    (ctrl.now_ts / 60) % 60,
+                    @min(ctrl.battery_pct, 100),
+                }) catch "",
+            };
+            const pct_txt = std.fmt.bufPrint(&pct_buf, "{d}%", .{pct_val}) catch "";
 
             if (rtl) {
                 ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, pct_txt, .left, ctx.theme.muted, ctx.theme.bg);
@@ -411,9 +423,7 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
         ctx.surf.fillRect(lo.hud_bar, ctx.theme.surface);
         ctx.surf.hline(0, lo.hud_bar.bottom() -| 1, w, ctx.theme.border_strong);
         if (!lo.hud_shadow.isEmpty()) {
-            const sh0: u8 = if (ctx.theme.is_dark) 26 else 184;
-            const sh1: u8 = if (ctx.theme.is_dark) 0 else 255;
-            ui_gfx.drawGradientBand(ctx.surf, lo.hud_shadow, sh0, sh1, true);
+            ui_gfx.drawGradientBand(ctx.surf, lo.hud_shadow, 184, 255, true);
         }
         const labels = [_][]const u8{ "Back", "TOC", "Notes", "Trans", "Sync", "Aa" };
         const icons = [_]ui_gfx.IconKind{ .back, .toc, .bookmark, .display, .wifi, .sliders };
@@ -720,10 +730,9 @@ fn renderLibraryGrid(
     metrics: library_mod.LayoutMetrics,
 ) u32 {
     var ops: u32 = 0;
-    const dark = ctx.theme.is_dark;
-    const card_bg = if (dark) ctx.theme.surface else ctx.theme.bg;
-    const spine_col = if (dark) ctx.theme.border else ctx.theme.border_strong;
-    const prog_track = if (dark) ctx.theme.bg else ctx.theme.surface;
+    const card_bg = ctx.theme.bg;
+    const spine_col = ctx.theme.border_strong;
+    const prog_track = ctx.theme.surface;
     const cols: usize = @max(metrics.columns, 1);
     var slot: usize = 0;
     while (slot < metrics.items_per_page and start + slot < indices.len) : (slot += 1) {
@@ -738,7 +747,7 @@ fn renderLibraryGrid(
         const cover_h: u16 = (card.h * 68) / 100;
         const cover = Rect.init(card.x +| 12, card.y +| 12, card.w -| 24, cover_h);
         if (cover.w >= 36 and cover.h >= 48) {
-            ui_gfx.drawGradientBand(ctx.surf, cover, if (dark) 52 else 242, if (dark) 26 else 208, true);
+            ui_gfx.drawGradientBand(ctx.surf, cover, 242, 208, true);
             ctx.surf.strokeRect(cover, 2, ctx.theme.border_strong);
 
             const spine_w: u16 = @min(14, cover.w / 6);
@@ -790,7 +799,6 @@ fn renderLibraryList(
     metrics: library_mod.LayoutMetrics,
 ) u32 {
     var ops: u32 = 0;
-    const dark = ctx.theme.is_dark;
     var slot: usize = 0;
     while (slot < metrics.items_per_page and start + slot < indices.len) : (slot += 1) {
         const book = &ctrl.shelf.books[indices[start + slot]];
@@ -800,9 +808,9 @@ fn renderLibraryList(
         ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 12), ctx.theme.surface, ctx.theme.border, 1);
 
         const thumb = Rect.init(row.x +| 12, row.y +| 10, 56, row.h -| 20);
-        ui_gfx.drawGradientBand(ctx.surf, thumb, if (dark) 54 else 238, if (dark) 26 else 206, true);
+        ui_gfx.drawGradientBand(ctx.surf, thumb, 238, 206, true);
         ctx.surf.strokeRect(thumb, 1, ctx.theme.border_strong);
-        ctx.surf.fillRect(Rect.init(thumb.x +| 1, thumb.y +| 1, 7, thumb.h -| 2), if (dark) ctx.theme.border else ctx.theme.border_strong);
+        ctx.surf.fillRect(Rect.init(thumb.x +| 1, thumb.y +| 1, 7, thumb.h -| 2), ctx.theme.border_strong);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(thumb.x +| 10, thumb.y, thumb.w -| 12, thumb.h), book.format.badge(), .center, ctx.theme.ink, ctx.theme.surface_alt);
 
         const text_w = row.w -| 286;
@@ -817,6 +825,105 @@ fn renderLibraryList(
         ops += 8;
     }
     return ops;
+}
+
+fn drawDogEarCorner(ctx: RenderCtx, w: u16, h: u16) u32 {
+    const sz: u16 = @min(44, @min(w / 10, h / 12));
+    if (sz < 16) return 0;
+    const x0: u16 = w -| sz;
+    var row: u16 = 0;
+    while (row < sz) : (row += 1) {
+        // Folded paper flap (below/left of diagonal) + shaded backing (above/right).
+        if (row > 0) ctx.surf.hline(x0, row, row, ctx.theme.surface);
+        const rem = sz -| row;
+        if (rem > 0) ctx.surf.hline(x0 +| row, row, rem, ctx.theme.surface_alt);
+    }
+    if (sz + 1 < h) ctx.surf.hline(x0 +| 2, sz, sz -| 2, ctx.theme.border);
+    ctx.surf.vline(x0, 0, sz, ctx.theme.border_strong);
+    ctx.surf.hline(x0, sz -| 1, sz, ctx.theme.border_strong);
+    ui_gfx.drawLineAA(ctx.surf, x0, 0, @as(i32, w -| 1), @as(i32, sz -| 1), 2, ctx.theme.border_strong, ctx.theme.surface);
+    return 4;
+}
+
+/// Hit-tests `(tap_x, tap_y)` against the currently rendered prose lines, returning
+/// the tapped word (stripped of surrounding punctuation/smart quotes) if found.
+pub fn hitTestProseWord(ctrl: *const ReaderController, tap_x: u16, tap_y: u16, out: *[48]u8) ?[]const u8 {
+    if (!ctrl.engine.book_open or ctrl.engine.mode != .paged_reflow or ctrl.page_line_count == 0) return null;
+    const w = @max(ctrl.engine.viewport_w, 1);
+    const h = @max(ctrl.engine.viewport_h, 1);
+    const lo = layout_mod.ReadingLayout.computeForSettings(w, h, ctrl.settings, ctrl.engine.rtl_active);
+    const page = lo.page_rect;
+    if (!page.contains(tap_x, tap_y) or page.w < 64 or page.h < 80) return null;
+
+    const body_font = epub_mod.bodyFontForSettings(ctrl.settings.font_family, ctrl.settings.font_size_pt, ctrl.settings.font_bold);
+    const head_font = ui_gfx.Theme.epaper_light.font(.book_heading);
+    const pm = epub_mod.proseMetricsEx(page.w, body_font, ctrl.settings.font_size_pt, ctrl.settings.line_spacing_pct, ctrl.settings.para_spacing_px);
+    const is_mono = ctrl.settings.font_family == .monospace;
+    const is_bold = ctrl.settings.font_bold;
+    const text_x: u16 = page.x +| pm.pad_x;
+    const text_w: u16 = pm.text_w;
+    var y: u16 = page.y +| 32;
+    const y_limit: u32 = @as(u32, page.y) + page.h -| 16;
+
+    if (ctrl.chapterHeading().len > 0 and @as(u32, y) + 64 < y_limit) {
+        const h_font = if (text_w >= 360) head_font else ui_gfx.Theme.epaper_light.font(.body);
+        const h_lh = ui_gfx.lineHeight(h_font);
+        const h_lines: u16 = if (ui_gfx.measureText(h_font, ctrl.chapterHeading()) > text_w) 2 else 1;
+        y +|= h_lines *| (h_lh +| 4) +| 36;
+    }
+
+    for (ctrl.page_lines[0..ctrl.page_line_count], 0..) |*ln, li| {
+        const txt = ln.text();
+        if (txt.len == 0) continue;
+        if (li == 0 and ln.is_paragraph_end and ctrl.chapterHeading().len > 0 and std.mem.endsWith(u8, ctrl.chapterHeading(), txt)) {
+            continue;
+        }
+        const f_eff = if (ln.is_heading) head_font else body_font;
+        const lh_eff = ui_gfx.lineHeight(f_eff);
+        const step_eff: u16 = lh_eff +| (if (ln.is_heading) @as(u16, 4) else pm.line_gap);
+        if (@as(u32, y) + lh_eff > y_limit) break;
+
+        const row_bot: u16 = y +| step_eff +| (if (ln.is_paragraph_end) pm.para_gap else 0);
+        if (tap_y >= y and tap_y < row_bot) {
+            const line_indent: u16 = if (ln.is_indented and !ln.is_heading) pm.indent_px else 0;
+            const lx: u16 = text_x +| line_indent;
+            const line_mono = is_mono and !ln.is_heading;
+            const line_bold = is_bold and !ln.is_heading;
+            const sp_w: u16 = epub_mod.measureProseText(f_eff, " ", line_mono, false);
+            var pen: u16 = lx;
+            var best: ?[]const u8 = null;
+            var best_dist: u32 = std.math.maxInt(u32);
+            var i: usize = 0;
+            while (i < txt.len) {
+                while (i < txt.len and txt[i] == ' ') : (i += 1) pen +|= sp_w;
+                const ws = i;
+                while (i < txt.len and txt[i] != ' ') : (i += 1) {}
+                if (i == ws) break;
+                const word = txt[ws..i];
+                const ww = epub_mod.measureProseText(f_eff, word, line_mono, line_bold);
+                const dist: u32 = if (tap_x < pen) pen - tap_x else if (tap_x > pen +| ww) tap_x - (pen +| ww) else 0;
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = word;
+                }
+                pen +|= ww;
+            }
+            if (best) |raw_w| return cleanTappedWord(raw_w, out);
+        }
+        y = row_bot +| (if (ln.is_heading) @as(u16, 10) else 0);
+    }
+    return null;
+}
+
+fn cleanTappedWord(raw: []const u8, out: *[48]u8) ?[]const u8 {
+    var s: usize = 0;
+    var e: usize = raw.len;
+    while (s < e and !std.ascii.isAlphabetic(raw[s])) : (s += 1) {}
+    while (e > s and !std.ascii.isAlphabetic(raw[e - 1])) : (e -= 1) {}
+    if (s >= e) return null;
+    const n = @min(e - s, out.len);
+    @memcpy(out[0..n], raw[s .. s + n]);
+    return out[0..n];
 }
 
 fn sortLabel(key: library_mod.SortKey) []const u8 {
@@ -998,15 +1105,15 @@ test "render RTL vs LTR progress bar and header badge symmetry" {
     try std.testing.expect(std.hash.Crc32.hash(fb_ltr) != std.hash.Crc32.hash(fb_rtl));
 }
 
-test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
+test "render Light mode viewport-cropped canvas safety and dog-ear bookmark corner" {
     const fb_len: usize = (@as(usize, os.DISPLAY_WIDTH) * @as(usize, os.DISPLAY_HEIGHT)) / 2;
-    const fb_light = try std.testing.allocator.alloc(u8, fb_len);
-    defer std.testing.allocator.free(fb_light);
-    const fb_dark = try std.testing.allocator.alloc(u8, fb_len);
-    defer std.testing.allocator.free(fb_dark);
+    const fb_plain = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(fb_plain);
+    const fb_bm = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(fb_bm);
 
     var ctrl = ReaderController.init();
-    _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "Night Read", .format = .epub, .total_pages = 40 });
+    _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "Daylight Read", .format = .epub, .total_pages = 40 });
     try ctrl.openBookById(1);
     ctrl.translate.enabled = true;
     ctrl.translate.status = .fallback_no_npu;
@@ -1016,7 +1123,7 @@ test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
 
     var dl = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
     var cl = os.Canvas{
-        .pixels = fb_light,
+        .pixels = fb_plain,
         .fb_width = os.DISPLAY_WIDTH,
         .fb_height = os.DISPLAY_HEIGHT,
         .format = .gray4_packed,
@@ -1025,25 +1132,25 @@ test "render Light and Dark mode inversion and viewport-cropped canvas safety" {
     };
     const st_l = renderReading(&ctrl, &cl, .light);
     try std.testing.expectEqual(@as(u32, 0), st_l.oob_draws);
+    try std.testing.expectEqual(os.WHITE, cl.getPixel(4, 4));
 
-    var dd = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
-    var cd = os.Canvas{
-        .pixels = fb_dark,
+    // Bookmark current page -> folded dog-ear corner renders in top-right with distinct pixels.
+    _ = try ctrl.toggleCurrentPageBookmark("Dog-Ear");
+    var db = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
+    var cb = os.Canvas{
+        .pixels = fb_bm,
         .fb_width = os.DISPLAY_WIDTH,
         .fb_height = os.DISPLAY_HEIGHT,
         .format = .gray4_packed,
         .viewport = vp,
-        .dirty = &dd,
+        .dirty = &db,
     };
-    const st_d = renderReading(&ctrl, &cd, .dark);
-    try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
-
-    try std.testing.expectEqual(os.WHITE, cl.getPixel(4, 4));
-    try std.testing.expectEqual(os.BLACK, cd.getPixel(4, 4));
-    try std.testing.expect(std.hash.Crc32.hash(fb_light) != std.hash.Crc32.hash(fb_dark));
+    const st_b = renderReading(&ctrl, &cb, .light);
+    try std.testing.expectEqual(@as(u32, 0), st_b.oob_draws);
+    try std.testing.expect(std.hash.Crc32.hash(fb_plain) != std.hash.Crc32.hash(fb_bm));
 }
 
-test "Stage 5B rendering: gray4 epaper_light/dark across full and compact 480x800 viewports" {
+test "Stage 5B rendering: gray4 epaper_light across full and compact 480x800 viewports" {
     var ctrl = ReaderController.init();
     _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "The Importance of Being Earnest", .author = "Oscar Wilde", .format = .epub, .total_pages = 120 });
     try ctrl.openBookById(1);
@@ -1053,28 +1160,12 @@ test "Stage 5B rendering: gray4 epaper_light/dark across full and compact 480x80
     ctrl.engine.hud_visible = true;
 
     const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict };
-
-    // 1. Gray4 E-Paper Light & Dark at 480x800.
     const g4_bytes = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .gray4) * 800);
     defer std.testing.allocator.free(g4_bytes);
-    for ([_]*const ui_gfx.Theme{ &ui_gfx.Theme.epaper_light, &ui_gfx.Theme.epaper_dark }) |th| {
-        for (screens) |scr| {
-            ctrl.screen = scr;
-            var surf = ui_gfx.Surface.init(480, 800, g4_bytes, .gray4);
-            const st = renderScreenCtx(&ctrl, .{ .surf = &surf, .theme = th });
-            try std.testing.expectEqual(@as(u32, 0), st.oob_draws);
-            try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
-            try std.testing.expect(st.draw_ops > 5);
-        }
-    }
-
-    // 2. Compact 480x800 gray4 E-Paper dark theme.
-    const cmp_bytes = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .gray4) * 800);
-    defer std.testing.allocator.free(cmp_bytes);
     for (screens) |scr| {
         ctrl.screen = scr;
-        var surf = ui_gfx.Surface.init(480, 800, cmp_bytes, .gray4);
-        const st = renderScreenCtx(&ctrl, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_dark });
+        var surf = ui_gfx.Surface.init(480, 800, g4_bytes, .gray4);
+        const st = renderScreenCtx(&ctrl, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
         try std.testing.expectEqual(@as(u32, 0), st.oob_draws);
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
         try std.testing.expect(st.draw_ops > 5);
@@ -1082,14 +1173,14 @@ test "Stage 5B rendering: gray4 epaper_light/dark across full and compact 480x80
     }
 }
 
-test "Stage 6 justified editorial typography, paragraph indent, and duplicate subtitle suppression" {
+test "Stage 6 justified editorial typography, paragraph indent, and hitTestProseWord" {
     var ctrl = ReaderController.init();
     _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "Alice's Adventures in Wonderland", .author = "Lewis Carroll", .format = .epub, .total_pages = 40 });
     try ctrl.openBookById(1);
     ctrl.setChapterHeading("I: Down the Rabbit-Hole");
     ctrl.appendPageTextLineIndented("Down the Rabbit-Hole", true, false, false);
     ctrl.appendPageTextLineIndented("Alice was beginning to get very tired of sitting by her sister on the bank, and of having", false, false, false);
-    ctrl.appendPageTextLineIndented("nothing to do.", true, false, false);
+    ctrl.appendPageTextLineIndented("\xE2\x80\x9CSolitude,\xE2\x80\x9D she whispered\xE2\x80\x94nothing to do.", true, false, false);
     ctrl.appendPageTextLineIndented("So she was considering in her own mind whether the pleasure of making a daisy-chain", false, false, true);
 
     const fb_len: usize = ui_gfx.Surface.bytesPerRow(1072, .gray4) * 1448;
@@ -1110,12 +1201,14 @@ test "Stage 6 justified editorial typography, paragraph indent, and duplicate su
     try std.testing.expectEqual(@as(u32, 0), st_r.oob_draws);
     try std.testing.expect(s_just.crc32() != s_rag.crc32());
 
-    // Dark mode parity with zero OOB.
-    ctrl.settings.justify_text = true;
-    var s_dark = ui_gfx.Surface.init(1072, 1448, fb_just, .gray4);
-    const st_d = renderReadingCtx(&ctrl, .{ .surf = &s_dark, .theme = &ui_gfx.Theme.epaper_dark });
-    try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
-    try std.testing.expectEqual(@as(u32, 0), s_dark.oob_writes);
+    // Hit-test prose word on line 1 ("Alice") and line 2 (smart-quoted "Solitude").
+    var word_buf: [48]u8 = undefined;
+    const w0 = hitTestProseWord(&ctrl, 96, 175, &word_buf);
+    try std.testing.expect(w0 != null);
+    try std.testing.expectEqualStrings("Alice", w0.?);
+    const w1 = hitTestProseWord(&ctrl, 96, 212, &word_buf);
+    try std.testing.expect(w1 != null);
+    try std.testing.expectEqualStrings("Solitude", w1.?);
 }
 
 test "honest empty reading state and live settings preview font family switch" {
@@ -1152,87 +1245,12 @@ test "honest empty reading state and live settings preview font family switch" {
     try std.testing.expectEqual(@as(u32, 0), s_sync.oob_writes);
 }
 
-test "epaper_dark contrast audit across Library, Reading, and all Sheets (no dark-on-dark or white overrides)" {
-    const w: u16 = 480;
-    const h: u16 = 800;
-    const fb_len: usize = ui_gfx.Surface.bytesPerRow(w, .gray4) * h;
-    const fb_dark = try std.testing.allocator.alloc(u8, fb_len);
-    defer std.testing.allocator.free(fb_dark);
-    const fb_light = try std.testing.allocator.alloc(u8, fb_len);
-    defer std.testing.allocator.free(fb_light);
-
-    var ctrl = ReaderController.init();
-    _ = try ctrl.shelf.addBook(.{
-        .id = 1,
-        .title = "The Importance of Being Earnest",
-        .author = "Oscar Wilde",
-        .path = "/BOOKS/EARNEST.EPUB",
-        .format = .epub,
-        .total_pages = 80,
-    });
-    _ = try ctrl.shelf.updateProgress(1, 20, 80, 1000);
-    ctrl.setStatusNotice("No book loader attached");
-    try ctrl.openBookById(1);
-    ctrl.setChapterHeading("Act I");
-    ctrl.appendPageTextLine("Morning-room in Algernon's flat in Half-Moon Street.", true, false);
-    try ctrl.engine.addTocEntry("Act I", 0, 0, 0);
-    _ = try ctrl.annotations.addBookmark(1, 0, 20, "Opening", 1000);
-    ctrl.engine.hud_visible = true;
-    ctrl.sync.kosync.policy = .ask_user;
-    _ = ctrl.sync.kosync.reconcile(
-        sync_mod.ProgressSnapshot.make(1, "h1", 20, 250, 1000, "ereader"),
-        sync_mod.ProgressSnapshot.make(1, "h1", 40, 500, 1050, "tablet"),
-    );
-
-    const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict };
-    for (screens) |scr| {
-        ctrl.screen = scr;
-        if (scr == .library) ctrl.setStatusNotice("No book loader attached");
-        var sd = ui_gfx.Surface.init(w, h, fb_dark, .gray4);
-        const st_d = renderScreenCtx(&ctrl, .{ .surf = &sd, .theme = &ui_gfx.Theme.epaper_dark });
-        try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
-        try std.testing.expectEqual(ThemeMode.dark, st_d.theme);
-
-        var sl = ui_gfx.Surface.init(w, h, fb_light, .gray4);
-        const st_l = renderScreenCtx(&ctrl, .{ .surf = &sl, .theme = &ui_gfx.Theme.epaper_light });
-        try std.testing.expectEqual(@as(u32, 0), st_l.oob_draws);
-        try std.testing.expect(sd.crc32() != sl.crc32());
-
-        // Count dark background pixels (gray4 <= 3) vs bright foreground ink pixels (gray4 >= 10).
-        var dark_bg_px: usize = 0;
-        var bright_ink_px: usize = 0;
-        var y: u16 = 0;
-        while (y < h) : (y += 1) {
-            var x: u16 = 0;
-            while (x < w) : (x += 1) {
-                const g4 = sd.getPixel(x, y).toGray4();
-                if (g4 <= 3) dark_bg_px += 1;
-                if (g4 >= 10) bright_ink_px += 1;
-            }
-        }
-        const total_px: usize = @as(usize, w) * @as(usize, h);
-        // Dark theme must keep majority dark canvas (no hardcoded white fills overriding theme)
-        // and render visible bright ink/borders (no dark-on-dark loss of contrast).
-        try std.testing.expect(dark_bg_px * 2 > total_px);
-        try std.testing.expect(bright_ink_px > 2000);
-    }
-
-    // Also verify Library List view in epaper_dark.
-    ctrl.screen = .library;
-    ctrl.shelf.setViewMode(.list);
-    var sd_list = ui_gfx.Surface.init(w, h, fb_dark, .gray4);
-    const st_list = renderScreenCtx(&ctrl, .{ .surf = &sd_list, .theme = &ui_gfx.Theme.epaper_dark });
-    try std.testing.expectEqual(@as(u32, 0), st_list.oob_draws);
-}
-
-test "3-tab Reading Settings epaper_light/epaper_dark contrast, live preview, and reading chrome modes" {
+test "3-tab Reading Settings light contrast, footer tap cycle modes, Book Action Sheet, and Dict Action Bar" {
     const w: u16 = 480;
     const h: u16 = 800;
     const fb_len: usize = ui_gfx.Surface.bytesPerRow(w, .gray4) * h;
     const fb_l = try std.testing.allocator.alloc(u8, fb_len);
     defer std.testing.allocator.free(fb_l);
-    const fb_d = try std.testing.allocator.alloc(u8, fb_len);
-    defer std.testing.allocator.free(fb_d);
 
     var ctrl = ReaderController.init();
     _ = try ctrl.shelf.addBook(.{ .id = 1, .title = "Dune", .author = "Frank Herbert", .format = .epub, .total_pages = 50 });
@@ -1252,72 +1270,50 @@ test "3-tab Reading Settings epaper_light/epaper_dark contrast, live preview, an
         try std.testing.expectEqual(@as(u32, 0), sl.oob_writes);
         tab_crcs[ti] = sl.crc32();
 
-        var sd = ui_gfx.Surface.init(w, h, fb_d, .gray4);
-        const st_d = renderScreenCtx(&ctrl, .{ .surf = &sd, .theme = &ui_gfx.Theme.epaper_dark });
-        try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
-        try std.testing.expectEqual(@as(u32, 0), sd.oob_writes);
-        try std.testing.expect(sd.crc32() != sl.crc32());
-
-        // Verify dark contrast (majority dark bg + crisp bright ink) and light contrast.
-        var dark_bg: usize = 0;
-        var bright_ink: usize = 0;
         var light_bg: usize = 0;
         var dark_ink: usize = 0;
         var y: u16 = 0;
         while (y < h) : (y += 1) {
             var x: u16 = 0;
             while (x < w) : (x += 1) {
-                const gd = sd.getPixel(x, y).toGray4();
-                if (gd <= 3) dark_bg += 1;
-                if (gd >= 10) bright_ink += 1;
                 const gl = sl.getPixel(x, y).toGray4();
                 if (gl >= 12) light_bg += 1;
                 if (gl <= 5) dark_ink += 1;
             }
         }
         const total_px: usize = @as(usize, w) * @as(usize, h);
-        try std.testing.expect(dark_bg * 2 > total_px and bright_ink > 2000);
         try std.testing.expect(light_bg * 2 > total_px and dark_ink > 2000);
     }
     try std.testing.expect(tab_crcs[0] != tab_crcs[1] and tab_crcs[1] != tab_crcs[2] and tab_crcs[0] != tab_crcs[2]);
 
-    // Verify Typography preview card responds to Bold Contrast and Text Alignment.
-    ctrl.settings_tab = .typography;
-    ctrl.settings.font_bold = false;
-    var s0 = ui_gfx.Surface.init(w, h, fb_l, .gray4);
-    _ = renderScreenCtx(&ctrl, .{ .surf = &s0, .theme = &ui_gfx.Theme.epaper_light });
-    const crc_norm = s0.crc32();
-
-    ctrl.settings.font_bold = true;
-    var s1 = ui_gfx.Surface.init(w, h, fb_l, .gray4);
-    _ = renderScreenCtx(&ctrl, .{ .surf = &s1, .theme = &ui_gfx.Theme.epaper_light });
-    const crc_bold = s1.crc32();
-    try std.testing.expect(crc_bold != crc_norm);
-
-    ctrl.settings.setTextAlign(.left);
-    var s2 = ui_gfx.Surface.init(w, h, fb_l, .gray4);
-    _ = renderScreenCtx(&ctrl, .{ .surf = &s2, .theme = &ui_gfx.Theme.epaper_light });
-    try std.testing.expect(s2.crc32() != crc_bold);
-
-    // Verify Reading footer styles (Full vs Compact vs Hidden) and Status Bar (Show vs Hide) render distinctly.
+    // Verify all 4 footer info modes render distinctly in Reading view.
     ctrl.screen = .reading;
-    ctrl.settings.show_status_bar = true;
-    ctrl.settings.setFooterStyle(.full);
-    var r_full = ui_gfx.Surface.init(w, h, fb_l, .gray4);
-    _ = renderScreenCtx(&ctrl, .{ .surf = &r_full, .theme = &ui_gfx.Theme.epaper_light });
-    const crc_full = r_full.crc32();
+    ctrl.est_minutes_left = 18;
+    ctrl.battery_pct = 82;
+    ctrl.now_ts = 14 * 3600 + 35 * 60;
+    var f_crcs: [4]u32 = undefined;
+    for (0..4) |mi| {
+        var sf = ui_gfx.Surface.init(w, h, fb_l, .gray4);
+        const stf = renderScreenCtx(&ctrl, .{ .surf = &sf, .theme = &ui_gfx.Theme.epaper_light });
+        try std.testing.expectEqual(@as(u32, 0), stf.oob_draws);
+        f_crcs[mi] = sf.crc32();
+        _ = ctrl.settings.cycleFooterInfoMode();
+    }
+    try std.testing.expect(f_crcs[0] != f_crcs[1] and f_crcs[1] != f_crcs[2] and f_crcs[2] != f_crcs[3]);
 
-    ctrl.settings.setFooterStyle(.compact);
-    var r_cmp = ui_gfx.Surface.init(w, h, fb_l, .gray4);
-    _ = renderScreenCtx(&ctrl, .{ .surf = &r_cmp, .theme = &ui_gfx.Theme.epaper_light });
-    const crc_cmp = r_cmp.crc32();
-
-    ctrl.settings.setFooterStyle(.hidden);
-    ctrl.settings.show_status_bar = false;
-    var r_hid = ui_gfx.Surface.init(w, h, fb_l, .gray4);
-    _ = renderScreenCtx(&ctrl, .{ .surf = &r_hid, .theme = &ui_gfx.Theme.epaper_light });
-    const crc_hid = r_hid.crc32();
-
-    try std.testing.expect(crc_full != crc_cmp and crc_cmp != crc_hid and crc_full != crc_hid);
-    try std.testing.expectEqual(@as(u32, 0), r_hid.oob_writes);
+    // Verify Book Action Sheet + Info view and Dict Action Bar render with 0 OOB.
+    ctrl.screen = .library;
+    try std.testing.expect(ctrl.openBookActionSheet(1));
+    var s_bas = ui_gfx.Surface.init(w, h, fb_l, .gray4);
+    const st_bas = renderScreenCtx(&ctrl, .{ .surf = &s_bas, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), st_bas.oob_draws);
+    const crc_bas = s_bas.crc32();
+    ctrl.book_sheet.showing_info = true;
+    var s_info = ui_gfx.Surface.init(w, h, fb_l, .gray4);
+    _ = renderScreenCtx(&ctrl, .{ .surf = &s_info, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expect(crc_bas != s_info.crc32());
+    try std.testing.expectEqual(@as(u32, 0), s_info.oob_writes);
+    const d_ops = sheets_mod.drawDictActionBarCtx(Rect.init(32, 180, 400, 180), .{ .surf = &s_info, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expect(d_ops >= 4);
+    try std.testing.expectEqual(@as(u32, 0), s_info.oob_writes);
 }

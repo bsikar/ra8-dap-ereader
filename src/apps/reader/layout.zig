@@ -109,8 +109,10 @@ pub const ReadingLayout = struct {
     header_dir_pill: Rect,
     header_title: Rect,
     bookmark_icon: Rect,
+    dogear_zone: Rect,
     page_rect: Rect,
     footer_bar: Rect,
+    footer_hit: Rect,
     footer_left: Rect,
     footer_center: Rect,
     footer_right: Rect,
@@ -157,10 +159,14 @@ pub const ReadingLayout = struct {
 
         const bm_x: u16 = if (rtl) m.left +| 2 else (m.left +| cw -| 28);
         const bookmark_icon = Rect.init(bm_x, eff_top, 28, 28).clamp(w, h);
+        const de_sz: u16 = @min(96, @min(w / 6, h / 8));
+        const dogear_zone = if (de_sz >= 32) Rect.init(w -| de_sz, 0, de_sz, de_sz).clamp(w, h) else Rect{};
 
         // Footer progress bar at exact y = h - 42, h = 8 in `.full` mode (preserves RTL/LTR test at y = 1410).
         const fy: u16 = h -| 42;
         const footer_bar = if (footer_style == .full and h > 48) Rect.init(m.left, fy, cw, 8).clamp(w, h) else Rect{};
+        const fhit_y: u16 = if (footer_style == .full) (h -| 48) else (h -| 36);
+        const footer_hit = if (footer_style != .hidden and h > 48) Rect.init(m.left, fhit_y, cw, h -| fhit_y).clamp(w, h) else Rect{};
         const label_y: u16 = switch (footer_style) {
             .full => fy +| 12,
             .compact => h -| 24,
@@ -200,8 +206,10 @@ pub const ReadingLayout = struct {
             .header_dir_pill = header_dir_pill,
             .header_title = header_title,
             .bookmark_icon = bookmark_icon,
+            .dogear_zone = dogear_zone,
             .page_rect = page_rect,
             .footer_bar = footer_bar,
+            .footer_hit = footer_hit,
             .footer_left = footer_left,
             .footer_center = footer_center,
             .footer_right = footer_right,
@@ -360,7 +368,6 @@ pub const SettingsLayout = struct {
     header: Rect,
     back_pill: Rect,
     header_title: Rect,
-    theme_pill: Rect,
     tab_bar: Rect,
     tab_pills: [3]Rect,
 
@@ -375,6 +382,8 @@ pub const SettingsLayout = struct {
     preview_body: Rect,
 
     // Tab 1: Layout
+    margin_preset_card: Rect,
+    margin_preset_pills: [3]Rect,
     margin_h_row: StepperRow,
     margin_v_row: StepperRow,
     line_space_row: StepperRow,
@@ -392,10 +401,7 @@ pub const SettingsLayout = struct {
     status_bar_label: Rect,
     status_bar_pills: [2]Rect,
     tap_zone_card: Rect,
-    tap_zone_pills: [3]Rect,
-    dark_mode_row: Rect,
-    dark_mode_label: Rect,
-    dark_mode_toggle: Rect,
+    tap_zone_pills: [4]Rect,
     rtl_row: Rect,
     rtl_label: Rect,
     rtl_toggle: Rect,
@@ -417,11 +423,9 @@ pub const SettingsLayout = struct {
         const row_w: u16 = w -| (pad_x * 2);
 
         const back_w: u16 = @min(128, w / 3);
-        const theme_w: u16 = @min(136, w / 3);
         const back_pill = Rect.init(16, 12, back_w, @min(40, top_s.top.h -| 12));
-        const theme_pill = Rect.init(w -| (theme_w +| 16), 12, theme_w, @min(40, top_s.top.h -| 12));
         const hdr_tx = back_pill.right() +| 16;
-        const header_title = Rect.init(hdr_tx, 14, (theme_pill.x -| 12) -| hdr_tx, 36);
+        const header_title = Rect.init(hdr_tx, 14, (w -| 16) -| hdr_tx, 36);
 
         // 3-Tab navigation bar (y = 64..116).
         const tab_bar = Rect.init(0, 64, w, @min(52, h -| 64));
@@ -459,27 +463,36 @@ pub const SettingsLayout = struct {
         else
             Rect{};
 
-        // Tab 1: Layout (H-Margin, V-Margin, Line Spacing, Paragraph Gap, Alignment).
-        const step_h: u16 = 62;
-        const step_gap: u16 = 12;
-        const margin_h_row = StepperRow.compute(Rect.init(pad_x, body_y, row_w, step_h).clamp(w, h), compact);
-        const margin_v_row = StepperRow.compute(Rect.init(pad_x, body_y +| (step_h + step_gap), row_w, step_h).clamp(w, h), compact);
-        const line_space_row = StepperRow.compute(Rect.init(pad_x, body_y +| (step_h + step_gap) * 2, row_w, step_h).clamp(w, h), compact);
-        const para_gap_row = StepperRow.compute(Rect.init(pad_x, body_y +| (step_h + step_gap) * 3, row_w, step_h).clamp(w, h), compact);
+        // Tab 1: Layout (Margin Presets, H-Margin, V-Margin, Line Spacing, Paragraph Gap, Alignment).
+        const margin_preset_card = if (h >= body_y + 84) Rect.init(pad_x, body_y, row_w, 84) else Rect{};
+        var margin_preset_pills: [3]Rect = @splat(.{});
+        if (!margin_preset_card.isEmpty()) {
+            const mp_band = Rect.init(margin_preset_card.x +| 14, margin_preset_card.y +| 34, margin_preset_card.w -| 28, 38);
+            for (0..3) |i| {
+                margin_preset_pills[i] = mp_band.gridCell(3, 1, @intCast(i), 0, if (compact) 6 else 12, 0);
+            }
+        }
+        const step_y0: u16 = body_y +| 94;
+        const step_h: u16 = 58;
+        const step_gap: u16 = 10;
+        const margin_h_row = StepperRow.compute(Rect.init(pad_x, step_y0, row_w, step_h).clamp(w, h), compact);
+        const margin_v_row = StepperRow.compute(Rect.init(pad_x, step_y0 +| (step_h + step_gap), row_w, step_h).clamp(w, h), compact);
+        const line_space_row = StepperRow.compute(Rect.init(pad_x, step_y0 +| (step_h + step_gap) * 2, row_w, step_h).clamp(w, h), compact);
+        const para_gap_row = StepperRow.compute(Rect.init(pad_x, step_y0 +| (step_h + step_gap) * 3, row_w, step_h).clamp(w, h), compact);
 
-        const align_y: u16 = body_y +| (step_h + step_gap) * 4 +| 4;
-        const align_card = if (h >= align_y + 92) Rect.init(pad_x, align_y, row_w, 92) else Rect{};
+        const align_y: u16 = step_y0 +| (step_h + step_gap) * 4 +| 2;
+        const align_card = if (h >= align_y + 88) Rect.init(pad_x, align_y, row_w, 88) else Rect{};
         var align_pills: [2]Rect = @splat(.{});
         if (!align_card.isEmpty()) {
-            const a_band = Rect.init(align_card.x +| 14, align_card.y +| 38, align_card.w -| 28, 42);
+            const a_band = Rect.init(align_card.x +| 14, align_card.y +| 36, align_card.w -| 28, 40);
             for (0..2) |i| {
                 align_pills[i] = a_band.gridCell(2, 1, @intCast(i), 0, if (compact) 8 else 14, 0);
             }
         }
-        const info_y: u16 = align_y +| 106;
-        const layout_info_card = if (h >= info_y + 72) Rect.init(pad_x, info_y, row_w, 68) else Rect{};
+        const info_y: u16 = align_y +| 100;
+        const layout_info_card = if (h >= info_y + 62) Rect.init(pad_x, info_y, row_w, 60) else Rect{};
 
-        // Tab 2: Display (GC16 Refresh, Footer, Status Bar, Tap Zones, Dark Mode, RTL, Frontlight).
+        // Tab 2: Display (GC16 Refresh, Footer, Status Bar, Tap Zones, RTL, Frontlight).
         const gc16_card = if (h >= body_y + 86) Rect.init(pad_x, body_y, row_w, 86) else Rect{};
         var gc16_pills: [5]Rect = @splat(.{});
         if (!gc16_card.isEmpty()) {
@@ -514,26 +527,15 @@ pub const SettingsLayout = struct {
 
         const tz_y: u16 = sb_y +| 66;
         const tap_zone_card = if (h >= tz_y + 86) Rect.init(pad_x, tz_y, row_w, 86) else Rect{};
-        var tap_zone_pills: [3]Rect = @splat(.{});
+        var tap_zone_pills: [4]Rect = @splat(.{});
         if (!tap_zone_card.isEmpty()) {
             const tz_band = Rect.init(tap_zone_card.x +| 14, tap_zone_card.y +| 36, tap_zone_card.w -| 28, 38);
-            for (0..3) |i| {
-                tap_zone_pills[i] = tz_band.gridCell(3, 1, @intCast(i), 0, if (compact) 6 else 12, 0);
+            for (0..4) |i| {
+                tap_zone_pills[i] = tz_band.gridCell(4, 1, @intCast(i), 0, if (compact) 4 else 10, 0);
             }
         }
 
-        const dm_y: u16 = tz_y +| 96;
-        const dark_mode_row = if (h >= dm_y + 56) Rect.init(pad_x, dm_y, row_w, 56) else Rect{};
-        const dark_mode_toggle = if (!dark_mode_row.isEmpty() and dark_mode_row.w >= 240)
-            Rect.init(dark_mode_row.right() -| 110, dark_mode_row.y +| 6, 96, 44)
-        else
-            Rect{};
-        const dark_mode_label = if (!dark_mode_row.isEmpty())
-            Rect.init(dark_mode_row.x +| 14, dark_mode_row.y +| 8, (if (!dark_mode_toggle.isEmpty()) dark_mode_toggle.x else dark_mode_row.right()) -| (dark_mode_row.x +| 24), 40)
-        else
-            Rect{};
-
-        const rtl_y: u16 = dm_y +| 66;
+        const rtl_y: u16 = tz_y +| 96;
         const rtl_row = if (h >= rtl_y + 56) Rect.init(pad_x, rtl_y, row_w, 56) else Rect{};
         const rtl_toggle = if (!rtl_row.isEmpty() and rtl_row.w >= 240)
             Rect.init(rtl_row.right() -| 110, rtl_row.y +| 6, 96, 44)
@@ -577,7 +579,6 @@ pub const SettingsLayout = struct {
             .header = top_s.top,
             .back_pill = back_pill,
             .header_title = header_title,
-            .theme_pill = theme_pill,
             .tab_bar = tab_bar,
             .tab_pills = tab_pills,
             .typo_label = typo_label,
@@ -588,6 +589,8 @@ pub const SettingsLayout = struct {
             .bold_toggle = bold_toggle,
             .preview_card = preview_card,
             .preview_body = preview_body,
+            .margin_preset_card = margin_preset_card,
+            .margin_preset_pills = margin_preset_pills,
             .margin_h_row = margin_h_row,
             .margin_v_row = margin_v_row,
             .line_space_row = line_space_row,
@@ -604,9 +607,6 @@ pub const SettingsLayout = struct {
             .status_bar_pills = status_bar_pills,
             .tap_zone_card = tap_zone_card,
             .tap_zone_pills = tap_zone_pills,
-            .dark_mode_row = dark_mode_row,
-            .dark_mode_label = dark_mode_label,
-            .dark_mode_toggle = dark_mode_toggle,
             .rtl_row = rtl_row,
             .rtl_label = rtl_label,
             .rtl_toggle = rtl_toggle,
@@ -620,6 +620,98 @@ pub const SettingsLayout = struct {
             .warm_hit = warm_hit,
             .warm_val = warm_val,
         };
+    }
+};
+
+pub const BookActionSheetLayout = struct {
+    viewport: Rect,
+    sheet: Rect,
+    header: Rect,
+    title: Rect,
+    subtitle: Rect,
+    action_pills: [4]Rect,
+    info_body: Rect,
+    close_pill: Rect,
+
+    pub fn compute(w: u16, h: u16, showing_info: bool) BookActionSheetLayout {
+        const vp = Rect.init(0, 0, w, h);
+        if (w < 160 or h < 240) {
+            return .{
+                .viewport = vp,
+                .sheet = .{},
+                .header = .{},
+                .title = .{},
+                .subtitle = .{},
+                .action_pills = @splat(.{}),
+                .info_body = .{},
+                .close_pill = .{},
+            };
+        }
+        const sw: u16 = @min(w -| 40, 620);
+        const sh: u16 = @min(if (showing_info) @as(u16, 360) else @as(u16, 336), h -| 48);
+        const sx: u16 = (w -| sw) / 2;
+        const sy: u16 = h -| (sh +| 24);
+        const sheet = Rect.init(sx, sy, sw, sh).clamp(w, h);
+        const header = Rect.init(sheet.x +| 2, sheet.y +| 2, sheet.w -| 4, @min(68, sheet.h / 3));
+        const title = Rect.init(header.x +| 18, header.y +| 10, header.w -| 36, 28);
+        const subtitle = Rect.init(header.x +| 18, header.y +| 40, header.w -| 36, 22);
+
+        var pills: [4]Rect = @splat(.{});
+        var info_body = Rect{};
+        var close_pill = Rect{};
+        const inner_x = sheet.x +| 18;
+        const inner_w = sheet.w -| 36;
+        const body_y = header.bottom() +| 14;
+        if (!showing_info) {
+            const avail_h = sheet.bottom() -| (body_y +| 14);
+            const row_gap: u16 = 10;
+            const row_h: u16 = @min(48, (avail_h -| row_gap * 3) / 4);
+            for (0..4) |i| {
+                const py: u16 = body_y +| @as(u16, @intCast(i)) * (row_h +| row_gap);
+                if (py +| row_h <= sheet.bottom() -| 8) {
+                    pills[i] = Rect.init(inner_x, py, inner_w, row_h);
+                }
+            }
+        } else {
+            const btn_h: u16 = 46;
+            close_pill = Rect.init(inner_x, sheet.bottom() -| (btn_h +| 16), inner_w, btn_h);
+            info_body = Rect.init(inner_x, body_y, inner_w, close_pill.y -| (body_y +| 12));
+        }
+        return .{
+            .viewport = vp,
+            .sheet = sheet,
+            .header = header,
+            .title = title,
+            .subtitle = subtitle,
+            .action_pills = pills,
+            .info_body = info_body,
+            .close_pill = close_pill,
+        };
+    }
+};
+
+pub const DictActionBarLayout = struct {
+    bar: Rect,
+    pills: [3]Rect,
+
+    pub fn compute(popup_bounds: Rect, w: u16, h: u16) DictActionBarLayout {
+        if (popup_bounds.w < 120 or popup_bounds.h < 40 or w < 120 or h < 120) {
+            return .{ .bar = .{}, .pills = @splat(.{}) };
+        }
+        const bar_h: u16 = 52;
+        const bar_y: u16 = if (@as(u32, popup_bounds.bottom()) + bar_h + 12 <= h)
+            popup_bounds.bottom() +| 6
+        else if (popup_bounds.y >= bar_h + 8)
+            popup_bounds.y - (bar_h + 6)
+        else
+            h -| (bar_h +| 8);
+        const bar = Rect.init(popup_bounds.x, bar_y, popup_bounds.w, bar_h).clamp(w, h);
+        const inner = bar.insetXY(10, 8);
+        var pills: [3]Rect = @splat(.{});
+        for (0..3) |i| {
+            pills[i] = inner.gridCell(3, 1, @intCast(i), 0, 8, 0);
+        }
+        return .{ .bar = bar, .pills = pills };
     }
 };
 
@@ -736,17 +828,18 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
             }
         }
 
-        // 4. Settings sheet layout (all 3 KOReader tabs).
+        // 4. Settings sheet layout (all 3 KOReader tabs, no dark mode row).
         const st = SettingsLayout.compute(w, h);
-        try expectDisjointSlice(&.{ st.back_pill, st.header_title, st.theme_pill });
+        try expectDisjointSlice(&.{ st.back_pill, st.header_title });
         try expectDisjointSlice(&st.tab_pills);
         try expectDisjointSlice(&.{ st.header, st.tab_bar, st.typo_label, st.font_size_row.card, st.bold_row, st.preview_card });
         try expectDisjointSlice(&st.font_pills);
         try expectDisjointSlice(&.{ st.font_size_row.label, st.font_size_row.dec_pill, st.font_size_row.value, st.font_size_row.inc_pill });
         try expectDisjointSlice(&.{ st.bold_label, st.bold_toggle });
-        try expectDisjointSlice(&.{ st.header, st.tab_bar, st.margin_h_row.card, st.margin_v_row.card, st.line_space_row.card, st.para_gap_row.card, st.align_card, st.layout_info_card });
+        try expectDisjointSlice(&.{ st.header, st.tab_bar, st.margin_preset_card, st.margin_h_row.card, st.margin_v_row.card, st.line_space_row.card, st.para_gap_row.card, st.align_card, st.layout_info_card });
+        try expectDisjointSlice(&st.margin_preset_pills);
         try expectDisjointSlice(&st.align_pills);
-        try expectDisjointSlice(&.{ st.header, st.tab_bar, st.gc16_card, st.footer_card, st.status_bar_row, st.tap_zone_card, st.dark_mode_row, st.rtl_row, st.frontlight_card });
+        try expectDisjointSlice(&.{ st.header, st.tab_bar, st.gc16_card, st.footer_card, st.status_bar_row, st.tap_zone_card, st.rtl_row, st.frontlight_card });
         try expectDisjointSlice(&st.gc16_pills);
         try expectDisjointSlice(&st.footer_pills);
         try expectDisjointSlice(&st.status_bar_pills);
@@ -756,15 +849,32 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         try expectDisjointSlice(&.{ st.bright_hit, st.warm_hit });
         for (st.tab_pills) |r| try expectInside(vp, r);
         for (st.font_pills) |r| try expectInside(vp, r);
+        for (st.margin_preset_pills) |r| try expectInside(vp, r);
         for (st.align_pills) |r| try expectInside(vp, r);
         for (st.gc16_pills) |r| try expectInside(vp, r);
         for (st.footer_pills) |r| try expectInside(vp, r);
         for (st.tap_zone_pills) |r| try expectInside(vp, r);
 
+        // Book Action Sheet & Dict Action Bar layouts stay in-bounds & disjoint.
+        const bas = BookActionSheetLayout.compute(w, h, false);
+        try expectInside(vp, bas.sheet);
+        try expectDisjointSlice(&bas.action_pills);
+        for (bas.action_pills) |r| try expectInside(bas.sheet, r);
+        const bas_info = BookActionSheetLayout.compute(w, h, true);
+        try expectInside(vp, bas_info.sheet);
+        try expectDisjointSlice(&.{ bas_info.header, bas_info.info_body, bas_info.close_pill });
+        const dab = DictActionBarLayout.compute(Rect.init(40, 200, @min(w -| 80, 500), 200), w, h);
+        try expectInside(vp, dab.bar);
+        try expectDisjointSlice(&dab.pills);
+
         // Verify full-bleed ReadingLayout height grows when footer & status bar are hidden.
         const rd_full = ReadingLayout.computeWithChrome(w, h, margins, false, true, .full);
         const rd_compact = ReadingLayout.computeWithChrome(w, h, margins, false, true, .compact);
         const rd_hidden = ReadingLayout.computeWithChrome(w, h, margins, false, false, .hidden);
+        try std.testing.expect(!rd_full.dogear_zone.isEmpty());
+        try std.testing.expect(!rd_full.footer_hit.isEmpty());
+        try std.testing.expect(!rd_compact.footer_hit.isEmpty());
+        try std.testing.expect(rd_hidden.footer_hit.isEmpty());
         try std.testing.expect(rd_compact.page_rect.h > rd_full.page_rect.h);
         try std.testing.expect(rd_hidden.page_rect.h > rd_compact.page_rect.h);
         try std.testing.expect(rd_hidden.header_title.isEmpty());

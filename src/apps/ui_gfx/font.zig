@@ -16,6 +16,14 @@ pub const Rect = surface.Rect;
 pub const TextAlign = enum(u8) { left, center, right };
 
 const MIDDLE_DOT_CODE: u8 = 0x7F;
+const LSQUO_CODE: u8 = 0x80;
+const RSQUO_CODE: u8 = 0x81;
+const LDQUO_CODE: u8 = 0x82;
+const RDQUO_CODE: u8 = 0x83;
+const NDASH_CODE: u8 = 0x84;
+const MDASH_CODE: u8 = 0x85;
+const HELLIP_CODE: u8 = 0x86;
+const MAX_GLYPH_CODE: u8 = HELLIP_CODE;
 const LATIN1_FOLD: *const [64]u8 = "AAAAAA?CEEEEIIII?NOOOOO?OUUUUY??aaaaaa?ceeeeiiii?nooooo?ouuuuy?y";
 
 /// Returns the longest prefix length `<= slice.len` that does not split a UTF-8 codepoint.
@@ -39,15 +47,8 @@ pub fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
 const Utf8FoldIter = struct {
     text: []const u8,
     idx: usize = 0,
-    pending: [2]u8 = .{ 0, 0 },
-    p_len: u8 = 0,
-    p_idx: u8 = 0,
 
     fn next(self: *Utf8FoldIter) ?u8 {
-        if (self.p_idx < self.p_len) {
-            self.p_idx += 1;
-            return self.pending[self.p_idx - 1];
-        }
         if (self.idx >= self.text.len) return null;
         const b = self.text[self.idx];
         if (b < 0x80) {
@@ -63,13 +64,17 @@ const Utf8FoldIter = struct {
         if (b == 0xE2 and self.idx + 2 < self.text.len and self.text[self.idx + 1] == 0x80) {
             const b2 = self.text[self.idx + 2];
             self.idx += 3;
-            if (b2 == 0x94 or b2 == 0xA6) {
-                self.pending = if (b2 == 0x94) .{ '-', 0 } else .{ '.', '.' };
-                self.p_len = if (b2 == 0x94) 1 else 2;
-                self.p_idx = 0;
-                return if (b2 == 0x94) '-' else '.';
-            }
-            return if (b2 == 0x98 or b2 == 0x99) '\'' else if (b2 == 0x9C or b2 == 0x9D) '"' else if (b2 == 0x93) '-' else if (b2 == 0xA2) MIDDLE_DOT_CODE else ' ';
+            return switch (b2) {
+                0x93 => NDASH_CODE,
+                0x94 => MDASH_CODE,
+                0x98 => LSQUO_CODE,
+                0x99 => RSQUO_CODE,
+                0x9C => LDQUO_CODE,
+                0x9D => RDQUO_CODE,
+                0xA2 => MIDDLE_DOT_CODE,
+                0xA6 => HELLIP_CODE,
+                else => ' ',
+            };
         }
         self.idx += @min(std.unicode.utf8ByteSequenceLength(b) catch 1, self.text.len - self.idx);
         return '?';
@@ -77,7 +82,7 @@ const Utf8FoldIter = struct {
 };
 
 inline fn codeToGlyphIdx(ch: u8) u8 {
-    return if (ch >= 0x20 and ch <= 0x7F) ch - 0x20 else '?' - 0x20;
+    return if (ch >= 0x20 and ch <= MAX_GLYPH_CODE) ch - 0x20 else '?' - 0x20;
 }
 
 /// Returns the natural line height in pixels for `font`.
@@ -208,7 +213,7 @@ fn drawTextClipped(surf: *Surface, font: FontId, x: i32, y: i32, max_w: u16, tex
         drawText(surf, font, x, y, text, fg, bg);
         return;
     }
-    const ell_w = measureText(font, "...");
+    const ell_w = measureText(font, "\xE2\x80\xA6");
     const limit: u16 = if (max_w > ell_w) max_w - ell_w else max_w;
     var it = Utf8FoldIter{ .text = text };
     var px: i32 = x;
@@ -220,7 +225,7 @@ fn drawTextClipped(surf: *Surface, font: FontId, x: i32, y: i32, max_w: u16, tex
         px += drawGlyph(surf, font, px, y, ch, fg, bg);
         used = used +| adv;
     }
-    if (max_w >= ell_w) drawText(surf, font, px, y, "...", fg, bg);
+    if (max_w >= ell_w) drawText(surf, font, px, y, "\xE2\x80\xA6", fg, bg);
 }
 
 inline fn alignX(r: Rect, content_w: u16, align_h: TextAlign) i32 {
@@ -286,4 +291,32 @@ pub fn drawTextWrapped(surf: *Surface, font: FontId, rect: Rect, text: []const u
         pos = next_pos;
     }
     return lines;
+}
+
+test "font decodes and renders baked UTF-8 typographic punctuation across all 4 serif sizes" {
+    const sample = "\xE2\x80\x9CWait\xE2\x80\x94don\xE2\x80\x99t go\xE2\x80\xA6\xE2\x80\x9D \xE2\x80\x98a\xE2\x80\x93b\xE2\x80\x99 \xC2\xB7 end";
+    const ascii_fallback = "\"Wait--don't go...\" 'a-b' . end";
+    const serifs = [_]FontId{ .serif_20, .serif_24, .serif_28, .serif_34 };
+
+    var prev_w: u16 = 0;
+    for (serifs) |fid| {
+        const w = measureText(fid, sample);
+        try std.testing.expect(w > prev_w);
+        prev_w = w;
+
+        // Real em-dash is strictly wider than ASCII hyphen and renders distinct pixels.
+        try std.testing.expect(measureText(fid, "\xE2\x80\x94") > measureText(fid, "-"));
+        try std.testing.expect(measureText(fid, "\xE2\x80\x93") > measureText(fid, "-"));
+    }
+
+    var fb1: [(360 * 64) / 2]u8 = undefined;
+    var fb2: [(360 * 64) / 2]u8 = undefined;
+    var s1 = Surface.init(360, 64, &fb1, .gray4);
+    var s2 = Surface.init(360, 64, &fb2, .gray4);
+    s1.clear(Color.WHITE);
+    s2.clear(Color.WHITE);
+    drawText(&s1, .serif_24, 8, 12, sample, Color.BLACK, Color.WHITE);
+    drawText(&s2, .serif_24, 8, 12, ascii_fallback, Color.BLACK, Color.WHITE);
+    try std.testing.expect(s1.crc32() != s2.crc32());
+    try std.testing.expectEqual(@as(u32, 0), s1.oob_writes);
 }

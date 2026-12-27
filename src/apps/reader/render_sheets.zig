@@ -32,11 +32,10 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     if (w < 64 or h < 96) return render_mod.finishStats(ctx, ops);
 
     const lo = layout_mod.TocLayout.compute(w, h, ctrl.engine.rtl_active);
-    const dark = ctx.theme.is_dark;
 
     if (!lo.shadow.isEmpty()) {
-        const s0: u8 = if (ctrl.engine.rtl_active) (if (dark) 0 else 255) else (if (dark) 24 else 168);
-        const s1: u8 = if (ctrl.engine.rtl_active) (if (dark) 24 else 168) else (if (dark) 0 else 255);
+        const s0: u8 = if (ctrl.engine.rtl_active) 255 else 168;
+        const s1: u8 = if (ctrl.engine.rtl_active) 168 else 255;
         ui_gfx.drawGradientBand(ctx.surf, lo.shadow, s0, s1, false);
         ops += 1;
     }
@@ -247,15 +246,7 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
     ctx.surf.hline(0, lo.header.bottom() -| 1, w, ctx.theme.border_strong);
     render_mod.drawIconPill(ctx, lo.back_pill, .back, "Back", false, ctx.font(.body));
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.header_title, "Reading Settings", .left, ctx.theme.ink, ctx.theme.surface);
-    render_mod.drawIconPill(
-        ctx,
-        lo.theme_pill,
-        if (ctx.theme.is_dark) .moon else .sun,
-        if (ctx.theme.is_dark) "Dark" else "Light",
-        true,
-        ctx.font(.body),
-    );
-    ops += 5;
+    ops += 4;
 
     // 3-Tab navigation bar (Typography | Layout | Display).
     ctx.surf.fillRect(lo.tab_bar, ctx.theme.bg);
@@ -387,6 +378,22 @@ fn renderSettingsLayoutTab(
     const s = ctrl.settings;
     var val_buf: [80]u8 = undefined;
 
+    if (!lo.margin_preset_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.margin_preset_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.margin_preset_card.x +| 14, lo.margin_preset_card.y +| 8, lo.margin_preset_card.w -| 28, 22), "MARGIN PRESETS", .left, ctx.theme.muted, ctx.theme.surface);
+        const presets = [_]settings_mod.MarginPreset{ .narrow, .balanced, .wide };
+        const matched = s.matchingMarginPreset();
+        const wide_labels = lo.viewport.w >= 720;
+        for (presets, lo.margin_preset_pills) |preset, r| {
+            if (r.isEmpty()) continue;
+            const active = matched != null and matched.? == preset;
+            const lbl = if (wide_labels) preset.detailLabel() else preset.label();
+            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        ops += 2;
+    }
+
     const mh_txt = std.fmt.bufPrint(&val_buf, "{d} px", .{s.margins.left}) catch "";
     ops += drawStepperRow(ctx, lo.margin_h_row, "Left / Right Margin", mh_txt, pill_font);
 
@@ -479,23 +486,15 @@ fn renderSettingsDisplayTab(
     if (!lo.tap_zone_card.isEmpty()) {
         ui_gfx.drawCardElevated(ctx.surf, lo.tap_zone_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.tap_zone_card.x +| 14, lo.tap_zone_card.y +| 10, lo.tap_zone_card.w -| 28, 22), "TAP ZONES", .left, ctx.theme.muted, ctx.theme.surface);
-        const zones = [_]settings_mod.TapZoneLayout{ .standard, .left_handed, .one_hand_right };
+        const zones = [_]settings_mod.TapZoneLayout{ .standard, .one_hand_left, .one_hand_right, .edges_only };
+        const tz_font = if (lo.viewport.w >= 780) pill_font else ctx.font(.caption);
         for (zones, lo.tap_zone_pills) |z, r| {
             if (r.isEmpty()) continue;
             const active = s.tap_zone_layout == z;
-            ui_gfx.drawPill(ctx.surf, r, pill_font, z.label(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ui_gfx.drawPill(ctx.surf, r, tz_font, z.label(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
             ops += 1;
         }
         ops += 2;
-    }
-
-    if (!lo.dark_mode_row.isEmpty()) {
-        ui_gfx.drawCardElevated(ctx.surf, lo.dark_mode_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.dark_mode_label, "Dark Mode", .left, ctx.theme.ink, ctx.theme.surface);
-        if (!lo.dark_mode_toggle.isEmpty()) {
-            ui_gfx.drawToggle(ctx.surf, lo.dark_mode_toggle.x, lo.dark_mode_toggle.y, ctx.theme.is_dark, ctx.theme.accent, ctx.theme.bg);
-        }
-        ops += 3;
     }
 
     if (!lo.rtl_row.isEmpty()) {
@@ -699,4 +698,70 @@ fn drawSettingsRow(ctx: RenderCtx, rect: Rect, text: []const u8) void {
     if (rect.isEmpty()) return;
     ui_gfx.drawCardElevated(ctx.surf, rect, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), rect.insetXY(16, 8), text, .left, ctx.theme.ink, ctx.theme.surface);
+}
+
+pub fn drawBookActionSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32 {
+    if (!ctrl.book_sheet.visible) return 0;
+    const book = ctrl.shelf.findBook(ctrl.book_sheet.book_id) orelse return 0;
+    const lo = layout_mod.BookActionSheetLayout.compute(ctx.surf.width(), ctx.surf.height(), ctrl.book_sheet.showing_info);
+    if (lo.sheet.isEmpty()) return 0;
+
+    var ops: u32 = 0;
+    ui_gfx.drawCardElevated(ctx.surf, lo.sheet, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border_strong, 3);
+    ui_gfx.fillRoundedRect(ctx.surf, lo.header, @min(ctx.theme.radius_card, 12), ctx.theme.surface);
+    ctx.surf.hline(lo.header.x, lo.header.bottom(), lo.header.w, ctx.theme.border_strong);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.title, book.title(), .left, ctx.theme.ink, ctx.theme.surface);
+    var sub_buf: [96]u8 = undefined;
+    const sub = std.fmt.bufPrint(&sub_buf, "{s} \xC2\xB7 {s} \xC2\xB7 {d}%", .{
+        book.author(),
+        book.format.badge(),
+        book.progressPercent(),
+    }) catch book.author();
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.subtitle, sub, .left, ctx.theme.muted, ctx.theme.surface);
+    ops += 5;
+
+    if (!ctrl.book_sheet.showing_info) {
+        const is_bm = ctrl.annotations.isPageBookmarked(book.id, book.current_page);
+        const labels = [_][]const u8{
+            "Open",
+            if (is_bm) "Remove Bookmark" else "Bookmark",
+            "Info",
+            "Delete",
+        };
+        for (labels, lo.action_pills, 0..) |lbl, r, idx| {
+            if (r.isEmpty()) continue;
+            const filled = (idx == 0);
+            ui_gfx.drawPill(ctx.surf, r, ctx.font(.body), lbl, filled, if (filled) ctx.theme.accent else ctx.theme.border_strong, if (filled) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+    } else {
+        var info_buf: [192]u8 = undefined;
+        const size_kb = (book.file_size_bytes +| 1023) / 1024;
+        const path_str = if (book.path_len > 0) book.path() else "Local";
+        const info_txt = std.fmt.bufPrint(&info_buf, "Format: {s}\nPages: {d} (at p.{d})\nProgress: {d}%\nSize: {d} KiB\nPath: {s}", .{
+            book.format.badge(),
+            book.total_pages,
+            @as(u64, book.current_page) + 1,
+            book.progressPercent(),
+            size_kb,
+            path_str,
+        }) catch "";
+        _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.body), lo.info_body, info_txt, .left, ctx.theme.ink, ctx.theme.bg, 6);
+        ui_gfx.drawPill(ctx.surf, lo.close_pill, ctx.font(.body), "Close", true, ctx.theme.accent, ctx.theme.accent_fg);
+        ops += 2;
+    }
+    return ops;
+}
+
+pub fn drawDictActionBarCtx(popup_bounds: Rect, ctx: RenderCtx) u32 {
+    const lo = layout_mod.DictActionBarLayout.compute(popup_bounds, ctx.surf.width(), ctx.surf.height());
+    if (lo.bar.isEmpty()) return 0;
+    ui_gfx.drawCardElevated(ctx.surf, lo.bar, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, 2);
+    const labels = [_][]const u8{ "Highlight", "Note", "Close" };
+    for (labels, lo.pills, 0..) |lbl, r, idx| {
+        if (r.isEmpty()) continue;
+        const filled = (idx == 0);
+        ui_gfx.drawPill(ctx.surf, r, ctx.font(.caption), lbl, filled, if (filled) ctx.theme.accent else ctx.theme.border_strong, if (filled) ctx.theme.accent_fg else ctx.theme.bg);
+    }
+    return 4;
 }

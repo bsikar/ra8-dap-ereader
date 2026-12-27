@@ -127,12 +127,15 @@ pub const TapZoneLayout = enum(u8) {
     one_hand_right = 2,
     edges_only = 3,
 
+    /// One-handed left-thumb preset alias (shares enum tag with `left_handed` for unowned `reader.zig` parity).
+    pub const one_hand_left: TapZoneLayout = .left_handed;
+
     pub fn label(self: TapZoneLayout) []const u8 {
         return switch (self) {
             .standard => "Standard",
-            .left_handed => "Left-Handed",
+            .left_handed => "One-Hand L",
             .one_hand_right => "One-Hand R",
-            .edges_only => "Edges Only",
+            .edges_only => "Edges",
         };
     }
 
@@ -142,6 +145,71 @@ pub const TapZoneLayout = enum(u8) {
             1 => .left_handed,
             2 => .one_hand_right,
             3 => .edges_only,
+            else => error.InvalidEnumValue,
+        };
+    }
+};
+
+pub const MarginPreset = enum(u8) {
+    narrow = 0,
+    balanced = 1,
+    wide = 2,
+
+    pub fn label(self: MarginPreset) []const u8 {
+        return switch (self) {
+            .narrow => "Narrow",
+            .balanced => "Balanced",
+            .wide => "Wide",
+        };
+    }
+
+    pub fn detailLabel(self: MarginPreset) []const u8 {
+        return switch (self) {
+            .narrow => "Narrow 24/32",
+            .balanced => "Balanced 56/56",
+            .wide => "Wide 96/80",
+        };
+    }
+
+    pub fn margins(self: MarginPreset) Margins {
+        return switch (self) {
+            .narrow => .{ .top = 32, .bottom = 32, .left = 24, .right = 24 },
+            .balanced => .{ .top = 56, .bottom = 56, .left = 56, .right = 56 },
+            .wide => .{ .top = 80, .bottom = 80, .left = 96, .right = 96 },
+        };
+    }
+};
+
+pub const FooterInfoMode = enum(u8) {
+    page_count = 0,
+    percent = 1,
+    time_left = 2,
+    clock_battery = 3,
+
+    pub fn next(self: FooterInfoMode) FooterInfoMode {
+        return switch (self) {
+            .page_count => .percent,
+            .percent => .time_left,
+            .time_left => .clock_battery,
+            .clock_battery => .page_count,
+        };
+    }
+
+    pub fn label(self: FooterInfoMode) []const u8 {
+        return switch (self) {
+            .page_count => "Page X/Y",
+            .percent => "Percent",
+            .time_left => "Time Left",
+            .clock_battery => "Clock + Bat",
+        };
+    }
+
+    pub fn fromByte(b: u8) SettingsError!FooterInfoMode {
+        return switch (b) {
+            0 => .page_count,
+            1 => .percent,
+            2 => .time_left,
+            3 => .clock_battery,
             else => error.InvalidEnumValue,
         };
     }
@@ -295,6 +363,7 @@ pub const ReaderSettings = struct {
     para_spacing_px: u8 = DEFAULT_PARA_SPACING_PX,
     text_align: TextAlignment = .justified,
     footer_style: FooterStyle = .full,
+    footer_info_mode: FooterInfoMode = .page_count,
     show_status_bar: bool = true,
     font_bold: bool = false,
     frontlight: FrontlightState = .{},
@@ -338,6 +407,27 @@ pub const ReaderSettings = struct {
     pub fn setFooterStyle(self: *ReaderSettings, style: FooterStyle) void {
         self.footer_style = style;
         self.show_progress_bar = (style != .hidden);
+    }
+
+    pub fn cycleFooterInfoMode(self: *ReaderSettings) FooterInfoMode {
+        self.footer_info_mode = self.footer_info_mode.next();
+        return self.footer_info_mode;
+    }
+
+    pub fn applyMarginPreset(self: *ReaderSettings, preset: MarginPreset) void {
+        self.margins = preset.margins();
+    }
+
+    pub fn matchingMarginPreset(self: ReaderSettings) ?MarginPreset {
+        inline for (std.enums.values(MarginPreset)) |p| {
+            const m = p.margins();
+            if (self.margins.left == m.left and self.margins.right == m.right and
+                self.margins.top == m.top and self.margins.bottom == m.bottom)
+            {
+                return p;
+            }
+        }
+        return null;
     }
 
     pub fn stepFontSize(self: *ReaderSettings, delta_pt: i8) void {
@@ -464,6 +554,7 @@ pub const ReaderSettings = struct {
         if (norm.show_status_bar) flags2 |= 1 << 0;
         if (norm.font_bold) flags2 |= 1 << 1;
         out[27] = flags2;
+        out[28] = @backingInt(norm.footer_info_mode);
 
         const crc = std.hash.Crc32.hash(out[0..36]);
         std.mem.writeInt(u32, out[36..40], crc, .little);
@@ -507,6 +598,10 @@ pub const ReaderSettings = struct {
                 try FooterStyle.fromByte(data[26])
             else
                 (if (prog_flag) .full else .hidden),
+            .footer_info_mode = if (ver == SETTINGS_VERSION)
+                try FooterInfoMode.fromByte(data[28])
+            else
+                .page_count,
             .show_status_bar = if (ver == SETTINGS_VERSION) (data[27] & (1 << 0)) != 0 else true,
             .font_bold = if (ver == SETTINGS_VERSION) (data[27] & (1 << 1)) != 0 else false,
             .frontlight = .{
@@ -730,4 +825,45 @@ test "settings v1 backward-compatible decode, v2 fields roundtrip, and KOReader 
     try std.testing.expectEqual(@as(u8, 12), st.gc16_cadence);
     st.stepGc16Cadence(1);
     try std.testing.expectEqual(@as(u8, 20), st.gc16_cadence);
+}
+
+test "margin presets, footer info cycle persistence, and one-handed tap-zone presets" {
+    var s = ReaderSettings.defaults();
+    try std.testing.expectEqual(@as(?MarginPreset, null), s.matchingMarginPreset());
+
+    s.applyMarginPreset(.narrow);
+    try std.testing.expectEqual(@as(u16, 24), s.margins.left);
+    try std.testing.expectEqual(@as(u16, 32), s.margins.top);
+    try std.testing.expectEqual(@as(?MarginPreset, .narrow), s.matchingMarginPreset());
+
+    s.applyMarginPreset(.balanced);
+    try std.testing.expectEqual(@as(u16, 56), s.margins.left);
+    try std.testing.expectEqual(@as(u16, 56), s.margins.top);
+    try std.testing.expectEqual(@as(?MarginPreset, .balanced), s.matchingMarginPreset());
+
+    s.applyMarginPreset(.wide);
+    try std.testing.expectEqual(@as(u16, 96), s.margins.left);
+    try std.testing.expectEqual(@as(u16, 80), s.margins.top);
+    try std.testing.expectEqual(@as(?MarginPreset, .wide), s.matchingMarginPreset());
+
+    // Footer tap cycle order: page_count -> percent -> time_left -> clock_battery -> page_count.
+    try std.testing.expectEqual(FooterInfoMode.page_count, s.footer_info_mode);
+    try std.testing.expectEqual(FooterInfoMode.percent, s.cycleFooterInfoMode());
+    try std.testing.expectEqual(FooterInfoMode.time_left, s.cycleFooterInfoMode());
+    try std.testing.expectEqual(FooterInfoMode.clock_battery, s.cycleFooterInfoMode());
+
+    // Persist footer_info_mode + one_hand_left through CRC-32 v2 encode/decode.
+    s.tap_zone_layout = .one_hand_left;
+    try std.testing.expectEqual(TapZoneLayout.left_handed, s.tap_zone_layout);
+    try std.testing.expectEqualStrings("One-Hand L", s.tap_zone_layout.label());
+    try std.testing.expectEqualStrings("One-Hand R", TapZoneLayout.one_hand_right.label());
+
+    var buf: [ENCODED_LEN]u8 = undefined;
+    try std.testing.expectEqual(ENCODED_LEN, try s.encode(&buf));
+    const dec = try ReaderSettings.decode(&buf);
+    try std.testing.expectEqual(FooterInfoMode.clock_battery, dec.footer_info_mode);
+    try std.testing.expectEqual(TapZoneLayout.one_hand_left, dec.tap_zone_layout);
+    try std.testing.expectEqual(@as(?MarginPreset, .wide), dec.matchingMarginPreset());
+
+    try std.testing.expectEqual(FooterInfoMode.page_count, s.cycleFooterInfoMode());
 }

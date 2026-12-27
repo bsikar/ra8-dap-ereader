@@ -66,14 +66,16 @@ pub const ProseMetrics = struct {
 pub fn bodyFontForFamily(family: settings_mod.FontFamily) ui_gfx.FontId {
     return switch (family) {
         .sans_serif, .monospace => .sans_24,
-        .serif, .dyslexic, .cjk_mincho => .serif_26,
+        .serif, .dyslexic, .cjk_mincho => .serif_24,
     };
 }
 
 pub fn bodyFontForSettings(family: settings_mod.FontFamily, font_size_pt: u8, font_bold: bool) ui_gfx.FontId {
-    if (font_size_pt <= 14) return .sans_18;
-    if (font_size_pt >= 26 or (font_bold and font_size_pt >= 22)) return .sans_34_bold;
-    return bodyFontForFamily(family);
+    _ = font_bold;
+    return switch (family) {
+        .sans_serif, .monospace => if (font_size_pt <= 14) .sans_18 else if (font_size_pt >= 25) .sans_34_bold else .sans_24,
+        .serif, .dyslexic, .cjk_mincho => if (font_size_pt <= 14) .serif_20 else if (font_size_pt <= 18) .serif_24 else if (font_size_pt <= 24) .serif_28 else .serif_34,
+    };
 }
 
 pub fn monoCellWidth(font: ui_gfx.FontId) u16 {
@@ -311,11 +313,14 @@ pub fn decodeEntity(body: []const u8, out: []u8) usize {
     if (std.mem.eql(u8, body, "ensp")) return writeSlice(out, " ");
     if (std.mem.eql(u8, body, "emsp")) return writeSlice(out, " ");
     if (std.mem.eql(u8, body, "shy")) return writeSlice(out, "\xC2\xAD");
-    if (std.mem.eql(u8, body, "lsquo") or std.mem.eql(u8, body, "rsquo")) return writeSlice(out, "'");
-    if (std.mem.eql(u8, body, "ldquo") or std.mem.eql(u8, body, "rdquo")) return writeSlice(out, "\"");
-    if (std.mem.eql(u8, body, "mdash")) return writeSlice(out, "--");
-    if (std.mem.eql(u8, body, "ndash")) return writeSlice(out, "-");
-    if (std.mem.eql(u8, body, "hellip")) return writeSlice(out, "...");
+    if (std.mem.eql(u8, body, "lsquo")) return writeSlice(out, "\xE2\x80\x98");
+    if (std.mem.eql(u8, body, "rsquo")) return writeSlice(out, "\xE2\x80\x99");
+    if (std.mem.eql(u8, body, "ldquo")) return writeSlice(out, "\xE2\x80\x9C");
+    if (std.mem.eql(u8, body, "rdquo")) return writeSlice(out, "\xE2\x80\x9D");
+    if (std.mem.eql(u8, body, "mdash")) return writeSlice(out, "\xE2\x80\x94");
+    if (std.mem.eql(u8, body, "ndash")) return writeSlice(out, "\xE2\x80\x93");
+    if (std.mem.eql(u8, body, "hellip")) return writeSlice(out, "\xE2\x80\xA6");
+    if (std.mem.eql(u8, body, "middot")) return writeSlice(out, "\xC2\xB7");
 
     if (body[0] == '#' and body.len >= 2) {
         const is_hex = (body[1] == 'x' or body[1] == 'X');
@@ -1023,7 +1028,7 @@ test "OPF and NCX extraction with entities and RTL spine progression" {
     const n = try parseNcx(ncx, &toc);
     try std.testing.expectEqual(@as(usize, 3), n);
     try std.testing.expectEqual(@as(u8, 0), toc[0].depth);
-    try std.testing.expectEqualStrings("Book I -- Dune", toc[0].label());
+    try std.testing.expectEqualStrings("Book I \xE2\x80\x94 Dune", toc[0].label());
     try std.testing.expectEqual(@as(u8, 1), toc[1].depth);
     try std.testing.expectEqualStrings("text/ch1.xhtml", toc[1].src());
     try std.testing.expectEqual(@as(u8, 0), toc[2].depth);
@@ -1253,7 +1258,7 @@ test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries 
     try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz012345", reassembled[0..rlen]);
 }
 
-test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping, and compact viewport safety" {
+test "Stage 6 proportional serif_24 reflow: Alice Ch1 column fill, zero clipping, and compact viewport safety" {
     const zip_mod = @import("zip_reader.zig");
     const raw = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -1269,7 +1274,7 @@ test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping
     const ch1 = try archive.readEntryByName(raw, "epub/text/chapter-1.xhtml", scratch);
 
     const cfg = ReflowConfig.fromSettings(ReaderSettings.defaults(), 1072, 1448);
-    try std.testing.expectEqual(@as(?ui_gfx.FontId, .serif_26), cfg.font);
+    try std.testing.expectEqual(@as(?ui_gfx.FontId, .serif_24), cfg.font);
     const text_w = cfg.contentTextWidth();
     try std.testing.expectEqual(@as(u16, 912), text_w);
 
@@ -1278,14 +1283,14 @@ test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping
 
     var p0: [42]ReflowLine = undefined;
     const n0 = try extractPageLines(ch1, &idx, 0, cfg, &p0);
-    try std.testing.expect(n0 >= 20 and n0 <= 36);
+    try std.testing.expect(n0 >= 20 and n0 <= 38);
 
     var fill_sum: u64 = 0;
     var body_non_last: u64 = 0;
     var indented_count: usize = 0;
     for (p0[0..n0]) |*ln| {
         const eff_w: u16 = text_w -| (if (ln.is_indented) cfg.first_line_indent_px else 0);
-        const wpx = ui_gfx.measureText(.serif_26, ln.text());
+        const wpx = ui_gfx.measureText(.serif_24, ln.text());
         try std.testing.expect(wpx <= eff_w);
         try std.testing.expect(std.unicode.utf8ValidateSlice(ln.text()));
         if (ln.is_indented) indented_count += 1;
@@ -1309,20 +1314,20 @@ test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping
     const cmp_w = cfg_cmp.contentTextWidth();
     for (po[0..no]) |*ln| {
         const eff_w: u16 = cmp_w -| (if (ln.is_indented) cfg_cmp.first_line_indent_px else 0);
-        try std.testing.expect(ui_gfx.measureText(.serif_26, ln.text()) <= eff_w);
+        try std.testing.expect(ui_gfx.measureText(.serif_24, ln.text()) <= eff_w);
         try std.testing.expect(std.unicode.utf8ValidateSlice(ln.text()));
     }
 }
 
-test "Audit #6 (Stage 6 proportional serif_26): hyphen, soft-hyphen, and overlong splits never duplicate" {
-    // 1 line per page with serif_26 proportional measurement (~232px column).
+test "Audit #6 (Stage 6 proportional serif_24): hyphen, soft-hyphen, and overlong splits never duplicate" {
+    // 1 line per page with serif_24 proportional measurement (~232px column).
     const cfg = ReflowConfig{
         .viewport_w = 272,
         .viewport_h = 100,
         .margins = .{ .top = 10, .bottom = 10, .left = 10, .right = 10 },
         .font_size_pt = 16,
         .line_spacing_pct = 135,
-        .font = .serif_26,
+        .font = .serif_24,
         .first_line_indent_px = 0,
         .heading_reserve_px = 0,
     };
@@ -1367,7 +1372,7 @@ test "Audit #6 (Stage 6 proportional serif_26): hyphen, soft-hyphen, and overlon
         const cnt = try extractPageLines(long_xhtml, &idx3, @intCast(pi), cfg, &pl);
         for (0..cnt) |li| {
             const t = pl[li].text();
-            try std.testing.expect(ui_gfx.measureText(.serif_26, t) <= cfg.contentTextWidth());
+            try std.testing.expect(ui_gfx.measureText(.serif_24, t) <= cfg.contentTextWidth());
             @memcpy(reassembled[rlen .. rlen + t.len], t);
             rlen += t.len;
         }
@@ -1452,4 +1457,29 @@ test "KOReader live reflow matrix: margins, line spacing, para gap, font size, f
     full_bleed.setFooterStyle(.hidden);
     full_bleed.show_status_bar = false;
     try std.testing.expect(ReflowConfig.fromSettings(full_bleed, 1072, 1448).effectiveContentHeight() > base_cfg.effectiveContentHeight());
+}
+
+test "4-tier real serif mapping across 12..36 pt and typographic entity decoding" {
+    try std.testing.expectEqual(ui_gfx.FontId.serif_20, bodyFontForSettings(.serif, 12, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_20, bodyFontForSettings(.serif, 14, true));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_24, bodyFontForSettings(.serif, 16, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_24, bodyFontForSettings(.serif, 18, true));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_28, bodyFontForSettings(.serif, 20, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_28, bodyFontForSettings(.serif, 24, true));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_34, bodyFontForSettings(.serif, 26, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_34, bodyFontForSettings(.serif, 36, true));
+    // Sans stays sans across all sizes.
+    try std.testing.expectEqual(ui_gfx.FontId.sans_18, bodyFontForSettings(.sans_serif, 12, false));
+    try std.testing.expectEqual(ui_gfx.FontId.sans_24, bodyFontForSettings(.sans_serif, 18, false));
+    try std.testing.expectEqual(ui_gfx.FontId.sans_34_bold, bodyFontForSettings(.sans_serif, 28, false));
+
+    var out: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("\xE2\x80\x9C", out[0..decodeEntity("ldquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x9D", out[0..decodeEntity("rdquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x98", out[0..decodeEntity("lsquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x99", out[0..decodeEntity("rsquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x94", out[0..decodeEntity("mdash", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x93", out[0..decodeEntity("ndash", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\xA6", out[0..decodeEntity("hellip", &out)]);
+    try std.testing.expectEqualStrings("\xC2\xB7", out[0..decodeEntity("middot", &out)]);
 }

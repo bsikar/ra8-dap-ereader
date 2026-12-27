@@ -9,13 +9,20 @@ const std = @import("std");
 
 pub const PACK_BYTES: []const u8 = @embedFile("fonts_pack.bin");
 pub const MAGIC = "UIGF";
-pub const GLYPH_COUNT: u8 = 96; // Printable ASCII 0x20..0x7E + 0x7F middle dot (U+00B7)
+pub const FACE_COUNT: u8 = 7;
+pub const GLYPH_COUNT: u8 = 103; // ASCII 0x20..0x7E + middle dot + smart quotes + en/em-dash + ellipsis
 
 pub const FontId = enum(u8) {
     sans_18 = 0,
     sans_24 = 1,
     sans_34_bold = 2,
-    serif_26 = 3,
+    serif_20 = 3,
+    serif_24 = 4,
+    serif_28 = 5,
+    serif_34 = 6,
+
+    /// Backwards-compatible alias for unowned `theme.zig` / `ui_gfx/root.zig` callers.
+    pub const serif_26: FontId = .serif_24;
 };
 
 pub const FaceHeader = struct {
@@ -70,4 +77,28 @@ pub fn glyphRleBytes(id: FontId, meta: GlyphMeta) []const u8 {
     const hdr = faceHeader(id);
     const start: usize = @as(usize, hdr.blob_off) + meta.data_off;
     return if (start < PACK_BYTES.len) PACK_BYTES[start..] else &.{};
+}
+
+test "font_data exposes 7 faces with 103 glyphs and monotonic serif metrics" {
+    try std.testing.expectEqualStrings(MAGIC, PACK_BYTES[0..4]);
+    try std.testing.expectEqual(FACE_COUNT, faceCount());
+    try std.testing.expectEqual(GLYPH_COUNT, PACK_BYTES[6]);
+    try std.testing.expectEqual(FontId.serif_24, FontId.serif_26);
+
+    const h20 = faceHeader(.serif_20);
+    const h24 = faceHeader(.serif_24);
+    const h28 = faceHeader(.serif_28);
+    const h34 = faceHeader(.serif_34);
+    try std.testing.expect(h20.line_height < h24.line_height);
+    try std.testing.expect(h24.line_height < h28.line_height);
+    try std.testing.expect(h28.line_height < h34.line_height);
+
+    // Verify all 8 extended typographic glyphs (indices 95..102) have non-zero advance & bitmap.
+    for (std.enums.values(FontId)) |fid| {
+        for (95..103) |gi| {
+            const m = glyphMeta(fid, @intCast(gi));
+            try std.testing.expect(m.advance > 0);
+            try std.testing.expect(m.width > 0 and m.height > 0);
+        }
+    }
 }

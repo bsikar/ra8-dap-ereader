@@ -84,7 +84,11 @@ pub const TouchController = struct {
         input: TouchInput,
     ) HitResult {
         if (vw == 0 or vh == 0) return .none;
-        const lo = cam_layout.Layout.compute(vw, vh, &ui_gfx.Theme.epaper_light);
+        const theme: *const ui_gfx.Theme = if (app.dark_mode)
+            &ui_gfx.Theme.epaper_dark
+        else
+            &ui_gfx.Theme.epaper_light;
+        const lo = cam_layout.Layout.compute(vw, vh, theme);
         return switch (app.screen) {
             .viewfinder => handleViewfinder(app, zoom, &lo, input),
             .gallery => handleGallery(app, &lo, input),
@@ -190,10 +194,13 @@ pub const TouchController = struct {
             }
             for (lo.gal_thumbs[0..lo.gal_thumb_count], 0..) |tr, idx| {
                 if (idx < app.gal.count and tr.contains(px, py)) {
-                    app.gal.selected_index = idx;
-                    app.dirty_refresh = .quality_gc16;
+                    app.handleAction(.{ .gallery_select = idx });
                     return .gallery_thumb;
                 }
+            }
+            if (app.gal.count > 0 and lo.gal_photo_card.contains(px, py)) {
+                app.handleAction(.{ .gallery_select = app.gal.selected_index });
+                return .gallery_thumb;
             }
         }
         return .none;
@@ -263,11 +270,35 @@ fn testInteractionSinkWrite(_: ?*anyopaque, req: @import("gallery.zig").CaptureR
     return req.resolution.estimatedJpegKb();
 }
 
+const TestInteractionHooks = struct {
+    load_calls: u32 = 0,
+    delete_calls: u32 = 0,
+    next_free_kb: u32 = 512_000,
+
+    fn loadPhoto(raw: ?*anyopaque, _: []const u8, dst: []u8) anyerror!@import("gallery.zig").PhotoPixels {
+        const self: *TestInteractionHooks = @ptrCast(@alignCast(raw orelse return error.IoFailed));
+        self.load_calls += 1;
+        const n: usize = 16 * 12;
+        if (dst.len < n) return error.BufferTooSmall;
+        @memset(dst[0..n], 0x80);
+        return .{ .pixels = dst[0..n], .width = 16, .height = 12 };
+    }
+
+    fn deletePhoto(raw: ?*anyopaque, _: []const u8) anyerror!u32 {
+        const self: *TestInteractionHooks = @ptrCast(@alignCast(raw orelse return error.IoFailed));
+        self.delete_calls += 1;
+        return self.next_free_kb;
+    }
+};
+
 test "camera interaction maps tap-to-focus ROI, deck shutter/flash/gallery, pinch zoom, and delete modal" {
     var cam = cam_app.CameraApp.init();
     var zoom = PreviewZoom{};
+    var hooks = TestInteractionHooks{};
     cam.sensor_ctrl.attachBackend(true);
     cam.gal.attachCaptureSink(.{ .write_fn = testInteractionSinkWrite });
+    cam.attachPhotoLoader(.{ .ctx = @ptrCast(&hooks), .load_photo_fn = TestInteractionHooks.loadPhoto });
+    cam.attachPhotoDelete(.{ .ctx = @ptrCast(&hooks), .delete_photo_fn = TestInteractionHooks.deletePhoto });
     cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
     cam.onEnter();
 
@@ -318,6 +349,17 @@ test "camera interaction maps tap-to-focus ROI, deck shutter/flash/gallery, pinc
         .y = 1340,
     }));
     try std.testing.expectEqual(cam_app.Screen.gallery, cam.screen);
+    try std.testing.expect(hooks.load_calls >= 1);
+    try std.testing.expect(cam.gal.viewerPixels() != null);
+
+    // Tapping filmstrip thumbnail triggers PhotoLoaderHook for selected photo.
+    const loads_before = hooks.load_calls;
+    try std.testing.expectEqual(HitResult.gallery_thumb, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = 100,
+        .y = 1230,
+    }));
+    try std.testing.expectEqual(loads_before + 1, hooks.load_calls);
 
     // Gallery top-right DELETE button opens delete modal; top-left BACK returns to viewfinder.
     try std.testing.expectEqual(HitResult.gallery_delete_btn, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
@@ -332,7 +374,9 @@ test "camera interaction maps tap-to-focus ROI, deck shutter/flash/gallery, pinc
         .x = 700,
         .y = 740,
     }));
+    try std.testing.expectEqual(@as(u32, 1), hooks.delete_calls);
     try std.testing.expectEqual(@as(usize, 0), cam.gal.count);
+    try std.testing.expect(cam.gal.viewerPixels() == null);
 
     try std.testing.expectEqual(HitResult.gallery_back, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
         .kind = .tap,

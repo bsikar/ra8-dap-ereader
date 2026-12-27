@@ -32,10 +32,15 @@ pub const FlashMode = sensor.FlashMode;
 pub const MonoFilter = sensor.MonoFilter;
 pub const ThermalStatus = sensor.ThermalStatus;
 pub const SensorController = sensor.SensorController;
+pub const PhotoPixels = gallery.PhotoPixels;
 pub const PhotoEntry = gallery.PhotoEntry;
 pub const StorageStatus = gallery.StorageStatus;
 pub const CaptureRequest = gallery.CaptureRequest;
 pub const CaptureSink = gallery.CaptureSink;
+pub const PhotoLoaderHook = gallery.PhotoLoaderHook;
+pub const PhotoDeleteHook = gallery.PhotoDeleteHook;
+pub const LoadError = gallery.LoadError;
+pub const DeleteError = gallery.DeleteError;
 pub const Gallery = gallery.Gallery;
 
 test {

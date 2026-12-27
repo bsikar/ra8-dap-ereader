@@ -10,6 +10,19 @@ const sensor = @import("sensor.zig");
 pub const max_photos: usize = 64;
 pub const max_path_len: usize = 48;
 pub const min_free_kb_for_capture: u32 = 2048;
+pub const viewer_buf_bytes: usize = 20 * 1024;
+
+pub const PhotoPixels = struct {
+    pixels: []const u8 = &.{},
+    width: u16 = 0,
+    height: u16 = 0,
+
+    pub fn isValid(self: PhotoPixels) bool {
+        if (self.width == 0 or self.height == 0) return false;
+        const need: usize = @as(usize, self.width) * @as(usize, self.height);
+        return self.pixels.len >= need;
+    }
+};
 
 pub const PhotoEntry = struct {
     id: u32 = 0,
@@ -55,10 +68,38 @@ pub const CaptureRequest = struct {
     timestamp_s: u64,
 };
 
+pub const LoadError = error{
+    NoPhotoSelected,
+    SdNotMounted,
+    LoaderUnavailable,
+    InvalidPhoto,
+    LoadFailed,
+};
+
+pub const DeleteError = error{
+    NotPending,
+    NoPhotoSelected,
+    SdNotMounted,
+    DeleteUnavailable,
+    DeleteFailed,
+};
+
 /// Real capture + FAT32 SD write callback required to persist photos honestly.
 pub const CaptureSink = struct {
     ctx: ?*anyopaque = null,
     write_fn: *const fn (ctx: ?*anyopaque, req: CaptureRequest) CaptureError!u32,
+};
+
+/// Zero-heap SD photo pixel loader callback (`path`, caller scratch buffer -> `PhotoPixels`).
+pub const PhotoLoaderHook = struct {
+    ctx: ?*anyopaque = null,
+    load_photo_fn: *const fn (?*anyopaque, []const u8, []u8) anyerror!PhotoPixels,
+};
+
+/// Zero-heap SD photo delete callback (`path` -> updated `free_kb` on SD card).
+pub const PhotoDeleteHook = struct {
+    ctx: ?*anyopaque = null,
+    delete_photo_fn: *const fn (?*anyopaque, []const u8) anyerror!u32,
 };
 
 pub const Gallery = struct {
@@ -69,6 +110,17 @@ pub const Gallery = struct {
     delete_confirm_pending: bool = false,
     storage: StorageStatus = .{},
     capture_sink: ?CaptureSink = null,
+    photo_loader: ?PhotoLoaderHook = null,
+    photo_delete: ?PhotoDeleteHook = null,
+    viewer_scratch: ?[]u8 = null,
+    viewer_buf: [viewer_buf_bytes]u8 = @splat(0),
+    viewer_entry_id: ?u32 = null,
+    viewer_external_pixels: ?[]const u8 = null,
+    viewer_pixels_offset: usize = 0,
+    viewer_pixels_len: usize = 0,
+    viewer_w: u16 = 0,
+    viewer_h: u16 = 0,
+    viewer_load_failed: bool = false,
 
     pub fn init() Gallery {
         return .{};
@@ -76,6 +128,129 @@ pub const Gallery = struct {
 
     pub fn attachCaptureSink(self: *Gallery, sink: ?CaptureSink) void {
         self.capture_sink = sink;
+    }
+
+    pub fn attachPhotoLoader(self: *Gallery, hook: ?PhotoLoaderHook) void {
+        self.photo_loader = hook;
+    }
+
+    pub fn attachPhotoDelete(self: *Gallery, hook: ?PhotoDeleteHook) void {
+        self.photo_delete = hook;
+    }
+
+    pub fn attachViewerScratch(self: *Gallery, scratch: ?[]u8) void {
+        self.viewer_scratch = scratch;
+        self.clearViewer();
+    }
+
+    pub fn clearViewer(self: *Gallery) void {
+        self.viewer_entry_id = null;
+        self.viewer_external_pixels = null;
+        self.viewer_pixels_offset = 0;
+        self.viewer_pixels_len = 0;
+        self.viewer_w = 0;
+        self.viewer_h = 0;
+        self.viewer_load_failed = false;
+    }
+
+    pub fn viewerPixelsForId(self: *const Gallery, id: u32) ?PhotoPixels {
+        const vid = self.viewer_entry_id orelse return null;
+        if (vid != id or self.viewer_w == 0 or self.viewer_h == 0 or self.viewer_pixels_len == 0) {
+            return null;
+        }
+        const need: usize = @as(usize, self.viewer_w) * @as(usize, self.viewer_h);
+        if (self.viewer_pixels_len < need) return null;
+        if (self.viewer_external_pixels) |ext| {
+            if (ext.len < need) return null;
+            return .{
+                .pixels = ext[0..need],
+                .width = self.viewer_w,
+                .height = self.viewer_h,
+            };
+        }
+        const buf: []const u8 = self.viewer_scratch orelse &self.viewer_buf;
+        if (self.viewer_pixels_offset > buf.len or buf.len - self.viewer_pixels_offset < need) {
+            return null;
+        }
+        return .{
+            .pixels = buf[self.viewer_pixels_offset .. self.viewer_pixels_offset + need],
+            .width = self.viewer_w,
+            .height = self.viewer_h,
+        };
+    }
+
+    pub fn viewerPixels(self: *const Gallery) ?PhotoPixels {
+        const cur = self.current() orelse return null;
+        return self.viewerPixelsForId(cur.id);
+    }
+
+    pub fn selectPhoto(self: *Gallery, idx: usize) bool {
+        if (idx >= self.count) return false;
+        self.delete_confirm_pending = false;
+        if (self.selected_index != idx) {
+            self.selected_index = idx;
+            self.viewer_load_failed = false;
+        }
+        return true;
+    }
+
+    pub fn loadSelectedPhoto(self: *Gallery) LoadError!PhotoPixels {
+        if (self.count == 0 or self.selected_index >= self.count) {
+            self.clearViewer();
+            return error.NoPhotoSelected;
+        }
+        if (!self.storage.sd_mounted) {
+            self.clearViewer();
+            return error.SdNotMounted;
+        }
+        const hook = self.photo_loader orelse return error.LoaderUnavailable;
+        const dst: []u8 = self.viewer_scratch orelse &self.viewer_buf;
+        const entry = &self.entries[self.selected_index];
+
+        const px = hook.load_photo_fn(hook.ctx, entry.path(), dst) catch |err| {
+            self.clearViewer();
+            self.viewer_load_failed = true;
+            return switch (err) {
+                error.SdNotMounted, error.CardNotPresent, error.NotMounted, error.HotEjectLatched => error.SdNotMounted,
+                else => error.LoadFailed,
+            };
+        };
+        if (!px.isValid()) {
+            self.clearViewer();
+            self.viewer_load_failed = true;
+            return error.InvalidPhoto;
+        }
+
+        const need: usize = @as(usize, px.width) * @as(usize, px.height);
+        const dst_start = @intFromPtr(dst.ptr);
+        const dst_end = dst_start + dst.len;
+        const px_start = @intFromPtr(px.pixels.ptr);
+        const px_end = px_start + need;
+
+        self.clearViewer();
+        if (px_start >= dst_start and px_end >= px_start and px_end <= dst_end) {
+            self.viewer_pixels_offset = px_start - dst_start;
+            self.viewer_pixels_len = need;
+            self.viewer_external_pixels = null;
+        } else if (need <= dst.len) {
+            @memcpy(dst[0..need], px.pixels[0..need]);
+            self.viewer_pixels_offset = 0;
+            self.viewer_pixels_len = need;
+            self.viewer_external_pixels = null;
+        } else {
+            self.viewer_external_pixels = px.pixels[0..need];
+            self.viewer_pixels_offset = 0;
+            self.viewer_pixels_len = need;
+        }
+        self.viewer_entry_id = entry.id;
+        self.viewer_w = px.width;
+        self.viewer_h = px.height;
+        self.viewer_load_failed = false;
+        if (entry.width == 0 or entry.height == 0) {
+            entry.width = px.width;
+            entry.height = px.height;
+        }
+        return self.viewerPixels().?;
     }
 
     pub fn saveCapture(
@@ -133,12 +308,14 @@ pub const Gallery = struct {
     pub fn nextPhoto(self: *Gallery) void {
         if (self.count == 0) return;
         self.delete_confirm_pending = false;
+        self.viewer_load_failed = false;
         self.selected_index = (self.selected_index + 1) % self.count;
     }
 
     pub fn prevPhoto(self: *Gallery) void {
         if (self.count == 0) return;
         self.delete_confirm_pending = false;
+        self.viewer_load_failed = false;
         self.selected_index = (self.selected_index + self.count - 1) % self.count;
     }
 
@@ -152,24 +329,43 @@ pub const Gallery = struct {
         self.delete_confirm_pending = false;
     }
 
-    pub fn confirmDeleteSelected(self: *Gallery) bool {
-        if (!self.delete_confirm_pending or self.count == 0 or self.selected_index >= self.count) {
-            return false;
+    pub fn confirmDeleteSelected(self: *Gallery) DeleteError!u32 {
+        if (!self.delete_confirm_pending) return error.NotPending;
+        if (self.count == 0 or self.selected_index >= self.count) {
+            self.delete_confirm_pending = false;
+            return error.NoPhotoSelected;
         }
-        const freed_kb = self.entries[self.selected_index].size_kb;
+        if (!self.storage.sd_mounted) {
+            self.delete_confirm_pending = false;
+            return error.SdNotMounted;
+        }
+        const hook = self.photo_delete orelse {
+            self.delete_confirm_pending = false;
+            return error.DeleteUnavailable;
+        };
+        const updated_free_kb = hook.delete_photo_fn(hook.ctx, self.entries[self.selected_index].path()) catch |err| {
+            self.delete_confirm_pending = false;
+            return switch (err) {
+                error.SdNotMounted, error.CardNotPresent, error.NotMounted, error.HotEjectLatched => error.SdNotMounted,
+                else => error.DeleteFailed,
+            };
+        };
+
+        self.clearViewer();
         var i = self.selected_index;
         while (i + 1 < self.count) : (i += 1) {
             self.entries[i] = self.entries[i + 1];
         }
+        self.entries[self.count - 1] = .{};
         self.count -= 1;
-        self.storage.free_kb +|= freed_kb;
+        self.storage.free_kb = updated_free_kb;
         self.delete_confirm_pending = false;
         if (self.count == 0) {
             self.selected_index = 0;
         } else if (self.selected_index >= self.count) {
             self.selected_index = self.count - 1;
         }
-        return true;
+        return updated_free_kb;
     }
 };
 
@@ -177,8 +373,51 @@ fn testCaptureSinkWrite(_: ?*anyopaque, req: CaptureRequest) CaptureError!u32 {
     return req.resolution.estimatedJpegKb();
 }
 
+const TestDeleteState = struct {
+    free_kb: u32 = 10_000,
+    calls: u32 = 0,
+    fail_err: ?anyerror = null,
+    last_path_buf: [max_path_len]u8 = @splat(0),
+    last_path_len: usize = 0,
+
+    fn deleteFn(raw: ?*anyopaque, path: []const u8) anyerror!u32 {
+        const self: *TestDeleteState = @ptrCast(@alignCast(raw orelse return error.IoFailed));
+        self.calls += 1;
+        const n = @min(path.len, self.last_path_buf.len);
+        @memcpy(self.last_path_buf[0..n], path[0..n]);
+        self.last_path_len = n;
+        if (self.fail_err) |e| return e;
+        return self.free_kb;
+    }
+};
+
+const TestLoaderState = struct {
+    calls: u32 = 0,
+    fail_err: ?anyerror = null,
+    fill_byte: u8 = 0x5A,
+    w: u16 = 16,
+    h: u16 = 12,
+
+    fn loadFn(raw: ?*anyopaque, _: []const u8, dst: []u8) anyerror!PhotoPixels {
+        const self: *TestLoaderState = @ptrCast(@alignCast(raw orelse return error.IoFailed));
+        self.calls += 1;
+        if (self.fail_err) |e| return e;
+        const hdr = "P5\n16 12\n255\n";
+        const px_len: usize = @as(usize, self.w) * @as(usize, self.h);
+        if (hdr.len + px_len > dst.len) return error.BufferTooSmall;
+        @memcpy(dst[0..hdr.len], hdr);
+        @memset(dst[hdr.len .. hdr.len + px_len], self.fill_byte);
+        return .{
+            .pixels = dst[hdr.len .. hdr.len + px_len],
+            .width = self.w,
+            .height = self.h,
+        };
+    }
+};
+
 test "gallery capture save to SD, error guards, browse wrap, and two-step delete" {
     var gal = Gallery.init();
+    var del_state = TestDeleteState{};
     // Default storage is honestly unmounted (0 KB free).
     try std.testing.expect(!gal.storage.sd_mounted);
     try std.testing.expectEqual(@as(u32, 0), gal.storage.free_kb);
@@ -206,30 +445,88 @@ test "gallery capture save to SD, error guards, browse wrap, and two-step delete
     const cur_first = gal.current() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), cur_first.id);
 
-    // Two-step delete refuses unconfirmed delete and reclaims space on confirm.
-    try std.testing.expect(!gal.confirmDeleteSelected());
+    // Two-step delete refuses unconfirmed delete and unhooked delete honestly.
+    try std.testing.expectError(error.NotPending, gal.confirmDeleteSelected());
     try std.testing.expect(gal.requestDeleteSelected());
     gal.cancelDelete();
-    try std.testing.expect(!gal.confirmDeleteSelected());
-
-    const free_before = gal.storage.free_kb;
+    try std.testing.expectError(error.NotPending, gal.confirmDeleteSelected());
     try std.testing.expect(gal.requestDeleteSelected());
-    try std.testing.expect(gal.confirmDeleteSelected());
+    try std.testing.expectError(error.DeleteUnavailable, gal.confirmDeleteSelected());
+    try std.testing.expectEqual(@as(usize, 2), gal.count);
+
+    // Attach PhotoDeleteHook and confirm real delete updates free_kb from hook return value.
+    const free_before = gal.storage.free_kb;
+    del_state.free_kb = free_before + 220;
+    gal.attachPhotoDelete(.{ .ctx = @ptrCast(&del_state), .delete_photo_fn = TestDeleteState.deleteFn });
+    try std.testing.expect(gal.requestDeleteSelected());
+    const updated_free = try gal.confirmDeleteSelected();
+    try std.testing.expectEqual(free_before + 220, updated_free);
     try std.testing.expectEqual(@as(usize, 1), gal.count);
     try std.testing.expectEqual(free_before + 220, gal.storage.free_kb);
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.JPG", del_state.last_path_buf[0..del_state.last_path_len]);
     const cur_second = gal.current() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), cur_second.id);
 }
 
+test "gallery PhotoLoaderHook loads real PGM pixels, clears deleted viewer entry, and surfaces honest errors" {
+    var gal = Gallery.init();
+    var loader = TestLoaderState{ .fill_byte = 0x7C };
+    var del_state = TestDeleteState{ .free_kb = 12_345 };
+
+    gal.attachCaptureSink(.{ .write_fn = testCaptureSinkWrite });
+    gal.attachPhotoLoader(.{ .ctx = @ptrCast(&loader), .load_photo_fn = TestLoaderState.loadFn });
+    gal.attachPhotoDelete(.{ .ctx = @ptrCast(&del_state), .delete_photo_fn = TestDeleteState.deleteFn });
+    gal.storage = .{ .sd_mounted = true, .free_kb = 10_000 };
+
+    _ = try gal.saveCapture(.binned_1536x864, 0, false, 100);
+    _ = try gal.saveCapture(.binned_1536x864, 0, false, 101);
+    try std.testing.expect(gal.viewerPixels() == null);
+
+    // Select photo 0 and load real PGM pixels into zero-heap viewer buffer.
+    try std.testing.expect(gal.selectPhoto(0));
+    const px = try gal.loadSelectedPhoto();
+    try std.testing.expectEqual(@as(u16, 16), px.width);
+    try std.testing.expectEqual(@as(u16, 12), px.height);
+    try std.testing.expectEqual(@as(usize, 192), px.pixels.len);
+    try std.testing.expectEqual(@as(u8, 0x7C), px.pixels[0]);
+    try std.testing.expect(gal.viewerPixels() != null);
+
+    // Deleting photo 0 clears the deleted viewer entry and updates free_kb.
+    try std.testing.expect(gal.requestDeleteSelected());
+    _ = try gal.confirmDeleteSelected();
+    try std.testing.expect(gal.viewerPixels() == null);
+    try std.testing.expectEqual(@as(u32, 12_345), gal.storage.free_kb);
+    try std.testing.expectEqual(@as(usize, 1), gal.count);
+
+    // Detached SD card surfaces SdNotMounted on both load and delete.
+    gal.storage.sd_mounted = false;
+    try std.testing.expectError(error.SdNotMounted, gal.loadSelectedPhoto());
+    try std.testing.expect(gal.requestDeleteSelected());
+    try std.testing.expectError(error.SdNotMounted, gal.confirmDeleteSelected());
+    try std.testing.expectEqual(@as(usize, 1), gal.count);
+
+    // Hook I/O error surfaces LoadFailed / DeleteFailed honestly.
+    gal.storage.sd_mounted = true;
+    loader.fail_err = error.NotFound;
+    try std.testing.expectError(error.LoadFailed, gal.loadSelectedPhoto());
+    try std.testing.expect(gal.viewer_load_failed);
+    del_state.fail_err = error.IoFailed;
+    try std.testing.expect(gal.requestDeleteSelected());
+    try std.testing.expectError(error.DeleteFailed, gal.confirmDeleteSelected());
+    try std.testing.expectEqual(@as(usize, 1), gal.count);
+}
+
 test "camera gallery fault injection: unmounted SD, storage full, gallery full, delete guards, and u32 bounds" {
     var gal = Gallery.init();
+    var del_state = TestDeleteState{ .free_kb = std.math.maxInt(u32) };
     gal.attachCaptureSink(.{ .write_fn = testCaptureSinkWrite });
+    gal.attachPhotoDelete(.{ .ctx = @ptrCast(&del_state), .delete_photo_fn = TestDeleteState.deleteFn });
     // Empty gallery operations stay safe.
     try std.testing.expect(gal.current() == null);
     gal.nextPhoto();
     gal.prevPhoto();
     try std.testing.expect(!gal.requestDeleteSelected());
-    try std.testing.expect(!gal.confirmDeleteSelected());
+    try std.testing.expectError(error.NotPending, gal.confirmDeleteSelected());
 
     // Unmounted SD and StorageFull boundaries (including 2048 < 2200 full-res JPEG).
     gal.storage.sd_mounted = false;
@@ -240,16 +537,16 @@ test "camera gallery fault injection: unmounted SD, storage full, gallery full, 
     gal.storage.free_kb = min_free_kb_for_capture;
     try std.testing.expectError(error.StorageFull, gal.saveCapture(.full_4608x2592, 0, false, 1));
 
-    // Photo ID wrap at maxInt(u32) and free_kb saturation on delete.
+    // Photo ID wrap at maxInt(u32) and free_kb update on delete.
     gal.storage.free_kb = std.math.maxInt(u32);
     gal.next_photo_id = std.math.maxInt(u32);
     const saved = try gal.saveCapture(.binned_1536x864, 0, false, 10);
     try std.testing.expectEqual(std.math.maxInt(u32), saved.id);
     try std.testing.expectEqual(@as(u32, 1), gal.next_photo_id);
     gal.storage.free_kb = std.math.maxInt(u32) - 10;
-    try std.testing.expect(!gal.confirmDeleteSelected());
+    try std.testing.expectError(error.NotPending, gal.confirmDeleteSelected());
     try std.testing.expect(gal.requestDeleteSelected());
-    try std.testing.expect(gal.confirmDeleteSelected());
+    _ = try gal.confirmDeleteSelected();
     try std.testing.expectEqual(std.math.maxInt(u32), gal.storage.free_kb);
     try std.testing.expectEqual(@as(usize, 0), gal.count);
 

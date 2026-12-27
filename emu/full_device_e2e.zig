@@ -109,7 +109,7 @@ fn readAudioSigMirror(sess: anytype) !AudioSigSnap {
 }
 
 fn maybeDumpStage8(state: *const board.EreaderState, name: []const u8) !void {
-    const dir_c = std.c.getenv("RA8_STAGE8_DIR") orelse return;
+    const dir_c = std.c.getenv("RA8_STAGE9_DIR") orelse std.c.getenv("RA8_STAGE8_DIR") orelse return;
     const dir_s = std.mem.span(dir_c);
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.raw", .{ dir_s, name });
@@ -135,6 +135,12 @@ fn stepCores(sess: anytype, started: *bool, has_cpu1: bool, cpu0_insns: u64, cpu
     try sess.setRunBudget(.cpu0, cpu0_insns);
     const ended0 = if (!started.*) try sess.run(.cpu0, .run) else try sess.run(.cpu0, .cont);
     started.* = true;
+    if (ended0 != .count) {
+        const pc = sess.register(.cpu0, .pc) catch 0;
+        const lr = sess.register(.cpu0, .lr) catch 0;
+        const sp = sess.register(.cpu0, .sp) catch 0;
+        std.debug.print("\n[E2E FAULT] ended0={s} pc=0x{x:0>8} lr=0x{x:0>8} sp=0x{x:0>8}\n", .{ @tagName(ended0), pc, lr, sp });
+    }
     try std.testing.expectEqual(ra8.session.api.Ended.count, ended0);
     if (has_cpu1) {
         try sess.setRunBudget(.cpu1, cpu1_insns);
@@ -705,14 +711,15 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     var started = false;
     _ = try bootUntilReady(sess, state, &started, false);
 
-    // Open Camera (275, 430), wait for IMX708 + CEU preview, trigger shutter -> saves IMG_0001.PGM.
+    // Open Camera (275, 430), wait >= 215 ms for CAM_PWUP (R374/C367) + IMX708 + CEU preview, trigger shutter -> saves IMG_0001.PGM.
     try tapAndSettle(sess, mounted, state, &started, false, 275, 430, 1);
     var pr: usize = 0;
     while (pr < 35) : (pr += 1) {
-        try stepCores(sess, &started, false, 2_500_000, 0);
+        try stepCores(sess, &started, false, 10_000_000, 0);
         const m = try readHwMirror(sess);
         if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
     }
+    try maybeDumpStage8(state, "09a_camera_live_viewfinder");
     var ctl: [64]u8 = undefined;
     _ = try mounted.control("cam.shutter", "1", &ctl);
     var cr: usize = 0;
@@ -777,12 +784,11 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     var started = false;
     _ = try bootUntilReady(sess, state, &started, false);
 
-    // Pre-enable BT rails cleanly (0 seq violations) before Settings walkthrough so pollRadios syncs bt.enabled.
+    // Pre-enable BT rails in strict FSC-BT1058 order (PWR_EN -> SYS_CTRL >20ms & PWR>=100ms -> RESET_N).
     board.driveGpioOutput(&brd.pins, pins.bt_pwr_en, true);
-    board.driveGpioOutput(&brd.pins, pins.bt_reset_n, true);
-    state.bt.powered_since_ns = 0;
-    state.now_ns = @max(state.now_ns, 200_000_000);
     board.driveGpioOutput(&brd.pins, pins.bt_sys_ctrl, true);
+    state.now_ns = @max(state.now_ns, 200_000_000);
+    board.driveGpioOutput(&brd.pins, pins.bt_reset_n, true);
 
     // 1. Settings -> Storage (light mode)
     try tapAndSettle(sess, mounted, state, &started, false, 797, 430, 2); // Settings

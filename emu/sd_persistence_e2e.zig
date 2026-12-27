@@ -278,11 +278,11 @@ test "Test A: Detached microSD boots honestly unmounted and Camera refuses captu
     try std.testing.expectEqual(@as(u32, 0), m0.sd_free_kb);
     try std.testing.expectEqual(@as(u32, 0), brd.card.writes);
 
-    // Open Camera and press shutter with no SD card -> honestly refuses save.
+    // Open Camera and wait >= 215 ms for CAM_PWUP (R374/C367), then press shutter with no SD card -> honestly refuses save.
     try tapAndSettle(sess, mounted, state, &started, 275, 430, 1);
     var r: usize = 0;
-    while (r < 30) : (r += 1) {
-        try stepCpu0(sess, &started, 2_500_000);
+    while (r < 35) : (r += 1) {
+        try stepCpu0(sess, &started, 10_000_000);
         const m = try readMirror(sess);
         if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
     }
@@ -348,11 +348,11 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
         try std.testing.expect(m_boot.sd_free_kb >= 60_000);
         try std.testing.expect(brd.card.reads > 0);
 
-        // Tap Camera card (275, 430), wait for IMX708 + CEU preview, then press shutter!
+        // Tap Camera card (275, 430), wait >= 215 ms for CAM_PWUP (R374/C367) + IMX708 + CEU preview, then press shutter!
         try tapAndSettle(sess, mounted, state, &started, 275, 430, 1);
         var wait_r: usize = 0;
         while (wait_r < 35) : (wait_r += 1) {
-            try stepCpu0(sess, &started, 2_500_000);
+            try stepCpu0(sess, &started, 10_000_000);
             const m = try readMirror(sess);
             if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
         }

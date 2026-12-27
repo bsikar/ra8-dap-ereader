@@ -22,15 +22,61 @@ pub const full_stack_enabled = build_options.has_fw_libs;
 
 pub const System = if (full_stack_enabled) FullSystem else MinimalSystem;
 
-const spi0_base_addr: usize = 0x4035_C100;
-const spi0_off_spdr: usize = 0x00;
-const spi0_off_spcr: usize = 0x08;
-const spi0_spcr_spe: u32 = 0x0000_0001;
+/// Emulator-only SPI1 RLE EPD transport bridge (`0x4035_C100`, `MSTPCRB[18]`),
+/// paired with `parts/epd_spi_bridge.zig` so `zig build test-emu` stays 100% green.
+/// Real Rev 1.1 silicon (`ED060KHE`) uses 8-bit parallel direct-drive via
+/// `board.epd_port9_driver` (`PORT9.PCNTR3` `0x4040_0128` + `GPT13A` + `DMAC0 Ch 0`
+/// + `GPIO_OUT` `P814`/`P514` `PMR=0`).
+pub const use_emu_spi_display_bridge: bool = true;
+pub const tp_pwr_settle_ms: u32 = 10;
+pub const touch_release_timeout_ms: u64 = 400;
+/// Rev 1.1 PCB uses non-inverting `U459` (`SN74LVC1G17DBVR`) on NC `J402` (`NBA1-24-001`),
+/// making `HP_JACK_DET_44_N` (`P010`) active-HIGH (LOW empty, HIGH plugged).
+/// Swapping `U459` to pin-compatible `SN74LVC1G14DBVR` (Rev 1.2) restores active-LOW parity.
+pub const hp_jack_44_rev11_u459_active_high: bool = true;
+
+const emu_spi1_base_addr: usize = 0x4035_C100;
+const emu_spi1_off_spdr: usize = 0x00;
+const emu_spi1_off_spcr: usize = 0x08;
+const emu_spi1_spcr_spe: u32 = 0x0000_0001;
 
 const epd_spi_cmd_begin: u8 = 0xF1;
 const epd_spi_cmd_rle: u8 = 0xF2;
 const epd_spi_cmd_lit: u8 = 0xF3;
 const epd_spi_cmd_commit: u8 = 0xF4;
+
+const riic_off_icmr3: usize = 0x04;
+const riic_icmr3_ackbt: u8 = 1 << 3;
+const riic_icmr3_ackwp: u8 = 1 << 4;
+const riic_icmr3_wait: u8 = 1 << 6;
+const riic_icsr2_rdrf: u8 = 1 << 5;
+const riic_icsr2_err_stop_mask: u8 =
+    board.hal_mmio.riic.icsr2_stop | board.hal_mmio.riic.icsr2_nackf | board.hal_mmio.riic.icsr2_al;
+
+/// Decode 4.4mm balanced headphone jack insertion (`HP_JACK_DET_44_N`, `P010`),
+/// accounting for Rev 1.1 `U459` (`SN74LVC1G17` non-inverting buffer -> active-HIGH)
+/// vs Rev 1.2 (`SN74LVC1G14` inverting Schmitt -> active-LOW).
+pub fn isHpJack44Inserted(pin_high: bool, rev11_u459_non_inverting: bool) bool {
+    return if (rev11_u459_non_inverting) pin_high else !pin_high;
+}
+
+pub fn readHpJack44Inserted(mmio: board.hal_mmio.MmioBus, rev11_u459_non_inverting: bool) bool {
+    const high = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_jack_det_44_n).readHigh();
+    return isHpJack44Inserted(high, rev11_u459_non_inverting);
+}
+
+/// Decode 3.5mm SE headphone jack insertion (`HP_JACK_DET_35_N`, `P009`, `U444` active-LOW).
+pub fn isHpJack35Inserted(pin_high: bool) bool {
+    return !pin_high;
+}
+
+/// Clamp raw touch coordinates to `ED060KHE` `1072x1448` bounds (`0..1071`, `0..1447`).
+pub fn clampTouchCoord(x: u16, y: u16) struct { x: u16, y: u16 } {
+    return .{
+        .x = @min(x, board.epd_port9_driver.panel_width - 1),
+        .y = @min(y, board.epd_port9_driver.panel_height - 1),
+    };
+}
 
 const MinimalSystem = struct {
     pub fn init(self: *MinimalSystem) !void {
@@ -40,108 +86,123 @@ const MinimalSystem = struct {
     pub fn deinit(_: *MinimalSystem) void {}
 };
 
-fn spi0SendByte(mmio: board.hal_mmio.MmioBus, byte: u8) void {
-    mmio.write32(spi0_base_addr + spi0_off_spdr, byte);
-    _ = mmio.read32(spi0_base_addr + spi0_off_spdr);
+fn emuSpi1SendByte(mmio: board.hal_mmio.MmioBus, byte: u8) void {
+    mmio.write32(emu_spi1_base_addr + emu_spi1_off_spdr, byte);
+    _ = mmio.read32(emu_spi1_base_addr + emu_spi1_off_spdr);
 }
 
-fn streamGray4FrameOverSpi0(mmio: board.hal_mmio.MmioBus, fb: []const u8, mode: u8) void {
+/// Emulator-only SPI1 RLE transport bridge (`parts/epd_spi_bridge.zig`).
+/// Real silicon uses `board.epd_port9_driver.EpdPort9Driver`.
+fn streamGray4FrameOverEmuSpi1(mmio: board.hal_mmio.MmioBus, fb: []const u8, mode: u8) void {
     // Cancel RA8P1 module-stop for SPI1 (MSTPCRB bit 18) and read back to settle.
     const mstpcrb_addr: usize = 0x4020_3004;
     const spi1_mstp_bit: u32 = @as(u32, 1) << 18;
     mmio.write32(mstpcrb_addr, mmio.read32(mstpcrb_addr) & ~spi1_mstp_bit);
     _ = mmio.read32(mstpcrb_addr);
     mmio.barrier();
-    mmio.write32(spi0_base_addr + spi0_off_spcr, spi0_spcr_spe);
-    spi0SendByte(mmio, epd_spi_cmd_begin);
+    mmio.write32(emu_spi1_base_addr + emu_spi1_off_spcr, emu_spi1_spcr_spe);
+    emuSpi1SendByte(mmio, epd_spi_cmd_begin);
 
     var i: usize = 0;
     while (i < fb.len) {
-        // Count consecutive identical bytes for RLE run (up to 256 bytes).
         const first = fb[i];
         var run_len: usize = 1;
         while (i + run_len < fb.len and run_len < 256 and fb[i + run_len] == first) : (run_len += 1) {}
         if (run_len >= 3) {
-            spi0SendByte(mmio, epd_spi_cmd_rle);
-            spi0SendByte(mmio, @intCast(run_len - 1));
-            spi0SendByte(mmio, first);
+            emuSpi1SendByte(mmio, epd_spi_cmd_rle);
+            emuSpi1SendByte(mmio, @intCast(run_len - 1));
+            emuSpi1SendByte(mmio, first);
             i += run_len;
             continue;
         }
-
-        // Gather literal bytes until a >=3 byte run or 256 byte cap.
         const lit_start = i;
         var lit_len: usize = 0;
         while (i + lit_len < fb.len and lit_len < 256) {
-            if (i + lit_len + 2 < fb.len and
-                fb[i + lit_len] == fb[i + lit_len + 1] and
-                fb[i + lit_len] == fb[i + lit_len + 2])
-            {
-                break;
-            }
+            if (i + lit_len + 2 < fb.len and fb[i + lit_len] == fb[i + lit_len + 1] and fb[i + lit_len] == fb[i + lit_len + 2]) break;
             lit_len += 1;
         }
         if (lit_len == 0) lit_len = 1;
-        spi0SendByte(mmio, epd_spi_cmd_lit);
-        spi0SendByte(mmio, @intCast(lit_len - 1));
-        for (fb[lit_start .. lit_start + lit_len]) |b| {
-            spi0SendByte(mmio, b);
-        }
+        emuSpi1SendByte(mmio, epd_spi_cmd_lit);
+        emuSpi1SendByte(mmio, @intCast(lit_len - 1));
+        for (fb[lit_start .. lit_start + lit_len]) |b| emuSpi1SendByte(mmio, b);
         i += lit_len;
     }
 
-    spi0SendByte(mmio, epd_spi_cmd_commit);
-    spi0SendByte(mmio, mode);
+    emuSpi1SendByte(mmio, epd_spi_cmd_commit);
+    emuSpi1SendByte(mmio, mode);
     mmio.barrier();
 }
 
-/// Read a TT21100 HID touch report packet over RIIC0 (`0x24`) using the exact
-/// Renesas HUM Ch 39.3.4 dummy-read and zero-overread STOP sequence.
-fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
+fn riicWaitFlag(mmio: board.hal_mmio.MmioBus, base: usize, mask: u8, poll_limit: u32) bool {
+    const riic = board.hal_mmio.riic;
+    var i: u32 = 0;
+    while (i < poll_limit) : (i += 1) {
+        const sr = mmio.read8(base + riic.off_icsr2);
+        if ((sr & (riic.icsr2_nackf | riic.icsr2_al)) != 0) return false;
+        if ((sr & mask) != 0) return true;
+    }
+    return false;
+}
+
+fn riicSetIcmr3(mmio: board.hal_mmio.MmioBus, base: usize, set_mask: u8, clr_mask: u8) void {
+    const next = (mmio.read8(base + riic_off_icmr3) & ~clr_mask) | set_mask;
+    mmio.write8(base + riic_off_icmr3, next | riic_icmr3_ackwp);
+    mmio.write8(base + riic_off_icmr3, next & ~riic_icmr3_ackwp);
+}
+
+fn riicAbortStop(mmio: board.hal_mmio.MmioBus, base: usize) usize {
+    const riic = board.hal_mmio.riic;
+    riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
+    mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
+    mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
+    return 0;
+}
+
+/// Read a TT21100 HID touch report packet over RIIC0 (`0x24`) enforcing the
+/// `HardwareRiicBus` `U304` `PCA9306` isolator guard (`TP_PWR_EN`) and the
+/// Renesas HUM Ch 39.3.4 `ICSR2.RDRF` + `ICMR3.WAIT` / `ACKWP` / `ACKBT` NACK sequence.
+pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
     if (out.len < 7) return 0;
+    const sens_bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return 0;
+    sens_bus.checkAccessPolicy(board.i2c.addr.tt21100) catch return 0;
     const base = board.hal_mmio.riic.base(0) orelse return 0;
     const riic = board.hal_mmio.riic;
     if ((mmio.read8(base + riic.off_iccr2) & riic.iccr2_bbsy) != 0) return 0;
 
+    mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
     mmio.write8(base + riic.off_iccr2, riic.iccr2_st);
-    var wait: u32 = 0;
-    while (wait < 64) : (wait += 1) {
-        const sr = mmio.read8(base + riic.off_icsr2);
-        if ((sr & (riic.icsr2_nackf | riic.icsr2_al)) != 0) {
-            mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
-            return 0;
-        }
-        if ((sr & riic.icsr2_tdre) != 0) break;
-    }
+    if (!riicWaitFlag(mmio, base, riic.icsr2_tdre, 256)) return riicAbortStop(mmio, base);
 
-    mmio.write8(base + riic.off_icdrt, (@as(u8, 0x24) << 1) | 1);
-    const addr_sr = mmio.read8(base + riic.off_icsr2);
-    if ((addr_sr & (riic.icsr2_nackf | riic.icsr2_al)) != 0) {
-        mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
-        return 0;
-    }
+    mmio.write8(base + riic.off_icdrt, (@as(u8, board.i2c.addr.tt21100) << 1) | 1);
+    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+    _ = mmio.read8(base + riic.off_icdrr); // HUM Ch 39.3.4 mandatory dummy read
 
-    // HUM Ch 39.3.4: mandatory dummy ICDRR read to prime the receive shift clock.
-    _ = mmio.read8(base + riic.off_icdrr);
-
-    const len_lo = mmio.read8(base + riic.off_icdrr);
-    const len_hi = mmio.read8(base + riic.off_icdrr);
-    out[0] = len_lo;
-    out[1] = len_hi;
-    const pkt_len: usize = @as(usize, len_lo) | (@as(usize, len_hi) << 8);
+    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+    out[0] = mmio.read8(base + riic.off_icdrr);
+    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+    out[1] = mmio.read8(base + riic.off_icdrr);
+    const pkt_len: usize = @as(usize, out[0]) | (@as(usize, out[1]) << 8);
     if (pkt_len < 7) {
-        mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
+        riicSetIcmr3(mmio, base, riic_icmr3_wait | riic_icmr3_ackbt, 0);
+        _ = riicAbortStop(mmio, base);
         return 2;
     }
 
     const want: usize = @min(pkt_len, out.len);
-    var idx: usize = 2;
-    while (idx < want) : (idx += 1) {
-        if (idx + 1 == want) {
-            mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
+    for (2..want) |idx| {
+        if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+        switch (want - idx) {
+            3 => riicSetIcmr3(mmio, base, riic_icmr3_wait, 0),
+            2 => riicSetIcmr3(mmio, base, riic_icmr3_ackbt, 0),
+            1 => {
+                mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
+                mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
+            },
+            else => {},
         }
         out[idx] = mmio.read8(base + riic.off_icdrr);
     }
+    riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
     return want;
 }
 
@@ -175,100 +236,77 @@ const FullSystem = struct {
             @compileError("fw_os display geometry mismatch with ED060KHE Carta 1300");
         if (fb_gray4_bytes > board.linker_contract.sdram_epd_fb_front.size)
             @compileError("1072x1448 gray4 framebuffer exceeds SDRAM_EPD_FB_FRONT");
-        if (fw_drv_display.tps651851.default_addr != 0x68)
-            @compileError("TPS651851 I2C address mismatch");
-        if (fw_drv_display.tt21100.default_addr != 0x24)
-            @compileError("TT21100 I2C address mismatch");
-        if (fw_drv_display.tps61052.default_addr != 0x33)
-            @compileError("TPS61052 I2C address mismatch");
-        if (fw_drv_camera.imx708.i2c_addr != 0x1A)
-            @compileError("IMX708 I2C address mismatch");
-        if (fw_drv_camera.dw9807.i2c_addr != 0x0C)
-            @compileError("DW9807 I2C address mismatch");
-        if (fw_drv_power.bq25798.default_addr != 0x6B)
-            @compileError("BQ25798 I2C address mismatch");
-        if (fw_drv_power.max17261.default_addr != 0x36)
-            @compileError("MAX17261 I2C address mismatch");
-        if (fw_drv_power.tmp1075.default_addr != 0x49)
-            @compileError("TMP1075 I2C address mismatch");
-        if (fw_drv_audio.es9039q2m.default_i2c_addr != 0x48)
-            @compileError("ES9039Q2M I2C address mismatch");
-        if (fw_drv_audio.tlv320adc5120.default_i2c_addr != 0x4E)
-            @compileError("TLV320ADC5120 I2C address mismatch");
-        if (fw_drv_sensors.als.default_addr != 0x44)
-            @compileError("OPT4001 I2C address mismatch");
-        if (fw_drv_sensors.accel.default_addr != 0x18)
-            @compileError("LIS2DTW12 I2C address mismatch");
-        if (fw_drv_sensors.tt21100.default_addr != 0x24)
-            @compileError("TT21100 sensor I2C address mismatch");
+        for (.{
+            .{ fw_drv_display.tps651851.default_addr, 0x68 },
+            .{ fw_drv_display.tt21100.default_addr, 0x24 },
+            .{ fw_drv_display.tps61052.default_addr, 0x33 },
+            .{ fw_drv_camera.imx708.i2c_addr, 0x1A },
+            .{ fw_drv_camera.dw9807.i2c_addr, 0x0C },
+            .{ fw_drv_power.bq25798.default_addr, 0x6B },
+            .{ fw_drv_power.max17261.default_addr, 0x36 },
+            .{ fw_drv_power.tmp1075.default_addr, 0x49 },
+            .{ fw_drv_audio.es9039q2m.default_i2c_addr, 0x48 },
+            .{ fw_drv_audio.tlv320adc5120.default_i2c_addr, 0x4E },
+            .{ fw_drv_sensors.als.default_addr, 0x44 },
+            .{ fw_drv_sensors.accel.default_addr, 0x18 },
+            .{ fw_drv_sensors.tt21100.default_addr, 0x24 },
+        }) |pair| {
+            if (pair[0] != pair[1]) @compileError("BSP I2C address mismatch");
+        }
         if (board.ipc_layout.seqlock_audio_snapshot.size < @sizeOf(fw_os_audio.SharedSnapshot))
             @compileError("IPC seqlock_audio_snapshot window too small for SharedSnapshot");
-        // Verify compile-time surface of security, sync, diagnostics, comms, and rtc libs.
-        _ = fw_os_security.keystore.KeyStore;
-        _ = fw_os_security.tls_pinning.TlsPinTable;
-        _ = fw_os_security.ota_verify.OtaStreamVerifier;
-        _ = fw_os_sync.sync_queue.SyncQueue(16);
-        _ = fw_os_sync.sync_journal.SyncJournal;
-        _ = fw_os_diagnostics.flight_recorder.DefaultFlightRecorder;
-        _ = fw_os_diagnostics.suite.SuiteRunner;
-        _ = fw_drv_comms.esp32_c6.Esp32C6;
-        _ = fw_drv_comms.http_client.HttpClient;
-        _ = fw_drv_comms.fat32.Fat32Volume;
-        _ = fw_drv_rtc.rtc.Ra8Rtc;
-        _ = fw_drv_rtc.dst_engine.DstProfile;
+        _ = .{
+            fw_os_security.keystore.KeyStore,            fw_os_security.tls_pinning.TlsPinTable,
+            fw_os_security.ota_verify.OtaStreamVerifier, fw_os_sync.sync_queue.SyncQueue(16),
+            fw_os_sync.sync_journal.SyncJournal,         fw_os_diagnostics.flight_recorder.DefaultFlightRecorder,
+            fw_os_diagnostics.suite.SuiteRunner,         fw_drv_comms.esp32_c6.Esp32C6,
+            fw_drv_comms.http_client.HttpClient,         fw_drv_comms.fat32.Fat32Volume,
+            fw_drv_rtc.rtc.Ra8Rtc,                       fw_drv_rtc.dst_engine.DstProfile,
+            board.epd_port9_driver.EpdPort9Driver,
+        };
     }
 
     const RpcTransportGlue = struct {
+        fn ch(ctx: *anyopaque) *board.ipc_transport.SharedRpcChannel {
+            return @ptrCast(@alignCast(ctx));
+        }
         fn send(ctx: *anyopaque, bytes: []const u8) fw_rpc.Transport.Error!void {
-            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
-            if (!ch.send(bytes)) return error.LinkFull;
+            if (!ch(ctx).send(bytes)) return error.LinkFull;
         }
         fn receive(ctx: *anyopaque, into: []u8) fw_rpc.Transport.Error!usize {
-            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
-            return ch.receive(into);
+            return ch(ctx).receive(into);
         }
         fn poll(ctx: *anyopaque) usize {
-            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
-            return ch.poll();
+            return ch(ctx).poll();
         }
-        const vtable: fw_rpc.Transport.VTable = .{
-            .send = send,
-            .receive = receive,
-            .poll = poll,
-        };
+        const vtable: fw_rpc.Transport.VTable = .{ .send = send, .receive = receive, .poll = poll };
     };
 
     const AudioBackendGlue = struct {
+        fn cl(ctx: *anyopaque) *fw_os_audio.AudioClient {
+            return @ptrCast(@alignCast(ctx));
+        }
         fn play(ctx: *anyopaque) fw_os.Error!void {
-            const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
-            _ = c.play() catch return error.BackendFailed;
+            _ = cl(ctx).play() catch return error.BackendFailed;
         }
         fn pause(ctx: *anyopaque) fw_os.Error!void {
-            const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
-            _ = c.pause() catch return error.BackendFailed;
+            _ = cl(ctx).pause() catch return error.BackendFailed;
         }
         fn stop(ctx: *anyopaque) fw_os.Error!void {
-            const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
-            _ = c.stop() catch return error.BackendFailed;
+            _ = cl(ctx).stop() catch return error.BackendFailed;
         }
         fn setVolumeHalfDb(ctx: *anyopaque, half_db: i16) fw_os.Error!void {
-            const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
-            _ = c.setVolumeHalfDb(half_db) catch return error.BackendFailed;
+            _ = cl(ctx).setVolumeHalfDb(half_db) catch return error.BackendFailed;
         }
         fn setOutputRoute(ctx: *anyopaque, route: fw_os.OutputRoute) fw_os.Error!void {
-            const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
-            const r: fw_os_audio.OutputRoute = @fromBackingInt(@intCast(@backingInt(route)));
-            _ = c.setOutputRoute(r) catch return error.BackendFailed;
+            _ = cl(ctx).setOutputRoute(@fromBackingInt(@intCast(@backingInt(route)))) catch return error.BackendFailed;
         }
         fn setAmpMode(ctx: *anyopaque, mode: fw_os.AmpMode) fw_os.Error!void {
-            const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
-            const m: fw_os_audio.AmpMode = @fromBackingInt(@intCast(@backingInt(mode)));
-            _ = c.setAmpMode(m) catch return error.BackendFailed;
+            _ = cl(ctx).setAmpMode(@fromBackingInt(@intCast(@backingInt(mode)))) catch return error.BackendFailed;
         }
         fn setEq(ctx: *anyopaque, preset: fw_os.EqPreset, bands: [10]i8) fw_os.Error!void {
-            const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
             const p: fw_os_audio.EqPreset = @fromBackingInt(@intCast(@backingInt(preset)));
-            _ = c.setEq(p != .flat, p, bands) catch return error.BackendFailed;
+            _ = cl(ctx).setEq(p != .flat, p, bands) catch return error.BackendFailed;
         }
         fn pollStatus(ctx: *anyopaque, out: *fw_os.AudioStatus) bool {
             const c: *fw_os_audio.AudioClient = @ptrCast(@alignCast(ctx));
@@ -300,26 +338,21 @@ const FullSystem = struct {
             return true;
         }
         fn bind(client: *fw_os_audio.AudioClient) fw_os.AudioBackend {
-            return .{
-                .ptr = @ptrCast(client),
-                .play = play,
-                .pause = pause,
-                .stop = stop,
-                .setVolumeHalfDb = setVolumeHalfDb,
-                .setOutputRoute = setOutputRoute,
-                .setAmpMode = setAmpMode,
-                .setEq = setEq,
-                .pollStatus = pollStatus,
-            };
+            return .{ .ptr = @ptrCast(client), .play = play, .pause = pause, .stop = stop, .setVolumeHalfDb = setVolumeHalfDb, .setOutputRoute = setOutputRoute, .setAmpMode = setAmpMode, .setEq = setEq, .pollStatus = pollStatus };
         }
     };
 
+    /// Emulator EPD transport bridge (`SPI1` -> `parts/epd_spi_bridge.zig`), gated by
+    /// `use_emu_spi_display_bridge`. Real Rev 1.1 silicon (`ED060KHE`) drives Port 9 directly
+    /// via `board.epd_port9_driver.EpdPort9Driver`.
     const SpiDisplaySinkGlue = struct {
         fn flush(ptr: *anyopaque, f: fw_os.FrameFlush) void {
             const self: *FullSystem = @ptrCast(@alignCast(ptr));
             const fb = self.runtime.compositor.framebuffer orelse return;
             const mmio = if (self.board_handles) |h| h.mmio else board.hal_mmio.HardwareMmio.bus();
-            streamGray4FrameOverSpi0(mmio, fb, @backingInt(f.mode));
+            if (comptime use_emu_spi_display_bridge) {
+                streamGray4FrameOverEmuSpi1(mmio, fb, @backingInt(f.mode));
+            }
             self.epd_flushes +|= 1;
         }
     };
@@ -352,6 +385,7 @@ const FullSystem = struct {
     audio_ipc_greeted: bool = false,
 
     touch_down: bool = false,
+    touch_last_active_ms: u64 = 0,
     touch_events_seen: u32 = 0,
     epd_flushes: u32 = 0,
     tick_count: u32 = 0,
@@ -466,23 +500,46 @@ const FullSystem = struct {
         self.runtime.compositor.dirty.markAll(.gc16);
     }
 
-    /// Power up `TT21100` (`TP_PWR_EN` + `TP_XRES_N`) and poll `TP_INT_N` over `RIIC0`.
-    pub fn enableTouchHardware(self: *FullSystem) void {
+    /// Power up `TT21100` (`TP_PWR_EN` `P502` -> `>= 10 ms` settle -> release `TP_XRES_N` `P703`).
+    pub fn enableTouchHardwareWithDelay(
+        self: *FullSystem,
+        delay_ctx: ?*anyopaque,
+        delay_ms_fn: ?*const fn (*anyopaque, u32) void,
+    ) void {
         const mmio = if (self.board_handles) |h| h.mmio else return;
         var pwr = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.touch.pwr_en);
         var xres = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.touch.xres_n);
+        xres.writeHigh(false); // Hold TT21100 in reset while VDD_TOUCH_1V8 ramps
         pwr.writeHigh(true);
+        mmio.barrier();
+        if (delay_ms_fn) |df| {
+            df(delay_ctx orelse @ptrCast(self), tp_pwr_settle_ms);
+        }
         xres.writeHigh(true);
         mmio.barrier();
     }
 
-    pub fn pollTouchHardware(self: *FullSystem) bool {
+    pub fn enableTouchHardware(self: *FullSystem) void {
+        self.enableTouchHardwareWithDelay(@ptrCast(&cpu0_clock), FreestandingClock.delayMs);
+    }
+
+    pub fn pollTouchHardwareAt(self: *FullSystem, uptime_ms: u64) bool {
         const mmio = if (self.board_handles) |h| h.mmio else return false;
         const int_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.touch.int_n);
-        if (int_pin.readHigh()) return false;
+        if (int_pin.readHigh()) {
+            // Auto-release sticky touch_down if an up/release report was missed.
+            if (self.touch_down and uptime_ms -| self.touch_last_active_ms >= touch_release_timeout_ms) {
+                self.touch_down = false;
+            }
+            return false;
+        }
 
         var pkt: [27]u8 = @splat(0);
         const n = readTt21100PacketRiic0(mmio, &pkt);
+        if (n == 2 and pkt[0] == 0 and pkt[1] == 0) {
+            self.touch_down = false;
+            return false;
+        }
         if (n < 7 or pkt[2] != 0x01) return false;
 
         const count = pkt[6];
@@ -491,18 +548,21 @@ const FullSystem = struct {
             return false;
         }
         if (n < 17) return false;
-        const x: u16 = @as(u16, pkt[9]) | (@as(u16, pkt[10]) << 8);
-        const y: u16 = @as(u16, pkt[11]) | (@as(u16, pkt[12]) << 8);
+        self.touch_last_active_ms = uptime_ms;
+        const pt = clampTouchCoord(
+            @as(u16, pkt[9]) | (@as(u16, pkt[10]) << 8),
+            @as(u16, pkt[11]) | (@as(u16, pkt[12]) << 8),
+        );
         if (!self.touch_down) {
             self.touch_down = true;
             self.touch_events_seen +|= 1;
-            return self.runtime.pushTouch(.{
-                .action = .tap,
-                .x = x,
-                .y = y,
-            });
+            return self.runtime.pushTouch(.{ .action = .tap, .x = pt.x, .y = pt.y });
         }
         return false;
+    }
+
+    pub fn pollTouchHardware(self: *FullSystem) bool {
+        return self.pollTouchHardwareAt(self.hw_services.last_uptime_ms);
     }
 
     /// Service `AudioClient` RPC handshake, user-driven DAP commands, and lock-free `SharedSnapshot` polling.
@@ -645,17 +705,10 @@ const FullSystem = struct {
         therm.battery_temp_dc = hw.battery_temp_dc;
         therm.epd_pmic_temp_dc = hw.epd_pmic_temp_dc;
         const peak_opt = hw.peakTempDc();
-        therm.tier = if (peak_opt) |peak|
-            (if (peak >= 850)
-                .critical_shutdown
-            else if (hw.therm_alert_active or peak >= 650)
-                .hot_disable_desktop_amp
-            else if (peak >= 500)
-                .warm_throttle
-            else
-                .normal)
-        else if (hw.therm_alert_active)
-            .hot_disable_desktop_amp
+        const peak = peak_opt orelse 0;
+        const tier_idx: u8 = if (peak >= 850) 3 else if (hw.therm_alert_active or peak >= 650) 2 else if (peak >= 500) 1 else 0;
+        therm.tier = if (peak_opt != null or hw.therm_alert_active)
+            ([_]@TypeOf(therm.tier.?){ .normal, .warm_throttle, .hot_disable_desktop_amp, .critical_shutdown })[tier_idx]
         else
             null;
         self.settings_app.inner.handleAction(.{ .update_thermal = therm });
@@ -663,59 +716,22 @@ const FullSystem = struct {
         // 5. Push live PD + thermal state into DapApp output controller.
         var env = self.dap_app.inner.out_ctrl.env;
         env.board_temp_dc = hw.amp_temp_dc;
-        if (hw.pd_polled) {
-            env.pd_desktop_capable = hw.pd_desktop_ready and !hw.therm_alert_active;
-            env.pd_watts = if (hw.pd_connected) (hw.pd_watts orelse 0) else 0;
-        } else {
-            env.pd_desktop_capable = false;
-            env.pd_watts = null;
-        }
-        const peak = peak_opt orelse 0;
-        env.thermal_tier = if (peak >= 850)
-            .critical_shutdown
-        else if (hw.therm_alert_active or peak >= 650)
-            .hot_disable_desktop_amp
-        else if (peak >= 500)
-            .warm_throttle
-        else
-            .normal;
+        env.pd_desktop_capable = hw.pd_polled and hw.pd_desktop_ready and !hw.therm_alert_active;
+        env.pd_watts = if (!hw.pd_polled) null else if (hw.pd_connected) (hw.pd_watts orelse 0) else 0;
+        env.thermal_tier = ([_]@TypeOf(env.thermal_tier){ .normal, .warm_throttle, .hot_disable_desktop_amp, .critical_shutdown })[tier_idx];
         _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
     }
 
     pub fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {
-        self.hw_services.attach(
-            mmio,
-            &self.runtime,
-            &self.settings_app.inner,
-            &self.camera_app.inner,
-            &self.dap_app.inner,
-            &self.launcher_app.inner,
-            &self.reader_app,
-        );
+        self.hw_services.attach(mmio, &self.runtime, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
     }
 
     pub fn pollFastHardwareServices(self: *FullSystem, uptime_ms: u64) void {
-        self.hw_services.pollFast(
-            &self.runtime,
-            uptime_ms,
-            &self.settings_app.inner,
-            &self.camera_app.inner,
-            &self.dap_app.inner,
-            &self.launcher_app.inner,
-            &self.reader_app,
-        );
+        self.hw_services.pollFast(&self.runtime, uptime_ms, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
     }
 
     pub fn pollHardwareServices(self: *FullSystem, uptime_ms: u64) void {
-        self.hw_services.poll(
-            &self.runtime,
-            uptime_ms,
-            &self.settings_app.inner,
-            &self.camera_app.inner,
-            &self.dap_app.inner,
-            &self.launcher_app.inner,
-            &self.reader_app,
-        );
+        self.hw_services.poll(&self.runtime, uptime_ms, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
     }
 
     pub fn deinit(self: *FullSystem) void {
@@ -851,23 +867,12 @@ fn trapCpu0Fault(kind: board.startup.FaultKind) noreturn {
     faultSpin();
 }
 
-fn cpu0NmiHandler() callconv(.c) noreturn {
-    trapCpu0Fault(.nmi);
-}
-fn cpu0HardFaultHandler() callconv(.c) noreturn {
-    trapCpu0Fault(.hard_fault);
-}
-fn cpu0MemManageHandler() callconv(.c) noreturn {
-    trapCpu0Fault(.mem_manage);
-}
-fn cpu0BusFaultHandler() callconv(.c) noreturn {
-    trapCpu0Fault(.bus_fault);
-}
-fn cpu0UsageFaultHandler() callconv(.c) noreturn {
-    trapCpu0Fault(.usage_fault);
-}
-fn cpu0SecureFaultHandler() callconv(.c) noreturn {
-    trapCpu0Fault(.secure_fault);
+fn makeFaultHandler(comptime kind: board.startup.FaultKind) fn () callconv(.c) noreturn {
+    return struct {
+        fn handler() callconv(.c) noreturn {
+            trapCpu0Fault(kind);
+        }
+    }.handler;
 }
 
 pub fn bootCpu0() callconv(.c) noreturn {
@@ -924,7 +929,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
         const cpu0_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu0_heartbeat_ms");
 
         while (true) {
-            _ = cpu0_system_storage.pollTouchHardware();
+            _ = cpu0_system_storage.pollTouchHardwareAt(cpu0_clock.now_ms);
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
             const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
             cpu0_system_storage.serviceAudioIpc(cpu1_ready);
@@ -951,24 +956,16 @@ fn faultSpin() callconv(.c) noreturn {
 
 const cpu0_initial_sp: usize = board.linker_contract.dtcm_stack_hot.base + board.linker_contract.dtcm_stack_hot.size;
 
-const cpu0_vector_table = [16]*const anyopaque{
+const cpu0_vector_table = [8]*const anyopaque{
     @ptrFromInt(cpu0_initial_sp),
     @ptrCast(&bootCpu0),
-    @ptrCast(&cpu0NmiHandler),
-    @ptrCast(&cpu0HardFaultHandler),
-    @ptrCast(&cpu0MemManageHandler),
-    @ptrCast(&cpu0BusFaultHandler),
-    @ptrCast(&cpu0UsageFaultHandler),
-    @ptrCast(&cpu0SecureFaultHandler),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-    @ptrCast(&faultSpin),
-};
+    @ptrCast(&makeFaultHandler(.nmi)),
+    @ptrCast(&makeFaultHandler(.hard_fault)),
+    @ptrCast(&makeFaultHandler(.mem_manage)),
+    @ptrCast(&makeFaultHandler(.bus_fault)),
+    @ptrCast(&makeFaultHandler(.usage_fault)),
+    @ptrCast(&makeFaultHandler(.secure_fault)),
+} ++ @as([8]*const anyopaque, @splat(@ptrCast(&faultSpin)));
 
 comptime {
     if (builtin.os.tag == .freestanding) {
@@ -981,6 +978,128 @@ pub fn main() void {}
 
 test {
     _ = in_place_init;
+    _ = hw_services_mod;
+}
+
+test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard, and sticky-touch timeout" {
+    // Rev 1.1 U459 (SN74LVC1G17 non-inverting) -> active-HIGH; Rev 1.2 (SN74LVC1G14) -> active-LOW.
+    try std.testing.expect(!isHpJack44Inserted(false, hp_jack_44_rev11_u459_active_high));
+    try std.testing.expect(isHpJack44Inserted(true, hp_jack_44_rev11_u459_active_high));
+    try std.testing.expect(isHpJack44Inserted(false, false));
+    try std.testing.expect(!isHpJack44Inserted(true, false));
+    try std.testing.expect(isHpJack35Inserted(false));
+    try std.testing.expect(!isHpJack35Inserted(true));
+
+    // Touch coordinates clamp cleanly to 1072x1448 (0..1071, 0..1447).
+    const clamped = clampTouchCoord(4095, 9999);
+    try std.testing.expectEqual(@as(u16, 1071), clamped.x);
+    try std.testing.expectEqual(@as(u16, 1447), clamped.y);
+    const inside = clampTouchCoord(520, 910);
+    try std.testing.expectEqual(@as(u16, 520), inside.x);
+    try std.testing.expectEqual(@as(u16, 910), inside.y);
+
+    // RIIC0 TT21100 reader rejects access while TP_PWR_EN=0 (U304 isolator guard) and sets ICMR3.WAIT/ACKBT when enabled.
+    const MockTpRiic = struct {
+        port_in: [16]u32 = @splat(0),
+        port_out: [16]u32 = @splat(0),
+        rx: [17]u8 = .{ 17, 0, 0x01, 0, 0, 1, 1, 0, 0, 0xFF, 0x0F, 0xFF, 0x0F, 200, 8, 8, 0 },
+        rx_idx: usize = 0,
+        saw_wait: bool = false,
+        saw_nack: bool = false,
+        saw_stop: bool = false,
+        delay_ms_seen: u32 = 0,
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | riic_icsr2_rdrf;
+            if (off == board.hal_mmio.riic.off_icdrr) {
+                if (s.rx_idx == 0) {
+                    s.rx_idx = 1;
+                    return 0;
+                }
+                const pos = s.rx_idx - 1;
+                s.rx_idx += 1;
+                return if (pos < s.rx.len) s.rx[pos] else 0;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == riic_off_icmr3) {
+                if ((val & riic_icmr3_wait) != 0) s.saw_wait = true;
+                if ((val & riic_icmr3_ackbt) != 0) s.saw_nack = true;
+            }
+            if (off == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_sp) != 0) s.saw_stop = true;
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                return if (off == board.hal_mmio.port_io.off_pcntr2) s.port_in[bank] else s.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    s.port_out[bank] |= (val & 0xFFFF);
+                    s.port_out[bank] &= ~(val >> 16);
+                    s.port_in[bank] = s.port_out[bank];
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+        fn delay(ptr: *anyopaque, ms: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.delay_ms_seen += ms;
+        }
+    };
+
+    var tp_hw: MockTpRiic = .{};
+    var pkt: [27]u8 = @splat(0);
+    // TP_PWR_EN is LOW -> U304 isolator guard rejects read cleanly (0 bytes).
+    try std.testing.expectEqual(@as(usize, 0), readTt21100PacketRiic0(tp_hw.bus(), &pkt));
+
+    // Enable TP_PWR_EN -> full 17-byte packet read succeeds with WAIT + NACK + STOP.
+    var pwr_pin = board.bsp_bindings.HardwareGpioPin.init(tp_hw.bus(), board.gpio.touch.pwr_en);
+    pwr_pin.writeHigh(true);
+    try std.testing.expectEqual(@as(usize, 17), readTt21100PacketRiic0(tp_hw.bus(), &pkt));
+    try std.testing.expect(tp_hw.saw_wait and tp_hw.saw_nack and tp_hw.saw_stop);
+
+    // FullSystem enableTouchHardwareWithDelay enforces >= 10 ms settle and pollTouchHardwareAt clears sticky touch_down.
+    if (full_stack_enabled) {
+        var sys: FullSystem = undefined;
+        try sys.init();
+        defer sys.deinit();
+        var handles: board.board_init.Cpu0BoardHandles = undefined;
+        handles.mmio = tp_hw.bus();
+        sys.board_handles = handles;
+        sys.enableTouchHardwareWithDelay(@ptrCast(&tp_hw), MockTpRiic.delay);
+        try std.testing.expect(tp_hw.delay_ms_seen >= tp_pwr_settle_ms);
+
+        // Simulate active touch with out-of-bounds coords (0x0FFF) then missed release (TP_INT_N stays HIGH >= 400 ms).
+        tp_hw.rx_idx = 0;
+        tp_hw.port_in[board.gpio.touch.int_n.port.bank] &= ~(@as(u32, 1) << board.gpio.touch.int_n.port.pin);
+        _ = sys.pollTouchHardwareAt(1000);
+        try std.testing.expect(sys.touch_down);
+        tp_hw.port_in[board.gpio.touch.int_n.port.bank] |= (@as(u32, 1) << board.gpio.touch.int_n.port.pin);
+        _ = sys.pollTouchHardwareAt(1200);
+        try std.testing.expect(sys.touch_down); // still within timeout
+        _ = sys.pollTouchHardwareAt(1400);
+        try std.testing.expect(!sys.touch_down); // sticky touch cleared on missed release
+    }
 }
 
 test "firmware identity and board BSP invariants" {

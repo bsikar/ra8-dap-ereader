@@ -135,10 +135,9 @@ fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row_idx: usi
     const dcy: i32 = @as(i32, card.y) + @as(i32, card.h / 2);
     const disc_col = Color.fromRgb(18, 20, 24);
     ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, disc_r, disc_col, bg);
-    if (th.is_dark) ui_gfx.strokeCircleAA(ctx.surf, dcx, dcy, disc_r, 1, th.border, bg);
     ui_gfx.strokeCircleAA(ctx.surf, dcx, dcy, @max(disc_r - 6, 4), 1, th.muted, disc_col);
-    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, @max(@divTrunc(disc_r, 3), 4), if (th.is_dark) th.ink_soft else th.surface, disc_col);
-    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, 2, disc_col, if (th.is_dark) th.ink_soft else th.surface);
+    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, @max(@divTrunc(disc_r, 3), 4), th.surface, disc_col);
+    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, 2, disc_col, th.surface);
 
     const left_x: u16 = card.x +| @as(u16, @intCast(disc_r * 2)) +| 30;
     const right_w: u16 = if (card.w > 460) 264 else if (card.w > 340) 140 else 0;
@@ -313,7 +312,6 @@ fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rect) void {
     const sheen_lo = Color.fromRgb(96, 102, 112);
     const sheen_hi = Color.fromRgb(138, 144, 154);
     ui_gfx.fillCircleAA(ctx.surf, cx, cy, outer_r, vinyl_black, th.surface_alt);
-    if (th.is_dark) ui_gfx.strokeCircleAA(ctx.surf, cx, cy, outer_r, 2, th.border, th.surface_alt);
     const lbl_r: i32 = @min(@max(@divTrunc(outer_r, 3) + 10, 32), outer_r - 12);
     const step_g: i32 = if (outer_r >= 120) 12 else 10;
     var gr: i32 = outer_r - 10;
@@ -335,7 +333,7 @@ fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rect) void {
         const top_lbl = if (app.currentTrack()) |tr| (if (tr.codec.isDsd()) "DSD" else if (tr.codec.isLossless()) "HI-RES" else "AUDIO") else "AUDIO";
         txt(ctx, Rect.init(@intCast(cx - lbl_r + 8), @intCast(cy - lbl_r + 16), @intCast((lbl_r - 8) * 2), 22), .caption, top_lbl, .center, th.ink, th.bg);
     }
-    const spindle_col = if (th.is_dark) th.ink_soft else vinyl_black;
+    const spindle_col = vinyl_black;
     ui_gfx.fillCircleAA(ctx.surf, cx, cy, @max(@divTrunc(lbl_r, 6), 6), spindle_col, th.bg);
     ui_gfx.fillCircleAA(ctx.surf, cx, cy, 4, th.bg, spindle_col);
 }
@@ -972,7 +970,7 @@ fn drawTrackModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_lay
     pill(ctx, lo.track_info_close, .body, "Close", true, th.accent, th.accent_fg);
 }
 
-test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_dark) across full and compact viewports with zero OOB" {
+test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light) across full and compact viewports with zero OOB" {
     var dap = dap_app.DapApp.init();
     try dap.lib.addTrack(.{
         .id = 1,
@@ -988,8 +986,7 @@ test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_da
 
     const configs = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, th: ui_gfx.Theme }{
         .{ .w = 1072, .h = 1344, .fmt = .gray4, .th = ui_gfx.Theme.epaper_light },
-        .{ .w = 1072, .h = 1344, .fmt = .gray4, .th = ui_gfx.Theme.epaper_dark },
-        .{ .w = 480, .h = 760, .fmt = .gray4, .th = ui_gfx.Theme.epaper_dark },
+        .{ .w = 480, .h = 760, .fmt = .gray4, .th = ui_gfx.Theme.epaper_light },
     };
 
     for (configs) |cfg| {
@@ -1125,7 +1122,7 @@ test "dap renderer handles empty library, browse tab filtering, null telemetry, 
     }
 }
 
-test "dap renderer epaper_dark preserves dark background and high foreground contrast on all 5 tabs" {
+test "dap renderer epaper_light preserves paper background and high foreground contrast on all 5 tabs" {
     var dap = dap_app.DapApp.init();
     try dap.lib.addTrack(.{
         .id = 1,
@@ -1155,22 +1152,20 @@ test "dap renderer epaper_dark preserves dark background and high foreground con
     const fb_len = Surface.bytesPerRow(w, .gray4) * h;
     const light_buf = try std.testing.allocator.alloc(u8, fb_len);
     defer std.testing.allocator.free(light_buf);
-    const dark_buf = try std.testing.allocator.alloc(u8, fb_len);
-    defer std.testing.allocator.free(dark_buf);
 
     const screens = [_]dap_app.Screen{ .library, .now_playing, .eq_editor, .output_amp, .recorder };
+    var prev_crc: u32 = 0;
     for (screens) |scr| {
         dap.screen = scr;
         var s_light = Surface.init(w, h, light_buf, .gray4);
-        var s_dark = Surface.init(w, h, dark_buf, .gray4);
         _ = draw(&dap, .{ .surf = &s_light, .theme = &ui_gfx.Theme.epaper_light });
-        _ = draw(&dap, .{ .surf = &s_dark, .theme = &ui_gfx.Theme.epaper_dark });
-        try std.testing.expectEqual(@as(u32, 0), s_dark.oob_writes);
-        try std.testing.expect(s_dark.crc32() != s_light.crc32());
+        try std.testing.expectEqual(@as(u32, 0), s_light.oob_writes);
+        try std.testing.expect(s_light.crc32() != prev_crc);
+        prev_crc = s_light.crc32();
 
         var dark_px: usize = 0;
         var bright_px: usize = 0;
-        for (dark_buf) |byte| {
+        for (light_buf) |byte| {
             const hi: u4 = @truncate(byte >> 4);
             const lo: u4 = @truncate(byte & 0x0F);
             if (hi <= 3) dark_px += 1;
@@ -1179,9 +1174,9 @@ test "dap renderer epaper_dark preserves dark background and high foreground con
             if (lo >= 12) bright_px += 1;
         }
         const total_px: usize = @as(usize, w) * @as(usize, h);
-        // Majority of pixels on epaper_dark must be genuinely dark (no hardcoded light fills).
-        try std.testing.expect(dark_px * 2 > total_px);
-        // Crisp light text/icons/borders must be present for readability on every tab.
-        try std.testing.expect(bright_px > 2000);
+        // Majority of pixels on epaper_light must be genuinely bright paper.
+        try std.testing.expect(bright_px * 2 > total_px);
+        // Crisp dark text/icons/borders must be present for readability on every tab.
+        try std.testing.expect(dark_px > 2000);
     }
 }

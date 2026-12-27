@@ -144,10 +144,7 @@ pub fn Adapter(comptime Os: type) type {
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
             var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const theme: *const ui_gfx.Theme = if (self.inner.dark_mode)
-                &ui_gfx.Theme.epaper_dark
-            else
-                &ui_gfx.Theme.epaper_light;
+            const theme: *const ui_gfx.Theme = &ui_gfx.Theme.epaper_light;
             _ = cam_render.Renderer.draw(&self.inner, .{
                 .surf = &surf,
                 .theme = theme,
@@ -275,11 +272,11 @@ test "camera os_adapter handles shutter button, tap-to-focus, gallery, and safe 
     try std.testing.expect(!adapter.inner.sensor_ctrl.rails.isPowered());
     _ = adapter.onFrame(&ctx, &canvas);
 
-    // Back from gallery returns to viewfinder; dark mode switch schedules gc16; home exits cleanly.
+    // Back from gallery returns to viewfinder; a forced full-quality hint schedules gc16; home exits cleanly.
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .back, .pressed = true } }));
     try std.testing.expectEqual(cam_app.Screen.viewfinder, adapter.inner.screen);
     _ = adapter.onFrame(&ctx, &canvas);
-    adapter.inner.setDarkMode(true);
+    adapter.inner.dirty_refresh = .quality_gc16;
     try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .home, .pressed = true } }));
     try std.testing.expect(ctx.went_home);

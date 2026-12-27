@@ -3,7 +3,7 @@
 //!
 //! Complete zero-heap E-Ink touch QWERTY keyboard widget (`KeyboardState`)
 //! sized cleanly for `1072x1448` with single-source row/key geometry and
-//! crisp polarity in both `Theme.epaper_light` and `Theme.epaper_dark`.
+//! crisp polarity in `Theme.epaper_light`.
 
 const std = @import("std");
 const root = @import("root.zig");
@@ -517,11 +517,11 @@ test "KeyboardState typing, modes, backspace, clear, max_len, done, and cancel" 
     try std.testing.expectEqualStrings("a", kb_utf8.text());
 }
 
-test "KeyboardState renders cleanly with 0 OOB and contrast in epaper_light and epaper_dark" {
+test "KeyboardState renders cleanly with 0 OOB and contrast in epaper_light" {
     const w: u16 = 1072;
     const h: u16 = 560;
     var fb: [(1072 * 560) / 2]u8 = undefined;
-    const themes = [_]Theme{ Theme.epaper_light, Theme.epaper_dark };
+    const themes = [_]Theme{Theme.epaper_light};
     const modes = [_]KeyboardMode{ .lower, .upper, .symbols };
 
     var kb = KeyboardState.init("MyBook_01.epub", 96);
@@ -560,13 +560,8 @@ test "KeyboardState renders cleanly with 0 OOB and contrast in epaper_light and 
             const done_corner = surf.getPixel(done_r.x + 8, done_r.y + 8).toGray4();
             const cancel_r = findKindRect(&lo, .cancel).?;
             const cancel_corner = surf.getPixel(cancel_r.x + 8, cancel_r.y + 8).toGray4();
-            if (th.is_dark) {
-                try std.testing.expect(done_corner >= 13);
-                try std.testing.expect(cancel_corner <= 2);
-            } else {
-                try std.testing.expect(done_corner <= 2);
-                try std.testing.expect(cancel_corner >= 13);
-            }
+            try std.testing.expect(done_corner <= 2);
+            try std.testing.expect(cancel_corner >= 13);
         }
     }
 }

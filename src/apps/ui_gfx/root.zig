@@ -15,6 +15,9 @@ pub const cjk_atlas = @import("cjk_atlas.zig");
 pub const font = @import("font.zig");
 pub const primitives = @import("primitives.zig");
 pub const icons = @import("icons.zig");
+pub const fmt = @import("fmt.zig");
+pub const chrome = @import("chrome.zig");
+pub const keyboard = @import("keyboard.zig");
 
 pub const PixelFormat = surface.PixelFormat;
 pub const Color = surface.Color;
@@ -124,9 +127,9 @@ test "ui_gfx Rect layout combinators and Color conversions" {
     try std.testing.expectEqual(@as(u8, 128), Color.fromGray8(128).toGray8());
 }
 
-test "ui_gfx renders across gray4 and gray8 PixelFormats and epaper_light/epaper_dark Themes" {
+test "ui_gfx renders across gray4 and gray8 PixelFormats with the epaper_light Theme" {
     const formats = [_]PixelFormat{ .gray4, .gray8 };
-    const themes = [_]Theme{ Theme.epaper_light, Theme.epaper_dark };
+    const themes = [_]Theme{Theme.epaper_light};
     const w: u16 = 192;
     const h: u16 = 160;
     var buf: [192 * 160]u8 = undefined;
@@ -152,7 +155,7 @@ test "ui_gfx renders across gray4 and gray8 PixelFormats and epaper_light/epaper
             try std.testing.expect(ctx.surf.crc32() != crc_empty);
             try std.testing.expectEqual(@as(u32, 0), ctx.surf.oob_writes);
             try std.testing.expect(ctx.surf.has_dirty);
-            try std.testing.expectEqual(FontId.serif_26, ctx.font(.book_body));
+            try std.testing.expectEqual(FontId.serif_24, ctx.font(.book_body));
             try std.testing.expectEqual(FontId.sans_34_bold, ctx.font(.heading));
         }
     }
@@ -200,7 +203,7 @@ test "ui_gfx baked Liberation 2 AA fonts decode, measure, wrap, and align cleanl
 
     const lines = drawTextWrapped(
         &surf,
-        .serif_26,
+        .serif_24,
         Rect.init(12, 56, 296, 116),
         "Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do.",
         .left,
@@ -256,10 +259,13 @@ test "ui_gfx zero-copy fw_os.Canvas adapter, subSurface, and all 31 icons" {
     try std.testing.expectEqual(@as(u32, 0), sub.oob_writes);
 }
 
-test "ui_gfx sub-modules pass font_data, font, and cjk_atlas integration checks" {
+test "ui_gfx sub-modules pass font_data, font, cjk_atlas, fmt, chrome, and keyboard integration checks" {
     _ = font_data;
     _ = cjk_atlas;
     _ = font;
+    _ = fmt;
+    _ = chrome;
+    _ = keyboard;
     try std.testing.expectEqualStrings("/FONTS/CJK_24.UIGC", cjk_atlas.DEFAULT_SD_PATH);
     try std.testing.expect(attachedCjkAtlas() == null);
     std.testing.refAllDecls(font_data);

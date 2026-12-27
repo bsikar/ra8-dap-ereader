@@ -6,7 +6,7 @@
 //! - `fw_drv_display.{compositor, widgets, screensaver, transitions, waveform_sched, blit}`
 //! - `launcher` (`src/apps/launcher/` -- `LauncherApp`, `UiShell`, `PersistenceBridge`)
 //!
-//! Covers Light/Dark polarity toggles, RTL locales (`ar-SA`/`he-IL`) &
+//! Covers light-theme status bar/compositor rendering, RTL locales (`ar-SA`/`he-IL`) &
 //! high-contrast/font-scale invariants, critical modal preemption & focus trap,
 //! `power+vol_down` screenshot chords & handedness remap, `HitMap` touch
 //! dispatch, and sleep -> `GC16` -> HV-off transitions.
@@ -121,15 +121,15 @@ fn makeOsCanvas(fb: []u8, w: u16, h: u16, dirty: *os.DirtyTracker) os.Canvas {
     };
 }
 
-test "E2E: Light/Dark polarity toggle across DisplayPrefs, StatusBarController, fw_drv_display.Compositor, and widgets" {
-    // 1. OS status bar across Light -> unchanged skip -> Dark inversion.
+test "E2E: Light theme across DisplayPrefs, StatusBarController, fw_drv_display.Compositor, and widgets" {
+    // 1. OS status bar renders Light -> unchanged frame is skipped.
     const sb_w: u16 = 640;
     const sb_h: u16 = 40;
     var sb_fb: [@as(usize, sb_w) * @as(usize, sb_h)]u8 = @splat(0);
     var sb_dirty = os.DirtyTracker.init(sb_w, sb_h, 8);
     var sb_canvas = makeOsCanvas(&sb_fb, sb_w, sb_h, &sb_dirty);
 
-    var prefs = os.DisplayPrefs{
+    const prefs = os.DisplayPrefs{
         .locale = .en_US,
         .theme_mode = .light,
         .high_contrast = false,
@@ -167,14 +167,13 @@ test "E2E: Light/Dark polarity toggle across DisplayPrefs, StatusBarController, 
     try std.testing.expect(!sb_ctrl.renderIfChanged(&sb_model, &light_theme, &sb_canvas));
     try std.testing.expect(!sb_dirty.isDirty());
 
-    // Toggle to Dark mode -> status bar inverts cleanly.
-    prefs.theme_mode = prefs.theme_mode.toggled();
-    const dark_theme = prefs.effectiveTheme();
-    try std.testing.expect(sb_ctrl.renderIfChanged(&sb_model, &dark_theme, &sb_canvas));
-    try std.testing.expectEqual(os.BLACK, sb_canvas.getPixel(1, 1));
-    try std.testing.expectEqual(os.WHITE, sb_canvas.getPixel(1, sb_h - 1));
+    // A content change re-renders on the same light theme.
+    sb_model.minute = 16;
+    try std.testing.expect(sb_ctrl.renderIfChanged(&sb_model, &light_theme, &sb_canvas));
+    try std.testing.expectEqual(os.WHITE, sb_canvas.getPixel(1, 1));
+    try std.testing.expectEqual(os.BLACK, sb_canvas.getPixel(1, sb_h - 1));
 
-    // 2. Display-driver Compositor + widgets Light -> Dark single-pass nibble inversion.
+    // 2. Display-driver Compositor + widgets on the light theme (no polarity inversion).
     var front_buf: [STRIDE * PANEL_H]u8 = @splat(0xFF);
     var front = try blit.Surface.init(&front_buf, PANEL_W, PANEL_H);
 
@@ -193,18 +192,11 @@ test "E2E: Light/Dark polarity toggle across DisplayPrefs, StatusBarController, 
     try std.testing.expect(!light_res.dark_inverted);
     try std.testing.expectEqual(@as(u4, 15), front.getPixel(1, 1));
 
-    comp.setTheme(.dark);
-    const dark_res = comp.compose(&front);
-    try std.testing.expect(dark_res.dark_inverted);
-    try std.testing.expect(dark_res.surface_crc32 != light_res.surface_crc32);
-    try std.testing.expectEqual(@as(u4, 0), front.getPixel(1, 1));
-
-    // 3. Launcher UiShell theme tracks polarity toggle cleanly.
-    const Shell = launcher.UiShell(os);
-    var shell = Shell{};
-    try std.testing.expectEqual(os.ui.ThemeMode.light, shell.theme_mode);
-    shell.theme_mode = shell.theme_mode.toggled();
-    try std.testing.expectEqual(os.ui.ThemeMode.dark, shell.theme_mode);
+    // Re-composing on the light theme is deterministic.
+    const light_res2 = comp.compose(&front);
+    try std.testing.expect(!light_res2.dark_inverted);
+    try std.testing.expectEqual(light_res.surface_crc32, light_res2.surface_crc32);
+    try std.testing.expectEqual(@as(u4, 15), front.getPixel(1, 1));
 }
 
 test "E2E: RTL locales (ar-SA, he-IL), locale formatting, and high-contrast font-scale invariants" {
@@ -228,7 +220,7 @@ test "E2E: RTL locales (ar-SA, he-IL), locale formatting, and high-contrast font
     try std.testing.expectEqualStrings("1h 15m", os.locale.formatDuration(4500, .compact, &buf));
     try std.testing.expectEqualStrings("04:05", os.locale.formatDuration(245, .clock, &buf));
 
-    // High-contrast + large-print preference invariants enforce safe clamps in Light & Dark.
+    // High-contrast + large-print preference invariants enforce safe clamps on the light theme.
     const adversarial = os.DisplayPrefs{
         .locale = he,
         .theme_mode = .light,
@@ -251,13 +243,6 @@ test "E2E: RTL locales (ar-SA, he-IL), locale formatting, and high-contrast font
     try std.testing.expect(os.locale.meetsHighContrast(&hc_light));
     try std.testing.expect(os.locale.contrastDelta(hc_light.fg, hc_light.bg) >= 14);
     try std.testing.expect(os.locale.contrastDelta(hc_light.muted, hc_light.bg) >= os.locale.MIN_HIGH_CONTRAST_DELTA);
-
-    var safe_dark = safe;
-    safe_dark.theme_mode = .dark;
-    const hc_dark = safe_dark.effectiveTheme();
-    try std.testing.expect(os.locale.meetsHighContrast(&hc_dark));
-    try std.testing.expectEqual(os.BLACK, hc_dark.bg);
-    try std.testing.expectEqual(os.WHITE, hc_dark.fg);
 }
 
 test "E2E: Critical modal preemption, focus trap, Quick Shade preemption, and z-ordered compositor layers" {

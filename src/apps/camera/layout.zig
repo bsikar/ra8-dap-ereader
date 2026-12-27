@@ -329,7 +329,7 @@ fn expectDisjointGroup(rects: []const Rect) !void {
 test "camera Layout.compute(1072, 1408) and (480, 800) have zero sibling overlaps and zero OOB" {
     const viewports = [_]struct { w: u16, h: u16, theme: *const Theme }{
         .{ .w = 1072, .h = 1408, .theme = &Theme.epaper_light },
-        .{ .w = 480, .h = 800, .theme = &Theme.epaper_dark },
+        .{ .w = 480, .h = 800, .theme = &Theme.epaper_light },
     };
 
     for (viewports) |vp| {

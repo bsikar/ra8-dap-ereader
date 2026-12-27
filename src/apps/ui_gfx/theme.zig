@@ -46,7 +46,7 @@ pub const Theme = struct {
             .caption => .sans_18,
             .body => .sans_24,
             .heading, .display, .book_heading => .sans_34_bold,
-            .book_body => .serif_26,
+            .book_body => .serif_24,
         };
     }
 

@@ -59,7 +59,6 @@ pub const Action = union(enum) {
     update_ae: sensor.AeTelemetry,
     update_thermal: sensor.ThermalStatus,
     update_storage: gallery.StorageStatus,
-    set_dark_mode: bool,
     exit_camera,
 };
 
@@ -76,19 +75,11 @@ pub const CameraApp = struct {
     dirty_refresh: RefreshHint = .quality_gc16,
     exit_requested: bool = false,
     active: bool = false,
-    dark_mode: bool = false,
     preview_luma: [preview_w * preview_h]u8 = @splat(0),
     has_preview: bool = false,
 
     pub fn init() CameraApp {
         return .{};
-    }
-
-    pub fn setDarkMode(self: *CameraApp, enabled: bool) void {
-        if (self.dark_mode != enabled) {
-            self.dark_mode = enabled;
-            self.dirty_refresh = .quality_gc16;
-        }
     }
 
     pub fn attachPhotoLoader(self: *CameraApp, hook: ?gallery.PhotoLoaderHook) void {
@@ -336,9 +327,6 @@ pub const CameraApp = struct {
                 if (!st.sd_mounted) {
                     self.gal.clearViewer();
                 }
-            },
-            .set_dark_mode => |enabled| {
-                self.setDarkMode(enabled);
             },
             .exit_camera => {
                 self.sensor_ctrl.safeShutdown();

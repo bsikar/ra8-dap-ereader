@@ -15,7 +15,7 @@ Pure-Zig dual-core product firmware, RA8P1 board BSP, first-party `fw_os` apps, 
 | Path | Role |
 | :--- | :--- |
 | `src/main.zig` | Cortex-M85 (`cpu0`, MRAM `0x0201_0000`) entry point wiring `board_init.initCpu0Board()`, all 12 reusable `fw_*` libs, and 5 first-party apps |
-| `src/cpu1_main.zig` | Cortex-M33 (`cpu1`, MRAM `0x020C_0000`) always-running `fw_os_audio` zero-heap DSP daemon wired via `board_init.initCpu1Board()` |
+| `src/cpu1_main.zig` | Cortex-M33 (`cpu1`, MRAM `0x020F_0000`) always-running `fw_os_audio` zero-heap DSP daemon wired via `board_init.initCpu1Board()` |
 | `src/board/` | RA8P1 BGA289 BSP (`pinmux`, `clocks`, `linker_scripts`, `hal_mmio`, `startup`, `power_modes`, `dma_channels`, `bsp_bindings`, `board_init`) |
 | `src/apps/` | First-party `fw_os` apps: `launcher`, `reader`, `dap`, `camera`, `settings` |
 | [`parts/`](parts/README.md) | Declarative Rev 1.1 virtual hardware (`parts/manifest.toml`, `parts/board.zig`): 25 IC/panel models wired onto `RIIC0/1/2`, `SDHI1`, `SCI0`, `SCI5`, `SPI1`, `GPT10`, `CEU`, `SSIE1`, `ADC_B`, and `GPIO` |

@@ -9,15 +9,8 @@
 //! Western European Latin-1 letters = 180 directly renderable Unicode codepoints).
 
 const std = @import("std");
-const builtin = @import("builtin");
 
-/// On the Cortex-M85 target the 75 KiB pack lives in Octal NOR XIP (`NOR_FONTS_UI`,
-/// `0x9074_0000`, `.nor_fonts_ui` output section) instead of `MRAM_APP_A`; OSPI0 CS1 XIP is
-/// brought up by `board_init` (`initOspiNor`) long before the first frame renders.
-const pack_in_nor = builtin.os.tag == .freestanding;
-const pack_raw = @embedFile("fonts_pack.bin");
-const pack_nor_storage: [pack_raw.len]u8 linksection(".nor_fonts_ui") = pack_raw.*;
-pub const PACK_BYTES: []const u8 = if (pack_in_nor) &pack_nor_storage else pack_raw;
+pub const PACK_BYTES: []const u8 = @embedFile("fonts_pack.bin");
 pub const MAGIC = "UIGF";
 pub const PACK_VERSION: u8 = 2;
 pub const FACE_COUNT: u8 = 7;

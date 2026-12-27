@@ -109,8 +109,8 @@ pub const on_chip = struct {
     pub const m33_scache_bytes: u32 = 16 * 1024;
 
     pub const itcm: Region = .{ .name = "ITCM", .base = 0x0000_0000, .size = m85_itcm_floor_bytes, .access = .rwx, .kind = .internal_tcm };
-    pub const mram_cpu0: Region = .{ .name = "MRAM_CPU0", .base = 0x0200_0000, .size = 768 * 1024, .access = .rx, .kind = .internal_mram };
-    pub const mram_cpu1: Region = .{ .name = "MRAM_CPU1", .base = 0x020C_0000, .size = 256 * 1024, .access = .rx, .kind = .internal_mram };
+    pub const mram_cpu0: Region = .{ .name = "MRAM_CPU0", .base = 0x0200_0000, .size = 960 * 1024, .access = .rx, .kind = .internal_mram };
+    pub const mram_cpu1: Region = .{ .name = "MRAM_CPU1", .base = 0x020F_0000, .size = 64 * 1024, .access = .rx, .kind = .internal_mram };
     pub const ofs_cfg: Region = .{ .name = "OFS_CFG", .base = 0x02C9_F000, .size = 2 * 1024, .access = .r, .kind = .internal_option_memory };
     pub const ofs_otp: Region = .{ .name = "OFS_OTP", .base = 0x02E0_7000, .size = 68 * 1024, .access = .r, .kind = .internal_option_memory };
     pub const dtcm: Region = .{ .name = "DTCM", .base = 0x2000_0000, .size = m85_dtcm_floor_bytes, .access = .rwx, .kind = .internal_tcm };

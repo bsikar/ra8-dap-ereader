@@ -112,7 +112,7 @@ pub const mram_app_slot_a: Partition = .{
     .space = .mram,
     .owner = .cpu0_m85,
     .base = 0x0201_0000,
-    .size = 352 * 1024,
+    .size = 448 * 1024,
     .min_align = mram_align_bytes,
     .access = .rx,
 };
@@ -121,8 +121,8 @@ pub const mram_app_slot_b: Partition = .{
     .name = "MRAM_APP_SLOT_B",
     .space = .mram,
     .owner = .cpu0_m85,
-    .base = 0x0206_8000,
-    .size = 352 * 1024,
+    .base = 0x0208_0000,
+    .size = 448 * 1024,
     .min_align = mram_align_bytes,
     .access = .rx,
 };
@@ -131,8 +131,8 @@ pub const mram_cpu1_audio_dsp: Partition = .{
     .name = "MRAM_CPU1_AUDIO_DSP",
     .space = .mram,
     .owner = .cpu1_m33,
-    .base = 0x020C_0000,
-    .size = 256 * 1024,
+    .base = 0x020F_0000,
+    .size = 64 * 1024,
     .min_align = mram_align_bytes,
     .access = .rx,
 };
@@ -492,7 +492,7 @@ test "linker contract accounts for 100% of MRAM, TCM, SRAM, 64 MiB SDRAM, and 64
     try std.testing.expectEqual(@as(u64, 1024 * 1024), totalBytesForSpace(.mram));
     try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024), totalBytesForSpace(.sdram));
     try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024), totalBytesForSpace(.octal_nor));
-    try std.testing.expectEqual(@as(u32, 0x020C_0000), mram_cpu1_audio_dsp.base);
+    try std.testing.expectEqual(@as(u32, 0x020F_0000), mram_cpu1_audio_dsp.base);
     try std.testing.expectEqual(@as(u32, 0x2219_0000), sram_cpu1_audio.base);
     const nor_region = findByName("NOR_STATE_STORE") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("NOR_STATE_STORE", nor_region.name);

@@ -17,8 +17,10 @@ pub const sdram_wav_scratch_base: usize = sdram_epub_scratch_base + sdram_epub_s
 pub const sdram_wav_scratch_size: usize = 2 * 1024 * 1024;
 pub const sdram_cam_viewer_scratch_base: usize = sdram_wav_scratch_base + sdram_wav_scratch_size;
 pub const sdram_cam_viewer_scratch_size: usize = 256 * 1024;
+pub const sdram_flac_planar_base: usize = sdram_cam_viewer_scratch_base + sdram_cam_viewer_scratch_size;
+pub const sdram_flac_planar_size: usize = 512 * 1024;
 /// First free byte of `SDRAM_APP_ASSETS_CACHE` after the media scratch windows (Wave C hooks start here).
-pub const sdram_media_scratch_end: usize = sdram_cam_viewer_scratch_base + sdram_cam_viewer_scratch_size;
+pub const sdram_media_scratch_end: usize = sdram_flac_planar_base + sdram_flac_planar_size;
 
 comptime {
     const cam = board.linker_contract.sdram_camera_capture;
@@ -64,6 +66,14 @@ pub fn camViewerScratchBuf() ?[]u8 {
         return p[0..sdram_cam_viewer_scratch_size];
     }
     return null;
+}
+
+pub fn flacPlanarBuf() []i32 {
+    if (builtin.os.tag == .freestanding) {
+        const p: [*]i32 = @ptrFromInt(sdram_flac_planar_base);
+        return p[0 .. sdram_flac_planar_size / @sizeOf(i32)];
+    }
+    return &.{};
 }
 
 pub fn deterministicTrackId(name: []const u8) u32 {
@@ -145,6 +155,38 @@ pub fn MediaHooks(
 
         pub fn pumpWavFrames(self: *Owner, max_frames: usize) void {
             if (builtin.os.tag != .freestanding or !self.wav_streaming) return;
+            const ring = DapMod.PcmStagingRing.hardware();
+            if (self.flac_dec) |*dec| {
+                var sent: usize = 0;
+                var frames_buf: [32]board.flac_decoder.PcmFrameI32 = undefined;
+                while (sent < max_frames and ring.freeWords() >= 2) {
+                    const free_frames: usize = ring.freeWords() / 2;
+                    const want = @min(frames_buf.len, @min(max_frames - sent, free_frames));
+                    if (want == 0) break;
+                    const got = dec.readPcmFramesI32(frames_buf[0..want]) catch {
+                        self.wav_streaming = false;
+                        ring.stopStream();
+                        break;
+                    };
+                    if (got == 0) {
+                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
+                        if (loop_ok) {
+                            dec.rewind();
+                            self.wav_frame_cursor = 0;
+                            continue;
+                        }
+                        self.wav_streaming = false;
+                        ring.stopStream();
+                        break;
+                    }
+                    for (frames_buf[0..got]) |fr| {
+                        if (!ring.writeStereoFrame(fr.left, fr.right)) break;
+                    }
+                    sent += got;
+                    self.wav_frame_cursor = @intCast(dec.samples_out);
+                }
+                return;
+            }
             const info = self.wav_info orelse return;
             const wav_buf = wavScratchBuf();
             if (self.wav_loaded_len == 0 or self.wav_loaded_len > wav_buf.len) return;
@@ -152,7 +194,6 @@ pub fn MediaHooks(
             const total_frames = info.frameCount();
             if (total_frames == 0) return;
 
-            const ring = DapMod.PcmStagingRing.hardware();
             var sent: usize = 0;
             while (sent < max_frames and ring.freeWords() >= 2) : (sent += 1) {
                 if (self.wav_frame_cursor >= total_frames) {
@@ -193,11 +234,51 @@ pub fn MediaHooks(
                 error.BufferTooSmall => return error.BufferTooSmall,
                 else => return error.IoFailed,
             };
+
+            if (board.flac_decoder.isFlac(dst[0..n])) {
+                var dec = board.flac_decoder.Decoder.init(
+                    dst[0..n],
+                    flacPlanarBuf(),
+                    .{ .verify_md5 = false, .conceal_errors = true },
+                ) catch |err| switch (err) {
+                    error.BufferTooSmall => return error.BufferTooSmall,
+                    else => return error.UnsupportedFormat,
+                };
+                const si = dec.info.stream;
+                if (start_ms > 0) {
+                    const target_sample = (@as(u64, start_ms) * @as(u64, si.sample_rate_hz)) / 1000;
+                    dec.seekToSample(target_sample) catch {};
+                }
+                self.wav_track_id = track.id;
+                self.wav_loaded_len = n;
+                self.wav_info = null;
+                self.flac_dec = dec;
+                self.wav_frame_cursor = @intCast(dec.samples_out);
+                self.wav_streaming = true;
+
+                if (builtin.os.tag == .freestanding) {
+                    const ring = DapMod.PcmStagingRing.hardware();
+                    ring.beginTrack(track.id, si.sample_rate_hz, si.bits_per_sample, si.channels);
+                    pumpWavFrames(self, 512);
+                }
+                return .{
+                    .track_id = track.id,
+                    .sample_rate_hz = si.sample_rate_hz,
+                    .channels = si.channels,
+                    .bits_per_sample = si.bits_per_sample,
+                    .duration_ms = dec.info.durationMs(),
+                    .total_bytes = n,
+                    .pcm_data_offset = dec.info.audio_offset,
+                    .pcm_data_len = n -| dec.info.audio_offset,
+                };
+            }
+
             const info = board.wav_parser.parseWavHeader(dst[0..n]) catch return error.UnsupportedFormat;
 
             self.wav_track_id = track.id;
             self.wav_loaded_len = n;
             self.wav_info = info;
+            self.flac_dec = null;
             self.wav_frame_cursor = @intCast(@min(
                 (@as(u64, start_ms) * @as(u64, info.sample_rate_hz)) / 1000,
                 info.frameCount(),
@@ -239,6 +320,19 @@ pub fn MediaHooks(
         pub fn dapSeekTrack(raw: ?*anyopaque, track_id: u32, position_ms: u32) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
             if (track_id != self.wav_track_id) return;
+            if (self.flac_dec) |*dec| {
+                const si = dec.info.stream;
+                const target = (@as(u64, position_ms) * @as(u64, si.sample_rate_hz)) / 1000;
+                dec.seekToSample(target) catch {};
+                self.wav_frame_cursor = @intCast(dec.samples_out);
+                self.wav_streaming = true;
+                if (builtin.os.tag == .freestanding) {
+                    const ring = DapMod.PcmStagingRing.hardware();
+                    ring.beginTrack(track_id, si.sample_rate_hz, si.bits_per_sample, si.channels);
+                    pumpWavFrames(self, 512);
+                }
+                return;
+            }
             const info = self.wav_info orelse return;
             self.wav_frame_cursor = @intCast(@min(
                 (@as(u64, position_ms) * @as(u64, info.sample_rate_hz)) / 1000,

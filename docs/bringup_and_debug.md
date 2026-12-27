@@ -42,8 +42,8 @@ Any step failure runs reverse-order rollback hooks (`FaultReport.traceSlice()`),
 | Region | Base Address | Size | Notes |
 | :--- | :--- | ---: | :--- |
 | `ITCM` (CPU0) | `0x0000_0000` | 64 KiB | Fast ISRs & hot routines |
-| `MRAM_CPU0` | `0x0200_0000` | 768 KiB | Bootloader + CPU0 M85 app (`_start` @ `0x0201_0000`) |
-| `MRAM_CPU1` | `0x020C_0000` | 256 KiB | CPU1 M33 `fw_os_audio` DSP firmware |
+| `MRAM_CPU0` | `0x0200_0000` | 960 KiB | Bootloader (64 KiB) + symmetric A/B CPU0 M85 slots (2 x 448 KiB, `_start` @ `0x0201_0000`) |
+| `MRAM_CPU1` | `0x020F_0000` | 64 KiB | CPU1 M33 `fw_os_audio` DSP firmware |
 | `DTCM` (CPU0) | `0x2000_0000` | 64 KiB | Stack & latency-critical state |
 | `SRAM_CPU0` | `0x2200_0000` | 1024 KiB - 256 B | Main SRAM + 64 KiB PMSAv8 non-cacheable M85<->M33 IPC mailbox |
 | `NOINIT_CRASHLOG` | `0x220F_FF00` | 256 B | CRC-32 crash record preserved across warm/standby reset |

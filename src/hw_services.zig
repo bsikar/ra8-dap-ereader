@@ -359,6 +359,7 @@ pub fn HwServices(
         wav_track_id: u32 = 0,
         wav_loaded_len: usize = 0,
         wav_info: ?board.wav_parser.WavInfo = null,
+        flac_dec: ?board.flac_decoder.Decoder = null,
         wav_frame_cursor: usize = 0,
         wav_streaming: bool = false,
         mic_capture_active: bool = false,
@@ -790,6 +791,7 @@ pub fn HwServices(
             self.sd_music_count = 0;
             self.music_file_count = 0;
             self.wav_streaming = false;
+            self.flac_dec = null;
             if (builtin.os.tag == .freestanding) DapMod.PcmStagingRing.hardware().stopStream();
             _ = reader_app.syncLibraryFromSd(&.{});
             _ = dap_app.syncLibraryFromSd(&.{});
@@ -825,6 +827,7 @@ pub fn HwServices(
                         Media.pumpWavFrames(self, 256);
                     } else {
                         self.wav_streaming = false;
+            self.flac_dec = null;
                         ring.stopStream();
                     }
                 }

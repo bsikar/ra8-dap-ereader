@@ -154,11 +154,6 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\        KEEP(*(.epd_fb_back*))
         \\    } > SDRAM_EPD_FB_BACK
         \\
-        \\    .nor_fonts_ui : ALIGN(16)
-        \\    {
-        \\        KEEP(*(.nor_fonts_ui*))
-        \\    } > NOR_FONTS_UI
-        \\
         \\    .stack ORIGIN(DTCM) + LENGTH(DTCM) - g_ra8_cpu0_stack_size (NOLOAD) : ALIGN(8)
         \\    {
         \\        . = . + g_ra8_cpu0_stack_size;
@@ -377,11 +372,11 @@ test "generated CPU0 M85 and CPU1 M33 linker scripts match linker_contract byte-
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "g_ra8_cpu0_stack_size  = DEFINED(g_ra8_cpu0_stack_size) ? g_ra8_cpu0_stack_size : 0x00008000;") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_top             = g_ra8_cpu0_stack_top;") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_limit           = g_ra8_cpu0_stack_limit;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "MRAM_APP_A (rx) : ORIGIN = 0x02010000, LENGTH = 0x00058000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "MRAM_APP_A (rx) : ORIGIN = 0x02010000, LENGTH = 0x00070000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "SRAM_IPC (rw) : ORIGIN = 0x22180000, LENGTH = 0x00010000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "SDRAM_EPD_FB_FRONT (rw) : ORIGIN = 0x68000000, LENGTH = 0x00100000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "NOR_WAVEFORMS (rx) : ORIGIN = 0x90440000, LENGTH = 0x00200000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, "MRAM_CPU1 (rx) : ORIGIN = 0x020C0000, LENGTH = 0x00040000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, "MRAM_CPU1 (rx) : ORIGIN = 0x020F0000, LENGTH = 0x00010000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, "SRAM_CPU1 (rwx) : ORIGIN = 0x22190000, LENGTH = 0x00010000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, "SDRAM_AUDIO_DMA (rw) : ORIGIN = 0x68300000, LENGTH = 0x00100000") != null);
 }

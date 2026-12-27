@@ -222,11 +222,10 @@ pub const DictPopup = struct {
         return true;
     }
 
-    /// Backwards-compatible `fw_os.Canvas` render wrapper.
-    pub fn render(self: *const DictPopup, canvas: *os.Canvas, dark_mode: bool) bool {
+    /// Backwards-compatible `fw_os.Canvas` render wrapper (E-Paper light theme).
+    pub fn render(self: *const DictPopup, canvas: *os.Canvas) bool {
         var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-        const theme = if (dark_mode) &ui_gfx.Theme.epaper_dark else &ui_gfx.Theme.epaper_light;
-        const ok = self.renderCtx(.{ .surf = &surf, .theme = theme });
+        const ok = self.renderCtx(.{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
         surf.commitToFwOsCanvas(canvas);
         return ok;
     }
@@ -409,5 +408,5 @@ test "dict_popup renders cleanly inside 1072x1448 fw_os.Canvas without OOB draws
     _ = popup.openForWord("glacier", 980, 1380, os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT);
     try std.testing.expect(@as(u32, popup.bounds.x) + @as(u32, popup.bounds.w) <= os.DISPLAY_WIDTH);
     try std.testing.expect(@as(u32, popup.bounds.y) + @as(u32, popup.bounds.h) <= os.DISPLAY_HEIGHT);
-    try std.testing.expect(popup.render(&canvas, false));
+    try std.testing.expect(popup.render(&canvas));
 }

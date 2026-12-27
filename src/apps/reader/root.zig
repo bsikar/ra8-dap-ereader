@@ -25,16 +25,22 @@ pub const export_notes = @import("export_notes.zig");
 pub const app = @import("app.zig");
 pub const epub_fuzz = @import("epub_fuzz.zig");
 pub const cbz_decoder = @import("cbz_decoder.zig");
+pub const cbz_pages = @import("cbz_pages.zig");
 pub const sd_dict = @import("sd_dict.zig");
 pub const translate_bridge = @import("translate_bridge.zig");
 
 pub const SdDict = sd_dict.SdDict;
 pub const StarDictReader = sd_dict.StarDictReader;
 pub const ReadChunkHook = sd_dict.ReadChunkHook;
+pub const DictBackend = dict_popup.DictBackend;
 pub const TranslateBridge = translate_bridge.TranslateBridge;
 pub const ModelProbeHook = translate_bridge.ModelProbeHook;
 pub const TranslateHttpHook = translate_bridge.TranslateHttpHook;
+pub const NpuBackend = translate_overlay.NpuBackend;
 pub const CbzPageLoaderHook = cbz_decoder.CbzPageLoaderHook;
+pub const CbzRenderBuffers = cbz_pages.CbzRenderBuffers;
+pub const CbzPageRenderer = cbz_pages.CbzPageRenderer;
+pub const ImagePageHook = cbz_pages.ImagePageHook;
 
 pub const ReaderSettings = settings.ReaderSettings;
 pub const ReadingSettings = settings.ReadingSettings;
@@ -113,5 +119,9 @@ test {
     _ = export_notes;
     _ = app;
     _ = epub_fuzz;
+    _ = cbz_pages;
+    _ = cbz_decoder;
+    _ = sd_dict;
+    _ = translate_bridge;
     _ = @import("deep_hardening.zig");
 }

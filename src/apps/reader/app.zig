@@ -25,6 +25,7 @@ const dict_mod = @import("dict_popup.zig");
 const catalog_mod = @import("catalog_scanner.zig");
 const stats_mod = @import("stats.zig");
 const export_mod = @import("export_notes.zig");
+const cbz_pages_mod = @import("cbz_pages.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const SdBookEntry = library_mod.SdBookEntry;
@@ -83,6 +84,7 @@ pub const ReaderApp = struct {
     stats: ReadingStats = ReadingStats.init(),
     book_loader: ?BookLoaderHook = null,
     state_changed_hook: ?StateChangedHook = null,
+    cbz_pages: cbz_pages_mod.CbzPageRenderer = .{},
     initialized: bool = false,
     frame_count: u32 = 0,
     last_render_stats: RenderStats = .{},
@@ -108,6 +110,36 @@ pub const ReaderApp = struct {
 
     pub fn attachStateChangedHook(self: *ReaderApp, hook: ?StateChangedHook) void {
         self.state_changed_hook = hook;
+    }
+
+    /// Binds the long-press dictionary popup to e.g. `SdDict.asDictBackend()` (null = built-in lexicon only).
+    pub fn attachDictBackend(self: *ReaderApp, backend: ?dict_mod.DictBackend) void {
+        self.dict_popup.setBackend(backend);
+    }
+
+    /// Binds the manga translate overlay to e.g. `TranslateBridge.asNpuBackend()` (null = honest fallback).
+    pub fn attachTranslateBackend(self: *ReaderApp, backend: ?translate_mod.NpuBackend) void {
+        self.ctrl.translate.setBackend(backend);
+    }
+
+    /// Binds CBZ page decode: `loader` streams entries from SD (null = resident `BookLoaderHook` archive);
+    /// `bufs` is caller-owned SDRAM decode scratch (null disables image rendering).
+    pub fn attachCbzPageLoader(self: *ReaderApp, loader: ?cbz_pages_mod.CbzPageLoaderHook, bufs: ?cbz_pages_mod.CbzRenderBuffers) void {
+        self.cbz_pages.loader = loader;
+        self.cbz_pages.bufs = bufs;
+        self.ctrl.needs_redraw = true;
+    }
+
+    /// Global `ui_gfx` CJK glyph atlas attach (call as `ReaderApp.attachCjkAtlas(&atlas)`).
+    pub const attachCjkAtlas = ui_gfx.attachCjkAtlas;
+
+    fn drawCbzPage(ctx: *anyopaque, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
+        const self: *ReaderApp = @ptrCast(@alignCast(ctx));
+        const fmt = self.ctrl.engine.format;
+        if (self.cbz.page_count == 0 or !(fmt == .cbz or fmt == .manga)) return false;
+        const res: []const u8 = if (self.book_loader) |h| h.scratch_buf[0..@min(self.active_archive_len, h.scratch_buf.len)] else &.{};
+        self.cbz_pages.resident_archive = res;
+        return self.cbz_pages.renderSpread(&self.cbz, self.ctrl.engine.current_page, surf, rect);
     }
 
     /// Populates the Library shelf from SD `/BOOKS` entries (`.epub`, `.cbz`, `.txt`),
@@ -237,20 +269,20 @@ pub const ReaderApp = struct {
         if (href.len == 0) return null;
         var ch_path_buf: [160]u8 = undefined;
         const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return null;
-        const xhtml = readZipEntryDirect(archive_bytes, ch_path, work_buf) catch return null;
+        const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, work_buf) catch return null;
         self.epub_pages = epub_mod.indexChapterPages(xhtml, @intCast(spine_idx), cfg);
         return xhtml.len;
     }
 
     noinline fn extractEpubEntries(self: *ReaderApp, archive_bytes: []const u8, scratch_buf: []u8, cfg: epub_mod.ReflowConfig, preferred_spine: ?u16) (zip_mod.ZipError || epub_mod.EpubError)!ExtractedEpub {
         var cont_buf: [1024]u8 = undefined;
-        const cont_xml = try readZipEntryDirect(archive_bytes, "META-INF/container.xml", &cont_buf);
+        const cont_xml = try zip_mod.readEntryDirect(archive_bytes, "META-INF/container.xml", &cont_buf);
         const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return error.InvalidOpf;
         const opf_n = @min(opf_path.len, self.active_opf_path_buf.len);
         @memcpy(self.active_opf_path_buf[0..opf_n], opf_path[0..opf_n]);
         self.active_opf_path_len = @intCast(opf_n);
 
-        const opf_xml = try readZipEntryDirect(archive_bytes, opf_path, scratch_buf);
+        const opf_xml = try zip_mod.readEntryDirect(archive_bytes, opf_path, scratch_buf);
         const summary = try epub_mod.parseOpfMetadata(opf_xml);
         if (summary.spine_count == 0) return error.InvalidOpf;
         self.populateOpfPkgSummary(summary);
@@ -295,7 +327,7 @@ pub const ReaderApp = struct {
         if (ncx_href_len > 0 and chosen_len < scratch_buf.len) {
             var ncx_path_buf: [160]u8 = undefined;
             if (zip_mod.resolveOpfHref(opf_path, ncx_href_buf[0..ncx_href_len], &ncx_path_buf)) |ncx_path| {
-                ncx_xml = readZipEntryDirect(archive_bytes, ncx_path, scratch_buf[chosen_len..]) catch null;
+                ncx_xml = zip_mod.readEntryDirect(archive_bytes, ncx_path, scratch_buf[chosen_len..]) catch null;
             }
         }
         return .{ .summary = summary, .chosen_spine = chosen_spine, .chosen_xhtml = chosen_xhtml, .ncx_xml = ncx_xml };
@@ -366,12 +398,12 @@ pub const ReaderApp = struct {
     fn extractSpineChapterFromArchive(self: *ReaderApp, archive_bytes: []const u8, extract_buf: []u8, spine_index: u16) bool {
         if (spine_index >= self.ctrl.engine.total_chapters or self.active_opf_path_len == 0) return false;
         const opf_path = self.active_opf_path_buf[0..self.active_opf_path_len];
-        const opf_xml = readZipEntryDirect(archive_bytes, opf_path, extract_buf) catch return false;
+        const opf_xml = zip_mod.readEntryDirect(archive_bytes, opf_path, extract_buf) catch return false;
         const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_index) catch null) orelse return false;
         if (href.len == 0) return false;
         var ch_path_buf: [160]u8 = undefined;
         const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return false;
-        const xhtml = readZipEntryDirect(archive_bytes, ch_path, extract_buf) catch return false;
+        const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, extract_buf) catch return false;
         const cfg = self.reflowConfig();
         self.epub_pages = epub_mod.indexChapterPages(xhtml, spine_index, cfg);
         const ch_pages: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
@@ -661,6 +693,7 @@ pub const ReaderApp = struct {
         if (hint == .none) return .none;
 
         self.frame_count +|= 1;
+        self.ctrl.image_page = .{ .ctx = self, .draw_fn = drawCbzPage };
         var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
         const rctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
         self.last_render_stats = render_mod.renderScreenCtx(&self.ctrl, rctx);
@@ -906,39 +939,6 @@ pub const ReaderApp = struct {
         }
     }
 };
-
-noinline fn readZipEntryDirect(archive_bytes: []const u8, entry_name: []const u8, out_buf: []u8) zip_mod.ZipError![]const u8 {
-    const entry = try zip_mod.findEntryStreaming(archive_bytes, entry_name);
-    if (entry.uncompressed_size > zip_mod.MAX_UNCOMPRESSED_ENTRY_BYTES) return error.ZipBombDetected;
-    if (entry.method == .deflate and entry.uncompressed_size > 0) {
-        if (entry.compressed_size == 0 or (entry.uncompressed_size > zip_mod.ZIP_BOMB_RATIO_THRESHOLD_BYTES and
-            @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * zip_mod.MAX_COMPRESSION_RATIO))
-            return error.ZipBombDetected;
-    }
-    const lfh_off: u64 = entry.local_header_offset;
-    if (lfh_off + 30 > archive_bytes.len) return error.TruncatedArchive;
-    const lfh_idx: usize = @intCast(lfh_off);
-    if (std.mem.readInt(u32, archive_bytes[lfh_idx..][0..4], .little) != 0x0403_4b50) return error.InvalidArchive;
-    const name_len: u64 = std.mem.readInt(u16, archive_bytes[lfh_idx + 26 ..][0..2], .little);
-    const extra_len: u64 = std.mem.readInt(u16, archive_bytes[lfh_idx + 28 ..][0..2], .little);
-    const data_start_u64 = lfh_off + 30 + name_len + extra_len;
-    const comp_end_u64 = data_start_u64 + @as(u64, entry.compressed_size);
-    if (comp_end_u64 > archive_bytes.len) return error.TruncatedArchive;
-    if (@as(u64, entry.uncompressed_size) > @as(u64, out_buf.len)) return error.OutputBufferTooSmall;
-    const payload = archive_bytes[@intCast(data_start_u64)..@intCast(comp_end_u64)];
-    const out_len: usize = switch (entry.method) {
-        .stored => blk: {
-            if (payload.len != entry.uncompressed_size) return error.SizeMismatch;
-            @memcpy(out_buf[0..payload.len], payload);
-            break :blk payload.len;
-        },
-        .deflate => try zip_mod.inflateRaw(payload, out_buf[0..entry.uncompressed_size]),
-        else => return error.UnsupportedMethod,
-    };
-    if (out_len != entry.uncompressed_size) return error.SizeMismatch;
-    if (std.hash.Crc32.hash(out_buf[0..out_len]) != entry.crc32) return error.CrcMismatch;
-    return out_buf[0..out_len];
-}
 
 fn findNcxHrefInOpf(xml: []const u8) ?[]const u8 {
     var cursor: usize = 0;
@@ -1573,4 +1573,83 @@ test "ReaderApp long-press word opens dict popup with Highlight/Note and library
     try std.testing.expect(!reader_app.dict_popup.visible);
     try std.testing.expectEqual(@as(usize, 1), reader_app.ctrl.annotations.highlight_count);
     try std.testing.expectEqualStrings("solitude", reader_app.ctrl.annotations.highlights[0].quote());
+}
+
+test "ReaderApp host bindings: dict backend, NPU translate backend, CJK atlas, and CBZ page loader" {
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+    var reader_app = ReaderApp.create();
+    _ = try reader_app.ctrl.shelf.addBook(.{ .id = 900, .title = "Mock Manga", .author = "Test", .format = .manga, .total_pages = 1 });
+    _ = try runtime.registerApp(reader_app.asApp());
+    try runtime.launchApp("reader");
+    _ = runtime.runTick(16);
+
+    // (a) Dictionary backend (e.g. `SdDict.asDictBackend()`).
+    const MockDict = struct {
+        fn lookup(_: *anyopaque, word: []const u8) ?dict_mod.DictEntry {
+            if (!std.mem.eql(u8, word, "melange")) return null;
+            return dict_mod.DictEntry.fromSlices("melange", .noun, "Spice.", false);
+        }
+    };
+    var dummy: u8 = 0;
+    reader_app.attachDictBackend(.{ .ctx = &dummy, .lookup_fn = MockDict.lookup });
+    try std.testing.expect(reader_app.lookupWord("Melange!", 300, 300));
+    reader_app.dict_popup.close();
+    reader_app.attachDictBackend(null);
+    try std.testing.expect(!reader_app.lookupWord("melange", 300, 300));
+    reader_app.dict_popup.close();
+
+    // (d) CJK atlas passthrough to the global `ui_gfx` font fallback.
+    var atlas = ui_gfx.CjkAtlas.init();
+    ReaderApp.attachCjkAtlas(&atlas);
+    try std.testing.expect(ui_gfx.attachedCjkAtlas() == &atlas);
+    ui_gfx.detachCjkAtlas();
+
+    // (c) CBZ page loader bound to a mock SD reader + caller-owned decode scratch.
+    const MockSd = struct {
+        calls: u32 = 0,
+        const pgm = "P5\n4 4\n255\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        fn read(ctx: ?*anyopaque, _: u64, _: u32, dst: []u8) cbz_pages_mod.DecodeError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            @memcpy(dst[0..pgm.len], pgm);
+            return dst[0..pgm.len];
+        }
+    };
+    var sd = MockSd{};
+    var io: [256]u8 = undefined;
+    var g8: [256]u8 = undefined;
+    try reader_app.cbz.addPage("p0.pgm", 0, MockSd.pgm.len, 0, 0);
+    _ = try reader_app.openLoadedCbz(900);
+    reader_app.attachCbzPageLoader(.{ .ctx = &sd, .read_entry = MockSd.read }, .{ .io_scratch = &io, .gray8_scratch = &g8 });
+    _ = runtime.runTick(16);
+    try std.testing.expect(sd.calls >= 1);
+    try std.testing.expect(reader_app.cbz_pages.pages_drawn >= 1);
+    try std.testing.expect(reader_app.cbz_pages.last_error == null);
+    try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
+
+    // (b) NPU translate backend (e.g. `TranslateBridge.asNpuBackend()`).
+    const MockNpu = struct {
+        submits: u32 = 0,
+        fn avail(_: *anyopaque, _: translate_mod.Language, _: translate_mod.Language) translate_mod.NpuAvailability {
+            return .available;
+        }
+        fn submit(ctx: *anyopaque, _: translate_mod.TranslateJobRequest) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.submits += 1;
+            return true;
+        }
+        fn poll(_: *anyopaque, _: []translate_mod.TranslatedBubble) translate_mod.PollOutcome {
+            return .pending_detect;
+        }
+        fn cancel(_: *anyopaque) void {}
+    };
+    var npu = MockNpu{};
+    reader_app.attachTranslateBackend(.{ .ctx = &npu, .availability_fn = MockNpu.avail, .submit_fn = MockNpu.submit, .poll_fn = MockNpu.poll, .cancel_fn = MockNpu.cancel });
+    try std.testing.expect(runtime.pushButton(.{ .button = .shutter, .pressed = true }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(npu.submits >= 1);
+    try std.testing.expect(reader_app.ctrl.translate.status != .fallback_no_npu);
+    reader_app.attachCbzPageLoader(null, null);
+    reader_app.attachTranslateBackend(null);
 }

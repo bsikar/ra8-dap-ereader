@@ -228,7 +228,7 @@ noinline fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
     ctx.surf.fillRect(Rect.init(lo.header.x, lo.header.bottom() -| 2, lo.header.w, 2), th.border_strong);
 
     if (!lo.header_back_pill.isEmpty()) {
-        drawBackPillCompat(ctx, lo.header_back_pill, if (app.screen == .library) "HOME" else "BACK");
+        drawBackPillCompat(ctx, lo.header_back_pill, if (app.screen == .library) "Home" else "Back");
     }
 
     const title = switch (app.screen) {
@@ -897,14 +897,8 @@ noinline fn drawBottomNav(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
     }
 }
 
-noinline fn drawModalScrim(surf: *Surface, card: Rect) void {
-    const w = surf.width();
-    const h = surf.height();
-    const scrim_g8: u8 = 196;
-    if (card.y > 0) ui_gfx.fillRectDither(surf, Rect.init(0, 0, w, card.y), scrim_g8);
-    if (card.bottom() < h) ui_gfx.fillRectDither(surf, Rect.init(0, card.bottom(), w, h - card.bottom()), scrim_g8);
-    if (card.x > 0) ui_gfx.fillRectDither(surf, Rect.init(0, card.y, card.x, card.h), scrim_g8);
-    if (card.right() < w) ui_gfx.fillRectDither(surf, Rect.init(card.right(), card.y, w - card.right(), card.h), scrim_g8);
+noinline fn drawModalScrim(surf: *Surface, _: Rect) void {
+    ui_gfx.fillRectScrim(surf, Rect.init(0, 0, surf.width(), surf.height()));
 }
 
 noinline fn drawTrackModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {

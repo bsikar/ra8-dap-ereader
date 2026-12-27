@@ -270,14 +270,14 @@ noinline fn drawHeader(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo:
 
     if (app.section != .root_menu) {
         if (!lo.header_back.isEmpty()) {
-            ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "BACK");
+            ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "Back");
         }
         txt(ctx, lo.header_sub_title, title_role, app.section.title(), .left, th.ink, th.surface);
     } else {
         ui_gfx.drawIcon(ctx.surf, .settings, lo.pad, 20, 28, th.ink, th.surface);
         txt(ctx, lo.header_root_title, title_role, app.section.title(), .left, th.ink, th.surface);
         if (!lo.header_home.isEmpty()) {
-            ui_gfx.chrome.drawBackPill(ctx, lo.header_home, "HOME");
+            ui_gfx.chrome.drawBackPill(ctx, lo.header_home, "Home");
         }
     }
 }
@@ -383,7 +383,7 @@ noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *
     const wifi_title_end: u16 = if (app.wifi.enabled and !scan_r.isEmpty()) scan_r.x -| 8 else lo.wifi_toggle.x -| 12;
     txt(ctx, Rect.init(tc.x +| 60, tc.y, wifi_title_end -| (tc.x +| 60), tc.h), .body, "Wi-Fi", .left, th.ink, th.surface);
     if (app.wifi.enabled and !scan_r.isEmpty()) {
-        drawPillBtn(ctx, scan_r, .caption, if (app.wifi.state == .scanning) "SCANNING" else "SCAN", app.wifi.state == .scanning, th.surface);
+        drawPillBtn(ctx, scan_r, .caption, if (app.wifi.state == .scanning) "Scanning" else "Scan", app.wifi.state == .scanning, th.surface);
     }
     if (!lo.wifi_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.wifi_toggle.x, lo.wifi_toggle.y, app.wifi.enabled, th.accent, th.surface);
 
@@ -478,8 +478,8 @@ noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *
             ui_gfx.drawIcon(ctx.surf, .check, act_r.x -| 32, rr.y +| (rr.h -| 22) / 2, 22, th.accent, row_bg);
         }
         if (!act_r.isEmpty()) {
-            const pill_lbl = if (is_conn) "DISCONNECT" else "CONNECT";
-            drawPillBtn(ctx, act_r, .caption, pill_lbl, !is_conn and sel, row_bg);
+            const pill_lbl = if (is_conn) "Disconnect" else "Connect";
+            drawPillBtn(ctx, act_r, .caption, pill_lbl, !is_conn, row_bg);
         }
     }
 }
@@ -506,7 +506,7 @@ noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderCtx, 
     const bt_title_end: u16 = if (app.bt.enabled and !scan_r.isEmpty()) scan_r.x -| 8 else lo.bt_toggle.x -| 12;
     txt(ctx, Rect.init(tc.x +| 60, tc.y, bt_title_end -| (tc.x +| 60), tc.h), .body, if (lo.compact) "Bluetooth" else "Bluetooth Audio", .left, th.ink, th.surface);
     if (app.bt.enabled and !scan_r.isEmpty()) {
-        drawPillBtn(ctx, scan_r, .caption, if (app.bt.discovering) "SCANNING" else "SCAN", app.bt.discovering, th.surface);
+        drawPillBtn(ctx, scan_r, .caption, if (app.bt.discovering) "Scanning" else "Scan", app.bt.discovering, th.surface);
     }
     if (!lo.bt_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.bt_toggle.x, lo.bt_toggle.y, app.bt.enabled, th.accent, th.surface);
 
@@ -582,10 +582,10 @@ noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderCtx, 
             }
             if (pill_w > 0) {
                 const st_lbl = switch (dev.state) {
-                    .connected => "DISCONNECT",
-                    .pairing => "PAIRING...",
-                    .paired => "CONNECT",
-                    .discovered => "CONNECT",
+                    .connected => "Disconnect",
+                    .pairing => "Pairing...",
+                    .paired => "Connect",
+                    .discovered => "Connect",
                 };
                 drawPillBtn(ctx, Rect.init(rr.right() -| (pill_w +| 16), rr.y +| (rr.h -| 34) / 2, pill_w, 34), .caption, st_lbl, !conn, row_bg);
             }

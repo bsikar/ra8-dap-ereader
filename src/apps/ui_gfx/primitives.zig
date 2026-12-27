@@ -154,6 +154,73 @@ pub fn fillRectDither(surf: *Surface, rect: Rect, gray8: u8) void {
     }
 }
 
+/// Applies a translucent 31.25% sparse 4x4 Bayer dither scrim over `rect`, overwriting
+/// only matching pattern pixels (`BAYER_4X4[gy & 3][gx & 3] < 5`) with mid-gray so the
+/// underlying UI stays softly legible on 4-bit E-Ink instead of being wiped opaque gray.
+pub fn fillRectScrim(surf: *Surface, rect: Rect) void {
+    const c = rect.clamp(surf.width(), surf.height());
+    if (c.isEmpty()) return;
+    surf.markDirtyLocal(c);
+    const buf = surf.pixels orelse return;
+    const gx0: usize = surf.clip.x +| c.x;
+    const gx1: usize = @min(gx0 + c.w, surf.fb_w);
+    if (gx0 >= gx1) return;
+    const scrim_g4: u8 = 7;
+    const scrim_g8: u8 = scrim_g4 * 17;
+    var dy: u16 = 0;
+    while (dy < c.h) : (dy += 1) {
+        const gy: usize = surf.clip.y +| c.y +| dy;
+        if (gy >= surf.fb_h) break;
+        const row_off = gy * surf.stride_bytes;
+        const brow = BAYER_4X4[gy & 3];
+        if (surf.format == .gray4) {
+            var x = gx0;
+            if ((x & 1) == 1) {
+                if (brow[x & 3] < 5) {
+                    const idx = row_off + (x >> 1);
+                    if (idx < buf.len) buf[idx] = (buf[idx] & 0xF0) | scrim_g4;
+                }
+                x += 1;
+            }
+            const m0 = brow[0] < 5;
+            const m1 = brow[1] < 5;
+            const m2 = brow[2] < 5;
+            const m3 = brow[3] < 5;
+            const keep0: u8 = (if (m0) @as(u8, 0x00) else 0xF0) | (if (m1) @as(u8, 0x00) else 0x0F);
+            const set0: u8 = (if (m0) scrim_g4 << 4 else 0) | (if (m1) scrim_g4 else 0);
+            const keep1: u8 = (if (m2) @as(u8, 0x00) else 0xF0) | (if (m3) @as(u8, 0x00) else 0x0F);
+            const set1: u8 = (if (m2) scrim_g4 << 4 else 0) | (if (m3) scrim_g4 else 0);
+            const even_end = gx1 & ~@as(usize, 1);
+            if (keep0 != 0xFF or keep1 != 0xFF) {
+                while (x < even_end) : (x += 2) {
+                    const idx = row_off + (x >> 1);
+                    if (idx < buf.len) {
+                        if ((x & 2) == 0) {
+                            if (keep0 != 0xFF) buf[idx] = (buf[idx] & keep0) | set0;
+                        } else {
+                            if (keep1 != 0xFF) buf[idx] = (buf[idx] & keep1) | set1;
+                        }
+                    }
+                }
+            } else {
+                x = even_end;
+            }
+            if (x < gx1 and brow[x & 3] < 5) {
+                const idx = row_off + (x >> 1);
+                if (idx < buf.len) buf[idx] = (buf[idx] & 0x0F) | (scrim_g4 << 4);
+            }
+        } else {
+            var x = gx0;
+            while (x < gx1) : (x += 1) {
+                if (brow[x & 3] < 5) {
+                    const idx = row_off + x;
+                    if (idx < buf.len) buf[idx] = scrim_g8;
+                }
+            }
+        }
+    }
+}
+
 /// Unified Q4 integer SDF rounded-rect fill/stroke rasterizer.
 /// Straight spans hit `surf.fillRect` (packed `.gray4` fast path); only the 4 symmetric
 /// corners run SDF coverage math, eliminating fill-through-border halos cleanly.
@@ -786,4 +853,28 @@ test "SDF rounded-rect AA corners, speckle-free shadow, and zero inverted-surfac
     const sh_px = s8.getPixel(56, 73);
     try std.testing.expect(sh_px.toGray8() < Color.WHITE.toGray8());
     try std.testing.expectEqual(@as(u32, 0), s8.oob_writes);
+
+    // 6. Sparse Bayer scrim preserves 68.75% of underlying black & white pixels (never opaque).
+    surf.clear(Color.WHITE);
+    surf.fillRect(Rect.init(16, 16, 32, 32), Color.BLACK);
+    fillRectScrim(&surf, Rect.init(0, 0, 160, 120));
+    var preserved_white: u32 = 0;
+    var preserved_black: u32 = 0;
+    var scrimmed_px: u32 = 0;
+    var sy: u16 = 16;
+    while (sy < 48) : (sy += 1) {
+        var sx: u16 = 16;
+        while (sx < 80) : (sx += 1) {
+            const g4 = surf.getPixel(sx, sy).toGray4();
+            if (sx < 48) {
+                if (g4 == 0) preserved_black += 1 else scrimmed_px += 1;
+            } else {
+                if (g4 == 15) preserved_white += 1 else scrimmed_px += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 704), preserved_black);
+    try std.testing.expectEqual(@as(u32, 704), preserved_white);
+    try std.testing.expectEqual(@as(u32, 640), scrimmed_px);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 }

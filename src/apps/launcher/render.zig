@@ -599,20 +599,38 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
     const panel = lo.shade_panel;
     if (panel.isEmpty()) return;
 
-    // 25% Bayer scrim over viewport below QuickShade + smooth drop shadow
-    if (panel.bottom() < ctx.surf.height()) {
-        const below_r = Rect.init(0, panel.bottom(), ctx.surf.width(), ctx.surf.height() - panel.bottom());
-        ui_gfx.fillRectDither(ctx.surf, below_r, 196);
+    // Sparse 31% Bayer scrim over viewport below QuickShade (including rounded bottom outer corners)
+    // + translucent blended drop shadow so Launcher stays softly legible underneath.
+    const shade_rad: u16 = @min(@as(u16, 24), panel.h / 4);
+    const scrim_y: u16 = panel.bottom() -| shade_rad;
+    if (scrim_y < ctx.surf.height()) {
+        const below_r = Rect.init(0, scrim_y, ctx.surf.width(), ctx.surf.height() - scrim_y);
+        ui_gfx.fillRectScrim(ctx.surf, below_r);
     }
     if (!lo.shade_shadow.isEmpty()) {
-        ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, 176, 196, true);
+        const sh = lo.shade_shadow.clamp(ctx.surf.width(), ctx.surf.height());
+        const fade_h: u16 = @min(sh.h, 12);
+        var sdy: u16 = 0;
+        while (sdy < fade_h) : (sdy += 1) {
+            const cov: u5 = @intCast((@as(u32, fade_h - sdy) * 4 + fade_h / 2) / fade_h);
+            if (cov == 0) break;
+            var sx: u16 = sh.x;
+            while (sx < sh.right()) : (sx += 1) {
+                ctx.surf.blendPixelCov16(sx, sh.y +| sdy, ui_gfx.Color.BLACK, th.bg, cov);
+            }
+        }
     }
 
-    // Paper shade sheet with smooth rounded bottom corners + flush top header band
-    const shade_rad: u16 = @min(@as(u16, 24), panel.h / 4);
+    // Paper shade sheet with smooth rounded bottom corners + flush top header band.
+    // Omit flush screen-edge vertical side strokes so borders don't abruptly appear below header.
     ui_gfx.fillRoundedRect(ctx.surf, panel, shade_rad, th.bg);
     ui_gfx.strokeRoundedRect(ctx.surf, panel, shade_rad, 2, th.border_strong);
     ctx.surf.fillRect(Rect.init(panel.x, panel.y, panel.w, @min(shade_rad +| 4, panel.h)), th.bg);
+    if (panel.x == 0 and panel.w >= ctx.surf.width() and panel.h > shade_rad) {
+        const side_h = panel.h -| shade_rad;
+        ctx.surf.fillRect(Rect.init(0, panel.y, 2, side_h), th.bg);
+        ctx.surf.fillRect(Rect.init(panel.w -| 2, panel.y, 2, side_h), th.bg);
+    }
     if (!lo.shade_header_band.isEmpty()) {
         ui_gfx.fillRectDither(ctx.surf, lo.shade_header_band, th.surface.toGray8());
         ui_gfx.drawRule(ctx.surf, lo.margin_x, lo.shade_header_band.bottom(), panel.w -| (lo.margin_x *| 2), th.border, false);

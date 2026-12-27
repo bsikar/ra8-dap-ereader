@@ -173,7 +173,7 @@ pub noinline fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, 
     // Header + < HOME pill + search/title row.
     ctx.surf.fillRect(lo.header, ctx.theme.surface);
     ctx.surf.hline(0, lo.header.bottom() -| 1, w, ctx.theme.border_strong);
-    drawBackPill(ctx, lo.home_pill, "HOME");
+    drawBackPill(ctx, lo.home_pill, "Home");
     ops += 3;
 
     if (!lo.search_box.isEmpty()) {
@@ -331,8 +331,21 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
     // Calm editorial running header (shown only when status bar is enabled).
     if (ctrl.engine.book_open) {
         if (ctrl.settings.show_status_bar) {
-            if (rtl and !lo.header_dir_pill.isEmpty()) {
-                ui_gfx.drawPill(ctx.surf, lo.header_dir_pill, ctx.font(.caption), "RTL", false, ctx.theme.border_strong, ctx.theme.bg);
+            // In image/CBZ manga mode, align the RTL pill and book title flush with the
+            // page_rect manga frame (e.g. x=48..1024) instead of inset by prose pad_x.
+            const flush_frame = ctrl.engine.mode != .paged_reflow;
+            const dir_pill_r = if (flush_frame and rtl and !lo.header_dir_pill.isEmpty())
+                Rect.init(lo.page_rect.x, lo.header_dir_pill.y, lo.header_dir_pill.w, lo.header_dir_pill.h).clamp(w, h)
+            else
+                lo.header_dir_pill;
+            const title_r = if (flush_frame and !lo.header_title.isEmpty()) blk: {
+                const tx: u16 = if (rtl and !dir_pill_r.isEmpty()) dir_pill_r.right() +| 14 else lo.page_rect.x;
+                const tw: u16 = lo.page_rect.right() -| tx;
+                break :blk Rect.init(tx, lo.header_title.y, tw, lo.header_title.h).clamp(w, h);
+            } else lo.header_title;
+
+            if (rtl and !dir_pill_r.isEmpty()) {
+                ui_gfx.drawPill(ctx.surf, dir_pill_r, ctx.font(.caption), "RTL", false, ctx.theme.border_strong, ctx.theme.bg);
                 ops += 1;
             }
 
@@ -340,7 +353,7 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
                 ui_gfx.drawTextAligned(
                     ctx.surf,
                     ctx.font(.caption),
-                    lo.header_title,
+                    title_r,
                     book.title(),
                     if (rtl) .right else .left,
                     ctx.theme.muted,
@@ -360,7 +373,7 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
     const rule_x: u16 = if (!lo.footer_left.isEmpty()) lo.footer_left.x else if (!lo.header_title.isEmpty()) lo.header_title.x else lo.page_rect.x;
     const rule_w: u16 = if (!lo.footer_bar.isEmpty()) lo.footer_bar.w else lo.page_rect.w -| ((rule_x -| lo.page_rect.x) * 2);
     if (!ctrl.engine.book_open) {
-        drawBackPill(ctx, lo.empty_back_pill, "LIBRARY");
+        drawBackPill(ctx, lo.empty_back_pill, "Library");
         ui_gfx.chrome.drawEmptyState(
             ctx,
             lo.page_rect,
@@ -853,12 +866,8 @@ fn drawDogEarCorner(ctx: RenderCtx, w: u16, h: u16, rule_y: u16) u32 {
             ctx.surf.hline(x0 +| row, row, rem, ui_gfx.Color.fromGray8(shade));
         }
     }
-    ctx.surf.vline(x0, 0, sz, ctx.theme.border_strong);
-    ctx.surf.hline(x0, sz -| 1, sz, ctx.theme.border_strong);
-    if (sz + 1 < h) ctx.surf.hline(x0 +| 2, sz, sz -| 2, ctx.theme.border);
-    if (sz + 2 < h) ctx.surf.hline(x0 +| 4, sz +| 1, sz -| 4, ctx.theme.surface);
     ui_gfx.drawLineAA(ctx.surf, x0, 0, @as(i32, w -| 1), @as(i32, sz -| 1), 2, ctx.theme.ink, ctx.theme.bg);
-    return 5;
+    return 2;
 }
 
 const dict_popup_mod = @import("dict_popup.zig");

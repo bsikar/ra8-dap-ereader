@@ -350,7 +350,8 @@ pub noinline fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *co
     if (!lo.rec_btns[0].isEmpty()) {
         const br: FontRole = if (lo.compact) .caption else .body;
         const btn_fg = if (attached) th.border_strong else th.border;
-        pill(ctx, lo.rec_btns[0], br, if (is_rec) "PAUSE" else "RECORD", is_rec, if (is_rec) th.accent else btn_fg, if (is_rec) th.accent_fg else th.bg);
+        const rec_lbl = if (is_live_rec) "PAUSE" else "RECORD";
+        pill(ctx, lo.rec_btns[0], br, rec_lbl, attached, if (attached) th.accent else btn_fg, if (attached) th.accent_fg else th.bg);
         pill(ctx, lo.rec_btns[1], br, "STOP & SAVE", false, btn_fg, th.surface);
         pill(ctx, lo.rec_btns[2], br, if (app.recorder.source == .mems_im73a135) "SRC: MEMS" else "SRC: TRRS", false, btn_fg, th.bg);
     }
@@ -399,7 +400,14 @@ noinline fn drawRecorderWaveformCard(app: *const dap_app.DapApp, ctx: RenderCtx,
     if (hist_n == 0) {
         const mid_y = plot.y +| plot.h / 2;
         ctx.surf.hline(plot.x +| 16, mid_y, plot.w -| 32, th.muted);
-        txt(ctx, plot.insetXY(16, 4), .caption, "Waiting for live mic signal", .center, th.muted, th.surface);
+        const msg = "Waiting for live mic signal";
+        const msg_w = ui_gfx.measureText(ctx.font(.caption), msg);
+        const pill_w = @min(msg_w +| 32, plot.w -| 32);
+        const pill_h: u16 = @min(@as(u16, 30), plot.h -| 4);
+        const pill_r = Rect.init(plot.x +| (plot.w -| pill_w) / 2, mid_y -| (pill_h / 2), pill_w, pill_h);
+        ui_gfx.fillRoundedRect(ctx.surf, pill_r, pill_h / 2, th.bg);
+        ui_gfx.strokeRoundedRect(ctx.surf, pill_r, pill_h / 2, 1, th.border);
+        txt(ctx, pill_r.insetXY(12, 0), .caption, msg, .center, th.muted, th.bg);
         return;
     }
 

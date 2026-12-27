@@ -752,7 +752,7 @@ pub fn draw(mgr: *const AppsManager, ctx: RenderCtx) void {
     ctx.surf.fillRect(lo.header, th.surface);
     ui_gfx.drawRule(ctx.surf, 0, lo.header.bottom() -| 1, lo.header.w, th.border_strong, false);
     if (!lo.header_back.isEmpty()) {
-        ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "BACK");
+        ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "Back");
     }
     txt(ctx, lo.header_title, if (lo.compact) .body else .heading, "Apps Manager", .left, th.ink, th.surface);
 
@@ -802,17 +802,17 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
                 const rad = @min(th.radius_pill, launch_r.h / 2);
                 ui_gfx.fillRoundedRect(ctx.surf, launch_r, rad, th.surface);
                 ui_gfx.strokeRoundedRect(ctx.surf, launch_r, rad, 1, th.border);
-                txt(ctx, launch_r.insetXY(6, 0), .caption, "CURRENT", .center, th.muted, th.surface);
+                txt(ctx, launch_r.insetXY(6, 0), .caption, "Current", .center, th.muted, th.surface);
             } else {
-                drawPillBtn(ctx, launch_r, .caption, "LAUNCH", false, row_bg);
+                drawPillBtn(ctx, launch_r, .caption, "Launch", false, row_bg);
             }
         } else {
             const u = &mgr.user_apps[idx - BUILTIN_APPS.len];
             txt(ctx, Rect.init(text_x, row.y +| 8, text_w, 30), .body, u.name(), .left, th.ink, row_bg);
             const sub = fmt.print(&sbuf, "{s} \xC2\xB7 v{s}", .{ u.signature_status.badge(), u.version() });
             txt(ctx, Rect.init(text_x, row.y +| 40, text_w, 22), .caption, sub, .left, th.muted, row_bg);
-            drawPillBtn(ctx, launch_r, .caption, "LAUNCH", true, row_bg);
-            drawPillBtn(ctx, lo.rowUninstallBtn(row), .caption, "UNINSTALL", false, row_bg);
+            drawPillBtn(ctx, launch_r, .caption, "Launch", true, row_bg);
+            drawPillBtn(ctx, lo.rowUninstallBtn(row), .caption, "Uninstall", false, row_bg);
         }
     }
 
@@ -843,7 +843,7 @@ fn drawInstallSdTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
     const lbl_end: u16 = if (!lo.rescan_btn.isEmpty()) lo.rescan_btn.x -| 10 else lo.dev_toggle.x -| 10;
     txt(ctx, Rect.init(dc.x +| 18, dc.y +| 8, lbl_end -| (dc.x +| 18), 30), .body, "Allow Dev Packages", .left, th.ink, th.surface);
     txt(ctx, Rect.init(dc.x +| 18, dc.y +| 38, lbl_end -| (dc.x +| 18), 22), .caption, "Permit DEV UNSIGNED .fwapp installs", .left, th.muted, th.surface);
-    if (!lo.rescan_btn.isEmpty()) drawPillBtn(ctx, lo.rescan_btn, .caption, "RESCAN", false, th.surface);
+    if (!lo.rescan_btn.isEmpty()) drawPillBtn(ctx, lo.rescan_btn, .caption, "Rescan", false, th.surface);
     if (!lo.dev_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.dev_toggle.x, lo.dev_toggle.y, mgr.allow_dev_packages, th.accent, th.surface);
 
     const sb = lo.status_bar;
@@ -882,13 +882,14 @@ fn drawInstallSdTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         var fbuf: [64]u8 = undefined;
         const sub = fmt.print(&fbuf, "{s}  ({d} B)", .{ cand.path(), cand.size_bytes });
         txt(ctx, Rect.init(pr.x +| 54, pr.y +| 40, tw, 22), .caption, sub, .left, th.muted, th.surface);
-        drawPillBtn(ctx, Rect.init(pr.right() -| (pill_w +| 14), pr.y +| (pr.h -| 38) / 2, pill_w, 38), .caption, "REVIEW", false, th.surface);
+        drawPillBtn(ctx, Rect.init(pr.right() -| (pill_w +| 14), pr.y +| (pr.h -| 38) / 2, pill_w, 38), .caption, "Review", false, th.surface);
     }
 }
 
 fn drawInstallReviewModal(mgr: *const AppsManager, rev: *const PackageReview, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const mr = lo.modal_card;
+    ui_gfx.fillRectScrim(ctx.surf, Rect.init(0, 0, ctx.surf.width(), ctx.surf.height()));
     ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.border_strong, 3);
     ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 3, th.border_strong);
 
@@ -928,13 +929,14 @@ fn drawInstallReviewModal(mgr: *const AppsManager, rev: *const PackageReview, ct
     }
 
     const can_install = rev.signature_status == .verified or (rev.signature_status == .dev_unsigned and mgr.allow_dev_packages);
-    drawPillBtn(ctx, lo.modal_cancel_btn, .body, "CANCEL", false, th.surface);
-    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "INSTALL", can_install, th.surface);
+    drawPillBtn(ctx, lo.modal_cancel_btn, .body, "Cancel", false, th.surface);
+    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "Install", can_install, th.surface);
 }
 
 fn drawUninstallModal(app_name: []const u8, app_id: []const u8, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const mr = lo.modal_card;
+    ui_gfx.fillRectScrim(ctx.surf, Rect.init(0, 0, ctx.surf.width(), ctx.surf.height()));
     ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.danger, 3);
     ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 3, th.danger);
 
@@ -945,8 +947,8 @@ fn drawUninstallModal(app_name: []const u8, app_id: []const u8, ctx: RenderCtx, 
     var ibuf: [64]u8 = undefined;
     const sub = fmt.print(&ibuf, "Remove {s} from installed .fwapp registry?", .{app_id});
     txt(ctx, Rect.init(inner.x, inner.y +| 154, inner.w, 34), .caption, sub, .center, th.muted, th.surface);
-    drawPillBtn(ctx, lo.modal_cancel_btn, .body, "CANCEL", false, th.surface);
-    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "UNINSTALL", true, th.surface);
+    drawPillBtn(ctx, lo.modal_cancel_btn, .body, "Cancel", false, th.surface);
+    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "Uninstall", true, th.surface);
 }
 
 fn txt(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, s: []const u8, al: ui_gfx.TextAlign, fg: Color, bg: Color) void {

@@ -659,7 +659,7 @@ fn drawHeader(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) voi
     ctx.surf.fillRect(lo.header, th.surface);
     ui_gfx.drawRule(ctx.surf, 0, lo.header.bottom() -| 1, lo.header.w, th.border_strong, false);
     if (!lo.header_back.isEmpty()) {
-        ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "BACK");
+        ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "Back");
     }
     const role: ui_gfx.FontRole = if (lo.compact) .body else .heading;
     txt(ctx, lo.header_title, role, TaskManagerApp.app_title, .left, th.ink, th.surface);
@@ -781,12 +781,12 @@ fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) v
 
         const btns = lo.taskRowButtons(vis);
         const protected = task.isProtectedSystem();
-        const sw_lbl: []const u8 = if (is_active) "CURRENT" else if (task.state == .stopped) "LAUNCH" else "RESUME";
+        const sw_lbl: []const u8 = if (is_active) "Current" else if (task.state == .stopped) "Launch" else "Resume";
         const sw_st: BtnStyle = if (is_active) .disabled else .primary;
         const susp_st: BtnStyle = if (task.state == .suspended or task.state == .stopped or (is_active and protected)) .disabled else .secondary;
         drawRowActionBtn(ctx, btns.switch_btn, sw_lbl, sw_st, row_bg);
-        drawRowActionBtn(ctx, btns.suspend_btn, "SUSPEND", susp_st, row_bg);
-        if (!protected) drawRowActionBtn(ctx, btns.stop_btn, "STOP", if (task.state == .stopped) .disabled else .secondary, row_bg);
+        if (!is_active) drawRowActionBtn(ctx, btns.suspend_btn, "Suspend", susp_st, row_bg);
+        if (!protected) drawRowActionBtn(ctx, btns.stop_btn, "Stop", if (task.state == .stopped) .disabled else .secondary, row_bg);
     }
 }
 
@@ -864,7 +864,7 @@ fn drawPowerRailsTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layo
     }
 
     if (!lo.sleep_rails_btn.isEmpty()) {
-        drawPillBtn(ctx, lo.sleep_rails_btn, if (lo.compact) .caption else .body, "SLEEP UNUSED RAILS", true, th.bg);
+        drawPillBtn(ctx, lo.sleep_rails_btn, if (lo.compact) .caption else .body, "Sleep Unused Rails", true, th.bg);
     }
 }
 

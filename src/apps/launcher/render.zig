@@ -58,6 +58,15 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
         drawCurrentlyReadingHero(ctx, &lo, latest_book);
     }
 
+    // 2b. Appended 5th first-party Files tile (sits below middle section without moving 2x2 cards)
+    if (!lo.files_card.isEmpty()) {
+        if (app.reg.findIndex("files")) |fidx| {
+            const entry = &app.reg.entries[fidx];
+            drawFilesAppCard(ctx, lo.files_card, lo.compact, entry, fidx == app.reg.selected_index);
+            core_drawn += 1;
+        }
+    }
+
     // 3. Recent Activity Feed
     drawRecentActivity(app, ctx, &lo);
 
@@ -95,7 +104,7 @@ fn drawCoreAppCard(
 ) void {
     if (card.isEmpty()) return;
     const th = ctx.theme;
-    const card_bg = if (sel) th.surface else if (!th.is_dark) th.bg else th.surface;
+    const card_bg = if (sel) th.surface else th.bg;
     const card_border = if (sel) th.border_strong else th.border;
     const elev: u8 = if (sel) @min(th.card_elevation +| 1, 3) else if (th.card_elevation > 0) 1 else 0;
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, card_bg, card_border, elev);
@@ -121,6 +130,7 @@ fn drawCoreAppCard(
         .music => .music,
         .camera => .camera,
         .settings => .settings,
+        .folder => .storage,
         else => .info,
     };
 
@@ -169,6 +179,57 @@ fn drawCoreAppCard(
     }
 }
 
+fn drawFilesAppCard(
+    ctx: RenderCtx,
+    card: Rect,
+    compact: bool,
+    entry: *const registry.AppEntry,
+    sel: bool,
+) void {
+    if (card.isEmpty()) return;
+    const th = ctx.theme;
+    const card_bg = if (sel) th.surface else th.bg;
+    const card_border = if (sel) th.border_strong else th.border;
+    const elev: u8 = if (sel) @min(th.card_elevation +| 1, 3) else if (th.card_elevation > 0) 1 else 0;
+    ui_gfx.drawCardElevated(ctx.surf, card, @min(th.radius_card, 14), card_bg, card_border, elev);
+
+    const inner = card.insetXY(if (compact) 12 else 20, if (compact) 5 else 8);
+    if (inner.isEmpty()) return;
+    var cur = inner;
+
+    const badge_sz: u16 = @min(if (compact) @as(u16, 28) else 38, inner.h);
+    if (cur.w >= badge_sz + 8) {
+        const bs = cur.splitLeft(badge_sz);
+        const badge = Rect.init(bs.left.x, bs.left.y +| (bs.left.h -| badge_sz) / 2, badge_sz, badge_sz);
+        const isz: u16 = @min(if (compact) @as(u16, 16) else 22, badge_sz -| 8);
+        const ix = badge.x +| (badge.w -| isz) / 2;
+        const iy = badge.y +| (badge.h -| isz) / 2;
+        if (sel) {
+            ui_gfx.fillRoundedRect(ctx.surf, badge, @min(th.radius_card, badge_sz / 4), th.accent);
+            ui_gfx.drawIcon(ctx.surf, .storage, ix, iy, isz, th.accent_fg, th.accent);
+        } else {
+            fillSoftBadge(ctx, badge, @min(th.radius_card, badge_sz / 4));
+            ui_gfx.drawIcon(ctx.surf, .storage, ix, iy, isz, th.ink, th.surface_alt);
+        }
+        cur = bs.rest.splitLeft(if (compact) 10 else 16).rest;
+    }
+
+    const chev_sz: u16 = if (compact) 12 else 16;
+    if (cur.w > chev_sz + 16) {
+        const cs = cur.splitRight(chev_sz +| 6);
+        ui_gfx.drawChevron(ctx.surf, cs.right.x +| 4, cs.right.y +| (cs.right.h -| chev_sz) / 2, chev_sz, .right, if (sel) th.ink else th.muted, card_bg);
+        cur = cs.rest;
+    }
+
+    const title_font = if (compact) ctx.font(.body) else ctx.font(.heading);
+    const title_w = @min(cur.w, ui_gfx.measureText(title_font, entry.title()) +| 16);
+    const ts = cur.splitLeft(title_w);
+    ui_gfx.drawTextAligned(ctx.surf, title_font, ts.left, entry.title(), .left, th.ink, card_bg);
+    if (ts.rest.w > 40) {
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), ts.rest, "SD Card & Folders", .left, th.muted, card_bg);
+    }
+}
+
 fn drawFwappSection(
     app: *const launcher_app.LauncherApp,
     ctx: RenderCtx,
@@ -191,7 +252,7 @@ fn drawFwappSection(
         const tile = lo.fwapp_tiles[drawn];
         if (!tile.isEmpty()) {
             const sel = (idx == app.reg.selected_index);
-            const bg = if (sel) th.surface else if (!th.is_dark) th.bg else th.surface;
+            const bg = if (sel) th.surface else th.bg;
             ui_gfx.drawCardElevated(ctx.surf, tile, th.radius_card, bg, if (sel) th.border_strong else th.border, if (sel) th.card_elevation else 1);
             const inner = tile.insetXY(16, 14);
             const s1 = inner.splitTop(30);
@@ -218,7 +279,7 @@ fn drawCurrentlyReadingHero(
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, "CURRENTLY READING", .left, th.muted, th.bg);
 
     if (lo.hero_card.isEmpty()) return;
-    const card_bg = if (!th.is_dark) th.bg else th.surface;
+    const card_bg = th.bg;
     ui_gfx.drawCardElevated(ctx.surf, lo.hero_card, th.radius_card, card_bg, th.border_strong, th.card_elevation);
 
     const title_font = if (lo.compact) ctx.font(.body) else ctx.font(.heading);
@@ -301,7 +362,7 @@ fn drawSculptedBookCover(ctx: RenderCtx, cov: Rect, title: []const u8) void {
     // Subtle layered offset shadow + page-block edge
     if (th.card_elevation >= 1) {
         const sh_r = Rect.init(cov.x +| 5, cov.y +| 6, cov.w, cov.h);
-        ui_gfx.fillRoundedRectDither(ctx.surf, sh_r, cov_r, if (th.is_dark) 24 else 196);
+        ui_gfx.fillRoundedRectDither(ctx.surf, sh_r, cov_r, 196);
     }
     const pages = Rect.init(cov.x +| 4, cov.y +| 3, cov.w -| 4, cov.h -| 4);
     ui_gfx.fillRoundedRect(ctx.surf, pages, cov_r, th.surface);
@@ -309,11 +370,7 @@ fn drawSculptedBookCover(ctx: RenderCtx, cov: Rect, title: []const u8) void {
 
     // Main cover panel with soft vertical tonal gradient
     const face = Rect.init(cov.x, cov.y, cov.w -| 4, cov.h);
-    if (th.is_dark) {
-        ui_gfx.drawGradientBand(ctx.surf, face, 54, 30, true);
-    } else {
-        ui_gfx.drawGradientBand(ctx.surf, face, 248, 218, true);
-    }
+    ui_gfx.drawGradientBand(ctx.surf, face, 248, 218, true);
     ui_gfx.strokeRoundedRect(ctx.surf, face, cov_r, 2, th.border_strong);
 
     // Cloth spine + hinge crease + subtle edge highlight
@@ -365,7 +422,7 @@ fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: 
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_right, rtxt, .right, th.muted, th.bg);
     }
 
-    const row_bg = if (!th.is_dark) th.bg else th.surface;
+    const row_bg = th.bg;
     for (items, 0..) |*item, i| {
         if (i >= lo.recent_rows.len) break;
         const row = lo.recent_rows[i];
@@ -496,7 +553,7 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
 
     // Soft edge drop shadow beneath the shade
     if (!lo.shade_shadow.isEmpty()) {
-        ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, if (th.is_dark) 48 else 176, th.bg.toGray8(), true);
+        ui_gfx.drawGradientBand(ctx.surf, lo.shade_shadow, 176, th.bg.toGray8(), true);
     }
 
     // Paper shade sheet + tinted top header band
@@ -597,7 +654,7 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
     for (tiles, 0..) |t, i| {
         const r = lo.shade_toggles[i];
         if (r.isEmpty()) continue;
-        const bg = if (t.active) th.accent else if (!th.is_dark) th.bg else th.surface;
+        const bg = if (t.active) th.accent else th.bg;
         const fg = if (t.active) th.accent_fg else th.ink;
         const sub_fg = if (t.active) Color.blend4(th.accent_fg, th.accent, 11) else th.muted;
         const border = if (t.active) th.accent else th.border_strong;
@@ -659,11 +716,7 @@ fn drawShadeSliderRow(
 
 fn fillSoftBadge(ctx: RenderCtx, r: Rect, radius: u16) void {
     const th = ctx.theme;
-    if (th.is_dark) {
-        ui_gfx.fillRoundedRect(ctx.surf, r, radius, th.surface_alt);
-    } else {
-        ui_gfx.fillRoundedRectDither(ctx.surf, r, radius, th.surface.toGray8());
-    }
+    ui_gfx.fillRoundedRectDither(ctx.surf, r, radius, th.surface.toGray8());
     if (th.prefer_borders) {
         ui_gfx.strokeRoundedRect(ctx.surf, r, radius, 1, th.border);
     }
@@ -724,6 +777,7 @@ fn formatCoreSubtitle(
         else
             "Monochrome Camera",
         .settings => "Display & System",
+        .folder => "SD Card & Folders",
         else => "App Module",
     };
 }
@@ -754,7 +808,7 @@ test "launcher renderer draws 2x2 core cards, fwapp tiles, recent feed, and quic
 
     var home = launcher_app.LauncherApp.init();
     const s1 = draw(&home, ctx);
-    try std.testing.expectEqual(@as(usize, 4), s1.core_cards_drawn);
+    try std.testing.expectEqual(@as(usize, 5), s1.core_cards_drawn);
     try std.testing.expectEqual(@as(usize, 0), s1.fwapp_tiles_drawn);
     const crc_base = surf.crc32();
 
@@ -836,8 +890,7 @@ test "launcher renderer supports honest empty hero, book progress, live audio, a
 
     const cases = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, th: *const ui_gfx.Theme }{
         .{ .w = 1072, .h = 1408, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_light },
-        .{ .w = 1072, .h = 1408, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_dark },
-        .{ .w = 480, .h = 800, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_dark },
+        .{ .w = 480, .h = 800, .fmt = .gray4, .th = &ui_gfx.Theme.epaper_light },
     };
 
     for (cases) |c| {
@@ -849,7 +902,7 @@ test "launcher renderer supports honest empty hero, book progress, live audio, a
 
         home.shade.open = false;
         const s_home = draw(&home, ctx);
-        try std.testing.expectEqual(@as(usize, 4), s_home.core_cards_drawn);
+        try std.testing.expectEqual(@as(usize, 5), s_home.core_cards_drawn);
         const crc_home = s.crc32();
 
         home.shade.open = true;
@@ -906,7 +959,7 @@ test "launcher renderer handles narrow canvases across home grid and quick shade
     }
 }
 
-test "launcher and quick shade epaper_dark preserve high-contrast dark background and crisp foreground" {
+test "launcher and quick shade epaper_light preserve high-contrast paper background and crisp ink" {
     var home = launcher_app.LauncherApp.init();
     home.shade.wifi_enabled = true;
     home.shade.radios_attached = true;
@@ -924,14 +977,13 @@ test "launcher and quick shade epaper_dark preserve high-contrast dark backgroun
     defer std.testing.allocator.free(buf);
     var surf = ui_gfx.Surface.init(w, h, buf, .gray4);
 
+    var crc_prev: u32 = 0;
     for ([_]bool{ false, true }) |shade_open| {
         home.shade.open = shade_open;
         _ = draw(&home, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
-        const crc_light = surf.crc32();
-
-        _ = draw(&home, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_dark });
-        const crc_dark = surf.crc32();
-        try std.testing.expect(crc_light != crc_dark);
+        const crc_now = surf.crc32();
+        if (shade_open) try std.testing.expect(crc_now != crc_prev);
+        crc_prev = crc_now;
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 
         var dark_px: usize = 0;
@@ -945,7 +997,7 @@ test "launcher and quick shade epaper_dark preserve high-contrast dark backgroun
                 if (g >= 12) bright_px += 1;
             }
         }
-        try std.testing.expect(dark_px > bright_px);
-        try std.testing.expect(bright_px >= 60);
+        try std.testing.expect(bright_px > dark_px);
+        try std.testing.expect(dark_px >= 60);
     }
 }

@@ -297,3 +297,43 @@ test "files os_adapter matches fw_os.App contract, navigates via touch & buttons
     ctx.viewport = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
     try std.testing.expect(!adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = std.math.maxInt(u16), .y = 0 } }));
 }
+
+test "files os_adapter self-heals zeroed path_buf on init and dispatches OpenFileHook on file tap" {
+    const OpenSink = struct {
+        calls: u32 = 0,
+        last_kind: files_app.FileKind = .other,
+        path_buf: [files_app.max_path_len]u8 = @splat(0),
+        path_len: usize = 0,
+
+        fn open(raw: ?*anyopaque, kind: files_app.FileKind, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.last_kind = kind;
+            @memcpy(self.path_buf[0..path.len], path);
+            self.path_len = path.len;
+            return true;
+        }
+    };
+
+    var adapter: Adapter(MockOs) = undefined;
+    @memset(std.mem.asBytes(&adapter), 0);
+    var sink = OpenSink{};
+    adapter.inner.attachFsBackend(.{ .list_dir = testListDir });
+    adapter.inner.attachOpenFileHook(.{ .ctx = &sink, .open_fn = OpenSink.open });
+
+    var ctx = MockOs.AppContext{};
+    try adapter.init(&ctx);
+    try std.testing.expectEqualStrings("/", adapter.inner.currentPath());
+    try std.testing.expectEqual(@as(usize, 2), adapter.inner.entry_count);
+
+    // Tap row 1 (Demo.FLAC) -> fires OpenFileHook with .audio and "/Demo.FLAC".
+    const lo = files_layout.Layout.compute(1072, 1408, &ui_gfx.Theme.epaper_light);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{
+        .action = .tap,
+        .x = lo.rows[1].card.x + lo.rows[1].card.w / 2,
+        .y = lo.rows[1].card.y + lo.rows[1].card.h / 2,
+    } }));
+    try std.testing.expectEqual(@as(u32, 1), sink.calls);
+    try std.testing.expectEqual(files_app.FileKind.audio, sink.last_kind);
+    try std.testing.expectEqualStrings("/Demo.FLAC", sink.path_buf[0..sink.path_len]);
+}

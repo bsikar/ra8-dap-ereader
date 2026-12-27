@@ -1,0 +1,237 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Binds a FAT32 directory-ops backend shaped like `board.sd_fileops.SdFileOps(Comms)`
+//! (`listDirEntries`, `renameEntry`, `moveEntry`, `createDir`, `removeEmptyDir`)
+//! onto the Files app `FileOpsHook`. Duck-typed over `Ops`, so the Files module
+//! never imports `board`. Uses the mounted volume's own `io` as the `BlockIo`.
+
+const std = @import("std");
+const hooks = @import("root.zig");
+
+const FileError = hooks.FileError;
+const FileEntry = hooks.FileEntry;
+
+/// Bridge state lives in static storage (`items` is ~9 KiB for the board
+/// `DirItem`): declare it as a field of the long-lived system struct, never on a stack.
+pub fn SdFileOpsBackend(comptime Ops: type) type {
+    const list_params = @typeInfo(@TypeOf(Ops.listDirEntries)).@"fn".param_types;
+    const VolPtr = list_params[0].?;
+    const BlockIo = list_params[1].?;
+    const Item = @typeInfo(list_params[3].?).pointer.child;
+
+    return struct {
+        const Self = @This();
+
+        vol: ?VolPtr = null,
+        block_io: ?BlockIo = null,
+        items: [hooks.max_dir_entries]Item = undefined,
+
+        /// Points the bridge at the mounted FAT32 volume and its `BlockIo`.
+        pub fn bind(self: *Self, vol: VolPtr, block_io: BlockIo) void {
+            self.vol = vol;
+            self.block_io = block_io;
+        }
+
+        /// Detaches the bridge (subsequent ops report `error.SdNotMounted`).
+        pub fn unbind(self: *Self) void {
+            self.vol = null;
+            self.block_io = null;
+        }
+
+        /// Hook for `FilesApp.attachFileOps` / `FilesApp.attachFsBackend`. File
+        /// deletion reports `error.Unsupported` because `SdFileOps` only removes
+        /// empty directories.
+        pub fn hook(self: *Self) hooks.FileOpsHook {
+            return .{
+                .ctx = self,
+                .list_dir = listDir,
+                .rename = rename,
+                .move = move,
+                .delete_entry = deleteEntry,
+                .mkdir = mkdir,
+                .rmdir = rmdir,
+            };
+        }
+
+        fn selfOf(ctx: ?*anyopaque) FileError!*Self {
+            return @ptrCast(@alignCast(ctx orelse return error.SdNotMounted));
+        }
+
+        const Bound = struct { vol: VolPtr, io: BlockIo };
+
+        fn boundOf(ctx: ?*anyopaque) FileError!Bound {
+            const self = try selfOf(ctx);
+            const vol = self.vol orelse return error.SdNotMounted;
+            const io = self.block_io orelse return error.SdNotMounted;
+            if (!io.isCardInserted(io.ptr)) return error.SdNotMounted;
+            return .{ .vol = vol, .io = io };
+        }
+
+        fn listDir(ctx: ?*anyopaque, dir_path: []const u8, out: []FileEntry) FileError!usize {
+            const self = try selfOf(ctx);
+            const b = try boundOf(ctx);
+            const n = @min(out.len, self.items.len);
+            const got = Ops.listDirEntries(b.vol, b.io, dir_path, self.items[0..n], .name) catch |err| return mapErr(err);
+            for (got, 0..) |*it, i| out[i] = FileEntry.init(it.name(), it.size_bytes, it.is_dir);
+            return got.len;
+        }
+
+        fn rename(ctx: ?*anyopaque, dir_path: []const u8, old_name: []const u8, new_name: []const u8) FileError!void {
+            const b = try boundOf(ctx);
+            Ops.renameEntry(b.vol, b.io, dir_path, old_name, new_name) catch |err| return mapErr(err);
+        }
+
+        fn move(ctx: ?*anyopaque, src_dir: []const u8, entry_name: []const u8, dst_dir: []const u8) FileError!void {
+            const b = try boundOf(ctx);
+            Ops.moveEntry(b.vol, b.io, src_dir, entry_name, dst_dir) catch |err| return mapErr(err);
+        }
+
+        fn mkdir(ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void {
+            const b = try boundOf(ctx);
+            Ops.createDir(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
+        }
+
+        fn rmdir(ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void {
+            const b = try boundOf(ctx);
+            Ops.removeEmptyDir(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
+        }
+
+        fn deleteEntry(ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, is_dir: bool) FileError!void {
+            if (is_dir) return rmdir(ctx, dir_path, entry_name);
+            _ = try boundOf(ctx);
+            return error.Unsupported;
+        }
+    };
+}
+
+fn mapErr(err: anyerror) FileError {
+    return switch (err) {
+        error.WriteProtected => error.ReadOnly,
+        error.AlreadyExists => error.NameExists,
+        error.DirectoryNotEmpty => error.DirNotEmpty,
+        error.InvalidFileName, error.InvalidPath, error.InvalidMove => error.InvalidName,
+        error.NotFound, error.NotADirectory => error.NotFound,
+        else => error.IoFailed,
+    };
+}
+
+const MockIo = struct {
+    ptr: *anyopaque,
+    isCardInserted: *const fn (ptr: *anyopaque) bool,
+};
+
+const MockItem = struct {
+    name_buf: [16]u8 = @splat(0),
+    name_len: u8 = 0,
+    size_bytes: u32 = 0,
+    is_dir: bool = false,
+
+    fn name(self: *const MockItem) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+const MockVol = struct {
+    io: MockIo,
+    inserted: bool = true,
+    fail_with: ?anyerror = null,
+    calls: u32 = 0,
+    rmdir_calls: u32 = 0,
+
+    fn cardInserted(ptr: *anyopaque) bool {
+        const self: *MockVol = @ptrCast(@alignCast(ptr));
+        return self.inserted;
+    }
+
+    fn step(self: *MockVol) MockOps.Error!void {
+        self.calls += 1;
+        if (self.fail_with) |e| return @errorCast(e);
+    }
+};
+
+const MockOps = struct {
+    const Error = error{ WriteProtected, AlreadyExists, DirectoryNotEmpty, InvalidFileName, NotFound, DiskFull };
+    const Sort = enum { name, size, kind };
+
+    pub fn listDirEntries(vol: *MockVol, _: MockIo, dir_path: []const u8, out: []MockItem, _: Sort) Error![]MockItem {
+        try vol.step();
+        if (!std.mem.eql(u8, dir_path, "/")) return error.NotFound;
+        const names = [_][]const u8{ "BOOKS", "Dune.epub", "Song.m4a" };
+        const n = @min(out.len, names.len);
+        for (names[0..n], 0..) |nm, i| {
+            out[i] = .{ .name_len = @intCast(nm.len), .size_bytes = 1000, .is_dir = i == 0 };
+            @memcpy(out[i].name_buf[0..nm.len], nm);
+        }
+        return out[0..n];
+    }
+    pub fn renameEntry(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8, _: []const u8) Error!void {
+        try vol.step();
+    }
+    pub fn moveEntry(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8, _: []const u8) Error!void {
+        try vol.step();
+    }
+    pub fn createDir(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8) Error!void {
+        try vol.step();
+    }
+    pub fn removeEmptyDir(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8) Error!void {
+        vol.rmdir_calls += 1;
+        try vol.step();
+    }
+};
+
+test "sd_backend bridges SdFileOps-shaped ops onto FileOpsHook with honest error mapping" {
+    const Bridge = SdFileOpsBackend(MockOps);
+    var vol = MockVol{ .io = undefined };
+    vol.io = .{ .ptr = &vol, .isCardInserted = MockVol.cardInserted };
+    var bridge: Bridge = .{};
+    const h = bridge.hook();
+    var out: [4]FileEntry = undefined;
+
+    // Unbound volume and pulled card both report SD NOT MOUNTED without touching the ops.
+    try std.testing.expectError(error.SdNotMounted, h.list_dir.?(h.ctx, "/", &out));
+    bridge.bind(&vol, vol.io);
+    vol.inserted = false;
+    try std.testing.expectError(error.SdNotMounted, h.mkdir.?(h.ctx, "/", "NEW"));
+    try std.testing.expectEqual(@as(u32, 0), vol.calls);
+    vol.inserted = true;
+
+    // Listing converts names, sizes, and extension kinds (directories zero-sized).
+    try std.testing.expectEqual(@as(usize, 3), try h.list_dir.?(h.ctx, "/", &out));
+    try std.testing.expect(out[0].is_dir and out[0].size_bytes == 0);
+    try std.testing.expectEqual(hooks.EntryKind.book, out[1].kind);
+    try std.testing.expectEqual(hooks.FileKind.audio, hooks.FileKind.fromEntryKind(out[2].kind));
+    try std.testing.expectError(error.NotFound, h.list_dir.?(h.ctx, "/MISSING", &out));
+
+    // Directory delete routes to removeEmptyDir; file delete is honestly unsupported.
+    try h.delete_entry.?(h.ctx, "/", "BOOKS", true);
+    try std.testing.expectEqual(@as(u32, 1), vol.rmdir_calls);
+    try std.testing.expectError(error.Unsupported, h.delete_entry.?(h.ctx, "/", "Dune.epub", false));
+
+    const cases = [_]struct { in: anyerror, out: FileError }{
+        .{ .in = error.WriteProtected, .out = error.ReadOnly },
+        .{ .in = error.AlreadyExists, .out = error.NameExists },
+        .{ .in = error.DirectoryNotEmpty, .out = error.DirNotEmpty },
+        .{ .in = error.InvalidFileName, .out = error.InvalidName },
+        .{ .in = error.DiskFull, .out = error.IoFailed },
+    };
+    for (cases) |c| {
+        vol.fail_with = c.in;
+        try std.testing.expectError(c.out, h.rename.?(h.ctx, "/", "a", "b"));
+        try std.testing.expectError(c.out, h.move.?(h.ctx, "/", "a", "/BOOKS"));
+        try std.testing.expectError(c.out, h.rmdir.?(h.ctx, "/", "a"));
+    }
+    vol.fail_with = null;
+
+    // End-to-end: FilesApp lists the bridged volume, and unbind detaches cleanly.
+    var app = hooks.FilesApp.init();
+    app.attachFsBackend(bridge.hook());
+    app.onEnter();
+    try std.testing.expect(app.sd_mounted);
+    try std.testing.expectEqual(@as(usize, 3), app.entry_count);
+
+    bridge.unbind();
+    app.refreshDir(true);
+    try std.testing.expect(!app.sd_mounted);
+    try std.testing.expectEqual(@as(usize, 0), app.entry_count);
+}

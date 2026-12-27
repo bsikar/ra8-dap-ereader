@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Home Launcher application registry combining core first-party apps
-//! (E-Reader, Music/DAP, Camera, Settings) with discovered third-party
+//! (E-Reader, Music/DAP, Camera, Settings, Files) with discovered third-party
 //! `.fwapp` MPU-sandboxed applications, signature policy, and grid pagination.
 
 const std = @import("std");
@@ -87,7 +87,7 @@ pub const AppRegistry = struct {
     page_index: usize = 0,
     selected_index: usize = 0,
 
-    /// Initialize the 4 first-party Launcher tiles strictly in-place so
+    /// Initialize the 5 first-party Launcher tiles strictly in-place so
     /// freestanding boot avoids staging a ~3.2 KiB struct on CPU0's 16 KiB stack.
     pub fn initWithFirstPartyInPlace(self: *AppRegistry) void {
         @memset(std.mem.asBytes(self), 0);
@@ -97,6 +97,7 @@ pub const AppRegistry = struct {
         self.addFirstParty("dap", "Music", default_app_version, .music);
         self.addFirstParty("camera", "Camera", default_app_version, .camera);
         self.addFirstParty("settings", "Settings", default_app_version, .settings);
+        self.addFirstParty("files", "Files", default_app_version, .folder);
     }
 
     pub fn initWithFirstParty() AppRegistry {
@@ -105,6 +106,7 @@ pub const AppRegistry = struct {
         reg.addFirstParty("dap", "Music", default_app_version, .music);
         reg.addFirstParty("camera", "Camera", default_app_version, .camera);
         reg.addFirstParty("settings", "Settings", default_app_version, .settings);
+        reg.addFirstParty("files", "Files", default_app_version, .folder);
         return reg;
     }
 
@@ -209,17 +211,17 @@ pub const AppRegistry = struct {
 
     fn addFirstParty(self: *AppRegistry, app_id: []const u8, title_str: []const u8, ver: []const u8, icon: TileIcon) void {
         if (self.count >= max_apps) return;
-        var entry: AppEntry = .{
-            .icon = icon,
-            .kind = .first_party,
-            .mpu_sandboxed = false,
-            .signature_verified = true,
-            .pinned = true,
-        };
+        const entry = &self.entries[self.count];
+        entry.icon = icon;
+        entry.kind = .first_party;
+        entry.mpu_sandboxed = false;
+        entry.signature_verified = true;
+        entry.pinned = true;
+        entry.storage_kb = 0;
+        entry.launch_count = 0;
         entry.id_len = copyBounded(max_id_len, &entry.id_buf, app_id);
         entry.title_len = copyBounded(max_title_len, &entry.title_buf, title_str);
         entry.ver_len = copyBounded(max_ver_len, &entry.ver_buf, ver);
-        self.entries[self.count] = entry;
         self.count += 1;
     }
 };
@@ -230,14 +232,17 @@ fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
     return @intCast(n);
 }
 
-test "launcher registry ships 4 core apps, enforces fwapp signature policy, and protects core apps" {
+test "launcher registry ships 5 core apps, enforces fwapp signature policy, and protects core apps" {
     var reg = AppRegistry.initWithFirstParty();
-    try std.testing.expectEqual(@as(usize, 4), reg.count);
+    try std.testing.expectEqual(@as(usize, 5), reg.count);
     try std.testing.expectEqualStrings("reader", reg.entries[0].id());
     try std.testing.expectEqualStrings("dap", reg.entries[1].id());
     try std.testing.expectEqualStrings("camera", reg.entries[2].id());
     try std.testing.expectEqualStrings("settings", reg.entries[3].id());
-    for (reg.entries[0..4]) |*e| {
+    try std.testing.expectEqualStrings("files", reg.entries[4].id());
+    try std.testing.expectEqualStrings("Files", reg.entries[4].title());
+    try std.testing.expectEqual(TileIcon.folder, reg.entries[4].icon);
+    for (reg.entries[0..5]) |*e| {
         try std.testing.expectEqualStrings("0.1.0", e.version());
     }
 
@@ -260,6 +265,7 @@ test "launcher registry ships 4 core apps, enforces fwapp signature policy, and 
     try std.testing.expect(chess.mpu_sandboxed);
 
     try std.testing.expectError(error.CoreAppProtected, reg.unregisterFwapp("reader"));
+    try std.testing.expectError(error.CoreAppProtected, reg.unregisterFwapp("files"));
     try reg.unregisterFwapp("chess.fwapp");
     try std.testing.expectEqual(@as(usize, 0), reg.thirdPartyCount());
 }
@@ -276,12 +282,12 @@ test "launcher registry pagination across >9 apps and dev-mode unsigned fwapp po
             .signature_verified = false,
         });
     }
-    try std.testing.expectEqual(@as(usize, 11), reg.count);
+    try std.testing.expectEqual(@as(usize, 12), reg.count);
     try std.testing.expectEqual(@as(usize, 2), reg.pageCount());
     try std.testing.expectEqual(@as(usize, 9), reg.pageSlice().len);
     reg.nextPage();
     try std.testing.expectEqual(@as(usize, 1), reg.page_index);
-    try std.testing.expectEqual(@as(usize, 2), reg.pageSlice().len);
+    try std.testing.expectEqual(@as(usize, 3), reg.pageSlice().len);
     reg.prevPage();
     try std.testing.expectEqual(@as(usize, 0), reg.page_index);
 }
@@ -325,5 +331,5 @@ test "app registry rejects empty fwapp id" {
         .title = "Empty",
         .signature_verified = true,
     }));
-    try std.testing.expectEqual(@as(usize, 4), reg.count);
+    try std.testing.expectEqual(@as(usize, 5), reg.count);
 }

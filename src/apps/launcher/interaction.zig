@@ -146,6 +146,15 @@ pub const TouchController = struct {
             return .hero_book_launch;
         }
 
+        // Appended 5th first-party Files tile (sits below hero/fwapp without shifting 2x2 cards)
+        if (!lo.files_card.isEmpty() and lo.files_card.contains(px, py)) {
+            if (app.reg.findIndex("files")) |fidx| {
+                app.handleAction(.{ .select_tile_index = fidx });
+                app.handleAction(.launch_selected);
+                return .core_card_launch;
+            }
+        }
+
         // Bottom "Now Playing" mini-bar (launches DAP)
         if (lo.mini_bar.contains(px, py)) {
             app.handleAction(.{ .launch_app_id = "dap" });
@@ -372,6 +381,15 @@ test "launcher touch preserves e2e_boot DAP center, launches hero book card, and
     }));
     const hero_reader = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("reader", hero_reader);
+
+    // Tapping appended Files tile launches first-party Files app.
+    try std.testing.expectEqual(HitResult.core_card_launch, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = 536,
+        .y = 916,
+    }));
+    const files_intent = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("files", files_intent);
 
     // Tapping bottom Now Playing mini-bar launches DAP.
     try std.testing.expectEqual(HitResult.now_playing_launch, TouchController.handleTouch(&home, 1072, 1408, .{

@@ -44,6 +44,8 @@ pub const button_ergonomics = @import("button_ergonomics.zig");
 pub const sd_fileops = @import("sd_fileops.zig");
 pub const app_installer = @import("app_installer.zig");
 pub const power_governor = @import("power_governor.zig");
+pub const flac_decoder = @import("flac_decoder.zig");
+pub const wifi_http_client = @import("wifi_http_client.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.
@@ -96,4 +98,6 @@ test {
     _ = sd_fileops;
     _ = app_installer;
     _ = power_governor;
+    _ = flac_decoder;
+    _ = wifi_http_client;
 }

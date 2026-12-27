@@ -184,6 +184,8 @@ pub fn buildThumbCounterElf(allocator: std.mem.Allocator, vector_vaddr: u32, ini
 
 pub fn allSegmentsInCanonicalRa8p1(img: elf_mod.Image) bool {
     const map = ra8.chip.core.machine.catalog.ra8p1.memory;
+    const ospi_nor_cs1_base: u32 = 0x9000_0000;
+    const ospi_nor_cs1_end: u64 = 0x9400_0000;
     var found_any = false;
     var idx: u16 = 0;
     while (idx < img.segmentCount()) : (idx += 1) {
@@ -195,6 +197,11 @@ pub fn allSegmentsInCanonicalRa8p1(img: elf_mod.Image) bool {
                 covered = true;
                 break;
             }
+        }
+        if (!covered and seg.paddr >= ospi_nor_cs1_base and
+            @as(u64, seg.paddr) + seg.bytes.len <= ospi_nor_cs1_end)
+        {
+            covered = true;
         }
         if (!covered) return false;
     }

@@ -440,7 +440,7 @@ const FullSystem = struct {
         self.enableTouchHardwareWithDelay(@ptrCast(&cpu0_clock), FreestandingClock.delayMs);
     }
 
-    pub fn pollTouchHardwareAt(self: *FullSystem, uptime_ms: u64) bool {
+    pub noinline fn pollTouchHardwareAt(self: *FullSystem, uptime_ms: u64) bool {
         const mmio = if (self.board_handles) |h| h.mmio else return false;
         const int_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.touch.int_n);
         if (int_pin.readHigh()) {
@@ -461,7 +461,7 @@ const FullSystem = struct {
         return fired;
     }
 
-    pub fn pollButtonsHardwareAt(self: *FullSystem, uptime_ms: u64) bool {
+    pub noinline fn pollButtonsHardwareAt(self: *FullSystem, uptime_ms: u64) bool {
         const mmio = if (self.board_handles) |h| h.mmio else return false;
         return self.input_wiring.pollButtons(self, mmio, uptime_ms);
     }
@@ -471,7 +471,7 @@ const FullSystem = struct {
     }
 
     /// Service `AudioClient` RPC handshake, user-driven DAP commands, and lock-free `SharedSnapshot` polling.
-    pub fn serviceAudioIpc(self: *FullSystem, cpu1_ready: bool) void {
+    pub noinline fn serviceAudioIpc(self: *FullSystem, cpu1_ready: bool) void {
         if (!self.audio_ipc_attached or !cpu1_ready) return;
 
         if (!self.dap_app.inner.recorder.backend_attached) {
@@ -527,7 +527,7 @@ const FullSystem = struct {
     /// Poll live RIIC2/RIIC1 hardware sensors (`TMP1075`, `MAX17261`, `TPS25751S`,
     /// `BQ25798` via `I2Cr` proxy, `TPS651851`) and push real readings into CPU1's
     /// `TelemetryIpcBridge`, `fw_os` services/status bar, `SettingsApp`, and `DapApp`.
-    pub fn pollHardwareTelemetry(self: *FullSystem, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) void {
+    pub noinline fn pollHardwareTelemetry(self: *FullSystem, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) void {
         const hw = board.telemetry.pollHardware(mmio);
         self.last_telemetry = hw;
         self.telemetry_seq +|= 1;
@@ -627,16 +627,16 @@ const FullSystem = struct {
         _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
     }
 
-    pub fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {
+    pub noinline fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {
         self.hw_services.attach(mmio, &self.runtime, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
         self.wavec_hooks.attachAll(self);
     }
 
-    pub fn pollFastHardwareServices(self: *FullSystem, uptime_ms: u64) void {
+    pub noinline fn pollFastHardwareServices(self: *FullSystem, uptime_ms: u64) void {
         self.hw_services.pollFast(&self.runtime, uptime_ms, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
     }
 
-    pub fn pollHardwareServices(self: *FullSystem, uptime_ms: u64) void {
+    pub noinline fn pollHardwareServices(self: *FullSystem, uptime_ms: u64) void {
         self.hw_services.poll(&self.runtime, uptime_ms, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
         self.wavec_hooks.poll(self, uptime_ms);
     }
@@ -645,7 +645,7 @@ const FullSystem = struct {
         self.runtime.deinit();
     }
 
-    pub fn tick(self: *FullSystem, dt_ms: u32) fw_os.TickResult {
+    pub noinline fn tick(self: *FullSystem, dt_ms: u32) fw_os.TickResult {
         self.tick_count +|= 1;
         var on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
         if (self.runtime.quick_shade_requested) {

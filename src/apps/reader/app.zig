@@ -395,7 +395,7 @@ pub const ReaderApp = struct {
         return self.epub_pages.page_count;
     }
 
-    fn extractSpineChapterFromArchive(self: *ReaderApp, archive_bytes: []const u8, extract_buf: []u8, spine_index: u16) bool {
+    noinline fn extractSpineChapterFromArchive(self: *ReaderApp, archive_bytes: []const u8, extract_buf: []u8, spine_index: u16) bool {
         if (spine_index >= self.ctrl.engine.total_chapters or self.active_opf_path_len == 0) return false;
         const opf_path = self.active_opf_path_buf[0..self.active_opf_path_len];
         const opf_xml = zip_mod.readEntryDirect(archive_bytes, opf_path, extract_buf) catch return false;
@@ -405,7 +405,7 @@ pub const ReaderApp = struct {
         const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return false;
         const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, extract_buf) catch return false;
         const cfg = self.reflowConfig();
-        self.epub_pages = epub_mod.indexChapterPages(xhtml, spine_index, cfg);
+        epub_mod.indexChapterPagesInto(xhtml, spine_index, cfg, &self.epub_pages);
         const ch_pages: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
         self.ctrl.engine.total_pages = ch_pages;
         self.ctrl.engine.current_page = @min(self.ctrl.engine.current_page, ch_pages - 1);
@@ -417,10 +417,10 @@ pub const ReaderApp = struct {
         return true;
     }
 
-    fn openTxtBuffer(self: *ReaderApp, book_id: u32, txt_bytes: []const u8, resume_pos: ?controller_mod.SavedPosition) void {
+    noinline fn openTxtBuffer(self: *ReaderApp, book_id: u32, txt_bytes: []const u8, resume_pos: ?controller_mod.SavedPosition) void {
         const cfg = self.reflowConfig();
         self.epub_pkg = null;
-        self.epub_pages = epub_mod.indexChapterPages(txt_bytes, 0, cfg);
+        epub_mod.indexChapterPagesInto(txt_bytes, 0, cfg, &self.epub_pages);
         const pages_u32: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
         const start_page: u32 = if (resume_pos) |rp| @min(rp.page_index, pages_u32 - 1) else 0;
         if (self.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = pages_u32;
@@ -748,7 +748,7 @@ pub const ReaderApp = struct {
         return true;
     }
 
-    fn handleTouch(self: *ReaderApp, ctx: *os.AppContext, t: os.TouchEvent) bool {
+    noinline fn handleTouch(self: *ReaderApp, ctx: *os.AppContext, t: os.TouchEvent) bool {
         return switch (t.action) {
             .tap => blk: {
                 const is_double = self.isDoubleTap(ctx.uptime_ms, t.x, t.y);

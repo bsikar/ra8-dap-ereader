@@ -127,7 +127,7 @@ pub fn MediaHooks(
     comptime ReaderMod: type,
 ) type {
     return struct {
-        pub fn readerLoadBook(raw: ?*anyopaque, path: []const u8, dst: []u8) anyerror!usize {
+        pub noinline fn readerLoadBook(raw: ?*anyopaque, path: []const u8, dst: []u8) anyerror!usize {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
             if (!self.sd_svc.isMounted()) return error.NotMounted;
             self.rebindIoPtrs();
@@ -138,7 +138,7 @@ pub fn MediaHooks(
             return self.sd_svc.readFile(path, dst);
         }
 
-        pub fn readerStateChanged(raw: ?*anyopaque, app: *const ReaderMod.ReaderApp) void {
+        pub noinline fn readerStateChanged(raw: ?*anyopaque, app: *const ReaderMod.ReaderApp) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
             if (!self.sd_svc.isMounted()) return;
             self.rebindIoPtrs();

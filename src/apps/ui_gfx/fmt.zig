@@ -1,0 +1,292 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Zero-`std.fmt`, zero-heap freestanding formatting helpers for `ui_gfx`.
+//! Avoids heavy `std.fmt.bufPrint` monomorphizations in `.ReleaseSmall` builds.
+
+const std = @import("std");
+
+/// Bounded cursor writer over a caller-provided byte slice (never panics or allocates).
+pub const SliceWriter = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    pub inline fn init(buf: []u8) SliceWriter {
+        return .{ .buf = buf, .len = 0 };
+    }
+
+    pub inline fn remaining(self: *const SliceWriter) usize {
+        return self.buf.len - self.len;
+    }
+
+    pub inline fn writeByte(self: *SliceWriter, b: u8) void {
+        if (self.len < self.buf.len) {
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    pub fn writeSlice(self: *SliceWriter, s: []const u8) void {
+        const n = @min(s.len, self.remaining());
+        if (n > 0) {
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
+    }
+
+    pub fn writeUint(self: *SliceWriter, val: u64) void {
+        var tmp: [20]u8 = undefined;
+        var v = val;
+        var i: usize = tmp.len;
+        if (v == 0) {
+            self.writeByte('0');
+            return;
+        }
+        while (v > 0) : (v /= 10) {
+            i -= 1;
+            tmp[i] = @intCast('0' + (v % 10));
+        }
+        self.writeSlice(tmp[i..]);
+    }
+
+    pub fn writeInt(self: *SliceWriter, val: i64) void {
+        if (val < 0) self.writeByte('-');
+        self.writeUint(@abs(val));
+    }
+
+    pub fn writeDeciUnsigned(self: *SliceWriter, abs_tenths: u64) void {
+        self.writeUint(abs_tenths / 10);
+        self.writeByte('.');
+        self.writeByte(@intCast('0' + (abs_tenths % 10)));
+    }
+
+    pub inline fn written(self: *const SliceWriter) []u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Formats an unsigned integer in base 10 into `buf`.
+pub fn fmtUint(buf: []u8, val: u64) []u8 {
+    var w = SliceWriter.init(buf);
+    w.writeUint(val);
+    return w.written();
+}
+
+/// Formats a signed integer in base 10 into `buf`.
+pub fn fmtInt(buf: []u8, val: i64) []u8 {
+    var w = SliceWriter.init(buf);
+    w.writeInt(val);
+    return w.written();
+}
+
+/// Formats fixed-point tenths (`345 -> "34.5"`, `-5 -> "-0.5"`).
+pub fn fmtDeci(buf: []u8, tenths: i64) []u8 {
+    var w = SliceWriter.init(buf);
+    if (tenths < 0) w.writeByte('-');
+    w.writeDeciUnsigned(@abs(tenths));
+    return w.written();
+}
+
+/// Formats signed decibels in tenths (`35 -> "+3.5 dB"`, `0 -> "0.0 dB"`, `-125 -> "-12.5 dB"`).
+pub fn fmtDbTenths(buf: []u8, tenths_db: i32) []u8 {
+    var w = SliceWriter.init(buf);
+    if (tenths_db > 0) {
+        w.writeByte('+');
+    } else if (tenths_db < 0) {
+        w.writeByte('-');
+    }
+    w.writeDeciUnsigned(@abs(tenths_db));
+    w.writeSlice(" dB");
+    return w.written();
+}
+
+/// Formats a percentage value (`85 -> "85%"`).
+pub fn fmtPercent(buf: []u8, pct: u32) []u8 {
+    var w = SliceWriter.init(buf);
+    w.writeUint(pct);
+    w.writeByte('%');
+    return w.written();
+}
+
+/// Formats a byte count using IEC binary units (`"512 B"`, `"142 KiB"`, `"18.4 MiB"`, `"2.5 GiB"`).
+pub fn fmtSizeBytes(buf: []u8, bytes: u64) []u8 {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    var w = SliceWriter.init(buf);
+    if (bytes < KIB) {
+        w.writeUint(bytes);
+        w.writeSlice(" B");
+        return w.written();
+    }
+    if (bytes < MIB) {
+        const kib = (bytes + (KIB / 2)) / KIB;
+        if (kib < 1024) {
+            w.writeUint(kib);
+            w.writeSlice(" KiB");
+            return w.written();
+        }
+        w.writeSlice("1.0 MiB");
+        return w.written();
+    }
+    if (bytes < GIB) {
+        const whole = bytes / MIB;
+        const rem = bytes % MIB;
+        const tenths = whole * 10 + (rem * 10 + (MIB / 2)) / MIB;
+        if (tenths < 10240) {
+            w.writeDeciUnsigned(tenths);
+            w.writeSlice(" MiB");
+            return w.written();
+        }
+        w.writeSlice("1.0 GiB");
+        return w.written();
+    }
+    const whole_g = bytes / GIB;
+    const rem_g = bytes % GIB;
+    const frac_g = (rem_g * 10 + (GIB / 2)) / GIB;
+    const tenths_g = whole_g *| 10 +| frac_g;
+    w.writeDeciUnsigned(tenths_g);
+    w.writeSlice(" GiB");
+    return w.written();
+}
+
+/// Formats a ratio (`4, 12 -> "4/12"`).
+pub fn fmtRatio(buf: []u8, num: u64, den: u64) []u8 {
+    var w = SliceWriter.init(buf);
+    w.writeUint(num);
+    w.writeByte('/');
+    w.writeUint(den);
+    return w.written();
+}
+
+/// Joins a directory path and child entry name with a single `/` separator.
+pub fn joinPath(buf: []u8, dir: []const u8, name: []const u8) []u8 {
+    var d = dir;
+    while (d.len > 1 and d[d.len - 1] == '/') : (d = d[0 .. d.len - 1]) {}
+    var n = name;
+    while (n.len > 0 and n[0] == '/') : (n = n[1..]) {}
+
+    var w = SliceWriter.init(buf);
+    if (d.len == 0) {
+        w.writeSlice(n);
+        return w.written();
+    }
+    w.writeSlice(d);
+    if (n.len > 0) {
+        if (d[d.len - 1] != '/') w.writeByte('/');
+        w.writeSlice(n);
+    }
+    return w.written();
+}
+
+fn utf8SafePrefix(slice: []const u8) usize {
+    if (slice.len == 0) return 0;
+    var end = slice.len;
+    var cont: usize = 0;
+    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) : (cont += 1) {
+        end -= 1;
+    }
+    if (end == 0) return 0;
+    const lead = slice[end - 1];
+    const expected: usize = if (lead < 0x80)
+        1
+    else if ((lead & 0xE0) == 0xC0)
+        2
+    else if ((lead & 0xF0) == 0xE0)
+        3
+    else if ((lead & 0xF8) == 0xF0)
+        4
+    else
+        return end - 1;
+    return if (expected <= slice.len - (end - 1)) slice.len else end - 1;
+}
+
+/// Copies `text` into `buf`, truncating with `"..."` when `text.len` exceeds `max_chars` (or `buf.len`).
+/// Preserves UTF-8 codepoint boundaries cleanly.
+pub fn truncateEllipsis(buf: []u8, text: []const u8, max_chars: usize) []u8 {
+    const limit = @min(buf.len, max_chars);
+    if (limit == 0) return buf[0..0];
+    if (text.len <= limit) {
+        @memcpy(buf[0..text.len], text);
+        return buf[0..text.len];
+    }
+    if (limit <= 3) {
+        const safe = utf8SafePrefix(text[0..limit]);
+        @memcpy(buf[0..safe], text[0..safe]);
+        return buf[0..safe];
+    }
+    const prefix_len = utf8SafePrefix(text[0 .. limit - 3]);
+    @memcpy(buf[0..prefix_len], text[0..prefix_len]);
+    @memcpy(buf[prefix_len..][0..3], "...");
+    return buf[0 .. prefix_len + 3];
+}
+
+test "fmtUint and fmtInt cover zero, extremes, and short buffers" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0", fmtUint(&buf, 0));
+    try std.testing.expectEqualStrings("42", fmtUint(&buf, 42));
+    try std.testing.expectEqualStrings("18446744073709551615", fmtUint(&buf, std.math.maxInt(u64)));
+
+    try std.testing.expectEqualStrings("0", fmtInt(&buf, 0));
+    try std.testing.expectEqualStrings("-1", fmtInt(&buf, -1));
+    try std.testing.expectEqualStrings("9223372036854775807", fmtInt(&buf, std.math.maxInt(i64)));
+    try std.testing.expectEqualStrings("-9223372036854775808", fmtInt(&buf, std.math.minInt(i64)));
+
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("12", fmtUint(&tiny, 12345));
+    try std.testing.expectEqualStrings("", fmtUint(buf[0..0], 99));
+}
+
+test "fmtDeci, fmtDbTenths, fmtPercent, and fmtRatio format cleanly" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("34.5", fmtDeci(&buf, 345));
+    try std.testing.expectEqualStrings("0.0", fmtDeci(&buf, 0));
+    try std.testing.expectEqualStrings("0.5", fmtDeci(&buf, 5));
+    try std.testing.expectEqualStrings("-0.5", fmtDeci(&buf, -5));
+    try std.testing.expectEqualStrings("-12.3", fmtDeci(&buf, -123));
+
+    try std.testing.expectEqualStrings("0.0 dB", fmtDbTenths(&buf, 0));
+    try std.testing.expectEqualStrings("+3.5 dB", fmtDbTenths(&buf, 35));
+    try std.testing.expectEqualStrings("-12.5 dB", fmtDbTenths(&buf, -125));
+    try std.testing.expectEqualStrings("-0.5 dB", fmtDbTenths(&buf, -5));
+
+    try std.testing.expectEqualStrings("0%", fmtPercent(&buf, 0));
+    try std.testing.expectEqualStrings("85%", fmtPercent(&buf, 85));
+    try std.testing.expectEqualStrings("150%", fmtPercent(&buf, 150));
+
+    try std.testing.expectEqualStrings("4/12", fmtRatio(&buf, 4, 12));
+    try std.testing.expectEqualStrings("0/96", fmtRatio(&buf, 0, 96));
+}
+
+test "fmtSizeBytes handles B, KiB, MiB, GiB, and rounding boundaries" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0 B", fmtSizeBytes(&buf, 0));
+    try std.testing.expectEqualStrings("512 B", fmtSizeBytes(&buf, 512));
+    try std.testing.expectEqualStrings("1023 B", fmtSizeBytes(&buf, 1023));
+    try std.testing.expectEqualStrings("1 KiB", fmtSizeBytes(&buf, 1024));
+    try std.testing.expectEqualStrings("142 KiB", fmtSizeBytes(&buf, 142 * 1024));
+    // Boundary near 1 MiB promotes cleanly rather than printing "1024 KiB".
+    try std.testing.expectEqualStrings("1.0 MiB", fmtSizeBytes(&buf, 1024 * 1024 - 1));
+    try std.testing.expectEqualStrings("18.4 MiB", fmtSizeBytes(&buf, 19_293_798));
+    // Boundary near 1 GiB promotes cleanly rather than printing "1024.0 MiB".
+    try std.testing.expectEqualStrings("1.0 GiB", fmtSizeBytes(&buf, 1024 * 1024 * 1024 - 1));
+    try std.testing.expectEqualStrings("2.5 GiB", fmtSizeBytes(&buf, 2_684_354_560));
+}
+
+test "joinPath and truncateEllipsis handle slashes, limits, and UTF-8" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/BOOKS", joinPath(&buf, "/", "BOOKS"));
+    try std.testing.expectEqualStrings("/BOOKS/alice.epub", joinPath(&buf, "/BOOKS", "alice.epub"));
+    try std.testing.expectEqualStrings("/BOOKS/alice.epub", joinPath(&buf, "/BOOKS/", "/alice.epub"));
+    try std.testing.expectEqualStrings("/BOOKS", joinPath(&buf, "/BOOKS/", ""));
+    try std.testing.expectEqualStrings("/", joinPath(&buf, "/", ""));
+    try std.testing.expectEqualStrings("notes.txt", joinPath(&buf, "", "notes.txt"));
+
+    try std.testing.expectEqualStrings("short", truncateEllipsis(&buf, "short", 10));
+    try std.testing.expectEqualStrings("hello...", truncateEllipsis(&buf, "hello world!", 8));
+    try std.testing.expectEqualStrings("hel", truncateEllipsis(&buf, "hello", 3));
+    try std.testing.expectEqualStrings("", truncateEllipsis(&buf, "hello", 0));
+    // UTF-8 safe truncation does not split 3-byte euro sign (0xE2 0x82 0xAC).
+    try std.testing.expectEqualStrings("ab...", truncateEllipsis(&buf, "ab\xE2\x82\xACdef", 7));
+}

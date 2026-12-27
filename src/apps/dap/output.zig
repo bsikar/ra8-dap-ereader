@@ -39,7 +39,7 @@ pub const AmpMode = enum(u8) {
 
     pub fn label(self: AmpMode) []const u8 {
         return switch (self) {
-            .portable => "Portable (+/-8.5V)",
+            .portable => "Portable (+/-5.0V)",
             .desktop => "Desktop (+/-12.0V)",
         };
     }
@@ -126,9 +126,16 @@ pub const OutputController = struct {
     switch_count: u32 = 0,
     mute_transitions: u32 = 0,
     emergency_muted: bool = false,
+    wet_jack_muted: bool = false,
+    thermal_muted: bool = false,
 
     pub fn init() OutputController {
         return .{};
+    }
+
+    pub fn setWetJackMute(self: *OutputController, locked: bool) void {
+        self.wet_jack_muted = locked;
+        self.emergency_muted = self.wet_jack_muted or self.thermal_muted;
     }
 
     pub fn canEnableDesktop(self: *const OutputController) LockoutReason {
@@ -238,6 +245,7 @@ pub const OutputController = struct {
             const was_desktop = self.amp_mode == .desktop;
             const newly_muted = !self.emergency_muted;
             self.amp_mode = .portable;
+            self.thermal_muted = true;
             self.emergency_muted = true;
             self.active_lockout = .thermal_critical_mute;
             if (was_desktop or newly_muted) self.mute_transitions +|= 1;
@@ -249,7 +257,8 @@ pub const OutputController = struct {
             };
         }
 
-        self.emergency_muted = false;
+        self.thermal_muted = false;
+        self.emergency_muted = self.wet_jack_muted;
         if (self.amp_mode == .desktop) {
             const reason = self.canEnableDesktop();
             if (reason != .none) {
@@ -312,6 +321,7 @@ pub const RecorderError = enum(u8) {
 pub const MicRecorderStub = struct {
     pub const max_gain_db: u8 = 42;
     pub const max_clip_ms: u32 = 3_600_000;
+    pub const history_len: usize = 32;
 
     backend_attached: bool = false,
     source: MicSource = .mems_im73a135,
@@ -323,6 +333,10 @@ pub const MicRecorderStub = struct {
     inline_mic_detected: bool = false,
     elapsed_ms: u32 = 0,
     peak_dbfs_tenths: ?i16 = null,
+    peak_history: [history_len]i16 = @splat(-960),
+    peak_history_count: u8 = 0,
+    peak_history_head: u8 = 0,
+    last_clip_ms: u32 = 0,
     saved_clips: u32 = 0,
 
     pub fn init() MicRecorderStub {
@@ -334,9 +348,22 @@ pub const MicRecorderStub = struct {
         if (!attached) {
             self.state = .idle;
             self.peak_dbfs_tenths = null;
+            self.peak_history_count = 0;
+            self.peak_history_head = 0;
         } else if (self.last_error == .backend_unavailable) {
             self.last_error = .none;
         }
+    }
+
+    pub fn hasLiveSignal(self: *const MicRecorderStub) bool {
+        return self.peak_dbfs_tenths != null or self.peak_history_count > 0;
+    }
+
+    /// Returns the `idx`-th oldest live peak sample (`0 .. peak_history_count - 1`) in tenths of dBFS.
+    pub fn historySampleAt(self: *const MicRecorderStub, idx: usize) ?i16 {
+        if (idx >= self.peak_history_count) return null;
+        const base_idx: usize = if (self.peak_history_count < history_len) 0 else self.peak_history_head;
+        return self.peak_history[(base_idx + idx) % history_len];
     }
 
     pub fn selectSource(self: *MicRecorderStub, src: MicSource) error{ InlineMicAbsent, BusyRecording }!void {
@@ -363,6 +390,11 @@ pub const MicRecorderStub = struct {
         self.gain_db = @min(gain, max_gain_db);
     }
 
+    pub fn adjustGainDb(self: *MicRecorderStub, delta: i8) void {
+        const next_val: i16 = @as(i16, self.gain_db) + delta;
+        self.gain_db = @intCast(std.math.clamp(next_val, 0, max_gain_db));
+    }
+
     pub fn toggleHpf(self: *MicRecorderStub) void {
         self.hpf_enabled = !self.hpf_enabled;
     }
@@ -371,12 +403,16 @@ pub const MicRecorderStub = struct {
         if (!self.backend_attached) {
             self.state = .idle;
             self.peak_dbfs_tenths = null;
+            self.peak_history_count = 0;
+            self.peak_history_head = 0;
             self.last_error = .backend_unavailable;
             return;
         }
         if (self.state == .idle or self.state == .saved) {
             self.elapsed_ms = 0;
             self.peak_dbfs_tenths = null;
+            self.peak_history_count = 0;
+            self.peak_history_head = 0;
         }
         self.last_error = .none;
         self.state = .recording;
@@ -393,7 +429,13 @@ pub const MicRecorderStub = struct {
         const next_ms = @as(u64, self.elapsed_ms) + dt_ms;
         self.elapsed_ms = @intCast(@min(next_ms, max_clip_ms));
         if (measured_peak_tenths) |pk| {
-            self.peak_dbfs_tenths = std.math.clamp(pk, -960, 0);
+            const clamped = std.math.clamp(pk, -960, 0);
+            self.peak_dbfs_tenths = clamped;
+            self.peak_history[self.peak_history_head] = clamped;
+            self.peak_history_head = @intCast((@as(usize, self.peak_history_head) + 1) % history_len);
+            if (self.peak_history_count < history_len) {
+                self.peak_history_count += 1;
+            }
         }
     }
 
@@ -405,6 +447,7 @@ pub const MicRecorderStub = struct {
         }
         if (self.state != .recording and self.state != .paused) return false;
         if (self.elapsed_ms > 0) {
+            self.last_clip_ms = self.elapsed_ms;
             self.state = .saved;
             self.saved_clips +|= 1;
             self.last_error = .none;
@@ -485,18 +528,27 @@ test "inline and MEMS mic recorder honest unattached refusal and attached flow" 
     try std.testing.expect(!rec.stopAndSave());
 
     // Once backend is attached, recording and peak telemetry work end-to-end.
+    try std.testing.expectEqualStrings("Portable (+/-5.0V)", AmpMode.portable.label());
     rec.attachBackend(true);
+    try std.testing.expect(!rec.hasLiveSignal());
     try std.testing.expectError(error.InlineMicAbsent, rec.selectSource(.inline_trrs_ctia));
     rec.setInlineDetected(true);
     try rec.selectSource(.inline_trrs_ctia);
     rec.setGainDb(60);
     try std.testing.expectEqual(MicRecorderStub.max_gain_db, rec.gain_db);
+    rec.adjustGainDb(-3);
+    try std.testing.expectEqual(@as(u8, MicRecorderStub.max_gain_db - 3), rec.gain_db);
     rec.start();
+    try std.testing.expect(!rec.hasLiveSignal());
     try std.testing.expectError(error.BusyRecording, rec.selectSource(.mems_im73a135));
     rec.tick(2500, -125);
+    try std.testing.expect(rec.hasLiveSignal());
+    try std.testing.expectEqual(@as(u8, 1), rec.peak_history_count);
+    try std.testing.expectEqual(@as(?i16, -125), rec.historySampleAt(0));
     try std.testing.expectEqual(@as(?i16, -125), rec.peak_dbfs_tenths);
     rec.pause();
     try std.testing.expect(rec.stopAndSave());
+    try std.testing.expectEqual(@as(u32, 2500), rec.last_clip_ms);
     try std.testing.expectEqual(@as(u32, 1), rec.saved_clips);
     rec.setInlineDetected(false);
     try std.testing.expectEqual(MicSource.mems_im73a135, rec.source);

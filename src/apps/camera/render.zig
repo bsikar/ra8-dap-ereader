@@ -38,8 +38,52 @@ const HistogramData = struct {
     clip_high: bool = false,
 };
 
+fn drawBackPillCompat(ctx: RenderCtx, rect: Rect, label: []const u8) void {
+    if (@hasDecl(ui_gfx.chrome, "drawBackPill")) {
+        ui_gfx.chrome.drawBackPill(ctx, rect, label);
+        return;
+    }
+    const br = rect.clamp(ctx.surf.width(), ctx.surf.height());
+    if (br.w < 24 or br.h < 20) return;
+    const th = ctx.theme;
+    const rad = @min(th.radius_pill, br.h / 2);
+    ui_gfx.fillRoundedRect(ctx.surf, br, rad, th.bg);
+    ui_gfx.strokeRoundedRect(ctx.surf, br, rad, 2, th.border_strong);
+    const icon_sz: u16 = @min(@max(br.h -| 20, 14), 22);
+    const iy: u16 = br.y +| (br.h -| icon_sz) / 2;
+    if (br.w >= 76 and label.len > 0) {
+        const ix: u16 = br.x +| 12;
+        ui_gfx.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
+        const lbl_x = ix +| icon_sz +| 4;
+        const lbl_r = Rect.init(lbl_x, br.y, br.right() -| (lbl_x +| 8), br.h);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lbl_r, label, .center, th.ink, th.bg);
+    } else {
+        const ix: u16 = br.x +| (br.w -| icon_sz) / 2;
+        ui_gfx.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
+    }
+}
+
+fn writeUintZeroPad(w: *ui_gfx.fmt.SliceWriter, val: u64, min_width: usize) void {
+    var tmp: [20]u8 = undefined;
+    var v = val;
+    var i: usize = tmp.len;
+    if (v == 0) {
+        i -= 1;
+        tmp[i] = '0';
+    } else {
+        while (v > 0) : (v /= 10) {
+            i -= 1;
+            tmp[i] = @intCast('0' + (v % 10));
+        }
+    }
+    const digits = tmp.len - i;
+    var pad: usize = digits;
+    while (pad < min_width) : (pad += 1) w.writeByte('0');
+    w.writeSlice(tmp[i..]);
+}
+
 pub const Renderer = struct {
-    pub fn draw(app: *const cam_app.CameraApp, ctx: RenderCtx) RenderStats {
+    pub noinline fn draw(app: *const cam_app.CameraApp, ctx: RenderCtx) RenderStats {
         const surf = ctx.surf;
         surf.clear(ctx.theme.bg);
         const lo = Layout.compute(surf.width(), surf.height(), ctx.theme);
@@ -50,7 +94,7 @@ pub const Renderer = struct {
         };
     }
 
-    fn drawViewfinder(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) RenderStats {
+    noinline fn drawViewfinder(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) RenderStats {
         var stats = RenderStats{ .screen = .viewfinder };
         const surf = ctx.surf;
         const th = ctx.theme;
@@ -78,8 +122,8 @@ pub const Renderer = struct {
                     if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
                         const tick_hi = th.bg;
                         const tick_lo = th.ink;
-                        drawCornerTicks(surf, lo.vf_frame, 38, 4, tick_hi);
-                        drawCornerTicks(surf, lo.vf_frame.inset(1), 36, 2, tick_lo);
+                        drawCornerTicks(surf, lo.vf_frame, 24, 4, tick_hi);
+                        drawCornerTicks(surf, lo.vf_frame.inset(1), 22, 2, tick_lo);
                     }
                 }
 
@@ -106,9 +150,9 @@ pub const Renderer = struct {
                 drawSpecBadge(app, ctx, lo.vf_spec_badge);
             }
 
-            // Status / error notice banner (top-left, clear of histogram)
+            // Status / error notice toast (dynamically sized, centered cleanly in upper safe zone)
             if (app.notice != .none and !lo.vf_notice.isEmpty()) {
-                drawNoticeBanner(app.notice, ctx, lo.vf_notice);
+                drawViewfinderToast(app.notice, ctx, lo, app.has_preview);
             }
         }
 
@@ -125,7 +169,7 @@ pub const Renderer = struct {
         return stats;
     }
 
-    fn drawStandbyViewfinder(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
+    noinline fn drawStandbyViewfinder(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
         const surf = ctx.surf;
         const th = ctx.theme;
         const vf = lo.viewfinder;
@@ -133,7 +177,7 @@ pub const Renderer = struct {
 
         // Subtle rangefinder corner framing ticks around standby frame
         if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
-            drawCornerTicks(surf, lo.vf_frame, 36, 2, th.muted);
+            drawCornerTicks(surf, lo.vf_frame, 24, 2, th.muted);
         }
 
         if (vf.w >= 160 and vf.h >= 140) {
@@ -158,7 +202,7 @@ pub const Renderer = struct {
         }
     }
 
-    fn drawExposureHud(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
+    noinline fn drawExposureHud(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
         const surf = ctx.surf;
         const th = ctx.theme;
         const hud = lo.hud_bar;
@@ -174,28 +218,36 @@ pub const Renderer = struct {
         if (hud.h < 72) return;
 
         if (!lo.hud_mark.isEmpty()) {
-            ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_mark, "MONO", .left, hud_fg, hud_bg);
+            const r = @min(th.radius_pill, lo.hud_mark.h / 2);
+            ui_gfx.fillRoundedRect(surf, lo.hud_mark, r, hud_bg);
+            ui_gfx.strokeRoundedRect(surf, lo.hud_mark, r, 2, hud_sub);
+            const icon_sz: u16 = 18;
+            ui_gfx.drawIcon(surf, .back, lo.hud_mark.x +| 10, lo.hud_mark.y +| (lo.hud_mark.h -| icon_sz) / 2, icon_sz, hud_fg, hud_bg);
+            ui_gfx.drawTextAligned(surf, ctx.font(.caption), Rect.init(lo.hud_mark.x +| 30, lo.hud_mark.y, lo.hud_mark.w -| 36, lo.hud_mark.h), "HOME", .center, hud_fg, hud_bg);
         }
         if (!lo.hud_preview_pill.isEmpty()) {
             const r = @min(th.radius_pill, lo.hud_preview_pill.h / 2);
-            const mode_lbl = switch (app.sensor_ctrl.preview_mode) {
+            const mode_lbl = if (!app.has_preview) "STANDBY" else switch (app.sensor_ctrl.preview_mode) {
                 .du_4hz_dither => "LIVE",
                 .a2_8hz_fast => "FAST",
                 .gc16_1hz_detail => "CRISP",
             };
+            const pill_stroke = if (app.has_preview) hud_fg else hud_rule;
+            const pill_fg = if (app.has_preview) hud_fg else hud_sub;
             ui_gfx.fillRoundedRect(surf, lo.hud_preview_pill, r, hud_bg);
-            ui_gfx.strokeRoundedRect(surf, lo.hud_preview_pill, r, 2, hud_fg);
+            ui_gfx.strokeRoundedRect(surf, lo.hud_preview_pill, r, 2, pill_stroke);
             ui_gfx.drawTextAligned(
                 surf,
                 ctx.font(.caption),
                 lo.hud_preview_pill.insetXY(8, 0),
                 mode_lbl,
                 .center,
-                hud_fg,
+                pill_fg,
                 hud_bg,
             );
         }
-        if (!lo.hud_exposure.isEmpty()) {
+        const has_ae = app.sensor_ctrl.ae.exposure_us != null or app.sensor_ctrl.ae.iso != null;
+        if (!lo.hud_exposure.isEmpty() and (app.has_preview or has_ae)) {
             var exp_buf: [48]u8 = undefined;
             const exp_str = app.sensor_ctrl.formatExposure(&exp_buf);
             ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_exposure, exp_str, .center, hud_sub, hud_bg);
@@ -211,7 +263,7 @@ pub const Renderer = struct {
         }
     }
 
-    fn drawFocusReticle(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
+    noinline fn drawFocusReticle(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
         const surf = ctx.surf;
         const th = ctx.theme;
         const ret = lo.focusReticle(app.sensor_ctrl.af_roi.x_pct, app.sensor_ctrl.af_roi.y_pct);
@@ -308,7 +360,7 @@ pub const Renderer = struct {
         return hist;
     }
 
-    fn drawHistogramWidget(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
+    noinline fn drawHistogramWidget(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
         if (rect.w < 120 or rect.h < 72) return;
         const surf = ctx.surf;
         const th = ctx.theme;
@@ -316,16 +368,18 @@ pub const Renderer = struct {
         ui_gfx.drawCardElevated(surf, rect, card_r, th.bg, th.border_strong, @min(th.card_elevation, 1));
 
         const hist = computeHistogram(app);
-        const hdr = rect.insetXY(10, 4).splitTop(22).top;
+        const hdr = rect.insetXY(14, 6).splitTop(22).top;
         const hdr_l = hdr.splitLeft(hdr.w / 2).left;
         const hdr_r = hdr.splitRight(hdr.w / 2).right;
         ui_gfx.drawTextAligned(surf, ctx.font(.caption), hdr_l, "HIST", .left, th.muted, th.bg);
 
         var mbuf: [16]u8 = undefined;
-        const mstr = std.fmt.bufPrint(&mbuf, "AVG {d}", .{hist.mean_luma}) catch "AVG 0";
-        ui_gfx.drawTextAligned(surf, ctx.font(.caption), hdr_r, mstr, .right, th.ink, th.bg);
+        var mw = ui_gfx.fmt.SliceWriter.init(&mbuf);
+        mw.writeSlice("AVG ");
+        mw.writeUint(hist.mean_luma);
+        ui_gfx.drawTextAligned(surf, ctx.font(.caption), hdr_r, mw.written(), .right, th.ink, th.bg);
 
-        const plot = Rect.init(rect.x +| 14, rect.y +| 28, rect.w -| 28, rect.h -| 42);
+        const plot = Rect.init(rect.x +| 14, rect.y +| 30, rect.w -| 28, rect.h -| 44);
         if (plot.w < 32 or plot.h < 16) return;
 
         surf.fillRect(plot, th.surface);
@@ -360,7 +414,7 @@ pub const Renderer = struct {
         }
     }
 
-    fn drawEvScale(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
+    noinline fn drawEvScale(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
         if (rect.w < 160 or rect.h < 32) return;
         const surf = ctx.surf;
         const th = ctx.theme;
@@ -401,7 +455,7 @@ pub const Renderer = struct {
         ui_gfx.fillCircleAA(surf, ev_px, rail_y, 3, th.accent_fg, th.accent);
     }
 
-    fn drawSpecBadge(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
+    noinline fn drawSpecBadge(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
         const surf = ctx.surf;
         const th = ctx.theme;
         const mp_lbl = switch (app.sensor_ctrl.resolution) {
@@ -410,19 +464,19 @@ pub const Renderer = struct {
             .full_4608x2592 => "12MP",
         };
         var buf: [32]u8 = undefined;
-        const txt = std.fmt.bufPrint(&buf, "{s} \xC2\xB7 {s}", .{
-            mp_lbl,
-            app.sensor_ctrl.mono_filter.label(),
-        }) catch "3MP \xC2\xB7 STD";
+        var sw = ui_gfx.fmt.SliceWriter.init(&buf);
+        sw.writeSlice(mp_lbl);
+        sw.writeSlice(" \xC2\xB7 ");
+        sw.writeSlice(app.sensor_ctrl.mono_filter.label());
         const r = @min(th.radius_pill, rect.h / 2);
         ui_gfx.fillRoundedRect(surf, rect, r, th.bg);
         ui_gfx.strokeRoundedRect(surf, rect, r, 2, th.border_strong);
-        ui_gfx.drawTextAligned(surf, ctx.font(.caption), rect.insetXY(8, 0), txt, .center, th.ink, th.bg);
+        ui_gfx.drawTextAligned(surf, ctx.font(.caption), rect.insetXY(8, 0), sw.written(), .center, th.ink, th.bg);
     }
 
-    fn drawNoticeBanner(notice: cam_app.StatusNotice, ctx: RenderCtx, rect: Rect) void {
-        const msg = switch (notice) {
-            .none => return,
+    fn noticeMessage(notice: cam_app.StatusNotice) []const u8 {
+        return switch (notice) {
+            .none => "",
             .saved_ok => "PHOTO SAVED TO SD",
             .sensor_unavailable => "NO CAMERA SENSOR",
             .capture_unavailable => "CAPTURE UNAVAILABLE",
@@ -435,16 +489,41 @@ pub const Renderer = struct {
             .delete_failed => "DELETE FAILED",
             .photo_load_failed => "PHOTO LOAD FAILED",
         };
+    }
+
+    noinline fn drawViewfinderToast(notice: cam_app.StatusNotice, ctx: RenderCtx, lo: *const Layout, hist_visible: bool) void {
+        const msg = noticeMessage(notice);
+        if (msg.len == 0) return;
+        const font_id = ctx.font(.caption);
+        const text_w: u16 = ui_gfx.measureText(font_id, msg);
+        const max_w: u16 = @min(@as(u16, 340), lo.vf_safe.w -| 16);
+        const pill_w: u16 = @min(@max(text_w +| 48, 160), max_w);
+        const pill_h: u16 = 44;
+        var tx: u16 = lo.vf_safe.x +| (lo.vf_safe.w -| pill_w) / 2;
+        if (hist_visible and !lo.vf_histogram.isEmpty() and tx +| pill_w +| 16 > lo.vf_histogram.x) {
+            const clamped_w = @min(pill_w, lo.vf_notice.w);
+            tx = lo.vf_notice.x +| (lo.vf_notice.w -| clamped_w) / 2;
+            drawNoticeBanner(notice, ctx, Rect.init(tx, lo.vf_notice.y, clamped_w, pill_h));
+            return;
+        }
+        drawNoticeBanner(notice, ctx, Rect.init(tx, lo.vf_safe.y, pill_w, pill_h));
+    }
+
+    noinline fn drawNoticeBanner(notice: cam_app.StatusNotice, ctx: RenderCtx, rect: Rect) void {
+        const msg = noticeMessage(notice);
+        if (msg.len == 0) return;
         const th = ctx.theme;
         const fill = th.accent;
         const fg = th.accent_fg;
-        const border = th.accent_fg;
-        ui_gfx.drawCard(ctx.surf, rect, @min(th.radius_card, 12), fill, border, 2, false);
-        const banner_font = if (rect.w < 320) ctx.font(.caption) else ctx.font(.body);
-        ui_gfx.drawTextAligned(ctx.surf, banner_font, rect.insetXY(10, 0), msg, .center, fg, fill);
+        const rad = @min(th.radius_pill, rect.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, rect, rad, fill);
+        ui_gfx.strokeRoundedRect(ctx.surf, rect, rad, 2, fg);
+        const body_fits = rect.w >= ui_gfx.measureText(ctx.font(.body), msg) +| 32 and rect.h >= 44;
+        const banner_font = if (body_fits) ctx.font(.body) else ctx.font(.caption);
+        ui_gfx.drawTextAligned(ctx.surf, banner_font, rect.insetXY(12, 0), msg, .center, fg, fill);
     }
 
-    fn drawFilterStrip(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
+    noinline fn drawFilterStrip(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
         const surf = ctx.surf;
         const th = ctx.theme;
         surf.fillRect(lo.filter_bar, th.surface);
@@ -469,7 +548,7 @@ pub const Renderer = struct {
         }
     }
 
-    fn drawShutterDeck(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
+    noinline fn drawShutterDeck(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
         const surf = ctx.surf;
         const th = ctx.theme;
         surf.fillRect(lo.deck_bar, th.surface);
@@ -488,21 +567,23 @@ pub const Renderer = struct {
                     } else if (cur.hasThumbnail()) {
                         drawGray8Scaled(surf, thumb_r, cur.thumbnail.?, cur.thumb_w, cur.thumb_h);
                     } else {
-                        surf.fillRect(thumb_r, th.surface_alt);
+                        ui_gfx.fillRoundedRect(surf, thumb_r, 6, th.surface_alt);
                         ui_gfx.drawIcon(surf, .camera, thumb_r.x +| 14, thumb_r.y +| 14, 24, th.muted, th.surface_alt);
                     }
                 } else {
-                    surf.fillRect(thumb_r, th.surface_alt);
+                    ui_gfx.fillRoundedRect(surf, thumb_r, 6, th.surface_alt);
                     ui_gfx.drawIcon(surf, .camera, thumb_r.x +| 14, thumb_r.y +| 14, 24, th.muted, th.surface_alt);
                 }
-                surf.strokeRect(thumb_r, 2, th.border_strong);
+                ui_gfx.strokeRoundedRect(surf, thumb_r, 6, 2, th.border_strong);
                 text_area = Rect.init(thumb_r.right() +| 10, gc.y +| 12, gc.right() -| (thumb_r.right() +| 18), gc.h -| 24);
             }
             const top_l = text_area.splitTop(text_area.h / 2);
             ui_gfx.drawTextAligned(surf, ctx.font(.caption), top_l.top, "GALLERY", .left, th.ink, th.bg);
             var cbuf: [20]u8 = undefined;
-            const cstr = std.fmt.bufPrint(&cbuf, "{d} PHOTOS", .{app.gal.count}) catch "0";
-            ui_gfx.drawTextAligned(surf, ctx.font(.caption), top_l.rest, cstr, .left, th.muted, th.bg);
+            var cw = ui_gfx.fmt.SliceWriter.init(&cbuf);
+            cw.writeUint(app.gal.count);
+            cw.writeSlice(if (app.gal.count == 1) " PHOTO" else " PHOTOS");
+            ui_gfx.drawTextAligned(surf, ctx.font(.caption), top_l.rest, cw.written(), .left, th.muted, th.bg);
         }
 
         // Center: Sculpted circular shutter trigger
@@ -523,7 +604,7 @@ pub const Renderer = struct {
             ui_gfx.fillCircleAA(surf, sh_cx, sh_cy, dimple_r, th.border, th.accent);
         }
 
-        // Right: Flash / Torch card with active state inversion
+        // Right: Flash / Torch card with matching 2-row eyebrow+value layout
         if (!lo.deck_flash_card.isEmpty()) {
             const fc = lo.deck_flash_card;
             const lit = app.sensor_ctrl.flash.mode == .on_strobe or app.sensor_ctrl.flash.mode == .torch;
@@ -531,15 +612,18 @@ pub const Renderer = struct {
             const fg = if (lit) th.accent_fg else th.ink;
             const sub_fg = if (lit) th.accent_fg else th.muted;
             ui_gfx.drawCardElevated(surf, fc, th.radius_card, bg, th.border_strong, @min(th.card_elevation, 1));
-            const inner = fc.insetXY(10, 12);
-            const lbl_font = if (fc.w >= 164) ctx.font(.body) else ctx.font(.caption);
-            if (app.sensor_ctrl.flash.thermal_locked) {
-                const rows = inner.splitTop(inner.h * 3 / 5);
-                ui_gfx.drawTextAligned(surf, lbl_font, rows.top, app.sensor_ctrl.flash.mode.label(), .center, fg, bg);
-                ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.rest, "THERMAL LOCK", .center, sub_fg, bg);
-            } else {
-                ui_gfx.drawTextAligned(surf, lbl_font, inner, app.sensor_ctrl.flash.mode.label(), .center, fg, bg);
-            }
+            const inner = fc.insetXY(12, 12);
+            const rows = inner.splitTop(inner.h / 2);
+            const val_lbl = if (app.sensor_ctrl.flash.thermal_locked)
+                "THERMAL LOCK"
+            else switch (app.sensor_ctrl.flash.mode) {
+                .off => "OFF",
+                .auto => "AUTO",
+                .on_strobe => "STROBE",
+                .torch => "TORCH",
+            };
+            ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.top, "FLASH", .center, fg, bg);
+            ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.rest, val_lbl, .center, sub_fg, bg);
         }
     }
 
@@ -565,7 +649,7 @@ pub const Renderer = struct {
         }
     }
 
-    fn drawCornerTicks(surf: *Surface, r: Rect, len: u16, thick: u16, color: Color) void {
+    noinline fn drawCornerTicks(surf: *Surface, r: Rect, len: u16, thick: u16, color: Color) void {
         if (r.w < 6 or r.h < 6) return;
         const l = @min(len, @min(r.w / 3, r.h / 3));
         const t = @max(@min(thick, l), 1);
@@ -688,7 +772,7 @@ pub const Renderer = struct {
         }
     }
 
-    fn drawGallery(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) RenderStats {
+    noinline fn drawGallery(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) RenderStats {
         const surf = ctx.surf;
         const th = ctx.theme;
 
@@ -699,34 +783,31 @@ pub const Renderer = struct {
                 ui_gfx.drawRule(surf, lo.gal_header.x, lo.gal_header.bottom(), lo.gal_header.w, th.border_strong, false);
             }
             if (!lo.gal_back_pill.isEmpty()) {
-                const bp = lo.gal_back_pill;
-                const r = @min(th.radius_pill, bp.h / 2);
-                ui_gfx.fillRoundedRect(surf, bp, r, th.bg);
-                ui_gfx.strokeRoundedRect(surf, bp, r, 2, th.border_strong);
-                ui_gfx.drawIcon(surf, .back, bp.x +| 12, bp.y +| (bp.h -| 20) / 2, 20, th.ink, th.bg);
-                ui_gfx.drawTextAligned(
-                    surf,
-                    ctx.font(.caption),
-                    Rect.init(bp.x +| 36, bp.y, bp.w -| 42, bp.h),
-                    "CAMERA",
-                    .left,
-                    th.ink,
-                    th.bg,
-                );
+                drawBackPillCompat(ctx, lo.gal_back_pill, "CAMERA");
             }
             if (!lo.gal_title.isEmpty()) {
                 const title_font = if (lo.gal_title.w >= 240) ctx.font(.body) else ctx.font(.caption);
-                ui_gfx.drawTextAligned(surf, title_font, lo.gal_title, "PHOTO GALLERY", .center, th.ink, th.surface);
+                var tbuf: [40]u8 = undefined;
+                var tw = ui_gfx.fmt.SliceWriter.init(&tbuf);
+                if (app.gal.count > 0) {
+                    if (lo.gal_title.w >= 300) {
+                        tw.writeSlice("PHOTO GALLERY  \xC2\xB7  ");
+                    }
+                    tw.writeUint(app.gal.selected_index + 1);
+                    tw.writeSlice(" / ");
+                    tw.writeUint(app.gal.count);
+                } else {
+                    tw.writeSlice("PHOTO GALLERY");
+                }
+                ui_gfx.drawTextAligned(surf, title_font, lo.gal_title, tw.written(), .center, th.ink, th.surface);
             }
             if (!lo.gal_delete_pill.isEmpty()) {
                 const dp = lo.gal_delete_pill;
                 const r = @min(th.radius_pill, dp.h / 2);
-                var cbuf: [24]u8 = undefined;
-                const cnt = if (app.gal.count > 0) "DELETE" else std.fmt.bufPrint(&cbuf, "{d} PHOTOS", .{app.gal.count}) catch "0";
-                const del_fg = th.ink;
+                const cnt: []const u8 = if (app.gal.count > 0) "DELETE" else "0 PHOTOS";
                 ui_gfx.fillRoundedRect(surf, dp, r, th.bg);
                 ui_gfx.strokeRoundedRect(surf, dp, r, 2, th.border_strong);
-                ui_gfx.drawTextAligned(surf, ctx.font(.caption), dp.insetXY(8, 0), cnt, .center, del_fg, th.bg);
+                ui_gfx.drawTextAligned(surf, ctx.font(.caption), dp.insetXY(8, 0), cnt, .center, th.ink, th.bg);
             }
         }
 
@@ -762,25 +843,26 @@ pub const Renderer = struct {
                     }
                     surf.strokeRect(img_r, 2, th.border_strong);
                     if (img_r.w >= 140 and img_r.h >= 80) {
-                        const bw: u16 = @min(@as(u16, 360), img_r.w -| 24);
+                        const bw: u16 = @min(@as(u16, 340), img_r.w -| 24);
                         notice_rect = Rect.init(img_r.x +| (img_r.w -| bw) / 2, img_r.y +| 12, bw, 44);
                     }
                 }
                 const meta_rows = split.bottom.splitTop(split.bottom.h / 2);
-                ui_gfx.drawTextAligned(surf, ctx.font(.body), meta_rows.top, p.path(), .center, th.ink, th.bg);
+                ui_gfx.drawTextAligned(surf, ctx.font(.body), meta_rows.top, p.displayName(), .center, th.ink, th.bg);
                 var mbuf: [72]u8 = undefined;
-                const flash_tag = if (p.flash_fired) "FLASH" else "NO FLASH";
-                const meta = std.fmt.bufPrint(&mbuf, "{d}x{d} \xC2\xB7 {d} KB \xC2\xB7 {s}", .{
-                    p.width,
-                    p.height,
-                    p.size_kb,
-                    flash_tag,
-                }) catch "";
-                ui_gfx.drawTextAligned(surf, ctx.font(.caption), meta_rows.rest, meta, .center, th.muted, th.bg);
+                var mw = ui_gfx.fmt.SliceWriter.init(&mbuf);
+                mw.writeUint(p.width);
+                mw.writeByte('x');
+                mw.writeUint(p.height);
+                mw.writeSlice(" \xC2\xB7 ");
+                mw.writeUint(p.size_kb);
+                mw.writeSlice(" KB \xC2\xB7 ");
+                mw.writeSlice(if (p.flash_fired) "FLASH" else "NO FLASH");
+                ui_gfx.drawTextAligned(surf, ctx.font(.caption), meta_rows.rest, mw.written(), .center, th.muted, th.bg);
             }
         } else if (surf.width() >= 120 and surf.height() >= 200) {
             if (surf.width() >= 160 and lo.gal_header.bottom() +| 72 < 220) {
-                const bw: u16 = @min(@as(u16, 380), surf.width() -| 48);
+                const bw: u16 = @min(@as(u16, 340), surf.width() -| 48);
                 notice_rect = Rect.init((surf.width() -| bw) / 2, lo.gal_header.bottom() +| 24, bw, 44);
             }
             ui_gfx.drawTextAligned(
@@ -794,7 +876,11 @@ pub const Renderer = struct {
             );
         }
 
-        // Bottom contact-sheet filmstrip (honest per-entry thumbnail or loaded pixels)
+        // Dedicated anchored bottom filmstrip rail
+        if (!lo.gal_strip_rail.isEmpty() and app.gal.count > 0) {
+            surf.fillRect(lo.gal_strip_rail, th.surface);
+            ui_gfx.drawRule(surf, lo.gal_strip_rail.x, lo.gal_strip_rail.y, lo.gal_strip_rail.w, th.border_strong, false);
+        }
         if (!lo.gal_strip.isEmpty() and app.gal.count > 0) {
             const vis = @min(app.gal.count, lo.gal_thumb_count);
             for (0..vis) |idx| {
@@ -816,16 +902,14 @@ pub const Renderer = struct {
                 }
                 surf.strokeRect(mini, 1, if (selected) th.accent_fg else th.border_strong);
                 var idbuf: [16]u8 = undefined;
-                const idlbl = std.fmt.bufPrint(&idbuf, "#{d:0>3}", .{entry.id}) catch "#001";
-                ui_gfx.drawTextAligned(
-                    surf,
-                    ctx.font(.caption),
-                    Rect.init(tr.x +| 8, tr.bottom() -| 26, tr.w -| 16, 22),
-                    idlbl,
-                    .center,
-                    fg,
-                    bg,
-                );
+                var idw = ui_gfx.fmt.SliceWriter.init(&idbuf);
+                idw.writeByte('#');
+                writeUintZeroPad(&idw, entry.id, 3);
+                ui_gfx.drawTextAligned(surf, ctx.font(.caption), Rect.init(tr.x +| 8, tr.bottom() -| 26, tr.w -| 16, 22), idw.written(), .center, fg, bg);
+            }
+            if (lo.gal_strip_rail.bottom() > lo.gal_strip.bottom() +| 30) {
+                const hint_r = Rect.init(32, lo.gal_strip.bottom() +| 12, surf.width() -| 64, 24);
+                ui_gfx.drawTextAligned(surf, ctx.font(.caption), hint_r, "Swipe or tap thumbnail  \xC2\xB7  Stored on microSD", .center, th.muted, th.surface);
             }
         }
 
@@ -834,32 +918,24 @@ pub const Renderer = struct {
             drawNoticeBanner(app.notice, ctx, notice_rect);
         }
 
-        // Two-step delete confirmation modal
+        // Two-step delete confirmation modal with light Bayer scrim
         if (app.gal.delete_confirm_pending) {
             if (!lo.gal_modal.isEmpty()) {
                 const m = lo.gal_modal;
+                const w = surf.width();
+                const h = surf.height();
+                const scrim_g8: u8 = 196;
+                if (m.y > 0) ui_gfx.fillRectDither(surf, Rect.init(0, 0, w, m.y), scrim_g8);
+                if (m.bottom() < h) ui_gfx.fillRectDither(surf, Rect.init(0, m.bottom(), w, h - m.bottom()), scrim_g8);
+                if (m.x > 0) ui_gfx.fillRectDither(surf, Rect.init(0, m.y, m.x, m.h), scrim_g8);
+                if (m.right() < w) ui_gfx.fillRectDither(surf, Rect.init(m.right(), m.y, w - m.right(), m.h), scrim_g8);
+
                 ui_gfx.drawCardElevated(surf, m, th.radius_card, th.bg, th.border_strong, 3);
                 ui_gfx.strokeRoundedRect(surf, m, th.radius_card, 3, th.border_strong);
-                ui_gfx.drawTextAligned(
-                    surf,
-                    ctx.font(.heading),
-                    Rect.init(m.x +| 20, m.y +| 32, m.w -| 40, 44),
-                    "DELETE THIS PHOTO?",
-                    .center,
-                    th.ink,
-                    th.bg,
-                );
+                ui_gfx.drawTextAligned(surf, ctx.font(.heading), Rect.init(m.x +| 20, m.y +| 32, m.w -| 40, 44), "DELETE THIS PHOTO?", .center, th.ink, th.bg);
                 if (m.h >= 200) {
                     if (app.gal.current()) |cur| {
-                        ui_gfx.drawTextAligned(
-                            surf,
-                            ctx.font(.caption),
-                            Rect.init(m.x +| 20, m.y +| 82, m.w -| 40, 28),
-                            cur.path(),
-                            .center,
-                            th.muted,
-                            th.bg,
-                        );
+                        ui_gfx.drawTextAligned(surf, ctx.font(.caption), Rect.init(m.x +| 20, m.y +| 82, m.w -| 40, 28), cur.displayName(), .center, th.muted, th.bg);
                     }
                 }
                 if (!lo.gal_modal_cancel.isEmpty() and !lo.gal_modal_confirm.isEmpty()) {
@@ -879,21 +955,6 @@ pub const Renderer = struct {
         return .{ .screen = .gallery };
     }
 };
-
-fn testGradientFrame() [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 {
-    var out: [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 = undefined;
-    for (0..cam_app.CameraApp.preview_h) |y| {
-        for (0..cam_app.CameraApp.preview_w) |x| {
-            const g: usize = ((x * 200) / cam_app.CameraApp.preview_w) + ((y * 55) / cam_app.CameraApp.preview_h);
-            out[y * cam_app.CameraApp.preview_w + x] = @intCast(@min(g, 255));
-        }
-    }
-    return out;
-}
-
-fn testSinkWrite(_: ?*anyopaque, req: cam_gallery.CaptureRequest) cam_gallery.CaptureError!u32 {
-    return req.resolution.estimatedJpegKb();
-}
 
 test "camera renderer draws honest standby without sensor signal and full viewfinder when live frame arrives" {
     const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(1072, .gray4) * 1408);
@@ -1071,6 +1132,21 @@ test "camera viewfinder blits live preview buffer with multiple gray shades and 
     }
     try std.testing.expect(distinct >= 5);
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+}
+
+fn testGradientFrame() [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 {
+    var out: [cam_app.CameraApp.preview_w * cam_app.CameraApp.preview_h]u8 = undefined;
+    for (0..cam_app.CameraApp.preview_h) |y| {
+        for (0..cam_app.CameraApp.preview_w) |x| {
+            const g: usize = ((x * 200) / cam_app.CameraApp.preview_w) + ((y * 55) / cam_app.CameraApp.preview_h);
+            out[y * cam_app.CameraApp.preview_w + x] = @intCast(@min(g, 255));
+        }
+    }
+    return out;
+}
+
+fn testSinkWrite(_: ?*anyopaque, req: cam_gallery.CaptureRequest) cam_gallery.CaptureError!u32 {
+    return req.resolution.estimatedJpegKb();
 }
 
 fn testRenderPhotoLoader(_: ?*anyopaque, _: []const u8, dst: []u8) anyerror!cam_gallery.PhotoPixels {

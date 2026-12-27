@@ -338,7 +338,17 @@ pub fn AudioBridge(comptime AudioMod: type) type {
         pub fn flushCommand(app: *const dap_app.DapApp, client: *AudioMod.AudioClient) !void {
             switch (app.last_command.kind) {
                 .none => {},
-                .play_track, .resume_play => {
+                .play_track => {
+                    if (@hasDecl(AudioMod.AudioClient, "playTrack")) {
+                        _ = try client.playTrack(app.last_command.track_id, app.last_command.position_ms);
+                    } else {
+                        if (app.last_command.position_ms > 0) {
+                            _ = try client.seekMs(app.last_command.position_ms);
+                        }
+                        _ = try client.play();
+                    }
+                },
+                .resume_play => {
                     _ = try client.play();
                 },
                 .pause => {
@@ -401,6 +411,13 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                 .no_pd_power => .pd_contract_required,
                 .thermal_limit => .thermal_hot_lockout,
             };
+            if (@hasField(AudioMod.AudioStatus, "volume_half_db")) {
+                const clamped_atten: i16 = std.math.clamp(-status.volume_half_db, 0, dap_dsp.VolumeControl.max_step);
+                app.dsp_state.volume.step = dap_dsp.VolumeControl.max_step -| @as(u8, @intCast(clamped_atten));
+            }
+            if (@hasField(AudioMod.AudioStatus, "muted")) {
+                app.dsp_state.volume.muted = status.muted;
+            }
             if (@hasField(AudioMod.AudioStatus, "underrun_count")) {
                 app.out_ctrl.signal.underrun_count = status.underrun_count;
             }

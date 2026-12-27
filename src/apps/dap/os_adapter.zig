@@ -108,12 +108,16 @@ pub fn Adapter(comptime Os: type) type {
                         .swipe_right => .swipe_right,
                         else => return false,
                     };
+                    const was_library = (self.inner.screen == .library);
                     const hit = dap_interaction.TouchController.handleTouch(
                         &self.inner,
                         ctx.viewport.w,
                         ctx.viewport.h,
                         .{ .kind = kind, .x = t.x, .y = t.y },
                     );
+                    if (hit == .header_back and was_library) {
+                        ctx.goHome() catch {};
+                    }
                     return hit != .none;
                 },
                 .focus_gained => {
@@ -286,6 +290,15 @@ test "dap os_adapter routes buttons, seek taps, screen bar, and renders all scre
     _ = adapter.onFrame(&ctx, &canvas);
     adapter.inner.dirty_refresh = .quality_gc16;
     try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
+    // Header < BACK from Output & Amp returns to Library without exiting to Home; < HOME from Library goes home.
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 60, .y = 32 } }));
+    try std.testing.expectEqual(dap_app.Screen.library, adapter.inner.screen);
+    try std.testing.expect(!ctx.went_home);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 60, .y = 32 } }));
+    try std.testing.expect(ctx.went_home);
+    ctx.went_home = false;
+
+    // Home button goes home cleanly.
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .home, .pressed = true } }));
     try std.testing.expect(ctx.went_home);
 }

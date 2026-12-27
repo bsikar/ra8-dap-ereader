@@ -11,7 +11,7 @@ const cam_app = @import("app.zig");
 const cam_layout = @import("layout.zig");
 const cam_sensor = @import("sensor.zig");
 
-pub const TouchKind = enum(u8) { tap, swipe_left, swipe_right, pinch };
+pub const TouchKind = enum(u8) { tap, drag, swipe_left, swipe_right, pinch };
 
 pub const TouchInput = struct {
     kind: TouchKind,
@@ -23,8 +23,11 @@ pub const TouchInput = struct {
 
 pub const HitResult = enum(u8) {
     none,
+    hud_home,
     hud_preview_cycle,
     hud_ev_step,
+    vf_ev_slider,
+    vf_spec_cycle,
     viewfinder_af_roi,
     deck_gallery,
     deck_shutter,
@@ -103,19 +106,40 @@ pub const TouchController = struct {
             app.dirty_refresh = .fast_du;
             return .pinch_zoom;
         }
-        if (input.kind != .tap) return .none;
-
         const px: i32 = input.x;
         const py: i32 = input.y;
 
-        // Top HUD bar: right steps EV, left/mid cycles preview mode
+        // Interactive -2..+2 EV scale slider (accepts both tap and drag, before viewfinder AF ROI).
+        if ((input.kind == .tap or input.kind == .drag) and !lo.vf_ev_scale.isEmpty() and lo.vf_ev_scale.contains(px, py)) {
+            const rail = lo.vf_ev_scale.insetXY(10, 0).splitLeft(28).rest.splitRight(28).rest.insetXY(8, 0);
+            if (rail.w > 0) {
+                const rel: i32 = @intCast(std.math.clamp(px - @as(i32, rail.x), 0, @as(i32, rail.w)));
+                const span: i32 = @as(i32, cam_sensor.ev_max_thirds) - cam_sensor.ev_min_thirds;
+                const step: i32 = @divTrunc(rel * span + @as(i32, rail.w / 2), @as(i32, rail.w));
+                app.handleAction(.{ .ev_set = @intCast(cam_sensor.ev_min_thirds + step) });
+                return .vf_ev_slider;
+            }
+        }
+        if (input.kind != .tap) return .none;
+
+        // Top HUD bar: left exits to Home, right wraps EV cleanly, mid cycles preview mode
+        if (lo.hud_home_hit.contains(px, py)) {
+            app.handleAction(.exit_camera);
+            return .hud_home;
+        }
         if (lo.hud_ev_hit.contains(px, py)) {
-            app.handleAction(.ev_up);
+            app.handleAction(.ev_cycle);
             return .hud_ev_step;
         }
         if (lo.hud_preview_hit.contains(px, py)) {
             app.handleAction(.cycle_preview_mode);
             return .hud_preview_cycle;
+        }
+
+        // Resolution & filter spec badge (bottom-right of viewfinder) cycles resolution instead of AF ROI.
+        if (!lo.vf_spec_badge.isEmpty() and lo.vf_spec_badge.contains(px, py)) {
+            app.handleAction(.cycle_resolution);
+            return .vf_spec_cycle;
         }
 
         // Bottom control deck: Gallery (left), Flash (right), Shutter (center)

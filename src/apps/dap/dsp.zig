@@ -163,15 +163,34 @@ pub const VolumeControl = struct {
 
     pub fn formatDb(self: *const VolumeControl, out: []u8) []const u8 {
         if (self.muted) {
-            return std.fmt.bufPrint(out, "MUTE", .{}) catch out[0..0];
+            if (out.len < 4) return out[0..0];
+            @memcpy(out[0..4], "MUTE");
+            return out[0..4];
         }
         const atten = self.attenuationHalfDb();
-        const whole = atten / 2;
-        const frac: u8 = if ((atten & 1) == 1) 5 else 0;
         if (atten == 0) {
-            return std.fmt.bufPrint(out, "0.0 dB", .{}) catch out[0..0];
+            if (out.len < 6) return out[0..0];
+            @memcpy(out[0..6], "0.0 dB");
+            return out[0..6];
         }
-        return std.fmt.bufPrint(out, "-{d}.{d} dB", .{ whole, frac }) catch out[0..0];
+        const whole: u8 = atten / 2;
+        const frac: u8 = if ((atten & 1) == 1) '5' else '0';
+        const d_len: usize = if (whole >= 10) 2 else 1;
+        const total: usize = 1 + d_len + 5;
+        if (out.len < total) return out[0..0];
+        var pos: usize = 0;
+        out[pos] = '-';
+        pos += 1;
+        if (whole >= 10) {
+            out[pos] = '0' + (whole / 10);
+            pos += 1;
+        }
+        out[pos] = '0' + (whole % 10);
+        pos += 1;
+        out[pos] = '.';
+        out[pos + 1] = frac;
+        @memcpy(out[pos + 2 ..][0..3], " dB");
+        return out[0..total];
     }
 };
 

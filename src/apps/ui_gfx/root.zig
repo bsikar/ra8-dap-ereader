@@ -3,14 +3,15 @@
 //!
 //! Concrete display-agnostic UI graphics engine (`ui_gfx`) for `ra8-dap-ereader`.
 //! Replaces `canvas: anytype` + raw `u4` pixel coupling with `Surface`, `Color`,
-//! `PixelFormat`, `Theme`, `Rect` layout combinators, and pre-baked 4-bit AA
-//! Liberation 2 fonts (`fonts_pack.bin`).
+//! `PixelFormat`, `Theme`, `Rect` layout combinators, pre-baked 4-bit AA
+//! Liberation 2 fonts (`fonts_pack.bin`), and paged CJK/multilingual atlas support.
 
 const std = @import("std");
 
 pub const surface = @import("surface.zig");
 pub const theme = @import("theme.zig");
 pub const font_data = @import("font_data.zig");
+pub const cjk_atlas = @import("cjk_atlas.zig");
 pub const font = @import("font.zig");
 pub const primitives = @import("primitives.zig");
 pub const icons = @import("icons.zig");
@@ -50,6 +51,15 @@ pub const drawTextAligned = font.drawTextAligned;
 pub const drawTextWrapped = font.drawTextWrapped;
 pub const utf8SafeLen = font.utf8SafeLen;
 pub const copyUtf8Trunc = font.copyUtf8Trunc;
+
+pub const CjkAtlas = cjk_atlas.CjkAtlas;
+pub const AtlasReadHook = cjk_atlas.AtlasReadHook;
+pub const AtlasHeader = cjk_atlas.AtlasHeader;
+pub const AtlasGlyph = cjk_atlas.AtlasGlyph;
+pub const AtlasSliceReader = cjk_atlas.SliceReader;
+pub const attachCjkAtlas = font.attachCjkAtlas;
+pub const detachCjkAtlas = font.detachCjkAtlas;
+pub const attachedCjkAtlas = font.attachedCjkAtlas;
 
 pub const ChevronDir = primitives.ChevronDir;
 pub const fillRectDither = primitives.fillRectDither;
@@ -150,8 +160,8 @@ test "ui_gfx renders across gray4 and gray8 PixelFormats and epaper_light/epaper
 
 test "ui_gfx baked Liberation 2 AA fonts decode, measure, wrap, and align cleanly" {
     try std.testing.expectEqualStrings(font_data.MAGIC, font_data.PACK_BYTES[0..4]);
-    try std.testing.expectEqual(@as(u8, 4), font_data.faceCount());
-    try std.testing.expect(font_data.PACK_BYTES.len <= 45 * 1024);
+    try std.testing.expectEqual(@as(u8, 7), font_data.faceCount());
+    try std.testing.expect(font_data.PACK_BYTES.len <= 80 * 1024);
 
     for (std.enums.values(FontId)) |fid| {
         const hdr = font_data.faceHeader(fid);
@@ -244,4 +254,15 @@ test "ui_gfx zero-copy fw_os.Canvas adapter, subSurface, and all 31 icons" {
     sub.clear(Color.BLACK);
     try std.testing.expectEqual(@as(u4, 0), surf.getPixel(20, 160).toGray4());
     try std.testing.expectEqual(@as(u32, 0), sub.oob_writes);
+}
+
+test "ui_gfx sub-modules pass font_data, font, and cjk_atlas integration checks" {
+    _ = font_data;
+    _ = cjk_atlas;
+    _ = font;
+    try std.testing.expectEqualStrings("/FONTS/CJK_24.UIGC", cjk_atlas.DEFAULT_SD_PATH);
+    try std.testing.expect(attachedCjkAtlas() == null);
+    std.testing.refAllDecls(font_data);
+    std.testing.refAllDecls(cjk_atlas);
+    std.testing.refAllDecls(font);
 }

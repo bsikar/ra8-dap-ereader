@@ -9,7 +9,9 @@
 //! Hardware safety guards enforced directly at the bus binding layer:
 //! - Power-gated I2C isolators (`PCA9306DCUR` on `IIC1_CAM` via `CAM_PWR_EN`,
 //!   `U301` `TPS651851` via `PERIPH_5V_EN`, `U304` `TT21100` via `TP_PWR_EN`,
-//!   `U404` audio ICs via `AUDIO_DIG_EN`) block transfers while their enable GPIO is LOW.
+//!   `U404` audio ICs via `AUDIO_DIG_EN`, and cascaded `U404 + U424` on
+//!   `ES9039Q2M @ 0x48` via BOTH `AUDIO_DIG_EN` and `AUDIO_AUX_EN`) block
+//!   transfers while any required enable GPIO is LOW.
 //! - Direct MCU access to `BQ25798` (`0x6B`) on `I2C_PWR` is rejected; callers
 //!   MUST route through `Tps25751ProxyI2cBus` (`I2Cr`/`I2Cw` 4CC proxy on `0x20`).
 
@@ -183,10 +185,20 @@ pub const HardwareRiicBus = struct {
         return .{ .mmio = mmio, .bus_id = bus_id, .channel = ch };
     }
 
+    const riic_off_icmr3: usize = 0x04;
+    const riic_icmr3_ackbt: u8 = 1 << 3;
+    const riic_icmr3_ackwp: u8 = 1 << 4;
+    const riic_icmr3_wait: u8 = 1 << 6;
+    const riic_icsr2_rdrf: u8 = 1 << 5;
+    const riic_icsr2_tend: u8 = 1 << 6;
+    const riic_icsr2_err_stop_mask: u8 =
+        hal_mmio.riic.icsr2_stop | hal_mmio.riic.icsr2_nackf | hal_mmio.riic.icsr2_al;
+
     const PowerGatedTarget = struct {
         bus_id: i2c.BusId,
         addr: u7,
         enable_port: ?mcu.PortId,
+        secondary_enable_port: ?mcu.PortId,
     };
 
     const power_gated_targets = blk: {
@@ -203,10 +215,15 @@ pub const HardwareRiicBus = struct {
                 if (pinmux.findBySignal(en_name)) |entry| entry.port else null
             else
                 null;
+            const sec_port: ?mcu.PortId = if (dev.secondary_enable_signal) |sec_name|
+                if (pinmux.findBySignal(sec_name)) |entry| entry.port else null
+            else
+                null;
             out[idx] = .{
                 .bus_id = dev.bus,
                 .addr = dev.address_7bit,
                 .enable_port = en_port,
+                .secondary_enable_port = sec_port,
             };
             idx += 1;
         }
@@ -225,6 +242,11 @@ pub const HardwareRiicBus = struct {
                 if (!readPortPinHigh(self.mmio, port)) {
                     return error.IsolatorDisabled;
                 }
+                if (tgt.secondary_enable_port) |sec_port| {
+                    if (!readPortPinHigh(self.mmio, sec_port)) {
+                        return error.IsolatorDisabled;
+                    }
+                }
                 break;
             }
         }
@@ -241,20 +263,50 @@ pub const HardwareRiicBus = struct {
         return error.Timeout;
     }
 
+    fn clearIcsr2Flags(self: *const HardwareRiicBus, base: usize) void {
+        const sr = self.mmio.read8(base + hal_mmio.riic.off_icsr2);
+        self.mmio.write8(base + hal_mmio.riic.off_icsr2, sr & ~riic_icsr2_err_stop_mask);
+    }
+
+    fn setIcmr3Wait(self: *const HardwareRiicBus, base: usize) void {
+        const mr3 = self.mmio.read8(base + riic_off_icmr3);
+        self.mmio.write8(base + riic_off_icmr3, mr3 | riic_icmr3_wait);
+    }
+
+    fn setIcmr3Nack(self: *const HardwareRiicBus, base: usize) void {
+        const mr3 = self.mmio.read8(base + riic_off_icmr3);
+        self.mmio.write8(base + riic_off_icmr3, mr3 | riic_icmr3_ackwp);
+        self.mmio.write8(base + riic_off_icmr3, mr3 | riic_icmr3_ackwp | riic_icmr3_ackbt);
+    }
+
+    fn clearIcmr3WaitAndNack(self: *const HardwareRiicBus, base: usize) void {
+        const mr3 = self.mmio.read8(base + riic_off_icmr3);
+        const cleared = mr3 & ~(riic_icmr3_wait | riic_icmr3_ackbt);
+        self.mmio.write8(base + riic_off_icmr3, cleared | riic_icmr3_ackwp);
+        self.mmio.write8(base + riic_off_icmr3, cleared & ~riic_icmr3_ackwp);
+    }
+
     pub fn write(self: *HardwareRiicBus, addr: u7, data: []const u8) TransferError!void {
         try self.checkAccessPolicy(addr);
         const base = hal_mmio.riic.base(self.channel) orelse return error.IoError;
         if ((self.mmio.read8(base + hal_mmio.riic.off_iccr2) & hal_mmio.riic.iccr2_bbsy) != 0) {
             return error.BusBusy;
         }
+        self.clearIcsr2Flags(base);
         self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_st);
-        errdefer self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+        errdefer {
+            self.clearIcsr2Flags(base);
+            self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+        }
         try self.waitIcsr2(base, hal_mmio.riic.icsr2_tdre);
         self.mmio.write8(base + hal_mmio.riic.off_icdrt, (@as(u8, addr) << 1) | 0);
         for (data) |byte| {
             try self.waitIcsr2(base, hal_mmio.riic.icsr2_tdre);
             self.mmio.write8(base + hal_mmio.riic.off_icdrt, byte);
         }
+        // HUM Ch 39.3.3: wait for TEND, clear ICSR2.STOP, then issue STOP.
+        try self.waitIcsr2(base, riic_icsr2_tend);
+        self.clearIcsr2Flags(base);
         self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
     }
 
@@ -264,25 +316,42 @@ pub const HardwareRiicBus = struct {
         if ((self.mmio.read8(base + hal_mmio.riic.off_iccr2) & hal_mmio.riic.iccr2_bbsy) != 0) {
             return error.BusBusy;
         }
+        self.clearIcsr2Flags(base);
         self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_st);
-        errdefer self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+        errdefer {
+            self.clearIcmr3WaitAndNack(base);
+            self.clearIcsr2Flags(base);
+            self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+        }
         try self.waitIcsr2(base, hal_mmio.riic.icsr2_tdre);
         self.mmio.write8(base + hal_mmio.riic.off_icdrt, (@as(u8, addr) << 1) | 1);
-        const sr = self.mmio.read8(base + hal_mmio.riic.off_icsr2);
-        if ((sr & hal_mmio.riic.icsr2_nackf) != 0) return error.Nack;
-        if ((sr & hal_mmio.riic.icsr2_al) != 0) return error.ArbitrationLost;
+        // HUM Ch 39.3.4: wait for RDRF after read-address phase (also detects NACKF/AL).
+        try self.waitIcsr2(base, riic_icsr2_rdrf);
         if (out.len == 0) {
+            self.clearIcsr2Flags(base);
             self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
             return;
         }
+        if (out.len <= 2) self.setIcmr3Wait(base);
+        if (out.len == 1) self.setIcmr3Nack(base);
         // HUM Ch 39.3.4: mandatory dummy ICDRR read to prime the receive shift clock.
         _ = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
         for (out, 0..) |*slot, idx| {
-            if (idx + 1 == out.len) {
-                self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+            try self.waitIcsr2(base, riic_icsr2_rdrf);
+            const remain = out.len - idx;
+            switch (remain) {
+                3 => self.setIcmr3Wait(base),
+                2 => self.setIcmr3Nack(base),
+                1 => {
+                    self.clearIcsr2Flags(base);
+                    self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+                },
+                else => {},
             }
             slot.* = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
         }
+        // Clear WAIT and ACKBT so STOP completes and ACK resumes for the next transfer.
+        self.clearIcmr3WaitAndNack(base);
     }
 
     pub fn writeRead(self: *HardwareRiicBus, addr: u7, tx: []const u8, rx: []u8) TransferError!void {
@@ -304,6 +373,7 @@ pub const Tps25751ProxyI2cBus = struct {
 
     upstream: *HardwareRiicBus,
     max_payload: usize = 16,
+    cmd_poll_limit: u32 = 64,
 
     pub fn init(i2c_pwr_bus: *HardwareRiicBus) Tps25751ProxyI2cBus {
         return .{ .upstream = i2c_pwr_bus };
@@ -313,6 +383,20 @@ pub const Tps25751ProxyI2cBus = struct {
         if (addr != i2c.addr.bq25798 and addr != i2c.addr.cat24c512_port_a) {
             return error.Nack;
         }
+    }
+
+    /// TI SLVUCR8: poll `CMD1 (0x08)` until all 4 command bytes clear to `0`
+    /// before reading `DATA1 (0x09)` (rejecting `"!CMD"` immediately).
+    fn waitCmd1Complete(self: *Tps25751ProxyI2cBus) TransferError!void {
+        var cmd_buf: [5]u8 = @splat(0);
+        var polls: u32 = 0;
+        while (polls < self.cmd_poll_limit) : (polls += 1) {
+            try self.upstream.writeRead(pd_port_a_addr, &.{reg_cmd1}, &cmd_buf);
+            if (cmd_buf[0] < 4) return error.Nack;
+            if (std.mem.eql(u8, cmd_buf[1..5], "!CMD")) return error.Nack;
+            if ((cmd_buf[1] | cmd_buf[2] | cmd_buf[3] | cmd_buf[4]) == 0) return;
+        }
+        return error.Timeout;
     }
 
     pub fn write(self: *Tps25751ProxyI2cBus, addr: u7, data: []const u8) TransferError!void {
@@ -328,6 +412,10 @@ pub const Tps25751ProxyI2cBus = struct {
         @memcpy(frame[4 .. 4 + data.len], data);
         try self.upstream.write(pd_port_a_addr, frame[0 .. 4 + data.len]);
         try self.upstream.write(pd_port_a_addr, &.{ reg_cmd1, 4, 'I', '2', 'C', 'w' });
+        try self.waitCmd1Complete();
+        var st_buf: [2]u8 = @splat(0);
+        try self.upstream.writeRead(pd_port_a_addr, &.{reg_data1}, &st_buf);
+        if (st_buf[0] < 1 or st_buf[1] != 0x00) return error.Nack;
     }
 
     fn readViaReg(self: *Tps25751ProxyI2cBus, addr: u7, reg_addr: u8, out: []u8) TransferError!void {
@@ -338,6 +426,7 @@ pub const Tps25751ProxyI2cBus = struct {
         // TI TPS25751S 4CC I2Cr DATA1 payload: [reg_data1, 3, target_7bit, reg_addr, read_len]
         try self.upstream.write(pd_port_a_addr, &.{ reg_data1, 3, addr, reg_addr, @intCast(out.len) });
         try self.upstream.write(pd_port_a_addr, &.{ reg_cmd1, 4, 'I', '2', 'C', 'r' });
+        try self.waitCmd1Complete();
         // SMBus DATA1 readback format: [byte_count, status(0=ok), rx_bytes...]
         try self.upstream.writeRead(pd_port_a_addr, &.{reg_data1}, raw[0 .. 2 + out.len]);
         if (raw[0] < 1 + out.len or raw[1] != 0x00) return error.Nack;
@@ -568,11 +657,18 @@ pub const HardwareSciUart = struct {
 const TestMmio = struct {
     port_in: [16]u32 = @splat(0),
     last_tx_addr: u8 = 0,
-    tx_log: [32]u8 = @splat(0),
+    tx_log: [64]u8 = @splat(0),
     tx_len: usize = 0,
     rx_byte: u8 = 0x5A,
     rx_seq: []const u8 = &.{},
     rx_seq_idx: usize = 0,
+    cmd1_busy_polls: u8 = 0,
+    last_reg_ptr: u8 = 0,
+    tx_in_xfer: usize = 0,
+    rx_in_xfer: usize = 0,
+    icmr3_val: u8 = 0,
+    saw_wait_set: bool = false,
+    saw_ackbt_set: bool = false,
     now_val: u64 = 1234,
 
     fn bus(self: *TestMmio) hal_mmio.MmioBus {
@@ -595,17 +691,30 @@ const TestMmio = struct {
 
     fn r8(ptr: *anyopaque, addr: usize) u8 {
         const self: *TestMmio = @ptrCast(@alignCast(ptr));
-        if ((addr & 0xFF) == hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre;
-        if ((addr & 0xFF) == hal_mmio.riic.off_iccr2) return 0;
-        if ((addr & 0xFF) == hal_mmio.riic.off_icdrr) {
-            if (self.rx_seq.len > 0) {
-                if (self.rx_seq_idx == 0) {
-                    self.rx_seq_idx = 1;
-                    return 0x00;
+        const off = addr & 0xFF;
+        if (off == hal_mmio.riic.off_icsr2) {
+            return hal_mmio.riic.icsr2_tdre | HardwareRiicBus.riic_icsr2_tend | HardwareRiicBus.riic_icsr2_rdrf;
+        }
+        if (off == hal_mmio.riic.off_iccr2) return 0;
+        if (off == HardwareRiicBus.riic_off_icmr3) return self.icmr3_val;
+        if (off == hal_mmio.riic.off_icdrr) {
+            const idx = self.rx_in_xfer;
+            self.rx_in_xfer += 1;
+            if (idx == 0) return 0x00; // dummy read
+            const pos = idx - 1;
+            if (self.last_reg_ptr == Tps25751ProxyI2cBus.reg_cmd1) {
+                if (pos == 0) return 4;
+                if (self.cmd1_busy_polls > 0) {
+                    const busy_tag = "I2Cr";
+                    if (pos == 4) self.cmd1_busy_polls -= 1;
+                    return busy_tag[pos - 1];
                 }
-                const pos = self.rx_seq_idx - 1;
+                return 0x00;
+            }
+            if (self.rx_seq.len > 0) {
+                const s_pos = self.rx_seq_idx;
                 self.rx_seq_idx += 1;
-                return if (pos < self.rx_seq.len) self.rx_seq[pos] else self.rx_byte;
+                return if (s_pos < self.rx_seq.len) self.rx_seq[s_pos] else self.rx_byte;
             }
             return self.rx_byte;
         }
@@ -613,9 +722,21 @@ const TestMmio = struct {
     }
     fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
         const self: *TestMmio = @ptrCast(@alignCast(ptr));
-        if ((addr & 0xFF) == hal_mmio.riic.off_icdrt and self.tx_len < self.tx_log.len) {
-            self.tx_log[self.tx_len] = val;
-            self.tx_len += 1;
+        const off = addr & 0xFF;
+        if (off == hal_mmio.riic.off_iccr2 and (val & hal_mmio.riic.iccr2_st) != 0) {
+            self.tx_in_xfer = 0;
+            self.rx_in_xfer = 0;
+        } else if (off == HardwareRiicBus.riic_off_icmr3) {
+            self.icmr3_val = val;
+            if ((val & HardwareRiicBus.riic_icmr3_wait) != 0) self.saw_wait_set = true;
+            if ((val & HardwareRiicBus.riic_icmr3_ackbt) != 0) self.saw_ackbt_set = true;
+        } else if (off == hal_mmio.riic.off_icdrt) {
+            if (self.tx_in_xfer == 1) self.last_reg_ptr = val;
+            self.tx_in_xfer += 1;
+            if (self.tx_len < self.tx_log.len) {
+                self.tx_log[self.tx_len] = val;
+                self.tx_len += 1;
+            }
         }
     }
     fn r16(_: *anyopaque, _: usize) u16 {
@@ -672,9 +793,14 @@ test "BQ25798 direct I2C_PWR access is rejected and routed through TPS25751S 4CC
 
     var proxy = Tps25751ProxyI2cBus.init(&pwr_i2c);
     var rx: [1]u8 = .{0};
+    hw.cmd1_busy_polls = 2; // Verify proxy polls CMD1 until 0 before reading DATA1
     hw.rx_seq = &.{ 2, 0x00, 0x5A };
     try proxy.writeRead(i2c.addr.bq25798, &.{0x10}, &rx);
     try std.testing.expectEqual(@as(u8, 0x5A), rx[0]);
+    try std.testing.expectEqual(@as(u8, 0), hw.cmd1_busy_polls);
+    try std.testing.expect(hw.saw_wait_set);
+    try std.testing.expect(hw.saw_ackbt_set);
+    try std.testing.expectEqual(@as(u8, 0), hw.icmr3_val & (HardwareRiicBus.riic_icmr3_wait | HardwareRiicBus.riic_icmr3_ackbt));
     // Verify TI 4CC I2Cr framing on wire: [addr_w, reg_data1=0x09, len=3, bq=0x6B, reg=0x10, read_len=1].
     try std.testing.expectEqual(@as(u8, 0x09), hw.tx_log[1]);
     try std.testing.expectEqual(@as(u8, 3), hw.tx_log[2]);
@@ -683,6 +809,36 @@ test "BQ25798 direct I2C_PWR access is rejected and routed through TPS25751S 4CC
     try std.testing.expectEqual(@as(u8, 1), hw.tx_log[5]);
     // First address byte on wire must target TPS25751 Port A (0x20), never BQ25798 directly.
     try std.testing.expectEqual(@as(u8, (@as(u8, i2c.addr.tps25751_port_a) << 1)), hw.tx_log[0]);
+
+    // Verify I2Cw also polls CMD1 and rejects non-zero DATA1[1] status.
+    hw.rx_seq = &.{ 1, 0x00 };
+    hw.rx_seq_idx = 0;
+    try proxy.write(i2c.addr.bq25798, &.{ 0x10, 0x42 });
+    hw.rx_seq = &.{ 1, 0x01 };
+    hw.rx_seq_idx = 0;
+    try std.testing.expectError(error.Nack, proxy.write(i2c.addr.bq25798, &.{ 0x10, 0x42 }));
+}
+
+test "ES9039Q2M @ 0x48 enforces BOTH AUDIO_DIG_EN (U404) AND AUDIO_AUX_EN (U424)" {
+    var hw: TestMmio = .{};
+    var sens_bus = HardwareRiicBus.init(hw.bus(), .i2c_sens) orelse return error.TestUnexpectedResult;
+
+    // Both LOW -> blocked.
+    try std.testing.expectError(error.IsolatorDisabled, sens_bus.write(i2c.addr.es9039q2m, &.{0x00}));
+
+    // AUDIO_DIG_EN=1 alone opens U404 (XU316/ADC allowed) but U424 blocks ES9039Q2M.
+    hw.setPin(gpio.audio.dig_en.port, true);
+    try sens_bus.write(i2c.addr.xu316_ctrl, &.{0x00});
+    try std.testing.expectError(error.IsolatorDisabled, sens_bus.write(i2c.addr.es9039q2m, &.{0x00}));
+
+    // AUDIO_AUX_EN=1 alone without AUDIO_DIG_EN still blocks ES9039Q2M.
+    hw.setPin(gpio.audio.dig_en.port, false);
+    hw.setPin(gpio.audio.aux_en.port, true);
+    try std.testing.expectError(error.IsolatorDisabled, sens_bus.write(i2c.addr.es9039q2m, &.{0x00}));
+
+    // Both AUDIO_DIG_EN=1 and AUDIO_AUX_EN=1 -> ES9039Q2M allowed.
+    hw.setPin(gpio.audio.dig_en.port, true);
+    try sens_bus.write(i2c.addr.es9039q2m, &.{0x00});
 }
 
 test "comptime trait binders adapt cleanly to all fw_drv_* GpioPin, Clock, I2cBus, and RegBus shapes" {

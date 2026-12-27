@@ -181,6 +181,9 @@ const BoardMockMmio = struct {
     tx_bytes: [64]u8 = @splat(0),
     tx_len: usize = 0,
     rx_byte: u8 = 0x5A,
+    last_reg_ptr: u8 = 0,
+    tx_in_xfer: usize = 0,
+    rx_in_xfer: usize = 0,
 
     fn bus(self: *BoardMockMmio) hal_mmio.MmioBus {
         return .{
@@ -209,8 +212,20 @@ const BoardMockMmio = struct {
         for (0..3) |ch| {
             const base = hal_mmio.riic.base(@intCast(ch)) orelse continue;
             if (addr == base + hal_mmio.riic.off_iccr2) return 0x00;
-            if (addr == base + hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre;
-            if (addr == base + hal_mmio.riic.off_icdrr) return self.rx_byte;
+            if (addr == base + hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre | (1 << 6) | (1 << 5);
+            if (addr == base + hal_mmio.riic.off_icdrr) {
+                const idx = self.rx_in_xfer;
+                self.rx_in_xfer += 1;
+                if (idx == 0) return 0x00;
+                const pos = idx - 1;
+                if (self.last_reg_ptr == bsp.Tps25751ProxyI2cBus.reg_cmd1) {
+                    return if (pos == 0) 4 else 0x00;
+                }
+                if (self.last_reg_ptr == bsp.Tps25751ProxyI2cBus.reg_data1) {
+                    return if (pos == 0) 1 else 0x00;
+                }
+                return self.rx_byte;
+            }
         }
         return 0;
     }
@@ -219,7 +234,14 @@ const BoardMockMmio = struct {
         const self: *BoardMockMmio = @ptrCast(@alignCast(raw));
         for (0..3) |ch| {
             const base = hal_mmio.riic.base(@intCast(ch)) orelse continue;
+            if (addr == base + hal_mmio.riic.off_iccr2 and (val & hal_mmio.riic.iccr2_st) != 0) {
+                self.tx_in_xfer = 0;
+                self.rx_in_xfer = 0;
+                return;
+            }
             if (addr == base + hal_mmio.riic.off_icdrt) {
+                if (self.tx_in_xfer == 1) self.last_reg_ptr = val;
+                self.tx_in_xfer += 1;
                 if (self.tx_len < self.tx_bytes.len) {
                     self.tx_bytes[self.tx_len] = val;
                     self.tx_len += 1;
@@ -397,10 +419,13 @@ test "E2E 2: BQ25798 TPS25751S 4CC proxy routing and PCA9306 isolator veto" {
     try testing.expectError(error.IsolatorDisabled, sens_bus.checkAccessPolicy(board_i2c.addr.es9039q2m));
     try testing.expectError(error.IsolatorDisabled, pwr_bus.checkAccessPolicy(board_i2c.addr.tps651851));
 
-    // Enabling AUDIO_DIG_EN opens U404/U424 PCA9306 for ES9039Q2M while PERIPH_5V_EN remains vetoed.
+    // Enabling AUDIO_DIG_EN alone opens U404 but U424 still vetoes ES9039Q2M until AUDIO_AUX_EN is HIGH.
     const audio_en_pin = (pinmux.findBySignal("AUDIO_DIG_EN") orelse return error.TestUnexpectedResult).port;
+    const audio_aux_pin = (pinmux.findBySignal("AUDIO_AUX_EN") orelse return error.TestUnexpectedResult).port;
     const periph_5v_pin = (pinmux.findBySignal("PERIPH_5V_EN") orelse return error.TestUnexpectedResult).port;
     mmio.setPinHigh(audio_en_pin, true);
+    try testing.expectError(error.IsolatorDisabled, sens_bus.checkAccessPolicy(board_i2c.addr.es9039q2m));
+    mmio.setPinHigh(audio_aux_pin, true);
     try sens_bus.checkAccessPolicy(board_i2c.addr.es9039q2m);
     try testing.expectError(error.IsolatorDisabled, pwr_bus.checkAccessPolicy(board_i2c.addr.tps651851));
 

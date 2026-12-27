@@ -2,19 +2,9 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Unified zero-heap RA8P1 board initialization orchestrator for Cortex-M85
-//! (`initCpu0Board`) and Cortex-M33 (`initCpu1Board`), tying together:
-//! - `startup` (VTOR, MSPLIM, FPU CPACR, CRC-32 `NOINIT_CRASHLOG`)
-//! - `clock_tree_hw` (24 MHz XTAL, PLL1, 32.768 kHz RTC, muted `XU_CLK_SEL`)
-//! - `sdram_ospi_init` (64 MiB 16-bit SDRAM + 64 MiB OSPI0 CS1 NOR JEDEC/XIP)
-//! - `dma_channels` (static zero-conflict DMAC0/DTC0 contract verification)
-//! - `power_modes` (warm standby SDRAM self-refresh exit, `DPSBYCR.IOKEEP` clear)
-//! - `ipc_layout` + `hal_mmio.pmsav8_mpu` (shared-SRAM MPU & M85<->M33 mailbox)
-//! - `bringup` (10-step cold-boot sequencer with reverse rollback & `KILL#` release)
-//! - `board_selftest` (7-check non-destructive boot selftest)
-//! - `bsp_bindings` (freestanding hardware trait handles for `main.zig` & `cpu1_main.zig`)
-//!
-//! Preserves `VBTBKR` (`R_SYSTEM + 0xD00`) and `NOINIT_CRASHLOG` (`0x220F_FF00`)
-//! across Software/Deep Software Standby wakes and crash-loop safe-mode recovery.
+//! (`initCpu0Board`) and Cortex-M33 (`initCpu1Board`), tying together startup,
+//! clocks, SDRAM/OSPI0, DMA contracts, LPM wake, PMSAv8 MPU, 10-step bringup,
+//! boot selftest, and freestanding BSP handles. Preserves `VBTBKR` and `NOINIT_CRASHLOG`.
 
 const std = @import("std");
 const board_selftest = @import("board_selftest.zig");
@@ -28,7 +18,9 @@ const hal_mmio = @import("hal_mmio.zig");
 const i2c = @import("i2c.zig");
 const ipc_layout = @import("ipc_layout.zig");
 const linker_contract = @import("linker_contract.zig");
+const mcu = @import("mcu.zig");
 const memory_map = @import("memory_map.zig");
+const pinmux = @import("pinmux.zig");
 const power_modes = @import("power_modes.zig");
 const sdram_ospi_init = @import("sdram_ospi_init.zig");
 const startup = @import("startup.zig");
@@ -41,11 +33,14 @@ pub const sysc_regs = struct {
     pub const off_rstsr0: usize = 0xA40;
     pub const off_rstsr2: usize = 0xA44;
     pub const off_rstsr3: usize = 0xA48;
-    pub const off_dpsifr: [4]usize = .{ 0xA18, 0xA1C, 0xA20, 0xA24 };
+    /// RA8P1 HUM Ch 11.2.32-33: DPSIFR0..3 (0xA18..0xA24) + DPSIFR4/5 (0xB48/0xB4C).
+    pub const off_dpsifr: [6]usize = .{ 0xA18, 0xA1C, 0xA20, 0xA24, 0xB48, 0xB4C };
     pub const off_vbtber: usize = 0xC40;
+    pub const off_vbtictlr: usize = 0xC4C;
     pub const off_vbtbkr0: usize = 0xD00;
 
     pub const vbtber_vbae: u8 = 0x08;
+    pub const vbtictlr_vch_mask: u8 = 0x07;
     pub const rstsr0_porf: u8 = 0x01;
     pub const rstsr0_dpsrstf: u8 = 0x80;
     pub const rstsr2_cwsf: u8 = 0x01;
@@ -79,30 +74,30 @@ pub const BootMode = enum(u8) {
     crash_loop_safe_mode = 3,
 };
 
-/// Raw RA8P1 reset-status and deep-standby wake flags captured before clearing.
+/// Raw RA8P1 reset-status and deep-standby wake flags (`DPSIFR0..5`) captured before clearing.
 pub const ResetSnapshot = struct {
     rstsr0: u8 = 0,
     rstsr1: u32 = 0,
     rstsr2: u8 = 0,
     rstsr3: u8 = 0,
-    dpsifr: [4]u8 = @splat(0),
+    dpsifr: [6]u8 = @splat(0),
 
     pub fn packedWakeFlags(self: ResetSnapshot) u32 {
-        return @as(u32, self.dpsifr[0]) |
-            (@as(u32, self.dpsifr[1]) << 8) |
-            (@as(u32, self.dpsifr[2]) << 16) |
-            (@as(u32, self.dpsifr[3]) << 24);
+        return @as(u32, self.dpsifr[0]) | (@as(u32, self.dpsifr[1]) << 8) | (@as(u32, self.dpsifr[2]) << 16) | (@as(u32, self.dpsifr[3]) << 24);
     }
-
+    /// Pack `DPSIFR4` (IRQ16..23) and `DPSIFR5` (IRQ24..31, incl. Cover IRQ20 & Power Button IRQ29).
+    pub fn packedHighWakeFlags(self: ResetSnapshot) u16 {
+        return @as(u16, self.dpsifr[4]) | (@as(u16, self.dpsifr[5]) << 8);
+    }
+    pub fn packedAllWakeFlags(self: ResetSnapshot) u64 {
+        return @as(u64, self.packedWakeFlags()) | (@as(u64, self.packedHighWakeFlags()) << 32);
+    }
     pub fn isDeepStandbyWake(self: ResetSnapshot) bool {
         return (self.rstsr0 & sysc_regs.rstsr0_dpsrstf) != 0;
     }
-
     pub fn isWarmReset(self: ResetSnapshot) bool {
-        return (self.rstsr2 & sysc_regs.rstsr2_cwsf) != 0 and
-            (self.rstsr0 & sysc_regs.rstsr0_porf) == 0;
+        return (self.rstsr2 & sysc_regs.rstsr2_cwsf) != 0 and (self.rstsr0 & sysc_regs.rstsr0_porf) == 0;
     }
-
     pub fn hasFaultReset(self: ResetSnapshot) bool {
         return (self.rstsr1 & sysc_regs.rstsr1_fault_mask) != 0;
     }
@@ -122,27 +117,20 @@ pub const BootControlBlock = extern struct {
     crc32: u32 = 0,
 
     pub fn computeCrc(self: *const BootControlBlock) u32 {
-        const raw = std.mem.asBytes(self);
-        return std.hash.Crc32.hash(raw[0..@offsetOf(BootControlBlock, "crc32")]);
+        return std.hash.Crc32.hash(std.mem.asBytes(self)[0..@offsetOf(BootControlBlock, "crc32")]);
     }
-
     pub fn finalize(self: *BootControlBlock) void {
         self.magic = vbtbkr_magic;
         self.version = vbtbkr_version;
         self.crc32 = self.computeCrc();
     }
-
     pub fn isValid(self: *const BootControlBlock) bool {
-        return self.magic == vbtbkr_magic and
-            self.version == vbtbkr_version and
-            self.crc32 == self.computeCrc();
+        return self.magic == vbtbkr_magic and self.version == vbtbkr_version and self.crc32 == self.computeCrc();
     }
 };
 
 comptime {
-    if (@sizeOf(BootControlBlock) != 24) {
-        @compileError("BootControlBlock must be exactly 24 bytes (6 VBTBKR words)");
-    }
+    if (@sizeOf(BootControlBlock) != 24) @compileError("BootControlBlock must be 24 bytes (6 VBTBKR words)");
 }
 
 pub const SafeModeSkipMask = packed struct(u8) {
@@ -232,16 +220,13 @@ pub const Cpu0BoardHandles = struct {
     pub fn isReady(self: *const Cpu0BoardHandles) bool {
         return self.bringup_phase == .running;
     }
-
     pub fn isSafeMode(self: *const Cpu0BoardHandles) bool {
         return self.boot_mode == .crash_loop_safe_mode;
     }
-
     /// Borrow `&self.i2c_pwr` to construct the `TPS25751` (`0x20`) -> `BQ25798` (`0x6B`) proxy.
     pub fn pdChargerProxy(self: *Cpu0BoardHandles) bsp_bindings.Tps25751ProxyI2cBus {
         return bsp_bindings.Tps25751ProxyI2cBus.init(&self.i2c_pwr);
     }
-
     /// Mark the current boot healthy in `VBTBKR`, resetting the crash-loop counter.
     pub fn confirmHealthy(self: *Cpu0BoardHandles) void {
         self.boot_control.consecutive_crash_boots = 0;
@@ -301,7 +286,7 @@ pub fn writeBootControl(mmio: hal_mmio.MmioBus, rec: *const BootControlBlock) vo
     mmio.barrier();
 }
 
-/// Snapshot RA8P1 `RSTSR0..3` and `DPSIFR0..3` before clearing LPM wake flags.
+/// Snapshot RA8P1 `RSTSR0..3` and `DPSIFR0..5` before clearing LPM wake flags.
 pub fn readResetSnapshot(mmio: hal_mmio.MmioBus) ResetSnapshot {
     var snap: ResetSnapshot = .{
         .rstsr0 = mmio.read8(sysc_regs.base + sysc_regs.off_rstsr0),
@@ -318,9 +303,11 @@ pub fn readResetSnapshot(mmio: hal_mmio.MmioBus) ResetSnapshot {
 fn clearLpmWakeState(mmio: hal_mmio.MmioBus, deep_wake: bool) void {
     mmio.write16(sysc_regs.base + power_modes.off_prcr, power_modes.prcr_unlock_lpm);
     mmio.write8(sysc_regs.base + power_modes.off_sbycr, 0x00);
-    mmio.write8(sysc_regs.base + power_modes.off_dpsbycr, 0x00);
+    // Preserve DPSBYCR.DCSSMODE[3:2] while clearing IOKEEP (bit 6) and legacy DPSBY (bit 7).
+    const dpsbycr = mmio.read8(sysc_regs.base + power_modes.off_dpsbycr);
+    mmio.write8(sysc_regs.base + power_modes.off_dpsbycr, dpsbycr & ~@as(u8, 0xC0));
     if (deep_wake) {
-        for (power_modes.off_dpsifr) |off| {
+        for (sysc_regs.off_dpsifr) |off| {
             _ = mmio.read8(sysc_regs.base + off);
             mmio.write8(sysc_regs.base + off, 0x00);
         }
@@ -332,12 +319,150 @@ fn clearLpmWakeState(mmio: hal_mmio.MmioBus, deep_wake: bool) void {
     mmio.barrier();
 }
 
+pub const tp_power_settle_ms: u32 = 10;
+pub const tmp1075_default_tlow_c: i8 = 65;
+pub const tmp1075_default_thigh_c: i8 = 75;
+pub const max17261_expected_dev_name: u16 = 0x4033;
+
+/// Encode RA8P1 `PmnPFS` register value from a `pinmux.PinMuxEntry` (HUM Ch 20).
+/// Enforces Rev 1.1 workarounds: `P814`/`P514` stay `PMR=0` (`GPIO_OUT`),
+/// `P108`/`P908`/`P408` stay `ISEL=0`, and `POWER_KILL_N` (`P207`) sets `NCODR=1`.
+pub fn encodePinmuxPfs(entry: pinmux.PinMuxEntry) u32 {
+    if (std.mem.startsWith(u8, entry.function, "AN0")) return 1 << 15; // ASEL=1, PMR=0, PDR=0
+    const dscr: u32 = switch (entry.drive) {
+        .medium, .open_drain => 1 << 10,
+        .high => 3 << 10,
+        else => 0,
+    };
+    const is_no_isel = (entry.port.bank == 0x1 and entry.port.pin == 8) or // P108 IRQ24 collision
+        (entry.port.bank == 0x9 and entry.port.pin == 8) or // P908 IRQ11 collision
+        (entry.port.bank == 0x4 and entry.port.pin == 8); // P408 USBHS_VBUS IRQ7 collision
+    const isel: u32 = if (entry.irq != null and !is_no_isel) (1 << 14) else 0;
+    const is_forced_gpio = (entry.port.bank == 0x8 and entry.port.pin == 14) or // P814 USBFS hijack
+        (entry.port.bank == 0x5 and entry.port.pin == 14); // P514 GPT13 contention
+    if (entry.direction == .output_od) return (1 << 6) | (1 << 2) | (1 << 0) | dscr; // NCODR=1,PDR=1,PODR=1
+    if (is_forced_gpio or std.mem.eql(u8, entry.function, "GPIO_OUT")) return (1 << 2) | dscr;
+    if (std.mem.eql(u8, entry.function, "GPIO_IN") or std.mem.startsWith(u8, entry.function, "IRQ")) {
+        return isel | dscr;
+    }
+    const psel: u32 = switch (entry.subsystem) {
+        .sdram => 0x0B,
+        .nor => 0x1C,
+        .microsd => 0x15,
+        .i2c_pwr, .i2c_sens, .camera => 0x07,
+        .frontlight => 0x03,
+        .usb, .usb_c_pd_wetport => 0x14,
+        .epd => if (std.mem.startsWith(u8, entry.function, "GTIOC")) @as(u32, 0x03) else 0x19,
+        .radio_esp32 => if (std.mem.startsWith(u8, entry.function, "SD0")) @as(u32, 0x15) else 0x04,
+        .audio => if (std.mem.startsWith(u8, entry.function, "SSI")) @as(u32, 0x12) else 0x05,
+        else => 0x00,
+    };
+    const ncodr: u32 = if (psel == 0x07) (1 << 6) else 0;
+    return (psel << 24) | (1 << 16) | isel | dscr | ncodr;
+}
+
+/// Apply full Rev 1.1 `PmnPFS` pinmux table at cold boot (local MMIO helpers to avoid
+/// colliding with sibling `hal_mmio.zig` edits): clears `VBTICTLR.VCH0..2INEN=0` for
+/// `SD_DAT0..2` (`P402..404`), unlocks BOTH `PWPR` (`0x4040_0D0C`) and `PWPRS` (`0x4040_0D14`),
+/// sets `POWER_KILL_N` (`P207`) `NCODR=1`, and enforces `P814`/`P514` `PMR=0` & `P108`/`P908`/`P408` `ISEL=0`.
+pub fn applyPinmuxTable(mmio: hal_mmio.MmioBus) void {
+    // 1. Clear VBTICTLR.VCH0..2INEN so RTCIC0..2 tamper never overrides SD_DAT0..2 after warm reset.
+    mmio.write16(sysc_regs.base + power_modes.off_prcr, power_modes.prcr_unlock_lpm);
+    const vbt = mmio.read8(sysc_regs.base + sysc_regs.off_vbtictlr);
+    mmio.write8(sysc_regs.base + sysc_regs.off_vbtictlr, vbt & ~sysc_regs.vbtictlr_vch_mask);
+    mmio.write16(sysc_regs.base + power_modes.off_prcr, power_modes.prcr_lock_all);
+
+    // 2. Unlock both PWPR (Non-Secure) and PWPRS (Secure) PFS write-protect registers.
+    mmio.write8(hal_mmio.port_io.pwpr_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwpr_addr, hal_mmio.port_io.pwpr_pfswe);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, hal_mmio.port_io.pwpr_pfswe);
+
+    for (pinmux.entries) |entry| {
+        if (entry.direction == .nc_spare or entry.direction == .spare or entry.subsystem == .clocks_debug) {
+            continue;
+        }
+        const addr = hal_mmio.port_io.pfsAddr(entry.port);
+        var val = encodePinmuxPfs(entry);
+        if ((val & (1 << 16)) == 0 and (val & (1 << 2)) != 0 and entry.direction != .output_od) {
+            val |= mmio.read32(addr) & 1; // preserve existing PODR on GPIO_OUT
+        }
+        mmio.write32(addr, val);
+    }
+
+    // 3. Re-lock PWPR and PWPRS.
+    mmio.write8(hal_mmio.port_io.pwpr_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwpr_addr, hal_mmio.port_io.pwpr_b0wi);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, hal_mmio.port_io.pwpr_b0wi);
+    mmio.barrier();
+}
+
+/// Release required RA8P1 `MSTPCRA..E` module-stop bits at boot while keeping
+/// `USBFS` (`MSTPCRB[11]=1`) stopped for the `P814`/`P815` EPD workaround.
+pub fn ungateBoardPeripherals(mmio: hal_mmio.MmioBus) void {
+    const clear_masks = [5]u32{
+        (@as(u32, 1) << 22) | (@as(u32, 1) << 23) | power_modes.mstpcra_sram_running_mask, // DMAC0/1 + SRAM0..3
+        (@as(u32, 1) << 7) | (@as(u32, 1) << 8) | (@as(u32, 1) << 9) | (@as(u32, 1) << 12) | (@as(u32, 1) << 16) | (@as(u32, 1) << 26) | (@as(u32, 1) << 31), // RIIC0..2, USBHS, OSPI0, SCI0/5
+        (@as(u32, 1) << 7) | (@as(u32, 1) << 11) | (@as(u32, 1) << 12) | (@as(u32, 1) << 17), // SSIE1, SDHI0/1, MIPI_CSI
+        (@as(u32, 1) << 5) | (@as(u32, 1) << 21), // AGT0, ADC_B
+        (@as(u32, 1) << 18) | (@as(u32, 1) << 19) | (@as(u32, 1) << 21) | (@as(u32, 1) << 27) | (@as(u32, 1) << 29), // GPT13, GPT12, GPT10, GPT8, GPT2
+    };
+    for (clear_masks, 0..) |mask, i| {
+        const reg_addr = power_modes.mstp_base + i * 4;
+        var next = mmio.read32(reg_addr) & ~mask;
+        if (i == 1) next |= (@as(u32, 1) << 11); // keep USBFS stopped (P814/P815 EPD guard)
+        mmio.write32(reg_addr, next);
+        _ = mmio.read32(reg_addr);
+    }
+    mmio.barrier();
+}
+
+/// Power up `TT21100` enforcing `>= 10 ms` rail settle between `TP_PWR_EN` and `TP_XRES_N`.
+pub fn powerUpTouchController(mmio: hal_mmio.MmioBus, clk: *bsp_bindings.HardwareClock) void {
+    driveGpio(mmio, gpio.touch.xres_n, false);
+    driveGpio(mmio, gpio.touch.pwr_en, true);
+    mmio.barrier();
+    clk.delayMs(tp_power_settle_ms);
+    driveGpio(mmio, gpio.touch.xres_n, true);
+    mmio.barrier();
+}
+
+/// Program `TMP1075 @ 0x49` hardware comparator thresholds (`THIGH <= 75 C`, `TLOW = 65 C`).
+pub fn configureTmp1075Thresholds(pwr_bus: *bsp_bindings.HardwareRiicBus, tlow_c: i8, thigh_c: i8) bsp_bindings.TransferError!void {
+    const hi_c: i8 = @min(thigh_c, tmp1075_default_thigh_c);
+    const lo_c: i8 = @min(tlow_c, hi_c -| 1);
+    const lo_raw: u16 = @bitCast(@as(i16, lo_c) << 8);
+    const hi_raw: u16 = @bitCast(@as(i16, hi_c) << 8);
+    try pwr_bus.write(i2c.addr.tmp1075, &.{ 0x02, @truncate(lo_raw >> 8), @truncate(lo_raw & 0xFF) });
+    try pwr_bus.write(i2c.addr.tmp1075, &.{ 0x03, @truncate(hi_raw >> 8), @truncate(hi_raw & 0xFF) });
+}
+
+/// Verify `MAX17261` `DevName == 0x4033` and run ModelGauge m5 EZ init if `Status.POR` (bit 1) is set.
+pub fn initMax17261EzPor(pwr_bus: *bsp_bindings.HardwareRiicBus) bsp_bindings.TransferError!bool {
+    var dev_id_buf: [2]u8 = @splat(0);
+    try pwr_bus.writeRead(i2c.addr.max17261, &.{0x21}, &dev_id_buf);
+    if (std.mem.readInt(u16, &dev_id_buf, .little) != max17261_expected_dev_name) return error.Nack;
+
+    var st_buf: [2]u8 = @splat(0);
+    try pwr_bus.writeRead(i2c.addr.max17261, &.{0x00}, &st_buf);
+    const status = std.mem.readInt(u16, &st_buf, .little);
+    if ((status & 0x0002) == 0) return false;
+
+    // 3500 mAh @ 10 mOhm (7000 * 0.5 mAh), IChgTerm=100 mA (640), VEmpty=3.0V/3.6V (0x965A), ModelCfg EZ (0x8000).
+    try pwr_bus.write(i2c.addr.max17261, &.{ 0x18, 0x58, 0x1B });
+    try pwr_bus.write(i2c.addr.max17261, &.{ 0x1E, 0x80, 0x02 });
+    try pwr_bus.write(i2c.addr.max17261, &.{ 0x3A, 0x5A, 0x96 });
+    try pwr_bus.write(i2c.addr.max17261, &.{ 0xDB, 0x00, 0x80 });
+    const cleared = status & ~@as(u16, 0x0002);
+    try pwr_bus.write(i2c.addr.max17261, &.{ 0x00, @truncate(cleared & 0xFF), @truncate(cleared >> 8) });
+    return true;
+}
+
 fn defaultClockNowMs(_: *anyopaque) u64 {
     return 0;
 }
-
 fn defaultClockDelayMs(_: *anyopaque, _: u32) void {}
-
 var dummy_clock_ctx: u8 = 0;
 
 fn driveGpio(mmio: hal_mmio.MmioBus, sig: gpio.Signal, high: bool) void {
@@ -423,27 +548,16 @@ const HardwareBringupCtx = struct {
 
     fn initOspiNor(ptr: *anyopaque) bringup.StepOutcome {
         const self: *HardwareBringupCtx = @ptrCast(@alignCast(ptr));
-        sdram_ospi_init.initOspi0Cs1NorXip(
-            self.mmio,
-            self.cfg.ospi_read_cmd,
-            self.cfg.ospi_addr_bytes,
-            self.cfg.ospi_enable_dtr,
-        ) catch |err| {
+        sdram_ospi_init.initOspi0Cs1NorXip(self.mmio, self.cfg.ospi_read_cmd, self.cfg.ospi_addr_bytes, self.cfg.ospi_enable_dtr) catch |err| {
             if (err == error.UnexpectedJedecId and !self.cfg.ospi_require_jedec) {
-                var liocfg1 = self.mmio.read32(hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_liocfg1);
-                if (self.cfg.ospi_enable_dtr) {
-                    liocfg1 |= sdram_ospi_init.nor_xip.liocfg_ddren;
-                } else {
-                    liocfg1 &= ~sdram_ospi_init.nor_xip.liocfg_ddren;
-                }
-                self.mmio.write32(hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_liocfg1, liocfg1);
-                self.mmio.write32(
-                    hal_mmio.ospi0.base_addr + sdram_ospi_init.nor_xip.off_cmcfg_read_cmd,
-                    @as(u32, self.cfg.ospi_read_cmd) << 16,
-                );
-                self.mmio.write32(hal_mmio.ospi0.base_addr + sdram_ospi_init.nor_xip.off_cmcfg_addr, self.cfg.ospi_addr_bytes);
-                self.mmio.write32(hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_bmctl0, sdram_ospi_init.nor_xip.bmctl0_read_only);
-                self.mmio.write32(hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cmctlch1, sdram_ospi_init.nor_xip.cmctl_xipen);
+                const ob = hal_mmio.ospi0.base_addr;
+                var liocfg1 = self.mmio.read32(ob + hal_mmio.ospi0.off_liocfg1);
+                liocfg1 = if (self.cfg.ospi_enable_dtr) (liocfg1 | sdram_ospi_init.nor_xip.liocfg_ddren) else (liocfg1 & ~sdram_ospi_init.nor_xip.liocfg_ddren);
+                self.mmio.write32(ob + hal_mmio.ospi0.off_liocfg1, liocfg1);
+                self.mmio.write32(ob + sdram_ospi_init.nor_xip.off_cmcfg_read_cmd, @as(u32, self.cfg.ospi_read_cmd) << 16);
+                self.mmio.write32(ob + sdram_ospi_init.nor_xip.off_cmcfg_addr, self.cfg.ospi_addr_bytes);
+                self.mmio.write32(ob + hal_mmio.ospi0.off_bmctl0, sdram_ospi_init.nor_xip.bmctl0_read_only);
+                self.mmio.write32(ob + hal_mmio.ospi0.off_cmctlch1, sdram_ospi_init.nor_xip.cmctl_xipen);
                 self.mmio.barrier();
                 return .ok;
             }
@@ -460,16 +574,12 @@ const HardwareBringupCtx = struct {
 
     fn probeI2cAndIsolators(ptr: *anyopaque) bringup.StepOutcome {
         const self: *HardwareBringupCtx = @ptrCast(@alignCast(ptr));
-        // Cancel RA8P1 module-stop for RIIC0/1/2 (MSTPCRB bits 9/8/7) before touching RIIC regs.
-        const mstpcrb_addr: usize = 0x4020_3004;
-        const riic_mstp_mask: u32 = (@as(u32, 1) << 9) | (@as(u32, 1) << 8) | (@as(u32, 1) << 7);
-        self.mmio.write32(mstpcrb_addr, self.mmio.read32(mstpcrb_addr) & ~riic_mstp_mask);
+        const mstpcrb_addr: usize = power_modes.mstp_base + 4;
+        self.mmio.write32(mstpcrb_addr, self.mmio.read32(mstpcrb_addr) & ~@as(u32, (1 << 9) | (1 << 8) | (1 << 7)));
         _ = self.mmio.read32(mstpcrb_addr);
         self.mmio.barrier();
         for ([_]u8{ 0, 1, 2 }) |ch| {
-            if (!hal_mmio.riic.configureController(self.mmio, ch, 1, 0x10, 0x0F, false)) {
-                return .{ .fault = .i2c_bus_stuck };
-            }
+            if (!hal_mmio.riic.configureController(self.mmio, ch, 1, 0x10, 0x0F, ch == 1)) return .{ .fault = .i2c_bus_stuck };
         }
         return if (self.cfg.probes.probeI2cAndIsolators) |f| f(self.cfg.probes.ptr, self.mmio) else .ok;
     }
@@ -490,33 +600,28 @@ const HardwareBringupCtx = struct {
     fn initEpdHv(ptr: *anyopaque) bringup.StepOutcome {
         const self: *HardwareBringupCtx = @ptrCast(@alignCast(ptr));
         if (self.boot_mode == .crash_loop_safe_mode) {
-            driveGpio(self.mmio, gpio.epd.pwrup, false);
-            driveGpio(self.mmio, gpio.epd.wakeup, false);
+            disableEpdHv(ptr);
             self.skipped.epd_hv = true;
             return .ok;
         }
-        if (self.cfg.probes.initEpdHv) |f| {
-            return f(self.cfg.probes.ptr, self.mmio);
-        }
-        // Sequence TPS651851 HV rails in strict datasheet order:
-        // WAKEUP -> PWRUP -> wait bounded EPD_PWRGOOD -> VCOM_CTRL.
+        if (self.cfg.probes.initEpdHv) |f| return f(self.cfg.probes.ptr, self.mmio);
+        // Rev 1.1 order: PERIPH_5V_EN (+5V0_PERIPH/+3V3_EPD_LOGIC) -> EPD_WAKEUP -> EPD_PWRUP -> EPD_PWRGOOD -> VCOM_CTRL.
+        driveGpio(self.mmio, gpio.power.periph_5v_en, true);
+        self.mmio.barrier();
         driveGpio(self.mmio, gpio.epd.wakeup, true);
         driveGpio(self.mmio, gpio.epd.pwrup, true);
         self.mmio.barrier();
         const pwrgood = bsp_bindings.HardwareGpioPin.init(self.mmio, gpio.epd.pwrgood);
-        const limit = @max(self.cfg.epd_pwrgood_poll_limit, 1);
         var wait_i: u32 = 0;
         var settled = false;
-        while (wait_i < limit) : (wait_i += 1) {
+        while (wait_i < @max(self.cfg.epd_pwrgood_poll_limit, 1)) : (wait_i += 1) {
             if (pwrgood.readHigh()) {
                 settled = true;
                 break;
             }
         }
         if (!settled) {
-            driveGpio(self.mmio, gpio.epd.pwrup, false);
-            driveGpio(self.mmio, gpio.epd.wakeup, false);
-            self.mmio.barrier();
+            disableEpdHv(ptr);
             return .{ .fault = .epd_hv_fault };
         }
         driveGpio(self.mmio, gpio.epd.vcom_ctrl, true);
@@ -562,7 +667,8 @@ const HardwareBringupCtx = struct {
     }
     fn disableEpdHv(ptr: *anyopaque) void {
         const s: *HardwareBringupCtx = @ptrCast(@alignCast(ptr));
-        for ([_]gpio.Signal{ gpio.epd.pwrup, gpio.epd.wakeup }) |sig| driveGpio(s.mmio, sig, false);
+        for ([_]gpio.Signal{ gpio.epd.vcom_ctrl, gpio.epd.pwrup, gpio.epd.wakeup }) |sig| driveGpio(s.mmio, sig, false);
+        s.mmio.barrier();
     }
     fn disablePeriph5v(ptr: *anyopaque) void {
         const s: *HardwareBringupCtx = @ptrCast(@alignCast(ptr));
@@ -570,7 +676,11 @@ const HardwareBringupCtx = struct {
     }
     fn isolateGatedRails(ptr: *anyopaque) void {
         const s: *HardwareBringupCtx = @ptrCast(@alignCast(ptr));
-        const rails = [_]gpio.Signal{ gpio.camera.pwr_en, gpio.touch.pwr_en, gpio.audio.mute_relay_n, gpio.audio.desk_en, gpio.audio.aux_en, gpio.audio.dig_en };
+        const rails = [_]gpio.Signal{
+            gpio.camera.pwr_en,      gpio.touch.pwr_en,     gpio.microsd.pwr_en, gpio.radio.wifi_pwr_en,
+            gpio.audio.bt_pwr_en,    gpio.audio.xu_core_en, gpio.usb.otg_a_en,   gpio.usb.otg_b_en,
+            gpio.audio.mute_relay_n, gpio.audio.desk_en,    gpio.audio.aux_en,   gpio.audio.dig_en,
+        };
         for (rails) |sig| driveGpio(s.mmio, sig, false);
     }
     fn releasePowerKill(ptr: *anyopaque) void {
@@ -641,12 +751,7 @@ const HardwareBootProbes = struct {
 
     fn checkFuelGaugePor(_: ?*anyopaque, mmio: hal_mmio.MmioBus, min_vbat_mv: u16) bringup.StepOutcome {
         var pwr_bus = bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr) orelse return .{ .fault = .fuel_gauge_comm_failed };
-        var dev_id_buf: [2]u8 = @splat(0);
-        pwr_bus.writeRead(i2c.addr.max17261, &.{0x21}, &dev_id_buf) catch {
-            return .{ .fault = .fuel_gauge_comm_failed };
-        };
-        const dev_id = std.mem.readInt(u16, &dev_id_buf, .little);
-        if (dev_id == 0 or dev_id == 0xFFFF) return .{ .fault = .fuel_gauge_comm_failed };
+        _ = initMax17261EzPor(&pwr_bus) catch return .{ .fault = .fuel_gauge_comm_failed };
 
         var vcell_buf: [2]u8 = @splat(0);
         pwr_bus.writeRead(i2c.addr.max17261, &.{0x09}, &vcell_buf) catch {
@@ -668,6 +773,10 @@ const HardwareBootProbes = struct {
         };
         const die_id = std.mem.readInt(u16, &id_buf, .big);
         if ((die_id & 0xFF00) != 0x7500) return .{ .fault = .thermal_sensor_failed };
+
+        configureTmp1075Thresholds(&pwr_bus, tmp1075_default_tlow_c, tmp1075_default_thigh_c) catch {
+            return .{ .fault = .thermal_sensor_failed };
+        };
 
         var temp_buf: [2]u8 = @splat(0);
         pwr_bus.writeRead(i2c.addr.tmp1075, &.{0x00}, &temp_buf) catch {
@@ -716,8 +825,11 @@ pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError
         return error.MpuLoadFailed;
     }
 
-    // 3. Clear SBYCR/DPSBYCR (releasing IOKEEP on Deep Standby wake) & latch CWSF.
+    // 3. Clear SBYCR/DPSBYCR (releasing IOKEEP on Deep Standby wake), latch CWSF,
+    //    apply full Rev 1.1 PmnPFS pinmux table, and ungate required MSTPCR peripherals.
     clearLpmWakeState(mmio, classified.mode == .warm_wake_deep_standby);
+    applyPinmuxTable(mmio);
+    ungateBoardPeripherals(mmio);
 
     // 4. Execute the deterministic 10-step bringup sequencer with automatic rollback.
     var ctx: HardwareBringupCtx = .{
@@ -919,12 +1031,12 @@ test "warm wake from Software Standby and Deep Software Standby preserves VBTBKR
     try std.testing.expectEqual(@as(u8, 0), hw.sdself);
     try std.testing.expectEqual(@as(?board_selftest.SelftestReport, null), cpu0_sw.selftest);
 
-    // Deep Software Standby wake preserves VBTBKR, captures DPSIFR wake flags, clears IOKEEP.
+    // Deep Software Standby wake preserves VBTBKR, captures DPSIFR0..5 wake flags, clears IOKEEP while keeping DCSSMODE.
     var deep_hw: FakeBoardHw = .{
         .rstsr0 = sysc_regs.rstsr0_dpsrstf,
         .rstsr2 = sysc_regs.rstsr2_cwsf,
-        .dpsbycr = power_modes.dpsbycr_dpsby | power_modes.dpsbycr_iokeep,
-        .dpsifr = .{ 0x00, 0x01, 0x04, 0x00 },
+        .dpsbycr = power_modes.dpsbycr_dpsby | power_modes.dpsbycr_iokeep | 0x0C,
+        .dpsifr = .{ 0x00, 0x01, 0x04, 0x00, 0x10, 0x20 },
     };
     writeBootControl(deep_hw.bus(), &prev_ctrl);
 
@@ -933,7 +1045,9 @@ test "warm wake from Software Standby and Deep Software Standby preserves VBTBKR
     try std.testing.expect(cpu0_deep.isReady());
     try std.testing.expectEqual(@as(u32, 42), cpu0_deep.boot_control.total_boots);
     try std.testing.expectEqual(@as(u32, 0x0004_0100), cpu0_deep.reset_info.packedWakeFlags());
-    try std.testing.expectEqual(@as(u8, 0), deep_hw.dpsbycr);
+    try std.testing.expectEqual(@as(u16, 0x2010), cpu0_deep.reset_info.packedHighWakeFlags());
+    try std.testing.expectEqual(@as(u64, 0x0000_2010_0004_0100), cpu0_deep.reset_info.packedAllWakeFlags());
+    try std.testing.expectEqual(@as(u8, 0x0C), deep_hw.dpsbycr);
     try std.testing.expectEqual(@as(u8, 0), deep_hw.rstsr0 & sysc_regs.rstsr0_dpsrstf);
     try std.testing.expect(deep_hw.sdram_init_writes > 0);
 }
@@ -1052,11 +1166,18 @@ const FakeBoardHw = struct {
     rstsr1: u32 = 0,
     rstsr2: u8 = 0,
     rstsr3: u8 = 0,
-    dpsifr: [4]u8 = @splat(0),
+    dpsifr: [6]u8 = @splat(0),
     sbycr: u8 = 0,
     dpsbycr: u8 = 0,
     vbtber: u8 = 0,
+    vbtictlr: u8 = 0x07,
     vbtbkr: [32]u32 = @splat(0),
+    pwpr: u8 = hal_mmio.port_io.pwpr_b0wi,
+    pwprs: u8 = hal_mmio.port_io.pwpr_b0wi,
+    pwpr_unlocked_seen: bool = false,
+    pwprs_unlocked_seen: bool = false,
+    pfs_regs: [16 * 16]u32 = @splat(0),
+    mstp: [5]u32 = @splat(0xFFFF_FFFF),
     oscsf: u8 = 0,
     sosccr: u8 = 1,
     somcr: u8 = 0,
@@ -1075,6 +1196,7 @@ const FakeBoardHw = struct {
     cpu1_actcsr: u16 = 0,
     riic_iccr1: [3]u8 = @splat(0),
     riic_iccr2: [3]u8 = @splat(0),
+    riic_icfer: [3]u8 = @splat(0),
     port_state: [16]u16 = @splat(0),
     mailbox_words: [64]u32 = @splat(0),
     crashlog_words: [64]u32 = @splat(0),
@@ -1106,9 +1228,14 @@ const FakeBoardHw = struct {
             sb + sysc_regs.off_dpsifr[1] => s.dpsifr[1],
             sb + sysc_regs.off_dpsifr[2] => s.dpsifr[2],
             sb + sysc_regs.off_dpsifr[3] => s.dpsifr[3],
+            sb + sysc_regs.off_dpsifr[4] => s.dpsifr[4],
+            sb + sysc_regs.off_dpsifr[5] => s.dpsifr[5],
             sb + power_modes.off_sbycr => s.sbycr,
             sb + power_modes.off_dpsbycr => s.dpsbycr,
             sb + sysc_regs.off_vbtber => s.vbtber,
+            sb + sysc_regs.off_vbtictlr => s.vbtictlr,
+            hal_mmio.port_io.pwpr_addr => s.pwpr,
+            hal_mmio.port_io.pwprs_addr => s.pwprs,
             sb + clock_tree_hw.off_oscsf => s.oscsf,
             sb + clock_tree_hw.off_sosccr => s.sosccr,
             sb + clock_tree_hw.off_somcr => s.somcr,
@@ -1137,9 +1264,20 @@ const FakeBoardHw = struct {
             sb + sysc_regs.off_dpsifr[1] => s.dpsifr[1] = val,
             sb + sysc_regs.off_dpsifr[2] => s.dpsifr[2] = val,
             sb + sysc_regs.off_dpsifr[3] => s.dpsifr[3] = val,
+            sb + sysc_regs.off_dpsifr[4] => s.dpsifr[4] = val,
+            sb + sysc_regs.off_dpsifr[5] => s.dpsifr[5] = val,
             sb + power_modes.off_sbycr => s.sbycr = val,
             sb + power_modes.off_dpsbycr => s.dpsbycr = val,
             sb + sysc_regs.off_vbtber => s.vbtber = val,
+            sb + sysc_regs.off_vbtictlr => s.vbtictlr = val,
+            hal_mmio.port_io.pwpr_addr => {
+                s.pwpr = val;
+                if ((val & hal_mmio.port_io.pwpr_pfswe) != 0) s.pwpr_unlocked_seen = true;
+            },
+            hal_mmio.port_io.pwprs_addr => {
+                s.pwprs = val;
+                if ((val & hal_mmio.port_io.pwpr_pfswe) != 0) s.pwprs_unlocked_seen = true;
+            },
             sb + clock_tree_hw.off_mosccr => {
                 if (val == 0) s.oscsf |= clock_tree_hw.oscsf_moscsf else s.oscsf &= ~clock_tree_hw.oscsf_moscsf;
             },
@@ -1163,6 +1301,7 @@ const FakeBoardHw = struct {
                 const rb = hal_mmio.riic.base(@intCast(ch)) orelse continue;
                 if (addr == rb + hal_mmio.riic.off_iccr1) s.riic_iccr1[ch] = val;
                 if (addr == rb + hal_mmio.riic.off_iccr2) s.riic_iccr2[ch] = val;
+                if (addr == rb + hal_mmio.riic.off_icfer) s.riic_icfer[ch] = val;
             },
         }
     }
@@ -1178,6 +1317,12 @@ const FakeBoardHw = struct {
     fn r32(ptr: *anyopaque, addr: usize) u32 {
         const s: *FakeBoardHw = @ptrCast(@alignCast(ptr));
         if (s.wordSlice(addr)) |slot| return slot.*;
+        if (addr >= hal_mmio.port_io.pfs_base and addr < hal_mmio.port_io.pfs_base + 16 * 16 * 4) {
+            return s.pfs_regs[(addr - hal_mmio.port_io.pfs_base) / 4];
+        }
+        if (addr >= power_modes.mstp_base and addr < power_modes.mstp_base + 5 * 4) {
+            return s.mstp[(addr - power_modes.mstp_base) / 4];
+        }
         if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * hal_mmio.port_io.port_stride) {
             const rel = addr - hal_mmio.port_io.port0_base;
             if ((rel % hal_mmio.port_io.port_stride) == hal_mmio.port_io.off_pcntr2) return @as(u32, s.port_state[rel / hal_mmio.port_io.port_stride]);
@@ -1197,12 +1342,22 @@ const FakeBoardHw = struct {
             slot.* = val;
             return;
         }
+        if (addr >= hal_mmio.port_io.pfs_base and addr < hal_mmio.port_io.pfs_base + 16 * 16 * 4) {
+            if ((s.pwpr & hal_mmio.port_io.pwpr_pfswe) != 0 and (s.pwprs & hal_mmio.port_io.pwpr_pfswe) != 0) {
+                s.pfs_regs[(addr - hal_mmio.port_io.pfs_base) / 4] = val;
+            }
+            return;
+        }
+        if (addr >= power_modes.mstp_base and addr < power_modes.mstp_base + 5 * 4) {
+            s.mstp[(addr - power_modes.mstp_base) / 4] = val;
+            return;
+        }
         if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * hal_mmio.port_io.port_stride) {
             const rel = addr - hal_mmio.port_io.port0_base;
             if ((rel % hal_mmio.port_io.port_stride) == hal_mmio.port_io.off_pcntr3) {
                 const bank = rel / hal_mmio.port_io.port_stride;
                 s.port_state[bank] = (s.port_state[bank] | @as(u16, @truncate(val))) & ~@as(u16, @truncate(val >> 16));
-                const pg_ok = !s.epd_pwrgood_fault and s.pinHigh(gpio.epd.wakeup) and s.pinHigh(gpio.epd.pwrup);
+                const pg_ok = !s.epd_pwrgood_fault and s.pinHigh(gpio.power.periph_5v_en) and s.pinHigh(gpio.epd.wakeup) and s.pinHigh(gpio.epd.pwrup);
                 const pg_bit: u16 = @as(u16, 1) << gpio.epd.pwrgood.port.pin;
                 if (pg_ok) {
                     s.port_state[gpio.epd.pwrgood.port.bank] |= pg_bit;
@@ -1281,7 +1436,7 @@ test "VBTBKR words 0..5 stay strictly disjoint from RTC backup slots 8..23 and d
         }
         fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (power_modes.off_dpsifr, 0..) |off, i| {
+            for (sysc_regs.off_dpsifr, 0..) |off, i| {
                 if (addr == sysc_regs.base + off and val == 0) self.cleared_mask |= (@as(u8, 1) << @intCast(i));
             }
         }
@@ -1319,9 +1474,14 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
         pd_nack: bool = false,
         vcell_raw: u16 = 49920,
         temp_raw: u16 = 0x2200,
+        gauge_status: u16 = 0x0002,
+        gauge_ez_writes: usize = 0,
+        tmp_tlow_raw: u16 = 0,
+        tmp_thigh_raw: u16 = 0,
         active_addr: u7 = 0,
         reg_ptr: u8 = 0,
         tx_index: usize = 0,
+        tx_buf: [4]u8 = @splat(0),
         rx_stage: [8]u8 = @splat(0),
         rx_pos: usize = 0,
         rx_primed: bool = false,
@@ -1335,7 +1495,7 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
             const off = addr & 0xFF;
             if (off == hal_mmio.riic.off_iccr2) return 0;
             if (off == hal_mmio.riic.off_icsr2) {
-                return if (s.nack_flag) hal_mmio.riic.icsr2_nackf else hal_mmio.riic.icsr2_tdre;
+                return if (s.nack_flag) hal_mmio.riic.icsr2_nackf else (hal_mmio.riic.icsr2_tdre | (1 << 6) | (1 << 5));
             }
             if (off == hal_mmio.riic.off_icdrr) {
                 if (!s.rx_primed) {
@@ -1352,7 +1512,7 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
             const s: *@This() = @ptrCast(@alignCast(ptr));
             const off = addr & 0xFF;
             if (off == hal_mmio.riic.off_iccr2) {
-                if ((val & hal_mmio.riic.iccr2_st) != 0) {
+                if ((val & (hal_mmio.riic.iccr2_st | hal_mmio.riic.iccr2_rs)) != 0) {
                     s.tx_index = 0;
                     s.rx_pos = 0;
                     s.rx_primed = false;
@@ -1369,8 +1529,18 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
                     } else if (is_read) {
                         s.stageRead();
                     }
-                } else if (s.tx_index == 1) {
-                    s.reg_ptr = val;
+                } else {
+                    if (s.tx_index - 1 < s.tx_buf.len) s.tx_buf[s.tx_index - 1] = val;
+                    if (s.tx_index == 1) s.reg_ptr = val;
+                    if (s.tx_index == 3) {
+                        const word_be = (@as(u16, s.tx_buf[1]) << 8) | s.tx_buf[2];
+                        const word_le = @as(u16, s.tx_buf[1]) | (@as(u16, s.tx_buf[2]) << 8);
+                        if (s.active_addr == i2c.addr.tmp1075 and s.reg_ptr == 0x02) s.tmp_tlow_raw = word_be;
+                        if (s.active_addr == i2c.addr.tmp1075 and s.reg_ptr == 0x03) s.tmp_thigh_raw = word_be;
+                        if (s.active_addr == i2c.addr.max17261) {
+                            if (s.reg_ptr == 0x00) s.gauge_status = word_le else s.gauge_ez_writes += 1;
+                        }
+                    }
                 }
                 s.tx_index += 1;
             }
@@ -1386,6 +1556,9 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
             } else if (s.active_addr == i2c.addr.max17261 and s.reg_ptr == 0x21) {
                 s.rx_stage[0] = 0x33;
                 s.rx_stage[1] = 0x40;
+            } else if (s.active_addr == i2c.addr.max17261 and s.reg_ptr == 0x00) {
+                s.rx_stage[0] = @truncate(s.gauge_status & 0xFF);
+                s.rx_stage[1] = @truncate(s.gauge_status >> 8);
             } else if (s.active_addr == i2c.addr.max17261 and s.reg_ptr == 0x09) {
                 s.rx_stage[0] = @truncate(s.vcell_raw & 0xFF);
                 s.rx_stage[1] = @truncate(s.vcell_raw >> 8);
@@ -1417,7 +1590,14 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
     var ok_hw: MockI2cPwr = .{};
     try std.testing.expectEqual(bringup.StepOutcome.ok, probes.probePdChargerProxy.?(probes.ptr, ok_hw.bus()));
     try std.testing.expectEqual(bringup.StepOutcome.ok, probes.checkFuelGaugePor.?(probes.ptr, ok_hw.bus(), 6000));
+    try std.testing.expectEqual(@as(usize, 4), ok_hw.gauge_ez_writes);
+    try std.testing.expectEqual(@as(u16, 0), ok_hw.gauge_status & 0x0002);
+    // Second call skips EZ POR init once Status.POR is cleared.
+    try std.testing.expectEqual(bringup.StepOutcome.ok, probes.checkFuelGaugePor.?(probes.ptr, ok_hw.bus(), 6000));
+    try std.testing.expectEqual(@as(usize, 4), ok_hw.gauge_ez_writes);
     try std.testing.expectEqual(bringup.StepOutcome.ok, probes.checkThermalGate.?(probes.ptr, ok_hw.bus(), 55));
+    try std.testing.expectEqual(@as(u16, 0x4100), ok_hw.tmp_tlow_raw); // 65 C
+    try std.testing.expectEqual(@as(u16, 0x4B00), ok_hw.tmp_thigh_raw); // 75 C
 
     var pd_fail: MockI2cPwr = .{ .pd_nack = true };
     try std.testing.expectEqual(bringup.StepOutcome{ .fault = .pd_proxy_failed }, probes.probePdChargerProxy.?(probes.ptr, pd_fail.bus()));
@@ -1427,4 +1607,62 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
     try std.testing.expectEqual(bringup.StepOutcome{ .fault = .battery_undervoltage }, probes.checkFuelGaugePor.?(probes.ptr, uv_fail.bus(), 6000));
     var hot_fail: MockI2cPwr = .{ .temp_raw = 0x5000 };
     try std.testing.expectEqual(bringup.StepOutcome{ .fault = .over_temperature_abort }, probes.checkThermalGate.?(probes.ptr, hot_fail.bus(), 55));
+}
+
+test "boot pinmux, MSTPCR ungating, IIC1_CAM FMPE, and touch >=10ms power sequence match Rev 1.1" {
+    var hw: FakeBoardHw = .{};
+    _ = try initCpu0Board(hw.bus(), .{});
+
+    // 1. VBTICTLR.VCH0..2INEN cleared; PWPR + PWPRS unlocked and re-locked; Rev 1.1 PFS workarounds applied.
+    try std.testing.expectEqual(@as(u8, 0), hw.vbtictlr & sysc_regs.vbtictlr_vch_mask);
+    try std.testing.expect(hw.pwpr_unlocked_seen and hw.pwprs_unlocked_seen);
+    try std.testing.expectEqual(hal_mmio.port_io.pwpr_b0wi, hw.pwpr);
+    try std.testing.expectEqual(hal_mmio.port_io.pwpr_b0wi, hw.pwprs);
+    const pfsOf = struct {
+        fn get(h: *const FakeBoardHw, p: mcu.PortId) u32 {
+            return h.pfs_regs[@as(usize, p.bank) * 16 + @as(usize, p.pin)];
+        }
+    }.get;
+    try std.testing.expect((pfsOf(&hw, gpio.power.kill_n.port) & (1 << 6)) != 0); // P207 NCODR=1
+    try std.testing.expect((pfsOf(&hw, gpio.epd.leh.port) & (1 << 16)) == 0); // P814 PMR=0
+    try std.testing.expect((pfsOf(&hw, gpio.epd.oeh.port) & (1 << 16)) == 0); // P514 PMR=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x1, 8)) & (1 << 14)) == 0); // P108 ISEL=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x9, 8)) & (1 << 14)) == 0); // P908 ISEL=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x4, 8)) & (1 << 14)) == 0); // P408 ISEL=0
+
+    // 2. MSTPCR ungated for DMAC0/1, OSPI0, USBHS, AGT0, ADC_B, GPT8/12/13; USBFS bit 11 remains stopped (1).
+    try std.testing.expectEqual(@as(u32, 0), hw.mstp[0] & ((@as(u32, 1) << 22) | (@as(u32, 1) << 23)));
+    try std.testing.expectEqual(@as(u32, 0), hw.mstp[1] & ((@as(u32, 1) << 12) | (@as(u32, 1) << 16)));
+    try std.testing.expect((hw.mstp[1] & (@as(u32, 1) << 11)) != 0); // USBFS stays stopped
+    try std.testing.expectEqual(@as(u32, 0), hw.mstp[3] & ((@as(u32, 1) << 5) | (@as(u32, 1) << 21)));
+    try std.testing.expectEqual(@as(u32, 0), hw.mstp[4] & ((@as(u32, 1) << 18) | (@as(u32, 1) << 19) | (@as(u32, 1) << 27)));
+
+    // 3. IIC1_CAM enables Fast-mode Plus (ICFER.FMPE=1), RIIC0/2 keep FMPE=0; PERIPH_5V_EN asserted before EPD HV.
+    try std.testing.expect((hw.riic_icfer[1] & hal_mmio.riic.icfer_fmpe) != 0);
+    try std.testing.expect((hw.riic_icfer[0] & hal_mmio.riic.icfer_fmpe) == 0);
+    try std.testing.expect((hw.riic_icfer[2] & hal_mmio.riic.icfer_fmpe) == 0);
+    try std.testing.expect(hw.pinHigh(gpio.power.periph_5v_en));
+
+    // 4. Touch power-up enforces >= 10 ms settle between TP_PWR_EN and TP_XRES_N.
+    const TouchClk = struct {
+        hw_ref: *FakeBoardHw,
+        delay_seen_ms: u32 = 0,
+        pwr_high_during_delay: bool = false,
+        xres_low_during_delay: bool = false,
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn delay(raw: *anyopaque, ms: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.delay_seen_ms += ms;
+            self.pwr_high_during_delay = self.hw_ref.pinHigh(gpio.touch.pwr_en);
+            self.xres_low_during_delay = !self.hw_ref.pinHigh(gpio.touch.xres_n);
+        }
+    };
+    var tc: TouchClk = .{ .hw_ref = &hw };
+    var clk = bsp_bindings.HardwareClock.init(&tc, TouchClk.now, TouchClk.delay);
+    powerUpTouchController(hw.bus(), &clk);
+    try std.testing.expect(tc.delay_seen_ms >= 10);
+    try std.testing.expect(tc.pwr_high_during_delay and tc.xres_low_during_delay);
+    try std.testing.expect(hw.pinHigh(gpio.touch.pwr_en) and hw.pinHigh(gpio.touch.xres_n));
 }

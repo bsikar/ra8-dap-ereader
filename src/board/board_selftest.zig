@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Non-destructive BSP boot selftest verifying all 7 RA8P1 ereader hardware
+//! Non-destructive BSP boot selftest verifying all 8 RA8P1 ereader hardware
 //! invariants over `hal_mmio.MmioBus`:
 //!   1. Clocks locked (`MOSCSF`, `PLL1SF`, `SOMCR.SODRV=0b10`, `SOSCCR=0`)
 //!   2. 64 MiB SDRAM (`IS42S16320F` enabled + non-destructive save/restore walk-1)
@@ -10,14 +10,18 @@
 //!   5. All 5 I2C buses healthy (MCU `RIIC0/1/2` `ICE=1`/`BBSY=0` + private PD local contracts)
 //!   6. DMA & pinmux zero-conflict runtime verification
 //!   7. `NOINIT_CRASHLOG` (`0x220F_FF00`) readability & CRC-32 crash record recovery
+//!   8. CPU0 32 KiB DTCM stack (`0x2000_8000..0x2001_0000`), `MSPLIM`, and >18 KiB margin
 
 const std = @import("std");
+const builtin = @import("builtin");
 const clock_tree_hw = @import("clock_tree_hw.zig");
 const clocks = @import("clocks.zig");
 const dma_channels = @import("dma_channels.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const i2c = @import("i2c.zig");
+const linker_contract = @import("linker_contract.zig");
+const linker_scripts = @import("linker_scripts.zig");
 const memory_map = @import("memory_map.zig");
 const sdram_ospi_init = @import("sdram_ospi_init.zig");
 const startup = @import("startup.zig");
@@ -31,8 +35,9 @@ pub const CheckId = enum(u8) {
     i2c_buses_ok = 4,
     dma_contract_ok = 5,
     crashlog_readable = 6,
+    dtcm_stack_ok = 7,
 
-    pub const count: usize = 7;
+    pub const count: usize = 8;
 };
 
 pub const CheckStatus = enum(u8) {
@@ -44,6 +49,8 @@ pub const SelftestReport = struct {
     results: [CheckId.count]CheckStatus = @splat(.fail),
     prior_crash: ?startup.CrashRecord = null,
     ospi_jedec_id: u32 = 0,
+    cpu0_msplim: ?u32 = null,
+    cpu0_stack_margin_bytes: ?u32 = null,
 
     pub fn get(self: *const SelftestReport, id: CheckId) CheckStatus {
         return self.results[@backingInt(id)];
@@ -145,16 +152,50 @@ fn checkAllFiveI2cBuses(mmio: hal_mmio.MmioBus) bool {
 }
 
 comptime {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(250_000);
     validate.validateAll() catch @compileError("board pinmux/power/i2c contract validation failed");
     dma_channels.validateAll() catch @compileError("board DMA/DTC channel contract validation failed");
+    linker_contract.validateAll() catch @compileError("board linker_contract validation failed");
+    linker_scripts.validateAll() catch @compileError("board linker_scripts validation failed");
+    const c0 = startup.defaultCpu0Config();
+    if (c0.stack_limit != linker_contract.cpu0_stack_limit or
+        c0.stack_top != linker_contract.cpu0_stack_top or
+        c0.stackSize() != linker_contract.cpu0_default_stack_size)
+    {
+        @compileError("CPU0 default BootConfig drifted from 32 KiB DTCM linker_contract");
+    }
 }
 
 fn checkDmaAndPinmuxContract() bool {
     return true;
 }
 
-/// Execute the full non-destructive 7-check BSP boot selftest.
+/// Verify CPU0 32 KiB DTCM stack bounds, runtime margin (>18 KiB above MSPLIM),
+/// and optional live Thumb `MSPLIM`/`MSP` register agreement.
+pub fn checkDtcmStackBounds(cfg: startup.BootConfig, active_msplim: ?u32, active_msp: ?u32) bool {
+    if (cfg.core != .cpu0_m85) return false;
+    startup.validateStackBounds(cfg) catch return false;
+    if (cfg.stack_limit != linker_contract.cpu0_stack_limit or
+        cfg.stack_top != linker_contract.cpu0_stack_top)
+    {
+        return false;
+    }
+    const total = cfg.stackSize();
+    if (total <= linker_contract.cpu0_stack_worst_case_bytes) return false;
+    if ((total - linker_contract.cpu0_stack_worst_case_bytes) <= linker_contract.cpu0_stack_min_margin_bytes) {
+        return false;
+    }
+    if (active_msplim) |lim| {
+        if (lim != cfg.stack_limit) return false;
+    }
+    if (active_msp) |sp| {
+        if (sp <= cfg.stack_limit or sp > cfg.stack_top) return false;
+        if ((sp - cfg.stack_limit) <= linker_contract.cpu0_stack_min_margin_bytes) return false;
+    }
+    return true;
+}
+
+/// Execute the full non-destructive 8-check BSP boot selftest.
 pub fn runBootSelftest(mmio: hal_mmio.MmioBus, sdram_scratch_addr: usize) SelftestReport {
     var report: SelftestReport = .{};
 
@@ -178,6 +219,18 @@ pub fn runBootSelftest(mmio: hal_mmio.MmioBus, sdram_scratch_addr: usize) Selfte
     const aligned = (startup.crashlog_base_addr & 3) == 0;
     const bus_valid = (probe_a == probe_b) and (report.prior_crash != null or probe_a != 0xFFFF_FFFF);
     report.results[@backingInt(CheckId.crashlog_readable)] = if (aligned and bus_valid) .pass else .fail;
+
+    const cpu0_cfg = startup.defaultCpu0Config();
+    const live_msplim: ?u32 = if (builtin.cpu.arch == .thumb) startup.readMspLim() else null;
+    const live_msp: ?u32 = if (builtin.cpu.arch == .thumb) startup.readMsp() else null;
+    report.cpu0_msplim = live_msplim;
+    if (live_msplim) |lim| {
+        if (live_msp) |sp| {
+            report.cpu0_stack_margin_bytes = if (sp > lim) sp - lim else 0;
+        }
+    }
+    report.results[@backingInt(CheckId.dtcm_stack_ok)] =
+        if (checkDtcmStackBounds(cpu0_cfg, live_msplim, live_msp)) .pass else .fail;
 
     return report;
 }
@@ -252,7 +305,7 @@ const FakeSelftestHw = struct {
     fn onBarrier(_: *anyopaque) void {}
 };
 
-test "boot selftest passes all 7 checks non-destructively and recovers valid NOINIT crash record" {
+test "boot selftest passes all 8 checks non-destructively and recovers valid NOINIT crash record" {
     var hw: FakeSelftestHw = .{};
     // Plant a valid prior crash record to verify recovery.
     var rec: startup.CrashRecord = .{ .core_id = 0, .fault_kind = @backingInt(startup.FaultKind.bus_fault), .boot_count = 7 };
@@ -262,10 +315,35 @@ test "boot selftest passes all 7 checks non-destructively and recovers valid NOI
     const report = runBootSelftest(hw.bus(), memory_map.sdram.base);
     try std.testing.expect(report.allPassed());
     try std.testing.expectEqual(@as(u8, CheckId.count), report.passedCount());
+    try std.testing.expectEqual(CheckStatus.pass, report.get(.dtcm_stack_ok));
     // Original SDRAM scratch word must be restored verbatim.
     try std.testing.expectEqual(@as(u32, 0xCAFE_BABE), hw.sdram_word);
     const prior = report.prior_crash orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 7), prior.boot_count);
+}
+
+test "boot selftest validates 32 KiB DTCM stack MSPLIM and >18 KiB post-boot runtime margin" {
+    const c0 = startup.defaultCpu0Config();
+    // 4 KiB _start frame leaves 28 KiB above MSPLIM (0x2000_8000).
+    try std.testing.expect(checkDtcmStackBounds(c0, 0x2000_8000, 0x2000_F000));
+    // Worst-case _start (4 KiB) + SD/FAT32 write (8.1 KiB) + nested IRQs (1.5 KiB) leaves >18 KiB margin.
+    const worst_case_sp = (c0.stack_top - linker_contract.cpu0_stack_worst_case_bytes) & ~@as(u32, 7);
+    try std.testing.expect(checkDtcmStackBounds(c0, 0x2000_8000, worst_case_sp));
+
+    // Legacy 16 KiB MSPLIM or unguarded 0x2000_0000 MSPLIM fails closed.
+    try std.testing.expect(!checkDtcmStackBounds(c0, 0x2000_C000, 0x2000_F000));
+    try std.testing.expect(!checkDtcmStackBounds(c0, 0x2000_0000, 0x2000_F000));
+
+    // Runtime SP with <=18 KiB remaining margin above MSPLIM fails closed.
+    try std.testing.expect(!checkDtcmStackBounds(c0, 0x2000_8000, 0x2000_C800));
+    try std.testing.expect(!checkDtcmStackBounds(c0, 0x2000_8000, 0x2000_8000));
+    try std.testing.expect(!checkDtcmStackBounds(c0, 0x2000_8000, 0x2001_0008));
+
+    // Shrunk 16 KiB config or wrong core fails closed.
+    var shrunk = c0;
+    shrunk.stack_limit = 0x2000_C000;
+    try std.testing.expect(!checkDtcmStackBounds(shrunk, null, null));
+    try std.testing.expect(!checkDtcmStackBounds(startup.defaultCpu1Config(), null, null));
 }
 
 test "boot selftest isolates individual hardware faults cleanly" {

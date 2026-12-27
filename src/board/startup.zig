@@ -112,6 +112,10 @@ pub const BootConfig = struct {
     stack_limit: u32,
     stack_top: u32,
     enable_fpu: bool = true,
+
+    pub fn stackSize(self: BootConfig) u32 {
+        return if (self.stack_top > self.stack_limit) self.stack_top - self.stack_limit else 0;
+    }
 };
 
 pub const StartupError = error{
@@ -120,27 +124,42 @@ pub const StartupError = error{
     DataSizeMismatch,
 };
 
-/// Canonical CPU0 (Cortex-M85) boot config derived from `linker_contract.zig`.
+/// Canonical CPU0 (Cortex-M85) boot config derived from `linker_contract.zig`
+/// (32 KiB DTCM stack `0x2000_8000..0x2001_0000`, `MSPLIM = 0x2000_8000`).
 pub fn defaultCpu0Config() BootConfig {
-    const dtcm = linker_contract.dtcm_stack_hot;
     return .{
         .core = .cpu0_m85,
         .vtor_addr = linker_contract.mram_app_slot_a.base,
-        .stack_limit = dtcm.base,
-        .stack_top = dtcm.base + dtcm.size,
+        .stack_limit = linker_contract.cpu0_stack_limit,
+        .stack_top = linker_contract.cpu0_stack_top,
         .enable_fpu = true,
     };
 }
 
-/// Canonical CPU1 (Cortex-M33) boot config derived from `linker_contract.zig`.
+/// Canonical CPU1 (Cortex-M33) boot config derived from `linker_contract.zig`
+/// (8 KiB SRAM_CPU1 stack `0x2219_E000..0x221A_0000`, `MSPLIM = 0x2219_E000`).
 pub fn defaultCpu1Config() BootConfig {
-    const sram1 = linker_contract.sram_cpu1_audio;
     return .{
         .core = .cpu1_m33,
         .vtor_addr = linker_contract.mram_cpu1_audio_dsp.base,
-        .stack_limit = sram1.base + sram1.size - (8 * 1024),
-        .stack_top = sram1.base + sram1.size,
+        .stack_limit = linker_contract.cpu1_stack_limit,
+        .stack_top = linker_contract.cpu1_stack_top,
         .enable_fpu = true,
+    };
+}
+
+/// Validate stack alignment, parent RAM partition containment, and minimum size.
+pub fn validateStackBounds(cfg: BootConfig) StartupError!void {
+    const parent = switch (cfg.core) {
+        .cpu0_m85 => linker_contract.dtcm_stack_hot,
+        .cpu1_m33 => linker_contract.sram_cpu1_audio,
+    };
+    const min_size = switch (cfg.core) {
+        .cpu0_m85 => linker_contract.cpu0_default_stack_size,
+        .cpu1_m33 => linker_contract.cpu1_default_stack_size,
+    };
+    linker_contract.validateStackWindow(parent, cfg.stack_limit, cfg.stack_top, min_size) catch {
+        return error.InvalidStackBounds;
     };
 }
 
@@ -154,6 +173,26 @@ pub fn writeMspLim(limit: u32) void {
     }
 }
 
+/// Read Armv8-M `MSPLIM` stack guard on freestanding Thumb targets (returns 0 on host).
+pub fn readMspLim() u32 {
+    if (builtin.cpu.arch == .thumb) {
+        return asm volatile ("mrs %[lim], msplim"
+            : [lim] "=r" (-> u32),
+        );
+    }
+    return 0;
+}
+
+/// Read current Armv8-M Main Stack Pointer (`MSP`) on freestanding Thumb targets (returns 0 on host).
+pub fn readMsp() u32 {
+    if (builtin.cpu.arch == .thumb) {
+        return asm volatile ("mrs %[sp], msp"
+            : [sp] "=r" (-> u32),
+        );
+    }
+    return 0;
+}
+
 /// Pure, host-testable `.data` copy and `.bss` zero routine used by `Reset_Handler`.
 pub fn initDataAndBss(data_dst: []u8, data_load: []const u8, bss_dst: []u8) StartupError!void {
     if (data_dst.len != data_load.len) return error.DataSizeMismatch;
@@ -165,9 +204,7 @@ pub fn initDataAndBss(data_dst: []u8, data_load: []const u8, bss_dst: []u8) Star
 pub fn initCoreRegisters(mmio: hal_mmio.MmioBus, cfg: BootConfig) StartupError!void {
     // Armv8-M VTOR requires at least 128-byte alignment.
     if ((cfg.vtor_addr & 0x7F) != 0) return error.VtorMisaligned;
-    if (cfg.stack_limit >= cfg.stack_top or (cfg.stack_top & 0x7) != 0 or (cfg.stack_limit & 0x7) != 0) {
-        return error.InvalidStackBounds;
-    }
+    try validateStackBounds(cfg);
 
     writeMspLim(cfg.stack_limit);
     mmio.write32(scb_vtor_addr, cfg.vtor_addr);
@@ -335,12 +372,18 @@ test "startup initializes data, zeroes bss, configures VTOR/FPU, and validates s
 
     var fake: FakeScbAndNoinit = .{};
     const c0 = defaultCpu0Config();
+    try std.testing.expectEqual(@as(u32, 0x2000_8000), c0.stack_limit);
+    try std.testing.expectEqual(@as(u32, 0x2001_0000), c0.stack_top);
+    try std.testing.expectEqual(@as(u32, 32 * 1024), c0.stackSize());
     try initCoreRegisters(fake.bus(), c0);
     try std.testing.expectEqual(linker_contract.mram_app_slot_a.base, fake.vtor);
     try std.testing.expectEqual(cpacr_fpu_full_access, fake.cpacr);
     try std.testing.expectEqual(@as(usize, 1), fake.barriers);
 
     const c1 = defaultCpu1Config();
+    try std.testing.expectEqual(@as(u32, 0x2219_E000), c1.stack_limit);
+    try std.testing.expectEqual(@as(u32, 0x221A_0000), c1.stack_top);
+    try std.testing.expectEqual(@as(u32, 8 * 1024), c1.stackSize());
     try initCoreRegisters(fake.bus(), c1);
     try std.testing.expectEqual(linker_contract.mram_cpu1_audio_dsp.base, fake.vtor);
 
@@ -351,6 +394,16 @@ test "startup initializes data, zeroes bss, configures VTOR/FPU, and validates s
     var bad_stack = c0;
     bad_stack.stack_limit = bad_stack.stack_top;
     try std.testing.expectError(error.InvalidStackBounds, initCoreRegisters(fake.bus(), bad_stack));
+
+    // Legacy 16 KiB CPU0 stack (MSPLIM = 0x2000_C000) is rejected under the 32 KiB contract.
+    var legacy_16k = c0;
+    legacy_16k.stack_limit = 0x2000_C000;
+    try std.testing.expectError(error.InvalidStackBounds, initCoreRegisters(fake.bus(), legacy_16k));
+
+    // Stack bounds escaping DTCM are rejected cleanly.
+    var oob_dtcm = c0;
+    oob_dtcm.stack_limit = linker_contract.dtcm_stack_hot.base - 8;
+    try std.testing.expectError(error.InvalidStackBounds, initCoreRegisters(fake.bus(), oob_dtcm));
 }
 
 test "fault handler populates CRC-32 NOINIT_CRASHLOG and rejects corrupt records" {

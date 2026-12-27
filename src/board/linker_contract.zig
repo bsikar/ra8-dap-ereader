@@ -59,6 +59,7 @@ pub const nor_sector_bytes: u32 = 4 * 1024;
 pub const nor_block_bytes: u32 = 64 * 1024;
 pub const dma_align_bytes: u32 = 32;
 pub const epd_fb_align_bytes: u32 = 1024 * 1024;
+pub const stack_align_bytes: u32 = 8;
 
 /// On-chip TCM partitions (Cortex-M85 64 KiB floor; 128 KiB ECC cap).
 pub const itcm_fast_isr: Partition = .{
@@ -80,6 +81,20 @@ pub const dtcm_stack_hot: Partition = .{
     .min_align = 4 * 1024,
     .access = .rwx,
 };
+
+/// CPU0 (Cortex-M85) 32 KiB DTCM stack contract (`0x2000_8000..0x2001_0000`),
+/// leaving lower 32 KiB DTCM (`0x2000_0000..0x2000_7FFF`) free for hot data
+/// while keeping >18 KiB safe silicon margin above `MSPLIM` for post-boot
+/// SD/FAT32 runtime write paths (6.8-8.1 KiB) + `_start` (4 KiB) + nested IRQs.
+pub const cpu0_default_stack_size: u32 = 32 * 1024;
+pub const cpu0_stack_top: u32 = dtcm_stack_hot.base + dtcm_stack_hot.size;
+pub const cpu0_stack_limit: u32 = cpu0_stack_top - cpu0_default_stack_size;
+pub const cpu0_boot_frame_budget_bytes: u32 = 4 * 1024;
+pub const cpu0_sd_write_budget_bytes: u32 = 8_295;
+pub const cpu0_nested_irq_budget_bytes: u32 = 1_536;
+pub const cpu0_stack_worst_case_bytes: u32 =
+    cpu0_boot_frame_budget_bytes + cpu0_sd_write_budget_bytes + cpu0_nested_irq_budget_bytes;
+pub const cpu0_stack_min_margin_bytes: u32 = 18 * 1024;
 
 /// On-chip MRAM partitions (1 MiB total: Bootloader + A/B M85 slots + M33 DSP slot).
 pub const mram_bootloader: Partition = .{
@@ -172,6 +187,11 @@ pub const sram_cpu1_audio: Partition = .{
     .min_align = dma_align_bytes,
     .access = .rwx,
 };
+
+/// CPU1 (Cortex-M33) 8 KiB audio DSP stack contract (`0x2219_E000..0x221A_0000`).
+pub const cpu1_default_stack_size: u32 = 8 * 1024;
+pub const cpu1_stack_top: u32 = sram_cpu1_audio.base + sram_cpu1_audio.size;
+pub const cpu1_stack_limit: u32 = cpu1_stack_top - cpu1_default_stack_size;
 
 /// External 64 MiB SDRAM (`IS42S16320F-6BLI`, `0x6800_0000..0x6C00_0000`) partitions.
 pub const sdram_epd_fb_front: Partition = .{
@@ -365,7 +385,17 @@ pub const ContractError = error{
     InsufficientEpdFramebuffer,
     IpcMailboxMismatch,
     StateStoreSectorCountInvalid,
+    InvalidStackContract,
 };
+
+pub fn validateStackWindow(parent: Partition, limit: u32, top: u32, min_size: u32) ContractError!void {
+    if (limit >= top) return error.InvalidStackContract;
+    if ((limit % stack_align_bytes) != 0 or (top % stack_align_bytes) != 0) return error.InvalidStackContract;
+    if (@as(u64, limit) < parent.base or @as(u64, top) > parent.endExclusive()) {
+        return error.InvalidStackContract;
+    }
+    if ((top - limit) < min_size) return error.InvalidStackContract;
+}
 
 pub fn spaceBounds(space: MemorySpace) struct { base: u32, size: u32 } {
     return switch (space) {
@@ -440,6 +470,16 @@ pub fn validateAll() ContractError!void {
     }
 
     if (nor_state_store.size / nor_sector_bytes != 256) return error.StateStoreSectorCountInvalid;
+
+    try validateStackWindow(dtcm_stack_hot, cpu0_stack_limit, cpu0_stack_top, cpu0_default_stack_size);
+    if ((cpu0_stack_top - cpu0_stack_limit) != cpu0_default_stack_size) return error.InvalidStackContract;
+    if (cpu0_default_stack_size <= cpu0_stack_worst_case_bytes) return error.InvalidStackContract;
+    if ((cpu0_default_stack_size - cpu0_stack_worst_case_bytes) <= cpu0_stack_min_margin_bytes) {
+        return error.InvalidStackContract;
+    }
+
+    try validateStackWindow(sram_cpu1_audio, cpu1_stack_limit, cpu1_stack_top, cpu1_default_stack_size);
+    if ((cpu1_stack_top - cpu1_stack_limit) != cpu1_default_stack_size) return error.InvalidStackContract;
 }
 
 comptime {
@@ -498,4 +538,32 @@ test "linker negative checks reject overlap, misalignment, duplicate names, and 
         .{ .name = "SAME", .space = .sdram, .owner = .cpu0_m85, .base = 0x6800_1000, .size = 4096, .min_align = 4096, .access = .rw },
     };
     try std.testing.expectError(error.DuplicatePartitionName, validatePartitions(&dup_name));
+}
+
+test "CPU0 32 KiB DTCM stack contract preserves >18 KiB post-boot runtime margin and rejects invalid windows" {
+    try std.testing.expectEqual(@as(u32, 32 * 1024), cpu0_default_stack_size);
+    try std.testing.expectEqual(@as(u32, 0x2000_8000), cpu0_stack_limit);
+    try std.testing.expectEqual(@as(u32, 0x2001_0000), cpu0_stack_top);
+    try std.testing.expect(cpu0_default_stack_size - cpu0_stack_worst_case_bytes > cpu0_stack_min_margin_bytes);
+    try std.testing.expectEqual(@as(u32, 8 * 1024), cpu1_default_stack_size);
+    try std.testing.expectEqual(@as(u32, 0x2219_E000), cpu1_stack_limit);
+    try std.testing.expectEqual(@as(u32, 0x221A_0000), cpu1_stack_top);
+
+    try validateStackWindow(dtcm_stack_hot, cpu0_stack_limit, cpu0_stack_top, cpu0_default_stack_size);
+    try std.testing.expectError(
+        error.InvalidStackContract,
+        validateStackWindow(dtcm_stack_hot, 0x2000_C000, 0x2001_0000, cpu0_default_stack_size),
+    );
+    try std.testing.expectError(
+        error.InvalidStackContract,
+        validateStackWindow(dtcm_stack_hot, 0x2000_8004, 0x2001_0000, cpu0_default_stack_size),
+    );
+    try std.testing.expectError(
+        error.InvalidStackContract,
+        validateStackWindow(dtcm_stack_hot, 0x1FFF_8000, 0x2001_0000, cpu0_default_stack_size),
+    );
+    try std.testing.expectError(
+        error.InvalidStackContract,
+        validateStackWindow(dtcm_stack_hot, 0x2001_0000, 0x2000_8000, cpu0_default_stack_size),
+    );
 }

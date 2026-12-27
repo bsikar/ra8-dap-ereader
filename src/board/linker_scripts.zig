@@ -13,8 +13,10 @@ const memory_map = @import("memory_map.zig");
 const linker_contract = @import("linker_contract.zig");
 const ipc_layout = @import("ipc_layout.zig");
 
-pub const cpu0_default_stack_bytes: u32 = 16 * 1024;
-pub const cpu1_default_stack_bytes: u32 = 8 * 1024;
+pub const cpu0_default_stack_size: u32 = linker_contract.cpu0_default_stack_size;
+pub const cpu0_default_stack_bytes: u32 = cpu0_default_stack_size;
+pub const cpu1_default_stack_size: u32 = linker_contract.cpu1_default_stack_size;
+pub const cpu1_default_stack_bytes: u32 = cpu1_default_stack_size;
 
 pub const MemoryEntry = struct {
     ld_name: []const u8,
@@ -87,9 +89,11 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
     \\ENTRY(_start)
     \\
     ++ formatMemoryBlock(&cpu0_memory_entries) ++
-        \\
-        \\g_ra8_cpu0_stack_size = DEFINED(g_ra8_cpu0_stack_size) ? g_ra8_cpu0_stack_size : 0x00004000;
-        \\g_ra8_cpu0_stack_top  = ORIGIN(DTCM) + LENGTH(DTCM);
+        "\ng_ra8_cpu0_stack_size  = DEFINED(g_ra8_cpu0_stack_size) ? g_ra8_cpu0_stack_size : " ++ hex8(cpu0_default_stack_size) ++ ";\n" ++
+        \\g_ra8_cpu0_stack_top   = ORIGIN(DTCM) + LENGTH(DTCM);
+        \\g_ra8_cpu0_stack_limit = g_ra8_cpu0_stack_top - g_ra8_cpu0_stack_size;
+        \\_stack_top             = g_ra8_cpu0_stack_top;
+        \\_stack_limit           = g_ra8_cpu0_stack_limit;
         \\g_ra8_ipc_mailbox_base = ORIGIN(SRAM_IPC);
         \\g_ra8_ipc_mailbox_size = LENGTH(SRAM_IPC);
         \\
@@ -150,9 +154,8 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\        KEEP(*(.epd_fb_back*))
         \\    } > SDRAM_EPD_FB_BACK
         \\
-        \\    .stack (NOLOAD) : ALIGN(8)
+        \\    .stack ORIGIN(DTCM) + LENGTH(DTCM) - g_ra8_cpu0_stack_size (NOLOAD) : ALIGN(8)
         \\    {
-        \\        . = ORIGIN(DTCM) + LENGTH(DTCM) - g_ra8_cpu0_stack_size;
         \\        . = . + g_ra8_cpu0_stack_size;
         \\    } > DTCM
         \\
@@ -163,7 +166,10 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\    }
         \\}
         \\
-    ;
+    ++ "ASSERT(_stack_limit >= ORIGIN(DTCM), \"CPU0 stack underflows DTCM base\")\n" ++
+        "ASSERT(_stack_top == ORIGIN(DTCM) + LENGTH(DTCM), \"CPU0 stack top must equal DTCM end\")\n" ++
+        "ASSERT((_stack_top - _stack_limit) >= " ++ hex8(cpu0_default_stack_size) ++ ", \"CPU0 DTCM stack below 32 KiB contract\")\n" ++
+        "ASSERT((_stack_limit & 7) == 0 && (_stack_top & 7) == 0, \"CPU0 stack bounds must be 8-byte aligned\")\n";
 };
 
 /// Generated Cortex-M33 (CPU1) GNU ld / LLD linker script matching `linker_contract.zig`.
@@ -178,9 +184,11 @@ pub const ra8p1_cpu1_m33_ld: []const u8 = blk: {
     \\ENTRY(_start)
     \\
     ++ formatMemoryBlock(&cpu1_memory_entries) ++
-        \\
-        \\g_ra8_cpu1_stack_size = DEFINED(g_ra8_cpu1_stack_size) ? g_ra8_cpu1_stack_size : 0x00002000;
-        \\g_ra8_cpu1_stack_top  = ORIGIN(SRAM_CPU1) + LENGTH(SRAM_CPU1);
+        "\ng_ra8_cpu1_stack_size  = DEFINED(g_ra8_cpu1_stack_size) ? g_ra8_cpu1_stack_size : " ++ hex8(cpu1_default_stack_size) ++ ";\n" ++
+        \\g_ra8_cpu1_stack_top   = ORIGIN(SRAM_CPU1) + LENGTH(SRAM_CPU1);
+        \\g_ra8_cpu1_stack_limit = g_ra8_cpu1_stack_top - g_ra8_cpu1_stack_size;
+        \\_stack_top             = g_ra8_cpu1_stack_top;
+        \\_stack_limit           = g_ra8_cpu1_stack_limit;
         \\g_ra8_ipc_mailbox_base = ORIGIN(SRAM_IPC);
         \\g_ra8_ipc_mailbox_size = LENGTH(SRAM_IPC);
         \\
@@ -223,9 +231,8 @@ pub const ra8p1_cpu1_m33_ld: []const u8 = blk: {
         \\        KEEP(*(.audio_dma_rings*))
         \\    } > SDRAM_AUDIO_DMA
         \\
-        \\    .stack (NOLOAD) : ALIGN(8)
+        \\    .stack ORIGIN(SRAM_CPU1) + LENGTH(SRAM_CPU1) - g_ra8_cpu1_stack_size (NOLOAD) : ALIGN(8)
         \\    {
-        \\        . = ORIGIN(SRAM_CPU1) + LENGTH(SRAM_CPU1) - g_ra8_cpu1_stack_size;
         \\        . = . + g_ra8_cpu1_stack_size;
         \\    } > SRAM_CPU1
         \\
@@ -236,7 +243,10 @@ pub const ra8p1_cpu1_m33_ld: []const u8 = blk: {
         \\    }
         \\}
         \\
-    ;
+    ++ "ASSERT(_stack_limit >= ORIGIN(SRAM_CPU1), \"CPU1 stack underflows SRAM_CPU1 base\")\n" ++
+        "ASSERT(g_ra8_cpu1_bss_end <= _stack_limit, \"CPU1 BSS overlaps stack\")\n" ++
+        "ASSERT(_stack_top == ORIGIN(SRAM_CPU1) + LENGTH(SRAM_CPU1), \"CPU1 stack top must equal SRAM_CPU1 end\")\n" ++
+        "ASSERT((_stack_limit & 7) == 0 && (_stack_top & 7) == 0, \"CPU1 stack bounds must be 8-byte aligned\")\n";
 };
 
 pub const ScriptError = error{
@@ -246,6 +256,7 @@ pub const ScriptError = error{
     DuplicateRegionInScript,
     RegionOverlapInScript,
     SharedIpcMismatch,
+    InvalidStackScriptContract,
 };
 
 fn formatRuntimeHex8(val: u32, buf: *[10]u8) []const u8 {
@@ -325,6 +336,26 @@ pub fn validateAll() ScriptError!void {
     {
         return error.SharedIpcMismatch;
     }
+
+    if (cpu0_default_stack_size != linker_contract.cpu0_default_stack_size or
+        cpu1_default_stack_size != linker_contract.cpu1_default_stack_size)
+    {
+        return error.InvalidStackScriptContract;
+    }
+    if (std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "g_ra8_cpu0_stack_size  = DEFINED(g_ra8_cpu0_stack_size) ? g_ra8_cpu0_stack_size : 0x00008000;") == null or
+        std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_top             = g_ra8_cpu0_stack_top;") == null or
+        std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_limit           = g_ra8_cpu0_stack_limit;") == null or
+        std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, ".stack ORIGIN(DTCM) + LENGTH(DTCM) - g_ra8_cpu0_stack_size (NOLOAD) : ALIGN(8)") == null)
+    {
+        return error.InvalidStackScriptContract;
+    }
+    if (std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, "g_ra8_cpu1_stack_size  = DEFINED(g_ra8_cpu1_stack_size) ? g_ra8_cpu1_stack_size : 0x00002000;") == null or
+        std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, "_stack_top             = g_ra8_cpu1_stack_top;") == null or
+        std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, "_stack_limit           = g_ra8_cpu1_stack_limit;") == null or
+        std.mem.indexOf(u8, ra8p1_cpu1_m33_ld, ".stack ORIGIN(SRAM_CPU1) + LENGTH(SRAM_CPU1) - g_ra8_cpu1_stack_size (NOLOAD) : ALIGN(8)") == null)
+    {
+        return error.InvalidStackScriptContract;
+    }
 }
 
 comptime {
@@ -334,6 +365,13 @@ comptime {
 
 test "generated CPU0 M85 and CPU1 M33 linker scripts match linker_contract byte-for-byte" {
     try validateAll();
+    try std.testing.expectEqual(@as(u32, 32 * 1024), cpu0_default_stack_size);
+    try std.testing.expectEqual(@as(u32, 32 * 1024), cpu0_default_stack_bytes);
+    try std.testing.expectEqual(@as(u32, 8 * 1024), cpu1_default_stack_size);
+    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "DTCM (rwx) : ORIGIN = 0x20000000, LENGTH = 0x00010000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "g_ra8_cpu0_stack_size  = DEFINED(g_ra8_cpu0_stack_size) ? g_ra8_cpu0_stack_size : 0x00008000;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_top             = g_ra8_cpu0_stack_top;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_limit           = g_ra8_cpu0_stack_limit;") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "MRAM_APP_A (rx) : ORIGIN = 0x02010000, LENGTH = 0x00058000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "SRAM_IPC (rw) : ORIGIN = 0x22180000, LENGTH = 0x00010000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "SDRAM_EPD_FB_FRONT (rw) : ORIGIN = 0x68000000, LENGTH = 0x00100000") != null);

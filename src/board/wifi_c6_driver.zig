@@ -592,6 +592,27 @@ pub fn parseScanLine(line: []const u8) ?ScanEntry {
     return entry;
 }
 
+/// Parse `+JOIN=OK,<ssid>,<ipv4>` (from `parts/esp32_c6.zig`) into `out`.
+/// Clears stale RF metrics from any prior AP so no stale RSSI/SNR values linger.
+pub fn parseJoinLine(line: []const u8, out: *WifiTelemetry) bool {
+    const payload = stripAtPrefix(line, "+JOIN") orelse return false;
+    if (payload.len == 0) return false;
+    var it = std.mem.splitScalar(u8, payload, ',');
+    const status = trimQuotesAndSpace(it.next() orelse return false);
+    if (!std.ascii.eqlIgnoreCase(status, "OK")) return false;
+    const ssid_tok = trimQuotesAndSpace(it.next() orelse "");
+    const ip_tok = trimQuotesAndSpace(it.next() orelse "");
+    out.clearLinkState();
+    out.connected = true;
+    if (!isPlaceholder(ssid_tok)) {
+        out.ssid_len = copyBounded(max_ssid_len, &out.ssid_buf, ssid_tok);
+    }
+    if (!isPlaceholder(ip_tok)) {
+        out.ip_len = copyBounded(max_ip_len, &out.ip_buf, ip_tok);
+    }
+    return true;
+}
+
 /// Zero-heap freestanding ESP32-C6 AT client driver.
 pub const WifiC6Driver = struct {
     transport: ?ByteTransport = null,
@@ -699,15 +720,23 @@ pub const WifiC6Driver = struct {
     }
 
     /// Issue `AT+JOIN=<ssid>,<passphrase>` (or `AT+JOIN=<ssid>` for open APs).
+    /// Updates `telemetry` from `+JOIN=OK,<ssid>,<ipv4>` when present, without
+    /// fabricating RF metrics.
     pub fn join(self: *WifiC6Driver, ssid_str: []const u8, passphrase: []const u8) Error!void {
         if (ssid_str.len == 0 or ssid_str.len > max_ssid_len) return error.InvalidArgument;
-        if (hasControlChars(ssid_str) or hasControlChars(passphrase)) return error.InvalidArgument;
+        if (hasControlChars(ssid_str) or std.mem.indexOfScalar(u8, ssid_str, ',') != null or hasControlChars(passphrase)) {
+            return error.InvalidArgument;
+        }
         var cmd_buf: [max_cmd_bytes]u8 = undefined;
         const cmd = if (passphrase.len == 0)
             std.fmt.bufPrint(&cmd_buf, "AT+JOIN={s}", .{ssid_str}) catch return error.InvalidArgument
         else
             std.fmt.bufPrint(&cmd_buf, "AT+JOIN={s},{s}", .{ ssid_str, passphrase }) catch return error.InvalidArgument;
-        _ = try self.exchangeCommand(cmd);
+        const resp = try self.exchangeCommand(cmd);
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (parseJoinLine(line, &self.telemetry)) break;
+        }
     }
 
     /// Issue `AT+LEAVE` and clear cached link state.
@@ -736,7 +765,7 @@ pub const WifiC6Driver = struct {
 
 fn hasControlChars(s: []const u8) bool {
     for (s) |ch| {
-        if (ch < 0x20 or ch == 0x7F or ch == ',') return true;
+        if (ch < 0x20 or ch == 0x7F) return true;
     }
     return false;
 }
@@ -862,8 +891,23 @@ const MockEsp32Uart = struct {
             return;
         }
         if (std.mem.startsWith(u8, cmd, "AT+JOIN=")) {
+            const arg = cmd["AT+JOIN=".len..];
+            const comma = std.mem.indexOfScalar(u8, arg, ',');
+            const target_ssid = if (comma) |idx| arg[0..idx] else arg;
+            const pass = if (comma) |idx| arg[idx + 1 ..] else "";
+            if (!std.mem.eql(u8, target_ssid, "Cafe-Guest") and pass.len < 8) {
+                self.setReply("\r\n+ERR=AuthFailed\r\nERROR\r\n");
+                return;
+            }
             self.connected = true;
-            self.setReply("\r\n+JOIN=OK,RA8-Lab-5G,192.0.2.42\r\nOK\r\n");
+            self.ssid = target_ssid;
+            const formatted = std.fmt.bufPrint(
+                &self.reply_buf,
+                "\r\n+JOIN=OK,{s},{s}\r\nOK\r\n",
+                .{ target_ssid, self.ip },
+            ) catch "\r\nERROR\r\n";
+            self.reply_len = formatted.len;
+            self.reply_pos = 0;
             return;
         }
         if (std.mem.eql(u8, cmd, "AT+LEAVE")) {
@@ -925,8 +969,19 @@ test "ESP32-C6 AT exchange parses VER, STAT (CSV and KV), RSSI, SCAN, and comput
     try std.testing.expectEqualStrings("Cafe-Guest", aps[2].ssid());
     try std.testing.expectEqual(WifiSecurity.open, aps[2].security);
 
-    // Open AP join sends AT+JOIN=<ssid> cleanly.
+    // Open AP join sends AT+JOIN=<ssid> cleanly and updates SSID/IP without fabricating RF metrics.
     try drv.join("Cafe-Guest", "");
+    try std.testing.expect(drv.telemetry.connected);
+    try std.testing.expectEqualStrings("Cafe-Guest", drv.telemetry.ssid().?);
+    try std.testing.expectEqualStrings("192.0.2.42", drv.telemetry.ip().?);
+    try std.testing.expectEqual(@as(?i8, null), drv.telemetry.rssi_dbm);
+
+    // WPA join with short passphrase is rejected honestly (+ERR=AuthFailed / ERROR).
+    try std.testing.expectError(error.CommandRejected, drv.join("RA8-Lab-5G", "short"));
+    // Valid WPA passphrase joins cleanly (and permits commas inside passphrase).
+    try drv.join("RA8-Lab-5G", "pass,word123");
+    try std.testing.expectEqualStrings("RA8-Lab-5G", drv.telemetry.ssid().?);
+    try std.testing.expectError(error.InvalidArgument, drv.join("Bad,SSID", "password123"));
 }
 
 test "disconnected, unattached, and malformed Wi-Fi replies return honest nulls with zero fallbacks" {

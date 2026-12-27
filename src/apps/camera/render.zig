@@ -258,7 +258,7 @@ pub const Renderer = struct {
             const r = @min(th.radius_pill, ret.pill.h / 2);
             if (locked) {
                 ui_gfx.fillRoundedRect(surf, ret.pill, r, th.accent);
-                ui_gfx.strokeRoundedRect(surf, ret.pill, r, 2, outer_col);
+                ui_gfx.strokeRoundedRect(surf, ret.pill, r, 2, th.accent_fg);
                 ui_gfx.drawTextAligned(surf, ctx.font(.caption), ret.pill.insetXY(8, 0), af_lbl, .center, th.accent_fg, th.accent);
             } else {
                 ui_gfx.fillRoundedRect(surf, ret.pill, r, th.bg);
@@ -432,11 +432,13 @@ pub const Renderer = struct {
             .flash_thermal_locked => "FLASH THERMAL LOCKOUT",
             .camera_thermal_shutdown => "CAMERA THERMAL SHUTDOWN",
             .photo_deleted => "PHOTO DELETED",
+            .delete_failed => "DELETE FAILED",
+            .photo_load_failed => "PHOTO LOAD FAILED",
         };
         const th = ctx.theme;
         const fill = th.accent;
         const fg = th.accent_fg;
-        const border = if (th.is_dark) th.ink else th.bg;
+        const border = th.accent_fg;
         ui_gfx.drawCard(ctx.surf, rect, @min(th.radius_card, 12), fill, border, 2, false);
         const banner_font = if (rect.w < 320) ctx.font(.caption) else ctx.font(.body);
         ui_gfx.drawTextAligned(ctx.surf, banner_font, rect.insetXY(10, 0), msg, .center, fg, fill);
@@ -481,7 +483,9 @@ pub const Renderer = struct {
             if (gc.w >= 164) {
                 const thumb_r = Rect.init(gc.x +| 14, gc.y +| (gc.h -| 52) / 2, 52, 52);
                 if (app.gal.current()) |cur| {
-                    if (cur.hasThumbnail()) {
+                    if (app.gal.viewerPixelsForId(cur.id)) |vp| {
+                        drawGray8Scaled(surf, thumb_r, vp.pixels, vp.width, vp.height);
+                    } else if (cur.hasThumbnail()) {
                         drawGray8Scaled(surf, thumb_r, cur.thumbnail.?, cur.thumb_w, cur.thumb_h);
                     } else {
                         surf.fillRect(thumb_r, th.surface_alt);
@@ -516,7 +520,7 @@ pub const Renderer = struct {
             ui_gfx.strokeCircleAA(surf, sh_cx, sh_cy, outer_r, 4, th.border_strong, th.surface);
             ui_gfx.fillCircleAA(surf, sh_cx, sh_cy, core_r, th.accent, th.bg);
             ui_gfx.strokeCircleAA(surf, sh_cx, sh_cy, collar_r, 2, th.border, th.accent);
-            ui_gfx.fillCircleAA(surf, sh_cx, sh_cy, dimple_r, th.muted, th.accent);
+            ui_gfx.fillCircleAA(surf, sh_cx, sh_cy, dimple_r, th.border, th.accent);
         }
 
         // Right: Flash / Torch card with active state inversion
@@ -726,7 +730,8 @@ pub const Renderer = struct {
             }
         }
 
-        // Main framed photograph + EXIF plate (only draws real entry thumbnail, never viewfinder buffer)
+        // Main framed photograph + EXIF plate (only draws real loaded or cached pixels)
+        var notice_rect: Rect = .{};
         if (app.gal.current()) |p| {
             const pc = lo.gal_photo_card;
             if (!pc.isEmpty()) {
@@ -735,21 +740,31 @@ pub const Renderer = struct {
                 const split = inner.splitBottom(@min(@as(u16, 86), inner.h / 3));
                 const img_r = split.rest.splitBottom(@min(@as(u16, 12), split.rest.h)).rest;
                 if (img_r.w >= 48 and img_r.h >= 48) {
-                    if (p.hasThumbnail()) {
+                    if (app.gal.viewerPixels()) |vp| {
+                        drawGray8Scaled(surf, img_r, vp.pixels, vp.width, vp.height);
+                    } else if (p.hasThumbnail()) {
                         drawGray8Scaled(surf, img_r, p.thumbnail.?, p.thumb_w, p.thumb_h);
                     } else {
                         surf.fillRect(img_r, th.surface_alt);
+                        const empty_lbl = if (app.gal.viewer_load_failed)
+                            "Photo load failed"
+                        else
+                            "Preview unavailable";
                         ui_gfx.drawTextAligned(
                             surf,
                             ctx.font(.body),
                             img_r.insetXY(16, 0),
-                            "Preview unavailable",
+                            empty_lbl,
                             .center,
                             th.muted,
                             th.surface_alt,
                         );
                     }
                     surf.strokeRect(img_r, 2, th.border_strong);
+                    if (img_r.w >= 140 and img_r.h >= 80) {
+                        const bw: u16 = @min(@as(u16, 360), img_r.w -| 24);
+                        notice_rect = Rect.init(img_r.x +| (img_r.w -| bw) / 2, img_r.y +| 12, bw, 44);
+                    }
                 }
                 const meta_rows = split.bottom.splitTop(split.bottom.h / 2);
                 ui_gfx.drawTextAligned(surf, ctx.font(.body), meta_rows.top, p.path(), .center, th.ink, th.bg);
@@ -764,6 +779,10 @@ pub const Renderer = struct {
                 ui_gfx.drawTextAligned(surf, ctx.font(.caption), meta_rows.rest, meta, .center, th.muted, th.bg);
             }
         } else if (surf.width() >= 120 and surf.height() >= 200) {
+            if (surf.width() >= 160 and lo.gal_header.bottom() +| 72 < 220) {
+                const bw: u16 = @min(@as(u16, 380), surf.width() -| 48);
+                notice_rect = Rect.init((surf.width() -| bw) / 2, lo.gal_header.bottom() +| 24, bw, 44);
+            }
             ui_gfx.drawTextAligned(
                 surf,
                 ctx.font(.body),
@@ -775,7 +794,7 @@ pub const Renderer = struct {
             );
         }
 
-        // Bottom contact-sheet filmstrip (honest per-entry thumbnail or placeholder)
+        // Bottom contact-sheet filmstrip (honest per-entry thumbnail or loaded pixels)
         if (!lo.gal_strip.isEmpty() and app.gal.count > 0) {
             const vis = @min(app.gal.count, lo.gal_thumb_count);
             for (0..vis) |idx| {
@@ -787,7 +806,9 @@ pub const Renderer = struct {
                 ui_gfx.drawCardElevated(surf, tr, @min(th.radius_card, 10), bg, th.border_strong, if (selected) th.card_elevation else 1);
                 const mini = Rect.init(tr.x +| 10, tr.y +| 10, tr.w -| 20, tr.h -| 40);
                 const entry = &app.gal.entries[idx];
-                if (entry.hasThumbnail()) {
+                if (app.gal.viewerPixelsForId(entry.id)) |vp| {
+                    drawGray8Scaled(surf, mini, vp.pixels, vp.width, vp.height);
+                } else if (entry.hasThumbnail()) {
                     drawGray8Scaled(surf, mini, entry.thumbnail.?, entry.thumb_w, entry.thumb_h);
                 } else {
                     surf.fillRect(mini, th.surface_alt);
@@ -808,6 +829,11 @@ pub const Renderer = struct {
             }
         }
 
+        // Gallery status/error banner (suppressed while delete modal is open)
+        if (app.notice != .none and !app.gal.delete_confirm_pending and !notice_rect.isEmpty()) {
+            drawNoticeBanner(app.notice, ctx, notice_rect);
+        }
+
         // Two-step delete confirmation modal
         if (app.gal.delete_confirm_pending) {
             if (!lo.gal_modal.isEmpty()) {
@@ -823,6 +849,19 @@ pub const Renderer = struct {
                     th.ink,
                     th.bg,
                 );
+                if (m.h >= 200) {
+                    if (app.gal.current()) |cur| {
+                        ui_gfx.drawTextAligned(
+                            surf,
+                            ctx.font(.caption),
+                            Rect.init(m.x +| 20, m.y +| 82, m.w -| 40, 28),
+                            cur.path(),
+                            .center,
+                            th.muted,
+                            th.bg,
+                        );
+                    }
+                }
                 if (!lo.gal_modal_cancel.isEmpty() and !lo.gal_modal_confirm.isEmpty()) {
                     const cr = @min(th.radius_pill, lo.gal_modal_cancel.h / 2);
                     ui_gfx.fillRoundedRect(surf, lo.gal_modal_cancel, cr, th.bg);
@@ -1032,4 +1071,133 @@ test "camera viewfinder blits live preview buffer with multiple gray shades and 
     }
     try std.testing.expect(distinct >= 5);
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+}
+
+fn testRenderPhotoLoader(_: ?*anyopaque, _: []const u8, dst: []u8) anyerror!cam_gallery.PhotoPixels {
+    const w: u16 = 32;
+    const h: u16 = 24;
+    const n: usize = @as(usize, w) * @as(usize, h);
+    if (dst.len < n) return error.BufferTooSmall;
+    for (0..h) |y| {
+        for (0..w) |x| {
+            dst[y * w + x] = @intCast(((x * 220) / w + (y * 35) / h) & 0xFF);
+        }
+    }
+    return .{ .pixels = dst[0..n], .width = w, .height = h };
+}
+
+fn testRenderPhotoDelete(_: ?*anyopaque, _: []const u8) anyerror!u32 {
+    return 512_000;
+}
+
+test "camera gallery renders PhotoLoaderHook pixels and delete error/success banners cleanly" {
+    const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(1072, .gray4) * 1408);
+    defer std.testing.allocator.free(buf);
+    var surf = Surface.init(1072, 1408, buf, .gray4);
+    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
+    var cam = cam_app.CameraApp.init();
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+    cam.onEnter();
+    cam.handleAction(.{ .shutter_press = 200 });
+    cam.handleAction(.open_gallery);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_unloaded = surf.crc32();
+
+    // Attach PhotoLoaderHook and select photo -> real pixels render into main card & filmstrip.
+    cam.attachPhotoLoader(.{ .load_photo_fn = testRenderPhotoLoader });
+    cam.handleAction(.{ .gallery_select = 0 });
+    _ = Renderer.draw(&cam, ctx);
+    const crc_loaded = surf.crc32();
+    try std.testing.expect(crc_loaded != crc_unloaded);
+
+    // Unhooked delete surfaces "DELETE FAILED" notice banner in gallery view.
+    cam.handleAction(.gallery_request_delete);
+    cam.handleAction(.gallery_confirm_delete);
+    try std.testing.expectEqual(cam_app.StatusNotice.delete_failed, cam.notice);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_del_fail = surf.crc32();
+    try std.testing.expect(crc_del_fail != crc_loaded);
+
+    // Detached SD card surfaces "NO SD CARD" notice banner in gallery view.
+    cam.attachPhotoDelete(.{ .delete_photo_fn = testRenderPhotoDelete });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = false, .free_kb = 0 } });
+    cam.handleAction(.gallery_request_delete);
+    cam.handleAction(.gallery_confirm_delete);
+    try std.testing.expectEqual(cam_app.StatusNotice.sd_not_mounted, cam.notice);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_no_sd = surf.crc32();
+    try std.testing.expect(crc_no_sd != crc_del_fail);
+
+    // Mounted SD + hooked delete removes photo and renders "PHOTO DELETED" on empty gallery.
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 510_000 } });
+    cam.handleAction(.gallery_request_delete);
+    cam.handleAction(.gallery_confirm_delete);
+    try std.testing.expectEqual(cam_app.StatusNotice.photo_deleted, cam.notice);
+    try std.testing.expectEqual(@as(usize, 0), cam.gal.count);
+    _ = Renderer.draw(&cam, ctx);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+}
+
+test "camera epaper_dark renders Viewfinder, Standby, and Gallery with crisp dark/light contrast" {
+    const viewports = [_]struct { w: u16, h: u16 }{
+        .{ .w = 1072, .h = 1408 },
+        .{ .w = 480, .h = 800 },
+    };
+
+    for (viewports) |vp| {
+        const buf_dark = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(vp.w, .gray4) * vp.h);
+        defer std.testing.allocator.free(buf_dark);
+        const buf_light = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(vp.w, .gray4) * vp.h);
+        defer std.testing.allocator.free(buf_light);
+
+        var surf_d = Surface.init(vp.w, vp.h, buf_dark, .gray4);
+        var surf_l = Surface.init(vp.w, vp.h, buf_light, .gray4);
+        const ctx_d = RenderCtx{ .surf = &surf_d, .theme = &ui_gfx.Theme.epaper_dark };
+        const ctx_l = RenderCtx{ .surf = &surf_l, .theme = &ui_gfx.Theme.epaper_light };
+
+        // 1. Standby screen (no sensor signal)
+        var cam = cam_app.CameraApp.init();
+        cam.setDarkMode(true);
+        cam.onEnter();
+        _ = Renderer.draw(&cam, ctx_d);
+        _ = Renderer.draw(&cam, ctx_l);
+        try std.testing.expect(surf_d.crc32() != surf_l.crc32());
+        // Standby background in epaper_dark is dark surface_alt (gray4 <= 4) with bright ink pixels.
+        try std.testing.expect(surf_d.getPixel(vp.w / 2, 120).toGray4() <= 4);
+
+        // 2. Live Viewfinder with AF lock, histogram, and notice banner
+        cam.sensor_ctrl.attachBackend(true);
+        cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+        cam.attachPhotoLoader(.{ .load_photo_fn = testRenderPhotoLoader });
+        cam.attachPhotoDelete(.{ .delete_photo_fn = testRenderPhotoDelete });
+        cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+        cam.onEnter();
+        const frame = testGradientFrame();
+        cam.setPreviewFrame(&frame);
+        cam.handleAction(.{ .tap_focus = .{ .x_pct = 50, .y_pct = 50 } });
+        cam.handleAction(.{ .af_complete = .{ .locked = true, .score = 920, .dac_code = 600 } });
+        cam.handleAction(.{ .shutter_press = 300 });
+        const sv_d = Renderer.draw(&cam, ctx_d);
+        _ = Renderer.draw(&cam, ctx_l);
+        try std.testing.expect(sv_d.af_box_drawn);
+        try std.testing.expect(sv_d.histogram_drawn);
+        try std.testing.expect(surf_d.crc32() != surf_l.crc32());
+
+        // 3. Gallery screen with loaded PGM pixels, notice banner, and delete modal
+        cam.handleAction(.open_gallery);
+        _ = Renderer.draw(&cam, ctx_d);
+        _ = Renderer.draw(&cam, ctx_l);
+        try std.testing.expect(surf_d.crc32() != surf_l.crc32());
+        // Root canvas background in epaper_dark gallery is pure BLACK (0) while header/card borders are bright.
+        try std.testing.expectEqual(@as(u4, 0), surf_d.getPixel(4, vp.h - 4).toGray4());
+
+        cam.handleAction(.gallery_request_delete);
+        const sm_d = Renderer.draw(&cam, ctx_d);
+        try std.testing.expect(sm_d.modal_drawn);
+        try std.testing.expectEqual(@as(u32, 0), surf_d.oob_writes);
+        try std.testing.expectEqual(@as(u32, 0), surf_l.oob_writes);
+    }
 }

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
+const interaction = @import("interaction.zig");
 const layout = @import("layout.zig");
 const launcher_app = @import("app.zig");
 const recent = @import("recent.zig");
@@ -512,9 +513,29 @@ fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *con
         ui_gfx.fillRoundedRect(ctx.surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
     }
 
-    // Header title
+    // Header title + tactile Dark Mode toggle tile
     const hdr_bg = th.surface;
     ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.body) else ctx.font(.heading), lo.shade_title, "Quick Controls", .left, th.ink, hdr_bg);
+    const dm_tile = interaction.darkModeTileRect(lo);
+    if (!dm_tile.isEmpty()) {
+        const dm_on = app.shade.dark_mode;
+        const dm_bg = if (dm_on) th.accent else th.bg;
+        const dm_fg = if (dm_on) th.accent_fg else th.ink;
+        const dm_rad = @min(th.radius_pill, dm_tile.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, dm_tile, dm_rad, dm_bg);
+        if (!dm_on) ui_gfx.strokeRoundedRect(ctx.surf, dm_tile, dm_rad, 2, th.border_strong);
+        const icon_sz: u16 = if (lo.compact) 18 else 22;
+        const icon_x: u16 = dm_tile.x +| 12;
+        const icon_y: u16 = dm_tile.y +| (dm_tile.h -| icon_sz) / 2;
+        ui_gfx.drawIcon(ctx.surf, if (dm_on) .moon else .sun, icon_x, icon_y, icon_sz, dm_fg, dm_bg);
+        const lbl_x: u16 = icon_x +| icon_sz +| 6;
+        const lbl_w: u16 = dm_tile.right() -| lbl_x -| 8;
+        const dm_lbl = if (lo.compact)
+            (if (dm_on) "DARK" else "LIGHT")
+        else
+            (if (dm_on) "DARK ON" else "DARK OFF");
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lbl_x, dm_tile.y, lbl_w, dm_tile.h), dm_lbl, .center, dm_fg, dm_bg);
+    }
 
     // Frontlight section eyebrow
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_eyebrow_left, "FRONTLIGHT", .left, th.muted, th.bg);
@@ -888,5 +909,50 @@ test "launcher renderer handles narrow canvases across home grid and quick shade
         home.shade.open = true;
         _ = draw(&home, ctx);
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    }
+}
+
+test "launcher and quick shade epaper_dark preserve high-contrast dark background and crisp foreground" {
+    var home = launcher_app.LauncherApp.init();
+    home.shade.dark_mode = true;
+    home.shade.wifi_enabled = true;
+    home.shade.radios_attached = true;
+    home.handleAction(.{ .record_activity = .{
+        .kind = .book_read,
+        .app_id = "reader",
+        .label = "Dune",
+        .subtitle = "42%",
+        .timestamp_s = 700,
+    } });
+
+    const w: u16 = 480;
+    const h: u16 = 800;
+    const buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(w, .gray4) * h);
+    defer std.testing.allocator.free(buf);
+    var surf = ui_gfx.Surface.init(w, h, buf, .gray4);
+
+    for ([_]bool{ false, true }) |shade_open| {
+        home.shade.open = shade_open;
+        _ = draw(&home, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
+        const crc_light = surf.crc32();
+
+        _ = draw(&home, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_dark });
+        const crc_dark = surf.crc32();
+        try std.testing.expect(crc_light != crc_dark);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+        var dark_px: usize = 0;
+        var bright_px: usize = 0;
+        var py: u16 = 0;
+        while (py < h) : (py += 4) {
+            var px: u16 = 0;
+            while (px < w) : (px += 4) {
+                const g = surf.getPixel(px, py).toGray4();
+                if (g <= 2) dark_px += 1;
+                if (g >= 12) bright_px += 1;
+            }
+        }
+        try std.testing.expect(dark_px > bright_px);
+        try std.testing.expect(bright_px >= 60);
     }
 }

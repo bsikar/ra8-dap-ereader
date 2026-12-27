@@ -159,7 +159,74 @@ pub const BookEntry = struct {
         if (self.format.defaultRtl()) return true;
         return settings_rtl_default;
     }
+
+    pub fn setTitle(self: *BookEntry, new_title: []const u8) void {
+        self.title_len = copyTrunc(&self.title_buf, new_title);
+    }
+
+    pub fn setAuthor(self: *BookEntry, new_author: []const u8) void {
+        self.author_len = copyTrunc(&self.author_buf, new_author);
+    }
 };
+
+pub const SdBookEntry = struct {
+    name: []const u8,
+    file_size_bytes: u64 = 0,
+    is_dir: bool = false,
+    title: ?[]const u8 = null,
+    author: ?[]const u8 = null,
+    total_pages: u32 = 1,
+    book_id: ?u32 = null,
+};
+
+pub fn detectFormatFromName(filename: []const u8) ?BookFormat {
+    const dot = std.mem.lastIndexOfScalar(u8, filename, '.') orelse return null;
+    const ext = filename[dot..];
+    if (asciiEqlIgnoreCase(ext, ".epub")) return .epub;
+    if (asciiEqlIgnoreCase(ext, ".cbz")) return .cbz;
+    if (asciiEqlIgnoreCase(ext, ".txt")) return .txt;
+    return null;
+}
+
+pub fn deterministicSdBookId(path: []const u8) u32 {
+    var h: u32 = 0x811c_9dc5;
+    for (path) |b| {
+        h ^= std.ascii.toLower(b);
+        h *%= 0x0100_0193;
+    }
+    return if (h == 0) 1 else h;
+}
+
+pub fn buildSdBookPath(name: []const u8, out: *[MAX_PATH_LEN]u8) []const u8 {
+    if (name.len > 0 and name[0] == '/') {
+        const n = copyTrunc(out, name);
+        return out[0..n];
+    }
+    const prefix = "/BOOKS/";
+    @memcpy(out[0..prefix.len], prefix);
+    const rem_cap = MAX_PATH_LEN - prefix.len;
+    const n = ui_gfx.utf8SafeLen(name[0..@min(rem_cap, name.len)]);
+    @memcpy(out[prefix.len .. prefix.len + n], name[0..n]);
+    return out[0 .. prefix.len + n];
+}
+
+pub fn deriveTitleFromFilename(name: []const u8, out: *[MAX_TITLE_LEN]u8) []const u8 {
+    const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |slash| name[slash + 1 ..] else name;
+    const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| (if (dot > 0) base[0..dot] else base) else base;
+    const raw_len = ui_gfx.utf8SafeLen(stem[0..@min(MAX_TITLE_LEN, stem.len)]);
+    for (0..raw_len) |i| {
+        out[i] = if (stem[i] == '_') ' ' else stem[i];
+    }
+    const trimmed = std.mem.trim(u8, out[0..raw_len], " \t");
+    if (trimmed.len > 0) {
+        if (trimmed.ptr != out.ptr) {
+            std.mem.copyForwards(u8, out[0..trimmed.len], trimmed);
+        }
+        return out[0..trimmed.len];
+    }
+    const n = copyTrunc(out, base);
+    return out[0..n];
+}
 
 pub const BookInput = struct {
     id: u32,
@@ -227,6 +294,57 @@ pub const LibraryShelf = struct {
 
     pub fn attachSearchProvider(self: *LibraryShelf, provider: ?FullTextSearchProvider) void {
         self.search_provider = provider;
+    }
+
+    pub fn clearBooks(self: *LibraryShelf) void {
+        self.book_count = 0;
+        self.page_index = 0;
+        self.selected_index = 0;
+    }
+
+    /// Populates the shelf from SD `/BOOKS` directory entries (`.epub`, `.cbz`, `.txt`),
+    /// leaving an honest empty shelf when zero supported books are present.
+    pub fn syncFromSd(self: *LibraryShelf, entries: []const SdBookEntry) usize {
+        self.clearBooks();
+        var added: usize = 0;
+        for (entries, 0..) |item, idx| {
+            if (item.is_dir or item.name.len == 0) continue;
+            const base = if (std.mem.lastIndexOfScalar(u8, item.name, '/')) |s| item.name[s + 1 ..] else item.name;
+            if (base.len == 0 or base[0] == '.') continue;
+            const fmt = detectFormatFromName(base) orelse continue;
+
+            var path_buf: [MAX_PATH_LEN]u8 = @splat(0);
+            const full_path = buildSdBookPath(item.name, &path_buf);
+
+            var title_buf: [MAX_TITLE_LEN]u8 = @splat(0);
+            const title_slice = if (item.title) |t|
+                (if (t.len > 0) t else deriveTitleFromFilename(base, &title_buf))
+            else
+                deriveTitleFromFilename(base, &title_buf);
+
+            const author_slice = if (item.author) |a| (if (a.len > 0) a else "--") else "--";
+            const id: u32 = if (item.book_id) |bid|
+                (if (bid != 0) bid else deterministicSdBookId(full_path))
+            else
+                deterministicSdBookId(full_path);
+
+            _ = self.addBook(.{
+                .id = id,
+                .title = title_slice,
+                .author = author_slice,
+                .path = full_path,
+                .format = fmt,
+                .file_size_bytes = item.file_size_bytes,
+                .total_pages = @max(item.total_pages, 1),
+                .added_ts = @as(u64, entries.len - idx),
+            }) catch |err| switch (err) {
+                error.DuplicateBookId => continue,
+                error.LibraryFull => break,
+                else => continue,
+            };
+            added += 1;
+        }
+        return added;
     }
 
     pub fn addBook(self: *LibraryShelf, input: BookInput) LibraryError!*BookEntry {
@@ -712,4 +830,41 @@ test "library edge cases: duplicates, removal, text filter, and all sort keys" {
     try shelf.removeBook(2);
     try std.testing.expectEqual(@as(usize, 2), shelf.book_count);
     try std.testing.expectError(error.BookNotFound, shelf.removeBook(2));
+}
+
+test "library syncFromSd filters supported formats, preserves honest empty state, and derives deterministic IDs" {
+    var shelf = LibraryShelf.init();
+
+    // Empty SD listing keeps an honest empty shelf.
+    try std.testing.expectEqual(@as(usize, 0), shelf.syncFromSd(&.{}));
+    try std.testing.expectEqual(@as(usize, 0), shelf.book_count);
+
+    const sd_entries = [_]SdBookEntry{
+        .{ .name = "EARNEST.EPUB", .file_size_bytes = 120_000 },
+        .{ .name = "MANGA_01.CBZ", .file_size_bytes = 540_000 },
+        .{ .name = "notes.txt", .file_size_bytes = 4096 },
+        .{ .name = "COVER.JPG", .file_size_bytes = 12_000 },
+        .{ .name = ".HIDDEN.EPUB", .file_size_bytes = 1024 },
+        .{ .name = "SUBDIR", .is_dir = true },
+    };
+    const count = shelf.syncFromSd(&sd_entries);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqual(@as(usize, 3), shelf.book_count);
+    try std.testing.expectEqualStrings("/BOOKS/EARNEST.EPUB", shelf.books[0].path());
+    try std.testing.expectEqualStrings("EARNEST", shelf.books[0].title());
+    try std.testing.expectEqualStrings("--", shelf.books[0].author());
+    try std.testing.expectEqual(BookFormat.epub, shelf.books[0].format);
+    try std.testing.expectEqualStrings("MANGA 01", shelf.books[1].title());
+    try std.testing.expectEqual(BookFormat.cbz, shelf.books[1].format);
+    try std.testing.expectEqual(BookFormat.txt, shelf.books[2].format);
+
+    // Case-insensitive deterministic IDs across re-syncs.
+    try std.testing.expectEqual(
+        deterministicSdBookId("/BOOKS/EARNEST.EPUB"),
+        deterministicSdBookId("/BOOKS/earnest.epub"),
+    );
+
+    // Re-sync with 0 books clears back to honest empty state.
+    try std.testing.expectEqual(@as(usize, 0), shelf.syncFromSd(&.{}));
+    try std.testing.expectEqual(@as(usize, 0), shelf.book_count);
 }

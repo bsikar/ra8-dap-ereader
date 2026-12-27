@@ -26,6 +26,8 @@ pub const StatusNotice = enum(u8) {
     flash_thermal_locked,
     camera_thermal_shutdown,
     photo_deleted,
+    delete_failed,
+    photo_load_failed,
 };
 
 pub const RefreshHint = enum(u8) {
@@ -50,12 +52,14 @@ pub const Action = union(enum) {
     set_resolution: sensor.CaptureResolution,
     gallery_next,
     gallery_prev,
+    gallery_select: usize,
     gallery_request_delete,
     gallery_confirm_delete,
     gallery_cancel_delete,
     update_ae: sensor.AeTelemetry,
     update_thermal: sensor.ThermalStatus,
     update_storage: gallery.StorageStatus,
+    set_dark_mode: bool,
     exit_camera,
 };
 
@@ -72,11 +76,51 @@ pub const CameraApp = struct {
     dirty_refresh: RefreshHint = .quality_gc16,
     exit_requested: bool = false,
     active: bool = false,
+    dark_mode: bool = false,
     preview_luma: [preview_w * preview_h]u8 = @splat(0),
     has_preview: bool = false,
 
     pub fn init() CameraApp {
         return .{};
+    }
+
+    pub fn setDarkMode(self: *CameraApp, enabled: bool) void {
+        if (self.dark_mode != enabled) {
+            self.dark_mode = enabled;
+            self.dirty_refresh = .quality_gc16;
+        }
+    }
+
+    pub fn attachPhotoLoader(self: *CameraApp, hook: ?gallery.PhotoLoaderHook) void {
+        self.gal.attachPhotoLoader(hook);
+    }
+
+    pub fn attachPhotoDelete(self: *CameraApp, hook: ?gallery.PhotoDeleteHook) void {
+        self.gal.attachPhotoDelete(hook);
+    }
+
+    pub fn attachViewerScratch(self: *CameraApp, scratch: ?[]u8) void {
+        self.gal.attachViewerScratch(scratch);
+    }
+
+    fn loadSelectedGalleryPhoto(self: *CameraApp, report_errors: bool) void {
+        if (self.gal.count == 0) {
+            self.gal.clearViewer();
+            return;
+        }
+        if (self.gal.photo_loader == null) return;
+        if (self.gal.loadSelectedPhoto()) |_| {
+            if (self.notice == .photo_load_failed or self.notice == .delete_failed or self.notice == .sd_not_mounted) {
+                self.notice = .none;
+            }
+        } else |err| {
+            if (!report_errors) return;
+            switch (err) {
+                error.SdNotMounted => self.notice = .sd_not_mounted,
+                error.InvalidPhoto, error.LoadFailed => self.notice = .photo_load_failed,
+                error.NoPhotoSelected, error.LoaderUnavailable => {},
+            }
+        }
     }
 
     pub fn onEnter(self: *CameraApp) void {
@@ -141,6 +185,7 @@ pub const CameraApp = struct {
                 // Power down sensor rails while browsing saved photos to save power & heat.
                 self.sensor_ctrl.safeShutdown();
                 self.screen = .gallery;
+                self.loadSelectedGalleryPhoto(true);
                 self.dirty_refresh = .quality_gc16;
             },
             .shutter_press => |timestamp_s| {
@@ -226,12 +271,20 @@ pub const CameraApp = struct {
             .gallery_next => {
                 if (self.screen == .gallery) {
                     self.gal.nextPhoto();
+                    self.loadSelectedGalleryPhoto(true);
                     self.dirty_refresh = .quality_gc16;
                 }
             },
             .gallery_prev => {
                 if (self.screen == .gallery) {
                     self.gal.prevPhoto();
+                    self.loadSelectedGalleryPhoto(true);
+                    self.dirty_refresh = .quality_gc16;
+                }
+            },
+            .gallery_select => |idx| {
+                if (self.screen == .gallery and self.gal.selectPhoto(idx)) {
+                    self.loadSelectedGalleryPhoto(true);
                     self.dirty_refresh = .quality_gc16;
                 }
             },
@@ -242,9 +295,23 @@ pub const CameraApp = struct {
                 }
             },
             .gallery_confirm_delete => {
-                if (self.screen == .gallery and self.gal.confirmDeleteSelected()) {
+                if (self.screen != .gallery) return;
+                if (self.gal.confirmDeleteSelected()) |_| {
                     self.notice = .photo_deleted;
+                    self.loadSelectedGalleryPhoto(false);
                     self.dirty_refresh = .quality_gc16;
+                } else |err| {
+                    switch (err) {
+                        error.NotPending, error.NoPhotoSelected => {},
+                        error.SdNotMounted => {
+                            self.notice = .sd_not_mounted;
+                            self.dirty_refresh = .fast_du;
+                        },
+                        error.DeleteUnavailable, error.DeleteFailed => {
+                            self.notice = .delete_failed;
+                            self.dirty_refresh = .fast_du;
+                        },
+                    }
                 }
             },
             .gallery_cancel_delete => {
@@ -266,6 +333,12 @@ pub const CameraApp = struct {
             },
             .update_storage => |st| {
                 self.gal.storage = st;
+                if (!st.sd_mounted) {
+                    self.gal.clearViewer();
+                }
+            },
+            .set_dark_mode => |enabled| {
+                self.setDarkMode(enabled);
             },
             .exit_camera => {
                 self.sensor_ctrl.safeShutdown();
@@ -298,6 +371,17 @@ fn testCaptureWrite(_: ?*anyopaque, req: gallery.CaptureRequest) gallery.Capture
     return req.resolution.estimatedJpegKb();
 }
 
+fn testDeletePhoto(_: ?*anyopaque, _: []const u8) anyerror!u32 {
+    return 512_000;
+}
+
+fn testLoadPhoto(_: ?*anyopaque, _: []const u8, dst: []u8) anyerror!gallery.PhotoPixels {
+    const px_len: usize = 16 * 12;
+    if (dst.len < px_len) return error.BufferTooSmall;
+    @memset(dst[0..px_len], 0x90);
+    return .{ .pixels = dst[0..px_len], .width = 16, .height = 12 };
+}
+
 test "camera defaults honestly without attached hardware: no synthetic preview, no fake SD, shutter reports unavailable" {
     var cam = CameraApp.init();
     cam.onEnter();
@@ -327,6 +411,8 @@ test "camera end-to-end viewfinder, capture save, gallery browse/delete, and saf
     var cam = CameraApp.init();
     cam.sensor_ctrl.attachBackend(true);
     cam.gal.attachCaptureSink(.{ .write_fn = testCaptureWrite });
+    cam.attachPhotoLoader(.{ .load_photo_fn = testLoadPhoto });
+    cam.attachPhotoDelete(.{ .delete_photo_fn = testDeletePhoto });
     cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
     cam.onEnter();
     try std.testing.expect(cam.sensor_ctrl.rails.isFullyActive());
@@ -343,15 +429,18 @@ test "camera end-to-end viewfinder, capture save, gallery browse/delete, and saf
     const saved_photo = cam.gal.current() orelse return error.TestUnexpectedResult;
     try std.testing.expect(saved_photo.flash_fired);
 
-    // Opening gallery safely powers down sensor rails.
+    // Opening gallery safely powers down sensor rails and loads real photo pixels.
     cam.handleAction(.open_gallery);
     try std.testing.expectEqual(Screen.gallery, cam.screen);
     try std.testing.expect(!cam.sensor_ctrl.rails.isPowered());
+    try std.testing.expect(cam.gal.viewerPixels() != null);
 
     cam.handleAction(.gallery_request_delete);
     cam.handleAction(.gallery_confirm_delete);
     try std.testing.expectEqual(StatusNotice.photo_deleted, cam.notice);
     try std.testing.expectEqual(@as(usize, 0), cam.gal.count);
+    try std.testing.expect(cam.gal.viewerPixels() == null);
+    try std.testing.expectEqual(@as(u32, 512_000), cam.gal.storage.free_kb);
 
     // Return to viewfinder, then exit -- rails and torch must be cleanly off.
     cam.handleAction(.open_viewfinder);
@@ -363,6 +452,30 @@ test "camera end-to-end viewfinder, capture save, gallery browse/delete, and saf
     try std.testing.expect(!cam.sensor_ctrl.rails.isPowered());
     try std.testing.expect(!cam.sensor_ctrl.flash.torch_active);
     try std.testing.expectEqual(sensor.SensorState.off, cam.sensor_ctrl.state);
+}
+
+test "camera gallery delete surfaces honest errors when unhooked or SD detached" {
+    var cam = CameraApp.init();
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testCaptureWrite });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 100_000 } });
+    cam.onEnter();
+    cam.handleAction(.{ .shutter_press = 100 });
+    cam.handleAction(.open_gallery);
+
+    // Unhooked delete surfaces delete_failed and preserves gallery entry.
+    cam.handleAction(.gallery_request_delete);
+    cam.handleAction(.gallery_confirm_delete);
+    try std.testing.expectEqual(StatusNotice.delete_failed, cam.notice);
+    try std.testing.expectEqual(@as(usize, 1), cam.gal.count);
+
+    // Detached SD card surfaces sd_not_mounted even when hook is attached.
+    cam.attachPhotoDelete(.{ .delete_photo_fn = testDeletePhoto });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = false, .free_kb = 0 } });
+    cam.handleAction(.gallery_request_delete);
+    cam.handleAction(.gallery_confirm_delete);
+    try std.testing.expectEqual(StatusNotice.sd_not_mounted, cam.notice);
+    try std.testing.expectEqual(@as(usize, 1), cam.gal.count);
 }
 
 test "camera handles thermal critical shutdown, sd errors, preview refresh hints, and suspend/resume rails" {

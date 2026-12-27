@@ -8,6 +8,7 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const settings_app = @import("app.zig");
+const connectivity = @import("connectivity.zig");
 const device = @import("device.zig");
 const layout = @import("layout.zig");
 
@@ -24,9 +25,15 @@ pub const HitResult = enum(u8) {
     header_back,
     menu_row,
     wifi_toggle,
+    wifi_scan,
+    wifi_connect,
+    wifi_disconnect,
     wifi_ap_row,
     bt_toggle,
+    bt_scan,
+    bt_disconnect,
     bt_device_row,
+    bt_codec_pill,
     display_warm_slider,
     display_cool_slider,
     display_refresh_pill,
@@ -37,6 +44,75 @@ pub const HitResult = enum(u8) {
     ota_action_button,
     factory_reset_keep_sd_toggle,
 };
+
+pub const bt_codecs = [_]connectivity.BtCodec{
+    .sbc,
+    .aac,
+    .aptx,
+    .aptx_hd,
+    .ldac,
+};
+
+pub fn wifiScanBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
+    const tc = lo.wifi_toggle_card;
+    const tg = lo.wifi_toggle;
+    if (tc.isEmpty() or tg.isEmpty() or tc.w < 320) return .{};
+    const bw: u16 = if (lo.compact) 80 else 124;
+    if (tg.x <= tc.x +| bw +| 112) return .{};
+    return ui_gfx.Rect.init(tg.x -| (bw +| 16), tc.y +| 14, bw, 40).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn wifiDisconnectBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
+    const tc = lo.wifi_toggle_card;
+    const scan_r = wifiScanBtnRect(lo);
+    if (tc.isEmpty() or scan_r.isEmpty()) return .{};
+    const bw: u16 = if (lo.compact) 90 else 152;
+    if (scan_r.x <= tc.x +| bw +| 112) return .{};
+    return ui_gfx.Rect.init(scan_r.x -| (bw +| 12), tc.y +| 14, bw, 40).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn wifiApActionRect(rr: ui_gfx.Rect) ui_gfx.Rect {
+    if (rr.isEmpty() or rr.w <= 340) return .{};
+    return ui_gfx.Rect.init(rr.right() -| 150, rr.y +| 18, 136, 32);
+}
+
+pub fn btScanBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
+    const tc = lo.bt_toggle_card;
+    const tg = lo.bt_toggle;
+    if (tc.isEmpty() or tg.isEmpty() or tc.w < 320) return .{};
+    const bw: u16 = if (lo.compact) 80 else 124;
+    if (tg.x <= tc.x +| bw +| 132) return .{};
+    return ui_gfx.Rect.init(tg.x -| (bw +| 16), tc.y +| 14, bw, 40).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn btDisconnectBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
+    const tc = lo.bt_toggle_card;
+    const scan_r = btScanBtnRect(lo);
+    if (tc.isEmpty() or scan_r.isEmpty() or lo.compact) return .{};
+    const bw: u16 = 152;
+    if (scan_r.x <= tc.x +| bw +| 220) return .{};
+    return ui_gfx.Rect.init(scan_r.x -| (bw +| 12), tc.y +| 14, bw, 40).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn btCodecCardRect(lo: *const layout.Layout) ui_gfx.Rect {
+    if (lo.viewport.h < 320 or lo.viewport.w < 240) return .{};
+    const ch: u16 = if (lo.compact) 96 else 108;
+    const margin_bot: u16 = if (lo.compact) 16 else 24;
+    const y: u16 = lo.viewport.h -| (ch +| margin_bot);
+    if (y <= lo.bt_toggle_card.bottom() +| 24) return .{};
+    return ui_gfx.Rect.init(lo.pad, y, lo.viewport.w -| (lo.pad *| 2), ch).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn btCodecPillRect(lo: *const layout.Layout, idx: usize) ui_gfx.Rect {
+    if (idx >= bt_codecs.len) return .{};
+    const card = btCodecCardRect(lo);
+    if (card.isEmpty() or card.w < 160) return .{};
+    const px: u16 = if (lo.compact) 10 else 16;
+    const ph: u16 = if (lo.compact) 36 else 40;
+    const gap: u16 = if (lo.compact) 6 else 12;
+    const band = ui_gfx.Rect.init(card.x +| px, card.bottom() -| (ph +| 12), card.w -| (px *| 2), ph);
+    return band.gridCell(bt_codecs.len, 1, @intCast(idx), 0, gap, 0);
+}
 
 const menu_sections = [_]settings_app.Section{
     .wifi,
@@ -107,10 +183,28 @@ pub const TouchController = struct {
             app.handleAction(.wifi_toggle);
             return .wifi_toggle;
         }
+        if (app.wifi.enabled and wifiScanBtnRect(lo).contains(input.x, input.y)) {
+            app.handleAction(.wifi_scan);
+            return .wifi_scan;
+        }
+        if (app.wifi.state == .connected and wifiDisconnectBtnRect(lo).contains(input.x, input.y)) {
+            app.handleAction(.wifi_disconnect);
+            return .wifi_disconnect;
+        }
         var idx: usize = 0;
         while (idx < app.wifi.ap_count) : (idx += 1) {
-            if (lo.wifiApRow(idx).contains(input.x, input.y)) {
+            const rr = lo.wifiApRow(idx);
+            if (rr.contains(input.x, input.y)) {
                 app.handleAction(.{ .wifi_select = idx });
+                if (app.wifi.enabled and wifiApActionRect(rr).contains(input.x, input.y)) {
+                    const ap = &app.wifi.aps[idx];
+                    if (app.wifi.state == .connected and std.mem.eql(u8, ap.ssid(), app.wifi.connectedSsid())) {
+                        app.handleAction(.wifi_disconnect);
+                        return .wifi_disconnect;
+                    }
+                    app.handleAction(.wifi_connect_selected);
+                    return .wifi_connect;
+                }
                 return .wifi_ap_row;
             }
         }
@@ -123,10 +217,32 @@ pub const TouchController = struct {
             app.handleAction(.bt_toggle);
             return .bt_toggle;
         }
+        if (app.bt.enabled and btScanBtnRect(lo).contains(input.x, input.y)) {
+            app.handleAction(.bt_scan);
+            return .bt_scan;
+        }
+        if (app.bt.connectedDevice() != null and btDisconnectBtnRect(lo).contains(input.x, input.y)) {
+            app.handleAction(.bt_disconnect);
+            return .bt_disconnect;
+        }
+        for (bt_codecs, 0..) |codec, c_idx| {
+            if (btCodecPillRect(lo, c_idx).contains(input.x, input.y)) {
+                app.handleAction(.{ .bt_select_codec = codec });
+                return .bt_codec_pill;
+            }
+        }
+        const codec_card = btCodecCardRect(lo);
         var idx: usize = 0;
         while (idx < app.bt.device_count) : (idx += 1) {
-            if (lo.btDeviceRow(idx).contains(input.x, input.y)) {
+            const rr = lo.btDeviceRow(idx);
+            if (rr.isEmpty()) break;
+            if (!codec_card.isEmpty() and rr.bottom() +| 12 > codec_card.y) break;
+            if (rr.contains(input.x, input.y)) {
                 app.handleAction(.{ .bt_select = idx });
+                if (app.bt.devices[idx].state == .connected) {
+                    app.handleAction(.bt_disconnect);
+                    return .bt_disconnect;
+                }
                 app.handleAction(.bt_pair_selected);
                 return .bt_device_row;
             }
@@ -207,8 +323,8 @@ pub const TouchController = struct {
     /// Commits a validated WPA2/WPA3 passphrase from `VirtualKeyboard` and initiates connection.
     pub fn commitWifiPassphrase(app: *settings_app.SettingsApp, passphrase: []const u8) bool {
         if (passphrase.len < 8 or passphrase.len > 63) return false;
-        app.handleAction(.wifi_connect_selected);
-        return app.wifi.state == .connecting;
+        app.handleAction(.{ .wifi_join_selected = passphrase });
+        return app.wifi.state == .connecting or app.wifi.state == .connected;
     }
 };
 
@@ -328,4 +444,89 @@ test "settings interaction hits menu rows, toggles, display sliders, ota button,
         .y = sw1.y + 12,
     }));
     try std.testing.expectEqual(device.RefreshPreference.balanced_gc4, s.display.refresh_pref);
+}
+
+test "settings interaction hits Wi-Fi scan/connect/disconnect and BT scan/disconnect/codec pills with zero overlaps" {
+    var s = settings_app.SettingsApp.init();
+    const lo = layout.Layout.compute(1072, 1408);
+
+    // Verify new Wi-Fi and BT interactive button rects are disjoint from toggles and each other.
+    const w_scan = wifiScanBtnRect(&lo);
+    const w_disc = wifiDisconnectBtnRect(&lo);
+    try std.testing.expect(!w_scan.isEmpty() and !w_disc.isEmpty());
+    try std.testing.expect(w_scan.intersect(lo.wifi_toggle).isEmpty());
+    try std.testing.expect(w_scan.intersect(w_disc).isEmpty());
+
+    const b_scan = btScanBtnRect(&lo);
+    const b_disc = btDisconnectBtnRect(&lo);
+    const b_card = btCodecCardRect(&lo);
+    try std.testing.expect(!b_scan.isEmpty() and !b_disc.isEmpty() and !b_card.isEmpty());
+    try std.testing.expect(b_scan.intersect(lo.bt_toggle).isEmpty());
+    try std.testing.expect(b_scan.intersect(b_disc).isEmpty());
+    for (0..bt_codecs.len) |i| {
+        const pi = btCodecPillRect(&lo, i);
+        try std.testing.expect(!pi.isEmpty());
+        for (i + 1..bt_codecs.len) |j| {
+            try std.testing.expect(pi.intersect(btCodecPillRect(&lo, j)).isEmpty());
+        }
+    }
+
+    // Wi-Fi touch flow: toggle -> SCAN -> AP action pill CONNECT -> AP action pill DISCONNECT.
+    s.handleAction(.{ .open_section = .wifi });
+    s.handleAction(.wifi_toggle);
+    try std.testing.expectEqual(HitResult.wifi_scan, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = w_scan.x + 20,
+        .y = w_scan.y + 16,
+    }));
+    try std.testing.expectEqual(connectivity.WifiState.scanning, s.wifi.state);
+    try s.wifi.addScanResult("StudioNet", -54, 6, .wpa3, true);
+
+    const ap0_act = wifiApActionRect(lo.wifiApRow(0));
+    try std.testing.expectEqual(HitResult.wifi_connect, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = ap0_act.x + 20,
+        .y = ap0_act.y + 12,
+    }));
+    try std.testing.expectEqual(connectivity.WifiState.connecting, s.wifi.state);
+    s.wifi.onConnected("192.0.2.50");
+    try std.testing.expectEqual(HitResult.wifi_disconnect, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = w_disc.x + 20,
+        .y = w_disc.y + 16,
+    }));
+    try std.testing.expectEqual(connectivity.WifiState.disconnected, s.wifi.state);
+
+    // BT touch flow: toggle -> SCAN -> Codec pill -> device connect -> header DISCONNECT.
+    s.handleAction(.{ .open_section = .bluetooth });
+    s.handleAction(.bt_toggle);
+    try std.testing.expectEqual(HitResult.bt_scan, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = b_scan.x + 20,
+        .y = b_scan.y + 16,
+    }));
+    try std.testing.expect(s.bt.discovering);
+
+    const aptx_pill = btCodecPillRect(&lo, 2);
+    try std.testing.expectEqual(HitResult.bt_codec_pill, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = aptx_pill.x + 12,
+        .y = aptx_pill.y + 12,
+    }));
+    try std.testing.expectEqual(connectivity.BtCodec.aptx, s.bt.active_codec);
+
+    try s.bt.addDeviceWithAddr(1, "020000001001", "Focal Bathys", .ldac, .paired, -60);
+    const dev0 = lo.btDeviceRow(0);
+    try std.testing.expectEqual(HitResult.bt_device_row, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = dev0.x + 40,
+        .y = dev0.y + 20,
+    }));
+    try std.testing.expect(s.bt.completePairAndConnect(1, .ldac, 85));
+    try std.testing.expectEqual(HitResult.bt_disconnect, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = b_disc.x + 20,
+        .y = b_disc.y + 16,
+    }));
+    try std.testing.expect(s.bt.connectedDevice() == null);
 }

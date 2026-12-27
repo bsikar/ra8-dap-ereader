@@ -261,6 +261,13 @@ pub fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, search_qu
         ops += renderLibraryList(ctx, lo, ctrl, indices[0..total_visible], start, metrics);
     }
 
+    if (ctrl.statusNotice().len > 0 and w > 64 and lo.footer.y > lo.content.y + 64) {
+        const toast = Rect.init(24, lo.footer.y -| 56, w -| 48, 46);
+        ui_gfx.drawCardElevated(ctx.surf, toast, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), toast.insetXY(16, 8), ctrl.statusNotice(), .center, ctx.theme.ink, ctx.theme.surface);
+        ops += 2;
+    }
+
     // Footer status strip.
     ctx.surf.hline(0, lo.footer.y, w, ctx.theme.border);
     var left_buf: [32]u8 = undefined;
@@ -325,18 +332,18 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
     // Clean airy paper frame: real reflow prose or honest empty-page notice (zero fake bars/panels).
     if (!ctrl.engine.book_open) {
         ui_gfx.drawRule(ctx.surf, lo.page_rect.x, lo.page_rect.y, lo.page_rect.w, ctx.theme.border, false);
-        ops += 1 + drawEmptyPageNotice(ctx, lo.page_rect, false, false);
+        ops += 1 + drawEmptyPageNotice(ctx, lo.page_rect, false, false, ctrl.statusNotice());
     } else if (ctrl.engine.mode == .paged_reflow) {
         ui_gfx.drawRule(ctx.surf, lo.page_rect.x, lo.page_rect.y, lo.page_rect.w, ctx.theme.border, false);
         ops += 1;
         if (ctrl.page_line_count > 0) {
             ops += drawReflowRealText(ctx, ctrl, lo.page_rect);
         } else {
-            ops += drawEmptyPageNotice(ctx, lo.page_rect, true, false);
+            ops += drawEmptyPageNotice(ctx, lo.page_rect, true, false, ctrl.statusNotice());
         }
     } else {
         ctx.surf.strokeRect(lo.page_rect, 2, ctx.theme.border);
-        ops += 1 + drawEmptyPageNotice(ctx, lo.page_rect, true, true);
+        ops += 1 + drawEmptyPageNotice(ctx, lo.page_rect, true, true, ctrl.statusNotice());
     }
 
     // Zoom minimap when zoomed in.
@@ -552,9 +559,11 @@ fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect)
     return ops;
 }
 
-fn drawEmptyPageNotice(ctx: RenderCtx, page: Rect, book_open: bool, is_image_mode: bool) u32 {
+fn drawEmptyPageNotice(ctx: RenderCtx, page: Rect, book_open: bool, is_image_mode: bool, notice: []const u8) u32 {
     if (page.w < 48 or page.h < 48) return 0;
-    const msg = if (!book_open)
+    const msg = if (notice.len > 0)
+        notice
+    else if (!book_open)
         "No book open"
     else if (is_image_mode)
         "Book file not loaded"
@@ -663,6 +672,9 @@ fn renderLibraryGrid(
 ) u32 {
     var ops: u32 = 0;
     const dark = ctx.theme.is_dark;
+    const card_bg = if (dark) ctx.theme.surface else ctx.theme.bg;
+    const spine_col = if (dark) ctx.theme.border else ctx.theme.border_strong;
+    const prog_track = if (dark) ctx.theme.bg else ctx.theme.surface;
     const cols: usize = @max(metrics.columns, 1);
     var slot: usize = 0;
     while (slot < metrics.items_per_page and start + slot < indices.len) : (slot += 1) {
@@ -670,7 +682,7 @@ fn renderLibraryGrid(
         const card = lo.gridCardRect(slot % cols, slot / cols, metrics);
         if (card.w < 48 or card.h < 64) continue;
 
-        ui_gfx.drawCardElevated(ctx.surf, card, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border, ctx.theme.card_elevation);
+        ui_gfx.drawCardElevated(ctx.surf, card, ctx.theme.radius_card, card_bg, ctx.theme.border, ctx.theme.card_elevation);
         ops += 1;
 
         // Sculpted clothbound hardcover jacket with Bayer linen gradient & spine crease.
@@ -681,7 +693,7 @@ fn renderLibraryGrid(
             ctx.surf.strokeRect(cover, 2, ctx.theme.border_strong);
 
             const spine_w: u16 = @min(14, cover.w / 6);
-            ctx.surf.fillRect(Rect.init(cover.x +| 2, cover.y +| 2, spine_w, cover.h -| 4), ctx.theme.border_strong);
+            ctx.surf.fillRect(Rect.init(cover.x +| 2, cover.y +| 2, spine_w, cover.h -| 4), spine_col);
             if (cover.w > spine_w + 6) {
                 ctx.surf.vline(cover.x +| spine_w +| 5, cover.y +| 4, cover.h -| 8, ctx.theme.border);
             }
@@ -705,15 +717,15 @@ fn renderLibraryGrid(
         const meta_y: u16 = cover.bottom() +| 10;
         const meta_w: u16 = card.w -| 24;
         if (@as(u32, meta_y) + 54 <= card.bottom()) {
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(card.x +| 12, meta_y, meta_w, 28), book.title(), .left, ctx.theme.ink, ctx.theme.bg);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.x +| 12, meta_y +| 30, meta_w, 20), book.author(), .left, ctx.theme.muted, ctx.theme.bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(card.x +| 12, meta_y, meta_w, 28), book.title(), .left, ctx.theme.ink, card_bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.x +| 12, meta_y +| 30, meta_w, 20), book.author(), .left, ctx.theme.muted, card_bg);
             ops += 2;
         }
         if (card.h >= 120) {
-            ui_gfx.drawProgressBar(ctx.surf, Rect.init(card.x +| 12, card.bottom() -| 22, card.w -| 78, 8), book.progress_permille, ctx.theme.accent, ctx.theme.surface, ctx.theme.border, false);
+            ui_gfx.drawProgressBar(ctx.surf, Rect.init(card.x +| 12, card.bottom() -| 22, card.w -| 78, 8), book.progress_permille, ctx.theme.accent, prog_track, ctx.theme.border, false);
             var pct_buf: [12]u8 = undefined;
             const pct_txt = std.fmt.bufPrint(&pct_buf, "{d}%", .{book.progressPercent()}) catch "";
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.right() -| 60, card.bottom() -| 28, 48, 20), pct_txt, .right, ctx.theme.ink, ctx.theme.bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.right() -| 60, card.bottom() -| 28, 48, 20), pct_txt, .right, ctx.theme.ink, card_bg);
             ops += 2;
         }
     }
@@ -741,7 +753,7 @@ fn renderLibraryList(
         const thumb = Rect.init(row.x +| 12, row.y +| 10, 56, row.h -| 20);
         ui_gfx.drawGradientBand(ctx.surf, thumb, if (dark) 54 else 238, if (dark) 26 else 206, true);
         ctx.surf.strokeRect(thumb, 1, ctx.theme.border_strong);
-        ctx.surf.fillRect(Rect.init(thumb.x +| 1, thumb.y +| 1, 7, thumb.h -| 2), ctx.theme.border_strong);
+        ctx.surf.fillRect(Rect.init(thumb.x +| 1, thumb.y +| 1, 7, thumb.h -| 2), if (dark) ctx.theme.border else ctx.theme.border_strong);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(thumb.x +| 10, thumb.y, thumb.w -| 12, thumb.h), book.format.badge(), .center, ctx.theme.ink, ctx.theme.surface_alt);
 
         const text_w = row.w -| 286;
@@ -1089,4 +1101,77 @@ test "honest empty reading state and live settings preview font family switch" {
     const st_sync = renderScreenCtx(&ctrl, .{ .surf = &s_sync, .theme = &ui_gfx.Theme.epaper_light });
     try std.testing.expectEqual(@as(u32, 0), st_sync.oob_draws);
     try std.testing.expectEqual(@as(u32, 0), s_sync.oob_writes);
+}
+
+test "epaper_dark contrast audit across Library, Reading, and all Sheets (no dark-on-dark or white overrides)" {
+    const w: u16 = 480;
+    const h: u16 = 800;
+    const fb_len: usize = ui_gfx.Surface.bytesPerRow(w, .gray4) * h;
+    const fb_dark = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(fb_dark);
+    const fb_light = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(fb_light);
+
+    var ctrl = ReaderController.init();
+    _ = try ctrl.shelf.addBook(.{
+        .id = 1,
+        .title = "The Importance of Being Earnest",
+        .author = "Oscar Wilde",
+        .path = "/BOOKS/EARNEST.EPUB",
+        .format = .epub,
+        .total_pages = 80,
+    });
+    _ = try ctrl.shelf.updateProgress(1, 20, 80, 1000);
+    ctrl.setStatusNotice("No book loader attached");
+    try ctrl.openBookById(1);
+    ctrl.setChapterHeading("Act I");
+    ctrl.appendPageTextLine("Morning-room in Algernon's flat in Half-Moon Street.", true, false);
+    try ctrl.engine.addTocEntry("Act I", 0, 0, 0);
+    _ = try ctrl.annotations.addBookmark(1, 0, 20, "Opening", 1000);
+    ctrl.engine.hud_visible = true;
+    ctrl.sync.kosync.policy = .ask_user;
+    _ = ctrl.sync.kosync.reconcile(
+        sync_mod.ProgressSnapshot.make(1, "h1", 20, 250, 1000, "ereader"),
+        sync_mod.ProgressSnapshot.make(1, "h1", 40, 500, 1050, "tablet"),
+    );
+
+    const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict };
+    for (screens) |scr| {
+        ctrl.screen = scr;
+        if (scr == .library) ctrl.setStatusNotice("No book loader attached");
+        var sd = ui_gfx.Surface.init(w, h, fb_dark, .gray4);
+        const st_d = renderScreenCtx(&ctrl, .{ .surf = &sd, .theme = &ui_gfx.Theme.epaper_dark });
+        try std.testing.expectEqual(@as(u32, 0), st_d.oob_draws);
+        try std.testing.expectEqual(ThemeMode.dark, st_d.theme);
+
+        var sl = ui_gfx.Surface.init(w, h, fb_light, .gray4);
+        const st_l = renderScreenCtx(&ctrl, .{ .surf = &sl, .theme = &ui_gfx.Theme.epaper_light });
+        try std.testing.expectEqual(@as(u32, 0), st_l.oob_draws);
+        try std.testing.expect(sd.crc32() != sl.crc32());
+
+        // Count dark background pixels (gray4 <= 3) vs bright foreground ink pixels (gray4 >= 10).
+        var dark_bg_px: usize = 0;
+        var bright_ink_px: usize = 0;
+        var y: u16 = 0;
+        while (y < h) : (y += 1) {
+            var x: u16 = 0;
+            while (x < w) : (x += 1) {
+                const g4 = sd.getPixel(x, y).toGray4();
+                if (g4 <= 3) dark_bg_px += 1;
+                if (g4 >= 10) bright_ink_px += 1;
+            }
+        }
+        const total_px: usize = @as(usize, w) * @as(usize, h);
+        // Dark theme must keep majority dark canvas (no hardcoded white fills overriding theme)
+        // and render visible bright ink/borders (no dark-on-dark loss of contrast).
+        try std.testing.expect(dark_bg_px * 2 > total_px);
+        try std.testing.expect(bright_ink_px > 2000);
+    }
+
+    // Also verify Library List view in epaper_dark.
+    ctrl.screen = .library;
+    ctrl.shelf.setViewMode(.list);
+    var sd_list = ui_gfx.Surface.init(w, h, fb_dark, .gray4);
+    const st_list = renderScreenCtx(&ctrl, .{ .surf = &sd_list, .theme = &ui_gfx.Theme.epaper_dark });
+    try std.testing.expectEqual(@as(u32, 0), st_list.oob_draws);
 }

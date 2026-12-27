@@ -601,7 +601,7 @@ pub const BtFscDriver = struct {
     }
 
     /// Query `AT+SCAN` and fill `out` with discovered Bluetooth peers.
-    pub fn scanPeers(self: *BtFscDriver, out: []ScanPeer) Error!usize {
+    pub fn btScan(self: *BtFscDriver, out: []ScanPeer) Error!usize {
         const resp = try self.exchangeCommand("AT+SCAN");
         var count: usize = 0;
         var lines = std.mem.splitScalar(u8, resp, '\n');
@@ -613,6 +613,11 @@ pub const BtFscDriver = struct {
             }
         }
         return count;
+    }
+
+    /// Alias for `btScan` preserved for existing callers.
+    pub fn scanPeers(self: *BtFscDriver, out: []ScanPeer) Error!usize {
+        return self.btScan(out);
     }
 
     /// Query `AT+CODEC` and update codec, bitrate, and sample rate fields.
@@ -645,20 +650,38 @@ pub const BtFscDriver = struct {
         return error.MalformedResponse;
     }
 
-    /// Connect A2DP to a 12-hex-digit BT peer address (`AT+A2DPCONN=<addr>`).
+    /// Connect A2DP to a 12-hex-digit BT peer address (`AT+A2DPCONN=<addr12hex>`).
+    /// Accepts raw 12-hex or colon/hyphen separated BD_ADDRs and updates peer
+    /// identity from `+A2DPCONN=<addr>,<name>` without fabricating RF metrics.
     pub fn connectA2dp(self: *BtFscDriver, addr_hex: []const u8) Error!void {
-        if (addr_hex.len == 0 or addr_hex.len > max_addr_len or !isHexOrColon(addr_hex)) {
-            return error.InvalidArgument;
-        }
+        var norm: [12]u8 = undefined;
+        if (!normalizeBdAddr(addr_hex, &norm)) return error.InvalidArgument;
         var cmd_buf: [max_cmd_bytes]u8 = undefined;
-        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+A2DPCONN={s}", .{addr_hex}) catch return error.InvalidArgument;
-        _ = try self.exchangeCommand(cmd);
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+A2DPCONN={s}", .{norm[0..12]}) catch return error.InvalidArgument;
+        const resp = try self.exchangeCommand(cmd);
+        var lines = std.mem.splitScalar(u8, resp, '\n');
+        while (lines.next()) |line| {
+            if (parseA2dpConnLine(line, &self.telemetry)) break;
+        }
     }
 
     /// Disconnect A2DP (`AT+A2DPDISC`) and clear cached link telemetry.
     pub fn disconnectA2dp(self: *BtFscDriver) Error!void {
         _ = try self.exchangeCommand("AT+A2DPDISC");
         self.telemetry.clearLinkState();
+    }
+
+    /// Request an A2DP audio codec (`AT+CODEC=<label>`, matching `parts/fsc_bt1058.zig`).
+    /// Rejects `.unknown` honestly with `error.InvalidArgument`.
+    pub fn setCodec(self: *BtFscDriver, codec: BtCodec) Error!void {
+        const lbl = codec.label() orelse return error.InvalidArgument;
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+CODEC={s}", .{lbl}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+        if (self.telemetry.connected) {
+            setCodecField(&self.telemetry, lbl);
+            self.telemetry.bitrate_kbps = null;
+        }
     }
 
     /// Non-throwing poller for UI/runtime loops.
@@ -683,18 +706,39 @@ pub const BtFscDriver = struct {
     }
 };
 
+/// Parse `+A2DPCONN=<addr12hex>,<name>` from `parts/fsc_bt1058.zig`.
+pub fn parseA2dpConnLine(line: []const u8, out: *BtTelemetry) bool {
+    const payload = stripAtPrefix(line, "+A2DPCONN") orelse return false;
+    if (payload.len == 0 or isPlaceholder(payload)) return false;
+    var it = std.mem.splitScalar(u8, payload, ',');
+    const addr_str = trimQuotesAndSpace(it.next() orelse return false);
+    if (isPlaceholder(addr_str)) return false;
+    const name_str = trimQuotesAndSpace(it.rest());
+    out.clearLinkState();
+    out.connected = true;
+    out.peer_addr_len = copyBounded(max_addr_len, &out.peer_addr_buf, addr_str);
+    if (!isPlaceholder(name_str)) {
+        out.peer_name_len = copyBounded(max_name_len, &out.peer_name_buf, name_str);
+    }
+    return true;
+}
+
+fn normalizeBdAddr(raw: []const u8, dst: *[12]u8) bool {
+    var out_len: usize = 0;
+    for (raw) |ch| {
+        if (ch == ':' or ch == '-') continue;
+        if (!std.ascii.isHex(ch) or out_len >= dst.len) return false;
+        dst[out_len] = std.ascii.toUpper(ch);
+        out_len += 1;
+    }
+    return out_len == 12;
+}
+
 fn hasAlpha(s: []const u8) bool {
     for (s) |ch| {
         if (std.ascii.isAlphabetic(ch)) return true;
     }
     return false;
-}
-
-fn isHexOrColon(s: []const u8) bool {
-    for (s) |ch| {
-        if (!std.ascii.isHex(ch) and ch != ':') return false;
-    }
-    return true;
 }
 
 fn findTerminalStatus(buf: []const u8) ?bool {
@@ -843,9 +887,30 @@ const MockBtUart = struct {
             self.reply_pos = 0;
             return;
         }
+        if (std.mem.startsWith(u8, cmd, "AT+CODEC=")) {
+            const parsed = BtCodec.parse(cmd["AT+CODEC=".len..]);
+            if (parsed == .unknown) {
+                self.setReply("\r\nERROR\r\n");
+                return;
+            }
+            self.codec = parsed.label().?;
+            self.setReply("\r\nOK\r\n");
+            return;
+        }
         if (std.mem.startsWith(u8, cmd, "AT+A2DPCONN=")) {
+            const target = cmd["AT+A2DPCONN=".len..];
+            if (!std.mem.eql(u8, target, self.peer_addr)) {
+                self.setReply("\r\nERROR\r\n");
+                return;
+            }
             self.connected = true;
-            self.setReply("\r\n+A2DPCONN=001122334455,Focal Bathys\r\nOK\r\n");
+            const formatted = std.fmt.bufPrint(
+                &self.reply_buf,
+                "\r\n+A2DPCONN={s},{s}\r\nOK\r\n",
+                .{ self.peer_addr, self.peer_name },
+            ) catch "\r\nERROR\r\n";
+            self.reply_len = formatted.len;
+            self.reply_pos = 0;
             return;
         }
         if (std.mem.eql(u8, cmd, "AT+A2DPDISC")) {
@@ -874,9 +939,30 @@ test "FSC-BT1058 AT exchange parses VER, PLIST, SCAN, CODEC, RSSI, and LINKSTAT 
     try std.testing.expectEqualStrings("Sennheiser HD 660S2 BT", paired[1].name());
 
     var peers: [4]ScanPeer = @splat(.{});
-    const scount = try drv.scanPeers(&peers);
+    const scount = try drv.btScan(&peers);
     try std.testing.expectEqual(@as(usize, 1), scount);
     try std.testing.expectEqual(@as(?i8, -58), peers[0].rssi_dbm);
+
+    // Interactive connectA2dp accepts colon-separated BD_ADDR, normalizes to 12 hex, and populates peer identity.
+    try drv.connectA2dp("00:11:22:33:44:55");
+    try std.testing.expect(drv.telemetry.connected);
+    try std.testing.expectEqualStrings("001122334455", drv.telemetry.peerAddr().?);
+    try std.testing.expectEqualStrings("Focal Bathys", drv.telemetry.peerName().?);
+    try std.testing.expectEqual(@as(?i8, null), drv.telemetry.rssi_dbm);
+
+    // Interactive setCodec sends AT+CODEC=<label> verbatim and rejects .unknown.
+    try std.testing.expectError(error.InvalidArgument, drv.setCodec(.unknown));
+    try drv.setCodec(.aptx_hd);
+    try std.testing.expectEqualStrings("aptX_HD", mock.codec);
+    try std.testing.expectEqual(BtCodec.aptx_hd, drv.telemetry.codec_kind);
+    try std.testing.expectEqual(@as(?u16, null), drv.telemetry.bitrate_kbps);
+    try drv.setCodec(.ldac);
+    try std.testing.expectEqualStrings("LDAC", mock.codec);
+
+    // Unknown peer address rejected by module with ERROR -> CommandRejected.
+    try std.testing.expectError(error.CommandRejected, drv.connectA2dp("DEADBEEFCAFE"));
+    // Short/invalid BD_ADDR rejected locally before UART I/O.
+    try std.testing.expectError(error.InvalidArgument, drv.connectA2dp("001122"));
 
     const polled = drv.pollTelemetry();
     const v = polled.view();

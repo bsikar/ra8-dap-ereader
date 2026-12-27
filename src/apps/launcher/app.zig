@@ -11,6 +11,8 @@ const recent = @import("recent.zig");
 const quick_shade = @import("quick_shade.zig");
 
 pub const max_audio_text_len: usize = 64;
+pub const RadioControlHook = quick_shade.RadioControlHook;
+pub const ThemeHook = quick_shade.ThemeHook;
 
 /// Honest live audio snapshot synced from CPU1 `AudioStatus` (zero-init safe).
 pub const LiveAudioStatus = struct {
@@ -83,6 +85,7 @@ pub const Action = union(enum) {
     shade_frontlight_preset: quick_shade.FrontlightPreset,
     shade_toggle_wifi,
     shade_toggle_bt,
+    shade_toggle_dark_mode,
     shade_cycle_audio_route,
     shade_cycle_refresh_mode,
     shade_full_refresh,
@@ -103,6 +106,30 @@ pub const LauncherApp = struct {
 
     pub fn init() LauncherApp {
         return .{};
+    }
+
+    pub fn attachRadioControlHook(self: *LauncherApp, hook: RadioControlHook) void {
+        self.shade.attachRadioControlHook(hook);
+    }
+
+    pub fn detachRadioControlHook(self: *LauncherApp) void {
+        self.shade.detachRadioControlHook();
+    }
+
+    pub fn attachThemeHook(self: *LauncherApp, hook: ThemeHook) void {
+        self.shade.attachThemeHook(hook);
+    }
+
+    pub fn detachThemeHook(self: *LauncherApp) void {
+        self.shade.detachThemeHook();
+    }
+
+    /// Synchronizes global dark mode into Launcher/QuickShade without re-firing `theme_hook`.
+    pub fn setDarkMode(self: *LauncherApp, dark_mode: bool) void {
+        if (self.shade.dark_mode != dark_mode) {
+            self.shade.setDarkMode(dark_mode);
+            self.dirty_refresh = .quality_gc16;
+        }
     }
 
     /// Updates the Launcher's live clock in seconds (e.g. `AppContext.uptime_ms / 1000`).
@@ -225,6 +252,10 @@ pub const LauncherApp = struct {
             .shade_toggle_bt => {
                 self.shade.toggleBt();
                 self.dirty_refresh = .fast_du;
+            },
+            .shade_toggle_dark_mode => {
+                self.shade.toggleDarkMode();
+                self.dirty_refresh = .quality_gc16;
             },
             .shade_cycle_audio_route => {
                 self.shade.cycleAudioRoute();

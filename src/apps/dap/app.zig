@@ -91,6 +91,35 @@ pub const DaemonCommand = struct {
     amp_mode: output.AmpMode = .portable,
 };
 
+pub const TrackLoadError = error{
+    LoaderUnavailable,
+    SdNotMounted,
+    TrackNotFound,
+    UnsupportedFormat,
+    BufferTooSmall,
+    IoFailed,
+};
+
+/// Metadata & PCM bounds returned by `TrackLoaderHook.load_track_fn` for `/MUSIC/*.WAV`.
+pub const LoadedTrackInfo = struct {
+    track_id: u32 = 0,
+    sample_rate_hz: u32 = 0,
+    channels: u8 = 0,
+    bits_per_sample: u8 = 0,
+    duration_ms: u32 = 0,
+    total_bytes: usize = 0,
+    pcm_data_offset: usize = 0,
+    pcm_data_len: usize = 0,
+};
+
+/// Zero-heap SD track loader / chunk streamer hook bound by `hw_services.zig`.
+pub const TrackLoaderHook = struct {
+    ctx: ?*anyopaque = null,
+    load_track_fn: *const fn (ctx: ?*anyopaque, track: *const library.TrackMeta, start_ms: u32) TrackLoadError!LoadedTrackInfo,
+    stream_chunk_fn: ?*const fn (ctx: ?*anyopaque, track_id: u32, byte_offset: usize, dst: []u8) TrackLoadError!usize = null,
+    on_seek_fn: ?*const fn (ctx: ?*anyopaque, track_id: u32, position_ms: u32) void = null,
+};
+
 pub const Action = union(enum) {
     open_screen: Screen,
     back,
@@ -160,12 +189,100 @@ pub const DapApp = struct {
     cover_art: CoverArtHook = .{},
 
     suspended: bool = false,
+    dark_mode: bool = false,
     dirty_refresh: RefreshHint = .quality_gc16,
     last_command: DaemonCommand = .{},
     command_seq: u32 = 0,
+    track_loader: ?TrackLoaderHook = null,
+    loaded_track: ?LoadedTrackInfo = null,
+    track_load_error: ?TrackLoadError = null,
+    state_changed_ctx: ?*anyopaque = null,
+    on_state_changed_fn: ?*const fn (ctx: ?*anyopaque, app: *const DapApp) void = null,
 
     pub fn init() DapApp {
         return .{};
+    }
+
+    pub fn setDarkMode(self: *DapApp, enabled: bool) void {
+        if (self.dark_mode != enabled) {
+            self.dark_mode = enabled;
+            self.dirty_refresh = .quality_gc16;
+        }
+    }
+
+    pub fn attachTrackLoader(self: *DapApp, hook: ?TrackLoaderHook) void {
+        self.track_loader = hook;
+        if (hook == null) {
+            self.loaded_track = null;
+            self.track_load_error = null;
+        }
+    }
+
+    pub fn setOnStateChanged(
+        self: *DapApp,
+        ctx: ?*anyopaque,
+        cb: ?*const fn (ctx: ?*anyopaque, app: *const DapApp) void,
+    ) void {
+        self.state_changed_ctx = ctx;
+        self.on_state_changed_fn = cb;
+    }
+
+    /// Replaces the music library index from SD `/MUSIC` scan entries without heap allocation.
+    /// Preserves playback if the active track ID remains present; otherwise stops cleanly.
+    pub fn syncLibraryFromSd(self: *DapApp, tracks: []const library.TrackSpec) usize {
+        const active_tid: ?u32 = if (self.queue_len > 0 and self.queue_index < self.queue_len)
+            self.queue[self.queue_index]
+        else
+            null;
+
+        self.lib.track_count = 0;
+        var loaded: usize = 0;
+        for (tracks) |spec| {
+            if (loaded >= library.max_tracks) break;
+            self.lib.addTrack(spec) catch continue;
+            loaded += 1;
+        }
+
+        if (self.queue_len > 0) {
+            var kept: usize = 0;
+            var new_index: usize = 0;
+            var active_survived = false;
+            for (self.queue[0..self.queue_len]) |qid| {
+                if (self.lib.findTrack(qid) != null) {
+                    if (active_tid != null and qid == active_tid.?) {
+                        new_index = kept;
+                        active_survived = true;
+                    }
+                    self.queue[kept] = qid;
+                    kept += 1;
+                }
+            }
+            self.queue_len = kept;
+            if (kept == 0 or !active_survived) {
+                self.queue_len = 0;
+                self.queue_index = 0;
+                self.playback = .stopped;
+                self.position_ms = 0;
+                self.duration_ms = 0;
+                self.loaded_track = null;
+                self.gapless_status = if (self.gapless_enabled) .idle else .disabled;
+            } else {
+                self.queue_index = new_index;
+                self.refreshGaplessState();
+            }
+        }
+
+        self.selected_index = 0;
+        self.dirty_refresh = .quality_gc16;
+        return loaded;
+    }
+
+    /// Streams up to `dst.len` bytes from the currently selected track via `TrackLoaderHook`.
+    pub fn streamTrackChunk(self: *DapApp, byte_offset: usize, dst: []u8) TrackLoadError!usize {
+        const hook = self.track_loader orelse return error.LoaderUnavailable;
+        const stream_fn = hook.stream_chunk_fn orelse return error.LoaderUnavailable;
+        const tr = self.currentTrack() orelse return error.TrackNotFound;
+        return stream_fn(hook.ctx, tr.id, byte_offset, dst);
     }
 
     pub fn currentTrack(self: *const DapApp) ?*const library.TrackMeta {
@@ -190,6 +307,7 @@ pub const DapApp = struct {
         self.suspended = true;
         // Audio continues on cpu1; persist audiobook bookmark if currently listening.
         self.persistCurrentAudiobookBookmark();
+        self.notifyStateChanged();
     }
 
     pub fn onResume(self: *DapApp) void {
@@ -274,6 +392,7 @@ pub const DapApp = struct {
                     });
                 }
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .next_track => self.advanceTrack(false),
             .prev_track => self.retreatTrack(),
@@ -301,21 +420,25 @@ pub const DapApp = struct {
                 self.dsp_state.volume.stepUp(steps);
                 self.emit(.{ .kind = .set_volume_half_db, .volume_step = self.dsp_state.volume.step });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .volume_down => |steps| {
                 self.dsp_state.volume.stepDown(steps);
                 self.emit(.{ .kind = .set_volume_half_db, .volume_step = self.dsp_state.volume.step });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .toggle_mute => {
                 self.dsp_state.volume.toggleMute();
                 self.emit(.{ .kind = .set_volume_half_db, .volume_step = if (self.dsp_state.volume.muted) 0 else self.dsp_state.volume.step });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .apply_eq_preset => |p| {
                 self.dsp_state.applyPreset(p);
                 self.emit(.{ .kind = .sync_dsp });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .eq_select_next_band => {
                 self.dsp_state.selectNextBand();
@@ -329,26 +452,31 @@ pub const DapApp = struct {
                 self.dsp_state.adjustSelectedBand(delta);
                 self.emit(.{ .kind = .sync_dsp });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .toggle_eq => {
                 self.dsp_state.toggleEq();
                 self.emit(.{ .kind = .sync_dsp });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .cycle_crossfeed => {
                 self.dsp_state.cycleCrossfeed();
                 self.emit(.{ .kind = .sync_dsp });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .cycle_loudness => {
                 self.dsp_state.cycleLoudness();
                 self.emit(.{ .kind = .sync_dsp });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .cycle_dac_filter => {
                 self.dsp_state.cycleDacFilter();
                 self.emit(.{ .kind = .sync_dsp });
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .select_output_route => |route| {
                 const res = self.out_ctrl.setRoute(route);
@@ -363,6 +491,7 @@ pub const DapApp = struct {
                         .route = route,
                         .amp_mode = self.out_ctrl.amp_mode,
                     });
+                    self.notifyStateChanged();
                 }
                 self.dirty_refresh = .fast_du;
             },
@@ -374,6 +503,7 @@ pub const DapApp = struct {
                         .route = self.out_ctrl.route,
                         .amp_mode = mode,
                     });
+                    self.notifyStateChanged();
                 }
                 self.dirty_refresh = .fast_du;
             },
@@ -450,6 +580,7 @@ pub const DapApp = struct {
         self.dsp_state.selected_band = @intCast(band);
         self.emit(.{ .kind = .sync_dsp });
         self.dirty_refresh = .fast_du;
+        self.notifyStateChanged();
     }
 
     pub fn consumeRefreshHint(self: *DapApp) RefreshHint {
@@ -482,15 +613,41 @@ pub const DapApp = struct {
     fn startCurrentTrack(self: *DapApp, seamless_gapless: bool) void {
         const track = self.currentTrack() orelse {
             self.playback = .stopped;
+            self.loaded_track = null;
             return;
         };
+        const tid = track.id;
+        const start_pos = if (track.is_audiobook) track.resume_position_ms else track.cue_offset_ms;
         self.duration_ms = track.duration_ms;
-        self.position_ms = if (track.is_audiobook) track.resume_position_ms else track.cue_offset_ms;
+        self.position_ms = start_pos;
+        self.track_load_error = null;
+
+        if (self.track_loader) |hook| {
+            const info = hook.load_track_fn(hook.ctx, track, start_pos) catch |err| {
+                self.track_load_error = err;
+                self.loaded_track = null;
+                self.playback = .stopped;
+                self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
+                return;
+            };
+            self.loaded_track = info;
+            if (info.duration_ms > 0) self.duration_ms = info.duration_ms;
+            if (self.lib.findTrackMut(tid)) |mut_tr| {
+                if (info.sample_rate_hz > 0) mut_tr.sample_rate_hz = info.sample_rate_hz;
+                if (info.bits_per_sample > 0) mut_tr.bit_depth = info.bits_per_sample;
+                if (info.duration_ms > 0) mut_tr.duration_ms = info.duration_ms;
+            }
+        } else {
+            self.loaded_track = null;
+        }
+
+        const refreshed = self.currentTrack() orelse return;
         self.playback = if (self.out_ctrl.emergency_muted) .paused else .playing;
         self.cover_art = .{
-            .track_id = track.id,
-            .available = track.has_cover_art,
-            .requested = track.has_cover_art,
+            .track_id = refreshed.id,
+            .available = refreshed.has_cover_art,
+            .requested = refreshed.has_cover_art,
             .decoded_generation = self.cover_art.decoded_generation +% 1,
         };
         self.gapless_status = if (!self.gapless_enabled)
@@ -503,9 +660,10 @@ pub const DapApp = struct {
             .idle;
         self.emit(.{
             .kind = .play_track,
-            .track_id = track.id,
+            .track_id = refreshed.id,
             .position_ms = self.position_ms,
         });
+        self.notifyStateChanged();
     }
 
     fn advanceTrack(self: *DapApp, from_eof: bool) void {
@@ -556,12 +714,19 @@ pub const DapApp = struct {
     fn seekTo(self: *DapApp, target_ms: u32) void {
         if (self.queue_len == 0) return;
         self.position_ms = @min(target_ms, self.duration_ms);
+        const tid = self.queue[self.queue_index];
+        if (self.track_loader) |hook| {
+            if (hook.on_seek_fn) |seek_fn| {
+                seek_fn(hook.ctx, tid, self.position_ms);
+            }
+        }
         self.emit(.{
             .kind = .seek_ms,
-            .track_id = self.queue[self.queue_index],
+            .track_id = tid,
             .position_ms = self.position_ms,
         });
         self.dirty_refresh = .fast_du;
+        self.notifyStateChanged();
     }
 
     fn refreshGaplessState(self: *DapApp) void {
@@ -583,6 +748,12 @@ pub const DapApp = struct {
     fn emit(self: *DapApp, cmd: DaemonCommand) void {
         self.last_command = cmd;
         self.command_seq +%= 1;
+    }
+
+    fn notifyStateChanged(self: *DapApp) void {
+        if (self.on_state_changed_fn) |cb| {
+            cb(self.state_changed_ctx, self);
+        }
     }
 };
 
@@ -776,4 +947,108 @@ test "dap app deep fault injection: live zero-duration tick overflow, u32 seq wr
     try std.testing.expectEqual(PlaybackState.paused, dap.playback);
     dap.handleAction(.toggle_play_pause);
     try std.testing.expectEqual(PlaybackState.paused, dap.playback);
+}
+
+test "dap syncLibraryFromSd, TrackLoaderHook streaming/seek/error, on_state_changed_fn, and dark mode" {
+    const LoaderCtx = struct {
+        fail_load: bool = false,
+        loads: u32 = 0,
+        last_seek_ms: u32 = 0,
+        wav_bytes: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
+        state_saves: u32 = 0,
+
+        fn loadTrack(raw: ?*anyopaque, tr: *const library.TrackMeta, _: u32) TrackLoadError!LoadedTrackInfo {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return error.LoaderUnavailable));
+            if (self.fail_load) return error.SdNotMounted;
+            self.loads += 1;
+            return .{
+                .track_id = tr.id,
+                .sample_rate_hz = 48_000,
+                .channels = 2,
+                .bits_per_sample = 16,
+                .duration_ms = 120_000,
+                .total_bytes = self.wav_bytes.len,
+                .pcm_data_offset = 0,
+                .pcm_data_len = self.wav_bytes.len,
+            };
+        }
+
+        fn streamChunk(raw: ?*anyopaque, _: u32, byte_offset: usize, dst: []u8) TrackLoadError!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return error.LoaderUnavailable));
+            if (byte_offset >= self.wav_bytes.len) return 0;
+            const n = @min(dst.len, self.wav_bytes.len - byte_offset);
+            @memcpy(dst[0..n], self.wav_bytes[byte_offset .. byte_offset + n]);
+            return n;
+        }
+
+        fn onSeek(raw: ?*anyopaque, _: u32, pos_ms: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return));
+            self.last_seek_ms = pos_ms;
+        }
+
+        fn onStateChanged(raw: ?*anyopaque, _: *const DapApp) void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return));
+            self.state_saves += 1;
+        }
+    };
+
+    var lctx = LoaderCtx{};
+    var dap = DapApp.init();
+    dap.attachTrackLoader(.{
+        .ctx = @ptrCast(&lctx),
+        .load_track_fn = LoaderCtx.loadTrack,
+        .stream_chunk_fn = LoaderCtx.streamChunk,
+        .on_seek_fn = LoaderCtx.onSeek,
+    });
+    dap.setOnStateChanged(@ptrCast(&lctx), LoaderCtx.onStateChanged);
+
+    const sd_tracks = [_]library.TrackSpec{
+        .{ .id = 101, .title = "TRACK01.WAV", .artist = "SD Card", .album = "/MUSIC", .folder = "/MUSIC", .codec = .wav, .sample_rate_hz = 44_100, .bit_depth = 16, .duration_ms = 10_000 },
+        .{ .id = 102, .title = "TRACK02.WAV", .artist = "SD Card", .album = "/MUSIC", .folder = "/MUSIC", .codec = .wav, .sample_rate_hz = 44_100, .bit_depth = 16, .duration_ms = 10_000 },
+    };
+    try std.testing.expectEqual(@as(usize, 2), dap.syncLibraryFromSd(&sd_tracks));
+    try std.testing.expectEqual(@as(usize, 2), dap.lib.track_count);
+
+    // Play track 101 -> TrackLoaderHook populates real WAV metadata & fires state callback.
+    dap.handleAction(.{ .play_track_id = 101 });
+    try std.testing.expectEqual(@as(u32, 1), lctx.loads);
+    try std.testing.expectEqual(PlaybackState.playing, dap.playback);
+    try std.testing.expectEqual(@as(u32, 120_000), dap.duration_ms);
+    try std.testing.expectEqual(@as(u32, 48_000), dap.currentTrack().?.sample_rate_hz);
+    try std.testing.expect(lctx.state_saves >= 1);
+
+    // Stream PCM chunk through hook.
+    var chunk: [6]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 6), try dap.streamTrackChunk(4, &chunk));
+    try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8, 9, 10 }, &chunk);
+
+    // Seek triggers on_seek_fn & state callback.
+    const saves_before_seek = lctx.state_saves;
+    dap.handleAction(.{ .seek_to_ms = 25_000 });
+    try std.testing.expectEqual(@as(u32, 25_000), lctx.last_seek_ms);
+    try std.testing.expectEqual(saves_before_seek + 1, lctx.state_saves);
+
+    // Syncing SD library with active track still present keeps playback alive.
+    try std.testing.expectEqual(@as(usize, 1), dap.syncLibraryFromSd(sd_tracks[0..1]));
+    try std.testing.expectEqual(PlaybackState.playing, dap.playback);
+
+    // Syncing empty SD library stops playback cleanly (no dangling queue IDs).
+    try std.testing.expectEqual(@as(usize, 0), dap.syncLibraryFromSd(&.{}));
+    try std.testing.expectEqual(PlaybackState.stopped, dap.playback);
+    try std.testing.expectEqual(@as(usize, 0), dap.queue_len);
+
+    // Detached SD error stops playback honestly without emitting .play_track.
+    _ = dap.syncLibraryFromSd(&sd_tracks);
+    lctx.fail_load = true;
+    const seq_before_err = dap.command_seq;
+    dap.handleAction(.{ .play_track_id = 101 });
+    try std.testing.expectEqual(PlaybackState.stopped, dap.playback);
+    try std.testing.expectEqual(@as(?TrackLoadError, error.SdNotMounted), dap.track_load_error);
+    try std.testing.expectEqual(seq_before_err, dap.command_seq);
+
+    // Dark mode toggle marks full quality GC16 refresh.
+    _ = dap.consumeRefreshHint();
+    dap.setDarkMode(true);
+    try std.testing.expect(dap.dark_mode);
+    try std.testing.expectEqual(RefreshHint.quality_gc16, dap.consumeRefreshHint());
 }

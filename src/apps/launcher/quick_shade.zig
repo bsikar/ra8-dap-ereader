@@ -54,6 +54,29 @@ pub const FrontlightPreset = enum(u8) {
     daylight_cool,
 };
 
+/// Zero-heap platform hook routing QuickShade radio actions to real
+/// `SCI0` (ESP32-C6) / `SCI5` (FSC-BT1058) AT commands and power pins.
+/// All callbacks are optional; unbound callbacks preserve honest local behavior.
+pub const RadioControlHook = struct {
+    ctx: ?*anyopaque = null,
+    toggleWifi: ?*const fn (ctx: ?*anyopaque, enable: bool) bool = null,
+    scanWifi: ?*const fn (ctx: ?*anyopaque) bool = null,
+    joinWifi: ?*const fn (ctx: ?*anyopaque, ssid: []const u8, passphrase: []const u8) bool = null,
+    leaveWifi: ?*const fn (ctx: ?*anyopaque) bool = null,
+    toggleBt: ?*const fn (ctx: ?*anyopaque, enable: bool) bool = null,
+    scanBt: ?*const fn (ctx: ?*anyopaque) bool = null,
+    connectBt: ?*const fn (ctx: ?*anyopaque, addr_or_name: []const u8) bool = null,
+    disconnectBt: ?*const fn (ctx: ?*anyopaque) bool = null,
+    selectCodec: ?*const fn (ctx: ?*anyopaque, codec: []const u8) bool = null,
+};
+
+/// Global dark-mode propagation hook invoked when the user toggles the
+/// QuickShade dark-mode tile so `fw_os` and all 5 apps switch themes in lockstep.
+pub const ThemeHook = struct {
+    ctx: ?*anyopaque = null,
+    set_dark_mode_fn: *const fn (ctx: ?*anyopaque, dark_mode: bool) void,
+};
+
 pub const QuickShade = struct {
     open: bool = false,
     frontlight_warm_pct: u8 = 30,
@@ -61,14 +84,50 @@ pub const QuickShade = struct {
     wifi_enabled: bool = false,
     bt_enabled: bool = false,
     radios_attached: bool = false,
+    dark_mode: bool = false,
     audio_route: AudioRoute = .se_3_5mm,
     audio_route_attached: bool = false,
     desktop_amp_active: bool = false,
     refresh_mode: RefreshMode = .gc16,
     manual_gc16_requested: bool = false,
+    radio_hook: ?RadioControlHook = null,
+    theme_hook: ?ThemeHook = null,
 
     pub fn init() QuickShade {
         return .{};
+    }
+
+    pub fn attachRadioControlHook(self: *QuickShade, hook: RadioControlHook) void {
+        self.radio_hook = hook;
+        self.radios_attached = hook.toggleWifi != null or hook.toggleBt != null or
+            hook.scanWifi != null or hook.scanBt != null or
+            hook.joinWifi != null or hook.leaveWifi != null or
+            hook.connectBt != null or hook.disconnectBt != null or hook.selectCodec != null;
+    }
+
+    pub fn detachRadioControlHook(self: *QuickShade) void {
+        self.radio_hook = null;
+        self.radios_attached = false;
+    }
+
+    pub fn attachThemeHook(self: *QuickShade, hook: ThemeHook) void {
+        self.theme_hook = hook;
+    }
+
+    pub fn detachThemeHook(self: *QuickShade) void {
+        self.theme_hook = null;
+    }
+
+    /// Synchronizes global dark mode into QuickShade without re-firing `theme_hook`.
+    pub fn setDarkMode(self: *QuickShade, enabled: bool) void {
+        self.dark_mode = enabled;
+    }
+
+    pub fn toggleDarkMode(self: *QuickShade) void {
+        self.dark_mode = !self.dark_mode;
+        if (self.theme_hook) |hook| {
+            hook.set_dark_mode_fn(hook.ctx, self.dark_mode);
+        }
     }
 
     pub fn setOpen(self: *QuickShade, visible: bool) void {
@@ -119,11 +178,69 @@ pub const QuickShade = struct {
     }
 
     pub fn toggleWifi(self: *QuickShade) void {
-        self.wifi_enabled = !self.wifi_enabled;
+        const next = !self.wifi_enabled;
+        if (self.radio_hook) |hook| {
+            if (hook.toggleWifi) |toggle_fn| {
+                if (!toggle_fn(hook.ctx, next)) return;
+            }
+        }
+        self.wifi_enabled = next;
     }
 
     pub fn toggleBt(self: *QuickShade) void {
-        self.bt_enabled = !self.bt_enabled;
+        const next = !self.bt_enabled;
+        if (self.radio_hook) |hook| {
+            if (hook.toggleBt) |toggle_fn| {
+                if (!toggle_fn(hook.ctx, next)) return;
+            }
+        }
+        self.bt_enabled = next;
+    }
+
+    pub fn scanWifi(self: *QuickShade) bool {
+        if (!self.wifi_enabled) return false;
+        const hook = self.radio_hook orelse return false;
+        const scan_fn = hook.scanWifi orelse return false;
+        return scan_fn(hook.ctx);
+    }
+
+    pub fn joinWifi(self: *QuickShade, ssid: []const u8, passphrase: []const u8) bool {
+        if (!self.wifi_enabled) return false;
+        const hook = self.radio_hook orelse return false;
+        const join_fn = hook.joinWifi orelse return false;
+        return join_fn(hook.ctx, ssid, passphrase);
+    }
+
+    pub fn leaveWifi(self: *QuickShade) bool {
+        const hook = self.radio_hook orelse return false;
+        const leave_fn = hook.leaveWifi orelse return false;
+        return leave_fn(hook.ctx);
+    }
+
+    pub fn scanBt(self: *QuickShade) bool {
+        if (!self.bt_enabled) return false;
+        const hook = self.radio_hook orelse return false;
+        const scan_fn = hook.scanBt orelse return false;
+        return scan_fn(hook.ctx);
+    }
+
+    pub fn connectBt(self: *QuickShade, addr_or_name: []const u8) bool {
+        if (!self.bt_enabled) return false;
+        const hook = self.radio_hook orelse return false;
+        const conn_fn = hook.connectBt orelse return false;
+        return conn_fn(hook.ctx, addr_or_name);
+    }
+
+    pub fn disconnectBt(self: *QuickShade) bool {
+        const hook = self.radio_hook orelse return false;
+        const disc_fn = hook.disconnectBt orelse return false;
+        return disc_fn(hook.ctx);
+    }
+
+    pub fn selectCodec(self: *QuickShade, codec: []const u8) bool {
+        const hook = self.radio_hook orelse return false;
+        const codec_fn = hook.selectCodec orelse return false;
+        return codec_fn(hook.ctx, codec);
     }
 
     pub fn cycleAudioRoute(self: *QuickShade) void {
@@ -207,4 +324,123 @@ test "quick_shade fault injection: frontlight slider clamping, desktop auto-clea
     shade.requestFullRefresh();
     try std.testing.expect(shade.consumeManualRefresh());
     try std.testing.expect(!shade.consumeManualRefresh());
+}
+
+test "quick_shade RadioControlHook and ThemeHook execute callbacks with honest failure gating" {
+    const MockHooks = struct {
+        wifi_toggles: u32 = 0,
+        wifi_scans: u32 = 0,
+        wifi_joins: u32 = 0,
+        wifi_leaves: u32 = 0,
+        bt_toggles: u32 = 0,
+        bt_scans: u32 = 0,
+        bt_connects: u32 = 0,
+        bt_disconnects: u32 = 0,
+        codec_selects: u32 = 0,
+        theme_calls: u32 = 0,
+        last_dark: bool = false,
+        allow: bool = true,
+
+        fn toggleWifi(raw: ?*anyopaque, _: bool) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.wifi_toggles += 1;
+            return self.allow;
+        }
+        fn scanWifi(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.wifi_scans += 1;
+            return self.allow;
+        }
+        fn joinWifi(raw: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.wifi_joins += 1;
+            return self.allow;
+        }
+        fn leaveWifi(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.wifi_leaves += 1;
+            return self.allow;
+        }
+        fn toggleBt(raw: ?*anyopaque, _: bool) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.bt_toggles += 1;
+            return self.allow;
+        }
+        fn scanBt(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.bt_scans += 1;
+            return self.allow;
+        }
+        fn connectBt(raw: ?*anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.bt_connects += 1;
+            return self.allow;
+        }
+        fn disconnectBt(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.bt_disconnects += 1;
+            return self.allow;
+        }
+        fn selectCodec(raw: ?*anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.codec_selects += 1;
+            return self.allow;
+        }
+        fn setDark(raw: ?*anyopaque, dark: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.theme_calls += 1;
+            self.last_dark = dark;
+        }
+    };
+
+    var shade = QuickShade.init();
+    try std.testing.expect(!shade.radios_attached);
+    try std.testing.expect(!shade.scanWifi());
+    try std.testing.expect(!shade.scanBt());
+
+    var mock = MockHooks{};
+    shade.attachRadioControlHook(.{
+        .ctx = &mock,
+        .toggleWifi = MockHooks.toggleWifi,
+        .scanWifi = MockHooks.scanWifi,
+        .joinWifi = MockHooks.joinWifi,
+        .leaveWifi = MockHooks.leaveWifi,
+        .toggleBt = MockHooks.toggleBt,
+        .scanBt = MockHooks.scanBt,
+        .connectBt = MockHooks.connectBt,
+        .disconnectBt = MockHooks.disconnectBt,
+        .selectCodec = MockHooks.selectCodec,
+    });
+    shade.attachThemeHook(.{ .ctx = &mock, .set_dark_mode_fn = MockHooks.setDark });
+    try std.testing.expect(shade.radios_attached);
+
+    shade.toggleWifi();
+    try std.testing.expect(shade.wifi_enabled and mock.wifi_toggles == 1);
+    try std.testing.expect(shade.scanWifi() and mock.wifi_scans == 1);
+    try std.testing.expect(shade.joinWifi("RA8-Lab-5G", "passphrase123") and mock.wifi_joins == 1);
+    try std.testing.expect(shade.leaveWifi() and mock.wifi_leaves == 1);
+
+    shade.toggleBt();
+    try std.testing.expect(shade.bt_enabled and mock.bt_toggles == 1);
+    try std.testing.expect(shade.scanBt() and mock.bt_scans == 1);
+    try std.testing.expect(shade.connectBt("020000001001") and mock.bt_connects == 1);
+    try std.testing.expect(shade.selectCodec("LDAC") and mock.codec_selects == 1);
+    try std.testing.expect(shade.disconnectBt() and mock.bt_disconnects == 1);
+
+    // Rejected toggle leaves radio state unchanged honestly.
+    mock.allow = false;
+    shade.toggleWifi();
+    try std.testing.expect(shade.wifi_enabled);
+    shade.toggleBt();
+    try std.testing.expect(shade.bt_enabled);
+
+    // ThemeHook fires on toggleDarkMode and stays silent on setDarkMode sync.
+    shade.toggleDarkMode();
+    try std.testing.expect(shade.dark_mode and mock.last_dark and mock.theme_calls == 1);
+    shade.setDarkMode(false);
+    try std.testing.expect(!shade.dark_mode and mock.theme_calls == 1);
+
+    shade.detachRadioControlHook();
+    shade.detachThemeHook();
+    try std.testing.expect(!shade.radios_attached);
 }

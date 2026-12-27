@@ -27,13 +27,21 @@ pub const HitResult = enum(u8) {
     header_back,
     header_new,
     header_sort,
+    breadcrumb_select,
     breadcrumb_up,
     quick_jump,
     row_activate,
     row_action_menu,
+    bulk_row_toggle,
+    bulk_all,
+    bulk_move,
+    bulk_optimize,
+    bulk_delete,
+    bulk_done,
     footer_prev,
     footer_next,
     sheet_open,
+    sheet_optimize,
     sheet_rename,
     sheet_move,
     sheet_delete,
@@ -52,6 +60,8 @@ pub const HitResult = enum(u8) {
     move_cancel,
     delete_confirm,
     delete_cancel,
+    optimize_confirm,
+    optimize_cancel,
     swipe_page,
     modal_backdrop_dismiss,
 };
@@ -78,6 +88,7 @@ pub const TouchController = struct {
             .text_input => handleTextInput(app, &lo, input),
             .move_picker => handleMovePicker(app, &lo, input),
             .delete_confirm => handleDeleteConfirm(app, &lo, input),
+            .optimize_confirm => handleOptimizeConfirm(app, &lo, input),
             .none => handleBrowse(app, &lo, input),
         };
     }
@@ -109,6 +120,14 @@ pub const TouchController = struct {
                 app.handleAction(.cycle_sort);
                 return .header_sort;
             }
+            if (lo.breadcrumb_select_pill.contains(px, py)) {
+                if (app.bulk_mode) {
+                    app.handleAction(.exit_bulk_mode);
+                } else {
+                    app.handleAction(.enter_bulk_mode);
+                }
+                return .breadcrumb_select;
+            }
             if (lo.breadcrumb_up_pill.contains(px, py)) {
                 if (!app.isAtRoot()) {
                     app.handleAction(.navigate_up);
@@ -122,19 +141,53 @@ pub const TouchController = struct {
                     return .quick_jump;
                 }
             }
-            if (lo.footer_prev_pill.contains(px, py) and app.page_index > 0) {
-                app.handleAction(.prev_page);
-                return .footer_prev;
-            }
-            if (lo.footer_next_pill.contains(px, py) and app.page_index + 1 < app.pageCount()) {
-                app.handleAction(.next_page);
-                return .footer_next;
+            if (app.bulk_mode) {
+                if (lo.bulk_all_btn.contains(px, py)) {
+                    if (app.entry_count > 0 and app.selectedCount() == app.entry_count) {
+                        app.handleAction(.bulk_clear_selection);
+                    } else {
+                        app.handleAction(.bulk_select_all);
+                    }
+                    return .bulk_all;
+                }
+                if (lo.bulk_move_btn.contains(px, py)) {
+                    app.handleAction(.bulk_move);
+                    return .bulk_move;
+                }
+                if (lo.bulk_opt_btn.contains(px, py)) {
+                    app.handleAction(.bulk_optimize);
+                    return .bulk_optimize;
+                }
+                if (lo.bulk_delete_btn.contains(px, py)) {
+                    app.handleAction(.bulk_delete);
+                    return .bulk_delete;
+                }
+                if (lo.bulk_done_btn.contains(px, py)) {
+                    app.handleAction(.exit_bulk_mode);
+                    return .bulk_done;
+                }
+            } else {
+                if (lo.footer_prev_pill.contains(px, py) and app.page_index > 0) {
+                    app.handleAction(.prev_page);
+                    return .footer_prev;
+                }
+                if (lo.footer_next_pill.contains(px, py) and app.page_index + 1 < app.pageCount()) {
+                    app.handleAction(.next_page);
+                    return .footer_next;
+                }
             }
         }
 
         const start_idx = app.pageStartIndex(app.rows_per_page);
         for (lo.rows[0..lo.visible_row_count], 0..) |row, i| {
             if (start_idx + i >= app.entry_count) break;
+            if (app.bulk_mode) {
+                if (row.card.contains(px, py)) {
+                    app.handleAction(.{ .bulk_toggle_row = i });
+                    return .bulk_row_toggle;
+                }
+                continue;
+            }
             if (input.kind == .long_press) {
                 if (row.card.contains(px, py)) {
                     app.handleAction(.{ .open_action_sheet = i });
@@ -158,6 +211,42 @@ pub const TouchController = struct {
         if (input.kind != .tap) return .none;
         const px: i32 = input.x;
         const py: i32 = input.y;
+
+        if (app.isSelectedEntryOptimizable()) {
+            if (lo.sheet_opt_btns[0].contains(px, py)) {
+                app.handleAction(.action_sheet_open);
+                return .sheet_open;
+            }
+            if (lo.sheet_opt_btns[6].contains(px, py)) {
+                app.handleAction(.action_sheet_optimize);
+                return .sheet_optimize;
+            }
+            if (lo.sheet_opt_btns[1].contains(px, py)) {
+                app.handleAction(.action_sheet_rename);
+                return .sheet_rename;
+            }
+            if (lo.sheet_opt_btns[2].contains(px, py)) {
+                app.handleAction(.action_sheet_move);
+                return .sheet_move;
+            }
+            if (lo.sheet_opt_btns[3].contains(px, py)) {
+                app.handleAction(.action_sheet_delete);
+                return .sheet_delete;
+            }
+            if (lo.sheet_opt_btns[4].contains(px, py)) {
+                app.handleAction(.action_sheet_info);
+                return .sheet_info;
+            }
+            if (lo.sheet_opt_btns[5].contains(px, py)) {
+                app.handleAction(.action_sheet_cancel);
+                return .sheet_cancel;
+            }
+            if (!lo.sheet_opt_card.contains(px, py)) {
+                app.handleAction(.action_sheet_cancel);
+                return .modal_backdrop_dismiss;
+            }
+            return .none;
+        }
 
         if (lo.sheet_btns[0].contains(px, py)) {
             app.handleAction(.action_sheet_open);
@@ -288,6 +377,22 @@ pub const TouchController = struct {
         if (lo.delete_confirm_btn.contains(px, py)) {
             app.handleAction(.delete_confirm);
             return .delete_confirm;
+        }
+        return .none;
+    }
+
+    fn handleOptimizeConfirm(app: *files_app.FilesApp, lo: *const files_layout.Layout, input: TouchInput) HitResult {
+        if (input.kind != .tap) return .none;
+        const px: i32 = input.x;
+        const py: i32 = input.y;
+
+        if (lo.opt_cancel_btn.contains(px, py)) {
+            app.handleAction(.optimize_cancel);
+            return .optimize_cancel;
+        }
+        if (lo.opt_confirm_btn.contains(px, py)) {
+            app.handleAction(.optimize_confirm);
+            return .optimize_confirm;
         }
         return .none;
     }
@@ -437,7 +542,7 @@ test "files TouchController hit-tests header, quick-jump, pagination, action she
     }));
     try std.testing.expectEqual(@as(u32, 1), fs.mkdir_calls);
 
-    // Tap row 1 `...` -> Action Sheet -> MOVE -> MOVE HERE.
+    // Tap row 1 `...` (Beta.FLAC under .size sort -> standard 6-btn Action Sheet) -> MOVE -> MOVE HERE.
     try std.testing.expectEqual(HitResult.row_action_menu, TouchController.handleTouch(&app, 1072, 1408, .{
         .kind = .tap,
         .x = centerX(lo.rows[1].action_btn),
@@ -460,7 +565,7 @@ test "files TouchController hit-tests header, quick-jump, pagination, action she
     }));
     try std.testing.expectEqual(@as(u32, 1), fs.move_calls);
 
-    // Long press folder row 0 -> Action Sheet -> INFO -> dismiss via CLOSE and outside tap.
+    // Long press folder row 0 (non-optimizable -> standard 6-btn Action Sheet) -> INFO -> CLOSE.
     try std.testing.expectEqual(HitResult.row_action_menu, TouchController.handleTouch(&app, 1072, 1408, .{
         .kind = .long_press,
         .x = centerX(lo.rows[0].card),
@@ -480,7 +585,7 @@ test "files TouchController hit-tests header, quick-jump, pagination, action she
     }));
     try std.testing.expectEqual(files_app.ModalState.none, app.modal);
 
-    // Long press row 1 -> Action Sheet -> DELETE -> DELETE confirm.
+    // Long press row 1 (Beta.FLAC -> standard 6-btn Action Sheet) -> DELETE -> DELETE confirm.
     try std.testing.expectEqual(HitResult.row_action_menu, TouchController.handleTouch(&app, 1072, 1408, .{
         .kind = .long_press,
         .x = centerX(lo.rows[1].tap_body),
@@ -497,4 +602,102 @@ test "files TouchController hit-tests header, quick-jump, pagination, action she
         .y = centerY(lo.delete_confirm_btn),
     }));
     try std.testing.expectEqual(@as(u32, 1), fs.delete_calls);
+}
+
+test "files TouchController bulk mode bar and destructive optimize confirm-before-execute" {
+    const OptSink = struct {
+        calls: u32 = 0,
+        fn run(ctx: ?*anyopaque, _: []const u8) files_app.OptimizeError!files_app.OptimizeReport {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return .{ .saved_bytes = 500, .original_bytes = 1000, .optimized_bytes = 500, .pages = 10 };
+        }
+    };
+
+    var fs = HitTestFs.initSample();
+    var opt = OptSink{};
+    var app = files_app.FilesApp.init();
+    app.attachFileOps(.{
+        .ctx = &fs,
+        .list_dir = HitTestFs.listDir,
+        .move = HitTestFs.move,
+        .delete_entry = HitTestFs.deleteEntry,
+    });
+    app.setOptimizeHook(.{ .ctx = &opt, .optimize_fn = OptSink.run });
+    app.onEnter();
+
+    const lo = files_layout.Layout.compute(1072, 1408, &ui_gfx.Theme.epaper_light);
+
+    // Single-file optimize from Action Sheet on Alpha.EPUB: opens modal, cancel does not run, confirm runs.
+    try std.testing.expectEqual(HitResult.row_action_menu, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.rows[1].action_btn),
+        .y = centerY(lo.rows[1].action_btn),
+    }));
+    try std.testing.expectEqual(HitResult.sheet_optimize, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.sheet_opt_btns[6]),
+        .y = centerY(lo.sheet_opt_btns[6]),
+    }));
+    try std.testing.expectEqual(files_app.ModalState.optimize_confirm, app.modal);
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    try std.testing.expectEqual(HitResult.optimize_cancel, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.opt_cancel_btn),
+        .y = centerY(lo.opt_cancel_btn),
+    }));
+    try std.testing.expectEqual(files_app.ModalState.none, app.modal);
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    // Enter Bulk Mode via Select pill, toggle row 1 (Alpha.EPUB), tap Bulk Optimize -> Confirm.
+    try std.testing.expectEqual(HitResult.breadcrumb_select, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.breadcrumb_select_pill),
+        .y = centerY(lo.breadcrumb_select_pill),
+    }));
+    try std.testing.expect(app.bulk_mode);
+
+    try std.testing.expectEqual(HitResult.bulk_row_toggle, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.rows[1].card),
+        .y = centerY(lo.rows[1].card),
+    }));
+    try std.testing.expectEqual(@as(usize, 1), app.selectedCount());
+
+    try std.testing.expectEqual(HitResult.bulk_all, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.bulk_all_btn),
+        .y = centerY(lo.bulk_all_btn),
+    }));
+    try std.testing.expectEqual(@as(usize, 12), app.selectedCount());
+
+    try std.testing.expectEqual(HitResult.bulk_optimize, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.bulk_opt_btn),
+        .y = centerY(lo.bulk_opt_btn),
+    }));
+    try std.testing.expectEqual(files_app.ModalState.optimize_confirm, app.modal);
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    try std.testing.expectEqual(HitResult.optimize_confirm, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.opt_confirm_btn),
+        .y = centerY(lo.opt_confirm_btn),
+    }));
+    try std.testing.expectEqual(@as(u32, 1), opt.calls);
+    try std.testing.expect(!app.bulk_mode);
+
+    // Re-enter bulk mode and exit via Done button.
+    try std.testing.expectEqual(HitResult.breadcrumb_select, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.breadcrumb_select_pill),
+        .y = centerY(lo.breadcrumb_select_pill),
+    }));
+    try std.testing.expectEqual(HitResult.bulk_done, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.bulk_done_btn),
+        .y = centerY(lo.bulk_done_btn),
+    }));
+    try std.testing.expect(!app.bulk_mode);
 }

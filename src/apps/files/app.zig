@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const hooks = @import("root.zig");
+const bulk = @import("bulk.zig");
 
 pub const max_name_len = hooks.max_name_len;
 pub const max_path_len = hooks.max_path_len;
@@ -25,6 +26,10 @@ pub const OpenFileHook = hooks.OpenFileHook;
 pub const LaunchHomeHook = hooks.LaunchHomeHook;
 pub const TextInputPurpose = hooks.TextInputPurpose;
 pub const TextInputHook = hooks.TextInputHook;
+pub const OptimizeError = hooks.OptimizeError;
+pub const OptimizeReport = hooks.OptimizeReport;
+pub const OptimizeFileHook = hooks.OptimizeFileHook;
+pub const isOptimizableExt = hooks.isOptimizableExt;
 pub const isValidEntryName = hooks.isValidEntryName;
 pub const normalizePath = hooks.normalizePath;
 pub const joinPath = hooks.joinPath;
@@ -107,6 +112,7 @@ pub const ModalState = enum(u8) {
     text_input,
     move_picker,
     delete_confirm,
+    optimize_confirm,
 };
 
 pub const ToastNotice = enum(u8) {
@@ -125,6 +131,12 @@ pub const ToastNotice = enum(u8) {
     read_only,
     io_failed,
     unsupported,
+    bulk_empty,
+    optimize_ok,
+    optimize_low_space,
+    optimize_verify_failed,
+    optimize_unavailable,
+    optimize_none_selected,
 
     pub fn fromFileError(err: FileError) ToastNotice {
         return switch (err) {
@@ -156,6 +168,12 @@ pub const ToastNotice = enum(u8) {
             .read_only => "READ ONLY",
             .io_failed => "IO FAILED",
             .unsupported => "NOT SUPPORTED",
+            .bulk_empty => "No items selected",
+            .optimize_ok => "Optimized",
+            .optimize_low_space => "Low space: original kept",
+            .optimize_verify_failed => "Verify failed: original kept",
+            .optimize_unavailable => "Optimize unavailable",
+            .optimize_none_selected => "No EPUB/CBZ selected",
         };
     }
 };
@@ -178,6 +196,7 @@ pub const Action = union(enum) {
     next_page,
     prev_page,
     action_sheet_open,
+    action_sheet_optimize,
     action_sheet_rename,
     action_sheet_move,
     action_sheet_delete,
@@ -185,6 +204,16 @@ pub const Action = union(enum) {
     action_sheet_cancel,
     info_close,
     open_new_folder,
+    enter_bulk_mode,
+    exit_bulk_mode,
+    bulk_toggle_row: usize,
+    bulk_select_all,
+    bulk_clear_selection,
+    bulk_move,
+    bulk_delete,
+    bulk_optimize,
+    optimize_confirm,
+    optimize_cancel,
     text_input_char: u8,
     text_input_backspace,
     text_input_clear,
@@ -220,6 +249,7 @@ pub const FilesApp = struct {
     open_hook: OpenFileHook = .{},
     launch_home: LaunchHomeHook = .{},
     text_input_hook: TextInputHook = .{},
+    optimize_hook: ?OptimizeFileHook = null,
 
     path_buf: [max_path_len]u8 = initRootPathBuf(),
     path_len: u8 = 1,
@@ -227,6 +257,12 @@ pub const FilesApp = struct {
     entries: [max_dir_entries]FileEntry = @splat(.{}),
     entry_count: usize = 0,
     sd_mounted: bool = false,
+
+    bulk_mode: bool = false,
+    selected_flags: [max_dir_entries]bool = @splat(false),
+    bulk_move_pending: bool = false,
+    bulk_delete_pending: bool = false,
+    optimize_bulk_pending: bool = false,
 
     sort_mode: SortMode = .name,
     page_index: usize = 0,
@@ -248,6 +284,8 @@ pub const FilesApp = struct {
 
     toast: ToastNotice = .none,
     toast_ttl_ms: u32 = 0,
+    toast_msg_buf: [64]u8 = @splat(0),
+    toast_msg_len: u8 = 0,
 
     dirty_refresh: RefreshHint = .quality_gc16,
     exit_requested: bool = false,
@@ -266,6 +304,7 @@ pub const FilesApp = struct {
     /// Initializes `FilesApp` strictly in-place to avoid staging on small MCU stacks.
     pub fn initInPlace(self: *FilesApp) void {
         @memset(std.mem.asBytes(self), 0);
+        self.optimize_hook = null;
         self.path_buf[0] = '/';
         self.path_len = 1;
         self.rows_per_page = 10;
@@ -293,6 +332,73 @@ pub const FilesApp = struct {
         self.text_input_hook = hook;
     }
 
+    pub fn setOptimizeHook(self: *FilesApp, hook: ?OptimizeFileHook) void {
+        self.optimize_hook = hook;
+    }
+
+    pub fn enterBulkMode(self: *FilesApp) void {
+        bulk.enterBulkMode(self);
+    }
+
+    pub fn exitBulkMode(self: *FilesApp) void {
+        bulk.exitBulkMode(self);
+    }
+
+    pub fn toggleSelectIndex(self: *FilesApp, idx: usize) void {
+        bulk.toggleSelectIndex(self, idx);
+    }
+
+    pub fn isIndexSelected(self: *const FilesApp, idx: usize) bool {
+        return idx < self.entry_count and self.selected_flags[idx];
+    }
+
+    pub fn selectAll(self: *FilesApp) void {
+        bulk.selectAll(self);
+    }
+
+    pub fn clearSelection(self: *FilesApp) void {
+        bulk.clearSelection(self);
+    }
+
+    pub fn selectedCount(self: *const FilesApp) usize {
+        return bulk.selectedCount(self);
+    }
+
+    pub fn selectedOptimizableCount(self: *const FilesApp) usize {
+        return bulk.selectedOptimizableCount(self);
+    }
+
+    pub fn isSelectedEntryOptimizable(self: *const FilesApp) bool {
+        const e = self.selectedEntry() orelse return false;
+        return !e.is_dir and hooks.isOptimizableExt(e.name());
+    }
+
+    pub fn startBulkMove(self: *FilesApp) void {
+        bulk.startBulkMove(self);
+    }
+
+    pub fn startBulkDelete(self: *FilesApp) void {
+        bulk.startBulkDelete(self);
+    }
+
+    pub fn startBulkOptimize(self: *FilesApp) void {
+        bulk.startBulkOptimize(self);
+    }
+
+    pub fn confirmBulkDelete(self: *FilesApp) void {
+        bulk.confirmBulkDelete(self);
+    }
+
+    pub fn confirmOptimize(self: *FilesApp) void {
+        bulk.confirmOptimize(self);
+    }
+
+    pub fn toastText(self: *const FilesApp) []const u8 {
+        if (self.toast == .none) return "";
+        if (self.toast_msg_len > 0) return self.toast_msg_buf[0..self.toast_msg_len];
+        return self.toast.label();
+    }
+
     pub fn onEnter(self: *FilesApp) void {
         if (self.path_len == 0 or self.path_buf[0] != '/') {
             self.path_buf[0] = '/';
@@ -304,6 +410,11 @@ pub const FilesApp = struct {
         self.exit_requested = false;
         self.modal = .none;
         self.external_keyboard_active = false;
+        self.bulk_mode = false;
+        @memset(&self.selected_flags, false);
+        self.bulk_move_pending = false;
+        self.bulk_delete_pending = false;
+        self.optimize_bulk_pending = false;
         self.refreshDir(false);
         self.dirty_refresh = .quality_gc16;
     }
@@ -318,12 +429,14 @@ pub const FilesApp = struct {
         self.active = false;
         self.modal = .none;
         self.external_keyboard_active = false;
+        self.exitBulkMode();
     }
 
     pub fn deinit(self: *FilesApp) void {
         self.active = false;
         self.modal = .none;
         self.external_keyboard_active = false;
+        self.exitBulkMode();
     }
 
     pub fn currentPath(self: *const FilesApp) []const u8 {
@@ -400,6 +513,7 @@ pub const FilesApp = struct {
             if (dt_ms >= self.toast_ttl_ms) {
                 self.toast = .none;
                 self.toast_ttl_ms = 0;
+                self.toast_msg_len = 0;
                 self.dirty_refresh = .fast_du;
             } else {
                 self.toast_ttl_ms -= dt_ms;
@@ -462,6 +576,10 @@ pub const FilesApp = struct {
                 self.modal = .none;
                 self.activateSelectedEntry();
             },
+            .action_sheet_optimize => {
+                if (self.modal != .action_sheet) return;
+                bulk.startSingleOptimize(self);
+            },
             .action_sheet_rename => {
                 if (self.modal != .action_sheet) return;
                 const entry = self.selectedEntry() orelse {
@@ -476,7 +594,8 @@ pub const FilesApp = struct {
                     self.modal = .none;
                     return;
                 }
-                self.buildMoveTargets();
+                self.bulk_move_pending = false;
+                bulk.buildMoveTargets(self);
                 self.modal = .move_picker;
                 self.dirty_refresh = .fast_du;
             },
@@ -486,6 +605,7 @@ pub const FilesApp = struct {
                     self.modal = .none;
                     return;
                 }
+                self.bulk_delete_pending = false;
                 self.modal = .delete_confirm;
                 self.dirty_refresh = .fast_du;
             },
@@ -516,6 +636,31 @@ pub const FilesApp = struct {
                     return;
                 }
                 self.beginTextInput(.new_folder, "");
+            },
+            .enter_bulk_mode => {
+                if (!self.sd_mounted) {
+                    self.showToast(.sd_not_mounted);
+                    return;
+                }
+                self.enterBulkMode();
+            },
+            .exit_bulk_mode => self.exitBulkMode(),
+            .bulk_toggle_row => |row_idx| {
+                const abs_idx = self.pageStartIndex(self.rows_per_page) + row_idx;
+                self.toggleSelectIndex(abs_idx);
+            },
+            .bulk_select_all => self.selectAll(),
+            .bulk_clear_selection => self.clearSelection(),
+            .bulk_move => self.startBulkMove(),
+            .bulk_delete => self.startBulkDelete(),
+            .bulk_optimize => self.startBulkOptimize(),
+            .optimize_confirm => self.confirmOptimize(),
+            .optimize_cancel => {
+                if (self.modal == .optimize_confirm) {
+                    self.modal = .none;
+                    self.optimize_bulk_pending = false;
+                    self.dirty_refresh = .fast_du;
+                }
             },
             .text_input_char => |ch| {
                 if (self.modal != .text_input) return;
@@ -576,20 +721,22 @@ pub const FilesApp = struct {
                 }
             },
             .move_confirm => {
-                if (self.modal == .move_picker) self.confirmMove();
+                if (self.modal == .move_picker) bulk.confirmMove(self);
             },
             .move_cancel => {
                 if (self.modal == .move_picker) {
                     self.modal = .none;
+                    self.bulk_move_pending = false;
                     self.dirty_refresh = .fast_du;
                 }
             },
             .delete_confirm => {
-                if (self.modal == .delete_confirm) self.confirmDelete();
+                if (self.modal == .delete_confirm) bulk.confirmDelete(self);
             },
             .delete_cancel => {
                 if (self.modal == .delete_confirm) {
                     self.modal = .none;
+                    self.bulk_delete_pending = false;
                     self.dirty_refresh = .fast_du;
                 }
             },
@@ -597,12 +744,14 @@ pub const FilesApp = struct {
                 if (self.toast != .none) {
                     self.toast = .none;
                     self.toast_ttl_ms = 0;
+                    self.toast_msg_len = 0;
                     self.dirty_refresh = .fast_du;
                 }
             },
             .go_home => {
                 self.modal = .none;
                 self.external_keyboard_active = false;
+                self.exitBulkMode();
                 self.exit_requested = true;
                 if (self.launch_home.go_home) |cb| cb(self.launch_home.ctx);
                 self.dirty_refresh = .quality_gc16;
@@ -610,8 +759,18 @@ pub const FilesApp = struct {
         }
     }
 
-    fn showToast(self: *FilesApp, notice: ToastNotice) void {
+    pub fn showToast(self: *FilesApp, notice: ToastNotice) void {
         self.toast = notice;
+        self.toast_msg_len = 0;
+        self.toast_ttl_ms = if (notice == .none) 0 else default_toast_ttl_ms;
+        self.dirty_refresh = .fast_du;
+    }
+
+    pub fn showCustomToast(self: *FilesApp, notice: ToastNotice, msg: []const u8) void {
+        self.toast = notice;
+        const n = @min(msg.len, self.toast_msg_buf.len);
+        @memcpy(self.toast_msg_buf[0..n], msg[0..n]);
+        self.toast_msg_len = @intCast(n);
         self.toast_ttl_ms = if (notice == .none) 0 else default_toast_ttl_ms;
         self.dirty_refresh = .fast_du;
     }
@@ -657,6 +816,7 @@ pub const FilesApp = struct {
         self.entry_count = @min(count, max_dir_entries);
         self.sd_mounted = true;
         self.setCurrentPath(norm);
+        self.exitBulkMode();
         self.sortEntries();
         self.page_index = 0;
         self.selected_entry_idx = 0;
@@ -708,24 +868,10 @@ pub const FilesApp = struct {
     }
 
     fn beginTextInput(self: *FilesApp, purpose: TextInputPurpose, initial: []const u8) void {
-        self.input_purpose = purpose;
-        const n = @min(initial.len, max_name_len);
-        @memcpy(self.input_buf[0..n], initial[0..n]);
-        self.input_len = @intCast(n);
-        self.modal = .text_input;
-        self.external_keyboard_active = false;
-        if (self.text_input_hook.requestTextInput) |req_fn| {
-            self.external_keyboard_active = req_fn(
-                self.text_input_hook.ctx,
-                purpose,
-                self.input_buf[0..self.input_len],
-                max_name_len,
-            );
-        }
-        self.dirty_refresh = .fast_du;
+        bulk.beginTextInput(self, purpose, initial);
     }
 
-    fn handleOpError(self: *FilesApp, err: FileError, close_modal: bool) void {
+    pub fn handleOpError(self: *FilesApp, err: FileError, close_modal: bool) void {
         if (err == error.SdNotMounted) {
             self.sd_mounted = false;
             self.entry_count = 0;
@@ -739,169 +885,7 @@ pub const FilesApp = struct {
     }
 
     fn confirmTextInput(self: *FilesApp) void {
-        const candidate = std.mem.trim(u8, self.inputText(), " \t");
-        if (!isValidEntryName(candidate)) {
-            self.showToast(.invalid_name);
-            return;
-        }
-
-        switch (self.input_purpose) {
-            .new_folder => {
-                const mkdir_fn = self.file_ops.mkdir orelse {
-                    self.handleOpError(error.SdNotMounted, true);
-                    return;
-                };
-                mkdir_fn(self.file_ops.ctx, self.currentPath(), candidate) catch |err| {
-                    self.handleOpError(err, false);
-                    return;
-                };
-                self.modal = .none;
-                self.external_keyboard_active = false;
-                self.refreshDir(false);
-                self.showToast(.created);
-                self.dirty_refresh = .quality_gc16;
-            },
-            .rename_entry => {
-                const entry = self.selectedEntry() orelse {
-                    self.modal = .none;
-                    self.external_keyboard_active = false;
-                    return;
-                };
-                var old_buf: [max_name_len]u8 = undefined;
-                const old_name = old_buf[0..entry.name_len];
-                @memcpy(old_name, entry.name());
-                if (std.mem.eql(u8, old_name, candidate)) {
-                    self.modal = .none;
-                    self.external_keyboard_active = false;
-                    self.dirty_refresh = .fast_du;
-                    return;
-                }
-                const rename_fn = self.file_ops.rename orelse {
-                    self.handleOpError(error.SdNotMounted, true);
-                    return;
-                };
-                rename_fn(self.file_ops.ctx, self.currentPath(), old_name, candidate) catch |err| {
-                    self.handleOpError(err, false);
-                    return;
-                };
-                self.modal = .none;
-                self.external_keyboard_active = false;
-                self.refreshDir(false);
-                self.showToast(.renamed);
-                self.dirty_refresh = .quality_gc16;
-            },
-        }
-    }
-
-    fn buildMoveTargets(self: *FilesApp) void {
-        self.move_target_count = 0;
-        self.move_page_index = 0;
-        self.move_selected_idx = 0;
-
-        var self_dir_buf: [max_path_len]u8 = undefined;
-        const self_dir: ?[]const u8 = if (self.selectedEntry()) |e|
-            (if (e.is_dir) joinPath(self.currentPath(), e.name(), &self_dir_buf) else null)
-        else
-            null;
-
-        for (default_move_roots) |root_p| {
-            if (self_dir) |sd| {
-                if (isSameOrChildPath(root_p, sd)) continue;
-            }
-            self.appendMoveTarget(root_p);
-        }
-
-        for (self.entries[0..self.entry_count]) |*e| {
-            if (!e.is_dir) continue;
-            var sub_buf: [max_path_len]u8 = undefined;
-            const sub_p = joinPath(self.currentPath(), e.name(), &sub_buf);
-            if (self_dir) |sd| {
-                if (isSameOrChildPath(sub_p, sd)) continue;
-            }
-            self.appendMoveTarget(sub_p);
-        }
-
-        const cur = self.currentPath();
-        for (self.move_targets[0..self.move_target_count], 0..) |*mt, idx| {
-            if (!std.mem.eql(u8, mt.path(), cur)) {
-                self.move_selected_idx = idx;
-                break;
-            }
-        }
-    }
-
-    fn appendMoveTarget(self: *FilesApp, raw_path: []const u8) void {
-        if (self.move_target_count >= max_move_targets) return;
-        var norm_buf: [max_path_len]u8 = undefined;
-        const norm = normalizePath(raw_path, &norm_buf);
-        for (self.move_targets[0..self.move_target_count]) |*existing| {
-            if (std.mem.eql(u8, existing.path(), norm)) return;
-        }
-        var mt: MoveTarget = .{};
-        @memcpy(mt.path_buf[0..norm.len], norm);
-        mt.path_len = @intCast(norm.len);
-        self.move_targets[self.move_target_count] = mt;
-        self.move_target_count += 1;
-    }
-
-    fn confirmMove(self: *FilesApp) void {
-        const entry = self.selectedEntry() orelse {
-            self.modal = .none;
-            return;
-        };
-        if (self.move_selected_idx >= self.move_target_count) {
-            self.modal = .none;
-            return;
-        }
-        const dst_dir = self.move_targets[self.move_selected_idx].path();
-        if (std.mem.eql(u8, dst_dir, self.currentPath())) {
-            self.modal = .none;
-            self.dirty_refresh = .fast_du;
-            return;
-        }
-        const move_fn = self.file_ops.move orelse {
-            self.handleOpError(error.SdNotMounted, true);
-            return;
-        };
-        var name_copy: [max_name_len]u8 = undefined;
-        const entry_name = name_copy[0..entry.name_len];
-        @memcpy(entry_name, entry.name());
-
-        move_fn(self.file_ops.ctx, self.currentPath(), entry_name, dst_dir) catch |err| {
-            self.handleOpError(err, true);
-            return;
-        };
-        self.modal = .none;
-        self.refreshDir(false);
-        self.showToast(.moved);
-        self.dirty_refresh = .quality_gc16;
-    }
-
-    fn confirmDelete(self: *FilesApp) void {
-        const entry = self.selectedEntry() orelse {
-            self.modal = .none;
-            return;
-        };
-        var name_copy: [max_name_len]u8 = undefined;
-        const entry_name = name_copy[0..entry.name_len];
-        @memcpy(entry_name, entry.name());
-        const is_dir = entry.is_dir;
-
-        const res: FileError!void = if (is_dir and self.file_ops.rmdir != null)
-            self.file_ops.rmdir.?(self.file_ops.ctx, self.currentPath(), entry_name)
-        else if (self.file_ops.delete_entry) |del_fn|
-            del_fn(self.file_ops.ctx, self.currentPath(), entry_name, is_dir)
-        else
-            error.SdNotMounted;
-
-        res catch |err| {
-            self.handleOpError(err, true);
-            return;
-        };
-        self.modal = .none;
-        self.refreshDir(false);
-        self.showToast(.deleted);
-        self.dirty_refresh = .quality_gc16;
+        bulk.confirmTextInput(self);
     }
 
     fn sortEntries(self: *FilesApp) void {
@@ -910,11 +894,14 @@ pub const FilesApp = struct {
         var i: usize = 1;
         while (i < slice.len) : (i += 1) {
             const key = slice[i];
+            const key_sel = self.selected_flags[i];
             var j: usize = i;
             while (j > 0 and entryLessThan(self.sort_mode, key, slice[j - 1])) : (j -= 1) {
                 slice[j] = slice[j - 1];
+                self.selected_flags[j] = self.selected_flags[j - 1];
             }
             slice[j] = key;
+            self.selected_flags[j] = key_sel;
         }
     }
 };
@@ -932,12 +919,6 @@ fn entryLessThan(mode: SortMode, a: FileEntry, b: FileEntry) bool {
         else
             hooks.compareNamesIgnoreCase(a.name(), b.name()) == .lt,
     };
-}
-
-fn isSameOrChildPath(path: []const u8, ancestor: []const u8) bool {
-    if (std.mem.eql(u8, path, ancestor)) return true;
-    if (std.mem.eql(u8, ancestor, "/")) return true;
-    return path.len > ancestor.len and std.mem.startsWith(u8, path, ancestor) and path[ancestor.len] == '/';
 }
 
 test "files defaults honestly without attached hooks: no fabricated entries, SD unmounted" {
@@ -1264,4 +1245,208 @@ test "files path normalization, validation, and size formatting" {
     try std.testing.expectEqualStrings("512 B", formatSize(&sb, 512, false));
     try std.testing.expectEqualStrings("142 KiB", formatSize(&sb, 142 * 1024, false));
     try std.testing.expectEqualStrings("2.5 MiB", formatSize(&sb, 2_621_440, false));
+}
+
+const MockOptimizer = struct {
+    calls: u32 = 0,
+    last_path_buf: [max_path_len]u8 = @splat(0),
+    last_path_len: usize = 0,
+    next_error: ?OptimizeError = null,
+    report: OptimizeReport = .{
+        .saved_bytes = 600_000,
+        .original_bytes = 1_000_000,
+        .optimized_bytes = 400_000,
+        .pages = 120,
+    },
+
+    fn hook(self: *MockOptimizer) OptimizeFileHook {
+        return .{ .ctx = self, .optimize_fn = run };
+    }
+
+    fn run(ctx: ?*anyopaque, abs_path: []const u8) OptimizeError!OptimizeReport {
+        const self: *MockOptimizer = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        const n = @min(abs_path.len, self.last_path_buf.len);
+        @memcpy(self.last_path_buf[0..n], abs_path[0..n]);
+        self.last_path_len = n;
+        if (self.next_error) |err| return err;
+        return self.report;
+    }
+};
+
+test "files bulk selection, bulk move, and bulk delete confirm/cancel" {
+    var fs = MockFs{};
+    fs.add("/", FileEntry.init("BOOKS", 0, true));
+    fs.add("/", FileEntry.init("Dune.EPUB", 1_000_000, false));
+    fs.add("/", FileEntry.init("Manga.CBZ", 2_000_000, false));
+    fs.add("/", FileEntry.init("Notes.TXT", 4_096, false));
+    fs.add("/", FileEntry.init("Song.FLAC", 8_000_000, false));
+
+    var app: FilesApp = undefined;
+    app.initInPlace();
+    app.attachFileOps(fs.hook());
+    app.onEnter();
+
+    try std.testing.expect(!app.bulk_mode);
+    app.enterBulkMode();
+    try std.testing.expect(app.bulk_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.selectedCount());
+
+    // Toggle indices, selectAll, clearSelection, selectedCount.
+    app.toggleSelectIndex(1); // Dune.EPUB
+    app.toggleSelectIndex(2); // Manga.CBZ
+    try std.testing.expectEqual(@as(usize, 2), app.selectedCount());
+    try std.testing.expectEqual(@as(usize, 2), app.selectedOptimizableCount());
+    app.toggleSelectIndex(1);
+    try std.testing.expectEqual(@as(usize, 1), app.selectedCount());
+
+    app.selectAll();
+    try std.testing.expectEqual(@as(usize, 5), app.selectedCount());
+    try std.testing.expectEqual(@as(usize, 2), app.selectedOptimizableCount());
+    app.clearSelection();
+    try std.testing.expectEqual(@as(usize, 0), app.selectedCount());
+
+    // Bulk Move two files into /BOOKS.
+    app.toggleSelectIndex(1); // Dune.EPUB
+    app.toggleSelectIndex(3); // Notes.TXT
+    app.startBulkMove();
+    try std.testing.expectEqual(ModalState.move_picker, app.modal);
+    try std.testing.expect(app.bulk_move_pending);
+    // Select target "/BOOKS"
+    var books_idx: usize = 0;
+    for (app.move_targets[0..app.move_target_count], 0..) |*mt, idx| {
+        if (std.mem.eql(u8, mt.path(), "/BOOKS")) {
+            books_idx = idx;
+            break;
+        }
+    }
+    app.handleAction(.{ .move_select_target = books_idx });
+    app.handleAction(.move_confirm);
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expect(!app.bulk_mode);
+    try std.testing.expectEqualStrings("Moved 2 items", app.toastText());
+    try std.testing.expectEqual(@as(usize, 3), app.entry_count);
+
+    // Bulk Delete: cancel keeps files intact, confirm deletes selected items.
+    app.enterBulkMode();
+    app.toggleSelectIndex(1); // Manga.CBZ
+    app.toggleSelectIndex(2); // Song.FLAC
+    app.startBulkDelete();
+    try std.testing.expectEqual(ModalState.delete_confirm, app.modal);
+    try std.testing.expect(app.bulk_delete_pending);
+    app.handleAction(.delete_cancel);
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expectEqual(@as(usize, 3), app.entry_count);
+
+    app.startBulkDelete();
+    try std.testing.expectEqual(ModalState.delete_confirm, app.modal);
+    app.confirmBulkDelete();
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expect(!app.bulk_mode);
+    try std.testing.expectEqualStrings("Deleted 2 items", app.toastText());
+    try std.testing.expectEqual(@as(usize, 1), app.entry_count);
+}
+
+test "files single and bulk optimize enforce confirm-before-execute, error toasts, and non-optimizable rejection" {
+    var fs = MockFs{};
+    fs.add("/", FileEntry.init("BOOKS", 0, true));
+    fs.add("/", FileEntry.init("Dune.EPUB", 1_000_000, false));
+    fs.add("/", FileEntry.init("Manga.CBZ", 2_000_000, false));
+    fs.add("/", FileEntry.init("Notes.TXT", 4_096, false));
+
+    var opt = MockOptimizer{};
+    var app: FilesApp = undefined;
+    app.initInPlace();
+    app.attachFileOps(fs.hook());
+    app.setOptimizeHook(opt.hook());
+    app.onEnter();
+
+    // Direct confirmOptimize without modal open NEVER executes hook.
+    app.confirmOptimize();
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    // Non-optimizable file (.TXT) and folder reject optimize cleanly.
+    app.handleAction(.{ .open_action_sheet = 0 }); // BOOKS (dir)
+    try std.testing.expect(!app.isSelectedEntryOptimizable());
+    app.handleAction(.action_sheet_optimize);
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expectEqualStrings("No EPUB/CBZ selected", app.toastText());
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    app.handleAction(.{ .open_action_sheet = 3 }); // Notes.TXT
+    try std.testing.expect(!app.isSelectedEntryOptimizable());
+    app.handleAction(.action_sheet_optimize);
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expectEqualStrings("No EPUB/CBZ selected", app.toastText());
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    // Single optimize on Dune.EPUB: tapping Optimize opens modal ONLY, never runs before confirm.
+    app.handleAction(.{ .open_action_sheet = 1 }); // Dune.EPUB
+    try std.testing.expect(app.isSelectedEntryOptimizable());
+    app.handleAction(.action_sheet_optimize);
+    try std.testing.expectEqual(ModalState.optimize_confirm, app.modal);
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    // Cancel closes modal with zero optimize executions.
+    app.handleAction(.optimize_cancel);
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    // Confirm executes hook once and reports exact savings %.
+    app.handleAction(.{ .open_action_sheet = 1 });
+    app.handleAction(.action_sheet_optimize);
+    try std.testing.expectEqual(ModalState.optimize_confirm, app.modal);
+    app.confirmOptimize();
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expectEqual(@as(u32, 1), opt.calls);
+    try std.testing.expectEqualStrings("/Dune.EPUB", opt.last_path_buf[0..opt.last_path_len]);
+    try std.testing.expectEqualStrings("Optimized: saved 60%", app.toastText());
+
+    // Error preservation toasts: LowSpace, VerificationFailed, BackendUnavailable, and unbound hook.
+    const err_cases = [_]struct { err: OptimizeError, toast: []const u8 }{
+        .{ .err = error.LowSpace, .toast = "Low space: original kept" },
+        .{ .err = error.VerificationFailed, .toast = "Verify failed: original kept" },
+        .{ .err = error.BackendUnavailable, .toast = "Optimize unavailable" },
+    };
+    for (err_cases) |ec| {
+        opt.next_error = ec.err;
+        app.handleAction(.{ .open_action_sheet = 2 }); // Manga.CBZ
+        app.handleAction(.action_sheet_optimize);
+        try std.testing.expectEqual(ModalState.optimize_confirm, app.modal);
+        app.confirmOptimize();
+        try std.testing.expectEqualStrings(ec.toast, app.toastText());
+        try std.testing.expectEqual(@as(usize, 4), app.entry_count);
+    }
+
+    // Unbound optimize hook reports "Optimize unavailable" safely.
+    app.setOptimizeHook(null);
+    app.handleAction(.{ .open_action_sheet = 2 });
+    app.handleAction(.action_sheet_optimize);
+    app.confirmOptimize();
+    try std.testing.expectEqualStrings("Optimize unavailable", app.toastText());
+
+    // Bulk optimize: non-optimizable selection rejected; mixed selection optimizes only EPUB/CBZ after confirm.
+    opt.next_error = null;
+    opt.calls = 0;
+    app.setOptimizeHook(opt.hook());
+    app.enterBulkMode();
+    app.toggleSelectIndex(0); // BOOKS
+    app.toggleSelectIndex(3); // Notes.TXT
+    app.startBulkOptimize();
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expectEqualStrings("No EPUB/CBZ selected", app.toastText());
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    app.toggleSelectIndex(1); // Dune.EPUB
+    app.toggleSelectIndex(2); // Manga.CBZ
+    app.startBulkOptimize();
+    try std.testing.expectEqual(ModalState.optimize_confirm, app.modal);
+    try std.testing.expect(app.optimize_bulk_pending);
+    try std.testing.expectEqual(@as(u32, 0), opt.calls);
+
+    app.confirmOptimize();
+    try std.testing.expectEqual(ModalState.none, app.modal);
+    try std.testing.expect(!app.bulk_mode);
+    try std.testing.expectEqual(@as(u32, 2), opt.calls);
+    try std.testing.expectEqualStrings("Optimized: saved 60%", app.toastText());
 }

@@ -135,7 +135,7 @@ pub const FsBackend = FileOpsHook;
 
 /// Fired when the user opens a file. `path` is the absolute normalized path
 /// (e.g. `/BOOKS/Dune.epub`), valid only for the duration of the call.
-/// Return `true` if the target app accepted it ("OPENED" toast), `false` for
+/// Return `true` if the target app accepted it ("OPENED" toast), `false` fo
 /// "CANNOT OPEN". Unbound (`open_fn == null`) always reports "CANNOT OPEN".
 pub const OpenFileHook = struct {
     ctx: ?*anyopaque = null,
@@ -163,6 +163,37 @@ pub const TextInputHook = struct {
         max_len: usize,
     ) bool = null,
 };
+
+pub const OptimizeError = error{
+    NotSupported,
+    SdNotMounted,
+    LowSpace,
+    VerificationFailed,
+    IoError,
+    BackendUnavailable,
+};
+
+pub const OptimizeReport = struct {
+    saved_bytes: u64 = 0,
+    original_bytes: u64 = 0,
+    optimized_bytes: u64 = 0,
+    pages: u32 = 0,
+};
+
+/// Pluggable destructive `.EPUB`/`.CBZ` -> 4-bit `.RBOOK` optimizer hook.
+/// Invoked strictly after explicit user confirmation in `ModalState.optimize_confirm`.
+pub const OptimizeFileHook = struct {
+    ctx: ?*anyopaque = null,
+    optimize_fn: *const fn (ctx: ?*anyopaque, abs_path: []const u8) OptimizeError!OptimizeReport,
+};
+
+/// Returns true iff `entry_name` ends with `.epub` or `.cbz` (case-insensitive).
+pub fn isOptimizableExt(entry_name: []const u8) bool {
+    const dot_idx = std.mem.lastIndexOfScalar(u8, entry_name, '.') orelse return false;
+    if (dot_idx == 0 or dot_idx + 1 >= entry_name.len) return false;
+    const ext = entry_name[dot_idx + 1 ..];
+    return extIn(ext, &.{ "epub", "cbz" });
+}
 
 fn toLowerAscii(c: u8) u8 {
     return if (c >= 'A' and c <= 'Z') c + 32 else c;
@@ -284,6 +315,7 @@ pub fn formatSize(buf: []u8, size_bytes: u64, is_dir: bool) []const u8 {
 }
 
 pub const app = @import("app.zig");
+pub const bulk = @import("bulk.zig");
 pub const layout = @import("layout.zig");
 pub const interaction = @import("interaction.zig");
 pub const render = @import("render.zig");
@@ -331,5 +363,14 @@ test "FileKind classifies book, audio, image, and other extensions case-insensit
     }
     for ([_][]const u8{ "notes.bin", "README", "chess.fwapp", "trailing." }) |nm| {
         try std.testing.expectEqual(FileKind.other, FileKind.classify(nm));
+    }
+}
+
+test "isOptimizableExt matches .epub and .cbz case-insensitively and rejects others" {
+    for ([_][]const u8{ "dune.epub", "DUNE.EPUB", "Manga.Cbz", "vol01.CBZ", "a.EpUb" }) |nm| {
+        try std.testing.expect(isOptimizableExt(nm));
+    }
+    for ([_][]const u8{ "", ".epub", ".cbz", "book.rbook", "book.RBOOK", "notes.txt", "doc.pdf", "track.flac", "photo.jpg", "BOOKS", "trailing." }) |nm| {
+        try std.testing.expect(!isOptimizableExt(nm));
     }
 }

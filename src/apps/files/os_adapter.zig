@@ -54,8 +54,11 @@ pub fn Adapter(comptime Os: type) type {
                                 .text_input => self.inner.handleAction(.text_input_cancel),
                                 .move_picker => self.inner.handleAction(.move_cancel),
                                 .delete_confirm => self.inner.handleAction(.delete_cancel),
+                                .optimize_confirm => self.inner.handleAction(.optimize_cancel),
                                 .none => {
-                                    if (!self.inner.isAtRoot()) {
+                                    if (self.inner.bulk_mode) {
+                                        self.inner.exitBulkMode();
+                                    } else if (!self.inner.isAtRoot()) {
                                         self.inner.handleAction(.navigate_up);
                                     } else {
                                         self.inner.handleAction(.go_home);

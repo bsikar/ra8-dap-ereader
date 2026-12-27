@@ -135,12 +135,6 @@ fn stepCores(sess: anytype, started: *bool, has_cpu1: bool, cpu0_insns: u64, cpu
     try sess.setRunBudget(.cpu0, cpu0_insns);
     const ended0 = if (!started.*) try sess.run(.cpu0, .run) else try sess.run(.cpu0, .cont);
     started.* = true;
-    if (ended0 != .count) {
-        const pc = sess.register(.cpu0, .pc) catch 0;
-        const lr = sess.register(.cpu0, .lr) catch 0;
-        const sp = sess.register(.cpu0, .sp) catch 0;
-        std.debug.print("\n[E2E FAULT] ended0={s} pc=0x{x:0>8} lr=0x{x:0>8} sp=0x{x:0>8}\n", .{ @tagName(ended0), pc, lr, sp });
-    }
     try std.testing.expectEqual(ra8.session.api.Ended.count, ended0);
     if (has_cpu1) {
         try sess.setRunBudget(.cpu1, cpu1_insns);
@@ -188,15 +182,18 @@ fn tapAndSettle(
     try std.testing.expect(!state.touch.report_pending);
 
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x, .y = y, .pressure = 0 }));
+    const flushes_at_up = state.epd.refresh_count;
     var ur: usize = 0;
     while (state.touch.report_pending and ur < 40) : (ur += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
     }
     try std.testing.expect(!state.touch.report_pending);
 
+    const max_rounds = @max(extra_rounds, 16);
     var sr: usize = 0;
-    while (sr < extra_rounds) : (sr += 1) {
+    while (sr < max_rounds) : (sr += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
+        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up) break;
     }
 }
 

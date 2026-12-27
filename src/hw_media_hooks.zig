@@ -428,6 +428,7 @@ pub fn MediaHooks(
             if (self.runtime_ptr) |rt| {
                 if (self.cam_app_ptr) |capp| {
                     if (self.settings_app_ptr) |sapp| self.pushStorageToApps(rt, sapp, capp);
+                    if (self.launcher_app_ptr) |lapp| self.publishMirror(capp, lapp);
                 }
             }
             return self.sd_svc.stats.sd_free_kb;

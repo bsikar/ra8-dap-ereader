@@ -131,9 +131,15 @@ fn tapAndSettle(
     try drainTouch(sess, state, started, has_cpu1);
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = x, .y = y, .pressure = 200 }));
     try drainTouch(sess, state, started, has_cpu1);
+    const flushes_at_up = state.epd.refresh_count;
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x, .y = y, .pressure = 0 }));
     try drainTouch(sess, state, started, has_cpu1);
-    for (0..extra_rounds) |_| try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
+    const max_rounds = @max(extra_rounds, 16);
+    var sr: usize = 0;
+    while (sr < max_rounds) : (sr += 1) {
+        try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
+        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up) break;
+    }
 }
 
 fn longPressAndSettle(
@@ -182,9 +188,15 @@ fn swipeAndSettle(
     try drainTouch(sess, state, started, has_cpu1);
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = x1, .y = y1, .pressure = 200 }));
     try drainTouch(sess, state, started, has_cpu1);
+    const flushes_at_up = state.epd.refresh_count;
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x1, .y = y1, .pressure = 0 }));
     try drainTouch(sess, state, started, has_cpu1);
-    for (0..extra_rounds) |_| try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
+    const max_rounds = @max(extra_rounds, 16);
+    var sr: usize = 0;
+    while (sr < max_rounds) : (sr += 1) {
+        try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
+        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up) break;
+    }
 }
 
 const ZipSpec = struct { name: []const u8, body: []const u8 };

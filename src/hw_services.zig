@@ -909,7 +909,7 @@ pub fn HwServices(
             self.publishMirror(camera_app, launcher_app);
         }
 
-        fn publishMirror(
+        pub fn publishMirror(
             self: *Self,
             camera_app: *const CameraMod.CameraApp,
             launcher_app: *const LauncherMod.LauncherApp,

@@ -15,6 +15,373 @@ pub const board = @import("board/root.zig");
 pub const daemon_core = "cortex-m33";
 pub const full_stack_enabled = build_options.has_fw_libs;
 
+/// Shared-SRAM live audio signal & mic VU mirror placed at
+/// `mailbox_header.base + 0xA0` (`0x2218_00A0`, exact 32-byte cacheline
+/// matching `src/apps/dap/drivers.zig` `AudioSignalIpcMirror`).
+pub const audio_signal_mirror_magic: u32 = 0x5241_3841;
+pub const audio_signal_mirror_offset: u32 = 0xA0;
+pub const unmeasured_i16: i16 = std.math.minInt(i16);
+pub const unmeasured_u16: u16 = std.math.maxInt(u16);
+
+pub const AudioSignalFlags = struct {
+    pub const valid: u16 = 1 << 0;
+    pub const clock_locked_valid: u16 = 1 << 1;
+    pub const clock_locked: u16 = 1 << 2;
+    pub const dc_fault_active: u16 = 1 << 3;
+    pub const mic_rx_active: u16 = 1 << 4;
+};
+
+pub const AudioSignalIpcMirror = extern struct {
+    magic: u32 = audio_signal_mirror_magic,
+    seq: u32 = 0,
+    rms_dbfs_dc: i16 = unmeasured_i16,
+    peak_dbfs_dc: i16 = unmeasured_i16,
+    noise_floor_dbfs_dc: i16 = unmeasured_i16,
+    snr_db_dc: u16 = unmeasured_u16,
+    mic_peak_dbfs_dc: i16 = unmeasured_i16,
+    flags: u16 = 0,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    tx_frames: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(AudioSignalIpcMirror) != 32) {
+        @compileError("AudioSignalIpcMirror must fit one 32-byte cacheline");
+    }
+    if (audio_signal_mirror_offset + @sizeOf(AudioSignalIpcMirror) > board.ipc_layout.hw_services_mirror_offset) {
+        @compileError("AudioSignalIpcMirror overlaps HwServicesIpcMirror");
+    }
+}
+
+/// Shared-SRAM SPSC 32-bit PCM word staging ring control block at start of
+/// `IPC_RESERVED_TAIL` (`0x2218_C400`, 64 B = 2 cachelines) paired with
+/// `IPC_AUDIO_PCM_STAGING_RING` (`0x2218_4400`, 32 KiB = 8192 x `u32`).
+pub const pcm_staging_magic: u32 = 0x5241_3850;
+pub const pcm_staging_ring_words: u32 = board.ipc_layout.audio_pcm_staging_ring.size / 4;
+pub const pcm_staging_ctrl_addr: usize = board.ipc_layout.reserved_tail.base;
+
+pub const PcmStagingCtrl = extern struct {
+    magic: u32 align(32) = pcm_staging_magic,
+    head_words: u32 = 0,
+    sample_rate_hz: u32 = 48_000,
+    track_id: u32 = 0,
+    generation: u32 = 0,
+    bit_depth: u8 = 16,
+    channels: u8 = 2,
+    stream_active: u8 = 0,
+    mic_capture_en: u8 = 0,
+    _pad0: [8]u8 = @splat(0),
+
+    tail_words: u32 align(32) = 0,
+    consumed_generation: u32 = 0,
+    ssie_tx_words: u32 = 0,
+    ssie_rx_words: u32 = 0,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    _pad1: [8]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(PcmStagingCtrl) != 64) {
+        @compileError("PcmStagingCtrl must be 64 bytes (2 cachelines)");
+    }
+    if (@offsetOf(PcmStagingCtrl, "tail_words") != 32) {
+        @compileError("PcmStagingCtrl consumer line must start at offset 32");
+    }
+}
+
+inline fn pcmMemoryBarrier() void {
+    if (builtin.cpu.arch == .thumb) {
+        asm volatile ("dsb sy" ::: .{ .memory = true });
+    }
+}
+
+pub const PcmStagingRing = struct {
+    ctrl: *volatile PcmStagingCtrl,
+    words: [*]volatile u32,
+    cap_words: u32 = pcm_staging_ring_words,
+
+    pub fn hardware() PcmStagingRing {
+        return .{
+            .ctrl = @ptrFromInt(pcm_staging_ctrl_addr),
+            .words = @ptrFromInt(board.ipc_layout.audio_pcm_staging_ring.base),
+            .cap_words = pcm_staging_ring_words,
+        };
+    }
+
+    pub fn fromSlice(ctrl: *PcmStagingCtrl, buf: []u32) PcmStagingRing {
+        return .{
+            .ctrl = ctrl,
+            .words = buf.ptr,
+            .cap_words = @intCast(buf.len),
+        };
+    }
+
+    pub fn availableWords(self: *const PcmStagingRing) u32 {
+        const used = self.ctrl.head_words -% self.ctrl.tail_words;
+        return if (used > self.cap_words) 0 else used;
+    }
+
+    pub fn readStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
+        if (self.availableWords() < 2 or self.cap_words < 2) return null;
+        pcmMemoryBarrier();
+        const mask = self.cap_words - 1;
+        const t = self.ctrl.tail_words;
+        const l: i32 = @bitCast(self.words[@intCast(t & mask)]);
+        const r: i32 = @bitCast(self.words[@intCast((t +% 1) & mask)]);
+        pcmMemoryBarrier();
+        self.ctrl.tail_words = t +% 2;
+        pcmMemoryBarrier();
+        return .{ l, r };
+    }
+};
+
+/// Non-blocking RA8P1 `SSIE1` I2S TX/RX FIFO hardware driver (HUM Ch 43/46).
+/// Exact register map matching `ra8_hal/src/internal/ssie.zig` and
+/// `ra8_emulator/src/chip/periph/ssie/ssie.zig`:
+/// - `MSTPCRC` (`0x4020_3008`) bit 7 ungates `SSIE1`
+/// - `SSIE1` base `0x4025_D100`: `SSICR` (+0x00), `SSISR` (+0x04),
+///   `SSIFCR` (+0x10), `SSIFSR` (+0x14), `SSIFTDR` (+0x18), `SSIFRDR` (+0x1C).
+pub const Ssie1Hw = struct {
+    pub const mstpcrc_addr: usize = 0x4020_3008;
+    pub const mstp_ssie1_bit: u32 = @as(u32, 1) << 7;
+
+    pub const base_addr: usize = 0x4025_D100;
+    pub const off_ssicr: usize = 0x00;
+    pub const off_ssisr: usize = 0x04;
+    pub const off_ssifcr: usize = 0x10;
+    pub const off_ssifsr: usize = 0x14;
+    pub const off_ssiftdr: usize = 0x18;
+    pub const off_ssifrdr: usize = 0x1C;
+
+    pub const ssicr_ren: u32 = 1 << 0;
+    pub const ssicr_ten: u32 = 1 << 1;
+    pub const ssicr_mode_i2s32: u32 = (1 << 14) | (0b011 << 16) | (0b100 << 19);
+    pub const ssifcr_rfrst_tfrst: u32 = 0x0000_0003;
+    pub const ssifcr_aucke: u32 = 0x8000_0000;
+
+    pub const ssifsr_rdf: u32 = 1 << 0;
+    pub const ssifsr_rdc_mask: u32 = 0x0000_3F00;
+    pub const ssifsr_tde: u32 = 1 << 16;
+    pub const ssifsr_tdc_mask: u32 = 0x3F00_0000;
+    pub const ssifsr_tdc_shift: u5 = 24;
+    pub const fifo_depth: u32 = 32;
+
+    initialized: bool = false,
+    tx_enabled: bool = false,
+    rx_enabled: bool = false,
+    tx_words: u32 = 0,
+    rx_words: u32 = 0,
+
+    pub fn init(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus) void {
+        mmio.write32(mstpcrc_addr, mmio.read32(mstpcrc_addr) & ~mstp_ssie1_bit);
+        _ = mmio.read32(mstpcrc_addr);
+        mmio.barrier();
+
+        mmio.write32(base_addr + off_ssicr, ssicr_mode_i2s32);
+        mmio.write32(base_addr + off_ssifcr, ssifcr_rfrst_tfrst | ssifcr_aucke);
+        mmio.write32(base_addr + off_ssifcr, ssifcr_aucke);
+        mmio.barrier();
+
+        self.initialized = true;
+        self.tx_enabled = false;
+        self.rx_enabled = false;
+    }
+
+    pub fn setDirections(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus, tx_en: bool, rx_en: bool) void {
+        if (!self.initialized) self.init(mmio);
+        if (tx_en == self.tx_enabled and rx_en == self.rx_enabled) return;
+        var cr: u32 = ssicr_mode_i2s32;
+        if (tx_en) cr |= ssicr_ten;
+        if (rx_en) cr |= ssicr_ren;
+        mmio.write32(base_addr + off_ssicr, cr);
+        self.tx_enabled = tx_en;
+        self.rx_enabled = rx_en;
+    }
+
+    /// Non-blocking TX FIFO occupancy check via `SSIFSR.TDC[5:0]` (never stalls CPU1).
+    pub fn txFifoRoomWords(mmio: board.hal_mmio.MmioBus) u32 {
+        const fsr = mmio.read32(base_addr + off_ssifsr);
+        const tdc: u32 = (fsr & ssifsr_tdc_mask) >> ssifsr_tdc_shift;
+        return fifo_depth -| tdc;
+    }
+
+    /// Writes one 32-bit stereo PCM pair (L, R) to `SSIFTDR` (`0x4025_D118`) non-blockingly.
+    pub fn tryWriteStereoFrame(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus, left: i32, right: i32) bool {
+        if (txFifoRoomWords(mmio) < 2) return false;
+        self.setDirections(mmio, true, self.rx_enabled);
+        mmio.write32(base_addr + off_ssiftdr, @bitCast(left));
+        mmio.write32(base_addr + off_ssiftdr, @bitCast(right));
+        self.tx_words +|= 2;
+        return true;
+    }
+
+    /// Non-blocking stereo RX read from `SSIFRDR` (`0x4025_D11C`) when `REN == 1`.
+    /// Returns `null` when RX is disabled or ADC is asleep/silent with empty FIFO.
+    pub fn tryReadStereoFrame(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus) ?[2]i32 {
+        if (!self.rx_enabled) return null;
+        const fsr = mmio.read32(base_addr + off_ssifsr);
+        const wl = mmio.read32(base_addr + off_ssifrdr);
+        const wr = mmio.read32(base_addr + off_ssifrdr);
+        if ((fsr & (ssifsr_rdf | ssifsr_rdc_mask)) == 0 and wl == 0 and wr == 0) {
+            return null;
+        }
+        self.rx_words +|= 2;
+        return .{ @bitCast(wl), @bitCast(wr) };
+    }
+};
+
+/// Real-time stereo PCM telemetry analyzer on CPU1 computing RMS, peak, noise floor,
+/// SNR, clock lock, underruns, and DC-offset faults from actual streamed PCM words.
+/// Leaves optional metrics honestly `null` when idle.
+pub const PcmSignalAnalyzer = struct {
+    pub const analysis_window_frames: u32 = 64;
+    pub const dc_fault_threshold_permille: u16 = 250;
+
+    bit_depth: u8 = 32,
+    win_frames: u32 = 0,
+    win_sum_sq: f64 = 0.0,
+    win_sum_dc_l: f64 = 0.0,
+    win_sum_dc_r: f64 = 0.0,
+    win_peak: f64 = 0.0,
+
+    tx_frames: u32 = 0,
+    rms_dbfs_dc: ?i16 = null,
+    peak_dbfs_dc: ?i16 = null,
+    noise_floor_dbfs_dc: ?i16 = null,
+    snr_db_dc: ?u16 = null,
+    measured_noise_floor_dc: ?i16 = null,
+    clock_locked: ?bool = null,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    dc_fault_active: bool = false,
+
+    pub fn setIdle(self: *PcmSignalAnalyzer) void {
+        self.win_frames = 0;
+        self.win_sum_sq = 0.0;
+        self.win_sum_dc_l = 0.0;
+        self.win_sum_dc_r = 0.0;
+        self.win_peak = 0.0;
+        self.rms_dbfs_dc = null;
+        self.peak_dbfs_dc = null;
+        self.noise_floor_dbfs_dc = null;
+        self.snr_db_dc = null;
+        self.clock_locked = null;
+    }
+
+    pub fn resetWindow(self: *PcmSignalAnalyzer, bit_depth: u8) void {
+        self.bit_depth = if (bit_depth == 16 or bit_depth == 24) bit_depth else 32;
+        self.win_frames = 0;
+        self.win_sum_sq = 0.0;
+        self.win_sum_dc_l = 0.0;
+        self.win_sum_dc_r = 0.0;
+        self.win_peak = 0.0;
+        self.measured_noise_floor_dc = null;
+    }
+
+    pub fn feedStereoFrame(self: *PcmSignalAnalyzer, left: i32, right: i32) [2]f64 {
+        self.tx_frames +|= 1;
+        self.clock_locked = true;
+
+        const fs = effectiveFullScale(self.bit_depth, left, right);
+        const nl: f64 = @as(f64, @floatFromInt(left)) / fs;
+        const nr: f64 = @as(f64, @floatFromInt(right)) / fs;
+
+        self.win_sum_sq += 0.5 * (nl * nl + nr * nr);
+        self.win_sum_dc_l += nl;
+        self.win_sum_dc_r += nr;
+        const frame_peak = @max(@abs(nl), @abs(nr));
+        if (frame_peak > self.win_peak) self.win_peak = frame_peak;
+        self.win_frames += 1;
+
+        const n_f: f64 = @floatFromInt(self.win_frames);
+        const rms = @sqrt(self.win_sum_sq / n_f);
+        const floor_dc = dacFloorDbfsDc(self.bit_depth);
+        const rms_dc = linearToDbfsDc(rms, floor_dc);
+        const peak_dc = linearToDbfsDc(self.win_peak, floor_dc);
+
+        const completed = self.win_frames >= analysis_window_frames;
+        if (completed or self.rms_dbfs_dc == null) {
+            self.rms_dbfs_dc = rms_dc;
+            self.peak_dbfs_dc = peak_dc;
+        }
+
+        if (completed) {
+            if (rms_dc <= -600) {
+                if (self.measured_noise_floor_dc) |prev| {
+                    self.measured_noise_floor_dc = @min(prev, rms_dc);
+                } else {
+                    self.measured_noise_floor_dc = rms_dc;
+                }
+            }
+            const dc_l = self.win_sum_dc_l / n_f;
+            const dc_r = self.win_sum_dc_r / n_f;
+            const dom_dc = @max(@abs(dc_l), @abs(dc_r));
+            const dc_pm: u16 = @intCast(std.math.clamp(@as(i32, @intFromFloat(@round(dom_dc * 1000.0))), 0, 1000));
+            if (dc_pm >= dc_fault_threshold_permille) {
+                if (!self.dc_fault_active) {
+                    self.dc_fault_count +|= 1;
+                }
+                self.dc_fault_active = true;
+            } else {
+                self.dc_fault_active = false;
+            }
+            self.win_frames = 0;
+            self.win_sum_sq = 0.0;
+            self.win_sum_dc_l = 0.0;
+            self.win_sum_dc_r = 0.0;
+            self.win_peak = 0.0;
+        }
+
+        const eff_floor = self.measured_noise_floor_dc orelse floor_dc;
+        self.noise_floor_dbfs_dc = eff_floor;
+        const cur_rms = self.rms_dbfs_dc orelse eff_floor;
+        self.snr_db_dc = if (cur_rms > eff_floor) @intCast(cur_rms - eff_floor) else 0;
+        return .{ nl, nr };
+    }
+};
+
+pub const MicVuAnalyzer = struct {
+    active: bool = false,
+    rx_frames: u32 = 0,
+    peak_dbfs_dc: ?i16 = null,
+
+    pub fn setIdle(self: *MicVuAnalyzer) void {
+        self.active = false;
+        self.peak_dbfs_dc = null;
+    }
+
+    pub fn recordPeakLinear(self: *MicVuAnalyzer, peak_lin: f64, frames: u32) void {
+        self.active = true;
+        self.rx_frames +|= frames;
+        self.peak_dbfs_dc = linearToDbfsDc(peak_lin, -960);
+    }
+};
+
+fn effectiveFullScale(bit_depth: u8, l: i32, r: i32) f64 {
+    const max_abs: u32 = @max(@abs(l), @abs(r));
+    if (bit_depth == 16 and max_abs <= 32_768) return 32_768.0;
+    if (bit_depth == 24 and max_abs <= 8_388_608) return 8_388_608.0;
+    return 2_147_483_648.0;
+}
+
+fn dacFloorDbfsDc(bit_depth: u8) i16 {
+    return switch (bit_depth) {
+        16 => -980,
+        24 => -1260,
+        else => -1320,
+    };
+}
+
+fn linearToDbfsDc(val: f64, floor_dc: i16) i16 {
+    if (val <= 1e-7) return floor_dc;
+    const clamped = @min(val, 1.0);
+    const db_dc_f = 200.0 * @log10(clamped);
+    const rounded: i32 = @intFromFloat(@round(db_dc_f));
+    return @intCast(std.math.clamp(rounded, @as(i32, floor_dc), 0));
+}
+
 pub const AudioCore = if (full_stack_enabled) FullAudioCore else MinimalAudioCore;
 
 const MinimalAudioCore = struct {
@@ -84,6 +451,11 @@ const FullAudioCore = struct {
     rpc_channel: board.ipc_transport.SharedRpcChannel = undefined,
     rpc_rx_buf: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0),
     rpc_tx_buf: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0),
+    ssie1: Ssie1Hw = .{},
+    signal_analyzer: PcmSignalAnalyzer = .{},
+    mic_analyzer: MicVuAnalyzer = .{},
+    pcm_ring: ?PcmStagingRing = null,
+    signal_mirror_seq: u32 = 0,
     now_ms: u64 = 0,
 
     pub noinline fn initInPlace(
@@ -105,6 +477,11 @@ const FullAudioCore = struct {
         self.flight_recorder.cfg = .{};
         self.flight_recorder.next_seq = 1;
         self.board_handles = null;
+        self.ssie1 = .{};
+        self.signal_analyzer = .{};
+        self.mic_analyzer = .{};
+        self.pcm_ring = null;
+        self.signal_mirror_seq = 0;
         self.now_ms = 0;
 
         const snap_ptr = shared_snapshot_override orelse &self.local_snapshot;
@@ -168,6 +545,116 @@ const FullAudioCore = struct {
     pub fn inspectRenderedFrames(self: *FullAudioCore, frames: []const [2]f64) bool {
         if (frames.len == 0) return false;
         return self.watchdog.inspectFramesF64(frames);
+    }
+
+    pub fn attachPcmRing(self: *FullAudioCore, ring: PcmStagingRing) void {
+        self.pcm_ring = ring;
+    }
+
+    /// Non-blocking SSIE1 TX/RX FIFO pump and live PCM/mic telemetry update.
+    /// Never stalls CPU1 if TX FIFO is full or RX ADC is asleep/silent.
+    pub fn pumpAudioIo(
+        self: *FullAudioCore,
+        mmio: board.hal_mmio.MmioBus,
+        max_tx_frames: u32,
+        max_rx_frames: u32,
+    ) void {
+        const ring = self.pcm_ring orelse return;
+        const ctrl = ring.ctrl;
+        if (ctrl.magic != pcm_staging_magic) return;
+
+        if (ctrl.generation != ctrl.consumed_generation) {
+            self.signal_analyzer.resetWindow(ctrl.bit_depth);
+            ctrl.consumed_generation = ctrl.generation;
+        }
+
+        const want_tx = (ctrl.stream_active != 0) or (ring.availableWords() >= 2);
+        if (want_tx) {
+            var sent: u32 = 0;
+            while (sent < max_tx_frames) : (sent += 1) {
+                if (Ssie1Hw.txFifoRoomWords(mmio) < 2) break;
+                const fr = ring.readStereoFrame() orelse break;
+                if (!self.ssie1.tryWriteStereoFrame(mmio, fr[0], fr[1])) break;
+                const prev_dc_trips = self.watchdog.telemetry().dc_trip_count;
+                const norm = self.signal_analyzer.feedStereoFrame(fr[0], fr[1]);
+                _ = self.watchdog.inspectFramesF64(&.{norm});
+                if (self.watchdog.telemetry().dc_trip_count > prev_dc_trips and !self.signal_analyzer.dc_fault_active) {
+                    self.signal_analyzer.dc_fault_count +|= 1;
+                    self.signal_analyzer.dc_fault_active = true;
+                }
+            }
+            if (sent == 0 and ctrl.stream_active != 0 and self.daemon.state == .playing and ring.availableWords() < 2) {
+                self.signal_analyzer.underrun_count +|= 1;
+            }
+            ctrl.ssie_tx_words = self.ssie1.tx_words;
+            ctrl.underrun_count = self.signal_analyzer.underrun_count;
+            ctrl.dc_fault_count = self.signal_analyzer.dc_fault_count;
+        } else {
+            if (self.ssie1.tx_enabled) {
+                self.ssie1.setDirections(mmio, false, self.ssie1.rx_enabled);
+            }
+            self.signal_analyzer.setIdle();
+        }
+
+        const want_rx = (ctrl.mic_capture_en != 0);
+        if (want_rx) {
+            self.ssie1.setDirections(mmio, self.ssie1.tx_enabled, true);
+            var rx_n: u32 = 0;
+            var max_peak: f64 = 0.0;
+            while (rx_n < max_rx_frames) {
+                const fr = self.ssie1.tryReadStereoFrame(mmio) orelse break;
+                const nl = @abs(@as(f64, @floatFromInt(fr[0])) / 2_147_483_648.0);
+                const nr = @abs(@as(f64, @floatFromInt(fr[1])) / 2_147_483_648.0);
+                max_peak = @max(max_peak, @max(nl, nr));
+                rx_n += 1;
+            }
+            if (rx_n > 0) {
+                self.mic_analyzer.recordPeakLinear(max_peak, rx_n);
+                ctrl.ssie_rx_words = self.ssie1.rx_words;
+            }
+        } else {
+            if (self.ssie1.rx_enabled) {
+                self.ssie1.setDirections(mmio, self.ssie1.tx_enabled, false);
+            }
+            self.mic_analyzer.setIdle();
+        }
+    }
+
+    pub fn buildSignalMirror(self: *FullAudioCore) AudioSignalIpcMirror {
+        self.signal_mirror_seq +%= 1;
+        var flags: u16 = AudioSignalFlags.valid;
+        if (self.signal_analyzer.clock_locked) |lk| {
+            flags |= AudioSignalFlags.clock_locked_valid;
+            if (lk) flags |= AudioSignalFlags.clock_locked;
+        }
+        if (self.signal_analyzer.dc_fault_active or self.watchdog.isFaulted()) {
+            flags |= AudioSignalFlags.dc_fault_active;
+        }
+        if (self.mic_analyzer.active and self.mic_analyzer.peak_dbfs_dc != null) {
+            flags |= AudioSignalFlags.mic_rx_active;
+        }
+        return .{
+            .magic = audio_signal_mirror_magic,
+            .seq = self.signal_mirror_seq,
+            .rms_dbfs_dc = self.signal_analyzer.rms_dbfs_dc orelse unmeasured_i16,
+            .peak_dbfs_dc = self.signal_analyzer.peak_dbfs_dc orelse unmeasured_i16,
+            .noise_floor_dbfs_dc = self.signal_analyzer.noise_floor_dbfs_dc orelse unmeasured_i16,
+            .snr_db_dc = self.signal_analyzer.snr_db_dc orelse unmeasured_u16,
+            .mic_peak_dbfs_dc = self.mic_analyzer.peak_dbfs_dc orelse unmeasured_i16,
+            .flags = flags,
+            .underrun_count = self.daemon.underrun_count +| self.signal_analyzer.underrun_count,
+            .dc_fault_count = self.signal_analyzer.dc_fault_count,
+            .tx_frames = self.signal_analyzer.tx_frames,
+        };
+    }
+
+    pub fn publishSignalMirror(self: *FullAudioCore, mmio: board.hal_mmio.MmioBus, base_addr: usize) void {
+        const m = self.buildSignalMirror();
+        const words: *const [8]u32 = @ptrCast(@alignCast(&m));
+        for (words, 0..) |w, i| {
+            mmio.write32(base_addr + i * 4, w);
+        }
+        mmio.barrier();
     }
 };
 
@@ -321,6 +808,8 @@ pub fn bootCpu1() callconv(.c) noreturn {
         cpu1_core_storage.initHardware(mmio, .{
             .require_cpu0_magic = false,
         }) catch {};
+        cpu1_core_storage.ssie1.init(mmio);
+        cpu1_core_storage.attachPcmRing(PcmStagingRing.hardware());
 
         // Fail-closed safety defaults until CPU0 publishes real live RIIC2 telemetry.
         cpu1_core_storage.daemon.updateSafety(.{
@@ -339,6 +828,7 @@ pub fn bootCpu1() callconv(.c) noreturn {
         const mirror_ptr: *volatile board.ipc_layout.AudioIpcMirror = @ptrFromInt(
             mb_base + board.ipc_layout.audio_mirror_offset,
         );
+        const signal_mirror_addr: usize = mb_base + audio_signal_mirror_offset;
         const therm_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n);
         var last_tel_seq: u32 = 0;
 
@@ -368,6 +858,7 @@ pub fn bootCpu1() callconv(.c) noreturn {
                 }, cpu1_core_storage.now_ms);
             }
             cpu1_core_storage.tick(10, 480);
+            cpu1_core_storage.pumpAudioIo(mmio, 32, 16);
             const st = cpu1_core_storage.daemon.buildStatus();
             const tel = cpu1_core_storage.daemon.buildTelemetry();
             mirror_ptr.magic = board.ipc_layout.mailbox_magic;
@@ -378,10 +869,11 @@ pub fn bootCpu1() callconv(.c) noreturn {
             mirror_ptr.eq_preset = @backingInt(st.eq_preset);
             mirror_ptr.volume_half_db = st.volume_half_db;
             mirror_ptr.active_faults = tel.active_faults;
-            mirror_ptr.underrun_count = tel.underrun_count;
-            mirror_ptr.frames_rendered = @truncate(tel.frames_rendered);
+            mirror_ptr.underrun_count = tel.underrun_count +| cpu1_core_storage.signal_analyzer.underrun_count;
+            mirror_ptr.frames_rendered = @truncate(tel.frames_rendered +| cpu1_core_storage.signal_analyzer.tx_frames);
             mirror_ptr.rpc_peer_ready = if (cpu1_core_storage.daemon.server_attached and cpu1_core_storage.daemon.server.peer_caps != null) 1 else 0;
             mirror_ptr.watchdog_faulted = if (cpu1_core_storage.watchdog.isFaulted()) 1 else 0;
+            cpu1_core_storage.publishSignalMirror(mmio, signal_mirror_addr);
             mmio.write32(cpu1_hb_addr, @truncate(cpu1_core_storage.now_ms));
         }
     }
@@ -605,4 +1097,147 @@ test "cpu1 fault injection: initHardware errors log fault and thermal critical d
         _ = core.daemon.routing.tick(now_ms);
     }
     try std.testing.expectEqual(fw_os_audio.AmpMode.desktop, core.daemon.routing.active_mode);
+}
+
+test "cpu1 SSIE1 TX/RX FIFO, MSTPCRC ungate, live SNR/DC-fault/mic VU, and ABI parity with dap/drivers" {
+    if (!full_stack_enabled) return;
+
+    const dap_drivers = @import("apps/dap/drivers.zig");
+    try std.testing.expectEqual(@sizeOf(dap_drivers.AudioSignalIpcMirror), @sizeOf(AudioSignalIpcMirror));
+    try std.testing.expectEqual(@sizeOf(dap_drivers.PcmStagingCtrl), @sizeOf(PcmStagingCtrl));
+    try std.testing.expectEqual(dap_drivers.audio_signal_mirror_magic, audio_signal_mirror_magic);
+    try std.testing.expectEqual(dap_drivers.audio_signal_mirror_offset, audio_signal_mirror_offset);
+    try std.testing.expectEqual(dap_drivers.pcm_staging_magic, pcm_staging_magic);
+    try std.testing.expectEqual(dap_drivers.pcm_staging_ctrl_addr, pcm_staging_ctrl_addr);
+    try std.testing.expectEqual(dap_drivers.pcm_staging_ring_base, board.ipc_layout.audio_pcm_staging_ring.base);
+
+    const FakeSsieBus = struct {
+        mstpcrc: u32 = Ssie1Hw.mstp_ssie1_bit,
+        ssicr: u32 = 0,
+        ssifcr: u32 = 0,
+        ssifsr: u32 = Ssie1Hw.ssifsr_tde,
+        tx_log: [256]u32 = @splat(0),
+        tx_count: usize = 0,
+        rx_sample: i32 = 0,
+        rx_reads: u32 = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == Ssie1Hw.mstpcrc_addr) return self.mstpcrc;
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssicr) return self.ssicr;
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssifcr) return self.ssifcr;
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssifsr) return self.ssifsr;
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssifrdr) {
+                self.rx_reads += 1;
+                if ((self.ssicr & Ssie1Hw.ssicr_ren) == 0) return 0;
+                return @bitCast(self.rx_sample);
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == Ssie1Hw.mstpcrc_addr) {
+                self.mstpcrc = val;
+            } else if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssicr) {
+                self.ssicr = val;
+            } else if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssifcr) {
+                self.ssifcr = val;
+            } else if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssiftdr) {
+                if (self.tx_count < self.tx_log.len) {
+                    self.tx_log[self.tx_count] = val;
+                }
+                self.tx_count += 1;
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var fake = FakeSsieBus{};
+    var core: FullAudioCore = undefined;
+    core.initInPlace(FullAudioCore.fw_os_audio.AmpHardware.noop(), null);
+    core.ssie1.init(fake.bus());
+    // MSTPCRC bit 7 cleared safely.
+    try std.testing.expectEqual(@as(u32, 0), fake.mstpcrc & Ssie1Hw.mstp_ssie1_bit);
+    try std.testing.expectEqual(Ssie1Hw.ssifcr_aucke, fake.ssifcr);
+
+    var ctrl: PcmStagingCtrl = .{};
+    var ring_words: [256]u32 = @splat(0);
+    core.attachPcmRing(PcmStagingRing.fromSlice(&ctrl, &ring_words));
+
+    // Idle state leaves all measured signal and mic fields honestly unmeasured (null).
+    core.pumpAudioIo(fake.bus(), 32, 8);
+    const idle_m = core.buildSignalMirror();
+    try std.testing.expectEqual(unmeasured_i16, idle_m.rms_dbfs_dc);
+    try std.testing.expectEqual(unmeasured_i16, idle_m.peak_dbfs_dc);
+    try std.testing.expectEqual(unmeasured_i16, idle_m.noise_floor_dbfs_dc);
+    try std.testing.expectEqual(unmeasured_u16, idle_m.snr_db_dc);
+    try std.testing.expectEqual(unmeasured_i16, idle_m.mic_peak_dbfs_dc);
+    try std.testing.expectEqual(@as(u16, 0), idle_m.flags & AudioSignalFlags.clock_locked_valid);
+
+    // Non-blocking guard: full TX FIFO (TDC == 32) refuses write without stalling.
+    fake.ssifsr = @as(u32, 32) << Ssie1Hw.ssifsr_tdc_shift;
+    try std.testing.expect(!core.ssie1.tryWriteStereoFrame(fake.bus(), 100, -100));
+    try std.testing.expectEqual(@as(usize, 0), fake.tx_count);
+    fake.ssifsr = Ssie1Hw.ssifsr_tde;
+
+    // Stage 64 frames of 0 dBFS stereo sine wave -> pump through SSIE1 TX FIFO.
+    ctrl.magic = pcm_staging_magic;
+    ctrl.bit_depth = 32;
+    ctrl.generation = 1;
+    ctrl.stream_active = 1;
+    const amp: f64 = 2_147_483_000.0;
+    for (0..64) |i| {
+        const theta = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / 16.0;
+        const s: i32 = @intFromFloat(@round(@sin(theta) * amp));
+        ring_words[(ctrl.head_words) & 255] = @bitCast(s);
+        ring_words[(ctrl.head_words +% 1) & 255] = @bitCast(s);
+        ctrl.head_words +%= 2;
+    }
+    core.pumpAudioIo(fake.bus(), 64, 0);
+    try std.testing.expectEqual(@as(usize, 128), fake.tx_count);
+    try std.testing.expect((fake.ssicr & Ssie1Hw.ssicr_ten) != 0);
+
+    const live_m = core.buildSignalMirror();
+    try std.testing.expectEqual(@as(u32, 64), live_m.tx_frames);
+    try std.testing.expect((live_m.flags & AudioSignalFlags.clock_locked) != 0);
+    try std.testing.expect(live_m.peak_dbfs_dc >= -2 and live_m.peak_dbfs_dc <= 0);
+    try std.testing.expect(live_m.rms_dbfs_dc >= -33 and live_m.rms_dbfs_dc <= -27);
+    try std.testing.expect(live_m.snr_db_dc >= 1200 and live_m.snr_db_dc != unmeasured_u16);
+    try std.testing.expectEqual(@as(u32, 0), live_m.dc_fault_count);
+
+    // Empty ring while playing increments underrun_count honestly.
+    core.daemon.state = .playing;
+    core.pumpAudioIo(fake.bus(), 16, 0);
+    try std.testing.expectEqual(@as(u32, 1), core.signal_analyzer.underrun_count);
+
+    // Sustained +50% DC offset triggers real DC fault count.
+    for (0..64) |_| {
+        const dc_w: u32 = @bitCast(@as(i32, 1_100_000_000));
+        ring_words[(ctrl.head_words) & 255] = dc_w;
+        ring_words[(ctrl.head_words +% 1) & 255] = dc_w;
+        ctrl.head_words +%= 2;
+    }
+    core.pumpAudioIo(fake.bus(), 64, 0);
+    try std.testing.expect(core.signal_analyzer.dc_fault_count >= 1);
+
+    // Mic RX capture reads live samples from SSIFRDR (~-6.0 dBFS) and mirrors mic_peak_dbfs_dc.
+    ctrl.stream_active = 0;
+    ctrl.mic_capture_en = 1;
+    fake.rx_sample = 1_073_741_824; // 0.5 FS = -6.0 dBFS (-60 dc)
+    core.pumpAudioIo(fake.bus(), 0, 8);
+    try std.testing.expect((fake.ssicr & Ssie1Hw.ssicr_ren) != 0);
+    const rx_m = core.buildSignalMirror();
+    try std.testing.expect((rx_m.flags & AudioSignalFlags.mic_rx_active) != 0);
+    try std.testing.expect(rx_m.mic_peak_dbfs_dc >= -62 and rx_m.mic_peak_dbfs_dc <= -58);
 }

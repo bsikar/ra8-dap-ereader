@@ -126,7 +126,11 @@ pub fn Adapter(comptime Os: type) type {
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
             var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            _ = dap_render.draw(&self.inner, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
+            const theme: *const ui_gfx.Theme = if (self.inner.dark_mode)
+                &ui_gfx.Theme.epaper_dark
+            else
+                &ui_gfx.Theme.epaper_light;
+            _ = dap_render.draw(&self.inner, .{ .surf = &surf, .theme = theme });
             surf.commitToFwOsCanvas(canvas);
             return switch (hint) {
                 .none => .none,
@@ -257,6 +261,8 @@ test "dap os_adapter routes buttons, seek taps, screen bar, and renders all scre
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 700, .y = 1300 } }));
     try std.testing.expectEqual(dap_app.Screen.output_amp, adapter.inner.screen);
     _ = adapter.onFrame(&ctx, &canvas);
+    adapter.inner.setDarkMode(true);
+    try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .home, .pressed = true } }));
     try std.testing.expect(ctx.went_home);
 }

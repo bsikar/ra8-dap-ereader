@@ -7,9 +7,275 @@
 //! `fw_os.Services` (audio, power, thermal).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const dap_app = @import("app.zig");
 const dap_dsp = @import("dsp.zig");
 const dap_out = @import("output.zig");
+
+/// ABI-stable shared-SRAM live audio signal & mic VU mirror placed at
+/// `mailbox_header.base + 0xA0` (`0x2218_00A0`, exact 32-byte cacheline
+/// strictly between `AudioIpcMirror` @ `+0x80` and `HwServicesIpcMirror` @ `+0xC0`).
+/// Leaves `src/board/ipc_layout.zig` sizes and offsets completely untouched.
+pub const audio_signal_mirror_magic: u32 = 0x5241_3841;
+pub const audio_signal_mirror_offset: u32 = 0xA0;
+pub const audio_signal_mirror_addr: usize = 0x2218_0000 + audio_signal_mirror_offset;
+pub const unmeasured_i16: i16 = std.math.minInt(i16);
+pub const unmeasured_u16: u16 = std.math.maxInt(u16);
+
+pub const AudioSignalFlags = struct {
+    pub const valid: u16 = 1 << 0;
+    pub const clock_locked_valid: u16 = 1 << 1;
+    pub const clock_locked: u16 = 1 << 2;
+    pub const dc_fault_active: u16 = 1 << 3;
+    pub const mic_rx_active: u16 = 1 << 4;
+};
+
+pub const AudioSignalIpcMirror = extern struct {
+    magic: u32 = audio_signal_mirror_magic,
+    seq: u32 = 0,
+    rms_dbfs_dc: i16 = unmeasured_i16,
+    peak_dbfs_dc: i16 = unmeasured_i16,
+    noise_floor_dbfs_dc: i16 = unmeasured_i16,
+    snr_db_dc: u16 = unmeasured_u16,
+    mic_peak_dbfs_dc: i16 = unmeasured_i16,
+    flags: u16 = 0,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    tx_frames: u32 = 0,
+
+    pub fn isValid(self: *const AudioSignalIpcMirror) bool {
+        return self.magic == audio_signal_mirror_magic and (self.flags & AudioSignalFlags.valid) != 0;
+    }
+
+    pub fn clockLocked(self: *const AudioSignalIpcMirror) ?bool {
+        if ((self.flags & AudioSignalFlags.clock_locked_valid) == 0) return null;
+        return (self.flags & AudioSignalFlags.clock_locked) != 0;
+    }
+
+    pub fn micPeakDbfsDc(self: *const AudioSignalIpcMirror) ?i16 {
+        if ((self.flags & AudioSignalFlags.mic_rx_active) == 0) return null;
+        if (self.mic_peak_dbfs_dc == unmeasured_i16) return null;
+        return self.mic_peak_dbfs_dc;
+    }
+
+    pub fn toSignalTelemetry(
+        self: *const AudioSignalIpcMirror,
+        prev: dap_out.AudioSignalTelemetry,
+    ) dap_out.AudioSignalTelemetry {
+        return .{
+            .rms_dbfs_dc = if (self.rms_dbfs_dc == unmeasured_i16) null else self.rms_dbfs_dc,
+            .peak_dbfs_dc = if (self.peak_dbfs_dc == unmeasured_i16) null else self.peak_dbfs_dc,
+            .noise_floor_dbfs_dc = if (self.noise_floor_dbfs_dc == unmeasured_i16) null else self.noise_floor_dbfs_dc,
+            .snr_db_dc = if (self.snr_db_dc == unmeasured_u16) null else self.snr_db_dc,
+            .clock_locked = self.clockLocked(),
+            .underrun_count = self.underrun_count,
+            .dc_fault_count = self.dc_fault_count,
+            .bt_rssi_dbm = prev.bt_rssi_dbm,
+            .bt_snr_db = prev.bt_snr_db,
+            .bt_bitrate_kbps = prev.bt_bitrate_kbps,
+        };
+    }
+};
+
+comptime {
+    if (@sizeOf(AudioSignalIpcMirror) != 32) {
+        @compileError("AudioSignalIpcMirror must fit one exact 32-byte cacheline");
+    }
+}
+
+/// CPU0 bridge reading CPU1's `AudioSignalIpcMirror` (`0x2218_00A0`) into
+/// `DapApp.out_ctrl.signal` and live mic VU in `DAP -> REC`.
+pub const AudioSignalMirrorBridge = struct {
+    pub fn readHardware(base_addr: usize) AudioSignalIpcMirror {
+        var words: [8]u32 = undefined;
+        for (&words, 0..) |*w, i| {
+            const p: *const volatile u32 = @ptrFromInt(base_addr + i * 4);
+            w.* = p.*;
+        }
+        return @bitCast(words);
+    }
+
+    /// Mirrors live measured PCM telemetry and RX mic VU into `DapApp`.
+    /// Returns `true` when `mirror` had a valid magic header.
+    pub fn syncFromMirror(
+        app: *dap_app.DapApp,
+        mirror: AudioSignalIpcMirror,
+        recorder_dt_ms: u32,
+    ) bool {
+        if (!mirror.isValid()) return false;
+        const next_sig = mirror.toSignalTelemetry(app.out_ctrl.signal);
+        const changed = !std.meta.eql(app.out_ctrl.signal, next_sig);
+        app.out_ctrl.signal = next_sig;
+        if (changed) {
+            app.dirty_refresh = .fast_du;
+        }
+        if (mirror.micPeakDbfsDc()) |pk| {
+            if (app.recorder.backend_attached and app.recorder.state == .recording) {
+                app.feedRecorderPeak(recorder_dt_ms, pk);
+            }
+        }
+        return true;
+    }
+};
+
+/// Shared-SRAM lock-free SPSC 32-bit PCM word staging ring connecting CPU0
+/// (`/MUSIC/*.WAV` loader in `hw_services.zig`) to CPU1 (`SSIE1` TX pump in `cpu1_main.zig`).
+/// Buffer sits in `IPC_AUDIO_PCM_STAGING_RING` (`0x2218_4400`, 32 KiB = 8192 x `u32`).
+/// Control block sits at start of `IPC_RESERVED_TAIL` (`0x2218_C400`, 64 B = 2 cachelines).
+pub const pcm_staging_magic: u32 = 0x5241_3850;
+pub const pcm_staging_ring_base: usize = 0x2218_4400;
+pub const pcm_staging_ring_words: u32 = 8192;
+pub const pcm_staging_ring_mask: u32 = pcm_staging_ring_words - 1;
+pub const pcm_staging_ctrl_addr: usize = 0x2218_C400;
+
+pub const PcmStagingCtrl = extern struct {
+    // Cacheline 0: written exclusively by CPU0 (Cortex-M85 producer).
+    magic: u32 align(32) = pcm_staging_magic,
+    head_words: u32 = 0,
+    sample_rate_hz: u32 = 48_000,
+    track_id: u32 = 0,
+    generation: u32 = 0,
+    bit_depth: u8 = 16,
+    channels: u8 = 2,
+    stream_active: u8 = 0,
+    mic_capture_en: u8 = 0,
+    _pad0: [8]u8 = @splat(0),
+
+    // Cacheline 1: written exclusively by CPU1 (Cortex-M33 consumer).
+    tail_words: u32 align(32) = 0,
+    consumed_generation: u32 = 0,
+    ssie_tx_words: u32 = 0,
+    ssie_rx_words: u32 = 0,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    _pad1: [8]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(PcmStagingCtrl) != 64) {
+        @compileError("PcmStagingCtrl must be exactly 64 bytes (2 cachelines)");
+    }
+    if (@offsetOf(PcmStagingCtrl, "tail_words") != 32) {
+        @compileError("PcmStagingCtrl consumer cacheline must start at offset 32");
+    }
+}
+
+inline fn pcmBarrier() void {
+    if (builtin.cpu.arch == .thumb) {
+        asm volatile ("dsb sy" ::: .{ .memory = true });
+    }
+}
+
+pub const PcmStagingRing = struct {
+    ctrl: *volatile PcmStagingCtrl,
+    words: [*]volatile u32,
+    cap_words: u32 = pcm_staging_ring_words,
+
+    pub fn hardware() PcmStagingRing {
+        return .{
+            .ctrl = @ptrFromInt(pcm_staging_ctrl_addr),
+            .words = @ptrFromInt(pcm_staging_ring_base),
+            .cap_words = pcm_staging_ring_words,
+        };
+    }
+
+    pub fn fromSlice(ctrl: *PcmStagingCtrl, buf: []u32) PcmStagingRing {
+        return .{
+            .ctrl = ctrl,
+            .words = buf.ptr,
+            .cap_words = @intCast(buf.len),
+        };
+    }
+
+    pub fn resetProducer(self: *const PcmStagingRing) void {
+        self.ctrl.head_words = 0;
+        self.ctrl.generation = 1;
+        self.ctrl.stream_active = 0;
+        self.ctrl.mic_capture_en = 0;
+        self.ctrl.track_id = 0;
+        self.ctrl.magic = pcm_staging_magic;
+        pcmBarrier();
+    }
+
+    pub fn beginTrack(
+        self: *const PcmStagingRing,
+        track_id: u32,
+        sample_rate_hz: u32,
+        bit_depth: u8,
+        channels: u8,
+    ) void {
+        self.ctrl.magic = pcm_staging_magic;
+        self.ctrl.track_id = track_id;
+        self.ctrl.sample_rate_hz = if (sample_rate_hz > 0) sample_rate_hz else 48_000;
+        self.ctrl.bit_depth = if (bit_depth > 0) bit_depth else 16;
+        self.ctrl.channels = if (channels > 0) channels else 2;
+        self.ctrl.head_words = self.ctrl.tail_words;
+        self.ctrl.generation +%= 1;
+        self.ctrl.stream_active = 1;
+        pcmBarrier();
+    }
+
+    pub fn stopStream(self: *const PcmStagingRing) void {
+        self.ctrl.stream_active = 0;
+        pcmBarrier();
+    }
+
+    pub fn setMicCapture(self: *const PcmStagingRing, enabled: bool) void {
+        self.ctrl.magic = pcm_staging_magic;
+        self.ctrl.mic_capture_en = @intFromBool(enabled);
+        pcmBarrier();
+    }
+
+    pub fn availableWords(self: *const PcmStagingRing) u32 {
+        const used = self.ctrl.head_words -% self.ctrl.tail_words;
+        return if (used > self.cap_words) 0 else used;
+    }
+
+    pub fn freeWords(self: *const PcmStagingRing) u32 {
+        const used = self.availableWords();
+        return self.cap_words -| used;
+    }
+
+    pub fn writeStereoFrame(self: *const PcmStagingRing, left: i32, right: i32) bool {
+        if (self.freeWords() < 2 or self.cap_words < 2) return false;
+        const mask = self.cap_words - 1;
+        const h = self.ctrl.head_words;
+        self.words[@intCast(h & mask)] = @bitCast(left);
+        self.words[@intCast((h +% 1) & mask)] = @bitCast(right);
+        pcmBarrier();
+        self.ctrl.head_words = h +% 2;
+        pcmBarrier();
+        return true;
+    }
+
+    pub fn writePcmWords(self: *const PcmStagingRing, src: []const u32) usize {
+        const avail = self.freeWords();
+        const to_write: usize = @min(src.len, @as(usize, avail));
+        if (to_write == 0 or self.cap_words == 0) return 0;
+        const mask = self.cap_words - 1;
+        const h = self.ctrl.head_words;
+        for (0..to_write) |i| {
+            self.words[@intCast((h +% @as(u32, @intCast(i))) & mask)] = src[i];
+        }
+        pcmBarrier();
+        self.ctrl.head_words = h +% @as(u32, @intCast(to_write));
+        pcmBarrier();
+        return to_write;
+    }
+
+    pub fn readStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
+        if (self.availableWords() < 2 or self.cap_words < 2) return null;
+        pcmBarrier();
+        const mask = self.cap_words - 1;
+        const t = self.ctrl.tail_words;
+        const l: i32 = @bitCast(self.words[@intCast(t & mask)]);
+        const r: i32 = @bitCast(self.words[@intCast((t +% 1) & mask)]);
+        pcmBarrier();
+        self.ctrl.tail_words = t +% 2;
+        pcmBarrier();
+        return .{ l, r };
+    }
+};
 
 /// Typed bridge translating `DapApp` state/commands to `fw_os_audio.AudioClient`.
 pub fn AudioBridge(comptime AudioMod: type) type {
@@ -306,4 +572,76 @@ test "dap PowerThermalBridge preserves jack/BT/USB attachment flags and clamps e
     try std.testing.expectEqual(dap_out.AmpMode.portable, dap.out_ctrl.amp_mode);
     try std.testing.expect(dap.out_ctrl.emergency_muted);
     try std.testing.expect(dap.out_ctrl.env.bal_jack_inserted);
+}
+
+test "AudioSignalMirrorBridge syncs honest idle nulls, live SNR/clock/faults, BT preservation, and mic VU" {
+    var dap = dap_app.DapApp.init();
+    dap.out_ctrl.signal.bt_rssi_dbm = -55;
+    dap.out_ctrl.signal.bt_snr_db = 28;
+    dap.out_ctrl.signal.bt_bitrate_kbps = 990;
+
+    // Invalid magic is ignored without clobbering state.
+    const bad = AudioSignalIpcMirror{ .magic = 0xDEAD_BEEF, .flags = AudioSignalFlags.valid };
+    try std.testing.expect(!AudioSignalMirrorBridge.syncFromMirror(&dap, bad, 10));
+
+    // Valid idle mirror keeps all measured metrics honestly null while preserving BT telemetry.
+    const idle_m = AudioSignalIpcMirror{ .seq = 1, .flags = AudioSignalFlags.valid };
+    try std.testing.expect(AudioSignalMirrorBridge.syncFromMirror(&dap, idle_m, 10));
+    try std.testing.expectEqual(@as(?i16, null), dap.out_ctrl.signal.rms_dbfs_dc);
+    try std.testing.expectEqual(@as(?i16, null), dap.out_ctrl.signal.peak_dbfs_dc);
+    try std.testing.expectEqual(@as(?i16, null), dap.out_ctrl.signal.noise_floor_dbfs_dc);
+    try std.testing.expectEqual(@as(?u16, null), dap.out_ctrl.signal.snr_db_dc);
+    try std.testing.expectEqual(@as(?bool, null), dap.out_ctrl.signal.clock_locked);
+    try std.testing.expectEqual(@as(?i8, -55), dap.out_ctrl.signal.bt_rssi_dbm);
+
+    // Live PCM + mic RX mirror populates out_ctrl.signal and recorder peak VU.
+    dap.recorder.attachBackend(true);
+    dap.handleAction(.recorder_start);
+    const live_m = AudioSignalIpcMirror{
+        .seq = 2,
+        .rms_dbfs_dc = -31,
+        .peak_dbfs_dc = -1,
+        .noise_floor_dbfs_dc = -1260,
+        .snr_db_dc = 1229,
+        .mic_peak_dbfs_dc = -142,
+        .flags = AudioSignalFlags.valid | AudioSignalFlags.clock_locked_valid | AudioSignalFlags.clock_locked | AudioSignalFlags.mic_rx_active,
+        .underrun_count = 2,
+        .dc_fault_count = 1,
+        .tx_frames = 512,
+    };
+    try std.testing.expect(AudioSignalMirrorBridge.syncFromMirror(&dap, live_m, 20));
+    try std.testing.expectEqual(@as(?i16, -31), dap.out_ctrl.signal.rms_dbfs_dc);
+    try std.testing.expectEqual(@as(?i16, -1), dap.out_ctrl.signal.peak_dbfs_dc);
+    try std.testing.expectEqual(@as(?i16, -1260), dap.out_ctrl.signal.noise_floor_dbfs_dc);
+    try std.testing.expectEqual(@as(?u16, 1229), dap.out_ctrl.signal.snr_db_dc);
+    try std.testing.expectEqual(@as(?bool, true), dap.out_ctrl.signal.clock_locked);
+    try std.testing.expectEqual(@as(u32, 2), dap.out_ctrl.signal.underrun_count);
+    try std.testing.expectEqual(@as(u32, 1), dap.out_ctrl.signal.dc_fault_count);
+    try std.testing.expectEqual(@as(?i8, -55), dap.out_ctrl.signal.bt_rssi_dbm);
+    try std.testing.expectEqual(@as(?i16, -142), dap.recorder.peak_dbfs_tenths);
+    try std.testing.expectEqual(@as(u32, 20), dap.recorder.elapsed_ms);
+}
+
+test "PcmStagingRing transfers stereo PCM frames with wraparound and generation resets" {
+    var ctrl: PcmStagingCtrl = .{};
+    var buf: [16]u32 = @splat(0);
+    const ring = PcmStagingRing.fromSlice(&ctrl, &buf);
+    ring.resetProducer();
+    ring.beginTrack(7, 48_000, 16, 2);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.stream_active);
+    try std.testing.expectEqual(@as(u32, 7), ctrl.track_id);
+
+    // Write & read 12 stereo frames across 16-word (8-frame) wraparound boundary.
+    var i: i32 = 0;
+    while (i < 12) : (i += 1) {
+        try std.testing.expect(ring.writeStereoFrame(i * 1000, -i * 1000));
+        const fr = ring.readStereoFrame() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(i * 1000, fr[0]);
+        try std.testing.expectEqual(-i * 1000, fr[1]);
+    }
+    try std.testing.expectEqual(@as(?[2]i32, null), ring.readStereoFrame());
+    ring.setMicCapture(true);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.mic_capture_en);
+    ring.stopStream();
+    try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
 }

@@ -134,9 +134,10 @@ fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row_idx: usi
     const dcy: i32 = @as(i32, card.y) + @as(i32, card.h / 2);
     const disc_col = Color.fromRgb(18, 20, 24);
     ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, disc_r, disc_col, bg);
+    if (th.is_dark) ui_gfx.strokeCircleAA(ctx.surf, dcx, dcy, disc_r, 1, th.border, bg);
     ui_gfx.strokeCircleAA(ctx.surf, dcx, dcy, @max(disc_r - 6, 4), 1, th.muted, disc_col);
-    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, @max(@divTrunc(disc_r, 3), 4), th.surface, disc_col);
-    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, 2, disc_col, th.surface);
+    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, @max(@divTrunc(disc_r, 3), 4), if (th.is_dark) th.ink_soft else th.surface, disc_col);
+    ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, 2, disc_col, if (th.is_dark) th.ink_soft else th.surface);
 
     const left_x: u16 = card.x +| @as(u16, @intCast(disc_r * 2)) +| 30;
     const right_w: u16 = if (card.w > 460) 264 else if (card.w > 340) 140 else 0;
@@ -345,8 +346,9 @@ fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rect) void {
         const lw: u16 = @intCast((lbl_r - 8) * 2);
         txt(ctx, Rect.init(lx, @intCast(cy - lbl_r + 16), lw, 22), .caption, top_lbl, .center, th.ink, th.bg);
     }
-    ui_gfx.fillCircleAA(ctx.surf, cx, cy, @max(@divTrunc(lbl_r, 6), 6), vinyl_black, th.bg);
-    ui_gfx.fillCircleAA(ctx.surf, cx, cy, 4, th.bg, vinyl_black);
+    const spindle_col = if (th.is_dark) th.ink_soft else vinyl_black;
+    ui_gfx.fillCircleAA(ctx.surf, cx, cy, @max(@divTrunc(lbl_r, 6), 6), spindle_col, th.bg);
+    ui_gfx.fillCircleAA(ctx.surf, cx, cy, 4, th.bg, spindle_col);
 }
 
 fn drawNowPlaying(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
@@ -1129,5 +1131,66 @@ test "dap renderer handles empty library, browse tab filtering, null telemetry, 
         dap.screen = .recorder;
         _ = draw(&dap, dctx);
         try std.testing.expectEqual(@as(u32, 0), dsurf.oob_writes);
+    }
+}
+
+test "dap renderer epaper_dark preserves dark background and high foreground contrast on all 5 tabs" {
+    var dap = dap_app.DapApp.init();
+    try dap.lib.addTrack(.{
+        .id = 1,
+        .title = "So What",
+        .artist = "Miles Davis",
+        .album = "Kind of Blue",
+        .codec = .wav,
+        .sample_rate_hz = 48_000,
+        .bit_depth = 16,
+        .duration_ms = 180_000,
+        .has_cover_art = true,
+    });
+    dap.handleAction(.{ .play_track_id = 1 });
+    dap.recorder.attachBackend(true);
+    dap.handleAction(.recorder_start);
+    dap.feedRecorderPeak(500, -120);
+    dap.updateSignalTelemetry(.{
+        .rms_dbfs_dc = -140,
+        .peak_dbfs_dc = -12,
+        .noise_floor_dbfs_dc = -980,
+        .snr_db_dc = 840,
+        .clock_locked = true,
+    });
+
+    const w: u16 = 1072;
+    const h: u16 = 1344;
+    const fb_len = Surface.bytesPerRow(w, .gray4) * h;
+    const light_buf = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(light_buf);
+    const dark_buf = try std.testing.allocator.alloc(u8, fb_len);
+    defer std.testing.allocator.free(dark_buf);
+
+    const screens = [_]dap_app.Screen{ .library, .now_playing, .eq_editor, .output_amp, .recorder };
+    for (screens) |scr| {
+        dap.screen = scr;
+        var s_light = Surface.init(w, h, light_buf, .gray4);
+        var s_dark = Surface.init(w, h, dark_buf, .gray4);
+        _ = draw(&dap, .{ .surf = &s_light, .theme = &ui_gfx.Theme.epaper_light });
+        _ = draw(&dap, .{ .surf = &s_dark, .theme = &ui_gfx.Theme.epaper_dark });
+        try std.testing.expectEqual(@as(u32, 0), s_dark.oob_writes);
+        try std.testing.expect(s_dark.crc32() != s_light.crc32());
+
+        var dark_px: usize = 0;
+        var bright_px: usize = 0;
+        for (dark_buf) |byte| {
+            const hi: u4 = @truncate(byte >> 4);
+            const lo: u4 = @truncate(byte & 0x0F);
+            if (hi <= 3) dark_px += 1;
+            if (lo <= 3) dark_px += 1;
+            if (hi >= 12) bright_px += 1;
+            if (lo >= 12) bright_px += 1;
+        }
+        const total_px: usize = @as(usize, w) * @as(usize, h);
+        // Majority of pixels on epaper_dark must be genuinely dark (no hardcoded light fills).
+        try std.testing.expect(dark_px * 2 > total_px);
+        // Crisp light text/icons/borders must be present for readability on every tab.
+        try std.testing.expect(bright_px > 2000);
     }
 }

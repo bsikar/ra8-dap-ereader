@@ -10,6 +10,9 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const os = @import("fw_os");
+const layout_mod = @import("layout.zig");
+const controller_mod = @import("controller.zig");
+const epub_mod = @import("epub_adapter.zig");
 
 pub const MAX_WORD_LEN: usize = 48;
 pub const MAX_DEF_LEN: usize = 192;
@@ -108,6 +111,9 @@ pub const DictPopup = struct {
     query_len: u8 = 0,
     entry: DictEntry = .{},
     bounds: os.Rect = os.Rect.init(0, 0, 0, 0),
+    word_rect: os.Rect = os.Rect.init(0, 0, 0, 0),
+    caret_x: u16 = 0,
+    placed_above: bool = false,
     history: [MAX_HISTORY][MAX_WORD_LEN]u8 = @splat(@splat(0)),
     history_lens: [MAX_HISTORY]u8 = @splat(0),
     history_depth: usize = 0,
@@ -135,6 +141,18 @@ pub const DictPopup = struct {
         viewport_w: u16,
         viewport_h: u16,
     ) bool {
+        const wrect = os.Rect.init(anchor_x -| 24, anchor_y -| 14, 48, 28);
+        return self.openForWordAtRect(raw_word, wrect, viewport_w, viewport_h);
+    }
+
+    /// Opens the unified dictionary card anchored cleanly to the tapped word's bounding rect.
+    pub fn openForWordAtRect(
+        self: *DictPopup,
+        raw_word: []const u8,
+        word_rect: os.Rect,
+        viewport_w: u16,
+        viewport_h: u16,
+    ) bool {
         var norm_buf: [MAX_WORD_LEN]u8 = @splat(0);
         const norm = normalizeWord(raw_word, &norm_buf);
         if (norm.len == 0) return false;
@@ -145,9 +163,21 @@ pub const DictPopup = struct {
 
         self.query_len = copyTrunc(&self.query_buf, norm);
         self.entry = self.lookupWithStemming(norm);
-        self.bounds = computePopupRect(anchor_x, anchor_y, viewport_w, viewport_h);
+        self.word_rect = word_rect;
+        const body = self.bodyText();
+        const placed = computeUnifiedPopupRect(word_rect, body, viewport_w, viewport_h);
+        self.bounds = placed.rect;
+        self.caret_x = placed.caret_x;
+        self.placed_above = placed.placed_above;
         self.visible = true;
         return self.entry.found;
+    }
+
+    pub fn bodyText(self: *const DictPopup) []const u8 {
+        return if (self.entry.found)
+            self.entry.definition()
+        else
+            "Not in local dictionary. Tap Translate or add an .RDIC pack to /DICTS/.";
     }
 
     pub fn historyBack(self: *DictPopup) bool {
@@ -179,46 +209,107 @@ pub const DictPopup = struct {
         return true;
     }
 
-    /// Renders the dictionary popup card onto concrete `ui_gfx.RenderCtx` with zero OOB draws.
-    pub fn renderCtx(self: *const DictPopup, ctx: ui_gfx.RenderCtx) bool {
+    /// Renders ONE unified dictionary card onto `ui_gfx.RenderCtx` with tapped-word highlight,
+    /// `2px` white outer halo, anchor caret (`>= 10px` descender clearance), shrink-to-fit body,
+    /// and a `1px` internal divider above the integrated action buttons.
+    pub noinline fn renderCtx(self: *const DictPopup, ctx: ui_gfx.RenderCtx) bool {
         if (!self.visible or self.bounds.w < 48 or self.bounds.h < 48) return false;
-        const r = ui_gfx.Rect.init(self.bounds.x, self.bounds.y, self.bounds.w, self.bounds.h).clamp(ctx.surf.width(), ctx.surf.height());
+        const sw = ctx.surf.width();
+        const sh = ctx.surf.height();
+        const r = ui_gfx.Rect.init(self.bounds.x, self.bounds.y, self.bounds.w, self.bounds.h).clamp(sw, sh);
         if (r.w < 48 or r.h < 48) return false;
 
-        ui_gfx.drawCardElevated(ctx.surf, r, @min(ctx.theme.radius_card, 12), ctx.theme.bg, ctx.theme.border_strong, 3);
-        const hdr_r = ui_gfx.Rect.init(r.x +| 2, r.y +| 2, r.w -| 4, 48);
-        ui_gfx.fillRoundedRect(ctx.surf, hdr_r, @min(ctx.theme.radius_card, 10), ctx.theme.surface);
-        ctx.surf.hline(hdr_r.x, hdr_r.bottom(), hdr_r.w, ctx.theme.border_strong);
+        // 1. Highlight the tapped word in prose without obscuring its dark AA glyphs.
+        if (self.word_rect.w >= 4 and self.word_rect.h >= 8) {
+            const wr = ui_gfx.Rect.init(self.word_rect.x, self.word_rect.y, self.word_rect.w, self.word_rect.h).clamp(sw, sh);
+            if (!wr.isEmpty()) {
+                const frame = ui_gfx.Rect.init(wr.x -| 4, wr.y -| 2, wr.w +| 8, wr.h +| 4).clamp(sw, sh);
+                ui_gfx.strokeRoundedRect(ctx.surf, frame, 5, 1, ctx.theme.border_strong);
+                if (wr.bottom() + 2 < sh) {
+                    ctx.surf.hline(wr.x, wr.bottom() +| 1, wr.w, ctx.theme.ink);
+                    ctx.surf.hline(wr.x, wr.bottom() +| 2, wr.w, ctx.theme.ink);
+                }
+            }
+        }
+
+        // 2. 2px pure-white outer halo around card + drop shadow so prose glyphs never collide.
+        const rad: u16 = @min(ctx.theme.radius_card, 12);
+        const halo = ui_gfx.Rect.init(r.x -| 2, r.y -| 2, r.w +| 7, r.h +| 7).clamp(sw, sh);
+        ui_gfx.fillRoundedRect(ctx.surf, halo, rad +| 2, ctx.theme.bg);
+
+        // 3. ONE unified elevated rounded card.
+        ui_gfx.drawCardElevated(ctx.surf, r, rad, ctx.theme.bg, ctx.theme.border_strong, 3);
+        const hdr_h: u16 = 44;
+        const hdr_r = ui_gfx.Rect.init(r.x +| 2, r.y +| 2, r.w -| 4, hdr_h);
+        ui_gfx.fillRoundedRect(ctx.surf, hdr_r, @min(rad, 10), ctx.theme.surface);
+        // Square off bottom corners of header band cleanly.
+        ctx.surf.fillRect(ui_gfx.Rect.init(hdr_r.x, hdr_r.y +| (hdr_h / 2), hdr_r.w, hdr_h -| (hdr_h / 2)), ctx.theme.surface);
+        ctx.surf.hline(hdr_r.x, hdr_r.bottom(), hdr_r.w, ctx.theme.border);
 
         const title = if (self.entry.found) self.entry.headword() else self.queryWord();
         const pos_txt = if (self.entry.found) self.entry.pos.abbrev() else "";
-        const badge_w: u16 = if (pos_txt.len > 0 and r.w >= 180) 64 else 0;
+        const badge_w: u16 = if (pos_txt.len > 0 and r.w >= 180) 64 else if (!self.entry.found and r.w >= 240) 88 else 0;
 
         ui_gfx.drawTextAligned(
             ctx.surf,
             ctx.font(.body),
-            ui_gfx.Rect.init(r.x +| 16, r.y +| 8, r.w -| (32 +| badge_w), 36),
+            ui_gfx.Rect.init(r.x +| 16, r.y +| 6, r.w -| (32 +| badge_w), 34),
             title,
             .left,
             ctx.theme.ink,
             ctx.theme.surface,
         );
-        if (badge_w > 0) {
-            const badge_r = ui_gfx.Rect.init(r.right() -| (badge_w +| 14), r.y +| 12, badge_w, 26);
+        if (pos_txt.len > 0 and badge_w > 0) {
+            const badge_r = ui_gfx.Rect.init(r.right() -| (badge_w +| 14), r.y +| 11, badge_w, 24);
             ui_gfx.drawPill(ctx.surf, badge_r, ctx.font(.caption), pos_txt, true, ctx.theme.accent, ctx.theme.accent_fg);
+        } else if (!self.entry.found and badge_w > 0) {
+            const miss_r = ui_gfx.Rect.init(r.right() -| (badge_w +| 14), r.y +| 11, badge_w, 24);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), miss_r, "Offline", .right, ctx.theme.muted, ctx.theme.surface);
         }
 
-        const body = if (self.entry.found) self.entry.definition() else "No definition found.";
-        _ = ui_gfx.drawTextWrapped(
-            ctx.surf,
-            ctx.font(.book_body),
-            ui_gfx.Rect.init(r.x +| 16, r.y +| 62, r.w -| 32, r.h -| 74),
-            body,
-            .left,
-            if (self.entry.found) ctx.theme.ink else ctx.theme.muted,
-            ctx.theme.bg,
-            4,
-        );
+        // 4. Shrink-to-fit definition or helpful lexicon-miss hint.
+        const action_lo = layout_mod.DictActionBarLayout.compute(r, sw, sh);
+        const body_bottom: u16 = if (!action_lo.bar.isEmpty()) action_lo.bar.y -| 4 else r.bottom() -| 10;
+        const body_y: u16 = r.y +| hdr_h +| 10;
+        if (body_bottom > body_y + 16) {
+            _ = ui_gfx.drawTextWrapped(
+                ctx.surf,
+                ctx.font(.book_body),
+                ui_gfx.Rect.init(r.x +| 16, body_y, r.w -| 32, body_bottom -| body_y),
+                self.bodyText(),
+                .left,
+                if (self.entry.found) ctx.theme.ink else ctx.theme.muted,
+                ctx.theme.bg,
+                4,
+            );
+        }
+
+        // 5. Integrated 1px internal divider + action buttons inside the SAME rounded card.
+        if (!action_lo.bar.isEmpty()) {
+            ctx.surf.hline(r.x +| 2, action_lo.bar.y, r.w -| 4, ctx.theme.border);
+            const labels = if (self.entry.found)
+                [_][]const u8{ "Highlight", "Note", "Close" }
+            else
+                [_][]const u8{ "Translate", "Highlight", "Close" };
+            for (labels, action_lo.pills, 0..) |lbl, pill_r, idx| {
+                if (pill_r.isEmpty()) continue;
+                const filled = (idx == 0);
+                ui_gfx.drawPill(
+                    ctx.surf,
+                    pill_r,
+                    ctx.font(.caption),
+                    lbl,
+                    filled,
+                    if (filled) ctx.theme.accent else ctx.theme.border_strong,
+                    if (filled) ctx.theme.accent_fg else ctx.theme.bg,
+                );
+            }
+        }
+
+        // 6. Anchor caret pointing cleanly toward the tapped word.
+        if (self.caret_x >= r.x +| 20 and self.caret_x +| 20 <= r.right()) {
+            drawAnchorCaret(ctx, r, self.caret_x, self.placed_above);
+        }
         return true;
     }
 
@@ -314,24 +405,240 @@ fn normalizeWord(raw: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
-fn computePopupRect(anchor_x: u16, anchor_y: u16, vp_w: u16, vp_h: u16) os.Rect {
-    const pw: u16 = @min(vp_w -| 48, 640);
-    const ph: u16 = @min(vp_h -| 48, 220);
-    if (pw == 0 or ph == 0) return os.Rect.init(0, 0, 0, 0);
+const PlacedPopup = struct {
+    rect: os.Rect,
+    caret_x: u16,
+    placed_above: bool,
+};
 
+fn estimateWrappedLines(font: ui_gfx.FontId, text: []const u8, max_w: u16) u16 {
+    if (text.len == 0 or max_w < 24) return 1;
+    var lines: u16 = 1;
+    var pen_w: u32 = 0;
+    const sp_w: u32 = @max(ui_gfx.measureText(font, " "), 4);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\n') {
+            lines +|= 1;
+            pen_w = 0;
+            i += 1;
+            continue;
+        }
+        while (i < text.len and text[i] == ' ') : (i += 1) {}
+        const ws = i;
+        while (i < text.len and text[i] != ' ' and text[i] != '\n') : (i += 1) {}
+        if (i == ws) continue;
+        const ww: u32 = ui_gfx.measureText(font, text[ws..i]);
+        if (pen_w > 0 and pen_w + sp_w + ww > max_w) {
+            lines +|= 1;
+            pen_w = ww;
+        } else {
+            pen_w += (if (pen_w > 0) sp_w else 0) + ww;
+        }
+    }
+    return @min(lines, 5);
+}
+
+fn computeUnifiedPopupRect(word_rect: os.Rect, body_text: []const u8, vp_w: u16, vp_h: u16) PlacedPopup {
+    const pw: u16 = @min(vp_w -| 48, 600);
+    if (pw < 120 or vp_h < 180) return .{ .rect = os.Rect.init(0, 0, 0, 0), .caret_x = 0, .placed_above = false };
+
+    const body_font = ui_gfx.Theme.epaper_light.font(.book_body);
+    const body_lh: u16 = @max(ui_gfx.lineHeight(body_font), 20);
+    const body_lines = estimateWrappedLines(body_font, body_text, pw -| 32);
+    const body_h: u16 = @max(body_lines *| (body_lh +| 4) +| 16, 56);
+    const max_ph: u16 = @min(vp_h -| 48, 268);
+    const min_ph: u16 = @min(@as(u16, 160), max_ph);
+    const ph: u16 = std.math.clamp(44 +| body_h +| 56, min_ph, max_ph);
+
+    const clamped_wx: u16 = @min(word_rect.x, vp_w -| 1);
+    const clamped_wy: u16 = @min(word_rect.y, vp_h -| 1);
+    const clamped_ww: u16 = @min(word_rect.w, vp_w -| clamped_wx);
+    const clamped_wh: u16 = @min(word_rect.h, vp_h -| clamped_wy);
+
+    const word_cx: u16 = clamped_wx +| (clamped_ww / 2);
     const half_w: u16 = pw / 2;
-    const raw_x: u16 = if (anchor_x > half_w) anchor_x - half_w else 24;
+    const raw_x: u16 = if (word_cx > half_w) word_cx - half_w else 24;
     const max_x: u16 = @max(vp_w -| (pw +| 24), 24);
     const x: u16 = std.math.clamp(raw_x, 24, max_x);
 
-    const max_y: u16 = vp_h -| (ph +| 24);
-    const raw_y: u16 = if (anchor_y > ph +| 40)
-        anchor_y - (ph +| 24)
-    else
-        anchor_y +| 28;
-    const y: u16 = @min(raw_y, max_y);
+    // >= 14px clearance below word_rect.bottom() (4px descender margin + 10px caret height).
+    const clearance: u16 = 14;
+    const word_bot: u16 = clamped_wy +| clamped_wh;
+    const below_y: u16 = word_bot +| clearance;
+    const max_y: u16 = vp_h -| (ph +| 20);
+    var y: u16 = undefined;
+    var placed_above = false;
+    if (@as(u32, below_y) + ph + 20 <= vp_h) {
+        y = below_y;
+    } else if (clamped_wy >= ph +| clearance +| 16) {
+        y = @min(clamped_wy - (ph +| clearance), max_y);
+        placed_above = true;
+    } else {
+        y = @min(below_y, max_y);
+    }
 
-    return os.Rect.init(x, y, pw, ph);
+    const lo_cx: u16 = x +| 28;
+    const hi_cx: u16 = @max(x +| pw -| 28, lo_cx);
+    const caret_x = std.math.clamp(word_cx, lo_cx, hi_cx);
+    return .{
+        .rect = os.Rect.init(x, y, pw, ph),
+        .caret_x = caret_x,
+        .placed_above = placed_above,
+    };
+}
+
+fn drawAnchorCaret(ctx: ui_gfx.RenderCtx, card: ui_gfx.Rect, cx: u16, placed_above: bool) void {
+    const ch: u16 = 10;
+    const fill_col = if (placed_above) ctx.theme.bg else ctx.theme.surface;
+    const sh = ctx.surf.height();
+    if (!placed_above) {
+        if (card.y < ch + 2) return;
+        const tip_y: u16 = card.y - ch;
+        // White halo behind caret + filled triangle merging seamlessly into header band.
+        var row: u16 = 0;
+        while (row <= ch) : (row += 1) {
+            const yy = tip_y + row;
+            const hw: u16 = row;
+            ctx.surf.hline(cx -| (hw +| 3), yy, (hw +| 3) * 2 + 1, ctx.theme.bg);
+        }
+        row = 1;
+        while (row <= ch + 1) : (row += 1) {
+            const yy = tip_y + row;
+            const hw: u16 = if (row > 0) row - 1 else 0;
+            if (hw > 0) ctx.surf.hline(cx -| hw, yy, hw * 2 + 1, fill_col);
+        }
+        // Erase top card border across caret base, then draw AA legs.
+        ctx.surf.hline(cx -| (ch - 1), card.y, (ch - 1) * 2 + 1, fill_col);
+        ctx.surf.hline(cx -| (ch - 1), card.y +| 1, (ch - 1) * 2 + 1, fill_col);
+        ui_gfx.drawLineAA(ctx.surf, @intCast(cx), @intCast(tip_y), @intCast(cx -| ch), @intCast(card.y), 2, ctx.theme.border_strong, ctx.theme.bg);
+        ui_gfx.drawLineAA(ctx.surf, @intCast(cx), @intCast(tip_y), @intCast(cx +| ch), @intCast(card.y), 2, ctx.theme.border_strong, ctx.theme.bg);
+    } else {
+        const base_y: u16 = card.bottom() -| 1;
+        if (@as(u32, base_y) + ch + 2 >= sh) return;
+        const tip_y: u16 = base_y + ch;
+        var row: u16 = 0;
+        while (row <= ch) : (row += 1) {
+            const yy = base_y + row;
+            const hw: u16 = ch - row;
+            ctx.surf.hline(cx -| (hw +| 3), yy, (hw +| 3) * 2 + 1, ctx.theme.bg);
+        }
+        row = 0;
+        while (row < ch) : (row += 1) {
+            const yy = base_y + row;
+            const hw: u16 = ch - row - 1;
+            ctx.surf.hline(cx -| hw, yy, hw * 2 + 1, fill_col);
+        }
+        ctx.surf.hline(cx -| (ch - 1), base_y -| 1, (ch - 1) * 2 + 1, fill_col);
+        ui_gfx.drawLineAA(ctx.surf, @intCast(cx), @intCast(tip_y), @intCast(cx -| ch), @intCast(base_y), 2, ctx.theme.border_strong, ctx.theme.bg);
+        ui_gfx.drawLineAA(ctx.surf, @intCast(cx), @intCast(tip_y), @intCast(cx +| ch), @intCast(base_y), 2, ctx.theme.border_strong, ctx.theme.bg);
+    }
+}
+
+pub const WordHit = struct {
+    word: []const u8,
+    rect: ui_gfx.Rect,
+};
+
+pub fn hitTestProseWord(ctrl: *const controller_mod.ReaderController, tap_x: u16, tap_y: u16, out: *[48]u8) ?[]const u8 {
+    return if (hitTestProseWordRect(ctrl, tap_x, tap_y, out)) |h| h.word else null;
+}
+
+/// Hit-tests `(tap_x, tap_y)` against rendered prose lines, returning both the cleaned word and its exact rect.
+pub noinline fn hitTestProseWordRect(ctrl: *const controller_mod.ReaderController, tap_x: u16, tap_y: u16, out: *[48]u8) ?WordHit {
+    if (!ctrl.engine.book_open or ctrl.engine.mode != .paged_reflow or ctrl.page_line_count == 0) return null;
+    const w = @max(ctrl.engine.viewport_w, 1);
+    const h = @max(ctrl.engine.viewport_h, 1);
+    const lo = layout_mod.ReadingLayout.computeForSettings(w, h, ctrl.settings, ctrl.engine.rtl_active);
+    const page = lo.page_rect;
+    if (!page.contains(tap_x, tap_y) or page.w < 64 or page.h < 80) return null;
+
+    const body_font = epub_mod.bodyFontForSettings(ctrl.settings.font_family, ctrl.settings.font_size_pt, ctrl.settings.font_bold);
+    const serif_head = (ctrl.settings.font_family == .serif or ctrl.settings.font_family == .dyslexic or ctrl.settings.font_family == .cjk_mincho);
+    const head_font: ui_gfx.FontId = if (serif_head) .serif_34 else ui_gfx.Theme.epaper_light.font(.book_heading);
+    const pm = epub_mod.proseMetricsEx(page.w, body_font, ctrl.settings.font_size_pt, ctrl.settings.line_spacing_pct, ctrl.settings.para_spacing_px);
+    const is_mono = ctrl.settings.font_family == .monospace;
+    const is_bold = ctrl.settings.font_bold;
+    const is_justified = ctrl.settings.isJustified();
+    const text_x: u16 = page.x +| pm.pad_x;
+    const text_w: u16 = pm.text_w;
+    var y: u16 = page.y +| 32;
+    const y_limit: u32 = @as(u32, page.y) + page.h -| 16;
+
+    if (ctrl.chapterHeading().len > 0 and @as(u32, y) + 64 < y_limit) {
+        const h_font = if (text_w >= 360) head_font else ui_gfx.Theme.epaper_light.font(.body);
+        const h_lh = ui_gfx.lineHeight(h_font);
+        const h_lines: u16 = if (ui_gfx.measureText(h_font, ctrl.chapterHeading()) > text_w) 2 else 1;
+        y +|= h_lines *| (h_lh +| 4) +| 36;
+    }
+
+    for (ctrl.page_lines[0..ctrl.page_line_count], 0..) |*ln, li| {
+        const txt = ln.text();
+        if (txt.len == 0) continue;
+        if (li == 0 and ln.is_paragraph_end and ctrl.chapterHeading().len > 0 and std.mem.endsWith(u8, ctrl.chapterHeading(), txt)) continue;
+        const f_eff = if (ln.is_heading) head_font else body_font;
+        const lh_eff = ui_gfx.lineHeight(f_eff);
+        const step_eff: u16 = lh_eff +| (if (ln.is_heading) @as(u16, 4) else pm.line_gap);
+        if (@as(u32, y) + lh_eff > y_limit) break;
+
+        const row_bot: u16 = y +| step_eff +| (if (ln.is_paragraph_end) pm.para_gap else 0);
+        if (tap_y >= y and tap_y < row_bot) {
+            const line_indent: u16 = if (ln.is_indented and !ln.is_heading) pm.indent_px else 0;
+            const lx: u16 = text_x +| line_indent;
+            const avail_w: u16 = @max(text_w -| line_indent, 16);
+            const line_mono = is_mono and !ln.is_heading;
+            const line_bold = if (ln.is_heading) serif_head else is_bold;
+            const sp_w: u16 = @max(epub_mod.measureProseText(f_eff, " ", line_mono, false), 1);
+            var extra_sp: u16 = 0;
+            if (is_justified and !ln.is_paragraph_end and !ln.is_heading) {
+                const nat_w = epub_mod.measureProseText(f_eff, txt, line_mono, line_bold);
+                var sp_cnt: usize = 0;
+                for (txt) |b| {
+                    if (b == ' ') sp_cnt += 1;
+                }
+                if (nat_w < avail_w and @as(u32, nat_w) >= (@as(u32, avail_w) * 76) / 100 and sp_cnt >= 2) {
+                    const slack: usize = avail_w - nat_w;
+                    if (slack * 10 <= sp_cnt * @as(usize, sp_w) * 12) extra_sp = @intCast(slack / sp_cnt);
+                }
+            }
+            var pen: u16 = lx;
+            var best: ?[]const u8 = null;
+            var best_rect: ui_gfx.Rect = .{};
+            var best_dist: u32 = std.math.maxInt(u32);
+            var i: usize = 0;
+            while (i < txt.len) {
+                while (i < txt.len and txt[i] == ' ') : (i += 1) pen +|= sp_w +| extra_sp;
+                const ws = i;
+                while (i < txt.len and txt[i] != ' ') : (i += 1) {}
+                if (i == ws) break;
+                const word = txt[ws..i];
+                const ww = epub_mod.measureProseText(f_eff, word, line_mono, line_bold);
+                const dist: u32 = if (tap_x < pen) pen - tap_x else if (tap_x > pen +| ww) tap_x - (pen +| ww) else 0;
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = word;
+                    best_rect = ui_gfx.Rect.init(pen, y, ww, lh_eff);
+                }
+                pen +|= ww;
+            }
+            if (best) |raw_w| {
+                if (cleanTappedWord(raw_w, out)) |cleaned| return .{ .word = cleaned, .rect = best_rect };
+            }
+        }
+        y = row_bot +| (if (ln.is_heading) @as(u16, 10) else 0);
+    }
+    return null;
+}
+
+fn cleanTappedWord(raw: []const u8, out: *[48]u8) ?[]const u8 {
+    var s: usize = 0;
+    var e: usize = raw.len;
+    while (s < e and !std.ascii.isAlphabetic(raw[s])) : (s += 1) {}
+    while (e > s and !std.ascii.isAlphabetic(raw[e - 1])) : (e -= 1) {}
+    if (s >= e) return null;
+    const n = @min(e - s, out.len);
+    @memcpy(out[0..n], raw[s .. s + n]);
+    return out[0..n];
 }
 
 fn copyTrunc(dst: []u8, src: []const u8) u8 {
@@ -409,4 +716,21 @@ test "dict_popup renders cleanly inside 1072x1448 fw_os.Canvas without OOB draws
     try std.testing.expect(@as(u32, popup.bounds.x) + @as(u32, popup.bounds.w) <= os.DISPLAY_WIDTH);
     try std.testing.expect(@as(u32, popup.bounds.y) + @as(u32, popup.bounds.h) <= os.DISPLAY_HEIGHT);
     try std.testing.expect(popup.render(&canvas));
+}
+
+test "dict_popup unified card shrink-to-fit height, descender clearance, and lexicon-miss hint" {
+    var popup = DictPopup.init(null);
+    const wrect = os.Rect.init(280, 220, 68, 28);
+    const found = popup.openForWordAtRect("book", wrect, 1072, 1408);
+    try std.testing.expect(!found);
+    try std.testing.expect(popup.visible);
+    // Shrink-to-fit height (min_h 160, no giant blank void) and >= 10px descender clearance.
+    try std.testing.expect(popup.bounds.h >= 160 and popup.bounds.h <= 210);
+    try std.testing.expect(popup.bounds.y >= wrect.y + wrect.h + 10);
+    try std.testing.expect(std.mem.indexOf(u8, popup.bodyText(), "Translate") != null);
+
+    var fb: [1072 * 1408 / 2]u8 = @splat(0xFF);
+    var surf = ui_gfx.Surface.init(1072, 1408, &fb, .gray4);
+    try std.testing.expect(popup.renderCtx(.{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light }));
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 }

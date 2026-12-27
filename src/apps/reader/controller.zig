@@ -118,7 +118,8 @@ pub const ReaderController = struct {
     settings_tab: layout_mod.SettingsTab = .typography,
     book_sheet: BookActionSheetState = .{},
     est_minutes_left: ?u32 = null,
-    battery_pct: u8 = 100,
+    battery_pct: ?u8 = null,
+    home_requested: bool = false,
     now_ts: u64 = 0,
     /// Fixed-layout (CBZ/manga) page image drawer, bound per-frame by `ReaderApp`.
     image_page: ?cbz_pages_mod.ImagePageHook = null,
@@ -129,6 +130,10 @@ pub const ReaderController = struct {
 
     pub fn setClockSec(self: *ReaderController, ts_sec: u64) void {
         self.now_ts = ts_sec;
+    }
+
+    pub fn setBatteryPct(self: *ReaderController, pct: ?u8) void {
+        self.battery_pct = if (pct) |v| @min(v, 100) else null;
     }
 
     pub fn setViewport(self: *ReaderController, width: u16, height: u16) void {
@@ -232,6 +237,13 @@ pub const ReaderController = struct {
         switch (self.screen) {
             .reading => {
                 const lo = layout_mod.ReadingLayout.computeForSettings(w, h, self.settings, self.engine.rtl_active);
+                if (!self.engine.book_open) {
+                    if (lo.empty_back_pill.contains(x, y) or lo.empty_open_lib_pill.contains(x, y)) {
+                        self.navigate(.library);
+                        return true;
+                    }
+                    return false;
+                }
                 // Top HUD toolbar hit-tested strictly via ReadingLayout.hud_slots.
                 if (self.engine.hud_visible) {
                     if (lo.hud_bar.contains(x, y)) {
@@ -239,13 +251,25 @@ pub const ReaderController = struct {
                             if (!slot_r.contains(x, y)) continue;
                             switch (slot) {
                                 0 => self.closeCurrentBook(),
-                                1 => self.navigate(.toc),
-                                2 => self.navigate(.annotations),
+                                1 => {
+                                    self.engine.hud_visible = false;
+                                    self.navigate(.toc);
+                                },
+                                2 => {
+                                    self.engine.hud_visible = false;
+                                    self.navigate(.annotations);
+                                },
                                 3 => {
                                     _ = self.toggleTranslateOverlay();
                                 },
-                                4 => self.navigate(.sync),
-                                else => self.navigate(.settings),
+                                4 => {
+                                    self.engine.hud_visible = false;
+                                    self.navigate(.sync);
+                                },
+                                else => {
+                                    self.engine.hud_visible = false;
+                                    self.navigate(.settings);
+                                },
                             }
                             return true;
                         }
@@ -304,7 +328,12 @@ pub const ReaderController = struct {
             },
             .kosync_conflict => {
                 const lo = layout_mod.ConflictLayout.compute(w, h);
-                const choice: UserConflictChoice = if (lo.left_half.contains(x, y)) .keep_local else .use_remote;
+                const choice: UserConflictChoice = if (lo.keep_local_pill.contains(x, y))
+                    .keep_local
+                else if (lo.use_remote_pill.contains(x, y))
+                    .use_remote
+                else
+                    return false;
                 _ = self.resolveKosyncConflict(choice) catch return false;
                 return true;
             },
@@ -374,9 +403,17 @@ pub const ReaderController = struct {
                     return true;
                 }
                 if (btn == .page_next) {
-                    self.shelf.page_index +|= 1;
-                    self.markDirty(.du_fast);
-                    return true;
+                    const lo = layout_mod.LibraryLayout.computeForShelf(@max(self.engine.viewport_w, 1), @max(self.engine.viewport_h, 1), self.shelf.shouldShowFilterBar());
+                    var idxs: [library_mod.MAX_BOOKS]usize = undefined;
+                    const visible = self.shelf.queryShelf("", &idxs);
+                    const per_page: usize = @max(lo.shelfMetrics(&self.shelf).items_per_page, 1);
+                    const total_pages: usize = @max((visible + per_page - 1) / per_page, 1);
+                    if (self.shelf.page_index + 1 < total_pages) {
+                        self.shelf.page_index += 1;
+                        self.markDirty(.du_fast);
+                        return true;
+                    }
+                    return false;
                 }
                 if (btn == .page_prev and self.shelf.page_index > 0) {
                     self.shelf.page_index -= 1;
@@ -513,7 +550,7 @@ pub const ReaderController = struct {
     pub fn hitTestLibraryBook(self: *const ReaderController, x: u16, y: u16) ?u32 {
         const w = @max(self.engine.viewport_w, 1);
         const h = @max(self.engine.viewport_h, 1);
-        const lo = layout_mod.LibraryLayout.compute(w, h);
+        const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
         if (!lo.content.contains(x, y) or self.shelf.book_count == 0) return null;
         var indices: [library_mod.MAX_BOOKS]usize = undefined;
         const visible = self.shelf.queryShelf("", &indices);
@@ -643,10 +680,14 @@ pub const ReaderController = struct {
         const w = @max(self.engine.viewport_w, 1);
         const h = @max(self.engine.viewport_h, 1);
         if (self.book_sheet.visible) return self.handleBookSheetTap(w, h, x, y);
-        const lo = layout_mod.LibraryLayout.compute(w, h);
+        const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
 
         // Header controls hit-tested via LibraryLayout.
         if (lo.header.contains(x, y)) {
+            if (lo.home_pill.contains(x, y)) {
+                self.home_requested = true;
+                return true;
+            }
             if (lo.view_pill.contains(x, y)) {
                 self.shelf.setViewMode(if (self.shelf.view_mode == .grid) .list else .grid);
                 self.markDirty(.gc16_full);
@@ -666,14 +707,24 @@ pub const ReaderController = struct {
             return false;
         }
 
-        // Collection tabs strip hit-tested via LibraryLayout.
-        if (lo.tabs_bar.contains(x, y)) {
+        // Format & collection tabs strip hit-tested via LibraryLayout.
+        if (!lo.tabs_bar.isEmpty() and lo.tabs_bar.contains(x, y)) {
             if (lo.all_tab.contains(x, y)) {
                 self.shelf.setFilter(.all);
                 self.markDirty(.gc16_full);
                 return true;
             }
-            var tab_x: u16 = lo.all_tab.right() +| 10;
+            if (!lo.epub_tab.isEmpty() and lo.epub_tab.contains(x, y)) {
+                self.shelf.setFilter(.{ .format = .epub });
+                self.markDirty(.gc16_full);
+                return true;
+            }
+            if (!lo.cbz_tab.isEmpty() and lo.cbz_tab.contains(x, y)) {
+                self.shelf.setFilter(.{ .format = .cbz });
+                self.markDirty(.gc16_full);
+                return true;
+            }
+            var tab_x: u16 = (if (!lo.cbz_tab.isEmpty()) lo.cbz_tab.right() else lo.all_tab.right()) +| 10;
             for (self.shelf.collections) |col| {
                 if (!col.active) continue;
                 const tab_r = lo.collectionTabRect(tab_x, col.name_len) orelse break;
@@ -742,31 +793,23 @@ pub const ReaderController = struct {
         }
 
         const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display };
-        for (lo.tab_pills, 0..) |r, idx| {
-            if (r.contains(x, y)) {
-                self.settings_tab = tabs[idx];
-                self.markDirty(.gc16_full);
-                return true;
-            }
+        if (hitPill(&lo.tab_pills, x, y)) |idx| {
+            self.settings_tab = tabs[idx];
+            self.markDirty(.gc16_full);
+            return true;
         }
 
         switch (self.settings_tab) {
             .typography => {
                 const fonts = [_]settings_mod.FontFamily{ .serif, .sans_serif, .monospace, .dyslexic, .cjk_mincho };
-                for (lo.font_pills, 0..) |r, idx| {
-                    if (r.contains(x, y)) {
-                        self.settings.font_family = fonts[idx];
-                        self.markFormattingChanged();
-                        return true;
-                    }
-                }
-                if (lo.font_size_row.dec_pill.contains(x, y)) {
-                    self.settings.stepFontSizePreset(-1);
+                if (hitPill(&lo.font_pills, x, y)) |idx| {
+                    self.settings.font_family = fonts[idx];
                     self.markFormattingChanged();
                     return true;
                 }
-                if (lo.font_size_row.inc_pill.contains(x, y)) {
-                    self.settings.stepFontSizePreset(1);
+                const fdir: i8 = if (lo.font_size_row.dec_pill.contains(x, y)) -1 else if (lo.font_size_row.inc_pill.contains(x, y)) 1 else 0;
+                if (fdir != 0) {
+                    self.settings.stepFontSizePreset(fdir);
                     self.markFormattingChanged();
                     return true;
                 }
@@ -778,22 +821,16 @@ pub const ReaderController = struct {
             },
             .layout => {
                 const margin_presets = [_]settings_mod.MarginPreset{ .narrow, .balanced, .wide };
-                for (lo.margin_preset_pills, 0..) |r, idx| {
-                    if (!r.contains(x, y)) continue;
+                if (hitPill(&lo.margin_preset_pills, x, y)) |idx| {
                     self.settings.applyMarginPreset(margin_presets[idx]);
                     self.markFormattingChanged();
                     return true;
                 }
-                const step_rows = [_]struct { row: layout_mod.StepperRow, kind: u8 }{
-                    .{ .row = lo.margin_h_row, .kind = 0 },
-                    .{ .row = lo.margin_v_row, .kind = 1 },
-                    .{ .row = lo.line_space_row, .kind = 2 },
-                    .{ .row = lo.para_gap_row, .kind = 3 },
-                };
-                for (step_rows) |sr| {
-                    const dir: i8 = if (sr.row.dec_pill.contains(x, y)) -1 else if (sr.row.inc_pill.contains(x, y)) 1 else 0;
+                const step_rows = [_]layout_mod.StepperRow{ lo.margin_h_row, lo.margin_v_row, lo.line_space_row, lo.para_gap_row };
+                for (step_rows, 0..) |sr, kind| {
+                    const dir: i8 = if (sr.dec_pill.contains(x, y)) -1 else if (sr.inc_pill.contains(x, y)) 1 else 0;
                     if (dir == 0) continue;
-                    switch (sr.kind) {
+                    switch (kind) {
                         0 => self.settings.stepMarginH(dir),
                         1 => self.settings.stepMarginV(dir),
                         2 => self.settings.stepLineSpacingPreset(dir),
@@ -803,47 +840,37 @@ pub const ReaderController = struct {
                     return true;
                 }
                 const aligns = [_]settings_mod.TextAlignment{ .justified, .left };
-                for (lo.align_pills, 0..) |r, idx| {
-                    if (r.contains(x, y)) {
-                        self.settings.setTextAlign(aligns[idx]);
-                        self.markFormattingChanged();
-                        return true;
-                    }
+                if (hitPill(&lo.align_pills, x, y)) |idx| {
+                    self.settings.setTextAlign(aligns[idx]);
+                    self.markFormattingChanged();
+                    return true;
                 }
             },
             .display => {
-                for (lo.gc16_pills, 0..) |r, idx| {
-                    if (r.contains(x, y)) {
-                        self.settings.setGc16CadencePreset(idx);
-                        self.cadence_dirty = true;
-                        self.settings_dirty = true;
-                        self.markDirty(.gc16_full);
-                        return true;
-                    }
+                if (hitPill(&lo.gc16_pills, x, y)) |idx| {
+                    self.settings.setGc16CadencePreset(idx);
+                    self.cadence_dirty = true;
+                    self.settings_dirty = true;
+                    self.markDirty(.gc16_full);
+                    return true;
                 }
                 const fstyles = [_]settings_mod.FooterStyle{ .full, .compact, .hidden };
-                for (lo.footer_pills, 0..) |r, idx| {
-                    if (r.contains(x, y)) {
-                        self.settings.setFooterStyle(fstyles[idx]);
-                        self.markFormattingChanged();
-                        return true;
-                    }
+                if (hitPill(&lo.footer_pills, x, y)) |idx| {
+                    self.settings.setFooterStyle(fstyles[idx]);
+                    self.markFormattingChanged();
+                    return true;
                 }
-                for (lo.status_bar_pills, 0..) |r, idx| {
-                    if (r.contains(x, y)) {
-                        self.settings.show_status_bar = (idx == 0);
-                        self.markFormattingChanged();
-                        return true;
-                    }
+                if (hitPill(&lo.status_bar_pills, x, y)) |idx| {
+                    self.settings.show_status_bar = (idx == 0);
+                    self.markFormattingChanged();
+                    return true;
                 }
                 const zones = [_]settings_mod.TapZoneLayout{ .standard, .one_hand_left, .one_hand_right, .edges_only };
-                for (lo.tap_zone_pills, 0..) |r, idx| {
-                    if (r.contains(x, y)) {
-                        self.settings.tap_zone_layout = zones[idx];
-                        self.settings_dirty = true;
-                        self.markDirty(.gc16_full);
-                        return true;
-                    }
+                if (hitPill(&lo.tap_zone_pills, x, y)) |idx| {
+                    self.settings.tap_zone_layout = zones[idx];
+                    self.settings_dirty = true;
+                    self.markDirty(.gc16_full);
+                    return true;
                 }
                 if (lo.rtl_row.contains(x, y)) {
                     self.settings.rtl_default = !self.settings.rtl_default;
@@ -891,37 +918,7 @@ pub const ReaderController = struct {
 
     fn resolveBookDocHash(self: *const ReaderController, book_id: u32, out: *[sync_mod.MAX_DOC_HASH_LEN]u8) ?[]const u8 {
         const book = self.shelf.findBook(book_id) orelse return null;
-        var has_explicit = false;
-        for (book.content_hash) |b| {
-            if (b != 0) {
-                has_explicit = true;
-                break;
-            }
-        }
-        var digest16: [16]u8 = undefined;
-        if (has_explicit) {
-            digest16 = book.content_hash;
-        } else {
-            if (book.title().len == 0 and book.path().len == 0) return null;
-            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            hasher.update(book.path());
-            hasher.update("\x00");
-            hasher.update(book.title());
-            hasher.update("\x00");
-            hasher.update(book.author());
-            var sz_le: [8]u8 = undefined;
-            std.mem.writeInt(u64, &sz_le, book.file_size_bytes, .little);
-            hasher.update(&sz_le);
-            var full: [32]u8 = undefined;
-            hasher.final(&full);
-            digest16 = full[0..16].*;
-        }
-        const hex = "0123456789abcdef";
-        for (digest16, 0..) |b, i| {
-            out[i * 2] = hex[b >> 4];
-            out[i * 2 + 1] = hex[b & 0x0F];
-        }
-        return out[0..32];
+        return library_mod.computeDocHashHex(book, out);
     }
 
     fn applyWinningSnapshot(self: *ReaderController, win: ProgressSnapshot) void {
@@ -929,7 +926,7 @@ pub const ReaderController = struct {
         _ = self.shelf.updateProgress(win.book_id, win.page_index, total, win.timestamp_s) catch {};
         if (self.engine.book_open and self.engine.book_id == win.book_id) {
             _ = self.engine.jumpToPage(
-                @min(win.page_index, self.engine.total_pages - 1),
+                @min(win.page_index, self.engine.total_pages -| 1),
                 false,
                 self.settings,
             ) catch {};
@@ -962,6 +959,13 @@ pub const ReaderController = struct {
         }
     }
 };
+
+fn hitPill(rects: []const layout_mod.Rect, x: u16, y: u16) ?usize {
+    for (rects, 0..) |r, idx| {
+        if (r.contains(x, y)) return idx;
+    }
+    return null;
+}
 
 fn mapBookFormat(fmt: BookFormat) DocumentFormat {
     return switch (fmt) {
@@ -1026,8 +1030,11 @@ test "controller KOSync conflict modal and USB-MSC write lock" {
     try std.testing.expectEqual(SyncAction.conflict_pending, ctrl.applyRemoteKosync(remote));
     try std.testing.expectEqual(Screen.kosync_conflict, ctrl.screen);
 
-    // Tap right half accepts remote progress.
-    try std.testing.expect(ctrl.handleTap(900, 700));
+    // Tapping outside conflict buttons is ignored; tapping Use Remote resolves.
+    try std.testing.expect(!ctrl.handleTap(40, 40));
+    try std.testing.expectEqual(Screen.kosync_conflict, ctrl.screen);
+    const cf = layout_mod.ConflictLayout.compute(ctrl.engine.viewport_w, ctrl.engine.viewport_h);
+    try std.testing.expect(ctrl.handleTap(cf.use_remote_pill.x + cf.use_remote_pill.w / 2, cf.use_remote_pill.y + cf.use_remote_pill.h / 2));
     try std.testing.expectEqual(Screen.reading, ctrl.screen);
     try std.testing.expectEqual(@as(u32, 120), ctrl.engine.current_page);
 }

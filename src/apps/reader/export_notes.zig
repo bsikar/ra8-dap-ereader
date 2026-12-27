@@ -8,6 +8,7 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const ann_mod = @import("annotations.zig");
+const opf_mod = @import("epub_opf.zig");
 
 pub const AnnotationManager = ann_mod.AnnotationManager;
 pub const HighlightColor = ann_mod.HighlightColor;
@@ -29,18 +30,22 @@ pub const ImportReport = struct {
 /// Exports all bookmarks, highlights, and notes for `book_id` as strict RFC 8259 JSON.
 pub fn exportJson(mgr: *const AnnotationManager, book_id: u32, out: []u8) ExportError![]const u8 {
     var pos: usize = 0;
-    pos = try appendFmt(out, pos, "{{\"version\":1,\"book_id\":{d},\"bookmarks\":[", .{book_id});
+    pos = try appendStr(out, pos, "{\"version\":1,\"book_id\":");
+    pos = try appendUint(out, pos, book_id);
+    pos = try appendStr(out, pos, ",\"bookmarks\":[");
 
     var first = true;
     for (mgr.bookmarks[0..mgr.bookmark_count]) |bm| {
         if (bm.book_id != book_id) continue;
         if (!first) pos = try appendStr(out, pos, ",");
         first = false;
-        pos = try appendFmt(out, pos, "{{\"ch\":{d},\"page\":{d},\"ts\":{d},\"label\":\"", .{
-            bm.chapter_index,
-            bm.page_index,
-            bm.created_ts,
-        });
+        pos = try appendStr(out, pos, "{\"ch\":");
+        pos = try appendUint(out, pos, bm.chapter_index);
+        pos = try appendStr(out, pos, ",\"page\":");
+        pos = try appendUint(out, pos, bm.page_index);
+        pos = try appendStr(out, pos, ",\"ts\":");
+        pos = try appendUint(out, pos, bm.created_ts);
+        pos = try appendStr(out, pos, ",\"label\":\"");
         pos = try appendJsonEscaped(out, pos, bm.label());
         pos = try appendStr(out, pos, "\"}");
     }
@@ -51,19 +56,19 @@ pub fn exportJson(mgr: *const AnnotationManager, book_id: u32, out: []u8) Export
         if (hl.locator.book_id != book_id) continue;
         if (!first) pos = try appendStr(out, pos, ",");
         first = false;
-        pos = try appendFmt(
-            out,
-            pos,
-            "{{\"ch\":{d},\"page\":{d},\"start\":{d},\"end\":{d},\"color\":\"{s}\",\"ts\":{d},\"quote\":\"",
-            .{
-                hl.locator.chapter_index,
-                hl.locator.page_index,
-                hl.locator.start_offset,
-                hl.locator.end_offset,
-                hl.color.name(),
-                hl.created_ts,
-            },
-        );
+        pos = try appendStr(out, pos, "{\"ch\":");
+        pos = try appendUint(out, pos, hl.locator.chapter_index);
+        pos = try appendStr(out, pos, ",\"page\":");
+        pos = try appendUint(out, pos, hl.locator.page_index);
+        pos = try appendStr(out, pos, ",\"start\":");
+        pos = try appendUint(out, pos, hl.locator.start_offset);
+        pos = try appendStr(out, pos, ",\"end\":");
+        pos = try appendUint(out, pos, hl.locator.end_offset);
+        pos = try appendStr(out, pos, ",\"color\":\"");
+        pos = try appendStr(out, pos, hl.color.name());
+        pos = try appendStr(out, pos, "\",\"ts\":");
+        pos = try appendUint(out, pos, hl.created_ts);
+        pos = try appendStr(out, pos, ",\"quote\":\"");
         pos = try appendJsonEscaped(out, pos, hl.quote());
         pos = try appendStr(out, pos, "\",\"note\":\"");
         pos = try appendJsonEscaped(out, pos, hl.note());
@@ -225,12 +230,12 @@ const ChPage = struct { ch: u16, page: u32 };
 
 fn parseChPage(s: []const u8) ?ChPage {
     const p_pos = std.mem.indexOf(u8, s, " p.") orelse return null;
-    const ch_1 = std.fmt.parseInt(u32, s[0..p_pos], 10) catch return null;
+    const ch_1 = std.math.cast(u32, opf_mod.parseUintRadix(s[0..p_pos], 10) orelse return null) orelse return null;
     const rest = s[p_pos + 3 ..];
     var end: usize = 0;
     while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
     if (end == 0) return null;
-    const pg_1 = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
+    const pg_1 = opf_mod.parseUintRadix(rest[0..end], 10) orelse return null;
     const ch_0 = ch_1 -| 1;
     const pg_0 = pg_1 -| 1;
     if (ch_0 > std.math.maxInt(u16) or pg_0 > std.math.maxInt(u32)) return null;
@@ -246,9 +251,15 @@ fn appendStr(out: []u8, pos: usize, s: []const u8) ExportError!usize {
     return pos + s.len;
 }
 
-fn appendFmt(out: []u8, pos: usize, comptime fmt: []const u8, args: anytype) ExportError!usize {
-    const slice = std.fmt.bufPrint(out[pos..], fmt, args) catch return error.BufferTooSmall;
-    return pos + slice.len;
+fn appendUint(out: []u8, pos: usize, val: u64) ExportError!usize {
+    var tmp: [20]u8 = undefined;
+    return appendStr(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
+}
+
+fn appendHexEscape(out: []u8, pos: usize, ch: u8) ExportError!usize {
+    const hex = "0123456789abcdef";
+    const esc = [_]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0xF] };
+    return appendStr(out, pos, &esc);
 }
 
 fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) ExportError!usize {
@@ -261,7 +272,7 @@ fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) ExportError!usi
             '\r' => pos = try appendStr(out, pos, "\\r"),
             '\t' => pos = try appendStr(out, pos, "\\t"),
             0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F => {
-                pos = try appendFmt(out, pos, "\\u00{x:0>2}", .{ch});
+                pos = try appendHexEscape(out, pos, ch);
             },
             else => {
                 if (pos >= out.len) return error.BufferTooSmall;
@@ -338,7 +349,7 @@ fn unescapeJsonString(raw: []const u8, out: []u8) ExportError![]const u8 {
                 },
                 'u' => {
                     if (raw.len - i < 6) return error.InvalidJson;
-                    const cp = std.fmt.parseInt(u21, raw[i + 2 .. i + 6], 16) catch return error.InvalidJson;
+                    const cp = std.math.cast(u21, opf_mod.parseUintRadix(raw[i + 2 .. i + 6], 16) orelse return error.InvalidJson) orelse return error.InvalidJson;
                     if (!std.unicode.utf8ValidCodepoint(cp)) return error.InvalidJson;
                     const need = std.unicode.utf8CodepointSequenceLength(cp) catch return error.InvalidJson;
                     if (need <= out.len - out_i) {
@@ -469,7 +480,7 @@ fn parseJsonU64(obj: []const u8, comptime key: []const u8) ?u64 {
     const start = pos;
     while (pos < obj.len and std.ascii.isDigit(obj[pos])) : (pos += 1) {}
     if (pos == start) return null;
-    return std.fmt.parseInt(u64, obj[start..pos], 10) catch null;
+    return opf_mod.parseUintRadix(obj[start..pos], 10);
 }
 
 fn isOnlyWhitespaceAndCommas(s: []const u8) bool {

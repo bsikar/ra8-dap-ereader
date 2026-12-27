@@ -127,7 +127,8 @@ pub fn proseMetricsEx(
     const raw_step: u16 = @intCast((@as(u32, base_lh) * pct) / 100);
     const line_step: u16 = @max(raw_step +| extra_pt_gap, base_lh +| 4);
     const line_gap: u16 = line_step -| base_lh;
-    const para_gap: u16 = std.math.clamp(para_spacing_px, settings_mod.MIN_PARA_SPACING_PX, settings_mod.MAX_PARA_SPACING_PX);
+    const raw_pg: u16 = std.math.clamp(para_spacing_px, settings_mod.MIN_PARA_SPACING_PX, settings_mod.MAX_PARA_SPACING_PX);
+    const para_gap: u16 = if (indent_px > 0) (if (raw_pg == 0) 0 else std.math.clamp(raw_pg / 2, 4, 12)) else raw_pg;
     return .{
         .pad_x = pad_x,
         .text_w = text_w,
@@ -302,45 +303,7 @@ pub const LineSink = struct {
     }
 };
 
-pub fn decodeEntity(body: []const u8, out: []u8) usize {
-    if (body.len == 0 or out.len == 0) return 0;
-    if (std.mem.eql(u8, body, "amp")) return writeSlice(out, "&");
-    if (std.mem.eql(u8, body, "lt")) return writeSlice(out, "<");
-    if (std.mem.eql(u8, body, "gt")) return writeSlice(out, ">");
-    if (std.mem.eql(u8, body, "quot")) return writeSlice(out, "\"");
-    if (std.mem.eql(u8, body, "apos")) return writeSlice(out, "'");
-    if (std.mem.eql(u8, body, "nbsp")) return writeSlice(out, " ");
-    if (std.mem.eql(u8, body, "ensp")) return writeSlice(out, " ");
-    if (std.mem.eql(u8, body, "emsp")) return writeSlice(out, " ");
-    if (std.mem.eql(u8, body, "shy")) return writeSlice(out, "\xC2\xAD");
-    if (std.mem.eql(u8, body, "lsquo")) return writeSlice(out, "\xE2\x80\x98");
-    if (std.mem.eql(u8, body, "rsquo")) return writeSlice(out, "\xE2\x80\x99");
-    if (std.mem.eql(u8, body, "ldquo")) return writeSlice(out, "\xE2\x80\x9C");
-    if (std.mem.eql(u8, body, "rdquo")) return writeSlice(out, "\xE2\x80\x9D");
-    if (std.mem.eql(u8, body, "mdash")) return writeSlice(out, "\xE2\x80\x94");
-    if (std.mem.eql(u8, body, "ndash")) return writeSlice(out, "\xE2\x80\x93");
-    if (std.mem.eql(u8, body, "hellip")) return writeSlice(out, "\xE2\x80\xA6");
-    if (std.mem.eql(u8, body, "middot")) return writeSlice(out, "\xC2\xB7");
-
-    if (body[0] == '#' and body.len >= 2) {
-        const is_hex = (body[1] == 'x' or body[1] == 'X');
-        const digits = if (is_hex) body[2..] else body[1..];
-        if (digits.len == 0) return 0;
-        for (digits) |ch| {
-            const ok = if (is_hex) std.ascii.isHex(ch) else std.ascii.isDigit(ch);
-            if (!ok) return 0;
-        }
-        const cp_opt: ?u21 = std.fmt.parseInt(u21, digits, if (is_hex) 16 else 10) catch null;
-        if (cp_opt) |cp| {
-            if (cp == 0 or cp == 0x7F or (cp < 0x20 and cp != '\t' and cp != '\n' and cp != '\r')) return 0;
-            if (!std.unicode.utf8ValidCodepoint(cp)) return 0;
-            const needed = std.unicode.utf8CodepointSequenceLength(cp) catch return 0;
-            if (needed > out.len) return 0;
-            return std.unicode.utf8Encode(cp, out) catch 0;
-        }
-    }
-    return 0;
-}
+pub const decodeEntity = opf_mod.decodeEntity;
 
 const WrapState = struct {
     line: ReflowLine = .{},
@@ -632,6 +595,9 @@ pub noinline fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: Li
                     ws.flushWord(@intCast(i));
                     ws.emitBlockEnd(tag_end);
                     if (isHeadingCloseTag(tag)) ws.in_heading = false;
+                } else if (opf_mod.isInlineQuoteTag(tag)) |q_utf8| {
+                    if (ws.word_len == 0) ws.word_start_byte = @intCast(i);
+                    ws.appendWordBytes(q_utf8, @intCast(i), tag_end);
                 }
             }
             i = tag_end;
@@ -986,12 +952,6 @@ fn startsWithTag(tag: []const u8, comptime prefix: []const u8) bool {
         if (std.ascii.toLower(tag[idx]) != ch) return false;
     }
     return tag.len == prefix.len or isTagDelimiter(tag[prefix.len]);
-}
-
-fn writeSlice(dst: []u8, s: []const u8) usize {
-    const n = @min(dst.len, s.len);
-    @memcpy(dst[0..n], s[0..n]);
-    return n;
 }
 
 test "OPF and NCX extraction with entities and RTL spine progression" {
@@ -1394,7 +1354,7 @@ test "KOReader live reflow matrix: margins, line spacing, para gap, font size, f
     const h = "<html><body>";
     @memcpy(xhtml_buf[pos .. pos + h.len], h);
     pos += h.len;
-    for (0..40) |_| {
+    for (0..50) |_| {
         const p = "<p>Precise typographic rhythm across margins, line height, paragraph spacing, and typeface selection gives E-Paper genuine book craft. Readers notice immediately when long paragraphs breathe across balanced columns without crowding the page edges, turning every chapter into a calm, effortless reading experience from opening sentence to final page. When margins narrow or widen dynamically, every line break recalculates live to preserve comfortable measure and steady eye tracking across hundreds of pages.</p>";
         @memcpy(xhtml_buf[pos .. pos + p.len], p);
         pos += p.len;
@@ -1490,4 +1450,31 @@ test "4-tier real serif mapping across 12..36 pt and typographic entity decoding
     try std.testing.expectEqualStrings("\xE2\x80\x93", out[0..decodeEntity("ndash", &out)]);
     try std.testing.expectEqualStrings("\xE2\x80\xA6", out[0..decodeEntity("hellip", &out)]);
     try std.testing.expectEqualStrings("\xC2\xB7", out[0..decodeEntity("middot", &out)]);
+}
+
+test "epub_adapter preserves dialogue quotation marks (curly, entities, numeric, straight, <q>)" {
+    const xhtml =
+        "<p>&ldquo;Oh dear!&rdquo; &#8216;I shall be late!&#8217; &#x201C;Hello&#x201D; &quot;Straight&quot; <q>Quoted</q></p>";
+    const cfg = ReflowConfig{ .viewport_w = 800, .viewport_h = 600, .font = .serif_24 };
+    var idx = ChapterPageIndex{};
+    indexChapterPagesInto(xhtml, 0, cfg, &idx);
+    try std.testing.expect(idx.page_count >= 1);
+    var lines: [16]ReflowLine = undefined;
+    const n = try extractPageLines(xhtml, &idx, 0, cfg, &lines);
+    try std.testing.expect(n >= 1);
+    var joined: [512]u8 = undefined;
+    var pos: usize = 0;
+    for (lines[0..n]) |*ln| {
+        const t = ln.text();
+        @memcpy(joined[pos .. pos + t.len], t);
+        pos += t.len;
+        joined[pos] = ' ';
+        pos += 1;
+    }
+    const all = joined[0..pos];
+    try std.testing.expect(std.mem.indexOf(u8, all, "\xE2\x80\x9COh dear!\xE2\x80\x9D") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\xE2\x80\x98I shall be late!\xE2\x80\x99") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\xE2\x80\x9CHello\xE2\x80\x9D") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"Straight\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all, "\xE2\x80\x9CQuoted\xE2\x80\x9D") != null);
 }

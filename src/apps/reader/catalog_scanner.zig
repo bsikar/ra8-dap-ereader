@@ -73,6 +73,16 @@ pub const BookCatalogEntry = struct {
     }
 };
 
+/// Extracts `dc:title` and `dc:creator` from an EPUB archive using caller-owned `opf_scratch`.
+pub noinline fn probeEpubOpfMeta(archive_bytes: []const u8, opf_scratch: []u8) ?epub_mod.OpfSummary {
+    if (opf_scratch.len < 256) return null;
+    var cont_buf: [1024]u8 = undefined;
+    const cont_xml = zip_mod.readEntryDirect(archive_bytes, "META-INF/container.xml", &cont_buf) catch return null;
+    const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return null;
+    const opf_xml = zip_mod.readEntryDirect(archive_bytes, opf_path, opf_scratch) catch return null;
+    return epub_mod.parseOpfMetadata(opf_xml) catch null;
+}
+
 /// Scans an EPUB archive byte slice in O(1) RAM using `scratch_buf` for the OPF XML.
 pub fn scanEpubBytes(archive_bytes: []const u8, scratch_buf: []u8) ScanError!BookCatalogEntry {
     const cd_info = try zip_mod.inspectCentralDir(archive_bytes);

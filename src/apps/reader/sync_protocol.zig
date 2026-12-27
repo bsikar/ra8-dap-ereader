@@ -9,6 +9,7 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const sync_mod = @import("sync.zig");
 const epub_mod = @import("epub_adapter.zig");
+const opf_mod = @import("epub_opf.zig");
 
 pub const MAX_FEED_ENTRIES: usize = 32;
 pub const MAX_TEXT_LEN: usize = 96;
@@ -156,7 +157,7 @@ pub fn parseOpdsAtomFeed(xml: []const u8) ProtocolError!OpdsFeed {
                 entry.href_len = copyUnescapedUtf8(&entry.href_buf, href);
                 entry.mime_len = copyUnescapedUtf8(&entry.mime_buf, mime);
                 if (extractXmlAttr(ltag, "length")) |len_s| {
-                    entry.length_bytes = std.fmt.parseInt(u64, len_s, 10) catch 0;
+                    entry.length_bytes = opf_mod.parseUintRadix(len_s, 10) orelse 0;
                 }
                 has_link = true;
                 if (is_acq) break;
@@ -214,13 +215,22 @@ pub fn encodeKosyncJson(snap: sync_mod.ProgressSnapshot, out: []u8) ProtocolErro
     var pos: usize = 0;
     pos = try appendLit(out, pos, "{\"document\":\"");
     pos = try appendJsonEsc(out, pos, snap.docHash());
-    pos = try appendFmt(out, pos, "\",\"progress\":\"p.{d}\",\"percentage\":{d}.{d:0>3},\"device\":\"", .{
-        snap.page_index,
-        whole,
-        frac,
-    });
+    pos = try appendLit(out, pos, "\",\"progress\":\"p.");
+    pos = try appendUint(out, pos, snap.page_index);
+    pos = try appendLit(out, pos, "\",\"percentage\":");
+    pos = try appendUint(out, pos, whole);
+    pos = try appendLit(out, pos, ".");
+    const frac_digits = [_]u8{
+        @intCast('0' + (frac / 100) % 10),
+        @intCast('0' + (frac / 10) % 10),
+        @intCast('0' + frac % 10),
+    };
+    pos = try appendLit(out, pos, &frac_digits);
+    pos = try appendLit(out, pos, ",\"device\":\"");
     pos = try appendJsonEsc(out, pos, snap.deviceName());
-    pos = try appendFmt(out, pos, "\",\"timestamp\":{d}}}", .{snap.timestamp_s});
+    pos = try appendLit(out, pos, "\",\"timestamp\":");
+    pos = try appendUint(out, pos, snap.timestamp_s);
+    pos = try appendLit(out, pos, "}");
     return out[0..pos];
 }
 
@@ -242,14 +252,14 @@ pub fn decodeKosyncJson(json: []const u8) ProtocolError!KosyncPayload {
     if (extractJsonString(trimmed, "progress")) |prog| {
         p.progress_len = copyJsonUnescapedUtf8(&p.progress_buf, prog) catch return error.InvalidJson;
         if (std.mem.startsWith(u8, p.progressLocator(), "p.")) {
-            p.page_index = std.fmt.parseInt(u32, p.progressLocator()[2..], 10) catch 0;
+            p.page_index = std.math.cast(u32, opf_mod.parseUintRadix(p.progressLocator()[2..], 10) orelse 0) orelse 0;
         }
     }
     if (extractJsonString(trimmed, "device")) |dev| {
         p.device_len = copyJsonUnescapedUtf8(&p.device_buf, dev) catch return error.InvalidJson;
     }
     if (try extractJsonNumber(trimmed, "timestamp")) |ts_raw| {
-        p.timestamp_s = std.fmt.parseInt(u64, ts_raw, 10) catch return error.InvalidJson;
+        p.timestamp_s = opf_mod.parseUintRadix(ts_raw, 10) orelse return error.InvalidJson;
     }
     return p;
 }
@@ -615,7 +625,7 @@ fn copyJsonUnescapedUtf8(dst: []u8, src: []const u8) ProtocolError!u8 {
             const esc = src[i + 1];
             if (esc == 'u') {
                 if (src.len - i < 6) return error.InvalidJson;
-                const cp = std.fmt.parseInt(u21, src[i + 2 .. i + 6], 16) catch return error.InvalidJson;
+                const cp = std.math.cast(u21, opf_mod.parseUintRadix(src[i + 2 .. i + 6], 16) orelse return error.InvalidJson) orelse return error.InvalidJson;
                 if (!std.unicode.utf8ValidCodepoint(cp)) return error.InvalidJson;
                 const need = std.unicode.utf8CodepointSequenceLength(cp) catch return error.InvalidJson;
                 if (need <= dst.len - out_i) {
@@ -748,9 +758,15 @@ fn appendLit(out: []u8, pos: usize, lit: []const u8) ProtocolError!usize {
     return pos + lit.len;
 }
 
-fn appendFmt(out: []u8, pos: usize, comptime fmt: []const u8, args: anytype) ProtocolError!usize {
-    const s = std.fmt.bufPrint(out[pos..], fmt, args) catch return error.BufferTooSmall;
-    return pos + s.len;
+fn appendUint(out: []u8, pos: usize, val: u64) ProtocolError!usize {
+    var tmp: [20]u8 = undefined;
+    return appendLit(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
+}
+
+fn appendHexEscape(out: []u8, pos: usize, c: u8) ProtocolError!usize {
+    const hex = "0123456789abcdef";
+    const esc = [_]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xF] };
+    return appendLit(out, pos, &esc);
 }
 
 fn appendJsonEsc(out: []u8, start_pos: usize, s: []const u8) ProtocolError!usize {
@@ -763,7 +779,7 @@ fn appendJsonEsc(out: []u8, start_pos: usize, s: []const u8) ProtocolError!usize
             '\r' => pos = try appendLit(out, pos, "\\r"),
             '\t' => pos = try appendLit(out, pos, "\\t"),
             0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F => {
-                pos = try appendFmt(out, pos, "\\u00{x:0>2}", .{c});
+                pos = try appendHexEscape(out, pos, c);
             },
             else => {
                 if (pos >= out.len) return error.BufferTooSmall;

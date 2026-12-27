@@ -84,10 +84,7 @@ pub const TouchController = struct {
         input: TouchInput,
     ) HitResult {
         if (vw == 0 or vh == 0) return .none;
-        const theme: *const ui_gfx.Theme = if (app.dark_mode)
-            &ui_gfx.Theme.epaper_dark
-        else
-            &ui_gfx.Theme.epaper_light;
+        const theme: *const ui_gfx.Theme = &ui_gfx.Theme.epaper_light;
         const lo = cam_layout.Layout.compute(vw, vh, theme);
         return switch (app.screen) {
             .viewfinder => handleViewfinder(app, zoom, &lo, input),

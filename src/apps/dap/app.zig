@@ -203,7 +203,6 @@ pub const DapApp = struct {
     cover_art: CoverArtHook = .{},
 
     suspended: bool = false,
-    dark_mode: bool = false,
     dirty_refresh: RefreshHint = .quality_gc16,
     last_command: DaemonCommand = .{},
     command_seq: u32 = 0,
@@ -215,13 +214,6 @@ pub const DapApp = struct {
 
     pub fn init() DapApp {
         return .{};
-    }
-
-    pub fn setDarkMode(self: *DapApp, enabled: bool) void {
-        if (self.dark_mode != enabled) {
-            self.dark_mode = enabled;
-            self.dirty_refresh = .quality_gc16;
-        }
     }
 
     pub fn attachTrackLoader(self: *DapApp, hook: ?TrackLoaderHook) void {
@@ -1153,10 +1145,9 @@ test "dap syncLibraryFromSd, TrackLoaderHook streaming/seek/error, on_state_chan
     try std.testing.expectEqual(@as(?TrackLoadError, error.SdNotMounted), dap.track_load_error);
     try std.testing.expectEqual(seq_before_err, dap.command_seq);
 
-    // Dark mode toggle marks full quality GC16 refresh.
+    // A forced full-quality hint is consumed exactly once.
     _ = dap.consumeRefreshHint();
-    dap.setDarkMode(true);
-    try std.testing.expect(dap.dark_mode);
+    dap.dirty_refresh = .quality_gc16;
     try std.testing.expectEqual(RefreshHint.quality_gc16, dap.consumeRefreshHint());
 }
 

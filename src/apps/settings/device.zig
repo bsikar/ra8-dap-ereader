@@ -56,7 +56,6 @@ pub const DisplaySettings = struct {
     gc16_cadence_pages: u8 = 6,
     frontlight_warm_pct: u8 = 35,
     frontlight_cool_pct: u8 = 35,
-    dark_mode: bool = false,
     sleep_timeout_s: u16 = 300,
 
     pub fn setWarmPct(self: *DisplaySettings, pct: u8) void {

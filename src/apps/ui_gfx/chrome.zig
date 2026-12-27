@@ -1,8 +1,8 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Consistent E-Ink UI chrome components rendering crisply in both
-//! `Theme.epaper_light` and `Theme.epaper_dark` with single-source geometry.
+//! Consistent E-Ink UI chrome components rendering crisply in
+//! `Theme.epaper_light` with single-source geometry.
 
 const std = @import("std");
 const root = @import("root.zig");
@@ -127,7 +127,7 @@ pub fn drawModalFrame(ctx: RenderCtx, rect: Rect, title: []const u8, subtitle: ?
     if (r.w < 40 or r.h < 48) return;
 
     const th = ctx.theme;
-    const scrim_g8: u8 = if (th.is_dark) 26 else 196;
+    const scrim_g8: u8 = 196;
     if (r.y > 0) prim.fillRectDither(ctx.surf, Rect.init(0, 0, w, r.y), scrim_g8);
     if (r.bottom() < h) prim.fillRectDither(ctx.surf, Rect.init(0, r.bottom(), w, h - r.bottom()), scrim_g8);
     if (r.x > 0) prim.fillRectDither(ctx.surf, Rect.init(0, r.y, r.x, r.h), scrim_g8);
@@ -458,11 +458,11 @@ fn countDistinctGray4(surf: *const Surface, r: Rect) struct { has_dark: bool, ha
     return .{ .has_dark = has_dark, .has_light = has_light };
 }
 
-test "chrome components render with 0 OOB and high contrast in epaper_light and epaper_dark" {
+test "chrome components render with 0 OOB and high contrast in epaper_light" {
     const w: u16 = 540;
     const h: u16 = 620;
     var fb: [(540 * 620) / 2]u8 = undefined;
-    const themes = [_]Theme{ Theme.epaper_light, Theme.epaper_dark };
+    const themes = [_]Theme{Theme.epaper_light};
     const seg_labels = [_][]const u8{ "Name", "Size", "Type" };
 
     for (themes) |th| {

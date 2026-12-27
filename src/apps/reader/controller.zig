@@ -14,6 +14,7 @@ const reader_mod = @import("reader.zig");
 const annotations_mod = @import("annotations.zig");
 const translate_mod = @import("translate_overlay.zig");
 const sync_mod = @import("sync.zig");
+const cbz_pages_mod = @import("cbz_pages.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 pub const LibraryShelf = library_mod.LibraryShelf;
@@ -119,6 +120,8 @@ pub const ReaderController = struct {
     est_minutes_left: ?u32 = null,
     battery_pct: u8 = 100,
     now_ts: u64 = 0,
+    /// Fixed-layout (CBZ/manga) page image drawer, bound per-frame by `ReaderApp`.
+    image_page: ?cbz_pages_mod.ImagePageHook = null,
 
     pub fn init() ReaderController {
         return .{};

@@ -1,13 +1,13 @@
 //! Full-device Track B E2E verification suite for `bsikar/ra8-dap-ereader` on
 //! `ra8-emulator` (`ra8p1` + `parts/board.zig`, dual-core CPU0 M85 + CPU1 M33):
 //! - Test 1: Live FAT32 `/BOOKS/ALICE.EPUB` open, page turn, `/STATE/READER.BIN`
-//!   cold-reboot persistence, and QuickShade global `epaper_dark` toggle
+//!   cold-reboot persistence, and QuickShade open/close on the light E-Paper theme
 //! - Test 2: Live `/MUSIC/TONE_48K.WAV` -> `PcmStagingRing` -> CPU1 `SSIE1` ->
 //!   `parts/es9039q2m.zig` -> measured `AudioSignalIpcMirror` RMS/SNR + `DAP -> REC` mic VU
 //! - Test 3: Camera capture -> Gallery `PhotoLoaderHook` -> `PhotoDeleteHook`
 //!   removal verified directly on host FAT32 `.img`
 //! - Test 4: Interactive `SCI0` Wi-Fi AT (`SCAN`/`JOIN`/`LEAVE`), `SCI5` BT AT
-//!   (`SCAN`/`A2DPCONN`/`CODEC`/`A2DPDISC`), Settings Storage, and global `epaper_dark`.
+//!   (`SCAN`/`A2DPCONN`/`CODEC`/`A2DPDISC`), Settings Storage, and Settings Display.
 const std = @import("std");
 const ra8 = @import("ra8");
 
@@ -441,7 +441,7 @@ fn readFat32FileFromImage(allocator: std.mem.Allocator, img: []const u8, abs_pat
     return out;
 }
 
-test "Full Device E2E 1: Live FAT32 /BOOKS/alice.epub open, QuickShade epaper_dark, and /STATE/READER.BIN cold reboot" {
+test "Full Device E2E 1: Live FAT32 /BOOKS/alice.epub open, QuickShade, and /STATE/READER.BIN cold reboot" {
     var reg = try mcp_main.buildRegistry();
     const cpu0_elf = try e2e_boot.loadBootElf(
         std.testing.allocator,
@@ -483,26 +483,25 @@ test "Full Device E2E 1: Live FAT32 /BOOKS/alice.epub open, QuickShade epaper_da
         try maybeDumpStage8(state, "14_freestanding_boot_epd");
         try maybeDumpStage8(state, "01_launcher_light");
 
-        // Open QuickShade via status-bar tap (536, 20), toggle global epaper_dark (950, 78).
+        // Open QuickShade via status-bar tap (536, 20); the panel stays on the light theme.
         try tapAndSettle(sess, mounted, state, &started, false, 536, 20, 2);
-        try tapAndSettle(sess, mounted, state, &started, false, 950, 78, 2);
-        try std.testing.expect(darkPixelFractionPct(state) >= 55);
-        try maybeDumpStage8(state, "03_quickshade_dark");
+        try std.testing.expect(darkPixelFractionPct(state) < 55);
+        try maybeDumpStage8(state, "03_quickshade");
 
-        // Close QuickShade by tapping below panel -> dark Launcher.
+        // Close QuickShade by tapping below panel -> light Launcher.
         try tapAndSettle(sess, mounted, state, &started, false, 536, 700, 2);
-        try std.testing.expect(darkPixelFractionPct(state) >= 55);
-        try maybeDumpStage8(state, "02_launcher_dark");
+        try std.testing.expect(darkPixelFractionPct(state) < 30);
+        try maybeDumpStage8(state, "02_launcher_home");
 
-        // Launch E-Reader card (275, 182) -> SD Library shows /BOOKS/alice.epub in dark mode.
+        // Launch E-Reader card (275, 182) -> SD Library shows /BOOKS/alice.epub.
         try tapAndSettle(sess, mounted, state, &started, false, 275, 182, 2);
-        try maybeDumpStage8(state, "04_reader_sd_library_dark");
+        try maybeDumpStage8(state, "04_reader_sd_library");
 
         // Tap Book 0 card (180, 260) -> BookLoaderHook loads & opens alice.epub!
         const crc_lib = state.epd.visibleCrc32();
         try tapAndSettle(sess, mounted, state, &started, false, 180, 260, 6);
         try std.testing.expect(state.epd.visibleCrc32() != crc_lib);
-        try maybeDumpStage8(state, "05_reader_live_book_dark");
+        try maybeDumpStage8(state, "05_reader_live_book");
 
         // Tap right edge (960, 740) to turn page -> StateChangedHook persists /STATE/READER.BIN!
         try tapAndSettle(sess, mounted, state, &started, false, 960, 740, 4);
@@ -641,16 +640,13 @@ test "Full Device E2E 2: Live /MUSIC/tone_48k.wav -> PcmStagingRing -> CPU1 SSIE
     try std.testing.expectEqualStrings("R8DP", dap_bin[0..4]);
     try std.testing.expectEqual(std.hash.Crc32.hash(dap_bin[0..28]), std.mem.readInt(u32, dap_bin[28..32], .little));
 
-    // Toggle global epaper_dark via Home -> QuickShade, return to DAP -> AMP tab & REC Mic tab.
+    // Home -> DAP -> AMP tab & REC Mic tab.
     try tapAndSettle(sess, mounted, state, &started, true, 536, 20, 2); // Home
-    try tapAndSettle(sess, mounted, state, &started, true, 536, 20, 2); // QuickShade
-    try tapAndSettle(sess, mounted, state, &started, true, 950, 78, 2); // Dark Mode
-    try tapAndSettle(sess, mounted, state, &started, true, 536, 700, 2); // Close QuickShade
     try tapAndSettle(sess, mounted, state, &started, true, 797, 182, 1); // DAP
     try tapAndSettle(sess, mounted, state, &started, true, 107, 1410, 1); // LIB tab
     try tapAndSettle(sess, mounted, state, &started, true, 536, 212, 2); // Restart TONE_48K.WAV live stream
     try tapAndSettle(sess, mounted, state, &started, true, 750, 1410, 2); // AMP tab with live RMS/SNR/LOCKED
-    try maybeDumpStage8(state, "07_dap_amp_dark");
+    try maybeDumpStage8(state, "07_dap_amp");
 
     // Inject live 1 kHz -12 dBFS mic tone on TLV320ADC5120 -> open REC tab -> tap REC start.
     state.adc.setInputTone(1000, -120);
@@ -666,7 +662,7 @@ test "Full Device E2E 2: Live /MUSIC/tone_48k.wav -> PcmStagingRing -> CPU1 SSIE
     try std.testing.expect(state.adc.isAwake());
     try std.testing.expect((mic_sig.flags & (1 << 4)) != 0);
     try std.testing.expect(mic_sig.mic_peak_dbfs_dc > -300);
-    try maybeDumpStage8(state, "08_dap_rec_mic_dark");
+    try maybeDumpStage8(state, "08_dap_rec_mic");
 }
 
 test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDeleteHook verified on host .img" {
@@ -731,15 +727,12 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 4);
     try maybeDumpStage8(state, "09_camera_gallery_loaded_light");
 
-    // Switch to global dark mode, re-open Camera -> Gallery -> DELETE modal -> confirm delete!
+    // Return Home, re-open Camera -> Gallery -> DELETE modal -> confirm delete!
     try tapAndSettle(sess, mounted, state, &started, false, 536, 20, 2); // Home
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 20, 2); // QuickShade
-    try tapAndSettle(sess, mounted, state, &started, false, 950, 78, 2); // Dark Mode
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 700, 2); // Close QuickShade
     try tapAndSettle(sess, mounted, state, &started, false, 275, 430, 2); // Camera
     try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 3); // Gallery
     try tapAndSettle(sess, mounted, state, &started, false, 960, 74, 2); // DELETE button -> modal
-    try maybeDumpStage8(state, "10_camera_gallery_delete_dark");
+    try maybeDumpStage8(state, "10_camera_gallery_delete");
 
     try tapAndSettle(sess, mounted, state, &started, false, 706, 790, 5); // Confirm DELETE
     const m_del = try readHwMirror(sess);
@@ -753,7 +746,7 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     try std.testing.expectError(error.FileNotFound, readFat32FileFromImage(std.testing.allocator, cam_img, "/DCIM/RA8CAM/IMG_0001.PGM"));
 }
 
-test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings Storage, and epaper_dark" {
+test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings Storage, and Settings Display" {
     var reg = try mcp_main.buildRegistry();
     const cpu0_elf = try e2e_boot.loadBootElf(
         std.testing.allocator,
@@ -796,11 +789,10 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     try tapAndSettle(sess, mounted, state, &started, false, 536, 549, 2); // Storage row
     try maybeDumpStage8(state, "13_settings_storage_light");
 
-    // 2. Settings -> Display -> toggle Eclipse Dark Mode -> propagates globally!
+    // 2. Settings -> Display page renders on the light theme (no global theme toggle).
     try tapAndSettle(sess, mounted, state, &started, false, 80, 72, 2); // < BACK
     try tapAndSettle(sess, mounted, state, &started, false, 536, 357, 2); // Display row
-    try tapAndSettle(sess, mounted, state, &started, false, 984, 426, 2); // Dark Mode toggle
-    try std.testing.expect(darkPixelFractionPct(state) >= 55);
+    try std.testing.expect(darkPixelFractionPct(state) < 55);
 
     // 3. Settings -> Wi-Fi -> seed OPEN AP 0 + WPA3 AP 1 -> Toggle ON -> SCAN -> JOIN -> LEAVE!
     state.wifi.clearScanTable();
@@ -813,7 +805,7 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     try std.testing.expect(state.wifi.scan_count >= 1);
     try tapAndSettle(sess, mounted, state, &started, false, 966, 322, 2); // AP 0 CONNECT
     try std.testing.expectEqual(board.ics.esp32_c6.WifiState.connected, state.wifi.state);
-    try maybeDumpStage8(state, "11_settings_wifi_interactive_dark");
+    try maybeDumpStage8(state, "11_settings_wifi_interactive");
 
     try tapAndSettle(sess, mounted, state, &started, false, 708, 156, 1); // DISCONNECT (AT+LEAVE)
     try std.testing.expect(state.wifi.state != .connected);
@@ -828,7 +820,7 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.aptx_hd, state.bt.active_codec);
     try tapAndSettle(sess, mounted, state, &started, false, 932, 1392, 1); // LDAC pill
     try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.ldac, state.bt.active_codec);
-    try maybeDumpStage8(state, "12_settings_bt_codecs_dark");
+    try maybeDumpStage8(state, "12_settings_bt_codecs");
 
     try tapAndSettle(sess, mounted, state, &started, false, 708, 156, 1); // BT DISCONNECT
     try std.testing.expect(!state.bt.isConnected());

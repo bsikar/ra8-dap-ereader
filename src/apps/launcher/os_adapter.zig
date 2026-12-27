@@ -280,16 +280,21 @@ test "launcher os_adapter launches tile via AppContext and controls quick shade 
     try std.testing.expect(!adapter.inner.shade.open);
 }
 
-test "launcher os_adapter self-heals zeroed registry to restore all 4 core apps on init" {
+test "launcher os_adapter self-heals zeroed registry to restore all 5 core apps on init" {
     var adapter = Adapter(MockOs){};
     adapter.inner.reg.count = 0;
     var ctx = MockOs.AppContext{};
     try adapter.init(&ctx);
-    try std.testing.expectEqual(@as(usize, 4), adapter.inner.reg.count);
+    try std.testing.expectEqual(@as(usize, 5), adapter.inner.reg.count);
     try std.testing.expectEqualStrings("reader", adapter.inner.reg.entries[0].id());
     try std.testing.expectEqualStrings("dap", adapter.inner.reg.entries[1].id());
     try std.testing.expectEqualStrings("camera", adapter.inner.reg.entries[2].id());
     try std.testing.expectEqualStrings("settings", adapter.inner.reg.entries[3].id());
+    try std.testing.expectEqualStrings("files", adapter.inner.reg.entries[4].id());
+
+    // Tapping the appended Files card dispatches launchApp("files").
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 536, .y = 916 } }));
+    try std.testing.expectEqualStrings("files", ctx.launched_buf[0..ctx.launched_len]);
 }
 
 test "launcher os_adapter QuickShade Clean Refresh (GC16) and long-press settings routing fire hooks cleanly" {

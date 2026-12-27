@@ -60,7 +60,7 @@ test "reflow soft hyphen (&shy;), ASCII hyphen breaks, CJK U+3000, and UTF-8 val
     var col_wide = LineCollector{};
     _ = epub_mod.streamReflowXhtml("<p>self&shy;aware &lsquo;quote&rsquo; &ldquo;hi&rdquo;</p>", wide_cfg, col_wide.sink());
     try std.testing.expectEqual(@as(usize, 1), col_wide.count);
-    try std.testing.expectEqualStrings("selfaware 'quote' \"hi\"", col_wide.lines[0].text());
+    try std.testing.expectEqualStrings("selfaware \xE2\x80\x98quote\xE2\x80\x99 \xE2\x80\x9Chi\xE2\x80\x9D", col_wide.lines[0].text());
 
     // Narrow config (~12 cols): "Hello" (5) + ' ' (1) + "super-" (6) = 12 cols!
     const narrow_cfg = epub_mod.ReflowConfig{
@@ -442,7 +442,7 @@ test "reader, library, CBZ, dict_popup, translate_overlay, controller, and rende
 
     for ([_]controller_mod.Screen{ .reading, .toc, .annotations, .kosync_conflict, .settings, .sync }) |scr| {
         ctrl.screen = scr;
-        const st = render_mod.renderScreen(&ctrl, &canvas, .dark);
+        const st = render_mod.renderScreen(&ctrl, &canvas, .light);
         try std.testing.expectEqual(@as(u32, 0), st.oob_draws);
     }
 

@@ -40,6 +40,9 @@ pub const Layout = struct {
     hero_resume_pill: Rect,
     hero_badge_pill: Rect,
 
+    // Appended 5th first-party app tile (Files)
+    files_card: Rect,
+
     // Recent Activity Feed
     recent_rule_y: u16,
     recent_header: Rect,
@@ -194,9 +197,18 @@ pub const Layout = struct {
         else
             .{};
 
+        // 3c. Appended first-party Files tile (sits below hero/fwapp without shifting existing 1072x1408 rects)
+        const files_gap: u16 = if (compact) 8 else 12;
+        const files_h: u16 = if (compact) 40 else 56;
+        const files_top: u16 = @max(hero_card.bottom(), fwapp_band.bottom()) +| files_gap;
+        const files_card: Rect = if (files_top +| files_h <= body.bottom() and w > margin_x *| 2)
+            Rect.init(margin_x, files_top, w -| (margin_x *| 2), files_h)
+        else
+            .{};
+
         // 4. Recent Activity Feed (exact 1072x1408: recent_y = h*68/100 = 957, rows at +56, pitch 72)
-        const min_rec_gap: u16 = if (compact) 14 else 20;
-        const min_recent_y: u16 = @max(hero_card.bottom(), fwapp_band.bottom()) +| min_rec_gap;
+        const min_rec_gap: u16 = if (compact) 8 else 12;
+        const min_recent_y: u16 = @max(@max(hero_card.bottom(), fwapp_band.bottom()), files_card.bottom()) +| min_rec_gap;
         const pct_recent_y: u16 = @intCast((@as(u32, h) * 68) / 100);
         const recent_y: u16 = if (compact) min_recent_y else @max(pct_recent_y, min_recent_y);
         const recent_rule_y: u16 = @min(recent_y, body.bottom());
@@ -204,16 +216,16 @@ pub const Layout = struct {
         const recent_avail_h: u16 = body.bottom() -| recent_rule_y -| recent_bot_gap;
         const recent_area = Rect.init(margin_x, recent_rule_y, w -| (margin_x *| 2), recent_avail_h);
 
-        const rec_hdr_h: u16 = if (compact) 30 else 56;
+        const rec_hdr_h: u16 = if (compact) 26 else 56;
         const s_rhdr = recent_area.splitTop(rec_hdr_h);
         const recent_header = s_rhdr.top;
-        const rec_hdr_body = recent_header.splitTop(if (compact) 6 else 14).rest;
+        const rec_hdr_body = recent_header.splitTop(if (compact) 4 else 14).rest;
         const rec_hdr_lr = rec_hdr_body.splitRight(rec_hdr_body.w / 3);
         const recent_header_left = rec_hdr_lr.rest;
         const recent_header_right = rec_hdr_lr.right;
 
-        const row_h: u16 = if (compact) 48 else 62;
-        const row_gap: u16 = if (compact) 8 else 10;
+        const row_h: u16 = if (compact) 40 else 62;
+        const row_gap: u16 = if (compact) 6 else 10;
         var recent_rows: [4]Rect = .{ .{}, .{}, .{}, .{} };
         var row_cur = s_rhdr.rest;
         for (0..4) |i| {
@@ -300,6 +312,7 @@ pub const Layout = struct {
             .hero_actions = hero_actions,
             .hero_resume_pill = hero_resume_pill,
             .hero_badge_pill = hero_badge_pill,
+            .files_card = files_card,
             .recent_rule_y = recent_rule_y,
             .recent_header = recent_header,
             .recent_header_left = recent_header_left,
@@ -422,11 +435,15 @@ test "launcher Layout.compute(1072, 1408) preserves frozen hitboxes with zero ov
     try std.testing.expect(lo.shade_toggles[1].contains(350, 360));
     try std.testing.expect(!lo.shade_panel.contains(500, 600));
 
+    // Appended Files tile sits below hero/fwapp without moving any frozen card.
+    try std.testing.expectEqual(Rect.init(28, 888, 1016, 56), lo.files_card);
+
     // Home screen siblings: 0 overlaps, 0 OOB.
     const home_siblings = [_]Rect{
         lo.core_cards[0],  lo.core_cards[1],  lo.core_cards[2],  lo.core_cards[3],
-        lo.mid_header,     lo.hero_card,      lo.recent_header,  lo.recent_rows[0],
-        lo.recent_rows[1], lo.recent_rows[2], lo.recent_rows[3], lo.mini_bar,
+        lo.mid_header,     lo.hero_card,      lo.files_card,     lo.recent_header,
+        lo.recent_rows[0], lo.recent_rows[1], lo.recent_rows[2], lo.recent_rows[3],
+        lo.mini_bar,
     };
     for (home_siblings) |r| try expectContained(lo.viewport, r);
     try expectPairwiseDisjoint(&home_siblings);
@@ -434,7 +451,7 @@ test "launcher Layout.compute(1072, 1408) preserves frozen hitboxes with zero ov
     const fwapp_siblings = [_]Rect{
         lo.core_cards[0], lo.core_cards[1],  lo.core_cards[2],  lo.core_cards[3],
         lo.mid_header,    lo.fwapp_tiles[0], lo.fwapp_tiles[1], lo.fwapp_tiles[2],
-        lo.recent_header, lo.recent_rows[0], lo.mini_bar,
+        lo.files_card,    lo.recent_header,  lo.recent_rows[0], lo.mini_bar,
     };
     for (fwapp_siblings) |r| try expectContained(lo.viewport, r);
     try expectPairwiseDisjoint(&fwapp_siblings);
@@ -464,8 +481,9 @@ test "launcher Layout.compute(480, 800) compact viewport has valid non-overlappi
 
     const home_siblings = [_]Rect{
         lo.core_cards[0],  lo.core_cards[1],  lo.core_cards[2],  lo.core_cards[3],
-        lo.mid_header,     lo.hero_card,      lo.recent_header,  lo.recent_rows[0],
-        lo.recent_rows[1], lo.recent_rows[2], lo.recent_rows[3], lo.mini_bar,
+        lo.mid_header,     lo.hero_card,      lo.files_card,     lo.recent_header,
+        lo.recent_rows[0], lo.recent_rows[1], lo.recent_rows[2], lo.recent_rows[3],
+        lo.mini_bar,
     };
     for (home_siblings) |r| {
         try std.testing.expect(!r.isEmpty());

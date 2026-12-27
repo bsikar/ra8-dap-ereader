@@ -68,16 +68,16 @@ pub const Renderer = struct {
                 if (vf.w >= 96 and vf.h >= 96) {
                     const third_x = vf.w / 3;
                     const third_y = vf.h / 3;
-                    const grid_hi = if (th.is_dark) th.ink else th.bg;
-                    const grid_lo = if (th.is_dark) th.bg else th.muted;
+                    const grid_hi = th.bg;
+                    const grid_lo = th.muted;
                     drawDashedVLine(surf, vf.x +| third_x, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
                     drawDashedVLine(surf, vf.x +| third_x * 2, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
                     drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y, vf.w -| 48, grid_hi, grid_lo);
                     drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y * 2, vf.w -| 48, grid_hi, grid_lo);
 
                     if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
-                        const tick_hi = if (th.is_dark) th.ink else th.bg;
-                        const tick_lo = if (th.is_dark) th.bg else th.ink;
+                        const tick_hi = th.bg;
+                        const tick_lo = th.ink;
                         drawCornerTicks(surf, lo.vf_frame, 38, 4, tick_hi);
                         drawCornerTicks(surf, lo.vf_frame.inset(1), 36, 2, tick_lo);
                     }
@@ -164,10 +164,10 @@ pub const Renderer = struct {
         const hud = lo.hud_bar;
         if (hud.isEmpty()) return;
 
-        const hud_bg = if (th.is_dark) th.surface else th.ink;
-        const hud_fg = if (th.is_dark) th.ink else th.bg;
-        const hud_sub = if (th.is_dark) th.ink_soft else th.border;
-        const hud_rule = if (th.is_dark) th.border else th.muted;
+        const hud_bg = th.ink;
+        const hud_fg = th.bg;
+        const hud_sub = th.border;
+        const hud_rule = th.muted;
 
         surf.fillRect(hud, hud_bg);
         if (hud.h >= 2) surf.hline(hud.x, hud.bottom() -| 1, hud.w, hud_rule);
@@ -224,8 +224,8 @@ pub const Renderer = struct {
             .scanning => 3,
             else => 2,
         };
-        const outer_col = if (th.is_dark) th.ink else th.bg;
-        const inner_col = if (th.is_dark) th.bg else th.ink;
+        const outer_col = th.bg;
+        const inner_col = th.ink;
 
         drawCornerTicks(surf, box, 28, af_thick + 2, outer_col);
         drawCornerTicks(surf, box.inset(1), 26, af_thick, inner_col);
@@ -952,7 +952,7 @@ test "camera renderer draws honest standby without sensor signal and full viewfi
 test "camera renderer renders cleanly on both full and compact gray4 E-Paper viewports" {
     const cases = [_]struct { w: u16, h: u16, fmt: ui_gfx.PixelFormat, theme: *const ui_gfx.Theme }{
         .{ .w = 1072, .h = 1408, .fmt = .gray4, .theme = &ui_gfx.Theme.epaper_light },
-        .{ .w = 480, .h = 800, .fmt = .gray4, .theme = &ui_gfx.Theme.epaper_dark },
+        .{ .w = 480, .h = 800, .fmt = .gray4, .theme = &ui_gfx.Theme.epaper_light },
     };
 
     var cam = cam_app.CameraApp.init();
@@ -1141,32 +1141,26 @@ test "camera gallery renders PhotoLoaderHook pixels and delete error/success ban
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 }
 
-test "camera epaper_dark renders Viewfinder, Standby, and Gallery with crisp dark/light contrast" {
+test "camera epaper_light renders Viewfinder, Standby, and Gallery with crisp contrast" {
     const viewports = [_]struct { w: u16, h: u16 }{
         .{ .w = 1072, .h = 1408 },
         .{ .w = 480, .h = 800 },
     };
 
     for (viewports) |vp| {
-        const buf_dark = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(vp.w, .gray4) * vp.h);
-        defer std.testing.allocator.free(buf_dark);
         const buf_light = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(vp.w, .gray4) * vp.h);
         defer std.testing.allocator.free(buf_light);
 
-        var surf_d = Surface.init(vp.w, vp.h, buf_dark, .gray4);
         var surf_l = Surface.init(vp.w, vp.h, buf_light, .gray4);
-        const ctx_d = RenderCtx{ .surf = &surf_d, .theme = &ui_gfx.Theme.epaper_dark };
         const ctx_l = RenderCtx{ .surf = &surf_l, .theme = &ui_gfx.Theme.epaper_light };
 
         // 1. Standby screen (no sensor signal)
         var cam = cam_app.CameraApp.init();
-        cam.setDarkMode(true);
         cam.onEnter();
-        _ = Renderer.draw(&cam, ctx_d);
         _ = Renderer.draw(&cam, ctx_l);
-        try std.testing.expect(surf_d.crc32() != surf_l.crc32());
-        // Standby background in epaper_dark is dark surface_alt (gray4 <= 4) with bright ink pixels.
-        try std.testing.expect(surf_d.getPixel(vp.w / 2, 120).toGray4() <= 4);
+        const crc_standby = surf_l.crc32();
+        // Standby background in epaper_light is a bright paper surface.
+        try std.testing.expect(surf_l.getPixel(vp.w / 2, 120).toGray4() >= 10);
 
         // 2. Live Viewfinder with AF lock, histogram, and notice banner
         cam.sensor_ctrl.attachBackend(true);
@@ -1180,24 +1174,22 @@ test "camera epaper_dark renders Viewfinder, Standby, and Gallery with crisp dar
         cam.handleAction(.{ .tap_focus = .{ .x_pct = 50, .y_pct = 50 } });
         cam.handleAction(.{ .af_complete = .{ .locked = true, .score = 920, .dac_code = 600 } });
         cam.handleAction(.{ .shutter_press = 300 });
-        const sv_d = Renderer.draw(&cam, ctx_d);
-        _ = Renderer.draw(&cam, ctx_l);
-        try std.testing.expect(sv_d.af_box_drawn);
-        try std.testing.expect(sv_d.histogram_drawn);
-        try std.testing.expect(surf_d.crc32() != surf_l.crc32());
+        const sv_l = Renderer.draw(&cam, ctx_l);
+        try std.testing.expect(sv_l.af_box_drawn);
+        try std.testing.expect(sv_l.histogram_drawn);
+        const crc_vf = surf_l.crc32();
+        try std.testing.expect(crc_vf != crc_standby);
 
         // 3. Gallery screen with loaded PGM pixels, notice banner, and delete modal
         cam.handleAction(.open_gallery);
-        _ = Renderer.draw(&cam, ctx_d);
         _ = Renderer.draw(&cam, ctx_l);
-        try std.testing.expect(surf_d.crc32() != surf_l.crc32());
-        // Root canvas background in epaper_dark gallery is pure BLACK (0) while header/card borders are bright.
-        try std.testing.expectEqual(@as(u4, 0), surf_d.getPixel(4, vp.h - 4).toGray4());
+        try std.testing.expect(surf_l.crc32() != crc_vf);
+        // Root canvas background in epaper_light gallery is bright paper.
+        try std.testing.expect(surf_l.getPixel(4, vp.h - 4).toGray4() >= 10);
 
         cam.handleAction(.gallery_request_delete);
-        const sm_d = Renderer.draw(&cam, ctx_d);
-        try std.testing.expect(sm_d.modal_drawn);
-        try std.testing.expectEqual(@as(u32, 0), surf_d.oob_writes);
+        const sm_l = Renderer.draw(&cam, ctx_l);
+        try std.testing.expect(sm_l.modal_drawn);
         try std.testing.expectEqual(@as(u32, 0), surf_l.oob_writes);
     }
 }

@@ -64,10 +64,11 @@ pub fn UiShell(comptime Os: type) type {
         theme_mode: Os.ui.ThemeMode = .light,
 
         pub fn shadeSnapshot(self: *const Self, app: *const launcher_app.LauncherApp) Os.ui.ShadeSnapshot {
+            _ = self;
             return .{
                 .warm = app.shade.frontlight_warm_pct,
                 .cool = app.shade.frontlight_cool_pct,
-                .theme_mode = self.theme_mode,
+                .theme_mode = .light,
                 .wifi_enabled = app.shade.wifi_enabled,
                 .bt_enabled = app.shade.bt_enabled,
                 .audio_route = switch (app.shade.audio_route) {
@@ -106,11 +107,6 @@ pub fn UiShell(comptime Os: type) type {
                         ctx.setFrontlight(fl.warm, fl.cool);
                         return true;
                     },
-                    .toggle_dark_mode => {
-                        self.theme_mode = self.theme_mode.toggled();
-                        app.dirty_refresh = .quality_gc16;
-                        return true;
-                    },
                     .toggle_wifi => {
                         app.handleAction(.shade_toggle_wifi);
                         _ = self.toasts.push(if (app.shade.wifi_enabled) "Wi-Fi Enabled" else "Wi-Fi Disabled", 2000);
@@ -131,6 +127,7 @@ pub fn UiShell(comptime Os: type) type {
                         ctx.requestRefresh(.gc16);
                         return true;
                     },
+                    else => return false,
                 }
             }
 
@@ -172,7 +169,7 @@ pub fn UiShell(comptime Os: type) type {
         }
 
         pub fn renderOverlays(self: *const Self, app: *const launcher_app.LauncherApp, canvas: *Os.Canvas) Os.RefreshMode {
-            const theme = Os.ui.Theme.forMode(self.theme_mode);
+            const theme = Os.ui.Theme.forMode(.light);
             var mode: Os.RefreshMode = .none;
             if (self.quick_shade.isOpen()) {
                 mode = self.quick_shade.render(canvas, &theme, self.shadeSnapshot(app));

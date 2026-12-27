@@ -58,6 +58,8 @@ const SharedBoardHw = struct {
     vbtbpsr: u8 = 0,
     vbtbkr: [32]u32 = @splat(0),
     oscsf: u8 = 0,
+    octackcr: u8 = 0,
+    scickcr: u8 = 0,
     sosccr: u8 = 1,
     somcr: u8 = 0,
     prcr: u16 = 0,
@@ -149,6 +151,9 @@ const SharedBoardHw = struct {
             sb + bi.sysc_regs.off_vbtber => s.vbtber,
             sb + rtc.rtc.regs.off_vbtbpsr => s.vbtbpsr,
             sb + clock_tree_hw.off_oscsf => s.oscsf,
+            // CKSRDY (bit 7) mirrors CKSREQ (bit 6) so OCTACKCR/SCICKCR handshakes complete.
+            sb + clock_tree_hw.off_octackcr => s.octackcr | ((s.octackcr & clock_tree_hw.ckcr_sreq) << 1),
+            sb + clock_tree_hw.off_scickcr => s.scickcr | ((s.scickcr & clock_tree_hw.ckcr_sreq) << 1),
             sb + clock_tree_hw.off_sosccr => s.sosccr,
             sb + clock_tree_hw.off_somcr => s.somcr,
             sd.base + sd.off_sdccr => s.sdccr,
@@ -187,6 +192,11 @@ const SharedBoardHw = struct {
             sb + clock_tree_hw.off_pllcr => {
                 if (val == 0) s.oscsf |= clock_tree_hw.oscsf_pll1sf else s.oscsf &= ~clock_tree_hw.oscsf_pll1sf;
             },
+            sb + clock_tree_hw.off_pll2cr => {
+                if (val == 0) s.oscsf |= clock_tree_hw.oscsf_pll2sf else s.oscsf &= ~clock_tree_hw.oscsf_pll2sf;
+            },
+            sb + clock_tree_hw.off_octackcr => s.octackcr = val,
+            sb + clock_tree_hw.off_scickcr => s.scickcr = val,
             sb + clock_tree_hw.off_sosccr => s.sosccr = val,
             sb + clock_tree_hw.off_somcr => s.somcr = val,
             sd.base + sd.off_sdccr => s.sdccr = val,

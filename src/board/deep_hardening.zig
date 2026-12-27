@@ -332,6 +332,8 @@ const TraceMmio = struct {
     gtccrb: u32 = 0,
     prcr: u16 = clock_tree_hw.prcr_lock_all,
     oscsf: u8 = 0,
+    octackcr: u8 = 0,
+    scickcr: u8 = 0,
     fail_mosc: bool = false,
     fail_pll_lock: bool = false,
     riic_icsr2_after_tx: u8 = hal_mmio.riic.icsr2_tdre,
@@ -357,6 +359,9 @@ const TraceMmio = struct {
     fn r8(ptr: *anyopaque, addr: usize) u8 {
         const s: *TraceMmio = @ptrCast(@alignCast(ptr));
         if (addr == clock_tree_hw.system_base + clock_tree_hw.off_oscsf) return s.oscsf;
+        // CKSRDY (bit 7) mirrors CKSREQ (bit 6) so OCTACKCR/SCICKCR handshakes complete.
+        if (addr == clock_tree_hw.system_base + clock_tree_hw.off_octackcr) return s.octackcr | ((s.octackcr & clock_tree_hw.ckcr_sreq) << 1);
+        if (addr == clock_tree_hw.system_base + clock_tree_hw.off_scickcr) return s.scickcr | ((s.scickcr & clock_tree_hw.ckcr_sreq) << 1);
         if (addr == board_init.cpu_ctrl.base + board_init.cpu_ctrl.off_cpu1_waitcr) return s.cpu1_waitcr;
         for (0..3) |ch| {
             const rb = hal_mmio.riic.base(@intCast(ch)) orelse continue;
@@ -378,6 +383,12 @@ const TraceMmio = struct {
             } else if (!s.fail_pll_lock) {
                 s.oscsf |= clock_tree_hw.oscsf_pll1sf;
             }
+        } else if (addr == clock_tree_hw.system_base + clock_tree_hw.off_pll2cr) {
+            if (val == 1) s.oscsf &= ~clock_tree_hw.oscsf_pll2sf else s.oscsf |= clock_tree_hw.oscsf_pll2sf;
+        } else if (addr == clock_tree_hw.system_base + clock_tree_hw.off_octackcr) {
+            s.octackcr = val;
+        } else if (addr == clock_tree_hw.system_base + clock_tree_hw.off_scickcr) {
+            s.scickcr = val;
         } else if (addr == board_init.cpu_ctrl.base + board_init.cpu_ctrl.off_cpu1_waitcr) {
             s.cpu1_waitcr = val & board_init.cpu_ctrl.waitcr_cpuwait;
         }

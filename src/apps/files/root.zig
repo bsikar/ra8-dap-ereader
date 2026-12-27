@@ -1,0 +1,288 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Public entry point & zero-heap filesystem/navigation hooks for the
+//! first-party editorial E-Ink File Explorer app (`app_id = "files"`,
+//! `display_name = "Files"`).
+
+const std = @import("std");
+
+pub const max_name_len: usize = 64;
+pub const max_path_len: usize = 128;
+pub const max_dir_entries: usize = 64;
+pub const max_move_targets: usize = 16;
+
+pub const EntryKind = enum(u8) {
+    dir,
+    book,
+    audio,
+    image,
+    app_pkg,
+    other,
+
+    /// Classifies an entry by `is_dir` and case-insensitive file extension.
+    pub fn classify(entry_name: []const u8, is_dir: bool) EntryKind {
+        if (is_dir) return .dir;
+        const dot_idx = std.mem.lastIndexOfScalar(u8, entry_name, '.') orelse return .other;
+        if (dot_idx + 1 >= entry_name.len) return .other;
+        const ext = entry_name[dot_idx + 1 ..];
+        if (eqlIgnoreCase(ext, "epub") or eqlIgnoreCase(ext, "cbz") or eqlIgnoreCase(ext, "txt")) {
+            return .book;
+        }
+        if (eqlIgnoreCase(ext, "wav") or eqlIgnoreCase(ext, "flac") or eqlIgnoreCase(ext, "mp3") or eqlIgnoreCase(ext, "ogg") or eqlIgnoreCase(ext, "opus")) {
+            return .audio;
+        }
+        if (eqlIgnoreCase(ext, "pgm") or eqlIgnoreCase(ext, "ppm") or eqlIgnoreCase(ext, "bmp") or eqlIgnoreCase(ext, "png") or eqlIgnoreCase(ext, "jpg") or eqlIgnoreCase(ext, "jpeg")) {
+            return .image;
+        }
+        if (eqlIgnoreCase(ext, "fwapp")) {
+            return .app_pkg;
+        }
+        return .other;
+    }
+
+    pub fn label(self: EntryKind) []const u8 {
+        return switch (self) {
+            .dir => "DIR",
+            .book => "BOOK",
+            .audio => "AUDIO",
+            .image => "IMAGE",
+            .app_pkg => "APP",
+            .other => "FILE",
+        };
+    }
+
+    /// Canonical first-party app route for each supported file kind.
+    pub fn targetAppId(self: EntryKind) ?[]const u8 {
+        return switch (self) {
+            .book => "reader",
+            .audio => "dap",
+            .image => "camera",
+            .app_pkg => "launcher",
+            .dir, .other => null,
+        };
+    }
+};
+
+pub const FileEntry = struct {
+    name_buf: [max_name_len]u8 = @splat(0),
+    name_len: u8 = 0,
+    size_bytes: u64 = 0,
+    is_dir: bool = false,
+    kind: EntryKind = .other,
+
+    pub fn init(entry_name: []const u8, size_bytes: u64, is_dir: bool) FileEntry {
+        return initWithKind(entry_name, size_bytes, is_dir, EntryKind.classify(entry_name, is_dir));
+    }
+
+    pub fn initWithKind(entry_name: []const u8, size_bytes: u64, is_dir: bool, kind: EntryKind) FileEntry {
+        var e: FileEntry = .{
+            .size_bytes = if (is_dir) 0 else size_bytes,
+            .is_dir = is_dir,
+            .kind = if (is_dir) .dir else kind,
+        };
+        const n = @min(entry_name.len, max_name_len);
+        @memcpy(e.name_buf[0..n], entry_name[0..n]);
+        e.name_len = @intCast(n);
+        return e;
+    }
+
+    pub fn name(self: *const FileEntry) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+pub const FileError = error{
+    SdNotMounted,
+    NameExists,
+    DirNotEmpty,
+    InvalidName,
+    NotFound,
+    ReadOnly,
+    IoFailed,
+};
+
+/// Zero-heap filesystem operations hook injected by the board/OS layer.
+pub const FileOpsHook = struct {
+    ctx: ?*anyopaque = null,
+    list_dir: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, out: []FileEntry) FileError!usize = null,
+    rename: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, old_name: []const u8, new_name: []const u8) FileError!void = null,
+    move: ?*const fn (ctx: ?*anyopaque, src_dir: []const u8, entry_name: []const u8, dst_dir: []const u8) FileError!void = null,
+    delete_entry: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, is_dir: bool) FileError!void = null,
+    mkdir: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void = null,
+    rmdir: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void = null,
+};
+
+/// Routes file open actions to first-party handlers (Reader, DAP, Camera Gallery, App Installer).
+pub const OpenFileHook = struct {
+    ctx: ?*anyopaque = null,
+    open_file: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, kind: EntryKind) bool = null,
+};
+
+/// Returns control to the Home Launcher when BACK is tapped.
+pub const LaunchHomeHook = struct {
+    ctx: ?*anyopaque = null,
+    go_home: ?*const fn (ctx: ?*anyopaque) void = null,
+};
+
+pub const TextInputPurpose = enum(u8) {
+    new_folder,
+    rename_entry,
+};
+
+/// Optional external keyboard callback so `ui_gfx/keyboard.zig` can bind cleanly.
+pub const TextInputHook = struct {
+    ctx: ?*anyopaque = null,
+    requestTextInput: ?*const fn (
+        ctx: ?*anyopaque,
+        purpose: TextInputPurpose,
+        initial_text: []const u8,
+        max_len: usize,
+    ) bool = null,
+};
+
+fn toLowerAscii(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (toLowerAscii(ca) != toLowerAscii(cb)) return false;
+    }
+    return true;
+}
+
+pub fn compareNamesIgnoreCase(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    for (0..n) |i| {
+        const ca = toLowerAscii(a[i]);
+        const cb = toLowerAscii(b[i]);
+        if (ca < cb) return .lt;
+        if (ca > cb) return .gt;
+    }
+    if (a.len < b.len) return .lt;
+    if (a.len > b.len) return .gt;
+    return .eq;
+}
+
+pub fn isValidEntryName(candidate: []const u8) bool {
+    if (candidate.len == 0 or candidate.len > max_name_len) return false;
+    if (std.mem.eql(u8, candidate, ".") or std.mem.eql(u8, candidate, "..")) return false;
+    for (candidate) |ch| {
+        if (ch < 0x20 or ch > 0x7E) return false;
+        if (ch == '/' or ch == '\\' or ch == ':' or ch == '*' or ch == '?' or ch == '"' or ch == '<' or ch == '>' or ch == '|') {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn normalizePath(raw: []const u8, out: *[max_path_len]u8) []const u8 {
+    var len: usize = 0;
+    out[0] = '/';
+    len = 1;
+    var i: usize = 0;
+    while (i < raw.len and len < max_path_len) {
+        while (i < raw.len and raw[i] == '/') : (i += 1) {}
+        if (i >= raw.len) break;
+        const start = i;
+        while (i < raw.len and raw[i] != '/') : (i += 1) {}
+        const seg = raw[start..i];
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (len > 1) {
+                var k: usize = len - 1;
+                while (k > 0 and out[k] != '/') : (k -= 1) {}
+                len = if (k == 0) 1 else k;
+            }
+            continue;
+        }
+        if (len > 1) {
+            if (len >= max_path_len) break;
+            out[len] = '/';
+            len += 1;
+        }
+        const copy_n = @min(seg.len, max_path_len - len);
+        @memcpy(out[len..][0..copy_n], seg[0..copy_n]);
+        len += copy_n;
+    }
+    return out[0..len];
+}
+
+pub fn joinPath(dir_path: []const u8, child_name: []const u8, out: *[max_path_len]u8) []const u8 {
+    var norm_dir: [max_path_len]u8 = undefined;
+    const base = normalizePath(dir_path, &norm_dir);
+    var len: usize = base.len;
+    @memcpy(out[0..len], base);
+    if (child_name.len == 0) return out[0..len];
+    if (!(len == 1 and out[0] == '/')) {
+        if (len < max_path_len) {
+            out[len] = '/';
+            len += 1;
+        }
+    }
+    const copy_n = @min(child_name.len, max_path_len - len);
+    @memcpy(out[len..][0..copy_n], child_name[0..copy_n]);
+    len += copy_n;
+    return out[0..len];
+}
+
+pub fn parentPath(dir_path: []const u8, out: *[max_path_len]u8) []const u8 {
+    const norm = normalizePath(dir_path, out);
+    if (norm.len <= 1) return out[0..1];
+    var k: usize = norm.len - 1;
+    while (k > 0 and norm[k] != '/') : (k -= 1) {}
+    return if (k == 0) out[0..1] else out[0..k];
+}
+
+/// Local human-readable byte size formatter (swappable with `ui_gfx/fmt.zig`).
+pub fn formatSize(buf: []u8, size_bytes: u64, is_dir: bool) []const u8 {
+    if (is_dir) return "DIR";
+    if (size_bytes < 1024) {
+        return std.fmt.bufPrint(buf, "{d} B", .{size_bytes}) catch "0 B";
+    } else if (size_bytes < 1024 * 1024) {
+        const kib = (size_bytes + 512) / 1024;
+        return std.fmt.bufPrint(buf, "{d} KiB", .{kib}) catch "1 KiB";
+    } else if (size_bytes < 1024 * 1024 * 1024) {
+        const mib_tenths = (size_bytes * 10 + (512 * 1024)) / (1024 * 1024);
+        return std.fmt.bufPrint(buf, "{d}.{d} MiB", .{ mib_tenths / 10, mib_tenths % 10 }) catch "1.0 MiB";
+    } else {
+        const gib_tenths = (size_bytes * 10 + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
+        return std.fmt.bufPrint(buf, "{d}.{d} GiB", .{ gib_tenths / 10, gib_tenths % 10 }) catch "1.0 GiB";
+    }
+}
+
+pub const app = @import("app.zig");
+pub const layout = @import("layout.zig");
+pub const interaction = @import("interaction.zig");
+pub const render = @import("render.zig");
+pub const os_adapter = @import("os_adapter.zig");
+
+pub const FilesApp = app.FilesApp;
+pub const SortMode = app.SortMode;
+pub const QuickJump = app.QuickJump;
+pub const ModalState = app.ModalState;
+pub const ToastNotice = app.ToastNotice;
+pub const RefreshHint = app.RefreshHint;
+pub const Action = app.Action;
+pub const MoveTarget = app.MoveTarget;
+
+pub const Layout = layout.Layout;
+pub const RowLayout = layout.RowLayout;
+
+pub const TouchController = interaction.TouchController;
+pub const TouchKind = interaction.TouchKind;
+pub const TouchInput = interaction.TouchInput;
+pub const HitResult = interaction.HitResult;
+
+pub const Renderer = render.Renderer;
+pub const RenderStats = render.RenderStats;
+pub const draw = render.draw;
+pub const formatEllipsis = render.formatEllipsis;
+
+pub const Adapter = os_adapter.Adapter;
+
+test {
+    std.testing.refAllDecls(@This());
+}

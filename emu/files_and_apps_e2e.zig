@@ -72,6 +72,30 @@ fn maybeDumpStage9(state: *const board.EreaderState, name: []const u8) !void {
     try f.writeStreamingAll(std.testing.io, state.epd.visible);
 }
 
+fn rectDarkPct(state: *const board.EreaderState, x: u16, y: u16, w: u16, h: u16) u32 {
+    const panel_w: usize = 1072;
+    const panel_h: usize = 1448;
+    const row_bytes: usize = panel_w / 2;
+    const x0: usize = @min(@as(usize, x), panel_w);
+    const y0: usize = @min(@as(usize, y), panel_h);
+    const x1: usize = @min(x0 + @as(usize, w), panel_w);
+    const y1: usize = @min(y0 + @as(usize, h), panel_h);
+    var dark: u64 = 0;
+    var total: u64 = 0;
+    var py: usize = y0;
+    while (py < y1) : (py += 1) {
+        const row_off = py * row_bytes;
+        var px: usize = x0;
+        while (px < x1) : (px += 1) {
+            const byte = state.epd.visible[row_off + (px >> 1)];
+            const g4: u4 = if ((px & 1) == 0) @truncate(byte >> 4) else @truncate(byte & 0x0F);
+            if (g4 <= 4) dark += 1;
+            total += 1;
+        }
+    }
+    return if (total == 0) 0 else @intCast((dark * 100) / total);
+}
+
 fn darkPixelFractionPct(state: *const board.EreaderState) u32 {
     var dark: u64 = 0;
     var total: u64 = 0;
@@ -664,9 +688,19 @@ test "Wave C E2E 2: Settings Apps Manager (.fwapp v3), TaskMgr/PowerGov, and Liv
     try std.testing.expect(crc_tm_tasks != crc_set_root);
     try std.testing.expect(darkPixelFractionPct(state) < 35);
     try maybeDumpStage9(state, "23_settings_taskmgr_power");
-    // Switch to Power & Rails tab (center tab at screen 536, 146) and capture Stage 10 Power tab.
+    // Switch to Power & Rails tab (`lo.tab_rects[1]` at x=370..702, y_app=80..132 -> y_scr=120..172, center 536, 146).
+    // Wait until Power & Rails tab pill is visibly selected (>=60% dark) and Tasks pill is unselected (<25% dark),
+    // so a periodic `Up 1s` fast_du tick on the Tasks tab can never satisfy the settle check early.
     try tapAndSettle(sess, mounted, state, &started, true, 536, 146, 4);
+    for (0..64) |_| {
+        if (state.epd.visibleCrc32() != crc_tm_tasks and
+            rectDarkPct(state, 376, 124, 320, 44) >= 60 and
+            rectDarkPct(state, 34, 124, 320, 44) < 25) break;
+        try stepCores(sess, &started, true, 2_500_000, 200_000);
+    }
     try std.testing.expect(state.epd.visibleCrc32() != crc_tm_tasks);
+    try std.testing.expect(rectDarkPct(state, 376, 124, 320, 44) >= 60);
+    try std.testing.expect(rectDarkPct(state, 34, 124, 320, 44) < 25);
     try std.testing.expect(darkPixelFractionPct(state) < 35);
     try maybeDumpStage9(state, "23b_settings_taskmgr_power_tab");
 

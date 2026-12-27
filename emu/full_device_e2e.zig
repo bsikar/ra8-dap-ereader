@@ -108,6 +108,30 @@ fn readAudioSigMirror(sess: anytype) !AudioSigSnap {
     };
 }
 
+fn rectDarkPct(state: *const board.EreaderState, x: u16, y: u16, w: u16, h: u16) u32 {
+    const panel_w: usize = 1072;
+    const panel_h: usize = 1448;
+    const row_bytes: usize = panel_w / 2;
+    const x0: usize = @min(@as(usize, x), panel_w);
+    const y0: usize = @min(@as(usize, y), panel_h);
+    const x1: usize = @min(x0 + @as(usize, w), panel_w);
+    const y1: usize = @min(y0 + @as(usize, h), panel_h);
+    var dark: u64 = 0;
+    var total: u64 = 0;
+    var py: usize = y0;
+    while (py < y1) : (py += 1) {
+        const row_off = py * row_bytes;
+        var px: usize = x0;
+        while (px < x1) : (px += 1) {
+            const byte = state.epd.visible[row_off + (px >> 1)];
+            const g4: u4 = if ((px & 1) == 0) @truncate(byte >> 4) else @truncate(byte & 0x0F);
+            if (g4 <= 4) dark += 1;
+            total += 1;
+        }
+    }
+    return if (total == 0) 0 else @intCast((dark * 100) / total);
+}
+
 fn maybeDumpStage8(state: *const board.EreaderState, name: []const u8) !void {
     const dir_c = std.c.getenv("RA8_STAGE9_DIR") orelse std.c.getenv("RA8_STAGE8_DIR") orelse return;
     const dir_s = std.mem.span(dir_c);
@@ -209,7 +233,7 @@ fn buildAliceEpub(allocator: std.mem.Allocator) ![]u8 {
         \\<p>So she was considering in her own mind whether the pleasure of making a daisy-chain would be worth the trouble of getting up and picking the daisies, when suddenly a White Rabbit with pink eyes ran close by her. There was nothing so very remarkable in that; nor did Alice think it so very much out of the way to hear the Rabbit say to itself, &lsquo;Oh dear! Oh dear! I shall be late!&rsquo;</p>
         \\<p>In another moment down went Alice after it, never once considering how in the world she was to get out again. The rabbit-hole went straight on like a tunnel for some way, and then dipped suddenly down, so suddenly that Alice had not a moment to think about stopping herself before she found herself falling down a very deep well.</p>
         \\<p>Either the well was very deep, or she fell very slowly, for she had plenty of time as she went down to look about her and to wonder what was going to happen next. First, she tried to look down and make out what she was coming to, but it was too dark to see anything; then she looked at the sides of the well, and noticed that they were filled with cupboards and book-shelves.</p>
-        \\<p>Down, down, down. Would the fall never come to an end? I wonder how many miles I have fallen by this time? she said aloud. I must be getting somewhere near the centre of the earth. Let me see: that would be four thousand miles down, I think. Yes, that is about the right distance, and then I wonder what Latitude or Longitude I have got to?</p>
+        \\<p>Down, down, down. Would the fall never come to an end? &ldquo;I wonder how many miles I have fallen by this time?&rdquo; she said aloud. &ldquo;I must be getting somewhere near the centre of the earth. Let me see: that would be four thousand miles down, I think. Yes, that is about the right distance, and then I wonder what Latitude or Longitude I have got to?&rdquo;</p>
         \\<p>Suddenly, thump! thump! down she came upon a heap of sticks and dry leaves, and the fall was over. Alice was not a bit hurt, and she jumped up on to her feet in a moment: she looked up, but it was all dark overhead; before her was another long passage, and the White Rabbit was still in sight, hurrying down it.</p>
         \\<p>There were doors all round the hall, but they were all locked; and when Alice had been all the way down one side and up the other, trying every door, she walked sadly down the middle, wondering how she was ever to get out again. Suddenly she came upon a little three-legged table, all made of solid glass; there was nothing on it except a tiny golden key.</p>
         \\<p>Alice opened the door and found that it led into a small passage, not much larger than a rat-hole: she knelt down and looked along the passage into the loveliest garden you ever saw. How she longed to get out of that dark hall, and wander about among those beds of bright flowers and those cool fountains, but she could not even get her head through the doorway.</p>
@@ -742,31 +766,39 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     try std.testing.expect((try readHwMirror(sess)).sd_photos_count >= 1);
     // Wait until the post-shutter "PHOTO SAVED TO SD" toast finishes its GC16 flush before tapping Gallery.
     const flushes_pre_toast = state.epd.refresh_count;
-    for (0..32) |_| {
+    for (0..48) |_| {
         try stepCores(sess, &started, false, 2_500_000, 0);
-        if (state.epd.refresh_count > flushes_pre_toast) break;
+        if (state.epd.refresh_count > flushes_pre_toast and state.epd.visibleCrc32() != crc_cam_live) break;
     }
+    // Let any remaining SPI1 frame stream settle before tapping Gallery.
+    for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
     const crc_post_shutter = state.epd.visibleCrc32();
 
     // Open Gallery (110, 1380) -> PhotoLoaderHook loads real PGM pixels into SDRAM viewer scratch!
-    const flushes_pre_gal = state.epd.refresh_count;
+    // Wait until the bright Photo Gallery header (`y=40..104`, <25% dark) replaces the dark viewfinder HUD (>70% dark).
     try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 6);
-    for (0..32) |_| {
-        if (state.epd.refresh_count > flushes_pre_gal and state.epd.visibleCrc32() != crc_post_shutter) break;
+    for (0..64) |_| {
+        if (state.epd.visibleCrc32() != crc_post_shutter and rectDarkPct(state, 0, 40, 1072, 64) < 25) break;
         try stepCores(sess, &started, false, 2_500_000, 0);
     }
     const crc_gallery = state.epd.visibleCrc32();
     try std.testing.expect(crc_gallery != crc_post_shutter);
+    try std.testing.expect(rectDarkPct(state, 0, 40, 1072, 64) < 25);
     try maybeDumpStage8(state, "09_camera_gallery_loaded_light");
 
-    // 4. Open Delete Confirmation Modal (DELETE button at 960, 74) and wait for modal flush before capture!
-    const flushes_pre_del = state.epd.refresh_count;
-    try tapAndSettle(sess, mounted, state, &started, false, 960, 74, 6);
-    for (0..24) |_| {
-        if (state.epd.refresh_count > flushes_pre_del and state.epd.visibleCrc32() != crc_gallery) break;
+    // 4. Open Delete Confirmation Modal (`lo.gal_delete_pill` center at screen 972, 74) and wait for modal flush!
+    // Confirm the solid-black DELETE confirm pill (x=612..800, y=768..812) and bright CANCEL pill (x=272..460, y=768..812)
+    // are both flushed onto `state.epd.visible` before capturing `10_camera_gallery_delete`.
+    try tapAndSettle(sess, mounted, state, &started, false, 972, 74, 6);
+    for (0..64) |_| {
+        if (state.epd.visibleCrc32() != crc_gallery and
+            rectDarkPct(state, 612, 768, 188, 44) >= 70 and
+            rectDarkPct(state, 272, 768, 188, 44) <= 25) break;
         try stepCores(sess, &started, false, 2_500_000, 0);
     }
     try std.testing.expect(state.epd.visibleCrc32() != crc_gallery);
+    try std.testing.expect(rectDarkPct(state, 612, 768, 188, 44) >= 70);
+    try std.testing.expect(rectDarkPct(state, 272, 768, 188, 44) <= 25);
     try maybeDumpStage8(state, "10_camera_gallery_delete");
 
     try tapAndSettle(sess, mounted, state, &started, false, 706, 790, 5); // Confirm DELETE

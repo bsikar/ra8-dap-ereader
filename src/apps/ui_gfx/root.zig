@@ -134,10 +134,10 @@ test "ui_gfx renders across gray4 and gray8 PixelFormats with the epaper_light T
     const h: u16 = 160;
     var buf: [192 * 160]u8 = undefined;
 
-    for (formats) |fmt| {
-        const needed: usize = Surface.bytesPerRow(w, fmt) * h;
+    for (formats) |pf| {
+        const needed: usize = Surface.bytesPerRow(w, pf) * h;
         for (themes) |th| {
-            var surf = Surface.init(w, h, buf[0..needed], fmt);
+            var surf = Surface.init(w, h, buf[0..needed], pf);
             const ctx = RenderCtx{ .surf = &surf, .theme = &th };
             ctx.surf.clear(ctx.theme.bg);
             const crc_empty = ctx.surf.crc32();

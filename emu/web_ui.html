@@ -1,0 +1,2965 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#ede9e1">
+<title>RA8 Virtual Handheld</title>
+<style>
+:root {
+  --bg: #ede9e1;
+  --surface: #f7f4ee;
+  --surface-alt: #efebe3;
+  --surface-raised: #fcfaf6;
+  --bezel-hi: #e8e2d7;
+  --bezel-lo: #d9d2c5;
+  --bezel-edge: #c7bfb1;
+  --border: #d5cfc4;
+  --border-strong: #beb7aa;
+  --ink: #1b1a18;
+  --ink-muted: #5b574f;
+  --ink-soft: #757067;
+  --accent: #27584b;
+  --accent-bg: #e3eee9;
+  --accent-border: #9ec0b5;
+  --warn: #8c5a12;
+  --warn-bg: #f6ebd8;
+  --warn-border: #d9bd8a;
+  --danger: #a83c24;
+  --danger-bg: #f9e6e1;
+  --danger-border: #e0a79a;
+  --shadow-sm: 0 1px 2px rgba(27, 26, 24, 0.06);
+  --shadow-md: 0 10px 28px rgba(27, 26, 24, 0.11), 0 2px 6px rgba(27, 26, 24, 0.06);
+  --shadow-lg: 0 20px 48px rgba(27, 26, 24, 0.18), 0 4px 12px rgba(27, 26, 24, 0.08);
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+h1, h2, h3, .modal-title, .section-title {
+  margin: 0;
+  text-wrap: balance;
+}
+
+p, .hint, .status-msg, .fault-msg {
+  text-wrap: pretty;
+}
+
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  min-height: 38px;
+  min-width: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.1;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 80ms ease;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+}
+
+button:hover {
+  background: var(--surface-alt);
+  border-color: var(--border-strong);
+}
+
+button:active {
+  transform: translateY(1px);
+  background: #e6e0d4;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+  transform: none;
+}
+
+button.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #f8f7f3;
+}
+
+button.btn-primary:hover {
+  background: #1f493e;
+  border-color: #1f493e;
+}
+
+button.btn-danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+button.btn-danger:hover {
+  background: #f3d7cf;
+}
+
+button.btn-active,
+button[aria-pressed="true"] {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.icon-btn {
+  padding: 8px;
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  border-color: transparent;
+}
+
+.icon-btn:hover {
+  background: var(--surface-alt);
+  border-color: var(--border);
+}
+
+@media (pointer: coarse) {
+  button,
+  select,
+  .icon-btn,
+  .file-picker-btn,
+  .toggle-row,
+  .seg-btn,
+  .chip-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+  }
+
+  input[type="range"] {
+    min-height: 44px;
+  }
+}
+
+.app-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-height: 100svh;
+  height: 100dvh;
+  width: 100%;
+  background:
+    radial-gradient(1200px 600px at 50% 0%, rgba(255, 253, 248, 0.6), transparent 70%),
+    var(--bg);
+}
+
+/* Top Status Bar */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: max(8px, env(safe-area-inset-top, 0px));
+  padding-right: max(12px, env(safe-area-inset-right, 0px));
+  padding-bottom: 8px;
+  padding-left: max(12px, env(safe-area-inset-left, 0px));
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  z-index: 5;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 22px;
+  height: 28px;
+  border-radius: 4px;
+  border: 1.5px solid var(--ink);
+  background: var(--surface-raised);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.brand-mark-inner {
+  width: 12px;
+  height: 16px;
+  border-radius: 1.5px;
+  background: #e5e1d8;
+  border: 1px solid var(--border-strong);
+}
+
+.brand-title {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.top-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-soft);
+  flex: 0 0 auto;
+}
+
+.pill[data-state="live"] {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.pill[data-state="live"] .pill-dot {
+  background: var(--accent);
+}
+
+.pill[data-state="paused"] {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.pill[data-state="paused"] .pill-dot {
+  background: var(--warn);
+}
+
+.pill[data-state="reconnecting"],
+.pill[data-state="error"] {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.pill[data-state="reconnecting"] .pill-dot,
+.pill[data-state="error"] .pill-dot {
+  background: var(--danger);
+}
+
+.pill-fault-btn {
+  padding: 4px 9px;
+  min-height: 28px;
+  min-width: auto;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+  font-variant-numeric: tabular-nums;
+}
+
+.pill-fault-btn[hidden] {
+  display: none;
+}
+
+@media (max-width: 420px) {
+  .brand-title {
+    font-size: 13px;
+  }
+  .pill {
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+}
+
+/* Main Full-Bleed E-Ink Stage */
+.stage {
+  position: relative;
+  min-height: 0;
+  width: 100%;
+  display: grid;
+  place-items: center;
+  padding-top: 10px;
+  padding-right: max(10px, env(safe-area-inset-right, 0px));
+  padding-bottom: 10px;
+  padding-left: max(10px, env(safe-area-inset-left, 0px));
+  container-type: size;
+}
+
+.device-frame {
+  position: relative;
+  padding: clamp(7px, 1.6vmin, 15px);
+  border-radius: clamp(12px, 2.2vmin, 20px);
+  background: linear-gradient(160deg, var(--bezel-hi) 0%, var(--bezel-lo) 100%);
+  border: 1px solid var(--bezel-edge);
+  box-shadow:
+    var(--shadow-md),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72),
+    inset 0 -1px 0 rgba(27, 26, 24, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.screen-well {
+  position: relative;
+  --stage-pad: clamp(22px, 4.4vmin, 42px);
+  width: min(calc(100cqw - var(--stage-pad)), calc((100cqh - var(--stage-pad)) * 1072 / 1448));
+  aspect-ratio: 1072 / 1448;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 5px;
+  overflow: hidden;
+  background: #f4f2ec;
+  border: 1px solid #b8b1a4;
+  box-shadow: inset 0 1px 4px rgba(27, 26, 24, 0.14);
+}
+
+#epd-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: crosshair;
+  background: #f4f2ec;
+}
+
+.fl-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+
+.fl-warm {
+  background:
+    radial-gradient(130% 100% at 50% 0%, rgba(255, 204, 130, 0.34), rgba(255, 190, 108, 0.20) 70%, rgba(246, 178, 92, 0.28) 100%);
+  mix-blend-mode: multiply;
+}
+
+.fl-cool {
+  background:
+    radial-gradient(130% 100% at 50% 0%, rgba(214, 235, 255, 0.26), rgba(226, 240, 255, 0.12) 70%, rgba(204, 228, 255, 0.22) 100%);
+  mix-blend-mode: screen;
+}
+
+.screen-glare {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.10) 0%, transparent 42%, rgba(27, 26, 24, 0.03) 100%);
+}
+
+.touch-dot {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
+  border-radius: 50%;
+  border: 2px solid rgba(39, 88, 75, 0.65);
+  background: rgba(39, 88, 75, 0.12);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.7);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.touch-dot.active {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.toast-bar {
+  position: fixed;
+  left: 50%;
+  bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%) translateY(10px);
+  max-width: min(92vw, 440px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: #f7f4ee;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: var(--shadow-md);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease, transform 180ms ease;
+  z-index: 20;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toast-bar.visible {
+  opacity: 0.96;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* Bottom Thumb Bar */
+.thumbbar {
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  padding-right: max(10px, env(safe-area-inset-right, 0px));
+  padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  padding-left: max(10px, env(safe-area-inset-left, 0px));
+  box-shadow: 0 -2px 10px rgba(27, 26, 24, 0.04);
+  z-index: 5;
+}
+
+.thumbbar-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.thumb-btn {
+  position: relative;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 6px;
+  min-height: 46px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 10px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+
+.thumb-btn svg {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.thumb-btn .badge-dot {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.thumb-btn .badge-dot[hidden] {
+  display: none;
+}
+
+@media (max-width: 559px) {
+  .thumbbar-inner {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+  .thumb-btn.row-1 {
+    grid-column: span 3;
+  }
+  .thumb-btn.row-2 {
+    grid-column: span 4;
+  }
+  .toast-bar {
+    bottom: calc(122px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Native Dialog Base Rules */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Upload Modal Dialog */
+.modal-dialog {
+  width: min(540px, calc(100vw - 24px));
+  max-width: 540px;
+  max-height: min(86dvh, 760px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.modal-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-dialog::backdrop {
+  background: rgba(27, 26, 24, 0.42);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+
+.modal-title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.modal-body {
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Slide-Over Hardware & Sensors Drawer Dialog */
+.drawer-dialog {
+  inset: 0;
+  width: 100%;
+  max-width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  timeline-scope: --drawer-x;
+}
+
+.drawer-dialog::backdrop {
+  background: transparent;
+}
+
+.drawer-scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(24, 22, 19, 0.42);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+}
+
+@keyframes drawer-scrim-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@supports (animation-timeline: scroll()) and (timeline-scope: --drawer-x) {
+  .drawer-scrim {
+    animation: drawer-scrim-fade linear both;
+    animation-timeline: --drawer-x;
+  }
+}
+
+.drawer-scroller {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: row;
+  width: 100%;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  scroll-timeline: --drawer-x x;
+}
+
+.drawer-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.drawer-scroller.slider-dragging {
+  overflow-x: hidden;
+}
+
+.drawer-dismiss-zone {
+  flex: 0 0 100%;
+  width: 100%;
+  height: 100%;
+  scroll-snap-align: start;
+}
+
+.drawer-sheet {
+  flex: 0 0 min(420px, 92vw);
+  width: min(420px, 92vw);
+  height: 100%;
+  scroll-snap-align: end;
+  scroll-snap-stop: always;
+  scroll-initial-target: nearest;
+  background: var(--surface);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+
+.drawer-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.drawer-swipe-hint {
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Cards & Controls inside Modals */
+.card {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.section-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
+}
+
+.hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.seg-group {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.seg-btn {
+  flex: 1 1 auto;
+  border-color: transparent;
+  background: transparent;
+  border-radius: 7px;
+  padding: 7px 8px;
+  font-size: 12.5px;
+}
+
+.seg-btn:hover {
+  background: rgba(255, 255, 255, 0.55);
+  border-color: transparent;
+}
+
+.seg-btn[aria-pressed="true"] {
+  background: var(--surface-raised);
+  border-color: var(--border-strong);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+}
+
+.chip-row {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.chip-btn {
+  padding: 5px 9px;
+  min-height: 32px;
+  min-width: 40px;
+  font-size: 12px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+}
+
+.field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+}
+
+.text-input,
+.select-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.file-input {
+  width: 100%;
+  padding: 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.toggle-row span {
+  font-size: 13.5px;
+  font-weight: 550;
+}
+
+.toggle-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+
+.slider-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.slider-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.slider-val {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+  margin: 0;
+  touch-action: pan-y;
+}
+
+progress {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  accent-color: var(--accent);
+}
+
+.status-msg {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  min-height: 1.2em;
+}
+
+.status-msg[data-tone="ok"] {
+  color: var(--accent);
+}
+
+.status-msg[data-tone="err"] {
+  color: var(--danger);
+}
+
+.slot-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.slot-pill {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.slot-pill-k {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-soft);
+}
+
+.slot-pill-v {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* SD File List */
+.file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--surface-alt);
+  font-size: 12.5px;
+}
+
+.file-item:last-child {
+  border-bottom: 0;
+}
+
+.file-path {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-size {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  flex: 0 0 auto;
+}
+
+/* Faults List */
+.fault-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fault-empty {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.fault-item {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fault-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--danger);
+}
+
+.fault-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+/* Telemetry Key-Value Grid */
+.telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.telem-cell {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.telem-k {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telem-v {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><span class="brand-mark-inner"></span></span>
+      <h1 class="brand-title">RA8 Handheld</h1>
+    </div>
+    <div class="top-badges">
+      <button type="button" class="pill-fault-btn" id="hdr-fault-pill" hidden aria-label="View active hardware faults">0 Faults</button>
+      <span class="pill" id="refresh-badge" title="EPD refresh count">Refreshes 0</span>
+      <span class="pill" id="conn-pill" data-state="reconnecting">
+        <span class="pill-dot" aria-hidden="true"></span>
+        <span id="conn-label">Connecting</span>
+      </span>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="device-frame">
+      <div class="screen-well" id="screen-well">
+        <canvas id="epd-canvas" width="1072" height="1448" aria-label="Virtual E-Ink display 1072 by 1448"></canvas>
+        <div class="fl-layer fl-warm" id="fl-warm" aria-hidden="true"></div>
+        <div class="fl-layer fl-cool" id="fl-cool" aria-hidden="true"></div>
+        <div class="screen-glare" aria-hidden="true"></div>
+        <div class="touch-dot" id="touch-dot" aria-hidden="true"></div>
+      </div>
+    </div>
+  </main>
+
+  <output class="toast-bar" id="toast-bar" aria-live="polite"></output>
+
+  <nav class="thumbbar" aria-label="Handheld controls">
+    <div class="thumbbar-inner">
+      <button type="button" class="thumb-btn row-1" id="tb-page-prev" aria-label="Previous page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+        <span>Page &lt;</span>
+      </button>
+      <button type="button" class="thumb-btn row-1" id="tb-page-next" aria-label="Next page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        <span>Page &gt;</span>
+      </button>
+      <button type="button" class="thumb-btn row-1" id="tb-vol-down" aria-label="Volume down">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15 12h6"/></svg>
+        <span>Vol -</span>
+      </button>
+      <button type="button" class="thumb-btn row-1" id="tb-vol-up" aria-label="Volume up">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15 12h6M18 9v6"/></svg>
+        <span>Vol +</span>
+      </button>
+      <button type="button" class="thumb-btn row-2" id="tb-audio" aria-pressed="false" aria-label="Toggle live audio playback">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        <span id="tb-audio-label">Audio</span>
+      </button>
+      <button type="button" class="thumb-btn row-2" id="tb-upload" aria-label="Open firmware and SD card upload dialog">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></svg>
+        <span>Upload</span>
+      </button>
+      <button type="button" class="thumb-btn row-2" id="tb-controls" aria-label="Open hardware and sensors drawer">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
+        <span>Controls</span>
+        <span class="badge-dot" id="tb-fault-badge" hidden>0</span>
+      </button>
+    </div>
+  </nav>
+</div>
+
+<!-- Native Upload ELF & SD Modal -->
+<dialog id="upload-dialog" class="modal-dialog" closedby="any" aria-labelledby="upload-title">
+  <div class="modal-header">
+    <h2 id="upload-title" class="modal-title">Firmware &amp; SD Storage</h2>
+    <button type="button" class="icon-btn" id="upload-close" autofocus aria-label="Close upload dialog">
+      <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div class="modal-body">
+    <section class="card">
+      <div class="card-head">
+        <h3 class="section-title">Session Control</h3>
+        <span class="pill mono" id="sim-state-pill">Running</span>
+      </div>
+      <div class="grid-2">
+        <button type="button" id="btn-reboot">Reboot Device</button>
+        <button type="button" id="btn-pause-toggle">Pause</button>
+      </div>
+      <div class="slot-meta">
+        <div class="slot-pill">
+          <span class="slot-pill-k">CPU0 Slot</span>
+          <span class="slot-pill-v" id="slot-cpu0-info">None</span>
+        </div>
+        <div class="slot-pill">
+          <span class="slot-pill-k">CPU1 Slot</span>
+          <span class="slot-pill-v" id="slot-cpu1-info">None</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h3 class="section-title">Upload Firmware ELF</h3>
+        <span class="hint mono">\x7fELF max 16 MiB</span>
+      </div>
+      <div class="seg-group" id="elf-slot-group">
+        <button type="button" class="seg-btn" data-slot="cpu0" aria-pressed="true">CPU0 (Main)</button>
+        <button type="button" class="seg-btn" data-slot="cpu1" aria-pressed="false">CPU1 (Audio)</button>
+      </div>
+      <input type="file" class="file-input" id="elf-file" accept=".elf,application/octet-stream" aria-label="Select firmware ELF file">
+      <div class="row-between">
+        <label class="check-row">
+          <input type="checkbox" id="elf-reboot" checked>
+          <span>Reboot after upload</span>
+        </label>
+        <button type="button" class="btn-primary" id="btn-upload-elf">Upload ELF</button>
+      </div>
+      <progress id="elf-progress" max="100" value="0" hidden></progress>
+      <p class="status-msg" id="elf-status">Select a compiled cpu0.elf or cpu1.elf binary (magic bytes 7F 45 4C 46).</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h3 class="section-title">Upload to microSD</h3>
+        <span class="hint mono">max 32 MiB</span>
+      </div>
+      <div class="row">
+        <label class="field-label" style="flex: 1 1 160px;">
+          <span>SD Folder</span>
+          <select class="select-input" id="sd-folder">
+            <option value="BOOKS/">BOOKS/</option>
+            <option value="MUSIC/">MUSIC/</option>
+            <option value="DICTS/">DICTS/</option>
+            <option value="APPS/">APPS/</option>
+            <option value="CUSTOM">Custom subfolder...</option>
+          </select>
+        </label>
+        <label class="field-label" id="sd-custom-wrap" style="flex: 1 1 160px;" hidden>
+          <span>Custom Path</span>
+          <input type="text" class="text-input mono" id="sd-custom-folder" placeholder="BOOKS/Manga/">
+        </label>
+      </div>
+      <input type="file" class="file-input" id="sd-file" accept=".epub,.cbz,.flac,.mp3,.wav,.aiff,.aif,.cue,.rdic,.jpg,.jpeg,.png,.txt" aria-label="Select file for microSD card">
+      <div class="row-between">
+        <span class="hint">EPUB, CBZ, FLAC, MP3, WAV, RDIC, assets</span>
+        <button type="button" class="btn-primary" id="btn-upload-sd">Upload to SD</button>
+      </div>
+      <progress id="sd-progress" max="100" value="0" hidden></progress>
+      <p class="status-msg" id="sd-status"></p>
+
+      <div class="card-head">
+        <h3 class="section-title" id="sd-list-heading">SD Card Files</h3>
+        <button type="button" id="btn-sd-refresh" aria-label="Refresh SD file list">Refresh</button>
+      </div>
+      <ul class="file-list" id="sd-file-list">
+        <li class="file-item"><span class="hint">Loading SD file list...</span></li>
+      </ul>
+    </section>
+  </div>
+</dialog>
+
+<!-- Native Hardware & Sensors Slide-Over Swipe-to-Dismiss Drawer -->
+<dialog id="controls-dialog" class="drawer-dialog" closedby="any" aria-labelledby="drawer-title">
+  <div class="drawer-scrim" id="drawer-scrim" aria-hidden="true"></div>
+  <div class="drawer-scroller" id="drawer-scroller">
+    <div class="drawer-dismiss-zone" id="drawer-dismiss-zone" aria-hidden="true"></div>
+    <section class="drawer-sheet" id="drawer-sheet">
+      <div class="drawer-header">
+        <div class="drawer-title-wrap">
+          <h2 id="drawer-title" class="modal-title">Hardware &amp; Sensors</h2>
+          <span class="drawer-swipe-hint">Swipe right or press Esc to close</span>
+        </div>
+        <button type="button" class="icon-btn" id="drawer-close" autofocus aria-label="Close hardware drawer">
+          <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        <section class="card" id="faults-card">
+          <div class="card-head">
+            <h3 class="section-title">Active Faults</h3>
+            <button type="button" class="btn-danger" id="btn-clear-faults">Clear Faults</button>
+          </div>
+          <div class="fault-list" id="fault-list">
+            <div class="fault-empty">No active hardware faults</div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h3 class="section-title">Hardware Buttons</h3>
+          </div>
+          <div class="grid-2">
+            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="page_prev,80">Page Prev</button>
+            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="page_next,80">Page Next</button>
+            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="vol_down,80">Vol -</button>
+            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="vol_up,80">Vol +</button>
+            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="cam_shutter,80">Cam Shutter</button>
+            <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="80">Power Short (80ms)</button>
+            <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="1500">Power Long (1500ms)</button>
+            <button type="button" class="btn-danger" data-ctrl-cmd="power.cycle" data-ctrl-arg="">Power Cycle</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h3 class="section-title">Switches &amp; Jacks</h3>
+          </div>
+          <div class="grid-2">
+            <label class="toggle-row">
+              <span>Cover Closed</span>
+              <input type="checkbox" id="tgl-cover">
+            </label>
+            <label class="toggle-row">
+              <span>SD Present</span>
+              <input type="checkbox" id="tgl-sd" checked>
+            </label>
+            <label class="toggle-row">
+              <span>3.5mm SE Jack</span>
+              <input type="checkbox" id="tgl-jack-35">
+            </label>
+            <label class="toggle-row">
+              <span>4.4mm Bal Jack</span>
+              <input type="checkbox" id="tgl-jack-44">
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h3 class="section-title">Sensors &amp; Power</h3>
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-lux">OPT4001 Ambient Lux</label>
+              <span class="slider-val" id="val-lux">300 lux</span>
+            </div>
+            <input type="range" id="rng-lux" min="0" max="1000" step="1" value="496">
+            <div class="chip-row" id="lux-presets">
+              <button type="button" class="chip-btn" data-lux="0">0</button>
+              <button type="button" class="chip-btn" data-lux="50">50</button>
+              <button type="button" class="chip-btn" data-lux="300">300</button>
+              <button type="button" class="chip-btn" data-lux="2000">2k</button>
+              <button type="button" class="chip-btn" data-lux="25000">25k</button>
+              <button type="button" class="chip-btn" data-lux="100000">100k</button>
+            </div>
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <span>LIS2DTW12 Orientation</span>
+              <span class="slider-val" id="val-orient">portrait</span>
+            </div>
+            <div class="grid-3" id="orient-group">
+              <button type="button" class="seg-btn" data-orient="portrait" aria-pressed="true">0 deg</button>
+              <button type="button" class="seg-btn" data-orient="landscape_cw" aria-pressed="false">90 deg</button>
+              <button type="button" class="seg-btn" data-orient="portrait_inv" aria-pressed="false">180 deg</button>
+              <button type="button" class="seg-btn" data-orient="landscape_ccw" aria-pressed="false">270 deg</button>
+              <button type="button" class="seg-btn" data-orient="flat" data-face="up" aria-pressed="false">Face Up</button>
+              <button type="button" class="seg-btn" data-orient="flat" data-face="down" aria-pressed="false">Face Down</button>
+            </div>
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-batt">Battery State of Charge</label>
+              <span class="slider-val" id="val-batt">85% (8100 mV)</span>
+            </div>
+            <input type="range" id="rng-batt" min="0" max="100" step="1" value="85">
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <span>USB-PD Contract</span>
+              <span class="slider-val" id="val-pd">0V</span>
+            </div>
+            <div class="seg-group" id="pd-group">
+              <button type="button" class="seg-btn" data-pd="0,0" data-pd-label="0V" aria-pressed="true">0V</button>
+              <button type="button" class="seg-btn" data-pd="5000,3000" data-pd-label="5V 3A" aria-pressed="false">5V 3A</button>
+              <button type="button" class="seg-btn" data-pd="20000,3000" data-pd-label="20V 3A" aria-pressed="false">20V 3A</button>
+            </div>
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-temp">Audio Temp (TMP1075)</label>
+              <span class="slider-val" id="val-temp">32 C</span>
+            </div>
+            <input type="range" id="rng-temp" min="15" max="95" step="1" value="32">
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h3 class="section-title">Live Telemetry</h3>
+            <span class="hint mono" id="telem-count">0 items</span>
+          </div>
+          <div class="telemetry-grid" id="telemetry-grid">
+            <div class="telem-cell">
+              <span class="telem-k">status</span>
+              <span class="telem-v">waiting...</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </div>
+</dialog>
+
+<script>
+(function () {
+  "use strict";
+
+  var EPD_W = 1072;
+  var EPD_H = 1448;
+  var MAX_ELF_BYTES = 16 * 1024 * 1024;
+  var MAX_SD_BYTES = 32 * 1024 * 1024;
+  var MOVE_INTERVAL_MS = 33;
+
+  var canvas = document.getElementById("epd-canvas");
+  var ctx = canvas.getContext("2d", { alpha: false });
+  var flWarm = document.getElementById("fl-warm");
+  var flCool = document.getElementById("fl-cool");
+  var touchDot = document.getElementById("touch-dot");
+
+  var connPill = document.getElementById("conn-pill");
+  var connLabel = document.getElementById("conn-label");
+  var refreshBadge = document.getElementById("refresh-badge");
+  var hdrFaultPill = document.getElementById("hdr-fault-pill");
+  var tbFaultBadge = document.getElementById("tb-fault-badge");
+  var toastBar = document.getElementById("toast-bar");
+
+  var uploadDialog = document.getElementById("upload-dialog");
+  var uploadClose = document.getElementById("upload-close");
+  var controlsDialog = document.getElementById("controls-dialog");
+  var drawerScroller = document.getElementById("drawer-scroller");
+  var drawerScrim = document.getElementById("drawer-scrim");
+  var drawerDismissZone = document.getElementById("drawer-dismiss-zone");
+  var drawerSheet = document.getElementById("drawer-sheet");
+  var drawerClose = document.getElementById("drawer-close");
+
+  var simStatePill = document.getElementById("sim-state-pill");
+  var btnReboot = document.getElementById("btn-reboot");
+  var btnPauseToggle = document.getElementById("btn-pause-toggle");
+  var slotCpu0Info = document.getElementById("slot-cpu0-info");
+  var slotCpu1Info = document.getElementById("slot-cpu1-info");
+
+  var elfSlotGroup = document.getElementById("elf-slot-group");
+  var elfFileInput = document.getElementById("elf-file");
+  var elfRebootChk = document.getElementById("elf-reboot");
+  var btnUploadElf = document.getElementById("btn-upload-elf");
+  var elfProgress = document.getElementById("elf-progress");
+  var elfStatus = document.getElementById("elf-status");
+
+  var sdFolderSelect = document.getElementById("sd-folder");
+  var sdCustomWrap = document.getElementById("sd-custom-wrap");
+  var sdCustomFolder = document.getElementById("sd-custom-folder");
+  var sdFileInput = document.getElementById("sd-file");
+  var btnUploadSd = document.getElementById("btn-upload-sd");
+  var sdProgress = document.getElementById("sd-progress");
+  var sdStatus = document.getElementById("sd-status");
+  var sdFileList = document.getElementById("sd-file-list");
+  var sdListHeading = document.getElementById("sd-list-heading");
+  var btnSdRefresh = document.getElementById("btn-sd-refresh");
+
+  var tbAudio = document.getElementById("tb-audio");
+  var tbAudioLabel = document.getElementById("tb-audio-label");
+
+  var tglCover = document.getElementById("tgl-cover");
+  var tglSd = document.getElementById("tgl-sd");
+  var tglJack35 = document.getElementById("tgl-jack-35");
+  var tglJack44 = document.getElementById("tgl-jack-44");
+
+  var rngLux = document.getElementById("rng-lux");
+  var valLux = document.getElementById("val-lux");
+  var orientGroup = document.getElementById("orient-group");
+  var valOrient = document.getElementById("val-orient");
+  var rngBatt = document.getElementById("rng-batt");
+  var valBatt = document.getElementById("val-batt");
+  var pdGroup = document.getElementById("pd-group");
+  var valPd = document.getElementById("val-pd");
+  var rngTemp = document.getElementById("rng-temp");
+  var valTemp = document.getElementById("val-temp");
+
+  var faultList = document.getElementById("fault-list");
+  var telemetryGrid = document.getElementById("telemetry-grid");
+  var telemCount = document.getElementById("telem-count");
+
+  var state = {
+    connected: false,
+    paused: false,
+    authFailed: false,
+    refreshGen: -1,
+    latestServerGen: -1,
+    audioSeq: 0,
+    elfSlot: "cpu0",
+    pdConnected: false,
+    coolPermille: 0,
+    warmPermille: 0,
+    frameFetching: false,
+    frameQueued: false,
+    sse: null,
+    sseRetryTimer: null,
+    sseBackoffMs: 1000,
+    pollFrameTimer: null,
+    statusPollTimer: null,
+    toastTimer: null
+  };
+
+  var audioState = {
+    enabled: false,
+    ctx: null,
+    gain: null,
+    activeSources: [],
+    nextTime: 0,
+    polling: false,
+    pollTimer: null,
+    abortCtrl: null
+  };
+
+  var touchState = {
+    pointerId: null,
+    lastMoveAt: 0,
+    pendingMove: null,
+    moveTimer: null
+  };
+
+  var drawerState = {
+    hasOpened: false,
+    closing: false,
+    closeFallbackTimer: null,
+    usesNativeTimeline: false
+  };
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function formatBytes(n) {
+    if (typeof n !== "number" || !isFinite(n) || n < 0) return "0 B";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KiB";
+    return (n / (1024 * 1024)).toFixed(2) + " MiB";
+  }
+
+  function showToast(msg) {
+    toastBar.textContent = String(msg);
+    toastBar.classList.add("visible");
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(function () {
+      toastBar.classList.remove("visible");
+    }, 2400);
+  }
+
+  function setConnectionUI() {
+    if (state.authFailed) {
+      connPill.setAttribute("data-state", "error");
+      connLabel.textContent = "Auth required";
+      return;
+    }
+    if (!state.connected) {
+      connPill.setAttribute("data-state", "reconnecting");
+      connLabel.textContent = "Reconnecting";
+      return;
+    }
+    if (state.paused) {
+      connPill.setAttribute("data-state", "paused");
+      connLabel.textContent = "Paused";
+    } else {
+      connPill.setAttribute("data-state", "live");
+      connLabel.textContent = "Live";
+    }
+  }
+
+  function setPausedUI(paused) {
+    state.paused = Boolean(paused);
+    simStatePill.textContent = state.paused ? "Paused" : "Running";
+    btnPauseToggle.textContent = state.paused ? "Resume" : "Pause";
+    btnPauseToggle.setAttribute("aria-pressed", state.paused ? "true" : "false");
+    setConnectionUI();
+  }
+
+  function setRefreshCount(gen) {
+    if (typeof gen !== "number" || !isFinite(gen) || gen < 0) return;
+    refreshBadge.textContent = "Refreshes " + Math.floor(gen);
+  }
+
+  function applyFrontlight(coolRaw, warmRaw) {
+    var cool = Number(coolRaw);
+    var warm = Number(warmRaw);
+    if (isFinite(cool)) state.coolPermille = clamp(cool, 0, 1000);
+    if (isFinite(warm)) state.warmPermille = clamp(warm, 0, 1000);
+    var cNorm = state.coolPermille / 1000;
+    var wNorm = state.warmPermille / 1000;
+    flWarm.style.opacity = wNorm > 0.005 ? (wNorm * 0.92).toFixed(3) : "0";
+    flCool.style.opacity = cNorm > 0.005 ? (cNorm * 0.85).toFixed(3) : "0";
+  }
+
+  function drawPlaceholder(line1, line2) {
+    ctx.fillStyle = "#f4f2ec";
+    ctx.fillRect(0, 0, EPD_W, EPD_H);
+    ctx.strokeStyle = "#d4cfc4";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(48, 48, EPD_W - 96, EPD_H - 96);
+    ctx.fillStyle = "#2b2926";
+    ctx.font = "600 38px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(line1, EPD_W / 2, EPD_H / 2 - 24);
+    if (line2) {
+      ctx.fillStyle = "#6d685f";
+      ctx.font = "400 24px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillText(line2, EPD_W / 2, EPD_H / 2 + 28);
+    }
+  }
+
+  function handleAuthStatus(resp) {
+    if (resp && resp.status === 401) {
+      state.authFailed = true;
+      state.connected = false;
+      setConnectionUI();
+      showToast("Unauthorized: open with ?token=<secret>");
+      return true;
+    }
+    return false;
+  }
+
+  /* ---- Frame Fetch & Decode ---- */
+  function fetchFrame(force) {
+    if (state.frameFetching) {
+      state.frameQueued = true;
+      return;
+    }
+    state.frameFetching = true;
+    state.frameQueued = false;
+    var afterParam = (!force && state.refreshGen >= 0) ? ("?after=" + encodeURIComponent(String(state.refreshGen))) : "";
+    fetch("/api/frame" + afterParam, { cache: "no-store" })
+      .then(function (resp) {
+        if (handleAuthStatus(resp)) return null;
+        var flC = resp.headers.get("X-Frontlight-Cool");
+        var flW = resp.headers.get("X-Frontlight-Warm");
+        if (flC !== null || flW !== null) {
+          applyFrontlight(flC !== null ? flC : state.coolPermille, flW !== null ? flW : state.warmPermille);
+        }
+        var genHdr = resp.headers.get("X-Epd-Refresh");
+        if (genHdr !== null) {
+          var parsedGen = parseInt(genHdr, 10);
+          if (isFinite(parsedGen) && parsedGen >= 0) {
+            state.refreshGen = parsedGen;
+            setRefreshCount(parsedGen);
+          }
+        } else if (resp.ok && state.latestServerGen >= 0) {
+          state.refreshGen = state.latestServerGen;
+        }
+        if (resp.status === 304 || resp.status === 204) return null;
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        state.authFailed = false;
+        return resp.blob();
+      })
+      .then(function (blob) {
+        if (!blob || blob.size === 0) return;
+        return decodeAndDrawBlob(blob);
+      })
+      .catch(function () {
+        /* Frame retry handled by SSE / fallback poll */
+      })
+      .finally(function () {
+        state.frameFetching = false;
+        if (state.frameQueued) {
+          state.frameQueued = false;
+          fetchFrame(false);
+        }
+      });
+  }
+
+  function decodeAndDrawBlob(blob) {
+    if (typeof createImageBitmap === "function") {
+      return createImageBitmap(blob).then(function (bmp) {
+        try {
+          ctx.drawImage(bmp, 0, 0, EPD_W, EPD_H);
+        } finally {
+          if (typeof bmp.close === "function") bmp.close();
+        }
+      }).catch(function () {
+        return drawBlobViaImage(blob);
+      });
+    }
+    return drawBlobViaImage(blob);
+  }
+
+  function drawBlobViaImage(blob) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(blob);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          ctx.drawImage(img, 0, 0, EPD_W, EPD_H);
+          resolve();
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      };
+      img.onerror = function (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      };
+      img.src = url;
+    });
+  }
+
+  /* ---- Touch Pointer Events (Canvas Only) ---- */
+  function mapPointerToPanel(ev) {
+    var rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0, px: 0, py: 0 };
+    var nx = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
+    var ny = clamp((ev.clientY - rect.top) / rect.height, 0, 1);
+    return {
+      x: clamp(Math.round(nx * (EPD_W - 1)), 0, EPD_W - 1),
+      y: clamp(Math.round(ny * (EPD_H - 1)), 0, EPD_H - 1),
+      px: nx * 100,
+      py: ny * 100
+    };
+  }
+
+  function postTouch(action, x, y) {
+    fetch("/api/touch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: action, x: x, y: y })
+    }).then(function (resp) {
+      handleAuthStatus(resp);
+    }).catch(function () {
+      /* Ignore transient network drops during drag */
+    });
+  }
+
+  function clearPendingMove() {
+    if (touchState.moveTimer) {
+      clearTimeout(touchState.moveTimer);
+      touchState.moveTimer = null;
+    }
+    touchState.pendingMove = null;
+  }
+
+  function positionTouchDot(pt, active) {
+    touchDot.style.left = pt.px.toFixed(2) + "%";
+    touchDot.style.top = pt.py.toFixed(2) + "%";
+    if (active) {
+      touchDot.classList.add("active");
+    } else {
+      touchDot.classList.remove("active");
+    }
+  }
+
+  canvas.addEventListener("pointerdown", function (ev) {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    ev.preventDefault();
+    touchState.pointerId = ev.pointerId;
+    try {
+      canvas.setPointerCapture(ev.pointerId);
+    } catch (_) {
+      /* Some synthetic events cannot capture */
+    }
+    clearPendingMove();
+    var pt = mapPointerToPanel(ev);
+    touchState.lastMoveAt = performance.now();
+    positionTouchDot(pt, true);
+    postTouch("down", pt.x, pt.y);
+  });
+
+  canvas.addEventListener("pointermove", function (ev) {
+    if (touchState.pointerId === null || ev.pointerId !== touchState.pointerId) return;
+    ev.preventDefault();
+    var pt = mapPointerToPanel(ev);
+    positionTouchDot(pt, true);
+    var now = performance.now();
+    var elapsed = now - touchState.lastMoveAt;
+    if (elapsed >= MOVE_INTERVAL_MS) {
+      touchState.lastMoveAt = now;
+      touchState.pendingMove = null;
+      postTouch("move", pt.x, pt.y);
+    } else {
+      touchState.pendingMove = pt;
+      if (!touchState.moveTimer) {
+        touchState.moveTimer = setTimeout(function () {
+          touchState.moveTimer = null;
+          if (touchState.pointerId !== null && touchState.pendingMove) {
+            var nextPt = touchState.pendingMove;
+            touchState.pendingMove = null;
+            touchState.lastMoveAt = performance.now();
+            postTouch("move", nextPt.x, nextPt.y);
+          }
+        }, Math.max(1, MOVE_INTERVAL_MS - elapsed));
+      }
+    }
+  });
+
+  function finishTouch(ev) {
+    if (touchState.pointerId === null || ev.pointerId !== touchState.pointerId) return;
+    ev.preventDefault();
+    touchState.pointerId = null;
+    clearPendingMove();
+    var pt = mapPointerToPanel(ev);
+    positionTouchDot(pt, false);
+    try {
+      if (canvas.hasPointerCapture(ev.pointerId)) {
+        canvas.releasePointerCapture(ev.pointerId);
+      }
+    } catch (_) {
+      /* Ignore */
+    }
+    postTouch("up", pt.x, pt.y);
+  }
+
+  canvas.addEventListener("pointerup", finishTouch);
+  canvas.addEventListener("pointercancel", finishTouch);
+
+  /* ---- Hardware Control Commands ---- */
+  function sendControl(cmd, arg, silent) {
+    return fetch("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: String(cmd), arg: String(arg) })
+    }).then(function (resp) {
+      if (handleAuthStatus(resp)) throw new Error("Unauthorized");
+      return resp.text().then(function (txt) {
+        if (!resp.ok) throw new Error(txt || ("HTTP " + resp.status));
+        if (!silent) showToast(cmd + (arg ? ": " + arg : ""));
+        scheduleStatusSync();
+        return txt;
+      });
+    }).catch(function (err) {
+      if (!silent) showToast("Control failed: " + err.message);
+    });
+  }
+
+  var statusSyncDebounce = null;
+  function scheduleStatusSync() {
+    if (statusSyncDebounce) clearTimeout(statusSyncDebounce);
+    statusSyncDebounce = setTimeout(function () {
+      statusSyncDebounce = null;
+      fetchStatus();
+    }, 180);
+  }
+
+  /* ---- Status, Telemetry & Faults ---- */
+  function normalizeTelemetry(raw) {
+    var items = [];
+    if (Array.isArray(raw)) {
+      for (var i = 0; i < raw.length; i++) {
+        var it = raw[i];
+        if (!it || typeof it !== "object") continue;
+        items.push({
+          subsystem: it.subsystem ? String(it.subsystem) : "",
+          key: it.key ? String(it.key) : String(i),
+          value: it.value !== undefined ? it.value : "",
+          unit: it.unit ? String(it.unit) : ""
+        });
+      }
+    } else if (raw && typeof raw === "object") {
+      var keys = Object.keys(raw);
+      for (var k = 0; k < keys.length; k++) {
+        var topKey = keys[k];
+        var val = raw[topKey];
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          var subKeys = Object.keys(val);
+          for (var s = 0; s < subKeys.length; s++) {
+            items.push({
+              subsystem: topKey,
+              key: subKeys[s],
+              value: val[subKeys[s]],
+              unit: ""
+            });
+          }
+        } else {
+          var dot = topKey.indexOf(".");
+          items.push({
+            subsystem: dot > 0 ? topKey.slice(0, dot) : "",
+            key: dot > 0 ? topKey.slice(dot + 1) : topKey,
+            value: val,
+            unit: ""
+          });
+        }
+      }
+    }
+    return items;
+  }
+
+  function formatSlotInfo(slotObj) {
+    if (!slotObj) return "None";
+    if (typeof slotObj === "string") return slotObj || "None";
+    if (slotObj.loaded === false && !slotObj.name) return "None";
+    var name = slotObj.name || slotObj.filename || (slotObj.loaded ? "loaded" : "");
+    var sz = slotObj.size !== undefined ? slotObj.size : slotObj.bytes;
+    if (!name && !sz) return "None";
+    return (name || "ELF") + (typeof sz === "number" && sz > 0 ? " (" + formatBytes(sz) + ")" : "");
+  }
+
+  function renderFaults(faults) {
+    var arr = Array.isArray(faults) ? faults : [];
+    var count = arr.length;
+    if (count > 0) {
+      hdrFaultPill.textContent = count + (count === 1 ? " Fault" : " Faults");
+      hdrFaultPill.hidden = false;
+      tbFaultBadge.textContent = String(count);
+      tbFaultBadge.hidden = false;
+    } else {
+      hdrFaultPill.hidden = true;
+      tbFaultBadge.hidden = true;
+    }
+
+    faultList.textContent = "";
+    if (count === 0) {
+      var okDiv = document.createElement("div");
+      okDiv.className = "fault-empty";
+      okDiv.textContent = "No active hardware faults";
+      faultList.appendChild(okDiv);
+      return;
+    }
+
+    for (var i = 0; i < arr.length; i++) {
+      var f = arr[i];
+      var card = document.createElement("div");
+      card.className = "fault-item";
+
+      var head = document.createElement("div");
+      head.className = "fault-item-head";
+
+      var codeSpan = document.createElement("span");
+      codeSpan.textContent = (typeof f === "string") ? f : (f.code || "FAULT");
+
+      var subSpan = document.createElement("span");
+      if (f && typeof f === "object") {
+        var meta = [];
+        if (f.subsystem) meta.push(String(f.subsystem));
+        if (f.severity) meta.push(String(f.severity));
+        subSpan.textContent = meta.join(" / ");
+      }
+      head.appendChild(codeSpan);
+      head.appendChild(subSpan);
+      card.appendChild(head);
+
+      if (f && typeof f === "object" && f.message) {
+        var msg = document.createElement("p");
+        msg.className = "fault-msg";
+        msg.textContent = String(f.message);
+        card.appendChild(msg);
+      }
+      faultList.appendChild(card);
+    }
+  }
+
+  function renderTelemetry(items) {
+    telemCount.textContent = items.length + (items.length === 1 ? " item" : " items");
+    telemetryGrid.textContent = "";
+    if (items.length === 0) {
+      var emptyCell = document.createElement("div");
+      emptyCell.className = "telem-cell";
+      var ek = document.createElement("span");
+      ek.className = "telem-k";
+      ek.textContent = "telemetry";
+      var ev = document.createElement("span");
+      ev.className = "telem-v";
+      ev.textContent = "none";
+      emptyCell.appendChild(ek);
+      emptyCell.appendChild(ev);
+      telemetryGrid.appendChild(emptyCell);
+      return;
+    }
+
+    var map = {};
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var fullKey = it.subsystem ? (it.subsystem + "." + it.key) : it.key;
+      map[fullKey] = it.value;
+
+      var cell = document.createElement("div");
+      cell.className = "telem-cell";
+      var kEl = document.createElement("span");
+      kEl.className = "telem-k";
+      kEl.textContent = fullKey;
+      kEl.title = fullKey;
+      var vEl = document.createElement("span");
+      vEl.className = "telem-v";
+      var formattedVal = String(it.value) + (it.unit ? (" " + it.unit) : "");
+      vEl.textContent = formattedVal;
+      vEl.title = formattedVal;
+      cell.appendChild(kEl);
+      cell.appendChild(vEl);
+      telemetryGrid.appendChild(cell);
+    }
+
+    syncControlsFromTelemetry(map);
+  }
+
+  function syncControlsFromTelemetry(map) {
+    if (map["frontlight.cool_permille"] !== undefined || map["frontlight.warm_permille"] !== undefined) {
+      applyFrontlight(
+        map["frontlight.cool_permille"] !== undefined ? map["frontlight.cool_permille"] : state.coolPermille,
+        map["frontlight.warm_permille"] !== undefined ? map["frontlight.warm_permille"] : state.warmPermille
+      );
+    }
+    if (typeof map["cover.closed"] === "boolean") {
+      tglCover.checked = map["cover.closed"];
+    }
+    if (typeof map["sdcard.present"] === "boolean") {
+      tglSd.checked = map["sdcard.present"];
+    }
+    if (typeof map["als.lux"] === "number" && document.activeElement !== rngLux) {
+      setLuxDisplay(map["als.lux"], true);
+    }
+    if (typeof map["battery.soc_pct"] === "number" && document.activeElement !== rngBatt) {
+      var soc = clamp(Math.round(map["battery.soc_pct"]), 0, 100);
+      rngBatt.value = String(soc);
+      var pmv = typeof map["battery.pack_mv"] === "number" ? map["battery.pack_mv"] : Math.round(6400 + soc * 20);
+      valBatt.textContent = soc + "% (" + pmv + " mV)";
+    }
+    if (typeof map["thermal.audio_temp_mc"] === "number" && document.activeElement !== rngTemp) {
+      var c = clamp(Math.round(map["thermal.audio_temp_mc"] / 1000), 15, 95);
+      rngTemp.value = String(c);
+      valTemp.textContent = c + " C";
+    }
+    if (typeof map["accel.orientation"] === "string") {
+      var orientVal = map["accel.orientation"];
+      valOrient.textContent = orientVal;
+      var oBtns = orientGroup.querySelectorAll("button[data-orient]");
+      for (var oi = 0; oi < oBtns.length; oi++) {
+        var oAttr = oBtns[oi].getAttribute("data-orient");
+        var oFace = oBtns[oi].getAttribute("data-face");
+        var isMatch = (oAttr === orientVal) && (!oFace || (oFace === "down" ? tglCover.checked : !tglCover.checked));
+        oBtns[oi].setAttribute("aria-pressed", isMatch ? "true" : "false");
+      }
+    }
+    if (typeof map["pd.contract_mv"] === "number") {
+      var mv = map["pd.contract_mv"];
+      var ma = typeof map["pd.contract_ma"] === "number" ? map["pd.contract_ma"] : 0;
+      state.pdConnected = mv > 0 && ma > 0;
+      valPd.textContent = state.pdConnected ? (Math.round(mv / 1000) + "V " + (ma / 1000).toFixed(1).replace(/\.0$/, "") + "A") : "0V";
+      var pdKey = state.pdConnected ? (mv + "," + ma) : "0,0";
+      var pBtns = pdGroup.querySelectorAll("button[data-pd]");
+      for (var pi = 0; pi < pBtns.length; pi++) {
+        pBtns[pi].setAttribute("aria-pressed", pBtns[pi].getAttribute("data-pd") === pdKey ? "true" : "false");
+      }
+    }
+  }
+
+  function applyStatusPayload(data) {
+    if (!data || typeof data !== "object") return;
+    state.authFailed = false;
+    if (data.paused !== undefined) setPausedUI(data.paused);
+
+    var rCount = data.refresh_count;
+    if (rCount === undefined) rCount = data.refreshes;
+    if (rCount === undefined) rCount = data.epd_refresh;
+    if (typeof rCount === "number" && isFinite(rCount)) {
+      state.latestServerGen = rCount;
+      setRefreshCount(rCount);
+      if (rCount !== state.refreshGen) {
+        fetchFrame(false);
+      }
+    }
+
+    if (typeof data.audio_seq === "number" && isFinite(data.audio_seq)) {
+      if (audioState.enabled && data.audio_seq > state.audioSeq && !audioState.polling) {
+        pollAudioOnce();
+      }
+    }
+
+    if (data.frontlight && typeof data.frontlight === "object") {
+      var fc = data.frontlight.cool_permille !== undefined ? data.frontlight.cool_permille : data.frontlight.cool;
+      var fw = data.frontlight.warm_permille !== undefined ? data.frontlight.warm_permille : data.frontlight.warm;
+      if (fc !== undefined || fw !== undefined) applyFrontlight(fc, fw);
+    } else if (data.frontlight_cool !== undefined || data.frontlight_warm !== undefined) {
+      applyFrontlight(data.frontlight_cool, data.frontlight_warm);
+    }
+
+    var elfRoot = data.elfs || data.elf || data.slots || data;
+    if (elfRoot && (elfRoot.cpu0 !== undefined || elfRoot.cpu1 !== undefined)) {
+      slotCpu0Info.textContent = formatSlotInfo(elfRoot.cpu0);
+      slotCpu1Info.textContent = formatSlotInfo(elfRoot.cpu1);
+    }
+
+    if (data.faults !== undefined) {
+      renderFaults(data.faults);
+    } else if (typeof data.fault_count === "number") {
+      if (data.fault_count > 0) {
+        hdrFaultPill.textContent = data.fault_count + (data.fault_count === 1 ? " Fault" : " Faults");
+        hdrFaultPill.hidden = false;
+        tbFaultBadge.textContent = String(data.fault_count);
+        tbFaultBadge.hidden = false;
+      } else {
+        hdrFaultPill.hidden = true;
+        tbFaultBadge.hidden = true;
+      }
+    }
+
+    if (data.telemetry !== undefined) {
+      renderTelemetry(normalizeTelemetry(data.telemetry));
+    }
+  }
+
+  function fetchStatus() {
+    return fetch("/api/status", { cache: "no-store" })
+      .then(function (resp) {
+        if (handleAuthStatus(resp)) return null;
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        if (data) applyStatusPayload(data);
+      })
+      .catch(function () {
+        /* Handled by reconnect state */
+      });
+  }
+
+  /* ---- SSE Live Stream + Clean Polling Fallback ---- */
+  function startFallbackPolling() {
+    if (!state.pollFrameTimer) {
+      state.pollFrameTimer = setInterval(function () {
+        if (!document.hidden) fetchFrame(false);
+      }, 750);
+    }
+    if (!state.statusPollTimer) {
+      state.statusPollTimer = setInterval(function () {
+        if (!document.hidden) fetchStatus();
+      }, 2500);
+    }
+  }
+
+  function stopFallbackPolling() {
+    if (state.pollFrameTimer) {
+      clearInterval(state.pollFrameTimer);
+      state.pollFrameTimer = null;
+    }
+    if (state.statusPollTimer) {
+      clearInterval(state.statusPollTimer);
+      state.statusPollTimer = null;
+    }
+  }
+
+  function handleSseData(ev) {
+    if (!ev || !ev.data) return;
+    try {
+      var payload = JSON.parse(ev.data);
+      applyStatusPayload(payload);
+    } catch (_) {
+      /* Ignore non-JSON keepalive payloads */
+    }
+  }
+
+  function connectSse() {
+    if (state.sse) {
+      try { state.sse.close(); } catch (_) {}
+      state.sse = null;
+    }
+    if (typeof EventSource !== "function") {
+      startFallbackPolling();
+      return;
+    }
+
+    var es = new EventSource("/api/events");
+    state.sse = es;
+
+    es.onopen = function () {
+      state.connected = true;
+      state.authFailed = false;
+      state.sseBackoffMs = 1000;
+      stopFallbackPolling();
+      setConnectionUI();
+      fetchStatus();
+      fetchFrame(false);
+    };
+
+    es.onmessage = handleSseData;
+    es.addEventListener("status", handleSseData);
+    es.addEventListener("state", handleSseData);
+    es.addEventListener("refresh", handleSseData);
+    es.addEventListener("frame", handleSseData);
+    es.addEventListener("update", handleSseData);
+
+    es.onerror = function () {
+      state.connected = false;
+      setConnectionUI();
+      startFallbackPolling();
+      if (es.readyState === EventSource.CLOSED) {
+        try { es.close(); } catch (_) {}
+        state.sse = null;
+        if (!state.sseRetryTimer) {
+          var delay = state.sseBackoffMs;
+          state.sseBackoffMs = Math.min(10000, Math.round(state.sseBackoffMs * 1.6));
+          state.sseRetryTimer = setTimeout(function () {
+            state.sseRetryTimer = null;
+            connectSse();
+          }, delay);
+        }
+      }
+    };
+  }
+
+  /* ---- Live WebAudio Stereo i16 PCM Player ---- */
+  function setAudioButtonUI(on) {
+    tbAudio.setAttribute("aria-pressed", on ? "true" : "false");
+    tbAudioLabel.textContent = on ? "Audio On" : "Audio";
+  }
+
+  function stopAudio() {
+    audioState.enabled = false;
+    setAudioButtonUI(false);
+    if (audioState.pollTimer) {
+      clearTimeout(audioState.pollTimer);
+      audioState.pollTimer = null;
+    }
+    if (audioState.abortCtrl) {
+      try { audioState.abortCtrl.abort(); } catch (_) {}
+      audioState.abortCtrl = null;
+    }
+    audioState.polling = false;
+    audioState.nextTime = 0;
+    for (var i = 0; i < audioState.activeSources.length; i++) {
+      try { audioState.activeSources[i].stop(); } catch (_) {}
+      try { audioState.activeSources[i].disconnect(); } catch (_) {}
+    }
+    audioState.activeSources = [];
+    if (audioState.ctx && audioState.ctx.state === "running") {
+      audioState.ctx.suspend().catch(function () {});
+    }
+    showToast("Audio muted");
+  }
+
+  function startAudio() {
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      showToast("WebAudio unavailable in this browser");
+      return;
+    }
+    if (!audioState.ctx) {
+      audioState.ctx = new AudioCtx();
+      audioState.gain = audioState.ctx.createGain();
+      audioState.gain.gain.value = 0.9;
+      audioState.gain.connect(audioState.ctx.destination);
+    }
+    audioState.ctx.resume().then(function () {
+      audioState.enabled = true;
+      audioState.nextTime = audioState.ctx.currentTime + 0.06;
+      setAudioButtonUI(true);
+      showToast("Live audio active");
+      pollAudioOnce();
+    }).catch(function (err) {
+      showToast("Audio unlock failed: " + err.message);
+    });
+  }
+
+  function schedulePcmBuffer(arrayBuf, sampleRate) {
+    if (!audioState.enabled || !audioState.ctx) return;
+    var frames = Math.floor(arrayBuf.byteLength / 4);
+    if (frames <= 0) return;
+    var rate = clamp(sampleRate || 48000, 8000, 192000);
+    var audioBuf = audioState.ctx.createBuffer(2, frames, rate);
+    var chL = audioBuf.getChannelData(0);
+    var chR = audioBuf.getChannelData(1);
+    var view = new DataView(arrayBuf);
+    for (var i = 0; i < frames; i++) {
+      var off = i * 4;
+      chL[i] = view.getInt16(off, true) / 32768.0;
+      chR[i] = view.getInt16(off + 2, true) / 32768.0;
+    }
+
+    var now = audioState.ctx.currentTime;
+    if (audioState.nextTime < now + 0.015 || audioState.nextTime > now + 0.65) {
+      audioState.nextTime = now + 0.06;
+    }
+
+    var src = audioState.ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(audioState.gain);
+    audioState.activeSources.push(src);
+    src.onended = function () {
+      var idx = audioState.activeSources.indexOf(src);
+      if (idx !== -1) audioState.activeSources.splice(idx, 1);
+      try { src.disconnect(); } catch (_) {}
+    };
+    src.start(audioState.nextTime);
+    audioState.nextTime += audioBuf.duration;
+  }
+
+  function scheduleNextAudioPoll(delayMs) {
+    if (!audioState.enabled) return;
+    if (audioState.pollTimer) clearTimeout(audioState.pollTimer);
+    audioState.pollTimer = setTimeout(function () {
+      audioState.pollTimer = null;
+      pollAudioOnce();
+    }, delayMs);
+  }
+
+  function pollAudioOnce() {
+    if (!audioState.enabled || audioState.polling) return;
+    audioState.polling = true;
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    audioState.abortCtrl = ctrl;
+
+    fetch("/api/audio?since=" + encodeURIComponent(String(state.audioSeq)), {
+      cache: "no-store",
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (resp) {
+      if (handleAuthStatus(resp)) {
+        stopAudio();
+        return null;
+      }
+      var seqHdr = resp.headers.get("X-Audio-Seq");
+      if (seqHdr !== null) {
+        var nextSeq = parseInt(seqHdr, 10);
+        if (isFinite(nextSeq) && nextSeq >= 0) state.audioSeq = nextSeq;
+      }
+      var rateHdr = resp.headers.get("X-Audio-Rate");
+      var rate = rateHdr ? parseInt(rateHdr, 10) : 48000;
+      if (resp.status === 204 || !resp.ok) return { buf: null, rate: rate };
+      return resp.arrayBuffer().then(function (buf) {
+        return { buf: buf, rate: rate };
+      });
+    }).then(function (res) {
+      audioState.polling = false;
+      audioState.abortCtrl = null;
+      if (!audioState.enabled) return;
+      if (res && res.buf && res.buf.byteLength >= 4) {
+        schedulePcmBuffer(res.buf, res.rate);
+        scheduleNextAudioPoll(20);
+      } else {
+        scheduleNextAudioPoll(60);
+      }
+    }).catch(function () {
+      audioState.polling = false;
+      audioState.abortCtrl = null;
+      if (audioState.enabled) scheduleNextAudioPoll(250);
+    });
+  }
+
+  tbAudio.addEventListener("click", function () {
+    if (audioState.enabled) {
+      stopAudio();
+    } else {
+      startAudio();
+    }
+  });
+
+  /* ---- Native Dialog Backdrop-Click Fallback (Safari) ---- */
+  function attachOutsideDismiss(dialogEl, surfaceEl, onDismiss) {
+    var downOutside = false;
+
+    function isOutside(ev) {
+      var r = surfaceEl.getBoundingClientRect();
+      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+    }
+
+    dialogEl.addEventListener("pointerdown", function (ev) {
+      if (!dialogEl.open) return;
+      downOutside = isOutside(ev);
+    });
+
+    dialogEl.addEventListener("pointerup", function (ev) {
+      if (!dialogEl.open) return;
+      if (downOutside && isOutside(ev)) {
+        downOutside = false;
+        onDismiss();
+      } else {
+        downOutside = false;
+      }
+    });
+
+    dialogEl.addEventListener("close", function () {
+      var rv = dialogEl.returnValue;
+      void rv;
+      dialogEl.returnValue = "";
+    });
+  }
+
+  /* ---- Upload Modal ---- */
+  attachOutsideDismiss(uploadDialog, uploadDialog, function () {
+    uploadDialog.close("backdrop");
+  });
+
+  function openUploadModal() {
+    if (!uploadDialog.open) {
+      uploadDialog.showModal();
+    }
+    fetchStatus();
+    fetchSdList();
+  }
+
+  document.getElementById("tb-upload").addEventListener("click", openUploadModal);
+  uploadClose.addEventListener("click", function () {
+    uploadDialog.close("close");
+  });
+
+  btnReboot.addEventListener("click", function () {
+    btnReboot.disabled = true;
+    fetch("/api/reboot", { method: "POST" })
+      .then(function (resp) {
+        if (handleAuthStatus(resp)) return;
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        showToast("Device rebooted");
+        fetchStatus();
+        fetchFrame(true);
+      })
+      .catch(function (err) {
+        showToast("Reboot failed: " + err.message);
+      })
+      .finally(function () {
+        btnReboot.disabled = false;
+      });
+  });
+
+  btnPauseToggle.addEventListener("click", function () {
+    var ep = state.paused ? "/api/resume" : "/api/pause";
+    btnPauseToggle.disabled = true;
+    fetch(ep, { method: "POST" })
+      .then(function (resp) {
+        if (handleAuthStatus(resp)) return;
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        setPausedUI(!state.paused);
+        showToast(state.paused ? "Simulation paused" : "Simulation resumed");
+        fetchStatus();
+      })
+      .catch(function (err) {
+        showToast("Failed: " + err.message);
+      })
+      .finally(function () {
+        btnPauseToggle.disabled = false;
+      });
+  });
+
+  elfSlotGroup.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-slot]");
+    if (!btn) return;
+    state.elfSlot = btn.getAttribute("data-slot") || "cpu0";
+    var btns = elfSlotGroup.querySelectorAll("button[data-slot]");
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].setAttribute("aria-pressed", btns[i] === btn ? "true" : "false");
+    }
+  });
+
+  function xhrUploadBinary(url, file, progressEl, onDone, onFail) {
+    var xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    progressEl.hidden = false;
+    progressEl.value = 0;
+    xhr.upload.onprogress = function (ev) {
+      if (ev.lengthComputable && ev.total > 0) {
+        progressEl.value = Math.round((ev.loaded / ev.total) * 100);
+      }
+    };
+    xhr.onload = function () {
+      progressEl.value = 100;
+      if (xhr.status === 401) {
+        state.authFailed = true;
+        setConnectionUI();
+        onFail("Unauthorized (401)");
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onDone(xhr.responseText || "OK");
+      } else {
+        onFail(xhr.responseText || ("HTTP " + xhr.status));
+      }
+    };
+    xhr.onerror = function () {
+      onFail("Network error");
+    };
+    xhr.send(file);
+  }
+
+  btnUploadElf.addEventListener("click", function () {
+    var file = elfFileInput.files && elfFileInput.files[0];
+    if (!file) {
+      elfStatus.setAttribute("data-tone", "err");
+      elfStatus.textContent = "Choose a .elf file first.";
+      return;
+    }
+    if (file.size > MAX_ELF_BYTES) {
+      elfStatus.setAttribute("data-tone", "err");
+      elfStatus.textContent = "ELF exceeds 16 MiB limit (" + formatBytes(file.size) + ").";
+      return;
+    }
+    file.slice(0, 4).arrayBuffer().then(function (hdrBuf) {
+      var b = new Uint8Array(hdrBuf);
+      if (b.length < 4 || b[0] !== 0x7f || b[1] !== 0x45 || b[2] !== 0x4c || b[3] !== 0x46) {
+        elfStatus.setAttribute("data-tone", "err");
+        elfStatus.textContent = "Invalid ELF magic: expected 7F 45 4C 46 (\\x7fELF).";
+        return;
+      }
+      var rebootFlag = elfRebootChk.checked ? "1" : "0";
+      var url = "/api/elf?slot=" + encodeURIComponent(state.elfSlot) +
+        "&name=" + encodeURIComponent(file.name) +
+        "&reboot=" + rebootFlag;
+      btnUploadElf.disabled = true;
+      elfStatus.removeAttribute("data-tone");
+      elfStatus.textContent = "Uploading " + file.name + " (" + formatBytes(file.size) + ")...";
+      xhrUploadBinary(url, file, elfProgress, function () {
+        btnUploadElf.disabled = false;
+        elfStatus.setAttribute("data-tone", "ok");
+        elfStatus.textContent = "Uploaded " + file.name + " to " + state.elfSlot + ".";
+        showToast("ELF flashed to " + state.elfSlot);
+        fetchStatus();
+        fetchFrame(true);
+      }, function (errMsg) {
+        btnUploadElf.disabled = false;
+        elfStatus.setAttribute("data-tone", "err");
+        elfStatus.textContent = "ELF upload failed: " + errMsg;
+      });
+    }).catch(function () {
+      elfStatus.setAttribute("data-tone", "err");
+      elfStatus.textContent = "Could not read file header.";
+    });
+  });
+
+  sdFolderSelect.addEventListener("change", function () {
+    sdCustomWrap.hidden = sdFolderSelect.value !== "CUSTOM";
+  });
+
+  function buildSafeSdPath(fileName) {
+    var folder = sdFolderSelect.value === "CUSTOM" ? sdCustomFolder.value.trim() : sdFolderSelect.value;
+    folder = folder.replace(/^\/+/, "").replace(/\\+/g, "/");
+    if (folder && folder.charAt(folder.length - 1) !== "/") folder += "/";
+    var cleanName = String(fileName).replace(/^.*[\\/]/, "");
+    var rel = folder + cleanName;
+    if (!rel || rel.indexOf("..") !== -1 || rel.indexOf("\\") !== -1 || rel.charAt(0) === "/") {
+      return null;
+    }
+    return rel;
+  }
+
+  btnUploadSd.addEventListener("click", function () {
+    var file = sdFileInput.files && sdFileInput.files[0];
+    if (!file) {
+      sdStatus.setAttribute("data-tone", "err");
+      sdStatus.textContent = "Choose a file to upload to SD.";
+      return;
+    }
+    if (file.size > MAX_SD_BYTES) {
+      sdStatus.setAttribute("data-tone", "err");
+      sdStatus.textContent = "File exceeds 32 MiB limit (" + formatBytes(file.size) + ").";
+      return;
+    }
+    var relPath = buildSafeSdPath(file.name);
+    if (!relPath) {
+      sdStatus.setAttribute("data-tone", "err");
+      sdStatus.textContent = "Invalid SD path (no '..' or leading '/').";
+      return;
+    }
+    btnUploadSd.disabled = true;
+    sdStatus.removeAttribute("data-tone");
+    sdStatus.textContent = "Uploading " + relPath + " (" + formatBytes(file.size) + ")...";
+    var url = "/api/sd/upload?path=" + encodeURIComponent(relPath);
+    xhrUploadBinary(url, file, sdProgress, function () {
+      btnUploadSd.disabled = false;
+      sdStatus.setAttribute("data-tone", "ok");
+      sdStatus.textContent = "Saved " + relPath + " to microSD.";
+      showToast("Saved " + relPath);
+      fetchSdList();
+    }, function (errMsg) {
+      btnUploadSd.disabled = false;
+      sdStatus.setAttribute("data-tone", "err");
+      sdStatus.textContent = "SD upload failed: " + errMsg;
+    });
+  });
+
+  function renderSdFiles(data) {
+    var entries = [];
+    if (Array.isArray(data)) {
+      entries = data;
+    } else if (data && Array.isArray(data.files)) {
+      entries = data.files;
+    } else if (data && Array.isArray(data.entries)) {
+      entries = data.entries;
+    }
+
+    sdListHeading.textContent = "SD Card Files (" + entries.length + ")";
+    sdFileList.textContent = "";
+
+    if (entries.length === 0) {
+      var emptyLi = document.createElement("li");
+      emptyLi.className = "file-item";
+      var emptySpan = document.createElement("span");
+      emptySpan.className = "hint";
+      emptySpan.textContent = "No files on virtual SD card.";
+      emptyLi.appendChild(emptySpan);
+      sdFileList.appendChild(emptyLi);
+      return;
+    }
+
+    for (var i = 0; i < entries.length; i++) {
+      var item = entries[i];
+      var li = document.createElement("li");
+      li.className = "file-item";
+      var pathSpan = document.createElement("span");
+      pathSpan.className = "file-path";
+      var sizeSpan = document.createElement("span");
+      sizeSpan.className = "file-size";
+
+      if (typeof item === "string") {
+        pathSpan.textContent = item;
+        sizeSpan.textContent = "";
+      } else if (item && typeof item === "object") {
+        var p = item.path || item.name || "(unnamed)";
+        var sz = item.size !== undefined ? item.size : item.bytes;
+        pathSpan.textContent = String(p);
+        pathSpan.title = String(p);
+        sizeSpan.textContent = typeof sz === "number" ? formatBytes(sz) : "";
+      }
+      li.appendChild(pathSpan);
+      li.appendChild(sizeSpan);
+      sdFileList.appendChild(li);
+    }
+  }
+
+  function fetchSdList() {
+    fetch("/api/sd/list", { cache: "no-store" })
+      .then(function (resp) {
+        if (handleAuthStatus(resp)) return null;
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        if (data !== null) renderSdFiles(data);
+      })
+      .catch(function () {
+        sdFileList.textContent = "";
+        var li = document.createElement("li");
+        li.className = "file-item";
+        var s = document.createElement("span");
+        s.className = "hint";
+        s.textContent = "Could not load SD file list.";
+        li.appendChild(s);
+        sdFileList.appendChild(li);
+      });
+  }
+
+  btnSdRefresh.addEventListener("click", fetchSdList);
+
+  /* ---- Hardware & Sensors Slide-Over Drawer ---- */
+  drawerState.usesNativeTimeline = (
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("animation-timeline: scroll()") &&
+    CSS.supports("timeline-scope: --drawer-x")
+  );
+
+  function updateDrawerScrimFallback() {
+    if (drawerState.usesNativeTimeline) return;
+    var maxScroll = drawerScroller.scrollWidth - drawerScroller.clientWidth;
+    var ratio = maxScroll > 0 ? clamp(drawerScroller.scrollLeft / maxScroll, 0, 1) : 1;
+    drawerScrim.style.opacity = ratio.toFixed(3);
+  }
+
+  drawerScroller.addEventListener("scroll", updateDrawerScrimFallback, { passive: true });
+
+  var prefersReducedMotion = function () {
+    return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  };
+
+  var drawerObserver = new IntersectionObserver(function (entries) {
+    if (!controlsDialog.open) return;
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      if (entry.target !== drawerSheet) continue;
+      if (entry.intersectionRatio >= 0.5) {
+        drawerState.hasOpened = true;
+      } else if (drawerState.hasOpened && entry.intersectionRatio <= 0.02) {
+        if (drawerState.closeFallbackTimer) {
+          clearTimeout(drawerState.closeFallbackTimer);
+          drawerState.closeFallbackTimer = null;
+        }
+        drawerState.hasOpened = false;
+        drawerState.closing = false;
+        if (controlsDialog.open) controlsDialog.close("swipe");
+      }
+    }
+  }, {
+    root: drawerScroller,
+    threshold: [0, 0.02, 0.5, 0.95]
+  });
+
+  drawerObserver.observe(drawerSheet);
+
+  function openControlsDrawer(focusFaults) {
+    if (controlsDialog.open) return;
+    drawerState.hasOpened = false;
+    drawerState.closing = false;
+    controlsDialog.showModal();
+    fetchStatus();
+
+    /* Safari fallback for scroll-initial-target via double-rAF */
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        if (!controlsDialog.open) return;
+        var maxScroll = drawerScroller.scrollWidth - drawerScroller.clientWidth;
+        if (maxScroll > 0 && drawerScroller.scrollLeft < maxScroll * 0.5) {
+          drawerScroller.scrollTo({
+            left: maxScroll,
+            behavior: prefersReducedMotion() ? "auto" : "smooth"
+          });
+        }
+        updateDrawerScrimFallback();
+        if (focusFaults) {
+          var fc = document.getElementById("faults-card");
+          if (fc && typeof fc.scrollIntoView === "function") {
+            fc.scrollIntoView({ behavior: "auto", block: "start" });
+          }
+        }
+      });
+    });
+  }
+
+  function closeControlsDrawer(reason) {
+    if (!controlsDialog.open || drawerState.closing) return;
+    drawerState.closing = true;
+    if (prefersReducedMotion() || drawerScroller.scrollLeft <= 1) {
+      drawerState.hasOpened = false;
+      drawerState.closing = false;
+      controlsDialog.close(reason || "close");
+      return;
+    }
+    drawerScroller.scrollTo({ left: 0, behavior: "smooth" });
+    if (drawerState.closeFallbackTimer) clearTimeout(drawerState.closeFallbackTimer);
+    drawerState.closeFallbackTimer = setTimeout(function () {
+      drawerState.closeFallbackTimer = null;
+      drawerState.hasOpened = false;
+      drawerState.closing = false;
+      if (controlsDialog.open) controlsDialog.close(reason || "close");
+    }, 360);
+  }
+
+  attachOutsideDismiss(controlsDialog, drawerSheet, function () {
+    closeControlsDrawer("backdrop");
+  });
+
+  drawerDismissZone.addEventListener("click", function () {
+    closeControlsDrawer("backdrop");
+  });
+
+  drawerClose.addEventListener("click", function () {
+    closeControlsDrawer("close");
+  });
+
+  controlsDialog.addEventListener("close", function () {
+    drawerState.hasOpened = false;
+    drawerState.closing = false;
+    drawerScroller.scrollLeft = 0;
+    if (!drawerState.usesNativeTimeline) drawerScrim.style.opacity = "0";
+    if (drawerState.closeFallbackTimer) {
+      clearTimeout(drawerState.closeFallbackTimer);
+      drawerState.closeFallbackTimer = null;
+    }
+  });
+
+  document.getElementById("tb-controls").addEventListener("click", function () {
+    openControlsDrawer(false);
+  });
+  hdrFaultPill.addEventListener("click", function () {
+    openControlsDrawer(true);
+  });
+
+  /* Prevent range slider drags from triggering horizontal drawer swipe */
+  var drawerRanges = controlsDialog.querySelectorAll('input[type="range"]');
+  function lockDrawerScrollX() {
+    drawerScroller.classList.add("slider-dragging");
+  }
+  function unlockDrawerScrollX() {
+    drawerScroller.classList.remove("slider-dragging");
+  }
+  for (var ri = 0; ri < drawerRanges.length; ri++) {
+    drawerRanges[ri].addEventListener("pointerdown", lockDrawerScrollX);
+    drawerRanges[ri].addEventListener("pointerup", unlockDrawerScrollX);
+    drawerRanges[ri].addEventListener("pointercancel", unlockDrawerScrollX);
+  }
+  window.addEventListener("pointerup", unlockDrawerScrollX);
+  window.addEventListener("pointercancel", unlockDrawerScrollX);
+
+  /* ---- Wire Bottom Thumb Bar & Drawer Controls ---- */
+  document.getElementById("tb-page-prev").addEventListener("click", function () {
+    sendControl("button.press", "page_prev,80", false);
+  });
+  document.getElementById("tb-page-next").addEventListener("click", function () {
+    sendControl("button.press", "page_next,80", false);
+  });
+  document.getElementById("tb-vol-down").addEventListener("click", function () {
+    sendControl("button.press", "vol_down,80", false);
+  });
+  document.getElementById("tb-vol-up").addEventListener("click", function () {
+    sendControl("button.press", "vol_up,80", false);
+  });
+
+  controlsDialog.addEventListener("click", function (ev) {
+    var ctrlBtn = ev.target.closest("button[data-ctrl-cmd]");
+    if (ctrlBtn) {
+      sendControl(
+        ctrlBtn.getAttribute("data-ctrl-cmd"),
+        ctrlBtn.getAttribute("data-ctrl-arg") || "",
+        false
+      );
+    }
+  });
+
+  document.getElementById("btn-clear-faults").addEventListener("click", function () {
+    sendControl("faults.clear", "", false);
+  });
+
+  tglCover.addEventListener("change", function () {
+    sendControl("cover.set", tglCover.checked ? "closed" : "open", false);
+  });
+
+  tglSd.addEventListener("change", function () {
+    sendControl("sd.present", tglSd.checked ? "1" : "0", false);
+  });
+
+  function sendJackState() {
+    var arg = (tglJack35.checked ? "1" : "0") + "," + (tglJack44.checked ? "1" : "0");
+    sendControl("amp.jack", arg, false);
+  }
+  tglJack35.addEventListener("change", sendJackState);
+  tglJack44.addEventListener("change", sendJackState);
+
+  /* OPT4001 Logarithmic Lux Slider (0..100000) */
+  function sliderToLux(pos) {
+    var p = clamp(Number(pos), 0, 1000);
+    if (p <= 0) return 0;
+    return clamp(Math.round(Math.pow(10, (5 * p) / 1000) - 1), 0, 100000);
+  }
+
+  function luxToSlider(lux) {
+    var v = clamp(Number(lux), 0, 100000);
+    if (v <= 0) return 0;
+    return clamp(Math.round((Math.log(v + 1) / Math.LN10) * 200), 0, 1000);
+  }
+
+  function setLuxDisplay(lux, updateSlider) {
+    var v = clamp(Math.round(lux), 0, 100000);
+    valLux.textContent = v.toLocaleString("en-US") + " lux";
+    if (updateSlider) rngLux.value = String(luxToSlider(v));
+  }
+
+  rngLux.addEventListener("input", function () {
+    setLuxDisplay(sliderToLux(rngLux.value), false);
+  });
+  rngLux.addEventListener("change", function () {
+    var lux = sliderToLux(rngLux.value);
+    setLuxDisplay(lux, false);
+    sendControl("als.lux", String(lux), false);
+  });
+
+  document.getElementById("lux-presets").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-lux]");
+    if (!btn) return;
+    var lux = parseInt(btn.getAttribute("data-lux"), 10);
+    setLuxDisplay(lux, true);
+    sendControl("als.lux", String(lux), false);
+  });
+
+  /* LIS2DTW12 Orientation Presets */
+  orientGroup.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-orient]");
+    if (!btn) return;
+    var preset = btn.getAttribute("data-orient");
+    var face = btn.getAttribute("data-face");
+    var all = orientGroup.querySelectorAll("button[data-orient]");
+    for (var i = 0; i < all.length; i++) {
+      all[i].setAttribute("aria-pressed", all[i] === btn ? "true" : "false");
+    }
+    valOrient.textContent = face ? ("flat (" + face + ")") : preset;
+    sendControl("accel.orientation", preset, false);
+    if (face === "down") {
+      tglCover.checked = true;
+      sendControl("cover.set", "closed", true);
+    } else if (face === "up") {
+      tglCover.checked = false;
+      sendControl("cover.set", "open", true);
+    }
+  });
+
+  /* Battery % -> 2S pack mV + current */
+  function updateBattLabel() {
+    var soc = clamp(parseInt(rngBatt.value, 10) || 0, 0, 100);
+    var mv = Math.round(6400 + soc * 20);
+    valBatt.textContent = soc + "% (" + mv + " mV)";
+    return { soc: soc, mv: mv };
+  }
+
+  rngBatt.addEventListener("input", updateBattLabel);
+  rngBatt.addEventListener("change", function () {
+    var b = updateBattLabel();
+    var ma = state.pdConnected ? 500 : -250;
+    sendControl("battery.set", b.soc + "," + b.mv + "," + ma, false);
+  });
+
+  /* USB-PD Contract Presets */
+  pdGroup.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-pd]");
+    if (!btn) return;
+    var arg = btn.getAttribute("data-pd") || "0,0";
+    var lbl = btn.getAttribute("data-pd-label") || "0V";
+    var all = pdGroup.querySelectorAll("button[data-pd]");
+    for (var i = 0; i < all.length; i++) {
+      all[i].setAttribute("aria-pressed", all[i] === btn ? "true" : "false");
+    }
+    state.pdConnected = arg !== "0,0";
+    valPd.textContent = lbl;
+    sendControl("pd.contract", arg, false);
+  });
+
+  /* TMP1075 Audio Temp (C -> mC) */
+  rngTemp.addEventListener("input", function () {
+    valTemp.textContent = rngTemp.value + " C";
+  });
+  rngTemp.addEventListener("change", function () {
+    var c = clamp(parseInt(rngTemp.value, 10) || 25, 15, 95);
+    valTemp.textContent = c + " C";
+    sendControl("thermal.temp_mc", String(c * 1000), false);
+  });
+
+  /* Keyboard Shortcuts (when no modal or input is active) */
+  document.addEventListener("keydown", function (ev) {
+    if (uploadDialog.open || controlsDialog.open) return;
+    var tag = ev.target && ev.target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      sendControl("button.press", "page_prev,80", true);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      sendControl("button.press", "page_next,80", true);
+    } else if (ev.key === "ArrowUp" || ev.key === "+") {
+      ev.preventDefault();
+      sendControl("button.press", "vol_up,80", true);
+    } else if (ev.key === "ArrowDown" || ev.key === "-") {
+      ev.preventDefault();
+      sendControl("button.press", "vol_down,80", true);
+    }
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      fetchStatus();
+      fetchFrame(false);
+    }
+  });
+
+  /* ---- Boot ---- */
+  drawPlaceholder("RA8 Virtual Handheld", "Connecting to emulator...");
+  setConnectionUI();
+  fetchStatus();
+  fetchFrame(true);
+  connectSse();
+})();
+</script>
+</body>
+</html>

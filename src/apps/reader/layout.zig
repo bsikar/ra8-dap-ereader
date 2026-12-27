@@ -16,21 +16,29 @@ pub const Rect = ui_gfx.Rect;
 pub const LibraryLayout = struct {
     viewport: Rect,
     header: Rect,
+    home_pill: Rect,
     search_box: Rect,
     view_pill: Rect,
     sort_pill: Rect,
     tabs_bar: Rect,
     all_tab: Rect,
+    epub_tab: Rect,
+    cbz_tab: Rect,
     content: Rect,
     footer: Rect,
     footer_left: Rect,
     footer_right: Rect,
 
     pub fn compute(w: u16, h: u16) LibraryLayout {
+        return computeForShelf(w, h, true);
+    }
+
+    pub fn computeForShelf(w: u16, h: u16, show_tabs: bool) LibraryLayout {
         const vp = Rect.init(0, 0, w, h);
         const top_s = vp.splitTop(64);
-        const tabs_s = top_s.rest.splitTop(46);
-        const bot_s = tabs_s.rest.splitBottom(40);
+        const tabs_bar = if (show_tabs) top_s.rest.splitTop(46).top else Rect{};
+        const after_tabs = if (show_tabs) top_s.rest.splitTop(46).rest else top_s.rest;
+        const bot_s = after_tabs.splitBottom(40);
 
         const content = if (bot_s.rest.h > 8)
             Rect.init(bot_s.rest.x, bot_s.rest.y + 8, bot_s.rest.w, bot_s.rest.h - 8)
@@ -38,17 +46,28 @@ pub const LibraryLayout = struct {
             bot_s.rest;
 
         const hdr_in = top_s.top.insetXY(16, 11);
-        const sort_w: u16 = @min(116, hdr_in.w / 3);
-        const view_w: u16 = @min(108, hdr_in.w / 3);
-        const r1 = hdr_in.splitRight(sort_w);
+        const home_w: u16 = @min(108, hdr_in.w / 3);
+        const l1 = hdr_in.splitLeft(home_w);
+        const l2 = l1.rest.splitLeft(@min(12, l1.rest.w));
+        const sort_w: u16 = @min(160, l2.rest.w / 2);
+        const view_w: u16 = @min(48, l2.rest.w / 3);
+        const r1 = l2.rest.splitRight(sort_w);
         const r2 = r1.rest.splitRight(@min(12, r1.rest.w));
         const r3 = r2.rest.splitRight(view_w);
         const r4 = r3.rest.splitRight(@min(12, r3.rest.w));
 
+        const home_pill = Rect.init(16, 12, home_w, @min(40, top_s.top.h -| 12));
         const search_box = if (r4.rest.w >= 48) r4.rest else Rect{};
         const view_pill = Rect.init(r3.right.x, 12, r3.right.w, @min(40, top_s.top.h -| 12));
         const sort_pill = Rect.init(r1.right.x, 12, r1.right.w, @min(40, top_s.top.h -| 12));
-        const all_tab = Rect.init(16, tabs_s.top.y + 7, @min(72, w -| 32), @min(32, tabs_s.top.h -| 14));
+
+        const tab_h: u16 = if (show_tabs) @min(32, tabs_bar.h -| 14) else 0;
+        const tab_y: u16 = if (show_tabs) tabs_bar.y +| 7 else 0;
+        const all_tab = if (show_tabs) Rect.init(16, tab_y, @min(72, w -| 32), tab_h) else Rect{};
+        const epub_x: u16 = all_tab.right() +| 10;
+        const epub_tab = if (show_tabs and epub_x + 84 + 16 <= w) Rect.init(epub_x, tab_y, 84, tab_h) else Rect{};
+        const cbz_x: u16 = epub_tab.right() +| 10;
+        const cbz_tab = if (show_tabs and !epub_tab.isEmpty() and cbz_x + 76 + 16 <= w) Rect.init(cbz_x, tab_y, 76, tab_h) else Rect{};
 
         const foot_in = bot_s.bottom.insetXY(24, 8);
         const foot_split = foot_in.splitLeft(foot_in.w / 2);
@@ -56,11 +75,14 @@ pub const LibraryLayout = struct {
         return .{
             .viewport = vp,
             .header = top_s.top,
+            .home_pill = home_pill,
             .search_box = search_box,
             .view_pill = view_pill,
             .sort_pill = sort_pill,
-            .tabs_bar = tabs_s.top,
+            .tabs_bar = tabs_bar,
             .all_tab = all_tab,
+            .epub_tab = epub_tab,
+            .cbz_tab = cbz_tab,
             .content = content,
             .footer = bot_s.bottom,
             .footer_left = foot_split.left,
@@ -111,6 +133,8 @@ pub const ReadingLayout = struct {
     bookmark_icon: Rect,
     dogear_zone: Rect,
     page_rect: Rect,
+    empty_back_pill: Rect,
+    empty_open_lib_pill: Rect,
     footer_bar: Rect,
     footer_hit: Rect,
     footer_left: Rect,
@@ -148,45 +172,51 @@ pub const ReadingLayout = struct {
         const used_v: u32 = @as(u32, eff_top) + @as(u32, eff_bot);
         const ch: u16 = if (used_v >= h) 1 else @intCast(@as(u32, h) - used_v);
         const page_rect = Rect.init(m.left, eff_top, cw, ch).clamp(w, h);
+        const pad_x: u16 = if (cw >= 640) 32 else @min(20, cw / 10);
+        const text_x: u16 = m.left +| pad_x;
+        const text_w: u16 = @max(cw -| (pad_x * 2), 16);
 
         const header_y: u16 = @min(m.top / 3, 18);
-        const badge_w: u16 = if (rtl) @min(60, cw / 3) else 0;
-        const header_dir_pill = if (show_status_bar and rtl) Rect.init(m.left, header_y, badge_w, 24).clamp(w, h) else Rect{};
+        const badge_w: u16 = if (rtl) @min(60, text_w / 3) else 0;
+        const header_dir_pill = if (show_status_bar and rtl) Rect.init(text_x, header_y, badge_w, 24).clamp(w, h) else Rect{};
 
-        const title_x: u16 = if (rtl) m.left +| badge_w +| 14 else m.left;
-        const title_w: u16 = if (rtl) cw -| (badge_w +| 20) else cw;
+        const title_x: u16 = if (rtl) text_x +| badge_w +| 14 else text_x;
+        const title_w: u16 = if (rtl) text_w -| (badge_w +| 20) else text_w;
         const header_title = if (show_status_bar) Rect.init(title_x, header_y, title_w, 24).clamp(w, h) else Rect{};
 
-        const bm_x: u16 = if (rtl) m.left +| 2 else (m.left +| cw -| 28);
+        const bm_x: u16 = if (rtl) text_x +| 2 else (text_x +| text_w -| 28);
         const bookmark_icon = Rect.init(bm_x, eff_top, 28, 28).clamp(w, h);
         const de_sz: u16 = @min(96, @min(w / 6, h / 8));
         const dogear_zone = if (de_sz >= 32) Rect.init(w -| de_sz, 0, de_sz, de_sz).clamp(w, h) else Rect{};
 
-        // Footer progress bar at exact y = h - 42, h = 8 in `.full` mode (preserves RTL/LTR test at y = 1410).
-        const fy: u16 = h -| 42;
-        const footer_bar = if (footer_style == .full and h > 48) Rect.init(m.left, fy, cw, 8).clamp(w, h) else Rect{};
-        const fhit_y: u16 = if (footer_style == .full) (h -| 48) else (h -| 36);
-        const footer_hit = if (footer_style != .hidden and h > 48) Rect.init(m.left, fhit_y, cw, h -| fhit_y).clamp(w, h) else Rect{};
+        const empty_back_pill = Rect.init(16, 12, @min(144, w / 2), @min(40, h -| 12)).clamp(w, h);
+        const empty_open_lib_pill = ui_gfx.chrome.emptyStateActionRect(page_rect).clamp(w, h);
+
+        // Refined 4px hairline progress bar aligned cleanly to the prose column.
+        const fy: u16 = h -| 46;
+        const footer_bar = if (footer_style == .full and h > 52) Rect.init(text_x, fy, text_w, 4).clamp(w, h) else Rect{};
+        const fhit_y: u16 = if (footer_style == .full) (h -| 50) else (h -| 36);
+        const footer_hit = if (footer_style != .hidden and h > 52) Rect.init(text_x, fhit_y, text_w, h -| fhit_y).clamp(w, h) else Rect{};
         const label_y: u16 = switch (footer_style) {
-            .full => fy +| 12,
-            .compact => h -| 24,
+            .full => fy +| 10,
+            .compact => h -| 26,
             .hidden => h,
         };
         const label_h: u16 = if (footer_style == .hidden) 0 else @min(24, h -| label_y);
-        const pct_w: u16 = @min(84, cw / 3);
-        const pg_w: u16 = @min(220, cw / 2);
+        const pct_w: u16 = @min(84, text_w / 3);
+        const pg_w: u16 = @min(260, text_w / 2);
 
-        const footer_left = if (footer_style != .hidden and h > 48)
-            Rect.init(m.left, label_y, if (rtl) pct_w else pg_w, label_h).clamp(w, h)
+        const footer_left = if (footer_style != .hidden and h > 52)
+            Rect.init(text_x, label_y, if (rtl) pct_w else pg_w, label_h).clamp(w, h)
         else
             Rect{};
-        const footer_right = if (footer_style != .hidden and h > 48)
-            Rect.init(m.left +| cw -| (if (rtl) pg_w else pct_w), label_y, if (rtl) pg_w else pct_w, label_h).clamp(w, h)
+        const footer_right = if (footer_style != .hidden and h > 52)
+            Rect.init(text_x +| text_w -| (if (rtl) pg_w else pct_w), label_y, if (rtl) pg_w else pct_w, label_h).clamp(w, h)
         else
             Rect{};
-        const center_x = m.left +| pg_w +| 10;
-        const center_w = cw -| (pg_w *| 2 +| 20);
-        const footer_center = if (footer_style == .full and h > 48 and cw >= 460 and center_w >= 80)
+        const center_x = text_x +| pg_w +| 10;
+        const center_w = text_w -| (pg_w *| 2 +| 20);
+        const footer_center = if (footer_style == .full and h > 52 and text_w >= 460 and center_w >= 80)
             Rect.init(center_x, label_y, center_w, label_h).clamp(w, h)
         else
             Rect{};
@@ -208,6 +238,8 @@ pub const ReadingLayout = struct {
             .bookmark_icon = bookmark_icon,
             .dogear_zone = dogear_zone,
             .page_rect = page_rect,
+            .empty_back_pill = empty_back_pill,
+            .empty_open_lib_pill = empty_open_lib_pill,
             .footer_bar = footer_bar,
             .footer_hit = footer_hit,
             .footer_left = footer_left,
@@ -441,8 +473,21 @@ pub const SettingsLayout = struct {
         const typo_label = Rect.init(pad_x, body_y, row_w, 22).clamp(w, h);
         const font_band = Rect.init(pad_x, body_y +| 28, row_w, 42).clamp(w, h);
         var font_pills: [5]Rect = @splat(.{});
-        for (0..5) |i| {
-            font_pills[i] = font_band.gridCell(5, 1, @intCast(i), 0, if (compact) 6 else 10, 0);
+        if (!font_band.isEmpty()) {
+            const fgap: u16 = if (compact) 6 else 10;
+            const total_gap: u16 = fgap * 4;
+            const usable_w: u16 = font_band.w -| total_gap;
+            // Content-weighted widths (Serif, Sans, Mono, OpenDyslexic, Mincho) flush to margins.
+            const weights = [_]u32{ 16, 15, 16, 34, 19 };
+            var fx: u16 = font_band.x;
+            for (0..5) |i| {
+                const pw: u16 = if (i == 4)
+                    font_band.right() -| fx
+                else
+                    @intCast((@as(u32, usable_w) * weights[i]) / 100);
+                font_pills[i] = Rect.init(fx, font_band.y, pw, font_band.h).clamp(w, h);
+                fx +|= pw +| fgap;
+            }
         }
         const font_size_row = StepperRow.compute(Rect.init(pad_x, body_y +| 84, row_w, 60).clamp(w, h), compact);
         const bold_row = Rect.init(pad_x, body_y +| 156, row_w, 58).clamp(w, h);
@@ -456,7 +501,7 @@ pub const SettingsLayout = struct {
             Rect{};
 
         const prev_y: u16 = body_y +| 230;
-        const prev_h: u16 = if (h > prev_y + 150) @min(h -| prev_y -| 20, 440) else 0;
+        const prev_h: u16 = if (h > prev_y + 150) @min(h -| prev_y -| 20, 280) else 0;
         const preview_card = if (prev_h >= 130) Rect.init(pad_x, prev_y, row_w, prev_h) else Rect{};
         const preview_body = if (!preview_card.isEmpty())
             Rect.init(preview_card.x +| 18, preview_card.y +| 50, preview_card.w -| 36, preview_card.h -| 64)
@@ -695,21 +740,16 @@ pub const DictActionBarLayout = struct {
     pills: [3]Rect,
 
     pub fn compute(popup_bounds: Rect, w: u16, h: u16) DictActionBarLayout {
-        if (popup_bounds.w < 120 or popup_bounds.h < 40 or w < 120 or h < 120) {
+        if (popup_bounds.w < 120 or popup_bounds.h < 96 or w < 120 or h < 120) {
             return .{ .bar = .{}, .pills = @splat(.{}) };
         }
         const bar_h: u16 = 52;
-        const bar_y: u16 = if (@as(u32, popup_bounds.bottom()) + bar_h + 12 <= h)
-            popup_bounds.bottom() +| 6
-        else if (popup_bounds.y >= bar_h + 8)
-            popup_bounds.y - (bar_h + 6)
-        else
-            h -| (bar_h +| 8);
-        const bar = Rect.init(popup_bounds.x, bar_y, popup_bounds.w, bar_h).clamp(w, h);
-        const inner = bar.insetXY(10, 8);
+        const bar_y: u16 = popup_bounds.bottom() -| (bar_h +| 2);
+        const bar = Rect.init(popup_bounds.x +| 2, bar_y, popup_bounds.w -| 4, bar_h).clamp(w, h);
+        const inner = bar.insetXY(12, 8);
         var pills: [3]Rect = @splat(.{});
         for (0..3) |i| {
-            pills[i] = inner.gridCell(3, 1, @intCast(i), 0, 8, 0);
+            pills[i] = inner.gridCell(3, 1, @intCast(i), 0, 10, 0);
         }
         return .{ .bar = bar, .pills = pills };
     }
@@ -804,7 +844,8 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         try expectInside(vp, lib.content);
         try expectInside(vp, lib.footer);
         try expectDisjointSlice(&.{ lib.header, lib.tabs_bar, lib.content, lib.footer });
-        try expectDisjointSlice(&.{ lib.search_box, lib.view_pill, lib.sort_pill });
+        try expectDisjointSlice(&.{ lib.home_pill, lib.search_box, lib.view_pill, lib.sort_pill });
+        try expectDisjointSlice(&.{ lib.all_tab, lib.epub_tab, lib.cbz_tab });
         try expectDisjointSlice(&.{ lib.footer_left, lib.footer_right });
 
         // 2. Reading layout (LTR + RTL).

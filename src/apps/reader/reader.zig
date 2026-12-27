@@ -188,6 +188,11 @@ pub const ZoomState = struct {
     }
 };
 
+pub const JumpEntry = struct {
+    chapter_index: u16 = 0,
+    page_index: u32 = 0,
+};
+
 pub const OpenBookParams = struct {
     book_id: u32,
     format: DocumentFormat,
@@ -216,7 +221,7 @@ pub const ReaderEngine = struct {
     zoom: ZoomState = .{},
     toc: [MAX_TOC_ENTRIES]TocEntry = @splat(.{}),
     toc_count: usize = 0,
-    jump_history: [MAX_JUMP_HISTORY]u32 = @splat(0),
+    jump_history: [MAX_JUMP_HISTORY]JumpEntry = @splat(.{}),
     jump_history_len: usize = 0,
     pages_since_gc16: u16 = 0,
     last_refresh_hint: RefreshHint = .none,
@@ -247,9 +252,9 @@ pub const ReaderEngine = struct {
 
         if (params.resume_pos) |pos| {
             if (pos.book_id == params.book_id) {
-                self.current_page = @min(pos.page_index, self.total_pages - 1);
+                self.current_page = @min(pos.page_index, self.total_pages -| 1);
                 self.current_chapter = pos.chapter_index;
-                self.scroll_y_px = @min(pos.scroll_y_px, self.page_height_px - 1);
+                self.scroll_y_px = @min(pos.scroll_y_px, self.page_height_px -| 1);
             } else {
                 self.current_page = 0;
                 self.current_chapter = 0;
@@ -295,7 +300,7 @@ pub const ReaderEngine = struct {
         if (self.toc_count >= MAX_TOC_ENTRIES) return error.TocFull;
         var entry = TocEntry{
             .chapter_index = chapter_index,
-            .page_index = @min(page_index, self.total_pages - 1),
+            .page_index = @min(page_index, self.total_pages -| 1),
             .depth = @min(depth, 3),
         };
         const n = ui_gfx.utf8SafeLen(title_text[0..@min(title_text.len, MAX_TOC_TITLE_LEN)]);
@@ -309,8 +314,8 @@ pub const ReaderEngine = struct {
         if (!self.book_open) return error.NoBookOpen;
         if (toc_idx >= self.toc_count) return error.TocIndexOutOfBounds;
         const target = self.toc[toc_idx];
-        self.pushJumpHistory(self.current_page);
-        self.current_page = @min(target.page_index, self.total_pages - 1);
+        self.pushJumpHistory(self.current_chapter, self.current_page);
+        self.current_page = @min(target.page_index, self.total_pages -| 1);
         self.current_chapter = target.chapter_index;
         self.scroll_y_px = 0;
         self.zoom.reset();
@@ -325,7 +330,7 @@ pub const ReaderEngine = struct {
         if (!self.book_open) return error.NoBookOpen;
         if (page_index >= self.total_pages) return error.InvalidPage;
         if (record_history and page_index != self.current_page) {
-            self.pushJumpHistory(self.current_page);
+            self.pushJumpHistory(self.current_chapter, self.current_page);
         }
         self.current_page = page_index;
         self.scroll_y_px = 0;
@@ -340,7 +345,9 @@ pub const ReaderEngine = struct {
         if (!self.book_open) return error.NoBookOpen;
         if (self.jump_history_len == 0) return error.JumpHistoryEmpty;
         self.jump_history_len -= 1;
-        self.current_page = @min(self.jump_history[self.jump_history_len], self.total_pages - 1);
+        const prev = self.jump_history[self.jump_history_len];
+        self.current_chapter = prev.chapter_index;
+        self.current_page = @min(prev.page_index, self.total_pages -| 1);
         self.scroll_y_px = 0;
         self.zoom.reset();
         self.syncChapterFromToc();
@@ -545,16 +552,17 @@ pub const ReaderEngine = struct {
         self.progress_dirty = false;
     }
 
-    fn pushJumpHistory(self: *ReaderEngine, page_index: u32) void {
+    fn pushJumpHistory(self: *ReaderEngine, chapter_index: u16, page_index: u32) void {
+        const entry = JumpEntry{ .chapter_index = chapter_index, .page_index = page_index };
         if (self.jump_history_len < MAX_JUMP_HISTORY) {
-            self.jump_history[self.jump_history_len] = page_index;
+            self.jump_history[self.jump_history_len] = entry;
             self.jump_history_len += 1;
             return;
         }
         for (0..MAX_JUMP_HISTORY - 1) |i| {
             self.jump_history[i] = self.jump_history[i + 1];
         }
-        self.jump_history[MAX_JUMP_HISTORY - 1] = page_index;
+        self.jump_history[MAX_JUMP_HISTORY - 1] = entry;
     }
 
     fn syncChapterFromToc(self: *ReaderEngine) void {
@@ -730,4 +738,16 @@ test "reader CBR format, alternate tap layouts, bounds, and jump history FIFO" {
     // End bound check
     _ = try eng.jumpToPage(29, false, settings);
     try std.testing.expectEqual(ReaderAction.reached_book_end, eng.nextPage(settings));
+
+    // jumpBack restores chapter_index alongside page_index even when TOC entries all use page_index == 0.
+    eng.openBook(.{ .book_id = 9, .format = .epub, .total_pages = 5, .total_chapters = 4 }, settings);
+    try eng.addTocEntry("Ch 1", 0, 0, 0);
+    try eng.addTocEntry("Ch 3", 2, 0, 0);
+    eng.current_chapter = 0;
+    eng.current_page = 3;
+    _ = try eng.jumpToToc(1);
+    try std.testing.expectEqual(@as(u16, 2), eng.current_chapter);
+    _ = try eng.jumpBack();
+    try std.testing.expectEqual(@as(u16, 0), eng.current_chapter);
+    try std.testing.expectEqual(@as(u32, 3), eng.current_page);
 }

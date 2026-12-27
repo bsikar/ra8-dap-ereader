@@ -480,7 +480,7 @@ fn copyDecoded(dst: []u8, src: []const u8) u8 {
     while (i < src.len and out_i < dst.len) {
         if (src[i] == '&') {
             if (std.mem.indexOfScalar(u8, src[i .. i + @min(@as(usize, 12), src.len - i)], ';')) |semi| {
-                const wrote = adapter.decodeEntity(src[i + 1 .. i + semi], dst[out_i..]);
+                const wrote = decodeEntity(src[i + 1 .. i + semi], dst[out_i..]);
                 if (wrote > 0) {
                     out_i += wrote;
                     i += semi + 1;
@@ -497,4 +497,112 @@ fn copyDecoded(dst: []u8, src: []const u8) u8 {
 
 fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
     return ui_gfx.copyUtf8Trunc(dst, src);
+}
+
+fn writeEntitySlice(dst: []u8, s: []const u8) usize {
+    const n = @min(dst.len, s.len);
+    @memcpy(dst[0..n], s[0..n]);
+    return n;
+}
+
+pub fn parseUintRadix(digits: []const u8, radix: u8) ?u64 {
+    if (digits.len == 0 or (radix != 10 and radix != 16)) return null;
+    var acc: u64 = 0;
+    for (digits) |ch| {
+        const d: u64 = if (ch >= '0' and ch <= '9')
+            ch - '0'
+        else if (radix == 16 and ch >= 'a' and ch <= 'f')
+            ch - 'a' + 10
+        else if (radix == 16 and ch >= 'A' and ch <= 'F')
+            ch - 'A' + 10
+        else
+            return null;
+        acc = std.math.mul(u64, acc, radix) catch return null;
+        acc = std.math.add(u64, acc, d) catch return null;
+    }
+    return acc;
+}
+
+pub fn decodeEntity(body: []const u8, out: []u8) usize {
+    if (body.len == 0 or out.len == 0) return 0;
+    if (std.mem.eql(u8, body, "amp")) return writeEntitySlice(out, "&");
+    if (std.mem.eql(u8, body, "lt")) return writeEntitySlice(out, "<");
+    if (std.mem.eql(u8, body, "gt")) return writeEntitySlice(out, ">");
+    if (std.mem.eql(u8, body, "quot")) return writeEntitySlice(out, "\"");
+    if (std.mem.eql(u8, body, "apos")) return writeEntitySlice(out, "'");
+    if (std.mem.eql(u8, body, "nbsp") or std.mem.eql(u8, body, "ensp") or std.mem.eql(u8, body, "emsp") or std.mem.eql(u8, body, "thinsp")) return writeEntitySlice(out, " ");
+    if (std.mem.eql(u8, body, "shy")) return writeEntitySlice(out, "\xC2\xAD");
+    if (std.mem.eql(u8, body, "lsquo") or std.mem.eql(u8, body, "sbquo") or std.mem.eql(u8, body, "lsaquo")) return writeEntitySlice(out, "\xE2\x80\x98");
+    if (std.mem.eql(u8, body, "rsquo") or std.mem.eql(u8, body, "rsaquo")) return writeEntitySlice(out, "\xE2\x80\x99");
+    if (std.mem.eql(u8, body, "ldquo") or std.mem.eql(u8, body, "laquo") or std.mem.eql(u8, body, "bdquo")) return writeEntitySlice(out, "\xE2\x80\x9C");
+    if (std.mem.eql(u8, body, "rdquo") or std.mem.eql(u8, body, "raquo")) return writeEntitySlice(out, "\xE2\x80\x9D");
+    if (std.mem.eql(u8, body, "mdash")) return writeEntitySlice(out, "\xE2\x80\x94");
+    if (std.mem.eql(u8, body, "ndash")) return writeEntitySlice(out, "\xE2\x80\x93");
+    if (std.mem.eql(u8, body, "hellip")) return writeEntitySlice(out, "\xE2\x80\xA6");
+    if (std.mem.eql(u8, body, "middot")) return writeEntitySlice(out, "\xC2\xB7");
+
+    if (body[0] == '#' and body.len >= 2) {
+        const is_hex = (body[1] == 'x' or body[1] == 'X');
+        const digits = if (is_hex) body[2..] else body[1..];
+        const raw = parseUintRadix(digits, if (is_hex) 16 else 10) orelse return 0;
+        const cp = std.math.cast(u21, raw) orelse return 0;
+        if (cp == 0 or cp == 0x7F or (cp < 0x20 and cp != '\t' and cp != '\n' and cp != '\r')) return 0;
+        if (!std.unicode.utf8ValidCodepoint(cp)) return 0;
+        const needed = std.unicode.utf8CodepointSequenceLength(cp) catch return 0;
+        if (needed > out.len) return 0;
+        return std.unicode.utf8Encode(cp, out) catch 0;
+    }
+    return 0;
+}
+
+pub noinline fn populateOpfPkgSummary(dst: *?OpfPackage, sum: OpfSummary) void {
+    dst.* = undefined;
+    const pkg = &dst.*.?;
+    pkg.title_len = sum.title_len;
+    @memcpy(pkg.title_buf[0..sum.title_len], sum.title());
+    pkg.author_len = sum.author_len;
+    @memcpy(pkg.author_buf[0..sum.author_len], sum.author());
+    pkg.lang_len = sum.lang_len;
+    @memcpy(pkg.lang_buf[0..sum.lang_len], sum.language());
+    pkg.rtl_progression = sum.rtl_progression;
+    pkg.manifest_count = 0;
+    pkg.total_manifest_count = sum.manifest_count;
+    pkg.spine_count = @intCast(@min(sum.spine_count, MAX_SPINE_ITEMS));
+    pkg.total_spine_count = sum.spine_count;
+    pkg.ncx_href_len = 0;
+    pkg.truncated = false;
+}
+
+pub fn isFrontMatterHref(href: []const u8) bool {
+    const tags = [_][]const u8{ "titlepage", "imprint", "epigraph", "frontispiece", "halftitle", "colophon", "uncopyright", "cover" };
+    for (tags) |tag| {
+        if (std.mem.indexOf(u8, href, tag) != null) return true;
+    }
+    return false;
+}
+
+pub fn findNcxHrefInOpf(xml: []const u8) ?[]const u8 {
+    var cursor: usize = 0;
+    while (std.mem.indexOf(u8, xml[cursor..], "<item")) |rel| {
+        const start = cursor + rel;
+        const end_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse break;
+        const tag = xml[start .. start + end_rel + 1];
+        cursor = start + end_rel + 1;
+        if (std.mem.indexOf(u8, tag, "dtbncx") == null) continue;
+        if (std.mem.indexOf(u8, tag, "href=\"")) |pos| {
+            const s = pos + 6;
+            const e = std.mem.indexOfScalar(u8, tag[s..], '"') orelse continue;
+            if (e > 0) return tag[s .. s + e];
+        }
+    }
+    return null;
+}
+
+pub fn isInlineQuoteTag(tag: []const u8) ?[]const u8 {
+    if (tag.len < 3 or tag[0] != '<') return null;
+    const closing = tag[1] == '/';
+    const p: usize = if (closing) 2 else 1;
+    if (p >= tag.len or (tag[p] != 'q' and tag[p] != 'Q')) return null;
+    if (p + 1 < tag.len and tag[p + 1] != '>' and tag[p + 1] != ' ' and tag[p + 1] != '\t' and tag[p + 1] != '/') return null;
+    return if (closing) "\xE2\x80\x9D" else "\xE2\x80\x9C";
 }

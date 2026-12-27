@@ -210,6 +210,42 @@ pub fn buildSdBookPath(name: []const u8, out: *[MAX_PATH_LEN]u8) []const u8 {
     return out[0 .. prefix.len + n];
 }
 
+/// Computes the 32-hex-char KOSync document hash for `book` (explicit hash or SHA-256 metadata digest).
+pub fn computeDocHashHex(book: *const BookEntry, out: []u8) ?[]const u8 {
+    if (out.len < 32) return null;
+    var has_explicit = false;
+    for (book.content_hash) |b| {
+        if (b != 0) {
+            has_explicit = true;
+            break;
+        }
+    }
+    var digest16: [16]u8 = undefined;
+    if (has_explicit) {
+        digest16 = book.content_hash;
+    } else {
+        if (book.title().len == 0 and book.path().len == 0) return null;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(book.path());
+        hasher.update("\x00");
+        hasher.update(book.title());
+        hasher.update("\x00");
+        hasher.update(book.author());
+        var sz_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &sz_le, book.file_size_bytes, .little);
+        hasher.update(&sz_le);
+        var full: [32]u8 = undefined;
+        hasher.final(&full);
+        digest16 = full[0..16].*;
+    }
+    const hex = "0123456789abcdef";
+    for (digest16, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0x0F];
+    }
+    return out[0..32];
+}
+
 pub fn deriveTitleFromFilename(name: []const u8, out: *[MAX_TITLE_LEN]u8) []const u8 {
     const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |slash| name[slash + 1 ..] else name;
     const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| (if (dot > 0) base[0..dot] else base) else base;
@@ -478,6 +514,22 @@ pub const LibraryShelf = struct {
         self.filter = filter;
         self.page_index = 0;
         self.selected_index = 0;
+    }
+
+    pub fn shouldShowFilterBar(self: *const LibraryShelf) bool {
+        if (self.book_count > 1 or self.filter != .all) return true;
+        for (self.collections) |col| {
+            if (col.active) return true;
+        }
+        return false;
+    }
+
+    pub fn updateBookMetadata(self: *LibraryShelf, book_id: u32, title_text: []const u8, author_text: []const u8) void {
+        const b = self.findBookMut(book_id) orelse return;
+        const t = std.mem.trim(u8, title_text, " \t\r\n");
+        if (t.len > 0) b.title_len = copyTrunc(&b.title_buf, t);
+        const a = std.mem.trim(u8, author_text, " \t\r\n");
+        if (a.len > 0) b.author_len = copyTrunc(&b.author_buf, a);
     }
 
     pub fn layoutMetrics(self: *const LibraryShelf, viewport_w: u16, viewport_h: u16) LayoutMetrics {

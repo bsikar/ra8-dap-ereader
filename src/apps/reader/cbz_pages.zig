@@ -112,6 +112,42 @@ pub fn readLocalEntry(archive: []const u8, entry_offset: u64, compressed_size: u
     }
 }
 
+/// Populates `cbz` with all supported image entries from a resident CBZ ZIP archive.
+pub noinline fn indexCbzArchive(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const u8) bool {
+    const cd = zip_mod.inspectCentralDir(archive_bytes) catch return false;
+    cbz.reset();
+    var cur: u64 = cd.central_dir_offset;
+    const cd_end: u64 = @as(u64, cd.central_dir_offset) + @as(u64, cd.central_dir_size);
+    var seen: u32 = 0;
+    while (cur + 46 <= cd_end and seen < cd.total_records) : (seen += 1) {
+        const idx: usize = @intCast(cur);
+        if (std.mem.readInt(u32, archive_bytes[idx..][0..4], .little) != 0x0201_4b50) break;
+        const comp_sz = std.mem.readInt(u32, archive_bytes[idx + 20 ..][0..4], .little);
+        const name_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 28 ..][0..2], .little);
+        const extra_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 30 ..][0..2], .little);
+        const cmt_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 32 ..][0..2], .little);
+        const lfh_off = std.mem.readInt(u32, archive_bytes[idx + 42 ..][0..4], .little);
+        const rec_end = cur + 46 + name_len + extra_len + cmt_len;
+        if (rec_end > cd_end) break;
+        const name = archive_bytes[idx + 46 .. idx + 46 + @as(usize, @intCast(name_len))];
+        cur = rec_end;
+        if (name.len > 0 and name[name.len - 1] != '/' and isSupportedImageName(name)) {
+            cbz.addPage(name, lfh_off, comp_sz, 0, 0) catch break;
+        }
+    }
+    return true;
+}
+
+/// Returns true only for image extensions decoded by `cbz_decoder.zig` (JPEG, PNG, PGM P5).
+pub fn isSupportedImageName(name: []const u8) bool {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    const ext = name[dot..];
+    for ([_][]const u8{ ".jpg", ".jpeg", ".png", ".pgm" }) |e| {
+        if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    }
+    return false;
+}
+
 const TEST_PGM = "P5\n4 4\n255\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 
 fn testLfh(comptime method: u16, comptime name: []const u8, comptime payload: []const u8) [30 + name.len + payload.len]u8 {

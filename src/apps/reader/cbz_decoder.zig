@@ -88,7 +88,8 @@ pub fn detectFormat(bytes: []const u8) ImageFormat {
 pub fn probeHeader(bytes: []const u8) DecodeError!ImageInfo {
     return switch (detectFormat(bytes)) {
         .jpeg => blk: {
-            const st = try parseJpegMarkers(bytes, true);
+            var st: JpegState = undefined;
+            try parseJpegMarkers(bytes, true, &st);
             break :blk .{ .format = .jpeg, .width = st.width, .height = st.height, .components = st.num_comps };
         },
         .png => blk: {
@@ -593,9 +594,9 @@ const JpegState = struct {
     sos_data_pos: usize = 0,
 };
 
-fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool) DecodeError!JpegState {
+noinline fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool, st: *JpegState) DecodeError!void {
     if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) return error.InvalidJpeg;
-    var st = JpegState{};
+    st.* = .{};
     var pos: usize = 2;
 
     while (pos < bytes.len) {
@@ -637,7 +638,7 @@ fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool) DecodeError!JpegState 
                     st.comps[1].h_samp != 1 or st.comps[1].v_samp != 1 or
                     st.comps[2].h_samp != 1 or st.comps[2].v_samp != 1)) return error.UnsupportedColorSpace;
                 st.has_sof = true;
-                if (stop_at_sof) return st;
+                if (stop_at_sof) return;
             },
             0xC2, 0xC6, 0xCA, 0xCE => return error.UnsupportedProgressive,
             0xC9, 0xCB, 0xCC, 0xCD, 0xCF => return error.UnsupportedArithmetic,
@@ -698,7 +699,7 @@ fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool) DecodeError!JpegState 
                 const tail = 1 + @as(usize, ns) * 2;
                 if (seg[tail] != 0 or seg[tail + 1] != 63 or seg[tail + 2] != 0) return error.UnsupportedProgressive;
                 st.sos_data_pos = pos;
-                return st;
+                return;
             },
             else => {},
         }
@@ -709,10 +710,11 @@ fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool) DecodeError!JpegState 
 fn decodeJpegBlock(br: *JpegBitReader, dc_h: *const JpegHuff, ac_h: *const JpegHuff, qt: *const [64]u8, dc_pred: *i32, out_coeffs: ?*[64]i32) DecodeError!u8 {
     const dc_cat = try dc_h.decode(br);
     if (dc_cat > 11) return error.InvalidJpeg;
-    dc_pred.* += try br.receiveExtend(@intCast(dc_cat));
+    const next_dc: i64 = @as(i64, dc_pred.*) + @as(i64, try br.receiveExtend(@intCast(dc_cat)));
+    dc_pred.* = @intCast(std.math.clamp(next_dc, -65536, 65535));
     if (out_coeffs) |blk| {
         blk.* = @splat(0);
-        blk[0] = std.math.clamp(dc_pred.* * @as(i32, qt[0]), -32768, 32767);
+        blk[0] = @intCast(std.math.clamp(@as(i64, dc_pred.*) * @as(i64, qt[0]), -32768, 32767));
     }
     var last_nz: u8 = 0;
     var k: usize = 1;
@@ -765,8 +767,9 @@ fn idct8x8ToGray8(coeffs: *const [64]i32, last_nz: u8, out: *[64]u8) void {
 }
 
 /// Decodes a baseline SOF0 JPEG (grayscale or YCbCr 4:4:4/4:2:2/4:2:0) into 8-bit luma.
-pub fn decodeJpegToGray8(bytes: []const u8, dst_gray8: []u8) DecodeError!Gray8Image {
-    const st = try parseJpegMarkers(bytes, false);
+pub noinline fn decodeJpegToGray8(bytes: []const u8, dst_gray8: []u8) DecodeError!Gray8Image {
+    var st: JpegState = undefined;
+    try parseJpegMarkers(bytes, false, &st);
     const px_count: usize = @as(usize, st.width) * @as(usize, st.height);
     if (dst_gray8.len < px_count) return error.BufferTooSmall;
     for (0..st.num_comps) |ci| {
@@ -908,8 +911,8 @@ fn sampleLuma(src: Gray8Image, plan: SamplePlan, dx: u16, dy: u16) u8 {
         const y0 = std.math.clamp(@as(usize, @intCast(fy0 >> FP_SHIFT)), plan.min_y, plan.max_y);
         const x1 = std.math.clamp(@as(usize, @intCast((fx0 + plan.step_x_fp -| 1) >> FP_SHIFT)), x0, plan.max_x);
         const y1 = std.math.clamp(@as(usize, @intCast((fy0 + plan.step_y_fp -| 1) >> FP_SHIFT)), y0, plan.max_y);
-        var sum: u32 = 0;
-        var cnt: u32 = 0;
+        var sum: u64 = 0;
+        var cnt: u64 = 0;
         var sy = y0;
         while (sy <= y1) : (sy += 1) {
             const row = sy * stride;
@@ -1622,4 +1625,21 @@ test "RTL/LTR manga spread compositing, inner gutter crop, and CbzPageLoaderHook
     const decoded_info = try decodeImageToGray4Buffer(p1, &out_buf, 20, 20, &gray_scratch, &dec_scratch, .{ .dither = .bayer4x4 });
     try std.testing.expectEqual(ImageFormat.pgm, decoded_info.format);
     try std.testing.expectEqual(@as(u16, 10), decoded_info.width);
+}
+
+test "cbz_decoder saturates untrusted JPEG DC predictor in i64 without overflow" {
+    var dc_h = JpegHuff{};
+    var ac_h = JpegHuff{};
+    const bits_one = [16]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try dc_h.build(&bits_one, &.{11}); // cat=11 (+2047)
+    try ac_h.build(&bits_one, &.{0x00}); // EOB
+    const qt: [64]u8 = @splat(255);
+    var dc_pred: i32 = 65_000;
+    var coeffs: [64]i32 = undefined;
+    // Bit 0 -> dc_cat=11, next 11 ones -> +2047, then 0 -> AC EOB.
+    const stream = [_]u8{ 0x7F, 0xF0, 0x00 };
+    var br = JpegBitReader{ .src = &stream, .pos = 0 };
+    _ = try decodeJpegBlock(&br, &dc_h, &ac_h, &qt, &dc_pred, &coeffs);
+    try std.testing.expectEqual(@as(i32, 65535), dc_pred);
+    try std.testing.expectEqual(@as(i32, 32767), coeffs[0]);
 }

@@ -452,57 +452,66 @@ pub const AnnotationManager = struct {
         out: []u8,
     ) AnnotationError![]const u8 {
         var pos: usize = 0;
-        pos = try appendFmt(out, pos, "# {s}\n\n## Bookmarks\n", .{book_title});
+        pos = try appendStr(out, pos, "# ");
+        pos = try appendStr(out, pos, book_title);
+        pos = try appendStr(out, pos, "\n\n## Bookmarks\n");
         var bm_found = false;
         for (self.bookmarks[0..self.bookmark_count]) |bm| {
             if (bm.book_id != book_id) continue;
             bm_found = true;
-            pos = try appendFmt(out, pos, "- Ch.{d} p.{d}: {s}\n", .{
-                @as(u32, bm.chapter_index) + 1,
-                @as(u64, bm.page_index) + 1,
-                bm.label(),
-            });
+            pos = try appendStr(out, pos, "- Ch.");
+            pos = try appendUint(out, pos, @as(u32, bm.chapter_index) + 1);
+            pos = try appendStr(out, pos, " p.");
+            pos = try appendUint(out, pos, @as(u64, bm.page_index) + 1);
+            pos = try appendStr(out, pos, ": ");
+            pos = try appendStr(out, pos, bm.label());
+            pos = try appendStr(out, pos, "\n");
         }
-        if (!bm_found) {
-            pos = try appendStr(out, pos, "- (none)\n");
-        }
+        if (!bm_found) pos = try appendStr(out, pos, "- (none)\n");
 
         pos = try appendStr(out, pos, "\n## Highlights\n");
         var hl_found = false;
         for (self.highlights[0..self.highlight_count]) |hl| {
             if (hl.locator.book_id != book_id) continue;
             hl_found = true;
-            pos = try appendFmt(out, pos, "> {s}\n- [{s}] Ch.{d} p.{d}\n", .{
-                hl.quote(),
-                hl.color.name(),
-                @as(u32, hl.locator.chapter_index) + 1,
-                @as(u64, hl.locator.page_index) + 1,
-            });
+            pos = try appendStr(out, pos, "> ");
+            pos = try appendStr(out, pos, hl.quote());
+            pos = try appendStr(out, pos, "\n- [");
+            pos = try appendStr(out, pos, hl.color.name());
+            pos = try appendStr(out, pos, "] Ch.");
+            pos = try appendUint(out, pos, @as(u32, hl.locator.chapter_index) + 1);
+            pos = try appendStr(out, pos, " p.");
+            pos = try appendUint(out, pos, @as(u64, hl.locator.page_index) + 1);
+            pos = try appendStr(out, pos, "\n");
             if (hl.note_len > 0) {
-                pos = try appendFmt(out, pos, "- Note: {s}\n", .{hl.note()});
+                pos = try appendStr(out, pos, "- Note: ");
+                pos = try appendStr(out, pos, hl.note());
+                pos = try appendStr(out, pos, "\n");
             }
             pos = try appendStr(out, pos, "\n");
         }
-        if (!hl_found) {
-            pos = try appendStr(out, pos, "- (none)\n");
-        }
+        if (!hl_found) pos = try appendStr(out, pos, "- (none)\n");
         return out[0..pos];
     }
 
     /// Exports bookmarks and highlights for `book_id` as JSON into `out`.
     pub fn exportJson(self: *const AnnotationManager, book_id: u32, out: []u8) AnnotationError![]const u8 {
         var pos: usize = 0;
-        pos = try appendFmt(out, pos, "{{\"book_id\":{d},\"bookmarks\":[", .{book_id});
+        pos = try appendStr(out, pos, "{\"book_id\":");
+        pos = try appendUint(out, pos, book_id);
+        pos = try appendStr(out, pos, ",\"bookmarks\":[");
         var first = true;
         for (self.bookmarks[0..self.bookmark_count]) |bm| {
             if (bm.book_id != book_id) continue;
             if (!first) pos = try appendStr(out, pos, ",");
             first = false;
-            pos = try appendFmt(out, pos, "{{\"id\":{d},\"ch\":{d},\"page\":{d},\"label\":\"", .{
-                bm.id,
-                bm.chapter_index,
-                bm.page_index,
-            });
+            pos = try appendStr(out, pos, "{\"id\":");
+            pos = try appendUint(out, pos, bm.id);
+            pos = try appendStr(out, pos, ",\"ch\":");
+            pos = try appendUint(out, pos, bm.chapter_index);
+            pos = try appendStr(out, pos, ",\"page\":");
+            pos = try appendUint(out, pos, bm.page_index);
+            pos = try appendStr(out, pos, ",\"label\":\"");
             pos = try appendJsonEscaped(out, pos, bm.label());
             pos = try appendStr(out, pos, "\"}");
         }
@@ -512,12 +521,15 @@ pub const AnnotationManager = struct {
             if (hl.locator.book_id != book_id) continue;
             if (!first) pos = try appendStr(out, pos, ",");
             first = false;
-            pos = try appendFmt(out, pos, "{{\"id\":{d},\"ch\":{d},\"page\":{d},\"color\":\"{s}\",\"quote\":\"", .{
-                hl.id,
-                hl.locator.chapter_index,
-                hl.locator.page_index,
-                hl.color.name(),
-            });
+            pos = try appendStr(out, pos, "{\"id\":");
+            pos = try appendUint(out, pos, hl.id);
+            pos = try appendStr(out, pos, ",\"ch\":");
+            pos = try appendUint(out, pos, hl.locator.chapter_index);
+            pos = try appendStr(out, pos, ",\"page\":");
+            pos = try appendUint(out, pos, hl.locator.page_index);
+            pos = try appendStr(out, pos, ",\"color\":\"");
+            pos = try appendStr(out, pos, hl.color.name());
+            pos = try appendStr(out, pos, "\",\"quote\":\"");
             pos = try appendJsonEscaped(out, pos, hl.quote());
             pos = try appendStr(out, pos, "\",\"note\":\"");
             pos = try appendJsonEscaped(out, pos, hl.note());
@@ -571,9 +583,15 @@ fn appendStr(out: []u8, pos: usize, s: []const u8) AnnotationError!usize {
     return pos + s.len;
 }
 
-fn appendFmt(out: []u8, pos: usize, comptime fmt: []const u8, args: anytype) AnnotationError!usize {
-    const slice = std.fmt.bufPrint(out[pos..], fmt, args) catch return error.BufferTooSmall;
-    return pos + slice.len;
+fn appendUint(out: []u8, pos: usize, val: u64) AnnotationError!usize {
+    var tmp: [20]u8 = undefined;
+    return appendStr(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
+}
+
+fn appendHexEscape(out: []u8, pos: usize, ch: u8) AnnotationError!usize {
+    const hex = "0123456789abcdef";
+    const esc = [_]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0xF] };
+    return appendStr(out, pos, &esc);
 }
 
 fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) AnnotationError!usize {
@@ -586,7 +604,7 @@ fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) AnnotationError
             '\r' => pos = try appendStr(out, pos, "\\r"),
             '\t' => pos = try appendStr(out, pos, "\\t"),
             0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F => {
-                pos = try appendFmt(out, pos, "\\u00{x:0>2}", .{ch});
+                pos = try appendHexEscape(out, pos, ch);
             },
             else => {
                 try ensureRoom(out, pos, 1);

@@ -91,6 +91,11 @@ pub const ReaderApp = struct {
     last_tap_ms: u64 = 0,
     last_tap_x: u16 = 0,
     last_tap_y: u16 = 0,
+    last_tap_screen: Screen = .library,
+    last_tap_prev_page: u32 = 0,
+    last_tap_prev_chapter: u16 = 0,
+    last_tap_prev_hud: bool = false,
+    last_tap_mutated_reading: bool = false,
 
     pub fn create() ReaderApp {
         return .{};
@@ -146,6 +151,7 @@ pub const ReaderApp = struct {
     /// preserving honest empty state when zero supported books exist and re-applying saved progress.
     pub fn syncLibraryFromSd(self: *ReaderApp, entries: []const SdBookEntry) usize {
         const count = self.ctrl.shelf.syncFromSd(entries);
+        self.probeLibraryEpubMetadata();
         for (self.ctrl.saved_positions[0..self.ctrl.saved_position_count]) |pos| {
             if (self.ctrl.shelf.findBookMut(pos.book_id)) |book| {
                 book.current_page = pos.page_index;
@@ -157,6 +163,20 @@ pub const ReaderApp = struct {
         self.ctrl.needs_redraw = true;
         self.ctrl.pending_refresh = .gc16_full;
         return count;
+    }
+
+    noinline fn probeLibraryEpubMetadata(self: *ReaderApp) void {
+        if (self.ctrl.engine.book_open) return;
+        const hook = self.book_loader orelse return;
+        if (hook.scratch_buf.len < 2048) return;
+        for (self.ctrl.shelf.books[0..self.ctrl.shelf.book_count]) |*book| {
+            if (book.format != .epub or book.path_len == 0) continue;
+            const n = hook.load_book_fn(hook.ctx, book.path(), hook.scratch_buf) catch continue;
+            if (n == 0 or n >= hook.scratch_buf.len or hook.scratch_buf.len - n < 512) continue;
+            if (catalog_mod.probeEpubOpfMeta(hook.scratch_buf[0..n], hook.scratch_buf[n..])) |sum| {
+                self.ctrl.shelf.updateBookMetadata(book.id, sum.title(), sum.author());
+            }
+        }
     }
 
     /// Returns the SD path of the currently open book, or `null` if none is open.
@@ -241,28 +261,10 @@ pub const ReaderApp = struct {
     }
 
     pub fn openEpubArchive(self: *ReaderApp, book_id: u32, archive_bytes: []const u8, scratch_buf: []u8) (zip_mod.ZipError || epub_mod.EpubError)!usize {
-        return self.openEpubArchiveInternal(book_id, archive_bytes, scratch_buf, null, false);
+        return self.openEpubArchiveInternal(book_id, archive_bytes, scratch_buf, null, true);
     }
 
     const ExtractedEpub = struct { summary: epub_mod.OpfSummary, chosen_spine: usize, chosen_xhtml: []const u8, ncx_xml: ?[]const u8 };
-
-    noinline fn populateOpfPkgSummary(self: *ReaderApp, sum: epub_mod.OpfSummary) void {
-        self.epub_pkg = undefined;
-        const pkg = &self.epub_pkg.?;
-        pkg.title_len = sum.title_len;
-        @memcpy(pkg.title_buf[0..sum.title_len], sum.title());
-        pkg.author_len = sum.author_len;
-        @memcpy(pkg.author_buf[0..sum.author_len], sum.author());
-        pkg.lang_len = sum.lang_len;
-        @memcpy(pkg.lang_buf[0..sum.lang_len], sum.language());
-        pkg.rtl_progression = sum.rtl_progression;
-        pkg.manifest_count = 0;
-        pkg.total_manifest_count = sum.manifest_count;
-        pkg.spine_count = @intCast(@min(sum.spine_count, epub_mod.MAX_SPINE_ITEMS));
-        pkg.total_spine_count = sum.spine_count;
-        pkg.ncx_href_len = 0;
-        pkg.truncated = false;
-    }
 
     noinline fn tryExtractSpine(self: *ReaderApp, archive_bytes: []const u8, opf_path: []const u8, opf_xml: []const u8, spine_idx: usize, work_buf: []u8, cfg: epub_mod.ReflowConfig) ?usize {
         const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_idx) catch null) orelse return null;
@@ -285,11 +287,11 @@ pub const ReaderApp = struct {
         const opf_xml = try zip_mod.readEntryDirect(archive_bytes, opf_path, scratch_buf);
         const summary = try epub_mod.parseOpfMetadata(opf_xml);
         if (summary.spine_count == 0) return error.InvalidOpf;
-        self.populateOpfPkgSummary(summary);
+        @import("epub_opf.zig").populateOpfPkgSummary(&self.epub_pkg, summary);
 
         var ncx_href_buf: [epub_mod.MAX_HREF_LEN]u8 = @splat(0);
         var ncx_href_len: usize = 0;
-        if (findNcxHrefInOpf(opf_xml)) |nh| {
+        if (@import("epub_opf.zig").findNcxHrefInOpf(opf_xml)) |nh| {
             ncx_href_len = @min(nh.len, ncx_href_buf.len);
             @memcpy(ncx_href_buf[0..ncx_href_len], nh[0..ncx_href_len]);
         }
@@ -308,7 +310,7 @@ pub const ReaderApp = struct {
         if (chosen_len == 0) {
             for (0..@min(summary.spine_count, 32)) |si| {
                 const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, si) catch null) orelse continue;
-                if (href.len == 0 or (summary.spine_count > 1 and isFrontMatterHref(href))) continue;
+                if (href.len == 0 or (summary.spine_count > 1 and @import("epub_opf.zig").isFrontMatterHref(href))) continue;
                 if (self.tryExtractSpine(archive_bytes, opf_path, opf_xml, si, work_buf, cfg)) |len| {
                     chosen_spine = si;
                     chosen_len = len;
@@ -440,27 +442,7 @@ pub const ReaderApp = struct {
     }
 
     noinline fn openCbzFromBytes(self: *ReaderApp, book_id: u32, archive_bytes: []const u8) bool {
-        const cd = zip_mod.inspectCentralDir(archive_bytes) catch return false;
-        self.cbz.reset();
-        var cur: u64 = cd.central_dir_offset;
-        const cd_end: u64 = @as(u64, cd.central_dir_offset) + @as(u64, cd.central_dir_size);
-        var seen: u32 = 0;
-        while (cur + 46 <= cd_end and seen < cd.total_records) : (seen += 1) {
-            const idx: usize = @intCast(cur);
-            if (std.mem.readInt(u32, archive_bytes[idx..][0..4], .little) != 0x0201_4b50) break;
-            const comp_sz = std.mem.readInt(u32, archive_bytes[idx + 20 ..][0..4], .little);
-            const name_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 28 ..][0..2], .little);
-            const extra_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 30 ..][0..2], .little);
-            const cmt_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 32 ..][0..2], .little);
-            const lfh_off = std.mem.readInt(u32, archive_bytes[idx + 42 ..][0..4], .little);
-            const rec_end = cur + 46 + name_len + extra_len + cmt_len;
-            if (rec_end > cd_end) break;
-            const name = archive_bytes[idx + 46 .. idx + 46 + @as(usize, @intCast(name_len))];
-            cur = rec_end;
-            if (name.len > 0 and name[name.len - 1] != '/' and isCbzImageName(name)) {
-                self.cbz.addPage(name, lfh_off, comp_sz, 0, 0) catch break;
-            }
-        }
+        if (!cbz_pages_mod.indexCbzArchive(&self.cbz, archive_bytes)) return false;
         const spreads = self.openLoadedCbz(book_id) catch return false;
         if (self.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = @intCast(@max(spreads, 1));
         return true;
@@ -559,14 +541,6 @@ pub const ReaderApp = struct {
         self.populatePageTextFromXhtml(chapter_xhtml, self.ctrl.engine.current_page, self.reflowConfig());
         self.loaded_page_index = self.ctrl.engine.current_page;
         self.ctrl.needs_redraw = true;
-    }
-
-    fn isFrontMatterHref(href: []const u8) bool {
-        const tags = [_][]const u8{ "titlepage", "imprint", "epigraph", "frontispiece", "halftitle", "colophon", "uncopyright", "cover" };
-        for (tags) |tag| {
-            if (std.mem.indexOf(u8, href, tag) != null) return true;
-        }
-        return false;
     }
 
     noinline fn populatePageTextFromXhtml(self: *ReaderApp, xhtml: []const u8, page_index: u32, cfg: epub_mod.ReflowConfig) void {
@@ -699,8 +673,6 @@ pub const ReaderApp = struct {
         self.last_render_stats = render_mod.renderScreenCtx(&self.ctrl, rctx);
         if (self.dict_popup.visible) {
             _ = self.dict_popup.renderCtx(rctx);
-            const pb = self.dict_popup.bounds;
-            _ = sheets_mod.drawDictActionBarCtx(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), rctx);
         }
         surf.commitToFwOsCanvas(canvas);
         const mode = mapRefreshHint(hint);
@@ -733,8 +705,16 @@ pub const ReaderApp = struct {
         const bar = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h);
         for (bar.pills, 0..) |r, idx| {
             if (!r.contains(x, y)) continue;
-            if ((idx == 0 or idx == 1) and self.ctrl.engine.book_open and self.dict_popup.queryWord().len > 0) {
-                _ = self.ctrl.annotations.addHighlight(.{ .book_id = self.ctrl.engine.book_id, .chapter_index = self.ctrl.engine.current_chapter, .page_index = self.ctrl.engine.current_page }, .yellow, self.dict_popup.queryWord(), if (idx == 1) "Quick note" else "", self.ctrl.now_ts) catch {};
+            if (!self.dict_popup.entry.found and idx == 0) {
+                self.dict_popup.close();
+                _ = self.ctrl.toggleTranslateOverlay();
+                self.ctrl.pending_refresh = .gc16_full;
+                return true;
+            }
+            const do_hl = if (self.dict_popup.entry.found) (idx == 0 or idx == 1) else (idx == 1);
+            if (do_hl and self.ctrl.engine.book_open and self.dict_popup.queryWord().len > 0) {
+                const note_txt = if (self.dict_popup.entry.found and idx == 1) "Quick note" else "";
+                _ = self.ctrl.annotations.addHighlight(.{ .book_id = self.ctrl.engine.book_id, .chapter_index = self.ctrl.engine.current_chapter, .page_index = self.ctrl.engine.current_page }, .yellow, self.dict_popup.queryWord(), note_txt, self.ctrl.now_ts) catch {};
                 self.ctrl.settings_dirty = true;
             }
             self.dict_popup.close();
@@ -751,30 +731,82 @@ pub const ReaderApp = struct {
     noinline fn handleTouch(self: *ReaderApp, ctx: *os.AppContext, t: os.TouchEvent) bool {
         return switch (t.action) {
             .tap => blk: {
-                const is_double = self.isDoubleTap(ctx.uptime_ms, t.x, t.y);
-                self.last_tap_ms = ctx.uptime_ms;
-                self.last_tap_x = t.x;
-                self.last_tap_y = t.y;
-                if (self.dict_popup.visible) break :blk self.handleDictPopupTap(t.x, t.y);
-                if (is_double and self.ctrl.screen == .reading) break :blk self.ctrl.handleDoubleTap(t.x, t.y);
+                if (self.dict_popup.visible) {
+                    self.last_tap_ms = 0;
+                    self.last_tap_mutated_reading = false;
+                    break :blk self.handleDictPopupTap(t.x, t.y);
+                }
+                const is_double = self.ctrl.screen == .reading and self.last_tap_screen == .reading and self.isDoubleTap(ctx.uptime_ms, t.x, t.y);
+                if (is_double) {
+                    self.last_tap_ms = 0;
+                    if (self.last_tap_mutated_reading and self.ctrl.engine.book_open) {
+                        self.ctrl.engine.current_page = @min(self.last_tap_prev_page, self.ctrl.engine.total_pages -| 1);
+                        self.ctrl.engine.current_chapter = self.last_tap_prev_chapter;
+                        self.ctrl.engine.hud_visible = self.last_tap_prev_hud;
+                    }
+                    self.last_tap_mutated_reading = false;
+                    break :blk self.ctrl.handleDoubleTap(t.x, t.y);
+                }
+                const prev_screen = self.ctrl.screen;
+                const prev_page = self.ctrl.engine.current_page;
+                const prev_ch = self.ctrl.engine.current_chapter;
+                const prev_hud = self.ctrl.engine.hud_visible;
                 if (self.ctrl.screen == .library) {
                     if (self.ctrl.book_sheet.visible) {
                         const slo = layout_mod.BookActionSheetLayout.compute(self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h, self.ctrl.book_sheet.showing_info);
                         if (!self.ctrl.book_sheet.showing_info and slo.action_pills[0].contains(t.x, t.y)) {
                             const bid = self.ctrl.book_sheet.book_id;
                             self.ctrl.closeBookActionSheet();
+                            self.last_tap_ms = 0;
+                            self.last_tap_mutated_reading = false;
                             break :blk self.openBookFromLibrary(bid);
                         }
                         break :blk self.ctrl.handleTap(t.x, t.y);
                     }
-                    if (self.ctrl.hitTestLibraryBook(t.x, t.y)) |book_id| break :blk self.openBookFromLibrary(book_id);
+                    if (self.ctrl.hitTestLibraryBook(t.x, t.y)) |book_id| {
+                        self.last_tap_ms = 0;
+                        self.last_tap_mutated_reading = false;
+                        break :blk self.openBookFromLibrary(book_id);
+                    }
                 }
-                break :blk self.ctrl.handleTap(t.x, t.y);
+                const ok = self.ctrl.handleTap(t.x, t.y);
+                if (self.ctrl.home_requested) {
+                    self.ctrl.home_requested = false;
+                    self.last_tap_ms = 0;
+                    self.last_tap_mutated_reading = false;
+                    _ = self.stats.endSession(ctx.uptime_ms / 1000);
+                    self.ctrl.onSuspend();
+                    ctx.goHome() catch {};
+                    break :blk true;
+                }
+                if (prev_screen == .reading and self.ctrl.screen == .reading and self.ctrl.engine.book_open) {
+                    self.last_tap_ms = ctx.uptime_ms;
+                    self.last_tap_x = t.x;
+                    self.last_tap_y = t.y;
+                    self.last_tap_screen = .reading;
+                    self.last_tap_prev_page = prev_page;
+                    self.last_tap_prev_chapter = prev_ch;
+                    self.last_tap_prev_hud = prev_hud;
+                    self.last_tap_mutated_reading = (self.ctrl.engine.current_page != prev_page or
+                        self.ctrl.engine.current_chapter != prev_ch or
+                        self.ctrl.engine.hud_visible != prev_hud);
+                } else {
+                    self.last_tap_ms = 0;
+                    self.last_tap_mutated_reading = false;
+                }
+                break :blk ok;
             },
             .long_press => if (self.ctrl.screen == .reading) blk: {
                 var word_buf: [48]u8 = undefined;
-                if (render_mod.hitTestProseWord(&self.ctrl, t.x, t.y, &word_buf)) |word| {
-                    _ = self.lookupWord(word, t.x, t.y);
+                if (render_mod.hitTestProseWordRect(&self.ctrl, t.x, t.y, &word_buf)) |hit| {
+                    _ = self.dict_popup.openForWordAtRect(
+                        hit.word,
+                        os.Rect.init(hit.rect.x, hit.rect.y, hit.rect.w, hit.rect.h),
+                        self.ctrl.engine.viewport_w,
+                        self.ctrl.engine.viewport_h,
+                    );
+                    self.ctrl.needs_redraw = true;
+                    self.ctrl.pending_refresh = .du_fast;
                     break :blk true;
                 }
                 if (self.ctrl.page_line_count == 0) {
@@ -900,9 +932,15 @@ pub const ReaderApp = struct {
                 }
             }
         }
-        if (chapter_changed and self.ctrl.engine.current_chapter == self.active_chapter_spine) return;
-        if (page_changed) {
-            self.stats.recordPageTurn(countPageWords(&self.ctrl), self.ctrl.now_ts);
+        if (chapter_changed and self.ctrl.engine.current_chapter == self.active_chapter_spine and self.ctrl.engine.current_page == self.loaded_page_index) return;
+        if (chapter_changed and self.ctrl.engine.current_chapter != self.active_chapter_spine) {
+            self.ctrl.clearPageText();
+            self.loaded_page_index = self.ctrl.engine.current_page;
+            self.notifyStateChanged();
+            return;
+        }
+        if (page_changed or (chapter_changed and self.ctrl.engine.current_page != self.loaded_page_index)) {
+            if (page_changed) self.stats.recordPageTurn(countPageWords(&self.ctrl), self.ctrl.now_ts);
             self.updateReadingEta();
             if (self.active_chapter_xhtml) |xhtml| {
                 if (self.active_chapter_book_id == self.ctrl.engine.book_id and self.active_chapter_spine == self.ctrl.engine.current_chapter) {
@@ -940,46 +978,9 @@ pub const ReaderApp = struct {
     }
 };
 
-fn findNcxHrefInOpf(xml: []const u8) ?[]const u8 {
-    var cursor: usize = 0;
-    while (std.mem.indexOf(u8, xml[cursor..], "<item")) |rel| {
-        const start = cursor + rel;
-        const end_rel = std.mem.indexOfScalar(u8, xml[start..], '>') orelse break;
-        const tag = xml[start .. start + end_rel + 1];
-        cursor = start + end_rel + 1;
-        if (std.mem.indexOf(u8, tag, "dtbncx") == null) continue;
-        if (std.mem.indexOf(u8, tag, "href=\"")) |pos| {
-            const s = pos + 6;
-            const e = std.mem.indexOfScalar(u8, tag[s..], '"') orelse continue;
-            if (e > 0) return tag[s .. s + e];
-        }
-    }
-    return null;
-}
-
-fn isCbzImageName(name: []const u8) bool {
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
-    const ext = name[dot..];
-    for ([_][]const u8{ ".jpg", ".jpeg", ".png", ".pgm", ".webp", ".bmp" }) |e| {
-        if (std.ascii.eqlIgnoreCase(ext, e)) return true;
-    }
-    return false;
-}
-
 fn countPageWords(ctrl: *const ReaderController) u16 {
     var words: u32 = 0;
-    for (ctrl.page_lines[0..ctrl.page_line_count]) |*ln| {
-        var in_word = false;
-        for (ln.text()) |b| {
-            const is_ws = (b == ' ' or b == '\t' or b == '\n' or b == '\r');
-            if (!is_ws and !in_word) {
-                words += 1;
-                in_word = true;
-            } else if (is_ws) {
-                in_word = false;
-            }
-        }
-    }
+    for (ctrl.page_lines[0..ctrl.page_line_count]) |*ln| words += stats_mod.countWordsInSlice(ln.text());
     return @intCast(@min(words, std.math.maxInt(u16)));
 }
 
@@ -1193,7 +1194,7 @@ test "ReaderApp parses >64-manifest-item EPUB and populates real reflowed page t
     try std.testing.expect(app.ctrl.page_line_count >= 1);
     try std.testing.expect(app.ctrl.engine.toc_count == 1);
 
-    // Render into real 1072x1448 gray8 canvas and confirm non-blank real text pixels in both light & dark modes.
+    // Render into real 1072x1448 gray8 canvas and confirm non-blank real text pixels in E-Paper light mode.
     const fb_l = try std.testing.allocator.alloc(u8, @as(usize, os.DISPLAY_WIDTH) * @as(usize, os.DISPLAY_HEIGHT));
     defer std.testing.allocator.free(fb_l);
     @memset(fb_l, 0xFF);
@@ -1652,4 +1653,105 @@ test "ReaderApp host bindings: dict backend, NPU translate backend, CJK atlas, a
     try std.testing.expect(reader_app.ctrl.translate.status != .fallback_no_npu);
     reader_app.attachCbzPageLoader(null, null);
     reader_app.attachTranslateBackend(null);
+}
+
+test "ReaderApp Stage 10: double/triple-tap undo, empty-reading CTA, pagination clamp, HUD dismiss, honest battery" {
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+
+    var app = ReaderApp.create();
+    // Honest battery default is null until synced from live fuel gauge.
+    try std.testing.expectEqual(@as(?u8, null), app.ctrl.battery_pct);
+
+    _ = try app.ctrl.shelf.addBook(.{
+        .id = 7,
+        .title = "Short Book",
+        .author = "Author",
+        .format = .epub,
+        .total_pages = 10,
+    });
+    _ = try runtime.registerApp(app.asApp());
+    try runtime.launchApp("reader");
+
+    // Library page_next clamps at single page instead of advancing into blank pages.
+    try std.testing.expect(!runtime.pushButton(.{ .button = .page_next, .pressed = true }));
+    try std.testing.expectEqual(@as(usize, 0), app.ctrl.shelf.page_index);
+
+    // Empty reading screen recovery CTA navigates back to library.
+    app.ctrl.screen = .reading;
+    app.ctrl.engine.book_open = false;
+    const rd_lo = layout_mod.ReadingLayout.compute(app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h, app.ctrl.settings.margins, false);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = rd_lo.empty_open_lib_pill.x + 20, .y = rd_lo.empty_open_lib_pill.y + 12 + os.STATUS_BAR_HEIGHT }));
+    try std.testing.expectEqual(Screen.library, app.ctrl.screen);
+
+    // Double-tap zooms without leaving accidental tap #1 page-turn; rapid 3rd tap does not re-trigger zoom.
+    try app.ctrl.openBookById(7);
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+    _ = runtime.runTick(100);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 950, .y = 700 }));
+    try std.testing.expectEqual(@as(u32, 1), app.ctrl.engine.current_page);
+    _ = runtime.runTick(120);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 950, .y = 700 }));
+    try std.testing.expect(app.ctrl.engine.zoom.isZoomed());
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+    _ = runtime.runTick(120);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 536, .y = 700 }));
+    try std.testing.expect(app.ctrl.engine.zoom.isZoomed());
+    try std.testing.expect(app.ctrl.engine.hud_visible);
+
+    // Opening Settings from HUD dismisses HUD so returning via < Back leaves HUD closed (fixes Stage 9 CBZ sequence).
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 980, .y = 70 }));
+    try std.testing.expectEqual(Screen.settings, app.ctrl.screen);
+    try std.testing.expect(!app.ctrl.engine.hud_visible);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 80, .y = 74 }));
+    try std.testing.expectEqual(Screen.reading, app.ctrl.screen);
+    try std.testing.expect(!app.ctrl.engine.hud_visible);
+
+    // CBZ extension filter matches cbz_decoder (JPEG/PNG/PGM P5 only).
+    try std.testing.expect(cbz_pages_mod.isSupportedImageName("001.jpg"));
+    try std.testing.expect(cbz_pages_mod.isSupportedImageName("002.PNG"));
+    try std.testing.expect(cbz_pages_mod.isSupportedImageName("003.pgm"));
+    try std.testing.expect(!cbz_pages_mod.isSupportedImageName("004.webp"));
+    try std.testing.expect(!cbz_pages_mod.isSupportedImageName("005.bmp"));
+}
+
+test "ReaderApp syncLibraryFromSd probes real EPUB dc:title/dc:creator and DictPopup miss triggers Translate" {
+    const alice_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "content/library/stress_many_chapters.epub",
+        std.testing.allocator,
+        .limited(128 * 1024),
+    );
+    defer std.testing.allocator.free(alice_bytes);
+
+    const Loader = struct {
+        data: []const u8,
+        fn load(ctx: ?*anyopaque, _: []const u8, dst: []u8) anyerror!usize {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            if (self.data.len > dst.len) return error.BufferTooSmall;
+            @memcpy(dst[0..self.data.len], self.data);
+            return self.data.len;
+        }
+    };
+    const ldr = Loader{ .data = alice_bytes };
+    const scratch = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(scratch);
+
+    var app = ReaderApp.create();
+    app.attachBookLoader(.{ .ctx = @ptrCast(@constCast(&ldr)), .load_book_fn = Loader.load, .scratch_buf = scratch });
+    const count = app.syncLibraryFromSd(&.{.{ .name = "raw_slug.epub", .file_size_bytes = alice_bytes.len }});
+    try std.testing.expectEqual(@as(usize, 1), count);
+    // Metadata parsed from OPF replaces raw filename slug & `--` author!
+    try std.testing.expect(!std.mem.eql(u8, app.ctrl.shelf.books[0].title(), "raw slug"));
+    try std.testing.expect(!std.mem.eql(u8, app.ctrl.shelf.books[0].author(), "--"));
+
+    // Lexicon miss -> tapping button 0 (Translate) closes popup and enables translate overlay.
+    _ = app.openBookFromLibrary(app.ctrl.shelf.books[0].id);
+    _ = app.dict_popup.openForWordAtRect("zzzznotaword", os.Rect.init(200, 200, 80, 28), 1072, 1408);
+    try std.testing.expect(app.dict_popup.visible and !app.dict_popup.entry.found);
+    const pb = app.dict_popup.bounds;
+    const bar = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), 1072, 1408);
+    try std.testing.expect(app.handleDictPopupTap(bar.pills[0].x + 10, bar.pills[0].y + 10));
+    try std.testing.expect(!app.dict_popup.visible);
+    try std.testing.expect(app.ctrl.translate.enabled);
 }

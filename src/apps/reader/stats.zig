@@ -6,6 +6,22 @@
 //! snapshot. Freestanding Cortex-M85 compatible.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
+
+pub fn countWordsInSlice(text: []const u8) u32 {
+    var words: u32 = 0;
+    var in_word = false;
+    for (text) |b| {
+        const is_ws = (b == ' ' or b == '\t' or b == '\n' or b == '\r');
+        if (!is_ws and !in_word) {
+            words += 1;
+            in_word = true;
+        } else if (is_ws) {
+            in_word = false;
+        }
+    }
+    return words;
+}
 
 pub const MAX_WPM_SAMPLES: usize = 16;
 pub const MAX_DAILY_LOG: usize = 30;
@@ -160,10 +176,18 @@ pub const ReadingStats = struct {
 
     /// Formats rolling WPM honestly (`"-- WPM"` until real reading samples exist).
     pub fn formatWpm(self: *const ReadingStats, out: []u8) []const u8 {
+        var w = ui_gfx.fmt.SliceWriter.init(out);
         if (self.rollingWpm()) |wpm| {
-            return std.fmt.bufPrint(out, "{d} WPM", .{wpm}) catch "-- WPM";
+            var num_buf: [20]u8 = undefined;
+            const num = ui_gfx.fmt.fmtUint(&num_buf, wpm);
+            if (num.len + 4 > out.len) return "-- WPM";
+            w.writeSlice(num);
+            w.writeSlice(" WPM");
+            return w.written();
         }
-        return std.fmt.bufPrint(out, "-- WPM", .{}) catch "";
+        if (out.len < 6) return "";
+        w.writeSlice("-- WPM");
+        return w.written();
     }
 
     /// Estimates remaining minutes to finish a book given remaining pages & words/page,

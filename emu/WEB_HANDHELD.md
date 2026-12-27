@@ -6,10 +6,9 @@ virtual handheld web server (`--web`) that streams the live `1072x1448`
 live DAC/audio PCM over WebAudio, and accepts hot-swapped `cpu0`/`cpu1` ELFs
 and virtual microSD file uploads directly from a phone or laptop browser.
 
-> **Integration note:** The exact `--web` CLI flags, `WebSession` wiring,
-> `web_server.zig` HTTP/1.1 listener, and embedded `emu/web_ui.html` asset are
-> wired together in Stage 10 integration (`emu/mcp_main.zig` and `build.zig`).
-> Flag names and HTTP endpoints below match the Stage 10 contract.
+> **Status:** `--web` mode is live and integrated in `ra8-dap-ereader-mcp`
+> (`emu/mcp_main.zig`, `emu/web_session.zig`, `emu/web_server.zig`, embedded
+> `emu/web_ui.html`, and `zig build web -Dwith-emu=true`).
 
 ## Quick Start
 

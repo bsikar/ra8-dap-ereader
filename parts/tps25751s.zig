@@ -208,7 +208,7 @@ pub const Tps25751s = struct {
         if (self.wet_port_fault) return .wet_port_locked;
         if (self.otgSourcing()) return .otg_source_5v;
         if (!self.connected) return .battery_only;
-        if (self.contract_mv >= 9000 and self.powerMilliWatts() >= 15_000) return .pd_desktop_ready;
+        if (self.contract_mv >= 9000 and self.powerMilliWatts() >= 20_000) return .pd_desktop_ready;
         return .usb_5v_portable;
     }
 

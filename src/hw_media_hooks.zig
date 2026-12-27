@@ -19,20 +19,20 @@ pub const sdram_cam_viewer_scratch_base: usize = sdram_wav_scratch_base + sdram_
 pub const sdram_cam_viewer_scratch_size: usize = 256 * 1024;
 pub const sdram_flac_planar_base: usize = sdram_cam_viewer_scratch_base + sdram_cam_viewer_scratch_size;
 pub const sdram_flac_planar_size: usize = 512 * 1024;
+pub const cam_thumb_slot_bytes: usize = 32 * 1024;
+pub const max_reload_thumbs: usize = 8;
+pub const sdram_cam_thumb_base: usize = sdram_flac_planar_base + sdram_flac_planar_size;
+pub const sdram_cam_thumb_size: usize = max_reload_thumbs * cam_thumb_slot_bytes;
 /// First free byte of `SDRAM_APP_ASSETS_CACHE` after the media scratch windows (Wave C hooks start here).
-pub const sdram_media_scratch_end: usize = sdram_flac_planar_base + sdram_flac_planar_size;
+pub const sdram_media_scratch_end: usize = sdram_cam_thumb_base + sdram_cam_thumb_size;
 
 comptime {
     const cam = board.linker_contract.sdram_camera_capture;
     if (sdram_media_scratch_end > assets_cache.base + assets_cache.size)
         @compileError("media scratch overflows SDRAM_APP_ASSETS_CACHE");
-    if (sdram_epub_scratch_base < cam.base + cam.size)
+    if (sdram_epub_scratch_base < cam.base + cam.size or sdram_cam_thumb_base < cam.base + cam.size)
         @compileError("media scratch must not alias SDRAM_CAMERA_CAPTURE");
 }
-
-const sdram_cam_thumb_base: usize = board.linker_contract.sdram_camera_capture.base + 0x1_0000;
-const cam_thumb_slot_bytes: usize = 32 * 1024;
-const max_reload_thumbs: usize = 8;
 
 pub const MusicFileRef = struct {
     track_id: u32 = 0,
@@ -183,7 +183,7 @@ pub fn MediaHooks(
                         if (!ring.writeStereoFrame(fr.left, fr.right)) break;
                     }
                     sent += got;
-                    self.wav_frame_cursor = @intCast(dec.samples_out);
+                    self.wav_frame_cursor = dec.samples_out;
                 }
                 return;
             }
@@ -206,7 +206,7 @@ pub fn MediaHooks(
                         break;
                     }
                 }
-                const fr = board.wav_parser.readPcmFrameI32(info, file_bytes, self.wav_frame_cursor) orelse {
+                const fr = board.wav_parser.readPcmFrameI32(info, file_bytes, @intCast(self.wav_frame_cursor)) orelse {
                     self.wav_streaming = false;
                     ring.stopStream();
                     break;
@@ -253,7 +253,7 @@ pub fn MediaHooks(
                 self.wav_loaded_len = n;
                 self.wav_info = null;
                 self.flac_dec = dec;
-                self.wav_frame_cursor = @intCast(dec.samples_out);
+                self.wav_frame_cursor = dec.samples_out;
                 self.wav_streaming = true;
 
                 if (builtin.os.tag == .freestanding) {
@@ -324,7 +324,7 @@ pub fn MediaHooks(
                 const si = dec.info.stream;
                 const target = (@as(u64, position_ms) * @as(u64, si.sample_rate_hz)) / 1000;
                 dec.seekToSample(target) catch {};
-                self.wav_frame_cursor = @intCast(dec.samples_out);
+                self.wav_frame_cursor = dec.samples_out;
                 self.wav_streaming = true;
                 if (builtin.os.tag == .freestanding) {
                     const ring = DapMod.PcmStagingRing.hardware();
@@ -435,32 +435,29 @@ pub fn MediaHooks(
         }
 
         pub fn reloadBooksLibrary(self: *Owner, reader_app: *ReaderMod.ReaderApp) void {
-            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
-            const items = self.sd_svc.listBooks(&entries) catch {
+            const items = self.sd_svc.listBooks(&self.dir_entries_scratch) catch {
                 self.sd_books_count = 0;
                 _ = reader_app.syncLibraryFromSd(&.{});
                 return;
             };
-            var sd_books: [board.sd_storage.MAX_DIR_LIST]ReaderMod.SdBookEntry = undefined;
             for (items, 0..) |*it, i| {
-                sd_books[i] = .{
+                self.books_scratch[i] = .{
                     .name = it.name(),
                     .file_size_bytes = it.file_size,
                     .is_dir = it.is_dir,
                 };
             }
-            self.sd_books_count = @intCast(reader_app.syncLibraryFromSd(sd_books[0..items.len]));
+            self.sd_books_count = @intCast(reader_app.syncLibraryFromSd(self.books_scratch[0..items.len]));
         }
 
         pub fn reloadMusicLibrary(self: *Owner, dap_app: *DapMod.DapApp) void {
-            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
-            const items = self.sd_svc.listMusic(&entries) catch {
+            const items = self.sd_svc.listMusic(&self.dir_entries_scratch) catch {
                 self.sd_music_count = 0;
                 self.music_file_count = 0;
                 _ = dap_app.syncLibraryFromSd(&.{});
                 return;
             };
-            var specs: [board.sd_storage.MAX_DIR_LIST]DapMod.library.TrackSpec = undefined;
+            const specs = &self.tracks_scratch;
             var count: usize = 0;
             for (items) |*it| {
                 if (count >= board.sd_storage.MAX_DIR_LIST) break;
@@ -499,8 +496,7 @@ pub fn MediaHooks(
         }
 
         pub fn reloadCameraGallery(self: *Owner, camera_app: *CameraMod.CameraApp) void {
-            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
-            const items = self.sd_svc.listDir(board.sd_storage.dir_camera, &entries) catch {
+            const items = self.sd_svc.listDir(board.sd_storage.dir_camera, &self.dir_entries_scratch) catch {
                 self.sd_photos_count = 0;
                 return;
             };
@@ -568,7 +564,8 @@ test "hw_media_hooks scratch regions, overflow guards, and direct path join are 
     try std.testing.expectEqual(deterministicTrackId("TONE_48K.WAV"), deterministicTrackId("tone_48k.wav"));
     try std.testing.expect(deterministicTrackId("tone_48k.wav") != 0);
     const cam_part = board.linker_contract.sdram_camera_capture;
-    try std.testing.expect(sdram_cam_thumb_base + max_reload_thumbs * cam_thumb_slot_bytes <= cam_part.base + cam_part.size);
+    try std.testing.expect(sdram_cam_thumb_base >= cam_part.base + cam_part.size);
+    try std.testing.expect(sdram_cam_thumb_base + sdram_cam_thumb_size <= assets_cache.base + assets_cache.size);
     try std.testing.expect(sdram_epub_scratch_base >= cam_part.base + cam_part.size);
     try std.testing.expectEqual(@as(usize, 0x69C0_0000), sdram_epub_scratch_base);
     try std.testing.expect(sdram_wav_scratch_base >= sdram_epub_scratch_base + sdram_epub_scratch_size);

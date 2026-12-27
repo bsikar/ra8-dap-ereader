@@ -335,15 +335,23 @@ fn buildSampleRdic(allocator: std.mem.Allocator) ![]u8 {
         std.mem.writeInt(u32, buf[boff..][0..4], @intCast(idx), .little);
         std.mem.writeInt(u32, buf[boff + 4 ..][0..4], 1, .little);
         const rec_off = index_off + @as(u32, @intCast(idx)) * 16;
-        std.mem.writeInt(u32, buf[rec_off..][0..4], cur_data, .little);
-        std.mem.writeInt(u16, buf[rec_off + 4 ..][0..2], @intCast(it.w.len), .little);
-        std.mem.writeInt(u16, buf[rec_off + 6 ..][0..2], @intCast(it.d.len), .little);
+        const word_off = cur_data;
         @memcpy(buf[data_off + cur_data ..][0..it.w.len], it.w);
         cur_data += @intCast(it.w.len);
+        const def_off = cur_data;
         @memcpy(buf[data_off + cur_data ..][0..it.d.len], it.d);
         cur_data += @intCast(it.d.len);
+        // Match sd_dict.IndexRecord wire layout: [0..4] headword_offset, [4..8] def_offset,
+        // [8] word_len, [9] pos (1=.noun), [10..12] def_len, [12..16] word_prefix.
+        std.mem.writeInt(u32, buf[rec_off..][0..4], word_off, .little);
+        std.mem.writeInt(u32, buf[rec_off + 4 ..][0..4], def_off, .little);
+        buf[rec_off + 8] = @intCast(it.w.len);
+        buf[rec_off + 9] = 1; // .noun
+        std.mem.writeInt(u16, buf[rec_off + 10 ..][0..2], @intCast(it.d.len), .little);
+        const plen = @min(it.w.len, 4);
+        @memcpy(buf[rec_off + 12 ..][0..plen], it.w[0..plen]);
     }
-    const crc = std.hash.Crc32.hash(buf[64..]);
+    const crc = std.hash.Crc32.hash(buf[32..]);
     std.mem.writeInt(u32, buf[28..32], crc, .little);
     return buf;
 }
@@ -541,15 +549,25 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     // Close QuickShade by tapping below panel (global pull already returned to Launcher Home).
     try tapAndSettle(sess, mounted, state, &started, false, 536, 760, 2);
 
-    // 4. Launch Reader (275, 182) -> open alice.epub (186, 260) -> tap top-right Dog-Ear (1024, 88).
+    // 4. Launch Reader (275, 182) -> open manga.cbz (slot 1 at 536, 260) first so HUD state is fresh on all branches.
     try tapAndSettle(sess, mounted, state, &started, false, 275, 182, 2);
+    const crc_reader_lib = state.epd.visibleCrc32();
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 260, 6);
+    const crc_cbz = state.epd.visibleCrc32();
+    try std.testing.expect(crc_cbz != crc_reader_lib);
+    try maybeDumpStage9(state, "18_reader_cbz_manga");
+
+    // Return to Reader Library via center HUD (536, 720) -> Back to Library (90, 70), then open alice.epub (186, 260).
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
+    try tapAndSettle(sess, mounted, state, &started, false, 90, 70, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 186, 260, 6);
     const crc_reading = state.epd.visibleCrc32();
+    try std.testing.expect(crc_reading != crc_cbz);
     try tapAndSettle(sess, mounted, state, &started, false, 1024, 88, 2);
     try std.testing.expect(state.epd.visibleCrc32() != crc_reading);
     try maybeDumpStage9(state, "16_reader_live_serif_dogear");
 
-    // 4b. Long-press a word on the page -> SD .RDIC Dictionary Popup!
+    // 4b. Long-press a word on the page -> SD .RDIC Dictionary Popup with real definition!
     try longPressAndSettle(sess, mounted, state, &started, false, 320, 240, 12, 2);
     try maybeDumpStage9(state, "16b_reader_dict_popup");
     // Dismiss dictionary popup by tapping top-left margin.
@@ -559,12 +577,8 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 980, 70, 2);
     try maybeDumpStage9(state, "17_reader_3tab_settings");
-    // Close settings (< Back at 80, 74) -> open HUD -> Back to Library (90, 70) -> open manga.cbz (536, 260).
+    // Close settings (< Back at 80, 74) back to Reading before physical button ergonomics.
     try tapAndSettle(sess, mounted, state, &started, false, 80, 74, 2);
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
-    try tapAndSettle(sess, mounted, state, &started, false, 90, 70, 2);
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 260, 6);
-    try maybeDumpStage9(state, "18_reader_cbz_manga");
 
     // 6. Exercise physical button ergonomics: PAGE_PREV/NEXT chord (>= 30 ms debounce) + Hall cover.
     const flushes_before = state.epd.refresh_count;
@@ -644,9 +658,15 @@ test "Wave C E2E 2: Settings Apps Manager (.fwapp v3), TaskMgr/PowerGov, and Liv
     // 2. Back to Settings root (84, 74) -> open Task Manager & Power Governor row (536, 1125).
     try tapAndSettle(sess, mounted, state, &started, true, 84, 74, 4);
     try tapAndSettle(sess, mounted, state, &started, true, 536, 1125, 4);
-    try std.testing.expect(state.epd.visibleCrc32() != crc_set_root);
+    const crc_tm_tasks = state.epd.visibleCrc32();
+    try std.testing.expect(crc_tm_tasks != crc_set_root);
     try std.testing.expect(darkPixelFractionPct(state) < 35);
     try maybeDumpStage9(state, "23_settings_taskmgr_power");
+    // Switch to Power & Rails tab (center tab at screen 536, 146) and capture Stage 10 Power tab.
+    try tapAndSettle(sess, mounted, state, &started, true, 536, 146, 4);
+    try std.testing.expect(state.epd.visibleCrc32() != crc_tm_tasks);
+    try std.testing.expect(darkPixelFractionPct(state) < 35);
+    try maybeDumpStage9(state, "23b_settings_taskmgr_power_tab");
 
     // 3. Go Home (536, 20) -> Launch DAP (797, 182) -> Play /MUSIC/tone_48k.flac (536, 212)!
     try tapAndSettle(sess, mounted, state, &started, true, 536, 20, 2);

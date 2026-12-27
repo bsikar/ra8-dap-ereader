@@ -487,15 +487,8 @@ test "camera burst thumbnails -> E-Ink thumb_grid + Compositor Light/Dark golden
     const c0 = thumb_grid.cardLayout(grid_cfg, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(?u16, 0), thumb_grid.hitTestCard(grid_cfg, c0.card_rect.x + 10, c0.card_rect.y + 10));
 
-    // Toggle Dark mode: single-pass in-place inversion + GC16 clear.
-    comp.setTheme(.dark);
-    const dark_res = try comp.composeAndSchedule(&front, &prev, &sched, 25, 200);
-    try std.testing.expect(dark_res.dark_inverted);
-    const dark_ref = dark_res.scheduled_refresh orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(ed060khe.RefreshMode.gc16, dark_ref.mode);
-    // Pinned Light & Dark golden CRC-32 anchors for the 4-layer camera burst gallery screen.
+    // Pinned E-Paper Light golden CRC-32 anchor for the 4-layer camera burst gallery screen.
     try std.testing.expectEqual(@as(u32, 0x9A6135E8), light_res.surface_crc32);
-    try std.testing.expectEqual(@as(u32, 0x5ABA00BB), dark_res.surface_crc32);
 }
 
 test "media DSP fault injection: invalid EQ rate/band, full-scale saturation limiter ceiling, and abort ramp" {

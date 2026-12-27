@@ -5,7 +5,7 @@ Hardware and firmware safety locks enforced across the RA8P1 E-Reader and audiop
 ## 1. Relay Hot-Switch & Break-Before-Make Anti-Pop
 
 - **Hardware:** Omron `K404`/`K405` output selector (`AUDIO_OUT_SEL`, `PC15`: LOW = 3.5 mm SE `J401` via 100k pull-down `R554`; HIGH = 4.4 mm balanced `J402`) and anti-pop mute relay (`AUDIO_MUTE_RELAY_N`, `P600`).
-- **Invariants (`fw_drv_audio.amp_relays`, `emu/ics/amp_relay.zig`):**
+- **Invariants (`fw_drv_audio.amp_relays`, `parts/amp_relay.zig`):**
   1. Boots into safe-off muted state (`AUDIO_MUTE_RELAY_N = LOW`, `AUDIO_DESK_EN = LOW`, `AUDIO_AUX_EN = LOW`).
   2. Every relay or rail transition engages mute first and waits the configured settle window before switching.
   3. Break-before-make: desktop HV rails (`AUDIO_DESK_EN = LOW`) disable and discharge before any `K404`/`K405` toggle or output-mode change.
@@ -34,6 +34,7 @@ Hardware and firmware safety locks enforced across the RA8P1 E-Reader and audiop
 | `.hot_disable_desktop_amp` | `>= 50 C` | `< 47 C` | Immediate desktop HV foldback (`LT8582` off, mute-first) |
 | `.critical_shutdown` | `>= 60 C` | `< 55 C` (latched) | Safe-off all power consumers and assert `LTC2954` `KILL#` |
 
+- **Board vs. Case vs. Silicon Distinction (`src/board/power.zig` `thermal`):** `src/main.zig` and `src/cpu1_main.zig` enforce these exact `TMP1075` hot-zone board tiers (`45 / 50 / 60 C`) directly from `board.power.thermal`, keeping enclosure skin below `55 C` (`max_continuous_case_temp_c`), LiPo charging below `45 C`, and pack discharge below `60 C`; these are board/enclosure limits, distinct from the `125 C` silicon die junction ceiling (`max_silicon_junction_temp_c`).
 - `fw_os_diagnostics.thermal_telemetry` supplements hard trip thresholds with fixed-point OLS slope prediction (`ZoneTrendRing`) and multi-rail droop histograms (`RailDroopHistogram`).
 
 ## 5. 2S LiPo Charger, Pack Clamps, SoC Aging & Shipping Mode
@@ -68,14 +69,14 @@ Hardware and firmware safety locks enforced across the RA8P1 E-Reader and audiop
   - `EPD_PWRGOOD` (`P500`) and PMIC `PG` status must assert before any parallel GLCDC/Port-9 waveform drive; any PG timeout or thermal/rail fault aborts immediately with automatic emergency discharge.
   - 9-bit `VCOM` DAC (`0..-5.11 V`, `10 mV/LSB`) enforces the per-panel barcode calibration window (`0.50..3.50 V` default bounds).
 
-## 9. `LTC2954` Pushbutton Supervisor, 25-Rail Sleep Audit & `KILL#` Latch
+## 9. `LTC2954` Pushbutton Supervisor, 31-Rail Sleep Audit & `KILL#` Latch
 
 - **Hardware:** Always-on `ADI LTC2954ITS8-1` (`+3V3_AON` / `VSYS`) controls `MAIN_PWR_EN`, reading `POWER_BUTTON_N` (`P303` / `IRQ29-DS` deep-standby wake) and receiving open-drain `POWER_KILL_N` (`P207`).
 - **Invariants (`fw_drv_power.{ltc2954,sleep_wake}`, `src/board/power_modes.zig`):**
   - Firmware holds `POWER_KILL_N = HIGH` during normal run to keep `MAIN_PWR_EN` latched.
   - Long-press triggers graceful shutdown (`shutdown_requested`); exceeding `shutdown_timeout_ms` forces `POWER_KILL_N = LOW` (`shutdown_timeout_kill`).
   - Critical thermal or pack faults invoke `triggerCriticalShutdown()`, immediately dropping `MAIN_PWR_EN`, which hardware-gates `+3V3_SYS`, `+1V8_SYS`, `AUDIO_AUX_EN`, and `AUDIO_DESK_EN` off.
-  - Before entering Software Standby or Deep Software Standby, `fw_drv_power.sleep_wake` audits all 25 rails against sleep-leakage allowances and enforces wake-storm suppression across IRQ wake sources (`DPSIER0..5`, `DPSBYCR.IOKEEP`).
+  - Before entering Software Standby or Deep Software Standby, `fw_drv_power.sleep_wake` audits all 31 rails against sleep-leakage allowances and enforces wake-storm suppression across IRQ wake sources (`DPSIER0..5`, `DPSBYCR.IOKEEP`).
 
 ## 10. Sensors, Hall Cover & `XU316` UAC2 Clock/Ownership Interlocks
 

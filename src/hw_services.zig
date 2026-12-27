@@ -229,38 +229,6 @@ pub fn readPhysicalInputsRaw(mmio: board.hal_mmio.MmioBus) PhysicalInputs {
     };
 }
 
-/// Debounced edge tracker for physical cover Hall switch and nav/volume buttons.
-pub const PhysicalButtonPoller = struct {
-    page_prev_btn: DebouncedButton = .{},
-    page_next_btn: DebouncedButton = .{},
-    vol_up_btn: DebouncedButton = .{},
-    vol_down_btn: DebouncedButton = .{},
-    cover_closed: bool = false,
-
-    pub const Edges = struct {
-        cover_changed: bool = false,
-        cover_closed: bool = false,
-        page_prev: bool = false,
-        page_next: bool = false,
-        vol_up: bool = false,
-        vol_down: bool = false,
-    };
-
-    pub fn poll(self: *PhysicalButtonPoller, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) Edges {
-        const raw = readPhysicalInputsRaw(mmio);
-        const cov_changed = raw.cover_closed != self.cover_closed;
-        self.cover_closed = raw.cover_closed;
-        return .{
-            .cover_changed = cov_changed,
-            .cover_closed = raw.cover_closed,
-            .page_prev = self.page_prev_btn.update(raw.page_prev, uptime_ms),
-            .page_next = self.page_next_btn.update(raw.page_next, uptime_ms),
-            .vol_up = self.vol_up_btn.update(raw.vol_up, uptime_ms),
-            .vol_down = self.vol_down_btn.update(raw.vol_down, uptime_ms),
-        };
-    }
-};
-
 /// Enforces `>= 10 ms` mute settle (`AUDIO_MUTE_RELAY_N = 0`, `AUDIO_DESK_EN = 0`)
 /// before toggling `AUDIO_OUT_SEL` (`PC15`) for Omron `K400..405` relay switching.
 pub const AudioRelaySequencer = struct {
@@ -353,14 +321,19 @@ pub fn HwServices(
         sd_music_count: u16 = 0,
         last_recent_sig: u64 = 0,
 
-        // DAP /MUSIC WAV streaming state (SDRAM 0x6880_0000 -> PcmStagingRing)
+        // Resident .bss directory/library scan scratch (zero 4-7 KiB DTCM stack arrays).
+        dir_entries_scratch: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined,
+        books_scratch: [board.sd_storage.MAX_DIR_LIST]ReaderMod.SdBookEntry = undefined,
+        tracks_scratch: [board.sd_storage.MAX_DIR_LIST]DapMod.library.TrackSpec = undefined,
+
+        // DAP /MUSIC WAV/FLAC streaming state (SDRAM_APP_ASSETS_CACHE 0x69E0_0000 -> PcmStagingRing)
         music_files: [board.sd_storage.MAX_DIR_LIST]media_hooks_mod.MusicFileRef = @splat(.{}),
         music_file_count: usize = 0,
         wav_track_id: u32 = 0,
         wav_loaded_len: usize = 0,
         wav_info: ?board.wav_parser.WavInfo = null,
         flac_dec: ?board.flac_decoder.Decoder = null,
-        wav_frame_cursor: usize = 0,
+        wav_frame_cursor: u64 = 0,
         wav_streaming: bool = false,
         mic_capture_active: bool = false,
         adc_woken: bool = false,
@@ -398,8 +371,6 @@ pub fn HwServices(
         // Ambient light (OPT4001 @ 0x44), accelerometer (LIS2DTW12 @ 0x18), and physical buttons
         last_als_mlux: ?u32 = null,
         last_accel: ?AccelSample = null,
-        button_poller: PhysicalButtonPoller = .{},
-        last_button_edges: PhysicalButtonPoller.Edges = .{},
 
         runtime_ptr: ?*FwOs.Os = null,
         cam_app_ptr: ?*CameraMod.CameraApp = null,
@@ -530,12 +501,6 @@ pub fn HwServices(
         pub fn pollSensors(self: *Self) void {
             if (pollOpt4001MilliLux(self.mmio)) |mlux| self.last_als_mlux = mlux;
             if (pollLis2dtw12Accel(self.mmio)) |sample| self.last_accel = sample;
-        }
-
-        pub fn pollPhysicalButtons(self: *Self, uptime_ms: u64) PhysicalButtonPoller.Edges {
-            const edges = self.button_poller.poll(self.mmio, uptime_ms);
-            self.last_button_edges = edges;
-            return edges;
         }
 
         fn ensureMicAdcAwake(self: *Self) void {
@@ -735,8 +700,8 @@ pub fn HwServices(
                 if (!ext_powered) return;
             }
 
-            // Enforce <= 30 s U317 CAM_3V3 thermal burst cap.
-            if (self.cam_self_powered and uptime_ms -| self.cam_pwr_on_ms >= cam_max_burst_ms) {
+            // Enforce <= 30 s U317 CAM_3V3 thermal burst cap unconditionally (even if externally powered).
+            if (uptime_ms -| self.cam_pwr_on_ms >= cam_max_burst_ms) {
                 self.stopCameraRails(uptime_ms);
                 self.cam_thermal_throttled = true;
                 return;
@@ -812,7 +777,6 @@ pub fn HwServices(
             var changed = false;
 
             _ = self.relay_seq.step(self.mmio, uptime_ms);
-            _ = self.pollPhysicalButtons(uptime_ms);
 
             const fl = runtime.compositor.frontlight;
             if (fl.cool != self.last_fl_cool or fl.warm != self.last_fl_warm or fl.enabled != self.last_fl_enabled) {
@@ -1062,13 +1026,11 @@ test "OPT4001 CRC decode, physical button polling, and LIS2DTW12 axis decode" {
     try std.testing.expectEqual(@as(?u32, mlux), pollOpt4001MilliLux(hw.bus()));
 
     // Physical active-LOW inputs: COVER_INT_N, PAGE_PREV_N, PAGE_NEXT_N, VOL_UP_N, VOL_DOWN_N.
-    var poller: PhysicalButtonPoller = .{};
     hw.setPinIn(board.gpio.buttons.cover_int_n, false);
     hw.setPinIn(board.gpio.buttons.page_next_n, false);
     hw.setPinIn(board.gpio.buttons.vol_up_n, false);
-    const e1 = poller.poll(hw.bus(), 100);
-    try std.testing.expect(e1.cover_changed and e1.cover_closed);
-    try std.testing.expect(e1.page_next and e1.vol_up);
+    const e1 = readPhysicalInputsRaw(hw.bus());
+    try std.testing.expect(e1.cover_closed and e1.page_next and e1.vol_up);
     try std.testing.expect(!e1.page_prev and !e1.vol_down);
 
     // LIS2DTW12 axis decode (+/-4g -> 488 ug/LSB -> +1000 mg ~ 2049 counts << 2 = 0x2004).

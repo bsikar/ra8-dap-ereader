@@ -4,7 +4,7 @@
 //! Stores a packed 4-bit grayscale framebuffer (`1072 * 1448 / 2 = 776,128`
 //! bytes, 2 pixels per byte: high nibble = even X, low nibble = odd X),
 //! tracks refresh waveform modes (`a2`, `du`, `gc4`, `gc16`, `glr16`,
-//! `eclipse`), dirty bounding box, CRC-32 checksum, HV-rail-missing fault
+//! `glr16_alt`), dirty bounding box, CRC-32 checksum, HV-rail-missing fault
 //! counter, and dual cool/warm PWM frontlight brightness + CCT estimation.
 const std = @import("std");
 
@@ -21,7 +21,8 @@ pub const RefreshMode = enum(u8) {
     gc4 = 3,
     gc16 = 4,
     glr16 = 5,
-    eclipse = 6,
+    /// Wire value 6 reserved for high-contrast GLR16-alt waveform compat (light-only E-Paper).
+    glr16_alt = 6,
 };
 
 pub const Rect = struct {

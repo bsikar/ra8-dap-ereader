@@ -5,8 +5,8 @@
 //! Wires `board.board_init.initCpu0Board()`, all 12 reusable `ra8-firmware`
 //! libraries (`fw_os`, `fw_os_audio`, `fw_os_security`, `fw_os_sync`,
 //! `fw_os_diagnostics`, `fw_drv_{audio,display,power,camera,sensors,comms,rtc}`),
-//! all 5 first-party apps (`launcher`, `reader`, `dap`, `camera`, `settings`),
-//! RA8P1 SDRAM `1072x1448` gray4 framebuffer + SPI0 EPD flush bridge,
+//! all 6 first-party apps (`launcher`, `reader`, `dap`, `camera`, `settings`, `files`),
+//! RA8P1 SDRAM `1072x1448` gray4 framebuffer + SPI1 EPD flush bridge,
 //! `TT21100` RIIC0 touch polling, and shared-SRAM `AudioClient` IPC.
 
 const std = @import("std");
@@ -402,7 +402,7 @@ const FullSystem = struct {
         self.runtime.services.audio.backend = AudioBackendGlue.bind(&self.audio_client);
     }
 
-    /// Attach freestanding SDRAM framebuffer (`0x6800_0000`) and SPI0 EPD flush sink.
+    /// Attach freestanding SDRAM framebuffer (`0x6800_0000`) and SPI1 EPD flush sink.
     pub fn attachFreestandingDisplay(self: *FullSystem) void {
         const fb_ptr: [*]u8 = @ptrFromInt(board.linker_contract.sdram_epd_fb_front.base);
         const fb = fb_ptr[0..fb_gray4_bytes];
@@ -557,6 +557,12 @@ const FullSystem = struct {
                 .cell2_mv = pack_mv - (pack_mv / 2),
             });
         }
+        // Sync live MAX17261 SoC into Reader footer (comptime-safe if @s10-reader-manga widens battery_pct to ?u8).
+        if (@typeInfo(@TypeOf(self.reader_app.ctrl.battery_pct)) == .optional) {
+            self.reader_app.ctrl.battery_pct = hw.soc_pct;
+        } else if (hw.soc_pct) |soc| {
+            self.reader_app.ctrl.battery_pct = soc;
+        }
 
         // 3. Push live thermal telemetry into fw_os ThermalService.
         if (hw.amp_temp_dc != null or hw.battery_temp_dc != null or hw.therm_alert_active) {
@@ -611,7 +617,7 @@ const FullSystem = struct {
         therm.epd_pmic_temp_dc = hw.epd_pmic_temp_dc;
         const peak_opt = hw.peakTempDc();
         const peak = peak_opt orelse 0;
-        const tier_idx: u8 = if (peak >= 850) 3 else if (hw.therm_alert_active or peak >= 650) 2 else if (peak >= 500) 1 else 0;
+        const tier_idx: u8 = if (peak >= board.power.thermal.critical_shutdown_board_dc) 3 else if (hw.therm_alert_active or peak >= board.power.thermal.foldback_board_temp_dc) 2 else if (peak >= board.power.thermal.warm_throttle_board_dc) 1 else 0;
         therm.tier = if (peak_opt != null or hw.therm_alert_active)
             ([_]@TypeOf(therm.tier.?){ .normal, .warm_throttle, .hot_disable_desktop_amp, .critical_shutdown })[tier_idx]
         else
@@ -824,7 +830,18 @@ fn makeFaultHandler(comptime kind: board.startup.FaultKind) fn () callconv(.c) n
     }.handler;
 }
 
+fn cpu0SysTickHandler() callconv(.c) void {}
+
+fn startCpu0SysTick(mmio: board.hal_mmio.MmioBus) void {
+    // 1 ms Armv8-M SysTick @ 1 GHz so idle WFI wakes deterministically on silicon and ra8-emulator.
+    mmio.write32(0xE000_E010, 0);
+    mmio.write32(0xE000_E014, 1_000_000 - 1);
+    mmio.write32(0xE000_E018, 0);
+    mmio.write32(0xE000_E010, 0x0000_0007);
+}
+
 pub fn bootCpu0() callconv(.c) noreturn {
+    board.startup.writeMspLim(board.linker_contract.cpu0_stack_limit);
     initCpu0RuntimeMemory();
     if (cpu0_data_init_sentinel != 0x5241_3830) {
         trapCpu0Fault(.hard_fault);
@@ -872,19 +889,21 @@ pub fn bootCpu0() callconv(.c) noreturn {
         // Poll real RIIC2/RIIC1 hardware telemetry BEFORE Frame 1 renders so status bar & apps are live at boot.
         cpu0_system_storage.pollHardwareTelemetry(mmio, cpu0_clock.now_ms);
         cpu0_system_storage.attachHardwareServices(mmio);
+        startCpu0SysTick(mmio);
 
         const mb_base = board.ipc_layout.mailbox_header.base;
         const cpu1_ready_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
         const cpu0_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu0_heartbeat_ms");
 
         while (true) {
-            _ = cpu0_system_storage.pollTouchHardwareAt(cpu0_clock.now_ms);
-            _ = cpu0_system_storage.pollButtonsHardwareAt(cpu0_clock.now_ms);
+            const touch_ev = cpu0_system_storage.pollTouchHardwareAt(cpu0_clock.now_ms);
+            const btn_ev = cpu0_system_storage.pollButtonsHardwareAt(cpu0_clock.now_ms);
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
             const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
             cpu0_system_storage.serviceAudioIpc(cpu1_ready);
             const dt_ms = cpu0_clock.sampleDtMs(mmio, 16);
-            _ = cpu0_system_storage.tick(if (dt_ms > 0) dt_ms else 1);
+            const step_dt = if (dt_ms > 0) dt_ms else 1;
+            _ = cpu0_system_storage.tick(step_dt);
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
             const therm_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n);
             const therm_alert_now = !therm_pin.readHigh();
@@ -895,6 +914,13 @@ pub fn bootCpu0() callconv(.c) noreturn {
                 cpu0_system_storage.pollHardwareServices(cpu0_clock.now_ms);
             }
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
+            cpu0_system_storage.wavec_hooks.stepPowerGovernor(
+                &cpu0_system_storage,
+                mmio,
+                step_dt,
+                cpu0_clock.now_ms,
+                touch_ev or btn_ev,
+            );
         }
     }
     while (true) {}
@@ -915,7 +941,7 @@ const cpu0_vector_table = [8]*const anyopaque{
     @ptrCast(&makeFaultHandler(.bus_fault)),
     @ptrCast(&makeFaultHandler(.usage_fault)),
     @ptrCast(&makeFaultHandler(.secure_fault)),
-} ++ @as([8]*const anyopaque, @splat(@ptrCast(&faultSpin)));
+} ++ @as([7]*const anyopaque, @splat(@ptrCast(&faultSpin))) ++ [1]*const anyopaque{@ptrCast(&cpu0SysTickHandler)};
 
 comptime {
     if (builtin.os.tag == .freestanding) {

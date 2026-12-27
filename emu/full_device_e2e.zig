@@ -205,8 +205,8 @@ fn buildAliceEpub(allocator: std.mem.Allocator) ![]u8 {
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter I</title></head><body>
         \\<h1>Chapter I. Down the Rabbit-Hole</h1>
-        \\<p>Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do: once or twice she had peeped into the book her sister was reading, but it had no pictures or conversations in it, and what is the use of a book, thought Alice without pictures or conversations?</p>
-        \\<p>So she was considering in her own mind whether the pleasure of making a daisy-chain would be worth the trouble of getting up and picking the daisies, when suddenly a White Rabbit with pink eyes ran close by her. There was nothing so very remarkable in that; nor did Alice think it so very much out of the way to hear the Rabbit say to itself, Oh dear! Oh dear! I shall be late!</p>
+        \\<p>Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do: once or twice she had peeped into the book her sister was reading, but it had no pictures or conversations in it, &ldquo;and what is the use of a book,&rdquo; thought Alice, &ldquo;without pictures or conversations?&rdquo;</p>
+        \\<p>So she was considering in her own mind whether the pleasure of making a daisy-chain would be worth the trouble of getting up and picking the daisies, when suddenly a White Rabbit with pink eyes ran close by her. There was nothing so very remarkable in that; nor did Alice think it so very much out of the way to hear the Rabbit say to itself, &lsquo;Oh dear! Oh dear! I shall be late!&rsquo;</p>
         \\<p>In another moment down went Alice after it, never once considering how in the world she was to get out again. The rabbit-hole went straight on like a tunnel for some way, and then dipped suddenly down, so suddenly that Alice had not a moment to think about stopping herself before she found herself falling down a very deep well.</p>
         \\<p>Either the well was very deep, or she fell very slowly, for she had plenty of time as she went down to look about her and to wonder what was going to happen next. First, she tried to look down and make out what she was coming to, but it was too dark to see anything; then she looked at the sides of the well, and noticed that they were filled with cupboards and book-shelves.</p>
         \\<p>Down, down, down. Would the fall never come to an end? I wonder how many miles I have fallen by this time? she said aloud. I must be getting somewhere near the centre of the earth. Let me see: that would be four thousand miles down, I think. Yes, that is about the right distance, and then I wonder what Latitude or Longitude I have got to?</p>
@@ -644,12 +644,13 @@ test "Full Device E2E 2: Live /MUSIC/tone_48k.wav -> PcmStagingRing -> CPU1 SSIE
     try std.testing.expectEqualStrings("R8DP", dap_bin[0..4]);
     try std.testing.expectEqual(std.hash.Crc32.hash(dap_bin[0..28]), std.mem.readInt(u32, dap_bin[28..32], .little));
 
-    // Home -> DAP -> AMP tab & REC Mic tab.
-    try tapAndSettle(sess, mounted, state, &started, true, 536, 20, 2); // Home
-    try tapAndSettle(sess, mounted, state, &started, true, 797, 182, 1); // DAP
-    try tapAndSettle(sess, mounted, state, &started, true, 107, 1410, 1); // LIB tab
-    try tapAndSettle(sess, mounted, state, &started, true, 536, 212, 2); // Restart TONE_48K.WAV live stream
-    try tapAndSettle(sess, mounted, state, &started, true, 750, 1410, 2); // AMP tab with live RMS/SNR/LOCKED
+    // Switch directly to AMP tab at screen (749, 1410) = viewport (642..856, 1332..1408) and wait past
+    // any in-flight Now Playing audio SNR refreshes so 07_dap_amp genuinely captures the Amp/DAC/SNR panel.
+    const crc_dap_play = state.epd.visibleCrc32();
+    try tapAndSettle(sess, mounted, state, &started, true, 749, 1410, 8);
+    // Step extra rounds to ensure GC16 Amp panel flush finishes cleanly even while audio SNR telemetry ticks.
+    for (0..4) |_| try stepCores(sess, &started, true, 2_500_000, 200_000);
+    try std.testing.expect(state.epd.visibleCrc32() != crc_dap_play);
     try maybeDumpStage8(state, "07_dap_amp");
 
     // Inject live 1 kHz -12 dBFS mic tone on TLV320ADC5120 -> open REC tab -> tap REC start.
@@ -709,15 +710,28 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     var started = false;
     _ = try bootUntilReady(sess, state, &started, false);
 
-    // Open Camera (275, 430), wait >= 215 ms for CAM_PWUP (R374/C367) + IMX708 + CEU preview, trigger shutter -> saves IMG_0001.PGM.
-    try tapAndSettle(sess, mounted, state, &started, false, 275, 430, 1);
+    // 1. Open Camera (275, 430) -> capture 09a Standby before CAM_PWUP 215 ms settle completes.
+    try tapAndSettle(sess, mounted, state, &started, false, 275, 430, 2);
+    const crc_cam_standby = state.epd.visibleCrc32();
+    try maybeDumpStage8(state, "09a_camera_standby");
+
+    // 2. Wait >= 215 ms for CAM_PWUP (R374/C367) + IMX708 + CEU preview, then wait for live viewfinder EPD flush.
     var pr: usize = 0;
     while (pr < 35) : (pr += 1) {
         try stepCores(sess, &started, false, 10_000_000, 0);
         const m = try readHwMirror(sess);
         if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
     }
-    try maybeDumpStage8(state, "09a_camera_live_viewfinder");
+    const flushes_pre_vf = state.epd.refresh_count;
+    for (0..12) |_| {
+        try stepCores(sess, &started, false, 2_500_000, 0);
+        if (state.epd.refresh_count > flushes_pre_vf and state.epd.visibleCrc32() != crc_cam_standby) break;
+    }
+    const crc_cam_live = state.epd.visibleCrc32();
+    try std.testing.expect(crc_cam_live != crc_cam_standby);
+    try maybeDumpStage8(state, "09b_camera_live_viewfinder");
+
+    // 3. Trigger shutter -> saves IMG_0001.PGM, let shutter toast finish flushing, then open Gallery (110, 1380).
     var ctl: [64]u8 = undefined;
     _ = try mounted.control("cam.shutter", "1", &ctl);
     var cr: usize = 0;
@@ -727,16 +741,20 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     }
     _ = try mounted.control("cam.shutter", "0", &ctl);
     try std.testing.expect((try readHwMirror(sess)).sd_photos_count >= 1);
+    for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
+    const crc_post_shutter = state.epd.visibleCrc32();
 
     // Open Gallery (110, 1380) -> PhotoLoaderHook loads real PGM pixels into SDRAM viewer scratch!
-    try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 4);
+    try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 6);
+    for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
+    const crc_gallery = state.epd.visibleCrc32();
+    try std.testing.expect(crc_gallery != crc_post_shutter);
     try maybeDumpStage8(state, "09_camera_gallery_loaded_light");
 
-    // Return Home, re-open Camera -> Gallery -> DELETE modal -> confirm delete!
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 20, 2); // Home
-    try tapAndSettle(sess, mounted, state, &started, false, 275, 430, 2); // Camera
-    try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 3); // Gallery
-    try tapAndSettle(sess, mounted, state, &started, false, 960, 74, 2); // DELETE button -> modal
+    // 4. Open Delete Confirmation Modal (DELETE button at 960, 74) and wait for modal flush before capture!
+    try tapAndSettle(sess, mounted, state, &started, false, 960, 74, 6);
+    for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
+    try std.testing.expect(state.epd.visibleCrc32() != crc_gallery);
     try maybeDumpStage8(state, "10_camera_gallery_delete");
 
     try tapAndSettle(sess, mounted, state, &started, false, 706, 790, 5); // Confirm DELETE
@@ -809,26 +827,27 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     try tapAndSettle(sess, mounted, state, &started, false, 984, 156, 1); // Wi-Fi toggle ON
     try tapAndSettle(sess, mounted, state, &started, false, 858, 156, 2); // SCAN
     try std.testing.expect(state.wifi.scan_count >= 1);
-    try tapAndSettle(sess, mounted, state, &started, false, 966, 322, 2); // AP 0 CONNECT
+    // Updated Stage 10 Settings Wi-Fi/BT coords (matches feat/s10-ui-core-shell layout; see #2704/#2706).
+    try tapAndSettle(sess, mounted, state, &started, false, 960, 342, 2); // AP 0 CONNECT
     try std.testing.expectEqual(board.ics.esp32_c6.WifiState.connected, state.wifi.state);
     try maybeDumpStage8(state, "11_settings_wifi_interactive");
 
-    try tapAndSettle(sess, mounted, state, &started, false, 708, 156, 1); // DISCONNECT (AT+LEAVE)
+    try tapAndSettle(sess, mounted, state, &started, false, 960, 342, 1); // AP 0 row DISCONNECT (AT+LEAVE)
     try std.testing.expect(state.wifi.state != .connected);
 
     // 4. Settings -> Bluetooth -> SCAN -> A2DPCONN -> CODEC -> A2DPDISC!
     try tapAndSettle(sess, mounted, state, &started, false, 80, 72, 1); // < BACK
     try tapAndSettle(sess, mounted, state, &started, false, 536, 261, 1); // Bluetooth row
     try tapAndSettle(sess, mounted, state, &started, false, 858, 156, 2); // BT SCAN
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 256, 2); // Device 0 -> AT+A2DPCONN
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 270, 2); // Device 0 -> AT+A2DPCONN
     try std.testing.expect(state.bt.isConnected());
-    try tapAndSettle(sess, mounted, state, &started, false, 734, 1392, 1); // aptX HD pill
+    try tapAndSettle(sess, mounted, state, &started, false, 734, 488, 1); // aptX HD pill
     try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.aptx_hd, state.bt.active_codec);
-    try tapAndSettle(sess, mounted, state, &started, false, 932, 1392, 1); // LDAC pill
+    try tapAndSettle(sess, mounted, state, &started, false, 932, 488, 1); // LDAC pill
     try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.ldac, state.bt.active_codec);
     try maybeDumpStage8(state, "12_settings_bt_codecs");
 
-    try tapAndSettle(sess, mounted, state, &started, false, 708, 156, 1); // BT DISCONNECT
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 270, 1); // Device 0 row BT DISCONNECT
     try std.testing.expect(!state.bt.isConnected());
     try std.testing.expectEqual(@as(u32, 0), state.bt.seq_violation_count);
 }

@@ -4,7 +4,7 @@ Practical bring-up, hardware verification, emulator debugging, and crash-triage 
 
 ## 1. Dual-Core Cold-Boot Sequence (`src/board/board_init.zig`)
 
-CPU0 (`Cortex-M85` @ 1 GHz, `src/main.zig`, MRAM `0x0201_0000`) executes `board_init.initCpu0Board()`, which orchestrates startup, warm/cold classification, the 10-step `bringup.zig` sequencer (with reverse rollback on any fault), and the 7-check non-destructive selftest before releasing CPU1 (`Cortex-M33` @ 250 MHz, `src/cpu1_main.zig`, MRAM `0x020C_0000`) via `CPU_CTRL` (`0x4000_F000`, `CPU1_INITVTOR` + `CPU1_WAITCR` + `CPU1_ACTCSR`).
+CPU0 (`Cortex-M85` @ 1 GHz, `src/main.zig`, MRAM `0x0201_0000`) executes `board_init.initCpu0Board()`, which orchestrates startup, warm/cold classification, the 10-step `bringup.zig` sequencer (with reverse rollback on any fault), and the 7-check non-destructive selftest before releasing CPU1 (`Cortex-M33` @ 250 MHz, `src/cpu1_main.zig`, MRAM `0x020F_0000`) via `CPU_CTRL` (`0x4000_F000`, `CPU1_INITVTOR` + `CPU1_WAITCR` + `CPU1_ACTCSR`).
 
 ### 10-Step `bringup.zig` Cold-Boot Order
 
@@ -91,7 +91,7 @@ Always unlock with `PRCR = 0xA502` and `VBTBER.VBAE = 0x08` before accessing `VB
 ### Build & Test Commands
 
 ```sh
-# 1. Standalone host unit tests (board BSP, apps, emu/ics, epd_panel)
+# 1. Standalone host unit tests (board BSP, apps, parts/ IC & EPD models)
 zig build test
 
 # 2. Full-stack host tests wired against all 12 ra8-firmware libs
@@ -114,7 +114,7 @@ python3 tools/gen_release_sbom.py --root . --selftest
 python3 tools/verify_library_manifest.py --root .
 ```
 
-### Live Virtual-Board Fault Injection (`emu/board.zig` `Mounted.control`)
+### Live Virtual-Board Fault Injection (`parts/board.zig` `Mounted.control`)
 
 Use `ra8-dap-ereader-mcp` (stdio or Mode-3 `--mcp-http` with Bearer auth and SSE keepalive) alongside `history_frames = 240` time-travel rewind to reproduce hardware faults deterministically:
 

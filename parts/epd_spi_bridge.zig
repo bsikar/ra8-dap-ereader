@@ -16,7 +16,7 @@
 //! - `0xF1`: Begin frame (resets staging cursor & clears pending partial rect)
 //! - `0xF2, count_minus_1, byte`: RLE fill (`count_minus_1 + 1` copies of `byte`)
 //! - `0xF3, count_minus_1, b0..bn`: Literal byte run (`count_minus_1 + 1` bytes)
-//! - `0xF4, mode`: Commit refresh (`1=a2, 2=du, 3=gc4, 4=gc16, 5=glr16, 6=eclipse`)
+//! - `0xF4, mode`: Commit refresh (`1=a2, 2=du, 3=gc4, 4=gc16, 5=glr16, 6=glr16_alt`)
 //! - `0xF5, x_hi, x_lo, y_hi, y_lo, w_hi, w_lo, h_hi, h_lo`: Partial dirty rect
 //!   (big-endian u16 bounds; multiple `0xF5` commands before `0xF4` union cleanly)
 const std = @import("std");
@@ -57,7 +57,7 @@ pub const EpdSpiBridge = struct {
             3 => .gc4,
             4 => .gc16,
             5 => .glr16,
-            6 => .eclipse,
+            6 => .glr16_alt,
             else => .gc16,
         };
     }

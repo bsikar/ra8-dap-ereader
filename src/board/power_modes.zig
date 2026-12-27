@@ -246,7 +246,7 @@ pub fn isCpu1IpcQuiesced(mmio: hal_mmio.MmioBus) bool {
 
 pub const WaitFn = *const fn () void;
 
-fn defaultWfi() void {
+pub fn defaultWfi() void {
     if (builtin.cpu.arch == .thumb) {
         asm volatile ("wfi" ::: .{ .memory = true });
     }

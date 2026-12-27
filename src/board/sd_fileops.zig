@@ -362,15 +362,24 @@ pub fn SdFileOps(comptime Comms: type) type {
                 if (receipt.replaced_existing) freed_old_clus = old_dst_clus;
             } else {
                 const staged_found = (try findInDir(vol, block_io, dst_dir_clus, .{ .by_name = atomic_target })) orelse return FileOpsError.IoFailed;
+                var staged_active = true;
+                var final_linked = false;
+                errdefer if (staged_active) {
+                    deleteFoundSlots(block_io, &staged_found) catch {};
+                    if (!final_linked and receipt.first_cluster >= 2) _ = freeChain(vol, block_io, receipt.first_cluster) catch {};
+                    syncDevice(block_io) catch {};
+                };
                 if (need_lfn) {
                     try makeUniqueShortAlias(vol, block_io, dst_dir_clus, dst_name, if (existing_dst) |ex| ex.short_slot else null, &dst_short);
                 }
                 var final_raw: [32]u8 = undefined;
                 writeDirEntryBytes(&final_raw, &dst_short, 0x20, receipt.first_cluster, receipt.bytes_written);
                 dir_ext_clus = try writeNamedEntry(vol, block_io, dst_dir_clus, dst_name, &dst_short, &final_raw, need_lfn);
+                final_linked = true;
                 try syncDevice(block_io);
-                if (existing_dst) |ex| try deleteFoundSlots(block_io, &ex);
                 try deleteFoundSlots(block_io, &staged_found);
+                staged_active = false;
+                if (existing_dst) |ex| try deleteFoundSlots(block_io, &ex);
                 try syncDevice(block_io);
                 if (existing_dst) |ex| {
                     if (ex.first_cluster >= 2 and ex.first_cluster != receipt.first_cluster) {
@@ -667,7 +676,8 @@ pub fn SdFileOps(comptime Comms: type) type {
                 if (dd.first_cluster == 0 or dd.first_cluster == cur) return false;
                 cur = dd.first_cluster;
             }
-            return false;
+            // Fail-closed at MAX_DIR_DEPTH so corrupt/cyclic `..` chains never allow illegal moves.
+            return true;
         }
 
         fn allocCluster(vol: *const FatVol, block_io: BlockIo) FileOpsError!u32 {

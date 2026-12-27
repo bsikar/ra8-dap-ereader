@@ -11,6 +11,7 @@
 //! - CRC-32 verified `/STATE/POWER.BIN` binary persistence (`encodeState` / `decodeState`).
 
 const std = @import("std");
+const epd_port9_driver = @import("epd_port9_driver.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const power = @import("power.zig");
@@ -410,8 +411,12 @@ pub const PowerGovernor = struct {
     custom_deep_standby_s: u16 = 0,
     frontlight_cap_override_permille: u16 = 0,
 
-    // Live hardware rail shadow
+    // Live hardware rail shadow & Rev 1.1 timing interlocks (500 ms C367 discharge, 215 ms CAM_PWUP)
     current_rails: RailMask = .{},
+    cam_pwr_on_ms: u64 = 0,
+    cam_last_pwr_off_ms: u64 = 0,
+    cam_has_powered_off: bool = false,
+    last_rail_ms: u64 = 0,
 
     // AGT0 active vs WFI duty-cycle metering (lifetime + responsive rolling window)
     active_ms_total: u64 = 0,
@@ -430,8 +435,19 @@ pub const PowerGovernor = struct {
     prev_cover_closed: bool = false,
     prev_power_pressed: bool = false,
 
+    pub const cam_c367_discharge_off_ms: u64 = 500;
+    pub const cam_pwup_settle_ms: u64 = 215;
+
     pub fn init() PowerGovernor {
         return .{};
+    }
+
+    pub fn resetInPlace(self: *PowerGovernor) void {
+        self.* = .{};
+    }
+
+    pub fn isCameraSettled(self: *const PowerGovernor, now_ms: u64) bool {
+        return self.current_rails.camera and (now_ms -| self.cam_pwr_on_ms >= cam_pwup_settle_ms);
     }
 
     /// Switch operating power profile. Entering `.ultra_battery` enables the 80% longevity
@@ -615,51 +631,111 @@ pub const PowerGovernor = struct {
         };
     }
 
-    /// Apply computed rail GPIO enables/disables in Rev 1.1 child-before-parent order
+    /// Apply computed rail GPIO enables/disables in Rev 1.1 anti-back-powering & child-before-parent order
     /// and program `MSTPCR` peripheral clock gates.
     pub fn applyRailActions(self: *PowerGovernor, mmio: hal_mmio.MmioBus, actions: RailActions) void {
-        // 1. Disable unused child rails before parent rails.
-        if (actions.disable_audio_desk_hv or actions.rails_to_disable.audio_amp) {
+        self.applyRailActionsAt(mmio, actions, self.last_rail_ms);
+    }
+
+    /// Timestamped Rev 1.1 hardware-sequenced rail application enforcing:
+    /// - Audio pre-drop anti-back-powering (`AUDIO_MUTE_RELAY_N=0`, `AUDIO_DESK_EN=0`, `XU_CLK_SEL=0`,
+    ///   `AUDIO_SRC_SEL0/1=0`, `XU_RESET_N=0`) before dropping `aux_en`/`dig_en`/`xu_core_en`
+    /// - EPD anti-back-powering (`EPD_VCOM_CTRL=0`, `EPD_PWRUP=0`, `EPD_WAKEUP=0`, Port 9 LOW)
+    /// - `PERIPH_5V_EN` (`P501`) asserted BEFORE `EPD_WAKEUP -> EPD_PWRUP -> EPD_PWRGOOD -> EPD_VCOM_CTRL`
+    ///   and BEFORE `CAM_PWR_EN` (`P415`, gated by `>= 500 ms` `C367` discharge holdoff).
+    pub fn applyRailActionsAt(self: *PowerGovernor, mmio: hal_mmio.MmioBus, actions: RailActions, now_ms: u64) void {
+        self.last_rail_ms = now_ms;
+        var applied_rails = actions.desired_rails;
+
+        // 1. Disable unused child rails before parent rails with Rev 1.1 anti-back-powering guards.
+        const dropping_audio_bus = actions.rails_to_disable.audio_amp or
+            actions.rails_to_disable.audio_dig or
+            actions.rails_to_disable.xu316;
+        if (actions.disable_audio_desk_hv or dropping_audio_bus) {
+            writePortPin(mmio, gpio.audio.mute_relay_n.port, false);
             writePortPin(mmio, gpio.audio.desk_en.port, false);
+            writePortPin(mmio, gpio.audio.hp_rail_sel.port, false);
+            if (dropping_audio_bus) {
+                writePortPin(mmio, gpio.audio.xu_clk_sel.port, false);
+                writePortPin(mmio, gpio.audio.src_sel0.port, false);
+                writePortPin(mmio, gpio.audio.src_sel1.port, false);
+                writePortPin(mmio, gpio.audio.xu_reset_n.port, false);
+            }
+            mmio.barrier();
         }
-        if (actions.rails_to_disable.audio_amp) {
-            writePortPin(mmio, gpio.audio.aux_en.port, false);
-        }
-        if (actions.rails_to_disable.audio_dig) {
-            writePortPin(mmio, gpio.audio.dig_en.port, false);
-        }
-        if (actions.rails_to_disable.xu316) {
-            writePortPin(mmio, gpio.audio.xu_core_en.port, false);
-        }
+        if (actions.rails_to_disable.audio_amp) writePortPin(mmio, gpio.audio.aux_en.port, false);
+        if (actions.rails_to_disable.audio_dig) writePortPin(mmio, gpio.audio.dig_en.port, false);
+        if (actions.rails_to_disable.xu316) writePortPin(mmio, gpio.audio.xu_core_en.port, false);
         if (actions.rails_to_disable.camera) {
             writePortPin(mmio, gpio.camera.pwr_en.port, false);
+            self.cam_last_pwr_off_ms = now_ms;
+            self.cam_has_powered_off = true;
         }
         if (actions.rails_to_disable.epd_hv) {
-            writePortPin(mmio, gpio.epd.pwrup.port, false);
+            epd_port9_driver.preparePowerDown(mmio);
         }
         if (actions.rails_to_disable.wifi_c6) {
             writePortPin(mmio, gpio.radio.wifi_pwr_en.port, false);
         }
         if (actions.rails_to_disable.bt_1058) {
+            writePortPin(mmio, gpio.audio.bt_reset_n.port, false);
+            writePortPin(mmio, gpio.audio.bt_sys_ctrl.port, false);
+            mmio.barrier();
             writePortPin(mmio, gpio.audio.bt_pwr_en.port, false);
         }
         if (actions.rails_to_disable.sd_card) {
             writePortPin(mmio, gpio.microsd.pwr_en.port, false);
         }
 
-        // 2. Enable newly needed rails in parent-before-child order.
+        // 2. Enable newly needed rails in Rev 1.1 parent-before-child order.
         if (actions.rails_to_enable.sd_card) writePortPin(mmio, gpio.microsd.pwr_en.port, true);
         if (actions.rails_to_enable.wifi_c6) writePortPin(mmio, gpio.radio.wifi_pwr_en.port, true);
         if (actions.rails_to_enable.bt_1058) writePortPin(mmio, gpio.audio.bt_pwr_en.port, true);
-        if (actions.rails_to_enable.epd_hv) writePortPin(mmio, gpio.epd.pwrup.port, true);
-        if (actions.rails_to_enable.camera) writePortPin(mmio, gpio.camera.pwr_en.port, true);
+
+        if (actions.rails_to_enable.epd_hv) {
+            writePortPin(mmio, gpio.power.periph_5v_en.port, true);
+            mmio.barrier();
+            writePortPin(mmio, gpio.epd.wakeup.port, true);
+            mmio.barrier();
+            writePortPin(mmio, gpio.epd.pwrup.port, true);
+            mmio.barrier();
+            var pg_ok = false;
+            var poll_i: u32 = 0;
+            while (poll_i < 64) : (poll_i += 1) {
+                if (readPortPin(mmio, gpio.epd.pwrgood.port)) {
+                    pg_ok = true;
+                    break;
+                }
+            }
+            if (pg_ok) {
+                writePortPin(mmio, gpio.epd.vcom_ctrl.port, true);
+                mmio.barrier();
+            } else {
+                writePortPin(mmio, gpio.epd.vcom_ctrl.port, false);
+                mmio.barrier();
+            }
+        }
+        if (actions.rails_to_enable.camera) {
+            const c367_ready = !self.cam_has_powered_off or (now_ms -| self.cam_last_pwr_off_ms >= cam_c367_discharge_off_ms);
+            if (c367_ready) {
+                writePortPin(mmio, gpio.power.periph_5v_en.port, true);
+                mmio.barrier();
+                writePortPin(mmio, gpio.camera.pwr_en.port, true);
+                mmio.barrier();
+                self.cam_pwr_on_ms = now_ms;
+            } else {
+                applied_rails.camera = false;
+            }
+        }
         if (actions.rails_to_enable.xu316) writePortPin(mmio, gpio.audio.xu_core_en.port, true);
         if (actions.rails_to_enable.audio_dig) writePortPin(mmio, gpio.audio.dig_en.port, true);
         if (actions.rails_to_enable.audio_amp) writePortPin(mmio, gpio.audio.aux_en.port, true);
 
         // 3. Apply MSTPCR clock-gating bits.
-        actions.mstp.applyToMmio(mmio);
-        self.current_rails = actions.desired_rails;
+        var eff_mstp = actions.mstp;
+        if (!applied_rails.camera) eff_mstp.stop_ceu = true;
+        eff_mstp.applyToMmio(mmio);
+        self.current_rails = applied_rails;
     }
 
     /// Advance the Hall cover (`COVER_INT_N` `P412`) & power-button (`POWER_BUTTON_N` `P303`)
@@ -1026,6 +1102,54 @@ test "Hall cover (P412) and power button (P303) sleep/wake FSM handles standby, 
     try std.testing.expectEqual(SleepAction.none, gov.stepSleepFsm(.{ .power_button_pressed = false }));
     try std.testing.expectEqual(SleepAction.wake, gov.stepSleepFsm(.{ .power_button_pressed = true }));
     try std.testing.expectEqual(SleepState.awake, gov.sleep_state);
+}
+
+test "PowerGovernor.applyRailActionsAt enforces Rev 1.1 anti-back-powering, PERIPH_5V_EN, C367 500ms, and EPD_PWRGOOD" {
+    var gov = PowerGovernor.init();
+    var hw: FakeGovernorMmio = .{};
+
+    // Enable camera at t=1000 -> asserts PERIPH_5V_EN then CAM_PWR_EN; settled after 215 ms.
+    gov.current_rails = .{};
+    const cam_en = gov.computeDesiredRails(.{ .camera_active = true });
+    gov.applyRailActionsAt(hw.bus(), cam_en, 1000);
+    try std.testing.expect(gov.current_rails.camera);
+    try std.testing.expect(!gov.isCameraSettled(1200));
+    try std.testing.expect(gov.isCameraSettled(1215));
+    try std.testing.expect((hw.ports_out[gpio.power.periph_5v_en.port.bank] & (@as(u16, 1) << gpio.power.periph_5v_en.port.pin)) != 0);
+    try std.testing.expect((hw.ports_out[gpio.camera.pwr_en.port.bank] & (@as(u16, 1) << gpio.camera.pwr_en.port.pin)) != 0);
+
+    // Disable camera at t=1300, then re-enable at t=1500 (< 500 ms C367 holdoff) -> blocked until t=1800.
+    const cam_dis = gov.computeDesiredRails(.{ .camera_active = false });
+    gov.applyRailActionsAt(hw.bus(), cam_dis, 1300);
+    try std.testing.expect(!gov.current_rails.camera);
+    const cam_re_early = gov.computeDesiredRails(.{ .camera_active = true });
+    gov.applyRailActionsAt(hw.bus(), cam_re_early, 1500);
+    try std.testing.expect(!gov.current_rails.camera);
+    gov.applyRailActionsAt(hw.bus(), cam_re_early, 1800);
+    try std.testing.expect(gov.current_rails.camera);
+
+    // EPD enable without EPD_PWRGOOD keeps EPD_VCOM_CTRL LOW; with EPD_PWRGOOD HIGH enables VCOM_CTRL.
+    const epd_en = gov.computeDesiredRails(.{ .epd_refresh_active = true });
+    gov.applyRailActionsAt(hw.bus(), epd_en, 2000);
+    try std.testing.expect((hw.ports_out[gpio.epd.vcom_ctrl.port.bank] & (@as(u16, 1) << gpio.epd.vcom_ctrl.port.pin)) == 0);
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    gov.current_rails.epd_hv = false;
+    gov.applyRailActionsAt(hw.bus(), gov.computeDesiredRails(.{ .epd_refresh_active = true }), 2010);
+    try std.testing.expect((hw.ports_out[gpio.epd.vcom_ctrl.port.bank] & (@as(u16, 1) << gpio.epd.vcom_ctrl.port.pin)) != 0);
+
+    // Dropping EPD clears VCOM_CTRL, PWRUP, WAKEUP; dropping audio clears MUTE_RELAY_N & XU_CLK_SEL.
+    hw.ports_out[gpio.audio.mute_relay_n.port.bank] |= (@as(u16, 1) << gpio.audio.mute_relay_n.port.pin);
+    hw.ports_out[gpio.audio.xu_clk_sel.port.bank] |= (@as(u16, 1) << gpio.audio.xu_clk_sel.port.pin);
+    gov.current_rails.epd_hv = true;
+    gov.current_rails.audio_amp = true;
+    gov.current_rails.audio_dig = true;
+    gov.current_rails.xu316 = true;
+    const drop_all = gov.sleepUnusedRails(.{ .dap_idle = true });
+    gov.applyRailActionsAt(hw.bus(), drop_all, 2100);
+    try std.testing.expect((hw.ports_out[gpio.epd.vcom_ctrl.port.bank] & (@as(u16, 1) << gpio.epd.vcom_ctrl.port.pin)) == 0);
+    try std.testing.expect((hw.ports_out[gpio.epd.wakeup.port.bank] & (@as(u16, 1) << gpio.epd.wakeup.port.pin)) == 0);
+    try std.testing.expect((hw.ports_out[gpio.audio.mute_relay_n.port.bank] & (@as(u16, 1) << gpio.audio.mute_relay_n.port.pin)) == 0);
+    try std.testing.expect((hw.ports_out[gpio.audio.xu_clk_sel.port.bank] & (@as(u16, 1) << gpio.audio.xu_clk_sel.port.pin)) == 0);
 }
 
 test "POWER.BIN encodeState/decodeState verifies CRC-32, rejects corruption, and round-trips cleanly" {

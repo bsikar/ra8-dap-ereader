@@ -197,8 +197,8 @@
     <text x="894" y="598" fill="#1b1f24" font-size="9">Drives 2x OPA1656 +</text>
     <text x="894" y="614" fill="#1b1f24" font-size="9">8x BUF634A -&gt; J402 4.4 mm</text>
     <text x="894" y="634" fill="#57606a" font-size="8">TMP1075 (0x49) hot-zone guard:</text>
-    <text x="894" y="649" fill="#bc4c00" font-size="8">  &gt;= 50 C: HV foldback (47 C exit)</text>
-    <text x="894" y="664" fill="#bc4c00" font-size="8">  &gt;= 60 C: latched KILL# shutdown</text>
+    <text x="894" y="649" fill="#bc4c00" font-size="8">  &gt;= 45 C warm | &gt;= 50 C HV foldback</text>
+    <text x="894" y="664" fill="#bc4c00" font-size="8">  &gt;= 60 C KILL# (55 C case / 125 C Tj)</text>
     <text x="894" y="678" fill="#57606a" font-size="8">OLS slope prediction in diagnostics</text>
   </g>
 </svg>

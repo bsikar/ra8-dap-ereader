@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
 const board = @import("board/root.zig");
+const in_place_init = @import("in_place_init.zig");
 const media = @import("hw_media_hooks.zig");
 
 const assets_cache = board.linker_contract.sdram_app_assets_cache;
@@ -139,10 +140,13 @@ pub fn WaveCHooks(
             .{ .ctx = null, .is_online = noopIsOnline, .post_json = noopPostJson },
         ),
 
+        apps_state_buf: [board.app_installer.STATE_WIRE_SIZE]u8 = @splat(0),
         sd_was_mounted: bool = false,
         bq_vreg_writes: u32 = 0,
         apps_state_loaded: bool = false,
         power_state_loaded: bool = false,
+        power_btn_press_start_ms: u64 = 0,
+        power_btn_was_pressed: bool = false,
 
         fn dummyWrite(_: *anyopaque, _: []const u8) board.wifi_c6_driver.Error!usize {
             return error.NotAttached;
@@ -166,8 +170,8 @@ pub fn WaveCHooks(
 
         pub fn attachAll(self: *Self, sys: *Sys) void {
             self.sys_ptr = sys;
-            self.app_registry = board.app_installer.InstalledAppRegistry.init();
-            self.power_gov = board.power_governor.PowerGovernor.init();
+            self.app_registry.resetInPlace();
+            self.power_gov.resetInPlace();
             self.sd_was_mounted = false;
 
             sys.launcher_app.inner.attachOpenSettingsSectionHook(.{
@@ -214,11 +218,10 @@ pub fn WaveCHooks(
                 .now_ctx = @ptrCast(self),
                 .now_fn = wifiNowMs,
             };
-            self.http_client = board.wifi_http_client.HttpClient.init(self.wifi_adapter.transport(), .{});
-            self.translate_bridge = ReaderMod.TranslateBridge.init(
-                .{ .ctx = @ptrCast(self), .probe_file = probeVelaModelOnSd },
-                TranslateHttpAdapter.hook(&self.http_client),
-            );
+            self.http_client.initInPlace(self.wifi_adapter.transport(), .{});
+            in_place_init.initDefaultsInPlace(ReaderMod.TranslateBridge, &self.translate_bridge, &.{});
+            self.translate_bridge.setModelProbe(.{ .ctx = @ptrCast(self), .probe_file = probeVelaModelOnSd });
+            self.translate_bridge.setHttpHook(TranslateHttpAdapter.hook(&self.http_client));
             sys.reader_app.attachTranslateBackend(self.translate_bridge.asNpuBackend());
 
             self.syncSdState(sys);
@@ -246,11 +249,9 @@ pub fn WaveCHooks(
             self.files_backend.bind(&sys.hw_services.sd_svc.vol, sys.hw_services.sd_hw.bind(FwDrvComms.BlockIo));
             sys.files_app.inner.attachFsBackend(self.files_backend.hook());
 
-            // Restore /STATE/APPS.BIN and register installed .fwapp tiles into Launcher.
-            var apps_raw: [board.app_installer.STATE_WIRE_SIZE]u8 = undefined;
-            if (sys.hw_services.sd_svc.readFile(board.app_installer.STATE_FILE_PATH, &apps_raw)) |n| {
-                if (board.app_installer.InstalledAppRegistry.decodeState(apps_raw[0..n])) |reg| {
-                    self.app_registry = reg;
+            // Restore /STATE/APPS.BIN in-place (zero multi-KiB stack copy) and register tiles into Launcher.
+            if (sys.hw_services.sd_svc.readFile(board.app_installer.STATE_FILE_PATH, &self.apps_state_buf)) |n| {
+                if (self.app_registry.decodeStateInto(self.apps_state_buf[0..n])) |_| {
                     self.apps_state_loaded = true;
                     for (self.app_registry.installedSlice()) |*inst| {
                         registerInLauncher(sys, inst);
@@ -272,7 +273,7 @@ pub fn WaveCHooks(
                 const dict_buf = sdramSlice(sdram_dict_pack_base, sdram_dict_pack_size);
                 if (sys.hw_services.sd_svc.readFile(ReaderMod.sd_dict.DEFAULT_DICT_PATH, dict_buf)) |dn| {
                     self.dict_slice_src = .{ .data = dict_buf[0..dn] };
-                    self.dict = ReaderMod.SdDict.init();
+                    self.dict.close();
                     if (self.dict.open(self.dict_slice_src.hook())) |_| {
                         sys.reader_app.attachDictBackend(self.dict.asDictBackend());
                         self.dict_mounted = true;
@@ -283,7 +284,7 @@ pub fn WaveCHooks(
                 if (sys.hw_services.sd_svc.readFile(ui_gfx.cjk_atlas.DEFAULT_SD_PATH, cjk_buf)) |cn| {
                     self.cjk_slice_src = .{ .data = cjk_buf[0..cn] };
                     const atlas: *ui_gfx.CjkAtlas = @ptrFromInt(sdram_cjk_atlas_base);
-                    atlas.* = ui_gfx.CjkAtlas.init();
+                    in_place_init.initDefaultsInPlace(ui_gfx.CjkAtlas, atlas, &.{});
                     if (atlas.mount(self.cjk_slice_src.hook())) |_| {
                         ReaderMod.ReaderApp.attachCjkAtlas(atlas);
                         self.cjk_mounted = true;
@@ -317,9 +318,8 @@ pub fn WaveCHooks(
         fn saveAppsState(self: *Self, sys: *Sys) void {
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return;
             sys.hw_services.rebindIoPtrs();
-            var buf: [board.app_installer.STATE_WIRE_SIZE]u8 = undefined;
-            self.app_registry.encodeState(&buf);
-            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "APPS.BIN", &buf) catch {};
+            self.app_registry.encodeState(&self.apps_state_buf);
+            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "APPS.BIN", &self.apps_state_buf) catch {};
         }
 
         fn savePowerState(self: *Self, sys: *Sys) void {
@@ -422,8 +422,7 @@ pub fn WaveCHooks(
             const sys = self.sys_ptr orelse return AppErr.NoSdCard;
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return AppErr.NoSdCard;
             sys.hw_services.rebindIoPtrs();
-            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
-            const items = sys.hw_services.sd_svc.listDir(board.app_installer.PACKAGES_DIR, &entries) catch return 0;
+            const items = sys.hw_services.sd_svc.listDir(board.app_installer.PACKAGES_DIR, &sys.hw_services.dir_entries_scratch) catch return 0;
             var count: usize = 0;
             for (items) |*it| {
                 if (it.is_dir or count >= out.len) continue;
@@ -460,7 +459,7 @@ pub fn WaveCHooks(
         ) AppErr!void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.NoSdCard));
             const sys = self.sys_ptr orelse return AppErr.NoSdCard;
-            var host_buf: [4096]u8 = undefined;
+            var host_buf: [if (builtin.os.tag == .freestanding) 0 else 4096]u8 = undefined;
             const bytes = try readPackageBytes(sys, path, &host_buf);
             const info = board.app_installer.parseAndValidate(bytes, .{ .allow_dev_packages = allow_dev }) catch |err|
                 return mapInstallErr(err, AppErr);
@@ -484,7 +483,7 @@ pub fn WaveCHooks(
         ) AppErr!void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.NoSdCard));
             const sys = self.sys_ptr orelse return AppErr.NoSdCard;
-            var host_buf: [4096]u8 = undefined;
+            var host_buf: [if (builtin.os.tag == .freestanding) 0 else 4096]u8 = undefined;
             const bytes = try readPackageBytes(sys, path, &host_buf);
             const inst = self.app_registry.installPackageFromPath(bytes, .{ .allow_dev_packages = allow_dev }, path) catch |err|
                 return mapInstallErr(err, AppErr);
@@ -568,14 +567,13 @@ pub fn WaveCHooks(
             return true;
         }
 
-        fn taskSleepUnusedRails(raw: *anyopaque) bool {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            const sys = self.sys_ptr orelse return false;
+        fn buildActivitySnapshot(sys: *Sys, uptime_ms: u64) board.power_governor.ActivitySnapshot {
             const active_id = if (sys.runtime.apps.activeApp()) |a| a.id else "launcher";
             const fl = sys.runtime.compositor.frontlight;
             const sd_mounted = sys.hw_services.attached and sys.hw_services.sd_svc.isMounted();
             const playing = sys.dap_app.inner.playback == .playing;
-            const snap = board.power_governor.ActivitySnapshot{
+            return .{
+                .epd_refresh_active = sys.runtime.compositor.dirty.isDirty() or sys.touch_down,
                 .frontlight_cool_permille = if (fl.enabled) @as(u16, fl.cool) * 10 else 0,
                 .frontlight_warm_permille = if (fl.enabled) @as(u16, fl.warm) * 10 else 0,
                 .camera_active = std.mem.eql(u8, active_id, "camera"),
@@ -585,11 +583,71 @@ pub fn WaveCHooks(
                 .bt_enabled = sys.hw_services.last_bt.connected,
                 .sd_present = sys.hw_services.attached and sys.hw_services.sd_hw.isCardInserted(),
                 .sd_mounted = sd_mounted,
-                .user_idle_ms = @truncate(sys.hw_services.last_uptime_ms -| sys.touch_last_active_ms),
+                .sd_io_active = sys.hw_services.wav_streaming,
+                .user_idle_ms = @truncate(uptime_ms -| sys.touch_last_active_ms),
             };
+        }
+
+        /// Step the Hall-cover/power-button sleep FSM and execute real `WFI` + `AGT0` duty metering.
+        pub noinline fn stepPowerGovernor(
+            self: *Self,
+            sys: *Sys,
+            mmio: board.hal_mmio.MmioBus,
+            dt_ms: u32,
+            uptime_ms: u64,
+            had_input: bool,
+        ) void {
+            const wake = board.power_governor.readWakePins(mmio);
+            if (wake.power_button_pressed and !self.power_btn_was_pressed) {
+                self.power_btn_press_start_ms = uptime_ms;
+            }
+            self.power_btn_was_pressed = wake.power_button_pressed;
+            const hold_ms: u32 = if (wake.power_button_pressed)
+                @truncate(uptime_ms -| self.power_btn_press_start_ms)
+            else
+                0;
+
+            const snap = buildActivitySnapshot(sys, uptime_ms);
+            self.power_gov.current_rails = board.power_governor.RailMask.readFromHardware(mmio);
+            const sleep_act = self.power_gov.stepSleepFsm(.{
+                .cover_closed = wake.cover_closed,
+                .power_button_pressed = wake.power_button_pressed,
+                .power_button_hold_ms = hold_ms,
+                .user_activity = had_input or sys.touch_down,
+                .audio_playing = snap.audio_playing,
+                .dt_ms = dt_ms,
+            });
+            if (sleep_act == .enter_standby or sleep_act == .enter_deep_standby) {
+                const sleep_actions = self.power_gov.sleepUnusedRails(snap);
+                self.power_gov.applyRailActionsAt(mmio, sleep_actions, uptime_ms);
+            }
+            const desired = self.power_gov.computeDesiredRails(snap);
+            const should_wfi = !had_input and !sys.touch_down and !snap.camera_active and !snap.sd_io_active and
+                ((sys.tick_count & 255) == 0) and
+                (sleep_act == .enter_wfi or
+                    self.power_gov.sleep_state == .standby or
+                    self.power_gov.sleep_state == .deep_standby or
+                    desired.recommend_wfi);
+            if (should_wfi) {
+                _ = self.power_gov.sampleAgt0(mmio, false);
+                board.power_modes.defaultWfi();
+                _ = self.power_gov.sampleAgt0(mmio, true);
+            } else {
+                _ = self.power_gov.sampleAgt0(mmio, false);
+            }
+        }
+
+        fn taskSleepUnusedRails(raw: *anyopaque) bool {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const sys = self.sys_ptr orelse return false;
+            const uptime_ms = sys.hw_services.last_uptime_ms;
+            const snap = buildActivitySnapshot(sys, uptime_ms);
+            if (sys.board_handles) |h| {
+                self.power_gov.current_rails = board.power_governor.RailMask.readFromHardware(h.mmio);
+            }
             const actions = self.power_gov.sleepUnusedRails(snap);
             if (sys.board_handles) |h| {
-                self.power_gov.applyRailActions(h.mmio, actions);
+                self.power_gov.applyRailActionsAt(h.mmio, actions, uptime_ms);
             }
             return true;
         }
@@ -612,18 +670,11 @@ pub fn WaveCHooks(
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return .{};
             sys.hw_services.rebindIoPtrs();
             var head: [64]u8 = undefined;
-            const n = sys.hw_services.sd_svc.readFile(path, &head) catch |err| switch (err) {
-                error.BufferTooSmall => return .{
-                    .exists = true,
-                    .size_bytes = ReaderMod.translate_bridge.MIN_VELA_MODEL_BYTES,
-                    .valid_vela_header = true,
-                },
-                else => return .{},
-            };
+            const res = sys.hw_services.sd_svc.readFileHead(path, &head) catch return .{};
             return .{
                 .exists = true,
-                .size_bytes = n,
-                .valid_vela_header = ReaderMod.translate_bridge.isValidVelaHeader(head[0..n]),
+                .size_bytes = res.size,
+                .valid_vela_header = ReaderMod.translate_bridge.isValidVelaHeader(head[0..res.read]),
             };
         }
 

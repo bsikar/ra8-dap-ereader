@@ -84,7 +84,7 @@ pub fn detectFormat(bytes: []const u8) ImageFormat {
 }
 
 /// Parses format, dimensions, and component count without decoding image pixels.
-pub fn probeHeader(bytes: []const u8) DecodeError!ImageInfo {
+pub noinline fn probeHeader(bytes: []const u8) DecodeError!ImageInfo {
     return switch (detectFormat(bytes)) {
         .jpeg => blk: {
             var st: JpegState = undefined;

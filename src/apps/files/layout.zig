@@ -68,11 +68,17 @@ pub const Layout = struct {
 
     toast_rect: Rect = .{},
 
-    // Action Sheet modal: [OPEN/ENTER, RENAME, MOVE, DELETE, CANCEL]
+    // Action Sheet modal: [OPEN/ENTER, RENAME, MOVE, DELETE, INFO, CANCEL]
     sheet_card: Rect = .{},
     sheet_title: Rect = .{},
     sheet_subtitle: Rect = .{},
-    sheet_btns: [5]Rect = @splat(.{}),
+    sheet_btns: [6]Rect = @splat(.{}),
+
+    // Item Info modal
+    info_card: Rect = .{},
+    info_title: Rect = .{},
+    info_rows: [4]Rect = @splat(.{}),
+    info_close_btn: Rect = .{},
 
     // Rename / New Folder input modal + compact touch keypad
     input_card: Rect = .{},
@@ -236,6 +242,7 @@ pub const Layout = struct {
 
         // 8. Modals (all strictly inside root)
         computeActionSheet(&lo, w, h);
+        computeInfoModal(&lo, w, h);
         computeTextInputModal(&lo, w, h);
         computeMoveModal(&lo, w, h);
         computeDeleteModal(&lo, w, h);
@@ -284,11 +291,11 @@ pub const Layout = struct {
     fn computeActionSheet(lo: *Layout, w: u16, h: u16) void {
         if (w < 200 or h < 280) return;
         const mw: u16 = @min(@as(u16, 620), w -| 40);
-        const btn_h: u16 = if (lo.compact) 46 else 58;
-        const gap: u16 = if (lo.compact) 8 else 12;
+        const btn_h: u16 = if (lo.compact) 46 else 56;
+        const gap: u16 = if (lo.compact) 8 else 10;
         const pad_x: u16 = if (lo.compact) 18 else 28;
         const hdr_h: u16 = if (lo.compact) 68 else 80;
-        const mh: u16 = @min(hdr_h +| 5 * btn_h +| 4 * gap +| 28, h -| 32);
+        const mh: u16 = @min(hdr_h +| 6 * btn_h +| 5 * gap +| 28, h -| 32);
         const mx: u16 = (w -| mw) / 2;
         const my: u16 = (h -| mh) / 2;
         lo.sheet_card = Rect.init(mx, my, mw, mh);
@@ -297,11 +304,38 @@ pub const Layout = struct {
 
         const list_top = my +| hdr_h;
         const avail_h = (my +| mh) -| list_top -| 16;
-        const eff_btn_h: u16 = @min(btn_h, (avail_h -| 4 * gap) / 5);
+        const eff_btn_h: u16 = @min(btn_h, (avail_h -| 5 * gap) / 6);
         if (eff_btn_h >= 24) {
-            for (0..5) |i| {
+            for (0..6) |i| {
                 const by = list_top +| @as(u16, @intCast(i)) *| (eff_btn_h +| gap);
                 lo.sheet_btns[i] = Rect.init(mx +| pad_x, by, mw -| pad_x * 2, eff_btn_h);
+            }
+        }
+    }
+
+    fn computeInfoModal(lo: *Layout, w: u16, h: u16) void {
+        if (w < 200 or h < 260) return;
+        const mw: u16 = @min(@as(u16, 640), w -| 40);
+        const mh: u16 = @min(if (lo.compact) @as(u16, 300) else 348, h -| 36);
+        const mx: u16 = (w -| mw) / 2;
+        const my: u16 = (h -| mh) / 2;
+        const pad_x: u16 = if (lo.compact) 18 else 28;
+        lo.info_card = Rect.init(mx, my, mw, mh);
+
+        const inner = lo.info_card.insetXY(pad_x, 20);
+        const s_title = inner.splitTop(38);
+        lo.info_title = s_title.top;
+        const btn_h: u16 = if (lo.compact) 46 else 52;
+        const s_bot = s_title.rest.splitBottom(btn_h);
+        lo.info_close_btn = s_bot.bottom;
+
+        const body = s_bot.rest.insetXY(0, 10);
+        const gap: u16 = 6;
+        const row_h: u16 = (body.h -| 3 * gap) / 4;
+        if (row_h >= 20) {
+            for (0..4) |i| {
+                const ry = body.y +| @as(u16, @intCast(i)) *| (row_h +| gap);
+                lo.info_rows[i] = Rect.init(body.x, ry, body.w, row_h);
             }
         }
     }
@@ -444,7 +478,7 @@ fn expectDisjointGroup(rects: []const Rect) !void {
 test "files Layout.compute(1072, 1408) and (480, 800) have >=84px rows, zero overlaps, and zero OOB" {
     const viewports = [_]struct { w: u16, h: u16, theme: *const Theme }{
         .{ .w = 1072, .h = 1408, .theme = &Theme.epaper_light },
-        .{ .w = 480, .h = 800, .theme = &Theme.epaper_dark },
+        .{ .w = 480, .h = 800, .theme = &Theme.epaper_light },
     };
 
     for (viewports) |vp| {
@@ -499,6 +533,12 @@ test "files Layout.compute(1072, 1408) and (480, 800) have >=84px rows, zero ove
         try expectInside(root, lo.sheet_card);
         try expectDisjointGroup(&lo.sheet_btns);
         for (lo.sheet_btns) |b| try expectInside(lo.sheet_card, b);
+
+        // Info modal.
+        try expectInside(root, lo.info_card);
+        try expectDisjointGroup(&.{ lo.info_title, lo.info_rows[0], lo.info_rows[1], lo.info_rows[2], lo.info_rows[3], lo.info_close_btn });
+        for (lo.info_rows) |ir| try expectInside(lo.info_card, ir);
+        try expectInside(lo.info_card, lo.info_close_btn);
 
         // Text input modal & keypad.
         try expectInside(root, lo.input_card);

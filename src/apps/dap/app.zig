@@ -21,6 +21,12 @@ pub const Screen = enum(u8) {
     recorder,
 };
 
+pub const TrackModal = enum(u8) {
+    none,
+    action_sheet,
+    track_info,
+};
+
 pub const PlaybackState = enum(u8) {
     stopped,
     playing,
@@ -132,6 +138,12 @@ pub const Action = union(enum) {
     play_folder: []const u8,
     play_cue_sheet: u16,
     play_playlist: u16,
+    open_track_action_sheet: u32,
+    dismiss_track_modal,
+    track_action_play_now,
+    track_action_play_next,
+    track_action_add_to_queue,
+    track_action_info,
     toggle_play_pause,
     next_track,
     prev_track,
@@ -169,6 +181,8 @@ pub const DapApp = struct {
     prev_screen: Screen = .library,
     browse_tab: library.BrowseTab = .artists,
     selected_index: usize = 0,
+    track_modal: TrackModal = .none,
+    modal_track_id: u32 = 0,
 
     lib: library.MusicLibrary = library.MusicLibrary.init(),
     dsp_state: dsp.DspState = dsp.DspState.init(),
@@ -290,6 +304,18 @@ pub const DapApp = struct {
         return self.lib.findTrack(self.queue[self.queue_index]);
     }
 
+    pub fn modalTrack(self: *const DapApp) ?*const library.TrackMeta {
+        if (self.track_modal == .none) return null;
+        return self.lib.findTrack(self.modal_track_id);
+    }
+
+    pub fn seekByMs(self: *DapApp, delta_ms: i32) void {
+        if (self.queue_len == 0) return;
+        const cur: i64 = @intCast(self.position_ms);
+        const target = std.math.clamp(cur + @as(i64, delta_ms), 0, @as(i64, @intCast(self.duration_ms)));
+        self.seekTo(@intCast(target));
+    }
+
     pub fn nextQueuedTrackId(self: *const DapApp) ?u32 {
         if (self.queue_len == 0) return null;
         if (self.repeat == .one) return self.queue[self.queue_index];
@@ -305,6 +331,7 @@ pub const DapApp = struct {
 
     pub fn onSuspend(self: *DapApp) void {
         self.suspended = true;
+        self.track_modal = .none;
         // Audio continues on cpu1; persist audiobook bookmark if currently listening.
         self.persistCurrentAudiobookBookmark();
         self.notifyStateChanged();
@@ -318,6 +345,7 @@ pub const DapApp = struct {
     pub fn handleAction(self: *DapApp, action: Action) void {
         switch (action) {
             .open_screen => |scr| {
+                self.track_modal = .none;
                 if (scr != self.screen) {
                     self.prev_screen = self.screen;
                     self.screen = scr;
@@ -325,6 +353,11 @@ pub const DapApp = struct {
                 }
             },
             .back => {
+                if (self.track_modal != .none) {
+                    self.track_modal = .none;
+                    self.dirty_refresh = .fast_du;
+                    return;
+                }
                 if (self.screen != .library) {
                     const target = if (self.prev_screen != self.screen) self.prev_screen else .library;
                     self.screen = target;
@@ -333,16 +366,19 @@ pub const DapApp = struct {
                 }
             },
             .select_browse_tab => |tab| {
+                self.track_modal = .none;
                 self.browse_tab = tab;
                 self.selected_index = 0;
                 self.dirty_refresh = .fast_du;
             },
             .next_browse_tab => {
+                self.track_modal = .none;
                 self.browse_tab = self.browse_tab.next();
                 self.selected_index = 0;
                 self.dirty_refresh = .fast_du;
             },
             .prev_browse_tab => {
+                self.track_modal = .none;
                 self.browse_tab = self.browse_tab.prev();
                 self.selected_index = 0;
                 self.dirty_refresh = .fast_du;
@@ -376,6 +412,45 @@ pub const DapApp = struct {
                     if (pl.track_count > 0) self.loadQueueAndPlay(pl.tracks(), 0);
                 }
             },
+            .open_track_action_sheet => |tid| {
+                if (self.lib.findTrack(tid) == null) return;
+                self.modal_track_id = tid;
+                self.track_modal = .action_sheet;
+                self.dirty_refresh = .fast_du;
+            },
+            .dismiss_track_modal => {
+                if (self.track_modal != .none) {
+                    self.track_modal = .none;
+                    self.dirty_refresh = .fast_du;
+                }
+            },
+            .track_action_play_now => {
+                if (self.track_modal != .action_sheet) return;
+                const tid = self.modal_track_id;
+                self.track_modal = .none;
+                self.loadSingleAndPlay(tid);
+            },
+            .track_action_play_next => {
+                if (self.track_modal != .action_sheet) return;
+                const tid = self.modal_track_id;
+                self.track_modal = .none;
+                self.enqueuePlayNext(tid);
+            },
+            .track_action_add_to_queue => {
+                if (self.track_modal != .action_sheet) return;
+                const tid = self.modal_track_id;
+                self.track_modal = .none;
+                self.appendToQueue(tid);
+            },
+            .track_action_info => {
+                if (self.track_modal != .action_sheet) return;
+                if (self.lib.findTrack(self.modal_track_id) == null) {
+                    self.track_modal = .none;
+                    return;
+                }
+                self.track_modal = .track_info;
+                self.dirty_refresh = .fast_du;
+            },
             .toggle_play_pause => {
                 if (self.queue_len == 0) return;
                 if (self.playback == .playing) {
@@ -397,11 +472,7 @@ pub const DapApp = struct {
             .next_track => self.advanceTrack(false),
             .prev_track => self.retreatTrack(),
             .seek_to_ms => |ms| self.seekTo(ms),
-            .seek_relative_ms => |delta| {
-                const cur: i64 = @intCast(self.position_ms);
-                const target = std.math.clamp(cur + delta, 0, @as(i64, @intCast(self.duration_ms)));
-                self.seekTo(@intCast(target));
-            },
+            .seek_relative_ms => |delta| self.seekByMs(delta),
             .toggle_gapless => {
                 self.gapless_enabled = !self.gapless_enabled;
                 self.refreshGaplessState();
@@ -593,6 +664,42 @@ pub const DapApp = struct {
         if (self.lib.findTrack(track_id) == null) return;
         const single = [_]u32{track_id};
         self.loadQueueAndPlay(&single, 0);
+    }
+
+    fn enqueuePlayNext(self: *DapApp, track_id: u32) void {
+        if (self.lib.findTrack(track_id) == null) return;
+        if (self.queue_len == 0) {
+            self.queue[0] = track_id;
+            self.queue_len = 1;
+            self.queue_index = 0;
+        } else {
+            const insert_at = self.queue_index + 1;
+            if (insert_at >= max_queue_len) {
+                self.dirty_refresh = .fast_du;
+                return;
+            }
+            const new_len = @min(self.queue_len + 1, max_queue_len);
+            var i: usize = new_len - 1;
+            while (i > insert_at) : (i -= 1) {
+                self.queue[i] = self.queue[i - 1];
+            }
+            self.queue[insert_at] = track_id;
+            self.queue_len = new_len;
+        }
+        self.refreshGaplessState();
+        self.dirty_refresh = .fast_du;
+    }
+
+    fn appendToQueue(self: *DapApp, track_id: u32) void {
+        if (self.lib.findTrack(track_id) == null) return;
+        if (self.queue_len >= max_queue_len) {
+            self.dirty_refresh = .fast_du;
+            return;
+        }
+        self.queue[self.queue_len] = track_id;
+        self.queue_len += 1;
+        self.refreshGaplessState();
+        self.dirty_refresh = .fast_du;
     }
 
     fn loadQueueAndPlay(self: *DapApp, track_ids: []const u32, start_index: usize) void {
@@ -1051,4 +1158,54 @@ test "dap syncLibraryFromSd, TrackLoaderHook streaming/seek/error, on_state_chan
     dap.setDarkMode(true);
     try std.testing.expect(dap.dark_mode);
     try std.testing.expectEqual(RefreshHint.quality_gc16, dap.consumeRefreshHint());
+}
+
+test "dap Track Action Sheet queue actions, track info, back dismiss, and seekByMs +/-15s clamping" {
+    var dap = DapApp.init();
+    try dap.lib.addTrack(.{ .id = 1, .title = "First", .artist = "A", .album = "Alb", .duration_ms = 40_000 });
+    try dap.lib.addTrack(.{ .id = 2, .title = "Second", .artist = "A", .album = "Alb", .duration_ms = 40_000 });
+    try dap.lib.addTrack(.{ .id = 3, .title = "Third", .artist = "A", .album = "Alb", .duration_ms = 40_000 });
+
+    // Start playing track 1 -> queue [1].
+    dap.handleAction(.{ .open_track_action_sheet = 1 });
+    try std.testing.expectEqual(TrackModal.action_sheet, dap.track_modal);
+    dap.handleAction(.track_action_play_now);
+    try std.testing.expectEqual(TrackModal.none, dap.track_modal);
+    try std.testing.expectEqual(Screen.now_playing, dap.screen);
+    try std.testing.expectEqual(@as(usize, 1), dap.queue_len);
+
+    // Add track 3 to queue -> [1, 3]; Play Next track 2 -> [1, 2, 3].
+    dap.handleAction(.{ .open_track_action_sheet = 3 });
+    dap.handleAction(.track_action_add_to_queue);
+    try std.testing.expectEqual(@as(usize, 2), dap.queue_len);
+    try std.testing.expectEqual(@as(u32, 3), dap.queue[1]);
+
+    dap.handleAction(.{ .open_track_action_sheet = 2 });
+    dap.handleAction(.track_action_play_next);
+    try std.testing.expectEqual(@as(usize, 3), dap.queue_len);
+    try std.testing.expectEqual(@as(u32, 2), dap.queue[1]);
+    try std.testing.expectEqual(@as(u32, 3), dap.queue[2]);
+    try std.testing.expectEqual(@as(?u32, 2), dap.nextQueuedTrackId());
+
+    // Track Info modal opens from Action Sheet and dismisses on .back without popping screen.
+    dap.handleAction(.{ .open_track_action_sheet = 2 });
+    dap.handleAction(.track_action_info);
+    try std.testing.expectEqual(TrackModal.track_info, dap.track_modal);
+    try std.testing.expectEqual(@as(u32, 2), dap.modalTrack().?.id);
+    dap.handleAction(.back);
+    try std.testing.expectEqual(TrackModal.none, dap.track_modal);
+    try std.testing.expectEqual(Screen.now_playing, dap.screen);
+
+    // seekByMs +/- 15_000 clamps strictly to 0..duration_ms.
+    dap.seekByMs(15_000);
+    try std.testing.expectEqual(@as(u32, 15_000), dap.position_ms);
+    dap.seekByMs(15_000);
+    try std.testing.expectEqual(@as(u32, 30_000), dap.position_ms);
+    dap.seekByMs(15_000);
+    try std.testing.expectEqual(@as(u32, 40_000), dap.position_ms);
+    dap.seekByMs(-15_000);
+    try std.testing.expectEqual(@as(u32, 25_000), dap.position_ms);
+    dap.seekByMs(-15_000);
+    dap.seekByMs(-15_000);
+    try std.testing.expectEqual(@as(u32, 0), dap.position_ms);
 }

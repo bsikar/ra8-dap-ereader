@@ -87,6 +87,7 @@ pub fn Adapter(comptime Os: type) type {
                     const kind: launcher_interaction.TouchKind = switch (t.action) {
                         .tap => .tap,
                         .move => .drag,
+                        .long_press => .long_press,
                         .swipe_down => .swipe_down,
                         .swipe_up => .swipe_up,
                         else => return false,
@@ -100,6 +101,9 @@ pub fn Adapter(comptime Os: type) type {
                     if (hit == .none) return false;
                     if (hit == .shade_warm_slider or hit == .shade_cool_slider) {
                         ctx.setFrontlight(self.inner.shade.frontlight_warm_pct, self.inner.shade.frontlight_cool_pct);
+                    }
+                    if (hit == .shade_clean_refresh_tile and @hasDecl(Os.AppContext, "requestRefresh")) {
+                        ctx.requestRefresh(.gc16);
                     }
                     if (hit == .shade_toggle_tile and @hasDecl(Os.AppContext, "requestRefresh")) {
                         const mode: Os.RefreshMode = switch (self.inner.shade.refresh_mode) {
@@ -129,13 +133,9 @@ pub fn Adapter(comptime Os: type) type {
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
             var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const theme: *const ui_gfx.Theme = if (self.inner.shade.dark_mode)
-                &ui_gfx.Theme.epaper_dark
-            else
-                &ui_gfx.Theme.epaper_light;
             const rctx = ui_gfx.RenderCtx{
                 .surf = &surf,
-                .theme = theme,
+                .theme = &ui_gfx.Theme.epaper_light,
             };
             _ = launcher_render.draw(&self.inner, rctx);
             surf.commitToFwOsCanvas(canvas);
@@ -292,45 +292,67 @@ test "launcher os_adapter self-heals zeroed registry to restore all 4 core apps 
     try std.testing.expectEqualStrings("settings", adapter.inner.reg.entries[3].id());
 }
 
-test "launcher os_adapter QuickShade dark-mode tile fires ThemeHook and renders epaper_dark" {
-    const ThemeSink = struct {
-        calls: u32 = 0,
-        last_dark: bool = false,
-        fn onTheme(raw: ?*anyopaque, dark: bool) void {
+test "launcher os_adapter QuickShade Clean Refresh (GC16) and long-press settings routing fire hooks cleanly" {
+    const HookSink = struct {
+        clean_refresh_calls: u32 = 0,
+        settings_calls: u32 = 0,
+        last_section: launcher_app.SettingsSection = .wifi,
+
+        fn onCleanRefresh(raw: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.calls += 1;
-            self.last_dark = dark;
+            self.clean_refresh_calls += 1;
+        }
+        fn onOpenSettings(raw: ?*anyopaque, sec: launcher_app.SettingsSection) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.settings_calls += 1;
+            self.last_section = sec;
         }
     };
 
     var adapter = Adapter(MockOs){};
-    var sink = ThemeSink{};
-    adapter.inner.attachThemeHook(.{ .ctx = &sink, .set_dark_mode_fn = ThemeSink.onTheme });
+    var sink = HookSink{};
+    adapter.inner.attachCleanRefreshHook(.{ .ctx = &sink, .request_clean_refresh_fn = HookSink.onCleanRefresh });
+    adapter.inner.attachOpenSettingsSectionHook(.{ .ctx = &sink, .open_section_fn = HookSink.onOpenSettings });
     var ctx = MockOs.AppContext{};
     var canvas = MockOs.Canvas{};
     try adapter.init(&ctx);
     _ = adapter.onFrame(&ctx, &canvas);
 
-    // Open QuickShade and tap the dark-mode tile in top-right header.
+    // Open QuickShade and tap the Clean Refresh (GC16) tile in top-right header.
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .swipe_down, .x = 500, .y = 60 } }));
     const lo = @import("layout.zig").Layout.computeDefault(1072, 1408);
-    const dm_tile = launcher_interaction.darkModeTileRect(&lo);
-    try std.testing.expect(!dm_tile.isEmpty());
-    try std.testing.expect(dm_tile.intersect(lo.shade_title).isEmpty());
+    const cr_tile = launcher_interaction.cleanRefreshTileRect(&lo);
+    try std.testing.expect(!cr_tile.isEmpty());
+    try std.testing.expect(cr_tile.intersect(lo.shade_title).isEmpty());
 
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{
         .action = .tap,
-        .x = dm_tile.x + 20,
-        .y = dm_tile.y + 12,
+        .x = cr_tile.x + 20,
+        .y = cr_tile.y + 12,
     } }));
-    try std.testing.expect(adapter.inner.shade.dark_mode);
-    try std.testing.expectEqual(@as(u32, 1), sink.calls);
-    try std.testing.expect(sink.last_dark);
+    try std.testing.expectEqual(@as(u32, 1), sink.clean_refresh_calls);
     try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
 
-    // External setDarkMode updates Launcher without re-firing ThemeHook.
-    adapter.inner.setDarkMode(false);
-    try std.testing.expect(!adapter.inner.shade.dark_mode);
-    try std.testing.expectEqual(@as(u32, 1), sink.calls);
+    // Long-press Bluetooth QuickShade tile emits open_settings_section(.bluetooth) & closes shade.
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{
+        .action = .long_press,
+        .x = lo.shade_toggles[1].x + lo.shade_toggles[1].w / 2,
+        .y = lo.shade_toggles[1].y + lo.shade_toggles[1].h / 2,
+    } }));
+    try std.testing.expect(!adapter.inner.shade.open);
+    try std.testing.expectEqual(@as(u32, 1), sink.settings_calls);
+    try std.testing.expectEqual(launcher_app.SettingsSection.bluetooth, sink.last_section);
+    try std.testing.expectEqual(@as(?launcher_app.SettingsSection, .bluetooth), adapter.inner.consumePendingSettingsSection());
     try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
+
+    // Long-press Frontlight warm slider row emits open_settings_section(.frontlight).
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .swipe_down, .x = 500, .y = 60 } }));
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{
+        .action = .long_press,
+        .x = lo.shade_warm_row.x + lo.shade_warm_row.w / 2,
+        .y = lo.shade_warm_row.y + lo.shade_warm_row.h / 2,
+    } }));
+    try std.testing.expectEqual(@as(u32, 2), sink.settings_calls);
+    try std.testing.expectEqual(launcher_app.SettingsSection.frontlight, sink.last_section);
+    try std.testing.expectEqual(@as(?launcher_app.SettingsSection, .frontlight), adapter.inner.consumePendingSettingsSection());
 }

@@ -9,7 +9,7 @@ const std = @import("std");
 const launcher_app = @import("app.zig");
 const layout = @import("layout.zig");
 
-pub const TouchKind = enum(u8) { tap, drag, swipe_down, swipe_up };
+pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_down, swipe_up };
 
 pub const TouchInput = struct {
     kind: TouchKind,
@@ -24,7 +24,8 @@ pub const HitResult = enum(u8) {
     shade_warm_slider,
     shade_cool_slider,
     shade_toggle_tile,
-    shade_dark_mode_tile,
+    shade_clean_refresh_tile,
+    shade_tile_open_settings,
     core_card_launch,
     fwapp_tile_launch,
     recent_item_launch,
@@ -32,12 +33,12 @@ pub const HitResult = enum(u8) {
     now_playing_launch,
 };
 
-/// Single-source-of-truth rect for the QuickShade Dark Mode tile inside
-/// `lo.shade_dismiss_hint` (shared by `render.zig` and `TouchController`).
-pub fn darkModeTileRect(lo: *const layout.Layout) layout.Rect {
+/// Single-source-of-truth rect for the QuickShade Clean Refresh (GC16) tile
+/// inside `lo.shade_dismiss_hint` (shared by `render.zig` and `TouchController`).
+pub fn cleanRefreshTileRect(lo: *const layout.Layout) layout.Rect {
     const slot = lo.shade_dismiss_hint;
     if (slot.isEmpty() or slot.w < 64 or slot.h < 24) return .{};
-    const tile_w: u16 = @min(slot.w, if (lo.compact) @as(u16, 136) else 184);
+    const tile_w: u16 = @min(slot.w, if (lo.compact) @as(u16, 152) else 224);
     return layout.Rect.init(slot.right() -| tile_w, slot.y, tile_w, slot.h);
 }
 
@@ -60,6 +61,28 @@ pub const TouchController = struct {
                 app.handleAction(.shade_close);
                 return .shade_closed;
             }
+            if (input.kind == .long_press) {
+                if (lo.shade_warm_row.contains(px, py) or lo.shade_warm_hit.contains(px, py) or
+                    lo.shade_cool_row.contains(px, py) or lo.shade_cool_hit.contains(px, py) or
+                    lo.shade_eyebrow_left.contains(px, py))
+                {
+                    app.handleAction(.{ .open_settings_section = .frontlight });
+                    return .shade_tile_open_settings;
+                }
+                for (lo.shade_toggles, 0..) |tile_r, slot| {
+                    if (tile_r.contains(px, py)) {
+                        const sec: launcher_app.SettingsSection = switch (slot) {
+                            0 => .wifi,
+                            1 => .bluetooth,
+                            2 => .audio_route,
+                            else => .frontlight,
+                        };
+                        app.handleAction(.{ .open_settings_section = sec });
+                        return .shade_tile_open_settings;
+                    }
+                }
+                return .none;
+            }
             const slider_px: i32 = @min(px, @as(i32, vw) - 1);
             if (lo.shade_warm_hit.contains(slider_px, py) and lo.shade_warm_slider.w > 0) {
                 const dx: u32 = @min(@as(u32, input.x -| lo.shade_warm_slider.x), @as(u32, lo.shade_warm_slider.w));
@@ -74,9 +97,9 @@ pub const TouchController = struct {
                 return .shade_cool_slider;
             }
             if (input.kind == .tap) {
-                if (darkModeTileRect(&lo).contains(px, py)) {
-                    app.handleAction(.shade_toggle_dark_mode);
-                    return .shade_dark_mode_tile;
+                if (cleanRefreshTileRect(&lo).contains(px, py)) {
+                    app.handleAction(.shade_clean_refresh);
+                    return .shade_clean_refresh_tile;
                 }
                 for (lo.shade_toggles, 0..) |tile_r, slot| {
                     if (tile_r.contains(px, py)) {
@@ -358,4 +381,33 @@ test "launcher touch preserves e2e_boot DAP center, launches hero book card, and
     }));
     const bar_dap = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("dap", bar_dap);
+
+    // QuickShade Clean Refresh tile + long-press on Wi-Fi, Bluetooth, Audio Route, and Frontlight.
+    const lo = layout.Layout.computeDefault(1072, 1408);
+    home.handleAction(.shade_open);
+    const cr = cleanRefreshTileRect(&lo);
+    try std.testing.expectEqual(HitResult.shade_clean_refresh_tile, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = cr.x + cr.w / 2,
+        .y = cr.y + cr.h / 2,
+    }));
+    try std.testing.expect(home.shade.consumeManualRefresh());
+
+    const lp_cases = [_]struct { r: layout.Rect, expected: launcher_app.SettingsSection }{
+        .{ .r = lo.shade_toggles[0], .expected = .wifi },
+        .{ .r = lo.shade_toggles[1], .expected = .bluetooth },
+        .{ .r = lo.shade_toggles[2], .expected = .audio_route },
+        .{ .r = lo.shade_toggles[3], .expected = .frontlight },
+        .{ .r = lo.shade_warm_row, .expected = .frontlight },
+    };
+    for (lp_cases) |tc| {
+        home.handleAction(.shade_open);
+        try std.testing.expectEqual(HitResult.shade_tile_open_settings, TouchController.handleTouch(&home, 1072, 1408, .{
+            .kind = .long_press,
+            .x = tc.r.x + tc.r.w / 2,
+            .y = tc.r.y + tc.r.h / 2,
+        }));
+        try std.testing.expect(!home.shade.open);
+        try std.testing.expectEqual(@as(?launcher_app.SettingsSection, tc.expected), home.consumePendingSettingsSection());
+    }
 }

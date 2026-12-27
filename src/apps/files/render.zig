@@ -23,7 +23,6 @@ pub const RenderStats = struct {
     modal_drawn: files_app.ModalState = .none,
     empty_state_drawn: bool = false,
     toast_drawn: bool = false,
-    dark_mode: bool = false,
 };
 
 pub const Renderer = struct {
@@ -168,7 +167,7 @@ fn drawEntryIcon(ctx: RenderCtx, kind: files_app.EntryKind, r: Rect, fg: Color, 
 fn renderDraw(app: *const files_app.FilesApp, ctx: RenderCtx) RenderStats {
     const w = ctx.surf.width();
     const h = ctx.surf.height();
-    var stats = RenderStats{ .dark_mode = ctx.theme.is_dark };
+    var stats = RenderStats{};
     ctx.surf.clear(ctx.theme.bg);
     if (w == 0 or h == 0) return stats;
 
@@ -196,6 +195,10 @@ fn renderDraw(app: *const files_app.FilesApp, ctx: RenderCtx) RenderStats {
         .action_sheet => {
             drawActionSheet(app, ctx, &lo);
             stats.modal_drawn = .action_sheet;
+        },
+        .info_sheet => {
+            drawInfoModal(app, ctx, &lo);
+            stats.modal_drawn = .info_sheet;
         },
         .text_input => {
             drawTextInputModal(app, ctx, &lo);
@@ -424,17 +427,61 @@ fn drawActionSheet(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const La
         txt(ctx, lo.sheet_subtitle, .caption, sub, .center, th.muted, th.bg);
     }
 
-    const labels = [5][]const u8{
+    const labels = [6][]const u8{
         if (is_dir) "ENTER FOLDER" else "OPEN",
         "RENAME",
         "MOVE",
         "DELETE",
+        "INFO",
         "CANCEL",
     };
     for (lo.sheet_btns, 0..) |btn, i| {
         if (btn.isEmpty()) continue;
         drawPillBtn(ctx, btn, .body, labels[i], i == 0, true, th.surface);
     }
+}
+
+fn drawInfoModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
+    if (lo.info_card.isEmpty()) return;
+    const th = ctx.theme;
+    drawModalFrame(ctx, lo.info_card);
+
+    const entry = app.selectedEntry();
+    const is_dir = if (entry) |e| e.is_dir else false;
+    txt(ctx, lo.info_title, .heading, if (is_dir) "FOLDER INFO" else "FILE INFO", .center, th.ink, th.bg);
+
+    if (entry) |e| {
+        var name_buf: [files_app.max_name_len + 12]u8 = undefined;
+        var path_raw: [files_app.max_path_len]u8 = undefined;
+        var path_buf: [files_app.max_path_len + 12]u8 = undefined;
+        var type_buf: [48]u8 = undefined;
+        var sz_raw: [24]u8 = undefined;
+        var sz_buf: [64]u8 = undefined;
+
+        const full_path = files_app.joinPath(app.currentPath(), e.name(), &path_raw);
+        const type_line = if (e.kind.targetAppId()) |aid|
+            std.fmt.bufPrint(&type_buf, "Type: {s} ({s})", .{ e.kind.label(), aid }) catch e.kind.label()
+        else
+            std.fmt.bufPrint(&type_buf, "Type: {s}", .{e.kind.label()}) catch e.kind.label();
+        const sz_str = files_app.formatSize(&sz_raw, e.size_bytes, e.is_dir);
+        const size_line = if (e.is_dir)
+            "Size: Directory"
+        else
+            std.fmt.bufPrint(&sz_buf, "Size: {s} ({d} B)", .{ sz_str, e.size_bytes }) catch sz_str;
+
+        const rows = [4][]const u8{
+            formatEllipsis(ctx.font(.caption), e.name(), lo.info_rows[0].w, &name_buf),
+            formatEllipsis(ctx.font(.caption), full_path, lo.info_rows[1].w, &path_buf),
+            type_line,
+            size_line,
+        };
+        for (lo.info_rows, 0..) |rr, i| {
+            if (rr.isEmpty()) continue;
+            txt(ctx, rr, .caption, rows[i], .left, if (i == 0) th.ink else th.muted, th.bg);
+        }
+    }
+
+    drawPillBtn(ctx, lo.info_close_btn, .body, "CLOSE", true, true, th.bg);
 }
 
 fn drawTextInputModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -610,12 +657,11 @@ const RenderFixtureFs = struct {
     }
 };
 
-test "files renderer epaper_light & epaper_dark contrast tests across root, subfolder, modals, empty SD, and errors" {
+test "files renderer epaper_light contrast tests across root, subfolder, modals, empty SD, and errors" {
     const viewports = [_]struct { w: u16, h: u16 }{
         .{ .w = 1072, .h = 1408 },
         .{ .w = 480, .h = 800 },
     };
-    const themes = [_]*const Theme{ &Theme.epaper_light, &Theme.epaper_dark };
 
     var fs = RenderFixtureFs{};
     var app = files_app.FilesApp.init();
@@ -625,88 +671,93 @@ test "files renderer epaper_light & epaper_dark contrast tests across root, subf
         const fb_len = Surface.bytesPerRow(vp.w, .gray4) * vp.h;
         const fb = try std.testing.allocator.alloc(u8, fb_len);
         defer std.testing.allocator.free(fb);
-        var light_root_crc: u32 = 0;
 
-        for (themes) |th| {
-            var surf = Surface.init(vp.w, vp.h, fb, .gray4);
-            const ctx = RenderCtx{ .surf = &surf, .theme = th };
-            const lo = Layout.compute(vp.w, vp.h, th);
+        const th: *const Theme = &Theme.epaper_light;
+        var surf = Surface.init(vp.w, vp.h, fb, .gray4);
+        const ctx = RenderCtx{ .surf = &surf, .theme = th };
+        const lo = Layout.compute(vp.w, vp.h, th);
 
-            // 1. Root directory populated (multi-page)
-            fs.mounted = true;
-            fs.empty_books = false;
-            app.onEnter();
-            app.handleAction(.{ .quick_jump = .root });
-            app.handleAction(.dismiss_toast);
-            const st_root = Renderer.draw(&app, ctx);
-            try std.testing.expect(st_root.rows_drawn >= 5);
-            try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
-            try std.testing.expect(measureRectContrast(&surf, lo.header_bar).span() >= 10);
-            try std.testing.expect(measureRectContrast(&surf, lo.rows[0].card).span() >= 10);
-            try std.testing.expect(measureRectContrast(&surf, lo.footer_bar).span() >= 10);
-            const bg_px = surf.getPixel(lo.list_area.x + 2, lo.list_area.y + 2).toGray4();
-            if (th.is_dark) try std.testing.expect(bg_px <= 2) else try std.testing.expect(bg_px >= 13);
-            const crc_root = surf.crc32();
-            if (!th.is_dark) light_root_crc = crc_root else try std.testing.expect(crc_root != light_root_crc);
+        // 1. Root directory populated (multi-page)
+        fs.mounted = true;
+        fs.empty_books = false;
+        app.onEnter();
+        app.handleAction(.{ .quick_jump = .root });
+        app.handleAction(.dismiss_toast);
+        const st_root = Renderer.draw(&app, ctx);
+        try std.testing.expect(st_root.rows_drawn >= 5);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        try std.testing.expect(measureRectContrast(&surf, lo.header_bar).span() >= 10);
+        try std.testing.expect(measureRectContrast(&surf, lo.rows[0].card).span() >= 10);
+        try std.testing.expect(measureRectContrast(&surf, lo.footer_bar).span() >= 10);
+        const bg_px = surf.getPixel(lo.list_area.x + 2, lo.list_area.y + 2).toGray4();
+        try std.testing.expect(bg_px >= 13);
+        const crc_root = surf.crc32();
 
-            // 2. Subfolder (/BOOKS)
-            app.handleAction(.{ .quick_jump = .books });
-            const st_sub = Renderer.draw(&app, ctx);
-            try std.testing.expectEqual(@as(usize, 2), st_sub.rows_drawn);
-            try std.testing.expect(measureRectContrast(&surf, lo.breadcrumb_bar).span() >= 10);
-            try std.testing.expect(surf.crc32() != crc_root);
+        // 2. Subfolder (/BOOKS)
+        app.handleAction(.{ .quick_jump = .books });
+        const st_sub = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(@as(usize, 2), st_sub.rows_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.breadcrumb_bar).span() >= 10);
+        try std.testing.expect(surf.crc32() != crc_root);
 
-            // 3. Action Sheet modal
-            app.handleAction(.{ .open_action_sheet = 0 });
-            const st_sheet = Renderer.draw(&app, ctx);
-            try std.testing.expectEqual(files_app.ModalState.action_sheet, st_sheet.modal_drawn);
-            try std.testing.expect(measureRectContrast(&surf, lo.sheet_card).span() >= 12);
-            const crc_sheet = surf.crc32();
+        // 3. Action Sheet modal + Info modal
+        app.handleAction(.{ .open_action_sheet = 0 });
+        const st_sheet = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(files_app.ModalState.action_sheet, st_sheet.modal_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.sheet_card).span() >= 12);
+        const crc_sheet = surf.crc32();
 
-            // 4. Rename / New Folder input modal
-            app.handleAction(.action_sheet_rename);
-            const st_input = Renderer.draw(&app, ctx);
-            try std.testing.expectEqual(files_app.ModalState.text_input, st_input.modal_drawn);
-            try std.testing.expect(measureRectContrast(&surf, lo.input_card).span() >= 12);
-            try std.testing.expect(surf.crc32() != crc_sheet);
-            app.handleAction(.text_input_cancel);
+        app.handleAction(.action_sheet_info);
+        const st_info = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(files_app.ModalState.info_sheet, st_info.modal_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.info_card).span() >= 12);
+        try std.testing.expect(surf.crc32() != crc_sheet);
+        app.handleAction(.info_close);
 
-            // 5. Move folder picker modal
-            app.handleAction(.{ .quick_jump = .root });
-            app.handleAction(.{ .open_action_sheet = 3 });
-            app.handleAction(.action_sheet_move);
-            const st_move = Renderer.draw(&app, ctx);
-            try std.testing.expectEqual(files_app.ModalState.move_picker, st_move.modal_drawn);
-            try std.testing.expect(measureRectContrast(&surf, lo.move_card).span() >= 12);
-            const crc_move = surf.crc32();
-            app.handleAction(.move_cancel);
+        // 4. Rename / New Folder input modal
+        app.handleAction(.{ .open_action_sheet = 0 });
+        app.handleAction(.action_sheet_rename);
+        const st_input = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(files_app.ModalState.text_input, st_input.modal_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.input_card).span() >= 12);
+        try std.testing.expect(surf.crc32() != crc_sheet);
+        app.handleAction(.text_input_cancel);
 
-            // 6. Delete confirmation modal
-            app.handleAction(.{ .open_action_sheet = 3 });
-            app.handleAction(.action_sheet_delete);
-            const st_del = Renderer.draw(&app, ctx);
-            try std.testing.expectEqual(files_app.ModalState.delete_confirm, st_del.modal_drawn);
-            try std.testing.expect(measureRectContrast(&surf, lo.delete_card).span() >= 12);
-            try std.testing.expect(surf.crc32() != crc_move);
-            app.handleAction(.delete_cancel);
+        // 5. Move folder picker modal
+        app.handleAction(.{ .quick_jump = .root });
+        app.handleAction(.{ .open_action_sheet = 3 });
+        app.handleAction(.action_sheet_move);
+        const st_move = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(files_app.ModalState.move_picker, st_move.modal_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.move_card).span() >= 12);
+        const crc_move = surf.crc32();
+        app.handleAction(.move_cancel);
 
-            // 7. Empty folder state
-            fs.empty_books = true;
-            app.handleAction(.{ .quick_jump = .books });
-            const st_empty_dir = Renderer.draw(&app, ctx);
-            try std.testing.expect(st_empty_dir.empty_state_drawn);
-            try std.testing.expect(measureRectContrast(&surf, lo.empty_card).span() >= 10);
+        // 6. Delete confirmation modal
+        app.handleAction(.{ .open_action_sheet = 3 });
+        app.handleAction(.action_sheet_delete);
+        const st_del = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(files_app.ModalState.delete_confirm, st_del.modal_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.delete_card).span() >= 12);
+        try std.testing.expect(surf.crc32() != crc_move);
+        app.handleAction(.delete_cancel);
 
-            // 8. Empty SD / detached + error toast state
-            fs.mounted = false;
-            app.handleAction(.refresh);
-            const st_no_sd = Renderer.draw(&app, ctx);
-            try std.testing.expect(st_no_sd.empty_state_drawn);
-            try std.testing.expect(st_no_sd.toast_drawn);
-            try std.testing.expect(measureRectContrast(&surf, lo.empty_card).span() >= 10);
-            try std.testing.expect(measureRectContrast(&surf, lo.toast_rect).span() >= 12);
-            try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
-        }
+        // 7. Empty folder state
+        fs.empty_books = true;
+        app.handleAction(.{ .quick_jump = .books });
+        const st_empty_dir = Renderer.draw(&app, ctx);
+        try std.testing.expect(st_empty_dir.empty_state_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.empty_card).span() >= 10);
+
+        // 8. Empty SD / detached + error toast state
+        fs.mounted = false;
+        app.handleAction(.refresh);
+        const st_no_sd = Renderer.draw(&app, ctx);
+        try std.testing.expect(st_no_sd.empty_state_drawn);
+        try std.testing.expect(st_no_sd.toast_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.empty_card).span() >= 10);
+        try std.testing.expect(measureRectContrast(&surf, lo.toast_rect).span() >= 12);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     }
 }
 
@@ -730,7 +781,6 @@ test "files renderer formatEllipsis prevents overflow and survives narrow fault 
         defer std.testing.allocator.free(fb);
         var surf = Surface.init(d.w, d.h, fb, .gray4);
         _ = Renderer.draw(&app, .{ .surf = &surf, .theme = &Theme.epaper_light });
-        _ = Renderer.draw(&app, .{ .surf = &surf, .theme = &Theme.epaper_dark });
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     }
 }

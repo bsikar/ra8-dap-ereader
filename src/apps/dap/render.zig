@@ -41,6 +41,7 @@ pub fn draw(app: *const dap_app.DapApp, ctx: RenderCtx) RenderStats {
         .recorder => drawRecorder(app, ctx, &lo),
     }
     drawBottomNav(app, ctx, &lo);
+    if (app.track_modal != .none) drawTrackModal(app, ctx, &lo);
     return .{ .screen = app.screen, .primitives = 1 };
 }
 
@@ -306,17 +307,13 @@ fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rect) void {
         ui_gfx.drawIcon(ctx.surf, .vinyl, art.x +| (art.w -| 64) / 2, art.y +| (art.h -| 64) / 2, 64, th.ink, th.surface_alt);
         return;
     }
-
-    // Authentic deep vinyl body with subtle rim on dark theme + anisotropic quadrant sheen
     const vinyl_black = Color.fromRgb(16, 18, 22);
     const groove_a = Color.fromRgb(40, 44, 50);
     const groove_b = Color.fromRgb(64, 68, 76);
     const sheen_lo = Color.fromRgb(96, 102, 112);
     const sheen_hi = Color.fromRgb(138, 144, 154);
-
     ui_gfx.fillCircleAA(ctx.surf, cx, cy, outer_r, vinyl_black, th.surface_alt);
     if (th.is_dark) ui_gfx.strokeCircleAA(ctx.surf, cx, cy, outer_r, 2, th.border, th.surface_alt);
-
     const lbl_r: i32 = @min(@max(@divTrunc(outer_r, 3) + 10, 32), outer_r - 12);
     const step_g: i32 = if (outer_r >= 120) 12 else 10;
     var gr: i32 = outer_r - 10;
@@ -331,20 +328,12 @@ fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rect) void {
         ui_gfx.drawArcAA(ctx.surf, cx, cy, gr, 2, -36, 18, sheen_hi, sheen_lo);
         ui_gfx.drawArcAA(ctx.surf, cx, cy, gr, 2, 144, 18, sheen_hi, sheen_lo);
     }
-
-    // Center record label + spindle
     ui_gfx.fillCircleAA(ctx.surf, cx, cy, lbl_r, th.bg, vinyl_black);
     ui_gfx.strokeCircleAA(ctx.surf, cx, cy, lbl_r, 3, th.accent, vinyl_black);
     if (lbl_r >= 44) ui_gfx.strokeCircleAA(ctx.surf, cx, cy, lbl_r - 8, 1, th.border, th.bg);
-
     if (lbl_r >= 48) {
-        const top_lbl = if (app.currentTrack()) |tr|
-            (if (tr.codec.isDsd()) "DSD" else if (tr.codec.isLossless()) "HI-RES" else "AUDIO")
-        else
-            "AUDIO";
-        const lx: u16 = @intCast(cx - lbl_r + 8);
-        const lw: u16 = @intCast((lbl_r - 8) * 2);
-        txt(ctx, Rect.init(lx, @intCast(cy - lbl_r + 16), lw, 22), .caption, top_lbl, .center, th.ink, th.bg);
+        const top_lbl = if (app.currentTrack()) |tr| (if (tr.codec.isDsd()) "DSD" else if (tr.codec.isLossless()) "HI-RES" else "AUDIO") else "AUDIO";
+        txt(ctx, Rect.init(@intCast(cx - lbl_r + 8), @intCast(cy - lbl_r + 16), @intCast((lbl_r - 8) * 2), 22), .caption, top_lbl, .center, th.ink, th.bg);
     }
     const spindle_col = if (th.is_dark) th.ink_soft else vinyl_black;
     ui_gfx.fillCircleAA(ctx.surf, cx, cy, @max(@divTrunc(lbl_r, 6), 6), spindle_col, th.bg);
@@ -467,7 +456,6 @@ fn drawVolumeConsole(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_
             ui_gfx.drawArcGauge(ctx.surf, gcx, gcy, r_out, 14, -135, 270, pm, th.accent, th.track, th.surface);
             ui_gfx.fillCircleAA(ctx.surf, gcx, gcy, r_out - 20, th.bg, th.surface);
             ui_gfx.strokeCircleAA(ctx.surf, gcx, gcy, r_out - 20, 1, th.border, th.surface);
-
             txt(ctx, Rect.init(@intCast(@max(gcx - 68, 0)), @intCast(@max(gcy - 40, 0)), 136, 20), .caption, "VOLUME", .center, th.muted, th.bg);
             var vbuf: [16]u8 = undefined;
             txt(ctx, Rect.init(@intCast(@max(gcx - 76, 0)), @intCast(@max(gcy - 10, 0)), 152, 34), .body, vol.formatDb(&vbuf), .center, th.ink, th.bg);
@@ -478,7 +466,6 @@ fn drawVolumeConsole(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_
             txt(ctx, Rect.init(@intCast(@max(gcx + r_out - 52, 0)), @intCast(@max(gcy + r_out - 20, 0)), 64, 20), .caption, "0.0", .center, th.muted, th.surface);
         }
     }
-
     if (!lo.np_vol_bar.isEmpty()) {
         const vb = lo.np_vol_bar;
         if (!lo.compact) {
@@ -494,12 +481,10 @@ fn drawVolumeConsole(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_
             }
         }
     }
-
     const btn_role: FontRole = if (lo.compact) .caption else .body;
     pill(ctx, lo.np_vol_btns[0], btn_role, "- 2 dB", false, th.border_strong, th.bg);
     pill(ctx, lo.np_vol_btns[1], btn_role, if (vol.muted) "UNMUTE" else "MUTE", vol.muted, th.accent, if (vol.muted) th.accent_fg else th.bg);
     pill(ctx, lo.np_vol_btns[2], btn_role, "+ 2 dB", false, th.border_strong, th.bg);
-
     if (!lo.np_vol_path.isEmpty()) {
         const vp = lo.np_vol_path;
         ui_gfx.drawRule(ctx.surf, vp.x, vp.y, vp.w, th.border, false);
@@ -530,53 +515,37 @@ fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
     const p_str = std.fmt.bufPrint(&pbuf, "PRESET: {s}", .{app.dsp_state.preset.label()}) catch "";
     const x_str = std.fmt.bufPrint(&xbuf, "XFEED: {s}", .{app.dsp_state.crossfeed.label()}) catch "";
     const l_str = std.fmt.bufPrint(&lbuf, "R128: {s}", .{app.dsp_state.loudness.label()}) catch "";
-
     pill(ctx, lo.eq_pills[0], .caption, p_str, false, th.border_strong, th.surface);
     pill(ctx, lo.eq_pills[1], .caption, x_str, app.dsp_state.crossfeed != .off, th.accent, if (app.dsp_state.crossfeed != .off) th.accent_fg else th.bg);
     pill(ctx, lo.eq_pills[2], .caption, l_str, app.dsp_state.loudness != .off, th.accent, if (app.dsp_state.loudness != .off) th.accent_fg else th.bg);
     pill(ctx, lo.eq_pills[3], .caption, if (app.dsp_state.eq_enabled) "EQ ON" else "EQ BYPASS", app.dsp_state.eq_enabled, th.accent, if (app.dsp_state.eq_enabled) th.accent_fg else th.bg);
-
     const ch = lo.eq_chart;
     if (ch.w < 40 or ch.h < 40) return;
     const col_w: u16 = ch.w / @as(u16, dap_dsp.eq_band_count);
     if (col_w == 0) return;
-
     const mid_y: u16 = ch.y + ch.h / 2;
     const q1_y: u16 = ch.y + ch.h / 4;
     const q3_y: u16 = ch.y + (ch.h * 3) / 4;
-
-    // dB scale axis
     if (!lo.eq_axis_col.isEmpty()) {
         const ax = lo.eq_axis_col;
-        const db_lbls = if (lo.compact)
-            [5][]const u8{ "+12", "+6", "0 dB", "-6", "-12" }
-        else
-            [5][]const u8{ "+12 dB", "+6 dB", "0 dB", "-6 dB", "-12 dB" };
+        const db_lbls = if (lo.compact) [5][]const u8{ "+12", "+6", "0 dB", "-6", "-12" } else [5][]const u8{ "+12 dB", "+6 dB", "0 dB", "-6 dB", "-12 dB" };
         txt(ctx, Rect.init(ax.x, ch.y +| 2, ax.w, 22), .caption, db_lbls[0], .right, th.ink_soft, th.bg);
         txt(ctx, Rect.init(ax.x, q1_y -| 11, ax.w, 22), .caption, db_lbls[1], .right, th.muted, th.bg);
         txt(ctx, Rect.init(ax.x, mid_y -| 11, ax.w, 22), .caption, db_lbls[2], .right, th.ink, th.bg);
         txt(ctx, Rect.init(ax.x, q3_y -| 11, ax.w, 22), .caption, db_lbls[3], .right, th.muted, th.bg);
         txt(ctx, Rect.init(ax.x, ch.bottom() -| 24, ax.w, 22), .caption, db_lbls[4], .right, th.ink_soft, th.bg);
     }
-
     ui_gfx.drawCardElevated(ctx.surf, ch, th.radius_card, th.bg, th.border_strong, th.card_elevation);
-
-    // Subtle tonal column ribbon for selected band (no heavy black box)
     const sel_b: usize = @min(app.dsp_state.selected_band, dap_dsp.eq_band_count - 1);
     if (col_w > 10) {
-        const sel_r = Rect.init(ch.x +| @as(u16, @intCast(sel_b)) *| col_w +| 3, ch.y +| 6, col_w -| 6, ch.h -| 12);
-        fillAreaTone(ctx, sel_r, 24);
+        fillAreaTone(ctx, Rect.init(ch.x +| @as(u16, @intCast(sel_b)) *| col_w +| 3, ch.y +| 6, col_w -| 6, ch.h -| 12), 24);
     }
-
-    // Dashed +6/-6 dB reference lines + solid 0 dB centerline
     var gx: u16 = ch.x +| 12;
     while (gx +| 8 < ch.right() -| 12) : (gx += 14) {
         ctx.surf.hline(gx, q1_y, 6, th.border);
         ctx.surf.hline(gx, q3_y, 6, th.border);
     }
     ctx.surf.fillRect(Rect.init(ch.x +| 6, mid_y, ch.w -| 12, 2), th.muted);
-
-    // Precompute 10 band control points
     const half_h: u16 = (ch.h / 2) -| 18;
     var pts_x: [dap_dsp.eq_band_count]i32 = undefined;
     var pts_y: [dap_dsp.eq_band_count]i32 = undefined;
@@ -586,8 +555,6 @@ fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
         pts_y[b] = @as(i32, @intCast(mid_y)) - @divTrunc(gain * @as(i32, half_h), dap_dsp.eq_max_half_db);
         ctx.surf.vline(@intCast(@max(pts_x[b], 0)), ch.y +| 12, ch.h -| 24, if (b == sel_b) th.muted else th.track);
     }
-
-    // Hermite-interpolated EQ response area fill to 0 dB
     const fill_alpha: u8 = if (app.dsp_state.eq_enabled) 88 else 36;
     for (0..dap_dsp.eq_band_count - 1) |b| {
         const x0 = pts_x[b];
@@ -603,8 +570,6 @@ fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
             }
         }
     }
-
-    // AA interpolated EQ curve stroke
     const curve_fg = if (app.dsp_state.eq_enabled) th.accent else th.muted;
     const curve_t: u8 = if (app.dsp_state.eq_enabled) 3 else 2;
     for (0..dap_dsp.eq_band_count - 1) |b| {
@@ -622,8 +587,6 @@ fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
             prev_y = ny;
         }
     }
-
-    // AA band handles + frequency axis labels
     for (0..dap_dsp.eq_band_count) |b| {
         const selected = (b == sel_b);
         const hbg = if (selected) th.surface else th.bg;
@@ -839,15 +802,11 @@ fn drawOutputTelemetryCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: Rec
     const rail_pill = if (!is_analog) "Digital" else if (app.out_ctrl.amp_mode == .desktop) "+/-12V Desktop" else "+/-8.5V Portable";
     if (card.w > 340) pill(ctx, Rect.init(card.right() -| 196, card.y +| 10, 176, 28), .caption, rail_pill, true, th.accent, th.accent_fg);
     ui_gfx.drawRule(ctx.surf, card.x +| pad, card.y +| 44, inner_w, th.border, false);
-
-    // Real volume attenuation bar
     const vol = app.dsp_state.volume;
     const vol_pm: u16 = if (vol.muted) 0 else @intCast((@as(u32, @min(vol.step, dap_dsp.VolumeControl.max_step)) * 1000) / dap_dsp.VolumeControl.max_step);
     var vbuf: [16]u8 = undefined;
     drawTelemetryKvRow(ctx, card.x +| pad, card.y +| 54, inner_w, "Volume Attenuation", vol.formatDb(&vbuf), th.ink);
     ui_gfx.drawProgressBar(ctx.surf, Rect.init(card.x +| pad, card.y +| 82, inner_w, 16), vol_pm, th.accent, th.bg, th.border_strong, false);
-
-    // Honest live audio SNR, clock lock, faults, BLE signal, PD, and thermal rows
     const sig = app.out_ctrl.signal;
     var rms_b: [20]u8 = undefined;
     var snr_b: [20]u8 = undefined;
@@ -855,11 +814,9 @@ fn drawOutputTelemetryCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: Rec
     const snr_s = if (sig.measuredSnrDc()) |s| (std.fmt.bufPrint(&snr_b, "{d}.{d} dB", .{ s / 10, s % 10 }) catch "--.- dB") else "--.- dB";
     var sig_b: [56]u8 = undefined;
     const sig_txt = std.fmt.bufPrint(&sig_b, "{s}  \xC2\xB7  SNR {s}", .{ rms_s, snr_s }) catch "--";
-
     const clk_s = if (sig.clock_locked) |lk| (if (lk) "PLL Locked" else "Unlocked") else "--";
     var clk_b: [56]u8 = undefined;
     const clk_txt = std.fmt.bufPrint(&clk_b, "{s}  \xC2\xB7  {d} UR / {d} DC", .{ clk_s, sig.underrun_count, sig.dc_fault_count }) catch "--";
-
     var bt_b: [56]u8 = undefined;
     const route_k: []const u8 = if (app.out_ctrl.route == .bluetooth) "BLE Signal" else "Power Rail";
     const route_v: []const u8 = if (app.out_ctrl.route == .bluetooth) blk: {
@@ -867,19 +824,17 @@ fn drawOutputTelemetryCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: Rec
         var sb: [16]u8 = undefined;
         const r_s = if (sig.bt_rssi_dbm) |r| (std.fmt.bufPrint(&rb, "{d} dBm", .{r}) catch "-- dBm") else "-- dBm";
         const s_s = if (sig.bt_snr_db) |s| (std.fmt.bufPrint(&sb, "{d} dB", .{s}) catch "-- dB") else "-- dB";
-        if (sig.bt_bitrate_kbps) |br| {
-            break :blk std.fmt.bufPrint(&bt_b, "{s} \xC2\xB7 SNR {s} \xC2\xB7 {d}k", .{ r_s, s_s, br }) catch "--";
-        }
-        break :blk std.fmt.bufPrint(&bt_b, "{s}  \xC2\xB7  SNR {s}", .{ r_s, s_s }) catch "--";
+        break :blk if (sig.bt_bitrate_kbps) |br|
+            (std.fmt.bufPrint(&bt_b, "{s} \xC2\xB7 SNR {s} \xC2\xB7 {d}k", .{ r_s, s_s, br }) catch "--")
+        else
+            (std.fmt.bufPrint(&bt_b, "{s}  \xC2\xB7  SNR {s}", .{ r_s, s_s }) catch "--");
     } else (if (!is_analog) "Digital Output" else app.out_ctrl.amp_mode.label());
-
     var pdb: [20]u8 = undefined;
     var tb: [20]u8 = undefined;
     const pd_s = if (app.out_ctrl.env.pd_watts) |watts| (if (watts > 0) (std.fmt.bufPrint(&pdb, "{d}W PD", .{watts}) catch "--") else "Battery") else "--";
     const t_s = formatDeciSigned(app.out_ctrl.env.board_temp_dc, "C", "--.- C", &tb);
     var pt_b: [48]u8 = undefined;
     const pt_txt = std.fmt.bufPrint(&pt_b, "{s}  \xC2\xB7  {s}", .{ pd_s, t_s }) catch "--";
-
     const rows = [_]struct { k: []const u8, v: []const u8 }{
         .{ .k = "Signal / SNR", .v = sig_txt },
         .{ .k = "Clock / Faults", .v = clk_txt },
@@ -921,7 +876,6 @@ fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
             txt(ctx, Rect.init(sc.x +| 200, sc.y +| (sc.h -| 42), sc.w -| 220, 24), .caption, status_sub, .right, th.muted, th.surface);
         }
     }
-
     if (!lo.rec_vu_card.isEmpty()) {
         const vc = lo.rec_vu_card;
         ui_gfx.drawCardElevated(ctx.surf, vc, th.radius_card, th.bg, th.border_strong, th.card_elevation);
@@ -937,7 +891,6 @@ fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
             pk_s = std.fmt.bufPrint(&pkbuf, "-{d}.{d} dBFS", .{ pk_abs / 10, pk_abs % 10 }) catch "-- dBFS";
         }
         txt(ctx, Rect.init(vc.right() -| 190, vc.y +| 12, 170, 28), .body, pk_s, .right, if (has_pk) th.ink else th.muted, th.bg);
-
         const meter_r = Rect.init(vc.x +| 20, vc.y +| 54, vc.w -| 40, if (lo.compact) 30 else 42);
         fillAreaTone(ctx, meter_r, 32);
         ui_gfx.drawProgressBar(ctx.surf, meter_r, pm, th.accent, th.surface_alt, th.border_strong, false);
@@ -947,7 +900,6 @@ fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
             txt(ctx, Rect.init(mx, meter_r.bottom() +| 8, 44, 20), .caption, mk, if (mi == 0) .left else if (mi == 5) .right else .center, th.muted, th.bg);
         }
     }
-
     if (!lo.rec_btns[0].isEmpty()) {
         const is_rec = attached and (app.recorder.state == .recording);
         const br: FontRole = if (lo.compact) .caption else .body;
@@ -956,7 +908,6 @@ fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layou
         pill(ctx, lo.rec_btns[1], br, "STOP & SAVE", false, btn_fg, th.surface);
         pill(ctx, lo.rec_btns[2], .caption, if (app.recorder.source == .mems_im73a135) "SRC: MEMS" else "SRC: TRRS", false, th.muted, th.bg);
     }
-
     if (!lo.rec_footer.isEmpty()) {
         var cbuf: [64]u8 = undefined;
         const foot_s = if (!attached) "Mic input not attached" else (std.fmt.bufPrint(&cbuf, "Saved Clips: {d}  \xC2\xB7  High-Pass Filter {s}", .{
@@ -970,11 +921,9 @@ fn drawBottomNav(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layo
     const th = ctx.theme;
     ctx.surf.fillRect(lo.nav_bar, th.bg);
     ctx.surf.fillRect(Rect.init(lo.nav_bar.x, lo.nav_bar.y, lo.nav_bar.w, 2), th.border_strong);
-
     const labels = [_][]const u8{ "LIB", "PLAY", "EQ", "AMP", "REC" };
     const icons = [_]ui_gfx.IconKind{ .toc, .vinyl, .sliders, if (app.out_ctrl.route == .bal_4_4mm) .jack_44 else .jack_35, .music };
     const isz: u16 = if (lo.compact) 20 else 24;
-
     for (labels, 0..) |lbl, i| {
         const slot = lo.nav_tabs[i];
         if (slot.isEmpty()) continue;
@@ -990,6 +939,37 @@ fn drawBottomNav(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layo
             txt(ctx, Rect.init(slot.x +| 2, slot.y +| (if (lo.compact) @as(u16, 34) else 42), slot.w -| 4, 22), .caption, lbl, .center, th.muted, th.bg);
         }
     }
+}
+
+fn drawTrackModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
+    const th = ctx.theme;
+    const tr = app.modalTrack();
+    if (app.track_modal == .action_sheet) {
+        if (lo.track_sheet_card.isEmpty()) return;
+        ui_gfx.drawCardElevated(ctx.surf, lo.track_sheet_card, th.radius_card, th.bg, th.border_strong, 3);
+        ui_gfx.strokeRoundedRect(ctx.surf, lo.track_sheet_card, th.radius_card, 3, th.border_strong);
+        txt(ctx, lo.track_sheet_title, .body, if (tr) |t| t.title() else "Track Actions", .center, th.ink, th.bg);
+        var sbuf: [96]u8 = undefined;
+        const sub = if (tr) |t| (std.fmt.bufPrint(&sbuf, "{s} \xC2\xB7 {s}", .{ t.artist(), t.album() }) catch t.artist()) else "";
+        txt(ctx, lo.track_sheet_subtitle, .caption, sub, .center, th.muted, th.bg);
+        const labels = [4][]const u8{ "Play Now", "Play Next", "Add to Queue", "Track Info" };
+        for (lo.track_sheet_btns, 0..) |br, i| pill(ctx, br, .body, labels[i], i == 0, th.accent, if (i == 0) th.accent_fg else th.surface);
+        pill(ctx, lo.track_sheet_cancel, .body, "Cancel", false, th.border_strong, th.bg);
+        return;
+    }
+    if (lo.track_info_card.isEmpty()) return;
+    ui_gfx.drawCardElevated(ctx.surf, lo.track_info_card, th.radius_card, th.bg, th.border_strong, 3);
+    ui_gfx.strokeRoundedRect(ctx.surf, lo.track_info_card, th.radius_card, 3, th.border_strong);
+    txt(ctx, lo.track_info_title, .heading, "Track Info", .center, th.ink, th.bg);
+    if (tr) |t| {
+        var bbuf: [44]u8 = undefined;
+        var dbuf: [20]u8 = undefined;
+        var abuf: [96]u8 = undefined;
+        const art_alb = std.fmt.bufPrint(&abuf, "{s} \xC2\xB7 {s}", .{ t.artist(), t.album() }) catch t.artist();
+        const rows = [5][]const u8{ t.title(), art_alb, formatHiResBadge(t, &bbuf), formatMmSs(t.duration_ms, &dbuf), t.folder() };
+        for (lo.track_info_rows, 0..) |rr, i| txt(ctx, rr, .caption, rows[i], .left, if (i == 0) th.ink else th.muted, th.bg);
+    }
+    pill(ctx, lo.track_info_close, .body, "Close", true, th.accent, th.accent_fg);
 }
 
 test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_dark) across full and compact viewports with zero OOB" {
@@ -1022,6 +1002,17 @@ test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light, epaper_da
         dap.screen = .library;
         _ = draw(&dap, ctx);
         const crc_lib = surf.crc32();
+
+        dap.handleAction(.{ .open_track_action_sheet = 1 });
+        _ = draw(&dap, ctx);
+        const crc_sheet = surf.crc32();
+        try std.testing.expect(crc_sheet != crc_lib);
+
+        dap.handleAction(.track_action_info);
+        _ = draw(&dap, ctx);
+        const crc_info = surf.crc32();
+        try std.testing.expect(crc_info != crc_sheet);
+        dap.handleAction(.dismiss_track_modal);
 
         dap.handleAction(.{ .play_track_id = 1 });
         dap.tick(50_000);

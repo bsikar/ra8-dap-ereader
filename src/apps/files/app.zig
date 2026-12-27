@@ -101,6 +101,7 @@ pub const default_move_roots = [_][]const u8{
 pub const ModalState = enum(u8) {
     none,
     action_sheet,
+    info_sheet,
     text_input,
     move_picker,
     delete_confirm,
@@ -175,7 +176,9 @@ pub const Action = union(enum) {
     action_sheet_rename,
     action_sheet_move,
     action_sheet_delete,
+    action_sheet_info,
     action_sheet_cancel,
+    info_close,
     open_new_folder,
     text_input_char: u8,
     text_input_backspace,
@@ -192,7 +195,6 @@ pub const Action = union(enum) {
     delete_cancel,
     dismiss_toast,
     go_home,
-    set_dark_mode: bool,
 };
 
 pub const MoveTarget = struct {
@@ -244,7 +246,6 @@ pub const FilesApp = struct {
 
     dirty_refresh: RefreshHint = .quality_gc16,
     exit_requested: bool = false,
-    dark_mode: bool = false,
     active: bool = false,
 
     fn initRootPathBuf() [max_path_len]u8 {
@@ -473,8 +474,23 @@ pub const FilesApp = struct {
                 self.modal = .delete_confirm;
                 self.dirty_refresh = .fast_du;
             },
+            .action_sheet_info => {
+                if (self.modal != .action_sheet) return;
+                if (self.selectedEntry() == null) {
+                    self.modal = .none;
+                    return;
+                }
+                self.modal = .info_sheet;
+                self.dirty_refresh = .fast_du;
+            },
             .action_sheet_cancel => {
                 if (self.modal == .action_sheet) {
+                    self.modal = .none;
+                    self.dirty_refresh = .fast_du;
+                }
+            },
+            .info_close => {
+                if (self.modal == .info_sheet) {
                     self.modal = .none;
                     self.dirty_refresh = .fast_du;
                 }
@@ -575,12 +591,6 @@ pub const FilesApp = struct {
                 self.exit_requested = true;
                 if (self.launch_home.go_home) |cb| cb(self.launch_home.ctx);
                 self.dirty_refresh = .quality_gc16;
-            },
-            .set_dark_mode => |dark| {
-                if (self.dark_mode != dark) {
-                    self.dark_mode = dark;
-                    self.dirty_refresh = .quality_gc16;
-                }
             },
         }
     }
@@ -1191,6 +1201,14 @@ test "files classification, sorting, navigation, mkdir, rename, move, delete, an
     app.handleAction(.{ .quick_jump = .apps });
     try std.testing.expectEqual(@as(usize, 1), app.entry_count);
     try std.testing.expectEqualStrings("Checkers.FWAPP", app.entries[0].name());
+
+    // Open Info modal from Action Sheet and dismiss cleanly.
+    app.handleAction(.{ .open_action_sheet = 0 });
+    try std.testing.expectEqual(ModalState.action_sheet, app.modal);
+    app.handleAction(.action_sheet_info);
+    try std.testing.expectEqual(ModalState.info_sheet, app.modal);
+    app.handleAction(.info_close);
+    try std.testing.expectEqual(ModalState.none, app.modal);
 
     // Toast auto-dismisses on tick.
     app.tick(default_toast_ttl_ms);

@@ -80,6 +80,18 @@ pub const Layout = struct {
     rec_btns: [3]Rect = @splat(.{}),
     rec_footer: Rect = .{},
 
+    // Track Action Sheet & Track Info modal overlays
+    track_sheet_card: Rect = .{},
+    track_sheet_title: Rect = .{},
+    track_sheet_subtitle: Rect = .{},
+    track_sheet_btns: [4]Rect = @splat(.{}),
+    track_sheet_cancel: Rect = .{},
+
+    track_info_card: Rect = .{},
+    track_info_title: Rect = .{},
+    track_info_rows: [5]Rect = @splat(.{}),
+    track_info_close: Rect = .{},
+
     pub fn compute(w: u16, h: u16, has_lockout: bool) Layout {
         var lo: Layout = .{
             .viewport = Rect.init(0, 0, w, h),
@@ -106,6 +118,7 @@ pub const Layout = struct {
         computeEq(&lo, body);
         computeOutputAmp(&lo, body, has_lockout);
         computeRecorder(&lo, body);
+        computeTrackModals(&lo);
         return lo;
     }
 
@@ -503,6 +516,59 @@ pub const Layout = struct {
             lo.rec_footer = Rect.init(cur.x, cur.y, cur.w, 26);
         }
     }
+
+    fn computeTrackModals(lo: *Layout) void {
+        const w = lo.viewport.w;
+        const h = lo.viewport.h;
+        if (w < 200 or h < 280) return;
+
+        // Track Action Sheet: [Play Now, Play Next, Add to Queue, Track Info] + Cancel
+        const mw: u16 = @min(@as(u16, 620), w -| 40);
+        const btn_h: u16 = if (lo.compact) 46 else 56;
+        const gap: u16 = if (lo.compact) 8 else 10;
+        const pad_x: u16 = if (lo.compact) 18 else 28;
+        const hdr_h: u16 = if (lo.compact) 66 else 78;
+        const mh: u16 = @min(hdr_h +| 5 * btn_h +| 4 * gap +| 28, h -| 36);
+        const mx: u16 = (w -| mw) / 2;
+        const my: u16 = (h -| mh) / 2;
+        lo.track_sheet_card = Rect.init(mx, my, mw, mh);
+        lo.track_sheet_title = Rect.init(mx +| pad_x, my +| 14, mw -| pad_x * 2, 30);
+        lo.track_sheet_subtitle = Rect.init(mx +| pad_x, my +| 44, mw -| pad_x * 2, 22);
+
+        const list_top = my +| hdr_h;
+        const avail_h = (my +| mh) -| list_top -| 16;
+        const eff_h: u16 = @min(btn_h, (avail_h -| 4 * gap) / 5);
+        if (eff_h >= 24) {
+            for (0..4) |i| {
+                const by = list_top +| @as(u16, @intCast(i)) *| (eff_h +| gap);
+                lo.track_sheet_btns[i] = Rect.init(mx +| pad_x, by, mw -| pad_x * 2, eff_h);
+            }
+            const cy = list_top +| 4 *| (eff_h +| gap);
+            lo.track_sheet_cancel = Rect.init(mx +| pad_x, cy, mw -| pad_x * 2, eff_h);
+        }
+
+        // Track Info modal card
+        const iw: u16 = @min(@as(u16, 640), w -| 40);
+        const ih: u16 = @min(if (lo.compact) @as(u16, 320) else 380, h -| 36);
+        const ix: u16 = (w -| iw) / 2;
+        const iy: u16 = (h -| ih) / 2;
+        lo.track_info_card = Rect.init(ix, iy, iw, ih);
+        const inner = lo.track_info_card.insetXY(pad_x, 20);
+        const s_tit = inner.splitTop(36);
+        lo.track_info_title = s_tit.top;
+        const close_h: u16 = if (lo.compact) 44 else 52;
+        const s_bot = s_tit.rest.splitBottom(close_h);
+        lo.track_info_close = s_bot.bottom;
+        const rows_area = s_bot.rest.insetXY(0, 10);
+        const rgap: u16 = 6;
+        const rh: u16 = (rows_area.h -| 4 * rgap) / 5;
+        if (rh >= 20) {
+            for (0..5) |i| {
+                const ry = rows_area.y +| @as(u16, @intCast(i)) *| (rh +| rgap);
+                lo.track_info_rows[i] = Rect.init(rows_area.x, ry, rows_area.w, rh);
+            }
+        }
+    }
 };
 
 fn expectNoOverlapsAndInBounds(bounds: Rect, rects: []const Rect) !void {
@@ -575,6 +641,20 @@ test "dap layout 1072x1344 and 480x760 have zero sibling overlaps, zero OOB, and
         try expectNoOverlapsAndInBounds(vp, &.{
             lo.header,      lo.rec_status_card, lo.rec_vu_card, lo.rec_btns[0],
             lo.rec_btns[1], lo.rec_btns[2],     lo.rec_footer,  lo.nav_bar,
+        });
+
+        // Track Action Sheet & Track Info modal overlays
+        try expectNoOverlapsAndInBounds(vp, &.{lo.track_sheet_card});
+        try expectNoOverlapsAndInBounds(lo.track_sheet_card, &.{
+            lo.track_sheet_title,   lo.track_sheet_subtitle, lo.track_sheet_btns[0],
+            lo.track_sheet_btns[1], lo.track_sheet_btns[2],  lo.track_sheet_btns[3],
+            lo.track_sheet_cancel,
+        });
+        try expectNoOverlapsAndInBounds(vp, &.{lo.track_info_card});
+        try expectNoOverlapsAndInBounds(lo.track_info_card, &.{
+            lo.track_info_title,   lo.track_info_rows[0], lo.track_info_rows[1],
+            lo.track_info_rows[2], lo.track_info_rows[3], lo.track_info_rows[4],
+            lo.track_info_close,
         });
     }
 

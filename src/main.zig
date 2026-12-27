@@ -674,12 +674,31 @@ var cpu0_system_storage: System = undefined;
 var cpu0_data_init_sentinel: u32 = 0x5241_3830;
 
 const FreestandingClock = struct {
+    const demcr_addr: usize = 0xE000_EDFC;
+    const demcr_trcena: u32 = 1 << 24;
+    const dwt_ctrl_addr: usize = 0xE000_1000;
+    const dwt_ctrl_cyccntena: u32 = 1 << 0;
+    const dwt_cyccnt_addr: usize = 0xE000_1004;
+    const cycles_per_ms: u64 = 1_000_000; // RA8P1 Cortex-M85 CPUCLK0 = 1 GHz
+
     now_ms: u64 = 1,
+    last_cyccnt: u32 = 0,
+    sub_cycles: u64 = 0,
+    dwt_seen: bool = false,
     last_agt: u16 = 32_767,
     sub_ticks: u32 = 0,
+    agt_seen: bool = false,
     mmio_valid: bool = false,
 
     fn start(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus) void {
+        // Enable Armv8-M DWT_CYCCNT (1 ns / 1 GHz monotonic cycle counter when CPU0 is active).
+        mmio.write32(demcr_addr, mmio.read32(demcr_addr) | demcr_trcena);
+        mmio.write32(dwt_cyccnt_addr, 0);
+        mmio.write32(dwt_ctrl_addr, mmio.read32(dwt_ctrl_addr) | dwt_ctrl_cyccntena);
+        self.last_cyccnt = mmio.read32(dwt_cyccnt_addr);
+        self.sub_cycles = 0;
+        self.dwt_seen = false;
+        // Also arm AGT0 (32.768 kHz LOCO) as secondary low-power timebase.
         _ = board.hal_mmio.timers.startAgtPeriodic(mmio, 0, 32_767, 0x40, 0x00);
         if (board.hal_mmio.timers.agtBase(0)) |base| {
             self.last_agt = mmio.read16(base + board.hal_mmio.timers.off_agt);
@@ -688,13 +707,32 @@ const FreestandingClock = struct {
         if (self.now_ms == 0) self.now_ms = 1;
     }
 
-    /// Read real elapsed time from AGT0 (32.768 kHz LOCO down-counter); falls back
-    /// cleanly to `fallback_dt_ms` only when AGT0 is halted on minimal mock harnesses.
+    /// Read real elapsed milliseconds from DWT_CYCCNT (1 GHz CPUCLK0) or AGT0
+    /// (32.768 kHz LOCO). Never fabricates `fallback_dt_ms` once a real hardware
+    /// counter is live (prevents idle spin loops from racing `now_ms` ahead of
+    /// touch-gesture / button-debounce timers).
     fn sampleDtMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, fallback_dt_ms: u32) u32 {
         if (self.mmio_valid) {
+            const cur_cyc = mmio.read32(dwt_cyccnt_addr);
+            const delta_cyc = cur_cyc -% self.last_cyccnt;
+            if (delta_cyc != 0) {
+                self.dwt_seen = true;
+                self.last_cyccnt = cur_cyc;
+                self.sub_cycles +|= delta_cyc;
+                const ms: u32 = @intCast(self.sub_cycles / cycles_per_ms);
+                if (ms > 0) {
+                    self.sub_cycles -= @as(u64, ms) * cycles_per_ms;
+                    self.now_ms +|= ms;
+                    return ms;
+                }
+                return 0;
+            }
+            if (self.dwt_seen) return 0;
+
             if (board.hal_mmio.timers.agtBase(0)) |base| {
                 const cur = mmio.read16(base + board.hal_mmio.timers.off_agt);
                 if (cur != self.last_agt) {
+                    self.agt_seen = true;
                     const delta: u32 = if (self.last_agt >= cur)
                         @as(u32, self.last_agt - cur)
                     else
@@ -709,6 +747,7 @@ const FreestandingClock = struct {
                     }
                     return 0;
                 }
+                if (self.agt_seen) return 0;
             }
         }
         self.now_ms +|= fallback_dt_ms;

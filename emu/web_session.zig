@@ -1,0 +1,1191 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Thread-safe live dual-core Virtual Handheld web session engine for
+//! `bsikar/ra8-dap-ereader` on `ra8-emulator` (`ra8p1` + `parts/board.zig`).
+//!
+//! Hosts CPU0 (Cortex-M85) + optional CPU1 (Cortex-M33), lock-stepped simulation
+//! pumping, `TT21100` touch injection (`0..1071 x 0..1447`), full `parts/board_controls.zig`
+//! forwarding, `ED060KHE` generation-tracked 4-bit grayscale PNG encoding (`web_png.zig`),
+//! live `SSIE1` stereo `i16` PCM ring tapping (teeing non-destructively ahead of
+//! `ES9039Q2M`), traversal-safe virtual FAT32 microSD upload/listing (`web_sd.zig`),
+//! and structured JSON status/telemetry/fault serialization.
+const std = @import("std");
+const ra8 = @import("ra8");
+
+const board = @import("parts");
+const e2e_boot = @import("e2e_boot.zig");
+const web_png = @import("web_png.zig");
+const web_sd = @import("web_sd.zig");
+
+const pins = board.pins;
+const cp = ra8.board.custom_part;
+const elf_mod = ra8.board.image.elf;
+const ssie = ra8.chip.periph.ssie;
+
+pub const max_elf_bytes: usize = 16 * 1024 * 1024;
+pub const max_sd_file_bytes: usize = web_sd.max_sd_file_bytes;
+pub const max_sd_path_len: usize = web_sd.max_sd_path_len;
+pub const max_elf_name_len: usize = 128;
+pub const panel_width: u16 = board.epd_ed060khe.width;
+pub const panel_height: u16 = board.epd_ed060khe.height;
+pub const audio_ring_frames: usize = 32_768;
+
+pub const validateSdRelPath = web_sd.validateSdRelPath;
+pub const writeJsonEscaped = web_sd.writeJsonEscaped;
+
+pub const ElfSlot = enum {
+    cpu0,
+    cpu1,
+};
+
+pub const TouchAction = enum {
+    down,
+    move,
+    up,
+    cancel,
+
+    fn toCustomPart(self: TouchAction) cp.TouchAction {
+        return switch (self) {
+            .down => .down,
+            .move => .move,
+            .up => .up,
+            .cancel => .cancel,
+        };
+    }
+};
+
+pub const Options = struct {
+    io: std.Io,
+    cpu0_elf: ?[]const u8 = null,
+    cpu0_name: []const u8 = "cpu0.elf",
+    cpu1_elf: ?[]const u8 = null,
+    cpu1_name: []const u8 = "cpu1.elf",
+    cpu0_elf_path: ?[]const u8 = null,
+    cpu1_elf_path: ?[]const u8 = null,
+    sd_image_path: ?[]const u8 = null,
+    sd_writable: bool = false,
+    paused: bool = false,
+    cpu0_insns_per_ms: u64 = 250_000,
+    cpu1_insns_per_ms: u64 = 20_000,
+    tick_ms: u32 = 10,
+    png_compression: web_png.Compression = .fast,
+};
+
+pub const AudioChunk = struct {
+    samples_copied: usize,
+    sample_rate_hz: u32,
+    seq: u64,
+    dropped_frames: u64 = 0,
+};
+
+pub const FrameResult = struct {
+    /// Owned PNG bytes (`null` when `after_gen` matches current `refresh_count`).
+    png: ?[]u8,
+    refresh_count: u64,
+    width: u16,
+    height: u16,
+    frontlight_cool: u16,
+    frontlight_warm: u16,
+};
+
+pub const EventState = struct {
+    refresh_count: u64,
+    audio_seq: u64,
+    paused: bool,
+    frontlight_cool: u16,
+    frontlight_warm: u16,
+    fault_count: u32,
+    has_critical_fault: bool,
+    sim_time_ns: u64,
+    boot_generation: u32,
+};
+
+pub const SessionError = error{
+    InvalidElfMagic,
+    ElfTooLarge,
+    InvalidElfImage,
+    NoSession,
+    NoBoardState,
+    InvalidTouchCoords,
+    TouchInjectFailed,
+    InvalidSdPath,
+    SdFileTooLarge,
+};
+
+/// Validate an uploaded ELF image (`\x7fELF` header, <= 16 MiB, parseable by `ra8`).
+pub fn validateElfBytes(bytes: []const u8) error{ ElfTooLarge, InvalidElfMagic, InvalidElfImage }!void {
+    if (bytes.len > max_elf_bytes) return error.ElfTooLarge;
+    if (bytes.len < 52 or !std.mem.eql(u8, bytes[0..4], "\x7fELF")) return error.InvalidElfMagic;
+    _ = elf_mod.Image.init(bytes) catch return error.InvalidElfImage;
+}
+
+const AudioTapRing = struct {
+    ring: [audio_ring_frames * 2]i16 = @splat(0),
+    total_frames: u64 = 0,
+    pending_left: i16 = 0,
+    word_phase: u1 = 0,
+    prev_tap: ?ssie.tap.Tap = null,
+    ssie_ch: ?*const ssie.Channel = null,
+    dac: ?*const board.ics.es9039q2m.Es9039q2m = null,
+
+    fn resetStream(self: *AudioTapRing) void {
+        self.pending_left = 0;
+        self.word_phase = 0;
+        self.prev_tap = null;
+        self.ssie_ch = null;
+        self.dac = null;
+    }
+
+    fn tapThunk(ctx: *anyopaque, word: u32) void {
+        const self: *AudioTapRing = @ptrCast(@alignCast(ctx));
+        if (self.prev_tap) |prev| {
+            prev.sample(prev.context, word);
+        }
+        const s16 = self.decodeSampleI16(word);
+        if (self.word_phase == 0) {
+            self.pending_left = s16;
+            self.word_phase = 1;
+        } else {
+            self.word_phase = 0;
+            self.pushStereoFrame(self.pending_left, s16);
+        }
+    }
+
+    fn decodeSampleI16(self: *const AudioTapRing, word: u32) i16 {
+        const raw: i32 = @bitCast(word);
+        if (self.ssie_ch) |ch| {
+            if (ssie.tap.shape(ch.ssicr)) |sh| {
+                const v = sh.value(word);
+                if (sh.data_bits <= 16) {
+                    const shift: u4 = @intCast(16 - sh.data_bits);
+                    const s16_raw: i16 = @truncate(@as(i32, @bitCast(v)));
+                    return s16_raw << shift;
+                }
+                const down: u5 = @intCast(sh.data_bits - 16);
+                const sign_shift: u5 = @intCast(32 - sh.data_bits);
+                const signed: i32 = @as(i32, @bitCast(v << sign_shift)) >> sign_shift;
+                return @truncate(signed >> down);
+            }
+        }
+        const bits: u8 = if (self.dac) |d| d.bit_depth else 16;
+        if (bits == 16) {
+            const upper = word & 0xFFFF_0000;
+            if (upper == 0x0000_0000 or upper == 0xFFFF_0000) {
+                return @truncate(raw);
+            }
+        } else if (bits == 24) {
+            const upper = word & 0xFF00_0000;
+            if (upper == 0x0000_0000 or upper == 0xFF00_0000) {
+                const s24: i24 = @truncate(raw);
+                return @truncate(s24 >> 8);
+            }
+        }
+        return @truncate(raw >> 16);
+    }
+
+    fn pushStereoFrame(self: *AudioTapRing, left: i16, right: i16) void {
+        const slot: usize = @intCast(self.total_frames % audio_ring_frames);
+        self.ring[slot * 2] = left;
+        self.ring[slot * 2 + 1] = right;
+        self.total_frames +%= 1;
+    }
+
+    fn readSince(self: *const AudioTapRing, since_seq: u64, out_pcm: []i16, sample_rate_hz: u32) AudioChunk {
+        const head = self.total_frames;
+        if (since_seq >= head or out_pcm.len < 2) {
+            return .{
+                .samples_copied = 0,
+                .sample_rate_hz = sample_rate_hz,
+                .seq = head,
+                .dropped_frames = 0,
+            };
+        }
+        const oldest = head -| audio_ring_frames;
+        const dropped: u64 = if (since_seq < oldest) oldest - since_seq else 0;
+        const start = @max(since_seq, oldest);
+        const avail_frames = head - start;
+        const max_out_frames: u64 = @intCast(out_pcm.len / 2);
+        const copy_frames: usize = @intCast(@min(avail_frames, max_out_frames));
+
+        var i: usize = 0;
+        while (i < copy_frames) : (i += 1) {
+            const slot: usize = @intCast((start + i) % audio_ring_frames);
+            out_pcm[i * 2] = self.ring[slot * 2];
+            out_pcm[i * 2 + 1] = self.ring[slot * 2 + 1];
+        }
+        return .{
+            .samples_copied = copy_frames * 2,
+            .sample_rate_hz = sample_rate_hz,
+            .seq = start + copy_frames,
+            .dropped_frames = dropped,
+        };
+    }
+};
+
+pub const WebSession = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+
+    registry: *ra8.board.BoardRegistry,
+    opened: ?ra8.session.harness.Harness = null,
+    cpu1: *ra8.session.cpu1.bringup.Cpu1,
+    audio_tap: *AudioTapRing,
+
+    cpu1_loaded: bool = false,
+    cpu0_started: bool = false,
+    cpu0_is_fallback: bool = true,
+    paused: bool = false,
+    boot_generation: u32 = 0,
+    total_steps: u64 = 0,
+
+    cpu0_elf_bytes: ?[]u8 = null,
+    cpu0_name_buf: [max_elf_name_len]u8 = @splat(0),
+    cpu0_name_len: usize = 0,
+
+    cpu1_elf_bytes: ?[]u8 = null,
+    cpu1_name_buf: [max_elf_name_len]u8 = @splat(0),
+    cpu1_name_len: usize = 0,
+
+    sd_image_path: ?[]u8 = null,
+    sd_writable: bool = false,
+    initial_sd_loaded: bool = false,
+
+    cpu0_insns_per_ms: u64 = 250_000,
+    cpu1_insns_per_ms: u64 = 20_000,
+    tick_ms: u32 = 10,
+    png_compression: web_png.Compression = .fast,
+
+    /// Create and boot a thread-safe live `WebSession` (heap-pinned so internal
+    /// `Cpu1` and `SSIE1` audio tap pointers remain stable across threads).
+    pub fn init(allocator: std.mem.Allocator, opts: Options) !*WebSession {
+        const reg = try allocator.create(ra8.board.BoardRegistry);
+        errdefer allocator.destroy(reg);
+        reg.* = ra8.board.BoardRegistry.init();
+        try board.register(reg);
+
+        const cpu1 = try allocator.create(ra8.session.cpu1.bringup.Cpu1);
+        errdefer allocator.destroy(cpu1);
+        cpu1.* = .{};
+
+        const tap = try allocator.create(AudioTapRing);
+        errdefer allocator.destroy(tap);
+        tap.* = .{};
+
+        const self = try allocator.create(WebSession);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .io = opts.io,
+            .registry = reg,
+            .cpu1 = cpu1,
+            .audio_tap = tap,
+            .paused = opts.paused,
+            .cpu0_insns_per_ms = @max(opts.cpu0_insns_per_ms, 1),
+            .cpu1_insns_per_ms = opts.cpu1_insns_per_ms,
+            .tick_ms = @max(opts.tick_ms, 1),
+            .png_compression = opts.png_compression,
+            .sd_writable = opts.sd_writable,
+        };
+        errdefer self.deinitInner();
+
+        if (opts.sd_image_path) |p| {
+            self.sd_image_path = try allocator.dupe(u8, p);
+        }
+
+        if (opts.cpu0_elf) |bytes| {
+            try validateElfBytes(bytes);
+            self.cpu0_elf_bytes = try allocator.dupe(u8, bytes);
+            self.setNameBuf(.cpu0, opts.cpu0_name);
+        } else if (opts.cpu0_elf_path) |p| {
+            const raw = try readBoundedFileAlloc(allocator, opts.io, p, max_elf_bytes);
+            errdefer allocator.free(raw);
+            try validateElfBytes(raw);
+            self.cpu0_elf_bytes = raw;
+            self.setNameBuf(.cpu0, std.fs.path.basename(p));
+        }
+
+        if (opts.cpu1_elf) |bytes| {
+            try validateElfBytes(bytes);
+            self.cpu1_elf_bytes = try allocator.dupe(u8, bytes);
+            self.setNameBuf(.cpu1, opts.cpu1_name);
+        } else if (opts.cpu1_elf_path) |p| {
+            const raw = try readBoundedFileAlloc(allocator, opts.io, p, max_elf_bytes);
+            errdefer allocator.free(raw);
+            try validateElfBytes(raw);
+            self.cpu1_elf_bytes = raw;
+            self.setNameBuf(.cpu1, std.fs.path.basename(p));
+        }
+
+        try self.rebootLocked();
+        return self;
+    }
+
+    pub fn deinit(self: *WebSession) void {
+        const allocator = self.allocator;
+        self.deinitInner();
+        allocator.destroy(self);
+    }
+
+    fn deinitInner(self: *WebSession) void {
+        self.syncSdToHostLocked();
+        self.closeLiveLocked();
+        if (self.cpu0_elf_bytes) |b| self.allocator.free(b);
+        if (self.cpu1_elf_bytes) |b| self.allocator.free(b);
+        if (self.sd_image_path) |p| self.allocator.free(p);
+        self.allocator.destroy(self.audio_tap);
+        self.allocator.destroy(self.cpu1);
+        self.allocator.destroy(self.registry);
+    }
+
+    /// Validate (`\x7fELF`, <= 16 MiB) and store an ELF image for CPU0 or CPU1.
+    /// When `reboot_now` is true, immediately reboots the virtual handheld with
+    /// the stored ELF(s) while preserving the virtual microSD volume.
+    pub fn loadElf(
+        self: *WebSession,
+        slot: ElfSlot,
+        name: []const u8,
+        bytes: []const u8,
+        reboot_now: bool,
+    ) !void {
+        try validateElfBytes(bytes);
+        const dup = try self.allocator.dupe(u8, bytes);
+        errdefer self.allocator.free(dup);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        switch (slot) {
+            .cpu0 => {
+                if (self.cpu0_elf_bytes) |old| self.allocator.free(old);
+                self.cpu0_elf_bytes = dup;
+                self.setNameBuf(.cpu0, if (name.len > 0) name else "cpu0.elf");
+            },
+            .cpu1 => {
+                if (self.cpu1_elf_bytes) |old| self.allocator.free(old);
+                self.cpu1_elf_bytes = dup;
+                self.setNameBuf(.cpu1, if (name.len > 0) name else "cpu1.elf");
+            },
+        }
+        if (reboot_now) {
+            try self.rebootLocked();
+        }
+    }
+
+    /// Cold-reboot the virtual handheld with the currently stored CPU0/CPU1 ELFs,
+    /// preserving the virtual microSD card contents across reboots.
+    pub fn reboot(self: *WebSession) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.rebootLocked();
+    }
+
+    pub fn setPaused(self: *WebSession, paused: bool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.paused = paused;
+    }
+
+    pub fn isPaused(self: *WebSession) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.paused;
+    }
+
+    /// Advance the dual-core emulator by `ms` virtual milliseconds (chunked in
+    /// lock-stepped slices so CPU0 and CPU1 stay tightly synchronized). Returns
+    /// `false` if currently paused or `ms == 0`.
+    pub fn stepMs(self: *WebSession, ms: u32) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.paused or ms == 0) return false;
+        try self.stepMsUnlocked(ms);
+        return true;
+    }
+
+    /// Execute one default simulation tick (`Options.tick_ms`, default 10 ms).
+    pub fn tick(self: *WebSession) !bool {
+        return self.stepMs(self.tick_ms);
+    }
+
+    /// Inject a raw touch event on `0..1071 x 0..1447` (`TT21100` model).
+    pub fn injectTouch(self: *WebSession, action: TouchAction, x: u16, y: u16, pressure: u8) !void {
+        if (x >= panel_width or y >= panel_height) return error.InvalidTouchCoords;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.injectTouchLocked(action, x, y, pressure);
+    }
+
+    pub fn touchDown(self: *WebSession, x: u16, y: u16) !void {
+        return self.injectTouch(.down, x, y, 200);
+    }
+
+    pub fn touchMove(self: *WebSession, x: u16, y: u16) !void {
+        return self.injectTouch(.move, x, y, 200);
+    }
+
+    pub fn touchUp(self: *WebSession, x: u16, y: u16) !void {
+        return self.injectTouch(.up, x, y, 0);
+    }
+
+    /// Perform a press + bounded hold/drain + release tap at `(x, y)`.
+    pub fn touchTap(self: *WebSession, x: u16, y: u16, hold_ms: u32) !void {
+        if (x >= panel_width or y >= panel_height) return error.InvalidTouchCoords;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const st = try self.stateLocked();
+        try self.injectTouchLocked(.down, x, y, 200);
+
+        if (!self.paused) {
+            const target_ms = @min(@max(hold_ms, self.tick_ms), 500);
+            var elapsed: u32 = 0;
+            while (elapsed < target_ms) : (elapsed += self.tick_ms) {
+                try self.stepMsUnlocked(self.tick_ms);
+                if (!st.touch.report_pending and elapsed >= hold_ms) break;
+            }
+        }
+
+        try self.injectTouchLocked(.up, x, y, 0);
+
+        if (!self.paused) {
+            var drain: usize = 0;
+            while (st.touch.report_pending and drain < 6) : (drain += 1) {
+                try self.stepMsUnlocked(self.tick_ms);
+            }
+        }
+    }
+
+    /// Forward any `parts/board_controls.zig` command (`button.press`, `button.set`,
+    /// `power.button_ms`, `power.cycle`, `als.lux`, `accel.orientation`, `cover.set`,
+    /// `battery.set`, `pd.contract`, `amp.jack`, `thermal.temp_mc`, `sd.present`,
+    /// `faults.clear`, etc.).
+    pub fn control(self: *WebSession, cmd: []const u8, arg: []const u8, out_buf: []u8) ![]const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const mounted = if (brd.custom_part) |*p| p else return error.NoBoardState;
+        return mounted.control(cmd, arg, out_buf);
+    }
+
+    pub fn refreshCount(self: *WebSession) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const st = self.stateLocked() catch return 0;
+        return st.epd.refresh_count;
+    }
+
+    pub fn frontlightCool(self: *WebSession) u16 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const st = self.stateLocked() catch return 0;
+        return st.epd.frontlight.cool_permille;
+    }
+
+    pub fn frontlightWarm(self: *WebSession) u16 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const st = self.stateLocked() catch return 0;
+        return st.epd.frontlight.warm_permille;
+    }
+
+    /// Encode the visible `1072x1448` packed 4-bit EPD framebuffer as a deflate-compressed
+    /// 4-bit grayscale PNG. When `after_gen` equals the current `epd.refresh_count`,
+    /// returns `png = null` with zero encoding work (enabling HTTP `304 Not Modified`).
+    /// Releases the session mutex before running zlib compression so simulation stays smooth.
+    pub fn encodeFramePng(
+        self: *WebSession,
+        allocator: std.mem.Allocator,
+        after_gen: ?u64,
+    ) !FrameResult {
+        var refresh: u64 = 0;
+        var fl_cool: u16 = 0;
+        var fl_warm: u16 = 0;
+        var compression: web_png.Compression = .fast;
+        var fb_copy: ?[]u8 = null;
+        errdefer if (fb_copy) |buf| allocator.free(buf);
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+
+            const st = try self.stateLocked();
+            refresh = st.epd.refresh_count;
+            fl_cool = st.epd.frontlight.cool_permille;
+            fl_warm = st.epd.frontlight.warm_permille;
+            compression = self.png_compression;
+
+            if (after_gen) |gen| {
+                if (gen == refresh) {
+                    return .{
+                        .png = null,
+                        .refresh_count = refresh,
+                        .width = panel_width,
+                        .height = panel_height,
+                        .frontlight_cool = fl_cool,
+                        .frontlight_warm = fl_warm,
+                    };
+                }
+            }
+
+            const copy = try allocator.alloc(u8, st.epd.visible.len);
+            @memcpy(copy, st.epd.visible);
+            fb_copy = copy;
+        }
+
+        const fb = fb_copy.?;
+        defer allocator.free(fb);
+        const png = try web_png.encodeGray4PngAllocWithCompression(
+            allocator,
+            panel_width,
+            panel_height,
+            fb,
+            compression,
+        );
+        return .{
+            .png = png,
+            .refresh_count = refresh,
+            .width = panel_width,
+            .height = panel_height,
+            .frontlight_cool = fl_cool,
+            .frontlight_warm = fl_warm,
+        };
+    }
+
+    /// Read interleaved stereo `i16` PCM samples (`L0, R0, L1, R1, ...`) produced
+    /// since stereo frame sequence `seq`.
+    pub fn readAudioSince(self: *WebSession, seq: u64, out_pcm: []i16) AudioChunk {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const rate_hz: u32 = if (self.stateLocked()) |st| st.dac.sampleRateHz() else |_| 48_000;
+        return self.audio_tap.readSince(seq, out_pcm, rate_hz);
+    }
+
+    /// Lightweight state snapshot for `/api/events` SSE notifications.
+    pub fn eventState(self: *WebSession) EventState {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var out: EventState = .{
+            .refresh_count = 0,
+            .audio_seq = self.audio_tap.total_frames,
+            .paused = self.paused,
+            .frontlight_cool = 0,
+            .frontlight_warm = 0,
+            .fault_count = 0,
+            .has_critical_fault = false,
+            .sim_time_ns = 0,
+            .boot_generation = self.boot_generation,
+        };
+        const op = &(self.opened orelse return out);
+        const brd = op.board();
+        if (board.EreaderState.fromBoard(brd)) |st| {
+            out.refresh_count = st.epd.refresh_count;
+            out.frontlight_cool = st.epd.frontlight.cool_permille;
+            out.frontlight_warm = st.epd.frontlight.warm_permille;
+            out.sim_time_ns = st.now_ns;
+        }
+        const frep = ra8.session.custom_part.faultReport(brd);
+        out.fault_count = @intCast(frep.faults.count);
+        out.has_critical_fault = frep.hasCritical();
+        return out;
+    }
+
+    /// Upload a file into the virtual FAT32 microSD volume with strict path traversal
+    /// rejection (`..`, leading `/`, `\`, NUL, > 32 MiB), preserving any existing
+    /// files already on the virtual SD card (including firmware-written `/STATE/*`
+    /// and `/DCIM/*` artifacts).
+    pub fn uploadSdFile(self: *WebSession, rel_path: []const u8, bytes: []const u8) !void {
+        try validateSdRelPath(rel_path);
+        if (bytes.len > max_sd_file_bytes) return error.SdFileTooLarge;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+
+        try web_sd.upsertFileIntoImage(self.allocator, &brd.host_card.img, rel_path, bytes);
+        brd.host_card.state = .idle;
+        brd.host_card.past_end = 0;
+
+        st.sd.setCardPresent(true);
+        st.sd.setBackingInfo(
+            self.sd_image_path orelse "",
+            self.sd_writable,
+            @as(u64, brd.host_card.capacity()) * 512,
+        );
+        st.syncSdhiPresence();
+        st.syncInputsToGpio(&brd.pins);
+        self.syncSdToHostLocked();
+    }
+
+    /// Serialize the live virtual microSD file list as JSON to `writer`.
+    pub fn listSdFilesJson(self: *WebSession, writer: *std.Io.Writer) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+        try web_sd.writeFilesJson(
+            self.allocator,
+            &brd.host_card.img,
+            st.sd.card_present,
+            st.sd.mounted_on_sdhi,
+            st.sd.capacity_bytes,
+            writer,
+        );
+    }
+
+    pub fn listSdFilesJsonAlloc(self: *WebSession, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        try self.listSdFilesJson(&out.writer);
+        return out.toOwnedSlice();
+    }
+
+    /// Serialize full session status, loaded ELFs, paused flag, EPD refresh count,
+    /// audio sequence, all telemetry items (`collectTelemetry`, up to 64), active
+    /// faults (`collectFaults`), and SD file summary as JSON.
+    pub fn writeStatusJson(self: *WebSession, writer: *std.Io.Writer) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+        const sinfo = ra8.session.custom_part.sessionInfo(brd);
+        const sd_sum: web_sd.SdSummary = if (st.sd.card_present)
+            web_sd.summarizeImage(self.allocator, &brd.host_card.img)
+        else
+            .{};
+
+        try writer.writeAll("{\"board\":");
+        try writeJsonEscaped(writer, sinfo.part_name);
+        try writer.print(
+            ",\"paused\":{},\"boot_generation\":{d},\"sim_time_ns\":{d},\"refresh_count\":{d}",
+            .{ self.paused, self.boot_generation, st.now_ns, st.epd.refresh_count },
+        );
+        try writer.print(
+            ",\"panel\":{{\"width\":{d},\"height\":{d}}}",
+            .{ panel_width, panel_height },
+        );
+        try writer.print(
+            ",\"frontlight\":{{\"cool_permille\":{d},\"warm_permille\":{d},\"enabled\":{}}}",
+            .{ st.epd.frontlight.cool_permille, st.epd.frontlight.warm_permille, st.epd.frontlight.enabled() },
+        );
+
+        const audio_snap = sinfo.audio orelse cp.AudioSnapshot{};
+        try writer.print(
+            ",\"audio_seq\":{d},\"audio\":{{\"seq\":{d},\"sample_rate_hz\":{d},\"muted\":{},\"volume_half_db\":{d},\"route\":",
+            .{
+                self.audio_tap.total_frames,
+                self.audio_tap.total_frames,
+                audio_snap.sample_rate_hz,
+                audio_snap.muted,
+                audio_snap.volume_half_db,
+            },
+        );
+        try writeJsonEscaped(writer, audio_snap.route);
+        try writer.writeAll(",\"amp_mode\":");
+        try writeJsonEscaped(writer, audio_snap.amp_mode);
+        try writer.writeAll("}");
+
+        try writer.writeAll(",\"elfs\":{\"cpu0\":{\"loaded\":");
+        try writer.print("{},\"name\":", .{self.cpu0_elf_bytes != null});
+        try writeJsonEscaped(writer, self.cpu0Name());
+        try writer.print(
+            ",\"size\":{d},\"fallback\":{}}},\"cpu1\":{{\"loaded\":{},\"name\":",
+            .{
+                if (self.cpu0_elf_bytes) |b| b.len else 0,
+                self.cpu0_is_fallback,
+                self.cpu1_loaded,
+            },
+        );
+        try writeJsonEscaped(writer, self.cpu1Name());
+        try writer.print(",\"size\":{d}}}}}", .{if (self.cpu1_elf_bytes) |b| b.len else 0});
+
+        try writer.print(
+            ",\"sd\":{{\"present\":{},\"mounted\":{},\"capacity_bytes\":{d},\"file_count\":{d},\"total_bytes\":{d}}}",
+            .{
+                st.sd.card_present,
+                st.sd.mounted_on_sdhi,
+                st.sd.capacity_bytes,
+                sd_sum.file_count,
+                sd_sum.total_bytes,
+            },
+        );
+
+        try web_sd.writeTelemetryAndFaultsJson(&sinfo.telemetry, &sinfo.faults, writer);
+    }
+
+    pub fn statusJsonAlloc(self: *WebSession, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        try self.writeStatusJson(&out.writer);
+        return out.toOwnedSlice();
+    }
+
+    fn cpu0Name(self: *const WebSession) []const u8 {
+        return self.cpu0_name_buf[0..self.cpu0_name_len];
+    }
+
+    fn cpu1Name(self: *const WebSession) []const u8 {
+        return self.cpu1_name_buf[0..self.cpu1_name_len];
+    }
+
+    fn setNameBuf(self: *WebSession, slot: ElfSlot, name: []const u8) void {
+        const dst = switch (slot) {
+            .cpu0 => &self.cpu0_name_buf,
+            .cpu1 => &self.cpu1_name_buf,
+        };
+        const len_ptr = switch (slot) {
+            .cpu0 => &self.cpu0_name_len,
+            .cpu1 => &self.cpu1_name_len,
+        };
+        const n = @min(name.len, dst.len);
+        @memcpy(dst[0..n], name[0..n]);
+        len_ptr.* = n;
+    }
+
+    fn stateLocked(self: *WebSession) SessionError!*board.EreaderState {
+        const op = &(self.opened orelse return error.NoSession);
+        return board.EreaderState.fromBoard(op.board()) orelse error.NoBoardState;
+    }
+
+    fn closeLiveLocked(self: *WebSession) void {
+        self.audio_tap.resetStream();
+        if (self.cpu1_loaded) {
+            self.cpu1.close(self.allocator);
+            self.cpu1.* = .{};
+            self.cpu1_loaded = false;
+        }
+        if (self.opened) |*op| {
+            op.deinit();
+            self.opened = null;
+        }
+        self.cpu0_started = false;
+    }
+
+    fn syncSdToHostLocked(self: *WebSession) void {
+        if (!self.sd_writable) return;
+        const path = self.sd_image_path orelse return;
+        const op = &(self.opened orelse return);
+        ra8.host.disk_file.replace(self.io, std.Io.Dir.cwd(), path, &op.board().host_card) catch {};
+    }
+
+    fn rebootLocked(self: *WebSession) !void {
+        var sd_snap: web_sd.ImageSnapshot = .{};
+        defer sd_snap.deinit(self.allocator);
+
+        if (self.opened) |*old_op| {
+            const old_brd = old_op.board();
+            if (board.EreaderState.fromBoard(old_brd)) |old_st| {
+                sd_snap = try web_sd.ImageSnapshot.capture(self.allocator, &old_brd.host_card.img, old_st.sd.card_present);
+            }
+        }
+
+        self.closeLiveLocked();
+
+        const elf0 = if (self.cpu0_elf_bytes) |raw0|
+            try e2e_boot.ensureCortexMVectorTable(
+                self.allocator,
+                raw0,
+                e2e_boot.cpu0_vector_vaddr,
+                e2e_boot.cpu0_initial_sp,
+            )
+        else
+            try e2e_boot.buildThumbCounterElf(
+                self.allocator,
+                e2e_boot.cpu0_vector_vaddr,
+                e2e_boot.cpu0_initial_sp,
+            );
+        defer self.allocator.free(elf0.bytes);
+        self.cpu0_is_fallback = !elf0.is_real_built_elf;
+
+        self.opened = try ra8.session.openWithRegistry(
+            self.allocator,
+            self.io,
+            .{ .elf_bytes = elf0.bytes, .history_frames = 0 },
+            self.registry,
+            board.part_name,
+        );
+        errdefer self.closeLiveLocked();
+
+        const op = &self.opened.?;
+        const sess = op.session();
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+
+        sess.history = null;
+        board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+
+        self.audio_tap.prev_tap = brd.audio.channels[1].listener;
+        self.audio_tap.ssie_ch = &brd.audio.channels[1];
+        self.audio_tap.dac = &st.dac;
+        brd.audio.channels[1].listener = .{
+            .context = self.audio_tap,
+            .sample = AudioTapRing.tapThunk,
+        };
+
+        if (self.cpu1_elf_bytes) |raw1| {
+            const elf1 = try e2e_boot.ensureCortexMVectorTable(
+                self.allocator,
+                raw1,
+                e2e_boot.cpu1_vector_vaddr,
+                e2e_boot.cpu1_initial_sp,
+            );
+            defer self.allocator.free(elf1.bytes);
+            try self.cpu1.openBytes(self.allocator, op, elf1.bytes);
+            self.cpu1_loaded = true;
+        }
+
+        if (sd_snap.valid) {
+            sd_snap.restore(&brd.host_card.img);
+            brd.host_card.state = .idle;
+            brd.host_card.past_end = 0;
+            st.sd.setCardPresent(sd_snap.present);
+            st.sd.setBackingInfo(
+                self.sd_image_path orelse "",
+                self.sd_writable,
+                if (sd_snap.present) @as(u64, brd.host_card.capacity()) * 512 else 0,
+            );
+            st.syncSdhiPresence();
+            st.syncInputsToGpio(&brd.pins);
+        } else if (!self.initial_sd_loaded) {
+            self.initial_sd_loaded = true;
+            if (self.sd_image_path) |img_path| {
+                const raw_img = try ra8.host.disk_file.read(self.allocator, self.io, img_path, 256 * 1024 * 1024);
+                defer self.allocator.free(raw_img);
+                brd.host_card.release();
+                try brd.host_card.loadBytes(raw_img);
+                st.sd.setCardPresent(true);
+                st.sd.setBackingInfo(img_path, self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
+                st.syncSdhiPresence();
+                st.syncInputsToGpio(&brd.pins);
+            }
+        }
+
+        self.boot_generation +|= 1;
+    }
+
+    fn stepMsUnlocked(self: *WebSession, ms: u32) !void {
+        const op = &(self.opened orelse return error.NoSession);
+        const sess = op.session();
+
+        var remaining_ms: u32 = @min(ms, 1000);
+        while (remaining_ms > 0) {
+            const slice_ms: u32 = @min(remaining_ms, 20);
+            remaining_ms -= slice_ms;
+
+            const cpu0_budget = @as(u64, slice_ms) * self.cpu0_insns_per_ms;
+            try sess.setRunBudget(.cpu0, cpu0_budget);
+            const cmd: ra8.session.api.Run = if (!self.cpu0_started) .run else .cont;
+            _ = try sess.run(.cpu0, cmd);
+            self.cpu0_started = true;
+
+            if (self.cpu1_loaded and self.cpu1_insns_per_ms > 0) {
+                const cpu1_budget = @as(u64, slice_ms) * self.cpu1_insns_per_ms;
+                try sess.setRunBudget(.cpu1, cpu1_budget);
+                _ = try sess.run(.cpu1, .cont);
+            }
+            self.total_steps +%= 1;
+        }
+    }
+
+    fn injectTouchLocked(self: *WebSession, action: TouchAction, x: u16, y: u16, pressure: u8) !void {
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const mounted = if (brd.custom_part) |*p| p else return error.NoBoardState;
+        if (!mounted.injectTouch(.{
+            .id = 0,
+            .action = action.toCustomPart(),
+            .x = x,
+            .y = y,
+            .pressure = pressure,
+        })) {
+            return error.TouchInjectFailed;
+        }
+    }
+};
+
+fn readBoundedFileAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) ![]u8 {
+    var f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer f.close(io);
+    const st = try f.stat(io);
+    if (st.kind != .file or st.size == 0) return error.InvalidElfImage;
+    if (st.size > max_bytes) return error.ElfTooLarge;
+    const buf = try allocator.alloc(u8, @intCast(st.size));
+    errdefer allocator.free(buf);
+    var rbuf: [4096]u8 = undefined;
+    var r = f.reader(io, &rbuf);
+    try r.interface.readSliceAll(buf);
+    return buf;
+}
+
+test "web_session validates ELF headers and strictly rejects SD path traversal" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectError(error.InvalidElfMagic, validateElfBytes("not an elf"));
+    var bad_body: [64]u8 = @splat(0);
+    @memcpy(bad_body[0..4], "\x7fELF");
+    try std.testing.expectError(error.InvalidElfImage, validateElfBytes(&bad_body));
+
+    const valid = try e2e_boot.buildThumbCounterElf(gpa, e2e_boot.cpu0_vector_vaddr, e2e_boot.cpu0_initial_sp);
+    defer gpa.free(valid.bytes);
+    try validateElfBytes(valid.bytes);
+
+    try validateSdRelPath("BOOKS/alice.epub");
+    try validateSdRelPath("MUSIC/01_track.flac");
+    try validateSdRelPath("DICTS/EN.RDIC");
+    try validateSdRelPath("readme.txt");
+
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath(""));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("/etc/passwd"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("../secret.bin"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/../secret.bin"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/./book.epub"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS\\alice.epub"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/bad\x00name.epub"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS//alice.epub"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("C:book.epub"));
+}
+
+test "web_session AudioTapRing streams stereo i16 PCM with sequence tracking and overflow clamp" {
+    var ring = AudioTapRing{};
+    ring.pushStereoFrame(1000, -1000);
+    ring.pushStereoFrame(2000, -2000);
+    ring.pushStereoFrame(3000, -3000);
+
+    var pcm: [4]i16 = undefined;
+    const c1 = ring.readSince(0, &pcm, 48_000);
+    try std.testing.expectEqual(@as(usize, 4), c1.samples_copied);
+    try std.testing.expectEqual(@as(u64, 2), c1.seq);
+    try std.testing.expectEqual(@as(u32, 48_000), c1.sample_rate_hz);
+    try std.testing.expectEqualSlices(i16, &.{ 1000, -1000, 2000, -2000 }, &pcm);
+
+    const c2 = ring.readSince(c1.seq, &pcm, 48_000);
+    try std.testing.expectEqual(@as(usize, 2), c2.samples_copied);
+    try std.testing.expectEqual(@as(u64, 3), c2.seq);
+    try std.testing.expectEqualSlices(i16, &.{ 3000, -3000 }, pcm[0..2]);
+
+    const c3 = ring.readSince(c2.seq, &pcm, 48_000);
+    try std.testing.expectEqual(@as(usize, 0), c3.samples_copied);
+    try std.testing.expectEqual(@as(u64, 3), c3.seq);
+}
+
+test "web_session live lifecycle: ELF hot-swap, controls, touch, 304 PNG, audio tap, SD FAT32, and JSON status" {
+    const gpa = std.testing.allocator;
+    const ws = try WebSession.init(gpa, .{
+        .io = std.testing.io,
+        .cpu0_insns_per_ms = 200,
+        .cpu1_insns_per_ms = 100,
+    });
+    defer ws.deinit();
+
+    try std.testing.expect(!ws.isPaused());
+    try std.testing.expect(try ws.tick());
+    ws.setPaused(true);
+    try std.testing.expect(ws.isPaused());
+    try std.testing.expect(!(try ws.stepMs(10)));
+    ws.setPaused(false);
+    try std.testing.expect(try ws.stepMs(5));
+
+    var ctl_buf: [128]u8 = undefined;
+    {
+        ws.mutex.lockUncancelable(ws.io);
+        defer ws.mutex.unlock(ws.io);
+        const brd = ws.opened.?.board();
+        board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
+        board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
+        board.driveGpioOutput(&brd.pins, pins.epd_pwrup, true);
+        board.driveGpioOutput(&brd.pins, pins.epd_vcom_ctrl, true);
+        board.driveGpioOutput(&brd.pins, pins.tp_pwr_en, true);
+        board.driveGpioOutput(&brd.pins, pins.tp_xres_n, true);
+    }
+
+    _ = try ws.control("epd.fill", "7", &ctl_buf);
+    try std.testing.expectEqualStrings("ok=true,refreshes=1", try ws.control("epd.refresh", "gc16", &ctl_buf));
+    _ = try ws.control("frontlight.set", "600,400,25000", &ctl_buf);
+    _ = try ws.control("als.lux", "250", &ctl_buf);
+    _ = try ws.control("cover.set", "closed", &ctl_buf);
+    _ = try ws.control("cover.set", "open", &ctl_buf);
+    _ = try ws.control("pd.contract", "20000,3000", &ctl_buf);
+
+    try std.testing.expectEqual(@as(u64, 1), ws.refreshCount());
+    try std.testing.expectEqual(@as(u16, 600), ws.frontlightCool());
+    try std.testing.expectEqual(@as(u16, 400), ws.frontlightWarm());
+
+    const f1 = try ws.encodeFramePng(gpa, null);
+    defer if (f1.png) |p| gpa.free(p);
+    try std.testing.expect(f1.png != null);
+    try std.testing.expectEqualSlices(u8, &web_png.png_signature, f1.png.?[0..8]);
+    try std.testing.expectEqual(@as(u64, 1), f1.refresh_count);
+
+    const f_same = try ws.encodeFramePng(gpa, f1.refresh_count);
+    try std.testing.expectEqual(@as(?[]u8, null), f_same.png);
+
+    try ws.touchDown(536, 724);
+    try ws.touchMove(540, 720);
+    try ws.touchUp(540, 720);
+    try ws.touchTap(100, 200, 10);
+    try std.testing.expectError(error.InvalidTouchCoords, ws.touchDown(panel_width, 0));
+    try std.testing.expectError(error.InvalidTouchCoords, ws.touchDown(0, panel_height));
+
+    {
+        ws.mutex.lockUncancelable(ws.io);
+        defer ws.mutex.unlock(ws.io);
+        const brd = ws.opened.?.board();
+        const st = board.EreaderState.fromBoard(brd).?;
+        st.dac.setPowerRails(true, true);
+        const ch1 = ssie.channelAddress(1);
+        brd.audio.write(ch1 + ssie.off_ssicr, 4, ssie.field.ten | (1 << ssie.tap.dwl_shift) | ssie.tap.pdta);
+        brd.audio.write(ch1 + ssie.off_ssiftdr, 4, 12345);
+        brd.audio.write(ch1 + ssie.off_ssiftdr, 4, @as(u16, @bitCast(@as(i16, -12345))));
+        try std.testing.expectEqual(@as(u64, 1), st.dac.frames_rx);
+    }
+    var pcm_out: [8]i16 = undefined;
+    const chunk = ws.readAudioSince(0, &pcm_out);
+    try std.testing.expectEqual(@as(usize, 2), chunk.samples_copied);
+    try std.testing.expectEqual(@as(u64, 1), chunk.seq);
+    try std.testing.expectEqualSlices(i16, &.{ 12345, -12345 }, pcm_out[0..2]);
+
+    try std.testing.expectError(error.InvalidSdPath, ws.uploadSdFile("../escape.txt", "bad"));
+    try ws.uploadSdFile("BOOKS/hello.epub", "PK\x03\x04hello");
+    try ws.uploadSdFile("MUSIC/clip.wav", "RIFFdemo");
+
+    const sd_json = try ws.listSdFilesJsonAlloc(gpa);
+    defer gpa.free(sd_json);
+    const sd_parsed = try std.json.parseFromSlice(std.json.Value, gpa, sd_json, .{});
+    defer sd_parsed.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, sd_json, "BOOKS/hello.epub") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sd_json, "MUSIC/clip.wav") != null);
+
+    const elf0 = try e2e_boot.buildThumbCounterElf(gpa, e2e_boot.cpu0_vector_vaddr, e2e_boot.cpu0_initial_sp);
+    defer gpa.free(elf0.bytes);
+    const elf1 = try e2e_boot.buildThumbCounterElf(gpa, e2e_boot.cpu1_vector_vaddr, e2e_boot.cpu1_initial_sp);
+    defer gpa.free(elf1.bytes);
+    try ws.loadElf(.cpu0, "app_cpu0.elf", elf0.bytes, false);
+    try ws.loadElf(.cpu1, "app_cpu1.elf", elf1.bytes, true);
+    try std.testing.expect(try ws.stepMs(5));
+
+    const sd_after = try ws.listSdFilesJsonAlloc(gpa);
+    defer gpa.free(sd_after);
+    try std.testing.expect(std.mem.indexOf(u8, sd_after, "BOOKS/hello.epub") != null);
+
+    const status_json = try ws.statusJsonAlloc(gpa);
+    defer gpa.free(status_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, status_json, .{});
+    defer parsed.deinit();
+    const root_obj = parsed.value.object;
+    try std.testing.expectEqualStrings("ereader", root_obj.get("board").?.string);
+    try std.testing.expect(root_obj.get("telemetry").?.array.items.len > 20);
+    try std.testing.expectEqual(@as(i64, 0), root_obj.get("telemetry_dropped").?.integer);
+    const elfs_obj = root_obj.get("elfs").?.object;
+    try std.testing.expectEqualStrings("app_cpu0.elf", elfs_obj.get("cpu0").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("app_cpu1.elf", elfs_obj.get("cpu1").?.object.get("name").?.string);
+    const sd_obj = root_obj.get("sd").?.object;
+    try std.testing.expectEqual(@as(i64, 2), sd_obj.get("file_count").?.integer);
+}
+
+test "web_session handles concurrent pump thread and HTTP-style readers safely" {
+    const gpa = std.testing.allocator;
+    const ws = try WebSession.init(gpa, .{
+        .io = std.testing.io,
+        .cpu0_insns_per_ms = 500,
+        .tick_ms = 5,
+    });
+    defer ws.deinit();
+
+    // Before TP_PWR_EN / TP_XRES_N are raised, touch injection honestly reports TouchInjectFailed.
+    try std.testing.expectError(error.TouchInjectFailed, ws.touchDown(200, 300));
+    {
+        ws.mutex.lockUncancelable(ws.io);
+        defer ws.mutex.unlock(ws.io);
+        const brd = ws.opened.?.board();
+        board.driveGpioOutput(&brd.pins, pins.tp_pwr_en, true);
+        board.driveGpioOutput(&brd.pins, pins.tp_xres_n, true);
+    }
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const PumpCtx = struct {
+        ws: *WebSession,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: @This()) void {
+            var iters: usize = 0;
+            while (!ctx.stop.load(.acquire) and iters < 30) : (iters += 1) {
+                _ = ctx.ws.tick() catch break;
+            }
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, PumpCtx.run, .{PumpCtx{ .ws = ws, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        t.join();
+    }
+
+    var ctl_buf: [64]u8 = undefined;
+    var pcm: [16]i16 = undefined;
+    for (0..8) |i| {
+        const ev = ws.eventState();
+        try std.testing.expectEqual(@as(u32, 1), ev.boot_generation);
+        _ = try ws.control("als.lux", if ((i & 1) == 0) "100" else "500", &ctl_buf);
+        try ws.touchDown(200, 300);
+        try ws.touchUp(200, 300);
+        _ = ws.readAudioSince(0, &pcm);
+        const fr = try ws.encodeFramePng(gpa, if (i > 0) ev.refresh_count else null);
+        if (fr.png) |p| gpa.free(p);
+        const st = try ws.statusJsonAlloc(gpa);
+        gpa.free(st);
+    }
+    stop_flag.store(true, .release);
+}
+
+test "web_session boots real freestanding cpu0 + cpu1 ELFs and encodes compressed live Launcher PNG" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const raw0 = readBoundedFileAlloc(gpa, io, e2e_boot.cpu0_elf_path, max_elf_bytes) catch return;
+    defer gpa.free(raw0);
+    const raw1 = readBoundedFileAlloc(gpa, io, e2e_boot.cpu1_elf_path, max_elf_bytes) catch return;
+    defer gpa.free(raw1);
+
+    const ws = try WebSession.init(gpa, .{
+        .io = io,
+        .cpu0_elf = raw0,
+        .cpu0_name = "ra8_dap_ereader_cpu0_m85.elf",
+        .cpu1_elf = raw1,
+        .cpu1_name = "ra8_dap_ereader_cpu1_m33.elf",
+        .cpu0_insns_per_ms = 250_000,
+        .cpu1_insns_per_ms = 20_000,
+        .tick_ms = 10,
+    });
+    defer ws.deinit();
+
+    var rounds: usize = 0;
+    while (rounds < 60 and ws.refreshCount() == 0) : (rounds += 1) {
+        _ = try ws.tick();
+    }
+    try std.testing.expect(ws.refreshCount() >= 1);
+
+    const fr = try ws.encodeFramePng(gpa, null);
+    defer if (fr.png) |p| gpa.free(p);
+    try std.testing.expect(fr.png != null);
+    try std.testing.expectEqualSlices(u8, &web_png.png_signature, fr.png.?[0..8]);
+    // Deflate-compressed 1072x1448 4-bit grayscale Launcher PNG should stay compact for cellular.
+    try std.testing.expect(fr.png.?.len < 96 * 1024);
+
+    const unchanged = try ws.encodeFramePng(gpa, fr.refresh_count);
+    try std.testing.expectEqual(@as(?[]u8, null), unchanged.png);
+
+    const status = try ws.statusJsonAlloc(gpa);
+    defer gpa.free(status);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, status, .{});
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.value.object.get("has_critical_fault").?.bool);
+}

@@ -1,8 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Semantic theme palette for `ra8-dap-ereader` (`epaper_light` and
-//! `epaper_dark` E-Paper presets).
+//! Semantic theme palette for `ra8-dap-ereader` (`epaper_light` E-Paper preset).
 
 const surface = @import("surface.zig");
 const font_data = @import("font_data.zig");
@@ -37,7 +36,6 @@ pub const Theme = struct {
     pad_screen: u16 = 28,
     card_elevation: u8 = 2,
     prefer_borders: bool = true,
-    is_dark: bool = false,
 
     /// Maps semantic typography roles to concrete baked fonts (1-file change for future font swaps).
     pub fn font(self: *const Theme, role: FontRole) FontId {
@@ -70,29 +68,5 @@ pub const Theme = struct {
         .pad_screen = 28,
         .card_elevation = 2,
         .prefer_borders = true,
-        .is_dark = false,
-    };
-
-    /// High-contrast Eclipse Dark E-Paper theme (crisp white ink on pure charcoal/black).
-    pub const epaper_dark = Theme{
-        .bg = Color.BLACK,
-        .surface = Color.fromGray4(2),
-        .surface_alt = Color.fromGray4(3),
-        .ink = Color.WHITE,
-        .ink_soft = Color.PAPER_TINT,
-        .muted = Color.SILVER,
-        .border = Color.SLATE,
-        .border_strong = Color.WHITE,
-        .accent = Color.WHITE,
-        .accent_fg = Color.BLACK,
-        .track = Color.DARK_GRAY,
-        .danger = Color.PAPER_TINT,
-        .shadow_tint = Color.fromGray4(1),
-        .radius_card = 14,
-        .radius_pill = 20,
-        .pad_screen = 28,
-        .card_elevation = 1,
-        .prefer_borders = true,
-        .is_dark = true,
     };
 };

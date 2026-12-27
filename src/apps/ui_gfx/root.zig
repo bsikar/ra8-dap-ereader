@@ -18,6 +18,7 @@ pub const icons = @import("icons.zig");
 pub const fmt = @import("fmt.zig");
 pub const chrome = @import("chrome.zig");
 pub const keyboard = @import("keyboard.zig");
+pub const sleep_screen = @import("sleep_screen.zig");
 
 pub const PixelFormat = surface.PixelFormat;
 pub const Color = surface.Color;
@@ -266,6 +267,7 @@ test "ui_gfx sub-modules pass font_data, font, cjk_atlas, fmt, chrome, and keybo
     _ = fmt;
     _ = chrome;
     _ = keyboard;
+    _ = sleep_screen;
     try std.testing.expectEqualStrings("/FONTS/CJK_24.UIGC", cjk_atlas.DEFAULT_SD_PATH);
     try std.testing.expect(attachedCjkAtlas() == null);
     std.testing.refAllDecls(font_data);

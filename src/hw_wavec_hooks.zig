@@ -33,7 +33,11 @@ pub const sdram_cjk_atlas_base: usize = sdram_cjk_pack_base + sdram_cjk_pack_siz
 pub const sdram_cjk_atlas_size: usize = 64 * 1024;
 pub const sdram_fwapp_scratch_base: usize = sdram_cjk_atlas_base + sdram_cjk_atlas_size;
 pub const sdram_fwapp_scratch_size: usize = 512 * 1024;
-pub const sdram_wavec_end: usize = sdram_fwapp_scratch_base + sdram_fwapp_scratch_size;
+pub const sdram_vocab_store_base: usize = sdram_fwapp_scratch_base + sdram_fwapp_scratch_size;
+pub const sdram_vocab_store_size: usize = 128 * 1024;
+pub const sdram_vocab_io_base: usize = sdram_vocab_store_base + sdram_vocab_store_size;
+pub const sdram_vocab_io_size: usize = 64 * 1024;
+pub const sdram_wavec_end: usize = sdram_vocab_io_base + sdram_vocab_io_size;
 
 comptime {
     if (sdram_wavec_end > assets_cache.base + assets_cache.size)
@@ -223,6 +227,12 @@ pub fn WaveCHooks(
             self.translate_bridge.setModelProbe(.{ .ctx = @ptrCast(self), .probe_file = probeVelaModelOnSd });
             self.translate_bridge.setHttpHook(TranslateHttpAdapter.hook(&self.http_client));
             sys.reader_app.attachTranslateBackend(self.translate_bridge.asNpuBackend());
+            if (vocabStorePtr()) |vs| {
+                vs.count = 0;
+                vs.dirty = false;
+            }
+            sys.reader_app.vocab_ctx = @ptrCast(self);
+            sys.reader_app.on_vocab_save = onReaderVocabSave;
 
             self.syncSdState(sys);
             self.syncTaskManager(sys, sys.hw_services.last_uptime_ms);
@@ -249,6 +259,14 @@ pub fn WaveCHooks(
             self.files_backend.bind(&sys.hw_services.sd_svc.vol, sys.hw_services.sd_hw.bind(FwDrvComms.BlockIo));
             sys.files_app.inner.attachFsBackend(self.files_backend.hook());
 
+            if (vocabStorePtr()) |vs| {
+                const vbuf = sdramSlice(sdram_vocab_io_base, sdram_vocab_io_size);
+                if (vbuf.len > 0) {
+                    if (sys.hw_services.sd_svc.readFile(ReaderMod.vocab_builder.DEFAULT_STATE_PATH, vbuf)) |vn| {
+                        _ = vs.parseText(vbuf[0..vn], null);
+                    } else |_| {}
+                }
+            }
             // Restore /STATE/APPS.BIN in-place (zero multi-KiB stack copy) and register tiles into Launcher.
             if (sys.hw_services.sd_svc.readFile(board.app_installer.STATE_FILE_PATH, &self.apps_state_buf)) |n| {
                 if (self.app_registry.decodeStateInto(self.apps_state_buf[0..n])) |_| {
@@ -573,7 +591,7 @@ pub fn WaveCHooks(
             const sd_mounted = sys.hw_services.attached and sys.hw_services.sd_svc.isMounted();
             const playing = sys.dap_app.inner.playback == .playing;
             return .{
-                .epd_refresh_active = sys.runtime.compositor.dirty.isDirty() or sys.touch_down,
+                .epd_refresh_active = sys.runtime.compositor.dirty.isDirty(),
                 .frontlight_cool_permille = if (fl.enabled) @as(u16, fl.cool) * 10 else 0,
                 .frontlight_warm_permille = if (fl.enabled) @as(u16, fl.warm) * 10 else 0,
                 .camera_active = std.mem.eql(u8, active_id, "camera"),
@@ -622,8 +640,8 @@ pub fn WaveCHooks(
                 self.power_gov.applyRailActionsAt(mmio, sleep_actions, uptime_ms);
             }
             const desired = self.power_gov.computeDesiredRails(snap);
-            const should_wfi = !had_input and !sys.touch_down and !snap.camera_active and !snap.sd_io_active and
-                ((sys.tick_count & 255) == 0) and
+            const should_wfi = !had_input and !snap.epd_refresh_active and !snap.camera_active and !snap.sd_io_active and
+                ((sys.tick_count & 31) == 0) and
                 (sleep_act == .enter_wfi or
                     self.power_gov.sleep_state == .standby or
                     self.power_gov.sleep_state == .deep_standby or
@@ -650,6 +668,35 @@ pub fn WaveCHooks(
                 self.power_gov.applyRailActionsAt(h.mmio, actions, uptime_ms);
             }
             return true;
+        }
+
+        fn vocabStorePtr() ?*ReaderMod.VocabStore {
+            comptime {
+                if (@sizeOf(ReaderMod.VocabStore) > sdram_vocab_store_size)
+                    @compileError("VocabStore exceeds SDRAM_VOCAB_STORE window");
+            }
+            if (builtin.os.tag == .freestanding) return @ptrFromInt(sdram_vocab_store_base);
+            return null;
+        }
+
+        fn onReaderVocabSave(raw: ?*anyopaque, popup: *const ReaderMod.dict_popup.DictPopup, book_title: []const u8, ts: u64) void {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return));
+            const sys = self.sys_ptr orelse return;
+            const vs = vocabStorePtr() orelse return;
+            _ = vs.addOrUpdate(.{
+                .word = popup.queryWord(),
+                .pos = @fromBackingInt(@intCast(@backingInt(popup.entry.pos))),
+                .definition = popup.entry.definition(),
+                .book_title = book_title,
+                .timestamp_s = ts,
+            }) catch return;
+            if (!sys.hw_services.sd_svc.isMounted()) return;
+            const vbuf = sdramSlice(sdram_vocab_io_base, sdram_vocab_io_size);
+            if (vbuf.len == 0) return;
+            const txt = vs.formatAll(.tab, true, vbuf) catch return;
+            sys.hw_services.rebindIoPtrs();
+            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "VOCAB.TXT", txt) catch return;
+            vs.dirty = false;
         }
 
         fn wifiIsOnline(raw: ?*anyopaque) bool {

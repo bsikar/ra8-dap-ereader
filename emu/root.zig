@@ -15,6 +15,11 @@ pub const mcp_main = @import("mcp_main.zig");
 pub const rewind_e2e = @import("rewind_e2e.zig");
 pub const scenarios = @import("scenarios.zig");
 pub const sd_persistence_e2e = @import("sd_persistence_e2e.zig");
+pub const web_http_e2e = @import("web_http_e2e.zig");
+pub const web_png = @import("web_png.zig");
+pub const web_sd = @import("web_sd.zig");
+pub const web_server = @import("web_server.zig");
+pub const web_session = @import("web_session.zig");
 
 test {
     std.testing.refAllDecls(@This());

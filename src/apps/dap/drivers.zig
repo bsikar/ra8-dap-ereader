@@ -139,7 +139,8 @@ pub const PcmStagingCtrl = extern struct {
     channels: u8 = 2,
     stream_active: u8 = 0,
     mic_capture_en: u8 = 0,
-    _pad0: [8]u8 = @splat(0),
+    fade_atten_q30: u32 = 0,
+    _pad0: [4]u8 = @splat(0),
 
     // Cacheline 1: written exclusively by CPU1 (Cortex-M33 consumer).
     tail_words: u32 align(32) = 0,
@@ -223,6 +224,12 @@ pub const PcmStagingRing = struct {
     pub fn setMicCapture(self: *const PcmStagingRing, enabled: bool) void {
         self.ctrl.magic = pcm_staging_magic;
         self.ctrl.mic_capture_en = @intFromBool(enabled);
+        pcmBarrier();
+    }
+
+    pub fn setFadeGainQ30(self: *const PcmStagingRing, gain_q30: i32) void {
+        const clamped = std.math.clamp(gain_q30, 0, @as(i32, 1) << 30);
+        self.ctrl.fade_atten_q30 = @intCast((@as(i32, 1) << 30) - clamped);
         pcmBarrier();
     }
 

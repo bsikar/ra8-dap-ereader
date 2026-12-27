@@ -71,7 +71,8 @@ pub const PcmStagingCtrl = extern struct {
     channels: u8 = 2,
     stream_active: u8 = 0,
     mic_capture_en: u8 = 0,
-    _pad0: [8]u8 = @splat(0),
+    fade_atten_q30: u32 = 0,
+    _pad0: [4]u8 = @splat(0),
 
     tail_words: u32 align(32) = 0,
     consumed_generation: u32 = 0,
@@ -444,6 +445,7 @@ const FullAudioCore = struct {
     daemon: fw_os_audio.AudioDaemon = undefined,
     watchdog: fw_os_audio.DcAndUnderrunWatchdog = undefined,
     eq: fw_drv_audio.biquad_eq.ParametricEq = .{},
+    dsp_pro: board.audio_dsp_pro.DspProChain = undefined,
     rate_ramp: fw_drv_audio.transition_ramp.RateTransitionFsm = .{},
     flight_recorder: fw_os_diagnostics.flight_recorder.DefaultFlightRecorder = .{},
     board_handles: ?board.board_init.Cpu1BoardHandles = null,
@@ -473,6 +475,8 @@ const FullAudioCore = struct {
         self.eq.headroom_gain_q30 = fw_drv_audio.biquad_eq.BiquadCoeffs.unity.b0;
         for (&self.eq.specs) |*s| s.* = .{};
         for (&self.eq.coeffs) |*c| c.* = fw_drv_audio.biquad_eq.BiquadCoeffs.unity;
+        self.dsp_pro = .{};
+        self.dsp_pro.eq.sample_rate_hz = 48_000;
         self.rate_ramp = .{};
         self.flight_recorder.cfg = .{};
         self.flight_recorder.next_seq = 1;
@@ -551,8 +555,14 @@ const FullAudioCore = struct {
 
         if (ctrl.generation != ctrl.consumed_generation) {
             self.signal_analyzer.resetWindow(ctrl.bit_depth);
+            self.dsp_pro.resetState();
+            if (ctrl.sample_rate_hz >= 8_000 and ctrl.sample_rate_hz <= 768_000) {
+                self.dsp_pro.setSampleRate(ctrl.sample_rate_hz) catch {};
+            }
             ctrl.consumed_generation = ctrl.generation;
         }
+        const atten = @min(ctrl.fade_atten_q30, @as(u32, @intCast(board.audio_dsp_pro.q30_one_i32)));
+        self.dsp_pro.fade_gain_q30 = board.audio_dsp_pro.q30_one_i32 - @as(i32, @intCast(atten));
 
         const want_tx = (ctrl.stream_active != 0) or (ring.availableWords() >= 2);
         if (want_tx) {
@@ -565,7 +575,8 @@ const FullAudioCore = struct {
             var sent: u32 = 0;
             while (sent < max_tx_frames) : (sent += 1) {
                 if (Ssie1Hw.txFifoRoomWords(mmio) < 2) break;
-                const fr = ring.readStereoFrame() orelse break;
+                const raw_fr = ring.readStereoFrame() orelse break;
+                const fr = self.dsp_pro.processPair(raw_fr[0], raw_fr[1]);
                 if (!self.ssie1.tryWriteStereoFrame(mmio, fr[0], fr[1])) break;
                 const prev_dc_trips = self.watchdog.telemetry().dc_trip_count;
                 const norm = self.signal_analyzer.feedStereoFrame(fr[0], fr[1]);
@@ -637,6 +648,50 @@ const FullAudioCore = struct {
             .underrun_count = self.daemon.underrun_count +| self.signal_analyzer.underrun_count,
             .dc_fault_count = self.signal_analyzer.dc_fault_count,
             .tx_frames = self.signal_analyzer.tx_frames,
+        };
+    }
+
+    /// Build an `Es9039Controller` guarded by Rev 1.1 `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424).
+    pub fn makeEs9039Controller(mmio_ptr: *const board.hal_mmio.MmioBus) board.audio_dsp_pro.Es9039Controller {
+        const H = struct {
+            fn i2cWrite(ctx: ?*anyopaque, addr: u7, reg: u8, val: u8) board.audio_dsp_pro.DacError!void {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return error.I2cNack));
+                var bus = board.bsp_bindings.HardwareRiicBus.init(m.*, .i2c_sens) orelse return error.I2cNack;
+                bus.write(addr, &.{ reg, val }) catch return error.I2cNack;
+            }
+            fn railsReady(ctx: ?*anyopaque) bool {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return false));
+                return board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.dig_en).readHigh() and
+                    board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.aux_en).readHigh();
+            }
+            fn setMute(ctx: ?*anyopaque, muted: bool) void {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
+                var p = board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.mute_relay_n);
+                p.writeHigh(!muted);
+            }
+            fn setHv(ctx: ?*anyopaque, en: bool) void {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
+                var p = board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.desk_en);
+                p.writeHigh(en);
+            }
+            fn setRoute(ctx: ?*anyopaque, route: board.audio_dsp_pro.OutputRouteKind) void {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
+                var p = board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.out_sel);
+                p.writeHigh(route == .bal_4_4mm);
+            }
+            fn delayMs(_: ?*anyopaque, _: u32) void {}
+        };
+        return .{
+            .i2c_ctx = @ptrCast(@constCast(mmio_ptr)),
+            .i2c_write = H.i2cWrite,
+            .guard = .{
+                .ctx = @ptrCast(@constCast(mmio_ptr)),
+                .isolatorRailsReady = H.railsReady,
+                .setMuteRelay = H.setMute,
+                .setDesktopHvEnable = H.setHv,
+                .setOutputRoutePin = H.setRoute,
+                .delayMs = H.delayMs,
+            },
         };
     }
 
@@ -818,6 +873,8 @@ pub fn bootCpu1() callconv(.c) noreturn {
             mmio.write32(mb_rdy, (mmio.read32(mb_rdy) & 0x0000_FFFF) | (@as(u32, 0x0001) << 16));
         };
         cpu1_core_storage.ssie1.init(mmio);
+        var es_dac = FullAudioCore.makeEs9039Controller(&mmio);
+        es_dac.initSafeMuted() catch {};
         cpu1_core_storage.attachPcmRing(PcmStagingRing.hardware());
 
         // Fail-closed safety defaults until CPU0 publishes real live RIIC2 telemetry.

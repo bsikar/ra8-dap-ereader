@@ -50,7 +50,7 @@ pub const CbzPageRenderer = struct {
     }
 
     /// Decodes spread `spread_idx` of `cbz` (RTL/LTR + gutter crop) into `rect` on `surf`.
-    pub fn renderSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
+    pub noinline fn renderSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
         const bufs = self.bufs orelse return false;
         const hook = self.effectiveLoader() orelse return false;
         const slot = cbz.spreadAt(spread_idx) orelse return false;
@@ -87,7 +87,7 @@ pub const CbzPageRenderer = struct {
 /// Extracts the ZIP local-file entry at `entry_offset` (stored or deflate) into `dst`.
 /// `compressed_size` comes from the central directory (data-descriptor safe). SD hosts
 /// may pass a window read from the file starting at the local header with offset 0.
-pub fn readLocalEntry(archive: []const u8, entry_offset: u64, compressed_size: u32, dst: []u8) DecodeError![]const u8 {
+pub noinline fn readLocalEntry(archive: []const u8, entry_offset: u64, compressed_size: u32, dst: []u8) DecodeError![]const u8 {
     if (entry_offset > archive.len or archive.len - entry_offset < 30) return error.TruncatedInput;
     const lfh = archive[@intCast(entry_offset)..];
     if (std.mem.readInt(u32, lfh[0..4], .little) != 0x0403_4b50) return error.IoFailed;

@@ -23,8 +23,14 @@ pub const cam_thumb_slot_bytes: usize = 32 * 1024;
 pub const max_reload_thumbs: usize = 8;
 pub const sdram_cam_thumb_base: usize = sdram_flac_planar_base + sdram_flac_planar_size;
 pub const sdram_cam_thumb_size: usize = max_reload_thumbs * cam_thumb_slot_bytes;
+pub const sdram_mp3_dec_base: usize = sdram_cam_thumb_base + sdram_cam_thumb_size;
+pub const sdram_mp3_dec_size: usize = 64 * 1024;
+pub const sdram_cue_sheet_base: usize = sdram_mp3_dec_base + sdram_mp3_dec_size;
+pub const sdram_cue_sheet_size: usize = 32 * 1024;
+pub const sdram_rec_wav_base: usize = sdram_cue_sheet_base + sdram_cue_sheet_size;
+pub const sdram_rec_wav_size: usize = 256 * 1024;
 /// First free byte of `SDRAM_APP_ASSETS_CACHE` after the media scratch windows (Wave C hooks start here).
-pub const sdram_media_scratch_end: usize = sdram_cam_thumb_base + sdram_cam_thumb_size;
+pub const sdram_media_scratch_end: usize = sdram_rec_wav_base + sdram_rec_wav_size;
 
 comptime {
     const cam = board.linker_contract.sdram_camera_capture;
@@ -32,6 +38,10 @@ comptime {
         @compileError("media scratch overflows SDRAM_APP_ASSETS_CACHE");
     if (sdram_epub_scratch_base < cam.base + cam.size or sdram_cam_thumb_base < cam.base + cam.size)
         @compileError("media scratch must not alias SDRAM_CAMERA_CAPTURE");
+    if (@sizeOf(board.mp3_decoder.Decoder) > sdram_mp3_dec_size)
+        @compileError("mp3_decoder.Decoder exceeds SDRAM window");
+    if (@sizeOf(board.aiff_cue_parser.CueSheet) > sdram_cue_sheet_size)
+        @compileError("aiff_cue_parser.CueSheet exceeds SDRAM window");
 }
 
 pub const MusicFileRef = struct {
@@ -72,6 +82,24 @@ pub fn flacPlanarBuf() []i32 {
     if (builtin.os.tag == .freestanding) {
         const p: [*]i32 = @ptrFromInt(sdram_flac_planar_base);
         return p[0 .. sdram_flac_planar_size / @sizeOf(i32)];
+    }
+    return &.{};
+}
+
+pub fn mp3DecoderPtr() ?*board.mp3_decoder.Decoder {
+    if (builtin.os.tag == .freestanding) return @ptrFromInt(sdram_mp3_dec_base);
+    return null;
+}
+
+pub fn cueSheetPtr() ?*board.aiff_cue_parser.CueSheet {
+    if (builtin.os.tag == .freestanding) return @ptrFromInt(sdram_cue_sheet_base);
+    return null;
+}
+
+pub fn recWavBuf() []u8 {
+    if (builtin.os.tag == .freestanding) {
+        const p: [*]u8 = @ptrFromInt(sdram_rec_wav_base);
+        return p[0..sdram_rec_wav_size];
     }
     return &.{};
 }
@@ -187,6 +215,68 @@ pub fn MediaHooks(
                 }
                 return;
             }
+            if (self.mp3_active) {
+                const mdec = mp3DecoderPtr() orelse return;
+                var sent: usize = 0;
+                var frames_buf: [32]board.mp3_decoder.PcmFrameI32 = undefined;
+                while (sent < max_frames and ring.freeWords() >= 2) {
+                    const free_frames: usize = ring.freeWords() / 2;
+                    const want = @min(frames_buf.len, @min(max_frames - sent, free_frames));
+                    if (want == 0) break;
+                    const got = mdec.readPcmFramesI32(frames_buf[0..want]) catch {
+                        self.wav_streaming = false;
+                        self.mp3_active = false;
+                        ring.stopStream();
+                        break;
+                    };
+                    if (got == 0) {
+                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
+                        if (loop_ok) {
+                            mdec.rewind();
+                            self.wav_frame_cursor = 0;
+                            continue;
+                        }
+                        self.wav_streaming = false;
+                        self.mp3_active = false;
+                        ring.stopStream();
+                        break;
+                    }
+                    for (frames_buf[0..got]) |fr| {
+                        if (!ring.writeStereoFrame(fr.left, fr.right)) break;
+                    }
+                    sent += got;
+                    self.wav_frame_cursor +|= got;
+                }
+                return;
+            }
+            if (self.aiff_info) |ainfo| {
+                const wav_buf = wavScratchBuf();
+                if (self.wav_loaded_len == 0 or self.wav_loaded_len > wav_buf.len) return;
+                const file_bytes = wav_buf[0..self.wav_loaded_len];
+                const total_frames = ainfo.frameCount();
+                if (total_frames == 0) return;
+                var sent: usize = 0;
+                while (sent < max_frames and ring.freeWords() >= 2) : (sent += 1) {
+                    if (self.wav_frame_cursor >= total_frames) {
+                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
+                        if (loop_ok) {
+                            self.wav_frame_cursor = 0;
+                        } else {
+                            self.wav_streaming = false;
+                            ring.stopStream();
+                            break;
+                        }
+                    }
+                    const fr = board.aiff_cue_parser.readPcmFrameI32(ainfo, file_bytes, @intCast(self.wav_frame_cursor)) orelse {
+                        self.wav_streaming = false;
+                        ring.stopStream();
+                        break;
+                    };
+                    if (!ring.writeStereoFrame(fr.left, fr.right)) break;
+                    self.wav_frame_cursor += 1;
+                }
+                return;
+            }
             const info = self.wav_info orelse return;
             const wav_buf = wavScratchBuf();
             if (self.wav_loaded_len == 0 or self.wav_loaded_len > wav_buf.len) return;
@@ -252,6 +342,8 @@ pub fn MediaHooks(
                 self.wav_track_id = track.id;
                 self.wav_loaded_len = n;
                 self.wav_info = null;
+                self.aiff_info = null;
+                self.mp3_active = false;
                 self.flac_dec = dec;
                 self.wav_frame_cursor = dec.samples_out;
                 self.wav_streaming = true;
@@ -263,6 +355,7 @@ pub fn MediaHooks(
                 }
                 return .{
                     .track_id = track.id,
+                    .codec = .flac,
                     .sample_rate_hz = si.sample_rate_hz,
                     .channels = si.channels,
                     .bits_per_sample = si.bits_per_sample,
@@ -273,12 +366,78 @@ pub fn MediaHooks(
                 };
             }
 
+            if (board.aiff_cue_parser.parseAiffHeader(dst[0..n])) |ainfo| {
+                self.wav_track_id = track.id;
+                self.wav_loaded_len = n;
+                self.wav_info = null;
+                self.flac_dec = null;
+                self.mp3_active = false;
+                self.aiff_info = ainfo;
+                self.wav_frame_cursor = @intCast(@min(
+                    (@as(u64, start_ms) * @as(u64, ainfo.sample_rate_hz)) / 1000,
+                    ainfo.frameCount(),
+                ));
+                self.wav_streaming = true;
+                if (builtin.os.tag == .freestanding) {
+                    const ring = DapMod.PcmStagingRing.hardware();
+                    ring.beginTrack(track.id, ainfo.sample_rate_hz, @intCast(ainfo.sample_size), @intCast(ainfo.channels));
+                    pumpWavFrames(self, 512);
+                }
+                return .{
+                    .track_id = track.id,
+                    .codec = .aiff,
+                    .sample_rate_hz = ainfo.sample_rate_hz,
+                    .channels = @intCast(ainfo.channels),
+                    .bits_per_sample = @intCast(ainfo.sample_size),
+                    .duration_ms = ainfo.durationMs(),
+                    .total_bytes = n,
+                    .pcm_data_offset = ainfo.data_offset,
+                    .pcm_data_len = ainfo.data_len,
+                };
+            } else |_| {}
+
+            if (endsWithIgnoreCase(fname, ".MP3")) {
+                const minfo = board.mp3_decoder.parseMp3Header(dst[0..n]) catch return error.UnsupportedFormat;
+                if (mp3DecoderPtr()) |mdec| {
+                    mdec.initInPlace(minfo, dst[0..n], .{ .conceal_errors = true });
+                    if (start_ms > 0) mdec.seekMs(start_ms) catch {};
+                    self.mp3_active = true;
+                } else {
+                    self.mp3_active = false;
+                }
+                self.wav_track_id = track.id;
+                self.wav_loaded_len = n;
+                self.wav_info = null;
+                self.flac_dec = null;
+                self.aiff_info = null;
+                self.wav_frame_cursor = 0;
+                self.wav_streaming = self.mp3_active;
+                if (builtin.os.tag == .freestanding and self.mp3_active) {
+                    const ring = DapMod.PcmStagingRing.hardware();
+                    ring.beginTrack(track.id, minfo.sampleRateHz(), 16, minfo.channels());
+                    pumpWavFrames(self, 512);
+                }
+                return .{
+                    .track_id = track.id,
+                    .codec = .mp3,
+                    .sample_rate_hz = minfo.sampleRateHz(),
+                    .channels = minfo.channels(),
+                    .bits_per_sample = 16,
+                    .duration_ms = minfo.durationMs(),
+                    .total_bytes = n,
+                    .pcm_data_offset = minfo.audio_offset,
+                    .pcm_data_len = minfo.audioBytes(),
+                };
+            }
+
             const info = board.wav_parser.parseWavHeader(dst[0..n]) catch return error.UnsupportedFormat;
 
             self.wav_track_id = track.id;
             self.wav_loaded_len = n;
             self.wav_info = info;
             self.flac_dec = null;
+            self.aiff_info = null;
+            self.mp3_active = false;
             self.wav_frame_cursor = @intCast(@min(
                 (@as(u64, start_ms) * @as(u64, info.sample_rate_hz)) / 1000,
                 info.frameCount(),
@@ -292,6 +451,7 @@ pub fn MediaHooks(
             }
             return .{
                 .track_id = track.id,
+                .codec = .wav,
                 .sample_rate_hz = info.sample_rate_hz,
                 .channels = @intCast(info.channels),
                 .bits_per_sample = @intCast(info.bits_per_sample),
@@ -333,6 +493,31 @@ pub fn MediaHooks(
                 }
                 return;
             }
+            if (self.mp3_active) {
+                const mdec = mp3DecoderPtr() orelse return;
+                mdec.seekMs(position_ms) catch {};
+                self.wav_frame_cursor = 0;
+                self.wav_streaming = true;
+                if (builtin.os.tag == .freestanding) {
+                    const ring = DapMod.PcmStagingRing.hardware();
+                    ring.beginTrack(track_id, mdec.info.sampleRateHz(), 16, mdec.info.channels());
+                    pumpWavFrames(self, 512);
+                }
+                return;
+            }
+            if (self.aiff_info) |ainfo| {
+                self.wav_frame_cursor = @intCast(@min(
+                    (@as(u64, position_ms) * @as(u64, ainfo.sample_rate_hz)) / 1000,
+                    ainfo.frameCount(),
+                ));
+                self.wav_streaming = true;
+                if (builtin.os.tag == .freestanding) {
+                    const ring = DapMod.PcmStagingRing.hardware();
+                    ring.beginTrack(track_id, ainfo.sample_rate_hz, @intCast(ainfo.sample_size), @intCast(ainfo.channels));
+                    pumpWavFrames(self, 512);
+                }
+                return;
+            }
             const info = self.wav_info orelse return;
             self.wav_frame_cursor = @intCast(@min(
                 (@as(u64, position_ms) * @as(u64, info.sample_rate_hz)) / 1000,
@@ -360,8 +545,43 @@ pub fn MediaHooks(
                 .resume_pos_ms = app.position_ms,
             };
             self.sd_svc.saveDapState(&drec) catch return;
+            if (self.favorites.count() > 0) {
+                var fbuf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
+                if (self.favorites.encode(&fbuf)) |enc| {
+                    _ = self.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.dap_extras.favs_file_name, enc) catch {};
+                } else |_| {}
+            }
             self.sd_saves_count +|= 1;
             if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
+        }
+
+        pub fn beginMicRecording(self: *Owner) void {
+            const buf = recWavBuf();
+            if (buf.len <= board.dap_extras.wav_header_size) return;
+            const max_pcm: u32 = @intCast(buf.len - board.dap_extras.wav_header_size);
+            var writer = board.dap_extras.WavClipWriter.init(.{ .sample_rate_hz = 48_000, .channels = 2, .bits_per_sample = 16 }, max_pcm) catch return;
+            var sink = board.dap_extras.SliceSink{ .buf = buf };
+            writer.begin(sink.sink()) catch return;
+            self.rec_writer = writer;
+            self.rec_written_bytes = sink.written().len;
+        }
+
+        pub fn finishMicRecording(self: *Owner) void {
+            var writer = self.rec_writer orelse return;
+            self.rec_writer = null;
+            if (!self.sd_svc.isMounted()) return;
+            const buf = recWavBuf();
+            if (buf.len <= board.dap_extras.wav_header_size) return;
+            var sink = board.dap_extras.SliceSink{ .buf = buf, .high_water = @min(self.rec_written_bytes, buf.len) };
+            _ = writer.finalize(sink.sink()) catch return;
+            var name_buf: [12]u8 = undefined;
+            const next_idx: u16 = self.rec_clip_index +| 1;
+            const fname = board.dap_extras.formatClipName(next_idx, &name_buf) catch return;
+            self.rebindIoPtrs();
+            _ = self.sd_svc.ensureDir(board.dap_extras.recordings_dir) catch {};
+            _ = self.sd_svc.writeFileAtomic(board.dap_extras.recordings_dir, fname, sink.written()) catch return;
+            self.rec_clip_index = next_idx;
+            self.sd_saves_count +|= 1;
         }
 
         pub fn cameraCaptureSinkWrite(raw: ?*anyopaque, req: CameraMod.gallery.CaptureRequest) CameraMod.gallery.CaptureError!u32 {
@@ -469,10 +689,23 @@ pub fn MediaHooks(
                 ref.name_len = @intCast(nlen);
                 self.music_files[count] = ref;
 
+                if (endsWithIgnoreCase(nm, ".CUE")) {
+                    if (cueSheetPtr()) |sheet| {
+                        const dst = wavScratchBuf();
+                        if (dst.len > 0) {
+                            if (self.sd_svc.readFileToBuf(board.sd_storage.dir_music, nm, dst)) |cn| {
+                                board.aiff_cue_parser.parseCueSheet(dst[0..cn], sheet) catch {};
+                            } else |_| {}
+                        }
+                    }
+                    continue;
+                }
                 const codec: DapMod.library.Codec = if (endsWithIgnoreCase(nm, ".WAV"))
                     .wav
                 else if (endsWithIgnoreCase(nm, ".FLAC"))
                     .flac
+                else if (endsWithIgnoreCase(nm, ".AIFF") or endsWithIgnoreCase(nm, ".AIF"))
+                    .aiff
                 else
                     .mp3;
                 const dot = std.mem.lastIndexOfScalar(u8, nm, '.') orelse nm.len;
@@ -492,6 +725,7 @@ pub fn MediaHooks(
                 count += 1;
             }
             self.music_file_count = count;
+            self.shuffle_queue = board.dap_extras.ShuffleQueue.init(@intCast(count), 0x5241_3853, dap_app.shuffle);
             self.sd_music_count = @intCast(dap_app.syncLibraryFromSd(specs[0..count]));
         }
 

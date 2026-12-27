@@ -157,57 +157,18 @@ pub fn setCameraFlash(mmio: board.hal_mmio.MmioBus, mode: FlashMode, requested_m
     return true;
 }
 
-/// TI OPT4001 4-bit sample CRC matching `fw_drv_sensors.als` and `parts/opt4001.zig`.
-pub fn computeOpt4001Crc(exponent: u4, mantissa: u20, counter: u4) u4 {
-    const x0: u1 = @truncate(@popCount(exponent) ^ @popCount(mantissa) ^ @popCount(counter));
-    const x1: u1 = @truncate(@popCount(counter & 0b1010) ^ @popCount(mantissa & 0b01010101010101010101) ^ @popCount(exponent & 0b1010));
-    const x2: u1 = @truncate(@popCount(counter & 0b1000) ^ @popCount(mantissa & 0b00010001000100010001) ^ @popCount(exponent & 0b1000));
-    const x3: u1 = @truncate(@popCount(mantissa & 0b00000001000000010000) ^ @popCount(exponent & 0b1000));
-    return (@as(u4, x3) << 3) | (@as(u4, x2) << 2) | (@as(u4, x1) << 1) | @as(u4, x0);
-}
-
-/// Decode OPT4001 `(RESULT_H, RESULT_L)` into milli-lux (`0.4375 mlux/code`); returns `null` on CRC mismatch.
+pub const computeOpt4001Crc = board.frontlight_auto.computeOpt4001Crc;
 pub fn decodeOpt4001MilliLux(hi: u16, lo: u16) ?u32 {
-    const exponent: u4 = @truncate(hi >> 12);
-    const mantissa: u20 = (@as(u20, hi & 0x0FFF) << 8) | ((lo >> 8) & 0xFF);
-    if (@as(u4, @truncate(lo & 0x0F)) != computeOpt4001Crc(exponent, mantissa, @truncate((lo >> 4) & 0x0F))) return null;
-    const mlux: u64 = ((@as(u64, mantissa) << @min(@as(u6, exponent), 11)) * 4375) / 10_000;
-    return @intCast(@min(mlux, std.math.maxInt(u32)));
+    return if (board.frontlight_auto.decodeOpt4001Raw(hi, lo)) |r| r.milli_lux else null;
 }
-
-/// Poll `OPT4001 @ 0x44` on `I2C_SENS` (`RIIC0`), verifying CRC and returning milli-lux.
 pub fn pollOpt4001MilliLux(mmio: board.hal_mmio.MmioBus) ?u32 {
-    var bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return null;
-    var raw: [4]u8 = undefined;
-    bus.writeRead(board.i2c.addr.opt4001, &.{0x00}, &raw) catch return null;
-    return decodeOpt4001MilliLux((@as(u16, raw[0]) << 8) | raw[1], (@as(u16, raw[2]) << 8) | raw[3]);
+    return if (board.frontlight_auto.pollOpt4001(mmio)) |r| r.milli_lux else null;
 }
-
-pub const AccelSample = struct { x_mg: i32, y_mg: i32, z_mg: i32 };
-
+pub const AccelSample = board.orientation_mgr.AccelSample;
 fn decodeLis2dtw12AxisMg(lo: u8, hi: u8, fs_code: u2) i32 {
-    const signed: i16 = @bitCast(@as(u16, lo) | (@as(u16, hi) << 8));
-    const ug_per_lsb = [_]i32{ 244, 488, 976, 1952 };
-    return @divTrunc(@as(i32, signed >> 2) * ug_per_lsb[fs_code], 1000);
+    return board.orientation_mgr.decodeLis2dtw12AxisMg(lo, hi, @fromBackingInt(@intCast(fs_code)));
 }
-
-/// Poll `LIS2DTW12 @ 0x18` on `I2C_SENS` (`RIIC0`), verifying `WHO_AM_I == 0x44` and reading 6-byte XYZ burst.
-pub fn pollLis2dtw12Accel(mmio: board.hal_mmio.MmioBus) ?AccelSample {
-    var bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return null;
-    var who: [1]u8 = .{0};
-    bus.writeRead(board.i2c.addr.lis2dtw12, &.{0x0F}, &who) catch return null;
-    if (who[0] != 0x44) return null;
-    var ctrl6: [1]u8 = .{0x14};
-    bus.writeRead(board.i2c.addr.lis2dtw12, &.{0x25}, &ctrl6) catch return null;
-    const fs: u2 = @truncate((ctrl6[0] >> 4) & 0x03);
-    var xyz: [6]u8 = undefined;
-    bus.writeRead(board.i2c.addr.lis2dtw12, &.{0x28}, &xyz) catch return null;
-    return .{
-        .x_mg = decodeLis2dtw12AxisMg(xyz[0], xyz[1], fs),
-        .y_mg = decodeLis2dtw12AxisMg(xyz[2], xyz[3], fs),
-        .z_mg = decodeLis2dtw12AxisMg(xyz[4], xyz[5], fs),
-    };
-}
+pub const pollLis2dtw12Accel = board.orientation_mgr.pollLis2dtw12;
 
 pub const PhysicalInputs = struct {
     cover_closed: bool = false,
@@ -332,12 +293,21 @@ pub fn HwServices(
         wav_track_id: u32 = 0,
         wav_loaded_len: usize = 0,
         wav_info: ?board.wav_parser.WavInfo = null,
+        aiff_info: ?board.aiff_cue_parser.AiffInfo = null,
         flac_dec: ?board.flac_decoder.Decoder = null,
+        mp3_active: bool = false,
         wav_frame_cursor: u64 = 0,
         wav_streaming: bool = false,
         mic_capture_active: bool = false,
         adc_woken: bool = false,
         relay_seq: AudioRelaySequencer = .{},
+        shuffle_queue: board.dap_extras.ShuffleQueue = .{},
+        favorites: board.dap_extras.FavoritesStore = .{},
+        sleep_timer: board.dap_extras.SleepTimer = .{},
+        last_sleep_tick_ms: u64 = 0,
+        rec_writer: ?board.dap_extras.WavClipWriter = null,
+        rec_written_bytes: usize = 0,
+        rec_clip_index: u16 = 0,
 
         // Radios (SCI0 ESP32-C6 & SCI5 FSC-BT1058)
         wifi_sci: board.wifi_c6_driver.Sci0Transport = undefined,
@@ -368,7 +338,9 @@ pub fn HwServices(
         cam_captures_saved: u8 = 0,
         last_ae: board.camera_ceu_driver.AeTelemetry = .{},
 
-        // Ambient light (OPT4001 @ 0x44), accelerometer (LIS2DTW12 @ 0x18), and physical buttons
+        // Ambient light (OPT4001 @ 0x44), accelerometer (LIS2DTW12 @ 0x18), and Stage 10 UX controllers
+        fl_ctrl: board.frontlight_auto.FrontlightController = board.frontlight_auto.FrontlightController.init(40, 35),
+        orient_mgr: board.orientation_mgr.OrientationManager = board.orientation_mgr.OrientationManager.init(.{}),
         last_als_mlux: ?u32 = null,
         last_accel: ?AccelSample = null,
 
@@ -499,8 +471,18 @@ pub fn HwServices(
         }
 
         pub fn pollSensors(self: *Self) void {
-            if (pollOpt4001MilliLux(self.mmio)) |mlux| self.last_als_mlux = mlux;
-            if (pollLis2dtw12Accel(self.mmio)) |sample| self.last_accel = sample;
+            if (board.frontlight_auto.pollOpt4001(self.mmio)) |reading| {
+                self.last_als_mlux = reading.milli_lux;
+                const pwm = self.fl_ctrl.updateAlsMilliLux(reading.milli_lux);
+                if (self.fl_ctrl.isAutoActive()) {
+                    self.last_fl_power_mw = pwm.total_mw;
+                    _ = board.frontlight_auto.applyToGpt10(self.mmio, pwm);
+                }
+            }
+            if (board.orientation_mgr.pollLis2dtw12(self.mmio)) |sample| {
+                self.last_accel = sample;
+                _ = self.orient_mgr.update(sample, self.last_uptime_ms);
+            }
         }
 
         fn ensureMicAdcAwake(self: *Self) void {
@@ -554,6 +536,12 @@ pub fn HwServices(
                 const clamped: i16 = std.math.clamp(drec.volume_half_db, -199, 0);
                 dap_app.dsp_state.volume.step = @intCast(199 + clamped);
             } else |_| {}
+            {
+                var fbuf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
+                if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &fbuf)) |fn_len| {
+                    if (board.dap_extras.FavoritesStore.decode(fbuf[0..fn_len])) |fav| self.favorites = fav else |_| {}
+                } else |_| {}
+            }
 
             if (self.sd_svc.loadRecentState()) |rrec| {
                 self.sd_state_loaded_mask |= 0x04;
@@ -640,17 +628,14 @@ pub fn HwServices(
             self.last_fl_cool = fl.cool;
             self.last_fl_warm = fl.warm;
             self.last_fl_enabled = fl.enabled;
+            self.fl_ctrl.setEnabled(fl.enabled);
             ungateMstpBit(self.mmio, mstpcre_addr, mstp_gpt10_bit);
-            const capped = if (fl.enabled) capFrontlightPower(fl.cool, fl.warm) else FrontlightCapped{
-                .cool_permille = 0,
-                .warm_permille = 0,
-                .total_power_mw = 0,
-                .capped = false,
-            };
-            self.last_fl_power_mw = capped.total_power_mw;
-            const cool_duty: u32 = (@as(u32, capped.cool_permille) * fl_pwm_period) / 1000;
-            const warm_duty: u32 = (@as(u32, capped.warm_permille) * fl_pwm_period) / 1000;
-            _ = board.hal_mmio.timers.setFrontlightPwm(self.mmio, fl_pwm_period, cool_duty, warm_duty);
+            const pwm = if (fl.enabled)
+                board.frontlight_auto.enforcePowerCap(@as(u16, @min(fl.cool, 100)) * 10, @as(u16, @min(fl.warm, 100)) * 10, fl_power_cap_mw, fl_pwm_period)
+            else
+                board.frontlight_auto.PwmOutput{ .pwm_period = fl_pwm_period };
+            self.last_fl_power_mw = pwm.total_mw;
+            _ = board.frontlight_auto.applyToGpt10(self.mmio, pwm);
         }
 
         fn stopCameraRails(self: *Self, uptime_ms: u64) void {
@@ -744,6 +729,7 @@ pub fn HwServices(
                         CameraMod.CameraApp.preview_w,
                         CameraMod.CameraApp.preview_h,
                     )) |_| {
+                        if (!camera_app.has_preview) camera_app.dirty_refresh = .quality_gc16;
                         camera_app.has_preview = true;
                     } else |_| {}
                 } else |_| {}
@@ -756,7 +742,10 @@ pub fn HwServices(
             self.sd_music_count = 0;
             self.music_file_count = 0;
             self.wav_streaming = false;
+            self.wav_info = null;
+            self.aiff_info = null;
             self.flac_dec = null;
+            self.mp3_active = false;
             if (builtin.os.tag == .freestanding) DapMod.PcmStagingRing.hardware().stopStream();
             _ = reader_app.syncLibraryFromSd(&.{});
             _ = dap_app.syncLibraryFromSd(&.{});
@@ -786,18 +775,36 @@ pub fn HwServices(
 
             if (builtin.os.tag == .freestanding) {
                 const ring = DapMod.PcmStagingRing.hardware();
+                if (self.sleep_timer.isActive()) {
+                    const dt: u32 = @intCast(@min(uptime_ms -| self.last_sleep_tick_ms, 1000));
+                    const act = self.sleep_timer.tick(dt);
+                    ring.setFadeGainQ30(self.sleep_timer.fadeGainQ30());
+                    if (act == .pause_now) {
+                        self.wav_streaming = false;
+                        ring.stopStream();
+                        runtime.services.audio.stop() catch {};
+                    }
+                }
+                self.last_sleep_tick_ms = uptime_ms;
                 if (self.wav_streaming) {
                     if (dap_app.playback == .playing) {
                         Media.pumpWavFrames(self, 256);
                     } else {
                         self.wav_streaming = false;
                         self.flac_dec = null;
+                        self.aiff_info = null;
+                        self.mp3_active = false;
                         ring.stopStream();
                     }
                 }
                 const want_mic = dap_app.recorder.backend_attached and dap_app.recorder.state == .recording;
                 if (want_mic != self.mic_capture_active) {
-                    if (want_mic) self.ensureMicAdcAwake();
+                    if (want_mic) {
+                        self.ensureMicAdcAwake();
+                        Media.beginMicRecording(self);
+                    } else {
+                        Media.finishMicRecording(self);
+                    }
                     ring.setMicCapture(want_mic);
                     self.mic_capture_active = want_mic;
                 }

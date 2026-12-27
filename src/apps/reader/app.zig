@@ -84,6 +84,8 @@ pub const ReaderApp = struct {
     stats: ReadingStats = ReadingStats.init(),
     book_loader: ?BookLoaderHook = null,
     state_changed_hook: ?StateChangedHook = null,
+    vocab_ctx: ?*anyopaque = null,
+    on_vocab_save: ?*const fn (?*anyopaque, *const dict_mod.DictPopup, []const u8, u64) void = null,
     cbz_pages: cbz_pages_mod.CbzPageRenderer = .{},
     initialized: bool = false,
     frame_count: u32 = 0,
@@ -242,6 +244,7 @@ pub const ReaderApp = struct {
         self.cbz.sortNatural();
         const spreads = @max(self.cbz.spreadCount(), 1);
         self.active_chapter_xhtml = null;
+        self.active_chapter_book_id = book_id;
         self.ctrl.clearPageText();
         self.ctrl.engine.openBook(.{
             .book_id = book_id,
@@ -715,6 +718,7 @@ pub const ReaderApp = struct {
             if (do_hl and self.ctrl.engine.book_open and self.dict_popup.queryWord().len > 0) {
                 const note_txt = if (self.dict_popup.entry.found and idx == 1) "Quick note" else "";
                 _ = self.ctrl.annotations.addHighlight(.{ .book_id = self.ctrl.engine.book_id, .chapter_index = self.ctrl.engine.current_chapter, .page_index = self.ctrl.engine.current_page }, .yellow, self.dict_popup.queryWord(), note_txt, self.ctrl.now_ts) catch {};
+                if (self.on_vocab_save) |cb| cb(self.vocab_ctx, &self.dict_popup, if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "", self.ctrl.now_ts);
                 self.ctrl.settings_dirty = true;
             }
             self.dict_popup.close();

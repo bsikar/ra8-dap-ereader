@@ -28,12 +28,14 @@ pub const cbz_decoder = @import("cbz_decoder.zig");
 pub const cbz_pages = @import("cbz_pages.zig");
 pub const sd_dict = @import("sd_dict.zig");
 pub const translate_bridge = @import("translate_bridge.zig");
+pub const vocab_builder = @import("vocab_builder.zig");
 
 pub const SdDict = sd_dict.SdDict;
 pub const StarDictReader = sd_dict.StarDictReader;
 pub const ReadChunkHook = sd_dict.ReadChunkHook;
 pub const DictBackend = dict_popup.DictBackend;
 pub const TranslateBridge = translate_bridge.TranslateBridge;
+pub const VocabStore = vocab_builder.VocabStore;
 pub const ModelProbeHook = translate_bridge.ModelProbeHook;
 pub const TranslateHttpHook = translate_bridge.TranslateHttpHook;
 pub const NpuBackend = translate_overlay.NpuBackend;
@@ -123,5 +125,6 @@ test {
     _ = cbz_decoder;
     _ = sd_dict;
     _ = translate_bridge;
+    _ = vocab_builder;
     _ = @import("deep_hardening.zig");
 }

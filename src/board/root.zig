@@ -46,6 +46,14 @@ pub const app_installer = @import("app_installer.zig");
 pub const power_governor = @import("power_governor.zig");
 pub const flac_decoder = @import("flac_decoder.zig");
 pub const wifi_http_client = @import("wifi_http_client.zig");
+pub const frontlight_auto = @import("frontlight_auto.zig");
+pub const orientation_mgr = @import("orientation_mgr.zig");
+pub const audio_dsp_pro = @import("audio_dsp_pro.zig");
+pub const dap_extras = @import("dap_extras.zig");
+pub const aiff_cue_parser = @import("aiff_cue_parser.zig");
+pub const mp3_tables = @import("mp3_tables.zig");
+pub const mp3_synth = @import("mp3_synth.zig");
+pub const mp3_decoder = @import("mp3_decoder.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.
@@ -100,4 +108,12 @@ test {
     _ = power_governor;
     _ = flac_decoder;
     _ = wifi_http_client;
+    _ = frontlight_auto;
+    _ = orientation_mgr;
+    _ = audio_dsp_pro;
+    _ = dap_extras;
+    _ = aiff_cue_parser;
+    _ = mp3_tables;
+    _ = mp3_synth;
+    _ = mp3_decoder;
 }

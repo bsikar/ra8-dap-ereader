@@ -722,10 +722,9 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
         const m = try readHwMirror(sess);
         if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
     }
-    const flushes_pre_vf = state.epd.refresh_count;
-    for (0..12) |_| {
+    for (0..36) |_| {
+        if (state.epd.visibleCrc32() != crc_cam_standby) break;
         try stepCores(sess, &started, false, 2_500_000, 0);
-        if (state.epd.refresh_count > flushes_pre_vf and state.epd.visibleCrc32() != crc_cam_standby) break;
     }
     const crc_cam_live = state.epd.visibleCrc32();
     try std.testing.expect(crc_cam_live != crc_cam_standby);
@@ -741,19 +740,32 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     }
     _ = try mounted.control("cam.shutter", "0", &ctl);
     try std.testing.expect((try readHwMirror(sess)).sd_photos_count >= 1);
-    for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
+    // Wait until the post-shutter "PHOTO SAVED TO SD" toast finishes its GC16 flush before tapping Gallery.
+    const flushes_pre_toast = state.epd.refresh_count;
+    for (0..32) |_| {
+        try stepCores(sess, &started, false, 2_500_000, 0);
+        if (state.epd.refresh_count > flushes_pre_toast) break;
+    }
     const crc_post_shutter = state.epd.visibleCrc32();
 
     // Open Gallery (110, 1380) -> PhotoLoaderHook loads real PGM pixels into SDRAM viewer scratch!
+    const flushes_pre_gal = state.epd.refresh_count;
     try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 6);
-    for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
+    for (0..32) |_| {
+        if (state.epd.refresh_count > flushes_pre_gal and state.epd.visibleCrc32() != crc_post_shutter) break;
+        try stepCores(sess, &started, false, 2_500_000, 0);
+    }
     const crc_gallery = state.epd.visibleCrc32();
     try std.testing.expect(crc_gallery != crc_post_shutter);
     try maybeDumpStage8(state, "09_camera_gallery_loaded_light");
 
     // 4. Open Delete Confirmation Modal (DELETE button at 960, 74) and wait for modal flush before capture!
+    const flushes_pre_del = state.epd.refresh_count;
     try tapAndSettle(sess, mounted, state, &started, false, 960, 74, 6);
-    for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
+    for (0..24) |_| {
+        if (state.epd.refresh_count > flushes_pre_del and state.epd.visibleCrc32() != crc_gallery) break;
+        try stepCores(sess, &started, false, 2_500_000, 0);
+    }
     try std.testing.expect(state.epd.visibleCrc32() != crc_gallery);
     try maybeDumpStage8(state, "10_camera_gallery_delete");
 

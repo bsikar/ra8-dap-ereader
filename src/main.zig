@@ -833,9 +833,9 @@ fn makeFaultHandler(comptime kind: board.startup.FaultKind) fn () callconv(.c) n
 fn cpu0SysTickHandler() callconv(.c) void {}
 
 fn startCpu0SysTick(mmio: board.hal_mmio.MmioBus) void {
-    // 1 ms Armv8-M SysTick @ 1 GHz so idle WFI wakes deterministically on silicon and ra8-emulator.
+    // 10 ms Armv8-M SysTick @ 1 GHz so idle WFI wakes deterministically on silicon and ra8-emulator.
     mmio.write32(0xE000_E010, 0);
-    mmio.write32(0xE000_E014, 1_000_000 - 1);
+    mmio.write32(0xE000_E014, 10_000_000 - 1);
     mmio.write32(0xE000_E018, 0);
     mmio.write32(0xE000_E010, 0x0000_0007);
 }
@@ -902,8 +902,11 @@ pub fn bootCpu0() callconv(.c) noreturn {
             const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
             cpu0_system_storage.serviceAudioIpc(cpu1_ready);
             const dt_ms = cpu0_clock.sampleDtMs(mmio, 16);
+            mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
             const step_dt = if (dt_ms > 0) dt_ms else 1;
             _ = cpu0_system_storage.tick(step_dt);
+            _ = cpu0_clock.sampleDtMs(mmio, 0);
+            mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
             const therm_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n);
             const therm_alert_now = !therm_pin.readHigh();
@@ -917,7 +920,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
             cpu0_system_storage.wavec_hooks.stepPowerGovernor(
                 &cpu0_system_storage,
                 mmio,
-                step_dt,
+                dt_ms,
                 cpu0_clock.now_ms,
                 touch_ev or btn_ev,
             );

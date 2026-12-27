@@ -57,7 +57,6 @@ pub const DecodeOptions = struct {
 pub const CbzPageLoaderHook = struct {
     ctx: ?*anyopaque = null,
     read_entry: *const fn (ctx: ?*anyopaque, entry_offset: u64, compressed_size: u32, dst: []u8) DecodeError![]const u8,
-
     pub fn loadPage(self: CbzPageLoaderHook, entry_offset: u64, compressed_size: u32, dst: []u8) DecodeError![]const u8 {
         return self.read_entry(self.ctx, entry_offset, compressed_size, dst);
     }
@@ -211,15 +210,12 @@ fn computeInnerGutterCrop(w: u16, h: u16, pct: u8, is_left_slot: bool) ?CropRect
 inline fn isAsciiSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
-
 inline fn readU16Be(bytes: []const u8, off: usize) u16 {
     return std.mem.readInt(u16, bytes[off..][0..2], .big);
 }
-
 inline fn readU32Be(bytes: []const u8, off: usize) u32 {
     return std.mem.readInt(u32, bytes[off..][0..4], .big);
 }
-
 inline fn rgbToLuma(r: u8, g: u8, b: u8) u8 {
     return @intCast((@as(u32, r) * 77 + @as(u32, g) * 150 + @as(u32, b) * 29 + 128) >> 8);
 }
@@ -267,7 +263,7 @@ fn parsePgmHeader(bytes: []const u8) DecodeError!PgmHeader {
 }
 
 /// Decodes a binary PGM (`P5`) grayscale image into 8-bit luma inside `dst_gray8`.
-pub fn decodePgmToGray8(bytes: []const u8, dst_gray8: []u8) DecodeError!Gray8Image {
+pub noinline fn decodePgmToGray8(bytes: []const u8, dst_gray8: []u8) DecodeError!Gray8Image {
     const hdr = try parsePgmHeader(bytes);
     const px_count: usize = @as(usize, hdr.width) * @as(usize, hdr.height);
     if (bytes.len - hdr.data_offset < px_count) return error.TruncatedInput;
@@ -316,12 +312,10 @@ const PngIdatReader = struct {
     idat_end: usize = 0,
     buf: [64]u8 = undefined,
     reader: std.Io.Reader = undefined,
-
     fn ioReader(self: *PngIdatReader) *std.Io.Reader {
         self.reader = .{ .vtable = &.{ .stream = streamIdat }, .buffer = &self.buf, .seek = 0, .end = 0 };
         return &self.reader;
     }
-
     fn streamIdat(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *PngIdatReader = @alignCast(@fieldParentPtr("reader", r));
         while (self.idat_cur >= self.idat_end) {
@@ -393,15 +387,13 @@ inline fn paethPredictor(a: u8, b: u8, c: u8) u8 {
 
 /// Decodes an 8-bit non-interlaced PNG (gray, gray+alpha, RGB, RGBA) into 8-bit luma.
 /// `scratch` must be at least `height * (1 + width * bpp)` bytes.
-pub fn decodePngToGray8(bytes: []const u8, dst_gray8: []u8, scratch: []u8) DecodeError!Gray8Image {
+pub noinline fn decodePngToGray8(bytes: []const u8, dst_gray8: []u8, scratch: []u8) DecodeError!Gray8Image {
     const hdr = try parsePngHeader(bytes);
     try validatePngChunksAndZlibHeader(bytes);
-
     const px_count: usize = @as(usize, hdr.width) * @as(usize, hdr.height);
     const row_bytes: usize = @as(usize, hdr.width) * @as(usize, hdr.bpp);
     const raw_size: usize = @as(usize, hdr.height) * (1 + row_bytes);
     if (dst_gray8.len < px_count or scratch.len < raw_size) return error.BufferTooSmall;
-
     var idat_src = PngIdatReader{ .png_bytes = bytes };
     var decomp = std.compress.flate.Decompress.init(idat_src.ioReader(), .zlib, &.{});
     var out_writer = std.Io.Writer.fixed(scratch[0..raw_size]);
@@ -414,7 +406,6 @@ pub fn decodePngToGray8(bytes: []const u8, dst_gray8: []u8, scratch: []u8) Decod
     };
     if (written != raw_size) return error.InvalidPng;
     if (std.hash.Adler32.hash(scratch[0..raw_size]) != decomp.container_metadata.zlib.adler) return error.InvalidDeflate;
-
     const stride = 1 + row_bytes;
     const bpp: usize = hdr.bpp;
     for (0..hdr.height) |y| {
@@ -486,7 +477,6 @@ const JpegHuff = struct {
     defined: bool = false,
     counts: [17]u16 = @splat(0),
     symbols: [256]u8 = @splat(0),
-
     fn build(self: *JpegHuff, bits: *const [16]u8, syms: []const u8) DecodeError!void {
         self.counts = @splat(0);
         var total: usize = 0;
@@ -502,7 +492,6 @@ const JpegHuff = struct {
         @memcpy(self.symbols[0..total], syms);
         self.defined = true;
     }
-
     fn decode(self: *const JpegHuff, br: *JpegBitReader) DecodeError!u8 {
         var code: i32 = 0;
         var first: i32 = 0;
@@ -524,7 +513,6 @@ const JpegBitReader = struct {
     bit_buf: u32 = 0,
     bit_cnt: u6 = 0,
     marker_hit: u8 = 0,
-
     fn fillByte(self: *JpegBitReader) DecodeError!void {
         var b: u8 = 0;
         if (self.marker_hit == 0) {
@@ -545,13 +533,11 @@ const JpegBitReader = struct {
         self.bit_buf = (self.bit_buf << 8) | b;
         self.bit_cnt += 8;
     }
-
     fn readBit(self: *JpegBitReader) DecodeError!u1 {
         if (self.bit_cnt == 0) try self.fillByte();
         self.bit_cnt -= 1;
         return @truncate(self.bit_buf >> @as(u5, @intCast(self.bit_cnt)));
     }
-
     fn receiveExtend(self: *JpegBitReader, n: u5) DecodeError!i32 {
         if (n == 0) return 0;
         while (self.bit_cnt < n) try self.fillByte();
@@ -559,7 +545,6 @@ const JpegBitReader = struct {
         const v: i32 = @intCast((self.bit_buf >> @as(u5, @intCast(self.bit_cnt))) & ((@as(u32, 1) << n) - 1));
         return if (v < (@as(i32, 1) << (n - 1))) v - ((@as(i32, 1) << n) - 1) else v;
     }
-
     fn consumeRestart(self: *JpegBitReader, expected_rst: u3) DecodeError!void {
         self.bit_buf = 0;
         self.bit_cnt = 0;
@@ -598,7 +583,6 @@ noinline fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool, st: *JpegStat
     if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) return error.InvalidJpeg;
     st.* = .{};
     var pos: usize = 2;
-
     while (pos < bytes.len) {
         if (bytes[pos] != 0xFF) return error.InvalidJpeg;
         while (pos < bytes.len and bytes[pos] == 0xFF) : (pos += 1) {}
@@ -612,7 +596,6 @@ noinline fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool, st: *JpegStat
         if (seg_len < 2 or pos + seg_len > bytes.len) return error.TruncatedInput;
         const seg = bytes[pos + 2 .. pos + seg_len];
         pos += seg_len;
-
         switch (marker) {
             0xC0 => {
                 if (seg.len < 6) return error.InvalidJpeg;
@@ -775,20 +758,17 @@ pub noinline fn decodeJpegToGray8(bytes: []const u8, dst_gray8: []u8) DecodeErro
     for (0..st.num_comps) |ci| {
         if (!st.qt_defined[st.comps[ci].qt_id]) return error.InvalidJpeg;
     }
-
     const mcu_w: usize = (if (st.num_comps == 1) @as(usize, 1) else st.comps[0].h_samp) * 8;
     const mcu_h: usize = (if (st.num_comps == 1) @as(usize, 1) else st.comps[0].v_samp) * 8;
     const mcus_x: usize = (@as(usize, st.width) + mcu_w - 1) / mcu_w;
     const mcus_y: usize = (@as(usize, st.height) + mcu_h - 1) / mcu_h;
     const total_mcus = mcus_x * mcus_y;
-
     var br = JpegBitReader{ .src = bytes, .pos = st.sos_data_pos };
     var dc_pred = [3]i32{ 0, 0, 0 };
     var coeffs: [64]i32 = undefined;
     var block_px: [64]u8 = undefined;
     var mcu_idx: usize = 0;
     var rst_idx: u3 = 0;
-
     for (0..mcus_y) |my| {
         for (0..mcus_x) |mx| {
             for (0..st.scan_comps) |si| {
@@ -847,13 +827,11 @@ fn buildSamplePlan(src_w: u16, src_h: u16, dst_rect: ui_gfx.Rect, opts: DecodeOp
     const crop = opts.crop orelse CropRect{ .x = 0, .y = 0, .w = src_w, .h = src_h };
     if (crop.w == 0 or crop.h == 0) return error.InvalidCropRect;
     if (@as(u32, crop.x) + @as(u32, crop.w) > src_w or @as(u32, crop.y) + @as(u32, crop.h) > src_h) return error.InvalidCropRect;
-
     var sx0_fp: u64 = @as(u64, crop.x) << FP_SHIFT;
     var sy0_fp: u64 = @as(u64, crop.y) << FP_SHIFT;
     var sw_fp: u64 = @as(u64, crop.w) << FP_SHIFT;
     var sh_fp: u64 = @as(u64, crop.h) << FP_SHIFT;
     var out_rect = dst_rect;
-
     const zoom_pct: u32 = std.math.clamp(@as(u32, opts.zoom.scale_pct), 100, 400);
     if (zoom_pct > 100) {
         const vis_w_fp = @max((sw_fp * 100) / zoom_pct, FP_ONE);
@@ -885,7 +863,6 @@ fn buildSamplePlan(src_w: u16, src_h: u16, dst_rect: ui_gfx.Rect, opts: DecodeOp
             sh_fp = new_sh_fp;
         }
     }
-
     const step_x_fp = @max(sw_fp / out_rect.w, 1);
     const step_y_fp = @max(sh_fp / out_rect.h, 1);
     return .{
@@ -902,60 +879,56 @@ fn buildSamplePlan(src_w: u16, src_h: u16, dst_rect: ui_gfx.Rect, opts: DecodeOp
     };
 }
 
-fn sampleLuma(src: Gray8Image, plan: SamplePlan, dx: u16, dy: u16) u8 {
-    const stride: usize = src.width;
-    if (plan.downscale) {
-        const fx0 = plan.src_x0_fp + @as(u64, dx) * plan.step_x_fp;
-        const fy0 = plan.src_y0_fp + @as(u64, dy) * plan.step_y_fp;
-        const x0 = std.math.clamp(@as(usize, @intCast(fx0 >> FP_SHIFT)), plan.min_x, plan.max_x);
-        const y0 = std.math.clamp(@as(usize, @intCast(fy0 >> FP_SHIFT)), plan.min_y, plan.max_y);
-        const x1 = std.math.clamp(@as(usize, @intCast((fx0 + plan.step_x_fp -| 1) >> FP_SHIFT)), x0, plan.max_x);
-        const y1 = std.math.clamp(@as(usize, @intCast((fy0 + plan.step_y_fp -| 1) >> FP_SHIFT)), y0, plan.max_y);
-        var sum: u64 = 0;
-        var cnt: u64 = 0;
-        var sy = y0;
-        while (sy <= y1) : (sy += 1) {
-            const row = sy * stride;
-            var sx = x0;
-            while (sx <= x1) : (sx += 1) {
-                sum += src.pixels[row + sx];
-                cnt += 1;
-            }
-        }
-        return @intCast((sum + cnt / 2) / cnt);
-    }
-    const px_fp = (plan.src_x0_fp + @as(u64, dx) * plan.step_x_fp + (plan.step_x_fp >> 1)) -| (FP_ONE >> 1);
-    const py_fp = (plan.src_y0_fp + @as(u64, dy) * plan.step_y_fp + (plan.step_y_fp >> 1)) -| (FP_ONE >> 1);
-    const x0 = std.math.clamp(@as(usize, @intCast(px_fp >> FP_SHIFT)), plan.min_x, plan.max_x);
-    const y0 = std.math.clamp(@as(usize, @intCast(py_fp >> FP_SHIFT)), plan.min_y, plan.max_y);
+const RowCtx = struct { fy: u32, r0: usize, r1: usize, xb: u32 };
+
+inline fn rowCtx(src: Gray8Image, plan: SamplePlan, dy: u16) RowCtx {
+    const py_fp: u32 = @truncate((plan.src_y0_fp + @as(u64, dy) * plan.step_y_fp + (plan.step_y_fp >> 1)) -| (FP_ONE >> 1));
+    const y0 = std.math.clamp(@as(usize, py_fp >> FP_SHIFT), plan.min_y, plan.max_y);
+    return .{ .fy = (py_fp >> 8) & 0xFF, .r0 = y0 * src.width, .r1 = @min(y0 + 1, plan.max_y) * src.width, .xb = @truncate(plan.src_x0_fp + (plan.step_x_fp >> 1)) };
+}
+
+inline fn sampleBilinearPx(src: Gray8Image, plan: SamplePlan, rc: RowCtx, px_fp: u32) u8 {
+    const x0 = std.math.clamp(@as(usize, px_fp >> FP_SHIFT), plan.min_x, plan.max_x);
     const x1 = @min(x0 + 1, plan.max_x);
-    const y1 = @min(y0 + 1, plan.max_y);
-    const fx: u32 = @intCast((px_fp >> 8) & 0xFF);
-    const fy: u32 = @intCast((py_fp >> 8) & 0xFF);
-    const top = @as(u32, src.pixels[y0 * stride + x0]) * (256 - fx) + @as(u32, src.pixels[y0 * stride + x1]) * fx;
-    const bot = @as(u32, src.pixels[y1 * stride + x0]) * (256 - fx) + @as(u32, src.pixels[y1 * stride + x1]) * fx;
-    return @intCast((top * (256 - fy) + bot * fy + 32768) >> 16);
+    const fx: u32 = (px_fp >> 8) & 0xFF;
+    const top = @as(u32, src.pixels[rc.r0 + x0]) * (256 - fx) + @as(u32, src.pixels[rc.r0 + x1]) * fx;
+    const bot = @as(u32, src.pixels[rc.r1 + x0]) * (256 - fx) + @as(u32, src.pixels[rc.r1 + x1]) * fx;
+    return @intCast((top * (256 - rc.fy) + bot * rc.fy + 32768) >> 16);
+}
+
+fn sampleDownscale(src: Gray8Image, plan: SamplePlan, dx: u16, dy: u16) u8 {
+    const fx0 = plan.src_x0_fp + @as(u64, dx) * plan.step_x_fp;
+    const fy0 = plan.src_y0_fp + @as(u64, dy) * plan.step_y_fp;
+    const x0 = std.math.clamp(@as(usize, @intCast(fx0 >> FP_SHIFT)), plan.min_x, plan.max_x);
+    const y0 = std.math.clamp(@as(usize, @intCast(fy0 >> FP_SHIFT)), plan.min_y, plan.max_y);
+    const x1 = std.math.clamp(@as(usize, @intCast((fx0 + plan.step_x_fp -| 1) >> FP_SHIFT)), x0, plan.max_x);
+    const y1 = std.math.clamp(@as(usize, @intCast((fy0 + plan.step_y_fp -| 1) >> FP_SHIFT)), y0, plan.max_y);
+    var sum: u64 = 0;
+    for (y0..y1 + 1) |sy| for (x0..x1 + 1) |sx| {
+        sum += src.pixels[sy * src.width + sx];
+    };
+    const cnt: u64 = @as(u64, y1 - y0 + 1) * @as(u64, x1 - x0 + 1);
+    return @intCast((sum + cnt / 2) / cnt);
 }
 
 inline fn addErrClamp(cell: *i16, delta: i32) void {
     cell.* = @intCast(std.math.clamp(@as(i32, cell.*) + delta, -512, 512));
 }
 
-/// Scales (area downscale / bilinear upscale) and dithers an 8-bit grayscale image
-/// directly into `dst_rect` on `dst` (`gray4` or `gray8`).
-pub fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, dst_rect: ui_gfx.Rect, opts: DecodeOptions) DecodeError!void {
+/// Scales and dithers an 8-bit grayscale image directly into `dst_rect` on `dst`.
+pub noinline fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, dst_rect: ui_gfx.Rect, opts: DecodeOptions) DecodeError!void {
     if (src.width == 0 or src.height == 0) return error.InvalidDimensions;
     if (src.pixels.len < @as(usize, src.width) * @as(usize, src.height)) return error.TruncatedInput;
     const cl = dst_rect.clamp(dst.width(), dst.height());
     if (cl.isEmpty()) return;
-
     const plan = try buildSamplePlan(src.width, src.height, cl, opts);
     const out = plan.out_rect;
     const use_fs = opts.dither == .floyd_steinberg and dst.format == .gray4;
     if (use_fs and (opts.fs_error_buf == null or opts.fs_error_buf.?.len < @as(usize, out.w) * 2)) return error.BufferTooSmall;
     if (out.x > cl.x or out.y > cl.y or out.w < cl.w or out.h < cl.h) dst.fillRect(cl, ui_gfx.Color.fromGray4(opts.bg_gray4));
     dst.markDirtyLocal(out);
-
+    const step_x32: u32 = @truncate(plan.step_x_fp);
+    const half32: u32 = FP_ONE >> 1;
     if (use_fs) {
         const eb = opts.fs_error_buf.?;
         var cur = eb[0..out.w];
@@ -963,10 +936,14 @@ pub fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, dst_rect: 
         @memset(cur, 0);
         for (0..out.h) |dy_u| {
             const dy: u16 = @intCast(dy_u);
+            const rc = rowCtx(src, plan, dy);
+            var ax = rc.xb;
             @memset(nxt, 0);
             for (0..out.w) |dx_u| {
                 const dx: u16 = @intCast(dx_u);
-                const val: i32 = std.math.clamp(@as(i32, sampleLuma(src, plan, dx, dy)) + cur[dx], 0, 255);
+                const s_luma = if (plan.downscale) sampleDownscale(src, plan, dx, dy) else sampleBilinearPx(src, plan, rc, ax -| half32);
+                ax +%= step_x32;
+                const val: i32 = std.math.clamp(@as(i32, s_luma) + cur[dx], 0, 255);
                 const q4: u4 = @intCast((@as(u32, @intCast(val)) * 15 + 127) / 255);
                 const diff: i32 = val - @as(i32, q4) * 17;
                 const e7 = @divTrunc(diff * 7, 16);
@@ -982,20 +959,37 @@ pub fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, dst_rect: 
         }
         return;
     }
-
+    const fast_g4 = dst.format == .gray4 and dst.pixels != null and !plan.downscale;
     for (0..out.h) |dy_u| {
         const dy: u16 = @intCast(dy_u);
         const py = out.y +| dy;
-        for (0..out.w) |dx_u| {
+        const rc = rowCtx(src, plan, dy);
+        var ax = rc.xb;
+        if (fast_g4) {
+            const gy: usize = @as(usize, dst.clip.y) + py;
+            if (gy >= dst.fb_h) continue;
+            const row_dst = dst.pixels.?[gy * dst.stride_bytes ..];
+            const gx0: usize = @as(usize, dst.clip.x) + out.x;
+            for (0..out.w) |dx_u| {
+                const gx = gx0 + dx_u;
+                const px = out.x +| @as(u16, @intCast(dx_u));
+                const luma = sampleBilinearPx(src, plan, rc, ax -| half32);
+                ax +%= step_x32;
+                if (gx >= dst.fb_w) continue;
+                const q4: u8 = if (opts.dither == .bayer4x4) ui_gfx.bayerGray4(px, py, luma) else (luma >> 4);
+                const bi = gx >> 1;
+                row_dst[bi] = if ((gx & 1) == 0) (row_dst[bi] & 0x0F) | (q4 << 4) else (row_dst[bi] & 0xF0) | q4;
+            }
+        } else for (0..out.w) |dx_u| {
             const dx: u16 = @intCast(dx_u);
             const px = out.x +| dx;
-            const luma = sampleLuma(src, plan, dx, dy);
+            const luma = if (plan.downscale) sampleDownscale(src, plan, dx, dy) else sampleBilinearPx(src, plan, rc, ax -| half32);
+            ax +%= step_x32;
             const col: ui_gfx.Color = if (dst.format == .gray8) ui_gfx.Color.fromGray8(luma) else if (opts.dither == .bayer4x4) ui_gfx.Color.fromGray4(ui_gfx.bayerGray4(px, py, luma)) else ui_gfx.Color.fromGray8(luma);
             dst.setPixelUncheckedDirty(px, py, col);
         }
     }
 }
-
 test "detectFormat and PGM P5 decoding with comments, scaling, and fault handling" {
     const pgm_ok = "P5\n# manga page test\n4 2\n255\n\x00\x55\xAA\xFF\x10\x40\x80\xF0";
     try std.testing.expectEqual(ImageFormat.pgm, detectFormat(pgm_ok));

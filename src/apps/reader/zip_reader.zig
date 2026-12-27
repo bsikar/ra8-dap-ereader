@@ -384,7 +384,7 @@ pub fn resolveOpfHref(opf_path: []const u8, href: []const u8, out: []u8) ?[]cons
 }
 
 /// Pure-Zig zero-heap RFC 1951 raw DEFLATE decompressor.
-pub fn inflateRaw(src: []const u8, out: []u8) ZipError!usize {
+pub noinline fn inflateRaw(src: []const u8, out: []u8) ZipError!usize {
     var br = BitReader{ .src = src };
     var out_pos: usize = 0;
     var block_count: usize = 0;

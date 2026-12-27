@@ -132,7 +132,11 @@ pub fn InputWiring(comptime FwOs: type) type {
 
         gestures: tg.TouchGestureRecognizer = tg.TouchGestureRecognizer.init(.{}),
         buttons: be.ButtonErgonomics = be.ButtonErgonomics.init(.{}),
+        button_remap: board.orientation_mgr.ButtonRemapConfig = .{},
+        power_ux: board.orientation_mgr.PowerUxManager = board.orientation_mgr.PowerUxManager.init(0),
+        pocket_hold: board.dap_extras.PocketHoldLock = .{},
         cover_sleeping: bool = false,
+        sleep_screen_rendered: bool = false,
         open_shade_direct: bool = false,
         hud_on_screen: bool = false,
         gestures_routed: u32 = 0,
@@ -145,6 +149,12 @@ pub fn InputWiring(comptime FwOs: type) type {
 
         /// Feed one decoded TT21100 sample (or `null` for an idle tick) and route gestures.
         pub fn feedTouch(self: *Self, sys: anytype, sample: ?TouchSample, now_ms: u64) bool {
+            if (sample) |s| {
+                if (s.down) {
+                    if (!self.pocket_hold.filterEvent(.touch, now_ms).allowed) return false;
+                    _ = self.power_ux.noteActivity(now_ms);
+                }
+            }
             const batch = if (sample) |s|
                 (if (s.down) self.gestures.feed(true, s.x, s.y, now_ms) else self.gestures.release(now_ms))
             else
@@ -206,25 +216,113 @@ pub fn InputWiring(comptime FwOs: type) type {
             }, .du);
         }
 
+        fn holdKindFor(kind: be.EventKind) board.dap_extras.HoldInputEvent {
+            return switch (kind) {
+                .vol_up_step, .vol_up_repeat => .vol_up,
+                .vol_down_step, .vol_down_repeat => .vol_down,
+                .page_prev_short, .page_prev_long => .page_prev,
+                .page_next_short, .page_next_long => .page_next,
+                .power_sleep_wake => .power_short,
+                .power_long_menu => .power_long,
+                .chord_play_pause => .vol_chord,
+                else => .cam_shutter,
+            };
+        }
+
+        fn dispatchRemappedAction(self: *Self, sys: anytype, action: board.orientation_mgr.ButtonAction, now_ms: u64) void {
+            switch (action) {
+                .none => {},
+                .page_prev => _ = pressRelease(sys, .page_prev, false),
+                .page_next => _ = pressRelease(sys, .page_next, false),
+                .chapter_prev => _ = pressRelease(sys, .page_prev, true),
+                .chapter_next => _ = pressRelease(sys, .page_next, true),
+                .vol_up => {
+                    _ = pressRelease(sys, .volume_up, false);
+                    self.showVolumeHud(sys, now_ms);
+                },
+                .vol_down => {
+                    _ = pressRelease(sys, .volume_down, false);
+                    self.showVolumeHud(sys, now_ms);
+                },
+                .play_pause => sys.runtime.services.audio.togglePlayPause() catch {},
+                .refresh_gc16 => self.requestCleanRefresh(sys),
+                .open_menu => {
+                    sys.runtime.quick_shade_requested = true;
+                    self.open_shade_direct = true;
+                },
+                .sleep_now => {
+                    _ = self.power_ux.requestManualSleep(now_ms);
+                    sys.runtime.services.power.requestSleep() catch {};
+                    self.sleep_requests +|= 1;
+                    self.renderSleepScreen(sys);
+                },
+                .toggle_frontlight, .toggle_orientation_lock, .bookmark_toggle => {},
+            }
+        }
+
+        /// Render the editorial E-Ink sleep screen directly into the active framebuffer via `ui_gfx.sleep_screen`.
+        pub fn renderSleepScreen(self: *Self, sys: anytype) void {
+            if (!@hasField(@TypeOf(sys.runtime.compositor), "framebuffer")) return;
+            const fb = sys.runtime.compositor.framebuffer orelse return;
+            const w = board.epd_port9_driver.panel_width;
+            const h = board.epd_port9_driver.panel_height;
+            if (fb.len < ui_gfx.Surface.bytesPerRow(w, .gray4) * h) return;
+            const CanvasWrap = struct {
+                const Format = enum(u8) { gray4_packed = 0, gray8 = 1 };
+                const CRect = struct { x: u16, y: u16, w: u16, h: u16 };
+                pixels: ?[]u8,
+                fb_width: u16,
+                fb_height: u16,
+                format: Format = .gray4_packed,
+                viewport: CRect,
+                pub fn markDirty(_: *@This(), _: CRect) void {}
+            };
+            var model = ui_gfx.sleep_screen.SleepScreenModel{ .mode = .book_cover };
+            if (@hasField(@TypeOf(sys.*), "reader_app")) {
+                if (sys.reader_app.ctrl.engine.book_open) {
+                    if (sys.reader_app.ctrl.shelf.findBook(sys.reader_app.ctrl.engine.book_id)) |b| {
+                        model.book_title = b.title();
+                        model.book_author = b.author();
+                    }
+                    model.current_page = sys.reader_app.ctrl.engine.current_page + 1;
+                    model.total_pages = sys.reader_app.ctrl.engine.total_pages;
+                }
+            }
+            if (@hasField(@TypeOf(sys.*), "last_telemetry")) {
+                if (sys.last_telemetry.soc_pct) |soc| model.battery_pct = soc else model.show_battery = false;
+                model.battery_charging = sys.last_telemetry.isCharging();
+            }
+            var canvas = CanvasWrap{
+                .pixels = fb,
+                .fb_width = w,
+                .fb_height = h,
+                .viewport = .{ .x = 0, .y = 0, .w = w, .h = h },
+            };
+            _ = ui_gfx.sleep_screen.renderToCanvas(&canvas, &model);
+            self.sleep_screen_rendered = true;
+            self.requestCleanRefresh(sys);
+        }
+
         /// Route one debounced button/Hall batch into `fw_os` + first-party apps.
         pub fn routeButtons(self: *Self, sys: anytype, batch: be.EventBatch, now_ms: u64) bool {
+            const flip_180 = if (@hasField(@TypeOf(sys.*), "hw_services"))
+                sys.hw_services.orient_mgr.buttonsFlipped()
+            else
+                false;
             var consumed = false;
             for (batch.slice()) |ev| {
+                if (ev.kind != .cover_closed and ev.kind != .cover_opened) {
+                    if (!self.pocket_hold.filterEvent(holdKindFor(ev.kind), now_ms).allowed) continue;
+                    _ = self.power_ux.noteActivity(now_ms);
+                }
                 self.buttons_routed +|= 1;
                 consumed = true;
+                if (self.button_remap.resolveEvent(ev.kind, flip_180)) |action| {
+                    self.dispatchRemappedAction(sys, action, now_ms);
+                    continue;
+                }
                 switch (ev.kind) {
-                    .page_prev_short => _ = pressRelease(sys, .page_prev, false),
-                    .page_next_short => _ = pressRelease(sys, .page_next, false),
-                    .page_prev_long => _ = pressRelease(sys, .page_prev, true),
-                    .page_next_long => _ = pressRelease(sys, .page_next, true),
-                    .vol_up_step, .vol_up_repeat => {
-                        _ = pressRelease(sys, .volume_up, false);
-                        self.showVolumeHud(sys, now_ms);
-                    },
-                    .vol_down_step, .vol_down_repeat => {
-                        _ = pressRelease(sys, .volume_down, false);
-                        self.showVolumeHud(sys, now_ms);
-                    },
+                    .page_prev_short, .page_next_short, .page_prev_long, .page_next_long, .vol_up_step, .vol_up_repeat, .vol_down_step, .vol_down_repeat => {},
                     .chord_play_pause => sys.runtime.services.audio.togglePlayPause() catch {},
                     .chord_clean_refresh => self.requestCleanRefresh(sys),
                     .cam_shutter_snap => {
@@ -237,11 +335,14 @@ pub fn InputWiring(comptime FwOs: type) type {
                         self.camera_launches +|= 1;
                     },
                     .power_sleep_wake => {
-                        if (self.cover_sleeping) {
+                        if (self.cover_sleeping or self.power_ux.isSleeping()) {
+                            _ = self.power_ux.wake(now_ms);
                             self.wake(sys);
                         } else {
+                            _ = self.power_ux.requestManualSleep(now_ms);
                             sys.runtime.services.power.requestSleep() catch {};
                             self.sleep_requests +|= 1;
+                            self.renderSleepScreen(sys);
                         }
                     },
                     .power_long_menu => {
@@ -251,11 +352,16 @@ pub fn InputWiring(comptime FwOs: type) type {
                     },
                     .cover_closed => {
                         // Auto-sleep the display/UI but never pause DAP playback (pocket listening).
+                        _ = self.power_ux.onCoverChanged(true, now_ms);
                         self.cover_sleeping = true;
                         sys.runtime.services.power.requestSleep() catch {};
                         self.sleep_requests +|= 1;
+                        self.renderSleepScreen(sys);
                     },
-                    .cover_opened => self.wake(sys),
+                    .cover_opened => {
+                        _ = self.power_ux.onCoverChanged(false, now_ms);
+                        self.wake(sys);
+                    },
                 }
             }
             return consumed;
@@ -263,6 +369,7 @@ pub fn InputWiring(comptime FwOs: type) type {
 
         fn wake(self: *Self, sys: anytype) void {
             self.cover_sleeping = false;
+            self.sleep_screen_rendered = false;
             sys.runtime.services.power.sleep_requested = false;
             self.requestCleanRefresh(sys);
         }
@@ -278,6 +385,11 @@ pub fn InputWiring(comptime FwOs: type) type {
         pub fn pollButtons(self: *Self, sys: anytype, mmio: board.hal_mmio.MmioBus, now_ms: u64) bool {
             const batch = self.buttons.pollMmio(mmio, now_ms);
             const consumed = self.routeButtons(sys, batch, now_ms);
+            if (self.power_ux.tick(now_ms) == .enter_sleep_idle) {
+                sys.runtime.services.power.requestSleep() catch {};
+                self.sleep_requests +|= 1;
+                self.renderSleepScreen(sys);
+            }
             if (self.hud_on_screen and !self.buttons.volume_hud.isVisible(now_ms)) {
                 sys.runtime.compositor.dirty.markAll(.du); // erase the pill on the next frame
             }

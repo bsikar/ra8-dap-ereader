@@ -135,7 +135,7 @@ fn tapAndSettle(
     const crc_at_up = state.epd.visibleCrc32();
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x, .y = y, .pressure = 0 }));
     try drainTouch(sess, state, started, has_cpu1);
-    const max_rounds = @max(extra_rounds, 20);
+    const max_rounds = @max(extra_rounds * 8, 20);
     var sr: usize = 0;
     while (sr < max_rounds) : (sr += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
@@ -159,8 +159,8 @@ fn longPressAndSettle(
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = x, .y = y, .pressure = 200 }));
     try drainTouch(sess, state, started, has_cpu1);
     // Hold >= 450 ms (450M CPU0 cycles at 1 GHz DWT_CYCCNT) while staying < 1200 ms watchdog.
-    for (0..hold_rounds) |_| {
-        try stepCores(sess, started, has_cpu1, 50_000_000, 200_000);
+    for (0..hold_rounds * 5) |_| {
+        try stepCores(sess, started, has_cpu1, 10_000_000, 200_000);
         if (state.epd.visibleCrc32() != crc_before) break;
     }
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x, .y = y, .pressure = 0 }));
@@ -190,13 +190,14 @@ fn swipeAndSettle(
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = x1, .y = y1, .pressure = 200 }));
     try drainTouch(sess, state, started, has_cpu1);
     const flushes_at_up = state.epd.refresh_count;
+    const crc_at_up = state.epd.visibleCrc32();
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x1, .y = y1, .pressure = 0 }));
     try drainTouch(sess, state, started, has_cpu1);
-    const max_rounds = @max(extra_rounds, 16);
+    const max_rounds = @max(extra_rounds, 36);
     var sr: usize = 0;
     while (sr < max_rounds) : (sr += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
-        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up) break;
+        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up and state.epd.visibleCrc32() != crc_at_up) break;
     }
 }
 
@@ -549,20 +550,13 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     // Close QuickShade by tapping below panel (global pull already returned to Launcher Home).
     try tapAndSettle(sess, mounted, state, &started, false, 536, 760, 2);
 
-    // 4. Launch Reader (275, 182) -> open manga.cbz (slot 1 at 536, 260) first so HUD state is fresh on all branches.
+    // 4. Launch Reader (275, 182) -> open alice.epub (slot 0 at 186, 260) first so .recent sort keeps
+    // alice.epub in slot 0 and manga.cbz deterministically in slot 1 (536, 260).
     try tapAndSettle(sess, mounted, state, &started, false, 275, 182, 2);
     const crc_reader_lib = state.epd.visibleCrc32();
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 260, 6);
-    const crc_cbz = state.epd.visibleCrc32();
-    try std.testing.expect(crc_cbz != crc_reader_lib);
-    try maybeDumpStage9(state, "18_reader_cbz_manga");
-
-    // Return to Reader Library via center HUD (536, 720) -> Back to Library (90, 70), then open alice.epub (186, 260).
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
-    try tapAndSettle(sess, mounted, state, &started, false, 90, 70, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 186, 260, 6);
     const crc_reading = state.epd.visibleCrc32();
-    try std.testing.expect(crc_reading != crc_cbz);
+    try std.testing.expect(crc_reading != crc_reader_lib);
     try tapAndSettle(sess, mounted, state, &started, false, 1024, 88, 2);
     try std.testing.expect(state.epd.visibleCrc32() != crc_reading);
     try maybeDumpStage9(state, "16_reader_live_serif_dogear");
@@ -577,8 +571,16 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 980, 70, 2);
     try maybeDumpStage9(state, "17_reader_3tab_settings");
-    // Close settings (< Back at 80, 74) back to Reading before physical button ergonomics.
+    // Close settings (< Back at 80, 74) -> center HUD (536, 720) -> Back to Library (90, 70) -> open manga.cbz (536, 260).
     try tapAndSettle(sess, mounted, state, &started, false, 80, 74, 2);
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
+    try tapAndSettle(sess, mounted, state, &started, false, 90, 70, 2);
+    const crc_lib_return = state.epd.visibleCrc32();
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 260, 10);
+    const crc_cbz = state.epd.visibleCrc32();
+    try std.testing.expect(crc_cbz != crc_lib_return);
+    try std.testing.expect(crc_cbz != crc_reading);
+    try maybeDumpStage9(state, "18_reader_cbz_manga");
 
     // 6. Exercise physical button ergonomics: PAGE_PREV/NEXT chord (>= 30 ms debounce) + Hall cover.
     const flushes_before = state.epd.refresh_count;

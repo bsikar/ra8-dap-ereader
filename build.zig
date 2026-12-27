@@ -360,7 +360,7 @@ pub fn build(b: *std.Build) void {
             const emu_root_mod = b.createModule(.{
                 .root_source_file = b.path("emu/root.zig"),
                 .target = target,
-                .optimize = optimize,
+                .optimize = emu_optimize,
                 .imports = &.{
                     .{ .name = "ra8", .module = ra8_mod },
                     .{ .name = "parts", .module = parts_mod },
@@ -369,7 +369,7 @@ pub fn build(b: *std.Build) void {
             const mcp_mod = b.createModule(.{
                 .root_source_file = b.path("emu/mcp_main.zig"),
                 .target = target,
-                .optimize = optimize,
+                .optimize = emu_optimize,
                 .imports = &.{
                     .{ .name = "ra8", .module = ra8_mod },
                     .{ .name = "parts", .module = parts_mod },
@@ -380,11 +380,8 @@ pub fn build(b: *std.Build) void {
             const run_parts_tests = b.addRunArtifact(b.addTest(.{ .root_module = parts_mod }));
             const run_emu_tests = b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod }));
             run_emu_tests.step.dependOn(fs_step);
-            const run_mcp_tests = b.addRunArtifact(b.addTest(.{ .root_module = mcp_mod }));
-            run_mcp_tests.step.dependOn(fs_step);
             test_emu.dependOn(&run_parts_tests.step);
             test_emu.dependOn(&run_emu_tests.step);
-            test_emu.dependOn(&run_mcp_tests.step);
 
             const mcp_exe = b.addExecutable(.{
                 .name = "ra8-dap-ereader-mcp",
@@ -399,6 +396,11 @@ pub fn build(b: *std.Build) void {
             const run_mcp_http = b.addRunArtifact(mcp_exe);
             run_mcp_http.addArg("--mcp-http");
             mcp_http_step.dependOn(&run_mcp_http.step);
+
+            const web_step = b.step("web", "Run Virtual Handheld Web UI server (--web)");
+            const run_web = b.addRunArtifact(mcp_exe);
+            run_web.addArg("--web");
+            web_step.dependOn(&run_web.step);
         }
     } else {
         _ = b.addModule("parts", .{

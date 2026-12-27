@@ -14,18 +14,17 @@ pub const board = @import("parts");
 pub const epd_panel = board.epd_panel;
 pub const ics = board.ics;
 pub const scenarios = @import("scenarios.zig");
-pub const driver_parity = @import("driver_parity.zig");
-pub const e2e_boot = @import("e2e_boot.zig");
-pub const rewind_e2e = @import("rewind_e2e.zig");
-pub const mcp_http_e2e = @import("mcp_http_e2e.zig");
-pub const fault_soak = @import("fault_soak.zig");
 pub const mcp_server = @import("mcp_server.zig");
+const web_session = @import("web_session.zig");
+const web_server = @import("web_server.zig");
+const web_ui_html = @embedFile("web_ui.html");
 
 pub const board_part_name = board.part_name;
 
 pub const TransportMode = enum {
     stdio,
     mcp_http,
+    web,
     probe,
     help,
 };
@@ -45,6 +44,8 @@ fn flagTakesValue(arg: []const u8) bool {
         "--token",
         "--sse-keepalive-ms",
         "--elf",
+        "--cpu0",
+        "--cpu1",
         "--board",
         "--part",
         "--parts-dir",
@@ -115,6 +116,9 @@ pub fn detectTransportMode(argv: []const []const u8) TransportMode {
         if (flagTakesValue(arg)) {
             i += 1;
             continue;
+        }
+        if (std.mem.eql(u8, arg, "--web")) {
+            return .web;
         }
         if (std.mem.eql(u8, arg, "--mcp-http") or
             std.mem.eql(u8, arg, "--http") or
@@ -197,6 +201,9 @@ pub fn dispatchWithRegistry(
                 .cam_image = assets.cam_image,
             });
         },
+        .web => {
+            return runWebServer(allocator, io, env, argv);
+        },
         .probe => {
             try runRegistryProbe(allocator, io, registry, "probe", assets.parts_dir);
             return 0;
@@ -205,7 +212,8 @@ pub fn dispatchWithRegistry(
             var stdout_buf: [1024]u8 = undefined;
             var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
             try stdout_writer.interface.writeAll(
-                "usage: ra8-dap-ereader-mcp [--probe | --info | --mcp-http | --help]\n" ++
+                "usage: ra8-dap-ereader-mcp [--probe | --info | --mcp-http | --web | --help]\n" ++
+                    "       [--bind ADDR] [--port PORT] [--token TOK] [--cpu0 ELF] [--cpu1 ELF] [--paused]\n" ++
                     "       [--parts-dir DIR] [--sd-image PATH [--sd-writable]] [--sd-new fat32[:LABEL]]\n" ++
                     "       [--cam-image PATH]\n" ++
                     "  (default)        Run MCP 2025-06-18 JSON-RPC 2.0 server over stdio\n" ++
@@ -221,6 +229,220 @@ pub fn dispatchWithRegistry(
             return 0;
         },
     }
+}
+
+pub const WebCliOptions = struct {
+    bind: []const u8 = "127.0.0.1",
+    port: u16 = 8080,
+    token: ?[]const u8 = null,
+    cpu0: ?[]const u8 = null,
+    cpu1: ?[]const u8 = null,
+    parts_dir: ?[]const u8 = null,
+    sd_image: ?[]const u8 = null,
+    sd_writable: bool = false,
+    paused: bool = false,
+};
+
+pub fn parseWebCliOptions(argv: []const []const u8, env: *const std.process.Environ.Map) !WebCliOptions {
+    var opts: WebCliOptions = .{};
+    opts.token = env.get("RA8_WEB_TOKEN");
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--sd-writable")) {
+            opts.sd_writable = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--paused")) {
+            opts.paused = true;
+            continue;
+        }
+        if (i + 1 < argv.len) {
+            const val = argv[i + 1];
+            if (std.mem.eql(u8, arg, "--bind")) {
+                opts.bind = val;
+                i += 1;
+            } else if (std.mem.eql(u8, arg, "--port")) {
+                opts.port = try std.fmt.parseInt(u16, val, 10);
+                i += 1;
+            } else if (std.mem.eql(u8, arg, "--token")) {
+                opts.token = val;
+                i += 1;
+            } else if (std.mem.eql(u8, arg, "--cpu0")) {
+                opts.cpu0 = val;
+                i += 1;
+            } else if (std.mem.eql(u8, arg, "--cpu1")) {
+                opts.cpu1 = val;
+                i += 1;
+            } else if (std.mem.eql(u8, arg, "--parts-dir")) {
+                opts.parts_dir = val;
+                i += 1;
+            } else if (std.mem.eql(u8, arg, "--sd-image")) {
+                opts.sd_image = val;
+                i += 1;
+            } else if (flagTakesValue(arg)) {
+                i += 1;
+            }
+        }
+    }
+    return opts;
+}
+
+const WebSessionAdapter = struct {
+    fn mapErr(err: anyerror) web_server.SessionError {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ElfTooLarge, error.SdFileTooLarge => error.TooLarge,
+            error.InvalidElfMagic, error.InvalidElfImage => error.InvalidElf,
+            error.InvalidPath => error.InvalidPath,
+            error.NotBooted, error.TouchInjectFailed => error.NotReady,
+            error.InvalidControl => error.InvalidArgument,
+            else => error.InternalError,
+        };
+    }
+    fn statusJson(ctx: *anyopaque, gpa: std.mem.Allocator) web_server.SessionError![]u8 {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        return s.statusJsonAlloc(gpa) catch |e| mapErr(e);
+    }
+    fn framePng(ctx: *anyopaque, gpa: std.mem.Allocator, after_gen: ?u64) web_server.SessionError!web_server.FrameResult {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        const fr = s.encodeFramePng(gpa, after_gen) catch |e| return mapErr(e);
+        return .{
+            .png = fr.png,
+            .refresh_count = fr.refresh_count,
+            .width = fr.width,
+            .height = fr.height,
+            .frontlight_cool = fr.frontlight_cool,
+            .frontlight_warm = fr.frontlight_warm,
+        };
+    }
+    fn touch(ctx: *anyopaque, req: web_server.TouchRequest) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        switch (req.action) {
+            .down => s.touchDown(req.x, req.y) catch |e| return mapErr(e),
+            .move => s.touchMove(req.x, req.y) catch |e| return mapErr(e),
+            .up => s.touchUp(req.x, req.y) catch |e| return mapErr(e),
+            .tap => s.touchTap(req.x, req.y, req.ms) catch |e| return mapErr(e),
+        }
+    }
+    fn control(ctx: *anyopaque, cmd: []const u8, arg: []const u8, out_buf: []u8) web_server.SessionError![]const u8 {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        return s.control(cmd, arg, out_buf) catch |e| mapErr(e);
+    }
+    fn loadElf(ctx: *anyopaque, slot: web_server.ElfSlot, name: []const u8, bytes: []const u8, reboot_now: bool) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        const ws_slot: web_session.ElfSlot = switch (slot) {
+            .cpu0 => .cpu0,
+            .cpu1 => .cpu1,
+        };
+        s.loadElf(ws_slot, name, bytes, reboot_now) catch |e| return mapErr(e);
+    }
+    fn uploadSd(ctx: *anyopaque, rel_path: []const u8, bytes: []const u8) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        s.uploadSdFile(rel_path, bytes) catch |e| return mapErr(e);
+    }
+    fn listSdJson(ctx: *anyopaque, gpa: std.mem.Allocator) web_server.SessionError![]u8 {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        return s.listSdFilesJsonAlloc(gpa) catch |e| mapErr(e);
+    }
+    fn reboot(ctx: *anyopaque) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        s.reboot() catch |e| return mapErr(e);
+    }
+    fn setPaused(ctx: *anyopaque, paused: bool) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        s.setPaused(paused);
+    }
+    fn readAudio(ctx: *anyopaque, since_seq: u64, out_pcm: []i16) web_server.SessionError!web_server.AudioChunk {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        const ch = s.readAudioSince(since_seq, out_pcm);
+        return .{
+            .sample_count = ch.samples_copied,
+            .sample_rate_hz = ch.sample_rate_hz,
+            .next_seq = ch.seq,
+        };
+    }
+    fn eventState(ctx: *anyopaque) web_server.EventState {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        const ev = s.eventState();
+        return .{
+            .refresh_count = ev.refresh_count,
+            .audio_seq = ev.audio_seq,
+            .paused = ev.paused,
+            .frontlight_cool = ev.frontlight_cool,
+            .frontlight_warm = ev.frontlight_warm,
+            .fault_count = ev.fault_count,
+        };
+    }
+    const vtable: web_server.SessionVTable = .{
+        .statusJson = statusJson,
+        .framePng = framePng,
+        .touch = touch,
+        .control = control,
+        .loadElf = loadElf,
+        .uploadSd = uploadSd,
+        .listSdJson = listSdJson,
+        .reboot = reboot,
+        .setPaused = setPaused,
+        .readAudio = readAudio,
+        .eventState = eventState,
+    };
+    fn handle(sess: *web_session.WebSession) web_server.SessionHandle {
+        return .{ .ctx = @ptrCast(sess), .vtable = &vtable };
+    }
+};
+
+const PumpCtx = struct {
+    io: std.Io,
+    session: *web_session.WebSession,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+fn simPumpThread(ctx: *PumpCtx) void {
+    while (!ctx.stop.load(.acquire)) {
+        if (!ctx.session.isPaused()) {
+            _ = ctx.session.tick() catch {};
+            ctx.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        } else {
+            ctx.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+    }
+}
+
+fn runWebServer(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    argv: []const []const u8,
+) !u8 {
+    const opts = try parseWebCliOptions(argv, env);
+    if (opts.parts_dir) |dir| {
+        var loaded = try ra8.rpc.parts_dir.load(allocator, io, dir);
+        loaded.deinit(allocator);
+    }
+    const sess = try web_session.WebSession.init(allocator, .{
+        .io = io,
+        .cpu0_elf_path = opts.cpu0,
+        .cpu1_elf_path = opts.cpu1,
+        .sd_image_path = opts.sd_image,
+        .sd_writable = opts.sd_writable,
+        .paused = opts.paused,
+    });
+    defer sess.deinit();
+    var pump_ctx: PumpCtx = .{ .io = io, .session = sess };
+    const pump_thread = try std.Thread.spawn(.{}, simPumpThread, .{&pump_ctx});
+    defer {
+        pump_ctx.stop.store(true, .release);
+        pump_thread.join();
+    }
+    try web_server.serve(allocator, io, .{
+        .bind = opts.bind,
+        .port = opts.port,
+        .ui_html = web_ui_html,
+        .auth_token = opts.token,
+    }, WebSessionAdapter.handle(sess));
+    return 0;
 }
 
 pub fn formatProbeJson(
@@ -326,6 +548,7 @@ test "mcp_main builds BoardRegistry with ereader and detects stdio vs mcp-http m
     try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--mcp-http" }));
     try std.testing.expectEqual(TransportMode.mcp_http, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "serve" }));
     try std.testing.expectEqual(TransportMode.probe, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--probe" }));
+    try std.testing.expectEqual(TransportMode.web, detectTransportMode(&.{ "ra8-dap-ereader-mcp", "--web", "--port", "8080" }));
 }
 
 test {

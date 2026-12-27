@@ -105,6 +105,118 @@ fn applyFocusContrast(raw: u8, mean: u8, contrast_scale: u32) u8 {
     return @intCast(std.math.clamp(scaled, 0, 255));
 }
 
+/// Synthesize a deterministic 8-bit RGGB Bayer RAW8 color test-scene frame
+/// (azure sky + golden sun + indigo foothills + emerald foliage + central
+/// terracotta subject with neutral calibration strip) whose contrast scales
+/// with AF focus accuracy (`vcm_code` vs `optimal_code`).
+pub fn renderBayerRggb8TestScene(
+    dst: []u8,
+    width: u16,
+    height: u16,
+    vcm_code: u10,
+    optimal_code: u10,
+    frame_idx: u32,
+) usize {
+    const total = @min(dst.len, @as(usize, width) * @as(usize, height));
+    if (total == 0) return 0;
+    const sharpness = computeAfSharpness(vcm_code, optimal_code);
+    const contrast_scale: u32 = @min(100, @max(12, sharpness / 1000));
+    var idx: usize = 0;
+    var y: u16 = 0;
+    while (y < height and idx < total) : (y += 1) {
+        var x: u16 = 0;
+        while (x < width and idx < total) : (x += 1) {
+            const rgb = synthSceneRgb(x, y, width, height, frame_idx);
+            const raw = bayerSampleFromRgb(x, y, rgb);
+            dst[idx] = applyFocusContrast(raw, 128, contrast_scale);
+            idx += 1;
+        }
+    }
+    return idx;
+}
+
+fn bayerSampleFromRgb(x: u16, y: u16, rgb: [3]u8) u8 {
+    const odd_x = (x & 1) != 0;
+    const odd_y = (y & 1) != 0;
+    if (!odd_y and !odd_x) return rgb[0];
+    if (odd_y and odd_x) return rgb[2];
+    return rgb[1];
+}
+
+fn synthSceneRgb(x: u16, y: u16, width: u16, height: u16, frame_idx: u32) [3]u8 {
+    if (width == 0 or height == 0) return .{ 0, 0, 0 };
+    const nx: u32 = if (width > 1) (@as(u32, x) * 1000) / @as(u32, width - 1) else 500;
+    const ny: u32 = if (height > 1) (@as(u32, y) * 1000) / @as(u32, height - 1) else 500;
+
+    // Foreground central terracotta subject (pitched roof + body + neutral calibration strip)
+    if (ny >= 440 and ny < 530) {
+        const half_w: u32 = 20 + ((ny - 440) * 125) / 90;
+        const dx_c: u32 = if (nx >= 500) nx - 500 else 500 - nx;
+        if (dx_c <= half_w) return .{ 178, 46, 42 };
+    }
+    if (nx >= 390 and nx <= 610 and ny >= 530 and ny <= 840) {
+        if (nx >= 430 and nx <= 570 and ny >= 690 and ny <= 760) {
+            const g: u8 = if (nx < 500) 188 else 64;
+            return .{ g, g, g };
+        }
+        if (nx >= 420 and nx <= 580 and ny >= 575 and ny <= 645) {
+            return .{ 216, 158, 52 };
+        }
+        const shade: u32 = ((nx - 390) * 20) / 220;
+        return .{
+            @intCast(196 + shade),
+            @intCast(58 + shade / 2),
+            @intCast(46 + shade / 3),
+        };
+    }
+
+    // Horizon mountain ridge profile
+    const d_peak1: u32 = if (nx >= 220) nx - 220 else 220 - nx;
+    const d_peak2: u32 = if (nx >= 800) nx - 800 else 800 - nx;
+    const ridge_lift: u32 = (@as(u32, 95) -| (d_peak1 / 3)) + (@as(u32, 75) -| (d_peak2 / 3));
+    const ridge_y: u32 = 490 -| ridge_lift;
+    const meadow_y: u32 = 540;
+
+    if (ny < ridge_y) {
+        // Sky gradient + warm sun disc + soft cloud
+        const sun_dx: u32 = if (nx >= 760) nx - 760 else 760 - nx;
+        const sun_dy: u32 = if (ny >= 180) ny - 180 else 180 - ny;
+        const sun_d2: u32 = sun_dx * sun_dx + sun_dy * sun_dy;
+        if (sun_d2 <= 4900) return .{ 236, 216, 124 };
+
+        const cl_dx: u32 = if (nx >= 265) nx - 265 else 265 - nx;
+        const cl_dy: u32 = (if (ny >= 188) ny - 188 else 188 - ny) * 3;
+        if (cl_dx * cl_dx + cl_dy * cl_dy <= 12000) return .{ 216, 222, 228 };
+
+        var r: u32 = 44 + (ny * 72) / 500;
+        var g: u32 = 112 + (ny * 64) / 500;
+        var b: u32 = 198 + (ny * 28) / 500;
+        if (sun_d2 <= 14400) {
+            r = @min(255, r + 52);
+            g = @min(255, g + 36);
+            b -|= 16;
+        }
+        return .{ @intCast(@min(r, 255)), @intCast(@min(g, 255)), @intCast(@min(b, 255)) };
+    }
+
+    if (ny < meadow_y) {
+        const md: u32 = ny - ridge_y;
+        return .{
+            @intCast(@min(72 + md / 4, 255)),
+            @intCast(@min(88 + md / 4, 255)),
+            @intCast(@min(122 + md / 6, 255)),
+        };
+    }
+
+    // Lush meadow / foliage foreground with subtle deterministic leaf texture
+    const depth: u32 = ny - meadow_y;
+    const tex: u32 = ((@as(u32, x) ^ @as(u32, y)) + (frame_idx & 3)) & 7;
+    const fr: u32 = (46 -| (depth / 28)) + tex;
+    const fg: u32 = (162 -| (depth / 10)) + tex * 2;
+    const fb: u32 = (56 -| (depth / 24)) + tex;
+    return .{ @intCast(@min(fr, 255)), @intCast(@min(fg, 255)), @intCast(@min(fb, 255)) };
+}
+
 pub const Ov5640 = struct {
     pub const address: u7 = ov5640_address;
     pub const chip_id_h: u16 = 0x300A;
@@ -577,6 +689,34 @@ pub const Imx708 = struct {
         return renderGray8TestPattern(dst, width, height, self.pattern, vcm_code, self.optimal_vcm_code, self.frame_counter);
     }
 
+    /// Captures a deterministic RGGB Bayer RAW8 color test-scene frame modulated
+    /// by active `DW9807` focus contrast, exposure/analog gain, and `TPS61052`
+    /// flash illumination. Writes a dark frame when power/isolator/streaming is off.
+    pub fn captureBayerRggb8(self: *Imx708, dst: []u8, width: u16, height: u16) usize {
+        const pixels: usize = @min(dst.len, @as(usize, width) * @as(usize, height));
+        if (pixels == 0) return 0;
+        if (!self.isOpticalOutputActive()) {
+            @memset(dst[0..pixels], 0);
+            return pixels;
+        }
+        self.frame_counter +|= 1;
+        const p = self.opticalParams();
+        var idx: usize = 0;
+        var y: u16 = 0;
+        while (y < height and idx < pixels) : (y += 1) {
+            var x: u16 = 0;
+            while (x < width and idx < pixels) : (x += 1) {
+                const rgb = synthSceneRgb(x, y, width, height, self.frame_counter);
+                const raw = bayerSampleFromRgb(x, y, rgb);
+                const focused = applyFocusContrast(raw, 128, p.contrast_scale);
+                const scaled: u64 = (@as(u64, focused) * @as(u64, p.total_gain_permille)) / 1000;
+                dst[idx] = @intCast(@min(scaled, 255));
+                idx += 1;
+            }
+        }
+        return idx;
+    }
+
     pub fn i2cAck(self: *const Imx708) bool {
         if (self.isolator) |iso| {
             return iso.checkAccess(address) and self.cam_pwr_en;
@@ -740,6 +880,10 @@ pub const CameraSubsystem = struct {
 
     pub fn renderCeuFrame(self: *CameraSubsystem, dst: []u8, w: u16, h: u16) usize {
         return self.imx708.renderCeuFrame(dst, w, h);
+    }
+
+    pub fn captureBayerRggb8(self: *CameraSubsystem, dst: []u8, width: u16, height: u16) usize {
+        return self.imx708.captureBayerRggb8(dst, width, height);
     }
 
     pub fn telemetry(self: *const CameraSubsystem) Telemetry {
@@ -920,4 +1064,95 @@ test "Camera ICs handle DW9807 burst/split writes, power-loss reset, OV5640 soft
     var fbuf: [1]u8 = undefined;
     _ = try flash.i2cRead(&fbuf);
     try std.testing.expectEqual(@as(u8, 0x00), fbuf[0]);
+}
+
+test "renderBayerRggb8TestScene produces deterministic RGGB sky, foliage, subject, and focus contrast" {
+    const w: u16 = 64;
+    const h: u16 = 48;
+    var sharp_a: [w * h]u8 = undefined;
+    var sharp_b: [w * h]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, w * h), renderBayerRggb8TestScene(&sharp_a, w, h, 580, 580, 1));
+    try std.testing.expectEqual(@as(usize, w * h), renderBayerRggb8TestScene(&sharp_b, w, h, 580, 580, 1));
+    try std.testing.expectEqualSlices(u8, &sharp_a, &sharp_b);
+
+    // Sky 2x2 quad at top-left (x=4, y=4): B > G > R
+    const sky_r = sharp_a[4 * w + 4];
+    const sky_g = sharp_a[4 * w + 5];
+    const sky_b = sharp_a[5 * w + 5];
+    try std.testing.expect(sky_b > sky_g);
+    try std.testing.expect(sky_g > sky_r);
+
+    // Foliage 2x2 quad at bottom-left (x=8, y=36): G > R and G > B
+    const fol_r = sharp_a[36 * w + 8];
+    const fol_g = sharp_a[36 * w + 9];
+    const fol_b = sharp_a[37 * w + 9];
+    try std.testing.expect(fol_g > fol_r + 60);
+    try std.testing.expect(fol_g > fol_b + 50);
+
+    // Central terracotta subject 2x2 quad (x=28, y=26): R > G and R > B
+    const sub_r = sharp_a[26 * w + 28];
+    const sub_g = sharp_a[26 * w + 29];
+    const sub_b = sharp_a[27 * w + 29];
+    try std.testing.expect(sub_r > sub_g + 100);
+    try std.testing.expect(sub_r > sub_b + 100);
+
+    // Neutral calibration strip left/right edge (y=34, x=28 vs x=34): R == G == B and high contrast
+    const neu_l_r = sharp_a[34 * w + 28];
+    const neu_l_g = sharp_a[34 * w + 29];
+    const neu_l_b = sharp_a[35 * w + 29];
+    try std.testing.expectEqual(neu_l_r, neu_l_g);
+    try std.testing.expectEqual(neu_l_g, neu_l_b);
+    const neu_r_r = sharp_a[34 * w + 34];
+    try std.testing.expect(neu_l_r > neu_r_r + 100);
+
+    // Defocusing VCM lowers contrast across the neutral calibration step edge.
+    var blurred: [w * h]u8 = undefined;
+    _ = renderBayerRggb8TestScene(&blurred, w, h, 100, 580, 1);
+    const sharp_edge = @abs(@as(i32, sharp_a[34 * w + 28]) - @as(i32, sharp_a[34 * w + 34]));
+    const blur_edge = @abs(@as(i32, blurred[34 * w + 28]) - @as(i32, blurred[34 * w + 34]));
+    try std.testing.expect(sharp_edge > blur_edge);
+
+    // Zero-size and truncated buffers never panic.
+    var tiny: [5]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), renderBayerRggb8TestScene(&tiny, 0, h, 580, 580, 0));
+    try std.testing.expectEqual(@as(usize, 5), renderBayerRggb8TestScene(&tiny, w, h, 580, 580, 0));
+}
+
+test "IMX708 and CameraSubsystem captureBayerRggb8 respect power, focus, exposure, and flash strobe" {
+    var cam = CameraSubsystem{};
+    cam.bindLinks();
+    const w: u16 = 64;
+    const h: u16 = 48;
+
+    // Unpowered / standby returns dark zeros without advancing frame_counter.
+    var dark: [w * h]u8 = @splat(0xAA);
+    try std.testing.expectEqual(@as(usize, w * h), cam.captureBayerRggb8(&dark, w, h));
+    try std.testing.expectEqual(@as(u8, 0), dark[0]);
+    try std.testing.expectEqual(@as(u8, 0), dark[w * h - 1]);
+    try std.testing.expectEqual(@as(u32, 0), cam.imx708.frame_counter);
+
+    // Power up + start streaming + focus at optimal VCM code + 1.0x analog gain.
+    cam.setPower(true, true, 0);
+    try cam.imx708.i2cWrite(&.{ 0x01, 0x00, 0x01 }); // streaming
+    try cam.imx708.i2cWrite(&.{ 0x02, 0x04, 0x00, 0x00 }); // 1.0x gain
+    try cam.dw9807.i2cWrite(&.{ 0x02, 0x00, 0x02, 0x44 }); // active + 580 (optimal)
+
+    var bayer: [w * h]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, w * h), cam.captureBayerRggb8(&bayer, w, h));
+    try std.testing.expectEqual(@as(u32, 1), cam.imx708.frame_counter);
+    // Vivid blue sky, green foliage, red subject in RGGB Bayer channels.
+    try std.testing.expect(bayer[5 * w + 5] > bayer[4 * w + 4] + 100); // sky B > R
+    try std.testing.expect(bayer[36 * w + 9] > bayer[36 * w + 8] + 60); // foliage G > R
+    try std.testing.expect(bayer[26 * w + 28] > bayer[27 * w + 29] + 100); // subject R > B
+
+    // Lower exposure dims the Bayer frame; FLASH_STROBE brightens it back up.
+    try cam.imx708.i2cWrite(&.{ 0x02, 0x02, 0x01, 0xF4 }); // coarse_exposure = 500
+    var dim: [w * h]u8 = undefined;
+    _ = cam.captureBayerRggb8(&dim, w, h);
+    try std.testing.expect(dim[36 * w + 9] < bayer[36 * w + 9]);
+
+    cam.setFlashStrobe(true);
+    var flashed: [w * h]u8 = undefined;
+    _ = cam.captureBayerRggb8(&flashed, w, h);
+    try std.testing.expect(flashed[36 * w + 9] > dim[36 * w + 9]);
 }

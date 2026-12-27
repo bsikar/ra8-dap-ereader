@@ -294,10 +294,20 @@ const WebSessionAdapter = struct {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ElfTooLarge, error.SdFileTooLarge => error.TooLarge,
-            error.InvalidElfMagic, error.InvalidElfImage => error.InvalidElf,
-            error.InvalidPath => error.InvalidPath,
-            error.NotBooted, error.TouchInjectFailed => error.NotReady,
-            error.InvalidControl => error.InvalidArgument,
+            error.InvalidElfMagic,
+            error.InvalidElfImage,
+            error.NoLoadableSegment,
+            error.TooManySegments,
+            => error.InvalidElf,
+            error.InvalidSdPath => error.InvalidPath,
+            error.NoSession, error.NoBoardState, error.TouchInjectFailed => error.NotReady,
+            error.InvalidTouchCoords,
+            error.InvalidArg,
+            error.UnknownCommand,
+            error.InvalidCharacter,
+            error.Overflow,
+            error.InvalidFat32Image,
+            => error.InvalidArgument,
             else => error.InternalError,
         };
     }
@@ -688,4 +698,22 @@ test "parseCliAssets and formatProbeJsonWithPartsDir validate parts/manifest.tom
 
 test {
     _ = mcp_server;
+}
+
+test "WebSessionAdapter.mapErr maps exact web_session and board_controls errors to HTTP errors" {
+    try std.testing.expectEqual(web_server.SessionError.InvalidPath, WebSessionAdapter.mapErr(web_session.SessionError.InvalidSdPath));
+    try std.testing.expectEqual(web_server.SessionError.NotReady, WebSessionAdapter.mapErr(web_session.SessionError.NoSession));
+    try std.testing.expectEqual(web_server.SessionError.NotReady, WebSessionAdapter.mapErr(web_session.SessionError.NoBoardState));
+    try std.testing.expectEqual(web_server.SessionError.NotReady, WebSessionAdapter.mapErr(web_session.SessionError.TouchInjectFailed));
+    try std.testing.expectEqual(web_server.SessionError.InvalidArgument, WebSessionAdapter.mapErr(web_session.SessionError.InvalidTouchCoords));
+    try std.testing.expectEqual(web_server.SessionError.InvalidArgument, WebSessionAdapter.mapErr(error.InvalidArg));
+    try std.testing.expectEqual(web_server.SessionError.InvalidArgument, WebSessionAdapter.mapErr(error.UnknownCommand));
+    try std.testing.expectEqual(web_server.SessionError.InvalidArgument, WebSessionAdapter.mapErr(error.InvalidFat32Image));
+    try std.testing.expectEqual(web_server.SessionError.TooLarge, WebSessionAdapter.mapErr(web_session.SessionError.ElfTooLarge));
+    try std.testing.expectEqual(web_server.SessionError.TooLarge, WebSessionAdapter.mapErr(web_session.SessionError.SdFileTooLarge));
+    try std.testing.expectEqual(web_server.SessionError.InvalidElf, WebSessionAdapter.mapErr(web_session.SessionError.InvalidElfMagic));
+    try std.testing.expectEqual(web_server.SessionError.InvalidElf, WebSessionAdapter.mapErr(web_session.SessionError.InvalidElfImage));
+    try std.testing.expectEqual(web_server.SessionError.InvalidElf, WebSessionAdapter.mapErr(error.NoLoadableSegment));
+    try std.testing.expectEqual(web_server.SessionError.OutOfMemory, WebSessionAdapter.mapErr(error.OutOfMemory));
+    try std.testing.expectEqual(web_server.SessionError.InternalError, WebSessionAdapter.mapErr(error.Unexpected));
 }

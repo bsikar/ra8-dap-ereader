@@ -7,6 +7,7 @@
 //! be compiled, unit-tested, and loopback-E2E-tested independently before being
 //! wired to the live dual-core `WebSession` and embedded `web_ui.html`.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const default_bind = "127.0.0.1";
 pub const default_port: u16 = 8080;
@@ -144,6 +145,7 @@ pub const Config = struct {
     auth_token: ?[]const u8 = null,
     sse_poll_ms: u32 = 50,
     sse_keepalive_ms: u32 = 15_000,
+    read_timeout_ms: u32 = 15_000,
     max_concurrent_conns: u32 = 32,
 };
 
@@ -229,13 +231,20 @@ pub const Server = struct {
     fn handleConnection(self: *Server, stream: std.Io.net.Stream) void {
         defer stream.close(self.io);
 
+        const timeout_ms = if (self.config.read_timeout_ms == 0) 15_000 else self.config.read_timeout_ms;
+        setSocketReadTimeout(stream, timeout_ms +| 1000);
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(@as(i64, timeout_ms)));
+
         var rbuf: [4096]u8 = undefined;
         var sr = stream.reader(self.io, &rbuf);
         var head_buf: std.ArrayList(u8) = .empty;
         defer head_buf.deinit(self.gpa);
 
-        const sep = readHeaderBlock(self.gpa, &sr.interface, &head_buf) catch |err| {
-            if (err != error.EmptyConnection) {
+        const guard: ReadGuard = .{ .io = self.io, .stream = stream, .stopping = &self.stopping, .deadline = deadline };
+        const sep = readHeaderBlock(self.gpa, guard, &sr.interface, &head_buf) catch |err| {
+            if (err == error.ReadTimeout) {
+                if (!self.stopping.load(.acquire)) sendErr(self.io, stream, 408, "Request Timeout", "request read timeout");
+            } else if (err != error.EmptyConnection) {
                 sendErr(self.io, stream, 400, "Bad Request", if (err == error.HeaderTooLarge) "request headers too large" else "malformed http request");
             }
             return;
@@ -256,6 +265,7 @@ pub const Server = struct {
             .reader = &sr.interface,
             .req = &req,
             .body_prefix = head_buf.items[sep + 4 ..],
+            .read_deadline = deadline,
         };
         ctx.dispatch();
     }
@@ -267,6 +277,7 @@ const ConnCtx = struct {
     reader: *std.Io.Reader,
     req: *const ParsedRequest,
     body_prefix: []const u8,
+    read_deadline: std.Io.Timestamp,
 
     fn io(self: *const ConnCtx) std.Io {
         return self.server.io;
@@ -285,11 +296,14 @@ const ConnCtx = struct {
     }
 
     fn readBodyOrReply(self: *ConnCtx, max_len: usize, require_cl: bool) ?[]u8 {
-        return readExactBody(self.gpa(), self.reader, self.req, self.body_prefix, max_len, require_cl) catch |err| {
+        const guard: ReadGuard = .{ .io = self.io(), .stream = self.stream, .stopping = &self.server.stopping, .deadline = self.read_deadline };
+        return readExactBody(self.gpa(), guard, self.reader, self.req, self.body_prefix, max_len, require_cl) catch |err| {
+            if (err == error.ReadTimeout and self.server.stopping.load(.acquire)) return null;
             const st: struct { u16, []const u8, []const u8 } = switch (err) {
                 error.PayloadTooLarge => .{ 413, "Payload Too Large", "payload too large" },
                 error.MissingContentLength => .{ 400, "Bad Request", "missing content-length" },
                 error.TruncatedBody => .{ 400, "Bad Request", "truncated request body" },
+                error.ReadTimeout => .{ 408, "Request Timeout", "request body timeout" },
                 error.OutOfMemory => .{ 500, "Internal Server Error", "out of memory" },
                 error.ReadFailed => .{ 400, "Bad Request", "failed reading body" },
             };
@@ -649,12 +663,44 @@ fn hexNibble(c: u8) ?u4 {
     };
 }
 
+fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_ms: u32) void {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+    if (comptime !@hasDecl(std.posix, "SOL") or !@hasDecl(std.posix, "SO") or !@hasDecl(std.posix.SO, "RCVTIMEO")) return;
+    const tv: std.posix.timeval = .{
+        .sec = @intCast(timeout_ms / 1000),
+        .usec = @intCast((timeout_ms % 1000) * 1000),
+    };
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+}
+
+const ReadGuard = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    stopping: *const std.atomic.Value(bool),
+    deadline: std.Io.Timestamp,
+};
+
+fn waitReadable(g: ReadGuard) error{ ReadTimeout, ReadFailed }!void {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+    while (true) {
+        if (g.stopping.load(.acquire)) return error.ReadTimeout;
+        const rem_ms = std.Io.Clock.awake.now(g.io).durationTo(g.deadline).toMilliseconds();
+        if (rem_ms <= 0) return error.ReadTimeout;
+        const slice_ms: i32 = @intCast(@min(rem_ms, 50));
+        var pfds = [_]std.posix.pollfd{.{ .fd = g.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&pfds, slice_ms) catch return error.ReadFailed;
+        if (ready > 0) return;
+    }
+}
+
 fn readHeaderBlock(
     gpa: std.mem.Allocator,
+    guard: ReadGuard,
     reader: *std.Io.Reader,
     buf: *std.ArrayList(u8),
-) error{ EmptyConnection, HeaderTooLarge, MalformedRequest, ReadFailed, OutOfMemory }!usize {
+) error{ EmptyConnection, HeaderTooLarge, MalformedRequest, ReadTimeout, ReadFailed, OutOfMemory }!usize {
     while (true) {
+        if (reader.bufferedLen() == 0) try waitReadable(guard);
         const chunk = reader.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => return if (buf.items.len == 0) error.EmptyConnection else error.MalformedRequest,
             else => return error.ReadFailed,
@@ -767,10 +813,11 @@ fn checkBinaryContentType(req: *const ParsedRequest) bool {
         !std.ascii.eqlIgnoreCase(m, "application/x-www-form-urlencoded");
 }
 
-const BodyReadError = error{ MissingContentLength, PayloadTooLarge, TruncatedBody, ReadFailed, OutOfMemory };
+const BodyReadError = error{ MissingContentLength, PayloadTooLarge, TruncatedBody, ReadTimeout, ReadFailed, OutOfMemory };
 
 fn readExactBody(
     gpa: std.mem.Allocator,
+    guard: ReadGuard,
     reader: *std.Io.Reader,
     req: *const ParsedRequest,
     body_prefix: []const u8,
@@ -788,6 +835,7 @@ fn readExactBody(
     var filled: usize = @min(body_prefix.len, content_len);
     @memcpy(body[0..filled], body_prefix[0..filled]);
     while (filled < content_len) {
+        if (reader.bufferedLen() == 0) try waitReadable(guard);
         const chunk = reader.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => return error.TruncatedBody,
             else => return error.ReadFailed,
@@ -1045,4 +1093,112 @@ test "parseTouchJson validates action, coordinates, and optional duration bounds
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"tap\",\"x\":-1,\"y\":0}"));
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"swipe\",\"x\":10,\"y\":10}"));
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"tap\",\"x\":10,\"y\":10,\"ms\":0}"));
+}
+
+test "web_server bounds stalled clients with read timeout and unblocks stop promptly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Stub = struct {
+        fn statusJson(_: *anyopaque, a: std.mem.Allocator) SessionError![]u8 {
+            return a.dupe(u8, "{\"ok\":true}");
+        }
+        fn framePng(_: *anyopaque, _: std.mem.Allocator, _: ?u64) SessionError!FrameResult {
+            return .{};
+        }
+        fn touch(_: *anyopaque, _: TouchRequest) SessionError!void {}
+        fn control(_: *anyopaque, _: []const u8, _: []const u8, _: []u8) SessionError![]const u8 {
+            return "ok";
+        }
+        fn loadElf(_: *anyopaque, _: ElfSlot, _: []const u8, _: []const u8, _: bool) SessionError!void {}
+        fn uploadSd(_: *anyopaque, _: []const u8, _: []const u8) SessionError!void {}
+        fn listSdJson(_: *anyopaque, a: std.mem.Allocator) SessionError![]u8 {
+            return a.dupe(u8, "{\"files\":[]}");
+        }
+        fn reboot(_: *anyopaque) SessionError!void {}
+        fn setPaused(_: *anyopaque, _: bool) SessionError!void {}
+        fn readAudio(_: *anyopaque, _: u64, _: []i16) SessionError!AudioChunk {
+            return .{};
+        }
+        fn eventState(_: *anyopaque) EventState {
+            return .{};
+        }
+        const vtable: SessionVTable = .{
+            .statusJson = statusJson,
+            .framePng = framePng,
+            .touch = touch,
+            .control = control,
+            .loadElf = loadElf,
+            .uploadSd = uploadSd,
+            .listSdJson = listSdJson,
+            .reboot = reboot,
+            .setPaused = setPaused,
+            .readAudio = readAudio,
+            .eventState = eventState,
+        };
+    };
+
+    var dummy: u8 = 0;
+    const handle: SessionHandle = .{ .ctx = @ptrCast(&dummy), .vtable = &Stub.vtable };
+    var server = try Server.init(gpa, io, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .ui_html = "<html></html>",
+        .read_timeout_ms = 120,
+        .max_concurrent_conns = 2,
+    }, handle);
+    defer server.deinit();
+
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server) void {
+            s.run() catch {};
+        }
+    }.run, .{&server});
+
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(server.port()) };
+    // Stalled client opens TCP socket and never sends HTTP headers.
+    const stalled = try addr.connect(io, .{ .mode = .stream });
+    defer stalled.close(io);
+
+    var rbuf: [512]u8 = undefined;
+    var sr = stalled.reader(io, &rbuf);
+    const resp = sr.interface.peekGreedy(1) catch "";
+    try std.testing.expect(std.mem.indexOf(u8, resp, "408 Request Timeout") != null);
+
+    // Wait briefly for server connection counter to drop back to 0.
+    var polls: usize = 0;
+    while (server.active_conns.load(.acquire) != 0 and polls < 50) : (polls += 1) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 0), server.active_conns.load(.acquire));
+
+    server.stop();
+    srv_thread.join();
+
+    // Also verify stop() unblocks a stalled client promptly even with a long read_timeout_ms.
+    var server2 = try Server.init(gpa, io, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .ui_html = "<html></html>",
+        .read_timeout_ms = 10_000,
+        .max_concurrent_conns = 2,
+    }, handle);
+    defer server2.deinit();
+
+    const srv2_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server) void {
+            s.run() catch {};
+        }
+    }.run, .{&server2});
+
+    const addr2: std.Io.net.IpAddress = .{ .ip4 = .loopback(server2.port()) };
+    const stalled2 = try addr2.connect(io, .{ .mode = .stream });
+    defer stalled2.close(io);
+    io.sleep(.fromMilliseconds(30), .awake) catch {};
+
+    const t0 = std.Io.Clock.awake.now(io);
+    server2.stop();
+    srv2_thread.join();
+    const elapsed_ms = t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(elapsed_ms < 2000);
 }

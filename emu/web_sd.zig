@@ -165,7 +165,7 @@ pub fn upsertFileIntoImage(
     const root = try MemNode.createDir(allocator, "");
     defer root.deinitRecursive(allocator);
 
-    if (Fat32Bpb.parse(img)) |bpb| {
+    if (try Fat32Bpb.parse(img)) |bpb| {
         try walkFat32Dir(allocator, img, bpb, bpb.root_clus, "", 0, null, root);
     }
     try root.upsertFile(allocator, rel_path, bytes);
@@ -177,7 +177,7 @@ pub fn upsertFileIntoImage(
 /// Count regular files and total payload bytes currently stored on `img`.
 pub fn summarizeImage(allocator: std.mem.Allocator, img: *const sd_image.Image) SdSummary {
     var out: SdSummary = .{};
-    const bpb = Fat32Bpb.parse(img) orelse return out;
+    const bpb = (Fat32Bpb.parse(img) catch return out) orelse return out;
     var items: std.ArrayList(SdListItem) = .empty;
     defer {
         for (items.items) |it| allocator.free(it.path);
@@ -208,7 +208,7 @@ pub fn writeFilesJson(
     );
 
     if (present) {
-        if (Fat32Bpb.parse(img)) |bpb| {
+        if (Fat32Bpb.parse(img) catch null) |bpb| {
             var items: std.ArrayList(SdListItem) = .empty;
             defer {
                 for (items.items) |it| allocator.free(it.path);
@@ -233,8 +233,9 @@ const Fat32Bpb = struct {
     fat_sz: u32,
     root_clus: u32,
     data_start_lba: u32,
+    capacity_blocks: u32,
 
-    fn parse(img: *const sd_image.Image) ?Fat32Bpb {
+    fn parse(img: *const sd_image.Image) error{InvalidFat32Image}!?Fat32Bpb {
         var b0: sd_image.Block = undefined;
         if (!img.read(0, &b0)) return null;
         if (b0[510] != 0x55 or b0[511] != 0xAA) return null;
@@ -244,21 +245,31 @@ const Fat32Bpb = struct {
         const num_fats: u32 = b0[16];
         const fat_sz: u32 = std.mem.readInt(u32, b0[36..40], .little);
         const root_clus: u32 = std.mem.readInt(u32, b0[44..48], .little);
-        if (bps != 512 or spc == 0 or num_fats == 0 or fat_sz == 0 or root_clus < 2) return null;
-        const data_start = rsvd + num_fats * fat_sz;
-        if (data_start >= img.capacity_blocks) return null;
-        return .{
+        if (bps != 512 or spc == 0 or rsvd == 0 or num_fats == 0 or fat_sz == 0 or root_clus < 2) {
+            return error.InvalidFat32Image;
+        }
+        const fat_blocks = std.math.mul(u32, num_fats, fat_sz) catch return error.InvalidFat32Image;
+        const data_start = std.math.add(u32, rsvd, fat_blocks) catch return error.InvalidFat32Image;
+        if (data_start >= img.capacity_blocks) return error.InvalidFat32Image;
+        const bpb: Fat32Bpb = .{
             .spc = spc,
             .rsvd = rsvd,
             .num_fats = num_fats,
             .fat_sz = fat_sz,
             .root_clus = root_clus,
             .data_start_lba = data_start,
+            .capacity_blocks = img.capacity_blocks,
         };
+        if (bpb.clusterLba(root_clus) == null) return error.InvalidFat32Image;
+        return bpb;
     }
 
     fn nextCluster(self: Fat32Bpb, img: *const sd_image.Image, clus: u32) ?u32 {
-        const fat_lba = self.rsvd + (clus / 128);
+        if (clus < 2) return null;
+        const fat_sector = clus / 128;
+        if (fat_sector >= self.fat_sz) return null;
+        const fat_lba = std.math.add(u32, self.rsvd, fat_sector) catch return null;
+        if (fat_lba >= self.capacity_blocks) return null;
         const fat_off: usize = @intCast((clus % 128) * 4);
         var blk: sd_image.Block = undefined;
         if (!img.read(fat_lba, &blk)) return null;
@@ -267,8 +278,12 @@ const Fat32Bpb = struct {
         return raw;
     }
 
-    fn clusterLba(self: Fat32Bpb, clus: u32) u32 {
-        return self.data_start_lba + (clus - 2) * self.spc;
+    fn clusterLba(self: Fat32Bpb, clus: u32) ?u32 {
+        if (clus < 2) return null;
+        const clus_blocks = std.math.mul(u32, clus - 2, self.spc) catch return null;
+        const base_lba = std.math.add(u32, self.data_start_lba, clus_blocks) catch return null;
+        if (base_lba >= self.capacity_blocks or self.spc > self.capacity_blocks - base_lba) return null;
+        return base_lba;
     }
 };
 
@@ -310,7 +325,7 @@ fn readClusterFileBytes(
     while (cur_opt) |clus| {
         if (copied >= size or guard >= 65_536) break;
         guard += 1;
-        const base_lba = bpb.clusterLba(clus);
+        const base_lba = bpb.clusterLba(clus) orelse break;
         var s: u32 = 0;
         while (s < bpb.spc and copied < size) : (s += 1) {
             var blk: sd_image.Block = undefined;
@@ -384,10 +399,12 @@ const MemNode = struct {
                         return;
                     }
                 }
+                const fname = try allocator.dupe(u8, seg);
+                errdefer allocator.free(fname);
                 const fnode = try allocator.create(MemNode);
                 errdefer allocator.destroy(fnode);
                 fnode.* = .{
-                    .name = try allocator.dupe(u8, seg),
+                    .name = fname,
                     .is_dir = false,
                     .data = copy,
                 };
@@ -471,7 +488,7 @@ fn walkFat32Dir(
     while (cur_opt) |clus| {
         if (clus_guard >= 4096) break;
         clus_guard += 1;
-        const base_lba = bpb.clusterLba(clus);
+        const base_lba = bpb.clusterLba(clus) orelse return error.InvalidFat32Image;
         var s: u32 = 0;
         while (s < bpb.spc) : (s += 1) {
             var blk: sd_image.Block = undefined;
@@ -549,8 +566,10 @@ fn walkFat32Dir(
 
                 if (list_out) |out_l| {
                     if (out_l.items.len < 2048) {
+                        const dup_path = try allocator.dupe(u8, full_path);
+                        errdefer allocator.free(dup_path);
                         try out_l.append(allocator, .{
-                            .path = try allocator.dupe(u8, full_path),
+                            .path = dup_path,
                             .size = if (is_dir) 0 else file_size,
                             .is_dir = is_dir,
                         });
@@ -596,4 +615,91 @@ test "web_sd upserts, overwrites, and lists FAT32 files cleanly while rejecting 
 
     try std.testing.expect(std.mem.indexOf(u8, json, "BOOKS/alice.epub") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "MUSIC/track01.flac") != null);
+}
+
+test "web_sd rejects crafted u32-overflow FAT32 BPB and out-of-bounds clusters cleanly" {
+    const gpa = std.testing.allocator;
+
+    // 1. num_fats * fat_sz u32 overflow in BPB.
+    {
+        var img = sd_image.Image.init(gpa);
+        defer img.deinit();
+        _ = img.resize(2048);
+        var b0: sd_image.Block = @splat(0);
+        std.mem.writeInt(u16, b0[11..13], 512, .little);
+        b0[13] = 8; // spc
+        std.mem.writeInt(u16, b0[14..16], 32, .little); // rsvd
+        b0[16] = 2; // num_fats
+        std.mem.writeInt(u32, b0[36..40], 0x8000_0001, .little); // fat_sz -> 2 * fat_sz overflows u32
+        std.mem.writeInt(u32, b0[44..48], 2, .little); // root_clus
+        b0[510] = 0x55;
+        b0[511] = 0xAA;
+        try std.testing.expect(img.write(0, &b0));
+
+        try std.testing.expectError(error.InvalidFat32Image, Fat32Bpb.parse(&img));
+        try std.testing.expectError(error.InvalidFat32Image, upsertFileIntoImage(gpa, &img, "BOOKS/test.txt", "abc"));
+        const sum = summarizeImage(gpa, &img);
+        try std.testing.expectEqual(@as(usize, 0), sum.file_count);
+    }
+
+    // 2. rsvd + num_fats * fat_sz u32 overflow in BPB.
+    {
+        var img = sd_image.Image.init(gpa);
+        defer img.deinit();
+        _ = img.resize(2048);
+        var b0: sd_image.Block = @splat(0);
+        std.mem.writeInt(u16, b0[11..13], 512, .little);
+        b0[13] = 8;
+        std.mem.writeInt(u16, b0[14..16], 0xFFFF, .little); // rsvd
+        b0[16] = 1; // num_fats
+        std.mem.writeInt(u32, b0[36..40], 0xFFFF_FFF0, .little); // rsvd + fat_sz overflows u32
+        std.mem.writeInt(u32, b0[44..48], 2, .little);
+        b0[510] = 0x55;
+        b0[511] = 0xAA;
+        try std.testing.expect(img.write(0, &b0));
+
+        try std.testing.expectError(error.InvalidFat32Image, Fat32Bpb.parse(&img));
+    }
+
+    // 3. Valid BPB, but clusterLba overflows u32 and nextCluster exceeds fat_sz.
+    {
+        var img = sd_image.Image.init(gpa);
+        defer img.deinit();
+        _ = img.resize(2048);
+        var b0: sd_image.Block = @splat(0);
+        std.mem.writeInt(u16, b0[11..13], 512, .little);
+        b0[13] = 64; // spc
+        std.mem.writeInt(u16, b0[14..16], 32, .little); // rsvd
+        b0[16] = 2; // num_fats
+        std.mem.writeInt(u32, b0[36..40], 8, .little); // fat_sz
+        std.mem.writeInt(u32, b0[44..48], 2, .little); // root_clus
+        b0[510] = 0x55;
+        b0[511] = 0xAA;
+        try std.testing.expect(img.write(0, &b0));
+
+        const bpb = (try Fat32Bpb.parse(&img)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?u32, null), bpb.clusterLba(0x0FFF_FFF0));
+        try std.testing.expectEqual(@as(?u32, null), bpb.clusterLba(1));
+        try std.testing.expectEqual(@as(?u32, null), bpb.nextCluster(&img, bpb.fat_sz * 128));
+        try std.testing.expectEqual(@as(?u32, null), bpb.nextCluster(&img, 0xFFFF_FFFF));
+    }
+}
+
+test "web_sd MemNode.upsertFile has zero memory leaks on OOM at any allocation point" {
+    const gpa = std.testing.allocator;
+    var fail_index: usize = 0;
+    while (fail_index < 12) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        const root = MemNode.createDir(alloc, "") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer root.deinitRecursive(alloc);
+        root.upsertFile(alloc, "BOOKS/sub/novel.epub", "hello-epub") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        break;
+    }
 }

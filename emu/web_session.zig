@@ -260,27 +260,27 @@ pub const WebSession = struct {
     /// Create and boot a thread-safe live `WebSession` (heap-pinned so internal
     /// `Cpu1` and `SSIE1` audio tap pointers remain stable across threads).
     pub fn init(allocator: std.mem.Allocator, opts: Options) !*WebSession {
-        const reg = try allocator.create(ra8.board.BoardRegistry);
-        errdefer allocator.destroy(reg);
-        reg.* = ra8.board.BoardRegistry.init();
-        try board.register(reg);
+        var reg: ?*ra8.board.BoardRegistry = try allocator.create(ra8.board.BoardRegistry);
+        errdefer if (reg) |r| allocator.destroy(r);
+        reg.?.* = ra8.board.BoardRegistry.init();
+        try board.register(reg.?);
 
-        const cpu1 = try allocator.create(ra8.session.cpu1.bringup.Cpu1);
-        errdefer allocator.destroy(cpu1);
-        cpu1.* = .{};
+        var cpu1: ?*ra8.session.cpu1.bringup.Cpu1 = try allocator.create(ra8.session.cpu1.bringup.Cpu1);
+        errdefer if (cpu1) |c| allocator.destroy(c);
+        cpu1.?.* = .{};
 
-        const tap = try allocator.create(AudioTapRing);
-        errdefer allocator.destroy(tap);
-        tap.* = .{};
+        var tap: ?*AudioTapRing = try allocator.create(AudioTapRing);
+        errdefer if (tap) |t| allocator.destroy(t);
+        tap.?.* = .{};
 
         const self = try allocator.create(WebSession);
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
             .io = opts.io,
-            .registry = reg,
-            .cpu1 = cpu1,
-            .audio_tap = tap,
+            .registry = reg.?,
+            .cpu1 = cpu1.?,
+            .audio_tap = tap.?,
             .paused = opts.paused,
             .cpu0_insns_per_ms = @max(opts.cpu0_insns_per_ms, 1),
             .cpu1_insns_per_ms = opts.cpu1_insns_per_ms,
@@ -288,6 +288,10 @@ pub const WebSession = struct {
             .png_compression = opts.png_compression,
             .sd_writable = opts.sd_writable,
         };
+        // Ownership transferred to `self`; `deinitInner()` is now sole owner.
+        reg = null;
+        cpu1 = null;
+        tap = null;
         errdefer self.deinitInner();
 
         if (opts.sd_image_path) |p| {
@@ -299,10 +303,11 @@ pub const WebSession = struct {
             self.cpu0_elf_bytes = try allocator.dupe(u8, bytes);
             self.setNameBuf(.cpu0, opts.cpu0_name);
         } else if (opts.cpu0_elf_path) |p| {
-            const raw = try readBoundedFileAlloc(allocator, opts.io, p, max_elf_bytes);
-            errdefer allocator.free(raw);
-            try validateElfBytes(raw);
-            self.cpu0_elf_bytes = raw;
+            var raw: ?[]u8 = try readBoundedFileAlloc(allocator, opts.io, p, max_elf_bytes);
+            errdefer if (raw) |r| allocator.free(r);
+            try validateElfBytes(raw.?);
+            self.cpu0_elf_bytes = raw.?;
+            raw = null;
             self.setNameBuf(.cpu0, std.fs.path.basename(p));
         }
 
@@ -311,10 +316,11 @@ pub const WebSession = struct {
             self.cpu1_elf_bytes = try allocator.dupe(u8, bytes);
             self.setNameBuf(.cpu1, opts.cpu1_name);
         } else if (opts.cpu1_elf_path) |p| {
-            const raw = try readBoundedFileAlloc(allocator, opts.io, p, max_elf_bytes);
-            errdefer allocator.free(raw);
-            try validateElfBytes(raw);
-            self.cpu1_elf_bytes = raw;
+            var raw: ?[]u8 = try readBoundedFileAlloc(allocator, opts.io, p, max_elf_bytes);
+            errdefer if (raw) |r| allocator.free(r);
+            try validateElfBytes(raw.?);
+            self.cpu1_elf_bytes = raw.?;
+            raw = null;
             self.setNameBuf(.cpu1, std.fs.path.basename(p));
         }
 
@@ -350,27 +356,41 @@ pub const WebSession = struct {
         reboot_now: bool,
     ) !void {
         try validateElfBytes(bytes);
-        const dup = try self.allocator.dupe(u8, bytes);
-        errdefer self.allocator.free(dup);
+        var dup: ?[]u8 = try self.allocator.dupe(u8, bytes);
+        errdefer if (dup) |b| self.allocator.free(b);
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        switch (slot) {
-            .cpu0 => {
-                if (self.cpu0_elf_bytes) |old| self.allocator.free(old);
-                self.cpu0_elf_bytes = dup;
-                self.setNameBuf(.cpu0, if (name.len > 0) name else "cpu0.elf");
-            },
-            .cpu1 => {
-                if (self.cpu1_elf_bytes) |old| self.allocator.free(old);
-                self.cpu1_elf_bytes = dup;
-                self.setNameBuf(.cpu1, if (name.len > 0) name else "cpu1.elf");
-            },
-        }
+        const elf_slot = switch (slot) {
+            .cpu0 => &self.cpu0_elf_bytes,
+            .cpu1 => &self.cpu1_elf_bytes,
+        };
+        const old_bytes = elf_slot.*;
+        var old_name_buf: [max_elf_name_len]u8 = undefined;
+        const old_name = switch (slot) {
+            .cpu0 => self.cpu0Name(),
+            .cpu1 => self.cpu1Name(),
+        };
+        @memcpy(old_name_buf[0..old_name.len], old_name);
+
+        const default_name = switch (slot) {
+            .cpu0 => "cpu0.elf",
+            .cpu1 => "cpu1.elf",
+        };
+        elf_slot.* = dup.?;
+        self.setNameBuf(slot, if (name.len > 0) name else default_name);
+
         if (reboot_now) {
-            try self.rebootLocked();
+            self.rebootLocked() catch |err| {
+                elf_slot.* = old_bytes;
+                self.setNameBuf(slot, old_name_buf[0..old_name.len]);
+                if (self.opened == null) self.rebootLocked() catch {};
+                return err;
+            };
         }
+        dup = null;
+        if (old_bytes) |old| self.allocator.free(old);
     }
 
     /// Cold-reboot the virtual handheld with the currently stored CPU0/CPU1 ELFs,
@@ -1188,4 +1208,81 @@ test "web_session boots real freestanding cpu0 + cpu1 ELFs and encodes compresse
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, status, .{});
     defer parsed.deinit();
     try std.testing.expect(!parsed.value.object.get("has_critical_fault").?.bool);
+}
+
+test "web_session init failure and loadElf reboot rollback preserve prior ELF with zero double-free" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. WebSession.init error after deinitInner errdefer must not double-free reg/cpu1/tap.
+    try std.testing.expectError(
+        error.InvalidElfMagic,
+        WebSession.init(gpa, .{ .io = io, .cpu0_elf = "not-an-elf" }),
+    );
+
+    const good0 = try e2e_boot.buildThumbCounterElf(gpa, e2e_boot.cpu0_vector_vaddr, e2e_boot.cpu0_initial_sp);
+    defer gpa.free(good0.bytes);
+
+    // Build a syntactically valid ELF32 header with zero PT_LOAD segments so
+    // validateElfBytes passes while rebootLocked fails with error.NoLoadableSegment.
+    var no_seg_elf: [52]u8 = @splat(0);
+    @memcpy(no_seg_elf[0..4], "\x7fELF");
+    no_seg_elf[4] = 1; // ELFCLASS32
+    no_seg_elf[5] = 1; // ELFDATA2LSB
+    no_seg_elf[6] = 1; // EV_CURRENT
+    std.mem.writeInt(u16, no_seg_elf[16..18], 2, .little); // ET_EXEC
+    std.mem.writeInt(u16, no_seg_elf[18..20], 40, .little); // EM_ARM
+    std.mem.writeInt(u32, no_seg_elf[20..24], 1, .little); // EV_CURRENT
+    std.mem.writeInt(u16, no_seg_elf[40..42], 52, .little); // e_ehsize
+    std.mem.writeInt(u16, no_seg_elf[42..44], 32, .little); // e_phentsize
+    try validateElfBytes(&no_seg_elf);
+
+    // 2. WebSession.init failure in cpu1 validation after cpu0 + sd_image_path were allocated.
+    try std.testing.expectError(
+        error.InvalidElfMagic,
+        WebSession.init(gpa, .{
+            .io = io,
+            .sd_image_path = "nonexistent-sd.img",
+            .cpu0_elf = good0.bytes,
+            .cpu1_elf = "bad-cpu1",
+        }),
+    );
+
+    // 3. WebSession.init failure in rebootLocked() with valid-header zero-segment ELF.
+    try std.testing.expectError(
+        error.NoLoadableSegment,
+        WebSession.init(gpa, .{ .io = io, .cpu0_elf = &no_seg_elf }),
+    );
+
+    // 4. loadElf rollback on rebootLocked() failure preserves prior ELF bytes & name cleanly.
+    const ws = try WebSession.init(gpa, .{
+        .io = io,
+        .cpu0_elf = good0.bytes,
+        .cpu0_name = "good_cpu0.elf",
+        .cpu0_insns_per_ms = 500,
+        .tick_ms = 5,
+    });
+    defer ws.deinit();
+
+    try std.testing.expectError(
+        error.NoLoadableSegment,
+        ws.loadElf(.cpu0, "broken_cpu0.elf", &no_seg_elf, true),
+    );
+    try std.testing.expectError(
+        error.NoLoadableSegment,
+        ws.loadElf(.cpu1, "broken_cpu1.elf", &no_seg_elf, true),
+    );
+
+    const status = try ws.statusJsonAlloc(gpa);
+    defer gpa.free(status);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, status, .{});
+    defer parsed.deinit();
+    const elfs_obj = parsed.value.object.get("elfs").?.object;
+    try std.testing.expectEqualStrings("good_cpu0.elf", elfs_obj.get("cpu0").?.object.get("name").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(good0.bytes.len)), elfs_obj.get("cpu0").?.object.get("size").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), elfs_obj.get("cpu1").?.object.get("size").?.integer);
+
+    // Session remains healthy for subsequent reboots and ELF swaps with zero double-free.
+    try ws.reboot();
+    try ws.loadElf(.cpu0, "good_cpu0_v2.elf", good0.bytes, true);
 }

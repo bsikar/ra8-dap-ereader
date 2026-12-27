@@ -91,7 +91,9 @@ pub const ReaderController = struct {
     frontlight_dirty: bool = true,
     cadence_dirty: bool = true,
     settings_dirty: bool = false,
+    reflow_dirty: bool = false,
     theme_toggle_requested: bool = false,
+    settings_tab: layout_mod.SettingsTab = .typography,
     now_ts: u64 = 0,
 
     pub fn init() ReaderController {
@@ -553,6 +555,40 @@ pub const ReaderController = struct {
         return true;
     }
 
+    pub fn handleSettingsSliderDrag(self: *ReaderController, x: u16, y: u16) bool {
+        if (self.screen != .settings or self.settings_tab != .display) return false;
+        const w = @max(self.engine.viewport_w, 1);
+        const h = @max(self.engine.viewport_h, 1);
+        const lo = layout_mod.SettingsLayout.compute(w, h);
+        return self.handleFrontlightSliders(lo, x, y);
+    }
+
+    fn handleFrontlightSliders(self: *ReaderController, lo: layout_mod.SettingsLayout, x: u16, y: u16) bool {
+        if (lo.bright_hit.contains(x, y) and lo.bright_hit.w > 0) {
+            const pct: u8 = @intCast(@min((@as(u32, x - lo.bright_hit.x) * 100) / lo.bright_hit.w, 100));
+            self.settings.frontlight.setCustom(pct, self.settings.frontlight.warmth_pct);
+            self.frontlight_dirty = true;
+            self.settings_dirty = true;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        if (lo.warm_hit.contains(x, y) and lo.warm_hit.w > 0) {
+            const pct: u8 = @intCast(@min((@as(u32, x - lo.warm_hit.x) * 100) / lo.warm_hit.w, 100));
+            self.settings.frontlight.setCustom(self.settings.frontlight.brightness_pct, pct);
+            self.frontlight_dirty = true;
+            self.settings_dirty = true;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        return false;
+    }
+
+    fn markFormattingChanged(self: *ReaderController) void {
+        self.reflow_dirty = true;
+        self.settings_dirty = true;
+        self.markDirty(.gc16_full);
+    }
+
     fn handleSettingsTap(self: *ReaderController, x: u16, y: u16) bool {
         const w = @max(self.engine.viewport_w, 1);
         const h = @max(self.engine.viewport_h, 1);
@@ -566,110 +602,149 @@ pub const ReaderController = struct {
             }
             if (lo.theme_pill.contains(x, y)) {
                 self.theme_toggle_requested = true;
+                self.settings_dirty = true;
                 self.markDirty(.gc16_full);
                 return true;
             }
             return false;
         }
 
-        const fonts = [_]settings_mod.FontFamily{ .serif, .sans_serif, .monospace, .dyslexic, .cjk_mincho };
-        for (lo.font_pills, 0..) |r, idx| {
+        const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display };
+        for (lo.tab_pills, 0..) |r, idx| {
             if (r.contains(x, y)) {
-                self.settings.font_family = fonts[idx];
-                self.settings_dirty = true;
+                self.settings_tab = tabs[idx];
                 self.markDirty(.gc16_full);
                 return true;
             }
         }
 
-        if (lo.font_dec_pill.contains(x, y)) {
-            self.settings.font_size_pt = @max(self.settings.font_size_pt -| 2, settings_mod.MIN_FONT_SIZE_PT);
-            self.settings_dirty = true;
-            self.markDirty(.gc16_full);
-            return true;
-        }
-        if (lo.font_inc_pill.contains(x, y)) {
-            self.settings.font_size_pt = @min(self.settings.font_size_pt +| 2, settings_mod.MAX_FONT_SIZE_PT);
-            self.settings_dirty = true;
-            self.markDirty(.gc16_full);
-            return true;
-        }
-
-        if (lo.bright_hit.contains(x, y) and lo.bright_hit.w > 0) {
-            const pct: u8 = @intCast(@min((@as(u32, x - lo.bright_hit.x) * 100) / lo.bright_hit.w, 100));
-            self.settings.frontlight.brightness_pct = pct;
-            self.frontlight_dirty = true;
-            self.markDirty(.du_fast);
-            return true;
-        }
-        if (lo.warm_hit.contains(x, y) and lo.warm_hit.w > 0) {
-            const pct: u8 = @intCast(@min((@as(u32, x - lo.warm_hit.x) * 100) / lo.warm_hit.w, 100));
-            self.settings.frontlight.warmth_pct = pct;
-            self.frontlight_dirty = true;
-            self.markDirty(.du_fast);
-            return true;
-        }
-
-        if (lo.dir_rtl_hit.contains(x, y)) {
-            self.settings.rtl_default = !self.settings.rtl_default;
-            self.settings_dirty = true;
-            self.markDirty(.gc16_full);
-            return true;
-        }
-        if (lo.dir_cadence_hit.contains(x, y)) {
-            const next_cad: u8 = if (self.settings.gc16_cadence <= 1)
-                6
-            else if (self.settings.gc16_cadence <= 6)
-                12
-            else
-                1;
-            self.updateGc16Cadence(next_cad);
-            self.markDirty(.gc16_full);
-            return true;
-        }
-
-        const margin_presets = [_]u16{ 24, 48, 80 };
-        for (lo.margin_pills, 0..) |r, slot| {
-            if (r.contains(x, y)) {
-                self.settings.setUniformMargins(margin_presets[slot]);
-                self.settings_dirty = true;
-                self.markDirty(.gc16_full);
-                return true;
-            }
-        }
-        const spacing_presets = [_]u16{ 115, 135, 165 };
-        for (lo.spacing_pills, 0..) |r, slot| {
-            if (r.contains(x, y)) {
-                self.settings.line_spacing_pct = spacing_presets[slot];
-                self.settings_dirty = true;
-                self.markDirty(.gc16_full);
-                return true;
-            }
-        }
-
-        for (lo.refresh_cards, 0..) |r, slot| {
-            if (!r.contains(x, y)) continue;
-            switch (slot) {
-                0 => {
-                    self.settings.setGc16Cadence(1);
-                    self.settings.fast_du_turns = false;
-                    self.settings.a2_for_scroll = false;
-                },
-                1 => {
-                    self.settings.setGc16Cadence(6);
-                    self.settings.fast_du_turns = true;
-                    self.settings.a2_for_scroll = true;
-                },
-                else => {
-                    self.settings.setGc16Cadence(15);
-                    self.settings.fast_du_turns = true;
-                    self.settings.a2_for_scroll = true;
-                },
-            }
-            self.cadence_dirty = true;
-            self.settings_dirty = true;
-            self.markDirty(.gc16_full);
-            return true;
+        switch (self.settings_tab) {
+            .typography => {
+                const fonts = [_]settings_mod.FontFamily{ .serif, .sans_serif, .monospace, .dyslexic, .cjk_mincho };
+                for (lo.font_pills, 0..) |r, idx| {
+                    if (r.contains(x, y)) {
+                        self.settings.font_family = fonts[idx];
+                        self.markFormattingChanged();
+                        return true;
+                    }
+                }
+                if (lo.font_size_row.dec_pill.contains(x, y)) {
+                    self.settings.stepFontSizePreset(-1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.font_size_row.inc_pill.contains(x, y)) {
+                    self.settings.stepFontSizePreset(1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.bold_row.contains(x, y)) {
+                    self.settings.font_bold = !self.settings.font_bold;
+                    self.markFormattingChanged();
+                    return true;
+                }
+            },
+            .layout => {
+                if (lo.margin_h_row.dec_pill.contains(x, y)) {
+                    self.settings.stepMarginH(-1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.margin_h_row.inc_pill.contains(x, y)) {
+                    self.settings.stepMarginH(1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.margin_v_row.dec_pill.contains(x, y)) {
+                    self.settings.stepMarginV(-1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.margin_v_row.inc_pill.contains(x, y)) {
+                    self.settings.stepMarginV(1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.line_space_row.dec_pill.contains(x, y)) {
+                    self.settings.stepLineSpacingPreset(-1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.line_space_row.inc_pill.contains(x, y)) {
+                    self.settings.stepLineSpacingPreset(1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.para_gap_row.dec_pill.contains(x, y)) {
+                    self.settings.stepParaSpacing(-1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                if (lo.para_gap_row.inc_pill.contains(x, y)) {
+                    self.settings.stepParaSpacing(1);
+                    self.markFormattingChanged();
+                    return true;
+                }
+                const aligns = [_]settings_mod.TextAlignment{ .justified, .left };
+                for (lo.align_pills, 0..) |r, idx| {
+                    if (r.contains(x, y)) {
+                        self.settings.setTextAlign(aligns[idx]);
+                        self.markFormattingChanged();
+                        return true;
+                    }
+                }
+            },
+            .display => {
+                for (lo.gc16_pills, 0..) |r, idx| {
+                    if (r.contains(x, y)) {
+                        self.settings.setGc16CadencePreset(idx);
+                        self.cadence_dirty = true;
+                        self.settings_dirty = true;
+                        self.markDirty(.gc16_full);
+                        return true;
+                    }
+                }
+                const fstyles = [_]settings_mod.FooterStyle{ .full, .compact, .hidden };
+                for (lo.footer_pills, 0..) |r, idx| {
+                    if (r.contains(x, y)) {
+                        self.settings.setFooterStyle(fstyles[idx]);
+                        self.markFormattingChanged();
+                        return true;
+                    }
+                }
+                for (lo.status_bar_pills, 0..) |r, idx| {
+                    if (r.contains(x, y)) {
+                        self.settings.show_status_bar = (idx == 0);
+                        self.markFormattingChanged();
+                        return true;
+                    }
+                }
+                const zones = [_]settings_mod.TapZoneLayout{ .standard, .left_handed, .one_hand_right };
+                for (lo.tap_zone_pills, 0..) |r, idx| {
+                    if (r.contains(x, y)) {
+                        self.settings.tap_zone_layout = zones[idx];
+                        self.settings_dirty = true;
+                        self.markDirty(.gc16_full);
+                        return true;
+                    }
+                }
+                if (lo.dark_mode_row.contains(x, y)) {
+                    self.theme_toggle_requested = true;
+                    self.settings_dirty = true;
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+                if (lo.rtl_row.contains(x, y)) {
+                    self.settings.rtl_default = !self.settings.rtl_default;
+                    if (self.engine.book_open and self.engine.mode != .longstrip) {
+                        self.engine.setRtl(self.settings.rtl_default);
+                    }
+                    self.settings_dirty = true;
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+                if (self.handleFrontlightSliders(lo, x, y)) return true;
+            },
         }
         return false;
     }
@@ -1000,46 +1075,69 @@ test "controller persistPosition sends real KOSync doc hash and skips unset book
     try std.testing.expectEqual(@as(usize, 79), ctrl.chapterHeading().len);
 }
 
-test "controller Stage 4B settings hitboxes: margins, line spacing, refresh mode, and theme toggle" {
+test "controller 3-tab KOReader settings hitboxes: Typography, Layout, Display, and Tap Zones" {
     var ctrl = ReaderController.init();
     ctrl.setViewport(1072, 1448);
     ctrl.navigate(.settings);
+    const lo = layout_mod.SettingsLayout.compute(1072, 1448);
 
-    // Margins presets (y = 554..596, x = 240..1032): Compact (24), Wide (80), Medium (48).
-    try std.testing.expect(ctrl.handleTap(300, 575));
-    try std.testing.expectEqual(@as(u16, 24), ctrl.settings.margins.left);
-    try std.testing.expect(ctrl.handleTap(920, 575));
-    try std.testing.expectEqual(@as(u16, 80), ctrl.settings.margins.left);
-    try std.testing.expect(ctrl.handleTap(620, 575));
-    try std.testing.expectEqual(@as(u16, 48), ctrl.settings.margins.left);
+    // Tab 0: Typography (Font Family, Font Size [- +], Bold Contrast).
+    try std.testing.expectEqual(layout_mod.SettingsTab.typography, ctrl.settings_tab);
+    try std.testing.expect(ctrl.handleTap(lo.font_pills[2].x + 10, lo.font_pills[2].y + 10));
+    try std.testing.expectEqual(settings_mod.FontFamily.monospace, ctrl.settings.font_family);
+    try std.testing.expect(ctrl.reflow_dirty and ctrl.settings_dirty);
 
-    // Line spacing presets (y = 612..654): 115%, 165%, 135%.
-    try std.testing.expect(ctrl.handleTap(300, 632));
-    try std.testing.expectEqual(@as(u16, 115), ctrl.settings.line_spacing_pct);
-    try std.testing.expect(ctrl.handleTap(920, 632));
-    try std.testing.expectEqual(@as(u16, 165), ctrl.settings.line_spacing_pct);
-    try std.testing.expect(ctrl.handleTap(620, 632));
-    try std.testing.expectEqual(@as(u16, 135), ctrl.settings.line_spacing_pct);
-
-    // Refresh mode cards (y = 740..822, x = 40..1032): GC16 Crisp, A2 Turbo, DU Balanced.
-    try std.testing.expect(ctrl.handleTap(180, 780));
-    try std.testing.expectEqual(@as(u8, 1), ctrl.settings.gc16_cadence);
-    try std.testing.expect(!ctrl.settings.fast_du_turns);
-
-    try std.testing.expect(ctrl.handleTap(880, 780));
-    try std.testing.expectEqual(@as(u8, 15), ctrl.settings.gc16_cadence);
-    try std.testing.expect(ctrl.settings.fast_du_turns);
-    try std.testing.expect(ctrl.settings.a2_for_scroll);
-
-    try std.testing.expect(ctrl.handleTap(520, 780));
-    try std.testing.expectEqual(@as(u8, 6), ctrl.settings.gc16_cadence);
-    try std.testing.expect(ctrl.settings.fast_du_turns);
-
-    // Light/Dark toggle pill in header (y < 64, x = w-152..w-16) and A-/A+ preserved.
-    try std.testing.expect(ctrl.handleTap(1000, 32));
-    try std.testing.expect(ctrl.theme_toggle_requested);
-    try std.testing.expect(ctrl.handleTap(1072 - 60, 195));
+    try std.testing.expect(ctrl.handleTap(lo.font_size_row.inc_pill.x + 10, lo.font_size_row.inc_pill.y + 10));
     try std.testing.expectEqual(@as(u8, 18), ctrl.settings.font_size_pt);
-    try std.testing.expect(ctrl.handleTap(1072 - 150, 195));
+    try std.testing.expect(ctrl.handleTap(lo.font_size_row.dec_pill.x + 10, lo.font_size_row.dec_pill.y + 10));
     try std.testing.expectEqual(@as(u8, 16), ctrl.settings.font_size_pt);
+
+    try std.testing.expect(ctrl.handleTap(lo.bold_row.x + 20, lo.bold_row.y + 20));
+    try std.testing.expect(ctrl.settings.font_bold);
+
+    // Tab 1: Layout (H-Margin, V-Margin, Line Spacing, Paragraph Gap, Alignment).
+    try std.testing.expect(ctrl.handleTap(lo.tab_pills[1].x + 10, lo.tab_pills[1].y + 10));
+    try std.testing.expectEqual(layout_mod.SettingsTab.layout, ctrl.settings_tab);
+
+    try std.testing.expect(ctrl.handleTap(lo.margin_h_row.inc_pill.x + 10, lo.margin_h_row.inc_pill.y + 10));
+    try std.testing.expectEqual(@as(u16, 56), ctrl.settings.margins.left);
+    try std.testing.expect(ctrl.handleTap(lo.margin_v_row.dec_pill.x + 10, lo.margin_v_row.dec_pill.y + 10));
+    try std.testing.expectEqual(@as(u16, 48), ctrl.settings.margins.top);
+    try std.testing.expect(ctrl.handleTap(lo.line_space_row.inc_pill.x + 10, lo.line_space_row.inc_pill.y + 10));
+    try std.testing.expectEqual(@as(u16, 145), ctrl.settings.line_spacing_pct);
+    try std.testing.expect(ctrl.handleTap(lo.para_gap_row.inc_pill.x + 10, lo.para_gap_row.inc_pill.y + 10));
+    try std.testing.expectEqual(@as(u8, 16), ctrl.settings.para_spacing_px);
+    try std.testing.expect(ctrl.handleTap(lo.align_pills[1].x + 10, lo.align_pills[1].y + 10));
+    try std.testing.expectEqual(settings_mod.TextAlignment.left, ctrl.settings.text_align);
+    try std.testing.expect(!ctrl.settings.isJustified());
+
+    // Tab 2: Display (GC16, Footer, Status Bar, Tap Zones, Dark Mode).
+    try std.testing.expect(ctrl.handleTap(lo.tab_pills[2].x + 10, lo.tab_pills[2].y + 10));
+    try std.testing.expectEqual(layout_mod.SettingsTab.display, ctrl.settings_tab);
+
+    try std.testing.expect(ctrl.handleTap(lo.gc16_pills[3].x + 10, lo.gc16_pills[3].y + 10));
+    try std.testing.expectEqual(@as(u8, 12), ctrl.settings.gc16_cadence);
+    try std.testing.expect(ctrl.handleTap(lo.footer_pills[2].x + 10, lo.footer_pills[2].y + 10));
+    try std.testing.expectEqual(settings_mod.FooterStyle.hidden, ctrl.settings.effectiveFooterStyle());
+    try std.testing.expect(ctrl.handleTap(lo.status_bar_pills[1].x + 10, lo.status_bar_pills[1].y + 10));
+    try std.testing.expect(!ctrl.settings.show_status_bar);
+    try std.testing.expect(ctrl.handleTap(lo.tap_zone_pills[1].x + 10, lo.tap_zone_pills[1].y + 10));
+    try std.testing.expectEqual(settings_mod.TapZoneLayout.left_handed, ctrl.settings.tap_zone_layout);
+    try std.testing.expect(ctrl.handleTap(lo.dark_mode_row.x + 20, lo.dark_mode_row.y + 20));
+    try std.testing.expect(ctrl.theme_toggle_requested);
+
+    // Active tap-zone routing: Left-Handed advances forward on LEFT tap in LTR!
+    _ = try ctrl.shelf.addBook(.{ .id = 301, .title = "TapZone Book", .format = .epub, .total_pages = 20 });
+    try ctrl.openBookById(301);
+    try std.testing.expect(ctrl.handleTap(120, 700));
+    try std.testing.expectEqual(@as(u32, 1), ctrl.engine.current_page);
+
+    // One-Hand Right: left 0..25% toggles HUD, 25..55% goes prev, 55..100% goes next.
+    ctrl.settings.tap_zone_layout = .one_hand_right;
+    try std.testing.expect(ctrl.handleTap(120, 700));
+    try std.testing.expect(ctrl.engine.hud_visible);
+    try std.testing.expect(ctrl.handleTap(430, 700));
+    try std.testing.expectEqual(@as(u32, 0), ctrl.engine.current_page);
+    try std.testing.expect(ctrl.handleTap(750, 700));
+    try std.testing.expectEqual(@as(u32, 1), ctrl.engine.current_page);
 }

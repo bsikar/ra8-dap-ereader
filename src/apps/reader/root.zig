@@ -26,9 +26,14 @@ pub const app = @import("app.zig");
 pub const epub_fuzz = @import("epub_fuzz.zig");
 
 pub const ReaderSettings = settings.ReaderSettings;
+pub const ReadingSettings = settings.ReadingSettings;
 pub const FontFamily = settings.FontFamily;
+pub const TextAlignment = settings.TextAlignment;
+pub const FooterStyle = settings.FooterStyle;
+pub const TapZoneLayout = settings.TapZoneLayout;
 pub const FrontlightPreset = settings.FrontlightPreset;
 pub const FrontlightState = settings.FrontlightState;
+pub const SettingsTab = layout.SettingsTab;
 pub const LibraryShelf = library.LibraryShelf;
 pub const BookEntry = library.BookEntry;
 pub const BookFormat = library.BookFormat;

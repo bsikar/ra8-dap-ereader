@@ -22,12 +22,35 @@ pub const MIN_LINE_SPACING_PCT: u16 = 100;
 pub const MAX_LINE_SPACING_PCT: u16 = 220;
 pub const DEFAULT_LINE_SPACING_PCT: u16 = 135;
 
+pub const MIN_PARA_SPACING_PX: u8 = 0;
+pub const MAX_PARA_SPACING_PX: u8 = 24;
+pub const DEFAULT_PARA_SPACING_PX: u8 = 12;
+pub const STEP_PARA_SPACING_PX: u8 = 4;
+
+pub const STEP_MARGIN_H_MIN_PX: u16 = 16;
+pub const STEP_MARGIN_H_MAX_PX: u16 = 120;
+pub const STEP_MARGIN_H_PX: u16 = 8;
+pub const STEP_MARGIN_V_MIN_PX: u16 = 24;
+pub const STEP_MARGIN_V_MAX_PX: u16 = 112;
+pub const STEP_MARGIN_V_PX: u16 = 8;
+
+pub const STEP_LINE_SPACING_MIN_PCT: u16 = 110;
+pub const STEP_LINE_SPACING_MAX_PCT: u16 = 210;
+pub const STEP_LINE_SPACING_PCT: u16 = 10;
+
+pub const STEP_FONT_SIZE_MIN_PT: u8 = 12;
+pub const STEP_FONT_SIZE_MAX_PT: u8 = 36;
+pub const STEP_FONT_SIZE_PT: u8 = 2;
+
 pub const MAX_GC16_CADENCE: u8 = 30;
 pub const DEFAULT_GC16_CADENCE: u8 = 6;
+pub const GC16_CADENCE_PRESETS = [_]u8{ 0, 3, 6, 12, 20 };
 
 pub const SETTINGS_MAGIC = [4]u8{ 'E', 'R', 'S', 'T' };
-pub const SETTINGS_VERSION: u16 = 1;
-pub const ENCODED_LEN: usize = 32;
+pub const SETTINGS_VERSION_V1: u16 = 1;
+pub const SETTINGS_VERSION: u16 = 2;
+pub const ENCODED_LEN_V1: usize = 32;
+pub const ENCODED_LEN: usize = 40;
 
 pub const SettingsError = error{
     BufferTooSmall,
@@ -104,12 +127,64 @@ pub const TapZoneLayout = enum(u8) {
     one_hand_right = 2,
     edges_only = 3,
 
+    pub fn label(self: TapZoneLayout) []const u8 {
+        return switch (self) {
+            .standard => "Standard",
+            .left_handed => "Left-Handed",
+            .one_hand_right => "One-Hand R",
+            .edges_only => "Edges Only",
+        };
+    }
+
     pub fn fromByte(b: u8) SettingsError!TapZoneLayout {
         return switch (b) {
             0 => .standard,
             1 => .left_handed,
             2 => .one_hand_right,
             3 => .edges_only,
+            else => error.InvalidEnumValue,
+        };
+    }
+};
+
+pub const TextAlignment = enum(u8) {
+    justified = 0,
+    left = 1,
+
+    pub fn label(self: TextAlignment) []const u8 {
+        return switch (self) {
+            .justified => "Justified",
+            .left => "Left",
+        };
+    }
+
+    pub fn fromByte(b: u8) SettingsError!TextAlignment {
+        return switch (b) {
+            0 => .justified,
+            1 => .left,
+            else => error.InvalidEnumValue,
+        };
+    }
+};
+
+pub const FooterStyle = enum(u8) {
+    full = 0,
+    compact = 1,
+    hidden = 2,
+
+    pub fn label(self: FooterStyle) []const u8 {
+        return switch (self) {
+            .full => "Full",
+            .compact => "Compact",
+            .hidden => "Hidden",
+        };
+    }
+
+    pub fn fromByte(b: u8) SettingsError!FooterStyle {
+        return switch (b) {
+            0 => .full,
+            1 => .compact,
+            2 => .hidden,
             else => error.InvalidEnumValue,
         };
     }
@@ -217,6 +292,11 @@ pub const ReaderSettings = struct {
     font_size_pt: u8 = DEFAULT_FONT_SIZE_PT,
     margins: Margins = .{},
     line_spacing_pct: u16 = DEFAULT_LINE_SPACING_PCT,
+    para_spacing_px: u8 = DEFAULT_PARA_SPACING_PX,
+    text_align: TextAlignment = .justified,
+    footer_style: FooterStyle = .full,
+    show_status_bar: bool = true,
+    font_bold: bool = false,
     frontlight: FrontlightState = .{},
     gc16_cadence: u8 = DEFAULT_GC16_CADENCE,
     rtl_default: bool = false,
@@ -236,9 +316,28 @@ pub const ReaderSettings = struct {
         self.font_size_pt = std.math.clamp(self.font_size_pt, MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT);
         self.margins = self.margins.clamped();
         self.line_spacing_pct = std.math.clamp(self.line_spacing_pct, MIN_LINE_SPACING_PCT, MAX_LINE_SPACING_PCT);
+        self.para_spacing_px = std.math.clamp(self.para_spacing_px, MIN_PARA_SPACING_PX, MAX_PARA_SPACING_PX);
         self.frontlight.brightness_pct = @min(self.frontlight.brightness_pct, 100);
         self.frontlight.warmth_pct = @min(self.frontlight.warmth_pct, 100);
         self.gc16_cadence = @min(self.gc16_cadence, MAX_GC16_CADENCE);
+    }
+
+    pub fn isJustified(self: ReaderSettings) bool {
+        return self.text_align == .justified and self.justify_text;
+    }
+
+    pub fn setTextAlign(self: *ReaderSettings, align_mode: TextAlignment) void {
+        self.text_align = align_mode;
+        self.justify_text = (align_mode == .justified);
+    }
+
+    pub fn effectiveFooterStyle(self: ReaderSettings) FooterStyle {
+        return if (!self.show_progress_bar) .hidden else self.footer_style;
+    }
+
+    pub fn setFooterStyle(self: *ReaderSettings, style: FooterStyle) void {
+        self.footer_style = style;
+        self.show_progress_bar = (style != .hidden);
     }
 
     pub fn stepFontSize(self: *ReaderSettings, delta_pt: i8) void {
@@ -246,9 +345,46 @@ pub const ReaderSettings = struct {
         self.font_size_pt = @intCast(std.math.clamp(next, MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT));
     }
 
+    pub fn stepFontSizePreset(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const delta: i16 = if (dir > 0) STEP_FONT_SIZE_PT else -@as(i16, STEP_FONT_SIZE_PT);
+        const next: i16 = @as(i16, self.font_size_pt) + delta;
+        self.font_size_pt = @intCast(std.math.clamp(next, STEP_FONT_SIZE_MIN_PT, STEP_FONT_SIZE_MAX_PT));
+    }
+
+    pub fn stepMarginH(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const delta: i32 = if (dir > 0) STEP_MARGIN_H_PX else -@as(i32, STEP_MARGIN_H_PX);
+        const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.left) + delta, STEP_MARGIN_H_MIN_PX, STEP_MARGIN_H_MAX_PX));
+        self.margins.left = next;
+        self.margins.right = next;
+    }
+
+    pub fn stepMarginV(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const delta: i32 = if (dir > 0) STEP_MARGIN_V_PX else -@as(i32, STEP_MARGIN_V_PX);
+        const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.top) + delta, STEP_MARGIN_V_MIN_PX, STEP_MARGIN_V_MAX_PX));
+        self.margins.top = next;
+        self.margins.bottom = next;
+    }
+
     pub fn stepLineSpacing(self: *ReaderSettings, delta_pct: i16) void {
         const next: i32 = @as(i32, self.line_spacing_pct) + @as(i32, delta_pct);
         self.line_spacing_pct = @intCast(std.math.clamp(next, MIN_LINE_SPACING_PCT, MAX_LINE_SPACING_PCT));
+    }
+
+    pub fn stepLineSpacingPreset(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const delta: i32 = if (dir > 0) STEP_LINE_SPACING_PCT else -@as(i32, STEP_LINE_SPACING_PCT);
+        const next: i32 = @as(i32, self.line_spacing_pct) + delta;
+        self.line_spacing_pct = @intCast(std.math.clamp(next, STEP_LINE_SPACING_MIN_PCT, STEP_LINE_SPACING_MAX_PCT));
+    }
+
+    pub fn stepParaSpacing(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const delta: i16 = if (dir > 0) STEP_PARA_SPACING_PX else -@as(i16, STEP_PARA_SPACING_PX);
+        const next: i16 = @as(i16, self.para_spacing_px) + delta;
+        self.para_spacing_px = @intCast(std.math.clamp(next, MIN_PARA_SPACING_PX, MAX_PARA_SPACING_PX));
     }
 
     pub fn setUniformMargins(self: *ReaderSettings, px: u16) void {
@@ -258,6 +394,32 @@ pub const ReaderSettings = struct {
 
     pub fn setGc16Cadence(self: *ReaderSettings, cadence: u8) void {
         self.gc16_cadence = @min(cadence, MAX_GC16_CADENCE);
+    }
+
+    pub fn setGc16CadencePreset(self: *ReaderSettings, idx: usize) void {
+        const cad = GC16_CADENCE_PRESETS[@min(idx, GC16_CADENCE_PRESETS.len - 1)];
+        self.gc16_cadence = cad;
+        self.fast_du_turns = (cad != 0);
+    }
+
+    pub fn gc16PresetIndex(self: ReaderSettings) usize {
+        var best_idx: usize = 0;
+        var best_dist: u16 = std.math.maxInt(u16);
+        for (GC16_CADENCE_PRESETS, 0..) |preset, idx| {
+            const dist: u16 = if (self.gc16_cadence >= preset) self.gc16_cadence - preset else preset - self.gc16_cadence;
+            if (dist < best_dist) {
+                best_dist = dist;
+                best_idx = idx;
+            }
+        }
+        return best_idx;
+    }
+
+    pub fn stepGc16Cadence(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const cur: i32 = @intCast(self.gc16PresetIndex());
+        const next: usize = @intCast(std.math.clamp(cur + (if (dir > 0) @as(i32, 1) else -1), 0, @as(i32, GC16_CADENCE_PRESETS.len - 1)));
+        self.setGc16CadencePreset(next);
     }
 
     /// Returns true if a GC16 full refresh should fire after `pages_since_gc16` fast turns.
@@ -295,21 +457,37 @@ pub const ReaderSettings = struct {
         if (norm.fast_du_turns) flags |= 1 << 5;
         if (norm.a2_for_scroll) flags |= 1 << 6;
         out[23] = flags;
+        out[24] = norm.para_spacing_px;
+        out[25] = @backingInt(norm.text_align);
+        out[26] = @backingInt(norm.footer_style);
+        var flags2: u8 = 0;
+        if (norm.show_status_bar) flags2 |= 1 << 0;
+        if (norm.font_bold) flags2 |= 1 << 1;
+        out[27] = flags2;
 
-        const crc = std.hash.Crc32.hash(out[0..28]);
-        std.mem.writeInt(u32, out[28..32], crc, .little);
+        const crc = std.hash.Crc32.hash(out[0..36]);
+        std.mem.writeInt(u32, out[36..40], crc, .little);
         return ENCODED_LEN;
     }
 
     pub fn decode(data: []const u8) SettingsError!ReaderSettings {
-        if (data.len < ENCODED_LEN) return error.BufferTooSmall;
+        if (data.len < ENCODED_LEN_V1) return error.BufferTooSmall;
         if (!std.mem.eql(u8, data[0..4], &SETTINGS_MAGIC)) return error.InvalidMagic;
         const ver = std.mem.readInt(u16, data[4..6], .little);
-        if (ver != SETTINGS_VERSION) return error.UnsupportedVersion;
-        const expected_crc = std.mem.readInt(u32, data[28..32], .little);
-        if (std.hash.Crc32.hash(data[0..28]) != expected_crc) return error.ChecksumMismatch;
+        if (ver != SETTINGS_VERSION_V1 and ver != SETTINGS_VERSION) return error.UnsupportedVersion;
+
+        if (ver == SETTINGS_VERSION) {
+            if (data.len < ENCODED_LEN) return error.BufferTooSmall;
+            const expected_crc = std.mem.readInt(u32, data[36..40], .little);
+            if (std.hash.Crc32.hash(data[0..36]) != expected_crc) return error.ChecksumMismatch;
+        } else {
+            const expected_crc = std.mem.readInt(u32, data[28..32], .little);
+            if (std.hash.Crc32.hash(data[0..28]) != expected_crc) return error.ChecksumMismatch;
+        }
 
         const flags = data[23];
+        const justify_flag = (flags & (1 << 1)) != 0;
+        const prog_flag = (flags & (1 << 2)) != 0;
         var s = ReaderSettings{
             .font_family = try FontFamily.fromByte(data[6]),
             .font_size_pt = data[7],
@@ -320,6 +498,17 @@ pub const ReaderSettings = struct {
                 .right = std.mem.readInt(u16, data[14..16], .little),
             },
             .line_spacing_pct = std.mem.readInt(u16, data[16..18], .little),
+            .para_spacing_px = if (ver == SETTINGS_VERSION) data[24] else DEFAULT_PARA_SPACING_PX,
+            .text_align = if (ver == SETTINGS_VERSION)
+                try TextAlignment.fromByte(data[25])
+            else
+                (if (justify_flag) .justified else .left),
+            .footer_style = if (ver == SETTINGS_VERSION)
+                try FooterStyle.fromByte(data[26])
+            else
+                (if (prog_flag) .full else .hidden),
+            .show_status_bar = if (ver == SETTINGS_VERSION) (data[27] & (1 << 0)) != 0 else true,
+            .font_bold = if (ver == SETTINGS_VERSION) (data[27] & (1 << 1)) != 0 else false,
             .frontlight = .{
                 .preset = try FrontlightPreset.fromByte(data[18]),
                 .brightness_pct = data[19],
@@ -328,8 +517,8 @@ pub const ReaderSettings = struct {
             .gc16_cadence = data[21],
             .tap_zone_layout = try TapZoneLayout.fromByte(data[22]),
             .rtl_default = (flags & (1 << 0)) != 0,
-            .justify_text = (flags & (1 << 1)) != 0,
-            .show_progress_bar = (flags & (1 << 2)) != 0,
+            .justify_text = justify_flag,
+            .show_progress_bar = prog_flag,
             .show_clock_in_footer = (flags & (1 << 3)) != 0,
             .auto_crop_margins = (flags & (1 << 4)) != 0,
             .fast_du_turns = (flags & (1 << 5)) != 0,
@@ -339,6 +528,8 @@ pub const ReaderSettings = struct {
         return s;
     }
 };
+
+pub const ReadingSettings = ReaderSettings;
 
 test "settings defaults and clamping bounds" {
     var s = ReaderSettings.defaults();
@@ -452,6 +643,91 @@ test "settings version, enum errors, and frontlight delta clamping" {
     // Invalid enum with recomputed CRC
     _ = try ReaderSettings.defaults().encode(&buf);
     buf[6] = 250;
-    std.mem.writeInt(u32, buf[28..32], std.hash.Crc32.hash(buf[0..28]), .little);
+    std.mem.writeInt(u32, buf[36..40], std.hash.Crc32.hash(buf[0..36]), .little);
     try std.testing.expectError(error.InvalidEnumValue, ReaderSettings.decode(&buf));
+}
+
+test "settings v1 backward-compatible decode, v2 fields roundtrip, and KOReader step helpers" {
+    // 1. Construct a genuine v1 32-byte payload and decode it cleanly into v2 struct.
+    var v1: [ENCODED_LEN_V1]u8 = @splat(0);
+    @memcpy(v1[0..4], &SETTINGS_MAGIC);
+    std.mem.writeInt(u16, v1[4..6], SETTINGS_VERSION_V1, .little);
+    v1[6] = @backingInt(FontFamily.sans_serif);
+    v1[7] = 20;
+    std.mem.writeInt(u16, v1[8..10], 40, .little);
+    std.mem.writeInt(u16, v1[10..12], 40, .little);
+    std.mem.writeInt(u16, v1[12..14], 32, .little);
+    std.mem.writeInt(u16, v1[14..16], 32, .little);
+    std.mem.writeInt(u16, v1[16..18], 150, .little);
+    v1[18] = @backingInt(FrontlightPreset.daylight);
+    v1[19] = 65;
+    v1[20] = 25;
+    v1[21] = 12;
+    v1[22] = @backingInt(TapZoneLayout.left_handed);
+    v1[23] = (1 << 0) | (1 << 5); // rtl_default=true, justify_text=false, show_progress_bar=false, fast_du_turns=true
+    std.mem.writeInt(u32, v1[28..32], std.hash.Crc32.hash(v1[0..28]), .little);
+
+    const dec_v1 = try ReaderSettings.decode(&v1);
+    try std.testing.expectEqual(FontFamily.sans_serif, dec_v1.font_family);
+    try std.testing.expectEqual(@as(u8, 20), dec_v1.font_size_pt);
+    try std.testing.expectEqual(@as(u8, DEFAULT_PARA_SPACING_PX), dec_v1.para_spacing_px);
+    try std.testing.expectEqual(TextAlignment.left, dec_v1.text_align);
+    try std.testing.expectEqual(FooterStyle.hidden, dec_v1.footer_style);
+    try std.testing.expect(dec_v1.show_status_bar);
+    try std.testing.expect(!dec_v1.font_bold);
+    try std.testing.expect(!dec_v1.isJustified());
+
+    // 2. v2 full roundtrip including all new fields.
+    var v2 = ReaderSettings.defaults();
+    v2.para_spacing_px = 20;
+    v2.setTextAlign(.left);
+    v2.setFooterStyle(.compact);
+    v2.show_status_bar = false;
+    v2.font_bold = true;
+    v2.setGc16CadencePreset(4);
+    var v2_buf: [ENCODED_LEN]u8 = undefined;
+    try std.testing.expectEqual(ENCODED_LEN, try v2.encode(&v2_buf));
+    const dec_v2 = try ReaderSettings.decode(&v2_buf);
+    try std.testing.expectEqual(v2, dec_v2);
+    try std.testing.expectEqual(FooterStyle.compact, dec_v2.effectiveFooterStyle());
+
+    // 3. Step helpers clamp cleanly to KOReader bounds.
+    var st = ReaderSettings.defaults();
+    for (0..30) |_| st.stepMarginH(1);
+    try std.testing.expectEqual(STEP_MARGIN_H_MAX_PX, st.margins.left);
+    try std.testing.expectEqual(STEP_MARGIN_H_MAX_PX, st.margins.right);
+    for (0..30) |_| st.stepMarginH(-1);
+    try std.testing.expectEqual(STEP_MARGIN_H_MIN_PX, st.margins.left);
+
+    for (0..30) |_| st.stepMarginV(1);
+    try std.testing.expectEqual(STEP_MARGIN_V_MAX_PX, st.margins.top);
+    try std.testing.expectEqual(STEP_MARGIN_V_MAX_PX, st.margins.bottom);
+    for (0..30) |_| st.stepMarginV(-1);
+    try std.testing.expectEqual(STEP_MARGIN_V_MIN_PX, st.margins.top);
+
+    for (0..30) |_| st.stepLineSpacingPreset(1);
+    try std.testing.expectEqual(STEP_LINE_SPACING_MAX_PCT, st.line_spacing_pct);
+    for (0..30) |_| st.stepLineSpacingPreset(-1);
+    try std.testing.expectEqual(STEP_LINE_SPACING_MIN_PCT, st.line_spacing_pct);
+
+    for (0..15) |_| st.stepParaSpacing(1);
+    try std.testing.expectEqual(MAX_PARA_SPACING_PX, st.para_spacing_px);
+    for (0..15) |_| st.stepParaSpacing(-1);
+    try std.testing.expectEqual(MIN_PARA_SPACING_PX, st.para_spacing_px);
+
+    for (0..30) |_| st.stepFontSizePreset(1);
+    try std.testing.expectEqual(STEP_FONT_SIZE_MAX_PT, st.font_size_pt);
+    for (0..30) |_| st.stepFontSizePreset(-1);
+    try std.testing.expectEqual(STEP_FONT_SIZE_MIN_PT, st.font_size_pt);
+
+    st.setGc16CadencePreset(0);
+    try std.testing.expectEqual(@as(u8, 0), st.gc16_cadence);
+    st.stepGc16Cadence(1);
+    try std.testing.expectEqual(@as(u8, 3), st.gc16_cadence);
+    st.stepGc16Cadence(1);
+    try std.testing.expectEqual(@as(u8, 6), st.gc16_cadence);
+    st.stepGc16Cadence(1);
+    try std.testing.expectEqual(@as(u8, 12), st.gc16_cadence);
+    st.stepGc16Cadence(1);
+    try std.testing.expectEqual(@as(u8, 20), st.gc16_cadence);
 }

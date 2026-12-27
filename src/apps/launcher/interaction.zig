@@ -24,12 +24,22 @@ pub const HitResult = enum(u8) {
     shade_warm_slider,
     shade_cool_slider,
     shade_toggle_tile,
+    shade_dark_mode_tile,
     core_card_launch,
     fwapp_tile_launch,
     recent_item_launch,
     hero_book_launch,
     now_playing_launch,
 };
+
+/// Single-source-of-truth rect for the QuickShade Dark Mode tile inside
+/// `lo.shade_dismiss_hint` (shared by `render.zig` and `TouchController`).
+pub fn darkModeTileRect(lo: *const layout.Layout) layout.Rect {
+    const slot = lo.shade_dismiss_hint;
+    if (slot.isEmpty() or slot.w < 64 or slot.h < 24) return .{};
+    const tile_w: u16 = @min(slot.w, if (lo.compact) @as(u16, 136) else 184);
+    return layout.Rect.init(slot.right() -| tile_w, slot.y, tile_w, slot.h);
+}
 
 /// Pixel-accurate touch controller driven by single-source-of-truth `layout.zig`.
 pub const TouchController = struct {
@@ -64,6 +74,10 @@ pub const TouchController = struct {
                 return .shade_cool_slider;
             }
             if (input.kind == .tap) {
+                if (darkModeTileRect(&lo).contains(px, py)) {
+                    app.handleAction(.shade_toggle_dark_mode);
+                    return .shade_dark_mode_tile;
+                }
                 for (lo.shade_toggles, 0..) |tile_r, slot| {
                     if (tile_r.contains(px, py)) {
                         switch (slot) {

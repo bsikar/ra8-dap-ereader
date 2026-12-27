@@ -129,9 +129,13 @@ pub fn Adapter(comptime Os: type) type {
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
             var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+            const theme: *const ui_gfx.Theme = if (self.inner.shade.dark_mode)
+                &ui_gfx.Theme.epaper_dark
+            else
+                &ui_gfx.Theme.epaper_light;
             const rctx = ui_gfx.RenderCtx{
                 .surf = &surf,
-                .theme = &ui_gfx.Theme.epaper_light,
+                .theme = theme,
             };
             _ = launcher_render.draw(&self.inner, rctx);
             surf.commitToFwOsCanvas(canvas);
@@ -286,4 +290,47 @@ test "launcher os_adapter self-heals zeroed registry to restore all 4 core apps 
     try std.testing.expectEqualStrings("dap", adapter.inner.reg.entries[1].id());
     try std.testing.expectEqualStrings("camera", adapter.inner.reg.entries[2].id());
     try std.testing.expectEqualStrings("settings", adapter.inner.reg.entries[3].id());
+}
+
+test "launcher os_adapter QuickShade dark-mode tile fires ThemeHook and renders epaper_dark" {
+    const ThemeSink = struct {
+        calls: u32 = 0,
+        last_dark: bool = false,
+        fn onTheme(raw: ?*anyopaque, dark: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.last_dark = dark;
+        }
+    };
+
+    var adapter = Adapter(MockOs){};
+    var sink = ThemeSink{};
+    adapter.inner.attachThemeHook(.{ .ctx = &sink, .set_dark_mode_fn = ThemeSink.onTheme });
+    var ctx = MockOs.AppContext{};
+    var canvas = MockOs.Canvas{};
+    try adapter.init(&ctx);
+    _ = adapter.onFrame(&ctx, &canvas);
+
+    // Open QuickShade and tap the dark-mode tile in top-right header.
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .swipe_down, .x = 500, .y = 60 } }));
+    const lo = @import("layout.zig").Layout.computeDefault(1072, 1408);
+    const dm_tile = launcher_interaction.darkModeTileRect(&lo);
+    try std.testing.expect(!dm_tile.isEmpty());
+    try std.testing.expect(dm_tile.intersect(lo.shade_title).isEmpty());
+
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{
+        .action = .tap,
+        .x = dm_tile.x + 20,
+        .y = dm_tile.y + 12,
+    } }));
+    try std.testing.expect(adapter.inner.shade.dark_mode);
+    try std.testing.expectEqual(@as(u32, 1), sink.calls);
+    try std.testing.expect(sink.last_dark);
+    try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
+
+    // External setDarkMode updates Launcher without re-firing ThemeHook.
+    adapter.inner.setDarkMode(false);
+    try std.testing.expect(!adapter.inner.shade.dark_mode);
+    try std.testing.expectEqual(@as(u32, 1), sink.calls);
+    try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
 }

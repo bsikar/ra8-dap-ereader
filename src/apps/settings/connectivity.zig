@@ -10,7 +10,24 @@ pub const max_wifi_aps: usize = 16;
 pub const max_bt_devices: usize = 16;
 pub const max_ssid_len: usize = 32;
 pub const max_name_len: usize = 40;
+pub const max_bt_addr_len: usize = 17;
 pub const max_ip_len: usize = 20;
+
+/// Zero-heap platform hook routing Settings Wi-Fi/BT UI actions to real
+/// `SCI0` (ESP32-C6) / `SCI5` (FSC-BT1058) AT commands and power pins.
+/// All callbacks are optional; unbound callbacks preserve honest local behavior.
+pub const RadioControlHook = struct {
+    ctx: ?*anyopaque = null,
+    toggleWifi: ?*const fn (ctx: ?*anyopaque, enable: bool) bool = null,
+    scanWifi: ?*const fn (ctx: ?*anyopaque) bool = null,
+    joinWifi: ?*const fn (ctx: ?*anyopaque, ssid: []const u8, passphrase: []const u8) bool = null,
+    leaveWifi: ?*const fn (ctx: ?*anyopaque) bool = null,
+    toggleBt: ?*const fn (ctx: ?*anyopaque, enable: bool) bool = null,
+    scanBt: ?*const fn (ctx: ?*anyopaque) bool = null,
+    connectBt: ?*const fn (ctx: ?*anyopaque, addr_or_name: []const u8) bool = null,
+    disconnectBt: ?*const fn (ctx: ?*anyopaque) bool = null,
+    selectCodec: ?*const fn (ctx: ?*anyopaque, codec: BtCodec) bool = null,
+};
 
 pub const WifiSecurity = enum(u8) {
     open,
@@ -77,6 +94,7 @@ pub const WifiAp = struct {
 
 pub const WifiSettings = struct {
     enabled: bool = false,
+    radio_attached: bool = false,
     state: WifiState = .off,
     aps: [max_wifi_aps]WifiAp = @splat(.{}),
     ap_count: usize = 0,
@@ -123,6 +141,12 @@ pub const WifiSettings = struct {
         return true;
     }
 
+    pub fn finishScan(self: *WifiSettings) void {
+        if (self.state == .scanning) {
+            self.state = if (self.connected_ssid_len > 0 and self.ipv4_len > 0) .connected else .disconnected;
+        }
+    }
+
     pub fn clearScanResults(self: *WifiSettings) void {
         self.ap_count = 0;
         self.selected_index = 0;
@@ -136,9 +160,24 @@ pub const WifiSettings = struct {
         security: WifiSecurity,
         saved: bool,
     ) error{ScanListFull}!void {
+        return self.addScanResultDetailed(ssid_str, rssi_dbm, null, null, channel, security, saved);
+    }
+
+    pub fn addScanResultDetailed(
+        self: *WifiSettings,
+        ssid_str: []const u8,
+        rssi_dbm: i8,
+        noise_floor_dbm: ?i8,
+        snr_db: ?u8,
+        channel: u8,
+        security: WifiSecurity,
+        saved: bool,
+    ) error{ScanListFull}!void {
         if (self.ap_count >= max_wifi_aps) return error.ScanListFull;
         var ap: WifiAp = .{
             .rssi_dbm = rssi_dbm,
+            .noise_floor_dbm = noise_floor_dbm,
+            .snr_db = snr_db,
             .channel = channel,
             .security = security,
             .saved = saved,
@@ -146,9 +185,12 @@ pub const WifiSettings = struct {
         ap.ssid_len = copyBounded(max_ssid_len, &ap.ssid_buf, ssid_str);
         self.aps[self.ap_count] = ap;
         self.ap_count += 1;
-        if (self.state == .scanning) {
-            self.state = if (self.connected_ssid_len > 0 and self.ipv4_len > 0) .connected else .disconnected;
-        }
+        self.finishScan();
+    }
+
+    pub fn selectedAp(self: *const WifiSettings) ?*const WifiAp {
+        if (self.ap_count == 0 or self.selected_index >= self.ap_count) return null;
+        return &self.aps[self.selected_index];
     }
 
     pub fn connectSelected(self: *WifiSettings) bool {
@@ -274,6 +316,8 @@ pub const BtRadioTelemetry = struct {
 
 pub const BtDevice = struct {
     id: u32 = 0,
+    addr_buf: [max_bt_addr_len]u8 = @splat(0),
+    addr_len: u8 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     preferred_codec: BtCodec = .ldac,
@@ -285,8 +329,17 @@ pub const BtDevice = struct {
     bitrate_kbps: ?u16 = null,
     battery_pct: ?u8 = null,
 
+    pub fn addr(self: *const BtDevice) []const u8 {
+        return self.addr_buf[0..self.addr_len];
+    }
+
     pub fn name(self: *const BtDevice) []const u8 {
         return self.name_buf[0..self.name_len];
+    }
+
+    /// Returns BD_ADDR when known (for `AT+A2DPCONN=<addr>`), else device name.
+    pub fn connectTarget(self: *const BtDevice) []const u8 {
+        return if (self.addr_len > 0) self.addr() else self.name();
     }
 
     /// Returns 0..4 BLE/BT signal bars strictly from live RSSI (`0` when unmeasured).
@@ -302,6 +355,7 @@ pub const BtDevice = struct {
 
 pub const BluetoothSettings = struct {
     enabled: bool = false,
+    radio_attached: bool = false,
     discovering: bool = false,
     devices: [max_bt_devices]BtDevice = @splat(.{}),
     device_count: usize = 0,
@@ -390,12 +444,30 @@ pub const BluetoothSettings = struct {
         return true;
     }
 
+    pub fn clearDevices(self: *BluetoothSettings) void {
+        self.device_count = 0;
+        self.selected_index = 0;
+        self.clearRadioTelemetry();
+    }
+
     pub fn addDevice(
         self: *BluetoothSettings,
         id: u32,
         name_str: []const u8,
         codec: BtCodec,
         state: BtPairState,
+    ) error{ DeviceListFull, DuplicateId }!void {
+        return self.addDeviceWithAddr(id, "", name_str, codec, state, null);
+    }
+
+    pub fn addDeviceWithAddr(
+        self: *BluetoothSettings,
+        id: u32,
+        addr_str: []const u8,
+        name_str: []const u8,
+        codec: BtCodec,
+        state: BtPairState,
+        rssi_dbm: ?i8,
     ) error{ DeviceListFull, DuplicateId }!void {
         for (self.devices[0..self.device_count]) |*d| {
             if (d.id == id) return error.DuplicateId;
@@ -411,10 +483,36 @@ pub const BluetoothSettings = struct {
             .id = id,
             .preferred_codec = codec,
             .state = state,
+            .rssi_dbm = rssi_dbm,
         };
+        dev.addr_len = copyBounded(max_bt_addr_len, &dev.addr_buf, addr_str);
         dev.name_len = copyBounded(max_name_len, &dev.name_buf, name_str);
         self.devices[self.device_count] = dev;
         self.device_count += 1;
+    }
+
+    pub fn selectCodec(self: *BluetoothSettings, codec: BtCodec) void {
+        self.active_codec = codec;
+        for (self.devices[0..self.device_count]) |*dev| {
+            if (dev.state == .connected) {
+                dev.preferred_codec = codec;
+                break;
+            }
+        }
+    }
+
+    pub fn selectedDevice(self: *const BluetoothSettings) ?*const BtDevice {
+        if (self.device_count == 0 or self.selected_index >= self.device_count) return null;
+        return &self.devices[self.selected_index];
+    }
+
+    pub fn disconnectActive(self: *BluetoothSettings) bool {
+        for (self.devices[0..self.device_count]) |*dev| {
+            if (dev.state == .connected or dev.state == .pairing) {
+                return self.onDisconnected(dev.id);
+            }
+        }
+        return false;
     }
 
     pub fn beginPairSelected(self: *BluetoothSettings) bool {

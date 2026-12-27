@@ -306,6 +306,7 @@ fn buildSampleRdic(allocator: std.mem.Allocator) ![]u8 {
     const Entry = struct { w: []const u8, d: []const u8 };
     const items = [_]Entry{
         .{ .w = "alice", .d = "Protagonist of Carroll's Wonderland." },
+        .{ .w = "book", .d = "A written or printed work bound together into pages." },
         .{ .w = "wonderland", .d = "A fantastical realm beneath the rabbit-hole." },
     };
     const index_off: u32 = 64 + 256 * 8;
@@ -558,8 +559,8 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 980, 70, 2);
     try maybeDumpStage9(state, "17_reader_3tab_settings");
-    // Close settings (tap above sheet) -> open HUD -> Back to Library (90, 70) -> open manga.cbz (536, 260).
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 200, 2);
+    // Close settings (< Back at 80, 74) -> open HUD -> Back to Library (90, 70) -> open manga.cbz (536, 260).
+    try tapAndSettle(sess, mounted, state, &started, false, 80, 74, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 536, 720, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 90, 70, 2);
     try tapAndSettle(sess, mounted, state, &started, false, 536, 260, 6);
@@ -665,8 +666,9 @@ test "Wave C E2E 2: Settings Apps Manager (.fwapp v3), TaskMgr/PowerGov, and Liv
     }
     try std.testing.expect(ok_flac);
 
-    // 4. Switch to DAP Library tab (107, 1410) and long-press track 0 (536, 212) -> Track Action Sheet.
+    // 4. Switch to DAP Library tab (107, 1410) -> Tracks sub-tab (382, 130) -> long-press track 0 (536, 212) -> Track Action Sheet.
     try tapAndSettle(sess, mounted, state, &started, true, 107, 1410, 2);
+    try tapAndSettle(sess, mounted, state, &started, true, 382, 130, 2);
     try longPressAndSettle(sess, mounted, state, &started, true, 536, 212, 12, 2);
     try maybeDumpStage9(state, "21_dap_track_sheet");
 }

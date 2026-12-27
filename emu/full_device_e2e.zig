@@ -183,17 +183,18 @@ fn tapAndSettle(
 
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x, .y = y, .pressure = 0 }));
     const flushes_at_up = state.epd.refresh_count;
+    const crc_at_up = state.epd.visibleCrc32();
     var ur: usize = 0;
     while (state.touch.report_pending and ur < 40) : (ur += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
     }
     try std.testing.expect(!state.touch.report_pending);
 
-    const max_rounds = @max(extra_rounds, 16);
+    const max_rounds = @max(extra_rounds, 32);
     var sr: usize = 0;
     while (sr < max_rounds) : (sr += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
-        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up) break;
+        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up and state.epd.visibleCrc32() != crc_at_up) break;
     }
 }
 

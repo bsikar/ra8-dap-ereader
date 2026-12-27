@@ -10,6 +10,7 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const settings_mod = @import("settings.zig");
+const layout_mod = @import("layout.zig");
 const opf_mod = @import("epub_opf.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
@@ -65,8 +66,35 @@ pub const ProseMetrics = struct {
 pub fn bodyFontForFamily(family: settings_mod.FontFamily) ui_gfx.FontId {
     return switch (family) {
         .sans_serif, .monospace => .sans_24,
-        .serif, .dyslexic, .cjk_mincho => .serif_26,
+        .serif, .dyslexic, .cjk_mincho => .serif_24,
     };
+}
+
+pub fn bodyFontForSettings(family: settings_mod.FontFamily, font_size_pt: u8, font_bold: bool) ui_gfx.FontId {
+    _ = font_bold;
+    return switch (family) {
+        .sans_serif, .monospace => if (font_size_pt <= 14) .sans_18 else if (font_size_pt >= 25) .sans_34_bold else .sans_24,
+        .serif, .dyslexic, .cjk_mincho => if (font_size_pt <= 14) .serif_20 else if (font_size_pt <= 18) .serif_24 else if (font_size_pt <= 24) .serif_28 else .serif_34,
+    };
+}
+
+pub fn monoCellWidth(font: ui_gfx.FontId) u16 {
+    return ui_gfx.measureText(font, "0") +| 2;
+}
+
+pub fn measureProseText(font: ui_gfx.FontId, text: []const u8, monospace: bool, bold: bool) u16 {
+    if (monospace) {
+        const cell: u32 = monoCellWidth(font) + @intFromBool(bold);
+        var count: u32 = 0;
+        var i: usize = 0;
+        while (i < text.len and text[i] != '\n') {
+            i += @min(std.unicode.utf8ByteSequenceLength(text[i]) catch 1, text.len - i);
+            count += 1;
+        }
+        return @intCast(@min(count * cell, std.math.maxInt(u16)));
+    }
+    const w = ui_gfx.measureText(font, text);
+    return if (bold and w > 0) w +| 1 else w;
 }
 
 pub fn proseMetrics(
@@ -75,11 +103,22 @@ pub fn proseMetrics(
     font_size_pt: u8,
     line_spacing_pct: u16,
 ) ProseMetrics {
+    return proseMetricsEx(page_w, font, font_size_pt, line_spacing_pct, settings_mod.DEFAULT_PARA_SPACING_PX);
+}
+
+pub fn proseMetricsEx(
+    page_w: u16,
+    font: ui_gfx.FontId,
+    font_size_pt: u8,
+    line_spacing_pct: u16,
+    para_spacing_px: u8,
+) ProseMetrics {
     const pad_x: u16 = if (page_w >= 640) 32 else @min(20, page_w / 10);
     const text_w: u16 = @max(page_w -| (pad_x * 2), 16);
     const indent_px: u16 = if (text_w >= 480) 36 else if (text_w >= 240) 20 else 0;
     const base_lh: u16 = @max(ui_gfx.lineHeight(font), 12);
-    const extra_pt_gap: u16 = if (font_size_pt >= 22) 6 else 0;
+    const pt_delta: i16 = @as(i16, font_size_pt) - 16;
+    const extra_pt_gap: u16 = if (pt_delta > 0) @intCast(@divTrunc(pt_delta * 3, 2)) else 0;
     const pct: u32 = std.math.clamp(
         line_spacing_pct,
         settings_mod.MIN_LINE_SPACING_PCT,
@@ -88,7 +127,7 @@ pub fn proseMetrics(
     const raw_step: u16 = @intCast((@as(u32, base_lh) * pct) / 100);
     const line_step: u16 = @max(raw_step +| extra_pt_gap, base_lh +| 4);
     const line_gap: u16 = line_step -| base_lh;
-    const para_gap: u16 = @max(line_step / 3, 12);
+    const para_gap: u16 = std.math.clamp(para_spacing_px, settings_mod.MIN_PARA_SPACING_PX, settings_mod.MAX_PARA_SPACING_PX);
     return .{
         .pad_x = pad_x,
         .text_w = text_w,
@@ -106,7 +145,12 @@ pub const ReflowConfig = struct {
     margins: settings_mod.Margins = .{},
     font_size_pt: u8 = settings_mod.DEFAULT_FONT_SIZE_PT,
     line_spacing_pct: u16 = settings_mod.DEFAULT_LINE_SPACING_PCT,
+    para_spacing_px: u8 = settings_mod.DEFAULT_PARA_SPACING_PX,
     font: ?ui_gfx.FontId = null,
+    monospace: bool = false,
+    font_bold: bool = false,
+    show_status_bar: bool = true,
+    footer_style: settings_mod.FooterStyle = .full,
     max_line_bytes: u8 = MAX_LINE_BYTES,
     first_line_indent_px: u16 = 0,
     heading_reserve_px: u16 = 0,
@@ -117,17 +161,23 @@ pub const ReflowConfig = struct {
         const vw = @max(viewport_w, 64);
         const vh = @max(viewport_h, 64);
         const m = s.margins.clamped();
-        const fid = bodyFontForFamily(s.font_family);
         const pt = std.math.clamp(s.font_size_pt, settings_mod.MIN_FONT_SIZE_PT, settings_mod.MAX_FONT_SIZE_PT);
+        const fid = bodyFontForSettings(s.font_family, pt, s.font_bold);
         const lsp = std.math.clamp(s.line_spacing_pct, settings_mod.MIN_LINE_SPACING_PCT, settings_mod.MAX_LINE_SPACING_PCT);
-        const pm = proseMetrics(m.contentWidth(vw), fid, pt, lsp);
+        const psp = std.math.clamp(s.para_spacing_px, settings_mod.MIN_PARA_SPACING_PX, settings_mod.MAX_PARA_SPACING_PX);
+        const pm = proseMetricsEx(m.contentWidth(vw), fid, pt, lsp, psp);
         return .{
             .viewport_w = vw,
             .viewport_h = vh,
             .margins = m,
             .font_size_pt = pt,
             .line_spacing_pct = lsp,
+            .para_spacing_px = psp,
             .font = fid,
+            .monospace = s.font_family == .monospace,
+            .font_bold = s.font_bold,
+            .show_status_bar = s.show_status_bar,
+            .footer_style = s.effectiveFooterStyle(),
             .max_line_bytes = MAX_LINE_BYTES,
             .first_line_indent_px = pm.indent_px,
             .heading_reserve_px = 80,
@@ -136,29 +186,40 @@ pub const ReflowConfig = struct {
         };
     }
 
+    pub fn effectiveContentHeight(self: ReflowConfig) u16 {
+        return layout_mod.ReadingLayout.computeWithChrome(
+            self.viewport_w,
+            self.viewport_h,
+            self.margins,
+            false,
+            self.show_status_bar,
+            self.footer_style,
+        ).page_rect.h;
+    }
+
     pub fn contentTextWidth(self: ReflowConfig) u16 {
         const cw = self.margins.contentWidth(self.viewport_w);
         if (self.font) |fid| {
-            return proseMetrics(cw, fid, self.font_size_pt, self.line_spacing_pct).text_w;
+            return proseMetricsEx(cw, fid, self.font_size_pt, self.line_spacing_pct, self.para_spacing_px).text_w;
         }
         return cw;
     }
 
     pub fn charsPerLine(self: ReflowConfig) usize {
         const cw: u32 = self.margins.contentWidth(self.viewport_w);
-        // Approximate average glyph advance in px: ~0.625 * font_size_pt * 2 (at 300 PPI).
         const char_px: u32 = @max((@as(u32, self.font_size_pt) * 5) / 4, 8);
         return std.math.clamp(@as(usize, @intCast(cw / char_px)), 12, MAX_LINE_BYTES);
     }
 
     pub fn linesPerPage(self: ReflowConfig) usize {
-        const ch: u32 = self.margins.contentHeight(self.viewport_h);
+        const ch: u32 = self.effectiveContentHeight();
         if (self.font) |fid| {
-            const pm = proseMetrics(
+            const pm = proseMetricsEx(
                 self.margins.contentWidth(self.viewport_w),
                 fid,
                 self.font_size_pt,
                 self.line_spacing_pct,
+                self.para_spacing_px,
             );
             const usable_h: u32 = ch -| 48;
             return @max(@as(usize, @intCast(usable_h / @max(@as(u32, pm.line_step), 14))), 1);
@@ -252,11 +313,14 @@ pub fn decodeEntity(body: []const u8, out: []u8) usize {
     if (std.mem.eql(u8, body, "ensp")) return writeSlice(out, " ");
     if (std.mem.eql(u8, body, "emsp")) return writeSlice(out, " ");
     if (std.mem.eql(u8, body, "shy")) return writeSlice(out, "\xC2\xAD");
-    if (std.mem.eql(u8, body, "lsquo") or std.mem.eql(u8, body, "rsquo")) return writeSlice(out, "'");
-    if (std.mem.eql(u8, body, "ldquo") or std.mem.eql(u8, body, "rdquo")) return writeSlice(out, "\"");
-    if (std.mem.eql(u8, body, "mdash")) return writeSlice(out, "--");
-    if (std.mem.eql(u8, body, "ndash")) return writeSlice(out, "-");
-    if (std.mem.eql(u8, body, "hellip")) return writeSlice(out, "...");
+    if (std.mem.eql(u8, body, "lsquo")) return writeSlice(out, "\xE2\x80\x98");
+    if (std.mem.eql(u8, body, "rsquo")) return writeSlice(out, "\xE2\x80\x99");
+    if (std.mem.eql(u8, body, "ldquo")) return writeSlice(out, "\xE2\x80\x9C");
+    if (std.mem.eql(u8, body, "rdquo")) return writeSlice(out, "\xE2\x80\x9D");
+    if (std.mem.eql(u8, body, "mdash")) return writeSlice(out, "\xE2\x80\x94");
+    if (std.mem.eql(u8, body, "ndash")) return writeSlice(out, "\xE2\x80\x93");
+    if (std.mem.eql(u8, body, "hellip")) return writeSlice(out, "\xE2\x80\xA6");
+    if (std.mem.eql(u8, body, "middot")) return writeSlice(out, "\xC2\xB7");
 
     if (body[0] == '#' and body.len >= 2) {
         const is_hex = (body[1] == 'x' or body[1] == 'X');
@@ -290,6 +354,8 @@ const WrapState = struct {
     max_cols: usize,
     max_bytes: usize,
     font: ?ui_gfx.FontId,
+    monospace: bool,
+    font_bold: bool,
     text_w_px: u16,
     indent_px: u16,
     space_px: u16,
@@ -308,10 +374,12 @@ const WrapState = struct {
             .max_cols = @min(cfg.charsPerLine(), MAX_LINE_BYTES),
             .max_bytes = @min(@max(@as(usize, cfg.max_line_bytes), 12), MAX_LINE_BYTES),
             .font = fid,
+            .monospace = cfg.monospace,
+            .font_bold = cfg.font_bold,
             .text_w_px = tw,
             .indent_px = ind,
-            .space_px = if (fid) |f| @max(ui_gfx.measureText(f, " "), 1) else 0,
-            .hyphen_px = if (fid) |f| @max(ui_gfx.measureText(f, "-"), 1) else 0,
+            .space_px = if (fid) |f| @max(measureProseText(f, " ", cfg.monospace, false), 1) else 0,
+            .hyphen_px = if (fid) |f| @max(measureProseText(f, "-", cfg.monospace, cfg.font_bold), 1) else 0,
             .next_line_indented = (fid != null and ind > 0 and cfg.initial_indent),
             .after_heading = cfg.initial_after_heading,
             .sink = sink,
@@ -425,7 +493,7 @@ const WrapState = struct {
                 0;
             const sep_px: u16 = if (self.line.len > 0) self.space_px else 0;
             const avail_px: u16 = if (self.font != null) eff_max_px -| (self.line_px +| sep_px) else 0;
-            const word_px: u16 = if (self.font) |fid| ui_gfx.measureText(fid, clean_buf[0..clean_len]) else 0;
+            const word_px: u16 = if (self.font) |fid| measureProseText(fid, clean_buf[0..clean_len], self.monospace, self.font_bold) else 0;
 
             const fits = if (self.font != null)
                 (clean_len <= avail_bytes and word_px <= avail_px)
@@ -450,7 +518,7 @@ const WrapState = struct {
 
             if (avail_bytes >= 2) {
                 const brk_opt: ?HyphenBreak = if (self.font) |fid|
-                    findHyphenBreakPx(rem, avail_bytes, avail_px, fid, self.hyphen_px)
+                    findHyphenBreakPx(rem, avail_bytes, avail_px, fid, self.hyphen_px, self.monospace, self.font_bold)
                 else
                     findHyphenBreak(rem, avail_bytes);
                 if (brk_opt) |brk| {
@@ -493,7 +561,7 @@ const WrapState = struct {
             }
 
             var cut: usize = if (self.font) |fid|
-                fitPrefixPx(clean_buf[0..clean_len], limit_bytes, eff_max_px, fid)
+                fitPrefixPx(clean_buf[0..clean_len], limit_bytes, eff_max_px, fid, self.monospace, self.font_bold)
             else
                 ui_gfx.utf8SafeLen(clean_buf[0..@min(clean_len, limit_bytes)]);
             if (cut == 0) {
@@ -508,7 +576,7 @@ const WrapState = struct {
             self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading);
             @memcpy(self.line.buf[0..cut], clean_buf[0..cut]);
             self.line.len = @intCast(cut);
-            self.line_px = if (self.font) |fid| ui_gfx.measureText(fid, clean_buf[0..cut]) else 0;
+            self.line_px = if (self.font) |fid| measureProseText(fid, clean_buf[0..cut], self.monospace, self.font_bold) else 0;
             self.line.end_byte = if (cut < clean_len) clean_e[cut - 1] else word_end_byte;
             self.line.word_end_byte = word_end_byte;
             if (cut < clean_len) {
@@ -692,9 +760,9 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
         }
     };
 
-    const ch: u32 = cfg.margins.contentHeight(cfg.viewport_h);
+    const ch: u32 = cfg.effectiveContentHeight();
     const pm = if (cfg.font) |fid|
-        proseMetrics(cfg.margins.contentWidth(cfg.viewport_w), fid, cfg.font_size_pt, cfg.line_spacing_pct)
+        proseMetricsEx(cfg.margins.contentWidth(cfg.viewport_w), fid, cfg.font_size_pt, cfg.line_spacing_pct, cfg.para_spacing_px)
     else
         ProseMetrics{
             .pad_x = 0,
@@ -841,46 +909,35 @@ fn findHyphenBreak(word: []const u8, avail: usize) ?HyphenBreak {
     return best;
 }
 
-fn findHyphenBreakPx(
-    word: []const u8,
-    avail_bytes: usize,
-    avail_px: u16,
-    font: ui_gfx.FontId,
-    hyphen_px: u16,
-) ?HyphenBreak {
+fn findHyphenBreakPx(word: []const u8, avail_bytes: usize, avail_px: u16, font: ui_gfx.FontId, hyphen_px: u16, monospace: bool, font_bold: bool) ?HyphenBreak {
     var best: ?HyphenBreak = null;
     var vis_bytes: usize = 0;
     var vis_px: u32 = 0;
     var i: usize = 0;
     while (i < word.len) {
         if (word[i] == 0xC2 and word.len - i > 1 and word[i + 1] == 0xAD) {
-            if (vis_bytes > 0 and vis_bytes + 1 <= avail_bytes and vis_px + hyphen_px <= avail_px) {
-                best = .{ .prefix_end = i, .next_start = i + 2, .append_hyphen = true };
-            }
+            if (vis_bytes > 0 and vis_bytes + 1 <= avail_bytes and vis_px + hyphen_px <= avail_px) best = .{ .prefix_end = i, .next_start = i + 2, .append_hyphen = true };
             i += 2;
             continue;
         }
         const seq = @min(std.unicode.utf8ByteSequenceLength(word[i]) catch 1, word.len - i);
-        const ch_px: u32 = ui_gfx.measureText(font, word[i .. i + seq]);
         vis_bytes += seq;
-        vis_px += ch_px;
+        vis_px += measureProseText(font, word[i .. i + seq], monospace, font_bold);
         if (vis_bytes > avail_bytes or vis_px > avail_px) break;
-        if (word[i] == '-' and vis_bytes > 1 and word.len - i > 1) {
-            best = .{ .prefix_end = i + 1, .next_start = i + 1, .append_hyphen = false };
-        }
+        if (word[i] == '-' and vis_bytes > 1 and word.len - i > 1) best = .{ .prefix_end = i + 1, .next_start = i + 1, .append_hyphen = false };
         i += seq;
     }
     return best;
 }
 
-fn fitPrefixPx(clean: []const u8, max_bytes: usize, max_px: u16, font: ui_gfx.FontId) usize {
+fn fitPrefixPx(clean: []const u8, max_bytes: usize, max_px: u16, font: ui_gfx.FontId, monospace: bool, font_bold: bool) usize {
     const byte_cap = @min(clean.len, max_bytes);
     var cut: usize = 0;
     var px: u32 = 0;
     while (cut < byte_cap) {
         const seq = @min(std.unicode.utf8ByteSequenceLength(clean[cut]) catch 1, clean.len - cut);
         if (cut + seq > byte_cap) break;
-        const ch_px: u32 = ui_gfx.measureText(font, clean[cut .. cut + seq]);
+        const ch_px: u32 = measureProseText(font, clean[cut .. cut + seq], monospace, font_bold);
         if (cut > 0 and px + ch_px > max_px) break;
         px += ch_px;
         cut += seq;
@@ -971,7 +1028,7 @@ test "OPF and NCX extraction with entities and RTL spine progression" {
     const n = try parseNcx(ncx, &toc);
     try std.testing.expectEqual(@as(usize, 3), n);
     try std.testing.expectEqual(@as(u8, 0), toc[0].depth);
-    try std.testing.expectEqualStrings("Book I -- Dune", toc[0].label());
+    try std.testing.expectEqualStrings("Book I \xE2\x80\x94 Dune", toc[0].label());
     try std.testing.expectEqual(@as(u8, 1), toc[1].depth);
     try std.testing.expectEqualStrings("text/ch1.xhtml", toc[1].src());
     try std.testing.expectEqual(@as(u8, 0), toc[2].depth);
@@ -1201,7 +1258,7 @@ test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries 
     try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz012345", reassembled[0..rlen]);
 }
 
-test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping, and compact viewport safety" {
+test "Stage 6 proportional serif_24 reflow: Alice Ch1 column fill, zero clipping, and compact viewport safety" {
     const zip_mod = @import("zip_reader.zig");
     const raw = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -1217,7 +1274,7 @@ test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping
     const ch1 = try archive.readEntryByName(raw, "epub/text/chapter-1.xhtml", scratch);
 
     const cfg = ReflowConfig.fromSettings(ReaderSettings.defaults(), 1072, 1448);
-    try std.testing.expectEqual(@as(?ui_gfx.FontId, .serif_26), cfg.font);
+    try std.testing.expectEqual(@as(?ui_gfx.FontId, .serif_24), cfg.font);
     const text_w = cfg.contentTextWidth();
     try std.testing.expectEqual(@as(u16, 912), text_w);
 
@@ -1226,14 +1283,14 @@ test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping
 
     var p0: [42]ReflowLine = undefined;
     const n0 = try extractPageLines(ch1, &idx, 0, cfg, &p0);
-    try std.testing.expect(n0 >= 20 and n0 <= 36);
+    try std.testing.expect(n0 >= 20 and n0 <= 38);
 
     var fill_sum: u64 = 0;
     var body_non_last: u64 = 0;
     var indented_count: usize = 0;
     for (p0[0..n0]) |*ln| {
         const eff_w: u16 = text_w -| (if (ln.is_indented) cfg.first_line_indent_px else 0);
-        const wpx = ui_gfx.measureText(.serif_26, ln.text());
+        const wpx = ui_gfx.measureText(.serif_24, ln.text());
         try std.testing.expect(wpx <= eff_w);
         try std.testing.expect(std.unicode.utf8ValidateSlice(ln.text()));
         if (ln.is_indented) indented_count += 1;
@@ -1257,20 +1314,20 @@ test "Stage 6 proportional serif_26 reflow: Alice Ch1 column fill, zero clipping
     const cmp_w = cfg_cmp.contentTextWidth();
     for (po[0..no]) |*ln| {
         const eff_w: u16 = cmp_w -| (if (ln.is_indented) cfg_cmp.first_line_indent_px else 0);
-        try std.testing.expect(ui_gfx.measureText(.serif_26, ln.text()) <= eff_w);
+        try std.testing.expect(ui_gfx.measureText(.serif_24, ln.text()) <= eff_w);
         try std.testing.expect(std.unicode.utf8ValidateSlice(ln.text()));
     }
 }
 
-test "Audit #6 (Stage 6 proportional serif_26): hyphen, soft-hyphen, and overlong splits never duplicate" {
-    // 1 line per page with serif_26 proportional measurement (~232px column).
+test "Audit #6 (Stage 6 proportional serif_24): hyphen, soft-hyphen, and overlong splits never duplicate" {
+    // 1 line per page with serif_24 proportional measurement (~232px column).
     const cfg = ReflowConfig{
         .viewport_w = 272,
         .viewport_h = 100,
         .margins = .{ .top = 10, .bottom = 10, .left = 10, .right = 10 },
         .font_size_pt = 16,
         .line_spacing_pct = 135,
-        .font = .serif_26,
+        .font = .serif_24,
         .first_line_indent_px = 0,
         .heading_reserve_px = 0,
     };
@@ -1315,10 +1372,114 @@ test "Audit #6 (Stage 6 proportional serif_26): hyphen, soft-hyphen, and overlon
         const cnt = try extractPageLines(long_xhtml, &idx3, @intCast(pi), cfg, &pl);
         for (0..cnt) |li| {
             const t = pl[li].text();
-            try std.testing.expect(ui_gfx.measureText(.serif_26, t) <= cfg.contentTextWidth());
+            try std.testing.expect(ui_gfx.measureText(.serif_24, t) <= cfg.contentTextWidth());
             @memcpy(reassembled[rlen .. rlen + t.len], t);
             rlen += t.len;
         }
     }
     try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz0123456789", reassembled[0..rlen]);
+}
+
+test "KOReader live reflow matrix: margins, line spacing, para gap, font size, family, and chrome" {
+    var xhtml_buf: [32768]u8 = undefined;
+    var pos: usize = 0;
+    const h = "<html><body>";
+    @memcpy(xhtml_buf[pos .. pos + h.len], h);
+    pos += h.len;
+    for (0..40) |_| {
+        const p = "<p>Precise typographic rhythm across margins, line height, paragraph spacing, and typeface selection gives E-Paper genuine book craft. Readers notice immediately when long paragraphs breathe across balanced columns without crowding the page edges, turning every chapter into a calm, effortless reading experience from opening sentence to final page. When margins narrow or widen dynamically, every line break recalculates live to preserve comfortable measure and steady eye tracking across hundreds of pages.</p>";
+        @memcpy(xhtml_buf[pos .. pos + p.len], p);
+        pos += p.len;
+    }
+    const t = "</body></html>";
+    @memcpy(xhtml_buf[pos .. pos + t.len], t);
+    pos += t.len;
+    const xhtml = xhtml_buf[0..pos];
+
+    const base_s = ReaderSettings.defaults();
+    const base_cfg = ReflowConfig.fromSettings(base_s, 1072, 1448);
+    const base_idx = indexChapterPages(xhtml, 0, base_cfg);
+
+    // 1. Wider H-Margin narrows wrap width and increases total lines & page count.
+    var wide_h = base_s;
+    wide_h.margins.left = 112;
+    wide_h.margins.right = 112;
+    const wide_h_cfg = ReflowConfig.fromSettings(wide_h, 1072, 1448);
+    const wide_h_idx = indexChapterPages(xhtml, 0, wide_h_cfg);
+    try std.testing.expect(wide_h_cfg.contentTextWidth() < base_cfg.contentTextWidth());
+    try std.testing.expect(wide_h_idx.total_lines > base_idx.total_lines);
+    try std.testing.expect(wide_h_idx.page_count > base_idx.page_count);
+
+    // 2. Larger V-Margin shrinks effective height and increases page count.
+    var tall_v = base_s;
+    tall_v.margins.top = 112;
+    tall_v.margins.bottom = 112;
+    const tall_v_cfg = ReflowConfig.fromSettings(tall_v, 1072, 1448);
+    const tall_v_idx = indexChapterPages(xhtml, 0, tall_v_cfg);
+    try std.testing.expect(tall_v_cfg.effectiveContentHeight() < base_cfg.effectiveContentHeight());
+    try std.testing.expect(tall_v_idx.page_count > base_idx.page_count);
+
+    // 3. Larger Line Spacing increases page count.
+    var loose_ls = base_s;
+    loose_ls.line_spacing_pct = 200;
+    const loose_ls_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(loose_ls, 1072, 1448));
+    try std.testing.expect(loose_ls_idx.page_count > base_idx.page_count);
+
+    // 4. Larger Paragraph Spacing (24 vs 0) increases page count.
+    var tight_p = base_s;
+    tight_p.para_spacing_px = 0;
+    var wide_p = base_s;
+    wide_p.para_spacing_px = 24;
+    const tight_p_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(tight_p, 1072, 1448));
+    const wide_p_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(wide_p, 1072, 1448));
+    try std.testing.expect(wide_p_idx.page_count > tight_p_idx.page_count);
+
+    // 5. Font Size tiers (12 pt vs 16 pt vs 28 pt) change wrap line counts and page counts monotonically.
+    var small_pt = base_s;
+    small_pt.font_size_pt = 12;
+    var big_pt = base_s;
+    big_pt.font_size_pt = 28;
+    const small_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(small_pt, 1072, 1448));
+    const big_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(big_pt, 1072, 1448));
+    try std.testing.expect(small_idx.total_lines < base_idx.total_lines);
+    try std.testing.expect(big_idx.total_lines > base_idx.total_lines);
+    try std.testing.expect(small_idx.page_count < base_idx.page_count);
+    try std.testing.expect(big_idx.page_count > base_idx.page_count);
+
+    // 6. Monospace font changes total line count vs Serif.
+    var mono_s = base_s;
+    mono_s.font_family = .monospace;
+    const mono_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(mono_s, 1072, 1448));
+    try std.testing.expect(mono_idx.total_lines != base_idx.total_lines);
+
+    // 7. Full-bleed hidden chrome expands effective reading height over full chrome.
+    var full_bleed = base_s;
+    full_bleed.setFooterStyle(.hidden);
+    full_bleed.show_status_bar = false;
+    try std.testing.expect(ReflowConfig.fromSettings(full_bleed, 1072, 1448).effectiveContentHeight() > base_cfg.effectiveContentHeight());
+}
+
+test "4-tier real serif mapping across 12..36 pt and typographic entity decoding" {
+    try std.testing.expectEqual(ui_gfx.FontId.serif_20, bodyFontForSettings(.serif, 12, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_20, bodyFontForSettings(.serif, 14, true));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_24, bodyFontForSettings(.serif, 16, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_24, bodyFontForSettings(.serif, 18, true));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_28, bodyFontForSettings(.serif, 20, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_28, bodyFontForSettings(.serif, 24, true));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_34, bodyFontForSettings(.serif, 26, false));
+    try std.testing.expectEqual(ui_gfx.FontId.serif_34, bodyFontForSettings(.serif, 36, true));
+    // Sans stays sans across all sizes.
+    try std.testing.expectEqual(ui_gfx.FontId.sans_18, bodyFontForSettings(.sans_serif, 12, false));
+    try std.testing.expectEqual(ui_gfx.FontId.sans_24, bodyFontForSettings(.sans_serif, 18, false));
+    try std.testing.expectEqual(ui_gfx.FontId.sans_34_bold, bodyFontForSettings(.sans_serif, 28, false));
+
+    var out: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("\xE2\x80\x9C", out[0..decodeEntity("ldquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x9D", out[0..decodeEntity("rdquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x98", out[0..decodeEntity("lsquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x99", out[0..decodeEntity("rsquo", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x94", out[0..decodeEntity("mdash", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\x93", out[0..decodeEntity("ndash", &out)]);
+    try std.testing.expectEqualStrings("\xE2\x80\xA6", out[0..decodeEntity("hellip", &out)]);
+    try std.testing.expectEqualStrings("\xC2\xB7", out[0..decodeEntity("middot", &out)]);
 }

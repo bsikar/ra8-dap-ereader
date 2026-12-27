@@ -32,11 +32,10 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     if (w < 64 or h < 96) return render_mod.finishStats(ctx, ops);
 
     const lo = layout_mod.TocLayout.compute(w, h, ctrl.engine.rtl_active);
-    const dark = ctx.theme.is_dark;
 
     if (!lo.shadow.isEmpty()) {
-        const s0: u8 = if (ctrl.engine.rtl_active) (if (dark) 0 else 255) else (if (dark) 24 else 168);
-        const s1: u8 = if (ctrl.engine.rtl_active) (if (dark) 24 else 168) else (if (dark) 0 else 255);
+        const s0: u8 = if (ctrl.engine.rtl_active) 255 else 168;
+        const s1: u8 = if (ctrl.engine.rtl_active) 168 else 255;
         ui_gfx.drawGradientBand(ctx.surf, lo.shadow, s0, s1, false);
         ops += 1;
     }
@@ -240,28 +239,46 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
     if (w < 120 or h < 200) return render_mod.finishStats(ctx, ops);
 
     const lo = layout_mod.SettingsLayout.compute(w, h);
-    const s = ctrl.settings;
-    var val_buf: [80]u8 = undefined;
+    const pill_font = if (w >= 720) ctx.font(.body) else ctx.font(.caption);
 
     // Header bar.
     ctx.surf.fillRect(lo.header, ctx.theme.surface);
     ctx.surf.hline(0, lo.header.bottom() -| 1, w, ctx.theme.border_strong);
     render_mod.drawIconPill(ctx, lo.back_pill, .back, "Back", false, ctx.font(.body));
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.header_title, "Reading Settings", .left, ctx.theme.ink, ctx.theme.surface);
-    render_mod.drawIconPill(
-        ctx,
-        lo.theme_pill,
-        if (ctx.theme.is_dark) .moon else .sun,
-        if (ctx.theme.is_dark) "Dark" else "Light",
-        true,
-        ctx.font(.body),
-    );
-    ops += 5;
+    ops += 4;
 
-    // Section 1: Typography.
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.typo_label, "TYPOGRAPHY", .left, ctx.theme.muted, ctx.theme.bg);
+    // 3-Tab navigation bar (Typography | Layout | Display).
+    ctx.surf.fillRect(lo.tab_bar, ctx.theme.bg);
+    ctx.surf.hline(0, lo.tab_bar.bottom() -| 1, w, ctx.theme.border);
+    const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display };
+    for (tabs, lo.tab_pills) |tab, r| {
+        if (r.isEmpty()) continue;
+        const active = ctrl.settings_tab == tab;
+        ui_gfx.drawPill(ctx.surf, r, pill_font, tab.label(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+        ops += 1;
+    }
+
+    ops += switch (ctrl.settings_tab) {
+        .typography => renderSettingsTypographyTab(ctrl, ctx, lo, pill_font),
+        .layout => renderSettingsLayoutTab(ctrl, ctx, lo, pill_font),
+        .display => renderSettingsDisplayTab(ctrl, ctx, lo, pill_font),
+    };
+    return render_mod.finishStats(ctx, ops);
+}
+
+fn renderSettingsTypographyTab(
+    ctrl: *const ReaderController,
+    ctx: RenderCtx,
+    lo: layout_mod.SettingsLayout,
+    pill_font: ui_gfx.FontId,
+) u32 {
+    var ops: u32 = 0;
+    const s = ctrl.settings;
+    var val_buf: [96]u8 = undefined;
+
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.typo_label, "FONT FAMILY", .left, ctx.theme.muted, ctx.theme.bg);
     const fonts = [_]settings_mod.FontFamily{ .serif, .sans_serif, .monospace, .dyslexic, .cjk_mincho };
-    const pill_font = if (w >= 720) ctx.font(.body) else ctx.font(.caption);
     for (fonts, lo.font_pills) |fam, r| {
         if (r.isEmpty()) continue;
         const active = s.font_family == fam;
@@ -269,142 +286,254 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
         ops += 1;
     }
 
-    const typo = std.fmt.bufPrint(&val_buf, "Size: {d} pt   Line: {d}%   Margin: {d} px", .{
-        s.font_size_pt,
-        s.line_spacing_pct,
-        s.margins.left,
-    }) catch "";
-    drawSettingsRow(ctx, lo.typo_summary, typo);
-    if (!lo.font_dec_pill.isEmpty()) {
-        ui_gfx.drawPill(ctx.surf, lo.font_dec_pill, ctx.font(.body), "A-", false, ctx.theme.border_strong, ctx.theme.bg);
-    }
-    if (!lo.font_inc_pill.isEmpty()) {
-        ui_gfx.drawPill(ctx.surf, lo.font_inc_pill, ctx.font(.body), "A+", true, ctx.theme.accent, ctx.theme.accent_fg);
-    }
-    ops += 4;
+    const sz_txt = std.fmt.bufPrint(&val_buf, "{d} pt", .{s.font_size_pt}) catch "";
+    ops += drawStepperRow(ctx, lo.font_size_row, "Font Size", sz_txt, pill_font);
 
-    // Section 2: Frontlight.
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.fl_label, "FRONTLIGHT", .left, ctx.theme.muted, ctx.theme.bg);
-    const fl_label = std.fmt.bufPrint(&val_buf, "Preset: {s} ({d}% Bright, {d}% Warm)", .{
-        s.frontlight.preset.label(),
-        s.frontlight.brightness_pct,
-        s.frontlight.warmth_pct,
-    }) catch "";
-    drawSettingsRow(ctx, lo.fl_summary, fl_label);
-    ops += 2;
-
-    if (!lo.bright_slider.isEmpty()) {
-        ui_gfx.drawIcon(ctx.surf, .sun, lo.bright_label.x -| 28, lo.bright_label.y +| 3, 22, ctx.theme.ink, ctx.theme.bg);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.bright_label, "Brightness", .left, ctx.theme.ink, ctx.theme.bg);
-        ui_gfx.drawSlider(ctx.surf, lo.bright_slider, s.frontlight.brightness_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.track);
-        const bp_txt = std.fmt.bufPrint(&val_buf, "{d}%", .{s.frontlight.brightness_pct}) catch "";
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.bright_val, bp_txt, .left, ctx.theme.ink, ctx.theme.bg);
-
-        ui_gfx.drawIcon(ctx.surf, .warmth, lo.warm_label.x -| 28, lo.warm_label.y +| 3, 22, ctx.theme.ink, ctx.theme.bg);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.warm_label, "Warmth", .left, ctx.theme.ink, ctx.theme.bg);
-        ui_gfx.drawSlider(ctx.surf, lo.warm_slider, s.frontlight.warmth_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.track);
-        const wp_txt = std.fmt.bufPrint(&val_buf, "{d}%", .{s.frontlight.warmth_pct}) catch "";
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.warm_val, wp_txt, .left, ctx.theme.muted, ctx.theme.bg);
-        ops += 8;
-    }
-
-    // Section 3: Display & Direction.
-    if (!lo.dir_row.isEmpty()) {
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.dir_label, "DISPLAY & DIRECTION", .left, ctx.theme.muted, ctx.theme.bg);
-        ui_gfx.drawCardElevated(ctx.surf, lo.dir_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
-        const cad_txt = std.fmt.bufPrint(&val_buf, "Full refresh: {d} pg", .{s.gc16_cadence}) catch "";
-        ui_gfx.drawTextAligned(
-            ctx.surf,
-            ctx.font(.body),
-            lo.dir_cadence_hit.insetXY(14, 6),
-            cad_txt,
-            .left,
-            ctx.theme.ink,
-            ctx.theme.surface,
-        );
-        if (!lo.dir_toggle.isEmpty()) {
-            const rtl_lbl = Rect.init(lo.dir_rtl_hit.x +| 6, lo.dir_rtl_hit.y +| 6, lo.dir_toggle.x -| lo.dir_rtl_hit.x -| 16, lo.dir_rtl_hit.h -| 12);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), rtl_lbl, "RTL Default", .right, ctx.theme.ink, ctx.theme.surface);
-            ui_gfx.drawToggle(ctx.surf, lo.dir_toggle.x, lo.dir_toggle.y, s.rtl_default, ctx.theme.accent, ctx.theme.bg);
+    if (!lo.bold_row.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.bold_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.bold_label, "Bold Contrast", .left, ctx.theme.ink, ctx.theme.surface);
+        if (!lo.bold_toggle.isEmpty()) {
+            ui_gfx.drawToggle(ctx.surf, lo.bold_toggle.x, lo.bold_toggle.y, s.font_bold, ctx.theme.accent, ctx.theme.bg);
         }
-        ops += 4;
+        ops += 3;
     }
 
-    // Section 4: Page Layout (Margins & Line Spacing).
-    if (!lo.layout_card.isEmpty()) {
-        ui_gfx.drawCardElevated(ctx.surf, lo.layout_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.layout_card.x +| 16, lo.layout_card.y +| 12, lo.layout_card.w -| 32, 22), "PAGE LAYOUT", .left, ctx.theme.muted, ctx.theme.surface);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.margin_label, "Margins", .left, ctx.theme.ink, ctx.theme.surface);
-        const m_idx: usize = if (s.margins.left <= 32) 0 else if (s.margins.left <= 64) 1 else 2;
-        const m_labels = [_][]const u8{ "Compact", "Medium", "Wide" };
-        for (m_labels, lo.margin_pills, 0..) |lbl, r, i| {
-            if (r.isEmpty()) continue;
-            const active = i == m_idx;
-            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
-        }
-
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.spacing_label, "Line Space", .left, ctx.theme.ink, ctx.theme.surface);
-        const ls_idx: usize = if (s.line_spacing_pct <= 122) 0 else if (s.line_spacing_pct <= 150) 1 else 2;
-        const ls_labels = [_][]const u8{ "1.15x", "1.35x", "1.65x" };
-        for (ls_labels, lo.spacing_pills, 0..) |lbl, r, i| {
-            if (r.isEmpty()) continue;
-            const active = i == ls_idx;
-            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
-        }
-        ops += 10;
-    }
-
-    // Section 5: Refresh Mode.
-    if (!lo.refresh_card.isEmpty()) {
-        ui_gfx.drawCardElevated(ctx.surf, lo.refresh_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.refresh_card.x +| 16, lo.refresh_card.y +| 10, lo.refresh_card.w -| 32, 22), "REFRESH MODE", .left, ctx.theme.muted, ctx.theme.surface);
-
-        const active_rf: usize = if (!s.fast_du_turns or s.gc16_cadence <= 1) 0 else if (s.gc16_cadence <= 10) 1 else 2;
-        const rf_titles = [_][]const u8{ "Crisp", "Balanced", "Fast" };
-        const rf_subs = [_][]const u8{ "Full quality", "Every 6 pages", "Fast turns" };
-        for (rf_titles, rf_subs, lo.refresh_cards, 0..) |ttl, sub, r, i| {
-            if (r.isEmpty()) continue;
-            const active = i == active_rf;
-            const cfill = if (active) ctx.theme.accent else ctx.theme.bg;
-            const cfg = if (active) ctx.theme.accent_fg else ctx.theme.ink;
-            const csub = if (active) ctx.theme.accent_fg else ctx.theme.muted;
-            ui_gfx.drawCardElevated(ctx.surf, r, @min(ctx.theme.radius_card, 10), cfill, ctx.theme.border_strong, if (active) ctx.theme.card_elevation else 0);
-            const halves = r.insetXY(8, 6).splitTop((r.h -| 12) / 2);
-            ui_gfx.drawTextAligned(ctx.surf, pill_font, halves.top, ttl, .center, cfg, cfill);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), halves.rest, sub, .center, csub, cfill);
-        }
-        ops += 5;
-    }
-
-    // Section 6: Live Typography Preview honoring active font family, size, spacing, and margins.
-    if (!lo.preview_card.isEmpty()) {
-        ui_gfx.drawCardElevated(ctx.surf, lo.preview_card, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border, ctx.theme.card_elevation);
-        const prev_hdr = std.fmt.bufPrint(&val_buf, "PREVIEW   {s}   {d} pt   {d}%", .{
+    // Live rendered prose preview using actual selected font, size, bold, spacing, para gap, and alignment.
+    if (!lo.preview_card.isEmpty() and !lo.preview_body.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.preview_card, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border_strong, ctx.theme.card_elevation);
+        const prev_hdr = std.fmt.bufPrint(&val_buf, "{s} {d}pt \xC2\xB7 {d}% \xC2\xB7 {s}", .{
             s.font_family.label(),
             s.font_size_pt,
             s.line_spacing_pct,
+            s.text_align.label(),
         }) catch "PREVIEW";
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.preview_card.x +| 20, lo.preview_card.y +| 14, lo.preview_card.w -| 40, 22), prev_hdr, .left, ctx.theme.muted, ctx.theme.bg);
-        ui_gfx.drawRule(ctx.surf, lo.preview_card.x +| 20, lo.preview_card.y +| 40, lo.preview_card.w -| 40, ctx.theme.border, false);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.preview_card.x +| 18, lo.preview_card.y +| 12, lo.preview_card.w -| 36, 22), prev_hdr, .left, ctx.theme.muted, ctx.theme.bg);
+        ui_gfx.drawRule(ctx.surf, lo.preview_card.x +| 18, lo.preview_card.y +| 38, lo.preview_card.w -| 36, ctx.theme.border, false);
 
-        const body_font = epub_mod.bodyFontForFamily(s.font_family);
-        const pm = epub_mod.proseMetrics(lo.preview_body.w, body_font, s.font_size_pt, s.line_spacing_pct);
-        const pad_x: u16 = @min(@max(s.margins.left / 2, 16), 60);
-        const sample = "The quick brown fox jumps over the lazy dog. Reading typography adapts to your selected face, spacing, and margins.";
-        _ = ui_gfx.drawTextWrapped(
-            ctx.surf,
-            body_font,
-            lo.preview_body.insetXY(pad_x -| 20, 0),
-            sample,
-            .left,
-            ctx.theme.ink,
-            ctx.theme.bg,
-            pm.line_gap,
-        );
-        ops += 4;
+        const body_font = epub_mod.bodyFontForSettings(s.font_family, s.font_size_pt, s.font_bold);
+        const pm = epub_mod.proseMetricsEx(lo.preview_body.w, body_font, s.font_size_pt, s.line_spacing_pct, s.para_spacing_px);
+        const pad_x: u16 = @min(s.margins.left / 3, lo.preview_body.w / 5);
+        const box = lo.preview_body.insetXY(pad_x, 0);
+        const is_mono = s.font_family == .monospace;
+        const is_justified = s.isJustified();
+
+        const sample_xhtml =
+            "<p>Typography shapes every quiet hour of reading. Margins, line rhythm, and crisp ink contrast let prose breathe naturally on E-Paper.</p>" ++
+            "<p>Adjust font face, size, bold weight, or alignment to watch this passage reflow live.</p>";
+        const vp_w_for_box: u16 = if (box.w >= 576) box.w +| 64 else if (box.w >= 160) box.w +| 40 else box.w +| (box.w / 4);
+        const preview_cfg = epub_mod.ReflowConfig{
+            .viewport_w = vp_w_for_box,
+            .viewport_h = box.h +| 96,
+            .margins = .{ .top = 0, .bottom = 0, .left = 0, .right = 0 },
+            .font_size_pt = s.font_size_pt,
+            .line_spacing_pct = s.line_spacing_pct,
+            .para_spacing_px = s.para_spacing_px,
+            .font = body_font,
+            .monospace = is_mono,
+            .font_bold = s.font_bold,
+            .first_line_indent_px = 0,
+            .heading_reserve_px = 0,
+        };
+        const PreviewCollector = struct {
+            lines: [14]epub_mod.ReflowLine = @splat(.{}),
+            count: usize = 0,
+            fn onLine(raw: *anyopaque, ln: *const epub_mod.ReflowLine) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (self.count < self.lines.len) {
+                    self.lines[self.count] = ln.*;
+                    self.count += 1;
+                }
+            }
+        };
+        var col = PreviewCollector{};
+        _ = epub_mod.streamReflowXhtml(sample_xhtml, preview_cfg, .{ .ctx = &col, .emit_fn = PreviewCollector.onLine });
+
+        var y: u16 = box.y;
+        const lh = ui_gfx.lineHeight(body_font);
+        const y_lim: u32 = @as(u32, box.y) + box.h;
+        for (col.lines[0..col.count], 0..) |*ln, li| {
+            if (@as(u32, y) + lh > y_lim) break;
+            const txt = ln.text();
+            if (is_justified and !ln.is_paragraph_end) {
+                render_mod.drawJustifiedLine(ctx.surf, body_font, box.x, y, box.w, txt, ctx.theme.ink, ctx.theme.bg, (li & 1) == 1, is_mono, s.font_bold);
+            } else {
+                render_mod.drawProseRun(ctx.surf, body_font, box.x, y, txt, ctx.theme.ink, ctx.theme.bg, is_mono, s.font_bold);
+            }
+            y +|= pm.line_step;
+            if (ln.is_paragraph_end) y +|= pm.para_gap;
+            ops += 1;
+        }
+        ops += 3;
+    }
+    return ops;
+}
+
+fn renderSettingsLayoutTab(
+    ctrl: *const ReaderController,
+    ctx: RenderCtx,
+    lo: layout_mod.SettingsLayout,
+    pill_font: ui_gfx.FontId,
+) u32 {
+    var ops: u32 = 0;
+    const s = ctrl.settings;
+    var val_buf: [80]u8 = undefined;
+
+    if (!lo.margin_preset_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.margin_preset_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.margin_preset_card.x +| 14, lo.margin_preset_card.y +| 8, lo.margin_preset_card.w -| 28, 22), "MARGIN PRESETS", .left, ctx.theme.muted, ctx.theme.surface);
+        const presets = [_]settings_mod.MarginPreset{ .narrow, .balanced, .wide };
+        const matched = s.matchingMarginPreset();
+        const wide_labels = lo.viewport.w >= 720;
+        for (presets, lo.margin_preset_pills) |preset, r| {
+            if (r.isEmpty()) continue;
+            const active = matched != null and matched.? == preset;
+            const lbl = if (wide_labels) preset.detailLabel() else preset.label();
+            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        ops += 2;
     }
 
-    return render_mod.finishStats(ctx, ops);
+    const mh_txt = std.fmt.bufPrint(&val_buf, "{d} px", .{s.margins.left}) catch "";
+    ops += drawStepperRow(ctx, lo.margin_h_row, "Left / Right Margin", mh_txt, pill_font);
+
+    const mv_txt = std.fmt.bufPrint(&val_buf, "{d} px", .{s.margins.top}) catch "";
+    ops += drawStepperRow(ctx, lo.margin_v_row, "Top / Bottom Margin", mv_txt, pill_font);
+
+    const ls_txt = std.fmt.bufPrint(&val_buf, "{d}%", .{s.line_spacing_pct}) catch "";
+    ops += drawStepperRow(ctx, lo.line_space_row, "Line Spacing", ls_txt, pill_font);
+
+    const pg_txt = std.fmt.bufPrint(&val_buf, "{d} px", .{s.para_spacing_px}) catch "";
+    ops += drawStepperRow(ctx, lo.para_gap_row, "Paragraph Gap", pg_txt, pill_font);
+
+    if (!lo.align_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.align_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.align_card.x +| 14, lo.align_card.y +| 10, lo.align_card.w -| 28, 22), "TEXT ALIGNMENT", .left, ctx.theme.muted, ctx.theme.surface);
+        const aligns = [_]settings_mod.TextAlignment{ .justified, .left };
+        for (aligns, lo.align_pills) |al, r| {
+            if (r.isEmpty()) continue;
+            const active = (al == .justified) == s.isJustified();
+            ui_gfx.drawPill(ctx.surf, r, pill_font, al.label(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        ops += 2;
+    }
+
+    if (!lo.layout_info_card.isEmpty()) {
+        const cfg = epub_mod.ReflowConfig.fromSettings(s, ctrl.engine.viewport_w, ctrl.engine.viewport_h);
+        const summary = std.fmt.bufPrint(&val_buf, "Canvas: {d} x {d} px  \xC2\xB7  ~{d} lines/page", .{
+            cfg.contentTextWidth(),
+            cfg.effectiveContentHeight(),
+            cfg.linesPerPage(),
+        }) catch "";
+        drawSettingsRow(ctx, lo.layout_info_card, summary);
+        ops += 2;
+    }
+    return ops;
+}
+
+fn renderSettingsDisplayTab(
+    ctrl: *const ReaderController,
+    ctx: RenderCtx,
+    lo: layout_mod.SettingsLayout,
+    pill_font: ui_gfx.FontId,
+) u32 {
+    var ops: u32 = 0;
+    const s = ctrl.settings;
+    var val_buf: [64]u8 = undefined;
+
+    if (!lo.gc16_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.gc16_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.gc16_card.x +| 14, lo.gc16_card.y +| 10, lo.gc16_card.w -| 28, 22), "GC16 FULL REFRESH", .left, ctx.theme.muted, ctx.theme.surface);
+        const active_idx = s.gc16PresetIndex();
+        const gc_labels = [_][]const u8{ "Off", "3", "6", "12", "20" };
+        for (gc_labels, lo.gc16_pills, 0..) |lbl, r, i| {
+            if (r.isEmpty()) continue;
+            const active = i == active_idx;
+            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        ops += 2;
+    }
+
+    if (!lo.footer_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.footer_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.footer_card.x +| 14, lo.footer_card.y +| 10, lo.footer_card.w -| 28, 22), "FOOTER", .left, ctx.theme.muted, ctx.theme.surface);
+        const fstyles = [_]settings_mod.FooterStyle{ .full, .compact, .hidden };
+        const active_fs = s.effectiveFooterStyle();
+        for (fstyles, lo.footer_pills) |fs, r| {
+            if (r.isEmpty()) continue;
+            const active = fs == active_fs;
+            ui_gfx.drawPill(ctx.surf, r, pill_font, fs.label(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        ops += 2;
+    }
+
+    if (!lo.status_bar_row.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.status_bar_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.status_bar_label, "Status Bar", .left, ctx.theme.ink, ctx.theme.surface);
+        const sb_labels = [_][]const u8{ "Show", "Hide" };
+        for (sb_labels, lo.status_bar_pills, 0..) |lbl, r, i| {
+            if (r.isEmpty()) continue;
+            const active = (i == 0) == s.show_status_bar;
+            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        ops += 2;
+    }
+
+    if (!lo.tap_zone_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.tap_zone_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.tap_zone_card.x +| 14, lo.tap_zone_card.y +| 10, lo.tap_zone_card.w -| 28, 22), "TAP ZONES", .left, ctx.theme.muted, ctx.theme.surface);
+        const zones = [_]settings_mod.TapZoneLayout{ .standard, .one_hand_left, .one_hand_right, .edges_only };
+        const tz_font = if (lo.viewport.w >= 780) pill_font else ctx.font(.caption);
+        for (zones, lo.tap_zone_pills) |z, r| {
+            if (r.isEmpty()) continue;
+            const active = s.tap_zone_layout == z;
+            ui_gfx.drawPill(ctx.surf, r, tz_font, z.label(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        ops += 2;
+    }
+
+    if (!lo.rtl_row.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.rtl_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.rtl_label, "RTL Reading", .left, ctx.theme.ink, ctx.theme.surface);
+        if (!lo.rtl_toggle.isEmpty()) {
+            ui_gfx.drawToggle(ctx.surf, lo.rtl_toggle.x, lo.rtl_toggle.y, s.rtl_default, ctx.theme.accent, ctx.theme.bg);
+        }
+        ops += 3;
+    }
+
+    if (!lo.frontlight_card.isEmpty() and !lo.bright_slider.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.frontlight_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.frontlight_card.x +| 14, lo.frontlight_card.y +| 10, lo.frontlight_card.w -| 28, 22), "FRONTLIGHT", .left, ctx.theme.muted, ctx.theme.surface);
+
+        ui_gfx.drawIcon(ctx.surf, .sun, lo.frontlight_card.x +| 14, lo.bright_label.y +| 3, 20, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawTextAligned(ctx.surf, pill_font, lo.bright_label, "Bright", .left, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawSlider(ctx.surf, lo.bright_slider, s.frontlight.brightness_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.track);
+        const bp_txt = std.fmt.bufPrint(&val_buf, "{d}%", .{s.frontlight.brightness_pct}) catch "";
+        ui_gfx.drawTextAligned(ctx.surf, pill_font, lo.bright_val, bp_txt, .left, ctx.theme.ink, ctx.theme.surface);
+
+        ui_gfx.drawIcon(ctx.surf, .warmth, lo.frontlight_card.x +| 14, lo.warm_label.y +| 3, 20, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawTextAligned(ctx.surf, pill_font, lo.warm_label, "Warm", .left, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawSlider(ctx.surf, lo.warm_slider, s.frontlight.warmth_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.track);
+        const wp_txt = std.fmt.bufPrint(&val_buf, "{d}%", .{s.frontlight.warmth_pct}) catch "";
+        ui_gfx.drawTextAligned(ctx.surf, pill_font, lo.warm_val, wp_txt, .left, ctx.theme.muted, ctx.theme.surface);
+        ops += 10;
+    }
+    return ops;
+}
+
+fn drawStepperRow(ctx: RenderCtx, row: layout_mod.StepperRow, title: []const u8, val_txt: []const u8, font_id: ui_gfx.FontId) u32 {
+    if (row.card.isEmpty()) return 0;
+    ui_gfx.drawCardElevated(ctx.surf, row.card, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
+    ui_gfx.drawTextAligned(ctx.surf, font_id, row.label, title, .left, ctx.theme.ink, ctx.theme.surface);
+    ui_gfx.drawPill(ctx.surf, row.dec_pill, ctx.font(.body), "-", false, ctx.theme.border_strong, ctx.theme.bg);
+    ui_gfx.drawTextAligned(ctx.surf, font_id, row.value, val_txt, .center, ctx.theme.ink, ctx.theme.surface);
+    ui_gfx.drawPill(ctx.surf, row.inc_pill, ctx.font(.body), "+", true, ctx.theme.accent, ctx.theme.accent_fg);
+    return 5;
 }
 
 pub fn renderSyncModalCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStats {
@@ -569,4 +698,70 @@ fn drawSettingsRow(ctx: RenderCtx, rect: Rect, text: []const u8) void {
     if (rect.isEmpty()) return;
     ui_gfx.drawCardElevated(ctx.surf, rect, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), rect.insetXY(16, 8), text, .left, ctx.theme.ink, ctx.theme.surface);
+}
+
+pub fn drawBookActionSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32 {
+    if (!ctrl.book_sheet.visible) return 0;
+    const book = ctrl.shelf.findBook(ctrl.book_sheet.book_id) orelse return 0;
+    const lo = layout_mod.BookActionSheetLayout.compute(ctx.surf.width(), ctx.surf.height(), ctrl.book_sheet.showing_info);
+    if (lo.sheet.isEmpty()) return 0;
+
+    var ops: u32 = 0;
+    ui_gfx.drawCardElevated(ctx.surf, lo.sheet, ctx.theme.radius_card, ctx.theme.bg, ctx.theme.border_strong, 3);
+    ui_gfx.fillRoundedRect(ctx.surf, lo.header, @min(ctx.theme.radius_card, 12), ctx.theme.surface);
+    ctx.surf.hline(lo.header.x, lo.header.bottom(), lo.header.w, ctx.theme.border_strong);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.title, book.title(), .left, ctx.theme.ink, ctx.theme.surface);
+    var sub_buf: [96]u8 = undefined;
+    const sub = std.fmt.bufPrint(&sub_buf, "{s} \xC2\xB7 {s} \xC2\xB7 {d}%", .{
+        book.author(),
+        book.format.badge(),
+        book.progressPercent(),
+    }) catch book.author();
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.subtitle, sub, .left, ctx.theme.muted, ctx.theme.surface);
+    ops += 5;
+
+    if (!ctrl.book_sheet.showing_info) {
+        const is_bm = ctrl.annotations.isPageBookmarked(book.id, book.current_page);
+        const labels = [_][]const u8{
+            "Open",
+            if (is_bm) "Remove Bookmark" else "Bookmark",
+            "Info",
+            "Delete",
+        };
+        for (labels, lo.action_pills, 0..) |lbl, r, idx| {
+            if (r.isEmpty()) continue;
+            const filled = (idx == 0);
+            ui_gfx.drawPill(ctx.surf, r, ctx.font(.body), lbl, filled, if (filled) ctx.theme.accent else ctx.theme.border_strong, if (filled) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+    } else {
+        var info_buf: [192]u8 = undefined;
+        const size_kb = (book.file_size_bytes +| 1023) / 1024;
+        const path_str = if (book.path_len > 0) book.path() else "Local";
+        const info_txt = std.fmt.bufPrint(&info_buf, "Format: {s}\nPages: {d} (at p.{d})\nProgress: {d}%\nSize: {d} KiB\nPath: {s}", .{
+            book.format.badge(),
+            book.total_pages,
+            @as(u64, book.current_page) + 1,
+            book.progressPercent(),
+            size_kb,
+            path_str,
+        }) catch "";
+        _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.body), lo.info_body, info_txt, .left, ctx.theme.ink, ctx.theme.bg, 6);
+        ui_gfx.drawPill(ctx.surf, lo.close_pill, ctx.font(.body), "Close", true, ctx.theme.accent, ctx.theme.accent_fg);
+        ops += 2;
+    }
+    return ops;
+}
+
+pub fn drawDictActionBarCtx(popup_bounds: Rect, ctx: RenderCtx) u32 {
+    const lo = layout_mod.DictActionBarLayout.compute(popup_bounds, ctx.surf.width(), ctx.surf.height());
+    if (lo.bar.isEmpty()) return 0;
+    ui_gfx.drawCardElevated(ctx.surf, lo.bar, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, 2);
+    const labels = [_][]const u8{ "Highlight", "Note", "Close" };
+    for (labels, lo.pills, 0..) |lbl, r, idx| {
+        if (r.isEmpty()) continue;
+        const filled = (idx == 0);
+        ui_gfx.drawPill(ctx.surf, r, ctx.font(.caption), lbl, filled, if (filled) ctx.theme.accent else ctx.theme.border_strong, if (filled) ctx.theme.accent_fg else ctx.theme.bg);
+    }
+    return 4;
 }

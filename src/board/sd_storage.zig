@@ -13,6 +13,7 @@
 //! - Versioned, IEEE CRC-32 verified `/STATE/{READER,DAP,RECENT}.BIN` state persistence.
 
 const std = @import("std");
+pub const wav_parser = @import("wav_parser.zig");
 
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_NAME_LEN: usize = 128;
@@ -117,12 +118,7 @@ pub fn parsePgmHeader(data: []const u8) ?PgmHeader {
     i += 1;
     const expected: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
     if (data.len - i < expected) return null;
-    return .{
-        .width = @intCast(w),
-        .height = @intCast(h),
-        .max_val = @intCast(maxv),
-        .data_offset = i,
-    };
+    return .{ .width = @intCast(w), .height = @intCast(h), .max_val = @intCast(maxv), .data_offset = i };
 }
 
 fn isPgmSpace(ch: u8) bool {
@@ -363,10 +359,7 @@ pub fn SdStorageService(comptime Comms: type) type {
         temp_seq: u16 = 1,
         stats: StorageStats = .{},
         pub fn init(raw_io: BlockIo) Self {
-            return .{
-                .raw_io = raw_io,
-                .blk = BlkDev.init(raw_io),
-            };
+            return .{ .raw_io = raw_io, .blk = BlkDev.init(raw_io) };
         }
         fn cachedBlockIo(self: *Self) BlockIo {
             const Shim = struct {
@@ -621,25 +614,69 @@ pub fn SdStorageService(comptime Comms: type) type {
             }
             return total;
         }
+        /// Zero-heap streaming read of `dir`/`name` into `dst`, rejecting overflow cleanly.
+        pub fn readFileToBuf(self: *Self, dir: []const u8, name: []const u8, dst: []u8) StorageError!usize {
+            if (dir.len == 0 or dir[0] != '/') return StorageError.InvalidPath;
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+                return StorageError.InvalidFileName;
+            }
+            var path_buf: [256]u8 = undefined;
+            const full = joinPath(dir, name, &path_buf) orelse return StorageError.InvalidPath;
+            return self.readFile(full, dst);
+        }
+        fn copyMediaEntry(e: Comms.DirEntry) MediaEntry {
+            var m = MediaEntry{ .name_len = e.name_len, .is_dir = e.is_dir, .file_size = e.file_size };
+            @memcpy(m.name_buf[0..e.name_len], e.name());
+            return m;
+        }
         /// List entries inside `abs_path` into caller-provided fixed slice.
         pub fn listDir(self: *Self, abs_path: []const u8, out: []MediaEntry) StorageError![]MediaEntry {
             const v = try self.volume();
             const ent = v.statPath(abs_path) catch |err| return mapFatToStorage(err);
             if (!ent.is_dir) return StorageError.NotADirectory;
             var raw_buf: [MAX_DIR_LIST]Comms.DirEntry = undefined;
-            const cap = @min(raw_buf.len, out.len);
-            const entries = v.listDir(ent.first_cluster, raw_buf[0..cap]) catch |err|
+            const entries = v.listDir(ent.first_cluster, raw_buf[0..@min(raw_buf.len, out.len)]) catch |err|
                 return mapFatToStorage(err);
-            for (entries, 0..) |e, idx| {
-                var m = MediaEntry{
-                    .name_len = e.name_len,
-                    .is_dir = e.is_dir,
-                    .file_size = e.file_size,
-                };
-                @memcpy(m.name_buf[0..e.name_len], e.name());
-                out[idx] = m;
-            }
+            for (entries, 0..) |e, idx| out[idx] = copyMediaEntry(e);
             return out[0..entries.len];
+        }
+        fn listDirByExt(self: *Self, abs_path: []const u8, exts: []const []const u8, out: []MediaEntry) StorageError![]MediaEntry {
+            const v = try self.volume();
+            const ent = v.statPath(abs_path) catch |err| return mapFatToStorage(err);
+            if (!ent.is_dir) return StorageError.NotADirectory;
+            var raw_buf: [MAX_DIR_LIST]Comms.DirEntry = undefined;
+            const entries = v.listDir(ent.first_cluster, &raw_buf) catch |err| return mapFatToStorage(err);
+            var count: usize = 0;
+            for (entries) |e| {
+                if (count >= out.len) break;
+                if (e.is_dir or !hasAnyExtIgnoreCase(e.name(), exts)) continue;
+                out[count] = copyMediaEntry(e);
+                count += 1;
+            }
+            return out[0..count];
+        }
+        /// List e-book files (`*.EPUB`, `*.CBZ`, `*.TXT`, case-insensitive) in `/BOOKS`.
+        pub fn listBooks(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
+            return self.listDirByExt(dir_books, &.{ ".EPUB", ".CBZ", ".TXT" }, out);
+        }
+        /// List audio tracks (`*.WAV`, `*.FLAC`, `*.MP3`, case-insensitive) in `/MUSIC`.
+        pub fn listMusic(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
+            return self.listDirByExt(dir_music, &.{ ".WAV", ".FLAC", ".MP3" }, out);
+        }
+        /// Delete `/STATE/{READER,DAP,RECENT}.BIN` for factory reset, returning count deleted.
+        pub fn wipeStateFiles(self: *Self) StorageError!u8 {
+            const v = try self.volume();
+            if (v.io.isWriteProtected(v.io.ptr)) return StorageError.WriteProtected;
+            const paths = [_][]const u8{ dir_state ++ "/" ++ file_reader_state, dir_state ++ "/" ++ file_dap_state, dir_state ++ "/" ++ file_recent_state };
+            var deleted: u8 = 0;
+            for (paths) |p| {
+                _ = self.deleteFile(p) catch |err| switch (err) {
+                    StorageError.NotFound => continue,
+                    else => return err,
+                };
+                deleted += 1;
+            }
+            return deleted;
         }
         /// Delete a regular 8.3 file and reclaim its FAT32 cluster chain.
         pub fn deleteFile(self: *Self, abs_path: []const u8) StorageError!u32 {
@@ -943,8 +980,18 @@ fn writeDirEntryBytes(dst: []u8, short_name: *const [11]u8, attr: u8, first_clus
 
 fn bytesToMibCeil(bytes: u64) u32 {
     if (bytes == 0) return 0;
-    const mib = (bytes + (1024 * 1024) - 1) / (1024 * 1024);
-    return @intCast(@min(mib, std.math.maxInt(u32)));
+    return @intCast(@min((bytes + (1024 * 1024) - 1) / (1024 * 1024), std.math.maxInt(u32)));
+}
+
+fn hasAnyExtIgnoreCase(name: []const u8, exts: []const []const u8) bool {
+    for (exts) |ext| {
+        if (name.len > ext.len and std.ascii.eqlIgnoreCase(name[name.len - ext.len ..], ext)) return true;
+    }
+    return false;
+}
+
+test "wav_parser sub-module tests" {
+    _ = wav_parser;
 }
 
 test "PGM header codec and camera 8.3 filename normalization" {
@@ -1482,4 +1529,256 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
     try std.testing.expectEqual(CardEvent.hot_ejected, svc2.pollCardDetect(.{ .enforce_min_fat32_clusters = false }));
     try std.testing.expect(!svc2.isMounted());
     try std.testing.expect(!svc2.stats.stats_valid);
+}
+
+test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" {
+    try std.testing.expect(hasAnyExtIgnoreCase("Dune.epub", &.{ ".EPUB", ".CBZ", ".TXT" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("BOOK.CBZ", &.{ ".EPUB", ".CBZ", ".TXT" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("notes.TxT", &.{ ".EPUB", ".CBZ", ".TXT" }));
+    try std.testing.expect(!hasAnyExtIgnoreCase(".TXT", &.{ ".EPUB", ".CBZ", ".TXT" }));
+    try std.testing.expect(!hasAnyExtIgnoreCase("IMAGE.PGM", &.{ ".EPUB", ".CBZ", ".TXT" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("01_Goldberg.FLAC", &.{ ".WAV", ".FLAC", ".MP3" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("track.wav", &.{ ".WAV", ".FLAC", ".MP3" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("SONG.Mp3", &.{ ".WAV", ".FLAC", ".MP3" }));
+    try std.testing.expect(!hasAnyExtIgnoreCase("COVER.JPG", &.{ ".WAV", ".FLAC", ".MP3" }));
+
+    const MediaTestComms = struct {
+        pub const BusError = error{ IoError, Timeout, NotReady, BufferFull, MediaRemoved, OutOfRange, WriteProtected };
+        pub const SdError = error{ CardNotPresent, HotEjectLatched, NotInitialized, WriteProtected, InvalidCsd, OutOfRange, IoFailed };
+        pub const Fat32Error = error{ IoFailed, InvalidBootSector, UnsupportedSectorSize, InvalidBpb, BadCluster, ClusterLoopDetected, InvalidPath, NotFound, NotADirectory, IsADirectory };
+        pub const AtomicError = Fat32Error || error{ WriteProtected, DiskFull, CrcMismatch, InvalidFileName, DirectoryFull, NotOpen, AlreadyFinalized, Faulted };
+        pub const MountOptions = struct { enforce_min_fat32_clusters: bool = true };
+        pub const CommitOptions = struct { expected_crc32: ?u32 = null, verify_readback: bool = true };
+        pub const CommitReceipt = struct { bytes_written: u32, crc32: u32, first_cluster: u32, replaced_existing: bool };
+
+        pub const BlockIo = struct {
+            ptr: *anyopaque,
+            isCardInserted: *const fn (*anyopaque) bool,
+            isWriteProtected: *const fn (*anyopaque) bool,
+            readCidCsd: *const fn (*anyopaque, *[16]u8, *[16]u8) BusError!void,
+            readSector: *const fn (*anyopaque, u32, *[SECTOR_SIZE]u8) BusError!void,
+            writeSector: *const fn (*anyopaque, u32, *const [SECTOR_SIZE]u8) BusError!void,
+            syncHardware: ?*const fn (*anyopaque) BusError!void = null,
+        };
+
+        pub const DirEntry = struct {
+            name_buf: [128]u8 = @splat(0),
+            name_len: u8 = 0,
+            is_dir: bool = false,
+            first_cluster: u32 = 0,
+            file_size: u32 = 0,
+            pub fn name(self: *const @This()) []const u8 {
+                return self.name_buf[0..self.name_len];
+            }
+            fn init(nm: []const u8, is_dir: bool, clus: u32, sz: u32) @This() {
+                var e: @This() = .{ .is_dir = is_dir, .first_cluster = clus, .file_size = sz };
+                @memcpy(e.name_buf[0..nm.len], nm);
+                e.name_len = @intCast(nm.len);
+                return e;
+            }
+        };
+
+        pub const Fat32Bpb = struct {
+            partition_lba: u32 = 0,
+            bytes_per_sector: u16 = 512,
+            sectors_per_cluster: u8 = 1,
+            reserved_sectors: u16 = 4,
+            num_fats: u8 = 2,
+            fat_size_sectors: u32 = 2,
+            root_cluster: u32 = 2,
+            total_sectors: u32 = 128,
+            fat_start_lba: u32 = 4,
+            data_start_lba: u32 = 8,
+            total_clusters: u32 = 120,
+            pub fn clusterToLba(self: @This(), clus: u32) Fat32Error!u32 {
+                if (clus < 2 or clus - 2 >= self.total_clusters) return Fat32Error.BadCluster;
+                return self.data_start_lba + (clus - 2) * self.sectors_per_cluster;
+            }
+        };
+
+        pub fn SdhiBlockDevice(comptime _: usize) type {
+            return struct {
+                io: BlockIo,
+                pub fn init(io: BlockIo) @This() {
+                    return .{ .io = io };
+                }
+                pub fn mount(_: *@This()) SdError!void {}
+                pub fn readSector(self: *@This(), lba: u32, out: *[SECTOR_SIZE]u8) SdError!void {
+                    self.io.readSector(self.io.ptr, lba, out) catch return SdError.IoFailed;
+                }
+                pub fn writeSector(self: *@This(), lba: u32, data: *const [SECTOR_SIZE]u8) SdError!void {
+                    self.io.writeSector(self.io.ptr, lba, data) catch return SdError.IoFailed;
+                }
+                pub fn flushAll(_: *@This()) SdError!usize {
+                    return 0;
+                }
+            };
+        }
+
+        pub const Fat32File = struct {
+            data: []const u8,
+            pos: usize = 0,
+            pub fn size(self: *const @This()) u32 {
+                return @intCast(self.data.len);
+            }
+            pub fn read(self: *@This(), out: []u8) Fat32Error!usize {
+                const rem = self.data.len - self.pos;
+                const take = @min(rem, out.len);
+                if (take > 0) {
+                    @memcpy(out[0..take], self.data[self.pos .. self.pos + take]);
+                    self.pos += take;
+                }
+                return take;
+            }
+        };
+
+        pub const Fat32Volume = struct {
+            io: BlockIo,
+            bpb: Fat32Bpb = .{},
+            pub fn mount(io: BlockIo, _: MountOptions) Fat32Error!@This() {
+                return .{ .io = io };
+            }
+            pub fn nextCluster(_: *@This(), _: u32) Fat32Error!?u32 {
+                return null;
+            }
+            pub fn listDir(_: *@This(), dir_clus: u32, out: []DirEntry) Fat32Error![]DirEntry {
+                const src: []const DirEntry = switch (dir_clus) {
+                    10 => &.{
+                        DirEntry.init("Subfolder", true, 11, 0),
+                        DirEntry.init("Dune.epub", false, 20, 1024),
+                        DirEntry.init("README.MD", false, 21, 128),
+                        DirEntry.init("COMIC01.CBZ", false, 22, 4096),
+                        DirEntry.init("NOTES.txt", false, 23, 19),
+                    },
+                    12 => &.{
+                        DirEntry.init("COVER.JPG", false, 30, 512),
+                        DirEntry.init("01_Bach.FLAC", false, 31, 8192),
+                        DirEntry.init("sine440.wav", false, 32, 44),
+                        DirEntry.init("PODCAST.Mp3", false, 33, 2048),
+                    },
+                    else => &.{},
+                };
+                const n = @min(src.len, out.len);
+                @memcpy(out[0..n], src[0..n]);
+                return out[0..n];
+            }
+            pub fn statPath(_: *@This(), path: []const u8) Fat32Error!DirEntry {
+                if (std.ascii.eqlIgnoreCase(path, "/BOOKS")) return DirEntry.init("BOOKS", true, 10, 0);
+                if (std.ascii.eqlIgnoreCase(path, "/MUSIC")) return DirEntry.init("MUSIC", true, 12, 0);
+                if (std.ascii.eqlIgnoreCase(path, "/STATE")) return DirEntry.init("STATE", true, 14, 0);
+                return Fat32Error.NotFound;
+            }
+            pub fn openFile(_: *@This(), path: []const u8) Fat32Error!Fat32File {
+                if (std.ascii.eqlIgnoreCase(path, "/BOOKS/NOTES.txt")) {
+                    return .{ .data = "Hello from /BOOKS!" };
+                }
+                return Fat32Error.NotFound;
+            }
+        };
+
+        pub const fat32_atomic = struct {
+            pub fn encodeShortName83(name: []const u8, out: *[11]u8) AtomicError!void {
+                @memset(out, ' ');
+                const dot = std.mem.indexOfScalar(u8, name, '.');
+                const stem = if (dot) |d| name[0..d] else name;
+                const ext = if (dot) |d| name[d + 1 ..] else "";
+                if (stem.len == 0 or stem.len > 8 or ext.len > 3) return AtomicError.InvalidFileName;
+                for (stem, 0..) |c, i| out[i] = std.ascii.toUpper(c);
+                for (ext, 0..) |c, i| out[8 + i] = std.ascii.toUpper(c);
+            }
+            pub fn cleanupOrphanTemps(_: *Fat32Volume, _: []const u8) AtomicError!u32 {
+                return 0;
+            }
+        };
+
+        pub const AtomicFileWriter = struct {
+            pub fn begin(_: *Fat32Volume, _: []const u8, _: []const u8, _: u16) AtomicError!@This() {
+                return .{};
+            }
+            pub fn write(_: *@This(), _: []const u8) AtomicError!void {}
+            pub fn commit(_: *@This(), _: CommitOptions) AtomicError!CommitReceipt {
+                return .{ .bytes_written = 0, .crc32 = 0, .first_cluster = 0, .replaced_existing = false };
+            }
+            pub fn abort(_: *@This()) void {}
+        };
+    };
+
+    const MockDisk = struct {
+        sectors: [128][SECTOR_SIZE]u8 = @splat(@splat(0)),
+        wp: bool = false,
+        fn initDisk() @This() {
+            var d = @This(){};
+            // Populate /STATE cluster 14 (LBA = 8 + 12 = 20) with READER.BIN and RECENT.BIN.
+            var dir_sec = &d.sectors[20];
+            writeDirEntryBytes(dir_sec[0..32], "READER  BIN", 0x20, 40, 120);
+            writeDirEntryBytes(dir_sec[32..64], "RECENT  BIN", 0x20, 41, 492);
+            return d;
+        }
+        fn io(self: *@This()) MediaTestComms.BlockIo {
+            return .{
+                .ptr = @ptrCast(self),
+                .isCardInserted = isIns,
+                .isWriteProtected = isWp,
+                .readCidCsd = rCidCsd,
+                .readSector = rSec,
+                .writeSector = wSec,
+            };
+        }
+        fn isIns(_: *anyopaque) bool {
+            return true;
+        }
+        fn isWp(p: *anyopaque) bool {
+            return @as(*const @This(), @ptrCast(@alignCast(p))).wp;
+        }
+        fn rCidCsd(_: *anyopaque, cid: *[16]u8, csd: *[16]u8) MediaTestComms.BusError!void {
+            @memset(cid, 0);
+            @memset(csd, 0);
+        }
+        fn rSec(p: *anyopaque, lba: u32, out: *[SECTOR_SIZE]u8) MediaTestComms.BusError!void {
+            const s: *@This() = @ptrCast(@alignCast(p));
+            out.* = s.sectors[lba];
+        }
+        fn wSec(p: *anyopaque, lba: u32, data: *const [SECTOR_SIZE]u8) MediaTestComms.BusError!void {
+            const s: *@This() = @ptrCast(@alignCast(p));
+            if (s.wp) return MediaTestComms.BusError.WriteProtected;
+            s.sectors[lba] = data.*;
+        }
+    };
+
+    var disk = MockDisk.initDisk();
+    var svc = SdStorageService(MediaTestComms).init(disk.io());
+    try std.testing.expectError(StorageError.NotMounted, svc.wipeStateFiles());
+    try svc.mount(.{ .enforce_min_fat32_clusters = false });
+
+    // listBooks filters *.EPUB, *.CBZ, *.TXT case-insensitively and skips dirs/other files.
+    var books_buf: [8]MediaEntry = undefined;
+    const books = try svc.listBooks(&books_buf);
+    try std.testing.expectEqual(@as(usize, 3), books.len);
+    try std.testing.expectEqualStrings("Dune.epub", books[0].name());
+    try std.testing.expectEqualStrings("COMIC01.CBZ", books[1].name());
+    try std.testing.expectEqualStrings("NOTES.txt", books[2].name());
+
+    // listMusic filters *.WAV, *.FLAC, *.MP3 case-insensitively.
+    var music_buf: [8]MediaEntry = undefined;
+    const music = try svc.listMusic(&music_buf);
+    try std.testing.expectEqual(@as(usize, 3), music.len);
+    try std.testing.expectEqualStrings("01_Bach.FLAC", music[0].name());
+    try std.testing.expectEqualStrings("sine440.wav", music[1].name());
+    try std.testing.expectEqualStrings("PODCAST.Mp3", music[2].name());
+
+    // readFileToBuf streams exact bytes and rejects overflow/path traversal cleanly.
+    var dst: [32]u8 = undefined;
+    const got = try svc.readFileToBuf("/BOOKS", "NOTES.txt", &dst);
+    try std.testing.expectEqualStrings("Hello from /BOOKS!", dst[0..got]);
+    var tiny: [4]u8 = undefined;
+    try std.testing.expectError(StorageError.BufferTooSmall, svc.readFileToBuf("/BOOKS", "NOTES.txt", &tiny));
+    try std.testing.expectError(StorageError.InvalidFileName, svc.readFileToBuf("/BOOKS", "../SECRET.TXT", &dst));
+    try std.testing.expectError(StorageError.InvalidPath, svc.readFileToBuf("BOOKS", "NOTES.txt", &dst));
+
+    // wipeStateFiles deletes present state files (2 of 3), ignores missing DAP.BIN, then returns 0.
+    disk.wp = true;
+    try std.testing.expectError(StorageError.WriteProtected, svc.wipeStateFiles());
+    disk.wp = false;
+    try std.testing.expectEqual(@as(u8, 2), try svc.wipeStateFiles());
+    try std.testing.expectEqual(@as(u8, 0), try svc.wipeStateFiles());
 }

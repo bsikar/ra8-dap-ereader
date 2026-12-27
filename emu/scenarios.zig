@@ -51,8 +51,10 @@ test "scenario 1: RIIC I2C discovery, TPS25751->BQ25798 4CC proxy, and SCI5 BT A
     const brd = opened.board();
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
 
-    // TPS651851 (0x68) sleeps until EPD_WAKEUP=1
+    // TPS651851 (0x68) isolated until PERIPH_5V_EN=1 (U301) and sleeps until EPD_WAKEUP=1
     const pmic_dev = board.findI2cDevice(brd, ics.tps651851.address) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!pmic_dev.acks());
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     try std.testing.expect(!pmic_dev.acks());
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     try std.testing.expect(pmic_dev.acks());
@@ -80,12 +82,20 @@ test "scenario 1: RIIC I2C discovery, TPS25751->BQ25798 4CC proxy, and SCI5 BT A
     try std.testing.expectEqual(ics.max17261.default_dev_name, std.mem.readInt(u16, rx[0..2], .little));
     fg_dev.stop();
 
-    // TPS25751S Port A (0x20) proxies BQ25798 (0x6B) PART_INFO via I2Cr 4CC
+    // TPS25751S Port A (0x20) proxies BQ25798 (0x6B) PART_INFO via async I2Cr 4CC
     const pd_dev = board.findI2cDevice(brd, ics.tps25751s.port_a_address) orelse return error.TestUnexpectedResult;
     for ([_]u8{ ics.tps25751s.reg.data1, 3, ics.bq25798.address, ics.bq25798.reg.part_info, 1 }) |b| pd_dev.write(b);
     pd_dev.stop();
     for ([_]u8{ ics.tps25751s.reg.cmd1, 4, 'I', '2', 'C', 'r' }) |b| pd_dev.write(b);
     pd_dev.stop();
+    var cmd_rx: [5]u8 = @splat(0xFF);
+    for (0..8) |_| {
+        pd_dev.write(ics.tps25751s.reg.cmd1);
+        _ = pd_dev.read(&cmd_rx);
+        pd_dev.stop();
+        if (std.mem.eql(u8, cmd_rx[1..5], &.{ 0, 0, 0, 0 })) break;
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, cmd_rx[1..5]);
     pd_dev.write(ics.tps25751s.reg.data1);
     _ = pd_dev.read(&rx);
     pd_dev.stop();
@@ -117,8 +127,9 @@ test "scenario 2: 1072x1448 EPD refresh, HV readiness guard, TPS61165 frontlight
     try std.testing.expectEqualStrings("ok=false,refreshes=0", try mounted.control("epd.refresh", "gc16", &ctl));
     try std.testing.expect(hasFaultCode(&ra8.session.custom_part.faultReport(brd), "EPD_HV_NOT_READY"));
 
-    // Power up TPS651851 HV rails + VCOM, clear fault, stage gray=6 and commit GC16
+    // Power up PERIPH_5V_EN + TPS651851 HV rails + VCOM, clear fault, stage gray=6 and commit GC16
     _ = try mounted.control("faults.clear", "", &ctl);
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_pwrup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_vcom_ctrl, true);
@@ -235,8 +246,9 @@ test "scenario 4: U328 PCA9306 camera isolation violation, power-up recovery, an
     try std.testing.expect(!imx_dev.acks());
     try std.testing.expect(hasFaultCode(&ra8.session.custom_part.faultReport(brd), "CAM_I2C_ISOLATION_VIOLATION"));
 
-    // Power up CAM_PWR_EN -> clear fault -> verify IMX708 & OV5640 IDs over RIIC
+    // Power up PERIPH_5V_EN + CAM_PWR_EN -> clear fault -> verify IMX708 & OV5640 IDs over RIIC
     _ = try mounted.control("faults.clear", "", &ctl);
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.cam_pwr_en, true);
     try std.testing.expect(imx_dev.acks());
     var id: [2]u8 = undefined;
@@ -298,10 +310,13 @@ test "scenario 5: LTC2954 power button, virtual SD fixtures & hot-eject, ESP32-C
     _ = try mounted.control("power.cycle", "", &ctl);
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
 
-    // 2. Virtual SD fixtures + sector R/W + unsafe hot-eject fault + recovery
+    // 2. Virtual SD fixtures + U103 20 ms SD_READY delay + sector R/W + unsafe hot-eject fault + recovery
     board.driveGpioOutput(&brd.pins, pins.sd_pwr_en, true);
-    board.driveGpioOutput(&brd.pins, pins.sd_io_req, true);
+    try std.testing.expect(!brd.pins.pinLevel(pins.sd_ready.port, pins.sd_ready.pin));
+    st.sd.tick(ics.sdcard.default_ready_delay_ns);
+    st.syncInputsToGpio(&brd.pins);
     try std.testing.expect(brd.pins.pinLevel(pins.sd_ready.port, pins.sd_ready.pin));
+    board.driveGpioOutput(&brd.pins, pins.sd_io_req, true);
     const epub = st.sd.findFixture("/books/alice.epub") orelse return error.TestUnexpectedResult;
     var sec: [ics.sdcard.sector_size]u8 = @splat(0);
     try st.sd.readSector(epub.start_lba, &sec);
@@ -312,16 +327,16 @@ test "scenario 5: LTC2954 power button, virtual SD fixtures & hot-eject, ESP32-C
     board.driveGpioOutput(&brd.pins, pins.sd_pwr_en, false);
     _ = try mounted.control("sd.present", "1", &ctl);
 
-    // 3. ESP32-C6 Wi-Fi scan/connect/TLS + disconnect fault + recovery
+    // 3. ESP32-C6 2.4 GHz Wi-Fi scan/connect/TLS + disconnect fault + recovery
     board.driveGpioOutput(&brd.pins, pins.wifi_pwr_en, true);
     board.driveGpioOutput(&brd.pins, pins.radio_reset_req_n, true);
     _ = try st.wifi.scan();
-    try st.wifi.connect("RA8-Lab-5G", "securepass123");
+    try st.wifi.connect("RA8-Lab-2G", "securepass123");
     try st.wifi.openTlsSession("opds.example.org");
     _ = try mounted.control("wifi.fault", "drop", &ctl);
     try std.testing.expect(hasFaultCode(&ra8.session.custom_part.faultReport(brd), "WIFI_UNEXPECTED_DISCONNECT"));
     _ = try mounted.control("wifi.fault", "clear", &ctl);
-    try st.wifi.connect("RA8-Lab-5G", "securepass123");
+    try st.wifi.connect("RA8-Lab-2G", "securepass123");
 
     // 4. PD desktop + battery + thermal + DAC telemetry with zero dropped entries
     _ = try mounted.control("faults.clear", "", &ctl);
@@ -375,6 +390,7 @@ test "scenario 6: control validates strict schemas, refreshes GPIO/amp interlock
 
     // 2. faults.clear restores EPD_PWRGOOD and AUDIO_THERM_ALERT_N on GPIO and amp pins.
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_pwrup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_vcom_ctrl, true);
@@ -461,12 +477,13 @@ test "scenario 7: real MCU bus wiring (RIIC0/1/2 isolation, SCI0 Wi-Fi AT, SDHI1
     _ = wifi_uart.feed('A');
     _ = wifi_uart.feed('T');
     try std.testing.expect(std.mem.indexOf(u8, wifi_uart.feed('\r'), "OK") != null);
-    _ = try mounted.control("wifi.telemetry", "-58,-96,36,866", &out);
+    _ = try mounted.control("wifi.telemetry", "-58,-96,6,143", &out);
     try std.testing.expectEqual(@as(i8, -58), st.wifi.rssi_dbm);
 
     // 3. CEU FrameSource attached to IMX708 virtual sensor:
     //    dark in standby, live optical frame once MODE_SELECT (0x0100=1) is written over RIIC1.
     try std.testing.expectEqualStrings("IMX708", brd.capture.source.label);
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.cam_pwr_en, true);
     var ceu_line: [64]u8 = @splat(0xAA);
     brd.capture.source.frame(1000, .{ .width = 64, .lines = 32 });

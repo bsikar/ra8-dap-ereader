@@ -14,6 +14,10 @@ const bq25798 = @import("bq25798.zig");
 
 pub const port_a_address: u7 = 0x20;
 pub const port_b_address: u7 = 0x21;
+/// Default async 4CC `I2Cr`/`I2Cw` busy window: 1 busy `CMD1` poll (or 200 us
+/// elapsed in `tick(now_ns)` for a 400 kHz `I2Cc` proxy transfer per TI SLVUCR8).
+pub const default_cmd1_busy_polls: u8 = 1;
+pub const default_cmd1_latency_ns: u64 = 200_000;
 
 pub const reg = struct {
     pub const mode: u8 = 0x03;
@@ -72,6 +76,8 @@ pub const Tps25751s = struct {
     contract_ma: u16 = 0,
     wet_port_fault: bool = false,
 
+    /// Firmware-driven `PERIPH_5V_EN` (`P501`) gating `+5V0_PERIPH` feed into `U209A`/`U209B`.
+    periph_5v_en: bool = false,
     /// Firmware-driven `USB_OTG_A_EN` (`PC09`) / `USB_OTG_B_EN` (`PC08`).
     otg_en_pin: bool = false,
     /// Latched OTG VBUS overcurrent / back-drive fault (`USB_OTG_FAULT_N` `PC11`).
@@ -81,6 +87,13 @@ pub const Tps25751s = struct {
     local_charger: ?*bq25798.Bq25798 = null,
 
     cmd1: [4]u8 = .{ 0, 0, 0, 0 },
+    cmd1_busy_polls_cfg: u8 = default_cmd1_busy_polls,
+    cmd1_latency_ns: u64 = default_cmd1_latency_ns,
+    cmd1_busy: bool = false,
+    cmd1_polls_remaining: u8 = 0,
+    cmd1_complete_at_ns: u64 = 0,
+    last_tick_ns: u64 = 0,
+    premature_data1_reads: u32 = 0,
     data1: [64]u8 = @splat(0),
     data1_len: usize = 0,
     int_event1: u32 = 0,
@@ -126,6 +139,25 @@ pub const Tps25751s = struct {
         }
     }
 
+    /// Update `PERIPH_5V_EN` (`P501`) powering `U209A`/`U209B` (`TPS2553` OTG 5V input).
+    pub fn setPeriph5vEn(self: *Tps25751s, en: bool) void {
+        self.periph_5v_en = en;
+    }
+
+    /// Configure async `CMD1` busy window (`polls = 0, latency_ns = 0` executes synchronously).
+    pub fn setCmd1Latency(self: *Tps25751s, busy_polls: u8, latency_ns: u64) void {
+        self.cmd1_busy_polls_cfg = busy_polls;
+        self.cmd1_latency_ns = latency_ns;
+    }
+
+    /// Advance virtual clock to complete in-flight `CMD1` `I2Cr`/`I2Cw` proxy transfers.
+    pub fn tick(self: *Tps25751s, now_ns: u64) void {
+        self.last_tick_ns = now_ns;
+        if (self.cmd1_busy and now_ns >= self.cmd1_complete_at_ns) {
+            self.execute4cc();
+        }
+    }
+
     /// Firmware GPIO input `USB_OTG_A_EN` (`PC09`) or `USB_OTG_B_EN` (`PC08`).
     pub fn setOtgEnable(self: *Tps25751s, enabled: bool) void {
         if (enabled and self.wet_port_fault) {
@@ -142,8 +174,9 @@ pub const Tps25751s = struct {
         if (fault) self.int_event1 |= 0x0002_0000;
     }
 
+    /// OTG 5V source active only when `+5V0_PERIPH` (`PERIPH_5V_EN`) feeds `U209A`/`U209B`.
     pub fn otgSourcing(self: *const Tps25751s) bool {
-        return self.otg_en_pin and !self.wet_port_fault and !self.otg_overcurrent_fault and !self.connected;
+        return self.periph_5v_en and self.otg_en_pin and !self.wet_port_fault and !self.otg_overcurrent_fault and !self.connected;
     }
 
     /// Hardware `PD_PWR_GOOD` / `PD_B_PWR_GOOD`: asserted when valid >= 9V PD contract.
@@ -234,7 +267,15 @@ pub const Tps25751s = struct {
             reg.cmd1 => {
                 if (body.len >= 4) {
                     @memcpy(&self.cmd1, body[0..4]);
-                    self.execute4cc();
+                    const is_proxy = std.mem.eql(u8, &self.cmd1, "I2Cr") or
+                        std.mem.eql(u8, &self.cmd1, "I2Cw");
+                    if (is_proxy and (self.cmd1_busy_polls_cfg > 0 or self.cmd1_latency_ns > 0)) {
+                        self.cmd1_busy = true;
+                        self.cmd1_polls_remaining = self.cmd1_busy_polls_cfg;
+                        self.cmd1_complete_at_ns = self.last_tick_ns +| self.cmd1_latency_ns;
+                    } else {
+                        self.execute4cc();
+                    }
                 }
             },
             reg.int_mask1 => {
@@ -269,9 +310,20 @@ pub const Tps25751s = struct {
             reg.cmd1 => blk: {
                 tmp[0] = 4;
                 @memcpy(tmp[1..5], &self.cmd1);
+                if (self.cmd1_busy) {
+                    if (self.cmd1_polls_remaining > 0) {
+                        self.cmd1_polls_remaining -= 1;
+                    }
+                    if (self.cmd1_polls_remaining == 0) {
+                        self.execute4cc();
+                    }
+                }
                 break :blk 5;
             },
             reg.data1 => blk: {
+                if (self.cmd1_busy) {
+                    self.premature_data1_reads +|= 1;
+                }
                 const n = @min(self.data1_len, 64);
                 tmp[0] = @intCast(n);
                 @memcpy(tmp[1 .. 1 + n], self.data1[0..n]);
@@ -293,13 +345,14 @@ pub const Tps25751s = struct {
                 break :blk 5;
             },
             reg.status => blk: {
+                // TI SLVUCR8 Table 3-11: STATUS[10] is Reserved (0h); wet-port
+                // liquid detect is signaled via INT_EVENT1 and WET_PORT*_FAULT_N.
                 var st: u32 = 0;
                 if (self.connected) {
                     st |= 0x0000_0001 | 0x0000_0020; // PlugPresent | PortRole=Sink
                 } else if (self.otgSourcing()) {
                     st |= 0x0000_0001; // PlugPresent | PortRole=Source
                 }
-                if (self.wet_port_fault) st |= 0x0000_0400;
                 tmp[0] = 4;
                 std.mem.writeInt(u32, tmp[1..5], st, .little);
                 break :blk 5;
@@ -335,6 +388,8 @@ pub const Tps25751s = struct {
     }
 
     fn execute4cc(self: *Tps25751s) void {
+        self.cmd1_busy = false;
+        self.cmd1_polls_remaining = 0;
         if (std.mem.eql(u8, &self.cmd1, "I2Cr")) {
             var resp: [60]u8 = @splat(0);
             if (self.data1_len == 2) {
@@ -460,6 +515,17 @@ pub const Tps25751s = struct {
     }
 };
 
+fn pollCmd1Ready(pd: *Tps25751s) !u32 {
+    var polls: u32 = 0;
+    var cmd_buf: [5]u8 = @splat(0xFF);
+    while (polls < 8) : (polls += 1) {
+        try pd.i2cWrite(&.{reg.cmd1});
+        _ = try pd.i2cRead(&cmd_buf);
+        if (std.mem.eql(u8, cmd_buf[1..5], &.{ 0, 0, 0, 0 })) return polls;
+    }
+    return error.Timeout;
+}
+
 test "TPS25751S toggles portable/desktop/OTG modes, VBUS_DET, PD_B_INT_N, and proxies BQ25798" {
     var chg = bq25798.Bq25798{};
     var pd = Tps25751s{};
@@ -477,21 +543,33 @@ test "TPS25751S toggles portable/desktop/OTG modes, VBUS_DET, PD_B_INT_N, and pr
     try std.testing.expect(pd.vbusDetPin());
     try std.testing.expectEqual(@as(u16, 15000), chg.vbus_mv);
 
-    // 1. Read BQ25798 PART_INFO (0x48) via 3-byte I2Cr [target, reg, len] -> [len=2, status=0, 0x19]
+    // 1. Read BQ25798 PART_INFO (0x48) via async 3-byte I2Cr [target, reg, len].
+    //    Immediate DATA1 read before CMD1 clears sees stale input bytes and flags premature read.
     try pd.i2cWrite(&.{ reg.data1, 3, bq25798.address, bq25798.reg.part_info, 1 });
     try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'r' });
     try pd.i2cWrite(&.{reg.data1});
     var buf: [4]u8 = undefined;
     _ = try pd.i2cRead(&buf);
+    try std.testing.expectEqual(@as(u32, 1), pd.premature_data1_reads);
+    try std.testing.expectEqual(bq25798.address, buf[1]); // stale input byte, not status 0x00!
+    // Poll CMD1 until busy "I2Cr" clears to 0x0000_0000, then read DATA1 response.
+    try std.testing.expect((try pollCmd1Ready(&pd)) >= 1);
+    try pd.i2cWrite(&.{reg.data1});
+    buf = @splat(0);
+    _ = try pd.i2cRead(&buf);
     try std.testing.expectEqual(@as(u8, 2), buf[0]);
     try std.testing.expectEqual(@as(u8, 0x00), buf[1]);
     try std.testing.expectEqual(bq25798.default_part_info, buf[2]);
 
-    // 2. Read BQ25798 PART_INFO via bsp_bindings split I2Cw [target, reg] + I2Cr [target, len]
+    // 2. Read BQ25798 PART_INFO via split I2Cw [target, reg] + I2Cr [target, len] with tick() completion.
     try pd.i2cWrite(&.{ reg.data1, 2, bq25798.address, bq25798.reg.part_info });
     try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'w' });
+    try std.testing.expect(pd.cmd1_busy);
+    pd.tick(default_cmd1_latency_ns);
+    try std.testing.expect(!pd.cmd1_busy);
     try pd.i2cWrite(&.{ reg.data1, 2, bq25798.address, 1 });
     try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'r' });
+    _ = try pollCmd1Ready(&pd);
     try pd.i2cWrite(&.{reg.data1});
     buf = @splat(0);
     _ = try pd.i2cRead(&buf);
@@ -502,25 +580,33 @@ test "TPS25751S toggles portable/desktop/OTG modes, VBUS_DET, PD_B_INT_N, and pr
     // 3. TI TRM 4-byte extended I2Cr [target, read_len, offset_len=1, reg]
     try pd.i2cWrite(&.{ reg.data1, 4, bq25798.address, 1, 1, bq25798.reg.part_info });
     try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'r' });
+    _ = try pollCmd1Ready(&pd);
     try pd.i2cWrite(&.{reg.data1});
     buf = @splat(0);
     _ = try pd.i2cRead(&buf);
     try std.testing.expectEqual(@as(u8, 0x00), buf[1]);
     try std.testing.expectEqual(bq25798.default_part_info, buf[2]);
 
-    // 4. OTG 5V source mode when disconnected, and lockout when wet-port fault active
+    // 4. OTG 5V source mode requires PERIPH_5V_EN=1 (+5V0_PERIPH feed to U209A/B) and locks out on wet-port.
     pd.disconnect();
     try std.testing.expect(!pd.vbusDetPin());
     pd.setOtgEnable(true);
+    try std.testing.expect(!pd.otgSourcing()); // PERIPH_5V_EN is LOW at reset!
+    pd.setPeriph5vEn(true);
     try std.testing.expect(pd.otgSourcing());
     try std.testing.expect(pd.vbusDetPin());
     try std.testing.expect(pd.otgFaultNPin());
     try std.testing.expectEqual(PowerMode.otg_source_5v, pd.powerMode());
 
+    // Wet-port lockout clears OTG and asserts WET_PORT_FAULT_N without fabricating reserved STATUS[10].
     pd.setWetPortFault(true);
     try std.testing.expect(!pd.wetPortFaultNPin());
     try std.testing.expect(!pd.otgSourcing());
     try std.testing.expectEqual(PowerMode.wet_port_locked, pd.powerMode());
+    try pd.i2cWrite(&.{reg.status});
+    var st_buf: [5]u8 = @splat(0);
+    _ = try pd.i2cRead(&st_buf);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, st_buf[1..5], .little) & 0x0000_0400);
     pd.setOtgEnable(true);
     try std.testing.expect(!pd.otgFaultNPin());
 
@@ -547,9 +633,10 @@ test "TPS25751S INT_MASK1 readback, INT_CLEAR1, malformed 4CC errors, and wet-po
     try pd.i2cWrite(&.{ reg.int_clear1, 4, 0x08, 0x00, 0x00, 0x00 });
     try std.testing.expect(pd.intNPin());
 
-    // Malformed short 4CC I2Cr and zero-length I2Cw report status 0x01 in DATA1.
+    // Malformed short 4CC I2Cr and zero-length I2Cw report status 0x01 in DATA1 after CMD1 completes.
     try pd.i2cWrite(&.{ reg.data1, 1, 0x6B });
     try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'r' });
+    _ = try pollCmd1Ready(&pd);
     try pd.i2cWrite(&.{reg.data1});
     var d1: [4]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 2), try pd.i2cRead(&d1));
@@ -557,6 +644,7 @@ test "TPS25751S INT_MASK1 readback, INT_CLEAR1, malformed 4CC errors, and wet-po
 
     try pd.i2cWrite(&.{ reg.data1, 3, 0x6B, 0x00, 0x01 });
     try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'w' });
+    _ = try pollCmd1Ready(&pd);
     try pd.i2cWrite(&.{reg.data1});
     try std.testing.expectEqual(@as(usize, 2), try pd.i2cRead(&d1));
     try std.testing.expectEqual(@as(u8, 0x01), d1[1]);
@@ -579,6 +667,7 @@ test "TPS25751S fails closed on truncated I2Cw, enforces IRQ mask/clear latching
     const before_ops = pd.proxy_ops;
     try pd.i2cWrite(&.{ reg.data1, 4, bq25798.address, 5, bq25798.reg.vreg_hi, 0x20 });
     try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'w' });
+    _ = try pollCmd1Ready(&pd);
     try pd.i2cWrite(&.{reg.data1});
     var resp: [8]u8 = @splat(0xFF);
     _ = try pd.i2cRead(&resp);

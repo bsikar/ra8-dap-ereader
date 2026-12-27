@@ -249,6 +249,8 @@ pub const EreaderState = struct {
     amp: ics.amp_relay.AmpRelayMonitor = .{},
     u301_epd_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U301_EPD", ics.pca9306.u301_pmic_settle_ns),
     u304_tp_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U304_TP", ics.pca9306.u304_tp_settle_ns),
+    u404_audio_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U404_AUDIO", ics.pca9306.u404_audio_settle_ns),
+    u424_dac_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U424_DAC", ics.pca9306.u424_dac_settle_ns),
     cam_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U328_CAM", ics.pca9306.u328_cam_settle_ns),
     ov5640: ics.camera.Ov5640 = .{},
     imx708: ics.camera.Imx708 = .{},
@@ -258,7 +260,8 @@ pub const EreaderState = struct {
     pwr_ctl: ics.ltc2954.Ltc2954 = .{},
     sd: ics.sdcard.VirtualSdCard = ics.sdcard.VirtualSdCard.initWithFixtures(),
 
-    periph_5v_en: bool = true,
+    /// Hardware reset default: `R283`/`R314` 100k pull-downs keep `PERIPH_5V_EN` LOW.
+    periph_5v_en: bool = false,
     manual_frontlight_override: bool = false,
     in_gpio_sync: bool = false,
     now_ns: u64 = 0,
@@ -411,6 +414,8 @@ pub const EreaderState = struct {
             self.periph_5v_en = readPin(g, pins.periph_5v_en);
         }
         self.u301_epd_iso.setGate(self.periph_5v_en, self.periph_5v_en, self.now_ns);
+        self.pd_a.setPeriph5vEn(self.periph_5v_en);
+        self.pd_b.setPeriph5vEn(self.periph_5v_en);
         self.pmic.setPins(
             self.periph_5v_en,
             readPin(g, pins.epd_wakeup),
@@ -431,7 +436,7 @@ pub const EreaderState = struct {
             self.flash.setFlashStrobe(readPin(g, pins.flash_strobe));
         }
 
-        self.sd.setControlPins(readPin(g, pins.sd_pwr_en), readPin(g, pins.sd_io_req));
+        self.sd.setControlPinsAt(readPin(g, pins.sd_pwr_en), readPin(g, pins.sd_io_req), self.now_ns);
 
         const radio_boot = if (isPinOutput(g, pins.radio_boot)) readPin(g, pins.radio_boot) else true;
         const radio_hs = if (isPinOutput(g, pins.radio_handshake)) readPin(g, pins.radio_handshake) else false;
@@ -449,6 +454,9 @@ pub const EreaderState = struct {
 
         const dig_en = readPin(g, pins.audio_dig_en);
         const aux_en = readPin(g, pins.audio_aux_en);
+        const main_pwr = self.pwr_ctl.mainPwrEn();
+        self.u404_audio_iso.setGate(dig_en, dig_en, self.now_ns);
+        self.u424_dac_iso.setGate(aux_en and main_pwr, dig_en and aux_en and main_pwr, self.now_ns);
         self.dac.setPowerRails(dig_en, aux_en);
         self.dac.setMclkFamily(if (readPin(g, pins.xu_clk_sel)) .family_48k else .family_44k1);
         self.adc.setPower(dig_en);
@@ -520,10 +528,23 @@ pub const EreaderState = struct {
             .host_card_ref = host.host_card,
         };
         self.pd_a.attachLocalCharger(&self.charger);
-        self.u301_epd_iso.setGate(true, true, 0);
+        self.pd_a.setPeriph5vEn(false);
+        self.pd_b.setPeriph5vEn(false);
+
+        // Rev 1.1 hardware reset: gated rails and PCA9306 isolators start OFF
+        // (R283/R314 PERIPH_5V_EN PD, R315 TP_PWR_EN PD, R425/R427 AUDIO PD, R364 CAM PD).
+        self.u301_epd_iso.setGate(false, false, 0);
         self.pmic.attachIsolatorPtr(&self.u301_epd_iso);
-        self.u304_tp_iso.setGate(true, true, 0);
+        self.u304_tp_iso.setGate(false, false, 0);
         self.touch.attachIsolatorPtr(&self.u304_tp_iso);
+        self.u404_audio_iso.setGate(false, false, 0);
+        self.u424_dac_iso.setGate(false, false, 0);
+        self.dac.attachCascadedIsolators(&self.u404_audio_iso, &self.u424_dac_iso);
+        self.dac.setPowerRails(false, false);
+        self.adc.attachIsolator(&self.u404_audio_iso);
+        self.adc.setPower(false);
+        self.xu316.attachIsolator(&self.u404_audio_iso);
+
         self.ov5640.attachIsolator(&self.cam_iso);
         self.imx708.attachIsolator(&self.cam_iso);
         self.imx708.attachVcm(&self.dw9807);
@@ -614,6 +635,9 @@ pub const EreaderState = struct {
         self.gauge.tick(host.delta_ns);
         self.als.tick(host.now_ns);
         self.buttons.tick(host.now_ns);
+        self.sd.tick(host.now_ns);
+        self.pd_a.tick(host.now_ns);
+        self.pd_b.tick(host.now_ns);
 
         // Live GPT10 PWM -> TPS61165 dual boost -> ED060KHE frontlight sync.
         if (host.readPwm(10)) |pwm| {

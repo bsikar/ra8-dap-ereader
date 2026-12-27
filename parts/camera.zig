@@ -1,9 +1,19 @@
 //! Rear Camera Subsystem Virtual Hardware (`IIC1_CAM` & `I2C_PWR`):
+//!
+//! EMULATOR-BRIDGE SCOPE (`CEU` vs Rev 1.1 `MIPI_CSI2`/`VIN0`):
+//! On Rev 1.1 silicon (`camera.kicad_sch`, `mcu_interfaces.kicad_sch`), `J304`
+//! (`IMX708` RPi Cam 3 `SC1223`) wires strictly to dedicated 2-lane
+//! `MIPI_CSI2` (`0x4034_7000`) + `VIN0` (`0x4034_7400`) D-PHY balls
+//! (`MIPI_DL0/1_P/N`, `MIPI_CL_P/N`); zero parallel `CEU` (`0x4034_8000`,
+//! `VIO_*`) pins are wired. The `renderCeuFrame` / `CEU FrameSource` hook below
+//! is an emulator-only bridge until `ra8-emulator` models `MIPI_CSI2` + `VIN0`;
+//! do NOT treat `CEU` capture as valid Rev 1.1 silicon transport.
+//!
 //! - `Imx708` (`0x1A`): Rev 1.1 Raspberry Pi Camera Module 3 (Sony IMX708)
 //!   CSI-2 sensor (chip ID `0x0708`, standby/streaming, exposure/gain,
-//!   calibrated AF sharpness scoring peaking at `optimal_vcm_code`, and a
-//!   real virtual optical frame provider `renderCeuFrame` + `loadHostPgm`
-//!   attachable directly to MCU `CEU` as a `FrameSource`).
+//!   calibrated AF sharpness scoring peaking at `optimal_vcm_code`, and an
+//!   emulator-bridge optical frame provider `renderCeuFrame` + `loadHostPgm`
+//!   attachable to `ra8-emulator` `CEU` as a `FrameSource`).
 //! - `Ov5640` (`0x3C`): Optional legacy OV5640 SCCB/I2C sensor (unpopulated
 //!   by default on Rev 1.1; enable via `setPopulated(true)`).
 //! - `Dw9807` (`0x0C`): Rev 1.1 DW9807 10-bit VCM autofocus actuator.

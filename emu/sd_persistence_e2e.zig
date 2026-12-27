@@ -264,6 +264,8 @@ test "Test A: Detached microSD boots honestly unmounted and Camera refuses captu
     const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
     sess.history = null;
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
     // Detach SD card before CPU0 boots.
     var ctl: [64]u8 = undefined;
@@ -330,6 +332,8 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
         const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
         sess.history = null;
         board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+        // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
+        board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
         // Format real 64 MiB FAT32 card on Board.host_card and attach to SDHI1.
         brd.host_card.release();
@@ -421,6 +425,8 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
         const state2 = board.EreaderState.fromBoard(brd2) orelse return error.TestUnexpectedResult;
         sess2.history = null;
         board.driveGpioOutput(&brd2.pins, pins.power_kill_n, true);
+        // Wave C integration note: remove once src/board/board_init.zig asserts PERIPH_5V_EN.
+        board.driveGpioOutput(&brd2.pins, pins.periph_5v_en, true);
 
         brd2.host_card.release();
         try brd2.host_card.loadBytes(saved_img);
@@ -464,6 +470,8 @@ test "Test C: Settings Safe Eject powers down SD rails cleanly (0 faults) vs abr
     const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
     sess.history = null;
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
     brd.host_card.release();
     try std.testing.expect(brd.host_card.img.resize(64 * 2048));
@@ -551,11 +559,13 @@ test "Test D: Live ESP32-C6 SCI0, FSC-BT1058 SCI5, and GPT10 frontlight hardware
     const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
     sess.history = null;
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
     var started = false;
     _ = try bootUntilReady(sess, state, &started);
 
-    // 1. Power up ESP32-C6 (SCI0) + inject live Wi-Fi link telemetry (-54 dBm / -92 dBm => SNR 38 dB).
+    // 1. Power up ESP32-C6 (SCI0) + inject live 2.4 GHz Wi-Fi link telemetry (-54 dBm / -92 dBm => SNR 38 dB).
     var ctl: [64]u8 = undefined;
     board.driveGpioOutput(&brd.pins, pins.wifi_pwr_en, true);
     board.driveGpioOutput(&brd.pins, pins.radio_reset_req_n, true);
@@ -563,14 +573,15 @@ test "Test D: Live ESP32-C6 SCI0, FSC-BT1058 SCI5, and GPT10 frontlight hardware
     state.wifi.ipv4 = .{ 192, 0, 2, 42 };
     @memcpy(state.wifi.ssid_buf[0..6], "RA8Lab");
     state.wifi.ssid_len = 6;
-    _ = try mounted.control("wifi.telemetry", "-54,-92,36,866", &ctl);
+    _ = try mounted.control("wifi.telemetry", "-54,-92,6,143", &ctl);
 
-    // 2. Power up FSC-BT1058 (SCI5) cleanly (PWR_EN -> RESET_N -> >=100 ms -> SYS_CTRL) + live LDAC link.
+    // 2. Power up FSC-BT1058 (SCI5) per datasheet (PWR_EN=1, RESET_N=0 >=100 ms, SYS_CTRL=1 >20 ms, then RESET_N=1).
     board.driveGpioOutput(&brd.pins, pins.bt_pwr_en, true);
-    board.driveGpioOutput(&brd.pins, pins.bt_reset_n, true);
-    state.bt.powered_since_ns = 0;
-    state.now_ns = @max(state.now_ns, 200_000_000);
     board.driveGpioOutput(&brd.pins, pins.bt_sys_ctrl, true);
+    state.bt.powered_since_ns = 0;
+    state.bt.sys_ctrl_since_ns = 0;
+    state.now_ns = @max(state.now_ns, 200_000_000);
+    board.driveGpioOutput(&brd.pins, pins.bt_reset_n, true);
     _ = try mounted.control("bt.connect", "112233445566,FocalUtopia,LDAC,88", &ctl);
     _ = try mounted.control("bt.link", "-62,4,28,94,LDAC,990,88", &ctl);
 
@@ -592,8 +603,8 @@ test "Test D: Live ESP32-C6 SCI0, FSC-BT1058 SCI5, and GPT10 frontlight hardware
     try std.testing.expectEqual(@as(i8, -54), m.wifi_rssi_dbm);
     try std.testing.expectEqual(@as(i8, -92), m.wifi_noise_dbm);
     try std.testing.expectEqual(@as(u8, 38), m.wifi_snr_db);
-    try std.testing.expectEqual(@as(u8, 36), m.wifi_channel);
-    try std.testing.expectEqual(@as(u16, 866), m.wifi_rate_mbps);
+    try std.testing.expectEqual(@as(u8, 6), m.wifi_channel);
+    try std.testing.expectEqual(@as(u16, 143), m.wifi_rate_mbps);
 
     try std.testing.expectEqual(@as(u8, 1), m.bt_connected);
     try std.testing.expectEqual(@as(i8, -62), m.bt_rssi_dbm);

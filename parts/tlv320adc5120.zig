@@ -1,10 +1,19 @@
 //! TI TLV320ADC5120IRTER virtual 2-ch 120 dB audio capture ADC (`I2C_SENS`
 //! @ 0x4E, isolated via U404 PCA9306DCUR gated by `AUDIO_DIG_EN`).
 //!
+//! EMULATOR-BRIDGE SCOPE (`U450` on `SSIE1 RX` vs Rev 1.1 `XU316` Wiring):
+//! On Rev 1.1 silicon (`audio_hp_guard_jacks_adc.kicad_sch`,
+//! `audio_digital.kicad_sch`), `U450` `SDOUT`/`BCLK`/`FSYNC` wire exclusively
+//! to `XU316` (`U400.9` `X1D00`, `XU_I2S_BCK`/`XU_I2S_LRCK`), NOT directly to
+//! RA8P1 `SSIE1_B` (`P700..702`, which is half-duplex TX to DAC mux `U408`/
+//! `U409`). RA8P1 configures `U450` over `I2C_SENS` (`RIIC0 @ 0x4E` behind
+//! `U404`), while silicon mic capture must traverse `XU316`. The `ssieRxThunk`
+//! `SSIE1 RX` hook below is an emulator-only PCM capture bridge.
+//!
 //! Models CTIA 3.5 mm headset mic (CH1) + onboard IM73A135 MEMS mic (CH2),
 //! sleep/wake, ASI format/rate, PGA gain/MICBIAS, active-low `AUDIO_ADC_INT_N`
-//! (`P908`) headset button IRQ, and a real RX PCM sample generator/buffer
-//! (`nextPcmWord`) hookable directly to `SSIE1` RX source.
+//! (`P908`) headset button IRQ, and an emulator-bridge RX PCM generator/buffer
+//! (`nextPcmWord`).
 const std = @import("std");
 const pca9306 = @import("pca9306.zig");
 

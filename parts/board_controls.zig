@@ -161,6 +161,24 @@ pub fn collectFaults(self: *const EreaderState, sink: *cp.FaultSink) void {
             .timestamp_ns = self.now_ns,
         });
     }
+    if (self.u404_audio_iso.hasViolation()) {
+        sink.report(.{
+            .code = "AUDIO_I2C_ISOLATION_VIOLATION",
+            .subsystem = "audio",
+            .severity = .critical,
+            .message = "Audio I2C target accessed while U404 PCA9306 isolator / AUDIO_DIG_EN was off",
+            .timestamp_ns = self.now_ns,
+        });
+    }
+    if (self.u424_dac_iso.hasViolation()) {
+        sink.report(.{
+            .code = "DAC_I2C_ISOLATION_VIOLATION",
+            .subsystem = "dac",
+            .severity = .critical,
+            .message = "ES9039Q2M accessed while U424 PCA9306 isolator / AUDIO_AUX_EN was off",
+            .timestamp_ns = self.now_ns,
+        });
+    }
     if (self.fl_drv.power_cap_fault) {
         sink.report(.{
             .code = "FL_POWER_CAP_EXCEEDED",
@@ -175,7 +193,7 @@ pub fn collectFaults(self: *const EreaderState, sink: *cp.FaultSink) void {
             .code = "FL_PWM_FLICKER_FREQ",
             .subsystem = "frontlight",
             .severity = .warning,
-            .message = "TPS61165 frontlight PWM frequency outside 5..100 kHz safe window",
+            .message = "TPS61165 frontlight PWM frequency outside 6.5..100 kHz safe window",
             .timestamp_ns = self.now_ns,
         });
     }
@@ -193,7 +211,7 @@ pub fn collectFaults(self: *const EreaderState, sink: *cp.FaultSink) void {
             .code = "BT_SYS_CTRL_SEQ_FAULT",
             .subsystem = "bt",
             .severity = .warning,
-            .message = "FSC-BT1058 SYS_CTRL asserted before 100ms post-power stabilization",
+            .message = "FSC-BT1058 boot sequence violated (need PWR_EN=1, RESET_N=0 >=100ms, SYS_CTRL=1 >20ms, then RESET_N=1)",
             .timestamp_ns = self.now_ns,
         });
     }
@@ -565,6 +583,8 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
         self.pmic.setNackFault(false);
         self.u301_epd_iso.clearFaults();
         self.u304_tp_iso.clearFaults();
+        self.u404_audio_iso.clearFaults();
+        self.u424_dac_iso.clearFaults();
         self.touch.clearIsolationFaults();
         self.therm.setStuckLowFault(false);
         self.amp.pins.audio_therm_alert_n = self.therm.alertNPin();

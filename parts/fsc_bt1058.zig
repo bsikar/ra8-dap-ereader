@@ -7,8 +7,9 @@
 //! (`zig test parts/fsc_bt1058.zig`) and mounted into `ra8-emulator` via
 //! `sciFeedThunk` (`ra8.chip.periph.sci.device.Device.feedFn`).
 //!
-//! Enforces the >= 100 ms `BT_SYS_CTRL` post-power stabilization delay and
-//! power-before-reset sequencing, preserves all legacy Feasycom AT commands
+//! Enforces the Feasycom FSC-BT1058 datasheet boot sequence (`BT_PWR_EN=1`,
+//! hold `BT_RESET_N=0` >= 100 ms, assert `BT_SYS_CTRL=1` > 20 ms while in
+//! reset, then release `BT_RESET_N=1`), preserves all legacy Feasycom AT commands
 //! (`AT`, `AT+VER`, `AT+NAME`, `AT+DEVSTAT`, `AT+A2DPSTAT`, `AT+A2DPRES`,
 //! `AT+A2DPCFG`, `AT+I2SCFG`, media controls), and adds full link/codec/RF
 //! telemetry commands (`AT+SCAN`, `AT+PLIST`, `AT+A2DPCONN=<addr>`,
@@ -16,7 +17,9 @@
 const std = @import("std");
 
 pub const sci_channel: usize = 5;
-pub const min_sys_ctrl_delay_ns: u64 = 100_000_000;
+pub const min_reset_hold_ns: u64 = 100_000_000;
+pub const min_sys_ctrl_pulse_ns: u64 = 20_000_000;
+pub const min_sys_ctrl_delay_ns: u64 = min_reset_hold_ns;
 pub const max_bt_peers: usize = 8;
 pub const max_at_line_len: usize = 96;
 pub const default_fw_version: []const u8 = "FSC-BT1058,QCC5181,V1.4.2";
@@ -150,6 +153,8 @@ pub const FscBt1058 = struct {
     reset_n: bool = true,
     sys_ctrl: bool = true,
     powered_since_ns: u64 = 0,
+    sys_ctrl_since_ns: u64 = 0,
+    sys_ctrl_valid: bool = true,
     seq_violation_count: u32 = 0,
 
     a2dp_native_rate: bool = false, // HW default AT+A2DPRES=1 (fixed 48k); 0 = native
@@ -200,16 +205,43 @@ pub const FscBt1058 = struct {
         return tbl;
     }
 
+    /// Enforces Feasycom FSC-BT1058 boot sequence:
+    /// 1. Assert `BT_PWR_EN=1` while holding `BT_RESET_N=0` for >= 100 ms.
+    /// 2. Assert `BT_SYS_CTRL=1` for > 20 ms while `BT_RESET_N=0`.
+    /// 3. Release `BT_RESET_N=1`.
     pub fn setControlPins(self: *FscBt1058, pwr_en: bool, reset_n: bool, sys_ctrl: bool, now_ns: u64) void {
         if (pwr_en and !self.pwr_en) {
             self.powered_since_ns = now_ns;
+            self.sys_ctrl_valid = false;
+            self.sys_ctrl_since_ns = if (sys_ctrl) now_ns else 0;
         }
-        if (reset_n and !self.reset_n and !pwr_en) {
-            self.seq_violation_count += 1;
+        if (!pwr_en) {
+            self.sys_ctrl_valid = false;
         }
         if (sys_ctrl and !self.sys_ctrl) {
-            if (!pwr_en or !reset_n or (now_ns -| self.powered_since_ns) < min_sys_ctrl_delay_ns) {
-                self.seq_violation_count += 1;
+            if (!pwr_en) {
+                self.seq_violation_count +|= 1;
+            } else {
+                self.sys_ctrl_since_ns = now_ns;
+            }
+        }
+        if (!sys_ctrl and self.sys_ctrl and pwr_en) {
+            if ((now_ns -| self.sys_ctrl_since_ns) > min_sys_ctrl_pulse_ns) {
+                self.sys_ctrl_valid = true;
+            }
+        }
+        if (reset_n and !self.reset_n) {
+            if (!pwr_en) {
+                self.seq_violation_count +|= 1;
+            } else {
+                const reset_held_ok = (now_ns -| self.powered_since_ns) >= min_reset_hold_ns;
+                const sys_ctrl_held_ok = self.sys_ctrl and ((now_ns -| self.sys_ctrl_since_ns) > min_sys_ctrl_pulse_ns);
+                if (sys_ctrl_held_ok) {
+                    self.sys_ctrl_valid = true;
+                }
+                if (!reset_held_ok or !self.sys_ctrl_valid) {
+                    self.seq_violation_count +|= 1;
+                }
             }
         }
         self.pwr_en = pwr_en;
@@ -224,7 +256,7 @@ pub const FscBt1058 = struct {
     }
 
     pub fn isReady(self: *const FscBt1058) bool {
-        return self.pwr_en and self.reset_n and self.sys_ctrl;
+        return self.pwr_en and self.reset_n and (self.sys_ctrl or self.sys_ctrl_valid);
     }
 
     pub fn isConnected(self: *const FscBt1058) bool {
@@ -664,18 +696,26 @@ fn deriveLqFromRssi(rssi_dbm: i8) u8 {
     return 35;
 }
 
-test "FSC-BT1058 answers AT commands and enforces 100ms SYS_CTRL sequencing" {
+test "FSC-BT1058 answers AT commands and enforces datasheet boot sequencing" {
     var bt = FscBt1058{};
     bt.setControlPins(false, false, false, 0);
     // Releasing RESET_N before PWR_EN counts as a sequence violation.
     bt.setControlPins(false, true, false, 5_000_000);
     try std.testing.expectEqual(@as(u32, 1), bt.seq_violation_count);
 
+    // Releasing RESET_N after only 30 ms (and without >20 ms SYS_CTRL) violates boot sequence.
     bt.setControlPins(false, false, false, 8_000_000);
-    bt.setControlPins(true, true, false, 10_000_000);
-    // Asserting SYS_CTRL after only 20 ms violates the 100 ms power-on spec.
-    bt.setControlPins(true, true, true, 30_000_000);
+    bt.setControlPins(true, false, false, 10_000_000);
+    bt.setControlPins(true, true, false, 40_000_000);
     try std.testing.expectEqual(@as(u32, 2), bt.seq_violation_count);
+
+    // Datasheet-compliant sequence: PWR_EN=1 with RESET_N=0 >=100 ms, SYS_CTRL=1 >20 ms, then RESET_N=1.
+    bt.setControlPins(false, false, false, 50_000_000);
+    bt.setControlPins(true, false, false, 60_000_000);
+    bt.setControlPins(true, false, true, 120_000_000); // SYS_CTRL=1 while RESET_N=0 (valid!)
+    bt.setControlPins(true, true, true, 165_000_000); // 105 ms reset hold, 45 ms SYS_CTRL pulse
+    try std.testing.expectEqual(@as(u32, 2), bt.seq_violation_count);
+    try std.testing.expect(bt.isReady());
 
     var out: [256]u8 = undefined;
     const n1 = bt.feedSlice("AT+VER\r\n", &out);
@@ -748,7 +788,9 @@ test "FSC-BT1058 SCAN, PLIST, A2DPCONN, CODEC, RSSI, LINKSTAT, and A2DPDISC matc
 
 test "FSC-BT1058 host setConnectedPeer, sciFeedThunk, and overlong AT recovery" {
     var bt = FscBt1058{};
-    bt.setControlPins(true, true, false, 0);
+    bt.setControlPins(false, false, false, 0);
+    bt.setControlPins(true, false, false, 10_000_000);
+    bt.setControlPins(true, false, true, 80_000_000);
     bt.setControlPins(true, true, true, 120_000_000);
     try std.testing.expectEqual(@as(u32, 0), bt.seq_violation_count);
 

@@ -16,6 +16,8 @@ pub const sector_size: usize = 512;
 pub const sector_count: usize = 128; // 64 KiB bounded standalone backing
 pub const max_fixtures: usize = 8;
 pub const max_backing_path: usize = 256;
+/// `U103` (`TPS3808G30`, `CT=Open`) `+3V3_SD` supervisor reset delay (12..28 ms, 20 ms typ).
+pub const default_ready_delay_ns: u64 = 20_000_000;
 
 /// Rev 1.1 RA8P1 microSD control and detect pin identifiers.
 pub const hardware_pins = struct {
@@ -72,6 +74,11 @@ pub const VirtualSdCard = struct {
     sd_pwr_en: bool = false,
     /// `TMUX1511` SDIO bus isolation request (`SD_IO_REQ` P414).
     sd_io_req: bool = false,
+    /// `U103` (`TPS3808G30`) supervisor delay before `SD_READY` (`P407`) rises.
+    ready_delay_ns: u64 = default_ready_delay_ns,
+    pwr_en_since_ns: u64 = 0,
+    last_tick_ns: u64 = 0,
+    rail_ready: bool = false,
     write_in_progress: bool = false,
 
     /// Standard 16-byte SD CID & CSD v2.0 registers.
@@ -151,11 +158,37 @@ pub const VirtualSdCard = struct {
         self.mounted_on_sdhi = mounted;
     }
 
-    pub fn setControlPins(self: *VirtualSdCard, pwr_en: bool, io_req: bool) void {
+    pub fn setControlPinsAt(self: *VirtualSdCard, pwr_en: bool, io_req: bool, now_ns: u64) void {
+        if (pwr_en and !self.sd_pwr_en) {
+            self.pwr_en_since_ns = now_ns;
+            self.rail_ready = (self.ready_delay_ns == 0);
+        } else if (!pwr_en) {
+            self.rail_ready = false;
+        }
         self.sd_pwr_en = pwr_en;
         self.sd_io_req = io_req;
+        self.last_tick_ns = @max(self.last_tick_ns, now_ns);
+        if (self.sd_pwr_en and (self.last_tick_ns -| self.pwr_en_since_ns) >= self.ready_delay_ns) {
+            self.rail_ready = true;
+        }
         if (!pwr_en or !io_req) {
             self.write_in_progress = false;
+        }
+    }
+
+    pub fn setControlPins(self: *VirtualSdCard, pwr_en: bool, io_req: bool) void {
+        self.setControlPinsAt(pwr_en, io_req, self.last_tick_ns);
+    }
+
+    /// Advance virtual clock to settle `U103` (`TPS3808G30`, 20 ms typ) `SD_READY`.
+    pub fn tick(self: *VirtualSdCard, now_ns: u64) void {
+        self.last_tick_ns = now_ns;
+        if (self.sd_pwr_en) {
+            if ((now_ns -| self.pwr_en_since_ns) >= self.ready_delay_ns) {
+                self.rail_ready = true;
+            }
+        } else {
+            self.rail_ready = false;
         }
     }
 
@@ -217,14 +250,20 @@ pub const VirtualSdCard = struct {
         return !self.card_present;
     }
 
-    /// `SD_READY` (P407): high when card inserted, powered, and isolation closed.
+    /// `SD_READY` (P407, `U103` `TPS3808G30`): depends ONLY on `+3V3_SD` (`sd_pwr_en`)
+    /// being asserted for >= 20 ms (`ready_delay_ns`), NOT on `sd_io_req` or `card_present`.
     pub fn readyPin(self: *const VirtualSdCard) bool {
-        return self.card_present and self.sd_pwr_en and self.sd_io_req;
+        return self.sd_pwr_en and self.rail_ready;
+    }
+
+    /// `U105` AND gate (`SD_IO_EN = SD_READY & SD_IO_REQ`) closing `TMUX1511` `U106`/`U107`.
+    pub fn ioEnabled(self: *const VirtualSdCard) bool {
+        return self.readyPin() and self.sd_io_req;
     }
 
     pub fn readSector(self: *VirtualSdCard, lba: u32, dst: []u8) Error!void {
         if (!self.card_present) return Error.CardAbsent;
-        if (!self.readyPin()) return Error.NotReady;
+        if (!self.ioEnabled()) return Error.NotReady;
         if (lba >= sector_count) return Error.OutOfRange;
         if (dst.len != sector_size) return Error.InvalidBufferSize;
         @memcpy(dst, &self.sectors[lba]);
@@ -233,7 +272,7 @@ pub const VirtualSdCard = struct {
 
     pub fn writeSector(self: *VirtualSdCard, lba: u32, src: []const u8) Error!void {
         if (!self.card_present) return Error.CardAbsent;
-        if (!self.readyPin()) return Error.NotReady;
+        if (!self.ioEnabled()) return Error.NotReady;
         if (!self.writable) return Error.ReadOnly;
         if (lba >= sector_count) return Error.OutOfRange;
         if (src.len != sector_size) return Error.InvalidBufferSize;
@@ -273,10 +312,18 @@ test "VirtualSdCard serves fixtures, tracks pins, and distinguishes safe vs unsa
     try std.testing.expect(!sd.unsafe_hot_eject_latched);
     try std.testing.expectEqual(@as(u32, 0), sd.unsafe_hot_eject_count);
 
-    // Re-insert, power up, and enable TMUX1511 IO path.
+    // Re-insert, power up +3V3_SD without SD_IO_REQ: SD_READY stays low until 20 ms U103 delay.
     try std.testing.expect(!sd.markPresent(true));
-    sd.setControlPins(true, true);
+    sd.setControlPinsAt(true, false, 1_000_000);
+    try std.testing.expect(!sd.readyPin());
+    sd.tick(20_999_999);
+    try std.testing.expect(!sd.readyPin());
+    sd.tick(21_000_000);
+    // SD_READY rises independently of SD_IO_REQ and card_present; IO still needs SD_IO_REQ.
     try std.testing.expect(sd.readyPin());
+    try std.testing.expect(!sd.ioEnabled());
+    sd.setControlPinsAt(true, true, 21_000_000);
+    try std.testing.expect(sd.ioEnabled());
 
     const epub = sd.findFixture("/books/alice.epub") orelse return error.TestUnexpectedResult;
     const flac = sd.findFixture("/music/test_96k.flac") orelse return error.TestUnexpectedResult;
@@ -298,8 +345,10 @@ test "VirtualSdCard serves fixtures, tracks pins, and distinguishes safe vs unsa
     try std.testing.expectEqual(@as(u8, 0xAD), check[1]);
 
     // Unsafe hot-eject while powered and IO active latches SD_UNSAFE_HOT_EJECT.
+    // SD_READY remains high while SD_PWR_EN stays high (independent of card_present).
     try std.testing.expect(sd.markPresent(false));
     try std.testing.expect(sd.cdNPin());
+    try std.testing.expect(sd.readyPin());
     try std.testing.expect(sd.unsafe_hot_eject_latched);
     try std.testing.expectEqual(@as(u32, 1), sd.unsafe_hot_eject_count);
     try std.testing.expectError(Error.CardAbsent, sd.readSector(4, &check));
@@ -316,7 +365,8 @@ test "VirtualSdCard tracks host backing metadata, SDHI counters, read-only guard
     var sd = VirtualSdCard{};
     sd.setBackingInfo("parts/sdcard.img", true, 32 * 1024 * 1024);
     sd.setMountedOnSdhi(true);
-    sd.setControlPins(true, true);
+    sd.setControlPinsAt(true, true, 0);
+    sd.tick(default_ready_delay_ns);
 
     try std.testing.expectEqualStrings("parts/sdcard.img", sd.backingPath());
     try std.testing.expect(!sd.dirty_sync_pending);
@@ -369,7 +419,8 @@ test "VirtualSdCard rejects OOB sectors, bad buffer sizes, unready states, and s
     try std.testing.expectError(Error.NotReady, sd.readSector(0, &sector));
     try std.testing.expectError(Error.NotReady, sd.writeSector(0, &sector));
 
-    sd.setControlPins(true, true);
+    sd.setControlPinsAt(true, true, 0);
+    sd.tick(default_ready_delay_ns);
     try std.testing.expectError(Error.OutOfRange, sd.readSector(sector_count, &sector));
     try std.testing.expectError(Error.OutOfRange, sd.writeSector(sector_count, &sector));
     try std.testing.expectError(Error.InvalidBufferSize, sd.readSector(0, &bad_buf));

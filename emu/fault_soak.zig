@@ -53,6 +53,7 @@ test "fault soak 1: TPS651851 NACK locks out HV refresh and recovers cleanly" {
     var out: [128]u8 = undefined;
 
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_pwrup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_vcom_ctrl, true);
@@ -220,10 +221,14 @@ test "fault soak 4: BQ25798 I2C_PD_LOCAL brownout warning and XU316 live host-mu
     // Step PD down to disconnect + sag 2S pack to 6.3 V under heavy load -> brownout warning!
     _ = try mounted.control("pd.contract", "0,0", &out);
     _ = try mounted.control("battery.set", "4,6300,-2400", &out);
+    try std.testing.expect(st.charger.isBrownout());
+    try std.testing.expect(hasFault(brd, "CHARGER_BROWNOUT_WARNING"));
+    // Verify real TI SLUSDV2 REG20 bit 3 (IBAT_OCP_STAT) via TPS25751S proxy.
+    st.charger.injectFaultStatus0(ics.bq25798.fault0_bits.ibat_ocp);
     var flt: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try st.pd_a.proxyReadReg(ics.bq25798.address, ics.bq25798.reg.fault_status0, &flt));
-    try std.testing.expect((flt[0] & 0x08) != 0);
-    try std.testing.expect(hasFault(brd, "CHARGER_BROWNOUT_WARNING"));
+    try std.testing.expect((flt[0] & ics.bq25798.fault0_bits.ibat_ocp) != 0);
+    st.charger.injectFaultStatus0(0);
 
     // Restore PD 15V/3A + pack 7.6V -> brownout clears cleanly.
     _ = try mounted.control("pd.contract", "15000,3000", &out);
@@ -315,7 +320,9 @@ test "fault soak 5: dual-core soak cycles + history_frames=240 rewind determinis
     const sess_h = opened_h.session();
     const hist = opened_h.history();
     board.driveGpioOutput(&brd_h.pins, pins.power_kill_n, true);
+    board.driveGpioOutput(&brd_h.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd_h.pins, pins.epd_wakeup, true);
+    board.driveGpioOutput(&brd_h.pins, pins.audio_dig_en, true);
 
     try sess_h.setRunBudget(.cpu0, 64);
     try std.testing.expectEqual(ra8.session.api.Ended.count, try sess_h.run(.cpu0, .run));

@@ -71,8 +71,8 @@ pub const RailSpec = struct {
     enable_gpio: ?[]const u8,
 };
 
-/// All 25 power rails from `specs/power_budget.json`.
-pub const rails: [25]RailSpec = .{
+/// All 31 Rev 1.1 power rails matching `bsikar/ra8-hardware` schematics.
+pub const rails: [31]RailSpec = .{
     .{ .name = "VSYS", .regulator = "BQ25798RQMR", .enable_gpio = null },
     .{ .name = "+3V3_AON", .regulator = "TPS7A1633DGNR", .enable_gpio = null },
     .{ .name = "+3V3_SYS", .regulator = "TPS62933DRLR", .enable_gpio = null },
@@ -81,20 +81,26 @@ pub const rails: [25]RailSpec = .{
     .{ .name = "+3V3_SD", .regulator = "TPS22950CDDCR", .enable_gpio = "SD_PWR_EN" },
     .{ .name = "+3V3_RADIO", .regulator = "TPS22964CYZPT", .enable_gpio = "WIFI_PWR_EN" },
     .{ .name = "+3V3_EPD", .regulator = "TPS651851RSLR", .enable_gpio = "EPD_PWRUP" },
+    .{ .name = "+3V3_EPD_LOGIC", .regulator = "TPS22950CDDCR", .enable_gpio = "PERIPH_5V_EN" },
     .{ .name = "+3V3_TP", .regulator = "TPS22950CDDCR", .enable_gpio = "TP_PWR_EN" },
+    .{ .name = "VDD_TOUCH_1V8", .regulator = "TPS7A2018PDBVR", .enable_gpio = "TP_PWR_EN" },
     .{ .name = "+3V3_AUDIO_DIG", .regulator = "TPS22950CDDCR", .enable_gpio = "AUDIO_DIG_EN" },
-    .{ .name = "+3V3_FLASH", .regulator = "TPS61052DRCT", .enable_gpio = "FLASH_STROBE" },
+    .{ .name = "+3V3_DAC_AVCC", .regulator = "LT3042IMSE#PBF", .enable_gpio = "AUDIO_AUX_EN" },
+    .{ .name = "+2V5_MIC", .regulator = "TPS7A2025PDBVR", .enable_gpio = "AUDIO_DIG_EN" },
+    .{ .name = "+3V3_FLASH", .regulator = "TPS61052DRCT", .enable_gpio = null },
     .{ .name = "+1V8_SYS", .regulator = "TPS629210DRLR", .enable_gpio = null },
     .{ .name = "+1V8_MIPI_HOST", .regulator = "LT3042IMSE#PBF", .enable_gpio = "CAM_PWR_EN" },
     .{ .name = "+0V9_XU316", .regulator = "TPS62825DMQR", .enable_gpio = "XU_CORE_EN" },
     .{ .name = "+5V0_PERIPH", .regulator = "TPS629210DRLR", .enable_gpio = "PERIPH_5V_EN" },
+    .{ .name = "PP5V_A", .regulator = "TPS2553DBVR", .enable_gpio = "USB_OTG_A_EN" },
+    .{ .name = "PP5V_B", .regulator = "TPS2553DBVR", .enable_gpio = "USB_OTG_B_EN" },
     .{ .name = "CAM_3V3", .regulator = "TPS7A2033PDBVR", .enable_gpio = "CAM_PWR_EN" },
     .{ .name = "BT_VBAT_IN", .regulator = "TPS7A2033PDBVR", .enable_gpio = "BT_PWR_EN" },
     .{ .name = "EPD_HV_RAILS", .regulator = "TPS651851RSLR", .enable_gpio = "EPD_PWRUP" },
     .{ .name = "FL_LED_STRINGS", .regulator = "2x TPS61165DBVR", .enable_gpio = "FL_COOL_PWM" },
     .{ .name = "+5V5_AUDIO_PRE", .regulator = "TPS629210DRLR", .enable_gpio = "AUDIO_AUX_EN" },
     .{ .name = "-5V5_AUDIO_PRE", .regulator = "TPS63700DRCR", .enable_gpio = "AUDIO_AUX_EN" },
-    .{ .name = "+5V0_AUDIO", .regulator = "LT3042IMSE#PBF", .enable_gpio = "AUDIO_AUX_EN" },
+    .{ .name = "+5V0_AUDIO", .regulator = "LT3045IMSE#PBF", .enable_gpio = "AUDIO_AUX_EN" },
     .{ .name = "-5V0_AUDIO", .regulator = "LT3094EMSE#TRPBF", .enable_gpio = "AUDIO_AUX_EN" },
     .{ .name = "+12V0_HP", .regulator = "LT8582EDKD#TRPBF", .enable_gpio = "AUDIO_DESK_EN" },
     .{ .name = "-12V0_HP", .regulator = "LT8582EDKD#TRPBF", .enable_gpio = "AUDIO_DESK_EN" },
@@ -109,21 +115,30 @@ pub const RailDependency = struct {
 pub const rail_dependencies = [_]RailDependency{
     .{ .parent = "VSYS", .child = "+3V3_AON" },
     .{ .parent = "VSYS", .child = "+3V3_SYS" },
+    .{ .parent = "VSYS", .child = "+1V8_SYS" },
+    .{ .parent = "VSYS", .child = "+5V0_PERIPH" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_MCU" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_USB" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_SD" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_RADIO" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_TP" },
+    .{ .parent = "+3V3_SYS", .child = "VDD_TOUCH_1V8" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_AUDIO_DIG" },
-    .{ .parent = "VSYS", .child = "+5V0_PERIPH" },
+    .{ .parent = "+3V3_SYS", .child = "+3V3_EPD_LOGIC" },
+    .{ .parent = "+3V3_SYS", .child = "+3V3_FLASH" },
+    .{ .parent = "+3V3_SYS", .child = "+0V9_XU316" },
+    .{ .parent = "+3V3_MCU", .child = "+1V8_MIPI_HOST" },
     .{ .parent = "+5V0_PERIPH", .child = "+3V3_EPD" },
+    .{ .parent = "+5V0_PERIPH", .child = "CAM_3V3" },
+    .{ .parent = "+5V0_PERIPH", .child = "BT_VBAT_IN" },
+    .{ .parent = "+5V0_PERIPH", .child = "PP5V_A" },
+    .{ .parent = "+5V0_PERIPH", .child = "PP5V_B" },
     .{ .parent = "+3V3_EPD", .child = "EPD_HV_RAILS" },
-    .{ .parent = "+3V3_SYS", .child = "+1V8_SYS" },
-    .{ .parent = "+1V8_SYS", .child = "+1V8_MIPI_HOST" },
-    .{ .parent = "+1V8_MIPI_HOST", .child = "CAM_3V3" },
+    .{ .parent = "+3V3_AUDIO_DIG", .child = "+2V5_MIC" },
     .{ .parent = "+3V3_AUDIO_DIG", .child = "+5V5_AUDIO_PRE" },
-    .{ .parent = "+3V3_AUDIO_DIG", .child = "-5V5_AUDIO_PRE" },
+    .{ .parent = "+5V5_AUDIO_PRE", .child = "-5V5_AUDIO_PRE" },
     .{ .parent = "+5V5_AUDIO_PRE", .child = "+5V0_AUDIO" },
+    .{ .parent = "+5V5_AUDIO_PRE", .child = "+3V3_DAC_AVCC" },
     .{ .parent = "-5V5_AUDIO_PRE", .child = "-5V0_AUDIO" },
     .{ .parent = "+5V0_AUDIO", .child = "+12V0_HP" },
     .{ .parent = "-5V0_AUDIO", .child = "-12V0_HP" },
@@ -201,5 +216,18 @@ test "battery, thermal, and display safety bounds are consistent" {
     try std.testing.expect(thermal.max_battery_charge_temp_c < thermal.foldback_board_temp_c);
     try std.testing.expect(thermal.foldback_board_temp_c < thermal.max_continuous_case_temp_c);
     try std.testing.expectEqual(@as(u32, 776_128), display.gray4_framebuffer_bytes);
-    try std.testing.expectEqual(@as(usize, 25), rails.len);
+    try std.testing.expectEqual(@as(usize, 31), rails.len);
+    const v5_audio = findRail("+5V0_AUDIO") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("LT3045IMSE#PBF", v5_audio.regulator);
+    const v3_flash = findRail("+3V3_FLASH") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?[]const u8, null), v3_flash.enable_gpio);
+    for ([_][]const u8{ "+3V3_DAC_AVCC", "+3V3_EPD_LOGIC", "VDD_TOUCH_1V8", "+2V5_MIC", "PP5V_A", "PP5V_B" }) |name| {
+        try std.testing.expect(findRail(name) != null);
+    }
+    // Verify corrected Rev 1.1 schematic parent-child edges.
+    try validateRailPowerOnOrder(&.{ "VSYS", "+1V8_SYS" });
+    try validateRailPowerOnOrder(&.{ "VSYS", "+3V3_SYS", "+3V3_MCU", "+1V8_MIPI_HOST" });
+    try validateRailPowerOnOrder(&.{ "VSYS", "+5V0_PERIPH", "CAM_3V3", "PP5V_A", "PP5V_B" });
+    try std.testing.expectError(error.ParentRailNotEnabled, validateRailPowerOnOrder(&.{ "VSYS", "+3V3_SYS", "+3V3_AUDIO_DIG", "-5V5_AUDIO_PRE" }));
+    try validateRailPowerOnOrder(&.{ "VSYS", "+3V3_SYS", "+3V3_AUDIO_DIG", "+5V5_AUDIO_PRE", "-5V5_AUDIO_PRE", "+3V3_DAC_AVCC" });
 }

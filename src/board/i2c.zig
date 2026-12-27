@@ -61,6 +61,7 @@ pub const DeviceSpec = struct {
     power_domain: []const u8,
     power_gated: bool,
     enable_signal: ?[]const u8 = null,
+    secondary_enable_signal: ?[]const u8 = null,
     isolator: ?[]const u8 = null,
     proxy_via_bus: ?BusId = null,
     proxy_via_addr: ?u7 = null,
@@ -147,7 +148,7 @@ pub const buses: [5]BusSpec = .{
         .speed_khz = 400,
         .pullup_mv = 3300,
         .pullup_rail = "+3V3_MCU",
-        .pullup_ohm = 4700,
+        .pullup_ohm = 3300,
         .scl = .{ .port = PortId.init(0x5, 12), .ball = Ball.init('P', 13), .function = "SCL1_A*1" },
         .sda = .{ .port = PortId.init(0x5, 11), .ball = Ball.init('U', 15), .function = "SDA1_A*1" },
     },
@@ -180,7 +181,7 @@ pub const devices: [17]DeviceSpec = .{
     .{ .bus = .i2c_sens, .name = "Capacitive Touch Controller", .mpn = "TT21100-56LQI44", .address_7bit = addr.tt21100, .bus_voltage_mv = 1800, .power_domain = "VDD_TOUCH_1V8", .power_gated = true, .enable_signal = "TP_PWR_EN", .isolator = "TI PCA9306DCUR (U304)" },
     .{ .bus = .i2c_sens, .name = "USB Audio Bridge Control Target", .mpn = "XU316-1024-QF60B-C24", .address_7bit = addr.xu316_ctrl, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI PCA9306DCUR (U404)" },
     .{ .bus = .i2c_sens, .name = "Ambient Light Sensor", .mpn = "OPT4001DTSR", .address_7bit = addr.opt4001, .bus_voltage_mv = 3300, .power_domain = "+3V3_MCU", .power_gated = false },
-    .{ .bus = .i2c_sens, .name = "Stereo Reference Audio DAC", .mpn = "ES9039Q2M", .address_7bit = addr.es9039q2m, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG / +3V3_DAC_AVCC", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI PCA9306DCUR (U404 + U424)" },
+    .{ .bus = .i2c_sens, .name = "Stereo Reference Audio DAC", .mpn = "ES9039Q2M", .address_7bit = addr.es9039q2m, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG / +3V3_DAC_AVCC", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .secondary_enable_signal = "AUDIO_AUX_EN", .isolator = "TI PCA9306DCUR (U404 + U424)" },
     .{ .bus = .i2c_sens, .name = "2-Ch 120dB Audio ADC", .mpn = "TLV320ADC5120IRTER", .address_7bit = addr.tlv320adc5120, .alt_address_7bit = addr.tlv320adc5120_alt, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI PCA9306DCUR (U404)" },
     .{ .bus = .iic1_cam, .name = "Rear 12MP PDAF Camera Sensor", .mpn = "Sony IMX708 (RPi Cam 3 SC1223)", .address_7bit = addr.imx708, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)" },
     .{ .bus = .iic1_cam, .name = "Rear Camera VCM Autofocus Actuator", .mpn = "Dongwoon DW9807", .address_7bit = addr.dw9807_vcm, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V/2.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)" },
@@ -241,7 +242,12 @@ test "i2c registry lookups match hardware buses and addresses" {
     const cam = findDevice(.iic1_cam, addr.imx708) orelse return error.TestUnexpectedResult;
     const cam_en = cam.enable_signal orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("CAM_PWR_EN", cam_en);
+    try std.testing.expectEqual(@as(u16, 3300), busSpec(.iic1_cam).pullup_ohm);
     try std.testing.expectEqual(@as(?DeviceSpec, null), findDevice(.iic1_cam, addr.legacy_ov5640_unpopulated));
+
+    const dac = findDevice(.i2c_sens, addr.es9039q2m) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("AUDIO_DIG_EN", dac.enable_signal.?);
+    try std.testing.expectEqualStrings("AUDIO_AUX_EN", dac.secondary_enable_signal.?);
 
     for ([_]BusId{ .i2c_pd_local, .i2c_pwr, .i2c_sens, .iic1_cam, .i2c_pdb_local }) |bid| {
         try std.testing.expectEqual(bid, busSpec(bid).id);

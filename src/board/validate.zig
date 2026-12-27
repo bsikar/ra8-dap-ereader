@@ -85,8 +85,14 @@ pub fn validateAll() ValidationError!void {
             irqs_seen[irq.channel] = true;
         }
 
-        // All RA8P1 GPIO banks MUST sit on +3V3_MCU for 16-bit SDRAM operation.
-        if (entry.io_domain != .v3v3_mcu) return error.InvalidVoltageDomainForSdram;
+        // All RA8P1 GPIO banks MUST sit on +3V3_MCU for 16-bit SDRAM operation,
+        // except VBATT sub-oscillator pins RTC_XCOUT (P214) and RTC_XCIN (P215) on +3V3_AON.
+        const is_vbatt_subosc = entry.port.bank == 0x2 and (entry.port.pin == 14 or entry.port.pin == 15);
+        if (is_vbatt_subosc) {
+            if (entry.io_domain != .v3v3_aon) return error.InvalidVoltageDomainForSdram;
+        } else if (entry.io_domain != .v3v3_mcu) {
+            return error.InvalidVoltageDomainForSdram;
+        }
         if (entry.direction == .nc_spare and entry.external_domain != .unused) {
             return error.InvalidExternalDomainForSignal;
         }
@@ -125,6 +131,9 @@ pub fn validateAll() ValidationError!void {
         if (dev.power_gated) {
             const en = dev.enable_signal orelse return error.PowerGatedDeviceMissingEnable;
             if (pinmux.findBySignal(en) == null) return error.PowerGatedDeviceMissingEnable;
+            if (dev.secondary_enable_signal) |sec_en| {
+                if (pinmux.findBySignal(sec_en) == null) return error.PowerGatedDeviceMissingEnable;
+            }
             if (dev.isolator == null) return error.PowerGatedDeviceMissingIsolator;
         }
         if (dev.proxy_via_bus) |pbus| {
@@ -206,7 +215,12 @@ pub fn validatePinSlice(entries: []const pinmux.PinMuxEntry) ValidationError!voi
             if (irqs_seen[irq.channel]) return error.DuplicateIrqChannel;
             irqs_seen[irq.channel] = true;
         }
-        if (entry.io_domain != .v3v3_mcu) return error.InvalidVoltageDomainForSdram;
+        const is_vbatt_subosc = entry.port.bank == 0x2 and (entry.port.pin == 14 or entry.port.pin == 15);
+        if (is_vbatt_subosc) {
+            if (entry.io_domain != .v3v3_aon) return error.InvalidVoltageDomainForSdram;
+        } else if (entry.io_domain != .v3v3_mcu) {
+            return error.InvalidVoltageDomainForSdram;
+        }
         if (entry.direction == .nc_spare and entry.external_domain != .unused) {
             return error.InvalidExternalDomainForSignal;
         }
@@ -232,6 +246,9 @@ pub fn validateI2cDevices(devs: []const i2c.DeviceSpec) ValidationError!void {
         if (dev.power_gated) {
             const en = dev.enable_signal orelse return error.PowerGatedDeviceMissingEnable;
             if (pinmux.findBySignal(en) == null) return error.PowerGatedDeviceMissingEnable;
+            if (dev.secondary_enable_signal) |sec_en| {
+                if (pinmux.findBySignal(sec_en) == null) return error.PowerGatedDeviceMissingEnable;
+            }
             if (dev.isolator == null) return error.PowerGatedDeviceMissingIsolator;
         }
         if (dev.proxy_via_bus) |pbus| {

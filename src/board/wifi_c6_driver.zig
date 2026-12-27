@@ -10,9 +10,15 @@
 //! fabricated fallback values.
 
 const std = @import("std");
+const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
+const mcu = @import("mcu.zig");
 
 pub const sci_channel: u8 = hal_mmio.sci.esp32_channel;
+pub const max_2g4_channel: u8 = 14;
+pub const sdio_strap_hold_ms: u32 = 3;
+pub const power_rail_settle_ms: u32 = 5;
+pub const uart_rts_port: mcu.PortId = mcu.PortId.init(0x6, 4); // P604 RADIO_UART_RTS -> ESP32-C6 IO4 strap
 pub const max_ssid_len: usize = 32;
 pub const max_ip_len: usize = 20;
 pub const max_fw_ver_len: usize = 48;
@@ -205,6 +211,80 @@ pub const WifiTelemetry = struct {
         self.link_rate_mbps = null;
     }
 };
+
+/// ESP32-C6 is strictly 2.4 GHz (IEEE 802.11ax 20 MHz, channels 1..14, <= 143.4 Mbps).
+pub fn isValid2g4Channel(channel: u8) bool {
+    return channel >= 1 and channel <= max_2g4_channel;
+}
+
+pub const BootMode = enum(u1) {
+    normal = 0,
+    download = 1,
+};
+
+fn drivePortPin(mmio: hal_mmio.MmioBus, p: mcu.PortId, high: bool) void {
+    const bit: u32 = @as(u32, 1) << p.pin;
+    const pcntr1_addr = hal_mmio.port_io.port0_base +
+        @as(usize, p.bank) * hal_mmio.port_io.port_stride +
+        hal_mmio.port_io.off_pcntr1;
+    const cur = mmio.read32(pcntr1_addr);
+    if ((cur & bit) == 0) mmio.write32(pcntr1_addr, cur | bit);
+    mmio.write32(hal_mmio.port_io.pcntr3Addr(p.bank), if (high) bit else (bit << 16));
+}
+
+fn writePfsDualUnlock(mmio: hal_mmio.MmioBus, p: mcu.PortId, pfs_val: u32) void {
+    mmio.write8(hal_mmio.port_io.pwpr_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwpr_addr, hal_mmio.port_io.pwpr_pfswe);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, hal_mmio.port_io.pwpr_pfswe);
+    mmio.write32(hal_mmio.port_io.pfsAddr(p), pfs_val);
+    mmio.write8(hal_mmio.port_io.pwpr_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwpr_addr, hal_mmio.port_io.pwpr_b0wi);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, 0);
+    mmio.write8(hal_mmio.port_io.pwprs_addr, hal_mmio.port_io.pwpr_b0wi);
+}
+
+/// Power on `ESP32-C6-WROOM-1-N8` driving `WIFI_PWR_EN` (P707), `RADIO_RESET_REQ_N` (P706),
+/// and `RADIO_BOOT` (P601) while holding `RADIO_UART_RTS` (P604 / IO4) LOW for `>= 3 ms`
+/// across the `C6_EN` rising edge so `{IO4, IO5} = 00` latches the SDIO strap.
+pub fn powerOnSequence(
+    mmio: hal_mmio.MmioBus,
+    delay_ctx: *anyopaque,
+    delay_ms_fn: *const fn (*anyopaque, u32) void,
+    mode: BootMode,
+) void {
+    // 1. Keep C6_EN low via RADIO_RESET_REQ_N=0, set RADIO_BOOT, and force P604 GPIO_OUT LOW.
+    drivePortPin(mmio, gpio.radio.reset_req_n.port, false);
+    drivePortPin(mmio, gpio.radio.boot.port, mode == .normal);
+    // Temporarily switch P604 to GPIO_OUT (PMR=0, PDR=1, PODR=0) for SDIO strapping.
+    writePfsDualUnlock(mmio, uart_rts_port, 0x0000_0404);
+    drivePortPin(mmio, uart_rts_port, false);
+    mmio.barrier();
+
+    // 2. Enable +3V3_RADIO load switch (U310) and wait for rail ramp + strap setup.
+    drivePortPin(mmio, gpio.radio.wifi_pwr_en.port, true);
+    mmio.barrier();
+    delay_ms_fn(delay_ctx, power_rail_settle_ms);
+
+    // 3. Release C6_EN rising edge while holding RADIO_UART_RTS (P604) LOW >= 3 ms across edge.
+    delay_ms_fn(delay_ctx, sdio_strap_hold_ms);
+    drivePortPin(mmio, gpio.radio.reset_req_n.port, true);
+    mmio.barrier();
+    delay_ms_fn(delay_ctx, sdio_strap_hold_ms);
+
+    // 4. Restore P604 to SCI0_B CTS_RTS0_B (PMR=1, PSEL=0x04, DSCR=medium).
+    writePfsDualUnlock(mmio, uart_rts_port, (0x04 << 24) | (1 << 16) | (1 << 10));
+    mmio.barrier();
+}
+
+/// Cleanly power down `ESP32-C6` with all control lines LOW to prevent back-powering.
+pub fn powerOffSequence(mmio: hal_mmio.MmioBus) void {
+    drivePortPin(mmio, gpio.radio.reset_req_n.port, false);
+    drivePortPin(mmio, uart_rts_port, false);
+    drivePortPin(mmio, gpio.radio.boot.port, false);
+    drivePortPin(mmio, gpio.radio.wifi_pwr_en.port, false);
+    mmio.barrier();
+}
 
 /// Compute SNR in dB (`rssi_dbm - noise_floor_dbm`, clamped to `0..255`).
 /// Returns `null` if either measurement is absent.
@@ -780,14 +860,171 @@ fn findTerminalStatus(buf: []const u8) ?bool {
     return null;
 }
 
+test "ESP32-C6 AT exchange parses VER, STAT (CSV and KV), RSSI, SCAN, and computes SNR" {
+    var mock: MockEsp32Uart = .{};
+    var drv = WifiC6Driver.init(mock.transport());
+
+    const ver = try drv.queryVersion();
+    try std.testing.expectEqualStrings("ESP32-C6,V1.2.0", ver);
+
+    const st_csv = try drv.queryStatus();
+    const v1 = st_csv.view();
+    try std.testing.expect(v1.connected);
+    try std.testing.expectEqualStrings("RA8-Lab-2G4", v1.ssid.?);
+    try std.testing.expectEqualStrings("192.0.2.42", v1.ip.?);
+    try std.testing.expectEqual(@as(?i8, -54), v1.rssi_dbm);
+    try std.testing.expectEqual(@as(?i8, -92), v1.noise_floor_dbm);
+    try std.testing.expectEqual(@as(?u8, 38), v1.snr_db);
+    try std.testing.expectEqual(@as(?u8, 6), v1.channel);
+    try std.testing.expect(isValid2g4Channel(v1.channel.?));
+    try std.testing.expectEqual(@as(?u16, 143), v1.link_rate_mbps);
+    try std.testing.expectEqualStrings("ESP32-C6,V1.2.0", v1.fw_version.?);
+
+    // Key=value AT format parses identically and derives SNR when omitted.
+    mock.use_kv_format = true;
+    mock.rssi_dbm = -60;
+    mock.noise_floor_dbm = -95;
+    mock.channel = 11;
+    mock.link_rate_mbps = 114;
+    const st_kv = try drv.queryStatus();
+    try std.testing.expectEqual(@as(?i8, -60), st_kv.rssi_dbm);
+    try std.testing.expectEqual(@as(?u8, 35), st_kv.computedSnrDb());
+    try std.testing.expectEqual(@as(?u8, 11), st_kv.channel);
+    try std.testing.expect(isValid2g4Channel(st_kv.channel.?));
+    try std.testing.expectEqual(@as(?u16, 114), st_kv.link_rate_mbps);
+
+    // AT+RSSI parses live 5-field response cleanly.
+    const rssi_live = try drv.queryRssi();
+    try std.testing.expectEqual(@as(?i8, -60), rssi_live.rssi_dbm);
+    try std.testing.expectEqual(@as(?i8, -95), rssi_live.noise_floor_dbm);
+    try std.testing.expectEqual(@as(?u8, 35), rssi_live.snr_db);
+
+    // AT+SCAN parses 2.4 GHz APs cleanly (ESP32-C6 is strictly 2.4 GHz).
+    var aps: [4]ScanEntry = @splat(.{});
+    const ap_count = try drv.scan(&aps);
+    try std.testing.expectEqual(@as(usize, 3), ap_count);
+    try std.testing.expectEqualStrings("RA8-Lab-2G4", aps[0].ssid());
+    try std.testing.expectEqual(@as(?u8, 11), aps[0].channel);
+    try std.testing.expectEqual(@as(?u8, 44), aps[0].computedSnrDb());
+    try std.testing.expectEqual(WifiSecurity.wpa3, aps[0].security);
+    try std.testing.expectEqualStrings("Library-WiFi", aps[1].ssid());
+    try std.testing.expectEqual(@as(?u8, 28), aps[1].computedSnrDb());
+    try std.testing.expectEqual(WifiSecurity.wpa2, aps[1].security);
+    try std.testing.expectEqualStrings("Cafe-Guest", aps[2].ssid());
+    try std.testing.expectEqual(WifiSecurity.open, aps[2].security);
+    for (aps[0..ap_count]) |ap| {
+        try std.testing.expect(isValid2g4Channel(ap.channel.?));
+    }
+
+    // Open AP join sends AT+JOIN=<ssid> cleanly and updates SSID/IP without fabricating RF metrics.
+    try drv.join("Cafe-Guest", "");
+    try std.testing.expect(drv.telemetry.connected);
+    try std.testing.expectEqualStrings("Cafe-Guest", drv.telemetry.ssid().?);
+    try std.testing.expectEqualStrings("192.0.2.42", drv.telemetry.ip().?);
+    try std.testing.expectEqual(@as(?i8, null), drv.telemetry.rssi_dbm);
+
+    // WPA join with short passphrase is rejected honestly (+ERR=AuthFailed / ERROR).
+    try std.testing.expectError(error.CommandRejected, drv.join("RA8-Lab-2G4", "short"));
+    // Valid WPA passphrase joins cleanly (and permits commas inside passphrase).
+    try drv.join("RA8-Lab-2G4", "pass,word123");
+    try std.testing.expectEqualStrings("RA8-Lab-2G4", drv.telemetry.ssid().?);
+    try std.testing.expectError(error.InvalidArgument, drv.join("Bad,SSID", "password123"));
+}
+
+test "ESP32-C6 powerOnSequence drives WIFI_PWR_EN/RADIO_BOOT/RESET and holds P604 LOW >= 3 ms across C6_EN edge" {
+    const StrapTrace = struct {
+        port_state: [16]u16 = @splat(0),
+        now_ms: u32 = 0,
+        rts_low_at_reset_rise: bool = false,
+        pwr_high_at_reset_rise: bool = false,
+        boot_level_at_reset_rise: bool = false,
+        reset_rise_ms: u32 = 0,
+        rts_pfs_restored: bool = false,
+        pwpr_unlocked: bool = false,
+        pwprs_unlocked: bool = false,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn pinHigh(self: *const @This(), p: mcu.PortId) bool {
+            return ((self.port_state[p.bank] >> p.pin) & 1) != 0;
+        }
+        fn delayMs(raw: *anyopaque, ms: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.now_ms += ms;
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(raw: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            if (addr == hal_mmio.port_io.pwpr_addr and val == hal_mmio.port_io.pwpr_pfswe) s.pwpr_unlocked = true;
+            if (addr == hal_mmio.port_io.pwprs_addr and val == hal_mmio.port_io.pwpr_pfswe) s.pwprs_unlocked = true;
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(raw: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            if (addr == hal_mmio.port_io.pfsAddr(uart_rts_port)) {
+                if ((val & (1 << 16)) != 0 and ((val >> 24) & 0x1F) == 0x04) {
+                    s.rts_pfs_restored = true;
+                }
+                return;
+            }
+            if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * hal_mmio.port_io.port_stride) {
+                const rel = addr - hal_mmio.port_io.port0_base;
+                if ((rel % hal_mmio.port_io.port_stride) == hal_mmio.port_io.off_pcntr3) {
+                    const bank = rel / hal_mmio.port_io.port_stride;
+                    const was_rst = s.pinHigh(gpio.radio.reset_req_n.port);
+                    s.port_state[bank] = (s.port_state[bank] | @as(u16, @truncate(val))) & ~@as(u16, @truncate(val >> 16));
+                    if (!was_rst and s.pinHigh(gpio.radio.reset_req_n.port)) {
+                        s.rts_low_at_reset_rise = !s.pinHigh(uart_rts_port);
+                        s.pwr_high_at_reset_rise = s.pinHigh(gpio.radio.wifi_pwr_en.port);
+                        s.boot_level_at_reset_rise = s.pinHigh(gpio.radio.boot.port);
+                        s.reset_rise_ms = s.now_ms;
+                    }
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var tr: StrapTrace = .{};
+    powerOnSequence(tr.bus(), &tr, StrapTrace.delayMs, .normal);
+    try std.testing.expect(tr.pwpr_unlocked);
+    try std.testing.expect(tr.pwprs_unlocked);
+    try std.testing.expect(tr.pwr_high_at_reset_rise);
+    try std.testing.expect(tr.boot_level_at_reset_rise);
+    try std.testing.expect(tr.rts_low_at_reset_rise);
+    try std.testing.expect(tr.reset_rise_ms >= power_rail_settle_ms + sdio_strap_hold_ms);
+    try std.testing.expect(tr.now_ms - tr.reset_rise_ms >= sdio_strap_hold_ms);
+    try std.testing.expect(tr.rts_pfs_restored);
+
+    powerOffSequence(tr.bus());
+    try std.testing.expect(!tr.pinHigh(gpio.radio.wifi_pwr_en.port));
+    try std.testing.expect(!tr.pinHigh(gpio.radio.reset_req_n.port));
+    try std.testing.expect(!tr.pinHigh(gpio.radio.boot.port));
+    try std.testing.expect(!tr.pinHigh(uart_rts_port));
+    try std.testing.expect(!isValid2g4Channel(0));
+    try std.testing.expect(!isValid2g4Channel(36));
+    try std.testing.expect(!isValid2g4Channel(44));
+    try std.testing.expect(isValid2g4Channel(1));
+    try std.testing.expect(isValid2g4Channel(14));
+}
+
 const MockEsp32Uart = struct {
     connected: bool = true,
-    ssid: []const u8 = "RA8-Lab-5G",
+    ssid: []const u8 = "RA8-Lab-2G4",
     ip: []const u8 = "192.0.2.42",
     rssi_dbm: i8 = -54,
     noise_floor_dbm: i8 = -92,
-    channel: u8 = 36,
-    link_rate_mbps: u16 = 866,
+    channel: u8 = 6,
+    link_rate_mbps: u16 = 143,
     malformed_reply: ?[]const u8 = null,
     silent: bool = false,
     use_kv_format: bool = false,
@@ -883,7 +1120,7 @@ const MockEsp32Uart = struct {
         }
         if (std.mem.eql(u8, cmd, "AT+SCAN")) {
             self.setReply(
-                "\r\n+SCAN=RA8-Lab-5G,-48,-92,44,36,WPA3\r\n" ++
+                "\r\n+SCAN=RA8-Lab-2G4,-48,-92,44,11,WPA3\r\n" ++
                     "+SCAN=Library-WiFi,-63,-91,28,6,WPA2\r\n" ++
                     "+SCAN=Cafe-Guest,-74,-92,18,1,OPEN\r\n" ++
                     "OK\r\n",
@@ -918,71 +1155,6 @@ const MockEsp32Uart = struct {
         self.setReply("\r\nERROR\r\n");
     }
 };
-
-test "ESP32-C6 AT exchange parses VER, STAT (CSV and KV), RSSI, SCAN, and computes SNR" {
-    var mock: MockEsp32Uart = .{};
-    var drv = WifiC6Driver.init(mock.transport());
-
-    const ver = try drv.queryVersion();
-    try std.testing.expectEqualStrings("ESP32-C6,V1.2.0", ver);
-
-    const st_csv = try drv.queryStatus();
-    const v1 = st_csv.view();
-    try std.testing.expect(v1.connected);
-    try std.testing.expectEqualStrings("RA8-Lab-5G", v1.ssid.?);
-    try std.testing.expectEqualStrings("192.0.2.42", v1.ip.?);
-    try std.testing.expectEqual(@as(?i8, -54), v1.rssi_dbm);
-    try std.testing.expectEqual(@as(?i8, -92), v1.noise_floor_dbm);
-    try std.testing.expectEqual(@as(?u8, 38), v1.snr_db);
-    try std.testing.expectEqual(@as(?u8, 36), v1.channel);
-    try std.testing.expectEqual(@as(?u16, 866), v1.link_rate_mbps);
-    try std.testing.expectEqualStrings("ESP32-C6,V1.2.0", v1.fw_version.?);
-
-    // Key=value AT format parses identically and derives SNR when omitted.
-    mock.use_kv_format = true;
-    mock.rssi_dbm = -60;
-    mock.noise_floor_dbm = -95;
-    mock.channel = 149;
-    mock.link_rate_mbps = 1200;
-    const st_kv = try drv.queryStatus();
-    try std.testing.expectEqual(@as(?i8, -60), st_kv.rssi_dbm);
-    try std.testing.expectEqual(@as(?u8, 35), st_kv.computedSnrDb());
-    try std.testing.expectEqual(@as(?u8, 149), st_kv.channel);
-    try std.testing.expectEqual(@as(?u16, 1200), st_kv.link_rate_mbps);
-
-    // AT+RSSI parses live 5-field response cleanly.
-    const rssi_live = try drv.queryRssi();
-    try std.testing.expectEqual(@as(?i8, -60), rssi_live.rssi_dbm);
-    try std.testing.expectEqual(@as(?i8, -95), rssi_live.noise_floor_dbm);
-    try std.testing.expectEqual(@as(?u8, 35), rssi_live.snr_db);
-
-    // AT+SCAN parses exact parts/esp32_c6.zig format cleanly.
-    var aps: [4]ScanEntry = @splat(.{});
-    const ap_count = try drv.scan(&aps);
-    try std.testing.expectEqual(@as(usize, 3), ap_count);
-    try std.testing.expectEqualStrings("RA8-Lab-5G", aps[0].ssid());
-    try std.testing.expectEqual(@as(?u8, 44), aps[0].computedSnrDb());
-    try std.testing.expectEqual(WifiSecurity.wpa3, aps[0].security);
-    try std.testing.expectEqualStrings("Library-WiFi", aps[1].ssid());
-    try std.testing.expectEqual(@as(?u8, 28), aps[1].computedSnrDb());
-    try std.testing.expectEqual(WifiSecurity.wpa2, aps[1].security);
-    try std.testing.expectEqualStrings("Cafe-Guest", aps[2].ssid());
-    try std.testing.expectEqual(WifiSecurity.open, aps[2].security);
-
-    // Open AP join sends AT+JOIN=<ssid> cleanly and updates SSID/IP without fabricating RF metrics.
-    try drv.join("Cafe-Guest", "");
-    try std.testing.expect(drv.telemetry.connected);
-    try std.testing.expectEqualStrings("Cafe-Guest", drv.telemetry.ssid().?);
-    try std.testing.expectEqualStrings("192.0.2.42", drv.telemetry.ip().?);
-    try std.testing.expectEqual(@as(?i8, null), drv.telemetry.rssi_dbm);
-
-    // WPA join with short passphrase is rejected honestly (+ERR=AuthFailed / ERROR).
-    try std.testing.expectError(error.CommandRejected, drv.join("RA8-Lab-5G", "short"));
-    // Valid WPA passphrase joins cleanly (and permits commas inside passphrase).
-    try drv.join("RA8-Lab-5G", "pass,word123");
-    try std.testing.expectEqualStrings("RA8-Lab-5G", drv.telemetry.ssid().?);
-    try std.testing.expectError(error.InvalidArgument, drv.join("Bad,SSID", "password123"));
-}
 
 test "disconnected, unattached, and malformed Wi-Fi replies return honest nulls with zero fallbacks" {
     // Unattached hardware returns all-null telemetry and NotAttached on commands.

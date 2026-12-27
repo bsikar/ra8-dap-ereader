@@ -1,8 +1,9 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Freestanding live hardware telemetry poller over RA8P1 `RIIC2` (`I2C_PWR`),
-//! `RIIC1` (`I2C_DISP`), and GPIO fault pins (`P108` `AUDIO_THERM_ALERT_N`).
+//! Freestanding live hardware telemetry poller over RA8P1 `RIIC2` (`I2C_PWR`)
+//! and GPIO fault pins (`P108` `AUDIO_THERM_ALERT_N`, `P006` `WET_PORT_FAULT_N`,
+//! `PC12` `WET_PORT_B_FAULT_N`).
 //!
 //! Never fabricates default sensor values: every reading is optional (`?T = null`)
 //! until an actual I2C transfer succeeds with valid data.
@@ -41,9 +42,13 @@ pub const HardwareTelemetry = struct {
     health_pct: ?u8 = null,
     tte_min: ?u16 = null,
 
-    // TPS25751S @ 0x20 Port A (RIIC2, USB-C PD)
+    // TPS25751S @ 0x20 Port A & 0x21 Port B (RIIC2, USB-C PD) + wet-port GPIOs (P006 / PC12)
     pd_polled: bool = false,
     pd_connected: bool = false,
+    pd_b_polled: bool = false,
+    pd_b_connected: bool = false,
+    pd_wet_port_a: bool = false,
+    pd_wet_port_b: bool = false,
     pd_wet_fault: bool = false,
     pd_mv: ?u16 = null,
     pd_ma: ?u16 = null,
@@ -54,7 +59,7 @@ pub const HardwareTelemetry = struct {
     charge_phase: ?ChargePhase = null,
     charger_fault_bits: ?u8 = null,
 
-    // TPS651851 @ 0x68 (RIIC1, when PERIPH_5V_EN & EPD_WAKEUP high)
+    // TPS651851 @ 0x68 (RIIC2 / I2C_PWR, when PERIPH_5V_EN & EPD_WAKEUP high)
     epd_pmic_temp_dc: ?i16 = null,
 
     pub fn validMask(self: *const HardwareTelemetry) u8 {
@@ -144,9 +149,15 @@ fn readLe16(bus: *bsp_bindings.HardwareRiicBus, addr: u7, reg: u8) ?[2]u8 {
 pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
     var out: HardwareTelemetry = .{};
 
-    // Hardware comparator pin: active-low AUDIO_THERM_ALERT_N (P108).
+    // Hardware comparator pins: active-low AUDIO_THERM_ALERT_N (P108),
+    // WET_PORT_FAULT_N (P006), and WET_PORT_B_FAULT_N (PC12).
     const therm_pin = bsp_bindings.HardwareGpioPin.init(mmio, gpio.audio.therm_alert_n);
     out.therm_alert_active = !therm_pin.readHigh();
+    const wet_a_pin = bsp_bindings.HardwareGpioPin.init(mmio, gpio.power.wet_port_fault_n);
+    const wet_b_pin = bsp_bindings.HardwareGpioPin.init(mmio, gpio.power.wet_port_b_fault_n);
+    out.pd_wet_port_a = !wet_a_pin.readHigh();
+    out.pd_wet_port_b = !wet_b_pin.readHigh();
+    out.pd_wet_fault = out.pd_wet_port_a or out.pd_wet_port_b;
 
     if (bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr)) |pwr_bus_init| {
         var pwr_bus = pwr_bus_init;
@@ -184,31 +195,53 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
             }
         }
 
-        // 3. TPS25751S @ 0x20 Port A (USB-C PD status & active contract PDO)
-        var st_buf: [5]u8 = @splat(0);
-        if (pwr_bus.writeRead(i2c.addr.tps25751_port_a, &.{0x1A}, &st_buf)) |_| {
-            if (st_buf[0] >= 4) {
-                out.pd_polled = true;
-                const st_word = std.mem.readInt(u32, st_buf[1..5], .little);
-                out.pd_connected = (st_word & 0x0000_0001) != 0;
-                out.pd_wet_fault = (st_word & 0x0000_0400) != 0;
-            }
-        } else |_| {}
-
-        var pdo_buf: [5]u8 = @splat(0);
-        if (out.pd_polled) {
-            if (pwr_bus.writeRead(i2c.addr.tps25751_port_a, &.{0x34}, &pdo_buf)) |_| {
-                if (pdo_buf[0] >= 4) {
-                    const pdo = std.mem.readInt(u32, pdo_buf[1..5], .little);
-                    const v_mv: u32 = ((pdo >> 10) & 0x3FF) * 50;
-                    const i_ma: u32 = (pdo & 0x3FF) * 10;
-                    const mw: u32 = (v_mv * i_ma) / 1000;
-                    out.pd_mv = @intCast(@min(v_mv, std.math.maxInt(u16)));
-                    out.pd_ma = @intCast(@min(i_ma, std.math.maxInt(u16)));
-                    out.pd_watts = @intCast(@min(mw / 1000, std.math.maxInt(u16)));
-                    out.pd_desktop_ready = out.pd_connected and !out.pd_wet_fault and v_mv >= 9000 and mw >= 15_000;
+        // 3. TPS25751S @ 0x20 Port A & @ 0x21 Port B (USB-C PD status & active contract PDO).
+        // Wet-port detection comes strictly from hardware GPIO pins (P006 / PC12), never reserved STATUS[10].
+        var best_mw: u32 = 0;
+        for ([_]struct { addr: u7, is_port_b: bool }{
+            .{ .addr = i2c.addr.tps25751_port_a, .is_port_b = false },
+            .{ .addr = i2c.addr.tps25751_port_b, .is_port_b = true },
+        }) |port| {
+            var st_buf: [5]u8 = @splat(0);
+            var port_polled = false;
+            var port_conn = false;
+            if (pwr_bus.writeRead(port.addr, &.{0x1A}, &st_buf)) |_| {
+                if (st_buf[0] >= 4) {
+                    port_polled = true;
+                    const st_word = std.mem.readInt(u32, st_buf[1..5], .little);
+                    port_conn = (st_word & 0x0000_0001) != 0;
                 }
             } else |_| {}
+            if (!port.is_port_b) {
+                out.pd_polled = port_polled;
+                if (port_conn) out.pd_connected = true;
+            } else {
+                out.pd_b_polled = port_polled;
+                out.pd_b_connected = port_conn;
+                if (port_polled) out.pd_polled = true;
+                if (port_conn) out.pd_connected = true;
+            }
+            if (port_polled) {
+                var pdo_buf: [5]u8 = @splat(0);
+                if (pwr_bus.writeRead(port.addr, &.{0x34}, &pdo_buf)) |_| {
+                    if (pdo_buf[0] >= 4) {
+                        const pdo = std.mem.readInt(u32, pdo_buf[1..5], .little);
+                        const v_mv: u32 = ((pdo >> 10) & 0x3FF) * 50;
+                        const i_ma: u32 = (pdo & 0x3FF) * 10;
+                        const mw: u32 = (v_mv * i_ma) / 1000;
+                        if (out.pd_mv == null or mw > best_mw) {
+                            best_mw = mw;
+                            out.pd_mv = @intCast(@min(v_mv, std.math.maxInt(u16)));
+                            out.pd_ma = @intCast(@min(i_ma, std.math.maxInt(u16)));
+                            out.pd_watts = @intCast(@min(mw / 1000, std.math.maxInt(u16)));
+                        }
+                        const port_wet = if (port.is_port_b) out.pd_wet_port_b else out.pd_wet_port_a;
+                        if (port_conn and !out.pd_wet_fault and !port_wet and v_mv >= 9000 and mw >= 15_000) {
+                            out.pd_desktop_ready = true;
+                        }
+                    }
+                } else |_| {}
+            }
         }
 
         // 4. BQ25798 @ 0x6B via TPS25751S 0x20 I2Cr 4CC proxy
@@ -234,15 +267,24 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
         } else |_| {}
     }
 
-    // 5. TPS651851 @ 0x68 (RIIC1 / I2C_DISP, gated by PERIPH_5V_EN and EPD_WAKEUP)
+    // 5. TPS651851 @ 0x68 (RIIC2 / I2C_PWR, gated by PERIPH_5V_EN and EPD_WAKEUP).
+    // Trigger TMST1 (0x0D) bit 7 (READ_THERM=1) and poll CONV_END (bit 5) before reading TMST_VALUE (0x00).
     const epd_wake = bsp_bindings.HardwareGpioPin.init(mmio, gpio.epd.wakeup);
     if (epd_wake.readHigh()) {
         if (bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr)) |disp_bus_init| {
             var disp_bus = disp_bus_init;
-            var tmst: [1]u8 = .{0};
-            if (disp_bus.writeRead(i2c.addr.tps651851, &.{0x00}, &tmst)) |_| {
-                const temp_c: i8 = @bitCast(tmst[0]);
-                out.epd_pmic_temp_dc = @as(i16, temp_c) * 10;
+            if (disp_bus.write(i2c.addr.tps651851, &.{ 0x0D, 0x80 })) |_| {
+                var conv_polls: u8 = 0;
+                while (conv_polls < 16) : (conv_polls += 1) {
+                    var tmst1: [1]u8 = .{0};
+                    disp_bus.writeRead(i2c.addr.tps651851, &.{0x0D}, &tmst1) catch break;
+                    if ((tmst1[0] & 0x20) != 0) break;
+                }
+                var tmst: [1]u8 = .{0};
+                if (disp_bus.writeRead(i2c.addr.tps651851, &.{0x00}, &tmst)) |_| {
+                    const temp_c: i8 = @bitCast(tmst[0]);
+                    out.epd_pmic_temp_dc = @as(i16, temp_c) * 10;
+                } else |_| {}
             } else |_| {}
         }
     }
@@ -283,4 +325,131 @@ test "HardwareTelemetry defaults strictly honest (all null until polled)" {
     try std.testing.expectEqual(@as(?i16, null), empty.peakTempDc());
     try std.testing.expect(!empty.pd_desktop_ready);
     try std.testing.expect(!empty.isCharging());
+}
+
+test "pollHardware reads real wet-port GPIOs, polls Port B 0x21, and triggers TPS651851 TMST1 before TMST_VALUE" {
+    const TelemetryMock = struct {
+        port_in: [16]u32 = @splat(0),
+        active_addr: u7 = 0,
+        reg_ptr: u8 = 0,
+        tx_idx: usize = 0,
+        rx_stage: [8]u8 = @splat(0),
+        rx_pos: usize = 0,
+        rx_primed: bool = false,
+        tmst1_triggered: bool = false,
+        port_b_polled: bool = false,
+        port_a_status_word: u32 = 0x0000_0400, // reserved bit 10 set -> MUST be ignored!
+        port_b_status_word: u32 = 0x0000_0001, // Port B connected
+        port_b_pdo: u32 = ((15_000 / 50) << 10) | (3_000 / 10), // 15V/3A = 45W
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn setPin(self: *@This(), sig: gpio.Signal, high: bool) void {
+            const bit: u32 = @as(u32, 1) << sig.port.pin;
+            if (high) self.port_in[sig.port.bank] |= bit else self.port_in[sig.port.bank] &= ~bit;
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == hal_mmio.riic.off_iccr2) return 0;
+            if (off == hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre | (1 << 6) | (1 << 5);
+            if (off == hal_mmio.riic.off_icdrr) {
+                if (!s.rx_primed) {
+                    s.rx_primed = true;
+                    return 0;
+                }
+                const b = if (s.rx_pos < s.rx_stage.len) s.rx_stage[s.rx_pos] else 0;
+                s.rx_pos += 1;
+                return b;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == hal_mmio.riic.off_iccr2 and (val & hal_mmio.riic.iccr2_st) != 0) {
+                s.tx_idx = 0;
+                s.rx_pos = 0;
+                s.rx_primed = false;
+                return;
+            }
+            if (off == hal_mmio.riic.off_icdrt) {
+                if (s.tx_idx == 0) {
+                    s.active_addr = @truncate(val >> 1);
+                    if ((val & 1) != 0) s.stageRead();
+                } else if (s.tx_idx == 1) {
+                    s.reg_ptr = val;
+                } else if (s.tx_idx == 2) {
+                    if (s.active_addr == i2c.addr.tps651851 and s.reg_ptr == 0x0D and (val & 0x80) != 0) {
+                        s.tmst1_triggered = true;
+                    }
+                }
+                s.tx_idx += 1;
+            }
+        }
+        fn stageRead(s: *@This()) void {
+            s.rx_stage = @splat(0);
+            if (s.active_addr == i2c.addr.tps25751_port_a and s.reg_ptr == 0x1A) {
+                s.rx_stage[0] = 4;
+                std.mem.writeInt(u32, s.rx_stage[1..5], s.port_a_status_word, .little);
+            } else if (s.active_addr == i2c.addr.tps25751_port_b and s.reg_ptr == 0x1A) {
+                s.port_b_polled = true;
+                s.rx_stage[0] = 4;
+                std.mem.writeInt(u32, s.rx_stage[1..5], s.port_b_status_word, .little);
+            } else if (s.active_addr == i2c.addr.tps25751_port_b and s.reg_ptr == 0x34) {
+                s.rx_stage[0] = 4;
+                std.mem.writeInt(u32, s.rx_stage[1..5], s.port_b_pdo, .little);
+            } else if (s.active_addr == i2c.addr.tps25751_port_a and s.reg_ptr == 0x08) {
+                s.rx_stage[0] = 4;
+            } else if (s.active_addr == i2c.addr.tps25751_port_a and s.reg_ptr == 0x09) {
+                s.rx_stage[0] = 2;
+                s.rx_stage[1] = 0x00;
+                s.rx_stage[2] = 0x00;
+            } else if (s.active_addr == i2c.addr.tps651851 and s.reg_ptr == 0x0D) {
+                s.rx_stage[0] = if (s.tmst1_triggered) 0x20 else 0x00;
+            } else if (s.active_addr == i2c.addr.tps651851 and s.reg_ptr == 0x00) {
+                s.rx_stage[0] = if (s.tmst1_triggered) 29 else 0;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * hal_mmio.port_io.port_stride) {
+                const bank = (addr - hal_mmio.port_io.port0_base) / hal_mmio.port_io.port_stride;
+                return s.port_in[bank];
+            }
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: TelemetryMock = .{};
+    hw.setPin(gpio.audio.therm_alert_n, true);
+    hw.setPin(gpio.power.wet_port_fault_n, true);
+    hw.setPin(gpio.power.wet_port_b_fault_n, true);
+    hw.setPin(gpio.power.periph_5v_en, true);
+    hw.setPin(gpio.epd.wakeup, true);
+
+    const t_dry = pollHardware(hw.bus());
+    // Reserved STATUS[10] on Port A must NOT set pd_wet_fault when both hardware wet pins are HIGH.
+    try std.testing.expect(!t_dry.pd_wet_fault);
+    try std.testing.expect(hw.port_b_polled);
+    try std.testing.expect(t_dry.pd_b_connected);
+    try std.testing.expect(t_dry.pd_desktop_ready);
+    try std.testing.expectEqual(@as(?u16, 45), t_dry.pd_watts);
+    // TPS651851 TMST1 bit 7 must have been written before reading TMST_VALUE.
+    try std.testing.expect(hw.tmst1_triggered);
+    try std.testing.expectEqual(@as(?i16, 290), t_dry.epd_pmic_temp_dc);
+
+    // Asserting WET_PORT_B_FAULT_N (PC12) LOW trips wet fault and locks out desktop mode.
+    hw.setPin(gpio.power.wet_port_b_fault_n, false);
+    const t_wet = pollHardware(hw.bus());
+    try std.testing.expect(t_wet.pd_wet_port_b);
+    try std.testing.expect(t_wet.pd_wet_fault);
+    try std.testing.expect(!t_wet.pd_desktop_ready);
 }

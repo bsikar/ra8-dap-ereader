@@ -223,7 +223,7 @@ pub const Renderer = struct {
             ui_gfx.strokeRoundedRect(surf, lo.hud_mark, r, 2, hud_sub);
             const icon_sz: u16 = 18;
             ui_gfx.drawIcon(surf, .back, lo.hud_mark.x +| 10, lo.hud_mark.y +| (lo.hud_mark.h -| icon_sz) / 2, icon_sz, hud_fg, hud_bg);
-            ui_gfx.drawTextAligned(surf, ctx.font(.caption), Rect.init(lo.hud_mark.x +| 30, lo.hud_mark.y, lo.hud_mark.w -| 36, lo.hud_mark.h), "HOME", .center, hud_fg, hud_bg);
+            ui_gfx.drawTextAligned(surf, ctx.font(.caption), Rect.init(lo.hud_mark.x +| 30, lo.hud_mark.y, lo.hud_mark.w -| 36, lo.hud_mark.h), "Home", .center, hud_fg, hud_bg);
         }
         if (!lo.hud_preview_pill.isEmpty()) {
             const r = @min(th.radius_pill, lo.hud_preview_pill.h / 2);
@@ -783,7 +783,7 @@ pub const Renderer = struct {
                 ui_gfx.drawRule(surf, lo.gal_header.x, lo.gal_header.bottom(), lo.gal_header.w, th.border_strong, false);
             }
             if (!lo.gal_back_pill.isEmpty()) {
-                drawBackPillCompat(ctx, lo.gal_back_pill, "CAMERA");
+                drawBackPillCompat(ctx, lo.gal_back_pill, "Camera");
             }
             if (!lo.gal_title.isEmpty()) {
                 const title_font = if (lo.gal_title.w >= 240) ctx.font(.body) else ctx.font(.caption);
@@ -918,17 +918,13 @@ pub const Renderer = struct {
             drawNoticeBanner(app.notice, ctx, notice_rect);
         }
 
-        // Two-step delete confirmation modal with light Bayer scrim
+        // Two-step delete confirmation modal with sparse 31.25% Bayer scrim
         if (app.gal.delete_confirm_pending) {
             if (!lo.gal_modal.isEmpty()) {
                 const m = lo.gal_modal;
                 const w = surf.width();
                 const h = surf.height();
-                const scrim_g8: u8 = 196;
-                if (m.y > 0) ui_gfx.fillRectDither(surf, Rect.init(0, 0, w, m.y), scrim_g8);
-                if (m.bottom() < h) ui_gfx.fillRectDither(surf, Rect.init(0, m.bottom(), w, h - m.bottom()), scrim_g8);
-                if (m.x > 0) ui_gfx.fillRectDither(surf, Rect.init(0, m.y, m.x, m.h), scrim_g8);
-                if (m.right() < w) ui_gfx.fillRectDither(surf, Rect.init(m.right(), m.y, w - m.right(), m.h), scrim_g8);
+                ui_gfx.fillRectScrim(surf, Rect.init(0, 0, w, h));
 
                 ui_gfx.drawCardElevated(surf, m, th.radius_card, th.bg, th.border_strong, 3);
                 ui_gfx.strokeRoundedRect(surf, m, th.radius_card, 3, th.border_strong);
@@ -1268,4 +1264,61 @@ test "camera epaper_light renders Viewfinder, Standby, and Gallery with crisp co
         try std.testing.expect(sm_l.modal_drawn);
         try std.testing.expectEqual(@as(u32, 0), surf_l.oob_writes);
     }
+}
+
+test "camera delete confirmation modal uses sparse Bayer scrim preserving photo behind modal" {
+    const w: u16 = 1072;
+    const h: u16 = 1408;
+    const buf_gal = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(w, .gray4) * h);
+    defer std.testing.allocator.free(buf_gal);
+    const buf_mod = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(w, .gray4) * h);
+    defer std.testing.allocator.free(buf_mod);
+
+    var surf_gal = Surface.init(w, h, buf_gal, .gray4);
+    var surf_mod = Surface.init(w, h, buf_mod, .gray4);
+    const ctx_gal = RenderCtx{ .surf = &surf_gal, .theme = &ui_gfx.Theme.epaper_light };
+    const ctx_mod = RenderCtx{ .surf = &surf_mod, .theme = &ui_gfx.Theme.epaper_light };
+
+    var cam = cam_app.CameraApp.init();
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+    cam.attachPhotoLoader(.{ .load_photo_fn = testRenderPhotoLoader });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+    cam.onEnter();
+    cam.handleAction(.{ .shutter_press = 100 });
+    cam.handleAction(.open_gallery);
+    cam.handleAction(.{ .gallery_select = 0 });
+    _ = Renderer.draw(&cam, ctx_gal);
+
+    cam.handleAction(.gallery_request_delete);
+    const sm = Renderer.draw(&cam, ctx_mod);
+    try std.testing.expect(sm.modal_drawn);
+
+    // Sample a 64x64 patch of the gallery photo strictly above the modal card:
+    // sparse 31.25% scrim keeps the majority of underlying photo pixels intact
+    // while darkening roughly 5/16 of them to mid-gray (7).
+    const lo = Layout.compute(w, h, &ui_gfx.Theme.epaper_light);
+    const sample_y0: u16 = lo.gal_photo_card.y +| 40;
+    const sample_x0: u16 = lo.gal_photo_card.x +| 80;
+    try std.testing.expect(sample_y0 + 64 < lo.gal_modal.y);
+
+    var preserved: usize = 0;
+    var scrimmed: usize = 0;
+    var y: u16 = sample_y0;
+    while (y < sample_y0 + 64) : (y += 1) {
+        var x: u16 = sample_x0;
+        while (x < sample_x0 + 64) : (x += 1) {
+            const g_before = surf_gal.getPixel(x, y).toGray4();
+            const g_after = surf_mod.getPixel(x, y).toGray4();
+            if (g_before == g_after) {
+                preserved += 1;
+            } else if (g_after == 7) {
+                scrimmed += 1;
+            }
+        }
+    }
+    const total: usize = 64 * 64;
+    try std.testing.expect(preserved > total / 2);
+    try std.testing.expect(scrimmed > total / 5);
+    try std.testing.expectEqual(@as(u32, 0), surf_mod.oob_writes);
 }

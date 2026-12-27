@@ -651,6 +651,40 @@ pub fn ieeeCrc32(bytes: []const u8) u32 {
     return std.hash.Crc32.hash(bytes);
 }
 
+/// Streams `entry_name` from a resident archive into `out_buf` with zip-bomb, size, and CRC checks.
+pub noinline fn readEntryDirect(archive_bytes: []const u8, entry_name: []const u8, out_buf: []u8) ZipError![]const u8 {
+    const entry = try findEntryStreaming(archive_bytes, entry_name);
+    if (entry.uncompressed_size > MAX_UNCOMPRESSED_ENTRY_BYTES) return error.ZipBombDetected;
+    if (entry.method == .deflate and entry.uncompressed_size > 0) {
+        if (entry.compressed_size == 0 or (entry.uncompressed_size > ZIP_BOMB_RATIO_THRESHOLD_BYTES and
+            @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * MAX_COMPRESSION_RATIO))
+            return error.ZipBombDetected;
+    }
+    const lfh_off: u64 = entry.local_header_offset;
+    if (lfh_off + 30 > archive_bytes.len) return error.TruncatedArchive;
+    const lfh_idx: usize = @intCast(lfh_off);
+    if (readU32Le(archive_bytes, lfh_idx) != LFH_SIG) return error.InvalidArchive;
+    const name_len: u64 = readU16Le(archive_bytes, lfh_idx + 26);
+    const extra_len: u64 = readU16Le(archive_bytes, lfh_idx + 28);
+    const data_start_u64 = lfh_off + 30 + name_len + extra_len;
+    const comp_end_u64 = data_start_u64 + @as(u64, entry.compressed_size);
+    if (comp_end_u64 > archive_bytes.len) return error.TruncatedArchive;
+    if (@as(u64, entry.uncompressed_size) > @as(u64, out_buf.len)) return error.OutputBufferTooSmall;
+    const payload = archive_bytes[@intCast(data_start_u64)..@intCast(comp_end_u64)];
+    const out_len: usize = switch (entry.method) {
+        .stored => blk: {
+            if (payload.len != entry.uncompressed_size) return error.SizeMismatch;
+            @memcpy(out_buf[0..payload.len], payload);
+            break :blk payload.len;
+        },
+        .deflate => try inflateRaw(payload, out_buf[0..entry.uncompressed_size]),
+        else => return error.UnsupportedMethod,
+    };
+    if (out_len != entry.uncompressed_size) return error.SizeMismatch;
+    if (std.hash.Crc32.hash(out_buf[0..out_len]) != entry.crc32) return error.CrcMismatch;
+    return out_buf[0..out_len];
+}
+
 test "zip_reader parses and inflates real Project Gutenberg EPUBs from content/library" {
     const cases = [_]struct {
         path: []const u8,

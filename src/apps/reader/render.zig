@@ -26,9 +26,6 @@ pub const Rect = ui_gfx.Rect;
 
 pub const ThemeMode = enum(u8) {
     light = 0,
-
-    /// Compatibility alias for unowned `deep_hardening.zig` until integrator cleans callers.
-    pub const dark: ThemeMode = .light;
 };
 
 pub const Palette = ui_gfx.Theme;
@@ -346,7 +343,8 @@ pub fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
         }
     } else {
         ctx.surf.strokeRect(lo.page_rect, 2, ctx.theme.border);
-        ops += 1 + drawEmptyPageNotice(ctx, lo.page_rect, true, true, ctrl.statusNotice());
+        const drew_image = if (ctrl.image_page) |hk| hk.draw(ctx.surf, lo.page_rect.insetXY(2, 2)) else false;
+        ops += 1 + if (drew_image) 1 else drawEmptyPageNotice(ctx, lo.page_rect, true, true, ctrl.statusNotice());
     }
 
     // Zoom minimap when zoomed in.

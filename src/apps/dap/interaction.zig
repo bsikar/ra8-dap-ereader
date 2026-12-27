@@ -58,6 +58,7 @@ pub const HardwareDspControls = struct {
 
 pub const HitResult = enum(u8) {
     none,
+    header_back,
     nav_tab,
     browse_tab,
     library_track,
@@ -97,22 +98,33 @@ pub const TouchController = struct {
         if (input.kind == .swipe_left) {
             if (app.screen == .now_playing) {
                 app.handleAction(.next_track);
-            } else {
+                return .swipe_action;
+            } else if (app.screen == .library) {
                 app.handleAction(.next_browse_tab);
+                return .swipe_action;
             }
-            return .swipe_action;
+            return .none;
         }
         if (input.kind == .swipe_right) {
             if (app.screen == .now_playing) {
                 app.handleAction(.prev_track);
-            } else {
+                return .swipe_action;
+            } else if (app.screen == .library) {
                 app.handleAction(.prev_browse_tab);
+                return .swipe_action;
             }
-            return .swipe_action;
+            return .none;
         }
 
         const px: i32 = input.x;
         const py: i32 = input.y;
+
+        if (input.kind == .tap and !lo.header_back_pill.isEmpty() and lo.header_back_pill.contains(px, py)) {
+            if (app.screen != .library) {
+                app.handleAction(.back);
+            }
+            return .header_back;
+        }
 
         if (input.kind == .tap and lo.nav_bar.contains(px, py)) {
             for (lo.nav_tabs, 0..) |tab_r, idx| {
@@ -459,6 +471,18 @@ pub const TouchController = struct {
             app.handleAction(.{ .recorder_select_source = next_src });
             return .recorder_control;
         }
+        if (lo.rec_gain_minus.contains(px, py)) {
+            app.handleAction(.{ .recorder_gain_delta = -3 });
+            return .recorder_control;
+        }
+        if (lo.rec_gain_plus.contains(px, py)) {
+            app.handleAction(.{ .recorder_gain_delta = 3 });
+            return .recorder_control;
+        }
+        if (lo.rec_hpf_toggle.contains(px, py)) {
+            app.handleAction(.recorder_toggle_hpf);
+            return .recorder_control;
+        }
         return .none;
     }
 };
@@ -531,8 +555,8 @@ pub fn AudioDriverPhase2Bridge(comptime AudioDrv: type) type {
         ) bool {
             const locked = guard.isLockedOut();
             ctrl.wet_jack_locked = locked;
+            app.out_ctrl.setWetJackMute(locked);
             if (locked) {
-                app.out_ctrl.emergency_muted = true;
                 if (app.out_ctrl.amp_mode == .desktop) {
                     app.out_ctrl.amp_mode = .portable;
                 }
@@ -592,6 +616,26 @@ test "dap interaction hits library tabs, rows, scrubber, transport, 10-band eq d
     try std.testing.expectEqual(dap_app.Screen.output_amp, dap.screen);
     try std.testing.expectEqual(HitResult.output_route_card, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 700, .y = 160 }));
     try std.testing.expectEqual(dap_out.OutputRoute.bal_4_4mm, dap.out_ctrl.route);
+
+    // Swipe guard ignores swipes on Output/Amp and Recorder; Recorder Gain/HPF buttons respond cleanly.
+    try std.testing.expectEqual(HitResult.none, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .swipe_left, .x = 500, .y = 500 }));
+    try std.testing.expectEqual(HitResult.nav_tab, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 960, .y = 1310 }));
+    try std.testing.expectEqual(dap_app.Screen.recorder, dap.screen);
+    const rlo = dap_layout.Layout.compute(1072, 1344, false);
+    const gain0 = dap.recorder.gain_db;
+    const hpf0 = dap.recorder.hpf_enabled;
+    try std.testing.expectEqual(HitResult.recorder_control, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = rlo.rec_gain_plus.x + rlo.rec_gain_plus.w / 2,
+        .y = rlo.rec_gain_plus.y + rlo.rec_gain_plus.h / 2,
+    }));
+    try std.testing.expectEqual(gain0 + 3, dap.recorder.gain_db);
+    try std.testing.expectEqual(HitResult.recorder_control, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = rlo.rec_hpf_toggle.x + rlo.rec_hpf_toggle.w / 2,
+        .y = rlo.rec_hpf_toggle.y + rlo.rec_hpf_toggle.h / 2,
+    }));
+    try std.testing.expectEqual(!hpf0, dap.recorder.hpf_enabled);
 }
 
 test "dap interaction fault injection: maxInt(u16) coords, tiny viewports, EQ sync_dsp, and wet-jack lockout" {

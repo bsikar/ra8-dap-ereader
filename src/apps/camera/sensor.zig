@@ -8,6 +8,7 @@
 //! safe rail shutdown on exit, suspend, or hardware fault.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 
 pub const ev_min_thirds: i8 = -6; // -2.0 EV
 pub const ev_max_thirds: i8 = 6; // +2.0 EV
@@ -424,11 +425,25 @@ pub const SensorController = struct {
         self.ev_thirds = @intCast(std.math.clamp(next_val, ev_min_thirds, ev_max_thirds));
     }
 
-    pub fn formatEv(self: *const SensorController, out: []u8) []const u8 {
-        if (self.ev_thirds == 0) {
-            return std.fmt.bufPrint(out, "0.0 EV", .{}) catch out[0..0];
+    pub fn setEvThirds(self: *SensorController, val: i8) void {
+        self.ev_thirds = std.math.clamp(val, ev_min_thirds, ev_max_thirds);
+    }
+
+    pub fn cycleEvThirds(self: *SensorController) void {
+        if (self.ev_thirds >= ev_max_thirds) {
+            self.ev_thirds = ev_min_thirds;
+        } else {
+            self.ev_thirds += 1;
         }
-        const sign: u8 = if (self.ev_thirds > 0) '+' else '-';
+    }
+
+    pub fn formatEv(self: *const SensorController, out: []u8) []const u8 {
+        var w = ui_gfx.fmt.SliceWriter.init(out);
+        if (self.ev_thirds == 0) {
+            if (out.len < 6) return out[0..0];
+            w.writeSlice("0.0 EV");
+            return w.written();
+        }
         const abs_thirds: u8 = @abs(self.ev_thirds);
         const whole = abs_thirds / 3;
         const frac: u8 = switch (abs_thirds % 3) {
@@ -436,42 +451,59 @@ pub const SensorController = struct {
             1 => 3,
             else => 7,
         };
-        return std.fmt.bufPrint(out, "{c}{d}.{d} EV", .{ sign, whole, frac }) catch out[0..0];
+        const whole_digits: usize = if (whole >= 100) 3 else if (whole >= 10) 2 else 1;
+        if (out.len < 1 + whole_digits + 5) return out[0..0];
+        w.writeByte(if (self.ev_thirds > 0) '+' else '-');
+        w.writeUint(whole);
+        w.writeByte('.');
+        w.writeByte('0' + frac);
+        w.writeSlice(" EV");
+        return w.written();
     }
 
     /// Formats real live AE telemetry (exposure, optional aperture, ISO).
     /// Returns `"-- \xC2\xB7 --"` when no live IMX708 AE values have been reported.
     pub fn formatExposure(self: *const SensorController, out: []u8) []const u8 {
-        var exp_buf: [16]u8 = undefined;
-        const exp_str: []const u8 = if (self.ae.exposure_us) |us| blk: {
-            if (us == 0) break :blk "--";
-            if (us >= 1_000_000) {
+        var tmp: [48]u8 = undefined;
+        var w = ui_gfx.fmt.SliceWriter.init(&tmp);
+        if (self.ae.exposure_us) |us| {
+            if (us == 0) {
+                w.writeSlice("--");
+            } else if (us >= 1_000_000) {
                 const whole = us / 1_000_000;
                 const tenths = (us % 1_000_000) / 100_000;
-                break :blk if (tenths == 0)
-                    std.fmt.bufPrint(&exp_buf, "{d}s", .{whole}) catch "--"
-                else
-                    std.fmt.bufPrint(&exp_buf, "{d}.{d}s", .{ whole, tenths }) catch "--";
+                w.writeUint(whole);
+                if (tenths != 0) {
+                    w.writeByte('.');
+                    w.writeUint(tenths);
+                }
+                w.writeByte('s');
+            } else {
+                const denom = @max((@as(u64, 1_000_000) + us / 2) / us, 1);
+                w.writeSlice("1/");
+                w.writeUint(denom);
+                w.writeByte('s');
             }
-            const denom = @max((@as(u64, 1_000_000) + us / 2) / us, 1);
-            break :blk std.fmt.bufPrint(&exp_buf, "1/{d}s", .{denom}) catch "--";
-        } else "--";
-
-        var iso_buf: [16]u8 = undefined;
-        const iso_str: []const u8 = if (self.ae.iso) |iso|
-            std.fmt.bufPrint(&iso_buf, "ISO {d}", .{iso}) catch "--"
-        else
-            "--";
+        } else {
+            w.writeSlice("--");
+        }
 
         if (self.ae.aperture_tenths) |ap| {
-            return std.fmt.bufPrint(out, "{s} \xC2\xB7 f/{d}.{d} \xC2\xB7 {s}", .{
-                exp_str,
-                ap / 10,
-                ap % 10,
-                iso_str,
-            }) catch out[0..0];
+            w.writeSlice(" \xC2\xB7 f/");
+            w.writeDeciUnsigned(ap);
         }
-        return std.fmt.bufPrint(out, "{s} \xC2\xB7 {s}", .{ exp_str, iso_str }) catch out[0..0];
+
+        w.writeSlice(" \xC2\xB7 ");
+        if (self.ae.iso) |iso| {
+            w.writeSlice("ISO ");
+            w.writeUint(iso);
+        } else {
+            w.writeSlice("--");
+        }
+        const s = w.written();
+        if (s.len > out.len) return out[0..0];
+        @memcpy(out[0..s.len], s);
+        return out[0..s.len];
     }
 
     pub fn beginCapture(self: *SensorController) bool {

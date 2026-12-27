@@ -19,6 +19,7 @@ pub const Layout = struct {
 
     // Global chrome
     header: Rect = .{},
+    header_back_pill: Rect = .{},
     header_icon: Rect = .{},
     header_title: Rect = .{},
     header_route_pill: Rect = .{},
@@ -78,6 +79,12 @@ pub const Layout = struct {
     rec_status_card: Rect = .{},
     rec_vu_card: Rect = .{},
     rec_btns: [3]Rect = @splat(.{}),
+    rec_wave_card: Rect = .{},
+    rec_cfg_card: Rect = .{},
+    rec_gain_minus: Rect = .{},
+    rec_gain_plus: Rect = .{},
+    rec_hpf_toggle: Rect = .{},
+    rec_clips_card: Rect = .{},
     rec_footer: Rect = .{},
 
     // Track Action Sheet & Track Info modal overlays
@@ -85,6 +92,7 @@ pub const Layout = struct {
     track_sheet_title: Rect = .{},
     track_sheet_subtitle: Rect = .{},
     track_sheet_btns: [4]Rect = @splat(.{}),
+    track_sheet_cancel_rule_y: u16 = 0,
     track_sheet_cancel: Rect = .{},
 
     track_info_card: Rect = .{},
@@ -141,21 +149,28 @@ pub const Layout = struct {
     fn computeHeader(lo: *Layout) void {
         const w = lo.viewport.w;
         const hh = lo.header.h;
-        const pad: u16 = if (lo.compact) 14 else 24;
+        const pad: u16 = 16;
         var rem = lo.header.insetXY(pad, 0);
 
+        const pill_h: u16 = @min(if (lo.compact) @as(u16, 34) else 40, hh -| 8);
+        const pill_y: u16 = (hh -| pill_h) / 2;
+
+        if (w >= 320 and hh >= 44) {
+            const back_w: u16 = if (lo.compact) 92 else 112;
+            const sp_b = rem.splitLeft(back_w);
+            lo.header_back_pill = Rect.init(sp_b.left.x, pill_y, sp_b.left.w, pill_h);
+            rem = sp_b.rest.splitLeft(@min(12, sp_b.rest.w)).rest;
+        }
         if (w > 220) {
             const vol_w: u16 = if (lo.compact) 118 else 180;
-            const vol_h: u16 = @min(if (lo.compact) @as(u16, 32) else 40, hh -| 8);
             const sp = rem.splitRight(vol_w);
-            lo.header_vol_pill = Rect.init(sp.right.x, (hh -| vol_h) / 2, sp.right.w, vol_h);
+            lo.header_vol_pill = Rect.init(sp.right.x, pill_y, sp.right.w, pill_h);
             rem = sp.rest.splitRight(@min(12, sp.rest.w)).rest;
         }
         if (w > 560) {
             const rt_w: u16 = 148;
-            const rt_h: u16 = @min(36, hh -| 10);
             const sp = rem.splitRight(rt_w);
-            lo.header_route_pill = Rect.init(sp.right.x, (hh -| rt_h) / 2, sp.right.w, rt_h);
+            lo.header_route_pill = Rect.init(sp.right.x, pill_y, sp.right.w, pill_h);
             rem = sp.rest.splitRight(@min(12, sp.rest.w)).rest;
         }
         if (w >= 96 and rem.w >= 48) {
@@ -172,8 +187,8 @@ pub const Layout = struct {
         const h = lo.viewport.h;
         if (!lo.compact) {
             // Frozen e2e_boot.zig / interaction.zig coordinates:
-            // browse tabs y=66..112, track rows list_top=128, row_h=88, list_bottom=h-96, x=20..w-20
-            const tab_strip = Rect.init(0, 66, w, 46);
+            // browse tabs inset 20px matching lib_list.x=20; track rows list_top=128, row_h=88
+            const tab_strip = Rect.init(20, 66, w -| 40, 46);
             for (0..7) |i| {
                 lo.browse_tabs[i] = tab_strip.gridCell(7, 1, @intCast(i), 0, 0, 0);
             }
@@ -185,16 +200,19 @@ pub const Layout = struct {
             }
             lo.lib_row_h = 88;
             lo.lib_row_gap = 10;
-            if (w > 120 and h > 380) {
+            if (w > 120 and !lo.lib_list.isEmpty() and lo.lib_list.h >= 220) {
                 const cw = @min(w -| 64, 540);
-                lo.lib_empty_card = Rect.init((w -| cw) / 2, 180, cw, 180);
+                const ch: u16 = 180;
+                const cy: u16 = lo.lib_list.y +| (lo.lib_list.h -| ch) / 2;
+                lo.lib_empty_card = Rect.init((w -| cw) / 2, cy, cw, ch);
             }
             return;
         }
 
         const sp_tabs = body.splitTop(@min(38, body.h));
+        const tab_band = sp_tabs.top.insetXY(12, 0);
         for (0..7) |i| {
-            lo.browse_tabs[i] = sp_tabs.top.gridCell(7, 1, @intCast(i), 0, 0, 0);
+            lo.browse_tabs[i] = tab_band.gridCell(7, 1, @intCast(i), 0, 0, 0);
         }
         lo.browse_rule_y = sp_tabs.top.bottom() +| 3;
         const list_area = sp_tabs.rest.insetXY(12, 8);
@@ -203,7 +221,8 @@ pub const Layout = struct {
         lo.lib_row_gap = 8;
         if (list_area.w >= 120 and list_area.h >= 120) {
             const cw = @min(list_area.w -| 16, 360);
-            lo.lib_empty_card = Rect.init(list_area.x +| (list_area.w -| cw) / 2, list_area.y +| 24, cw, 120);
+            const ch: u16 = 124;
+            lo.lib_empty_card = Rect.init(list_area.x +| (list_area.w -| cw) / 2, list_area.y +| (list_area.h -| ch) / 2, cw, ch);
         }
     }
 
@@ -443,7 +462,7 @@ pub const Layout = struct {
             }
             const bar_y: u16 = tel_y +| 254;
             if (bar_y +| 220 < nav_y and w > 320) {
-                lo.amp_tel_card = Rect.init(32, bar_y, w -| 64, @min(340, nav_y -| bar_y -| 18));
+                lo.amp_tel_card = Rect.init(32, bar_y, w -| 64, @min(276, nav_y -| bar_y -| 18));
             }
             return;
         }
@@ -510,9 +529,36 @@ pub const Layout = struct {
             const sp_bt = cur.splitTop(btn_h);
             const gap: u16 = if (lo.compact) 10 else 20;
             for (0..3) |bi| lo.rec_btns[bi] = sp_bt.top.gridCell(3, 1, @intCast(bi), 0, gap, 0);
-            cur = sp_bt.rest.splitTop(16).rest;
+            cur = sp_bt.rest.splitTop(if (lo.compact) 12 else 20).rest;
         }
-        if (cur.h >= 24) {
+
+        // Rolling E-Ink level strip + Gain/HPF conditioning + Saved Clips panel
+        const wave_h: u16 = if (lo.compact) 100 else 228;
+        if (cur.h >= wave_h and inner.w >= 260) {
+            const sp_w = cur.splitTop(wave_h);
+            lo.rec_wave_card = sp_w.top;
+            cur = sp_w.rest.splitTop(if (lo.compact) 12 else 20).rest;
+        }
+        const cfg_h: u16 = if (lo.compact) 84 else 156;
+        if (cur.h >= cfg_h and inner.w >= 260) {
+            const sp_c = cur.splitTop(cfg_h);
+            lo.rec_cfg_card = sp_c.top;
+            const c = lo.rec_cfg_card;
+            const pad_c: u16 = if (lo.compact) 12 else 20;
+            const row_y: u16 = c.y +| (if (lo.compact) @as(u16, 36) else 76);
+            const row_h: u16 = if (lo.compact) 36 else 52;
+            const half_w: u16 = (c.w -| pad_c * 3) / 2;
+            if (half_w >= 88 and row_y +| row_h <= c.bottom()) {
+                const bw: u16 = @min(if (lo.compact) @as(u16, 56) else 96, half_w / 3);
+                lo.rec_gain_minus = Rect.init(c.x +| pad_c, row_y, bw, row_h);
+                lo.rec_gain_plus = Rect.init(c.x +| pad_c +| half_w -| bw, row_y, bw, row_h);
+                lo.rec_hpf_toggle = Rect.init(c.x +| pad_c * 2 +| half_w, row_y, half_w, row_h);
+            }
+            cur = sp_c.rest.splitTop(if (lo.compact) 12 else 20).rest;
+        }
+        if (cur.h >= 84 and inner.w >= 260) {
+            lo.rec_clips_card = Rect.init(cur.x, cur.y, cur.w, @min(if (lo.compact) @as(u16, 120) else 276, cur.h));
+        } else if (cur.h >= 24) {
             lo.rec_footer = Rect.init(cur.x, cur.y, cur.w, 26);
         }
     }
@@ -522,13 +568,14 @@ pub const Layout = struct {
         const h = lo.viewport.h;
         if (w < 200 or h < 280) return;
 
-        // Track Action Sheet: [Play Now, Play Next, Add to Queue, Track Info] + Cancel
+        // Track Action Sheet: [Play Now, Play Next, Add to Queue, Track Info] + divider + Cancel
         const mw: u16 = @min(@as(u16, 620), w -| 40);
         const btn_h: u16 = if (lo.compact) 46 else 56;
         const gap: u16 = if (lo.compact) 8 else 10;
+        const cancel_extra: u16 = if (lo.compact) 12 else 18;
         const pad_x: u16 = if (lo.compact) 18 else 28;
         const hdr_h: u16 = if (lo.compact) 66 else 78;
-        const mh: u16 = @min(hdr_h +| 5 * btn_h +| 4 * gap +| 28, h -| 36);
+        const mh: u16 = @min(hdr_h +| 5 * btn_h +| 4 * gap +| cancel_extra +| 28, h -| 36);
         const mx: u16 = (w -| mw) / 2;
         const my: u16 = (h -| mh) / 2;
         lo.track_sheet_card = Rect.init(mx, my, mw, mh);
@@ -537,13 +584,15 @@ pub const Layout = struct {
 
         const list_top = my +| hdr_h;
         const avail_h = (my +| mh) -| list_top -| 16;
-        const eff_h: u16 = @min(btn_h, (avail_h -| 4 * gap) / 5);
+        const eff_h: u16 = @min(btn_h, (avail_h -| (4 * gap +| cancel_extra)) / 5);
         if (eff_h >= 24) {
             for (0..4) |i| {
                 const by = list_top +| @as(u16, @intCast(i)) *| (eff_h +| gap);
                 lo.track_sheet_btns[i] = Rect.init(mx +| pad_x, by, mw -| pad_x * 2, eff_h);
             }
-            const cy = list_top +| 4 *| (eff_h +| gap);
+            const last_bot = lo.track_sheet_btns[3].bottom();
+            lo.track_sheet_cancel_rule_y = last_bot +| (gap +| cancel_extra) / 2;
+            const cy = last_bot +| gap +| cancel_extra;
             lo.track_sheet_cancel = Rect.init(mx +| pad_x, cy, mw -| pad_x * 2, eff_h);
         }
 
@@ -597,7 +646,7 @@ test "dap layout 1072x1344 and 480x760 have zero sibling overlaps, zero OOB, and
 
         // Global chrome + 5 nav tabs
         try expectNoOverlapsAndInBounds(vp, &.{ lo.header, lo.nav_bar });
-        try expectNoOverlapsAndInBounds(lo.header, &.{ lo.header_icon, lo.header_title, lo.header_route_pill, lo.header_vol_pill });
+        try expectNoOverlapsAndInBounds(lo.header, &.{ lo.header_back_pill, lo.header_icon, lo.header_title, lo.header_route_pill, lo.header_vol_pill });
         try expectNoOverlapsAndInBounds(lo.nav_bar, &lo.nav_tabs);
 
         // Library
@@ -639,9 +688,13 @@ test "dap layout 1072x1344 and 480x760 have zero sibling overlaps, zero OOB, and
 
         // Recorder
         try expectNoOverlapsAndInBounds(vp, &.{
-            lo.header,      lo.rec_status_card, lo.rec_vu_card, lo.rec_btns[0],
-            lo.rec_btns[1], lo.rec_btns[2],     lo.rec_footer,  lo.nav_bar,
+            lo.header,         lo.rec_status_card, lo.rec_vu_card,   lo.rec_btns[0],
+            lo.rec_btns[1],    lo.rec_btns[2],     lo.rec_wave_card, lo.rec_cfg_card,
+            lo.rec_clips_card, lo.rec_footer,      lo.nav_bar,
         });
+        if (!lo.rec_cfg_card.isEmpty()) {
+            try expectNoOverlapsAndInBounds(lo.rec_cfg_card, &.{ lo.rec_gain_minus, lo.rec_gain_plus, lo.rec_hpf_toggle });
+        }
 
         // Track Action Sheet & Track Info modal overlays
         try expectNoOverlapsAndInBounds(vp, &.{lo.track_sheet_card});

@@ -109,6 +109,7 @@ pub const TrackLoadError = error{
 /// Metadata & PCM bounds returned by `TrackLoaderHook.load_track_fn` for `/MUSIC/*.WAV`.
 pub const LoadedTrackInfo = struct {
     track_id: u32 = 0,
+    codec: ?library.Codec = null,
     sample_rate_hz: u32 = 0,
     channels: u8 = 0,
     bits_per_sample: u8 = 0,
@@ -171,6 +172,8 @@ pub const Action = union(enum) {
     recorder_pause,
     recorder_stop_save,
     recorder_select_source: output.MicSource,
+    recorder_gain_delta: i8,
+    recorder_toggle_hpf,
 };
 
 pub const DapApp = struct {
@@ -179,6 +182,8 @@ pub const DapApp = struct {
 
     screen: Screen = .library,
     prev_screen: Screen = .library,
+    nav_stack: [8]Screen = @splat(.library),
+    nav_stack_len: u8 = 0,
     browse_tab: library.BrowseTab = .artists,
     selected_index: usize = 0,
     track_modal: TrackModal = .none,
@@ -317,7 +322,11 @@ pub const DapApp = struct {
     }
 
     pub fn formatCurrentBadge(self: *const DapApp, out: []u8) []const u8 {
-        const track = self.currentTrack() orelse return std.fmt.bufPrint(out, "IDLE", .{}) catch out[0..0];
+        const track = self.currentTrack() orelse {
+            if (out.len < 4) return out[0..0];
+            @memcpy(out[0..4], "IDLE");
+            return out[0..4];
+        };
         return track.formatBadge(out);
     }
 
@@ -334,15 +343,25 @@ pub const DapApp = struct {
         self.dirty_refresh = .quality_gc16;
     }
 
+    fn pushScreen(self: *DapApp, next_screen: Screen) void {
+        if (next_screen == self.screen) return;
+        if (self.nav_stack_len < self.nav_stack.len) {
+            self.nav_stack[self.nav_stack_len] = self.screen;
+            self.nav_stack_len += 1;
+        } else {
+            for (0..self.nav_stack.len - 1) |i| self.nav_stack[i] = self.nav_stack[i + 1];
+            self.nav_stack[self.nav_stack.len - 1] = self.screen;
+        }
+        self.prev_screen = self.screen;
+        self.screen = next_screen;
+        self.dirty_refresh = .quality_gc16;
+    }
+
     pub fn handleAction(self: *DapApp, action: Action) void {
         switch (action) {
             .open_screen => |scr| {
                 self.track_modal = .none;
-                if (scr != self.screen) {
-                    self.prev_screen = self.screen;
-                    self.screen = scr;
-                    self.dirty_refresh = .quality_gc16;
-                }
+                self.pushScreen(scr);
             },
             .back => {
                 if (self.track_modal != .none) {
@@ -350,7 +369,12 @@ pub const DapApp = struct {
                     self.dirty_refresh = .fast_du;
                     return;
                 }
-                if (self.screen != .library) {
+                if (self.nav_stack_len > 0) {
+                    self.nav_stack_len -= 1;
+                    self.screen = self.nav_stack[self.nav_stack_len];
+                    self.prev_screen = if (self.nav_stack_len > 0) self.nav_stack[self.nav_stack_len - 1] else .library;
+                    self.dirty_refresh = .quality_gc16;
+                } else if (self.screen != .library) {
                     const target = if (self.prev_screen != self.screen) self.prev_screen else .library;
                     self.screen = target;
                     self.prev_screen = .library;
@@ -604,6 +628,14 @@ pub const DapApp = struct {
                 self.recorder.selectSource(src) catch {};
                 self.dirty_refresh = .fast_du;
             },
+            .recorder_gain_delta => |delta| {
+                self.recorder.adjustGainDb(delta);
+                self.dirty_refresh = .fast_du;
+            },
+            .recorder_toggle_hpf => {
+                self.recorder.toggleHpf();
+                self.dirty_refresh = .fast_du;
+            },
         }
     }
 
@@ -704,8 +736,7 @@ pub const DapApp = struct {
         self.queue_len = count;
         self.queue_index = @min(start_index, count - 1);
         self.startCurrentTrack(false);
-        self.prev_screen = self.screen;
-        self.screen = .now_playing;
+        self.pushScreen(.now_playing);
         self.dirty_refresh = .quality_gc16;
     }
 
@@ -730,12 +761,21 @@ pub const DapApp = struct {
                 self.notifyStateChanged();
                 return;
             };
+            var resolved_dur_ms = info.duration_ms;
+            if (resolved_dur_ms == 0 and info.pcm_data_len > 0 and info.sample_rate_hz > 0 and info.channels > 0 and info.bits_per_sample >= 8) {
+                const bpf: u64 = @as(u64, info.channels) * (@as(u64, info.bits_per_sample) / 8);
+                if (bpf > 0) {
+                    const total_frames: u64 = @as(u64, info.pcm_data_len) / bpf;
+                    resolved_dur_ms = @intCast(@min((total_frames * 1000) / info.sample_rate_hz, std.math.maxInt(u32)));
+                }
+            }
             self.loaded_track = info;
-            if (info.duration_ms > 0) self.duration_ms = info.duration_ms;
+            if (resolved_dur_ms > 0) self.duration_ms = resolved_dur_ms;
             if (self.lib.findTrackMut(tid)) |mut_tr| {
+                if (info.codec) |c| mut_tr.codec = c;
                 if (info.sample_rate_hz > 0) mut_tr.sample_rate_hz = info.sample_rate_hz;
                 if (info.bits_per_sample > 0) mut_tr.bit_depth = info.bits_per_sample;
-                if (info.duration_ms > 0) mut_tr.duration_ms = info.duration_ms;
+                if (resolved_dur_ms > 0) mut_tr.duration_ms = resolved_dur_ms;
             }
         } else {
             self.loaded_track = null;
@@ -996,7 +1036,18 @@ test "dap cue sheet, playlist playback, repeat modes, prev-track restart, eq and
     dap.handleAction(.back);
     try std.testing.expectEqual(Screen.eq_editor, dap.screen);
     dap.handleAction(.back);
+    try std.testing.expectEqual(Screen.now_playing, dap.screen);
+    dap.handleAction(.back);
     try std.testing.expectEqual(Screen.library, dap.screen);
+
+    // Wet-jack mute latch persists across thermal lockout clear.
+    dap.out_ctrl.setWetJackMute(true);
+    _ = dap.out_ctrl.updateEnvironment(.{ .pd_watts = 25, .board_temp_dc = 700, .bal_jack_inserted = true, .thermal_tier = .critical_shutdown });
+    try std.testing.expect(dap.out_ctrl.emergency_muted);
+    _ = dap.out_ctrl.updateEnvironment(.{ .pd_watts = 25, .board_temp_dc = 300, .bal_jack_inserted = true, .thermal_tier = .normal });
+    try std.testing.expect(dap.out_ctrl.emergency_muted);
+    dap.out_ctrl.setWetJackMute(false);
+    try std.testing.expect(!dap.out_ctrl.emergency_muted);
 }
 
 test "dap app deep fault injection: live zero-duration tick overflow, u32 seq wrap, extreme seek, and empty queue guards" {
@@ -1048,7 +1099,7 @@ test "dap app deep fault injection: live zero-duration tick overflow, u32 seq wr
     try std.testing.expectEqual(PlaybackState.paused, dap.playback);
 }
 
-test "dap syncLibraryFromSd, TrackLoaderHook streaming/seek/error, on_state_changed_fn, and dark mode" {
+test "dap syncLibraryFromSd, TrackLoaderHook streaming/seek/error, on_state_changed_fn, and refresh hints" {
     const LoaderCtx = struct {
         fail_load: bool = false,
         loads: u32 = 0,

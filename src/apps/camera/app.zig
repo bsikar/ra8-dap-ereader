@@ -45,11 +45,14 @@ pub const Action = union(enum) {
     af_complete: struct { locked: bool, score: u16, dac_code: u10 = 512 },
     ev_up,
     ev_down,
+    ev_cycle,
+    ev_set: i8,
     cycle_flash_mode,
     cycle_preview_mode,
     set_mono_filter: sensor.MonoFilter,
     cycle_mono_filter,
     set_resolution: sensor.CaptureResolution,
+    cycle_resolution,
     gallery_next,
     gallery_prev,
     gallery_select: usize,
@@ -166,6 +169,9 @@ pub const CameraApp = struct {
             .open_viewfinder => {
                 self.screen = .viewfinder;
                 self.gal.cancelDelete();
+                if (self.notice == .photo_deleted or self.notice == .delete_failed or self.notice == .photo_load_failed) {
+                    self.notice = .none;
+                }
                 self.sensor_ctrl.powerUp() catch |err| switch (err) {
                     error.ThermalCritical => self.notice = .camera_thermal_shutdown,
                     error.BackendUnavailable => {},
@@ -173,8 +179,10 @@ pub const CameraApp = struct {
                 self.dirty_refresh = .quality_gc16;
             },
             .open_gallery => {
-                // Power down sensor rails while browsing saved photos to save power & heat.
+                // Power down sensor rails, stop streaming, and clear viewfinder toast immediately.
                 self.sensor_ctrl.safeShutdown();
+                self.has_preview = false;
+                self.notice = .none;
                 self.screen = .gallery;
                 self.loadSelectedGalleryPhoto(true);
                 self.dirty_refresh = .quality_gc16;
@@ -203,7 +211,10 @@ pub const CameraApp = struct {
                     timestamp_s,
                 );
                 self.sensor_ctrl.finishCaptureToPreview();
-                if (saved) |_| {
+                if (saved) |entry| {
+                    if (self.has_preview) {
+                        self.gal.cacheCapturedPreview(entry.id, &self.preview_luma, preview_w, preview_h);
+                    }
                     self.notice = .saved_ok;
                 } else |err| {
                     self.notice = switch (err) {
@@ -234,6 +245,14 @@ pub const CameraApp = struct {
                 self.sensor_ctrl.adjustEvThirds(-1);
                 self.dirty_refresh = .fast_du;
             },
+            .ev_cycle => {
+                self.sensor_ctrl.cycleEvThirds();
+                self.dirty_refresh = .fast_du;
+            },
+            .ev_set => |val| {
+                self.sensor_ctrl.setEvThirds(val);
+                self.dirty_refresh = .fast_du;
+            },
             .cycle_flash_mode => {
                 const candidate = self.sensor_ctrl.flash.mode.next();
                 if (!self.sensor_ctrl.flash.setMode(candidate, self.sensor_ctrl.thermal)) {
@@ -257,6 +276,14 @@ pub const CameraApp = struct {
             },
             .set_resolution => |res| {
                 self.sensor_ctrl.resolution = res;
+                self.dirty_refresh = .fast_du;
+            },
+            .cycle_resolution => {
+                self.sensor_ctrl.resolution = switch (self.sensor_ctrl.resolution) {
+                    .binned_1536x864 => .hd_2304x1296,
+                    .hd_2304x1296 => .full_4608x2592,
+                    .full_4608x2592 => .binned_1536x864,
+                };
                 self.dirty_refresh = .fast_du;
             },
             .gallery_next => {
@@ -417,9 +444,11 @@ test "camera end-to-end viewfinder, capture save, gallery browse/delete, and saf
     const saved_photo = cam.gal.current() orelse return error.TestUnexpectedResult;
     try std.testing.expect(saved_photo.flash_fired);
 
-    // Opening gallery safely powers down sensor rails and loads real photo pixels.
+    // Opening gallery safely powers down sensor rails, clears saved_ok toast, and loads real photo pixels.
     cam.handleAction(.open_gallery);
     try std.testing.expectEqual(Screen.gallery, cam.screen);
+    try std.testing.expectEqual(StatusNotice.none, cam.notice);
+    try std.testing.expect(!cam.has_preview);
     try std.testing.expect(!cam.sensor_ctrl.rails.isPowered());
     try std.testing.expect(cam.gal.viewerPixels() != null);
 

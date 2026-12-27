@@ -24,6 +24,7 @@ pub const Layout = struct {
     deck_bar: Rect = .{},
 
     // Top exposure HUD hitboxes & visual sub-rects
+    hud_home_hit: Rect = .{},
     hud_preview_hit: Rect = .{},
     hud_ev_hit: Rect = .{},
     hud_mark: Rect = .{},
@@ -58,6 +59,7 @@ pub const Layout = struct {
     gal_title: Rect = .{},
     gal_delete_pill: Rect = .{},
     gal_photo_card: Rect = .{},
+    gal_strip_rail: Rect = .{},
     gal_strip: Rect = .{},
     gal_thumbs: [max_visible_thumbs]Rect = @splat(.{}),
     gal_thumb_count: usize = 0,
@@ -68,8 +70,8 @@ pub const Layout = struct {
     pub fn compute(w: u16, h: u16, theme: *const Theme) Layout {
         var lo = Layout{ .root = Rect.init(0, 0, w, h) };
         if (w == 0 or h == 0) return lo;
+        _ = theme;
 
-        const pad: u16 = @min(theme.pad_screen, @max(w / 24, 8));
         const compact = w < 640;
 
         // 1. Viewfinder vertical stack using Rect combinators
@@ -89,41 +91,42 @@ pub const Layout = struct {
         if (lo.hud_bar.h >= 72) {
             const ev_hit_w: u16 = @min(@as(u16, 220), w / 3);
             const s_ev = lo.hud_bar.splitRight(ev_hit_w);
-            lo.hud_preview_hit = s_ev.rest;
             lo.hud_ev_hit = s_ev.right;
 
             const pill_h: u16 = 40;
             const pill_y: u16 = lo.hud_bar.y +| (lo.hud_bar.h -| pill_h) / 2;
-            const hud_pad: u16 = @min(pad, 24);
+            const hud_pad: u16 = 16;
             const ev_pw: u16 = @min(@as(u16, 180), lo.hud_ev_hit.w -| hud_pad);
             if (ev_pw >= 64) {
                 lo.hud_ev_pill = Rect.init((lo.hud_bar.right()) -| hud_pad -| ev_pw, pill_y, ev_pw, pill_h);
             }
 
-            const left_area = lo.hud_preview_hit.insetXY(hud_pad, 0);
-            const mark_w: u16 = if (compact) @min(@as(u16, 84), left_area.w) else @min(@as(u16, 92), left_area.w);
-            if (mark_w >= 48) {
-                const s_mark = left_area.splitLeft(mark_w);
-                lo.hud_mark = s_mark.left;
-                const after_mark = s_mark.rest.splitLeft(@min(@as(u16, 12), s_mark.rest.w)).rest;
-                const prev_pw: u16 = if (compact) @min(@as(u16, 108), after_mark.w) else @min(@as(u16, 118), after_mark.w);
-                if (w >= 380 and prev_pw >= 72) {
-                    const s_prev = after_mark.splitLeft(prev_pw);
-                    lo.hud_preview_pill = Rect.init(s_prev.left.x, pill_y, s_prev.left.w, pill_h);
-                    const after_prev = s_prev.rest.insetXY(8, 0);
-                    if (w >= 660 and after_prev.w >= 140) {
-                        lo.hud_exposure = after_prev;
-                    }
+            const home_w: u16 = if (compact) @min(@as(u16, 92), s_ev.rest.w / 3) else @min(@as(u16, 112), s_ev.rest.w / 3);
+            const s_home = s_ev.rest.splitLeft(home_w +| hud_pad +| 8);
+            lo.hud_home_hit = s_home.left;
+            lo.hud_preview_hit = s_home.rest;
+            if (home_w >= 64) {
+                lo.hud_mark = Rect.init(hud_pad, pill_y, home_w, pill_h);
+            }
+
+            const after_mark = lo.hud_preview_hit.insetXY(4, 0);
+            const prev_pw: u16 = if (compact) @min(@as(u16, 108), after_mark.w) else @min(@as(u16, 128), after_mark.w);
+            if (w >= 380 and prev_pw >= 72) {
+                const s_prev = after_mark.splitLeft(prev_pw);
+                lo.hud_preview_pill = Rect.init(s_prev.left.x, pill_y, s_prev.left.w, pill_h);
+                const after_prev = s_prev.rest.insetXY(8, 0);
+                if (w >= 660 and after_prev.w >= 140) {
+                    lo.hud_exposure = after_prev;
                 }
             }
         }
 
         // 3. Viewfinder overlay geometry (non-overlapping inside framing ticks)
         if (lo.viewfinder.w >= 32 and lo.viewfinder.h >= 32) {
-            const tick_ins: u16 = if (lo.viewfinder.w >= 320 and lo.viewfinder.h >= 240) 16 else 8;
+            const tick_ins: u16 = if (lo.viewfinder.w >= 320 and lo.viewfinder.h >= 240) 14 else 8;
             lo.vf_frame = lo.viewfinder.inset(tick_ins);
-            const safe_x: u16 = if (compact) 24 else 38;
-            const safe_y: u16 = if (compact) 24 else 36;
+            const safe_x: u16 = if (compact) 28 else 44;
+            const safe_y: u16 = if (compact) 30 else 48;
             lo.vf_safe = lo.viewfinder.insetXY(safe_x, safe_y);
 
             // Top row inside vf_safe: Notice banner (left) + Histogram card (right)
@@ -235,17 +238,21 @@ pub const Layout = struct {
             }
         }
 
-        // Filmstrip preserves exact formula `strip_y = 92 + (h - 380) + 68 = h - 220` when h >= 380
+        // Dedicated anchored bottom filmstrip rail (keeps y=1230 inside gal_thumbs[0] on 1072x1408)
         if (h >= 380 and w >= 200) {
-            const strip_y: u16 = 92 +| (h -| 380) +| 68;
-            if (strip_y +| 96 <= h) {
-                lo.gal_strip = Rect.init(32, strip_y, w -| 64, 96);
+            const rail_h: u16 = if (compact) 132 else 204;
+            const rail_y: u16 = h -| rail_h;
+            lo.gal_strip_rail = Rect.init(0, rail_y, w, rail_h);
+            const thumb_h: u16 = if (compact) 96 else 128;
+            const strip_y: u16 = rail_y +| 18;
+            if (strip_y +| thumb_h <= h) {
+                lo.gal_strip = Rect.init(32, strip_y, w -| 64, thumb_h);
                 const max_vis: usize = @min(max_visible_thumbs, @as(usize, (w -| 48) / 156));
                 lo.gal_thumb_count = max_vis;
                 for (0..max_vis) |idx| {
                     const tx: u16 = 32 +| @as(u16, @intCast(idx)) *| 156;
                     if (tx +| 140 <= w -| 16) {
-                        lo.gal_thumbs[idx] = Rect.init(tx, strip_y, 140, 96);
+                        lo.gal_thumbs[idx] = Rect.init(tx, strip_y, 140, thumb_h);
                     }
                 }
             }
@@ -253,10 +260,9 @@ pub const Layout = struct {
 
         const photo_pad_x: u16 = if (compact) 20 else 32;
         const photo_top: u16 = lo.gal_header.bottom() +| 20;
-        const photo_bot: u16 = if (!lo.gal_strip.isEmpty()) lo.gal_strip.y -| 24 else h -| 24;
+        const photo_bot: u16 = if (!lo.gal_strip_rail.isEmpty()) lo.gal_strip_rail.y -| 20 else h -| 24;
         if (w > photo_pad_x * 2 + 80 and photo_bot > photo_top + 120) {
-            const fh: u16 = @min(@as(u16, 980), photo_bot - photo_top);
-            lo.gal_photo_card = Rect.init(photo_pad_x, photo_top, w -| photo_pad_x * 2, fh);
+            lo.gal_photo_card = Rect.init(photo_pad_x, photo_top, w -| photo_pad_x * 2, photo_bot - photo_top);
         }
 
         // Centered delete confirmation modal (exact 620x220 on 1072x1408, scales cleanly on 480x800)
@@ -344,7 +350,7 @@ test "camera Layout.compute(1072, 1408) and (480, 800) have zero sibling overlap
         }
 
         // HUD hitboxes and visual widgets are disjoint and inside hud_bar.
-        try expectDisjointGroup(&.{ lo.hud_preview_hit, lo.hud_ev_hit });
+        try expectDisjointGroup(&.{ lo.hud_home_hit, lo.hud_preview_hit, lo.hud_ev_hit });
         try expectDisjointGroup(&.{ lo.hud_mark, lo.hud_preview_pill, lo.hud_exposure, lo.hud_ev_pill });
         for ([_]Rect{ lo.hud_mark, lo.hud_preview_pill, lo.hud_exposure, lo.hud_ev_pill }) |r| {
             try expectInside(lo.hud_bar, r);
@@ -371,8 +377,9 @@ test "camera Layout.compute(1072, 1408) and (480, 800) have zero sibling overlap
             try expectInside(lo.deck_bar, r);
         }
 
-        // Gallery chrome, photo card, filmstrip thumbs, and modal buttons are disjoint & in-bounds.
-        try expectDisjointGroup(&.{ lo.gal_header, lo.gal_photo_card, lo.gal_strip });
+        // Gallery chrome, photo card, filmstrip rail/thumbs, and modal buttons are disjoint & in-bounds.
+        try expectDisjointGroup(&.{ lo.gal_header, lo.gal_photo_card, lo.gal_strip_rail });
+        try expectInside(lo.gal_strip_rail, lo.gal_strip);
         try expectDisjointGroup(&.{ lo.gal_back_pill, lo.gal_title, lo.gal_delete_pill });
         try expectDisjointGroup(lo.gal_thumbs[0..lo.gal_thumb_count]);
         try expectDisjointGroup(&.{ lo.gal_modal_cancel, lo.gal_modal_confirm });

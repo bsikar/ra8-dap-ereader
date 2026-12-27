@@ -89,7 +89,11 @@ pub fn Adapter(comptime Os: type) type {
                         },
                         .back => {
                             if (self.inner.screen == .gallery) {
-                                self.inner.handleAction(.open_viewfinder);
+                                if (self.inner.gal.delete_confirm_pending) {
+                                    self.inner.handleAction(.gallery_cancel_delete);
+                                } else {
+                                    self.inner.handleAction(.open_viewfinder);
+                                }
                             } else {
                                 self.inner.handleAction(.exit_camera);
                                 ctx.goHome() catch {};
@@ -107,6 +111,7 @@ pub fn Adapter(comptime Os: type) type {
                 .touch => |t| {
                     const kind: cam_interaction.TouchKind = switch (t.action) {
                         .tap => .tap,
+                        .move => .drag,
                         .swipe_left => .swipe_left,
                         .swipe_right => .swipe_right,
                         .pinch_in, .pinch_out => .pinch,
@@ -125,6 +130,9 @@ pub fn Adapter(comptime Os: type) type {
                             .timestamp_s = ctx.uptime_ms / 1000,
                         },
                     );
+                    if (hit == .hud_home) {
+                        ctx.goHome() catch {};
+                    }
                     return hit != .none;
                 },
                 .focus_lost => {
@@ -306,4 +314,24 @@ test "camera os_adapter fault injection: OOB maxInt(u16) touch coords, zero view
     try std.testing.expect(!adapter.inner.sensor_ctrl.rails.isPowered());
     _ = adapter.onEvent(&ctx, .focus_gained);
     try std.testing.expect(adapter.inner.sensor_ctrl.rails.isFullyActive());
+
+    // Spec badge tap cycles resolution; EV scale tap sets EV directly; gallery back dismisses delete modal first.
+    const lo = @import("layout.zig").Layout.compute(1072, 1408, &ui_gfx.Theme.epaper_light);
+    const prev_res = adapter.inner.sensor_ctrl.resolution;
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = lo.vf_spec_badge.x + 20, .y = lo.vf_spec_badge.y + 12 } }));
+    try std.testing.expect(adapter.inner.sensor_ctrl.resolution != prev_res);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = lo.vf_ev_scale.right() - 12, .y = lo.vf_ev_scale.y + lo.vf_ev_scale.h / 2 } }));
+    try std.testing.expectEqual(cam_sensor.ev_max_thirds, adapter.inner.sensor_ctrl.ev_thirds);
+
+    adapter.inner.gal.attachCaptureSink(.{ .write_fn = testAdapterSinkWrite });
+    adapter.inner.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .shutter, .pressed = true } }));
+    adapter.inner.handleAction(.open_gallery);
+    adapter.inner.handleAction(.gallery_request_delete);
+    try std.testing.expect(adapter.inner.gal.delete_confirm_pending);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .back, .pressed = true } }));
+    try std.testing.expectEqual(cam_app.Screen.gallery, adapter.inner.screen);
+    try std.testing.expect(!adapter.inner.gal.delete_confirm_pending);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .back, .pressed = true } }));
+    try std.testing.expectEqual(cam_app.Screen.viewfinder, adapter.inner.screen);
 }

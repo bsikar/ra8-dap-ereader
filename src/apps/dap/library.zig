@@ -180,31 +180,40 @@ pub const TrackMeta = struct {
         return @intCast(@min(pct, 100));
     }
 
-    pub fn formatBadge(self: *const TrackMeta, out: []u8) []const u8 {
+    pub fn formatBadgeWithSep(self: *const TrackMeta, sep: []const u8, out: []u8) []const u8 {
+        var pos: usize = 0;
+        if (!appendSlice(out, &pos, self.codec.label())) return out[0..0];
+        if (!appendSlice(out, &pos, sep)) return out[0..0];
         if (self.codec.isDsd()) {
-            const mhz_whole = self.sample_rate_hz / 1_000_000;
-            const mhz_frac = (self.sample_rate_hz % 1_000_000) / 100_000;
-            return std.fmt.bufPrint(out, "{s} {d}.{d}MHz/1-bit", .{
-                self.codec.label(),
-                mhz_whole,
-                mhz_frac,
-            }) catch out[0..0];
+            if (!appendUint(out, &pos, self.sample_rate_hz / 1_000_000)) return out[0..0];
+            if (!appendSlice(out, &pos, ".")) return out[0..0];
+            if (!appendUint(out, &pos, (self.sample_rate_hz % 1_000_000) / 100_000)) return out[0..0];
+            if (!appendSlice(out, &pos, "MHz/1-bit")) return out[0..0];
+        } else {
+            const khz_whole = self.sample_rate_hz / 1000;
+            const khz_frac = (self.sample_rate_hz % 1000) / 100;
+            if (!appendUint(out, &pos, khz_whole)) return out[0..0];
+            if (khz_frac != 0) {
+                if (!appendSlice(out, &pos, ".")) return out[0..0];
+                if (!appendUint(out, &pos, khz_frac)) return out[0..0];
+            }
+            if (!appendSlice(out, &pos, "kHz/")) return out[0..0];
+            if (!appendUint(out, &pos, self.bit_depth)) return out[0..0];
+            if (!appendSlice(out, &pos, "-bit")) return out[0..0];
         }
-        const khz_whole = self.sample_rate_hz / 1000;
-        const khz_frac = (self.sample_rate_hz % 1000) / 100;
-        if (khz_frac == 0) {
-            return std.fmt.bufPrint(out, "{s} {d}kHz/{d}-bit", .{
-                self.codec.label(),
-                khz_whole,
-                self.bit_depth,
-            }) catch out[0..0];
-        }
-        return std.fmt.bufPrint(out, "{s} {d}.{d}kHz/{d}-bit", .{
-            self.codec.label(),
-            khz_whole,
-            khz_frac,
-            self.bit_depth,
-        }) catch out[0..0];
+        return out[0..pos];
+    }
+
+    pub fn formatBadge(self: *const TrackMeta, out: []u8) []const u8 {
+        return self.formatBadgeWithSep(" ", out);
+    }
+
+    /// Computes uncompressed stream bitrate in kbps (`sample_rate_hz * bit_depth * channels / 1000`).
+    pub fn estimatedBitrateKbps(self: *const TrackMeta, channels: u8) u32 {
+        const ch: u64 = if (channels > 0) channels else 2;
+        const bps: u64 = if (self.codec.isDsd()) 1 else @max(@as(u64, self.bit_depth), 1);
+        const kbps: u64 = (@as(u64, self.sample_rate_hz) * bps * ch) / 1000;
+        return @intCast(@min(kbps, std.math.maxInt(u32)));
     }
 };
 
@@ -464,8 +473,38 @@ pub const MusicLibrary = struct {
     }
 };
 
+fn appendSlice(out: []u8, pos: *usize, s: []const u8) bool {
+    if (s.len > out.len - pos.*) return false;
+    @memcpy(out[pos.*..][0..s.len], s);
+    pos.* += s.len;
+    return true;
+}
+
+fn appendUint(out: []u8, pos: *usize, val: u64) bool {
+    var tmp: [20]u8 = undefined;
+    var v = val;
+    var i: usize = tmp.len;
+    if (v == 0) return appendSlice(out, pos, "0");
+    while (v > 0) : (v /= 10) {
+        i -= 1;
+        tmp[i] = @intCast('0' + (v % 10));
+    }
+    return appendSlice(out, pos, tmp[i..]);
+}
+
+fn utf8SafeLen(s: []const u8) usize {
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        const seq: usize = if (b < 0x80) 1 else if ((b & 0xE0) == 0xC0) 2 else if ((b & 0xF0) == 0xE0) 3 else if ((b & 0xF8) == 0xF0) 4 else 1;
+        if (i + seq > s.len) break;
+        i += seq;
+    }
+    return i;
+}
+
 fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
-    const n: usize = @min(src.len, N);
+    const n: usize = utf8SafeLen(src[0..@min(src.len, N)]);
     @memcpy(dst[0..n], src[0..n]);
     return @intCast(n);
 }

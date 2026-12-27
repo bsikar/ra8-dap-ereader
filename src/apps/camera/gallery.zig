@@ -5,6 +5,7 @@
 //! for the first-party rear camera app (RPi Cam 3 / IMX708 + DW9807).
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const sensor = @import("sensor.zig");
 
 pub const max_photos: usize = 64;
@@ -40,6 +41,15 @@ pub const PhotoEntry = struct {
 
     pub fn path(self: *const PhotoEntry) []const u8 {
         return self.path_buf[0..self.path_len];
+    }
+
+    /// Clean filename without directory prefix (e.g. `"/DCIM/RA8CAM/IMG_0001.PGM"` -> `"IMG_0001.PGM"`).
+    pub fn displayName(self: *const PhotoEntry) []const u8 {
+        const full = self.path();
+        if (std.mem.lastIndexOfScalar(u8, full, '/')) |idx| {
+            if (idx + 1 < full.len) return full[idx + 1 ..];
+        }
+        return full;
     }
 
     pub fn hasThumbnail(self: *const PhotoEntry) bool {
@@ -253,6 +263,58 @@ pub const Gallery = struct {
         return self.viewerPixels().?;
     }
 
+    /// Seeds the zero-heap viewer buffer with a freshly captured live preview frame
+    /// so the shutter deck and gallery show a thumbnail immediately without reboot.
+    pub fn cacheCapturedPreview(self: *Gallery, entry_id: u32, pixels: []const u8, w: u16, h: u16) void {
+        if (w == 0 or h == 0) return;
+        const need: usize = @as(usize, w) * @as(usize, h);
+        if (pixels.len < need) return;
+        const dst: []u8 = self.viewer_scratch orelse &self.viewer_buf;
+        if (need > dst.len) return;
+        @memcpy(dst[0..need], pixels[0..need]);
+        self.viewer_entry_id = entry_id;
+        self.viewer_external_pixels = null;
+        self.viewer_pixels_offset = 0;
+        self.viewer_pixels_len = need;
+        self.viewer_w = w;
+        self.viewer_h = h;
+        self.viewer_load_failed = false;
+    }
+
+    fn writeUintZeroPad(w: *ui_gfx.fmt.SliceWriter, val: u64, min_width: usize) void {
+        var tmp: [20]u8 = undefined;
+        var v = val;
+        var i: usize = tmp.len;
+        if (v == 0) {
+            i -= 1;
+            tmp[i] = '0';
+        } else {
+            while (v > 0) : (v /= 10) {
+                i -= 1;
+                tmp[i] = @intCast('0' + (v % 10));
+            }
+        }
+        const digits = tmp.len - i;
+        var pad: usize = digits;
+        while (pad < min_width) : (pad += 1) w.writeByte('0');
+        w.writeSlice(tmp[i..]);
+    }
+
+    pub fn formatCapturePath(out: []u8, id: u32) []const u8 {
+        var w = ui_gfx.fmt.SliceWriter.init(out);
+        w.writeSlice("/DCIM/RA8CAM/");
+        if (id <= 9999) {
+            w.writeSlice("IMG_");
+            writeUintZeroPad(&w, id, 4);
+        } else {
+            // Keep FAT32 8.3 stem strictly <= 8 chars so IMG_10000+ never collides with IMG_1000.
+            w.writeByte('I');
+            writeUintZeroPad(&w, id % 10_000_000, 7);
+        }
+        w.writeSlice(".PGM");
+        return w.written();
+    }
+
     pub fn saveCapture(
         self: *Gallery,
         res: sensor.CaptureResolution,
@@ -278,7 +340,7 @@ pub const Gallery = struct {
             .flash_fired = flash_fired,
             .timestamp_s = timestamp_s,
         };
-        const formatted = std.fmt.bufPrint(&entry.path_buf, "/DCIM/RA8CAM/IMG_{d:0>4}.JPG", .{id}) catch "";
+        const formatted = formatCapturePath(&entry.path_buf, id);
         entry.path_len = @intCast(formatted.len);
 
         const written_kb = try sink.write_fn(sink.ctx, .{
@@ -288,7 +350,13 @@ pub const Gallery = struct {
             .flash_fired = flash_fired,
             .timestamp_s = timestamp_s,
         });
-        if (written_kb > self.storage.free_kb) return error.StorageFull;
+        if (written_kb > self.storage.free_kb) {
+            // Best-effort cleanup of orphan file on SD if sink exceeded reported free space.
+            if (self.photo_delete) |del_hook| {
+                _ = del_hook.delete_photo_fn(del_hook.ctx, entry.path()) catch {};
+            }
+            return error.StorageFull;
+        }
 
         entry.size_kb = written_kb;
         self.next_photo_id = if (id == std.math.maxInt(u32)) 1 else id + 1;
@@ -434,10 +502,13 @@ test "gallery capture save to SD, error guards, browse wrap, and two-step delete
 
     gal.storage.free_kb = 10_000;
     const p1 = try gal.saveCapture(.binned_1536x864, 0, false, 100);
-    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.JPG", p1.path());
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.PGM", p1.path());
+    try std.testing.expectEqualStrings("IMG_0001.PGM", p1.displayName());
     try std.testing.expect(!p1.hasThumbnail());
     const p2 = try gal.saveCapture(.full_4608x2592, 3, true, 105);
-    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0002.JPG", p2.path());
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0002.PGM", p2.path());
+    var p10k_buf: [max_path_len]u8 = undefined;
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/I0010000.PGM", Gallery.formatCapturePath(&p10k_buf, 10_000));
     try std.testing.expectEqual(@as(usize, 2), gal.count);
     try std.testing.expectEqual(@as(usize, 1), gal.selected_index);
 
@@ -463,7 +534,7 @@ test "gallery capture save to SD, error guards, browse wrap, and two-step delete
     try std.testing.expectEqual(free_before + 220, updated_free);
     try std.testing.expectEqual(@as(usize, 1), gal.count);
     try std.testing.expectEqual(free_before + 220, gal.storage.free_kb);
-    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.JPG", del_state.last_path_buf[0..del_state.last_path_len]);
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.PGM", del_state.last_path_buf[0..del_state.last_path_len]);
     const cur_second = gal.current() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), cur_second.id);
 }

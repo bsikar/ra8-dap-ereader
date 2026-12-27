@@ -42,7 +42,7 @@ Any step failure runs reverse-order rollback hooks (`FaultReport.traceSlice()`),
 | Region | Base Address | Size | Notes |
 | :--- | :--- | ---: | :--- |
 | `ITCM` (CPU0) | `0x0000_0000` | 64 KiB | Fast ISRs & hot routines |
-| `MRAM_CPU0` | `0x0200_0000` | 960 KiB | Bootloader (64 KiB) + symmetric A/B CPU0 M85 slots (2 x 448 KiB, `_start` @ `0x0201_0000`) |
+| `MRAM_CPU0` | `0x0200_0000` | 960 KiB | Bootloader (64 KiB) + active CPU0 M85 slot (896 KiB, `_start` @ `0x0201_0000`; A/B OTA staging in 2 x 2 MiB `NOR_OTA_STAGING_A/B`) |
 | `MRAM_CPU1` | `0x020F_0000` | 64 KiB | CPU1 M33 `fw_os_audio` DSP firmware |
 | `DTCM` (CPU0) | `0x2000_0000` | 64 KiB | Stack & latency-critical state |
 | `SRAM_CPU0` | `0x2200_0000` | 1024 KiB - 256 B | Main SRAM + 64 KiB PMSAv8 non-cacheable M85<->M33 IPC mailbox |

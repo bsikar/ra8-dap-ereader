@@ -96,7 +96,8 @@ pub const cpu0_stack_worst_case_bytes: u32 =
     cpu0_boot_frame_budget_bytes + cpu0_sd_write_budget_bytes + cpu0_nested_irq_budget_bytes;
 pub const cpu0_stack_min_margin_bytes: u32 = 18 * 1024;
 
-/// On-chip MRAM partitions (1 MiB total: Bootloader + A/B M85 slots + M33 DSP slot).
+/// On-chip MRAM partitions (1 MiB total: MCUboot bootloader + active 896 KiB M85 slot + 64 KiB M33 DSP slot;
+/// symmetric A/B OTA staging + rollback live in `NOR_OTA_STAGING_A/B`, 2 MiB each in 64 MiB Octal NOR).
 pub const mram_bootloader: Partition = .{
     .name = "MRAM_BOOTLOADER",
     .space = .mram,
@@ -112,17 +113,7 @@ pub const mram_app_slot_a: Partition = .{
     .space = .mram,
     .owner = .cpu0_m85,
     .base = 0x0201_0000,
-    .size = 448 * 1024,
-    .min_align = mram_align_bytes,
-    .access = .rx,
-};
-
-pub const mram_app_slot_b: Partition = .{
-    .name = "MRAM_APP_SLOT_B",
-    .space = .mram,
-    .owner = .cpu0_m85,
-    .base = 0x0208_0000,
-    .size = 448 * 1024,
+    .size = 896 * 1024,
     .min_align = mram_align_bytes,
     .access = .rx,
 };
@@ -345,12 +336,11 @@ pub const nor_fwapp_bundles: Partition = .{
     .access = .rx,
 };
 
-pub const all_partitions: [26]Partition = .{
+pub const all_partitions: [25]Partition = .{
     itcm_fast_isr,
     dtcm_stack_hot,
     mram_bootloader,
     mram_app_slot_a,
-    mram_app_slot_b,
     mram_cpu1_audio_dsp,
     sram_cpu0_os,
     sram_noinit_crashlog,
@@ -457,8 +447,8 @@ pub fn validateAll() ContractError!void {
         if (totalBytesForSpace(space) != bounds.size) return error.SpaceCapacityMismatch;
     }
 
-    if (mram_app_slot_a.size != mram_app_slot_b.size) return error.AsymmetricAbSlots;
     if (nor_ota_staging_a.size != nor_ota_staging_b.size) return error.AsymmetricAbSlots;
+    if (nor_ota_staging_a.size < mram_app_slot_a.size + mram_cpu1_audio_dsp.size) return error.AsymmetricAbSlots;
 
     const min_fb = power.display.gray4_framebuffer_bytes;
     if (sdram_epd_fb_front.size < min_fb or sdram_epd_fb_back.size < min_fb or sdram_epd_fb_prev.size < min_fb) {

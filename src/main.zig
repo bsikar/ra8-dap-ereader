@@ -1020,7 +1020,7 @@ test "firmware identity and board BSP invariants" {
     try std.testing.expectEqualStrings("0.1.0", firmware_version);
     try std.testing.expectEqual(@as(usize, 199), board.pinmux.entries.len);
     try std.testing.expectEqual(@as(usize, 90), board.dedicated.balls.len);
-    try std.testing.expectEqual(@as(usize, 26), board.linker_contract.all_partitions.len);
+    try std.testing.expectEqual(@as(usize, 25), board.linker_contract.all_partitions.len);
 }
 
 test "full cpu0 system wires all 12 reusable libs, registers 6 apps, preserves 5 launcher tiles, and runs ticks" {

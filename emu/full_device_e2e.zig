@@ -787,8 +787,10 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     // Pre-enable BT rails in strict FSC-BT1058 order (PWR_EN -> SYS_CTRL >20ms & PWR>=100ms -> RESET_N).
     board.driveGpioOutput(&brd.pins, pins.bt_pwr_en, true);
     board.driveGpioOutput(&brd.pins, pins.bt_sys_ctrl, true);
-    state.now_ns = @max(state.now_ns, 200_000_000);
+    state.bt.setControlPins(true, false, true, state.now_ns);
+    state.now_ns +|= 150_000_000;
     board.driveGpioOutput(&brd.pins, pins.bt_reset_n, true);
+    state.bt.setControlPins(true, true, true, state.now_ns);
 
     // 1. Settings -> Storage (light mode)
     try tapAndSettle(sess, mounted, state, &started, false, 797, 430, 2); // Settings

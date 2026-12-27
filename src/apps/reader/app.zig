@@ -264,13 +264,13 @@ pub const ReaderApp = struct {
         pkg.truncated = false;
     }
 
-    fn tryExtractSpine(self: *ReaderApp, archive_bytes: []const u8, opf_path: []const u8, opf_xml: []const u8, spine_idx: usize, work_buf: []u8, cfg: epub_mod.ReflowConfig) ?usize {
+    noinline fn tryExtractSpine(self: *ReaderApp, archive_bytes: []const u8, opf_path: []const u8, opf_xml: []const u8, spine_idx: usize, work_buf: []u8, cfg: epub_mod.ReflowConfig) ?usize {
         const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_idx) catch null) orelse return null;
         if (href.len == 0) return null;
         var ch_path_buf: [160]u8 = undefined;
         const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return null;
         const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, work_buf) catch return null;
-        self.epub_pages = epub_mod.indexChapterPages(xhtml, @intCast(spine_idx), cfg);
+        epub_mod.indexChapterPagesInto(xhtml, @intCast(spine_idx), cfg, &self.epub_pages);
         return xhtml.len;
     }
 
@@ -348,7 +348,7 @@ pub const ReaderApp = struct {
         }
     }
 
-    fn openEpubArchiveInternal(
+    noinline fn openEpubArchiveInternal(
         self: *ReaderApp,
         book_id: u32,
         archive_bytes: []const u8,
@@ -469,7 +469,7 @@ pub const ReaderApp = struct {
     /// Loads a book tapped in Library via `BookLoaderHook`, parses/binds active prose,
     /// enters Reading view, and notifies `on_state_changed_fn`. Fails cleanly with an
     /// honest status notice if no loader is attached or loading fails.
-    pub fn openBookFromLibrary(self: *ReaderApp, book_id: u32) bool {
+    pub noinline fn openBookFromLibrary(self: *ReaderApp, book_id: u32) bool {
         const book = self.ctrl.shelf.findBook(book_id) orelse return false;
         self.ctrl.clearStatusNotice();
         if (self.ctrl.sync.usb_msc.isLibraryWriteLocked()) return self.failLibraryOpen("Library locked by USB");
@@ -534,7 +534,7 @@ pub const ReaderApp = struct {
 
     /// Re-indexes and re-extracts the active chapter when typography or layout settings change,
     /// preserving the reader's current byte position across page-count changes.
-    pub fn reflowActiveChapter(self: *ReaderApp) void {
+    pub noinline fn reflowActiveChapter(self: *ReaderApp) void {
         const xhtml = self.active_chapter_xhtml orelse return;
         if (!self.ctrl.engine.book_open or self.active_chapter_book_id != self.ctrl.engine.book_id) return;
         const cur_byte: u32 = if (self.epub_pages.page_count > 0)
@@ -542,7 +542,7 @@ pub const ReaderApp = struct {
         else
             0;
         const cfg = self.reflowConfig();
-        self.epub_pages = epub_mod.indexChapterPages(xhtml, self.active_chapter_spine, cfg);
+        epub_mod.indexChapterPagesInto(xhtml, self.active_chapter_spine, cfg, &self.epub_pages);
         const ch_pages: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
         self.ctrl.engine.total_pages = ch_pages;
         if (self.ctrl.shelf.findBookMut(self.ctrl.engine.book_id)) |b| b.total_pages = ch_pages;
@@ -572,35 +572,35 @@ pub const ReaderApp = struct {
     noinline fn populatePageTextFromXhtml(self: *ReaderApp, xhtml: []const u8, page_index: u32, cfg: epub_mod.ReflowConfig) void {
         self.ctrl.clearPageText();
         if (self.epub_pages.page_count == 0 or page_index >= self.epub_pages.page_count) return;
-        var tmp_lines: [controller_mod.MAX_PAGE_TEXT_LINES]epub_mod.ReflowLine = undefined;
-        const count = epub_mod.extractPageLines(xhtml, &self.epub_pages, page_index, cfg, &tmp_lines) catch 0;
-        for (tmp_lines[0..count], 0..) |*ln, idx| {
-            const txt = ln.text();
-            if (txt.len == 0) continue;
-            const is_hdr = ln.is_heading or (idx == 0 and ln.is_paragraph_end and txt.len <= 48);
-            if (is_hdr and self.ctrl.chapterHeading().len == 0) {
-                self.ctrl.setChapterHeading(txt);
-                continue;
+        const Sink = struct {
+            ctrl: *controller_mod.ReaderController,
+            idx: usize = 0,
+            fn onLine(ctx: *anyopaque, ln: *const epub_mod.ReflowLine) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                const idx = s.idx;
+                s.idx += 1;
+                const txt = ln.text();
+                if (txt.len == 0) return;
+                const is_hdr = ln.is_heading or (idx == 0 and ln.is_paragraph_end and txt.len <= 48);
+                if (is_hdr and s.ctrl.chapterHeading().len == 0) {
+                    s.ctrl.setChapterHeading(txt);
+                    return;
+                }
+                s.ctrl.appendPageTextLineIndented(txt, ln.is_paragraph_end, is_hdr, ln.is_indented);
             }
-            self.ctrl.appendPageTextLineIndented(txt, ln.is_paragraph_end, is_hdr, ln.is_indented);
-        }
+        };
+        var sk = Sink{ .ctrl = &self.ctrl };
+        _ = epub_mod.extractPageLinesWithSink(xhtml, &self.epub_pages, page_index, cfg, controller_mod.MAX_PAGE_TEXT_LINES, .{ .ctx = &sk, .emit_fn = Sink.onLine }) catch 0;
     }
 
     pub fn searchActiveChapter(self: *ReaderApp, query: []const u8, options: search_mod.SearchOptions, chapter_bytes: []const u8) usize {
         self.book_search.startQuery(query, options);
-        const found = self.book_search.scanChapter(
-            self.ctrl.engine.book_id,
-            self.ctrl.engine.current_chapter,
-            chapter_bytes,
-            if (self.epub_pages.page_count > 0) &self.epub_pages else null,
-        );
-        if (found > 0) {
-            if (self.book_search.currentHit()) |hit| {
-                _ = self.ctrl.engine.jumpToPage(@min(hit.page_index, self.ctrl.engine.total_pages -| 1), true, self.ctrl.settings) catch {};
-                self.ctrl.needs_redraw = true;
-                self.ctrl.pending_refresh = .gc16_full;
-            }
-        }
+        const found = self.book_search.scanChapter(self.ctrl.engine.book_id, self.ctrl.engine.current_chapter, chapter_bytes, if (self.epub_pages.page_count > 0) &self.epub_pages else null);
+        if (found > 0) if (self.book_search.currentHit()) |hit| {
+            _ = self.ctrl.engine.jumpToPage(@min(hit.page_index, self.ctrl.engine.total_pages -| 1), true, self.ctrl.settings) catch {};
+            self.ctrl.needs_redraw = true;
+            self.ctrl.pending_refresh = .gc16_full;
+        };
         return found;
     }
 

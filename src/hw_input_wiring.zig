@@ -228,8 +228,9 @@ pub fn InputWiring(comptime FwOs: type) type {
                     .chord_play_pause => sys.runtime.services.audio.togglePlayPause() catch {},
                     .chord_clean_refresh => self.requestCleanRefresh(sys),
                     .cam_shutter_snap => {
+                        const hw_handles_shutter = if (@hasField(@TypeOf(sys.*), "hw_services")) sys.hw_services.attached else false;
                         const on_camera = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
-                        if (on_camera) sys.camera_app.inner.handleAction(.{ .shutter_press = now_ms / 1000 });
+                        if (on_camera and !hw_handles_shutter) sys.camera_app.inner.handleAction(.{ .shutter_press = now_ms / 1000 });
                     },
                     .cam_shutter_long => {
                         sys.runtime.launchApp("camera") catch {};

@@ -683,10 +683,11 @@ pub fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u
     return ws.emitted;
 }
 
-/// Builds a compact chapter-local page index (`PageSpan` table) by streaming XHTML once.
-pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig) ChapterPageIndex {
+/// Builds a compact chapter-local page index (`PageSpan` table) directly into `out` (zero stack copy).
+pub noinline fn indexChapterPagesInto(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig, out: *ChapterPageIndex) void {
+    out.* = .{ .spine_index = spine_index };
     const State = struct {
-        index: ChapterPageIndex,
+        index: *ChapterPageIndex,
         proportional: bool,
         lines_per_page: usize,
         base_usable_h: u32,
@@ -775,7 +776,7 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
         };
 
     var st = State{
-        .index = .{ .spine_index = spine_index },
+        .index = out,
         .proportional = cfg.font != null,
         .lines_per_page = cfg.linesPerPage(),
         .base_usable_h = @max(ch -| 48, pm.line_height),
@@ -786,33 +787,29 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
         .para_gap = pm.para_gap,
     };
     _ = streamReflowXhtml(xhtml, cfg, .{ .ctx = &st, .emit_fn = State.onLine });
-    return st.index;
 }
 
-/// Renders a single reflowed page (`page_index`) directly into `out_lines` by streaming
-/// only that page's byte span (zero full-chapter line buffering, zero split-word duplication).
-pub fn extractPageLines(
-    xhtml: []const u8,
-    page_index_table: *const ChapterPageIndex,
-    page_index: u32,
-    cfg: ReflowConfig,
-    out_lines: []ReflowLine,
-) EpubError!usize {
+pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig) ChapterPageIndex {
+    var out: ChapterPageIndex = undefined;
+    indexChapterPagesInto(xhtml, spine_index, cfg, &out);
+    return out;
+}
+
+/// Streams a single reflowed page (`page_index`) directly into `sink` (zero caller line buffer).
+pub noinline fn extractPageLinesWithSink(xhtml: []const u8, page_index_table: *const ChapterPageIndex, page_index: u32, cfg: ReflowConfig, max_lines: usize, sink: LineSink) EpubError!usize {
     if (page_index >= page_index_table.page_count) return error.PageOutOfRange;
     const span = page_index_table.pages[page_index];
     if (span.start_byte >= span.end_byte) return 0;
     const s_start: usize = @min(if (span.skip_lines > 0) span.stream_start_byte else span.start_byte, xhtml.len);
     const s_end: usize = @min(if (span.stream_end_byte >= span.end_byte) span.stream_end_byte else span.end_byte, xhtml.len);
     if (s_start >= s_end) return 0;
-
-    const max_take: usize = if (span.line_count > 0) @min(out_lines.len, span.line_count) else out_lines.len;
-    const Collector = struct {
-        out: []ReflowLine,
+    const max_take: usize = if (span.line_count > 0) @min(max_lines, span.line_count) else max_lines;
+    const Forwarder = struct {
+        sink: LineSink,
         max_take: usize,
         skip_rem: u16,
         count: usize = 0,
         base_offset: u32,
-
         fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.skip_rem > 0) {
@@ -825,22 +822,33 @@ pub fn extractPageLines(
             copy.end_byte +|= self.base_offset;
             copy.word_end_byte +|= self.base_offset;
             copy.split_root_byte +|= self.base_offset;
-            self.out[self.count] = copy;
+            self.sink.emit(&copy);
             self.count += 1;
         }
     };
-
-    var col = Collector{
-        .out = out_lines,
-        .max_take = max_take,
-        .skip_rem = span.skip_lines,
-        .base_offset = @intCast(s_start),
-    };
+    var fwd = Forwarder{ .sink = sink, .max_take = max_take, .skip_rem = span.skip_lines, .base_offset = @intCast(s_start) };
     var page_cfg = cfg;
     page_cfg.initial_indent = span.indent_first_line;
     page_cfg.initial_after_heading = span.after_heading;
-    _ = streamReflowXhtml(xhtml[s_start..s_end], page_cfg, .{ .ctx = &col, .emit_fn = Collector.onLine });
-    return col.count;
+    _ = streamReflowXhtml(xhtml[s_start..s_end], page_cfg, .{ .ctx = &fwd, .emit_fn = Forwarder.onLine });
+    return fwd.count;
+}
+
+/// Renders a single reflowed page (`page_index`) directly into `out_lines`.
+pub fn extractPageLines(xhtml: []const u8, page_index_table: *const ChapterPageIndex, page_index: u32, cfg: ReflowConfig, out_lines: []ReflowLine) EpubError!usize {
+    const Col = struct {
+        out: []ReflowLine,
+        n: usize = 0,
+        fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.n < self.out.len) {
+                self.out[self.n] = line.*;
+                self.n += 1;
+            }
+        }
+    };
+    var col = Col{ .out = out_lines };
+    return extractPageLinesWithSink(xhtml, page_index_table, page_index, cfg, out_lines.len, .{ .ctx = &col, .emit_fn = Col.onLine });
 }
 
 const HyphenBreak = struct {

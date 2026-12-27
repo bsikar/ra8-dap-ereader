@@ -154,6 +154,11 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\        KEEP(*(.epd_fb_back*))
         \\    } > SDRAM_EPD_FB_BACK
         \\
+        \\    .nor_fonts_ui : ALIGN(16)
+        \\    {
+        \\        KEEP(*(.nor_fonts_ui*))
+        \\    } > NOR_FONTS_UI
+        \\
         \\    .stack ORIGIN(DTCM) + LENGTH(DTCM) - g_ra8_cpu0_stack_size (NOLOAD) : ALIGN(8)
         \\    {
         \\        . = . + g_ra8_cpu0_stack_size;

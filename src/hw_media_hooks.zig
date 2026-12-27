@@ -1,0 +1,437 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Zero-heap Reader, DAP (WAV -> PcmStagingRing), and Camera Gallery SD hooks
+//! for `src/hw_services.zig`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const board = @import("board/root.zig");
+
+pub const sdram_epub_scratch_base: usize = 0x6860_0000;
+pub const sdram_epub_scratch_size: usize = 2 * 1024 * 1024;
+pub const sdram_wav_scratch_base: usize = 0x6880_0000;
+pub const sdram_wav_scratch_size: usize = 2 * 1024 * 1024;
+pub const sdram_cam_viewer_scratch_base: usize = 0x68A0_0000;
+pub const sdram_cam_viewer_scratch_size: usize = 256 * 1024;
+
+const sdram_cam_thumb_base: usize = board.linker_contract.sdram_camera_capture.base + 0x1_0000;
+const cam_thumb_slot_bytes: usize = 32 * 1024;
+const max_reload_thumbs: usize = 8;
+
+pub const MusicFileRef = struct {
+    track_id: u32 = 0,
+    name_buf: [64]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    pub fn name(self: *const MusicFileRef) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+pub fn epubScratchBuf() []u8 {
+    if (builtin.os.tag == .freestanding) {
+        const p: [*]u8 = @ptrFromInt(sdram_epub_scratch_base);
+        return p[0..sdram_epub_scratch_size];
+    }
+    return &.{};
+}
+
+pub fn wavScratchBuf() []u8 {
+    if (builtin.os.tag == .freestanding) {
+        const p: [*]u8 = @ptrFromInt(sdram_wav_scratch_base);
+        return p[0..sdram_wav_scratch_size];
+    }
+    return &.{};
+}
+
+pub fn camViewerScratchBuf() ?[]u8 {
+    if (builtin.os.tag == .freestanding) {
+        const p: [*]u8 = @ptrFromInt(sdram_cam_viewer_scratch_base);
+        return p[0..sdram_cam_viewer_scratch_size];
+    }
+    return null;
+}
+
+pub fn deterministicTrackId(name: []const u8) u32 {
+    var h: u32 = 0x811c_9dc5;
+    for (name) |b| {
+        h ^= std.ascii.toLower(b);
+        h *%= 0x0100_0193;
+    }
+    return if (h == 0) 1 else h;
+}
+
+pub fn endsWithIgnoreCase(hay: []const u8, suffix: []const u8) bool {
+    if (hay.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(hay[hay.len - suffix.len ..], suffix);
+}
+
+pub fn parseImgId(name: []const u8) ?u32 {
+    if (name.len < 8) return null;
+    if (!std.ascii.eqlIgnoreCase(name[0..4], "IMG_")) return null;
+    var val: u32 = 0;
+    var digits: usize = 0;
+    for (name[4..]) |ch| {
+        if (ch < '0' or ch > '9') break;
+        val = val * 10 + (ch - '0');
+        digits += 1;
+    }
+    return if (digits > 0) val else null;
+}
+
+pub fn MediaHooks(
+    comptime Owner: type,
+    comptime CameraMod: type,
+    comptime DapMod: type,
+    comptime ReaderMod: type,
+) type {
+    return struct {
+        pub fn readerLoadBook(raw: ?*anyopaque, path: []const u8, dst: []u8) anyerror!usize {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            if (!self.sd_svc.isMounted()) return error.NotMounted;
+            self.rebindIoPtrs();
+            if (std.mem.startsWith(u8, path, board.sd_storage.dir_books ++ "/")) {
+                const fname = path[board.sd_storage.dir_books.len + 1 ..];
+                return self.sd_svc.readFileToBuf(board.sd_storage.dir_books, fname, dst);
+            }
+            return self.sd_svc.readFile(path, dst);
+        }
+
+        pub fn readerStateChanged(raw: ?*anyopaque, app: *const ReaderMod.ReaderApp) void {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return));
+            if (!self.sd_svc.isMounted()) return;
+            self.rebindIoPtrs();
+            var rec = board.sd_storage.ReaderStateRecord{
+                .book_id_64 = app.ctrl.engine.book_id,
+                .chapter_index = app.ctrl.engine.current_chapter,
+                .page_index = @intCast(@min(app.ctrl.engine.current_page, std.math.maxInt(u16))),
+            };
+            if (app.activeBookPath()) |p| rec.setActivePath(p);
+            self.sd_svc.saveReaderState(&rec) catch return;
+            self.sd_saves_count +|= 1;
+            if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
+        }
+
+        pub fn pumpWavFrames(self: *Owner, max_frames: usize) void {
+            if (builtin.os.tag != .freestanding or !self.wav_streaming) return;
+            const info = self.wav_info orelse return;
+            const wav_buf = wavScratchBuf();
+            if (self.wav_loaded_len == 0 or self.wav_loaded_len > wav_buf.len) return;
+            const file_bytes = wav_buf[0..self.wav_loaded_len];
+            const total_frames = info.frameCount();
+            if (total_frames == 0) return;
+
+            const ring = DapMod.PcmStagingRing.hardware();
+            var sent: usize = 0;
+            while (sent < max_frames and ring.freeWords() >= 2) : (sent += 1) {
+                if (self.wav_frame_cursor >= total_frames) {
+                    const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
+                    if (loop_ok) {
+                        self.wav_frame_cursor = 0;
+                    } else {
+                        self.wav_streaming = false;
+                        ring.stopStream();
+                        break;
+                    }
+                }
+                const fr = board.wav_parser.readPcmFrameI32(info, file_bytes, self.wav_frame_cursor) orelse {
+                    self.wav_streaming = false;
+                    ring.stopStream();
+                    break;
+                };
+                if (!ring.writeStereoFrame(fr.left, fr.right)) break;
+                self.wav_frame_cursor += 1;
+            }
+        }
+
+        pub fn dapLoadTrack(
+            raw: ?*anyopaque,
+            track: *const DapMod.library.TrackMeta,
+            start_ms: u32,
+        ) DapMod.TrackLoadError!DapMod.LoadedTrackInfo {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return error.LoaderUnavailable));
+            if (!self.sd_svc.isMounted()) return error.SdNotMounted;
+            const fname = self.findMusicFile(track.id) orelse return error.TrackNotFound;
+            const dst = wavScratchBuf();
+            if (dst.len == 0) return error.BufferTooSmall;
+
+            self.rebindIoPtrs();
+            const n = self.sd_svc.readFileToBuf(board.sd_storage.dir_music, fname, dst) catch |err| switch (err) {
+                error.CardNotPresent, error.NotMounted, error.HotEjectLatched => return error.SdNotMounted,
+                error.NotFound => return error.TrackNotFound,
+                error.BufferTooSmall => return error.BufferTooSmall,
+                else => return error.IoFailed,
+            };
+            const info = board.wav_parser.parseWavHeader(dst[0..n]) catch return error.UnsupportedFormat;
+
+            self.wav_track_id = track.id;
+            self.wav_loaded_len = n;
+            self.wav_info = info;
+            self.wav_frame_cursor = @intCast(@min(
+                (@as(u64, start_ms) * @as(u64, info.sample_rate_hz)) / 1000,
+                info.frameCount(),
+            ));
+            self.wav_streaming = true;
+
+            if (builtin.os.tag == .freestanding) {
+                const ring = DapMod.PcmStagingRing.hardware();
+                ring.beginTrack(track.id, info.sample_rate_hz, @intCast(info.bits_per_sample), @intCast(info.channels));
+                pumpWavFrames(self, 512);
+            }
+            return .{
+                .track_id = track.id,
+                .sample_rate_hz = info.sample_rate_hz,
+                .channels = @intCast(info.channels),
+                .bits_per_sample = @intCast(info.bits_per_sample),
+                .duration_ms = info.durationMs(),
+                .total_bytes = n,
+                .pcm_data_offset = info.data_offset,
+                .pcm_data_len = info.data_len,
+            };
+        }
+
+        pub fn dapStreamTrackChunk(
+            raw: ?*anyopaque,
+            track_id: u32,
+            byte_offset: usize,
+            dst: []u8,
+        ) DapMod.TrackLoadError!usize {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return error.LoaderUnavailable));
+            if (track_id != self.wav_track_id or self.wav_loaded_len == 0) return error.TrackNotFound;
+            const wav_buf = wavScratchBuf();
+            if (byte_offset >= self.wav_loaded_len or self.wav_loaded_len > wav_buf.len) return 0;
+            const take = @min(dst.len, self.wav_loaded_len - byte_offset);
+            @memcpy(dst[0..take], wav_buf[byte_offset .. byte_offset + take]);
+            return take;
+        }
+
+        pub fn dapSeekTrack(raw: ?*anyopaque, track_id: u32, position_ms: u32) void {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return));
+            if (track_id != self.wav_track_id) return;
+            const info = self.wav_info orelse return;
+            self.wav_frame_cursor = @intCast(@min(
+                (@as(u64, position_ms) * @as(u64, info.sample_rate_hz)) / 1000,
+                info.frameCount(),
+            ));
+            self.wav_streaming = true;
+            if (builtin.os.tag == .freestanding) {
+                const ring = DapMod.PcmStagingRing.hardware();
+                ring.beginTrack(track_id, info.sample_rate_hz, @intCast(info.bits_per_sample), @intCast(info.channels));
+                pumpWavFrames(self, 512);
+            }
+        }
+
+        pub fn dapStateChanged(raw: ?*anyopaque, app: *const DapMod.DapApp) void {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return));
+            if (!self.sd_svc.isMounted()) return;
+            self.rebindIoPtrs();
+            const drec = board.sd_storage.DapStateRecord{
+                .volume_half_db = -@as(i16, app.dsp_state.volume.attenuationHalfDb()),
+                .route = @backingInt(app.out_ctrl.route),
+                .amp_mode = @backingInt(app.out_ctrl.amp_mode),
+                .eq_preset = @backingInt(app.dsp_state.preset),
+                .dac_filter = @backingInt(app.dsp_state.dac_filter),
+                .last_track_id = if (app.currentTrack()) |t| t.id else 0,
+                .resume_pos_ms = app.position_ms,
+            };
+            self.sd_svc.saveDapState(&drec) catch return;
+            self.sd_saves_count +|= 1;
+            if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
+        }
+
+        pub fn cameraCaptureSinkWrite(raw: ?*anyopaque, req: CameraMod.gallery.CaptureRequest) CameraMod.gallery.CaptureError!u32 {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return error.CaptureUnavailable));
+            if (!self.sd_svc.isMounted()) return error.SdNotMounted;
+            const cam = self.cam_app_ptr orelse return error.CaptureUnavailable;
+            if (!cam.has_preview) return error.CaptureUnavailable;
+
+            self.rebindIoPtrs();
+            const kb = self.sd_svc.saveCameraPgm(
+                req.path,
+                CameraMod.CameraApp.preview_w,
+                CameraMod.CameraApp.preview_h,
+                &cam.preview_luma,
+            ) catch |err| switch (err) {
+                error.CardNotPresent, error.NotMounted, error.HotEjectLatched => return error.SdNotMounted,
+                error.DiskFull, error.DirectoryFull => return error.StorageFull,
+                else => return error.CaptureUnavailable,
+            };
+
+            self.cam_captures_saved +|= 1;
+            self.sd_photos_count +|= 1;
+            self.sd_saves_count +|= 1;
+
+            if (self.launcher_app_ptr) |lapp| {
+                var nbuf: [12]u8 = undefined;
+                const fname = board.sd_storage.normalizeCameraPgmName(req.path, &nbuf);
+                lapp.recent_feed.record(.photo_capture, "camera", fname, "Saved to SD", req.timestamp_s);
+                self.persistRecentState(lapp);
+            }
+            if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
+            return kb;
+        }
+
+        pub fn cameraLoadPhoto(raw: ?*anyopaque, path: []const u8, dst: []u8) anyerror!CameraMod.PhotoPixels {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            if (!self.sd_svc.isMounted()) return error.SdNotMounted;
+            self.rebindIoPtrs();
+            var nbuf: [12]u8 = undefined;
+            const fname = board.sd_storage.normalizeCameraPgmName(path, &nbuf);
+            const n = try self.sd_svc.readFileToBuf(board.sd_storage.dir_camera, fname, dst);
+            const hdr = board.sd_storage.parsePgmHeader(dst[0..n]) orelse return error.CorruptState;
+            const px_len: usize = @as(usize, hdr.width) * @as(usize, hdr.height);
+            if (hdr.data_offset + px_len > n) return error.CorruptState;
+            return .{
+                .pixels = dst[hdr.data_offset .. hdr.data_offset + px_len],
+                .width = hdr.width,
+                .height = hdr.height,
+            };
+        }
+
+        pub fn cameraDeletePhoto(raw: ?*anyopaque, path: []const u8) anyerror!u32 {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            if (!self.sd_svc.isMounted()) return error.SdNotMounted;
+            self.rebindIoPtrs();
+            var nbuf: [12]u8 = undefined;
+            const fname = board.sd_storage.normalizeCameraPgmName(path, &nbuf);
+            var full_buf: [64]u8 = undefined;
+            const full_path = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ board.sd_storage.dir_camera, fname }) catch
+                return error.InvalidPath;
+            _ = try self.sd_svc.deleteFile(full_path);
+            self.sd_photos_count -|= 1;
+            self.sd_saves_count +|= 1;
+            if (self.runtime_ptr) |rt| {
+                if (self.cam_app_ptr) |capp| {
+                    if (self.settings_app_ptr) |sapp| self.pushStorageToApps(rt, sapp, capp);
+                }
+            }
+            return self.sd_svc.stats.sd_free_kb;
+        }
+
+        pub fn reloadBooksLibrary(self: *Owner, reader_app: *ReaderMod.ReaderApp) void {
+            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
+            const items = self.sd_svc.listBooks(&entries) catch {
+                self.sd_books_count = 0;
+                _ = reader_app.syncLibraryFromSd(&.{});
+                return;
+            };
+            var sd_books: [board.sd_storage.MAX_DIR_LIST]ReaderMod.SdBookEntry = undefined;
+            for (items, 0..) |*it, i| {
+                sd_books[i] = .{
+                    .name = it.name(),
+                    .file_size_bytes = it.file_size,
+                    .is_dir = it.is_dir,
+                };
+            }
+            self.sd_books_count = @intCast(reader_app.syncLibraryFromSd(sd_books[0..items.len]));
+        }
+
+        pub fn reloadMusicLibrary(self: *Owner, dap_app: *DapMod.DapApp) void {
+            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
+            const items = self.sd_svc.listMusic(&entries) catch {
+                self.sd_music_count = 0;
+                self.music_file_count = 0;
+                _ = dap_app.syncLibraryFromSd(&.{});
+                return;
+            };
+            var specs: [board.sd_storage.MAX_DIR_LIST]DapMod.library.TrackSpec = undefined;
+            var count: usize = 0;
+            for (items) |*it| {
+                if (count >= board.sd_storage.MAX_DIR_LIST) break;
+                const nm = it.name();
+                const tid = deterministicTrackId(nm);
+                var ref = MusicFileRef{ .track_id = tid };
+                const nlen = @min(nm.len, ref.name_buf.len);
+                @memcpy(ref.name_buf[0..nlen], nm[0..nlen]);
+                ref.name_len = @intCast(nlen);
+                self.music_files[count] = ref;
+
+                const codec: DapMod.library.Codec = if (endsWithIgnoreCase(nm, ".WAV"))
+                    .wav
+                else if (endsWithIgnoreCase(nm, ".FLAC"))
+                    .flac
+                else
+                    .mp3;
+                const dot = std.mem.lastIndexOfScalar(u8, nm, '.') orelse nm.len;
+                const title = if (dot > 0) nm[0..dot] else nm;
+                specs[count] = .{
+                    .id = tid,
+                    .title = title,
+                    .artist = "--",
+                    .album = "MicroSD",
+                    .folder = board.sd_storage.dir_music,
+                    .codec = codec,
+                    .sample_rate_hz = 48_000,
+                    .bit_depth = 16,
+                    .duration_ms = 0,
+                    .track_no = @intCast(count + 1),
+                };
+                count += 1;
+            }
+            self.music_file_count = count;
+            self.sd_music_count = @intCast(dap_app.syncLibraryFromSd(specs[0..count]));
+        }
+
+        pub fn reloadCameraGallery(self: *Owner, camera_app: *CameraMod.CameraApp) void {
+            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
+            const items = self.sd_svc.listDir(board.sd_storage.dir_camera, &entries) catch {
+                self.sd_photos_count = 0;
+                return;
+            };
+            camera_app.gal.count = 0;
+            var max_id: u32 = 0;
+            var loaded: usize = 0;
+            for (items) |it| {
+                if (it.is_dir) continue;
+                const nm = it.name();
+                if (!endsWithIgnoreCase(nm, ".PGM") and !endsWithIgnoreCase(nm, ".JPG")) continue;
+                if (loaded >= CameraMod.gallery.max_photos) break;
+
+                var path_buf: [CameraMod.gallery.max_path_len]u8 = @splat(0);
+                const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ board.sd_storage.dir_camera, nm }) catch continue;
+                const parsed_id = parseImgId(nm) orelse @as(u32, @intCast(loaded + 1));
+                if (parsed_id > max_id) max_id = parsed_id;
+
+                var entry = CameraMod.PhotoEntry{
+                    .id = parsed_id,
+                    .path_len = @intCast(full_path.len),
+                    .size_kb = @max(@as(u32, 1), (it.file_size + 1023) / 1024),
+                };
+                @memcpy(entry.path_buf[0..full_path.len], full_path);
+
+                if (builtin.os.tag == .freestanding and loaded < max_reload_thumbs and endsWithIgnoreCase(nm, ".PGM")) {
+                    const slot_ptr: [*]u8 = @ptrFromInt(sdram_cam_thumb_base + loaded * cam_thumb_slot_bytes);
+                    const slot = slot_ptr[0..cam_thumb_slot_bytes];
+                    if (self.sd_svc.readCameraPgm(full_path, slot)) |pgm| {
+                        entry.width = pgm.header.width;
+                        entry.height = pgm.header.height;
+                        entry.thumb_w = pgm.header.width;
+                        entry.thumb_h = pgm.header.height;
+                        const px_len: usize = @as(usize, pgm.header.width) * @as(usize, pgm.header.height);
+                        if (pgm.header.data_offset + px_len <= pgm.total_bytes) {
+                            entry.thumbnail = slot[pgm.header.data_offset .. pgm.header.data_offset + px_len];
+                        }
+                    } else |_| {}
+                }
+                camera_app.gal.entries[loaded] = entry;
+                loaded += 1;
+            }
+            camera_app.gal.count = loaded;
+            camera_app.gal.next_photo_id = max_id + 1;
+            self.sd_photos_count = @intCast(loaded);
+        }
+    };
+}
+
+test "hw_media_hooks scratch regions and id parsers are valid and disjoint" {
+    try std.testing.expectEqual(@as(?u32, 1), parseImgId("IMG_0001.PGM"));
+    try std.testing.expectEqual(@as(?u32, 42), parseImgId("img_0042.jpg"));
+    try std.testing.expectEqual(@as(?u32, null), parseImgId("README.TXT"));
+    try std.testing.expect(endsWithIgnoreCase("IMG_0001.pgm", ".PGM"));
+    try std.testing.expectEqual(deterministicTrackId("TONE_48K.WAV"), deterministicTrackId("tone_48k.wav"));
+    try std.testing.expect(deterministicTrackId("tone_48k.wav") != 0);
+    try std.testing.expect(sdram_epub_scratch_base >= sdram_cam_thumb_base + max_reload_thumbs * cam_thumb_slot_bytes);
+    try std.testing.expect(sdram_wav_scratch_base >= sdram_epub_scratch_base + sdram_epub_scratch_size);
+    try std.testing.expect(sdram_cam_viewer_scratch_base >= sdram_wav_scratch_base + sdram_wav_scratch_size);
+}

@@ -33,6 +33,7 @@ pub const board_init = @import("board_init.zig");
 pub const deep_hardening = @import("deep_hardening.zig");
 pub const sdhi_mmio = @import("sdhi_mmio.zig");
 pub const sd_storage = @import("sd_storage.zig");
+pub const wav_parser = @import("wav_parser.zig");
 pub const wifi_c6_driver = @import("wifi_c6_driver.zig");
 pub const bt_fsc_driver = @import("bt_fsc_driver.zig");
 pub const camera_ceu_driver = @import("camera_ceu_driver.zig");
@@ -77,6 +78,7 @@ test {
     _ = deep_hardening;
     _ = sdhi_mmio;
     _ = sd_storage;
+    _ = wav_parser;
     _ = wifi_c6_driver;
     _ = bt_fsc_driver;
     _ = camera_ceu_driver;

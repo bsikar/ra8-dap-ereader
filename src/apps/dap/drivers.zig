@@ -92,7 +92,7 @@ pub const AudioSignalMirrorBridge = struct {
             const p: *const volatile u32 = @ptrFromInt(base_addr + i * 4);
             w.* = p.*;
         }
-        return @bitCast(words);
+        return @as(*const AudioSignalIpcMirror, @ptrCast(@alignCast(&words))).*;
     }
 
     /// Mirrors live measured PCM telemetry and RX mic VU into `DapApp`.

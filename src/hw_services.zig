@@ -3,33 +3,32 @@
 //!
 //! Zero-heap hardware services coordinator for `bsikar/ra8-dap-ereader` CPU0:
 //! - Real `SDHI1` + FAT32 microSD storage (`sdhi_mmio` + `sd_storage` + `fw_drv_comms`)
-//! - Live `Settings -> Storage` telemetry & clean `Safe Eject` rail power-down
-//! - Real `Camera` `Gallery.CaptureSink` writing P5 PGM captures to `/DCIM/RA8CAM`
-//!   and reloading persisted photos + thumbnails on mount
-//! - CRC-32 verified `/STATE/{READER,DAP,RECENT}.BIN` persistence across cold reboots
-//! - Bounded `ESP32-C6` (`SCI0`) Wi-Fi + `FSC-BT1058` (`SCI5`) BT AT telemetry polling
+//! - Delegates Reader/DAP/Camera SD hooks to `src/hw_media_hooks.zig`
+//! - Delegates interactive Wi-Fi/BT AT hooks & Factory Reset WipeHook to `src/hw_radio_hooks.zig`
 //! - Live `IMX708` (`RIIC1`) + `CEU` DMA preview capture into `SDRAM_CAMERA_CAPTURE`
-//! - Live `GPT10` PWM frontlight sync (`MSTPCRE` bit 21 -> `TPS61165` -> `ED060KHE`)
-//! - ABI-stable 64-byte `HwServicesIpcMirror` at `0x2218_00C0`.
+//! - Live `GPT10` PWM frontlight sync and 64-byte `HwServicesIpcMirror` at `0x2218_00C0`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const board = @import("board/root.zig");
+const media_hooks_mod = @import("hw_media_hooks.zig");
+const radio_hooks_mod = @import("hw_radio_hooks.zig");
 
-const mstpcrb_addr: usize = 0x4020_3004;
+pub const sdram_epub_scratch_base = media_hooks_mod.sdram_epub_scratch_base;
+pub const sdram_epub_scratch_size = media_hooks_mod.sdram_epub_scratch_size;
+pub const sdram_wav_scratch_base = media_hooks_mod.sdram_wav_scratch_base;
+pub const sdram_wav_scratch_size = media_hooks_mod.sdram_wav_scratch_size;
+pub const sdram_cam_viewer_scratch_base = media_hooks_mod.sdram_cam_viewer_scratch_base;
+pub const sdram_cam_viewer_scratch_size = media_hooks_mod.sdram_cam_viewer_scratch_size;
+
 const mstpcrc_addr: usize = 0x4020_3008;
 const mstpcre_addr: usize = 0x4020_3010;
-
-const mstp_sci0_bit: u32 = @as(u32, 1) << 31;
-const mstp_sci5_bit: u32 = @as(u32, 1) << 26;
 const mstp_ceu_bit: u32 = @as(u32, 1) << 16;
 const mstp_gpt10_bit: u32 = @as(u32, 1) << 21;
 
 const fl_pwm_period: u32 = 5000; // 125 MHz / 5000 = 25 kHz (TPS61165 optimal band)
 const sdram_cam_dma_base: usize = board.linker_contract.sdram_camera_capture.base;
-const sdram_cam_thumb_base: usize = sdram_cam_dma_base + 0x1_0000;
-const cam_thumb_slot_bytes: usize = 32 * 1024;
-const max_reload_thumbs: usize = 8;
+const tlv320_i2c_addr: u7 = 0x4E;
 
 fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
     mmio.write32(reg_addr, mmio.read32(reg_addr) & ~bit);
@@ -49,9 +48,12 @@ pub fn HwServices(
     return struct {
         const Self = @This();
         const SdSvc = board.sd_storage.SdStorageService(FwDrvComms);
+        const Media = media_hooks_mod.MediaHooks(Self, CameraMod, DapMod, ReaderMod);
+        const Radios = radio_hooks_mod.RadioHooks(Self, FwOs, SettingsMod, DapMod, LauncherMod);
 
         attached: bool = false,
         mmio: board.hal_mmio.MmioBus = board.hal_mmio.HardwareMmio.bus(),
+        last_uptime_ms: u64 = 0,
 
         // SDHI1 + FAT32
         sd_hw: board.sdhi_mmio.HardwareSdhiBlockIo = undefined,
@@ -65,6 +67,17 @@ pub fn HwServices(
         sd_music_count: u16 = 0,
         last_recent_sig: u64 = 0,
 
+        // DAP /MUSIC WAV streaming state (SDRAM 0x6880_0000 -> PcmStagingRing)
+        music_files: [board.sd_storage.MAX_DIR_LIST]media_hooks_mod.MusicFileRef = @splat(.{}),
+        music_file_count: usize = 0,
+        wav_track_id: u32 = 0,
+        wav_loaded_len: usize = 0,
+        wav_info: ?board.wav_parser.WavInfo = null,
+        wav_frame_cursor: usize = 0,
+        wav_streaming: bool = false,
+        mic_capture_active: bool = false,
+        adc_woken: bool = false,
+
         // Radios (SCI0 ESP32-C6 & SCI5 FSC-BT1058)
         wifi_sci: board.wifi_c6_driver.Sci0Transport = undefined,
         wifi_drv: board.wifi_c6_driver.WifiC6Driver = .{},
@@ -76,6 +89,8 @@ pub fn HwServices(
         bt_drv: board.bt_fsc_driver.BtFscDriver = .{},
         bt_configured: bool = false,
         bt_ver_polled: bool = false,
+        bt_sys_ctrl_pending: bool = false,
+        bt_pwr_on_ms: u64 = 0,
         last_bt: board.bt_fsc_driver.BtTelemetry = .{},
 
         // Camera (RIIC1 IMX708 + CEU DMA)
@@ -87,9 +102,13 @@ pub fn HwServices(
         cam_shutter_prev_low: bool = false,
         cam_captures_saved: u8 = 0,
         last_ae: board.camera_ceu_driver.AeTelemetry = .{},
+
+        runtime_ptr: ?*FwOs.Os = null,
         cam_app_ptr: ?*CameraMod.CameraApp = null,
+        dap_app_ptr: ?*DapMod.DapApp = null,
         launcher_app_ptr: ?*LauncherMod.LauncherApp = null,
         settings_app_ptr: ?*SettingsMod.SettingsApp = null,
+        reader_app_ptr: ?*ReaderMod.ReaderApp = null,
 
         // Frontlight GPT10 mirror
         last_fl_cool: u8 = 0xFF,
@@ -108,9 +127,12 @@ pub fn HwServices(
             reader_app: *ReaderMod.ReaderApp,
         ) void {
             self.mmio = mmio;
+            self.runtime_ptr = runtime;
             self.cam_app_ptr = camera_app;
+            self.dap_app_ptr = dap_app;
             self.launcher_app_ptr = launcher_app;
             self.settings_app_ptr = settings_app;
+            self.reader_app_ptr = reader_app;
 
             self.sd_hw = board.sdhi_mmio.HardwareSdhiBlockIo.init(mmio);
             self.sd_hw.poll_budget = 4096;
@@ -127,14 +149,52 @@ pub fn HwServices(
             self.bt_drv = board.bt_fsc_driver.BtFscDriver.init(null);
             self.bt_configured = false;
             self.bt_ver_polled = false;
+            self.bt_sys_ctrl_pending = false;
 
             self.cam_riic = board.bsp_bindings.HardwareRiicBus.init(mmio, .iic1_cam).?;
             self.cam_drv = board.camera_ceu_driver.CameraCeuDriver.init(mmio, null);
             self.cam_drv.capture_poll_limit = 2048;
 
+            reader_app.attachBookLoader(.{
+                .ctx = @ptrCast(self),
+                .load_book_fn = Media.readerLoadBook,
+                .scratch_buf = media_hooks_mod.epubScratchBuf(),
+            });
+            reader_app.attachStateChangedHook(.{
+                .ctx = @ptrCast(self),
+                .on_state_changed_fn = Media.readerStateChanged,
+            });
+
+            if (builtin.os.tag == .freestanding) {
+                DapMod.PcmStagingRing.hardware().resetProducer();
+            }
+            dap_app.attachTrackLoader(.{
+                .ctx = @ptrCast(self),
+                .load_track_fn = Media.dapLoadTrack,
+                .stream_chunk_fn = Media.dapStreamTrackChunk,
+                .on_seek_fn = Media.dapSeekTrack,
+            });
+            dap_app.setOnStateChanged(@ptrCast(self), Media.dapStateChanged);
+
             camera_app.gal.attachCaptureSink(.{
                 .ctx = @ptrCast(self),
-                .write_fn = cameraCaptureSinkWrite,
+                .write_fn = Media.cameraCaptureSinkWrite,
+            });
+            camera_app.attachViewerScratch(media_hooks_mod.camViewerScratchBuf());
+            camera_app.attachPhotoLoader(.{
+                .ctx = @ptrCast(self),
+                .load_photo_fn = Media.cameraLoadPhoto,
+            });
+            camera_app.attachPhotoDelete(.{
+                .ctx = @ptrCast(self),
+                .delete_photo_fn = Media.cameraDeletePhoto,
+            });
+
+            settings_app.attachRadioControlHook(Radios.settingsHook(self));
+            launcher_app.attachRadioControlHook(Radios.launcherHook(self));
+            settings_app.reset.attachWipeHook(.{
+                .ctx = @ptrCast(self),
+                .eraseAndReboot = Radios.factoryResetWipe,
             });
 
             self.attached = true;
@@ -147,44 +207,30 @@ pub fn HwServices(
             self.publishMirror(camera_app, launcher_app);
         }
 
-        fn cameraCaptureSinkWrite(raw: ?*anyopaque, req: CameraMod.gallery.CaptureRequest) CameraMod.gallery.CaptureError!u32 {
-            const self: *Self = @ptrCast(@alignCast(raw orelse return error.CaptureUnavailable));
-            if (!self.sd_svc.isMounted()) return error.SdNotMounted;
-            const cam = self.cam_app_ptr orelse return error.CaptureUnavailable;
-            if (!cam.has_preview) return error.CaptureUnavailable;
-
-            self.rebindIoPtrs();
-            const kb = self.sd_svc.saveCameraPgm(
-                req.path,
-                CameraMod.CameraApp.preview_w,
-                CameraMod.CameraApp.preview_h,
-                &cam.preview_luma,
-            ) catch |err| switch (err) {
-                error.CardNotPresent, error.NotMounted, error.HotEjectLatched => return error.SdNotMounted,
-                error.DiskFull, error.DirectoryFull => return error.StorageFull,
-                else => return error.CaptureUnavailable,
-            };
-
-            self.cam_captures_saved +|= 1;
-            self.sd_photos_count +|= 1;
-            self.sd_saves_count +|= 1;
-
-            if (self.launcher_app_ptr) |lapp| {
-                var nbuf: [12]u8 = undefined;
-                const fname = board.sd_storage.normalizeCameraPgmName(req.path, &nbuf);
-                lapp.recent_feed.record(.photo_capture, "camera", fname, "Saved to SD", req.timestamp_s);
-                self.persistRecentState(lapp);
+        pub fn findMusicFile(self: *const Self, track_id: u32) ?[]const u8 {
+            for (self.music_files[0..self.music_file_count]) |*mf| {
+                if (mf.track_id == track_id) return mf.name();
             }
-            if (self.settings_app_ptr) |sapp| {
-                self.applySettingsStorage(sapp);
-            }
-            return kb;
+            return null;
         }
 
-        fn rebindIoPtrs(self: *Self) void {
+        pub fn rebindIoPtrs(self: *Self) void {
             const bio = self.sd_hw.bind(FwDrvComms.BlockIo);
             self.sd_svc.raw_io = bio;
             self.sd_svc.blk.io = bio;
+        }
+
+        fn ensureMicAdcAwake(self: *Self) void {
+            if (builtin.os.tag != .freestanding or self.adc_woken) return;
+            var dig = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.dig_en);
+            dig.writeHigh(true);
+            self.mmio.barrier();
+            var bus = board.bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_sens) orelse return;
+            _ = bus.write(tlv320_i2c_addr, &.{ 0x02, 0x81 }) catch {};
+            _ = bus.write(tlv320_i2c_addr, &.{ 0x73, 0xC0 }) catch {};
+            _ = bus.write(tlv320_i2c_addr, &.{ 0x74, 0xC0 }) catch {};
+            _ = bus.write(tlv320_i2c_addr, &.{ 0x75, 0xE0 }) catch {};
+            self.adc_woken = true;
         }
 
         fn mountAndRestore(
@@ -194,7 +240,7 @@ pub fn HwServices(
             camera_app: *CameraMod.CameraApp,
             dap_app: *DapMod.DapApp,
             launcher_app: *LauncherMod.LauncherApp,
-            _: *ReaderMod.ReaderApp,
+            reader_app: *ReaderMod.ReaderApp,
         ) void {
             self.rebindIoPtrs();
             self.sd_state_loaded_mask = 0;
@@ -204,12 +250,21 @@ pub fn HwServices(
                 return;
             };
 
-            self.countMediaDirs();
-            self.reloadCameraGallery(camera_app);
-
-            if (self.sd_svc.loadReaderState()) |_| {
+            if (self.sd_svc.loadReaderState()) |rrec| {
                 self.sd_state_loaded_mask |= 0x01;
+                if (rrec.book_id_64 != 0) {
+                    reader_app.restoreSavedPosition(
+                        @truncate(rrec.book_id_64),
+                        rrec.chapter_index,
+                        rrec.page_index,
+                        0,
+                    );
+                }
             } else |_| {}
+
+            Media.reloadBooksLibrary(self, reader_app);
+            Media.reloadMusicLibrary(self, dap_app);
+            Media.reloadCameraGallery(self, camera_app);
 
             if (self.sd_svc.loadDapState()) |drec| {
                 self.sd_state_loaded_mask |= 0x02;
@@ -239,63 +294,7 @@ pub fn HwServices(
             self.pushStorageToApps(runtime, settings_app, camera_app);
         }
 
-        fn countMediaDirs(self: *Self) void {
-            var buf: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
-            self.sd_books_count = if (self.sd_svc.listDir(board.sd_storage.dir_books, &buf)) |items| @intCast(items.len) else |_| 0;
-            self.sd_music_count = if (self.sd_svc.listDir(board.sd_storage.dir_music, &buf)) |items| @intCast(items.len) else |_| 0;
-        }
-
-        fn reloadCameraGallery(self: *Self, camera_app: *CameraMod.CameraApp) void {
-            var entries: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined;
-            const items = self.sd_svc.listDir(board.sd_storage.dir_camera, &entries) catch {
-                self.sd_photos_count = 0;
-                return;
-            };
-            camera_app.gal.count = 0;
-            var max_id: u32 = 0;
-            var loaded: usize = 0;
-            for (items) |it| {
-                if (it.is_dir) continue;
-                const nm = it.name();
-                if (!endsWithIgnoreCase(nm, ".PGM") and !endsWithIgnoreCase(nm, ".JPG")) continue;
-                if (loaded >= CameraMod.gallery.max_photos) break;
-
-                var path_buf: [CameraMod.gallery.max_path_len]u8 = @splat(0);
-                const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ board.sd_storage.dir_camera, nm }) catch continue;
-                const parsed_id = parseImgId(nm) orelse @as(u32, @intCast(loaded + 1));
-                if (parsed_id > max_id) max_id = parsed_id;
-
-                var entry = CameraMod.PhotoEntry{
-                    .id = parsed_id,
-                    .path_len = @intCast(full_path.len),
-                    .size_kb = @max(@as(u32, 1), (it.file_size + 1023) / 1024),
-                };
-                @memcpy(entry.path_buf[0..full_path.len], full_path);
-
-                // On freestanding Cortex-M85, load real PGM thumbnail pixels into SDRAM slot.
-                if (builtin.os.tag == .freestanding and loaded < max_reload_thumbs and endsWithIgnoreCase(nm, ".PGM")) {
-                    const slot_ptr: [*]u8 = @ptrFromInt(sdram_cam_thumb_base + loaded * cam_thumb_slot_bytes);
-                    const slot = slot_ptr[0..cam_thumb_slot_bytes];
-                    if (self.sd_svc.readCameraPgm(full_path, slot)) |pgm| {
-                        entry.width = pgm.header.width;
-                        entry.height = pgm.header.height;
-                        entry.thumb_w = pgm.header.width;
-                        entry.thumb_h = pgm.header.height;
-                        const px_len: usize = @as(usize, pgm.header.width) * @as(usize, pgm.header.height);
-                        if (pgm.header.data_offset + px_len <= pgm.total_bytes) {
-                            entry.thumbnail = slot[pgm.header.data_offset .. pgm.header.data_offset + px_len];
-                        }
-                    } else |_| {}
-                }
-                camera_app.gal.entries[loaded] = entry;
-                loaded += 1;
-            }
-            camera_app.gal.count = loaded;
-            camera_app.gal.next_photo_id = max_id + 1;
-            self.sd_photos_count = @intCast(loaded);
-        }
-
-        fn applySettingsStorage(self: *const Self, settings_app: *SettingsMod.SettingsApp) void {
+        pub fn applySettingsStorage(self: *const Self, settings_app: *SettingsMod.SettingsApp) void {
             const st = self.sd_svc.stats;
             var info = settings_app.storage;
             info.sd_present = st.sd_present;
@@ -310,7 +309,7 @@ pub fn HwServices(
             settings_app.handleAction(.{ .update_storage = info });
         }
 
-        fn pushStorageToApps(
+        pub fn pushStorageToApps(
             self: *const Self,
             runtime: *FwOs.Os,
             settings_app: *SettingsMod.SettingsApp,
@@ -331,7 +330,7 @@ pub fn HwServices(
             });
         }
 
-        fn persistRecentState(self: *Self, launcher_app: *const LauncherMod.LauncherApp) void {
+        pub fn persistRecentState(self: *Self, launcher_app: *const LauncherMod.LauncherApp) void {
             if (!self.sd_svc.isMounted()) return;
             self.rebindIoPtrs();
             var rec = board.sd_storage.RecentStateRecord{
@@ -354,9 +353,7 @@ pub fn HwServices(
 
         fn syncFrontlightGpt10(self: *Self, runtime: *const FwOs.Os) void {
             const fl = runtime.compositor.frontlight;
-            if (fl.cool == self.last_fl_cool and fl.warm == self.last_fl_warm and fl.enabled == self.last_fl_enabled) {
-                return;
-            }
+            if (fl.cool == self.last_fl_cool and fl.warm == self.last_fl_warm and fl.enabled == self.last_fl_enabled) return;
             self.last_fl_cool = fl.cool;
             self.last_fl_warm = fl.warm;
             self.last_fl_enabled = fl.enabled;
@@ -366,86 +363,7 @@ pub fn HwServices(
             _ = board.hal_mmio.timers.setFrontlightPwm(self.mmio, fl_pwm_period, cool_duty, warm_duty);
         }
 
-        fn pollRadios(
-            self: *Self,
-            runtime: *FwOs.Os,
-            settings_app: *SettingsMod.SettingsApp,
-            dap_app: *DapMod.DapApp,
-        ) void {
-            const wifi_pwr = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.radio.wifi_pwr_en).readHigh();
-            const wifi_rst = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.radio.reset_req_n).readHigh();
-            if (wifi_pwr and wifi_rst) {
-                if (!self.wifi_configured) {
-                    ungateMstpBit(self.mmio, mstpcrb_addr, mstp_sci0_bit);
-                    _ = self.wifi_sci.configure(0x19, false);
-                    self.wifi_configured = true;
-                }
-                self.wifi_drv.attach(self.wifi_sci.transport());
-                if (!self.wifi_ver_polled) {
-                    if (self.wifi_drv.queryVersion()) |ver| {
-                        settings_app.about.c6_fw_ver = ver;
-                        self.wifi_ver_polled = true;
-                    } else |_| {}
-                }
-                self.last_wifi = self.wifi_drv.pollTelemetry();
-                settings_app.handleAction(.{ .update_wifi_radio = .{
-                    .rssi_dbm = self.last_wifi.rssi_dbm,
-                    .noise_floor_dbm = self.last_wifi.noise_floor_dbm,
-                    .snr_db = self.last_wifi.computedSnrDb(),
-                    .channel = self.last_wifi.channel,
-                    .link_rate_mbps = self.last_wifi.link_rate_mbps,
-                } });
-            } else {
-                self.last_wifi.clearLinkState();
-            }
-
-            const bt_pwr = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_pwr_en).readHigh();
-            const bt_rst = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_reset_n).readHigh();
-            const bt_sys = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_sys_ctrl).readHigh();
-            if (bt_pwr and bt_rst and bt_sys) {
-                if (!self.bt_configured) {
-                    ungateMstpBit(self.mmio, mstpcrb_addr, mstp_sci5_bit);
-                    _ = self.bt_sci.configure(0x19, false);
-                    self.bt_configured = true;
-                }
-                self.bt_drv.attach(self.bt_sci.transport());
-                if (!self.bt_ver_polled) {
-                    if (self.bt_drv.queryVersion()) |ver| {
-                        settings_app.about.bt_fw_ver = ver;
-                        self.bt_ver_polled = true;
-                    } else |_| {}
-                }
-                self.last_bt = self.bt_drv.pollTelemetry();
-                settings_app.handleAction(.{ .update_bt_radio = .{
-                    .device_id = null,
-                    .telemetry = .{
-                        .rssi_dbm = self.last_bt.rssi_dbm,
-                        .tx_power_dbm = self.last_bt.tx_power_dbm,
-                        .snr_db = self.last_bt.snr_db,
-                        .link_quality_pct = self.last_bt.link_quality_pct,
-                        .bitrate_kbps = self.last_bt.bitrate_kbps,
-                        .battery_pct = self.last_bt.peer_battery_pct,
-                    },
-                } });
-                var sig = dap_app.out_ctrl.signal;
-                sig.bt_rssi_dbm = self.last_bt.rssi_dbm;
-                sig.bt_snr_db = self.last_bt.snr_db;
-                sig.bt_bitrate_kbps = self.last_bt.bitrate_kbps;
-                dap_app.updateSignalTelemetry(sig);
-            } else {
-                self.last_bt.clearLinkState();
-            }
-
-            const wifi_bars: u8 = if (self.last_wifi.connected) rssiToBars(self.last_wifi.rssi_dbm) else 0;
-            runtime.setConnectivityStatus(self.last_wifi.connected, wifi_bars, self.last_bt.connected, self.last_bt.connected);
-        }
-
-        fn pollCamera(
-            self: *Self,
-            runtime: *const FwOs.Os,
-            uptime_ms: u64,
-            camera_app: *CameraMod.CameraApp,
-        ) void {
+        fn pollCamera(self: *Self, runtime: *const FwOs.Os, uptime_ms: u64, camera_app: *CameraMod.CameraApp) void {
             const on_camera = if (runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
             var cam_pwr_pin = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.pwr_en);
             const ext_powered = cam_pwr_pin.readHigh();
@@ -460,7 +378,6 @@ pub fn HwServices(
                 }
                 return;
             }
-
             if (!self.cam_powered) {
                 if (!ext_powered) {
                     cam_pwr_pin.writeHigh(true);
@@ -471,7 +388,6 @@ pub fn HwServices(
                 self.cam_ready = false;
                 if (!ext_powered) return;
             }
-
             if (!self.cam_ready) {
                 if (!ext_powered and uptime_ms -| self.cam_pwr_on_ms < 50) return;
                 ungateMstpBit(self.mmio, mstpcrc_addr, mstp_ceu_bit);
@@ -480,9 +396,7 @@ pub fn HwServices(
                 self.cam_drv.setStreaming(true) catch return;
                 self.cam_ready = true;
                 camera_app.sensor_ctrl.attachBackend(true);
-                if (camera_app.sensor_ctrl.state == .off) {
-                    camera_app.onEnter();
-                }
+                if (camera_app.sensor_ctrl.state == .off) camera_app.onEnter();
             }
 
             self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
@@ -498,8 +412,6 @@ pub fn HwServices(
                     .aperture_tenths = next_ae.aperture_tenths,
                 } });
             }
-
-            // Capture real 224x224 CEU DMA luma frame into SDRAM_CAMERA_CAPTURE and resample to 160x120.
             if (builtin.os.tag == .freestanding) {
                 const dma_buf: *[board.camera_ceu_driver.preview_bytes]u8 = @ptrFromInt(sdram_cam_dma_base);
                 if (self.cam_drv.capturePreview224(dma_buf, @intCast(sdram_cam_dma_base))) |_| {
@@ -518,18 +430,29 @@ pub fn HwServices(
             }
         }
 
-        /// Fast per-tick hardware service hook (zero overhead when idle):
-        /// syncs GPT10 frontlight PWM, honors Settings -> Safe Eject immediately,
-        /// and samples hardware `CAM_SHUTTER_N` (`P909`) falling edges.
+        fn clearMountedMedia(self: *Self, reader_app: *ReaderMod.ReaderApp, dap_app: *DapMod.DapApp) void {
+            self.sd_photos_count = 0;
+            self.sd_books_count = 0;
+            self.sd_music_count = 0;
+            self.music_file_count = 0;
+            self.wav_streaming = false;
+            if (builtin.os.tag == .freestanding) DapMod.PcmStagingRing.hardware().stopStream();
+            _ = reader_app.syncLibraryFromSd(&.{});
+            _ = dap_app.syncLibraryFromSd(&.{});
+        }
+
         pub fn pollFast(
             self: *Self,
             runtime: *FwOs.Os,
             uptime_ms: u64,
             settings_app: *SettingsMod.SettingsApp,
             camera_app: *CameraMod.CameraApp,
+            dap_app: *DapMod.DapApp,
             launcher_app: *const LauncherMod.LauncherApp,
+            reader_app: *ReaderMod.ReaderApp,
         ) void {
             if (!self.attached) return;
+            self.last_uptime_ms = uptime_ms;
             var changed = false;
 
             const fl = runtime.compositor.frontlight;
@@ -538,11 +461,30 @@ pub fn HwServices(
                 changed = true;
             }
 
+            if (builtin.os.tag == .freestanding) {
+                const ring = DapMod.PcmStagingRing.hardware();
+                if (self.wav_streaming) {
+                    if (dap_app.playback == .playing) {
+                        Media.pumpWavFrames(self, 256);
+                    } else {
+                        self.wav_streaming = false;
+                        ring.stopStream();
+                    }
+                }
+                const want_mic = dap_app.recorder.backend_attached and dap_app.recorder.state == .recording;
+                if (want_mic != self.mic_capture_active) {
+                    if (want_mic) self.ensureMicAdcAwake();
+                    ring.setMicCapture(want_mic);
+                    self.mic_capture_active = want_mic;
+                }
+            }
+
             if (self.sd_svc.isMounted() and !settings_app.storage.sd_mounted) {
                 self.rebindIoPtrs();
                 self.sd_svc.safeEject();
                 self.sd_hw.powerDownRails();
                 self.sd_safe_ejected = true;
+                self.clearMountedMedia(reader_app, dap_app);
                 self.pushStorageToApps(runtime, settings_app, camera_app);
                 changed = true;
             } else if (self.sd_safe_ejected and !self.sd_hw.isCardInserted()) {
@@ -562,9 +504,7 @@ pub fn HwServices(
                 self.cam_shutter_prev_low = shutter_low;
             }
 
-            if (changed) {
-                self.publishMirror(camera_app, launcher_app);
-            }
+            if (changed) self.publishMirror(camera_app, launcher_app);
         }
 
         pub fn poll(
@@ -578,9 +518,8 @@ pub fn HwServices(
             reader_app: *ReaderMod.ReaderApp,
         ) void {
             if (!self.attached) return;
-            self.pollFast(runtime, uptime_ms, settings_app, camera_app, launcher_app);
+            self.pollFast(runtime, uptime_ms, settings_app, camera_app, dap_app, launcher_app, reader_app);
 
-            // 1. Poll SDHI1 card-detect for hot-insert / hot-eject transitions.
             if (!self.sd_safe_ejected or !self.sd_hw.isCardInserted()) {
                 self.rebindIoPtrs();
                 switch (self.sd_svc.pollCardDetect(self.sd_mount_opts)) {
@@ -588,7 +527,7 @@ pub fn HwServices(
                     .hot_ejected => {
                         self.sd_hw.card_initialized = false;
                         self.sd_safe_ejected = false;
-                        self.sd_photos_count = 0;
+                        self.clearMountedMedia(reader_app, dap_app);
                         self.pushStorageToApps(runtime, settings_app, camera_app);
                     },
                     .mount_failed => self.pushStorageToApps(runtime, settings_app, camera_app),
@@ -596,7 +535,6 @@ pub fn HwServices(
                 }
             }
 
-            // 2. Persist Launcher recent activity to /STATE/RECENT.BIN when changed.
             if (self.sd_svc.isMounted()) {
                 const sig = computeRecentSig(launcher_app);
                 if (sig != self.last_recent_sig and launcher_app.recent_feed.count > 0) {
@@ -605,11 +543,8 @@ pub fn HwServices(
                 }
             }
 
-            // 3. Poll ESP32-C6 Wi-Fi, FSC-BT1058 BT, and IMX708+CEU Camera.
-            self.pollRadios(runtime, settings_app, dap_app);
+            Radios.pollRadios(self, runtime, uptime_ms, settings_app, dap_app);
             self.pollCamera(runtime, uptime_ms, camera_app);
-
-            // 4. Publish 64-byte HwServicesIpcMirror at 0x2218_00C0.
             self.publishMirror(camera_app, launcher_app);
         }
 
@@ -663,9 +598,7 @@ pub fn HwServices(
             };
             const base: usize = board.ipc_layout.mailbox_header.base + board.ipc_layout.hw_services_mirror_offset;
             const words: *const [16]u32 = @ptrCast(@alignCast(&mirror));
-            for (words, 0..) |w, i| {
-                self.mmio.write32(base + i * 4, w);
-            }
+            for (words, 0..) |w, i| self.mmio.write32(base + i * 4, w);
             self.mmio.barrier();
         }
 
@@ -682,38 +615,9 @@ pub fn HwServices(
     };
 }
 
-fn rssiToBars(rssi: ?i8) u8 {
-    const r = rssi orelse return 0;
-    if (r >= -55) return 4;
-    if (r >= -67) return 3;
-    if (r >= -78) return 2;
-    return 1;
-}
-
-fn endsWithIgnoreCase(hay: []const u8, suffix: []const u8) bool {
-    if (hay.len < suffix.len) return false;
-    return std.ascii.eqlIgnoreCase(hay[hay.len - suffix.len ..], suffix);
-}
-
-fn parseImgId(name: []const u8) ?u32 {
-    if (name.len < 8) return null;
-    if (!std.ascii.eqlIgnoreCase(name[0..4], "IMG_")) return null;
-    var val: u32 = 0;
-    var digits: usize = 0;
-    for (name[4..]) |ch| {
-        if (ch < '0' or ch > '9') break;
-        val = val * 10 + (ch - '0');
-        digits += 1;
-    }
-    return if (digits > 0) val else null;
-}
-
-test "hw_services helpers parse IMG ids, extensions, and RSSI bars cleanly" {
-    try std.testing.expectEqual(@as(?u32, 1), parseImgId("IMG_0001.PGM"));
-    try std.testing.expectEqual(@as(?u32, 42), parseImgId("img_0042.jpg"));
-    try std.testing.expectEqual(@as(?u32, null), parseImgId("README.TXT"));
-    try std.testing.expect(endsWithIgnoreCase("IMG_0001.pgm", ".PGM"));
-    try std.testing.expectEqual(@as(u8, 0), rssiToBars(null));
-    try std.testing.expectEqual(@as(u8, 4), rssiToBars(-52));
-    try std.testing.expectEqual(@as(u8, 3), rssiToBars(-62));
+test "hw_services references media and radio hook helpers" {
+    _ = media_hooks_mod;
+    try std.testing.expectEqual(@as(u8, 0), radio_hooks_mod.rssiToBars(null));
+    try std.testing.expectEqual(@as(u8, 4), radio_hooks_mod.rssiToBars(-52));
+    try std.testing.expectEqual(@as(u8, 3), radio_hooks_mod.rssiToBars(-62));
 }

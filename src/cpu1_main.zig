@@ -570,6 +570,12 @@ const FullAudioCore = struct {
 
         const want_tx = (ctrl.stream_active != 0) or (ring.availableWords() >= 2);
         if (want_tx) {
+            if (builtin.os.tag == .freestanding) {
+                var dig = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.dig_en);
+                var aux = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.aux_en);
+                if (!dig.readHigh()) dig.writeHigh(true);
+                if (!aux.readHigh()) aux.writeHigh(true);
+            }
             var sent: u32 = 0;
             while (sent < max_tx_frames) : (sent += 1) {
                 if (Ssie1Hw.txFifoRoomWords(mmio) < 2) break;

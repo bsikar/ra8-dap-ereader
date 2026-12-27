@@ -372,11 +372,35 @@ const FullSystem = struct {
         dst.* = fw_os.ServiceBus.init();
     }
 
+    fn onGlobalThemeChanged(raw: ?*anyopaque, dark_mode: bool) void {
+        const self: *FullSystem = @ptrCast(@alignCast(raw orelse return));
+        self.setGlobalDarkMode(dark_mode);
+    }
+
+    pub fn setGlobalDarkMode(self: *FullSystem, dark_mode: bool) void {
+        self.runtime.compositor.setDarkMode(dark_mode);
+        self.launcher_app.inner.setDarkMode(dark_mode);
+        self.reader_app.setDarkMode(dark_mode);
+        self.dap_app.inner.setDarkMode(dark_mode);
+        self.camera_app.inner.setDarkMode(dark_mode);
+        self.settings_app.inner.setDarkMode(dark_mode);
+        self.runtime.compositor.force_full_refresh = true;
+        self.runtime.compositor.dirty.markAll(.gc16);
+    }
+
     pub noinline fn init(self: *FullSystem) !void {
         in_place_init.initDefaultsInPlace(FullSystem, self, &.{"runtime"});
         // Restore the 4 first-party Launcher app tiles and fw_os.Os strictly in-place
-        // to stay well clear of CPU0's 16 KiB DTCM stack limit (MSPLIM).
+        // to stay well clear of CPU0's 32 KiB DTCM stack limit (MSPLIM).
         self.launcher_app.inner.reg.initWithFirstPartyInPlace();
+        self.settings_app.inner.attachThemeHook(.{
+            .ctx = @ptrCast(self),
+            .set_dark_mode_fn = onGlobalThemeChanged,
+        });
+        self.launcher_app.inner.attachThemeHook(.{
+            .ctx = @ptrCast(self),
+            .set_dark_mode_fn = onGlobalThemeChanged,
+        });
         initOsApps(&self.runtime.apps);
         initOsCompositor(&self.runtime.compositor);
         initOsServices(&self.runtime.services);
@@ -485,6 +509,9 @@ const FullSystem = struct {
     pub fn serviceAudioIpc(self: *FullSystem, cpu1_ready: bool) void {
         if (!self.audio_ipc_attached or !cpu1_ready) return;
 
+        if (!self.dap_app.inner.recorder.backend_attached) {
+            self.dap_app.inner.recorder.attachBackend(true);
+        }
         if (!self.audio_ipc_greeted) {
             self.audio_client.greet() catch return;
             self.audio_ipc_greeted = true;
@@ -494,10 +521,19 @@ const FullSystem = struct {
         var st: fw_os_audio.AudioStatus = undefined;
         if (self.audio_client.pollStatus(&st)) {
             const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
+            const sd_streaming = self.hw_services.wav_streaming;
+            const prev_play = self.dap_app.inner.playback;
+            const prev_pos = self.dap_app.inner.position_ms;
+            const prev_dur = self.dap_app.inner.duration_ms;
             Bridge.syncFromStatus(&self.dap_app.inner, st);
+            if (sd_streaming and prev_play == .playing) {
+                self.dap_app.inner.playback = .playing;
+                self.dap_app.inner.position_ms = prev_pos;
+                self.dap_app.inner.duration_ms = prev_dur;
+            }
             const cur_track = self.dap_app.inner.currentTrack();
             self.launcher_app.inner.syncAudioStatus(.{
-                .playing = (st.state == .playing),
+                .playing = (st.state == .playing) or (sd_streaming and prev_play == .playing),
                 .title = if (cur_track) |tr| tr.title() else "",
                 .artist = if (cur_track) |tr| tr.artist() else "",
                 .route = switch (st.route) {
@@ -509,6 +545,11 @@ const FullSystem = struct {
                 .desktop_amp_active = (st.amp_mode == .desktop),
             });
             _ = self.runtime.services.audio.poll();
+        }
+
+        if (builtin.os.tag == .freestanding) {
+            const sig_mirror = dap_mod.AudioSignalMirrorBridge.readHardware(dap_mod.drivers.audio_signal_mirror_addr);
+            _ = dap_mod.AudioSignalMirrorBridge.syncFromMirror(&self.dap_app.inner, sig_mirror, 16);
         }
 
         if (self.audio_client.isReady() and self.dap_app.inner.last_command.kind != .none) {
@@ -659,7 +700,9 @@ const FullSystem = struct {
             uptime_ms,
             &self.settings_app.inner,
             &self.camera_app.inner,
+            &self.dap_app.inner,
             &self.launcher_app.inner,
+            &self.reader_app,
         );
     }
 
@@ -681,7 +724,16 @@ const FullSystem = struct {
 
     pub fn tick(self: *FullSystem, dt_ms: u32) fw_os.TickResult {
         self.tick_count +|= 1;
-        const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+        var on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+        if (self.runtime.quick_shade_requested) {
+            self.runtime.quick_shade_requested = false;
+            if (on_launcher) {
+                self.launcher_app.inner.handleAction(.shade_toggle);
+            } else {
+                self.runtime.goHome() catch {};
+                on_launcher = true;
+            }
+        }
         self.runtime.compositor.setMiniPlayerSuppressed(on_launcher);
         return self.runtime.runTick(dt_ms);
     }
@@ -950,6 +1002,23 @@ test "full cpu0 system wires all 12 reusable libs, registers 5 apps, preserves 4
 
     // Verify all 4 first-party Launcher tiles survived initDefaultsInPlace.
     try std.testing.expectEqual(@as(usize, 4), sys.launcher_app.inner.reg.count);
+
+    // Verify global ThemeHook propagates epaper_dark/epaper_light across compositor + all 5 apps.
+    sys.settings_app.inner.handleAction(.display_toggle_dark_mode);
+    try std.testing.expect(sys.runtime.compositor.dark_mode);
+    try std.testing.expect(sys.launcher_app.inner.shade.dark_mode);
+    try std.testing.expectEqual(FullSystem.reader_mod.ThemeMode.dark, sys.reader_app.theme);
+    try std.testing.expect(sys.dap_app.inner.dark_mode);
+    try std.testing.expect(sys.camera_app.inner.dark_mode);
+    try std.testing.expect(sys.settings_app.inner.display.dark_mode);
+
+    sys.launcher_app.inner.handleAction(.shade_toggle_dark_mode);
+    try std.testing.expect(!sys.runtime.compositor.dark_mode);
+    try std.testing.expect(!sys.launcher_app.inner.shade.dark_mode);
+    try std.testing.expectEqual(FullSystem.reader_mod.ThemeMode.light, sys.reader_app.theme);
+    try std.testing.expect(!sys.dap_app.inner.dark_mode);
+    try std.testing.expect(!sys.camera_app.inner.dark_mode);
+    try std.testing.expect(!sys.settings_app.inner.display.dark_mode);
 
     const app_ids = [_][]const u8{ "launcher", "reader", "dap", "camera", "settings", "launcher" };
     for (app_ids) |id| {

@@ -559,6 +559,14 @@ pub const ReaderEngine = struct {
 
     fn syncChapterFromToc(self: *ReaderEngine) void {
         if (self.toc_count == 0) return;
+        var has_paged_toc = false;
+        for (self.toc[0..self.toc_count]) |entry| {
+            if (entry.page_index > 0) {
+                has_paged_toc = true;
+                break;
+            }
+        }
+        if (!has_paged_toc) return;
         var matched: u16 = self.toc[0].chapter_index;
         for (self.toc[0..self.toc_count]) |entry| {
             if (entry.page_index <= self.current_page) {

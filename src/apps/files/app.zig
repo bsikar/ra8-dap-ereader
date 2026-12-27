@@ -16,9 +16,11 @@ pub const max_move_targets = hooks.max_move_targets;
 pub const default_toast_ttl_ms: u32 = 3000;
 
 pub const EntryKind = hooks.EntryKind;
+pub const FileKind = hooks.FileKind;
 pub const FileEntry = hooks.FileEntry;
 pub const FileError = hooks.FileError;
 pub const FileOpsHook = hooks.FileOpsHook;
+pub const FsBackend = hooks.FsBackend;
 pub const OpenFileHook = hooks.OpenFileHook;
 pub const LaunchHomeHook = hooks.LaunchHomeHook;
 pub const TextInputPurpose = hooks.TextInputPurpose;
@@ -122,6 +124,7 @@ pub const ToastNotice = enum(u8) {
     not_found,
     read_only,
     io_failed,
+    unsupported,
 
     pub fn fromFileError(err: FileError) ToastNotice {
         return switch (err) {
@@ -132,6 +135,7 @@ pub const ToastNotice = enum(u8) {
             error.NotFound => .not_found,
             error.ReadOnly => .read_only,
             error.IoFailed => .io_failed,
+            error.Unsupported => .unsupported,
         };
     }
 
@@ -151,6 +155,7 @@ pub const ToastNotice = enum(u8) {
             .not_found => "NOT FOUND",
             .read_only => "READ ONLY",
             .io_failed => "IO FAILED",
+            .unsupported => "NOT SUPPORTED",
         };
     }
 };
@@ -272,6 +277,10 @@ pub const FilesApp = struct {
         self.file_ops = hook;
     }
 
+    pub fn attachFsBackend(self: *FilesApp, hook: FsBackend) void {
+        self.file_ops = hook;
+    }
+
     pub fn attachOpenFileHook(self: *FilesApp, hook: OpenFileHook) void {
         self.open_hook = hook;
     }
@@ -285,6 +294,12 @@ pub const FilesApp = struct {
     }
 
     pub fn onEnter(self: *FilesApp) void {
+        if (self.path_len == 0 or self.path_buf[0] != '/') {
+            self.path_buf[0] = '/';
+            self.path_len = 1;
+        }
+        if (self.rows_per_page == 0) self.rows_per_page = 10;
+        if (self.move_rows_per_page == 0) self.move_rows_per_page = 6;
         self.active = true;
         self.exit_requested = false;
         self.modal = .none;
@@ -624,20 +639,22 @@ pub const FilesApp = struct {
             return;
         };
 
-        var next_entries: [max_dir_entries]FileEntry = @splat(.{});
-        const count = list_fn(self.file_ops.ctx, norm, &next_entries) catch |err| {
+        // List straight into `self.entries` (no 5 KiB staging copy on the MCU stack);
+        // on failure re-list the unchanged current directory.
+        const count = list_fn(self.file_ops.ctx, norm, &self.entries) catch |err| {
+            self.modal = .none;
             if (err == error.SdNotMounted) {
                 self.sd_mounted = false;
                 self.entry_count = 0;
+            } else {
+                self.entry_count = 0;
+                self.refreshDir(false);
             }
-            self.modal = .none;
             self.showToast(ToastNotice.fromFileError(err));
             return;
         };
 
-        const capped = @min(count, max_dir_entries);
-        @memcpy(self.entries[0..capped], next_entries[0..capped]);
-        self.entry_count = capped;
+        self.entry_count = @min(count, max_dir_entries);
         self.sd_mounted = true;
         self.setCurrentPath(norm);
         self.sortEntries();
@@ -680,8 +697,10 @@ pub const FilesApp = struct {
             self.navigateToPath(joinPath(self.currentPath(), entry.name(), &next_buf));
             return;
         }
-        if (self.open_hook.open_file) |open_fn| {
-            const ok = open_fn(self.open_hook.ctx, self.currentPath(), entry.name(), entry.kind);
+        if (self.open_hook.open_fn) |open_fn| {
+            var full_buf: [max_path_len]u8 = undefined;
+            const full = joinPath(self.currentPath(), entry.name(), &full_buf);
+            const ok = open_fn(self.open_hook.ctx, FileKind.fromEntryKind(entry.kind), full);
             self.showToast(if (ok) .opened else .cannot_open);
         } else {
             self.showToast(.cannot_open);
@@ -951,7 +970,9 @@ const MockFs = struct {
     read_only: bool = false,
     nodes: [64]Node = @splat(.{}),
     opened_count: u32 = 0,
-    last_opened_kind: EntryKind = .other,
+    last_opened_kind: FileKind = .other,
+    last_opened_path_buf: [max_path_len]u8 = @splat(0),
+    last_opened_path_len: usize = 0,
     went_home_count: u32 = 0,
     kbd_requests: u32 = 0,
     external_kbd_accept: bool = false,
@@ -990,7 +1011,7 @@ const MockFs = struct {
     }
 
     fn openHook(self: *MockFs) OpenFileHook {
-        return .{ .ctx = self, .open_file = openFile };
+        return .{ .ctx = self, .open_fn = openFile };
     }
 
     fn homeHook(self: *MockFs) LaunchHomeHook {
@@ -1088,11 +1109,13 @@ const MockFs = struct {
         return deleteEntry(ctx, dir_path, folder_name, true);
     }
 
-    fn openFile(ctx: ?*anyopaque, _: []const u8, _: []const u8, kind: EntryKind) bool {
+    fn openFile(ctx: ?*anyopaque, kind: FileKind, path: []const u8) bool {
         const self: *MockFs = @ptrCast(@alignCast(ctx orelse return false));
-        if (kind.targetAppId() == null) return false;
+        if (kind == .other) return false;
         self.opened_count += 1;
         self.last_opened_kind = kind;
+        @memcpy(self.last_opened_path_buf[0..path.len], path);
+        self.last_opened_path_len = path.len;
         return true;
     }
 
@@ -1145,7 +1168,8 @@ test "files classification, sorting, navigation, mkdir, rename, move, delete, an
     // Open FLAC -> routes to DAP via OpenFileHook.
     app.handleAction(.{ .activate_row = 3 });
     try std.testing.expectEqual(@as(u32, 1), fs.opened_count);
-    try std.testing.expectEqual(EntryKind.audio, fs.last_opened_kind);
+    try std.testing.expectEqual(FileKind.audio, fs.last_opened_kind);
+    try std.testing.expectEqualStrings("/KindOfBlue.FLAC", fs.last_opened_path_buf[0..fs.last_opened_path_len]);
     try std.testing.expectEqual(ToastNotice.opened, app.toast);
 
     // Quick jump to /BOOKS and navigate back up.

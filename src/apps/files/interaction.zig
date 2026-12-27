@@ -351,7 +351,7 @@ const HitTestFs = struct {
         self.delete_calls += 1;
     }
 
-    fn openFile(ctx: ?*anyopaque, _: []const u8, _: []const u8, _: files_app.EntryKind) bool {
+    fn openFile(ctx: ?*anyopaque, _: files_app.FileKind, _: []const u8) bool {
         const self: *HitTestFs = @ptrCast(@alignCast(ctx.?));
         self.open_calls += 1;
         return true;
@@ -368,7 +368,7 @@ test "files TouchController hit-tests header, quick-jump, pagination, action she
         .move = HitTestFs.move,
         .delete_entry = HitTestFs.deleteEntry,
     });
-    app.attachOpenFileHook(.{ .ctx = &fs, .open_file = HitTestFs.openFile });
+    app.attachOpenFileHook(.{ .ctx = &fs, .open_fn = HitTestFs.openFile });
     app.onEnter();
 
     const lo = files_layout.Layout.compute(1072, 1408, &ui_gfx.Theme.epaper_light);

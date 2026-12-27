@@ -346,13 +346,14 @@ test "launcher grid hit-testing, fwapp launch, recent activity, and quick shade 
         .version = "1.2.0",
         .signature_verified = true,
     } });
-    try std.testing.expectEqual(@as(usize, 5), home.reg.count);
+    try std.testing.expectEqual(@as(usize, 6), home.reg.count);
 
-    // Hit test top-left (reader = 0) and middle-center (notes.fwapp = 4) on 1072x1408 viewport.
+    // Hit test top-left (reader = 0), center (files = 4), and middle-right (notes.fwapp = 5) on 1072x1408 viewport.
     try std.testing.expectEqual(@as(?usize, 0), home.hitTestGridTile(100, 120, 1072, 1408));
     try std.testing.expectEqual(@as(?usize, 4), home.hitTestGridTile(500, 400, 1072, 1408));
+    try std.testing.expectEqual(@as(?usize, 5), home.hitTestGridTile(850, 400, 1072, 1408));
 
-    home.handleAction(.{ .select_tile_index = 4 });
+    home.handleAction(.{ .select_tile_index = 5 });
     home.handleAction(.launch_selected);
     const launched = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("notes.fwapp", launched);

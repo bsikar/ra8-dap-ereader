@@ -26,15 +26,9 @@ pub const EntryKind = enum(u8) {
         const dot_idx = std.mem.lastIndexOfScalar(u8, entry_name, '.') orelse return .other;
         if (dot_idx + 1 >= entry_name.len) return .other;
         const ext = entry_name[dot_idx + 1 ..];
-        if (eqlIgnoreCase(ext, "epub") or eqlIgnoreCase(ext, "cbz") or eqlIgnoreCase(ext, "txt")) {
-            return .book;
-        }
-        if (eqlIgnoreCase(ext, "wav") or eqlIgnoreCase(ext, "flac") or eqlIgnoreCase(ext, "mp3") or eqlIgnoreCase(ext, "ogg") or eqlIgnoreCase(ext, "opus")) {
-            return .audio;
-        }
-        if (eqlIgnoreCase(ext, "pgm") or eqlIgnoreCase(ext, "ppm") or eqlIgnoreCase(ext, "bmp") or eqlIgnoreCase(ext, "png") or eqlIgnoreCase(ext, "jpg") or eqlIgnoreCase(ext, "jpeg")) {
-            return .image;
-        }
+        if (extIn(ext, &.{ "epub", "cbz", "txt", "pdf" })) return .book;
+        if (extIn(ext, &.{ "wav", "flac", "mp3", "ogg", "opus", "aac", "m4a" })) return .audio;
+        if (extIn(ext, &.{ "pgm", "ppm", "bmp", "png", "jpg", "jpeg", "gif" })) return .image;
         if (eqlIgnoreCase(ext, "fwapp")) {
             return .app_pkg;
         }
@@ -61,6 +55,29 @@ pub const EntryKind = enum(u8) {
             .app_pkg => "launcher",
             .dir, .other => null,
         };
+    }
+};
+
+/// Open-target category passed to `OpenFileHook` (book -> Reader, audio -> DAP,
+/// image -> Gallery; `.fwapp` packages and unknown files are `.other`).
+pub const FileKind = enum(u8) {
+    book,
+    audio,
+    image,
+    other,
+
+    pub fn fromEntryKind(kind: EntryKind) FileKind {
+        return switch (kind) {
+            .book => .book,
+            .audio => .audio,
+            .image => .image,
+            .dir, .app_pkg, .other => .other,
+        };
+    }
+
+    /// Classifies a file name by case-insensitive extension.
+    pub fn classify(entry_name: []const u8) FileKind {
+        return fromEntryKind(EntryKind.classify(entry_name, false));
     }
 };
 
@@ -100,6 +117,7 @@ pub const FileError = error{
     NotFound,
     ReadOnly,
     IoFailed,
+    Unsupported,
 };
 
 /// Zero-heap filesystem operations hook injected by the board/OS layer.
@@ -113,10 +131,15 @@ pub const FileOpsHook = struct {
     rmdir: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void = null,
 };
 
-/// Routes file open actions to first-party handlers (Reader, DAP, Camera Gallery, App Installer).
+pub const FsBackend = FileOpsHook;
+
+/// Fired when the user opens a file. `path` is the absolute normalized path
+/// (e.g. `/BOOKS/Dune.epub`), valid only for the duration of the call.
+/// Return `true` if the target app accepted it ("OPENED" toast), `false` for
+/// "CANNOT OPEN". Unbound (`open_fn == null`) always reports "CANNOT OPEN".
 pub const OpenFileHook = struct {
     ctx: ?*anyopaque = null,
-    open_file: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, kind: EntryKind) bool = null,
+    open_fn: ?*const fn (ctx: ?*anyopaque, kind: FileKind, path: []const u8) bool = null,
 };
 
 /// Returns control to the Home Launcher when BACK is tapped.
@@ -143,6 +166,13 @@ pub const TextInputHook = struct {
 
 fn toLowerAscii(c: u8) u8 {
     return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+fn extIn(ext: []const u8, comptime list: []const []const u8) bool {
+    inline for (list) |cand| {
+        if (eqlIgnoreCase(ext, cand)) return true;
+    }
+    return false;
 }
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
@@ -258,6 +288,7 @@ pub const layout = @import("layout.zig");
 pub const interaction = @import("interaction.zig");
 pub const render = @import("render.zig");
 pub const os_adapter = @import("os_adapter.zig");
+pub const sd_backend = @import("sd_backend.zig");
 
 pub const FilesApp = app.FilesApp;
 pub const SortMode = app.SortMode;
@@ -282,7 +313,23 @@ pub const draw = render.draw;
 pub const formatEllipsis = render.formatEllipsis;
 
 pub const Adapter = os_adapter.Adapter;
+pub const SdFileOpsBackend = sd_backend.SdFileOpsBackend;
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "FileKind classifies book, audio, image, and other extensions case-insensitively" {
+    for ([_][]const u8{ "a.epub", "b.CBZ", "c.txt", "d.PDF" }) |nm| {
+        try std.testing.expectEqual(FileKind.book, FileKind.classify(nm));
+    }
+    for ([_][]const u8{ "a.mp3", "b.FLAC", "c.wav", "d.OGG", "e.aac", "f.M4A" }) |nm| {
+        try std.testing.expectEqual(FileKind.audio, FileKind.classify(nm));
+    }
+    for ([_][]const u8{ "a.bmp", "b.PNG", "c.jpg", "d.JPEG", "e.gif" }) |nm| {
+        try std.testing.expectEqual(FileKind.image, FileKind.classify(nm));
+    }
+    for ([_][]const u8{ "notes.bin", "README", "chess.fwapp", "trailing." }) |nm| {
+        try std.testing.expectEqual(FileKind.other, FileKind.classify(nm));
+    }
 }

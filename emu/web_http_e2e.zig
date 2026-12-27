@@ -756,3 +756,162 @@ test "web_server loopback E2E: unauthenticated mode serves index and status with
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings(test_ui_html, resp.body);
 }
+
+test "web_server loopback E2E: streaming 64 KiB SD upload with dynamic > 32 MiB cap" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const StreamMock = struct {
+        io: std.Io,
+        max_sd: u64 = 2 * 1024 * 1024 * 1024,
+        chunks_seen: usize = 0,
+        bytes_seen: u64 = 0,
+        xor_acc: u8 = 0,
+
+        fn handle(self: *@This()) web_server.SessionHandle {
+            return .{ .ctx = @ptrCast(self), .vtable = &vtable };
+        }
+        fn statusJson(_: *anyopaque, a: std.mem.Allocator) web_server.SessionError![]u8 {
+            return a.dupe(u8, "{\"sd\":{\"disk_backed\":true,\"max_upload_bytes\":2147483648}}");
+        }
+        fn framePng(_: *anyopaque, _: std.mem.Allocator, _: ?u64) web_server.SessionError!web_server.FrameResult {
+            return .{};
+        }
+        fn touch(_: *anyopaque, _: web_server.TouchRequest) web_server.SessionError!void {}
+        fn control(_: *anyopaque, _: []const u8, _: []const u8, _: []u8) web_server.SessionError![]const u8 {
+            return "ok";
+        }
+        fn loadElf(_: *anyopaque, _: web_server.ElfSlot, _: []const u8, _: []const u8, _: bool) web_server.SessionError!void {}
+        fn uploadSd(_: *anyopaque, _: []const u8, _: []const u8) web_server.SessionError!void {
+            return error.InternalError;
+        }
+        fn uploadSdStream(
+            ctx: *anyopaque,
+            _: []const u8,
+            content_len: u64,
+            reader_ctx: *anyopaque,
+            read_fn: web_server.StreamReadFn,
+        ) web_server.SessionError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var buf: [web_server.sd_stream_chunk_bytes]u8 = undefined;
+            var rem = content_len;
+            while (rem > 0) {
+                const want: usize = @intCast(@min(@as(u64, buf.len), rem));
+                const n = read_fn(reader_ctx, buf[0..want]) catch return error.InternalError;
+                if (n == 0) return error.InvalidArgument;
+                self.chunks_seen += 1;
+                self.bytes_seen += n;
+                for (buf[0..n]) |b| self.xor_acc ^= b;
+                rem -= n;
+            }
+        }
+        fn maxSdBytes(ctx: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.max_sd;
+        }
+        fn listSdJson(_: *anyopaque, a: std.mem.Allocator) web_server.SessionError![]u8 {
+            return a.dupe(u8, "{\"files\":[]}");
+        }
+        fn reboot(_: *anyopaque) web_server.SessionError!void {}
+        fn setPaused(_: *anyopaque, _: bool) web_server.SessionError!void {}
+        fn readAudio(_: *anyopaque, _: u64, _: []i16) web_server.SessionError!web_server.AudioChunk {
+            return .{};
+        }
+        fn eventState(_: *anyopaque) web_server.EventState {
+            return .{};
+        }
+        const vtable: web_server.SessionVTable = .{
+            .statusJson = statusJson,
+            .framePng = framePng,
+            .touch = touch,
+            .control = control,
+            .loadElf = loadElf,
+            .uploadSd = uploadSd,
+            .uploadSdStream = uploadSdStream,
+            .maxSdBytes = maxSdBytes,
+            .listSdJson = listSdJson,
+            .reboot = reboot,
+            .setPaused = setPaused,
+            .readAudio = readAudio,
+            .eventState = eventState,
+        };
+    };
+
+    var sm: StreamMock = .{ .io = io };
+    var server = try web_server.Server.init(gpa, io, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .ui_html = test_ui_html,
+    }, sm.handle());
+    defer server.deinit();
+
+    const srv_thread = try std.Thread.spawn(.{}, serverThreadMain, .{&server});
+    defer {
+        server.stop();
+        srv_thread.join();
+    }
+
+    const port = server.port();
+
+    const total_len: usize = 256 * 1024 + 91;
+    var expected_xor: u8 = 0;
+    {
+        const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        var wbuf: [4096]u8 = undefined;
+        var sw = conn.writer(io, &wbuf);
+        try sw.interface.print(
+            "POST /api/sd/upload?path=BOOKS/streamed.epub HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1:{d}\r\n" ++
+                "Content-Type: application/octet-stream\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "Connection: close\r\n\r\n",
+            .{ port, total_len },
+        );
+        var chunk: [16384]u8 = undefined;
+        var sent: usize = 0;
+        while (sent < total_len) {
+            const n = @min(chunk.len, total_len - sent);
+            for (0..n) |i| {
+                const b: u8 = @truncate((sent + i) *% 17 +% 3);
+                chunk[i] = b;
+                expected_xor ^= b;
+            }
+            try sw.interface.writeAll(chunk[0..n]);
+            sent += n;
+        }
+        try sw.interface.flush();
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = conn.reader(io, &rbuf);
+        var resp: std.ArrayList(u8) = .empty;
+        defer resp.deinit(gpa);
+        while (true) {
+            const got = sr.interface.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            try resp.appendSlice(gpa, got);
+            sr.interface.toss(got.len);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"bytes\":262235") != null);
+    }
+    try std.testing.expectEqual(@as(u64, total_len), sm.bytes_seen);
+    try std.testing.expectEqual(expected_xor, sm.xor_acc);
+    try std.testing.expect(sm.chunks_seen >= 4);
+
+    const over_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /api/sd/upload?path=BOOKS/too_big.epub HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1:{d}\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Connection: close\r\n\r\n",
+        .{ port, sm.max_sd + 1 },
+    );
+    defer gpa.free(over_req);
+    var over_resp = try rawHttpRequest(gpa, io, port, over_req);
+    defer over_resp.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 413), over_resp.status);
+}

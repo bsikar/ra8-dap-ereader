@@ -1229,7 +1229,7 @@ progress {
     <section class="card">
       <div class="card-head">
         <h3 class="section-title">Upload to microSD</h3>
-        <span class="hint mono">max 32 MiB</span>
+        <span class="hint mono" id="sd-limit-hint">max 32 MiB</span>
       </div>
       <div class="row">
         <label class="field-label" style="flex: 1 1 160px;">
@@ -1422,7 +1422,7 @@ progress {
   var EPD_W = 1072;
   var EPD_H = 1448;
   var MAX_ELF_BYTES = 16 * 1024 * 1024;
-  var MAX_SD_BYTES = 32 * 1024 * 1024;
+  var DEFAULT_MAX_SD_BYTES = 32 * 1024 * 1024;
   var MOVE_INTERVAL_MS = 33;
 
   var canvas = document.getElementById("epd-canvas");
@@ -1460,6 +1460,7 @@ progress {
   var elfProgress = document.getElementById("elf-progress");
   var elfStatus = document.getElementById("elf-status");
 
+  var sdLimitHint = document.getElementById("sd-limit-hint");
   var sdFolderSelect = document.getElementById("sd-folder");
   var sdCustomWrap = document.getElementById("sd-custom-wrap");
   var sdCustomFolder = document.getElementById("sd-custom-folder");
@@ -1505,6 +1506,9 @@ progress {
     pdConnected: false,
     coolPermille: 0,
     warmPermille: 0,
+    sdMaxUploadBytes: DEFAULT_MAX_SD_BYTES,
+    sdCapacityBytes: 0,
+    sdDiskBacked: false,
     frameFetching: false,
     frameQueued: false,
     sse: null,
@@ -1548,7 +1552,28 @@ progress {
     if (typeof n !== "number" || !isFinite(n) || n < 0) return "0 B";
     if (n < 1024) return n + " B";
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KiB";
-    return (n / (1024 * 1024)).toFixed(2) + " MiB";
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(n >= 100 * 1024 * 1024 ? 1 : 2) + " MiB";
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+  }
+
+  function formatLimitBytes(n) {
+    if (typeof n !== "number" || !isFinite(n) || n <= 0) return "32 MiB";
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(1) + " GiB";
+    if (n >= 1024 * 1024) {
+      var mib = n / (1024 * 1024);
+      return (Math.abs(mib - Math.round(mib)) < 0.05 ? String(Math.round(mib)) : mib.toFixed(1)) + " MiB";
+    }
+    return formatBytes(n);
+  }
+
+  function updateSdLimitHint() {
+    if (!sdLimitHint) return;
+    if (state.sdDiskBacked && state.sdCapacityBytes > 0) {
+      sdLimitHint.textContent = "max " + formatLimitBytes(state.sdMaxUploadBytes) +
+        " \u00b7 " + formatLimitBytes(state.sdCapacityBytes) + " SD";
+    } else {
+      sdLimitHint.textContent = "max " + formatLimitBytes(state.sdMaxUploadBytes);
+    }
   }
 
   function showToast(msg) {
@@ -2102,6 +2127,19 @@ progress {
       }
     }
 
+    if (data.sd && typeof data.sd === "object") {
+      if (typeof data.sd.max_upload_bytes === "number" && isFinite(data.sd.max_upload_bytes) && data.sd.max_upload_bytes > 0) {
+        state.sdMaxUploadBytes = data.sd.max_upload_bytes;
+      }
+      if (typeof data.sd.capacity_bytes === "number" && isFinite(data.sd.capacity_bytes) && data.sd.capacity_bytes >= 0) {
+        state.sdCapacityBytes = data.sd.capacity_bytes;
+      }
+      if (typeof data.sd.disk_backed === "boolean") {
+        state.sdDiskBacked = data.sd.disk_backed;
+      }
+      updateSdLimitHint();
+    }
+
     if (data.telemetry !== undefined) {
       renderTelemetry(normalizeTelemetry(data.telemetry));
     }
@@ -2447,15 +2485,22 @@ progress {
     }
   });
 
-  function xhrUploadBinary(url, file, progressEl, onDone, onFail) {
+  function xhrUploadBinary(url, file, progressEl, onDone, onFail, onProgress) {
     var xhr = new XMLHttpRequest();
+    var startedAt = Date.now();
     xhr.open("POST", url, true);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     progressEl.hidden = false;
     progressEl.value = 0;
     xhr.upload.onprogress = function (ev) {
       if (ev.lengthComputable && ev.total > 0) {
-        progressEl.value = Math.round((ev.loaded / ev.total) * 100);
+        var pct = Math.round((ev.loaded / ev.total) * 100);
+        progressEl.value = pct;
+        if (typeof onProgress === "function") {
+          var elapsedSec = Math.max((Date.now() - startedAt) / 1000, 0.05);
+          var mbPerSec = (ev.loaded / (1024 * 1024)) / elapsedSec;
+          onProgress(pct, ev.loaded, ev.total, mbPerSec);
+        }
       }
     };
     xhr.onload = function () {
@@ -2545,9 +2590,10 @@ progress {
       sdStatus.textContent = "Choose a file to upload to SD.";
       return;
     }
-    if (file.size > MAX_SD_BYTES) {
+    if (file.size > state.sdMaxUploadBytes) {
       sdStatus.setAttribute("data-tone", "err");
-      sdStatus.textContent = "File exceeds 32 MiB limit (" + formatBytes(file.size) + ").";
+      sdStatus.textContent = "File exceeds " + formatLimitBytes(state.sdMaxUploadBytes) +
+        " limit (" + formatBytes(file.size) + ").";
       return;
     }
     var relPath = buildSafeSdPath(file.name);
@@ -2558,18 +2604,22 @@ progress {
     }
     btnUploadSd.disabled = true;
     sdStatus.removeAttribute("data-tone");
-    sdStatus.textContent = "Uploading " + relPath + " (" + formatBytes(file.size) + ")...";
+    sdStatus.textContent = "Uploading " + relPath + " (0%, " + formatBytes(file.size) + ")...";
     var url = "/api/sd/upload?path=" + encodeURIComponent(relPath);
     xhrUploadBinary(url, file, sdProgress, function () {
       btnUploadSd.disabled = false;
       sdStatus.setAttribute("data-tone", "ok");
-      sdStatus.textContent = "Saved " + relPath + " to microSD.";
+      sdStatus.textContent = "Saved " + relPath + " (" + formatBytes(file.size) + ") to microSD.";
       showToast("Saved " + relPath);
       fetchSdList();
+      fetchStatus();
     }, function (errMsg) {
       btnUploadSd.disabled = false;
       sdStatus.setAttribute("data-tone", "err");
       sdStatus.textContent = "SD upload failed: " + errMsg;
+    }, function (pct, loaded, total, mbPerSec) {
+      sdStatus.textContent = "Uploading " + relPath + " - " + pct + "% (" +
+        formatBytes(loaded) + " / " + formatBytes(total) + ", " + mbPerSec.toFixed(1) + " MB/s)";
     });
   });
 

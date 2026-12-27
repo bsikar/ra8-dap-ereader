@@ -16,7 +16,8 @@ pub const panel_width: u16 = 1072;
 pub const panel_height: u16 = 1448;
 
 pub const max_elf_bytes: usize = 16 * 1024 * 1024;
-pub const max_sd_bytes: usize = 32 * 1024 * 1024;
+pub const max_sd_bytes: u64 = 32 * 1024 * 1024;
+pub const sd_stream_chunk_bytes: usize = 64 * 1024;
 pub const max_json_body_bytes: usize = 64 * 1024;
 pub const max_header_bytes: usize = 16 * 1024;
 pub const max_headers: usize = 64;
@@ -37,17 +38,9 @@ pub const ElfSlot = enum {
 };
 
 pub const TouchAction = enum { down, move, up, tap };
-
-pub const TouchRequest = struct {
-    action: TouchAction,
-    x: u16,
-    y: u16,
-    ms: u32 = 80,
-};
+pub const TouchRequest = struct { action: TouchAction, x: u16, y: u16, ms: u32 = 80 };
 
 pub const FrameResult = struct {
-    /// Null when the frame generation has not advanced beyond `after_gen` (304 Not Modified).
-    /// When non-null, allocated with the passed `gpa` and freed by `web_server`.
     png: ?[]u8 = null,
     refresh_count: u64 = 0,
     width: u16 = panel_width,
@@ -56,11 +49,7 @@ pub const FrameResult = struct {
     frontlight_warm: u16 = 0,
 };
 
-pub const AudioChunk = struct {
-    sample_count: usize = 0,
-    sample_rate_hz: u32 = 48_000,
-    next_seq: u64 = 0,
-};
+pub const AudioChunk = struct { sample_count: usize = 0, sample_rate_hz: u32 = 48_000, next_seq: u64 = 0 };
 
 pub const EventState = struct {
     refresh_count: u64 = 0,
@@ -75,15 +64,10 @@ pub const EventState = struct {
     }
 };
 
-pub const SessionError = error{
-    InvalidArgument,
-    InvalidElf,
-    InvalidPath,
-    TooLarge,
-    NotReady,
-    OutOfMemory,
-    InternalError,
-};
+pub const SessionError = error{ InvalidArgument, InvalidElf, InvalidPath, TooLarge, NotReady, OutOfMemory, InternalError };
+
+pub const StreamReadError = error{ TruncatedBody, ReadTimeout, ReadFailed };
+pub const StreamReadFn = *const fn (ctx: *anyopaque, buf: []u8) StreamReadError!usize;
 
 pub const SessionVTable = struct {
     statusJson: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) SessionError![]u8,
@@ -92,6 +76,8 @@ pub const SessionVTable = struct {
     control: *const fn (ctx: *anyopaque, cmd: []const u8, arg: []const u8, out_buf: []u8) SessionError![]const u8,
     loadElf: *const fn (ctx: *anyopaque, slot: ElfSlot, name: []const u8, bytes: []const u8, reboot_now: bool) SessionError!void,
     uploadSd: *const fn (ctx: *anyopaque, rel_path: []const u8, bytes: []const u8) SessionError!void,
+    uploadSdStream: ?*const fn (ctx: *anyopaque, rel_path: []const u8, content_len: u64, reader_ctx: *anyopaque, read_fn: StreamReadFn) SessionError!void = null,
+    maxSdBytes: ?*const fn (ctx: *anyopaque) u64 = null,
     listSdJson: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) SessionError![]u8,
     reboot: *const fn (ctx: *anyopaque) SessionError!void,
     setPaused: *const fn (ctx: *anyopaque, paused: bool) SessionError!void,
@@ -121,6 +107,9 @@ pub const SessionHandle = struct {
     pub fn uploadSd(self: SessionHandle, rel_path: []const u8, bytes: []const u8) SessionError!void {
         return self.vtable.uploadSd(self.ctx, rel_path, bytes);
     }
+    pub fn maxSdBytes(self: SessionHandle) ?u64 {
+        return if (self.vtable.maxSdBytes) |f| f(self.ctx) else null;
+    }
     pub fn listSdJson(self: SessionHandle, gpa: std.mem.Allocator) SessionError![]u8 {
         return self.vtable.listSdJson(self.ctx, gpa);
     }
@@ -147,6 +136,7 @@ pub const Config = struct {
     sse_keepalive_ms: u32 = 15_000,
     read_timeout_ms: u32 = 15_000,
     max_concurrent_conns: u32 = 32,
+    max_sd_bytes: u64 = max_sd_bytes,
 };
 
 pub const Server = struct {
@@ -235,7 +225,7 @@ pub const Server = struct {
         setSocketReadTimeout(stream, timeout_ms +| 1000);
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(@as(i64, timeout_ms)));
 
-        var rbuf: [4096]u8 = undefined;
+        var rbuf: [sd_stream_chunk_bytes]u8 = undefined;
         var sr = stream.reader(self.io, &rbuf);
         var head_buf: std.ArrayList(u8) = .empty;
         defer head_buf.deinit(self.gpa);
@@ -259,14 +249,7 @@ pub const Server = struct {
             });
             return;
         };
-        var ctx: ConnCtx = .{
-            .server = self,
-            .stream = stream,
-            .reader = &sr.interface,
-            .req = &req,
-            .body_prefix = head_buf.items[sep + 4 ..],
-            .read_deadline = deadline,
-        };
+        var ctx: ConnCtx = .{ .server = self, .stream = stream, .reader = &sr.interface, .req = &req, .body_prefix = head_buf.items[sep + 4 ..], .read_deadline = deadline };
         ctx.dispatch();
     }
 };
@@ -353,11 +336,7 @@ const ConnCtx = struct {
 
     fn serveIndex(self: *const ConnCtx) void {
         var hbuf: [512]u8 = undefined;
-        const extra = std.fmt.bufPrint(
-            &hbuf,
-            "Content-Security-Policy: {s}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
-            .{csp_header_value},
-        ) catch return;
+        const extra = std.fmt.bufPrint(&hbuf, "Content-Security-Policy: {s}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n", .{csp_header_value}) catch return;
         sendRaw(self.io(), self.stream, 200, "OK", extra, "text/html; charset=utf-8", self.server.config.ui_html);
     }
 
@@ -372,18 +351,9 @@ const ConnCtx = struct {
         const after_gen = parseOptionalU64Query(self.gpa(), self.req.query, "after") catch return self.fail400("invalid after parameter");
         const res = self.server.session.framePng(self.gpa(), after_gen) catch |err| return self.failSession(err);
         defer if (res.png) |p| self.gpa().free(p);
-
         var hbuf: [256]u8 = undefined;
-        const extra = std.fmt.bufPrint(
-            &hbuf,
-            "X-Epd-Refresh: {d}\r\nX-Epd-Width: {d}\r\nX-Epd-Height: {d}\r\nX-Frontlight-Cool: {d}\r\nX-Frontlight-Warm: {d}\r\n",
-            .{ res.refresh_count, res.width, res.height, res.frontlight_cool, res.frontlight_warm },
-        ) catch return;
-        if (res.png) |png| {
-            sendRaw(self.io(), self.stream, 200, "OK", extra, "image/png", png);
-        } else {
-            sendRaw(self.io(), self.stream, 304, "Not Modified", extra, null, "");
-        }
+        const extra = std.fmt.bufPrint(&hbuf, "X-Epd-Refresh: {d}\r\nX-Epd-Width: {d}\r\nX-Epd-Height: {d}\r\nX-Frontlight-Cool: {d}\r\nX-Frontlight-Warm: {d}\r\n", .{ res.refresh_count, res.width, res.height, res.frontlight_cool, res.frontlight_warm }) catch return;
+        if (res.png) |png| sendRaw(self.io(), self.stream, 200, "OK", extra, "image/png", png) else sendRaw(self.io(), self.stream, 304, "Not Modified", extra, null, "");
     }
 
     fn serveEvents(self: *const ConnCtx) void {
@@ -460,13 +430,48 @@ const ConnCtx = struct {
         self.server.session.loadElf(slot, name, body, reboot_now) catch |err| return self.failSession(err);
 
         var buf: [160]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"slot\":\"{s}\",\"bytes\":{d},\"rebooted\":{}}}", .{
-            slot.label(),
-            body.len,
-            reboot_now,
-        }) catch "{\"ok\":true}";
+        const msg = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"slot\":\"{s}\",\"bytes\":{d},\"rebooted\":{}}}", .{ slot.label(), body.len, reboot_now }) catch "{\"ok\":true}";
         sendJson(self.io(), self.stream, 200, "OK", "", msg);
     }
+
+    const BodyStream = struct {
+        conn: *ConnCtx,
+        prefix_off: usize = 0,
+        remaining: u64,
+        timeout_ms: u32,
+        last_err: ?StreamReadError = null,
+
+        fn readChunk(raw: *anyopaque, dst: []u8) StreamReadError!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.remaining == 0 or dst.len == 0) return 0;
+            const want: usize = @intCast(@min(@as(u64, dst.len), self.remaining));
+            if (self.prefix_off < self.conn.body_prefix.len) {
+                const take = @min(self.conn.body_prefix.len - self.prefix_off, want);
+                @memcpy(dst[0..take], self.conn.body_prefix[self.prefix_off .. self.prefix_off + take]);
+                self.prefix_off += take;
+                self.remaining -= take;
+                return take;
+            }
+            if (self.conn.reader.bufferedLen() == 0) {
+                const deadline = std.Io.Clock.awake.now(self.conn.io()).addDuration(.fromMilliseconds(@as(i64, self.timeout_ms)));
+                waitReadable(.{ .io = self.conn.io(), .stream = self.conn.stream, .stopping = &self.conn.server.stopping, .deadline = deadline }) catch |err| {
+                    const se: StreamReadError = if (err == error.ReadTimeout) error.ReadTimeout else error.ReadFailed;
+                    self.last_err = se;
+                    return se;
+                };
+            }
+            const chunk = self.conn.reader.peekGreedy(1) catch |err| {
+                const se: StreamReadError = if (err == error.EndOfStream) error.TruncatedBody else error.ReadFailed;
+                self.last_err = se;
+                return se;
+            };
+            const take = @min(chunk.len, want);
+            @memcpy(dst[0..take], chunk[0..take]);
+            self.conn.reader.toss(take);
+            self.remaining -= take;
+            return take;
+        }
+    };
 
     fn serveSdUpload(self: *ConnCtx) void {
         if (!checkBinaryContentType(self.req)) return self.fail(415, "Unsupported Media Type", "expected raw binary body");
@@ -474,7 +479,32 @@ const ConnCtx = struct {
         defer self.gpa().free(rel_path);
         if (!validateSdRelPath(rel_path)) return self.fail400("invalid sd path");
 
-        const body = self.readBodyOrReply(max_sd_bytes, true) orelse return;
+        const content_len = self.req.content_length orelse return self.fail400("missing content-length");
+        const limit = self.server.session.maxSdBytes() orelse self.server.config.max_sd_bytes;
+        if (content_len > limit) return self.fail(413, "Payload Too Large", "payload too large");
+
+        if (self.server.session.vtable.uploadSdStream) |stream_fn| {
+            var bs: BodyStream = .{
+                .conn = self,
+                .remaining = content_len,
+                .timeout_ms = if (self.server.config.read_timeout_ms == 0) 15_000 else self.server.config.read_timeout_ms,
+            };
+            stream_fn(self.server.session.ctx, rel_path, content_len, &bs, BodyStream.readChunk) catch |err| {
+                if (bs.last_err) |se| {
+                    if (se == error.ReadTimeout and self.server.stopping.load(.acquire)) return;
+                    return switch (se) {
+                        error.ReadTimeout => self.fail(408, "Request Timeout", "request body timeout"),
+                        error.TruncatedBody => self.fail400("truncated request body"),
+                        error.ReadFailed => self.fail400("failed reading body"),
+                    };
+                }
+                return self.failSession(err);
+            };
+            if (bs.remaining != 0) return self.fail400("truncated request body");
+            return sendJsonResultString(self.gpa(), self.io(), self.stream, "path", rel_path, content_len);
+        }
+
+        const body = self.readBodyOrReply(@intCast(@min(limit, std.math.maxInt(usize))), true) orelse return;
         defer self.gpa().free(body);
         self.server.session.uploadSd(rel_path, body) catch |err| return self.failSession(err);
         sendJsonResultString(self.gpa(), self.io(), self.stream, "path", rel_path, body.len);
@@ -621,7 +651,7 @@ const ParsedRequest = struct {
     query: []const u8,
     headers: [max_headers]HeaderEntry = undefined,
     header_len: usize = 0,
-    content_length: ?usize = null,
+    content_length: ?u64 = null,
 
     fn headerValue(self: *const ParsedRequest, name: []const u8) ?[]const u8 {
         for (self.headers[0..self.header_len]) |h| {
@@ -713,13 +743,7 @@ fn readHeaderBlock(
     }
 }
 
-fn parseRequestHead(raw: []const u8) error{
-    MalformedRequest,
-    TooManyHeaders,
-    InvalidContentLength,
-    DuplicateContentLength,
-    UnsupportedTransferEncoding,
-}!ParsedRequest {
+fn parseRequestHead(raw: []const u8) error{ MalformedRequest, TooManyHeaders, InvalidContentLength, DuplicateContentLength, UnsupportedTransferEncoding }!ParsedRequest {
     var lines = std.mem.splitSequence(u8, raw, "\r\n");
     const req_line = lines.next() orelse return error.MalformedRequest;
     if (req_line.len == 0 or req_line.len > 4096) return error.MalformedRequest;
@@ -732,33 +756,21 @@ fn parseRequestHead(raw: []const u8) error{
     const version = rest[sp2 + 1 ..];
 
     if (method.len == 0 or target.len == 0 or target[0] != '/') return error.MalformedRequest;
-    for (method) |c| {
-        if (c < 'A' or c > 'Z') return error.MalformedRequest;
-    }
-    for (target) |c| {
-        if (c <= 0x20 or c >= 0x7f) return error.MalformedRequest;
-    }
+    for (method) |c| if (c < 'A' or c > 'Z') return error.MalformedRequest;
+    for (target) |c| if (c <= 0x20 or c >= 0x7f) return error.MalformedRequest;
     if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return error.MalformedRequest;
 
     const qpos = std.mem.indexOfScalar(u8, target, '?');
-    var out: ParsedRequest = .{
-        .method = method,
-        .path = if (qpos) |idx| target[0..idx] else target,
-        .query = if (qpos) |idx| target[idx + 1 ..] else "",
-    };
+    var out: ParsedRequest = .{ .method = method, .path = if (qpos) |idx| target[0..idx] else target, .query = if (qpos) |idx| target[idx + 1 ..] else "" };
 
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.MalformedRequest;
         const name = line[0..colon];
         if (name.len == 0) return error.MalformedRequest;
-        for (name) |c| {
-            if (c <= 0x20 or c >= 0x7f) return error.MalformedRequest;
-        }
+        for (name) |c| if (c <= 0x20 or c >= 0x7f) return error.MalformedRequest;
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        for (value) |c| {
-            if ((c < 0x20 and c != '\t') or c >= 0x7f) return error.MalformedRequest;
-        }
+        for (value) |c| if ((c < 0x20 and c != '\t') or c >= 0x7f) return error.MalformedRequest;
         if (out.header_len >= max_headers) return error.TooManyHeaders;
         out.headers[out.header_len] = .{ .name = name, .value = value };
         out.header_len += 1;
@@ -767,10 +779,8 @@ fn parseRequestHead(raw: []const u8) error{
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             if (out.content_length != null) return error.DuplicateContentLength;
             if (value.len == 0) return error.InvalidContentLength;
-            for (value) |c| {
-                if (c < '0' or c > '9') return error.InvalidContentLength;
-            }
-            out.content_length = std.fmt.parseInt(usize, value, 10) catch return error.InvalidContentLength;
+            for (value) |c| if (c < '0' or c > '9') return error.InvalidContentLength;
+            out.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
         }
     }
     return out;
@@ -824,11 +834,12 @@ fn readExactBody(
     max_len: usize,
     require_content_length: bool,
 ) BodyReadError![]u8 {
-    const content_len = req.content_length orelse {
+    const content_len_u64 = req.content_length orelse {
         if (require_content_length) return error.MissingContentLength;
         return try gpa.alloc(u8, 0);
     };
-    if (content_len > max_len) return error.PayloadTooLarge;
+    if (content_len_u64 > max_len) return error.PayloadTooLarge;
+    const content_len: usize = @intCast(content_len_u64);
     const body = try gpa.alloc(u8, content_len);
     errdefer gpa.free(body);
 
@@ -915,24 +926,12 @@ fn writeSseState(w: *std.Io.Writer, state: EventState) !void {
     );
 }
 
-fn sendRaw(
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    status: u16,
-    reason: []const u8,
-    extra_hdrs: []const u8,
-    content_type: ?[]const u8,
-    body: []const u8,
-) void {
+fn sendRaw(io: std.Io, stream: std.Io.net.Stream, status: u16, reason: []const u8, extra_hdrs: []const u8, content_type: ?[]const u8, body: []const u8) void {
     var wbuf: [4096]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
     sw.interface.print("HTTP/1.1 {d} {s}\r\nCache-Control: no-store\r\n{s}", .{ status, reason, extra_hdrs }) catch return;
-    if (content_type) |ct| {
-        sw.interface.print("Content-Type: {s}\r\n", .{ct}) catch return;
-    }
-    if (status != 304) {
-        sw.interface.print("Content-Length: {d}\r\n", .{body.len}) catch return;
-    }
+    if (content_type) |ct| sw.interface.print("Content-Type: {s}\r\n", .{ct}) catch return;
+    if (status != 304) sw.interface.print("Content-Length: {d}\r\n", .{body.len}) catch return;
     sw.interface.writeAll("Connection: close\r\n\r\n") catch return;
     if (body.len > 0 and status != 304) sw.interface.writeAll(body) catch return;
     sw.interface.flush() catch {};
@@ -944,14 +943,7 @@ fn sendJson(io: std.Io, stream: std.Io.net.Stream, status: u16, reason: []const 
     sendRaw(io, stream, status, reason, hdrs, "application/json", body);
 }
 
-fn sendJsonResultString(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    field: []const u8,
-    val: []const u8,
-    bytes_opt: ?usize,
-) void {
+fn sendJsonResultString(gpa: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream, field: []const u8, val: []const u8, bytes_opt: ?u64) void {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const ok = blk: {
@@ -1201,4 +1193,17 @@ test "web_server bounds stalled clients with read timeout and unblocks stop prom
     srv2_thread.join();
     const elapsed_ms = t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(elapsed_ms < 2000);
+}
+
+test "parseRequestHead parses multi-GB u64 Content-Length values cleanly" {
+    const r1 = try parseRequestHead("POST /api/sd/upload?path=BOOKS/mega.epub HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3500000000\r\n");
+    try std.testing.expectEqual(@as(?u64, 3_500_000_000), r1.content_length);
+
+    const r2 = try parseRequestHead("POST /api/sd/upload?path=BOOKS/max.epub HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4294967295\r\n");
+    try std.testing.expectEqual(@as(?u64, 4_294_967_295), r2.content_length);
+
+    try std.testing.expectError(
+        error.InvalidContentLength,
+        parseRequestHead("POST /api/sd/upload?path=a.bin HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n"),
+    );
 }

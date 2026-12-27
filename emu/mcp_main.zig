@@ -293,7 +293,7 @@ const WebSessionAdapter = struct {
     fn mapErr(err: anyerror) web_server.SessionError {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.ElfTooLarge, error.SdFileTooLarge => error.TooLarge,
+            error.ElfTooLarge, error.SdFileTooLarge, error.NoSpaceLeft => error.TooLarge,
             error.InvalidElfMagic,
             error.InvalidElfImage,
             error.NoLoadableSegment,
@@ -352,6 +352,20 @@ const WebSessionAdapter = struct {
         const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
         s.uploadSdFile(rel_path, bytes) catch |e| return mapErr(e);
     }
+    fn uploadSdStream(
+        ctx: *anyopaque,
+        rel_path: []const u8,
+        content_len: u64,
+        reader_ctx: *anyopaque,
+        read_fn: web_server.StreamReadFn,
+    ) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        s.uploadSdStream(rel_path, content_len, reader_ctx, read_fn) catch |e| return mapErr(e);
+    }
+    fn maxSdBytes(ctx: *anyopaque) u64 {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        return s.maxSdUploadBytes();
+    }
     fn listSdJson(ctx: *anyopaque, gpa: std.mem.Allocator) web_server.SessionError![]u8 {
         const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
         return s.listSdFilesJsonAlloc(gpa) catch |e| mapErr(e);
@@ -392,6 +406,8 @@ const WebSessionAdapter = struct {
         .control = control,
         .loadElf = loadElf,
         .uploadSd = uploadSd,
+        .uploadSdStream = uploadSdStream,
+        .maxSdBytes = maxSdBytes,
         .listSdJson = listSdJson,
         .reboot = reboot,
         .setPaused = setPaused,

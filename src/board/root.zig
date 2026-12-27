@@ -37,6 +37,7 @@ pub const wav_parser = @import("wav_parser.zig");
 pub const wifi_c6_driver = @import("wifi_c6_driver.zig");
 pub const bt_fsc_driver = @import("bt_fsc_driver.zig");
 pub const camera_ceu_driver = @import("camera_ceu_driver.zig");
+pub const camera_mipi_vin = @import("camera_mipi_vin.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.
@@ -82,4 +83,5 @@ test {
     _ = wifi_c6_driver;
     _ = bt_fsc_driver;
     _ = camera_ceu_driver;
+    _ = camera_mipi_vin;
 }

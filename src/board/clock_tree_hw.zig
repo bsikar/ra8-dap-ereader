@@ -16,15 +16,23 @@ const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 
 pub const system_base: usize = 0x4001_E000;
+pub const off_vscr: usize = 0x014;
 pub const off_sckdivcr: usize = 0x020;
 pub const off_sckdivcr2: usize = 0x024;
 pub const off_sckscr: usize = 0x026;
 pub const off_pllcr: usize = 0x02A;
 pub const off_mosccr: usize = 0x032;
 pub const off_oscsf: usize = 0x03C;
+pub const off_pll2cr: usize = 0x04A;
 pub const off_pllccr2: usize = 0x04C;
+pub const off_pll2ccr2: usize = 0x04E;
+pub const off_scickdivcr: usize = 0x054;
+pub const off_scickcr: usize = 0x055;
+pub const off_octackdivcr: usize = 0x06D;
+pub const off_octackcr: usize = 0x075;
 pub const off_moscwtcr: usize = 0x0A2;
 pub const off_pllccr: usize = 0x0AC;
+pub const off_pll2ccr: usize = 0x0C8;
 pub const off_prcr: usize = 0x3FA;
 pub const off_sosccr: usize = 0xC00;
 pub const off_somcr: usize = 0xC01;
@@ -35,12 +43,43 @@ pub const prcr_lock_all: u16 = 0xA500;
 
 pub const oscsf_moscsf: u8 = 1 << 3;
 pub const oscsf_pll1sf: u8 = 1 << 5;
+pub const oscsf_pll2sf: u8 = 1 << 6;
 pub const cksel_pll1: u8 = 5;
+
+/// Peripheral clock control handshake bits (`OCTACKCR`, `SCICKCR`).
+pub const ckcr_sreq: u8 = 1 << 6;
+pub const ckcr_srdy: u8 = 1 << 7;
+pub const cksel_pll2p: u8 = 6;
+pub const cksel_pll1r: u8 = 8;
+
+/// Verified RA8P1 960 MHz PLL1 defaults (24 MHz XTAL / 3 * 240 = 1920 MHz VCO):
+/// - `PLL1P = 960 MHz`, `PLL1Q = 480 MHz`, `PLL1R = 480 MHz`
+/// - `CPUCLK0 = 960 MHz` (`/1`), `CPUCLK1 = 240 MHz` (`/4`), `NPUCLK = 480 MHz` (`/2`), `MRICLK = 240 MHz` (`/4`)
+/// - `ICLK = 240 MHz`, `SDCLK (BCK) = 120 MHz <= 120 MHz`, `PCLKA = 120 MHz` (SDHI `/4 = 30 MHz <= 50 MHz`),
+///   `PCLKB = 60 MHz`, `PCLKC = 120 MHz`, `PCLKD = 240 MHz`, `PCLKE = 240 MHz`, `FCLK = 120 MHz`.
+pub const default_pll1_ccr_960mhz: u32 = 0x0000_F002;
+pub const default_pll1_ccr2_960mhz: u16 = 0x0331;
+pub const default_sckdivcr_960mhz: u32 = 0x3223_3432;
+pub const default_sckdivcr2_960mhz: u16 = 0x2120;
+
+/// Verified RA8P1 264 MHz PLL2 defaults for OSPI0 (`OM_0_SCLK = OCTACLK / 2 = 132 MHz <= 133 MHz`):
+/// - `24 MHz / 3 * 132 = 1056 MHz VCO`, `PLODIVP = /4 -> PLL2P = 264 MHz`.
+pub const default_pll2_ccr_264mhz: u32 = 0x0000_8402;
+pub const default_pll2_ccr2_264mhz: u16 = 0x0333;
+/// `OCTACKDIVCR = /1` (`0x00`), `OCTACKCR = PLL2P` (`0x06`) -> `OCTACLK = 264 MHz` -> `OM_0_SCLK = 132 MHz`.
+pub const default_octackdivcr: u8 = 0x00;
+pub const default_octackcr: u8 = cksel_pll2p;
+/// `SCICKDIVCR = /4` (`0x03`), `SCICKCR = PLL1R` (`0x08`) -> `SCICLK = 480 / 4 = 120 MHz`.
+pub const default_scickdivcr: u8 = 0x03;
+pub const default_scickcr: u8 = cksel_pll1r;
 
 pub const ClockError = error{
     MainOscTimeout,
     Pll1StopTimeout,
     Pll1LockTimeout,
+    Pll2StopTimeout,
+    Pll2LockTimeout,
+    PeriphClockSwitchTimeout,
     AudioMustBeMutedBeforeClockSwitch,
     InvalidPllDividers,
     PllVcoOutOfRange,
@@ -96,12 +135,23 @@ pub const Pll1Dividers = struct {
 pub const Pll1Config = struct {
     /// Wait-time control for 24 MHz Murata crystal (`MOSCWTCR`).
     moscwtcr: u8 = 0x09,
-    /// `PLLCCR` / `PLLCCR2` register words (exact silicon bringup dividers in `tbds.zig`).
-    pllccr: u16 = 0x0000,
-    pllccr2: u16 = 0x0000,
-    /// System clock divider words (`SCKDIVCR` / `SCKDIVCR2`).
-    sckdivcr: u32 = 0x2222_2222,
-    sckdivcr2: u8 = 0x00,
+    /// 32-bit `PLLCCR` (`0x0AC`) and 16-bit `PLLCCR2` (`0x04C`) defaults (960 MHz PLL1P, 120 MHz SDCLK).
+    pllccr: u32 = default_pll1_ccr_960mhz,
+    pllccr2: u16 = default_pll1_ccr2_960mhz,
+    /// 32-bit `SCKDIVCR` (`0x020`) and 16-bit `SCKDIVCR2` (`0x024`, CPU0/CPU1/NPU/MRI dividers).
+    sckdivcr: u32 = default_sckdivcr_960mhz,
+    sckdivcr2: u16 = default_sckdivcr2_960mhz,
+    poll_limit: u32 = 65_536,
+};
+
+pub const Pll2AndPeriphConfig = struct {
+    /// 32-bit `PLL2CCR` (`0x0C8`) and 16-bit `PLL2CCR2` (`0x04E`) defaults (264 MHz PLL2P -> 132 MHz OSPI0).
+    pll2ccr: u32 = default_pll2_ccr_264mhz,
+    pll2ccr2: u16 = default_pll2_ccr2_264mhz,
+    octackdivcr: u8 = default_octackdivcr,
+    octackcr: u8 = default_octackcr,
+    scickdivcr: u8 = default_scickdivcr,
+    scickcr: u8 = default_scickcr,
     poll_limit: u32 = 65_536,
 };
 
@@ -114,7 +164,34 @@ fn waitOscsf(mmio: hal_mmio.MmioBus, mask: u8, want_set: bool, limit: u32) bool 
     return false;
 }
 
-/// Start the 24 MHz main crystal, lock `PLL1`, and switch `SCKSCR` to `PLL1`.
+fn waitCkcrFlag(mmio: hal_mmio.MmioBus, off: usize, want_set: bool, limit: u32) bool {
+    var i: u32 = 0;
+    while (i < limit) : (i += 1) {
+        const is_set = (mmio.read8(system_base + off) & ckcr_srdy) != 0;
+        if (is_set == want_set) return true;
+    }
+    return false;
+}
+
+fn routeBlockClock(
+    mmio: hal_mmio.MmioBus,
+    off_divcr: usize,
+    off_ckcr: usize,
+    divcr_val: u8,
+    sel_val: u8,
+    limit: u32,
+) ClockError!void {
+    const cur = mmio.read8(system_base + off_ckcr);
+    mmio.write8(system_base + off_ckcr, cur | ckcr_sreq);
+    if (!waitCkcrFlag(mmio, off_ckcr, true, limit)) return error.PeriphClockSwitchTimeout;
+    mmio.write8(system_base + off_divcr, divcr_val);
+    mmio.write8(system_base + off_ckcr, (sel_val & 0x0F) | ckcr_sreq);
+    mmio.write8(system_base + off_ckcr, sel_val & 0x0F);
+    if (!waitCkcrFlag(mmio, off_ckcr, false, limit)) return error.PeriphClockSwitchTimeout;
+}
+
+/// Start the 24 MHz main crystal, lock `PLL1` (32-bit `PLLCCR`), program 32-bit
+/// `SCKDIVCR` + 16-bit `SCKDIVCR2`, and switch `SCKSCR` to `PLL1`.
 pub fn initMainOscAndPll1(mmio: hal_mmio.MmioBus, cfg: Pll1Config) ClockError!void {
     mmio.write16(system_base + off_prcr, prcr_unlock_cgc);
     defer mmio.write16(system_base + off_prcr, prcr_lock_all);
@@ -126,23 +203,62 @@ pub fn initMainOscAndPll1(mmio: hal_mmio.MmioBus, cfg: Pll1Config) ClockError!vo
         return error.MainOscTimeout;
     }
 
-    // 2. Stop PLL1 before updating PLLCCR/PLLCCR2, then start and await PLL1SF.
+    // 2. Stop PLL1 before updating 32-bit PLLCCR & 16-bit PLLCCR2, then start and await PLL1SF.
     mmio.write8(system_base + off_pllcr, 1);
     if (!waitOscsf(mmio, oscsf_pll1sf, false, cfg.poll_limit)) {
         return error.Pll1StopTimeout;
     }
 
-    mmio.write16(system_base + off_pllccr, cfg.pllccr);
+    mmio.write32(system_base + off_pllccr, cfg.pllccr);
     mmio.write16(system_base + off_pllccr2, cfg.pllccr2);
     mmio.write8(system_base + off_pllcr, 0);
     if (!waitOscsf(mmio, oscsf_pll1sf, true, cfg.poll_limit)) {
         return error.Pll1LockTimeout;
     }
 
-    // 3. Apply bus clock dividers before selecting PLL1 as system clock source.
+    // 3. Apply bus clock dividers (`SCKDIVCR` u32, `SCKDIVCR2` u16) before selecting PLL1.
     mmio.write32(system_base + off_sckdivcr, cfg.sckdivcr);
-    mmio.write8(system_base + off_sckdivcr2, cfg.sckdivcr2);
+    mmio.write16(system_base + off_sckdivcr2, cfg.sckdivcr2);
     mmio.write8(system_base + off_sckscr, cksel_pll1);
+    mmio.barrier();
+}
+
+/// Lock `PLL2` (`264 MHz` -> `OM_0_SCLK = 132 MHz <= 133 MHz`) and route `OCTACKCR`
+/// (OSPI0) and `SCICKCR` (SCI0/SCI5) with `CKSREQ`/`CKSRDY` handshakes under `PRCR`.
+pub fn initPll2AndPeripheralClocks(mmio: hal_mmio.MmioBus, cfg: Pll2AndPeriphConfig) ClockError!void {
+    mmio.write16(system_base + off_prcr, prcr_unlock_cgc);
+    defer mmio.write16(system_base + off_prcr, prcr_lock_all);
+
+    mmio.write8(system_base + off_pll2cr, 1);
+    if (!waitOscsf(mmio, oscsf_pll2sf, false, cfg.poll_limit)) {
+        return error.Pll2StopTimeout;
+    }
+    mmio.write32(system_base + off_pll2ccr, cfg.pll2ccr);
+    mmio.write16(system_base + off_pll2ccr2, cfg.pll2ccr2);
+    mmio.write8(system_base + off_pll2cr, 0);
+    if (!waitOscsf(mmio, oscsf_pll2sf, true, cfg.poll_limit)) {
+        return error.Pll2LockTimeout;
+    }
+
+    try routeBlockClock(mmio, off_octackdivcr, off_octackcr, cfg.octackdivcr, cfg.octackcr, cfg.poll_limit);
+    try routeBlockClock(mmio, off_scickdivcr, off_scickcr, cfg.scickdivcr, cfg.scickcr, cfg.poll_limit);
+    mmio.barrier();
+}
+
+/// Perform an `OCTACKCR` `SREQ -> SRDY -> SREQ-clear` handshake under `PRCR.PRC0`,
+/// preserving the currently selected source (defaulting to MOCO `0x01` if zero).
+/// Required by RA8P1 HUM Ch 11.2.7 MSTPCRB Note 3 BEFORE releasing `MSTPCRB[16]`
+/// (`OSPI0`) so the manual-command engine does not permanently wedge `CDCTL0.TRREQ`.
+pub fn ensureOctaClkHandshake(mmio: hal_mmio.MmioBus) void {
+    mmio.write16(system_base + off_prcr, prcr_unlock_cgc);
+    defer mmio.write16(system_base + off_prcr, prcr_lock_all);
+
+    const cur = mmio.read8(system_base + off_octackcr) & 0x0F;
+    const sel: u8 = if (cur == 0) 0x01 else cur;
+    mmio.write8(system_base + off_octackcr, sel | ckcr_sreq);
+    _ = waitCkcrFlag(mmio, off_octackcr, true, 256);
+    mmio.write8(system_base + off_octackcr, sel);
+    _ = waitCkcrFlag(mmio, off_octackcr, false, 256);
     mmio.barrier();
 }
 
@@ -183,16 +299,24 @@ const FakeCgc = struct {
     mosccr: u8 = 1,
     moscwtcr: u8 = 0,
     pllcr: u8 = 1,
-    pllccr: u16 = 0,
+    pllccr: u32 = 0,
     pllccr2: u16 = 0,
+    pll2cr: u8 = 1,
+    pll2ccr: u32 = 0,
+    pll2ccr2: u16 = 0,
     sckdivcr: u32 = 0,
-    sckdivcr2: u8 = 0,
+    sckdivcr2: u16 = 0,
     sckscr: u8 = 0,
+    octackdivcr: u8 = 0xFF,
+    octackcr: u8 = 0,
+    scickdivcr: u8 = 0xFF,
+    scickcr: u8 = 0,
     sosccr: u8 = 1,
     somcr: u8 = 0,
     oscsf: u8 = 0,
     fail_mosc: bool = false,
     fail_pll_lock: bool = false,
+    fail_pll2_lock: bool = false,
     last_port7_pcntr3: u32 = 0,
 
     fn bus(self: *FakeCgc) hal_mmio.MmioBus {
@@ -211,6 +335,8 @@ const FakeCgc = struct {
     fn r8(ptr: *anyopaque, addr: usize) u8 {
         const self: *FakeCgc = @ptrCast(@alignCast(ptr));
         if (addr == system_base + off_oscsf) return self.oscsf;
+        if (addr == system_base + off_octackcr) return self.octackcr;
+        if (addr == system_base + off_scickcr) return self.scickcr;
         return 0;
     }
     fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
@@ -229,7 +355,24 @@ const FakeCgc = struct {
                     self.oscsf |= oscsf_pll1sf;
                 }
             },
-            off_sckdivcr2 => self.sckdivcr2 = val,
+            off_pll2cr => {
+                self.pll2cr = val;
+                if (val == 1) {
+                    self.oscsf &= ~oscsf_pll2sf;
+                } else if (!self.fail_pll2_lock) {
+                    self.oscsf |= oscsf_pll2sf;
+                }
+            },
+            off_octackdivcr => self.octackdivcr = val,
+            off_octackcr => {
+                self.octackcr = val;
+                if ((val & ckcr_sreq) != 0) self.octackcr |= ckcr_srdy else self.octackcr &= ~ckcr_srdy;
+            },
+            off_scickdivcr => self.scickdivcr = val,
+            off_scickcr => {
+                self.scickcr = val;
+                if ((val & ckcr_sreq) != 0) self.scickcr |= ckcr_srdy else self.scickcr &= ~ckcr_srdy;
+            },
             off_sckscr => self.sckscr = val,
             off_sosccr => self.sosccr = val,
             off_somcr => self.somcr = val,
@@ -243,8 +386,9 @@ const FakeCgc = struct {
         const self: *FakeCgc = @ptrCast(@alignCast(ptr));
         switch (addr - system_base) {
             off_prcr => self.prcr = val,
-            off_pllccr => self.pllccr = val,
             off_pllccr2 => self.pllccr2 = val,
+            off_pll2ccr2 => self.pll2ccr2 = val,
+            off_sckdivcr2 => self.sckdivcr2 = val,
             else => {},
         }
     }
@@ -253,7 +397,11 @@ const FakeCgc = struct {
     }
     fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
         const self: *FakeCgc = @ptrCast(@alignCast(ptr));
-        if (addr == system_base + off_sckdivcr) {
+        if (addr == system_base + off_pllccr) {
+            self.pllccr = val;
+        } else if (addr == system_base + off_pll2ccr) {
+            self.pll2ccr = val;
+        } else if (addr == system_base + off_sckdivcr) {
             self.sckdivcr = val;
         } else if (addr == hal_mmio.port_io.pcntr3Addr(7)) {
             self.last_port7_pcntr3 = val;
@@ -262,12 +410,26 @@ const FakeCgc = struct {
     fn onBarrier(_: *anyopaque) void {}
 };
 
-test "CGC brings up 24 MHz XTAL, PLL1, 32.768 kHz SOMCR.SODRV=0b10, and re-locks PRCR" {
+test "CGC brings up 24 MHz XTAL, 960 MHz PLL1 (u32 PLLCCR, u16 SCKDIVCR2), 264 MHz PLL2, OCTACKCR, SCICKCR" {
     var fake: FakeCgc = .{};
     try initMainOscAndPll1(fake.bus(), .{ .poll_limit = 16 });
     try std.testing.expectEqual(@as(u8, 0), fake.mosccr);
     try std.testing.expectEqual(@as(u8, 0), fake.pllcr);
+    try std.testing.expectEqual(default_pll1_ccr_960mhz, fake.pllccr);
+    try std.testing.expectEqual(default_pll1_ccr2_960mhz, fake.pllccr2);
+    try std.testing.expectEqual(default_sckdivcr_960mhz, fake.sckdivcr);
+    try std.testing.expectEqual(default_sckdivcr2_960mhz, fake.sckdivcr2);
     try std.testing.expectEqual(cksel_pll1, fake.sckscr);
+    try std.testing.expectEqual(prcr_lock_all, fake.prcr);
+
+    try initPll2AndPeripheralClocks(fake.bus(), .{ .poll_limit = 16 });
+    try std.testing.expectEqual(@as(u8, 0), fake.pll2cr);
+    try std.testing.expectEqual(default_pll2_ccr_264mhz, fake.pll2ccr);
+    try std.testing.expectEqual(default_pll2_ccr2_264mhz, fake.pll2ccr2);
+    try std.testing.expectEqual(default_octackdivcr, fake.octackdivcr);
+    try std.testing.expectEqual(default_octackcr, fake.octackcr);
+    try std.testing.expectEqual(default_scickdivcr, fake.scickdivcr);
+    try std.testing.expectEqual(default_scickcr, fake.scickcr);
     try std.testing.expectEqual(prcr_lock_all, fake.prcr);
 
     initRtcSubOsc(fake.bus());

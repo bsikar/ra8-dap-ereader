@@ -103,8 +103,7 @@ fn checkSdramNonDestructive(mmio: hal_mmio.MmioBus, scratch_addr: usize) bool {
 }
 
 fn checkOspiJedec(mmio: hal_mmio.MmioBus, out_id: *u32) bool {
-    hal_mmio.ospi0.issueCs1DirectCommand(mmio, @as(u32, sdram_ospi_init.nor_xip.cmd_read_jedec_id) << 24);
-    const id_word = mmio.read32(hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf0);
+    const id_word = sdram_ospi_init.readOspi0Cs1JedecId(mmio, sdram_ospi_init.nor_xip.default_cmd_poll_limit) catch return false;
     out_id.* = id_word;
     const mfr: u8 = @truncate(id_word);
     const mem_type: u8 = @truncate(id_word >> 8);
@@ -287,7 +286,8 @@ const FakeSelftestHw = struct {
     fn r32(ptr: *anyopaque, addr: usize) u32 {
         const self: *FakeSelftestHw = @ptrCast(@alignCast(ptr));
         if (addr == memory_map.sdram.base) return self.sdram_word | self.sdram_stuck_mask;
-        if (addr == hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf0) return self.ospi_id;
+        if (addr == hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf2) return self.ospi_id;
+        if (addr == hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_ints) return hal_mmio.ospi0.ints_cmdcmp;
         const p2_pcntr2 = hal_mmio.port_io.port0_base + 2 * 0x20 + hal_mmio.port_io.off_pcntr2;
         if (addr == p2_pcntr2) return self.port2_in;
         if (addr >= startup.crashlog_base_addr and addr < startup.crashlog_base_addr + startup.crashlog_max_bytes) {

@@ -71,12 +71,16 @@ pub const regs = struct {
 
     pub const soft_rst_assert: u32 = 0x0000_0000;
     pub const soft_rst_release: u32 = 0x0000_0001;
-    pub const clk_ctrl_default: u32 = 0x0000_0020;
+    /// `SD_CLK_CTRL.CLKEN` bit 8 must be 1 for `SD1CLK` to clock on silicon (`0x0120`).
+    pub const clk_ctrl_clken: u32 = 0x0000_0100;
+    pub const clk_ctrl_default: u32 = clk_ctrl_clken | 0x0000_0020;
     pub const option_bus_1bit: u32 = 0x0000_C0E0;
+    pub const option_bus_4bit: u32 = 0x0000_40E0;
 
     pub const cmd_go_idle: u32 = 0;
     pub const cmd_send_cid: u32 = 2;
     pub const cmd_send_rca: u32 = 3;
+    pub const cmd_set_bus_width: u32 = 6;
     pub const cmd_select_card: u32 = 7;
     pub const cmd_send_if_cond: u32 = 8;
     pub const cmd_send_csd: u32 = 9;
@@ -85,6 +89,8 @@ pub const regs = struct {
     pub const cmd_write_single: u32 = 24;
     pub const cmd_sd_send_op_cond: u32 = 41;
     pub const cmd_app_cmd: u32 = 55;
+
+    pub const acmd6_arg_4bit: u32 = 0x0000_0002;
 
     pub const cmd8_arg_vhs_2v7_3v6: u32 = 0x0000_01AA;
     pub const acmd41_arg_hcs_3v3: u32 = 0x40FF_8000;
@@ -261,6 +267,24 @@ pub fn writeSingleBlock(
     mmio.write32(b + regs.off_sd_info2, 0);
 }
 
+/// Switch an initialized SD card in `tran` state to 4-bit bus width via
+/// `CMD55(RCA)` + `ACMD6(0x2)` and update `SD_OPTION` to 4-bit (`0x40E0`).
+/// Returns `true` when 4-bit mode is active, `false` if the card declined (stays 1-bit).
+pub fn switchBusWidth4Bit(mmio: hal_mmio.MmioBus, channel: u8, rca: u16, budget: u32) bool {
+    const b = regs.base(channel) orelse return false;
+    const rca_arg = @as(u32, rca) << 16;
+    const r55 = sendCommand(mmio, channel, regs.cmd_app_cmd, rca_arg, budget) orelse return false;
+    if ((r55[0] & regs.r1_app_cmd_mask) == 0 or (r55[0] & regs.r1_error_mask) != 0) return false;
+    const r6 = sendCommand(mmio, channel, regs.cmd_set_bus_width, regs.acmd6_arg_4bit, budget) orelse return false;
+    if ((r6[0] & regs.r1_error_mask) != 0) return false;
+    mmio.write32(b + regs.off_sd_option, regs.option_bus_4bit);
+    mmio.barrier();
+    return true;
+}
+
+/// Optional microsecond delay hook for silicon rail power-down guards (`>= 1 us`).
+pub const DelayUsFn = *const fn (ctx: ?*anyopaque, us: u32) void;
+
 /// Freestanding SDHI1 microSD block driver with safe `+3V3_SD` (`SD_PWR_EN`)
 /// and `TMUX1511` (`SD_IO_REQ`) rail sequencing and `fw_drv_comms.BlockIo`
 /// comptime binder.
@@ -272,16 +296,25 @@ pub const HardwareSdhiBlockIo = struct {
     cd_n: bsp_bindings.HardwareGpioPin,
     ready: bsp_bindings.HardwareGpioPin,
     poll_budget: u32 = 65_536,
+    /// Bounded poll iterations waiting for `SD_READY` (`P407`, U103 12-28 ms delay) before `CMD0`.
+    ready_poll_budget: u32 = 250_000,
     acmd41_max_rounds: u16 = 1000,
+    /// Optional microsecond delay hook; defaults to >= 1 us MMIO-readback guard loop on teardown.
+    delay_us_fn: ?DelayUsFn = null,
+    delay_ctx: ?*anyopaque = null,
+    /// Minimum `SD_IO_REQ=0 -> SD_PWR_EN=0` guard time in microseconds (`>= 1 us`).
+    power_down_guard_us: u32 = 2,
 
     rails_powered: bool = false,
     card_initialized: bool = false,
     high_capacity: bool = true,
+    bus_width_bits: u8 = 1,
     rca: u16 = 0,
     cid: [16]u8 = @splat(0),
     csd: [16]u8 = @splat(0),
     reads: u32 = 0,
     writes: u32 = 0,
+    power_down_guard_count: u32 = 0,
 
     pub fn init(mmio: hal_mmio.MmioBus) HardwareSdhiBlockIo {
         return .{
@@ -304,6 +337,15 @@ pub const HardwareSdhiBlockIo = struct {
         return self.ready.readHigh();
     }
 
+    /// Poll `SD_READY` (`P407`) until HIGH (`U103` 12-28 ms supervisor delay) before `CMD0`.
+    pub fn waitSdReady(self: *const HardwareSdhiBlockIo) bool {
+        var i: u32 = 0;
+        while (i < self.ready_poll_budget) : (i += 1) {
+            if (self.isReadyPinHigh()) return true;
+        }
+        return false;
+    }
+
     /// Power up `+3V3_SD` (`SD_PWR_EN`) before closing `TMUX1511` (`SD_IO_REQ`).
     pub fn powerUpRails(self: *HardwareSdhiBlockIo) void {
         self.pwr_en.writeHigh(true);
@@ -313,26 +355,44 @@ pub const HardwareSdhiBlockIo = struct {
         self.rails_powered = true;
     }
 
-    /// Safe reverse rail teardown (`SD_IO_REQ` low first, then `SD_PWR_EN` low)
-    /// so physical or virtual card removal triggers zero `SD_UNSAFE_HOT_EJECT` faults.
+    /// Safe reverse rail teardown (`SD_IO_REQ=0` -> `>= 1 us` guard -> `SD_PWR_EN=0`)
+    /// so `TMUX1511` isolates before `+3V3_SD` drops and triggers zero `SD_UNSAFE_HOT_EJECT` faults.
     pub fn powerDownRails(self: *HardwareSdhiBlockIo) void {
         deinitController(self.mmio, self.channel);
         self.io_req.writeHigh(false);
         self.mmio.barrier();
+        const guard_us = @max(self.power_down_guard_us, 1);
+        if (self.delay_us_fn) |delay_fn| {
+            delay_fn(self.delay_ctx, guard_us);
+        } else {
+            // Freestanding >= 1 us guard via bounded Port 4 input reads (guaranteed not optimized away).
+            var spin: u32 = 0;
+            const reads_per_us: u32 = 16;
+            while (spin < guard_us * reads_per_us) : (spin += 1) {
+                _ = self.ready.readHigh();
+            }
+        }
+        self.power_down_guard_count +|= 1;
         self.pwr_en.writeHigh(false);
         self.mmio.barrier();
         self.rails_powered = false;
         self.card_initialized = false;
+        self.bus_width_bits = 1;
         self.rca = 0;
     }
 
-    /// Run SD Physical Layer identification (`CMD0 -> CMD8 -> ACMD41 -> CMD2 ->
-    /// CMD3 -> CMD9 -> CMD7`) to move the card into `tran` state.
+    /// Run SD Physical Layer identification (`SD_READY` poll -> `CMD0 -> CMD8 -> ACMD41 ->
+    /// CMD2 -> CMD3 -> CMD9 -> CMD7 -> ACMD6 4-bit`) to move the card into `tran` state.
     pub fn probeAndInitCard(self: *HardwareSdhiBlockIo) SdhiError!void {
         self.card_initialized = false;
+        self.bus_width_bits = 1;
         if (!self.isCardInserted()) return SdhiError.MediaRemoved;
 
         self.powerUpRails();
+        if (!self.waitSdReady()) {
+            self.powerDownRails();
+            return SdhiError.NotReady;
+        }
         if (!initController(self.mmio, self.channel)) return SdhiError.IoError;
 
         // CMD0: GO_IDLE_STATE
@@ -397,6 +457,11 @@ pub const HardwareSdhiBlockIo = struct {
         const r7 = sendCommand(self.mmio, self.channel, regs.cmd_select_card, rca_arg, self.poll_budget) orelse
             return SdhiError.Timeout;
         if ((r7[0] & regs.r1_error_mask) != 0) return SdhiError.IoError;
+
+        // CMD55 + ACMD6: switch to 4-bit bus width (gracefully falls back to 1-bit if declined).
+        if (switchBusWidth4Bit(self.mmio, self.channel, self.rca, self.poll_budget)) {
+            self.bus_width_bits = 4;
+        }
 
         self.card_initialized = true;
     }
@@ -533,6 +598,8 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
         teardown_seq_ok: bool = true,
 
         soft_rst: u32 = 0,
+        sd_clk_ctrl: u32 = 0,
+        sd_option: u32 = 0,
         sd_arg: u32 = 0,
         sd_info1: u32 = 0,
         sd_info2: u32 = 0,
@@ -540,6 +607,10 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
         app_pending: bool = false,
         state: enum { idle, ready, ident, stby, tran } = .idle,
         bad_cmd8_echo: bool = false,
+        force_not_ready: bool = false,
+        ready_delay_polls: u32 = 0,
+        acmd6_seen: bool = false,
+        guard_us_recorded: u32 = 0,
 
         sectors: [4][SECTOR_SIZE]u8 = @splat(@splat(0)),
         xfer_mode: enum { none, read, write } = .none,
@@ -584,7 +655,13 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
             if (addr == p4_pcntr2) {
                 var val: u32 = 0;
                 if (!self.card_present) val |= (@as(u32, 1) << 6);
-                if (self.card_present and self.sdPwrEn() and self.sdIoReq()) val |= (@as(u32, 1) << 7);
+                if (!self.force_not_ready and self.card_present and self.sdPwrEn() and self.sdIoReq()) {
+                    if (self.ready_delay_polls > 0) {
+                        self.ready_delay_polls -= 1;
+                    } else {
+                        val |= (@as(u32, 1) << 7);
+                    }
+                }
                 return val;
             }
 
@@ -637,6 +714,8 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
                 const off = addr - regs.sdhi1_base;
                 switch (off) {
                     regs.off_soft_rst => self.soft_rst = val,
+                    regs.off_sd_clk_ctrl => self.sd_clk_ctrl = val,
+                    regs.off_sd_option => self.sd_option = val,
                     regs.off_sd_arg => self.sd_arg = val,
                     regs.off_sd_info1 => self.sd_info1 &= val,
                     regs.off_sd_info2 => self.sd_info2 &= val,
@@ -664,6 +743,9 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
             if (cmd == regs.cmd_sd_send_op_cond and was_app) {
                 self.state = .ready;
                 self.rsp[0] = 0xC0FF_8000;
+            } else if (cmd == regs.cmd_set_bus_width and was_app) {
+                if (self.sd_arg == regs.acmd6_arg_4bit) self.acmd6_seen = true;
+                self.rsp[0] = 0x0000_0900;
             } else switch (cmd) {
                 regs.cmd_go_idle => self.state = .idle,
                 regs.cmd_send_if_cond => self.rsp[0] = if (self.bad_cmd8_echo) 0x0000_01AB else 0x0000_01AA,
@@ -710,9 +792,18 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
         }
     };
 
-    var mock = MockSdhiBus{};
+    var mock = MockSdhiBus{ .ready_delay_polls = 3 };
     var sd = HardwareSdhiBlockIo.init(mock.bus());
     sd.poll_budget = 32;
+    sd.ready_poll_budget = 16;
+    sd.delay_ctx = &mock;
+    sd.delay_us_fn = struct {
+        fn delay(ctx: ?*anyopaque, us: u32) void {
+            const m: *MockSdhiBus = @ptrCast(@alignCast(ctx.?));
+            // Verify SD_IO_REQ is already LOW while SD_PWR_EN is still HIGH during >= 1 us guard.
+            if (!m.sdIoReq() and m.sdPwrEn()) m.guard_us_recorded = us;
+        }
+    }.delay;
 
     try std.testing.expect(sd.isCardInserted());
     var cid: [16]u8 = undefined;
@@ -723,6 +814,11 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
     try std.testing.expect(sd.isReadyPinHigh());
     try std.testing.expect(mock.pwr_seq_ok);
     try std.testing.expectEqual(@as(u32, 0), mock.mstpcrc & regs.mstp_sdhi1_bit);
+    try std.testing.expectEqual(regs.clk_ctrl_default, mock.sd_clk_ctrl);
+    try std.testing.expect((mock.sd_clk_ctrl & regs.clk_ctrl_clken) != 0);
+    try std.testing.expect(mock.acmd6_seen);
+    try std.testing.expectEqual(@as(u8, 4), sd.bus_width_bits);
+    try std.testing.expectEqual(regs.option_bus_4bit, mock.sd_option);
 
     var tx_sec: [SECTOR_SIZE]u8 = @splat(0xA5);
     tx_sec[0] = 0xDE;
@@ -754,9 +850,17 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
 
     sd.powerDownRails();
     try std.testing.expect(mock.teardown_seq_ok);
+    try std.testing.expect(mock.guard_us_recorded >= 1);
+    try std.testing.expectEqual(@as(u32, 1), sd.power_down_guard_count);
     try std.testing.expect(!mock.sdIoReq());
     try std.testing.expect(!mock.sdPwrEn());
     try std.testing.expect((mock.mstpcrc & regs.mstp_sdhi1_bit) != 0);
+
+    // If SD_READY never rises before CMD0, probeAndInitCard powers down and returns NotReady.
+    mock.force_not_ready = true;
+    try std.testing.expectError(SdhiError.NotReady, sd.probeAndInitCard());
+    try std.testing.expect(!mock.sdPwrEn());
+    mock.force_not_ready = false;
 
     mock.card_present = false;
     try std.testing.expect(!sd.isCardInserted());

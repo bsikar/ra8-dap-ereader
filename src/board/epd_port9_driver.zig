@@ -1,0 +1,722 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Real-silicon 8-bit parallel direct-drive Port 9 EPD driver for the
+//! `ED060KHE` Carta 1300 (`1072x1448`, 16-level grayscale) panel on Renesas RA8P1.
+//!
+//! Hardware transport (Rev 1.1 schematic `display_epd.kicad_sch`):
+//! - Data + Horizontal Start Pulse: `PORT9.PCNTR3` (`0x4040_0128`) atomic
+//!   single-write 32-bit set/reset word driving `EPD_D0..D7` and `EPD_SPH` (`P904`)
+//!   without disturbing non-EPD Port 9 pins (`P900..P901`, `P905..P909`).
+//! - Pixel shift clock (`EPD_CKH`, `P515`): `GPT13A` (`GTIOC13A`, `0x4032_2D00`,
+//!   `MSTPCRE[18]`, ~20 MHz source clock).
+//! - Line DMA engine: `DMAC0 Ch 0` (`0x4000_A000`, `MSTPCRA[22]`, 32-bit word
+//!   writes to fixed destination `0x4040_0128`, 268 words/line = 1072 / 4 pixels).
+//! - Gate/source control (`GPIO_OUT`, `PMR=0`):
+//!   - `EPD_OEH` (`P514`), `EPD_LEH` (`P814`), `EPD_CKV` (`P815`),
+//!     `EPD_SPV` (`P513`), `EPD_OEV` (`P715`), `EPD_XON` (`P714`),
+//!     `EPD_BORDER` (`P713`).
+//!
+//! Rev 1.1 Silicon Workaround (RA8P1 HUM s20.5.6 Table 20.5 & GPT13 contention):
+//! - Setting BOTH `P814PFS.PMR=1` (`EPD_LEH`) and `P815PFS.PMR=1` (`EPD_CKV`)
+//!   forces balls `U16`/`T16` to `USB_DP`/`USB_DM` regardless of `PSEL`.
+//! - `P515` (`EPD_CKH` ~20 MHz `GTIOC13A`) and `P514` (`EPD_OEH` 1 pulse/line
+//!   `GTIOC13B`) share `GPT13.GTPR`.
+//! - This driver strictly enforces `P814PFS.PMR=0` and `P514PFS.PMR=0` (`GPIO_OUT`),
+//!   keeps `USBFS` module-stopped (`MSTPCRB[11]=1`), and enables only `GPT13A`
+//!   (`GTIOR.OAE=1`, `GTIOR.OBE=0`).
+
+const std = @import("std");
+const bsp_bindings = @import("bsp_bindings.zig");
+const dma_channels = @import("dma_channels.zig");
+const gpio = @import("gpio.zig");
+const hal_mmio = @import("hal_mmio.zig");
+const mcu = @import("mcu.zig");
+
+/// ED060KHE Carta 1300 physical panel geometry.
+pub const panel_width: u16 = 1072;
+pub const panel_height: u16 = 1448;
+/// 4 pixels per 8-bit source bus byte (2-bit drive code per pixel).
+pub const pixels_per_strobe: usize = 4;
+/// 268 atomic `PORT9.PCNTR3` strobe words per 1072-pixel scanline.
+pub const strobes_per_line: usize = panel_width / pixels_per_strobe;
+/// Packed 4-bpp gray4 source row width in bytes (`1072 / 2 = 536`).
+pub const gray4_bytes_per_line: usize = panel_width / 2;
+
+/// Atomic `PORT9.PCNTR3` MMIO register (`0x4040_0128`).
+pub const port9_pcntr3_addr: usize = hal_mmio.port_io.port9_pcntr3_addr;
+/// Non-EPD Port 9 pins that must never be touched by scanline strobes (`P900..P901`, `P905..P909`).
+pub const port9_non_epd_mask: u16 = ~gpio.epd.port9_data_and_sph_mask;
+
+/// Module-stop registers and bits (RA8P1 HUM Ch 11.2).
+pub const mstpcra_addr: usize = 0x4020_3000;
+pub const mstpcrb_addr: usize = 0x4020_3004;
+pub const mstpcre_addr: usize = 0x4020_3010;
+pub const mstp_dmac0_bit: u32 = @as(u32, 1) << 22;
+pub const mstp_usbfs_bit: u32 = @as(u32, 1) << 11;
+pub const mstp_gpt13_bit: u32 = @as(u32, 1) << 18;
+
+/// GPT13 (`0x4032_2D00`) source-clock (`EPD_CKH` `P515` `GTIOC13A`) constants.
+pub const gpt13_channel: u8 = 13;
+pub const gpt13_base_addr: usize = hal_mmio.timers.gpt_base_addr + @as(usize, gpt13_channel) * hal_mmio.timers.gpt_stride;
+/// `GTIOR` value enabling `GTIOC13A` PWM toggle (`OAE=1`, bit 8) with `GTIOC13B`
+/// strictly disabled (`OBE=0`, bit 24 = 0) to prevent `P514` (`EPD_OEH`) contention.
+pub const gpt13_gtior_ckh_only: u32 = (1 << 8) | 0x0000_0009;
+pub const gpt13_gtior_obe_bit: u32 = 1 << 24;
+pub const default_ckh_period_counts: u32 = 6; // 120 MHz / 6 = 20 MHz EPD_CKH
+
+/// `PmnPFS` bit definitions (RA8P1 HUM Ch 20.2.5).
+pub const pfs_pdr_out: u32 = 1 << 2;
+pub const pfs_dscr_med: u32 = 1 << 10;
+pub const pfs_dscr_high: u32 = 3 << 10;
+pub const pfs_pmr_periph: u32 = 1 << 16;
+pub const pfs_psel_gpt: u32 = 0x03 << 24;
+
+/// RA8P1 DMAC0 Channel 0 register map (`0x4000_A000`, HUM Ch 16).
+pub const dmac0_ch0 = struct {
+    pub const base_addr: usize = dma_channels.dmac0_base_addr;
+    pub const dmast_addr: usize = dma_channels.dmac0_base_addr + 0x200;
+    pub const off_dmsar: usize = 0x00;
+    pub const off_dmdar: usize = 0x04;
+    pub const off_dmcra: usize = 0x08;
+    pub const off_dmcrb: usize = 0x0C;
+    pub const off_dmtmd: usize = 0x10;
+    pub const off_dmint: usize = 0x13;
+    pub const off_dmamd: usize = 0x14;
+    pub const off_dmofr: usize = 0x18;
+    pub const off_dmcnt: usize = 0x1C;
+    pub const off_dmreq: usize = 0x1D;
+    pub const off_dmsts: usize = 0x1E;
+
+    /// Normal transfer mode (`MD=00`), 32-bit longword (`SZ=10` bits [9:8]), peripheral/GPT trigger (`DCTG=01`).
+    pub const dmtmd_word_normal: u16 = 0x0201;
+    /// Source increment (`SM=10` bits [15:14]), destination fixed (`DM=00` bits [7:6]).
+    pub const dmamd_src_inc_dst_fixed: u16 = 0x8000;
+    pub const dmcnt_dte: u8 = 1 << 0;
+    pub const dmreq_swreq: u8 = 1 << 0;
+    pub const dmsts_dtif: u8 = 1 << 4;
+    pub const dmsts_act: u8 = 1 << 7;
+    pub const dmast_dmst: u8 = 1 << 0;
+};
+
+/// 2-bit EPD source-driver pixel drive state.
+pub const DriveCode = enum(u2) {
+    nop = 0b00,
+    darken = 0b01,
+    lighten = 0b10,
+    hold = 0b11,
+};
+
+pub const Error = error{
+    PowerNotGood,
+    InvalidPmrInvariant,
+    InvalidGeometry,
+    InvalidStrobeLength,
+    DmaTimeout,
+};
+
+/// Pack 4 EPD pixel drive codes (`px0..px3`) into one 8-bit `EPD_D0..D7` bus byte
+/// (`px0` in `D1:D0`, `px1` in `D3:D2`, `px2` in `D5:D4`, `px3` in `D7:D6`).
+pub fn pack4Pixels(px0: DriveCode, px1: DriveCode, px2: DriveCode, px3: DriveCode) u8 {
+    return @as(u8, @backingInt(px0)) |
+        (@as(u8, @backingInt(px1)) << 2) |
+        (@as(u8, @backingInt(px2)) << 4) |
+        (@as(u8, @backingInt(px3)) << 6);
+}
+
+/// Default 16-entry gray4 -> 2-bit drive LUT for a single waveform phase threshold
+/// (`gray <= dark_thresh` -> `.darken`, `gray >= light_thresh` -> `.lighten`, else `.nop`).
+pub fn buildPhaseLut(dark_thresh: u4, light_thresh: u4) [16]DriveCode {
+    var lut: [16]DriveCode = @splat(.nop);
+    for (0..16) |g| {
+        const gv: u4 = @intCast(g);
+        if (gv <= dark_thresh) {
+            lut[g] = .darken;
+        } else if (gv >= light_thresh) {
+            lut[g] = .lighten;
+        }
+    }
+    return lut;
+}
+
+/// Convert one packed gray4 scanline (`536` bytes = `1072` pixels, high nibble = even X,
+/// low nibble = odd X) into `268` 8-bit `EPD_D0..D7` source-driver bytes using `phase_lut`.
+pub fn packGray4RowToDriveBytes(
+    gray4_row: []const u8,
+    phase_lut: *const [16]DriveCode,
+    out_drive: []u8,
+) Error!usize {
+    if (gray4_row.len == 0 or (gray4_row.len & 1) != 0) return error.InvalidGeometry;
+    const needed = gray4_row.len / 2;
+    if (out_drive.len < needed) return error.InvalidGeometry;
+    for (0..needed) |i| {
+        const b0 = gray4_row[i * 2];
+        const b1 = gray4_row[i * 2 + 1];
+        const p0 = phase_lut[b0 >> 4];
+        const p1 = phase_lut[b0 & 0x0F];
+        const p2 = phase_lut[b1 >> 4];
+        const p3 = phase_lut[b1 & 0x0F];
+        out_drive[i] = pack4Pixels(p0, p1, p2, p3);
+    }
+    return needed;
+}
+
+/// Encode `drive_bytes` into atomic `PORT9.PCNTR3` 32-bit strobe words for `DMAC0 Ch 0`.
+/// Asserts active-LOW `EPD_SPH` (`sph_high = false`) on column 0 and deasserts
+/// `EPD_SPH` (`sph_high = true`) for columns `1..len-1`.
+pub fn buildScanlineStrobes(drive_bytes: []const u8, out_strobes: []u32) Error!usize {
+    if (drive_bytes.len == 0 or out_strobes.len < drive_bytes.len) return error.InvalidStrobeLength;
+    for (drive_bytes, 0..) |byte, col| {
+        const sph_high = (col != 0);
+        out_strobes[col] = hal_mmio.port_io.encodePort9EpdPcntr3(byte, sph_high);
+    }
+    return drive_bytes.len;
+}
+
+/// Unlock both `PWPR` (`0x4040_0D0C`) and `PWPRS` (`0x4040_0D14`), write one `PmnPFS`,
+/// and re-lock both protection registers.
+fn writePfsDualUnlock(mmio: hal_mmio.MmioBus, p: mcu.PortId, pfs_val: u32) void {
+    const pio = hal_mmio.port_io;
+    mmio.write8(pio.pwpr_addr, 0);
+    mmio.write8(pio.pwpr_addr, pio.pwpr_pfswe);
+    mmio.write8(pio.pwprs_addr, 0);
+    mmio.write8(pio.pwprs_addr, pio.pwpr_pfswe);
+    mmio.write32(pio.pfsAddr(p), pfs_val);
+    mmio.write8(pio.pwprs_addr, 0);
+    mmio.write8(pio.pwprs_addr, pio.pwpr_b0wi);
+    mmio.write8(pio.pwpr_addr, 0);
+    mmio.write8(pio.pwpr_addr, pio.pwpr_b0wi);
+}
+
+/// Configure Rev 1.1 EPD pinmux honoring the silicon errata workarounds:
+/// - `P814` (`EPD_LEH`) & `P514` (`EPD_OEH`) forced to `PMR=0` (`GPIO_OUT`)
+/// - `P815` (`EPD_CKV`), `P513` (`EPD_SPV`), `P715` (`EPD_OEV`), `P714` (`EPD_XON`),
+///   `P713` (`EPD_BORDER`) configured as `GPIO_OUT` (`PMR=0`)
+/// - `P515` (`EPD_CKH`) configured as `PMR=1` `GTIOC13A` (`PSEL=0x03`)
+/// - `USBFS` explicitly kept module-stopped (`MSTPCRB[11] = 1`) so `USB_DP`/`USB_DM`
+///   can never hijack `P814`/`P815`.
+pub fn configureControlPinmux(mmio: hal_mmio.MmioBus) void {
+    // Keep USBFS module-stopped (bit 11 = 1) to guarantee zero USBFS hijack of P814/P815.
+    mmio.write32(mstpcrb_addr, mmio.read32(mstpcrb_addr) | mstp_usbfs_bit);
+    _ = mmio.read32(mstpcrb_addr);
+
+    const gpio_out_med: u32 = pfs_pdr_out | pfs_dscr_med;
+    const gpio_out_pins = [_]gpio.Signal{
+        gpio.epd.leh, // P814: MUST stay PMR=0 (Rev 1.1 USBFS hijack workaround)
+        gpio.epd.oeh, // P514: MUST stay PMR=0 (Rev 1.1 GPT13 contention workaround)
+        gpio.epd.ckv, // P815: GPIO_OUT
+        gpio.epd.spv, // P513: GPIO_OUT
+        gpio.epd.oev, // P715: GPIO_OUT
+        gpio.epd.xon, // P714: GPIO_OUT
+        gpio.epd.border, // P713: GPIO_OUT
+        gpio.epd.sph, // P904: GPIO_OUT (Port 9 strobe)
+        gpio.epd.d0,
+        gpio.epd.d1,
+        gpio.epd.d2,
+        gpio.epd.d3,
+        gpio.epd.d4,
+        gpio.epd.d5,
+        gpio.epd.d6,
+        gpio.epd.d7,
+    };
+    for (gpio_out_pins) |sig| {
+        writePfsDualUnlock(mmio, sig.port, gpio_out_med);
+    }
+    // P515 (EPD_CKH) -> GPT13A (GTIOC13A, PSEL=0x03, PMR=1, high drive).
+    writePfsDualUnlock(mmio, gpio.epd.ckh.port, pfs_pmr_periph | pfs_psel_gpt | pfs_dscr_high);
+    mmio.barrier();
+}
+
+/// Verify Rev 1.1 `P814`/`P514` `PMR=0` & `USBFS` module-stop invariants directly
+/// from `PmnPFS` and `MSTPCRB` MMIO registers.
+pub fn verifyRev11PmrInvariants(mmio: hal_mmio.MmioBus) bool {
+    const p814_pfs = mmio.read32(hal_mmio.port_io.pfsAddr(gpio.epd.leh.port));
+    const p514_pfs = mmio.read32(hal_mmio.port_io.pfsAddr(gpio.epd.oeh.port));
+    const mstpcrb = mmio.read32(mstpcrb_addr);
+    if ((p814_pfs & pfs_pmr_periph) != 0) return false;
+    if ((p514_pfs & pfs_pmr_periph) != 0) return false;
+    if ((mstpcrb & mstp_usbfs_bit) == 0) return false;
+    return true;
+}
+
+/// Anti-back-powering cleanup: force all Port 9 EPD data/control pins and PMIC
+/// enable pins (`EPD_WAKEUP`, `EPD_PWRUP`, `EPD_VCOM_CTRL`) LOW before dropping rails.
+pub fn preparePowerDown(mmio: hal_mmio.MmioBus) void {
+    const zero_pins = [_]gpio.Signal{
+        gpio.epd.vcom_ctrl,
+        gpio.epd.pwrup,
+        gpio.epd.wakeup,
+        gpio.epd.oeh,
+        gpio.epd.leh,
+        gpio.epd.oev,
+        gpio.epd.ckv,
+        gpio.epd.spv,
+        gpio.epd.xon,
+        gpio.epd.border,
+    };
+    for (zero_pins) |sig| {
+        var pin = bsp_bindings.HardwareGpioPin.init(mmio, sig);
+        pin.writeHigh(false);
+    }
+    hal_mmio.port_io.strobePort9Epd(mmio, 0x00, false);
+    mmio.barrier();
+}
+
+/// Real-silicon 8-bit parallel direct-drive Port 9 EPD controller (`ED060KHE`).
+pub const EpdPort9Driver = struct {
+    mmio: hal_mmio.MmioBus,
+    ckh_period_counts: u32 = default_ckh_period_counts,
+    dma_poll_limit: u32 = 4096,
+    initialized: bool = false,
+    frame_active: bool = false,
+    lines_clocked: u32 = 0,
+    frames_completed: u32 = 0,
+
+    pub fn init(mmio: hal_mmio.MmioBus) EpdPort9Driver {
+        return .{ .mmio = mmio };
+    }
+
+    fn setPin(self: *const EpdPort9Driver, sig: gpio.Signal, high: bool) void {
+        var pin = bsp_bindings.HardwareGpioPin.init(self.mmio, sig);
+        pin.writeHigh(high);
+    }
+
+    fn readPin(self: *const EpdPort9Driver, sig: gpio.Signal) bool {
+        return bsp_bindings.HardwareGpioPin.init(self.mmio, sig).readHigh();
+    }
+
+    fn ungatePeripherals(self: *const EpdPort9Driver) void {
+        self.mmio.write32(mstpcra_addr, self.mmio.read32(mstpcra_addr) & ~mstp_dmac0_bit);
+        _ = self.mmio.read32(mstpcra_addr);
+        self.mmio.write32(mstpcre_addr, self.mmio.read32(mstpcre_addr) & ~mstp_gpt13_bit);
+        _ = self.mmio.read32(mstpcre_addr);
+        self.mmio.barrier();
+    }
+
+    /// Program `GPT13A` (`EPD_CKH` `P515`) while strictly keeping `GTIOR.OBE=0`
+    /// so `P514` (`EPD_OEH`) stays purely under `GPIO_OUT` control.
+    fn configureGpt13Ckh(self: *const EpdPort9Driver) void {
+        const t = hal_mmio.timers;
+        const period = @max(self.ckh_period_counts, 2);
+        const half = period / 2;
+        self.mmio.write32(gpt13_base_addr + t.off_gtwp, t.gtwp_unlock);
+        self.mmio.write32(gpt13_base_addr + t.off_gtstp, @as(u32, 1) << gpt13_channel);
+        self.mmio.write32(gpt13_base_addr + t.off_gtcnt, 0);
+        self.mmio.write32(gpt13_base_addr + t.off_gtcr, 0);
+        self.mmio.write32(gpt13_base_addr + t.off_gtior, gpt13_gtior_ckh_only);
+        self.mmio.write32(gpt13_base_addr + t.off_gtpr, period - 1);
+        self.mmio.write32(gpt13_base_addr + t.off_gtccra, half);
+        self.mmio.write32(gpt13_base_addr + t.off_gtwp, t.gtwp_lock);
+        self.mmio.barrier();
+    }
+
+    fn startGpt13Ckh(self: *const EpdPort9Driver) void {
+        const t = hal_mmio.timers;
+        self.mmio.write32(gpt13_base_addr + t.off_gtwp, t.gtwp_unlock);
+        self.mmio.write32(gpt13_base_addr + t.off_gtstr, @as(u32, 1) << gpt13_channel);
+        self.mmio.write32(gpt13_base_addr + t.off_gtwp, t.gtwp_lock);
+    }
+
+    fn stopGpt13Ckh(self: *const EpdPort9Driver) void {
+        const t = hal_mmio.timers;
+        self.mmio.write32(gpt13_base_addr + t.off_gtwp, t.gtwp_unlock);
+        self.mmio.write32(gpt13_base_addr + t.off_gtstp, @as(u32, 1) << gpt13_channel);
+        self.mmio.write32(gpt13_base_addr + t.off_gtwp, t.gtwp_lock);
+    }
+
+    /// Initialize pinmux (`P814`/`P514` `PMR=0`), ungate `DMAC0`/`GPT13`, program
+    /// `GPT13A` (`EPD_CKH`), and set idle scanline control levels.
+    pub fn configureHardware(self: *EpdPort9Driver) Error!void {
+        configureControlPinmux(self.mmio);
+        if (!verifyRev11PmrInvariants(self.mmio)) return error.InvalidPmrInvariant;
+        self.ungatePeripherals();
+        self.configureGpt13Ckh();
+
+        // Idle safe control levels: SPH/SPV/XON deasserted HIGH, LEH/OEH/OEV/CKV/BORDER LOW.
+        self.setPin(gpio.epd.oeh, false);
+        self.setPin(gpio.epd.leh, false);
+        self.setPin(gpio.epd.oev, false);
+        self.setPin(gpio.epd.ckv, false);
+        self.setPin(gpio.epd.spv, true);
+        self.setPin(gpio.epd.xon, true);
+        self.setPin(gpio.epd.border, false);
+        hal_mmio.port_io.strobePort9Epd(self.mmio, 0x00, true);
+        self.mmio.barrier();
+        self.initialized = true;
+    }
+
+    /// Start a vertical EPD scan frame (`EPD_SPV` active-LOW pulse clocked by `EPD_CKV`).
+    /// Fails closed if `EPD_PWRGOOD` (`P500`) is LOW or Rev 1.1 `PMR=0` invariants fail.
+    pub fn beginFrame(self: *EpdPort9Driver, border_high: bool) Error!void {
+        if (!self.readPin(gpio.epd.pwrgood)) return error.PowerNotGood;
+        if (!verifyRev11PmrInvariants(self.mmio)) return error.InvalidPmrInvariant;
+        if (!self.initialized) try self.configureHardware();
+
+        self.setPin(gpio.epd.xon, true);
+        self.setPin(gpio.epd.border, border_high);
+        self.setPin(gpio.epd.oeh, false);
+        self.setPin(gpio.epd.leh, false);
+        self.setPin(gpio.epd.oev, false);
+
+        // Vertical start pulse: assert SPV LOW across one CKV rising/falling edge.
+        self.setPin(gpio.epd.spv, false);
+        self.setPin(gpio.epd.ckv, true);
+        self.mmio.barrier();
+        self.setPin(gpio.epd.ckv, false);
+        self.setPin(gpio.epd.spv, true);
+        self.mmio.barrier();
+
+        self.frame_active = true;
+        self.lines_clocked = 0;
+    }
+
+    /// Program `DMAC0 Ch 0` to stream `strobe_words` (`u32` `PORT9.PCNTR3` values)
+    /// into `0x4040_0128`, run `GPT13A` (`EPD_CKH`), wait for DMA completion,
+    /// then execute the exact Rev 1.1 `GPIO_OUT` horizontal/vertical latch sequence:
+    /// `LEH` pulse (`P814`) -> `OEH` (`P514`) + `OEV` (`P715`) -> `CKV` (`P815`) -> clear.
+    pub fn clockScanlineDma(self: *EpdPort9Driver, strobe_words: []const u32, src_dma_addr: u32) Error!void {
+        if (!self.frame_active) return error.PowerNotGood;
+        if (strobe_words.len == 0 or strobe_words.len > strobes_per_line) return error.InvalidStrobeLength;
+
+        const d = dmac0_ch0;
+        self.setPin(gpio.epd.oeh, false);
+        self.setPin(gpio.epd.leh, false);
+
+        // 1. Configure DMAC0 Ch 0: src = strobe buffer, dst = PORT9.PCNTR3 (0x4040_0128).
+        self.mmio.write8(d.base_addr + d.off_dmcnt, 0);
+        self.mmio.write8(d.base_addr + d.off_dmsts, 0);
+        self.mmio.write32(d.base_addr + d.off_dmsar, src_dma_addr);
+        self.mmio.write32(d.base_addr + d.off_dmdar, @intCast(port9_pcntr3_addr));
+        self.mmio.write32(d.base_addr + d.off_dmcra, @intCast(strobe_words.len));
+        self.mmio.write16(d.base_addr + d.off_dmcrb, 0);
+        self.mmio.write16(d.base_addr + d.off_dmtmd, d.dmtmd_word_normal);
+        self.mmio.write16(d.base_addr + d.off_dmamd, d.dmamd_src_inc_dst_fixed);
+        self.mmio.write8(d.dmast_addr, d.dmast_dmst);
+        self.mmio.write8(d.base_addr + d.off_dmcnt, d.dmcnt_dte);
+        self.mmio.barrier();
+
+        // 2. Clock source shift register with GPT13A (EPD_CKH) while DMAC0 Ch 0 streams words.
+        self.startGpt13Ckh();
+        var spins: u32 = 0;
+        var done = false;
+        while (spins < self.dma_poll_limit) : (spins += 1) {
+            const sts = self.mmio.read8(d.base_addr + d.off_dmsts);
+            if ((sts & d.dmsts_dtif) != 0 or (sts & d.dmsts_act) == 0) {
+                done = true;
+                break;
+            }
+        }
+        self.stopGpt13Ckh();
+        self.mmio.write8(d.base_addr + d.off_dmcnt, 0);
+        self.mmio.write8(d.base_addr + d.off_dmsts, 0);
+        if (!done) return error.DmaTimeout;
+
+        // 3. Rev 1.1 GPIO_OUT horizontal latch + gate advance sequence (PMR=0 on P814/P514).
+        self.latchAndAdvanceGate();
+        self.lines_clocked +|= 1;
+    }
+
+    /// Direct CPU-strobed scanline fallback (writes `strobe_words` directly to
+    /// `PORT9.PCNTR3` `0x4040_0128` then executes the `LEH`/`OEH`/`OEV`/`CKV` sequence).
+    pub fn clockScanlineDirect(self: *EpdPort9Driver, strobe_words: []const u32) Error!void {
+        if (!self.frame_active) return error.PowerNotGood;
+        if (strobe_words.len == 0 or strobe_words.len > strobes_per_line) return error.InvalidStrobeLength;
+
+        self.setPin(gpio.epd.oeh, false);
+        self.setPin(gpio.epd.leh, false);
+        for (strobe_words) |word| {
+            self.mmio.write32(port9_pcntr3_addr, word);
+        }
+        self.mmio.barrier();
+        self.latchAndAdvanceGate();
+        self.lines_clocked +|= 1;
+    }
+
+    fn latchAndAdvanceGate(self: *const EpdPort9Driver) void {
+        // Pulse EPD_LEH (P814, GPIO_OUT) HIGH -> LOW to latch source shift register.
+        self.setPin(gpio.epd.leh, true);
+        self.mmio.barrier();
+        self.setPin(gpio.epd.leh, false);
+        // Enable source output (EPD_OEH P514 GPIO_OUT) + gate output (EPD_OEV P715),
+        // clock gate shift register (EPD_CKV P815), then release outputs.
+        self.setPin(gpio.epd.oeh, true);
+        self.setPin(gpio.epd.oev, true);
+        self.setPin(gpio.epd.ckv, true);
+        self.mmio.barrier();
+        self.setPin(gpio.epd.ckv, false);
+        self.setPin(gpio.epd.oev, false);
+        self.setPin(gpio.epd.oeh, false);
+        self.mmio.barrier();
+    }
+
+    /// Terminate the active EPD scan frame and return all Port 9 and control outputs
+    /// to idle levels with `GPT13` and `DMAC0 Ch 0` stopped.
+    pub fn endFrame(self: *EpdPort9Driver) void {
+        self.stopGpt13Ckh();
+        self.mmio.write8(dmac0_ch0.base_addr + dmac0_ch0.off_dmcnt, 0);
+        self.setPin(gpio.epd.oeh, false);
+        self.setPin(gpio.epd.leh, false);
+        self.setPin(gpio.epd.oev, false);
+        self.setPin(gpio.epd.ckv, false);
+        self.setPin(gpio.epd.spv, true);
+        self.setPin(gpio.epd.border, false);
+        hal_mmio.port_io.strobePort9Epd(self.mmio, 0x00, true);
+        self.mmio.barrier();
+        if (self.frame_active) {
+            self.frames_completed +|= 1;
+            self.frame_active = false;
+        }
+    }
+};
+
+test "ED060KHE pixel packing and Port 9 scanline strobe masks preserve non-EPD pins" {
+    try std.testing.expectEqual(@as(usize, 268), strobes_per_line);
+    try std.testing.expectEqual(@as(usize, 536), gray4_bytes_per_line);
+
+    const packed_byte = pack4Pixels(.darken, .lighten, .nop, .hold);
+    try std.testing.expectEqual(@as(u8, 0b11_00_10_01), packed_byte);
+
+    const lut = buildPhaseLut(3, 12);
+    var gray4_row: [gray4_bytes_per_line]u8 = @splat(0x0F); // even=0 (darken), odd=15 (lighten)
+    gray4_row[0] = 0x0F;
+    gray4_row[1] = 0x77; // mid-gray -> nop, nop
+    var drive_bytes: [strobes_per_line]u8 = undefined;
+    const n_drive = try packGray4RowToDriveBytes(&gray4_row, &lut, &drive_bytes);
+    try std.testing.expectEqual(@as(usize, strobes_per_line), n_drive);
+    try std.testing.expectEqual(pack4Pixels(.darken, .lighten, .nop, .nop), drive_bytes[0]);
+
+    var strobes: [strobes_per_line]u32 = undefined;
+    const n_strobes = try buildScanlineStrobes(&drive_bytes, &strobes);
+    try std.testing.expectEqual(@as(usize, strobes_per_line), n_strobes);
+
+    const sph_bit: u16 = @as(u16, 1) << gpio.epd.sph.port.pin;
+    for (strobes, 0..) |word, col| {
+        const posr: u16 = @truncate(word);
+        const porr: u16 = @truncate(word >> 16);
+        try std.testing.expectEqual(@as(u16, 0), posr & porr);
+        try std.testing.expectEqual(gpio.epd.port9_data_and_sph_mask, posr | porr);
+        try std.testing.expectEqual(@as(u16, 0), (posr | porr) & port9_non_epd_mask);
+        if (col == 0) {
+            try std.testing.expect((porr & sph_bit) != 0);
+            try std.testing.expect((posr & sph_bit) == 0);
+        } else {
+            try std.testing.expect((posr & sph_bit) != 0);
+            try std.testing.expect((porr & sph_bit) == 0);
+        }
+    }
+}
+
+test "Rev 1.1 P814/P514 PMR=0 workaround, USBFS module-stop, and GPT13A-only GTIOR invariants" {
+    var hw: MockEpdHw = .{};
+    // Seed forbidden dual-PMR=1 state and cleared USBFS stop bit before init.
+    const p814_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.leh.port)).?;
+    const p514_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.oeh.port)).?;
+    const p515_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.ckh.port)).?;
+    hw.pfs_regs[p814_idx] = pfs_pmr_periph | pfs_psel_gpt;
+    hw.pfs_regs[p514_idx] = pfs_pmr_periph | pfs_psel_gpt;
+    hw.mstpcrb = 0;
+    try std.testing.expect(!verifyRev11PmrInvariants(hw.bus()));
+
+    var drv = EpdPort9Driver.init(hw.bus());
+    try drv.configureHardware();
+
+    // P814 (EPD_LEH) and P514 (EPD_OEH) MUST be PMR=0 (GPIO_OUT); P515 (EPD_CKH) MUST be PMR=1 GPT13A.
+    try std.testing.expect(verifyRev11PmrInvariants(hw.bus()));
+    try std.testing.expectEqual(@as(u32, 0), hw.pfs_regs[p814_idx] & pfs_pmr_periph);
+    try std.testing.expectEqual(@as(u32, 0), hw.pfs_regs[p514_idx] & pfs_pmr_periph);
+    try std.testing.expect((hw.pfs_regs[p515_idx] & pfs_pmr_periph) != 0);
+    // USBFS remains module-stopped, DMAC0 & GPT13 ungated, GPT13.GTIOR.OBE stays 0.
+    try std.testing.expect((hw.mstpcrb & mstp_usbfs_bit) != 0);
+    try std.testing.expectEqual(@as(u32, 0), hw.mstpcra & mstp_dmac0_bit);
+    try std.testing.expectEqual(@as(u32, 0), hw.mstpcre & mstp_gpt13_bit);
+    try std.testing.expectEqual(@as(u32, 0), hw.gpt13_gtior & gpt13_gtior_obe_bit);
+    try std.testing.expectEqual(gpt13_gtior_ckh_only, hw.gpt13_gtior);
+
+    // Violating P814 PMR=1 causes beginFrame to fail closed with InvalidPmrInvariant.
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    hw.pfs_regs[p814_idx] = pfs_pmr_periph;
+    try std.testing.expectError(error.InvalidPmrInvariant, drv.beginFrame(false));
+}
+
+test "scanline DMA and GPIO control sequencing enforces PWRGOOD, DMAC0 Ch 0, and LEH->OEH/OEV->CKV order" {
+    var hw: MockEpdHw = .{};
+    var drv = EpdPort9Driver.init(hw.bus());
+    try drv.configureHardware();
+
+    // PWRGOOD LOW -> beginFrame fails closed.
+    try std.testing.expectError(error.PowerNotGood, drv.beginFrame(false));
+
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    try drv.beginFrame(true);
+    hw.write_count = 0;
+
+    var drive_bytes: [4]u8 = .{ 0x55, 0xAA, 0x0F, 0xF0 };
+    var strobes: [4]u32 = undefined;
+    _ = try buildScanlineStrobes(&drive_bytes, &strobes);
+    try drv.clockScanlineDma(&strobes, 0x2200_1000);
+    try std.testing.expectEqual(@as(u32, 1), drv.lines_clocked);
+
+    // Verify DMAC0 Ch 0 target register = PORT9.PCNTR3 (0x4040_0128) and exact control sequence order.
+    var seen_dmdar = false;
+    var seen_gpt_start = false;
+    var leh_hi_idx: ?usize = null;
+    var leh_lo_idx: ?usize = null;
+    var oeh_hi_idx: ?usize = null;
+    var ckv_hi_idx: ?usize = null;
+    const p8_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.leh.port.bank);
+    const p5_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.oeh.port.bank);
+    const leh_bit: u32 = @as(u32, 1) << gpio.epd.leh.port.pin;
+    const oeh_bit: u32 = @as(u32, 1) << gpio.epd.oeh.port.pin;
+    const ckv_bit: u32 = @as(u32, 1) << gpio.epd.ckv.port.pin;
+
+    for (hw.writes[0..hw.write_count], 0..) |op, i| {
+        if (op.addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmdar and op.val == port9_pcntr3_addr) {
+            seen_dmdar = true;
+        }
+        if (op.addr == gpt13_base_addr + hal_mmio.timers.off_gtstr and op.val == (@as(u32, 1) << gpt13_channel)) {
+            seen_gpt_start = true;
+        }
+        if (op.addr == p8_pcntr3 and op.val == leh_bit and leh_hi_idx == null) leh_hi_idx = i;
+        if (op.addr == p8_pcntr3 and op.val == (leh_bit << 16) and leh_hi_idx != null and leh_lo_idx == null) leh_lo_idx = i;
+        if (op.addr == p5_pcntr3 and op.val == oeh_bit and oeh_hi_idx == null) oeh_hi_idx = i;
+        if (op.addr == p8_pcntr3 and op.val == ckv_bit and ckv_hi_idx == null) ckv_hi_idx = i;
+    }
+    try std.testing.expect(seen_dmdar);
+    try std.testing.expect(seen_gpt_start);
+    try std.testing.expect(leh_hi_idx != null and leh_lo_idx != null and oeh_hi_idx != null and ckv_hi_idx != null);
+    try std.testing.expect(leh_hi_idx.? < leh_lo_idx.?);
+    try std.testing.expect(leh_lo_idx.? < oeh_hi_idx.?);
+    try std.testing.expect(oeh_hi_idx.? < ckv_hi_idx.?);
+
+    // Direct CPU-strobed path also succeeds cleanly and endFrame increments completed frame count.
+    try drv.clockScanlineDirect(&strobes);
+    try std.testing.expectEqual(@as(u32, 2), drv.lines_clocked);
+    drv.endFrame();
+    try std.testing.expectEqual(@as(u32, 1), drv.frames_completed);
+
+    // Anti-back-powering power-down clears EPD_WAKEUP/PWRUP/VCOM_CTRL.
+    preparePowerDown(hw.bus());
+    const p9_out = hw.port_out[9];
+    try std.testing.expectEqual(@as(u32, 0), p9_out & (@as(u32, 1) << gpio.epd.wakeup.port.pin));
+    try std.testing.expectEqual(@as(u32, 0), p9_out & (@as(u32, 1) << gpio.epd.pwrup.port.pin));
+    try std.testing.expectEqual(@as(u32, 0), p9_out & (@as(u32, 1) << gpio.epd.vcom_ctrl.port.pin));
+}
+
+const MockWrite = struct {
+    addr: usize,
+    val: u32,
+    width: u8,
+};
+
+const MockEpdHw = struct {
+    writes: [512]MockWrite = undefined,
+    write_count: usize = 0,
+    port_out: [16]u32 = @splat(0),
+    port_in: [16]u32 = @splat(0),
+    pfs_regs: [256]u32 = @splat(0),
+    mstpcra: u32 = mstp_dmac0_bit,
+    mstpcrb: u32 = mstp_usbfs_bit,
+    mstpcre: u32 = mstp_gpt13_bit,
+    dmsts_val: u8 = dmac0_ch0.dmsts_dtif,
+    gpt13_gtior: u32 = 0,
+    pwpr_unlocked: bool = false,
+    pwprs_unlocked: bool = false,
+
+    fn bus(self: *MockEpdHw) hal_mmio.MmioBus {
+        return .{
+            .ptr = self,
+            .read8Fn = r8,
+            .write8Fn = w8,
+            .read16Fn = r16,
+            .write16Fn = w16,
+            .read32Fn = r32,
+            .write32Fn = w32,
+            .barrierFn = bar,
+        };
+    }
+
+    fn setInputPin(self: *MockEpdHw, sig: gpio.Signal, high: bool) void {
+        const bit: u32 = @as(u32, 1) << sig.port.pin;
+        if (high) self.port_in[sig.port.bank] |= bit else self.port_in[sig.port.bank] &= ~bit;
+    }
+
+    fn pfsIndex(addr: usize) ?usize {
+        if (addr < hal_mmio.port_io.pfs_base) return null;
+        const idx = (addr - hal_mmio.port_io.pfs_base) / 4;
+        return if (idx < 256) idx else null;
+    }
+
+    fn push(self: *MockEpdHw, addr: usize, val: u32, width: u8) void {
+        if (self.write_count < self.writes.len) {
+            self.writes[self.write_count] = .{ .addr = addr, .val = val, .width = width };
+            self.write_count += 1;
+        }
+    }
+
+    fn r8(ptr: *anyopaque, addr: usize) u8 {
+        const self: *MockEpdHw = @ptrCast(@alignCast(ptr));
+        if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmsts) return self.dmsts_val;
+        return 0;
+    }
+
+    fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+        const self: *MockEpdHw = @ptrCast(@alignCast(ptr));
+        self.push(addr, val, 1);
+        if (addr == hal_mmio.port_io.pwpr_addr) {
+            self.pwpr_unlocked = (val & hal_mmio.port_io.pwpr_pfswe) != 0;
+        } else if (addr == hal_mmio.port_io.pwprs_addr) {
+            self.pwprs_unlocked = (val & hal_mmio.port_io.pwpr_pfswe) != 0;
+        }
+    }
+
+    fn r16(_: *anyopaque, _: usize) u16 {
+        return 0;
+    }
+
+    fn w16(ptr: *anyopaque, addr: usize, val: u16) void {
+        const self: *MockEpdHw = @ptrCast(@alignCast(ptr));
+        self.push(addr, val, 2);
+    }
+
+    fn r32(ptr: *anyopaque, addr: usize) u32 {
+        const self: *MockEpdHw = @ptrCast(@alignCast(ptr));
+        if (addr == mstpcra_addr) return self.mstpcra;
+        if (addr == mstpcrb_addr) return self.mstpcrb;
+        if (addr == mstpcre_addr) return self.mstpcre;
+        if (pfsIndex(addr)) |idx| return self.pfs_regs[idx];
+        if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * 0x20) {
+            const bank = (addr - hal_mmio.port_io.port0_base) / 0x20;
+            const off = (addr - hal_mmio.port_io.port0_base) % 0x20;
+            if (off == hal_mmio.port_io.off_pcntr2) return self.port_in[bank];
+            return self.port_out[bank];
+        }
+        return 0;
+    }
+
+    fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+        const self: *MockEpdHw = @ptrCast(@alignCast(ptr));
+        self.push(addr, val, 4);
+        if (addr == mstpcra_addr) {
+            self.mstpcra = val;
+        } else if (addr == mstpcrb_addr) {
+            self.mstpcrb = val;
+        } else if (addr == mstpcre_addr) {
+            self.mstpcre = val;
+        } else if (addr == gpt13_base_addr + hal_mmio.timers.off_gtior) {
+            self.gpt13_gtior = val;
+        } else if (pfsIndex(addr)) |idx| {
+            if (self.pwpr_unlocked and self.pwprs_unlocked) {
+                self.pfs_regs[idx] = val;
+            }
+        } else if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * 0x20) {
+            const bank = (addr - hal_mmio.port_io.port0_base) / 0x20;
+            const off = (addr - hal_mmio.port_io.port0_base) % 0x20;
+            if (off == hal_mmio.port_io.off_pcntr3) {
+                self.port_out[bank] |= (val & 0xFFFF);
+                self.port_out[bank] &= ~(val >> 16);
+            }
+        }
+    }
+
+    fn bar(_: *anyopaque) void {}
+};

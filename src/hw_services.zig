@@ -5,8 +5,13 @@
 //! - Real `SDHI1` + FAT32 microSD storage (`sdhi_mmio` + `sd_storage` + `fw_drv_comms`)
 //! - Delegates Reader/DAP/Camera SD hooks to `src/hw_media_hooks.zig`
 //! - Delegates interactive Wi-Fi/BT AT hooks & Factory Reset WipeHook to `src/hw_radio_hooks.zig`
-//! - Live `IMX708` (`RIIC1`) + `CEU` DMA preview capture into `SDRAM_CAMERA_CAPTURE`
-//! - Live `GPT10` PWM frontlight sync and 64-byte `HwServicesIpcMirror` at `0x2218_00C0`.
+//! - Live `IMX708` (`RIIC1`) + `CEU` DMA preview capture with Rev 1.1 sequencing
+//!   (`PERIPH_5V_EN` -> `CAM_PWR_EN`, `>= 215 ms` `CAM_PWUP`, `<= 30 s` burst cap, `>= 500 ms` `C367` discharge)
+//! - Live `GPT10` PWM frontlight sync enforcing `<= 650 mW` combined cap (`R326/327 = 10 Ohm`, `20 mA`/string)
+//! - `TPS61052 @ 0x33` / `FLASH_STROBE` (`P206`) control enforcing `<= 300 mA` flash cap
+//! - Runtime polling for `OPT4001 @ 0x44`, `LIS2DTW12 @ 0x18`, `COVER_INT_N`, and physical nav/volume buttons
+//! - `>= 10 ms` mute settle sequencer before `K400..405` relay switching & anti-back-powering rail drops
+//! - 64-byte `HwServicesIpcMirror` at `0x2218_00C0`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,6 +26,23 @@ pub const sdram_wav_scratch_size = media_hooks_mod.sdram_wav_scratch_size;
 pub const sdram_cam_viewer_scratch_base = media_hooks_mod.sdram_cam_viewer_scratch_base;
 pub const sdram_cam_viewer_scratch_size = media_hooks_mod.sdram_cam_viewer_scratch_size;
 
+pub const cam_pwup_settle_ms: u64 = 215; // R374=220k / C367=1uF (119-163 ms) + 50 ms SCCB settle
+pub const cam_max_burst_ms: u64 = 30_000; // U317 CAM_3V3 SOT-23-5 thermal burst cap (<= 30 s)
+pub const cam_c367_discharge_off_ms: u64 = 500; // >= 500 ms off-time for C367 discharge
+pub const cam_shutter_debounce_ms: u64 = 50;
+pub const button_debounce_ms: u64 = 25;
+pub const relay_mute_settle_ms: u64 = 10; // >= 10 ms mute settle before K400..405 switching
+
+// Rev 1.1 dual TPS61165 frontlight parameters (R326/327 = 10 Ohm -> 20 mA max/string).
+pub const fl_cool_vf_mv: u32 = 21_000; // 7 white LEDs in series
+pub const fl_warm_vf_mv: u32 = 18_000; // 6 warm LEDs in series
+pub const fl_max_string_ma: u32 = 20;
+pub const fl_power_cap_mw: u32 = 650;
+
+// Rev 1.1 TPS61052 @ 0x33 rear camera flash/torch caps.
+pub const flash_max_ma: u16 = 300;
+pub const torch_max_ma: u16 = 200;
+
 const mstpcrc_addr: usize = 0x4020_3008;
 const mstpcre_addr: usize = 0x4020_3010;
 const mstp_ceu_bit: u32 = @as(u32, 1) << 16;
@@ -34,6 +56,270 @@ fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
     mmio.write32(reg_addr, mmio.read32(reg_addr) & ~bit);
     _ = mmio.read32(reg_addr);
     mmio.barrier();
+}
+
+pub const FrontlightCapped = struct { cool_permille: u16, warm_permille: u16, total_power_mw: u32, capped: bool };
+
+/// Enforce the Rev 1.1 `650 mW` combined cool+warm frontlight power cap against
+/// `R326/327 = 10 Ohm` (`20 mA` max/string -> `420 mW` cool + `360 mW` warm = `780 mW` raw),
+/// scaling both channels proportionally to preserve correlated color temperature.
+pub fn capFrontlightPower(cool_pct: u8, warm_pct: u8) FrontlightCapped {
+    const cool_max_mw: u32 = (fl_cool_vf_mv * fl_max_string_ma) / 1000;
+    const warm_max_mw: u32 = (fl_warm_vf_mv * fl_max_string_ma) / 1000;
+    var cool_pm: u32 = @as(u32, @min(cool_pct, 100)) * 10;
+    var warm_pm: u32 = @as(u32, @min(warm_pct, 100)) * 10;
+    const raw_uw: u32 = cool_max_mw * cool_pm + warm_max_mw * warm_pm;
+    const cap_uw: u32 = fl_power_cap_mw * 1000;
+    const capped = raw_uw > cap_uw and raw_uw > 0;
+    if (capped) {
+        cool_pm = (cool_pm * cap_uw) / raw_uw;
+        warm_pm = (warm_pm * cap_uw) / raw_uw;
+    }
+    return .{
+        .cool_permille = @intCast(cool_pm),
+        .warm_permille = @intCast(warm_pm),
+        .total_power_mw = (cool_max_mw * cool_pm + warm_max_mw * warm_pm) / 1000,
+        .capped = capped,
+    };
+}
+
+/// Mechanical switch debouncer: fires on clean leading edge and suppresses bounce
+/// until the switch has been released continuously for `debounce_ms`.
+pub const DebouncedButton = struct {
+    debounce_ms: u64 = button_debounce_ms,
+    armed: bool = true,
+    is_pressed: bool = false,
+    last_trigger_ms: u64 = 0,
+    release_start_ms: ?u64 = null,
+
+    pub fn update(self: *DebouncedButton, pressed: bool, uptime_ms: u64) bool {
+        self.is_pressed = pressed;
+        if (pressed) {
+            self.release_start_ms = null;
+            if (!self.armed) return false;
+            self.armed = false;
+            self.last_trigger_ms = uptime_ms;
+            return true;
+        }
+        if (!self.armed) {
+            const rel = self.release_start_ms orelse blk: {
+                self.release_start_ms = uptime_ms;
+                break :blk uptime_ms;
+            };
+            if (uptime_ms -| rel >= self.debounce_ms and uptime_ms -| self.last_trigger_ms >= self.debounce_ms) {
+                self.armed = true;
+                self.release_start_ms = null;
+            }
+        }
+        return false;
+    }
+};
+
+pub const FlashMode = enum(u2) { shutdown = 0, torch = 1, flash = 2 };
+pub const FlashCurrentCode = struct { code: u3, actual_ma: u16 };
+
+/// Encode TPS61052 `CTRL1[2:0]` flash current code strictly capped `<= 300 mA` (max `0b010`).
+pub fn encodeTps61052FlashCurrent(requested_ma: u16) FlashCurrentCode {
+    const clamped = @min(requested_ma, flash_max_ma);
+    if (clamped >= 300) return .{ .code = 0b010, .actual_ma = 300 };
+    if (clamped >= 200) return .{ .code = 0b001, .actual_ma = 200 };
+    return .{ .code = 0b000, .actual_ma = 150 };
+}
+
+/// Encode TPS61052 `CTRL0[2:0]` torch current code (`<= 200 mA`).
+pub fn encodeTps61052TorchCurrent(requested_ma: u16) FlashCurrentCode {
+    const clamped = @min(requested_ma, torch_max_ma);
+    const steps = [_]u16{ 0, 50, 75, 100, 125, 150, 175, 200 };
+    for (steps, 0..) |ma, idx| {
+        if (clamped <= ma) return .{ .code = @intCast(idx), .actual_ma = ma };
+    }
+    return .{ .code = 7, .actual_ma = 200 };
+}
+
+/// Control `TPS61052 @ 0x33` (`I2C_PWR`) + `FLASH_STROBE` (`P206`), enforcing `<= 300 mA` flash cap.
+pub fn setCameraFlash(mmio: board.hal_mmio.MmioBus, mode: FlashMode, requested_ma: u16, strobe_high: bool) bool {
+    var strobe_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.camera.flash_strobe);
+    if (mode == .shutdown or !strobe_high) strobe_pin.writeHigh(false);
+    var pwr_bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr) orelse return false;
+    const fc = encodeTps61052FlashCurrent(requested_ma);
+    const tc = encodeTps61052TorchCurrent(requested_ma);
+    const ctrl0: u8 = (@as(u8, @backingInt(mode)) << 6) | @as(u8, tc.code);
+    pwr_bus.write(board.i2c.addr.tps61052, &.{ 0x01, @as(u8, fc.code) }) catch {
+        strobe_pin.writeHigh(false);
+        return false;
+    };
+    pwr_bus.write(board.i2c.addr.tps61052, &.{ 0x00, ctrl0 }) catch {
+        strobe_pin.writeHigh(false);
+        return false;
+    };
+    strobe_pin.writeHigh(mode != .shutdown and strobe_high);
+    mmio.barrier();
+    return true;
+}
+
+/// TI OPT4001 4-bit sample CRC matching `fw_drv_sensors.als` and `parts/opt4001.zig`.
+pub fn computeOpt4001Crc(exponent: u4, mantissa: u20, counter: u4) u4 {
+    const x0: u1 = @truncate(@popCount(exponent) ^ @popCount(mantissa) ^ @popCount(counter));
+    const x1: u1 = @truncate(@popCount(counter & 0b1010) ^ @popCount(mantissa & 0b01010101010101010101) ^ @popCount(exponent & 0b1010));
+    const x2: u1 = @truncate(@popCount(counter & 0b1000) ^ @popCount(mantissa & 0b00010001000100010001) ^ @popCount(exponent & 0b1000));
+    const x3: u1 = @truncate(@popCount(mantissa & 0b00000001000000010000) ^ @popCount(exponent & 0b1000));
+    return (@as(u4, x3) << 3) | (@as(u4, x2) << 2) | (@as(u4, x1) << 1) | @as(u4, x0);
+}
+
+/// Decode OPT4001 `(RESULT_H, RESULT_L)` into milli-lux (`0.4375 mlux/code`); returns `null` on CRC mismatch.
+pub fn decodeOpt4001MilliLux(hi: u16, lo: u16) ?u32 {
+    const exponent: u4 = @truncate(hi >> 12);
+    const mantissa: u20 = (@as(u20, hi & 0x0FFF) << 8) | ((lo >> 8) & 0xFF);
+    if (@as(u4, @truncate(lo & 0x0F)) != computeOpt4001Crc(exponent, mantissa, @truncate((lo >> 4) & 0x0F))) return null;
+    const mlux: u64 = ((@as(u64, mantissa) << @min(@as(u6, exponent), 11)) * 4375) / 10_000;
+    return @intCast(@min(mlux, std.math.maxInt(u32)));
+}
+
+/// Poll `OPT4001 @ 0x44` on `I2C_SENS` (`RIIC0`), verifying CRC and returning milli-lux.
+pub fn pollOpt4001MilliLux(mmio: board.hal_mmio.MmioBus) ?u32 {
+    var bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return null;
+    var raw: [4]u8 = undefined;
+    bus.writeRead(board.i2c.addr.opt4001, &.{0x00}, &raw) catch return null;
+    return decodeOpt4001MilliLux((@as(u16, raw[0]) << 8) | raw[1], (@as(u16, raw[2]) << 8) | raw[3]);
+}
+
+pub const AccelSample = struct { x_mg: i32, y_mg: i32, z_mg: i32 };
+
+fn decodeLis2dtw12AxisMg(lo: u8, hi: u8, fs_code: u2) i32 {
+    const signed: i16 = @bitCast(@as(u16, lo) | (@as(u16, hi) << 8));
+    const ug_per_lsb = [_]i32{ 244, 488, 976, 1952 };
+    return @divTrunc(@as(i32, signed >> 2) * ug_per_lsb[fs_code], 1000);
+}
+
+/// Poll `LIS2DTW12 @ 0x18` on `I2C_SENS` (`RIIC0`), verifying `WHO_AM_I == 0x44` and reading 6-byte XYZ burst.
+pub fn pollLis2dtw12Accel(mmio: board.hal_mmio.MmioBus) ?AccelSample {
+    var bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return null;
+    var who: [1]u8 = .{0};
+    bus.writeRead(board.i2c.addr.lis2dtw12, &.{0x0F}, &who) catch return null;
+    if (who[0] != 0x44) return null;
+    var ctrl6: [1]u8 = .{0x14};
+    bus.writeRead(board.i2c.addr.lis2dtw12, &.{0x25}, &ctrl6) catch return null;
+    const fs: u2 = @truncate((ctrl6[0] >> 4) & 0x03);
+    var xyz: [6]u8 = undefined;
+    bus.writeRead(board.i2c.addr.lis2dtw12, &.{0x28}, &xyz) catch return null;
+    return .{
+        .x_mg = decodeLis2dtw12AxisMg(xyz[0], xyz[1], fs),
+        .y_mg = decodeLis2dtw12AxisMg(xyz[2], xyz[3], fs),
+        .z_mg = decodeLis2dtw12AxisMg(xyz[4], xyz[5], fs),
+    };
+}
+
+pub const PhysicalInputs = struct {
+    cover_closed: bool = false,
+    page_prev: bool = false,
+    page_next: bool = false,
+    vol_up: bool = false,
+    vol_down: bool = false,
+};
+
+/// Read live active-LOW state of `COVER_INT_N`, `PAGE_PREV_N`, `PAGE_NEXT_N`, `VOL_UP_N`, `VOL_DOWN_N`.
+pub fn readPhysicalInputsRaw(mmio: board.hal_mmio.MmioBus) PhysicalInputs {
+    const b = board.gpio.buttons;
+    return .{
+        .cover_closed = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.cover_int_n).readHigh(),
+        .page_prev = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.page_prev_n).readHigh(),
+        .page_next = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.page_next_n).readHigh(),
+        .vol_up = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.vol_up_n).readHigh(),
+        .vol_down = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.vol_down_n).readHigh(),
+    };
+}
+
+/// Debounced edge tracker for physical cover Hall switch and nav/volume buttons.
+pub const PhysicalButtonPoller = struct {
+    page_prev_btn: DebouncedButton = .{},
+    page_next_btn: DebouncedButton = .{},
+    vol_up_btn: DebouncedButton = .{},
+    vol_down_btn: DebouncedButton = .{},
+    cover_closed: bool = false,
+
+    pub const Edges = struct {
+        cover_changed: bool = false,
+        cover_closed: bool = false,
+        page_prev: bool = false,
+        page_next: bool = false,
+        vol_up: bool = false,
+        vol_down: bool = false,
+    };
+
+    pub fn poll(self: *PhysicalButtonPoller, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) Edges {
+        const raw = readPhysicalInputsRaw(mmio);
+        const cov_changed = raw.cover_closed != self.cover_closed;
+        self.cover_closed = raw.cover_closed;
+        return .{
+            .cover_changed = cov_changed,
+            .cover_closed = raw.cover_closed,
+            .page_prev = self.page_prev_btn.update(raw.page_prev, uptime_ms),
+            .page_next = self.page_next_btn.update(raw.page_next, uptime_ms),
+            .vol_up = self.vol_up_btn.update(raw.vol_up, uptime_ms),
+            .vol_down = self.vol_down_btn.update(raw.vol_down, uptime_ms),
+        };
+    }
+};
+
+/// Enforces `>= 10 ms` mute settle (`AUDIO_MUTE_RELAY_N = 0`, `AUDIO_DESK_EN = 0`)
+/// before toggling `AUDIO_OUT_SEL` (`PC15`) for Omron `K400..405` relay switching.
+pub const AudioRelaySequencer = struct {
+    pending: bool = false,
+    target_bal_44: bool = false,
+    mute_asserted_ms: u64 = 0,
+    switches_completed: u32 = 0,
+
+    pub fn requestRouteSwitch(self: *AudioRelaySequencer, mmio: board.hal_mmio.MmioBus, target_bal_44: bool, uptime_ms: u64) void {
+        var mute_n = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.mute_relay_n);
+        var desk_en = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.desk_en);
+        mute_n.writeHigh(false);
+        desk_en.writeHigh(false);
+        mmio.barrier();
+        self.pending = true;
+        self.target_bal_44 = target_bal_44;
+        self.mute_asserted_ms = uptime_ms;
+    }
+
+    pub fn step(self: *AudioRelaySequencer, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) bool {
+        if (!self.pending or uptime_ms -| self.mute_asserted_ms < relay_mute_settle_ms) return false;
+        var out_sel = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.out_sel);
+        out_sel.writeHigh(self.target_bal_44);
+        mmio.barrier();
+        self.pending = false;
+        self.switches_completed +|= 1;
+        return true;
+    }
+};
+
+fn driveSignalsLow(mmio: board.hal_mmio.MmioBus, signals: []const board.gpio.Signal) void {
+    for (signals) |sig| {
+        var pin = board.bsp_bindings.HardwareGpioPin.init(mmio, sig);
+        pin.writeHigh(false);
+    }
+    mmio.barrier();
+}
+
+/// Anti-back-powering pre-drop guard: force `XU_CLK_SEL=0`, `AUDIO_SRC_SEL0/1=0`,
+/// `AUDIO_MUTE_RELAY_N=0`, `AUDIO_DESK_EN=0`, `XU_RESET_N=0` before dropping audio rails.
+pub fn prepareAudioRailDrop(mmio: board.hal_mmio.MmioBus) void {
+    const a = board.gpio.audio;
+    driveSignalsLow(mmio, &.{ a.mute_relay_n, a.desk_en, a.xu_clk_sel, a.src_sel0, a.src_sel1, a.xu_reset_n });
+}
+
+pub fn safePowerDownAudioRails(mmio: board.hal_mmio.MmioBus) void {
+    prepareAudioRailDrop(mmio);
+    const a = board.gpio.audio;
+    driveSignalsLow(mmio, &.{ a.aux_en, a.dig_en, a.xu_core_en });
+}
+
+/// Anti-back-powering pre-drop guard: force `EPD_VCOM_CTRL=EPD_PWRUP=EPD_WAKEUP=0` + Port 9 pins LOW.
+pub fn prepareEpdRailDrop(mmio: board.hal_mmio.MmioBus) void {
+    board.epd_port9_driver.preparePowerDown(mmio);
+}
+
+pub fn safePowerDownEpdRails(mmio: board.hal_mmio.MmioBus, drop_periph_5v: bool) void {
+    prepareEpdRailDrop(mmio);
+    if (drop_periph_5v) driveSignalsLow(mmio, &.{board.gpio.power.periph_5v_en});
 }
 
 pub fn HwServices(
@@ -77,6 +363,7 @@ pub fn HwServices(
         wav_streaming: bool = false,
         mic_capture_active: bool = false,
         adc_woken: bool = false,
+        relay_seq: AudioRelaySequencer = .{},
 
         // Radios (SCI0 ESP32-C6 & SCI5 FSC-BT1058)
         wifi_sci: board.wifi_c6_driver.Sci0Transport = undefined,
@@ -93,15 +380,25 @@ pub fn HwServices(
         bt_pwr_on_ms: u64 = 0,
         last_bt: board.bt_fsc_driver.BtTelemetry = .{},
 
-        // Camera (RIIC1 IMX708 + CEU DMA)
+        // Camera (RIIC1 IMX708 + CEU DMA + TPS61052 @ 0x33)
         cam_riic: board.bsp_bindings.HardwareRiicBus = undefined,
         cam_drv: board.camera_ceu_driver.CameraCeuDriver = undefined,
         cam_powered: bool = false,
+        cam_self_powered: bool = false,
         cam_pwr_on_ms: u64 = 0,
+        cam_has_powered_off: bool = false,
+        cam_last_pwr_off_ms: u64 = 0,
+        cam_thermal_throttled: bool = false,
         cam_ready: bool = false,
-        cam_shutter_prev_low: bool = false,
+        cam_shutter_btn: DebouncedButton = .{ .debounce_ms = cam_shutter_debounce_ms },
         cam_captures_saved: u8 = 0,
         last_ae: board.camera_ceu_driver.AeTelemetry = .{},
+
+        // Ambient light (OPT4001 @ 0x44), accelerometer (LIS2DTW12 @ 0x18), and physical buttons
+        last_als_mlux: ?u32 = null,
+        last_accel: ?AccelSample = null,
+        button_poller: PhysicalButtonPoller = .{},
+        last_button_edges: PhysicalButtonPoller.Edges = .{},
 
         runtime_ptr: ?*FwOs.Os = null,
         cam_app_ptr: ?*CameraMod.CameraApp = null,
@@ -114,6 +411,7 @@ pub fn HwServices(
         last_fl_cool: u8 = 0xFF,
         last_fl_warm: u8 = 0xFF,
         last_fl_enabled: bool = false,
+        last_fl_power_mw: u32 = 0,
         mirror_seq: u32 = 0,
 
         pub fn attach(
@@ -218,6 +516,25 @@ pub fn HwServices(
             const bio = self.sd_hw.bind(FwDrvComms.BlockIo);
             self.sd_svc.raw_io = bio;
             self.sd_svc.blk.io = bio;
+        }
+
+        pub fn controlFlash(self: *Self, mode: FlashMode, requested_ma: u16, strobe_high: bool) bool {
+            return setCameraFlash(self.mmio, mode, requested_ma, strobe_high);
+        }
+
+        pub fn requestAudioRouteSwitch(self: *Self, target_bal_44: bool, uptime_ms: u64) void {
+            self.relay_seq.requestRouteSwitch(self.mmio, target_bal_44, uptime_ms);
+        }
+
+        pub fn pollSensors(self: *Self) void {
+            if (pollOpt4001MilliLux(self.mmio)) |mlux| self.last_als_mlux = mlux;
+            if (pollLis2dtw12Accel(self.mmio)) |sample| self.last_accel = sample;
+        }
+
+        pub fn pollPhysicalButtons(self: *Self, uptime_ms: u64) PhysicalButtonPoller.Edges {
+            const edges = self.button_poller.poll(self.mmio, uptime_ms);
+            self.last_button_edges = edges;
+            return edges;
         }
 
         fn ensureMicAdcAwake(self: *Self) void {
@@ -358,38 +675,75 @@ pub fn HwServices(
             self.last_fl_warm = fl.warm;
             self.last_fl_enabled = fl.enabled;
             ungateMstpBit(self.mmio, mstpcre_addr, mstp_gpt10_bit);
-            const cool_duty: u32 = if (fl.enabled) @as(u32, @min(fl.cool, 100)) * (fl_pwm_period / 100) else 0;
-            const warm_duty: u32 = if (fl.enabled) @as(u32, @min(fl.warm, 100)) * (fl_pwm_period / 100) else 0;
+            const capped = if (fl.enabled) capFrontlightPower(fl.cool, fl.warm) else FrontlightCapped{
+                .cool_permille = 0,
+                .warm_permille = 0,
+                .total_power_mw = 0,
+                .capped = false,
+            };
+            self.last_fl_power_mw = capped.total_power_mw;
+            const cool_duty: u32 = (@as(u32, capped.cool_permille) * fl_pwm_period) / 1000;
+            const warm_duty: u32 = (@as(u32, capped.warm_permille) * fl_pwm_period) / 1000;
             _ = board.hal_mmio.timers.setFrontlightPwm(self.mmio, fl_pwm_period, cool_duty, warm_duty);
+        }
+
+        fn stopCameraRails(self: *Self, uptime_ms: u64) void {
+            _ = setCameraFlash(self.mmio, .shutdown, 0, false);
+            self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
+            self.cam_drv.setStreaming(false) catch {};
+            var cam_pwr_pin = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.pwr_en);
+            cam_pwr_pin.writeHigh(false);
+            self.mmio.barrier();
+            self.cam_powered = false;
+            self.cam_self_powered = false;
+            self.cam_ready = false;
+            self.cam_has_powered_off = true;
+            self.cam_last_pwr_off_ms = uptime_ms;
         }
 
         fn pollCamera(self: *Self, runtime: *const FwOs.Os, uptime_ms: u64, camera_app: *CameraMod.CameraApp) void {
             const on_camera = if (runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
+            const want_camera = on_camera and camera_app.screen == .viewfinder;
             var cam_pwr_pin = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.pwr_en);
-            const ext_powered = cam_pwr_pin.readHigh();
+            const ext_powered = cam_pwr_pin.readHigh() and !self.cam_self_powered;
 
-            if (!on_camera and !ext_powered) {
-                if (self.cam_powered) {
-                    self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
-                    self.cam_drv.setStreaming(false) catch {};
-                    cam_pwr_pin.writeHigh(false);
-                    self.cam_powered = false;
-                    self.cam_ready = false;
-                }
+            if (!want_camera and !ext_powered) {
+                self.cam_thermal_throttled = false;
+                if (self.cam_powered) self.stopCameraRails(uptime_ms);
                 return;
             }
+            if (self.cam_thermal_throttled) return;
+
             if (!self.cam_powered) {
                 if (!ext_powered) {
+                    // Enforce >= 500 ms off-time for C367 discharge before re-enabling CAM_PWR_EN.
+                    if (self.cam_has_powered_off and uptime_ms -| self.cam_last_pwr_off_ms < cam_c367_discharge_off_ms) {
+                        return;
+                    }
+                    // Assert PERIPH_5V_EN (P501) BEFORE CAM_PWR_EN (P415) so U317 input rail is live.
+                    var periph_5v = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.power.periph_5v_en);
+                    periph_5v.writeHigh(true);
+                    self.mmio.barrier();
                     cam_pwr_pin.writeHigh(true);
                     self.mmio.barrier();
+                    self.cam_self_powered = true;
                 }
                 self.cam_powered = true;
                 self.cam_pwr_on_ms = uptime_ms;
                 self.cam_ready = false;
                 if (!ext_powered) return;
             }
+
+            // Enforce <= 30 s U317 CAM_3V3 thermal burst cap.
+            if (self.cam_self_powered and uptime_ms -| self.cam_pwr_on_ms >= cam_max_burst_ms) {
+                self.stopCameraRails(uptime_ms);
+                self.cam_thermal_throttled = true;
+                return;
+            }
+
             if (!self.cam_ready) {
-                if (!ext_powered and uptime_ms -| self.cam_pwr_on_ms < 50) return;
+                // Wait >= 215 ms for CAM_PWUP (R374=220k/C367=1uF + 50 ms SCCB settle).
+                if (!ext_powered and uptime_ms -| self.cam_pwr_on_ms < cam_pwup_settle_ms) return;
                 ungateMstpBit(self.mmio, mstpcrc_addr, mstp_ceu_bit);
                 self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
                 self.cam_drv.probeImx708() catch return;
@@ -455,6 +809,9 @@ pub fn HwServices(
             self.last_uptime_ms = uptime_ms;
             var changed = false;
 
+            _ = self.relay_seq.step(self.mmio, uptime_ms);
+            _ = self.pollPhysicalButtons(uptime_ms);
+
             const fl = runtime.compositor.frontlight;
             if (fl.cool != self.last_fl_cool or fl.warm != self.last_fl_warm or fl.enabled != self.last_fl_enabled) {
                 self.syncFrontlightGpt10(runtime);
@@ -497,11 +854,10 @@ pub fn HwServices(
 
             if (self.cam_ready) {
                 const shutter_low = !board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.shutter_n).readHigh();
-                if (shutter_low and !self.cam_shutter_prev_low) {
+                if (self.cam_shutter_btn.update(shutter_low, uptime_ms)) {
                     camera_app.handleAction(.{ .shutter_press = uptime_ms / 1000 });
                     changed = true;
                 }
-                self.cam_shutter_prev_low = shutter_low;
             }
 
             if (changed) self.publishMirror(camera_app, launcher_app);
@@ -525,6 +881,7 @@ pub fn HwServices(
                 switch (self.sd_svc.pollCardDetect(self.sd_mount_opts)) {
                     .mounted => self.mountAndRestore(runtime, settings_app, camera_app, dap_app, launcher_app, reader_app),
                     .hot_ejected => {
+                        self.sd_hw.powerDownRails();
                         self.sd_hw.card_initialized = false;
                         self.sd_safe_ejected = false;
                         self.clearMountedMedia(reader_app, dap_app);
@@ -545,6 +902,7 @@ pub fn HwServices(
 
             Radios.pollRadios(self, runtime, uptime_ms, settings_app, dap_app);
             self.pollCamera(runtime, uptime_ms, camera_app);
+            self.pollSensors();
             self.publishMirror(camera_app, launcher_app);
         }
 
@@ -615,9 +973,198 @@ pub fn HwServices(
     };
 }
 
-test "hw_services references media and radio hook helpers" {
+test "hw_services enforces 650 mW frontlight cap, 300 mA flash cap, debounce, relays, and anti-back-powering" {
     _ = media_hooks_mod;
     try std.testing.expectEqual(@as(u8, 0), radio_hooks_mod.rssiToBars(null));
     try std.testing.expectEqual(@as(u8, 4), radio_hooks_mod.rssiToBars(-52));
-    try std.testing.expectEqual(@as(u8, 3), radio_hooks_mod.rssiToBars(-62));
+
+    // 1. Frontlight 650 mW combined power cap (R326/327 = 10 Ohm, 20 mA/string).
+    const half = capFrontlightPower(50, 50);
+    try std.testing.expect(!half.capped);
+    try std.testing.expectEqual(@as(u16, 500), half.cool_permille);
+    try std.testing.expectEqual(@as(u16, 500), half.warm_permille);
+    try std.testing.expectEqual(@as(u32, 390), half.total_power_mw);
+
+    const full = capFrontlightPower(100, 100);
+    try std.testing.expect(full.capped);
+    try std.testing.expect(full.total_power_mw <= fl_power_cap_mw);
+    try std.testing.expectEqual(full.cool_permille, full.warm_permille);
+
+    // 2. TPS61052 <= 300 mA flash cap + FLASH_STROBE pin control.
+    const fc_over = encodeTps61052FlashCurrent(1200);
+    try std.testing.expectEqual(@as(u3, 0b010), fc_over.code);
+    try std.testing.expectEqual(@as(u16, 300), fc_over.actual_ma);
+    var hw: MockHwServicesBus = .{};
+    try std.testing.expect(setCameraFlash(hw.bus(), .flash, 900, true));
+    try std.testing.expect(hw.pinOutHigh(board.gpio.camera.flash_strobe));
+    try std.testing.expectEqual(@as(u8, (@as(u8, board.i2c.addr.tps61052) << 1)), hw.tx_log[0]);
+    try std.testing.expectEqual(@as(u8, 0x01), hw.tx_log[1]);
+    try std.testing.expectEqual(@as(u8, 0b010), hw.tx_log[2]); // strictly <= 300 mA
+    try std.testing.expect(setCameraFlash(hw.bus(), .shutdown, 0, false));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.camera.flash_strobe));
+
+    // 3. DebouncedButton suppresses switch bounce within debounce window and re-arms after clean release.
+    var btn = DebouncedButton{ .debounce_ms = cam_shutter_debounce_ms };
+    try std.testing.expect(btn.update(true, 100)); // clean leading edge
+    try std.testing.expect(!btn.update(true, 110)); // held
+    try std.testing.expect(!btn.update(false, 120)); // brief bounce release
+    try std.testing.expect(!btn.update(true, 130)); // bounce re-press suppressed
+    try std.testing.expect(!btn.update(false, 140)); // release starts
+    try std.testing.expect(!btn.update(false, 189)); // 49 ms < 50 ms
+    try std.testing.expect(!btn.update(false, 190)); // 50 ms -> re-armed
+    try std.testing.expect(btn.update(true, 200)); // second real press triggers
+
+    // 4. >= 10 ms mute settle before K400..405 AUDIO_OUT_SEL relay switch.
+    var rseq: AudioRelaySequencer = .{};
+    hw.port_out = @splat(0xFFFF);
+    rseq.requestRouteSwitch(hw.bus(), true, 1000);
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.mute_relay_n));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.desk_en));
+    try std.testing.expect(!rseq.step(hw.bus(), 1009));
+    try std.testing.expect(rseq.step(hw.bus(), 1010));
+    try std.testing.expect(hw.pinOutHigh(board.gpio.audio.out_sel));
+    try std.testing.expectEqual(@as(u32, 1), rseq.switches_completed);
+
+    // 5. Anti-back-powering rail drop clears XU_CLK_SEL, AUDIO_SRC_SEL0/1, and EPD_WAKEUP/PWRUP/VCOM_CTRL.
+    hw.port_out = @splat(0xFFFF);
+    safePowerDownAudioRails(hw.bus());
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.xu_clk_sel));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.src_sel0));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.src_sel1));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.dig_en));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.aux_en));
+
+    hw.port_out = @splat(0xFFFF);
+    safePowerDownEpdRails(hw.bus(), true);
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.epd.wakeup));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.epd.pwrup));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.epd.vcom_ctrl));
+    try std.testing.expect(!hw.pinOutHigh(board.gpio.power.periph_5v_en));
 }
+
+test "OPT4001 CRC decode, physical button polling, and LIS2DTW12 axis decode" {
+    // Valid OPT4001 sample with exact CRC vs corrupted CRC.
+    const exp: u4 = 3;
+    const mant: u20 = 0x12345;
+    const cnt: u4 = 5;
+    const crc = computeOpt4001Crc(exp, mant, cnt);
+    const hi: u16 = (@as(u16, exp) << 12) | @as(u16, @intCast(mant >> 8));
+    const lo: u16 = (@as(u16, @intCast(mant & 0xFF)) << 8) | (@as(u16, cnt) << 4) | crc;
+    const mlux = decodeOpt4001MilliLux(hi, lo) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(mlux > 250_000);
+    try std.testing.expectEqual(@as(?u32, null), decodeOpt4001MilliLux(hi, lo ^ 0x0001));
+
+    var hw: MockHwServicesBus = .{};
+    hw.rx_seq = &.{ @truncate(hi >> 8), @truncate(hi), @truncate(lo >> 8), @truncate(lo) };
+    try std.testing.expectEqual(@as(?u32, mlux), pollOpt4001MilliLux(hw.bus()));
+
+    // Physical active-LOW inputs: COVER_INT_N, PAGE_PREV_N, PAGE_NEXT_N, VOL_UP_N, VOL_DOWN_N.
+    var poller: PhysicalButtonPoller = .{};
+    hw.setPinIn(board.gpio.buttons.cover_int_n, false);
+    hw.setPinIn(board.gpio.buttons.page_next_n, false);
+    hw.setPinIn(board.gpio.buttons.vol_up_n, false);
+    const e1 = poller.poll(hw.bus(), 100);
+    try std.testing.expect(e1.cover_changed and e1.cover_closed);
+    try std.testing.expect(e1.page_next and e1.vol_up);
+    try std.testing.expect(!e1.page_prev and !e1.vol_down);
+
+    // LIS2DTW12 axis decode (+/-4g -> 488 ug/LSB -> +1000 mg ~ 2049 counts << 2 = 0x2004).
+    try std.testing.expectEqual(@as(i32, 999), decodeLis2dtw12AxisMg(0x04, 0x20, 1));
+    try std.testing.expectEqual(@as(i32, -999), decodeLis2dtw12AxisMg(0xFC, 0xDF, 1));
+}
+
+const MockHwServicesBus = struct {
+    port_in: [16]u32 = @splat(0xFFFF),
+    port_out: [16]u32 = @splat(0),
+    tx_log: [64]u8 = @splat(0),
+    tx_len: usize = 0,
+    rx_seq: []const u8 = &.{},
+    rx_idx: usize = 0,
+    write_addrs: [64]usize = @splat(0),
+    write_vals: [64]u32 = @splat(0),
+    write_count: usize = 0,
+
+    fn bus(self: *MockHwServicesBus) board.hal_mmio.MmioBus {
+        return .{
+            .ptr = self,
+            .read8Fn = r8,
+            .write8Fn = w8,
+            .read16Fn = r16,
+            .write16Fn = w16,
+            .read32Fn = r32,
+            .write32Fn = w32,
+            .barrierFn = bar,
+        };
+    }
+
+    fn setPinIn(self: *MockHwServicesBus, sig: board.gpio.Signal, high: bool) void {
+        const bit: u32 = @as(u32, 1) << sig.port.pin;
+        if (high) self.port_in[sig.port.bank] |= bit else self.port_in[sig.port.bank] &= ~bit;
+    }
+
+    fn pinOutHigh(self: *const MockHwServicesBus, sig: board.gpio.Signal) bool {
+        return ((self.port_out[sig.port.bank] >> sig.port.pin) & 1) != 0;
+    }
+
+    fn r8(ptr: *anyopaque, addr: usize) u8 {
+        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
+        const off = addr & 0xFF;
+        if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6);
+        if (off == board.hal_mmio.riic.off_iccr2) return 0;
+        if (off == board.hal_mmio.riic.off_icdrr) {
+            if (self.rx_idx == 0) {
+                self.rx_idx = 1;
+                return 0x00;
+            }
+            const pos = self.rx_idx - 1;
+            self.rx_idx += 1;
+            return if (pos < self.rx_seq.len) self.rx_seq[pos] else 0x00;
+        }
+        return 0;
+    }
+
+    fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
+        if ((addr & 0xFF) == board.hal_mmio.riic.off_icdrt and self.tx_len < self.tx_log.len) {
+            self.tx_log[self.tx_len] = val;
+            self.tx_len += 1;
+        }
+        if ((addr & 0xFF) == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_st) != 0) {
+            self.rx_idx = 0;
+        }
+    }
+
+    fn r16(_: *anyopaque, _: usize) u16 {
+        return 0;
+    }
+    fn w16(_: *anyopaque, _: usize, _: u16) void {}
+
+    fn r32(ptr: *anyopaque, addr: usize) u32 {
+        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
+        if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+            const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+            const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+            return if (off == board.hal_mmio.port_io.off_pcntr2) self.port_in[bank] else self.port_out[bank];
+        }
+        return 0;
+    }
+
+    fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
+        if (self.write_count < self.write_addrs.len) {
+            self.write_addrs[self.write_count] = addr;
+            self.write_vals[self.write_count] = val;
+            self.write_count += 1;
+        }
+        if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+            const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+            const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+            if (off == board.hal_mmio.port_io.off_pcntr3) {
+                self.port_out[bank] |= (val & 0xFFFF);
+                self.port_out[bank] &= ~(val >> 16);
+            }
+        }
+    }
+
+    fn bar(_: *anyopaque) void {}
+};

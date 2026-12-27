@@ -74,10 +74,27 @@ pub fn parseImgId(name: []const u8) ?u32 {
     var digits: usize = 0;
     for (name[4..]) |ch| {
         if (ch < '0' or ch > '9') break;
-        val = val * 10 + (ch - '0');
+        const prod = std.math.mul(u32, val, 10) catch return null;
+        val = std.math.add(u32, prod, ch - '0') catch return null;
         digits += 1;
     }
     return if (digits > 0) val else null;
+}
+
+/// Overflow-safe byte-to-KiB ceiling conversion (`>= 1 KiB`, safe up to `maxInt(u32)`).
+pub fn bytesToKbCeil(bytes: u32) u32 {
+    const kb: u32 = @intCast((@as(u64, bytes) + 1023) / 1024);
+    return @max(@as(u32, 1), kb);
+}
+
+/// Direct buffer path join (`"<dir>/<file>"`) avoiding `std.fmt.bufPrint` MRAM bloat.
+pub fn joinDirAndFile(out: []u8, dir: []const u8, file: []const u8) ?[]const u8 {
+    const total = std.math.add(usize, dir.len, 1 + file.len) catch return null;
+    if (total > out.len) return null;
+    @memcpy(out[0..dir.len], dir);
+    out[dir.len] = '/';
+    @memcpy(out[dir.len + 1 .. total], file);
+    return out[0..total];
 }
 
 pub fn MediaHooks(
@@ -296,7 +313,7 @@ pub fn MediaHooks(
             var nbuf: [12]u8 = undefined;
             const fname = board.sd_storage.normalizeCameraPgmName(path, &nbuf);
             var full_buf: [64]u8 = undefined;
-            const full_path = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ board.sd_storage.dir_camera, fname }) catch
+            const full_path = joinDirAndFile(&full_buf, board.sd_storage.dir_camera, fname) orelse
                 return error.InvalidPath;
             _ = try self.sd_svc.deleteFile(full_path);
             self.sd_photos_count -|= 1;
@@ -389,14 +406,14 @@ pub fn MediaHooks(
                 if (loaded >= CameraMod.gallery.max_photos) break;
 
                 var path_buf: [CameraMod.gallery.max_path_len]u8 = @splat(0);
-                const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ board.sd_storage.dir_camera, nm }) catch continue;
+                const full_path = joinDirAndFile(&path_buf, board.sd_storage.dir_camera, nm) orelse continue;
                 const parsed_id = parseImgId(nm) orelse @as(u32, @intCast(loaded + 1));
                 if (parsed_id > max_id) max_id = parsed_id;
 
                 var entry = CameraMod.PhotoEntry{
                     .id = parsed_id,
                     .path_len = @intCast(full_path.len),
-                    .size_kb = @max(@as(u32, 1), (it.file_size + 1023) / 1024),
+                    .size_kb = bytesToKbCeil(it.file_size),
                 };
                 @memcpy(entry.path_buf[0..full_path.len], full_path);
 
@@ -418,16 +435,27 @@ pub fn MediaHooks(
                 loaded += 1;
             }
             camera_app.gal.count = loaded;
-            camera_app.gal.next_photo_id = max_id + 1;
+            camera_app.gal.next_photo_id = max_id +| 1;
             self.sd_photos_count = @intCast(loaded);
         }
     };
 }
 
-test "hw_media_hooks scratch regions and id parsers are valid and disjoint" {
+test "hw_media_hooks scratch regions, overflow guards, and direct path join are safe" {
     try std.testing.expectEqual(@as(?u32, 1), parseImgId("IMG_0001.PGM"));
     try std.testing.expectEqual(@as(?u32, 42), parseImgId("img_0042.jpg"));
     try std.testing.expectEqual(@as(?u32, null), parseImgId("README.TXT"));
+    try std.testing.expectEqual(@as(?u32, null), parseImgId("IMG_99999999999.PGM"));
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseImgId("IMG_4294967295.PGM"));
+    try std.testing.expectEqual(@as(?u32, null), parseImgId("IMG_4294967296.PGM"));
+    try std.testing.expectEqual(@as(u32, 1), bytesToKbCeil(0));
+    try std.testing.expectEqual(@as(u32, 1), bytesToKbCeil(1024));
+    try std.testing.expectEqual(@as(u32, 2), bytesToKbCeil(1025));
+    try std.testing.expectEqual(@as(u32, 4_194_304), bytesToKbCeil(std.math.maxInt(u32)));
+    var pbuf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.PGM", joinDirAndFile(&pbuf, "/DCIM/RA8CAM", "IMG_0001.PGM").?);
+    var tiny: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), joinDirAndFile(&tiny, "/DCIM/RA8CAM", "IMG_0001.PGM"));
     try std.testing.expect(endsWithIgnoreCase("IMG_0001.pgm", ".PGM"));
     try std.testing.expectEqual(deterministicTrackId("TONE_48K.WAV"), deterministicTrackId("tone_48k.wav"));
     try std.testing.expect(deterministicTrackId("tone_48k.wav") != 0);

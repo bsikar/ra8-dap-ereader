@@ -83,6 +83,8 @@ pub const ReaderController = struct {
     page_line_count: usize = 0,
     chapter_heading_buf: [80]u8 = @splat(0),
     chapter_heading_len: u8 = 0,
+    status_notice_buf: [64]u8 = @splat(0),
+    status_notice_len: u8 = 0,
 
     needs_redraw: bool = true,
     pending_refresh: RefreshHint = .gc16_full,
@@ -120,6 +122,20 @@ pub const ReaderController = struct {
         return self.chapter_heading_buf[0..self.chapter_heading_len];
     }
 
+    pub fn setStatusNotice(self: *ReaderController, msg: []const u8) void {
+        const n = ui_gfx.utf8SafeLen(msg[0..@min(msg.len, self.status_notice_buf.len)]);
+        @memcpy(self.status_notice_buf[0..n], msg[0..n]);
+        self.status_notice_len = @intCast(n);
+    }
+
+    pub fn clearStatusNotice(self: *ReaderController) void {
+        self.status_notice_len = 0;
+    }
+
+    pub fn statusNotice(self: *const ReaderController) []const u8 {
+        return self.status_notice_buf[0..self.status_notice_len];
+    }
+
     pub fn appendPageTextLine(self: *ReaderController, line: []const u8, is_paragraph_end: bool, is_heading: bool) void {
         self.appendPageTextLineIndented(line, is_paragraph_end, is_heading, false);
     }
@@ -146,6 +162,7 @@ pub const ReaderController = struct {
 
     pub fn navigate(self: *ReaderController, next_screen: Screen) void {
         if (self.screen != next_screen) {
+            self.clearStatusNotice();
             self.screen = next_screen;
             self.markDirty(.gc16_full);
         }
@@ -155,6 +172,7 @@ pub const ReaderController = struct {
         if (self.sync.usb_msc.isLibraryWriteLocked()) return error.LibraryLockedByUsb;
         const book = self.shelf.findBook(book_id) orelse return error.BookNotFound;
 
+        self.clearStatusNotice();
         const prev_pos = self.findSavedPosition(book_id);
         self.engine.openBook(.{
             .book_id = book.id,
@@ -173,6 +191,7 @@ pub const ReaderController = struct {
         if (self.engine.closeBook(self.now_ts)) |pos| {
             self.persistPosition(pos);
         }
+        self.clearStatusNotice();
         self.translate.onSuspend();
         self.screen = .library;
         self.markDirty(.gc16_full);
@@ -442,6 +461,32 @@ pub const ReaderController = struct {
         return null;
     }
 
+    pub fn recordSavedPosition(self: *ReaderController, pos: SavedPosition) void {
+        self.persistPosition(pos);
+    }
+
+    pub fn hitTestLibraryBook(self: *const ReaderController, x: u16, y: u16) ?u32 {
+        const w = @max(self.engine.viewport_w, 1);
+        const h = @max(self.engine.viewport_h, 1);
+        const lo = layout_mod.LibraryLayout.compute(w, h);
+        if (!lo.content.contains(x, y) or self.shelf.book_count == 0) return null;
+        var indices: [library_mod.MAX_BOOKS]usize = undefined;
+        const visible = self.shelf.queryShelf("", &indices);
+        if (visible == 0) return null;
+
+        const metrics = lo.shelfMetrics(&self.shelf);
+        const rel_x: u16 = x -| 12;
+        const rel_y: u16 = y - lo.content.y;
+        const cols: usize = @max(metrics.columns, 1);
+        const col: usize = @min(rel_x / @max(metrics.cell_width_px, 1), cols - 1);
+        const row: usize = rel_y / @max(metrics.cell_height_px, 1);
+        const page_off = std.math.mul(usize, self.shelf.page_index, metrics.items_per_page) catch return null;
+        const row_off = std.math.mul(usize, row, cols) catch return null;
+        const slot = std.math.add(usize, page_off, row_off +| col) catch return null;
+        if (slot >= visible) return null;
+        return self.shelf.books[indices[slot]].id;
+    }
+
     fn afterReaderAction(self: *ReaderController, action: ReaderAction) void {
         if (action == .none) return;
         if (self.engine.progress_dirty) {
@@ -503,23 +548,7 @@ pub const ReaderController = struct {
         }
 
         // Book shelf cards hit-tested via LibraryLayout.
-        if (!lo.content.contains(x, y) or self.shelf.book_count == 0) return false;
-        var indices: [library_mod.MAX_BOOKS]usize = undefined;
-        const visible = self.shelf.queryShelf("", &indices);
-        if (visible == 0) return false;
-
-        const metrics = lo.shelfMetrics(&self.shelf);
-        const rel_x: u16 = x -| 12;
-        const rel_y: u16 = y - lo.content.y;
-        const cols: usize = @max(metrics.columns, 1);
-        const col: usize = @min(rel_x / @max(metrics.cell_width_px, 1), cols - 1);
-        const row: usize = rel_y / @max(metrics.cell_height_px, 1);
-        const page_off = std.math.mul(usize, self.shelf.page_index, metrics.items_per_page) catch return false;
-        const row_off = std.math.mul(usize, row, cols) catch return false;
-        const slot = std.math.add(usize, page_off, row_off +| col) catch return false;
-        if (slot >= visible) return false;
-
-        const book_id = self.shelf.books[indices[slot]].id;
+        const book_id = self.hitTestLibraryBook(x, y) orelse return false;
         self.openBookById(book_id) catch return false;
         return true;
     }

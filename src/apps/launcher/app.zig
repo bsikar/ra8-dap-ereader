@@ -12,7 +12,9 @@ const quick_shade = @import("quick_shade.zig");
 
 pub const max_audio_text_len: usize = 64;
 pub const RadioControlHook = quick_shade.RadioControlHook;
-pub const ThemeHook = quick_shade.ThemeHook;
+pub const SettingsSection = quick_shade.SettingsSection;
+pub const OpenSettingsSectionHook = quick_shade.OpenSettingsSectionHook;
+pub const CleanRefreshHook = quick_shade.CleanRefreshHook;
 
 /// Honest live audio snapshot synced from CPU1 `AudioStatus` (zero-init safe).
 pub const LiveAudioStatus = struct {
@@ -85,7 +87,8 @@ pub const Action = union(enum) {
     shade_frontlight_preset: quick_shade.FrontlightPreset,
     shade_toggle_wifi,
     shade_toggle_bt,
-    shade_toggle_dark_mode,
+    shade_clean_refresh,
+    open_settings_section: quick_shade.SettingsSection,
     shade_cycle_audio_route,
     shade_cycle_refresh_mode,
     shade_full_refresh,
@@ -116,20 +119,24 @@ pub const LauncherApp = struct {
         self.shade.detachRadioControlHook();
     }
 
-    pub fn attachThemeHook(self: *LauncherApp, hook: ThemeHook) void {
-        self.shade.attachThemeHook(hook);
+    pub fn attachOpenSettingsSectionHook(self: *LauncherApp, hook: OpenSettingsSectionHook) void {
+        self.shade.attachOpenSettingsSectionHook(hook);
     }
 
-    pub fn detachThemeHook(self: *LauncherApp) void {
-        self.shade.detachThemeHook();
+    pub fn detachOpenSettingsSectionHook(self: *LauncherApp) void {
+        self.shade.detachOpenSettingsSectionHook();
     }
 
-    /// Synchronizes global dark mode into Launcher/QuickShade without re-firing `theme_hook`.
-    pub fn setDarkMode(self: *LauncherApp, dark_mode: bool) void {
-        if (self.shade.dark_mode != dark_mode) {
-            self.shade.setDarkMode(dark_mode);
-            self.dirty_refresh = .quality_gc16;
-        }
+    pub fn attachCleanRefreshHook(self: *LauncherApp, hook: CleanRefreshHook) void {
+        self.shade.attachCleanRefreshHook(hook);
+    }
+
+    pub fn detachCleanRefreshHook(self: *LauncherApp) void {
+        self.shade.detachCleanRefreshHook();
+    }
+
+    pub fn consumePendingSettingsSection(self: *LauncherApp) ?SettingsSection {
+        return self.shade.consumePendingSettingsSection();
     }
 
     /// Updates the Launcher's live clock in seconds (e.g. `AppContext.uptime_ms / 1000`).
@@ -253,8 +260,12 @@ pub const LauncherApp = struct {
                 self.shade.toggleBt();
                 self.dirty_refresh = .fast_du;
             },
-            .shade_toggle_dark_mode => {
-                self.shade.toggleDarkMode();
+            .shade_clean_refresh => {
+                self.shade.requestCleanRefresh();
+                self.dirty_refresh = .quality_gc16;
+            },
+            .open_settings_section => |section| {
+                self.shade.requestOpenSettingsSection(section);
                 self.dirty_refresh = .quality_gc16;
             },
             .shade_cycle_audio_route => {
@@ -355,7 +366,12 @@ test "launcher grid hit-testing, fwapp launch, recent activity, and quick shade 
     home.handleAction(.{ .shade_set_warm = 70 });
     home.handleAction(.shade_toggle_wifi);
     home.handleAction(.shade_cycle_audio_route);
-    home.handleAction(.shade_close);
+    home.handleAction(.shade_clean_refresh);
+    try std.testing.expect(home.shade.consumeManualRefresh());
+    try std.testing.expectEqual(RefreshHint.quality_gc16, home.consumeRefreshHint());
+    home.handleAction(.{ .open_settings_section = .wifi });
+    try std.testing.expect(!home.shade.open);
+    try std.testing.expectEqual(@as(?SettingsSection, .wifi), home.consumePendingSettingsSection());
     try std.testing.expectEqual(@as(u8, 70), home.shade.frontlight_warm_pct);
     try std.testing.expect(home.shade.wifi_enabled);
     try std.testing.expectEqual(quick_shade.AudioRoute.bal_4_4mm, home.shade.audio_route);

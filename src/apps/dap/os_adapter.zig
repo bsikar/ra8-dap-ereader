@@ -59,7 +59,9 @@ pub fn Adapter(comptime Os: type) type {
                             return true;
                         },
                         .page_next => {
-                            if (self.inner.screen == .now_playing) {
+                            if (btn.long_press) {
+                                self.inner.seekByMs(15_000);
+                            } else if (self.inner.screen == .now_playing) {
                                 self.inner.handleAction(.next_track);
                             } else if (self.inner.screen == .eq_editor) {
                                 self.inner.handleAction(.eq_select_next_band);
@@ -69,7 +71,9 @@ pub fn Adapter(comptime Os: type) type {
                             return true;
                         },
                         .page_prev => {
-                            if (self.inner.screen == .now_playing) {
+                            if (btn.long_press) {
+                                self.inner.seekByMs(-15_000);
+                            } else if (self.inner.screen == .now_playing) {
                                 self.inner.handleAction(.prev_track);
                             } else if (self.inner.screen == .eq_editor) {
                                 self.inner.handleAction(.eq_select_prev_band);
@@ -79,7 +83,9 @@ pub fn Adapter(comptime Os: type) type {
                             return true;
                         },
                         .back => {
-                            if (self.inner.screen == .library) {
+                            if (self.inner.track_modal != .none) {
+                                self.inner.handleAction(.dismiss_track_modal);
+                            } else if (self.inner.screen == .library) {
                                 ctx.goHome() catch {};
                             } else {
                                 self.inner.handleAction(.back);
@@ -97,6 +103,7 @@ pub fn Adapter(comptime Os: type) type {
                     const kind: dap_interaction.TouchKind = switch (t.action) {
                         .tap => .tap,
                         .move => .drag,
+                        .long_press => .long_press,
                         .swipe_left => .swipe_left,
                         .swipe_right => .swipe_right,
                         else => return false,
@@ -256,6 +263,25 @@ test "dap os_adapter routes buttons, seek taps, screen bar, and renders all scre
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .volume_up, .pressed = true } }));
     try std.testing.expectEqual(step_before + 1, adapter.inner.dsp_state.volume.step);
     try std.testing.expectEqual(MockOs.RefreshMode.du, adapter.onFrame(&ctx, &canvas));
+
+    // Long-press page_next / page_prev seeks +/-15s clamped to 0..duration_ms.
+    adapter.inner.handleAction(.{ .seek_to_ms = 20_000 });
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .page_next, .pressed = true, .long_press = true } }));
+    try std.testing.expectEqual(@as(u32, 35_000), adapter.inner.position_ms);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .page_prev, .pressed = true, .long_press = true } }));
+    try std.testing.expectEqual(@as(u32, 20_000), adapter.inner.position_ms);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .page_prev, .pressed = true, .long_press = true } }));
+    try std.testing.expectEqual(@as(u32, 5_000), adapter.inner.position_ms);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .page_prev, .pressed = true, .long_press = true } }));
+    try std.testing.expectEqual(@as(u32, 0), adapter.inner.position_ms);
+
+    // Long-press library track row opens Track Action Sheet; BACK dismisses without leaving app.
+    adapter.inner.handleAction(.{ .open_screen = .library });
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .long_press, .x = 200, .y = 150 } }));
+    try std.testing.expectEqual(dap_app.TrackModal.action_sheet, adapter.inner.track_modal);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .back, .pressed = true } }));
+    try std.testing.expectEqual(dap_app.TrackModal.none, adapter.inner.track_modal);
+    try std.testing.expect(!ctx.went_home);
 
     // Bottom tab tap opens Output & Amp screen, back returns, home goes home.
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 700, .y = 1300 } }));

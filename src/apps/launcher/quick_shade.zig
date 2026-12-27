@@ -54,6 +54,22 @@ pub const FrontlightPreset = enum(u8) {
     daylight_cool,
 };
 
+pub const SettingsSection = enum(u8) {
+    wifi,
+    bluetooth,
+    audio_route,
+    frontlight,
+
+    pub fn label(self: SettingsSection) []const u8 {
+        return switch (self) {
+            .wifi => "Wi-Fi",
+            .bluetooth => "Bluetooth",
+            .audio_route => "Audio Route",
+            .frontlight => "Display & Frontlight",
+        };
+    }
+};
+
 /// Zero-heap platform hook routing QuickShade radio actions to real
 /// `SCI0` (ESP32-C6) / `SCI5` (FSC-BT1058) AT commands and power pins.
 /// All callbacks are optional; unbound callbacks preserve honest local behavior.
@@ -70,11 +86,19 @@ pub const RadioControlHook = struct {
     selectCodec: ?*const fn (ctx: ?*anyopaque, codec: []const u8) bool = null,
 };
 
-/// Global dark-mode propagation hook invoked when the user toggles the
-/// QuickShade dark-mode tile so `fw_os` and all 5 apps switch themes in lockstep.
-pub const ThemeHook = struct {
+/// Zero-heap callback invoked when the user long-presses a QuickShade tile
+/// (`Wi-Fi`, `Bluetooth`, `Audio Route`, `Frontlight`) to jump directly to the
+/// matching Settings/Audio subpage.
+pub const OpenSettingsSectionHook = struct {
     ctx: ?*anyopaque = null,
-    set_dark_mode_fn: *const fn (ctx: ?*anyopaque, dark_mode: bool) void,
+    open_section_fn: *const fn (ctx: ?*anyopaque, section: SettingsSection) void,
+};
+
+/// Zero-heap callback invoked when the user taps the QuickShade Clean Refresh
+/// (GC16) tile to request a full-panel GC16 clean refresh.
+pub const CleanRefreshHook = struct {
+    ctx: ?*anyopaque = null,
+    request_clean_refresh_fn: *const fn (ctx: ?*anyopaque) void,
 };
 
 pub const QuickShade = struct {
@@ -84,14 +108,15 @@ pub const QuickShade = struct {
     wifi_enabled: bool = false,
     bt_enabled: bool = false,
     radios_attached: bool = false,
-    dark_mode: bool = false,
     audio_route: AudioRoute = .se_3_5mm,
     audio_route_attached: bool = false,
     desktop_amp_active: bool = false,
     refresh_mode: RefreshMode = .gc16,
     manual_gc16_requested: bool = false,
+    pending_settings_section: ?SettingsSection = null,
     radio_hook: ?RadioControlHook = null,
-    theme_hook: ?ThemeHook = null,
+    open_settings_hook: ?OpenSettingsSectionHook = null,
+    clean_refresh_hook: ?CleanRefreshHook = null,
 
     pub fn init() QuickShade {
         return .{};
@@ -110,23 +135,40 @@ pub const QuickShade = struct {
         self.radios_attached = false;
     }
 
-    pub fn attachThemeHook(self: *QuickShade, hook: ThemeHook) void {
-        self.theme_hook = hook;
+    pub fn attachOpenSettingsSectionHook(self: *QuickShade, hook: OpenSettingsSectionHook) void {
+        self.open_settings_hook = hook;
     }
 
-    pub fn detachThemeHook(self: *QuickShade) void {
-        self.theme_hook = null;
+    pub fn detachOpenSettingsSectionHook(self: *QuickShade) void {
+        self.open_settings_hook = null;
     }
 
-    /// Synchronizes global dark mode into QuickShade without re-firing `theme_hook`.
-    pub fn setDarkMode(self: *QuickShade, enabled: bool) void {
-        self.dark_mode = enabled;
+    pub fn attachCleanRefreshHook(self: *QuickShade, hook: CleanRefreshHook) void {
+        self.clean_refresh_hook = hook;
     }
 
-    pub fn toggleDarkMode(self: *QuickShade) void {
-        self.dark_mode = !self.dark_mode;
-        if (self.theme_hook) |hook| {
-            hook.set_dark_mode_fn(hook.ctx, self.dark_mode);
+    pub fn detachCleanRefreshHook(self: *QuickShade) void {
+        self.clean_refresh_hook = null;
+    }
+
+    pub fn requestOpenSettingsSection(self: *QuickShade, section: SettingsSection) void {
+        self.pending_settings_section = section;
+        self.open = false;
+        if (self.open_settings_hook) |hook| {
+            hook.open_section_fn(hook.ctx, section);
+        }
+    }
+
+    pub fn consumePendingSettingsSection(self: *QuickShade) ?SettingsSection {
+        const sec = self.pending_settings_section;
+        self.pending_settings_section = null;
+        return sec;
+    }
+
+    pub fn requestCleanRefresh(self: *QuickShade) void {
+        self.manual_gc16_requested = true;
+        if (self.clean_refresh_hook) |hook| {
+            hook.request_clean_refresh_fn(hook.ctx);
         }
     }
 
@@ -326,7 +368,7 @@ test "quick_shade fault injection: frontlight slider clamping, desktop auto-clea
     try std.testing.expect(!shade.consumeManualRefresh());
 }
 
-test "quick_shade RadioControlHook and ThemeHook execute callbacks with honest failure gating" {
+test "quick_shade RadioControlHook, OpenSettingsSectionHook, and CleanRefreshHook execute callbacks cleanly" {
     const MockHooks = struct {
         wifi_toggles: u32 = 0,
         wifi_scans: u32 = 0,
@@ -337,8 +379,9 @@ test "quick_shade RadioControlHook and ThemeHook execute callbacks with honest f
         bt_connects: u32 = 0,
         bt_disconnects: u32 = 0,
         codec_selects: u32 = 0,
-        theme_calls: u32 = 0,
-        last_dark: bool = false,
+        settings_calls: u32 = 0,
+        last_section: SettingsSection = .wifi,
+        clean_refresh_calls: u32 = 0,
         allow: bool = true,
 
         fn toggleWifi(raw: ?*anyopaque, _: bool) bool {
@@ -386,10 +429,14 @@ test "quick_shade RadioControlHook and ThemeHook execute callbacks with honest f
             self.codec_selects += 1;
             return self.allow;
         }
-        fn setDark(raw: ?*anyopaque, dark: bool) void {
+        fn openSettings(raw: ?*anyopaque, section: SettingsSection) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.theme_calls += 1;
-            self.last_dark = dark;
+            self.settings_calls += 1;
+            self.last_section = section;
+        }
+        fn onCleanRefresh(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.clean_refresh_calls += 1;
         }
     };
 
@@ -411,7 +458,8 @@ test "quick_shade RadioControlHook and ThemeHook execute callbacks with honest f
         .disconnectBt = MockHooks.disconnectBt,
         .selectCodec = MockHooks.selectCodec,
     });
-    shade.attachThemeHook(.{ .ctx = &mock, .set_dark_mode_fn = MockHooks.setDark });
+    shade.attachOpenSettingsSectionHook(.{ .ctx = &mock, .open_section_fn = MockHooks.openSettings });
+    shade.attachCleanRefreshHook(.{ .ctx = &mock, .request_clean_refresh_fn = MockHooks.onCleanRefresh });
     try std.testing.expect(shade.radios_attached);
 
     shade.toggleWifi();
@@ -434,13 +482,23 @@ test "quick_shade RadioControlHook and ThemeHook execute callbacks with honest f
     shade.toggleBt();
     try std.testing.expect(shade.bt_enabled);
 
-    // ThemeHook fires on toggleDarkMode and stays silent on setDarkMode sync.
-    shade.toggleDarkMode();
-    try std.testing.expect(shade.dark_mode and mock.last_dark and mock.theme_calls == 1);
-    shade.setDarkMode(false);
-    try std.testing.expect(!shade.dark_mode and mock.theme_calls == 1);
+    // OpenSettingsSectionHook closes shade, records pending section, and invokes callback.
+    shade.setOpen(true);
+    shade.requestOpenSettingsSection(.bluetooth);
+    try std.testing.expect(!shade.open);
+    try std.testing.expectEqual(@as(u32, 1), mock.settings_calls);
+    try std.testing.expectEqual(SettingsSection.bluetooth, mock.last_section);
+    try std.testing.expectEqual(@as(?SettingsSection, .bluetooth), shade.consumePendingSettingsSection());
+    try std.testing.expectEqual(@as(?SettingsSection, null), shade.consumePendingSettingsSection());
+
+    // CleanRefreshHook marks one-shot GC16 request and fires callback.
+    shade.requestCleanRefresh();
+    try std.testing.expectEqual(@as(u32, 1), mock.clean_refresh_calls);
+    try std.testing.expect(shade.consumeManualRefresh());
+    try std.testing.expect(!shade.consumeManualRefresh());
 
     shade.detachRadioControlHook();
-    shade.detachThemeHook();
+    shade.detachOpenSettingsSectionHook();
+    shade.detachCleanRefreshHook();
     try std.testing.expect(!shade.radios_attached);
 }

@@ -13,7 +13,7 @@ const dap_lib = @import("library.zig");
 const dap_out = @import("output.zig");
 const dap_layout = @import("layout.zig");
 
-pub const TouchKind = enum(u8) { tap, drag, swipe_left, swipe_right };
+pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_left, swipe_right };
 
 pub const TouchInput = struct {
     kind: TouchKind,
@@ -77,12 +77,22 @@ pub const HitResult = enum(u8) {
     eq_fine_adjust,
     recorder_control,
     dac_filter_card,
+    track_action_sheet_open,
+    track_sheet_play_now,
+    track_sheet_play_next,
+    track_sheet_add_queue,
+    track_sheet_info,
+    track_sheet_dismiss,
 };
 
 /// Pixel-accurate touch controller strictly backed by `src/apps/dap/layout.zig`.
 pub const TouchController = struct {
     pub fn handleTouch(app: *dap_app.DapApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         if (vw == 0 or vh == 0) return .none;
+        const lo = dap_layout.Layout.compute(vw, vh, app.out_ctrl.active_lockout != .none);
+        if (app.track_modal != .none) {
+            return handleTrackModalTouch(app, &lo, input);
+        }
 
         if (input.kind == .swipe_left) {
             if (app.screen == .now_playing) {
@@ -101,7 +111,6 @@ pub const TouchController = struct {
             return .swipe_action;
         }
 
-        const lo = dap_layout.Layout.compute(vw, vh, app.out_ctrl.active_lockout != .none);
         const px: i32 = input.x;
         const py: i32 = input.y;
 
@@ -123,10 +132,102 @@ pub const TouchController = struct {
         };
     }
 
-    fn handleLibraryTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
+    fn handleTrackModalTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
         if (input.kind != .tap) return .none;
         const px: i32 = input.x;
         const py: i32 = input.y;
+
+        if (app.track_modal == .action_sheet) {
+            if (lo.track_sheet_btns[0].contains(px, py)) {
+                app.handleAction(.track_action_play_now);
+                return .track_sheet_play_now;
+            }
+            if (lo.track_sheet_btns[1].contains(px, py)) {
+                app.handleAction(.track_action_play_next);
+                return .track_sheet_play_next;
+            }
+            if (lo.track_sheet_btns[2].contains(px, py)) {
+                app.handleAction(.track_action_add_to_queue);
+                return .track_sheet_add_queue;
+            }
+            if (lo.track_sheet_btns[3].contains(px, py)) {
+                app.handleAction(.track_action_info);
+                return .track_sheet_info;
+            }
+            if (lo.track_sheet_cancel.contains(px, py) or !lo.track_sheet_card.contains(px, py)) {
+                app.handleAction(.dismiss_track_modal);
+                return .track_sheet_dismiss;
+            }
+            return .none;
+        }
+
+        if (app.track_modal == .track_info) {
+            if (lo.track_info_close.contains(px, py) or !lo.track_info_card.contains(px, py)) {
+                app.handleAction(.dismiss_track_modal);
+                return .track_sheet_dismiss;
+            }
+        }
+        return .none;
+    }
+
+    fn resolveTrackIdForRow(app: *const dap_app.DapApp, row: usize) ?u32 {
+        var ids: [dap_lib.max_tracks]u32 = undefined;
+        var names: [dap_lib.max_tracks][]const u8 = undefined;
+        return switch (app.browse_tab) {
+            .tracks => blk: {
+                const n = app.lib.collectMusicTracks(&ids);
+                break :blk if (row < n) ids[row] else null;
+            },
+            .audiobooks => blk: {
+                const n = app.lib.collectAudiobooks(&ids);
+                break :blk if (row < n) ids[row] else null;
+            },
+            .artists => blk: {
+                const n = app.lib.collectUniqueArtists(&names);
+                if (row >= n) break :blk null;
+                const cnt = app.lib.collectTracksByArtist(names[row], &ids);
+                break :blk if (cnt > 0) ids[0] else null;
+            },
+            .albums => blk: {
+                const n = app.lib.collectUniqueAlbums(null, &names);
+                if (row >= n) break :blk null;
+                const cnt = app.lib.collectTracksByAlbum(names[row], &ids);
+                break :blk if (cnt > 0) ids[0] else null;
+            },
+            .folders => blk: {
+                const n = app.lib.collectUniqueFolders(&names);
+                if (row >= n) break :blk null;
+                const cnt = app.lib.collectTracksByFolder(names[row], &ids);
+                break :blk if (cnt > 0) ids[0] else null;
+            },
+            .cue_sheets => if (row < app.lib.cue_count and app.lib.cue_sheets[row].track_count > 0)
+                app.lib.cue_sheets[row].tracks()[0]
+            else
+                null,
+            .playlists => if (row < app.lib.playlist_count and app.lib.playlists[row].track_count > 0)
+                app.lib.playlists[row].tracks()[0]
+            else
+                null,
+        };
+    }
+
+    fn handleLibraryTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
+        if (input.kind != .tap and input.kind != .long_press) return .none;
+        const px: i32 = input.x;
+        const py: i32 = input.y;
+
+        if (input.kind == .long_press) {
+            if (lo.lib_list.contains(px, py) and lo.lib_row_h > 0) {
+                const row = (input.y - lo.lib_list.y) / lo.lib_row_h;
+                if (!lo.libraryRowHit(row).contains(px, py)) return .none;
+                if (resolveTrackIdForRow(app, row)) |tid| {
+                    app.selected_index = row;
+                    app.handleAction(.{ .open_track_action_sheet = tid });
+                    return .track_action_sheet_open;
+                }
+            }
+            return .none;
+        }
 
         for (lo.browse_tabs, 0..) |tab_r, idx| {
             if (tab_r.contains(px, py)) {
@@ -537,4 +638,94 @@ test "dap interaction fault injection: maxInt(u16) coords, tiny viewports, EQ sy
     try std.testing.expect(dap.out_ctrl.emergency_muted);
     try std.testing.expectEqual(dap_out.AmpMode.portable, dap.out_ctrl.amp_mode);
     try std.testing.expectEqual(dap_app.PlaybackState.paused, dap.playback);
+}
+
+test "dap interaction long-press track opens Track Action Sheet with Play Now/Next/Queue/Info and outside-tap dismiss" {
+    var dap = dap_app.DapApp.init();
+    try dap.lib.addTrack(.{ .id = 10, .title = "Alpha", .artist = "Art", .album = "Alb", .duration_ms = 120_000 });
+    try dap.lib.addTrack(.{ .id = 20, .title = "Beta", .artist = "Art", .album = "Alb", .duration_ms = 150_000 });
+    try dap.lib.addTrack(.{ .id = 30, .title = "Gamma", .artist = "Art", .album = "Alb", .duration_ms = 180_000 });
+    dap.handleAction(.{ .select_browse_tab = .tracks });
+
+    const lo = dap_layout.Layout.compute(1072, 1344, false);
+    const row0 = lo.libraryRowHit(0);
+    const row1 = lo.libraryRowHit(1);
+    const row2 = lo.libraryRowHit(2);
+
+    // Long-press row 0 -> Track Action Sheet -> Play Now.
+    try std.testing.expectEqual(HitResult.track_action_sheet_open, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .long_press,
+        .x = row0.x + row0.w / 2,
+        .y = row0.y + row0.h / 2,
+    }));
+    try std.testing.expectEqual(dap_app.TrackModal.action_sheet, dap.track_modal);
+    try std.testing.expectEqual(@as(u32, 10), dap.modal_track_id);
+    try std.testing.expectEqual(HitResult.track_sheet_play_now, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.track_sheet_btns[0].x + lo.track_sheet_btns[0].w / 2,
+        .y = lo.track_sheet_btns[0].y + lo.track_sheet_btns[0].h / 2,
+    }));
+    try std.testing.expectEqual(dap_app.Screen.now_playing, dap.screen);
+    try std.testing.expectEqual(@as(u32, 10), dap.currentTrack().?.id);
+
+    // Return to library, long-press row 2 -> Add to Queue, long-press row 1 -> Play Next.
+    dap.handleAction(.{ .open_screen = .library });
+    try std.testing.expectEqual(HitResult.track_action_sheet_open, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .long_press,
+        .x = row2.x + row2.w / 2,
+        .y = row2.y + row2.h / 2,
+    }));
+    try std.testing.expectEqual(HitResult.track_sheet_add_queue, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.track_sheet_btns[2].x + lo.track_sheet_btns[2].w / 2,
+        .y = lo.track_sheet_btns[2].y + lo.track_sheet_btns[2].h / 2,
+    }));
+    try std.testing.expectEqual(@as(usize, 2), dap.queue_len);
+    try std.testing.expectEqual(@as(u32, 30), dap.queue[1]);
+
+    try std.testing.expectEqual(HitResult.track_action_sheet_open, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .long_press,
+        .x = row1.x + row1.w / 2,
+        .y = row1.y + row1.h / 2,
+    }));
+    try std.testing.expectEqual(HitResult.track_sheet_play_next, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.track_sheet_btns[1].x + lo.track_sheet_btns[1].w / 2,
+        .y = lo.track_sheet_btns[1].y + lo.track_sheet_btns[1].h / 2,
+    }));
+    try std.testing.expectEqual(@as(usize, 3), dap.queue_len);
+    try std.testing.expectEqual(@as(u32, 20), dap.queue[1]);
+    try std.testing.expectEqual(@as(u32, 30), dap.queue[2]);
+
+    // Long-press row 1 -> Track Info -> outside-tap dismiss.
+    try std.testing.expectEqual(HitResult.track_action_sheet_open, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .long_press,
+        .x = row1.x + row1.w / 2,
+        .y = row1.y + row1.h / 2,
+    }));
+    try std.testing.expectEqual(HitResult.track_sheet_info, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.track_sheet_btns[3].x + lo.track_sheet_btns[3].w / 2,
+        .y = lo.track_sheet_btns[3].y + lo.track_sheet_btns[3].h / 2,
+    }));
+    try std.testing.expectEqual(dap_app.TrackModal.track_info, dap.track_modal);
+    try std.testing.expectEqual(HitResult.track_sheet_dismiss, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = 10,
+        .y = 10,
+    }));
+    try std.testing.expectEqual(dap_app.TrackModal.none, dap.track_modal);
+
+    // Outside-tap dismiss directly from Track Action Sheet.
+    try std.testing.expectEqual(HitResult.track_action_sheet_open, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .long_press,
+        .x = row0.x + row0.w / 2,
+        .y = row0.y + row0.h / 2,
+    }));
+    try std.testing.expectEqual(HitResult.track_sheet_dismiss, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = 10,
+        .y = 10,
+    }));
+    try std.testing.expectEqual(dap_app.TrackModal.none, dap.track_modal);
 }

@@ -50,6 +50,7 @@ pub fn Adapter(comptime Os: type) type {
                         .back => {
                             switch (self.inner.modal) {
                                 .action_sheet => self.inner.handleAction(.action_sheet_cancel),
+                                .info_sheet => self.inner.handleAction(.info_close),
                                 .text_input => self.inner.handleAction(.text_input_cancel),
                                 .move_picker => self.inner.handleAction(.move_cancel),
                                 .delete_confirm => self.inner.handleAction(.delete_cancel),
@@ -126,13 +127,9 @@ pub fn Adapter(comptime Os: type) type {
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
             var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const theme: *const ui_gfx.Theme = if (self.inner.dark_mode)
-                &ui_gfx.Theme.epaper_dark
-            else
-                &ui_gfx.Theme.epaper_light;
             _ = files_render.Renderer.draw(&self.inner, .{
                 .surf = &surf,
-                .theme = theme,
+                .theme = &ui_gfx.Theme.epaper_light,
             });
             surf.commitToFwOsCanvas(canvas);
             return switch (hint) {
@@ -270,6 +267,22 @@ test "files os_adapter matches fw_os.App contract, navigates via touch & buttons
 
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .back, .pressed = true } }));
     try std.testing.expect(ctx.went_home);
+
+    // Long-press on file row opens Action Sheet; Info opens info_sheet; BACK dismisses.
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{
+        .action = .long_press,
+        .x = lo.rows[1].card.x + lo.rows[1].card.w / 2,
+        .y = lo.rows[1].card.y + lo.rows[1].card.h / 2,
+    } }));
+    try std.testing.expectEqual(files_app.ModalState.action_sheet, adapter.inner.modal);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{
+        .action = .tap,
+        .x = lo.sheet_btns[4].x + lo.sheet_btns[4].w / 2,
+        .y = lo.sheet_btns[4].y + lo.sheet_btns[4].h / 2,
+    } }));
+    try std.testing.expectEqual(files_app.ModalState.info_sheet, adapter.inner.modal);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .back, .pressed = true } }));
+    try std.testing.expectEqual(files_app.ModalState.none, adapter.inner.modal);
 
     // Header BACK tap also triggers goHome via LaunchHomeHook / exit_requested.
     ctx.went_home = false;

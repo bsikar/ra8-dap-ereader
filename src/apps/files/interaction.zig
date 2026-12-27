@@ -37,7 +37,9 @@ pub const HitResult = enum(u8) {
     sheet_rename,
     sheet_move,
     sheet_delete,
+    sheet_info,
     sheet_cancel,
+    info_close,
     input_key,
     input_backspace,
     input_clear,
@@ -72,6 +74,7 @@ pub const TouchController = struct {
 
         return switch (app.modal) {
             .action_sheet => handleActionSheet(app, &lo, input),
+            .info_sheet => handleInfoSheet(app, &lo, input),
             .text_input => handleTextInput(app, &lo, input),
             .move_picker => handleMovePicker(app, &lo, input),
             .delete_confirm => handleDeleteConfirm(app, &lo, input),
@@ -132,15 +135,18 @@ pub const TouchController = struct {
         const start_idx = app.pageStartIndex(app.rows_per_page);
         for (lo.rows[0..lo.visible_row_count], 0..) |row, i| {
             if (start_idx + i >= app.entry_count) break;
+            if (input.kind == .long_press) {
+                if (row.card.contains(px, py)) {
+                    app.handleAction(.{ .open_action_sheet = i });
+                    return .row_action_menu;
+                }
+                continue;
+            }
             if (row.action_btn.contains(px, py)) {
                 app.handleAction(.{ .open_action_sheet = i });
                 return .row_action_menu;
             }
             if (row.tap_body.contains(px, py)) {
-                if (input.kind == .long_press) {
-                    app.handleAction(.{ .open_action_sheet = i });
-                    return .row_action_menu;
-                }
                 app.handleAction(.{ .activate_row = i });
                 return .row_activate;
             }
@@ -170,11 +176,31 @@ pub const TouchController = struct {
             return .sheet_delete;
         }
         if (lo.sheet_btns[4].contains(px, py)) {
+            app.handleAction(.action_sheet_info);
+            return .sheet_info;
+        }
+        if (lo.sheet_btns[5].contains(px, py)) {
             app.handleAction(.action_sheet_cancel);
             return .sheet_cancel;
         }
         if (!lo.sheet_card.contains(px, py)) {
             app.handleAction(.action_sheet_cancel);
+            return .modal_backdrop_dismiss;
+        }
+        return .none;
+    }
+
+    fn handleInfoSheet(app: *files_app.FilesApp, lo: *const files_layout.Layout, input: TouchInput) HitResult {
+        if (input.kind != .tap) return .none;
+        const px: i32 = input.x;
+        const py: i32 = input.y;
+
+        if (lo.info_close_btn.contains(px, py)) {
+            app.handleAction(.info_close);
+            return .info_close;
+        }
+        if (!lo.info_card.contains(px, py)) {
+            app.handleAction(.info_close);
             return .modal_backdrop_dismiss;
         }
         return .none;
@@ -433,6 +459,26 @@ test "files TouchController hit-tests header, quick-jump, pagination, action she
         .y = centerY(lo.move_confirm_btn),
     }));
     try std.testing.expectEqual(@as(u32, 1), fs.move_calls);
+
+    // Long press folder row 0 -> Action Sheet -> INFO -> dismiss via CLOSE and outside tap.
+    try std.testing.expectEqual(HitResult.row_action_menu, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .long_press,
+        .x = centerX(lo.rows[0].card),
+        .y = centerY(lo.rows[0].card),
+    }));
+    try std.testing.expectEqual(files_app.ModalState.action_sheet, app.modal);
+    try std.testing.expectEqual(HitResult.sheet_info, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.sheet_btns[4]),
+        .y = centerY(lo.sheet_btns[4]),
+    }));
+    try std.testing.expectEqual(files_app.ModalState.info_sheet, app.modal);
+    try std.testing.expectEqual(HitResult.info_close, TouchController.handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = centerX(lo.info_close_btn),
+        .y = centerY(lo.info_close_btn),
+    }));
+    try std.testing.expectEqual(files_app.ModalState.none, app.modal);
 
     // Long press row 1 -> Action Sheet -> DELETE -> DELETE confirm.
     try std.testing.expectEqual(HitResult.row_action_menu, TouchController.handleTouch(&app, 1072, 1408, .{

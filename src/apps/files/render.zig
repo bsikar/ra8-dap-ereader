@@ -212,6 +212,10 @@ fn renderDraw(app: *const files_app.FilesApp, ctx: RenderCtx) RenderStats {
             drawDeleteModal(app, ctx, &lo);
             stats.modal_drawn = .delete_confirm;
         },
+        .optimize_confirm => {
+            drawOptimizeModal(app, ctx, &lo);
+            stats.modal_drawn = .optimize_confirm;
+        },
     }
 
     if (app.toast != .none and app.modal != .none) {
@@ -234,7 +238,17 @@ fn drawHeader(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout)
 
     if (!lo.header_title.isEmpty()) {
         const role: ui_gfx.FontRole = if (lo.compact) .body else .heading;
-        txt(ctx, lo.header_title, role, files_app.FilesApp.display_name, .left, th.ink, th.surface);
+        if (app.bulk_mode) {
+            var tbuf: [32]u8 = undefined;
+            const n = app.selectedCount();
+            const title = if (n == 0)
+                "Select Items"
+            else
+                std.fmt.bufPrint(&tbuf, "{d} Selected", .{n}) catch "Select Items";
+            txt(ctx, lo.header_title, role, title, .left, th.ink, th.surface);
+        } else {
+            txt(ctx, lo.header_title, role, files_app.FilesApp.display_name, .left, th.ink, th.surface);
+        }
     }
 
     if (!lo.header_new_pill.isEmpty()) {
@@ -268,6 +282,11 @@ fn drawBreadcrumb(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Lay
         txt(ctx, lo.breadcrumb_path, role, path_txt, .left, th.ink, th.bg);
     }
 
+    if (!lo.breadcrumb_select_pill.isEmpty()) {
+        const sel_lbl = if (app.bulk_mode) "Done" else "Select";
+        drawPillBtn(ctx, lo.breadcrumb_select_pill, .caption, sel_lbl, app.bulk_mode, app.sd_mounted, th.bg);
+    }
+
     if (!lo.breadcrumb_up_pill.isEmpty()) {
         drawPillBtn(ctx, lo.breadcrumb_up_pill, .caption, "Up", false, !app.isAtRoot(), th.bg);
     }
@@ -298,7 +317,9 @@ fn drawFileList(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layou
         const abs_idx = start_idx + i;
         if (abs_idx >= app.entry_count) break;
         const entry = &app.entries[abs_idx];
-        const selected = (app.modal != .none and abs_idx == app.selected_entry_idx);
+        const bulk_checked = app.bulk_mode and app.isIndexSelected(abs_idx);
+        const modal_selected = (!app.bulk_mode and app.modal != .none and abs_idx == app.selected_entry_idx);
+        const selected = bulk_checked or modal_selected;
         const card_bg = if (selected) th.surface_alt else th.surface;
         const card_border = if (selected) th.border_strong else th.border;
 
@@ -307,41 +328,79 @@ fn drawFileList(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layou
             ui_gfx.strokeRoundedRect(ctx.surf, row.card, th.radius_card, 2, th.border_strong);
         }
 
-        drawEntryIcon(ctx, entry.kind, row.icon_rect, th.ink, card_bg);
-
-        if (!row.name_rect.isEmpty()) {
-            var name_buf: [files_app.max_name_len + 4]u8 = undefined;
-            const role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
-            const display = formatEllipsis(ctx.font(role), entry.name(), row.name_rect.w, &name_buf);
-            txt(ctx, row.name_rect, role, display, .left, th.ink, card_bg);
-        }
-
-        var sz_buf: [24]u8 = undefined;
-        const sz_str = files_app.formatSize(&sz_buf, entry.size_bytes, entry.is_dir);
-
-        if (!row.meta_rect.isEmpty()) {
-            var meta_buf: [48]u8 = undefined;
-            const kind_lbl = if (entry.is_dir) "Folder" else entry.kind.label();
-            const meta = if (!entry.is_dir and row.size_rect.isEmpty()) blk: {
-                var mw = ui_gfx.fmt.SliceWriter.init(&meta_buf);
-                mw.writeSlice(kind_lbl);
-                mw.writeDotSep();
-                mw.writeSlice(sz_str);
-                break :blk mw.written();
-            } else kind_lbl;
-            txt(ctx, row.meta_rect, .caption, meta, .left, th.muted, card_bg);
-        }
-
-        if (!entry.is_dir and !row.size_rect.isEmpty()) {
-            txt(ctx, row.size_rect, .caption, sz_str, .right, th.ink_soft, card_bg);
-        }
-
-        if (!row.action_btn.isEmpty()) {
-            drawDotsActionBtn(ctx, row.action_btn);
+        if (app.bulk_mode) {
+            if (bulk_checked and row.card.h > 20) {
+                const bar_w: u16 = if (lo.compact) 4 else 6;
+                const bar_r = Rect.init(row.card.x +| 4, row.card.y +| 10, bar_w, row.card.h -| 20);
+                ui_gfx.fillRoundedRect(ctx.surf, bar_r, bar_w / 2, th.accent);
+            }
+            drawCheckbox(ctx, row.checkbox_rect, bulk_checked);
+            drawEntryIcon(ctx, entry.kind, row.bulk_icon_rect, th.ink, card_bg);
+            drawRowTexts(ctx, lo.compact, entry, row.bulk_name_rect, row.bulk_meta_rect, row.bulk_size_rect, card_bg);
+        } else {
+            drawEntryIcon(ctx, entry.kind, row.icon_rect, th.ink, card_bg);
+            drawRowTexts(ctx, lo.compact, entry, row.name_rect, row.meta_rect, row.size_rect, card_bg);
+            if (!row.action_btn.isEmpty()) {
+                drawDotsActionBtn(ctx, row.action_btn);
+            }
         }
         drawn += 1;
     }
     return drawn;
+}
+
+fn drawCheckbox(ctx: RenderCtx, r: Rect, checked: bool) void {
+    if (r.w < 12 or r.h < 12) return;
+    const th = ctx.theme;
+    const rad: u16 = 6;
+    if (checked) {
+        ui_gfx.fillRoundedRect(ctx.surf, r, rad, th.accent);
+        const isz: u16 = r.w * 2 / 3;
+        const ix: u16 = r.x +| (r.w -| isz) / 2;
+        const iy: u16 = r.y +| (r.h -| isz) / 2;
+        ui_gfx.drawIcon(ctx.surf, .check, ix, iy, isz, th.accent_fg, th.accent);
+    } else {
+        ui_gfx.fillRoundedRect(ctx.surf, r, rad, th.bg);
+        ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 2, th.border_strong);
+    }
+}
+
+fn drawRowTexts(
+    ctx: RenderCtx,
+    compact: bool,
+    entry: *const files_app.FileEntry,
+    name_rect: Rect,
+    meta_rect: Rect,
+    size_rect: Rect,
+    card_bg: Color,
+) void {
+    const th = ctx.theme;
+    if (!name_rect.isEmpty()) {
+        var name_buf: [files_app.max_name_len + 4]u8 = undefined;
+        const role: ui_gfx.FontRole = if (compact) .caption else .body;
+        const display = formatEllipsis(ctx.font(role), entry.name(), name_rect.w, &name_buf);
+        txt(ctx, name_rect, role, display, .left, th.ink, card_bg);
+    }
+
+    var sz_buf: [24]u8 = undefined;
+    const sz_str = files_app.formatSize(&sz_buf, entry.size_bytes, entry.is_dir);
+
+    if (!meta_rect.isEmpty()) {
+        var meta_buf: [48]u8 = undefined;
+        const kind_lbl = if (entry.is_dir) "Folder" else entry.kind.label();
+        const meta = if (!entry.is_dir and size_rect.isEmpty()) blk: {
+            var mw = ui_gfx.fmt.SliceWriter.init(&meta_buf);
+            mw.writeSlice(kind_lbl);
+            mw.writeDotSep();
+            mw.writeSlice(sz_str);
+            break :blk mw.written();
+        } else kind_lbl;
+        txt(ctx, meta_rect, .caption, meta, .left, th.muted, card_bg);
+    }
+
+    if (!entry.is_dir and !size_rect.isEmpty()) {
+        txt(ctx, size_rect, .caption, sz_str, .right, th.ink_soft, card_bg);
+    }
 }
 
 fn drawEmptyState(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -371,6 +430,11 @@ fn drawFooter(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout)
     ctx.surf.fillRect(lo.footer_bar, th.surface);
     ui_gfx.drawRule(ctx.surf, 0, lo.footer_bar.y, lo.footer_bar.w, th.border_strong, false);
 
+    if (app.bulk_mode) {
+        drawBulkActionBar(app, ctx, lo);
+        return;
+    }
+
     const per_page = @max(lo.visible_row_count, 1);
     const total_pages = files_app.FilesApp.pageCountFor(app.entry_count, per_page);
     const cur_page = @min(app.page_index, total_pages - 1);
@@ -395,6 +459,40 @@ fn drawFooter(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout)
     }
 }
 
+fn drawBulkActionBar(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
+    const th = ctx.theme;
+    const sel_n = app.selectedCount();
+    const opt_n = app.selectedOptimizableCount();
+    const all_selected = app.entry_count > 0 and sel_n == app.entry_count;
+
+    const all_lbl = if (all_selected) "None" else "All";
+    drawPillBtn(ctx, lo.bulk_all_btn, .caption, all_lbl, false, app.entry_count > 0, th.bg);
+
+    var mv_buf: [24]u8 = undefined;
+    const mv_lbl = std.fmt.bufPrint(&mv_buf, "Move ({d})", .{sel_n}) catch "Move";
+    drawPillBtn(ctx, lo.bulk_move_btn, .caption, mv_lbl, false, sel_n > 0, th.bg);
+
+    var opt_buf: [28]u8 = undefined;
+    const opt_full = std.fmt.bufPrint(&opt_buf, "Optimize ({d})", .{opt_n}) catch "Optimize";
+    var opt_short_buf: [20]u8 = undefined;
+    const opt_lbl = if (lo.compact and ui_gfx.measureText(ctx.font(.caption), opt_full) + 10 > lo.bulk_opt_btn.w)
+        (std.fmt.bufPrint(&opt_short_buf, "Opt ({d})", .{opt_n}) catch "Opt")
+    else
+        opt_full;
+    drawPillBtn(ctx, lo.bulk_opt_btn, .caption, opt_lbl, false, opt_n > 0, th.bg);
+
+    var del_buf: [24]u8 = undefined;
+    const del_full = std.fmt.bufPrint(&del_buf, "Delete ({d})", .{sel_n}) catch "Delete";
+    var del_short_buf: [20]u8 = undefined;
+    const del_lbl = if (lo.compact and ui_gfx.measureText(ctx.font(.caption), del_full) + 10 > lo.bulk_delete_btn.w)
+        (std.fmt.bufPrint(&del_short_buf, "Del ({d})", .{sel_n}) catch "Del")
+    else
+        del_full;
+    drawPillBtn(ctx, lo.bulk_delete_btn, .caption, del_lbl, false, sel_n > 0, th.bg);
+
+    drawPillBtn(ctx, lo.bulk_done_btn, .caption, "Done", true, true, th.bg);
+}
+
 fn drawToast(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
     if (lo.toast_rect.isEmpty() or app.toast == .none) return;
     const th = ctx.theme;
@@ -402,7 +500,7 @@ fn drawToast(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) 
     const rad = @min(th.radius_pill, tr.h / 2);
     ui_gfx.fillRoundedRect(ctx.surf, tr, rad, th.accent);
     ui_gfx.strokeRoundedRect(ctx.surf, tr, rad, 2, th.border_strong);
-    txt(ctx, tr.insetXY(14, 0), .caption, app.toast.label(), .center, th.accent_fg, th.accent);
+    txt(ctx, tr.insetXY(14, 0), .caption, app.toastText(), .center, th.accent_fg, th.accent);
 }
 
 fn drawDotsActionBtn(ctx: RenderCtx, r: Rect) void {
@@ -432,47 +530,61 @@ fn drawModalFrame(ctx: RenderCtx, card: Rect) void {
 }
 
 fn drawActionSheet(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
-    if (lo.sheet_card.isEmpty()) return;
+    const is_opt = app.isSelectedEntryOptimizable();
+    const card = if (is_opt) lo.sheet_opt_card else lo.sheet_card;
+    const title_r = if (is_opt) lo.sheet_opt_title else lo.sheet_title;
+    const sub_r = if (is_opt) lo.sheet_opt_subtitle else lo.sheet_subtitle;
+    const div_y = if (is_opt) lo.sheet_opt_divider_y else lo.sheet_divider_y;
+    if (card.isEmpty()) return;
     const th = ctx.theme;
-    drawModalFrame(ctx, lo.sheet_card);
+    drawModalFrame(ctx, card);
 
     const entry = app.selectedEntry();
     const is_dir = if (entry) |e| e.is_dir else false;
 
-    if (!lo.sheet_title.isEmpty()) {
+    if (!title_r.isEmpty()) {
         var nbuf: [files_app.max_name_len + 4]u8 = undefined;
         const title = if (entry) |e|
-            formatEllipsis(ctx.font(.body), e.name(), lo.sheet_title.w, &nbuf)
+            formatEllipsis(ctx.font(.body), e.name(), title_r.w, &nbuf)
         else
             "Item Actions";
-        txt(ctx, lo.sheet_title, .body, title, .center, th.ink, th.bg);
+        txt(ctx, title_r, .body, title, .center, th.ink, th.bg);
     }
-    if (!lo.sheet_subtitle.isEmpty()) {
+    if (!sub_r.isEmpty()) {
         var sz_buf: [24]u8 = undefined;
         const sub = if (entry) |e|
             (if (e.is_dir) "Folder" else files_app.formatSize(&sz_buf, e.size_bytes, false))
         else
             "";
-        txt(ctx, lo.sheet_subtitle, .caption, sub, .center, th.muted, th.bg);
+        txt(ctx, sub_r, .caption, sub, .center, th.muted, th.bg);
     }
 
-    if (lo.sheet_divider_y > lo.sheet_card.y and lo.sheet_divider_y < lo.sheet_card.bottom()) {
+    if (div_y > card.y and div_y < card.bottom()) {
         const pad_x: u16 = if (lo.compact) 18 else 28;
-        ui_gfx.drawRule(ctx.surf, lo.sheet_card.x +| pad_x, lo.sheet_divider_y, lo.sheet_card.w -| (pad_x *| 2), th.border, false);
+        ui_gfx.drawRule(ctx.surf, card.x +| pad_x, div_y, card.w -| (pad_x *| 2), th.border, false);
     }
 
-    const labels = [6][]const u8{
+    const labels = [7][]const u8{
         if (is_dir) "Open Folder" else "Open",
         "Rename",
         "Move",
         "Delete",
         "Info",
         "Cancel",
+        "Optimize (.RBOOK)",
     };
-    for (lo.sheet_btns, 0..) |btn, i| {
+    const btn_count: usize = if (is_opt) 7 else 6;
+    for (0..btn_count) |i| {
+        const btn = if (is_opt) lo.sheet_opt_btns[i] else lo.sheet_btns[i];
         if (btn.isEmpty()) continue;
         if (i == 0) {
             drawPillBtn(ctx, btn, .body, labels[i], true, true, th.bg);
+        } else if (i == 6) {
+            // Prominent outlined Optimize (.RBOOK) action for .EPUB / .CBZ files
+            const rad = @min(th.radius_pill, btn.h / 2);
+            ui_gfx.fillRoundedRect(ctx.surf, btn, rad, th.bg);
+            ui_gfx.strokeRoundedRect(ctx.surf, btn, rad, 2, th.border_strong);
+            txt(ctx, btn.insetXY(8, 0), .body, labels[i], .center, th.ink, th.bg);
         } else if (i == 3) {
             // Visually separated destructive Delete action with trash icon + bold outline
             const rad = @min(th.radius_pill, btn.h / 2);
@@ -596,7 +708,14 @@ fn drawMoveModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layo
 
     txt(ctx, lo.move_title, .body, "MOVE TO FOLDER", .center, th.ink, th.bg);
     if (!lo.move_subtitle.isEmpty()) {
-        const sub = if (app.selectedEntry()) |e| e.name() else "";
+        var bulk_sub_buf: [32]u8 = undefined;
+        const sub = if (app.bulk_move_pending) blk: {
+            const n = app.selectedCount();
+            break :blk if (n == 1)
+                "1 item selected"
+            else
+                std.fmt.bufPrint(&bulk_sub_buf, "{d} items selected", .{n}) catch "Items selected";
+        } else if (app.selectedEntry()) |e| e.name() else "";
         var sbuf: [files_app.max_name_len + 4]u8 = undefined;
         const shown = formatEllipsis(ctx.font(.caption), sub, lo.move_subtitle.w, &sbuf);
         txt(ctx, lo.move_subtitle, .caption, shown, .center, th.muted, th.bg);
@@ -641,6 +760,29 @@ fn drawDeleteModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const La
     const th = ctx.theme;
     drawModalFrame(ctx, lo.delete_card);
 
+    if (app.bulk_delete_pending) {
+        const n = app.selectedCount();
+        var tbuf: [36]u8 = undefined;
+        const title = if (n == 1)
+            "Delete 1 item?"
+        else
+            std.fmt.bufPrint(&tbuf, "Delete {d} items?", .{n}) catch "Delete items?";
+        txt(ctx, lo.delete_title, .heading, title, .center, th.ink, th.bg);
+        if (!lo.delete_target_rect.isEmpty()) {
+            var pbuf: [files_app.max_path_len + 24]u8 = undefined;
+            const raw = std.fmt.bufPrint(&pbuf, "In {s}", .{app.currentPath()}) catch app.currentPath();
+            var ebuf: [files_app.max_path_len + 28]u8 = undefined;
+            const shown = formatEllipsis(ctx.font(.body), raw, lo.delete_target_rect.w, &ebuf);
+            txt(ctx, lo.delete_target_rect, .body, shown, .center, th.ink, th.bg);
+        }
+        if (!lo.delete_warn_rect.isEmpty()) {
+            txt(ctx, lo.delete_warn_rect, .caption, "This cannot be undone.", .center, th.muted, th.bg);
+        }
+        drawPillBtn(ctx, lo.delete_cancel_btn, .body, "Cancel", false, true, th.bg);
+        drawPillBtn(ctx, lo.delete_confirm_btn, .body, "Delete All", true, true, th.bg);
+        return;
+    }
+
     const entry = app.selectedEntry();
     const is_dir = if (entry) |e| e.is_dir else false;
     txt(ctx, lo.delete_title, .heading, if (is_dir) "DELETE FOLDER?" else "DELETE FILE?", .center, th.ink, th.bg);
@@ -659,6 +801,69 @@ fn drawDeleteModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const La
 
     drawPillBtn(ctx, lo.delete_cancel_btn, .body, "Cancel", false, true, th.bg);
     drawPillBtn(ctx, lo.delete_confirm_btn, .body, "Delete", true, true, th.bg);
+}
+
+fn drawOptimizeModal(app: *const files_app.FilesApp, ctx: RenderCtx, lo: *const Layout) void {
+    if (lo.opt_card.isEmpty()) return;
+    const th = ctx.theme;
+    drawModalFrame(ctx, lo.opt_card);
+
+    const title_role: ui_gfx.FontRole = if (lo.compact) .body else .heading;
+    var tbuf: [40]u8 = undefined;
+    const title = if (app.optimize_bulk_pending) blk: {
+        const n = app.selectedOptimizableCount();
+        break :blk if (n == 1)
+            "Optimize 1 Book?"
+        else
+            std.fmt.bufPrint(&tbuf, "Optimize {d} Books?", .{n}) catch "Optimize Books?";
+    } else "Optimize to .RBOOK?";
+    txt(ctx, lo.opt_title, title_role, title, .center, th.ink, th.bg);
+
+    if (!lo.opt_target_rect.isEmpty()) {
+        const target_role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
+        var sbuf: [files_app.max_name_len + 32]u8 = undefined;
+        const raw = if (app.optimize_bulk_pending) blk: {
+            const n = app.selectedOptimizableCount();
+            break :blk std.fmt.bufPrint(&sbuf, "{d} EPUB/CBZ file(s) selected", .{n}) catch "EPUB/CBZ selected";
+        } else if (app.selectedEntry()) |e| e.name() else "";
+        var ebuf: [files_app.max_name_len + 36]u8 = undefined;
+        const shown = formatEllipsis(ctx.font(target_role), raw, lo.opt_target_rect.w, &ebuf);
+        txt(ctx, lo.opt_target_rect, target_role, shown, .center, th.ink_soft, th.bg);
+    }
+
+    if (!lo.opt_warn_rect.isEmpty()) {
+        ui_gfx.fillRoundedRect(ctx.surf, lo.opt_warn_rect, 10, th.surface);
+        ui_gfx.strokeRoundedRect(ctx.surf, lo.opt_warn_rect, 10, 2, th.border_strong);
+        const warn_msg = "Destructive: Converts to 4-bit grayscale .RBOOK (1072x1448) and replaces the original file(s). Original color and resolution cannot be recovered.";
+        _ = ui_gfx.drawTextWrapped(
+            ctx.surf,
+            ctx.font(.caption),
+            lo.opt_warn_rect.insetXY(14, 10),
+            warn_msg,
+            .left,
+            th.ink,
+            th.surface,
+            4,
+        );
+    }
+
+    if (!lo.opt_safe_rect.isEmpty()) {
+        const safe_msg = "Safe atomic replace: originals stay intact if space runs out or verification fails.";
+        _ = ui_gfx.drawTextWrapped(
+            ctx.surf,
+            ctx.font(.caption),
+            lo.opt_safe_rect.insetXY(4, 2),
+            safe_msg,
+            .center,
+            th.muted,
+            th.bg,
+            4,
+        );
+    }
+
+    const btn_role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
+    drawPillBtn(ctx, lo.opt_cancel_btn, btn_role, "Cancel", false, true, th.bg);
+    drawPillBtn(ctx, lo.opt_confirm_btn, btn_role, "Optimize & Replace", true, true, th.bg);
 }
 
 const ContrastStats = struct {
@@ -799,6 +1004,32 @@ test "files renderer epaper_light contrast tests across root, subfolder, modals,
         try std.testing.expect(measureRectContrast(&surf, lo.delete_card).span() >= 12);
         try std.testing.expect(surf.crc32() != crc_move);
         app.handleAction(.delete_cancel);
+
+        // 6b. Bulk mode rows + Bulk Action Bar + Bulk Delete + Optimize Confirmation modal
+        app.enterBulkMode();
+        app.toggleSelectIndex(0);
+        app.toggleSelectIndex(app.entry_count - 1); // Very_Long...EPUB
+        const st_bulk = Renderer.draw(&app, ctx);
+        try std.testing.expect(st_bulk.rows_drawn >= 5);
+        try std.testing.expect(measureRectContrast(&surf, lo.rows[0].checkbox_rect).span() >= 12);
+        try std.testing.expect(measureRectContrast(&surf, lo.footer_bar).span() >= 12);
+        const crc_bulk = surf.crc32();
+
+        app.startBulkDelete();
+        const st_bdel = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(files_app.ModalState.delete_confirm, st_bdel.modal_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.delete_card).span() >= 12);
+        try std.testing.expect(surf.crc32() != crc_bulk);
+        app.handleAction(.delete_cancel);
+
+        app.startBulkOptimize();
+        const st_opt = Renderer.draw(&app, ctx);
+        try std.testing.expectEqual(files_app.ModalState.optimize_confirm, st_opt.modal_drawn);
+        try std.testing.expect(measureRectContrast(&surf, lo.opt_card).span() >= 12);
+        try std.testing.expect(measureRectContrast(&surf, lo.opt_warn_rect).span() >= 10);
+        try std.testing.expect(surf.crc32() != crc_bulk);
+        app.handleAction(.optimize_cancel);
+        app.exitBulkMode();
 
         // 7. Empty folder state
         fs.empty_books = true;

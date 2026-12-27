@@ -35,6 +35,11 @@ pub const RowLayout = struct {
     meta_rect: Rect = .{},
     size_rect: Rect = .{},
     action_btn: Rect = .{},
+    checkbox_rect: Rect = .{},
+    bulk_icon_rect: Rect = .{},
+    bulk_name_rect: Rect = .{},
+    bulk_meta_rect: Rect = .{},
+    bulk_size_rect: Rect = .{},
 };
 
 pub const Layout = struct {
@@ -50,6 +55,7 @@ pub const Layout = struct {
 
     breadcrumb_bar: Rect = .{},
     breadcrumb_path: Rect = .{},
+    breadcrumb_select_pill: Rect = .{},
     breadcrumb_up_pill: Rect = .{},
 
     quick_jump_bar: Rect = .{},
@@ -66,15 +72,29 @@ pub const Layout = struct {
     footer_page_label: Rect = .{},
     footer_next_pill: Rect = .{},
 
+    // Bulk Action Bar (replaces pagination controls in footer_bar while in bulk_mode)
+    bulk_all_btn: Rect = .{},
+    bulk_move_btn: Rect = .{},
+    bulk_opt_btn: Rect = .{},
+    bulk_delete_btn: Rect = .{},
+    bulk_done_btn: Rect = .{},
+
     toast_rect: Rect = .{},
 
-    // Action Sheet modal: [OPEN/ENTER, RENAME, MOVE, DELETE, INFO, CANCEL]
+    // Action Sheet modal (standard 6-btn): [OPEN/ENTER, RENAME, MOVE, DELETE, INFO, CANCEL]
     // Visually ordered: Open Folder, Rename, Move, Info | divider | Delete | +12px | Cancel
     sheet_card: Rect = .{},
     sheet_title: Rect = .{},
     sheet_subtitle: Rect = .{},
     sheet_divider_y: u16 = 0,
     sheet_btns: [6]Rect = @splat(.{}),
+
+    // Optimizable book Action Sheet modal (7-btn): indices 0..5 match sheet_btns, [6] = Optimize (.RBOOK)
+    sheet_opt_card: Rect = .{},
+    sheet_opt_title: Rect = .{},
+    sheet_opt_subtitle: Rect = .{},
+    sheet_opt_divider_y: u16 = 0,
+    sheet_opt_btns: [7]Rect = @splat(.{}),
 
     // Item Info modal
     info_card: Rect = .{},
@@ -111,6 +131,15 @@ pub const Layout = struct {
     delete_warn_rect: Rect = .{},
     delete_cancel_btn: Rect = .{},
     delete_confirm_btn: Rect = .{},
+
+    // Destructive Optimize (.RBOOK) Confirmation modal
+    opt_card: Rect = .{},
+    opt_title: Rect = .{},
+    opt_target_rect: Rect = .{},
+    opt_warn_rect: Rect = .{},
+    opt_safe_rect: Rect = .{},
+    opt_cancel_btn: Rect = .{},
+    opt_confirm_btn: Rect = .{},
 
     pub fn compute(w: u16, h: u16, theme: *const Theme) Layout {
         var lo = Layout{
@@ -162,15 +191,24 @@ pub const Layout = struct {
             }
         }
 
-        // 3. Breadcrumb bar: path (left) + UP pill (right)
+        // 3. Breadcrumb bar: path (left) + Select pill + Up pill (right)
         if (!lo.breadcrumb_bar.isEmpty() and w >= 180) {
-            const up_h: u16 = if (lo.compact) 34 else 38;
-            const up_y: u16 = lo.breadcrumb_bar.y +| (lo.breadcrumb_bar.h -| up_h) / 2;
+            const pill_h: u16 = if (lo.compact) 36 else 40;
+            const pill_y: u16 = lo.breadcrumb_bar.y +| (lo.breadcrumb_bar.h -| pill_h) / 2;
+            const gap: u16 = if (lo.compact) 8 else 12;
             const up_w: u16 = if (lo.compact) 78 else 104;
-            lo.breadcrumb_up_pill = Rect.init(w -| pad -| up_w, up_y, up_w, up_h);
-            const path_w = lo.breadcrumb_up_pill.x -| pad -| 12;
-            if (path_w >= 48) {
-                lo.breadcrumb_path = Rect.init(pad, lo.breadcrumb_bar.y, path_w, lo.breadcrumb_bar.h);
+            const sel_w: u16 = if (lo.compact) 88 else 120;
+            lo.breadcrumb_up_pill = Rect.init(w -| pad -| up_w, pill_y, up_w, pill_h);
+            const sel_x = lo.breadcrumb_up_pill.x -| gap -| sel_w;
+            if (sel_x > pad +| 56) {
+                lo.breadcrumb_select_pill = Rect.init(sel_x, pill_y, sel_w, pill_h);
+            }
+            const path_right = if (!lo.breadcrumb_select_pill.isEmpty())
+                lo.breadcrumb_select_pill.x -| gap
+            else
+                lo.breadcrumb_up_pill.x -| gap;
+            if (path_right > pad +| 48) {
+                lo.breadcrumb_path = Rect.init(pad, lo.breadcrumb_bar.y, path_right - pad, lo.breadcrumb_bar.h);
             }
         }
 
@@ -217,7 +255,7 @@ pub const Layout = struct {
             }
         }
 
-        // 6. Bottom pagination bar: Prev | Page 1 of 2 | Next
+        // 6. Bottom pagination bar (standard) & Bulk Action Bar (bulk_mode, >= 44px tall)
         if (!lo.footer_bar.isEmpty() and w >= 200) {
             const pill_h: u16 = if (lo.compact) 40 else 46;
             const pill_y: u16 = lo.footer_bar.y +| (lo.footer_bar.h -| pill_h) / 2;
@@ -229,11 +267,34 @@ pub const Layout = struct {
             if (lbl_r > lbl_l + 40) {
                 lo.footer_page_label = Rect.init(lbl_l, lo.footer_bar.y, lbl_r - lbl_l, lo.footer_bar.h);
             }
+
+            const bulk_h: u16 = @min(lo.footer_bar.h -| 4, if (lo.compact) @as(u16, 44) else 48);
+            const bulk_y: u16 = lo.footer_bar.y +| (lo.footer_bar.h -| bulk_h) / 2;
+            const bulk_gap: u16 = if (lo.compact) 6 else 12;
+            const inner_w: u16 = w -| pad * 2;
+            if (inner_w >= bulk_gap * 4 + 120) {
+                const avail: u16 = inner_w -| bulk_gap * 4;
+                const w_all: u16 = avail * 14 / 100;
+                const w_move: u16 = avail * 20 / 100;
+                const w_opt: u16 = avail * 28 / 100;
+                const w_del: u16 = avail * 21 / 100;
+                const w_done: u16 = avail -| w_all -| w_move -| w_opt -| w_del;
+                var bx: u16 = pad;
+                lo.bulk_all_btn = Rect.init(bx, bulk_y, w_all, bulk_h);
+                bx = lo.bulk_all_btn.right() +| bulk_gap;
+                lo.bulk_move_btn = Rect.init(bx, bulk_y, w_move, bulk_h);
+                bx = lo.bulk_move_btn.right() +| bulk_gap;
+                lo.bulk_opt_btn = Rect.init(bx, bulk_y, w_opt, bulk_h);
+                bx = lo.bulk_opt_btn.right() +| bulk_gap;
+                lo.bulk_delete_btn = Rect.init(bx, bulk_y, w_del, bulk_h);
+                bx = lo.bulk_delete_btn.right() +| bulk_gap;
+                lo.bulk_done_btn = Rect.init(bx, bulk_y, w_done, bulk_h);
+            }
         }
 
         // 7. Floating toast banner (above footer, strictly inside root)
         if (w >= 200 and h >= 200) {
-            const tw: u16 = @min(@as(u16, 420), w -| 40);
+            const tw: u16 = @min(@as(u16, 480), w -| 40);
             const th: u16 = 46;
             const ty: u16 = if (!lo.footer_bar.isEmpty())
                 lo.footer_bar.y -| th -| 14
@@ -244,10 +305,12 @@ pub const Layout = struct {
 
         // 8. Modals (all strictly inside root)
         computeActionSheet(&lo, w, h);
+        computeOptimizeActionSheet(&lo, w, h);
         computeInfoModal(&lo, w, h);
         computeTextInputModal(&lo, w, h);
         computeMoveModal(&lo, w, h);
         computeDeleteModal(&lo, w, h);
+        computeOptimizeModal(&lo, w, h);
 
         return lo;
     }
@@ -287,6 +350,26 @@ pub const Layout = struct {
             r.name_rect = Rect.init(text_x, card.y +| 8, text_w, top_h -| 8);
             r.meta_rect = Rect.init(text_x, card.y +| top_h, text_w, card.h -| top_h -| 8);
         }
+
+        // Bulk-mode sub-rects: crisp left checkbox + icon + name/meta + optional right size (no `...` btn)
+        const cb_sz: u16 = if (compact) 26 else 32;
+        const cb_pad: u16 = if (compact) 12 else 18;
+        r.checkbox_rect = Rect.init(card.x +| cb_pad, card.y +| (card.h -| cb_sz) / 2, cb_sz, cb_sz);
+        const b_icon_sz: u16 = if (compact) 32 else 40;
+        const b_icon_x: u16 = r.checkbox_rect.right() +| (if (compact) @as(u16, 10) else 14);
+        r.bulk_icon_rect = Rect.init(b_icon_x, card.y +| (card.h -| b_icon_sz) / 2, b_icon_sz, b_icon_sz);
+        const b_text_x: u16 = r.bulk_icon_rect.right() +| (if (compact) @as(u16, 10) else 14);
+        const b_size_w: u16 = if (compact) 0 else if (card.w > 420) 124 else 0;
+        if (b_size_w > 0) {
+            r.bulk_size_rect = Rect.init(card.right() -| b_size_w -| 18, card.y, b_size_w, card.h);
+        }
+        const b_text_right: u16 = if (!r.bulk_size_rect.isEmpty()) r.bulk_size_rect.x -| 12 else card.right() -| 14;
+        if (b_text_right > b_text_x + 40) {
+            const b_text_w = b_text_right - b_text_x;
+            const top_h: u16 = card.h * 54 / 100;
+            r.bulk_name_rect = Rect.init(b_text_x, card.y +| 8, b_text_w, top_h -| 8);
+            r.bulk_meta_rect = Rect.init(b_text_x, card.y +| top_h, b_text_w, card.h -| top_h -| 8);
+        }
         return r;
     }
 
@@ -322,6 +405,43 @@ pub const Layout = struct {
                     cur_y = cur_y +| cancel_extra;
                 }
                 lo.sheet_btns[btn_idx] = Rect.init(mx +| pad_x, cur_y, mw -| pad_x * 2, eff_btn_h);
+                cur_y = cur_y +| eff_btn_h +| gap;
+            }
+        }
+    }
+
+    fn computeOptimizeActionSheet(lo: *Layout, w: u16, h: u16) void {
+        if (w < 200 or h < 320) return;
+        const mw: u16 = @min(@as(u16, 620), w -| 40);
+        const btn_h: u16 = if (lo.compact) 46 else 56;
+        const gap: u16 = if (lo.compact) 8 else 10;
+        const div_extra: u16 = if (lo.compact) 12 else 18;
+        const cancel_extra: u16 = 12;
+        const pad_x: u16 = if (lo.compact) 18 else 28;
+        const hdr_h: u16 = if (lo.compact) 68 else 80;
+        const mh: u16 = @min(hdr_h +| 7 * btn_h +| 6 * gap +| div_extra +| cancel_extra +| 28, h -| 32);
+        const mx: u16 = (w -| mw) / 2;
+        const my: u16 = (h -| mh) / 2;
+        lo.sheet_opt_card = Rect.init(mx, my, mw, mh);
+        lo.sheet_opt_title = Rect.init(mx +| pad_x, my +| 14, mw -| pad_x * 2, 32);
+        lo.sheet_opt_subtitle = Rect.init(mx +| pad_x, my +| 46, mw -| pad_x * 2, 24);
+
+        const list_top = my +| hdr_h;
+        const avail_h = (my +| mh) -| list_top -| 16;
+        const total_gaps = 6 * gap +| div_extra +| cancel_extra;
+        const eff_btn_h: u16 = @min(btn_h, (avail_h -| total_gaps) / 7);
+        if (eff_btn_h >= 24) {
+            // Visual order: Open [0], Optimize (.RBOOK) [6], Rename [1], Move [2], Info [4] | divider | Delete [3] | +12px | Cancel [5]
+            const visual_order = [7]usize{ 0, 6, 1, 2, 4, 3, 5 };
+            var cur_y: u16 = list_top;
+            for (visual_order, 0..) |btn_idx, slot| {
+                if (slot == 5) {
+                    lo.sheet_opt_divider_y = cur_y +| (div_extra / 2);
+                    cur_y = cur_y +| div_extra;
+                } else if (slot == 6) {
+                    cur_y = cur_y +| cancel_extra;
+                }
+                lo.sheet_opt_btns[btn_idx] = Rect.init(mx +| pad_x, cur_y, mw -| pad_x * 2, eff_btn_h);
                 cur_y = cur_y +| eff_btn_h +| gap;
             }
         }
@@ -469,6 +589,38 @@ pub const Layout = struct {
         lo.delete_cancel_btn = bot.gridCell(2, 1, 0, 0, gap, 0);
         lo.delete_confirm_btn = bot.gridCell(2, 1, 1, 0, gap, 0);
     }
+
+    fn computeOptimizeModal(lo: *Layout, w: u16, h: u16) void {
+        if (w < 220 or h < 300) return;
+        const mw: u16 = @min(@as(u16, 720), w -| (if (lo.compact) @as(u16, 32) else 40));
+        const mh: u16 = @min(if (lo.compact) @as(u16, 460) else 440, h -| 40);
+        const mx: u16 = (w -| mw) / 2;
+        const my: u16 = (h -| mh) / 2;
+        const pad_x: u16 = if (lo.compact) 18 else 32;
+        const pad_y: u16 = if (lo.compact) 20 else 24;
+        lo.opt_card = Rect.init(mx, my, mw, mh);
+
+        const inner = lo.opt_card.insetXY(pad_x, pad_y);
+        const s_title = inner.splitTop(if (lo.compact) 36 else 42);
+        lo.opt_title = s_title.top;
+        const s_target = s_title.rest.splitTop(if (lo.compact) 30 else 34);
+        lo.opt_target_rect = s_target.top;
+
+        const btn_h: u16 = if (lo.compact) 48 else 54;
+        const s_bot = s_target.rest.splitBottom(btn_h);
+        const gap: u16 = if (lo.compact) 12 else 20;
+        lo.opt_cancel_btn = s_bot.bottom.gridCell(2, 1, 0, 0, gap, 0);
+        lo.opt_confirm_btn = s_bot.bottom.gridCell(2, 1, 1, 0, gap, 0);
+
+        const mid = s_bot.rest.insetXY(0, 10);
+        if (mid.h >= 80) {
+            const warn_h: u16 = @min(mid.h * 60 / 100, if (lo.compact) @as(u16, 152) else 120);
+            const s_warn = mid.splitTop(warn_h);
+            lo.opt_warn_rect = s_warn.top;
+            const s_safe = s_warn.rest.splitTop(8).rest;
+            lo.opt_safe_rect = s_safe;
+        }
+    }
 };
 
 fn expectInside(outer: Rect, inner: Rect) !void {
@@ -514,9 +666,11 @@ test "files Layout.compute(1072, 1408) and (480, 800) have >=84px rows, zero ove
         }
 
         // Breadcrumb controls disjoint and inside breadcrumb_bar.
-        try expectDisjointGroup(&.{ lo.breadcrumb_path, lo.breadcrumb_up_pill });
+        try expectDisjointGroup(&.{ lo.breadcrumb_path, lo.breadcrumb_select_pill, lo.breadcrumb_up_pill });
         try expectInside(lo.breadcrumb_bar, lo.breadcrumb_path);
+        try expectInside(lo.breadcrumb_bar, lo.breadcrumb_select_pill);
         try expectInside(lo.breadcrumb_bar, lo.breadcrumb_up_pill);
+        try std.testing.expect(!lo.breadcrumb_select_pill.isEmpty());
 
         // Quick-jump chips disjoint and inside quick_jump_bar.
         try expectDisjointGroup(&lo.quick_jump_chips);
@@ -537,16 +691,34 @@ test "files Layout.compute(1072, 1408) and (480, 800) have >=84px rows, zero ove
             try expectInside(r.card, r.tap_body);
             try expectInside(r.card, r.action_btn);
             try expectDisjointGroup(&.{ r.icon_rect, r.name_rect, r.size_rect, r.action_btn });
+            try expectDisjointGroup(&.{ r.checkbox_rect, r.bulk_icon_rect, r.bulk_name_rect, r.bulk_size_rect });
+            try expectInside(r.card, r.checkbox_rect);
+            try expectInside(r.card, r.bulk_icon_rect);
+            try expectInside(r.card, r.bulk_name_rect);
         }
         try expectDisjointGroup(cards[0..lo.visible_row_count]);
 
-        // Footer pagination controls.
+        // Footer pagination controls & Bulk Action Bar (>= 44px tall, zero overlap).
         try expectDisjointGroup(&.{ lo.footer_prev_pill, lo.footer_page_label, lo.footer_next_pill });
+        const bulk_btns = [_]Rect{ lo.bulk_all_btn, lo.bulk_move_btn, lo.bulk_opt_btn, lo.bulk_delete_btn, lo.bulk_done_btn };
+        try expectDisjointGroup(&bulk_btns);
+        for (bulk_btns) |b| {
+            try std.testing.expect(!b.isEmpty());
+            try std.testing.expect(b.h >= 44);
+            try expectInside(lo.footer_bar, b);
+        }
 
-        // Action sheet modal buttons.
+        // Action sheet modal buttons (6-btn standard + 7-btn optimizable book sheet).
         try expectInside(root, lo.sheet_card);
         try expectDisjointGroup(&lo.sheet_btns);
         for (lo.sheet_btns) |b| try expectInside(lo.sheet_card, b);
+
+        try expectInside(root, lo.sheet_opt_card);
+        try expectDisjointGroup(&lo.sheet_opt_btns);
+        for (lo.sheet_opt_btns) |b| {
+            try std.testing.expect(!b.isEmpty());
+            try expectInside(lo.sheet_opt_card, b);
+        }
 
         // Info modal.
         try expectInside(root, lo.info_card);
@@ -571,5 +743,13 @@ test "files Layout.compute(1072, 1408) and (480, 800) have >=84px rows, zero ove
         // Delete confirmation modal.
         try expectInside(root, lo.delete_card);
         try expectDisjointGroup(&.{ lo.delete_cancel_btn, lo.delete_confirm_btn });
+
+        // Destructive Optimize (.RBOOK) confirmation modal.
+        try expectInside(root, lo.opt_card);
+        try expectDisjointGroup(&.{ lo.opt_title, lo.opt_target_rect, lo.opt_warn_rect, lo.opt_safe_rect, lo.opt_cancel_btn, lo.opt_confirm_btn });
+        for ([_]Rect{ lo.opt_title, lo.opt_target_rect, lo.opt_warn_rect, lo.opt_safe_rect, lo.opt_cancel_btn, lo.opt_confirm_btn }) |r| {
+            try std.testing.expect(!r.isEmpty());
+            try expectInside(lo.opt_card, r);
+        }
     }
 }

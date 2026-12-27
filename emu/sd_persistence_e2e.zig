@@ -264,8 +264,6 @@ test "Test A: Detached microSD boots honestly unmounted and Camera refuses captu
     const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
     sess.history = null;
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
-    // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
-    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
     // Detach SD card before CPU0 boots.
     var ctl: [64]u8 = undefined;
@@ -332,8 +330,6 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
         const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
         sess.history = null;
         board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
-        // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
-        board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
         // Format real 64 MiB FAT32 card on Board.host_card and attach to SDHI1.
         brd.host_card.release();
@@ -425,8 +421,6 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
         const state2 = board.EreaderState.fromBoard(brd2) orelse return error.TestUnexpectedResult;
         sess2.history = null;
         board.driveGpioOutput(&brd2.pins, pins.power_kill_n, true);
-        // Wave C integration note: remove once src/board/board_init.zig asserts PERIPH_5V_EN.
-        board.driveGpioOutput(&brd2.pins, pins.periph_5v_en, true);
 
         brd2.host_card.release();
         try brd2.host_card.loadBytes(saved_img);
@@ -470,8 +464,6 @@ test "Test C: Settings Safe Eject powers down SD rails cleanly (0 faults) vs abr
     const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
     sess.history = null;
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
-    // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
-    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
     brd.host_card.release();
     try std.testing.expect(brd.host_card.img.resize(64 * 2048));
@@ -559,8 +551,6 @@ test "Test D: Live ESP32-C6 SCI0, FSC-BT1058 SCI5, and GPT10 frontlight hardware
     const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
     sess.history = null;
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
-    // Wave C integration note: remove once src/board/board_init.zig & src/hw_services.zig assert PERIPH_5V_EN.
-    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
 
     var started = false;
     _ = try bootUntilReady(sess, state, &started);

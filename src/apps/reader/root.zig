@@ -24,6 +24,17 @@ pub const stats = @import("stats.zig");
 pub const export_notes = @import("export_notes.zig");
 pub const app = @import("app.zig");
 pub const epub_fuzz = @import("epub_fuzz.zig");
+pub const cbz_decoder = @import("cbz_decoder.zig");
+pub const sd_dict = @import("sd_dict.zig");
+pub const translate_bridge = @import("translate_bridge.zig");
+
+pub const SdDict = sd_dict.SdDict;
+pub const StarDictReader = sd_dict.StarDictReader;
+pub const ReadChunkHook = sd_dict.ReadChunkHook;
+pub const TranslateBridge = translate_bridge.TranslateBridge;
+pub const ModelProbeHook = translate_bridge.ModelProbeHook;
+pub const TranslateHttpHook = translate_bridge.TranslateHttpHook;
+pub const CbzPageLoaderHook = cbz_decoder.CbzPageLoaderHook;
 
 pub const ReaderSettings = settings.ReaderSettings;
 pub const ReadingSettings = settings.ReadingSettings;

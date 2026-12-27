@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
         "src/apps/camera/root.zig",
         "src/apps/settings/root.zig",
         "src/apps/launcher/root.zig",
+        "src/apps/files/root.zig",
     };
     for (standalone_roots) |root_path| {
         const mod = b.createModule(.{

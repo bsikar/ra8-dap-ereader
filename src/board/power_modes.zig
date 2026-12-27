@@ -60,9 +60,6 @@ pub const dpsbycr_dcssmode_256us: u8 = 0x08;
 pub const dpsbycr_dcssmode_512us: u8 = 0x0C;
 pub const dpsbycr_reset_val: u8 = 0x14;
 pub const dpsbycr_iokeep: u8 = 1 << 6;
-/// Deprecated RA8M1 bit alias retained temporarily for `board_init.zig` test compatibility;
-/// RA8P1 selects standby via `LPSCR.LPMD[3:0]` and never writes bit 7 of `DPSBYCR`.
-pub const dpsbycr_dpsby: u8 = 1 << 7;
 
 /// `LPSCR.LPMD[3:0]` RA8P1 low-power mode selector values (HUM Ch 11.2.21).
 pub const lpscr_lpmd_normal: u8 = 0x0;

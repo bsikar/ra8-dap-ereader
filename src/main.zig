@@ -406,35 +406,11 @@ const FullSystem = struct {
         dst.* = fw_os.ServiceBus.init();
     }
 
-    fn onGlobalThemeChanged(raw: ?*anyopaque, dark_mode: bool) void {
-        const self: *FullSystem = @ptrCast(@alignCast(raw orelse return));
-        self.setGlobalDarkMode(dark_mode);
-    }
-
-    pub fn setGlobalDarkMode(self: *FullSystem, dark_mode: bool) void {
-        self.runtime.compositor.setDarkMode(dark_mode);
-        self.launcher_app.inner.setDarkMode(dark_mode);
-        self.reader_app.setDarkMode(dark_mode);
-        self.dap_app.inner.setDarkMode(dark_mode);
-        self.camera_app.inner.setDarkMode(dark_mode);
-        self.settings_app.inner.setDarkMode(dark_mode);
-        self.runtime.compositor.force_full_refresh = true;
-        self.runtime.compositor.dirty.markAll(.gc16);
-    }
-
     pub noinline fn init(self: *FullSystem) !void {
         in_place_init.initDefaultsInPlace(FullSystem, self, &.{"runtime"});
         // Restore the 4 first-party Launcher app tiles and fw_os.Os strictly in-place
         // to stay well clear of CPU0's 32 KiB DTCM stack limit (MSPLIM).
         self.launcher_app.inner.reg.initWithFirstPartyInPlace();
-        self.settings_app.inner.attachThemeHook(.{
-            .ctx = @ptrCast(self),
-            .set_dark_mode_fn = onGlobalThemeChanged,
-        });
-        self.launcher_app.inner.attachThemeHook(.{
-            .ctx = @ptrCast(self),
-            .set_dark_mode_fn = onGlobalThemeChanged,
-        });
         initOsApps(&self.runtime.apps);
         initOsCompositor(&self.runtime.compositor);
         initOsServices(&self.runtime.services);
@@ -1121,23 +1097,6 @@ test "full cpu0 system wires all 12 reusable libs, registers 5 apps, preserves 4
 
     // Verify all 4 first-party Launcher tiles survived initDefaultsInPlace.
     try std.testing.expectEqual(@as(usize, 4), sys.launcher_app.inner.reg.count);
-
-    // Verify global ThemeHook propagates epaper_dark/epaper_light across compositor + all 5 apps.
-    sys.settings_app.inner.handleAction(.display_toggle_dark_mode);
-    try std.testing.expect(sys.runtime.compositor.dark_mode);
-    try std.testing.expect(sys.launcher_app.inner.shade.dark_mode);
-    try std.testing.expectEqual(FullSystem.reader_mod.ThemeMode.dark, sys.reader_app.theme);
-    try std.testing.expect(sys.dap_app.inner.dark_mode);
-    try std.testing.expect(sys.camera_app.inner.dark_mode);
-    try std.testing.expect(sys.settings_app.inner.display.dark_mode);
-
-    sys.launcher_app.inner.handleAction(.shade_toggle_dark_mode);
-    try std.testing.expect(!sys.runtime.compositor.dark_mode);
-    try std.testing.expect(!sys.launcher_app.inner.shade.dark_mode);
-    try std.testing.expectEqual(FullSystem.reader_mod.ThemeMode.light, sys.reader_app.theme);
-    try std.testing.expect(!sys.dap_app.inner.dark_mode);
-    try std.testing.expect(!sys.camera_app.inner.dark_mode);
-    try std.testing.expect(!sys.settings_app.inner.display.dark_mode);
 
     const app_ids = [_][]const u8{ "launcher", "reader", "dap", "camera", "settings", "launcher" };
     for (app_ids) |id| {

@@ -8,12 +8,25 @@ const std = @import("std");
 const builtin = @import("builtin");
 const board = @import("board/root.zig");
 
-pub const sdram_epub_scratch_base: usize = 0x6860_0000;
+/// Reader/DAP/Gallery scratch lives in `SDRAM_APP_ASSETS_CACHE` (`0x69C0_0000`, 36 MiB) so it
+/// never aliases the 12 MP `VIN0` frame buffers in `SDRAM_CAMERA_CAPTURE` (`0x6840_0000..0x6940_0000`).
+const assets_cache = board.linker_contract.sdram_app_assets_cache;
+pub const sdram_epub_scratch_base: usize = assets_cache.base;
 pub const sdram_epub_scratch_size: usize = 2 * 1024 * 1024;
-pub const sdram_wav_scratch_base: usize = 0x6880_0000;
+pub const sdram_wav_scratch_base: usize = sdram_epub_scratch_base + sdram_epub_scratch_size;
 pub const sdram_wav_scratch_size: usize = 2 * 1024 * 1024;
-pub const sdram_cam_viewer_scratch_base: usize = 0x68A0_0000;
+pub const sdram_cam_viewer_scratch_base: usize = sdram_wav_scratch_base + sdram_wav_scratch_size;
 pub const sdram_cam_viewer_scratch_size: usize = 256 * 1024;
+/// First free byte of `SDRAM_APP_ASSETS_CACHE` after the media scratch windows (Wave C hooks start here).
+pub const sdram_media_scratch_end: usize = sdram_cam_viewer_scratch_base + sdram_cam_viewer_scratch_size;
+
+comptime {
+    const cam = board.linker_contract.sdram_camera_capture;
+    if (sdram_media_scratch_end > assets_cache.base + assets_cache.size)
+        @compileError("media scratch overflows SDRAM_APP_ASSETS_CACHE");
+    if (sdram_epub_scratch_base < cam.base + cam.size)
+        @compileError("media scratch must not alias SDRAM_CAMERA_CAPTURE");
+}
 
 const sdram_cam_thumb_base: usize = board.linker_contract.sdram_camera_capture.base + 0x1_0000;
 const cam_thumb_slot_bytes: usize = 32 * 1024;
@@ -459,7 +472,10 @@ test "hw_media_hooks scratch regions, overflow guards, and direct path join are 
     try std.testing.expect(endsWithIgnoreCase("IMG_0001.pgm", ".PGM"));
     try std.testing.expectEqual(deterministicTrackId("TONE_48K.WAV"), deterministicTrackId("tone_48k.wav"));
     try std.testing.expect(deterministicTrackId("tone_48k.wav") != 0);
-    try std.testing.expect(sdram_epub_scratch_base >= sdram_cam_thumb_base + max_reload_thumbs * cam_thumb_slot_bytes);
+    const cam_part = board.linker_contract.sdram_camera_capture;
+    try std.testing.expect(sdram_cam_thumb_base + max_reload_thumbs * cam_thumb_slot_bytes <= cam_part.base + cam_part.size);
+    try std.testing.expect(sdram_epub_scratch_base >= cam_part.base + cam_part.size);
+    try std.testing.expectEqual(@as(usize, 0x69C0_0000), sdram_epub_scratch_base);
     try std.testing.expect(sdram_wav_scratch_base >= sdram_epub_scratch_base + sdram_epub_scratch_size);
     try std.testing.expect(sdram_cam_viewer_scratch_base >= sdram_wav_scratch_base + sdram_wav_scratch_size);
 }

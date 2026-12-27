@@ -48,7 +48,7 @@
                 .name = "sd_unplug_mid_read",
                 .checkpoint = .{ .at_virtual_ms = 50 },
                 .actions = .{
-                    .{ .at_offset_ms = 10, .kind = .{ .unplug = "sd@spi:0" } },
+                    .{ .at_offset_ms = 10, .kind = .{ .unplug = "sd@sdhi:sdhi1" } },
                 },
                 .expect = .{
                     .no_crash = true,

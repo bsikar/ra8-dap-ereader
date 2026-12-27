@@ -36,11 +36,12 @@ pub const sysc_regs = struct {
     /// RA8P1 HUM Ch 11.2.32-33: DPSIFR0..3 (0xA18..0xA24) + DPSIFR4/5 (0xB48/0xB4C).
     pub const off_dpsifr: [6]usize = .{ 0xA18, 0xA1C, 0xA20, 0xA24, 0xB48, 0xB4C };
     pub const off_vbtber: usize = 0xC40;
-    pub const off_vbtictlr: usize = 0xC4C;
+    /// Single-sourced from `hal_mmio.port_io` (`VBTICTLR` @ `0x4001_EC4C`).
+    pub const off_vbtictlr: usize = hal_mmio.port_io.sysc_vbtictlr_addr - power_modes.sysc_base;
     pub const off_vbtbkr0: usize = 0xD00;
 
     pub const vbtber_vbae: u8 = 0x08;
-    pub const vbtictlr_vch_mask: u8 = 0x07;
+    pub const vbtictlr_vch_mask: u8 = hal_mmio.port_io.vbtictlr_vch0_2_mask;
     pub const rstsr0_porf: u8 = 0x01;
     pub const rstsr0_dpsrstf: u8 = 0x80;
     pub const rstsr2_cwsf: u8 = 0x01;
@@ -245,7 +246,6 @@ pub const Cpu1BoardHandles = struct {
     mclk_family: clocks.audio_mclk.Family,
     audio_muted: bool,
     dma_tx_channel: u8,
-    dma_rx_channel: u8,
     mute_relay_pin: bsp_bindings.HardwareGpioPin,
     desk_en_pin: bsp_bindings.HardwareGpioPin,
     aux_en_pin: bsp_bindings.HardwareGpioPin,
@@ -303,9 +303,11 @@ pub fn readResetSnapshot(mmio: hal_mmio.MmioBus) ResetSnapshot {
 fn clearLpmWakeState(mmio: hal_mmio.MmioBus, deep_wake: bool) void {
     mmio.write16(sysc_regs.base + power_modes.off_prcr, power_modes.prcr_unlock_lpm);
     mmio.write8(sysc_regs.base + power_modes.off_sbycr, 0x00);
-    // Preserve DPSBYCR.DCSSMODE[3:2] while clearing IOKEEP (bit 6) and legacy DPSBY (bit 7).
+    // RA8P1 selects standby via LPSCR.LPMD[3:0]; return it to Normal so the next WFI is a plain sleep.
+    mmio.write8(sysc_regs.base + power_modes.off_lpscr, power_modes.lpscr_lpmd_normal);
+    // Preserve DPSBYCR.DCSSMODE[3:2] while releasing the Deep Standby I/O latch (IOKEEP, bit 6).
     const dpsbycr = mmio.read8(sysc_regs.base + power_modes.off_dpsbycr);
-    mmio.write8(sysc_regs.base + power_modes.off_dpsbycr, dpsbycr & ~@as(u8, 0xC0));
+    mmio.write8(sysc_regs.base + power_modes.off_dpsbycr, dpsbycr & ~power_modes.dpsbycr_iokeep);
     if (deep_wake) {
         for (sysc_regs.off_dpsifr) |off| {
             _ = mmio.read8(sysc_regs.base + off);
@@ -361,23 +363,16 @@ pub fn encodePinmuxPfs(entry: pinmux.PinMuxEntry) u32 {
     return (psel << 24) | (1 << 16) | isel | dscr | ncodr;
 }
 
-/// Apply full Rev 1.1 `PmnPFS` pinmux table at cold boot (local MMIO helpers to avoid
-/// colliding with sibling `hal_mmio.zig` edits): clears `VBTICTLR.VCH0..2INEN=0` for
-/// `SD_DAT0..2` (`P402..404`), unlocks BOTH `PWPR` (`0x4040_0D0C`) and `PWPRS` (`0x4040_0D14`),
-/// sets `POWER_KILL_N` (`P207`) `NCODR=1`, and enforces `P814`/`P514` `PMR=0` & `P108`/`P908`/`P408` `ISEL=0`.
+/// Apply full Rev 1.1 `PmnPFS` pinmux table at cold boot via the shared `hal_mmio.port_io`
+/// helpers: clears `VBTICTLR.VCH0..2INEN=0` for `SD_DAT0..2` (`P402..404`), writes every
+/// `PmnPFS` through `writePfs` (unlocks/re-locks BOTH `PWPR` `0x4040_0D0C` and `PWPRS`
+/// `0x4040_0D14`), sets `POWER_KILL_N` (`P207`) `NCODR=1`, and enforces `P814`/`P514`
+/// `PMR=0` & `P108`/`P908`/`P408` `ISEL=0`.
 pub fn applyPinmuxTable(mmio: hal_mmio.MmioBus) void {
     // 1. Clear VBTICTLR.VCH0..2INEN so RTCIC0..2 tamper never overrides SD_DAT0..2 after warm reset.
-    mmio.write16(sysc_regs.base + power_modes.off_prcr, power_modes.prcr_unlock_lpm);
-    const vbt = mmio.read8(sysc_regs.base + sysc_regs.off_vbtictlr);
-    mmio.write8(sysc_regs.base + sysc_regs.off_vbtictlr, vbt & ~sysc_regs.vbtictlr_vch_mask);
-    mmio.write16(sysc_regs.base + power_modes.off_prcr, power_modes.prcr_lock_all);
+    hal_mmio.port_io.clearVbtictlrTamper(mmio);
 
-    // 2. Unlock both PWPR (Non-Secure) and PWPRS (Secure) PFS write-protect registers.
-    mmio.write8(hal_mmio.port_io.pwpr_addr, 0);
-    mmio.write8(hal_mmio.port_io.pwpr_addr, hal_mmio.port_io.pwpr_pfswe);
-    mmio.write8(hal_mmio.port_io.pwprs_addr, 0);
-    mmio.write8(hal_mmio.port_io.pwprs_addr, hal_mmio.port_io.pwpr_pfswe);
-
+    // 2. Program every PmnPFS under the dual PWPR/PWPRS unlock -> write -> re-lock sequence.
     for (pinmux.entries) |entry| {
         if (entry.direction == .nc_spare or entry.direction == .spare or entry.subsystem == .clocks_debug) {
             continue;
@@ -387,35 +382,25 @@ pub fn applyPinmuxTable(mmio: hal_mmio.MmioBus) void {
         if ((val & (1 << 16)) == 0 and (val & (1 << 2)) != 0 and entry.direction != .output_od) {
             val |= mmio.read32(addr) & 1; // preserve existing PODR on GPIO_OUT
         }
-        mmio.write32(addr, val);
+        hal_mmio.port_io.writePfs(mmio, entry.port, val);
     }
-
-    // 3. Re-lock PWPR and PWPRS.
-    mmio.write8(hal_mmio.port_io.pwpr_addr, 0);
-    mmio.write8(hal_mmio.port_io.pwpr_addr, hal_mmio.port_io.pwpr_b0wi);
-    mmio.write8(hal_mmio.port_io.pwprs_addr, 0);
-    mmio.write8(hal_mmio.port_io.pwprs_addr, hal_mmio.port_io.pwpr_b0wi);
     mmio.barrier();
 }
 
 /// Release required RA8P1 `MSTPCRA..E` module-stop bits at boot while keeping
 /// `USBFS` (`MSTPCRB[11]=1`) stopped for the `P814`/`P815` EPD workaround.
 pub fn ungateBoardPeripherals(mmio: hal_mmio.MmioBus) void {
-    const clear_masks = [5]u32{
-        (@as(u32, 1) << 22) | (@as(u32, 1) << 23) | power_modes.mstpcra_sram_running_mask, // DMAC0/1 + SRAM0..3
-        (@as(u32, 1) << 7) | (@as(u32, 1) << 8) | (@as(u32, 1) << 9) | (@as(u32, 1) << 12) | (@as(u32, 1) << 16) | (@as(u32, 1) << 26) | (@as(u32, 1) << 31), // RIIC0..2, USBHS, OSPI0, SCI0/5
-        (@as(u32, 1) << 7) | (@as(u32, 1) << 11) | (@as(u32, 1) << 12) | (@as(u32, 1) << 17), // SSIE1, SDHI0/1, MIPI_CSI
-        (@as(u32, 1) << 5) | (@as(u32, 1) << 21), // AGT0, ADC_B
-        (@as(u32, 1) << 18) | (@as(u32, 1) << 19) | (@as(u32, 1) << 21) | (@as(u32, 1) << 27) | (@as(u32, 1) << 29), // GPT13, GPT12, GPT10, GPT8, GPT2
-    };
-    for (clear_masks, 0..) |mask, i| {
-        const reg_addr = power_modes.mstp_base + i * 4;
-        var next = mmio.read32(reg_addr) & ~mask;
-        if (i == 1) next |= (@as(u32, 1) << 11); // keep USBFS stopped (P814/P815 EPD guard)
-        mmio.write32(reg_addr, next);
-        _ = mmio.read32(reg_addr);
+    const m = hal_mmio.mstp;
+    comptime {
+        if (m.base_addr != power_modes.mstp_base) @compileError("hal_mmio.mstp base drifted from power_modes.mstp_base");
     }
-    mmio.barrier();
+    const gpt2: u32 = @as(u32, 1) << 29;
+    m.ungate(mmio, m.off_mstpcra, m.mstpcra_dmac0_dtc0 | m.mstpcra_dmac1_dtc1 | power_modes.mstpcra_sram_running_mask);
+    m.ungate(mmio, m.off_mstpcrb, m.mstpcrb_iic0 | m.mstpcrb_iic1 | m.mstpcrb_iic2 | m.mstpcrb_usbhs | m.mstpcrb_ospi0 | m.mstpcrb_sci0 | m.mstpcrb_sci5);
+    m.gate(mmio, m.off_mstpcrb, m.mstpcrb_usbfs); // keep USBFS stopped (P814/P815 EPD guard)
+    m.ungate(mmio, m.off_mstpcrc, m.mstpcrc_ssie1 | m.mstpcrc_sdhi0 | m.mstpcrc_sdhi1 | m.mstpcrc_mipi_csi);
+    m.ungate(mmio, m.off_mstpcrd, m.mstpcrd_agt0 | m.mstpcrd_adc_b);
+    m.ungate(mmio, m.off_mstpcre, m.mstpcre_gpt13 | m.mstpcre_gpt12 | m.mstpcre_gpt10 | m.mstpcre_gpt4_9 | gpt2);
 }
 
 /// Power up `TT21100` enforcing `>= 10 ms` rail settle between `TP_PWR_EN` and `TP_XRES_N`.
@@ -520,6 +505,10 @@ const HardwareBringupCtx = struct {
             if ((oscsf & locked) == locked) return .ok;
         }
         clock_tree_hw.initMainOscAndPll1(self.mmio, self.cfg.clock_config) catch {
+            return .{ .fault = .clock_lock_failed };
+        };
+        // PLL2 (264 MHz) + OCTACKCR (OSPI0 132 MHz) + SCICKCR must be live before OSPI0/SCI bring-up.
+        clock_tree_hw.initPll2AndPeripheralClocks(self.mmio, .{}) catch {
             return .{ .fault = .clock_lock_failed };
         };
         clock_tree_hw.initRtcSubOsc(self.mmio);
@@ -924,10 +913,9 @@ pub fn initCpu1Board(mmio: hal_mmio.MmioBus, cfg: Cpu1InitConfig) BoardInitError
         return error.MpuLoadFailed;
     }
 
-    // 3. Verify CPU1 exclusive DMAC0 ownership for SSI1 TX (ch 1) and RX (ch 2).
+    // 3. Verify CPU1 exclusive DMAC1 Ch 0 ownership for SSI1 TX (Rev 1.1 SSIE1_B is TX-only, no RX DMA).
     const ssi_tx = dma_channels.findDmacByName("AUDIO_SSI1_TX") orelse return error.DmaContractFailed;
-    const ssi_rx = dma_channels.findDmacByName("AUDIO_SSI1_RX") orelse return error.DmaContractFailed;
-    if (ssi_tx.owner != .cpu1_m33 or ssi_rx.owner != .cpu1_m33) {
+    if (ssi_tx.owner != .cpu1_m33 or ssi_tx.controller != .dmac1) {
         return error.DmaContractFailed;
     }
 
@@ -951,7 +939,6 @@ pub fn initCpu1Board(mmio: hal_mmio.MmioBus, cfg: Cpu1InitConfig) BoardInitError
         .mclk_family = cfg.initial_mclk_family,
         .audio_muted = true,
         .dma_tx_channel = ssi_tx.channel,
-        .dma_rx_channel = ssi_rx.channel,
         .mute_relay_pin = mute_relay,
         .desk_en_pin = desk_en,
         .aux_en_pin = aux_en,
@@ -988,12 +975,11 @@ test "cold boot orchestrates CPU0 + CPU1 end-to-end with selftest, MPU, mailbox,
     try std.testing.expect(st.allPassed());
     try std.testing.expectEqual(@as(u32, 0xCAFE_BABE), hw.sdram_scratch);
 
-    // Boot CPU1 audio daemon: enforces muted relay + HV rails off + DMA ch 1/2 + mailbox ack.
+    // Boot CPU1 audio daemon: enforces muted relay + HV rails off + DMAC1 Ch 0 TX + mailbox ack.
     const cpu1 = try initCpu1Board(hw.bus(), .{ .initial_mclk_family = .family_48k });
     try std.testing.expect(cpu1.mpu_loaded);
     try std.testing.expect(cpu1.audio_muted);
-    try std.testing.expectEqual(@as(u8, 1), cpu1.dma_tx_channel);
-    try std.testing.expectEqual(@as(u8, 2), cpu1.dma_rx_channel);
+    try std.testing.expectEqual(@as(u8, 0), cpu1.dma_tx_channel);
     try std.testing.expectEqual(ipc_layout.mailbox_magic, cpu1.mailbox_magic_seen);
     try std.testing.expect(!hw.pinHigh(gpio.audio.mute_relay_n));
     try std.testing.expect(!hw.pinHigh(gpio.audio.desk_en));
@@ -1035,7 +1021,8 @@ test "warm wake from Software Standby and Deep Software Standby preserves VBTBKR
     var deep_hw: FakeBoardHw = .{
         .rstsr0 = sysc_regs.rstsr0_dpsrstf,
         .rstsr2 = sysc_regs.rstsr2_cwsf,
-        .dpsbycr = power_modes.dpsbycr_dpsby | power_modes.dpsbycr_iokeep | 0x0C,
+        .lpscr = power_modes.lpscr_lpmd_deep_standby_2,
+        .dpsbycr = power_modes.dpsbycr_iokeep | power_modes.dpsbycr_dcssmode_512us,
         .dpsifr = .{ 0x00, 0x01, 0x04, 0x00, 0x10, 0x20 },
     };
     writeBootControl(deep_hw.bus(), &prev_ctrl);
@@ -1047,7 +1034,8 @@ test "warm wake from Software Standby and Deep Software Standby preserves VBTBKR
     try std.testing.expectEqual(@as(u32, 0x0004_0100), cpu0_deep.reset_info.packedWakeFlags());
     try std.testing.expectEqual(@as(u16, 0x2010), cpu0_deep.reset_info.packedHighWakeFlags());
     try std.testing.expectEqual(@as(u64, 0x0000_2010_0004_0100), cpu0_deep.reset_info.packedAllWakeFlags());
-    try std.testing.expectEqual(@as(u8, 0x0C), deep_hw.dpsbycr);
+    try std.testing.expectEqual(power_modes.dpsbycr_dcssmode_512us, deep_hw.dpsbycr);
+    try std.testing.expectEqual(power_modes.lpscr_lpmd_normal, deep_hw.lpscr);
     try std.testing.expectEqual(@as(u8, 0), deep_hw.rstsr0 & sysc_regs.rstsr0_dpsrstf);
     try std.testing.expect(deep_hw.sdram_init_writes > 0);
 }
@@ -1168,6 +1156,7 @@ const FakeBoardHw = struct {
     rstsr3: u8 = 0,
     dpsifr: [6]u8 = @splat(0),
     sbycr: u8 = 0,
+    lpscr: u8 = 0,
     dpsbycr: u8 = 0,
     vbtber: u8 = 0,
     vbtictlr: u8 = 0x07,
@@ -1179,6 +1168,8 @@ const FakeBoardHw = struct {
     pfs_regs: [16 * 16]u32 = @splat(0),
     mstp: [5]u32 = @splat(0xFFFF_FFFF),
     oscsf: u8 = 0,
+    octackcr: u8 = 0,
+    scickcr: u8 = 0,
     sosccr: u8 = 1,
     somcr: u8 = 0,
     prcr: u16 = 0,
@@ -1190,6 +1181,7 @@ const FakeBoardHw = struct {
     sdram_init_writes: usize = 0,
     sdram_scratch: u32 = 0xCAFE_BABE,
     ospi_jedec_word: u32 = 0x001A_5A9D,
+    ospi_ints: u32 = 0,
     ospi_xip_enabled: bool = false,
     cpu1_initvtor: u32 = 0,
     cpu1_waitcr: u8 = cpu_ctrl.waitcr_cpuwait,
@@ -1231,12 +1223,16 @@ const FakeBoardHw = struct {
             sb + sysc_regs.off_dpsifr[4] => s.dpsifr[4],
             sb + sysc_regs.off_dpsifr[5] => s.dpsifr[5],
             sb + power_modes.off_sbycr => s.sbycr,
+            sb + power_modes.off_lpscr => s.lpscr,
             sb + power_modes.off_dpsbycr => s.dpsbycr,
             sb + sysc_regs.off_vbtber => s.vbtber,
             sb + sysc_regs.off_vbtictlr => s.vbtictlr,
             hal_mmio.port_io.pwpr_addr => s.pwpr,
             hal_mmio.port_io.pwprs_addr => s.pwprs,
             sb + clock_tree_hw.off_oscsf => s.oscsf,
+            // CKSRDY (bit 7) mirrors CKSREQ (bit 6) so OCTACKCR/SCICKCR handshakes complete.
+            sb + clock_tree_hw.off_octackcr => s.octackcr | ((s.octackcr & clock_tree_hw.ckcr_sreq) << 1),
+            sb + clock_tree_hw.off_scickcr => s.scickcr | ((s.scickcr & clock_tree_hw.ckcr_sreq) << 1),
             sb + clock_tree_hw.off_sosccr => s.sosccr,
             sb + clock_tree_hw.off_somcr => s.somcr,
             sd.base + sd.off_sdccr => s.sdccr,
@@ -1267,6 +1263,7 @@ const FakeBoardHw = struct {
             sb + sysc_regs.off_dpsifr[4] => s.dpsifr[4] = val,
             sb + sysc_regs.off_dpsifr[5] => s.dpsifr[5] = val,
             sb + power_modes.off_sbycr => s.sbycr = val,
+            sb + power_modes.off_lpscr => s.lpscr = val,
             sb + power_modes.off_dpsbycr => s.dpsbycr = val,
             sb + sysc_regs.off_vbtber => s.vbtber = val,
             sb + sysc_regs.off_vbtictlr => s.vbtictlr = val,
@@ -1285,6 +1282,11 @@ const FakeBoardHw = struct {
                 s.pll_init_writes += 1;
                 if (val == 0) s.oscsf |= clock_tree_hw.oscsf_pll1sf else s.oscsf &= ~clock_tree_hw.oscsf_pll1sf;
             },
+            sb + clock_tree_hw.off_pll2cr => {
+                if (val == 0) s.oscsf |= clock_tree_hw.oscsf_pll2sf else s.oscsf &= ~clock_tree_hw.oscsf_pll2sf;
+            },
+            sb + clock_tree_hw.off_octackcr => s.octackcr = val,
+            sb + clock_tree_hw.off_scickcr => s.scickcr = val,
             sb + clock_tree_hw.off_sosccr => s.sosccr = val,
             sb + clock_tree_hw.off_somcr => s.somcr = val,
             sd.base + sd.off_sdccr => {
@@ -1331,7 +1333,8 @@ const FakeBoardHw = struct {
             startup.scb_vtor_addr => s.vtor,
             startup.scb_cpacr_addr => s.cpacr,
             sysc_regs.base + sysc_regs.off_rstsr1 => s.rstsr1,
-            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf0 => s.ospi_jedec_word,
+            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf2 => s.ospi_jedec_word,
+            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_ints => s.ospi_ints,
             memory_map.sdram.base + 0x0010_0000 => s.sdram_scratch,
             else => 0,
         };
@@ -1377,6 +1380,10 @@ const FakeBoardHw = struct {
             },
             memory_map.sdram.base + 0x0010_0000 => s.sdram_scratch = val,
             hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cmctlch1 => s.ospi_xip_enabled = (val & sdram_ospi_init.nor_xip.cmctl_xipen) != 0,
+            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdctl0 => {
+                if ((val & hal_mmio.ospi0.cdctl0_trreq) != 0) s.ospi_ints |= hal_mmio.ospi0.ints_cmdcmp;
+            },
+            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_intc => s.ospi_ints &= ~val,
             cpu_ctrl.base + cpu_ctrl.off_cpu1_initvtor => s.cpu1_initvtor = val,
             else => {},
         }
@@ -1423,7 +1430,6 @@ test "VBTBKR words 0..5 stay strictly disjoint from RTC backup slots 8..23 and d
     const c1_a = try initCpu1Board(hw.bus(), .{ .require_cpu0_magic = false });
     const c1_b = try initCpu1Board(hw.bus(), .{ .require_cpu0_magic = true });
     try std.testing.expectEqual(c1_a.dma_tx_channel, c1_b.dma_tx_channel);
-    try std.testing.expectEqual(c1_a.dma_rx_channel, c1_b.dma_rx_channel);
 
     // Deep wake clears all 6 DPSIFR registers including DPSIFR4 (IRQ20 cover) and DPSIFR5 (IRQ29 power button).
     const DpsifrSpy = struct {

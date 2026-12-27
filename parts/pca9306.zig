@@ -1,7 +1,8 @@
 //! TI PCA9306DCUR virtual I2C bus isolator and power-sequencing guard.
 //!
 //! Reusable across all Rev 1.1 I2C isolation switches:
-//! - `U328` on `IIC1_CAM` gated by `CAM_PWR_EN` (50 ms rail/PWUP settle)
+//! - `U328` on `IIC1_CAM` gated by `CAM_PWR_EN` + `PERIPH_5V_EN` (`215 ms`:
+//!   `R374=220k`/`C367=1uF` holds `CAM_PWUP` LOW 119..163 ms + 50 ms SCCB settle)
 //! - `U301` on `I2C_PWR` gated by `PERIPH_5V_EN` (5 ms rail settle)
 //! - `U304` on `I2C_SENS` gated by `TP_PWR_EN` (10 ms rail settle)
 //! - `U404`/`U424` on `I2C_SENS` gated by `AUDIO_DIG_EN`/`AUDIO_AUX_EN` (10 ms)
@@ -11,10 +12,11 @@
 //! premature-settle violations when accessed before `min_settle_ns`.
 const std = @import("std");
 
-pub const u328_cam_settle_ns: u64 = 50_000_000;
+pub const u328_cam_settle_ns: u64 = 215_000_000;
 pub const u301_pmic_settle_ns: u64 = 5_000_000;
 pub const u304_tp_settle_ns: u64 = 10_000_000;
 pub const u404_audio_settle_ns: u64 = 10_000_000;
+pub const u424_dac_settle_ns: u64 = 10_000_000;
 
 pub const Telemetry = struct {
     name: []const u8,
@@ -115,9 +117,10 @@ test "PCA9306 flags isolated I2C access violations and passes once powered" {
 
     iso.setGate(true, true, 10_000_000);
     try std.testing.expect(iso.isPassThrough());
-    try std.testing.expect(!iso.isSettled(30_000_000));
-    try std.testing.expect(iso.isSettled(60_000_000));
-    try std.testing.expect(iso.checkSettledAccess(0x1A, 70_000_000));
+    try std.testing.expect(!iso.isSettled(100_000_000));
+    try std.testing.expect(!iso.isSettled(224_999_999));
+    try std.testing.expect(iso.isSettled(225_000_000));
+    try std.testing.expect(iso.checkSettledAccess(0x1A, 230_000_000));
     try std.testing.expectEqual(@as(u32, 0), iso.settle_violation_count);
 }
 

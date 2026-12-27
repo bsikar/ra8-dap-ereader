@@ -1,23 +1,35 @@
-//! Omron K404/K405 (`G6K-2F-Y`) + Hybrid Headphone Amplifier Safety Monitor.
+//! 6x Omron `G6K-2F-Y` (`K400..K405`) + Hybrid Headphone Amplifier Safety Monitor.
 //!
-//! Models the Rev 1.1 audio output relay, rail interlock, gain/source mux,
-//! jack detect, and passive moisture ADC matrix:
+//! Models the Rev 1.1 audio output relay matrix (`K400`/`K401` anti-pop mute,
+//! `K402`/`K403` desktop/IEM stage select, `K404`/`K405` 3.5mm/4.4mm jack route),
+//! rail interlock, gain/source mux, jack detect, and passive moisture ADC matrix:
 //! - Portable/IEM stage: `OPA1622` on +/-5V0_AUDIO (`AUDIO_AUX_EN`, PG on `AUDIO_AUX_PG` PC14).
 //! - Desktop Balanced stage: `2x OPA1656 + 8x BUF634A` on `LT8582` (+/-8.5 V
 //!   low-Z or +/-12.0 V high-Z via `AUDIO_HP_RAIL_SEL`), enabled by
 //!   `AUDIO_DESK_EN` and hardware-interlocked by `AUDIO_OUT_SEL = 4.4mm`,
 //!   `AUDIO_FAULT_N` (`P008`), `TMP1075` `AUDIO_THERM_ALERT_N` (`P108`), and `MAIN_PWR_EN`.
-//! - Output relays `K404`/`K405` controlled by `AUDIO_OUT_SEL` (`PC15`),
-//!   anti-pop mute relay controlled by `AUDIO_MUTE_RELAY_N` (`P600`),
+//! - Relays `K404`/`K405` controlled by `AUDIO_OUT_SEL` (`PC15`) | `AUDIO_DESK_ACTIVE`,
+//!   anti-pop mute relays `K400`/`K401` controlled by `AUDIO_MUTE_RELAY_N` (`P600`) & `AUDIO_FAULT_N`,
+//!   stage relays `K402`/`K403` controlled by `AUDIO_DESK_ACTIVE`,
 //!   gain stage controlled by `AUDIO_GAIN_SEL` (`P606`), and
-//!   digital I2S source mux controlled by `AUDIO_SRC_SEL0/1` (`P304`/`P305`).
-//! - Passive jack moisture ADC millivolt outputs (`AN003` / `AN007`) and
-//!   active-low jack detect inputs (`HP_JACK_DET_35_N` P009, `HP_JACK_DET_44_N` P010).
+//!   digital I2S source mux (`U408`/`U409` `SN74CB3Q3253PWR`) controlled by
+//!   `AUDIO_SRC_SEL0/1` (`P304`/`P305`): `00=XU316`, `01=FSC-BT1058`, `10=RA8P1 SSIE1`, `11=MUTE/GND`.
+//! - Passive jack moisture ADC millivolt outputs (`AN003` / `AN007`: dry-empty
+//!   `0..300 mV` via NC jack shunt to GND, dry-plugged `3300 mV`, wet `500..2800 mV`)
+//!   and jack detect inputs (`HP_JACK_DET_35_N` P009, `HP_JACK_DET_44_N` P010).
 const std = @import("std");
 
 pub const max_faults: usize = 16;
-pub const dry_empty_mv: u16 = 3300;
-pub const dry_plug_mv: u16 = 0;
+pub const adc_vref_mv: u16 = 3300;
+/// Rev 1.1 dry-empty passive moisture sense voltage:
+/// J401 (3.5mm NC tip switch via R537=10k / muted R504=100R) reads 0..300 mV;
+/// J402 (4.4mm NC break switch B-TC to GND) reads 0 mV.
+pub const dry_empty_mv: u16 = 0;
+pub const dry_empty_35_mv: u16 = 300;
+pub const dry_empty_44_mv: u16 = 0;
+pub const dry_empty_max_mv: u16 = 300;
+/// Rev 1.1 dry-plugged passive moisture sense voltage (NC switch opens, 100k PU to +3V3_MCU).
+pub const dry_plug_mv: u16 = 3300;
 pub const wet_min_mv: u16 = 500;
 pub const wet_max_mv: u16 = 2800;
 
@@ -50,11 +62,13 @@ pub const GainStage = enum(u1) {
     }
 };
 
+/// `U408`/`U409` (`SN74CB3Q3253PWR`, `S1=P305`, `S0=P304`) digital I2S mux truth table:
+/// `00=XU316`, `01=FSC-BT1058`, `10=RA8P1 SSIE1`, `11=MUTE/GND` (default via `R426.5/.6` PU).
 pub const AudioSource = enum(u2) {
-    mcu_ssie = 0,
-    xu316_usb = 1,
-    bt_fsc = 2,
-    aux_reserved = 3,
+    xu316_usb = 0,
+    bt_fsc = 1,
+    mcu_ssie = 2,
+    mute_gnd = 3,
 
     pub fn fromPins(src_sel0: bool, src_sel1: bool) AudioSource {
         const bits: u2 = (@as(u2, @intFromBool(src_sel1)) << 1) | @as(u2, @intFromBool(src_sel0));
@@ -63,10 +77,10 @@ pub const AudioSource = enum(u2) {
 
     pub fn label(self: AudioSource) []const u8 {
         return switch (self) {
-            .mcu_ssie => "mcu_ssie",
             .xu316_usb => "xu316_usb",
             .bt_fsc => "bt_fsc",
-            .aux_reserved => "aux_reserved",
+            .mcu_ssie => "mcu_ssie",
+            .mute_gnd => "mute_gnd",
         };
     }
 };
@@ -144,8 +158,9 @@ pub const PinState = struct {
     /// `AUDIO_GAIN_SEL` (`P606`): low_gain (IEM) vs high_gain.
     audio_gain_sel: GainStage = .low_gain,
     /// `AUDIO_SRC_SEL0` (`P304`) and `AUDIO_SRC_SEL1` (`P305`) digital source mux.
-    audio_src_sel0: bool = false,
-    audio_src_sel1: bool = false,
+    /// Hardware `R426.5/.6` 100k pull-ups default to `11` (`mute_gnd`).
+    audio_src_sel0: bool = true,
+    audio_src_sel1: bool = true,
     /// Optional fault injection flag simulating +/-5V0 audio LDO PG drop.
     audio_aux_pg_fault: bool = false,
     /// `AUDIO_MUTE_RELAY_N`: false = muted/safe, true = unmuted/live.
@@ -154,9 +169,9 @@ pub const PinState = struct {
     audio_therm_alert_n: bool = true,
     /// Active-low `AUDIO_FAULT_N`: false = DC/OCP fault active.
     audio_fault_n: bool = true,
-    /// Passive jack moisture ADC readings (~3300 mV dry empty, 500..2800 mV wet, ~0 mV dry plug).
-    jack35_moist_mv: u16 = dry_empty_mv,
-    jack44_moist_mv: u16 = dry_empty_mv,
+    /// Passive jack moisture ADC readings (0..300 mV dry empty, 500..2800 mV wet, 3300 mV dry plug).
+    jack35_moist_mv: u16 = dry_empty_35_mv,
+    jack44_moist_mv: u16 = dry_empty_44_mv,
     /// Active-low jack detect pins (false = plug inserted).
     hp_jack_det_35_n: bool = true,
     hp_jack_det_44_n: bool = true,
@@ -192,12 +207,12 @@ pub const AmpRelayMonitor = struct {
         return moist_mv >= wet_min_mv and moist_mv <= wet_max_mv;
     }
 
-    /// `AUDIO_AUX_PG` (`PC14`): high when main power + `AUDIO_AUX_EN` are active
-    /// with no `AUDIO_FAULT_N` or injected LDO PG fault.
+    /// `AUDIO_AUX_PG` (`PC14`): wired-OR open-drain PG from `U420.5` (+5V0_AUDIO)
+    /// and `U421.10` (-5V0_AUDIO). High when `MAIN_PWR_EN` and `AUDIO_AUX_EN` are
+    /// active with no LDO PG fault; independent of `AUDIO_FAULT_N` (`P008`).
     pub fn audioAuxPgPin(self: *const AmpRelayMonitor) bool {
         return self.pins.main_pwr_en and
             self.pins.audio_aux_en and
-            self.pins.audio_fault_n and
             !self.pins.audio_aux_pg_fault;
     }
 
@@ -216,24 +231,24 @@ pub const AmpRelayMonitor = struct {
     }
 
     /// Updates active-low `HP_JACK_DET_35_N` (`P009`) and `HP_JACK_DET_44_N` (`P010`).
-    /// For dry jacks, inserting a plug pulls the passive moisture sense line to
-    /// `0 mV` (`dry_plug_mv`) and removing it returns to `3300 mV` (`dry_empty_mv`).
-    /// Active wet moisture readings (`500..2800 mV`) are preserved so moisture
-    /// protection cannot be masked by plug insertion.
+    /// For dry jacks, an empty jack shunts `DET*_RAW` to GND (`0..300 mV`), and
+    /// inserting a plug opens the NC switch so the 100k pull-up raises the line
+    /// to `3300 mV` (`dry_plug_mv`). Active wet moisture readings (`500..2800 mV`)
+    /// are preserved so moisture protection cannot be masked by plug insertion.
     pub fn setJacks(self: *AmpRelayMonitor, se_35: bool, bal_44: bool) void {
         self.pins.hp_jack_det_35_n = !se_35;
         self.pins.hp_jack_det_44_n = !bal_44;
         if (!isJackWet(self.pins.jack35_moist_mv)) {
-            self.pins.jack35_moist_mv = if (se_35) dry_plug_mv else dry_empty_mv;
+            self.pins.jack35_moist_mv = if (se_35) dry_plug_mv else dry_empty_35_mv;
         }
         if (!isJackWet(self.pins.jack44_moist_mv)) {
-            self.pins.jack44_moist_mv = if (bal_44) dry_plug_mv else dry_empty_mv;
+            self.pins.jack44_moist_mv = if (bal_44) dry_plug_mv else dry_empty_44_mv;
         }
     }
 
     pub fn setMoistureMv(self: *AmpRelayMonitor, m35: u16, m44: u16) void {
-        self.pins.jack35_moist_mv = @min(m35, dry_empty_mv);
-        self.pins.jack44_moist_mv = @min(m44, dry_empty_mv);
+        self.pins.jack35_moist_mv = @min(m35, adc_vref_mv);
+        self.pins.jack44_moist_mv = @min(m44, adc_vref_mv);
     }
 
     pub fn jack35Inserted(self: *const AmpRelayMonitor) bool {
@@ -254,12 +269,12 @@ pub const AmpRelayMonitor = struct {
 
     /// Millivolt reading for `JACK35_MOIST_ADC` (`AN003`) fed to `TickHost.injectAdcMillivolts`.
     pub fn moisture35Mv(self: *const AmpRelayMonitor) u32 {
-        return @min(@as(u32, self.pins.jack35_moist_mv), @as(u32, dry_empty_mv));
+        return @min(@as(u32, self.pins.jack35_moist_mv), @as(u32, adc_vref_mv));
     }
 
     /// Millivolt reading for `JACK44_MOIST_ADC` (`AN007`) fed to `TickHost.injectAdcMillivolts`.
     pub fn moisture44Mv(self: *const AmpRelayMonitor) u32 {
-        return @min(@as(u32, self.pins.jack44_moist_mv), @as(u32, dry_empty_mv));
+        return @min(@as(u32, self.pins.jack44_moist_mv), @as(u32, adc_vref_mv));
     }
 
     pub fn effectiveAmpMode(self: *const AmpRelayMonitor) AmpMode {
@@ -409,37 +424,48 @@ test "AmpRelayMonitor permits safe mute-switch-enable sequence and blocks hot-sw
 test "AmpRelayMonitor tracks AUDIO_AUX_PG, GAIN_SEL, SRC_SEL0/1, jacks, and moisture ADC millivolts" {
     var mon = AmpRelayMonitor{};
     try std.testing.expect(!mon.audioAuxPgPin());
-    try std.testing.expectEqual(@as(u32, 3300), mon.moisture35Mv());
-    try std.testing.expectEqual(@as(u32, 3300), mon.moisture44Mv());
+    // Hardware default: R426 pull-ups select 11=mute_gnd; empty dry jacks shunt to 0..300 mV.
+    try std.testing.expectEqual(AudioSource.mute_gnd, mon.activeSource());
+    try std.testing.expect(mon.moisture35Mv() <= dry_empty_max_mv);
+    try std.testing.expect(mon.moisture44Mv() <= dry_empty_max_mv);
     try std.testing.expect(!mon.jack35Inserted());
     try std.testing.expect(!mon.jack44Inserted());
 
-    // Insert 3.5mm dry plug -> active-low det goes LOW, dry moisture reads 0 mV.
+    // Insert 3.5mm dry plug -> active-low det goes LOW, dry moisture reads 3300 mV.
     mon.setJacks(true, false);
     try std.testing.expect(mon.jack35Inserted());
     try std.testing.expect(!mon.jack35DetNPin());
-    try std.testing.expectEqual(@as(u32, 0), mon.moisture35Mv());
-    try std.testing.expectEqual(@as(u32, 3300), mon.moisture44Mv());
+    try std.testing.expectEqual(@as(u32, 3300), mon.moisture35Mv());
+    try std.testing.expectEqual(@as(u32, 0), mon.moisture44Mv());
 
     // Inject moisture on 4.4mm jack -> preserved even when plug inserted.
-    mon.setMoistureMv(0, 1450);
+    mon.setMoistureMv(3300, 1450);
     mon.setJacks(true, true);
     try std.testing.expectEqual(@as(u32, 1450), mon.moisture44Mv());
     try std.testing.expect(mon.telemetry().jack44_wet);
 
-    // Gain and source mux decode cleanly.
+    // Gain and U408/U409 source mux truth table: 00=XU316, 01=BT, 10=RA8P1 SSIE1, 11=MUTE/GND.
+    mon.setGainAndSource(false, false, false);
+    try std.testing.expectEqual(GainStage.low_gain, mon.gainStage());
+    try std.testing.expectEqual(AudioSource.xu316_usb, mon.activeSource());
     mon.setGainAndSource(true, true, false);
     try std.testing.expectEqual(GainStage.high_gain, mon.gainStage());
-    try std.testing.expectEqual(AudioSource.xu316_usb, mon.activeSource());
-    mon.setGainAndSource(false, false, true);
-    try std.testing.expectEqual(GainStage.low_gain, mon.gainStage());
     try std.testing.expectEqual(AudioSource.bt_fsc, mon.activeSource());
+    mon.setGainAndSource(false, false, true);
+    try std.testing.expectEqual(AudioSource.mcu_ssie, mon.activeSource());
+    mon.setGainAndSource(false, true, true);
+    try std.testing.expectEqual(AudioSource.mute_gnd, mon.activeSource());
 
-    // AUDIO_AUX_PG drops on aux LDO PG fault or AUDIO_FAULT_N.
+    // AUDIO_AUX_PG depends on MAIN_PWR_EN, AUDIO_AUX_EN, and LDO PG only (decoupled from AUDIO_FAULT_N).
     var p = mon.pins;
     p.audio_aux_en = true;
     mon.applyPins(p, 100);
     try std.testing.expect(mon.audioAuxPgPin());
+    p.audio_fault_n = false;
+    mon.applyPins(p, 150);
+    try std.testing.expect(mon.audioAuxPgPin());
+    try std.testing.expectEqual(AmpMode.off, mon.effectiveAmpMode());
+    p.audio_fault_n = true;
     p.audio_aux_pg_fault = true;
     mon.applyPins(p, 200);
     try std.testing.expect(!mon.audioAuxPgPin());

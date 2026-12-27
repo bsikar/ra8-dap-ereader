@@ -1,5 +1,6 @@
-//! Virtual ESP32-C6 Wi-Fi 6 / BLE co-processor on RA8P1 `SCI0` (`TXD0_B` P603,
-//! `RXD0_B` P602) with control GPIOs `RADIO_PWR_EN` (P707),
+//! Virtual ESP32-C6-WROOM-1-N8 2.4 GHz-only Wi-Fi 6 (802.11ax, 20 MHz,
+//! ch 1..14, <= 143 Mbps) / BLE co-processor on RA8P1 `SCI0` (`TXD0_B` P603,
+//! `RXD0_B` P602) with control GPIOs `WIFI_PWR_EN` (P707),
 //! `RADIO_RESET_REQ_N` (P706), `RADIO_BOOT` (P601), `RADIO_DATA_READY` (P704),
 //! and `RADIO_HANDSHAKE` (P705).
 //!
@@ -22,7 +23,10 @@ const std = @import("std");
 pub const sci_channel: usize = 0;
 pub const max_scan_entries: usize = 8;
 pub const max_at_line_len: usize = 128;
-pub const default_fw_version: []const u8 = "ESP32-C6,V1.2.0";
+pub const max_channel_24ghz: u8 = 14;
+pub const max_link_rate_mbps: u16 = 143;
+pub const default_mpn: []const u8 = "ESP32-C6-WROOM-1-N8";
+pub const default_fw_version: []const u8 = "ESP32-C6-WROOM-1-N8,V1.2.0";
 
 pub const WifiState = enum(u8) {
     off = 0,
@@ -96,7 +100,7 @@ pub const ScanResult = struct {
     channel: u8 = 6,
     auth: WifiAuth = .wpa3,
     wpa3: bool = true,
-    link_rate_mbps: u16 = 286,
+    link_rate_mbps: u16 = max_link_rate_mbps,
 
     pub fn init(name: []const u8, rssi_dbm: i8, channel: u8, wpa3: bool) ScanResult {
         return initDetailed(
@@ -105,7 +109,7 @@ pub const ScanResult = struct {
             -94,
             channel,
             if (wpa3) .wpa3 else .wpa2,
-            if (channel >= 36) 286 else 144,
+            max_link_rate_mbps,
         );
     }
 
@@ -120,10 +124,10 @@ pub const ScanResult = struct {
         var r = ScanResult{
             .rssi_dbm = rssi_dbm,
             .noise_floor_dbm = noise_floor_dbm,
-            .channel = channel,
+            .channel = std.math.clamp(channel, 1, max_channel_24ghz),
             .auth = auth,
             .wpa3 = auth == .wpa3,
-            .link_rate_mbps = link_rate_mbps,
+            .link_rate_mbps = @min(link_rate_mbps, max_link_rate_mbps),
         };
         const n = @min(name.len, r.ssid_buf.len);
         @memcpy(r.ssid_buf[0..n], name[0..n]);
@@ -218,7 +222,7 @@ pub fn computeSnrDb(rssi_dbm: i8, noise_floor_dbm: i8) u8 {
 }
 
 pub const Esp32C6 = struct {
-    /// Control pins: P707 (`RADIO_PWR_EN`), P706 (`RADIO_RESET_REQ_N`),
+    /// Control pins: P707 (`WIFI_PWR_EN`), P706 (`RADIO_RESET_REQ_N`),
     /// P601 (`RADIO_BOOT`, active-low strap), P704 (`RADIO_DATA_READY` IRQ26),
     /// P705 (`RADIO_HANDSHAKE`).
     pwr_en: bool = true,
@@ -230,8 +234,9 @@ pub const Esp32C6 = struct {
     state: WifiState = .idle,
     rssi_dbm: i8 = -52,
     noise_floor_dbm: i8 = -94,
-    channel: u8 = 36,
-    link_rate_mbps: u16 = 286,
+    /// 2.4 GHz-only channel (1..14) and 802.11ax 20 MHz rate (<= 143 Mbps).
+    channel: u8 = 1,
+    link_rate_mbps: u16 = max_link_rate_mbps,
 
     /// RFC 5737 TEST-NET-1 documentation address (never RFC 1918).
     ipv4: [4]u8 = .{ 0, 0, 0, 0 },
@@ -268,8 +273,8 @@ pub const Esp32C6 = struct {
 
     fn defaultScanTable() [max_scan_entries]ScanResult {
         var tbl: [max_scan_entries]ScanResult = @splat(.{});
-        tbl[0] = ScanResult.initDetailed("RA8-Lab-5G", -48, -94, 36, .wpa3, 286);
-        tbl[1] = ScanResult.initDetailed("Library-WiFi", -63, -92, 6, .wpa2, 144);
+        tbl[0] = ScanResult.initDetailed("RA8-Lab-2G", -48, -94, 1, .wpa3, 143);
+        tbl[1] = ScanResult.initDetailed("Library-WiFi", -63, -92, 6, .wpa2, 114);
         tbl[2] = ScanResult.initDetailed("Offline-AP", -78, -95, 11, .wpa2, 72);
         return tbl;
     }
@@ -349,7 +354,7 @@ pub const Esp32C6 = struct {
         return self.fw_ver_buf[0..self.fw_ver_len];
     }
 
-    /// Host setter for live Wi-Fi link RF telemetry (`#2497` `WifiRadioTelemetry`).
+    /// Host setter for live 2.4 GHz Wi-Fi link RF telemetry (`#2497` `WifiRadioTelemetry`).
     pub fn setLinkTelemetry(
         self: *Esp32C6,
         rssi_dbm: i8,
@@ -359,8 +364,8 @@ pub const Esp32C6 = struct {
     ) void {
         self.rssi_dbm = rssi_dbm;
         self.noise_floor_dbm = noise_floor_dbm;
-        self.channel = channel;
-        self.link_rate_mbps = link_rate_mbps;
+        self.channel = std.math.clamp(channel, 1, max_channel_24ghz);
+        self.link_rate_mbps = @min(link_rate_mbps, max_link_rate_mbps);
     }
 
     pub fn clearScanTable(self: *Esp32C6) void {
@@ -487,7 +492,7 @@ pub const Esp32C6 = struct {
             self.rssi_dbm = -55;
             self.noise_floor_dbm = -94;
             self.channel = 6;
-            self.link_rate_mbps = 144;
+            self.link_rate_mbps = 114;
         }
         self.ipv4 = .{ 192, 0, 2, 42 };
         self.last_fault = .none;
@@ -703,7 +708,9 @@ test "ESP32-C6 scans, connects with RFC 5737 IP, opens TLS, and handles timeout/
     var wifi = Esp32C6{};
     const aps = try wifi.scan();
     try std.testing.expectEqual(@as(usize, 3), aps.len);
-    try std.testing.expectEqualStrings("RA8-Lab-5G", aps[0].ssid());
+    try std.testing.expectEqualStrings("RA8-Lab-2G", aps[0].ssid());
+    try std.testing.expectEqual(@as(u8, 1), aps[0].channel);
+    try std.testing.expectEqual(@as(u16, 143), aps[0].link_rate_mbps);
     try std.testing.expectEqual(@as(u8, 46), aps[0].snrDb());
 
     // Disconnected radio telemetry is strictly null.
@@ -711,7 +718,7 @@ test "ESP32-C6 scans, connects with RFC 5737 IP, opens TLS, and handles timeout/
     try std.testing.expectEqual(@as(?i8, null), disconn_radio.rssi_dbm);
     try std.testing.expectEqual(@as(?u8, null), disconn_radio.snr_db);
 
-    try wifi.connect("RA8-Lab-5G", "securepass123");
+    try wifi.connect("RA8-Lab-2G", "securepass123");
     try std.testing.expectEqual(WifiState.connected, wifi.state);
     try std.testing.expectEqual(@as(i8, -48), wifi.rssi_dbm);
     try std.testing.expectEqual([4]u8{ 192, 0, 2, 42 }, wifi.ipv4);
@@ -728,7 +735,7 @@ test "ESP32-C6 scans, connects with RFC 5737 IP, opens TLS, and handles timeout/
 
     wifi.clearFault();
     wifi.injectFault(.connect_timeout);
-    try std.testing.expectError(Error.ConnectTimeout, wifi.connect("RA8-Lab-5G", "securepass123"));
+    try std.testing.expectError(Error.ConnectTimeout, wifi.connect("RA8-Lab-2G", "securepass123"));
     wifi.clearFault();
     try wifi.connect("Library-WiFi", "securepass123");
     try std.testing.expectEqual(WifiState.connected, wifi.state);
@@ -744,7 +751,7 @@ test "ESP32-C6 SCI0 UART AT engine handles VER, SCAN, JOIN, STAT, RSSI, LEAVE, a
     try std.testing.expectEqualStrings("\r\nOK\r\n", out[0..n]);
 
     n = wifi.feedSlice("AT+VER\r\n", &out);
-    try std.testing.expect(std.mem.indexOf(u8, out[0..n], "+VER=ESP32-C6,V1.2.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..n], "+VER=ESP32-C6-WROOM-1-N8,V1.2.0") != null);
 
     // Disconnected AT+STAT and AT+RSSI report honest disconnected/NONE markers.
     n = wifi.feedSlice("AT+STAT\r\n", &out);
@@ -752,29 +759,29 @@ test "ESP32-C6 SCI0 UART AT engine handles VER, SCAN, JOIN, STAT, RSSI, LEAVE, a
     n = wifi.feedSlice("AT+RSSI\r\n", &out);
     try std.testing.expectEqualStrings("\r\n+RSSI=NONE\r\nOK\r\n", out[0..n]);
 
-    // AT+SCAN returns all 4 APs with RSSI, noise floor, SNR, channel, auth.
+    // AT+SCAN returns all 4 2.4 GHz APs with RSSI, noise floor, SNR, channel, auth.
     n = wifi.feedSlice("AT+SCAN\r\n", &out);
     const scan_reply = out[0..n];
-    try std.testing.expect(std.mem.indexOf(u8, scan_reply, "+SCAN=RA8-Lab-5G,-48,-94,46,36,WPA3\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scan_reply, "+SCAN=RA8-Lab-2G,-48,-94,46,1,WPA3\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, scan_reply, "+SCAN=Cafe-Open,-70,-96,26,1,OPEN\r\n") != null);
 
-    // Join open network without password, then join WPA3 network and override link telemetry.
+    // Join open network without password, then override 2.4 GHz link telemetry (clamped <= ch 14 / 143 Mbps).
     n = wifi.feedSlice("AT+JOIN=Cafe-Open\r\n", &out);
     try std.testing.expect(std.mem.indexOf(u8, out[0..n], "+JOIN=OK,Cafe-Open,192.0.2.42") != null);
 
-    wifi.setLinkTelemetry(-54, -92, 44, 576);
+    wifi.setLinkTelemetry(-54, -92, 11, 143);
     n = wifi.feedSlice("AT+STAT\r\n", &out);
-    try std.testing.expectEqualStrings("\r\n+STAT=CONNECTED,Cafe-Open,192.0.2.42,-54,-92,38,44,576\r\nOK\r\n", out[0..n]);
+    try std.testing.expectEqualStrings("\r\n+STAT=CONNECTED,Cafe-Open,192.0.2.42,-54,-92,38,11,143\r\nOK\r\n", out[0..n]);
 
     n = wifi.feedSlice("AT+RSSI\r\n", &out);
-    try std.testing.expectEqualStrings("\r\n+RSSI=-54,-92,38,44,576\r\nOK\r\n", out[0..n]);
+    try std.testing.expectEqualStrings("\r\n+RSSI=-54,-92,38,11,143\r\nOK\r\n", out[0..n]);
 
     const t = wifi.telemetry();
     try std.testing.expectEqual(@as(?i8, -54), t.radio.rssi_dbm);
     try std.testing.expectEqual(@as(?i8, -92), t.radio.noise_floor_dbm);
     try std.testing.expectEqual(@as(?u8, 38), t.radio.snr_db);
-    try std.testing.expectEqual(@as(?u8, 44), t.radio.channel);
-    try std.testing.expectEqual(@as(?u16, 576), t.radio.link_rate_mbps);
+    try std.testing.expectEqual(@as(?u8, 11), t.radio.channel);
+    try std.testing.expectEqual(@as(?u16, 143), t.radio.link_rate_mbps);
 
     n = wifi.feedSlice("AT+LEAVE\r\n", &out);
     try std.testing.expectEqualStrings("\r\n+LEAVE=OK\r\nOK\r\n", out[0..n]);

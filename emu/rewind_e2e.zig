@@ -47,6 +47,7 @@ test "e2e rewind: history_frames=240 captures, rewinds, and preserves all custom
     const hist = opened.history();
 
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     board.driveGpioOutput(&brd.pins, pins.audio_dig_en, true);
     board.driveGpioOutput(&brd.pins, pins.audio_aux_en, true);
@@ -155,6 +156,7 @@ test "e2e rewind ring wrap: small history_frames wraps cleanly, rejects OOB back
     const hist = opened.history();
 
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     board.driveGpioOutput(&brd.pins, pins.audio_dig_en, true);
     board.driveGpioOutput(&brd.pins, pins.audio_aux_en, true);

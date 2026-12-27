@@ -1,4 +1,13 @@
-//! Lightweight SPI1 guest-to-EPD bridge (`0x4035_C100`).
+//! EMULATOR-BRIDGE SCOPE (`SPI1` vs Rev 1.1 Port-9 Direct Drive):
+//! This module implements a synthetic emulator-only `SPI1` (`0x4035_C100`)
+//! guest-to-EPD RLE frame bridge. On Rev 1.1 silicon (`display_epd.kicad_sch`),
+//! the `ED060KHE` panel has NO `SPI1` wiring and NO external TCON; it is driven
+//! via a 17-signal 8-bit parallel direct-drive bus on `PORT9.PCNTR3`
+//! (`EPD_D0..D7` + `EPD_SPH`, atomically strobed via `DMAC0 Ch 0` + `GPT13A`
+//! `EPD_CKH`, through `U325`/`U326` `SN74AXC8T245` + `U327` `SN74AXC1T45`).
+//! Retained strictly as a fast emulator framebuffer transport until native
+//! Port-9 waveform decoding is modeled; do NOT rely on `SPI1` on real silicon.
+//!
 //! Decodes RLE-compressed 4-bit gray4 frame streams written by CPU0 firmware
 //! directly into `EpdPanel.staging` and commits full or partial-rect refreshes
 //! gated by `TPS651851`.

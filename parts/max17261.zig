@@ -285,12 +285,13 @@ pub const Max17261 = struct {
             reg.cycles => @intCast(@min(self.cycles_centi, std.math.maxInt(u16))),
             reg.design_cap => self.design_cap_mah *| 2,
             reg.max_min_volt => (@as(u16, vmax_byte) << 8) | vmin_byte,
+            // MAX17261 TTE/TTF LSB = 5.625 s (3600 s/hr / 5.625 s/LSB = 640 LSB/hr).
             reg.tte => if (self.current_ma < 0)
-                @intCast(@min((@as(u32, rem_mah) * 3600) / (@as(u32, @intCast(-@as(i32, self.current_ma))) * 6), 0xFFFF))
+                @intCast(@min((@as(u32, rem_mah) * 640) / @as(u32, @intCast(-@as(i32, self.current_ma))), 0xFFFF))
             else
                 0xFFFF,
             reg.ttf => if (self.current_ma > 0)
-                @intCast(@min((@as(u32, full_mah -| rem_mah) * 3600) / (@as(u32, @intCast(self.current_ma)) * 6), 0xFFFF))
+                @intCast(@min((@as(u32, full_mah -| rem_mah) * 640) / @as(u32, @intCast(self.current_ma)), 0xFFFF))
             else
                 0xFFFF,
             reg.dev_name => default_dev_name,
@@ -361,6 +362,18 @@ test "MAX17261 encodes SoC, cell voltage, current, cycles, health, and J201 disc
     fg.setBattery(5, 6500, -3400, 32_000);
     try std.testing.expect(!fg.alertNPin());
     try std.testing.expect(fg.exceedsJ201DischargeLimit());
+
+    // Exact 5.625 s/LSB encoding on TTE (0x11) and TTF (0x20):
+    // 50% of 2000 mAh = 1000 mAh @ -1000 mA = 1.0 h = 3600 s = 640 LSBs.
+    fg.setHealth(2000, 1);
+    fg.setBattery(50, 7400, -1000, 25_000);
+    try fg.i2cWrite(&.{reg.tte});
+    _ = try fg.i2cRead(&buf);
+    try std.testing.expectEqual(@as(u16, 640), std.mem.readInt(u16, &buf, .little));
+    fg.setBattery(50, 7400, 1000, 25_000);
+    try fg.i2cWrite(&.{reg.ttf});
+    _ = try fg.i2cRead(&buf);
+    try std.testing.expectEqual(@as(u16, 640), std.mem.readInt(u16, &buf, .little));
 }
 
 test "MAX17261 tick(delta_ns) deterministically integrates Coulomb drain, charge, cycles, and alerts" {

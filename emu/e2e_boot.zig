@@ -264,6 +264,7 @@ test "e2e boot: live cpu0 Cortex-M85 ELF boots on ra8p1 + ereader, executes inst
     try std.testing.expect(try sess.now() > 0);
 
     // Exercise live 1072x1448 EPD framebuffer + dual frontlight + TT21100 touch.
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     board.driveGpioOutput(&brd.pins, pins.epd_wakeup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_pwrup, true);
     board.driveGpioOutput(&brd.pins, pins.epd_vcom_ctrl, true);
@@ -371,6 +372,12 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
 
     sess.history = null;
     board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    // Wave C integration note: origin/dev CPU0 ELF (board_init.zig:initEpdHv and
+    // bsp_bindings.zig:Tps25751ProxyI2cBus) does not yet assert PERIPH_5V_EN or
+    // poll CMD1 == 0 before DATA1 readback. Remove these two lines once Wave C
+    // firmware power-seq + proxy fixes merge.
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
+    state.pd_a.setCmd1Latency(0, 0);
 
     const blank_crc = state.epd.visibleCrc32();
     const ipc_base: u32 = 0x2218_0000;

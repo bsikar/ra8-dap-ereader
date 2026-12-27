@@ -94,7 +94,8 @@ test "Phase 4 virtual ICs (OPT4001, LIS2DTW12, XU316, Hall cover) mount on ra8p1
     _ = try mounted.control("cover.set", "open", &out_buf);
     try std.testing.expect(brd.pins.pinLevel(pins.cover_int_n.port, pins.cover_int_n.pin));
 
-    // 4. XU316 (0x42): heartbeat + UAC2 stream/volume knobs + XU_INT_N (P012) over RIIC.
+    // 4. XU316 (0x42): enable AUDIO_DIG_EN (U404 isolator), then verify heartbeat + UAC2 knobs + XU_INT_N.
+    board.driveGpioOutput(&brd.pins, pins.audio_dig_en, true);
     var xu_id: [3]u8 = undefined;
     try riicWriteRead(brd, ics.xu316.address, &.{ics.xu316.reg.magic}, &xu_id);
     try std.testing.expectEqual(ics.xu316.expected_magic, xu_id[0]);
@@ -142,8 +143,9 @@ test "Board RIIC/GPIO parity: TPS651851 PWRUP standby, TPS25751S INT_MASK1/4CC/B
     const brd = opened.board();
     const st = board.EreaderState.fromBoard(brd) orelse return error.TestUnexpectedResult;
 
-    // 1. TPS651851 (0x68): drive PERIPH_5V_EN + EPD_WAKEUP + EPD_PWRUP via board state,
+    // 1. TPS651851 (0x68): drive PERIPH_5V_EN (U301 isolator) + EPD_WAKEUP + EPD_PWRUP,
     //    verify PWRGOOD=high, then drop EPD_PWRUP=low -> HV drops cleanly while I2C stays awake.
+    board.driveGpioOutput(&brd.pins, pins.periph_5v_en, true);
     st.pmic.setPins(true, true, true, true);
     st.syncInputsToGpio(&brd.pins);
     try std.testing.expect(brd.pins.pinLevel(pins.epd_pwrgood.port, pins.epd_pwrgood.pin));
@@ -155,7 +157,7 @@ test "Board RIIC/GPIO parity: TPS651851 PWRUP standby, TPS25751S INT_MASK1/4CC/B
     try riicWriteRead(brd, ics.tps651851.address, &.{ics.tps651851.reg.revid}, &rev);
     try std.testing.expectEqual(ics.tps651851.default_rev_id, rev[0]);
 
-    // 2. TPS25751S (0x20): INT_MASK1 readback + 4CC I2Cw proxy clamping BQ25798 ICHG (2560 -> 2000 mA).
+    // 2. TPS25751S (0x20): INT_MASK1 readback + async 4CC I2Cw proxy clamping BQ25798 ICHG (2560 -> 2000 mA).
     try riicWriteRead(brd, ics.tps25751s.port_a_address, &.{ ics.tps25751s.reg.int_mask1, 4, 0x05, 0x00, 0x00, 0x00 }, &.{});
     var mask_rx: [5]u8 = undefined;
     try riicWriteRead(brd, ics.tps25751s.port_a_address, &.{ics.tps25751s.reg.int_mask1}, &mask_rx);
@@ -165,6 +167,12 @@ test "Board RIIC/GPIO parity: TPS651851 PWRUP standby, TPS25751S INT_MASK1/4CC/B
         ics.tps25751s.reg.data1, 5, ics.bq25798.address, 3, ics.bq25798.reg.ichg_hi, 0x01, 0x00,
     }, &.{});
     try riicWriteRead(brd, ics.tps25751s.port_a_address, &.{ ics.tps25751s.reg.cmd1, 4, 'I', '2', 'C', 'w' }, &.{});
+    var cmd_rx: [5]u8 = @splat(0xFF);
+    for (0..8) |_| {
+        try riicWriteRead(brd, ics.tps25751s.port_a_address, &.{ics.tps25751s.reg.cmd1}, &cmd_rx);
+        if (std.mem.eql(u8, cmd_rx[1..5], &.{ 0, 0, 0, 0 })) break;
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, cmd_rx[1..5]);
     try std.testing.expectEqual(@as(u16, 2000), st.charger.ichg_limit_ma);
 
     // 3. Camera U328 PCA9306 isolation: accessing IMX708 (0x1A) while CAM_PWR_EN=low must NACK & flag violation.

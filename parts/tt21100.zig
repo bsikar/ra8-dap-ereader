@@ -64,7 +64,8 @@ pub const Telemetry = struct {
 };
 
 pub const Tt21100 = struct {
-    tp_pwr_en: bool = true,
+    /// Hardware reset default: `R315` 100k pull-down keeps `TP_PWR_EN` LOW.
+    tp_pwr_en: bool = false,
     tp_xres_n: bool = true,
     power_state: PowerState = .on,
     isolator: ?i2c.IsolatorHook = null,
@@ -354,6 +355,9 @@ pub const Tt21100 = struct {
 
 test "TT21100 clamps 1072x1448 multi-touch, drives TP_INT_N, and serializes I2C reports" {
     var tp = Tt21100{};
+    try std.testing.expect(!tp.tp_pwr_en);
+    try std.testing.expect(!tp.isPoweredAndAwake());
+    tp.setPowerPins(true, true);
     try std.testing.expect(tp.intNPin());
     try std.testing.expect(tp.injectTouch(0, 520, 910, 200, true));
     try std.testing.expect(tp.injectTouch(1, 2000, 2000, 180, true));
@@ -378,6 +382,7 @@ test "TT21100 clamps 1072x1448 multi-touch, drives TP_INT_N, and serializes I2C 
 
 test "TT21100 executes HID RESET, SET_POWER sleep/on, and HID descriptor readback" {
     var tp = Tt21100{};
+    tp.setPowerPins(true, true);
 
     // Read 30-byte HID descriptor via [0x01, 0x00].
     try tp.i2cWrite(&.{ 0x01, 0x00 });
@@ -428,8 +433,8 @@ test "TT21100 tracks U304 isolator violations without false trips on intNPin pol
 
     var iso_u304 = MockU304{};
     var tp = Tt21100{};
+    try std.testing.expect(!tp.tp_pwr_en);
     tp.attachIsolatorPtr(&iso_u304);
-    tp.setPowerPins(false, true);
 
     // Polling intNPin and injectTouch must NOT falsely increment isolation violations.
     try std.testing.expect(tp.intNPin());
@@ -455,6 +460,7 @@ test "TT21100 tracks U304 isolator violations without false trips on intNPin pol
 
 test "TT21100 enforces power/reset I2C faults, empty reads, IRQ clear, and tight buffer truncation" {
     var tp = Tt21100{};
+    tp.setPowerPins(true, true);
     var short_buf: [4]u8 = undefined;
     try std.testing.expectError(error.InvalidLength, tp.i2cRead(&short_buf));
 

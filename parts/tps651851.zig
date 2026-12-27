@@ -71,7 +71,8 @@ pub const RailTelemetry = struct {
 };
 
 pub const Tps651851 = struct {
-    periph_5v_en: bool = true,
+    /// Hardware reset default: `R283`/`R314` 100k pull-downs keep `PERIPH_5V_EN` LOW.
+    periph_5v_en: bool = false,
     wakeup_pin: bool = false,
     pwrup_pin: bool = false,
     vcom_ctrl_pin: bool = false,
@@ -365,8 +366,8 @@ test "TPS651851 isolates I2C when PERIPH_5V_EN is low, tracks U301 violations, a
 
     var iso_u301 = MockU301{};
     var pmic = Tps651851{};
+    try std.testing.expect(!pmic.periph_5v_en);
     pmic.attachIsolatorPtr(&iso_u301);
-    pmic.setPins(false, false, false, false);
 
     try std.testing.expect(!pmic.i2cBusAck());
     try std.testing.expect(pmic.hasIsolationViolation());

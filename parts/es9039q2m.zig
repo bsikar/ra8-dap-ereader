@@ -120,6 +120,9 @@ pub const Telemetry = struct {
 pub const Es9039q2m = struct {
     audio_dig_en: bool = true,
     audio_aux_en: bool = true,
+    /// Optional upstream (`U404` `AUDIO_DIG_EN`) and downstream (`U424` `AUDIO_AUX_EN`)
+    /// cascaded `PCA9306DCUR` bus isolators.
+    upstream_isolator: ?*pca9306.Pca9306 = null,
     isolator: ?*pca9306.Pca9306 = null,
     mclk_family: MclkFamily = .family_48k,
 
@@ -175,6 +178,12 @@ pub const Es9039q2m = struct {
         self.isolator = iso;
     }
 
+    /// Attach both cascaded Rev 1.1 audio I2C isolators (`U404` -> `U424`).
+    pub fn attachCascadedIsolators(self: *Es9039q2m, upstream_iso: *pca9306.Pca9306, downstream_iso: *pca9306.Pca9306) void {
+        self.upstream_isolator = upstream_iso;
+        self.isolator = downstream_iso;
+    }
+
     pub fn setMclkFamily(self: *Es9039q2m, family: MclkFamily) void {
         self.mclk_family = family;
     }
@@ -187,10 +196,18 @@ pub const Es9039q2m = struct {
         return !(self.audio_dig_en and self.audio_aux_en);
     }
 
-    pub fn i2cAck(self: *const Es9039q2m) bool {
-        if (self.isolator) |iso| {
-            if (!iso.checkAccess(address)) return false;
+    fn checkIsolators(self: *const Es9039q2m) bool {
+        if (self.upstream_isolator) |iso_up| {
+            if (!iso_up.checkAccess(address)) return false;
         }
+        if (self.isolator) |iso_dn| {
+            if (!iso_dn.checkAccess(address)) return false;
+        }
+        return true;
+    }
+
+    pub fn i2cAck(self: *const Es9039q2m) bool {
+        if (!self.checkIsolators()) return false;
         return !self.isIsolated();
     }
 
@@ -342,9 +359,7 @@ pub const Es9039q2m = struct {
     }
 
     pub fn i2cWrite(self: *Es9039q2m, data: []const u8) I2cError!void {
-        if (self.isolator) |iso| {
-            if (!iso.checkAccess(address)) return error.BusIsolated;
-        }
+        if (!self.checkIsolators()) return error.BusIsolated;
         if (self.isIsolated()) return error.BusIsolated;
         if (data.len == 0) return error.InvalidLength;
         const base_reg = data[0];
@@ -356,9 +371,7 @@ pub const Es9039q2m = struct {
     }
 
     pub fn i2cRead(self: *Es9039q2m, out: []u8) I2cError!usize {
-        if (self.isolator) |iso| {
-            if (!iso.checkAccess(address)) return error.BusIsolated;
-        }
+        if (!self.checkIsolators()) return error.BusIsolated;
         if (self.isIsolated()) return error.BusIsolated;
         for (out, 0..) |*slot, idx| {
             const target: u8 = self.reg_ptr +% @as(u8, @truncate(idx));
@@ -420,11 +433,13 @@ pub const Es9039q2m = struct {
                     const dig = self.audio_dig_en;
                     const aux = self.audio_aux_en;
                     const fam = self.mclk_family;
+                    const iso_up = self.upstream_isolator;
                     const iso = self.isolator;
                     self.* = .{
                         .audio_dig_en = dig,
                         .audio_aux_en = aux,
                         .mclk_family = fam,
+                        .upstream_isolator = iso_up,
                         .isolator = iso,
                     };
                     return;

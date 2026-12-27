@@ -75,9 +75,9 @@ name = "esp32_c6"
 kind = "custom"
 source = "esp32_c6.zig"
 bus = "uart:sci0+sdhi:sdhi0"
-mpn = "ESP32-C6-MINI-1"
+mpn = "ESP32-C6-WROOM-1-N8"
 pins = "TXD0_B(P603),RXD0_B(P602),SD0*_C(PD01..PD05/P111),WIFI_PWR_EN(P707),RADIO_RESET_REQ_N(P706),RADIO_BOOT(P601),RADIO_DATA_READY(P704/IRQ26),RADIO_HANDSHAKE(P705)"
-notes = "Wi-Fi 6 / BLE co-processor with SCI0 AT engine and live RSSI/noise-floor/SNR telemetry"
+notes = "2.4 GHz-only Wi-Fi 6 (802.11ax 20 MHz, ch 1-14, <=143 Mbps) / BLE co-processor with SCI0 AT engine"
 
 [[part]]
 name = "fsc_bt1058"
@@ -86,7 +86,7 @@ source = "fsc_bt1058.zig"
 bus = "uart:sci5"
 mpn = "Feasycom FSC-BT1058 (QCC5181)"
 pins = "TXD5_C(PB03),RXD5_C(PB02),BT_PWR_EN(PB07),BT_RESET_N(PB04),BT_SYS_CTRL(PB01)"
-notes = "Bluetooth 5.4 LE Audio/LDAC/aptX module on SCI5 with 100ms SYS_CTRL sequence monitor"
+notes = "Bluetooth 5.4 LE Audio/LDAC/aptX module on SCI5 (boot: BT_RESET_N=0 >=100ms, BT_SYS_CTRL=1 >20ms, then BT_RESET_N=1)"
 
 [[part]]
 name = "es9039q2m"
@@ -104,18 +104,18 @@ kind = "custom"
 source = "tlv320adc5120.zig"
 bus = "i2c:riic0@0x4E+ssie:ssie1"
 mpn = "TI TLV320ADC5120IRTER"
-pins = "AUDIO_DIG_EN(P712),AUDIO_ADC_INT_N(P908),SSIDATA1_B(P700),SSILRCK1_B(P701),SSIBCK1_B(P702)"
+pins = "AUDIO_DIG_EN(P712),AUDIO_ADC_INT_N(P908),XU_I2S_BCK/LRCK/AUDIO_ADC_DATA(U400)"
 isolator = "PCA9306DCUR (U404)"
-notes = "2-ch 120dB audio ADC on I2C_SENS (RIIC0) + SSIE1 RX PCM capture source"
+notes = "2-ch 120dB audio ADC on I2C_SENS (RIIC0); silicon PCM routes to XU316 (SSIE1 RX hook is emulator-bridge only)"
 
 [[part]]
 name = "amp_relay"
 kind = "custom"
 source = "amp_relay.zig"
 bus = "gpio+adc:an003,an007"
-mpn = "Omron K404/K405 + 2x OPA1622 + 8x BUF634A + LT8582"
+mpn = "6x Omron G6K-2F-Y (K400..K405) + 2x OPA1622 + 2x OPA1656 + 8x BUF634A + LT8582"
 pins = "AUDIO_OUT_SEL(PC15),AUDIO_MUTE_RELAY_N(P600),AUDIO_AUX_EN(P107),AUDIO_AUX_PG(PC14),AUDIO_DESK_EN(P809),AUDIO_HP_RAIL_SEL(P812),AUDIO_GAIN_SEL(P606),AUDIO_SRC_SEL0/1(P304/P305),HP_JACK_DET_35_N(P009),HP_JACK_DET_44_N(P010),AUDIO_FAULT_N(P008),JACK35_MOIST_ADC(P003/AN003),JACK44_MOIST_ADC(P007/AN007)"
-notes = "Break-before-make relay safety monitor, 3.5mm HV lockout, and passive jack moisture ADC"
+notes = "Break-before-make relay safety monitor (K400/401 mute, K402/403 stage, K404/405 jack route), 3.5mm HV lockout, and passive jack moisture ADC"
 
 [[part]]
 name = "xu316"
@@ -135,7 +135,7 @@ bus = "i2c:riic1@0x1A+ceu:ceu0"
 mpn = "Sony IMX708 (RPi Cam 3 SC1223)"
 pins = "CAM_PWR_EN(P415),CAM_SHUTTER_N(P909/IRQ21-DS)"
 isolator = "PCA9306DCUR (U328)"
-notes = "Rear 12MP PDAF camera sensor on IIC1_CAM (RIIC1) + CEU FrameSource (legacy OV5640@0x3C unpopulated)"
+notes = "Rear 12MP PDAF camera on IIC1_CAM (RIIC1); silicon uses MIPI_CSI2/VIN0 (CEU FrameSource is emulator-bridge only)"
 
 [[part]]
 name = "dw9807"

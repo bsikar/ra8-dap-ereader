@@ -1,4 +1,5 @@
-//! XMOS XU316-1024-QF60B-C24 virtual UAC2 USB-DAC bridge (`I2C_SENS` @ 0x42).
+//! XMOS XU316-1024-QF60B-C24 virtual UAC2 USB-DAC bridge (`I2C_SENS` @ 0x42,
+//! isolated via U404 PCA9306DCUR gated by `AUDIO_DIG_EN`).
 //!
 //! Register map and UAC2 state machine byte-identical with
 //! `libs/drivers/fw_drv_audio/src/{xu316_usb,usb_uac2,self_test}.zig`: magic `0x31`,
@@ -6,6 +7,7 @@
 //! bits, `cmd_standby`/`cmd_usb_dac_active`/`cmd_apply_clock`/`cmd_soft_reset`,
 //! active-low `XU_INT_N` (`P012`), and live host stream/volume/mute knobs.
 const std = @import("std");
+const pca9306 = @import("pca9306.zig");
 
 pub const I2cError = error{
     Nack,
@@ -132,6 +134,7 @@ pub const Xu316 = struct {
     reset_n_pin: bool = true,
     clk_sel_48k: bool = true,
     hub_reset_n_pin: bool = true,
+    isolator: ?*pca9306.Pca9306 = null,
 
     status: u8 = reg.status_ready_bit,
     last_command: u8 = reg.cmd_standby,
@@ -145,20 +148,31 @@ pub const Xu316 = struct {
     fault_lock_timeout: bool = false,
     reg_ptr: u8 = 0,
 
+    pub fn attachIsolator(self: *Xu316, iso: *pca9306.Pca9306) void {
+        self.isolator = iso;
+    }
+
     pub fn i2cAck(self: *const Xu316) bool {
+        if (self.isolator) |iso| {
+            if (!iso.checkAccess(address)) return false;
+        }
+        return self.powered and self.core_en_pin and self.reset_n_pin;
+    }
+
+    pub fn isCorePowered(self: *const Xu316) bool {
         return self.powered and self.core_en_pin and self.reset_n_pin;
     }
 
     /// Updates power/reset/clock GPIO pins when firmware actively drives `XU_CORE_EN`.
     pub fn setPowerPins(self: *Xu316, core_en: bool, reset_n: bool, clk_sel_48k: bool, hub_reset_n: bool) void {
-        const was_up = self.i2cAck();
+        const was_up = self.isCorePowered();
         self.core_en_pin = core_en;
         self.reset_n_pin = reset_n;
         self.clk_sel_48k = clk_sel_48k;
         self.hub_reset_n_pin = hub_reset_n;
         self.powered = core_en;
 
-        if (!self.i2cAck()) {
+        if (!self.isCorePowered()) {
             self.status &= ~(reg.status_usb_enum_bit | reg.status_stream_active_bit | reg.status_clock_locked_bit);
             self.int_pending = false;
         } else if (!was_up) {
@@ -255,7 +269,10 @@ pub const Xu316 = struct {
     }
 
     pub fn i2cWrite(self: *Xu316, data: []const u8) I2cError!void {
-        if (!self.i2cAck()) return error.Nack;
+        if (self.isolator) |iso| {
+            if (!iso.checkAccess(address)) return error.BusIsolated;
+        }
+        if (!self.isCorePowered()) return error.Nack;
         if (data.len == 0) return error.InvalidLength;
         const base_reg = data[0];
         self.reg_ptr = base_reg;
@@ -271,7 +288,10 @@ pub const Xu316 = struct {
     }
 
     pub fn i2cRead(self: *Xu316, dst: []u8) I2cError!usize {
-        if (!self.i2cAck()) return error.Nack;
+        if (self.isolator) |iso| {
+            if (!iso.checkAccess(address)) return error.BusIsolated;
+        }
+        if (!self.isCorePowered()) return error.Nack;
         for (dst) |*slot| {
             slot.* = self.readRegByte(self.reg_ptr);
             self.reg_ptr +%= 1;
@@ -280,8 +300,9 @@ pub const Xu316 = struct {
     }
 
     pub fn telemetry(self: *const Xu316) Telemetry {
+        const iso_ok = if (self.isolator) |iso| iso.isPassThrough() else true;
         return .{
-            .powered = self.i2cAck(),
+            .powered = self.isCorePowered() and iso_ok,
             .ready = (self.status & reg.status_ready_bit) != 0,
             .usb_enumerated = (self.status & reg.status_usb_enum_bit) != 0,
             .stream_active = (self.status & reg.status_stream_active_bit) != 0,

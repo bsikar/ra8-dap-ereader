@@ -1,7 +1,7 @@
 //! Real virtual microSD FAT32 persistence + full hardware bus E2E test suite
 //! for `bsikar/ra8-dap-ereader` on `ra8-emulator` (`ra8p1` + `parts/`):
 //! - Test A: Detached SD honesty (`Settings -> Storage` unmounted, Camera refuses capture)
-//! - Test B: Real `SDHI1` FAT32 write (`/DCIM/RA8CAM/IMG_0001.PGM` + `/STATE/RECENT.BIN`),
+//! - Test B: Real `SDHI1` FAT32 write (`/DCIM/RA8CAM/IMG_0001.JPG` + `/STATE/RECENT.BIN`),
 //!   host `.img` readback verification, and cold-reboot persistence in a fresh emulator session
 //! - Test C: Clean `Settings -> Safe Eject` (0 faults) vs abrupt hot-eject (`SD_UNSAFE_HOT_EJECT`)
 //! - Test D: Live `ESP32-C6` (`SCI0`), `FSC-BT1058` (`SCI5`), `GPT10` -> `TPS61165` frontlight,
@@ -313,7 +313,7 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // --- Session 1: Mount fresh 64 MiB FAT32 SD, capture real PGM + RECENT.BIN, flush to host .img ---
+    // --- Session 1: Mount fresh 64 MiB FAT32 SD, capture real color JPEG + RECENT.BIN, flush to host .img ---
     {
         var opened = try ra8.session.openWithRegistry(
             std.testing.allocator,
@@ -387,15 +387,9 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
     const saved_img = try ra8.host.disk_file.read(std.testing.allocator, std.testing.io, img_path, 128 * 1024 * 1024);
     defer std.testing.allocator.free(saved_img);
 
-    const pgm_bytes = try readFat32FileFromImage(std.testing.allocator, saved_img, "/DCIM/RA8CAM/IMG_0001.PGM");
-    defer std.testing.allocator.free(pgm_bytes);
-    try std.testing.expect(std.mem.startsWith(u8, pgm_bytes, "P5\n160 120\n255\n"));
-    try std.testing.expectEqual(@as(usize, 15 + 160 * 120), pgm_bytes.len);
-    var non_zero: usize = 0;
-    for (pgm_bytes[15..]) |px| {
-        if (px != 0) non_zero += 1;
-    }
-    try std.testing.expect(non_zero > 100);
+    const jpg_bytes = try readFat32FileFromImage(std.testing.allocator, saved_img, "/DCIM/RA8CAM/IMG_0001.JPG");
+    defer std.testing.allocator.free(jpg_bytes);
+    try verifyColorJpegSof0AndChroma(jpg_bytes, 224, 224);
 
     const recent_bytes = try readFat32FileFromImage(std.testing.allocator, saved_img, "/STATE/RECENT.BIN");
     defer std.testing.allocator.free(recent_bytes);
@@ -403,7 +397,7 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
     try std.testing.expectEqualStrings("R8RC", recent_bytes[0..4]);
     const stored_crc = std.mem.readInt(u32, recent_bytes[488..492], .little);
     try std.testing.expectEqual(std.hash.Crc32.hash(recent_bytes[0..488]), stored_crc);
-    try std.testing.expect(std.mem.indexOf(u8, recent_bytes, "IMG_0001.PGM") != null);
+    try std.testing.expect(std.mem.indexOf(u8, recent_bytes, "IMG_0001.JPG") != null);
 
     // --- Session 2: Cold-boot a brand new emulator loading saved_img and confirm CPU0 reloads state ---
     {
@@ -433,7 +427,7 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
         try std.testing.expectEqual(@as(u8, 1), m_reboot.sd_mounted);
         try std.testing.expect(m_reboot.sd_photos_count >= 1);
         try std.testing.expect((m_reboot.sd_state_loaded_mask & 0x04) != 0); // /STATE/RECENT.BIN restored
-        try std.testing.expect((m_reboot.sd_state_loaded_mask & 0x08) != 0); // /DCIM/RA8CAM PGM restored
+        try std.testing.expect((m_reboot.sd_state_loaded_mask & 0x08) != 0); // /DCIM/RA8CAM JPG restored
         try std.testing.expect(m_reboot.recent_count >= 1);
     }
 }
@@ -608,4 +602,192 @@ test "Test D: Live ESP32-C6 SCI0, FSC-BT1058 SCI5, and GPT10 frontlight hardware
     try std.testing.expectEqual(@as(u32, 25_000), state.fl_drv.pwm_freq_hz);
     try std.testing.expect(state.epd.frontlight.cool_permille > 0);
     try std.testing.expect(state.epd.frontlight.warm_permille > 0);
+}
+
+const TestJpegHuff = struct {
+    counts: [17]u16 = @splat(0),
+    symbols: [256]u8 = @splat(0),
+    defined: bool = false,
+
+    fn decode(self: *const TestJpegHuff, br: *TestJpegBits) !u8 {
+        var code: i32 = 0;
+        var first: i32 = 0;
+        var index: usize = 0;
+        for (1..17) |len| {
+            code = (code << 1) | @as(i32, try br.readBit());
+            const c: i32 = self.counts[len];
+            if (code - c < first) return self.symbols[index + @as(usize, @intCast(code - first))];
+            index += @as(usize, @intCast(c));
+            first = (first + c) << 1;
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+const TestJpegBits = struct {
+    src: []const u8,
+    pos: usize,
+    buf: u32 = 0,
+    cnt: u6 = 0,
+
+    fn fillByte(self: *TestJpegBits) !void {
+        if (self.pos >= self.src.len) return error.TestUnexpectedResult;
+        const b = self.src[self.pos];
+        self.pos += 1;
+        if (b == 0xFF) {
+            if (self.pos >= self.src.len or self.src[self.pos] != 0x00) return error.TestUnexpectedResult;
+            self.pos += 1;
+        }
+        self.buf = (self.buf << 8) | b;
+        self.cnt += 8;
+    }
+
+    fn readBit(self: *TestJpegBits) !u1 {
+        if (self.cnt == 0) try self.fillByte();
+        self.cnt -= 1;
+        return @truncate(self.buf >> @as(u5, @intCast(self.cnt)));
+    }
+
+    fn receiveExtend(self: *TestJpegBits, n: u5) !i32 {
+        if (n == 0) return 0;
+        while (self.cnt < n) try self.fillByte();
+        self.cnt -= n;
+        const v: i32 = @intCast((self.buf >> @as(u5, @intCast(self.cnt))) & ((@as(u32, 1) << n) - 1));
+        return if (v < (@as(i32, 1) << (n - 1))) v - ((@as(i32, 1) << n) - 1) else v;
+    }
+};
+
+fn decodeTestJpegBlock(br: *TestJpegBits, dc_h: *const TestJpegHuff, ac_h: *const TestJpegHuff, dc_pred: *i32) !struct { dc: i32, ac_nz: usize } {
+    const ssss = try dc_h.decode(br);
+    if (ssss > 11) return error.TestUnexpectedResult;
+    const diff = try br.receiveExtend(@intCast(ssss));
+    dc_pred.* += diff;
+    var k: usize = 1;
+    var ac_nz: usize = 0;
+    while (k < 64) {
+        const rs = try ac_h.decode(br);
+        if (rs == 0) break;
+        const r = rs >> 4;
+        const s = rs & 0x0F;
+        if (s == 0) {
+            if (r == 15) {
+                k += 16;
+                continue;
+            }
+            break;
+        }
+        k += r;
+        if (k >= 64 or s > 10) return error.TestUnexpectedResult;
+        const ac = try br.receiveExtend(@intCast(s));
+        if (ac != 0) ac_nz += 1;
+        k += 1;
+    }
+    return .{ .dc = dc_pred.*, .ac_nz = ac_nz };
+}
+
+fn verifyColorJpegSof0AndChroma(jpg: []const u8, expected_w: u16, expected_h: u16) !void {
+    try std.testing.expect(jpg.len > 600);
+    try std.testing.expectEqual(@as(u8, 0xFF), jpg[0]);
+    try std.testing.expectEqual(@as(u8, 0xD8), jpg[1]);
+    try std.testing.expectEqual(@as(u8, 0xFF), jpg[jpg.len - 2]);
+    try std.testing.expectEqual(@as(u8, 0xD9), jpg[jpg.len - 1]);
+
+    var dc_huff: [4]TestJpegHuff = @splat(.{});
+    var ac_huff: [4]TestJpegHuff = @splat(.{});
+    var h_samp: [3]u8 = .{ 1, 1, 1 };
+    var v_samp: [3]u8 = .{ 1, 1, 1 };
+    var dc_tbl: [3]u8 = .{ 0, 1, 1 };
+    var ac_tbl: [3]u8 = .{ 0, 1, 1 };
+    var found_sof0 = false;
+    var sos_data_pos: usize = 0;
+
+    var pos: usize = 2;
+    while (pos < jpg.len) {
+        try std.testing.expectEqual(@as(u8, 0xFF), jpg[pos]);
+        while (pos < jpg.len and jpg[pos] == 0xFF) : (pos += 1) {}
+        if (pos >= jpg.len) break;
+        const m = jpg[pos];
+        pos += 1;
+        if (m == 0xD9) break;
+        const seg_len = std.mem.readInt(u16, jpg[pos..][0..2], .big);
+        const seg = jpg[pos + 2 .. pos + seg_len];
+        pos += seg_len;
+        switch (m) {
+            0xC0 => {
+                found_sof0 = true;
+                try std.testing.expectEqual(@as(u8, 8), seg[0]);
+                try std.testing.expectEqual(expected_h, std.mem.readInt(u16, seg[1..3], .big));
+                try std.testing.expectEqual(expected_w, std.mem.readInt(u16, seg[3..5], .big));
+                try std.testing.expectEqual(@as(u8, 3), seg[5]);
+                for (0..3) |ci| {
+                    const samp = seg[6 + ci * 3 + 1];
+                    h_samp[ci] = samp >> 4;
+                    v_samp[ci] = samp & 0x0F;
+                }
+            },
+            0xC4 => {
+                var p: usize = 0;
+                while (p < seg.len) {
+                    const tc = seg[p] >> 4;
+                    const th = seg[p] & 0x0F;
+                    p += 1;
+                    const dst = if (tc == 0) &dc_huff[th] else &ac_huff[th];
+                    var total: usize = 0;
+                    for (1..17) |l| {
+                        dst.counts[l] = seg[p + l - 1];
+                        total += dst.counts[l];
+                    }
+                    p += 16;
+                    @memcpy(dst.symbols[0..total], seg[p .. p + total]);
+                    dst.defined = true;
+                    p += total;
+                }
+            },
+            0xDA => {
+                try std.testing.expectEqual(@as(u8, 3), seg[0]);
+                for (0..3) |ci| {
+                    dc_tbl[ci] = seg[1 + ci * 2 + 1] >> 4;
+                    ac_tbl[ci] = seg[1 + ci * 2 + 1] & 0x0F;
+                }
+                sos_data_pos = pos;
+                break;
+            },
+            else => {},
+        }
+    }
+
+    try std.testing.expect(found_sof0);
+    try std.testing.expect(sos_data_pos > 0 and sos_data_pos < jpg.len - 2);
+    const mcu_w: usize = @as(usize, h_samp[0]) * 8;
+    const mcu_h: usize = @as(usize, v_samp[0]) * 8;
+    const mcus: usize = ((@as(usize, expected_w) + mcu_w - 1) / mcu_w) * ((@as(usize, expected_h) + mcu_h - 1) / mcu_h);
+    var br = TestJpegBits{ .src = jpg, .pos = sos_data_pos };
+    var dc_pred = [3]i32{ 0, 0, 0 };
+    var max_abs_cb_dc: u32 = 0;
+    var max_abs_cr_dc: u32 = 0;
+    var cb_ac_nz: usize = 0;
+    var cr_ac_nz: usize = 0;
+    var y_min_dc: i32 = std.math.maxInt(i32);
+    var y_max_dc: i32 = std.math.minInt(i32);
+    for (0..mcus) |_| {
+        for (0..3) |ci| {
+            const blocks = @as(usize, h_samp[ci]) * @as(usize, v_samp[ci]);
+            for (0..blocks) |_| {
+                const res = try decodeTestJpegBlock(&br, &dc_huff[dc_tbl[ci]], &ac_huff[ac_tbl[ci]], &dc_pred[ci]);
+                if (ci == 0) {
+                    y_min_dc = @min(y_min_dc, res.dc);
+                    y_max_dc = @max(y_max_dc, res.dc);
+                } else if (ci == 1) {
+                    max_abs_cb_dc = @max(max_abs_cb_dc, @abs(res.dc));
+                    cb_ac_nz += res.ac_nz;
+                } else {
+                    max_abs_cr_dc = @max(max_abs_cr_dc, @abs(res.dc));
+                    cr_ac_nz += res.ac_nz;
+                }
+            }
+        }
+    }
+    try std.testing.expect(y_max_dc > y_min_dc);
+    try std.testing.expect(max_abs_cb_dc > 0 or cb_ac_nz > 0);
+    try std.testing.expect(max_abs_cr_dc > 0 or cr_ac_nz > 0);
 }

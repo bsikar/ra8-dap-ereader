@@ -75,7 +75,7 @@ run `python3 tools/push_elf_web.py --selftest` for an offline in-process test.
 1. **Authenticate safely from a bookmark or QR code:**
    Open `https://emu.example.com/?token=<secret>` on your phone. The server
    verifies `<secret>` in constant time, sets
-   `Set-Cookie: ra8_web_token=<secret>; HttpOnly; SameSite=Strict; Path=/`, and
+   `Set-Cookie: ra8_web_token=<secret>; HttpOnly; SameSite=Lax; Path=/`, and
    immediately returns `302 Found` to `/`. The token is never kept in the
    address bar or browser history after the initial redirect.
 2. **Add to Home Screen (iOS Safari / Android Chrome):**
@@ -117,7 +117,7 @@ run `python3 tools/push_elf_web.py --selftest` for an offline in-process test.
   `Cookie: ra8_web_token=<token>` compared in constant time. Unauthenticated
   requests receive `401 Unauthorized`.
 - **Cookie bootstrap:** `GET /?token=<secret>` exchanges the query parameter
-  for an `HttpOnly; SameSite=Strict; Path=/` cookie and redirects to `/`.
+  for an `HttpOnly; SameSite=Lax; Path=/` cookie and redirects to `/`.
   Always serve remote instances over HTTPS so cookies and Bearer headers are
   encrypted in transit.
 - **Strict CSP & offline zero-CDN UI:** `GET /` sets `Cache-Control: no-store`

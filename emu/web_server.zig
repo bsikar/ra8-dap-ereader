@@ -320,7 +320,7 @@ const ConnCtx = struct {
                     defer self.gpa().free(tok);
                     if (!constantTimeEql(tok, expected)) return sendUnauthorized(self.io(), self.stream);
                     var hbuf: [768]u8 = undefined;
-                    const extra = std.fmt.bufPrint(&hbuf, "Location: /\r\nSet-Cookie: {s}={s}; HttpOnly; SameSite=Strict; Path=/\r\n", .{ auth_cookie_name, expected }) catch return;
+                    const extra = std.fmt.bufPrint(&hbuf, "Location: /\r\nSet-Cookie: {s}={s}; HttpOnly; SameSite=Lax; Path=/\r\n", .{ auth_cookie_name, expected }) catch return;
                     return sendRaw(self.io(), self.stream, 302, "Found", extra, null, "");
                 }
             }

@@ -38,6 +38,7 @@ pub const wifi_c6_driver = @import("wifi_c6_driver.zig");
 pub const bt_fsc_driver = @import("bt_fsc_driver.zig");
 pub const camera_ceu_driver = @import("camera_ceu_driver.zig");
 pub const camera_mipi_vin = @import("camera_mipi_vin.zig");
+pub const cam_color_jpeg = @import("cam_color_jpeg.zig");
 pub const epd_port9_driver = @import("epd_port9_driver.zig");
 pub const touch_gestures = @import("touch_gestures.zig");
 pub const button_ergonomics = @import("button_ergonomics.zig");
@@ -100,6 +101,7 @@ test {
     _ = bt_fsc_driver;
     _ = camera_ceu_driver;
     _ = camera_mipi_vin;
+    _ = cam_color_jpeg;
     _ = epd_port9_driver;
     _ = touch_gestures;
     _ = button_ergonomics;

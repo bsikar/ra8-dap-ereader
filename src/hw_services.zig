@@ -374,6 +374,7 @@ pub fn HwServices(
         cam_last_pwr_off_ms: u64 = 0,
         cam_thermal_throttled: bool = false,
         cam_ready: bool = false,
+        cam_has_raw_bayer: bool = false,
         cam_shutter_btn: DebouncedButton = .{ .debounce_ms = cam_shutter_debounce_ms },
         cam_captures_saved: u8 = 0,
         last_ae: board.camera_ceu_driver.AeTelemetry = .{},
@@ -685,6 +686,7 @@ pub fn HwServices(
             self.cam_powered = false;
             self.cam_self_powered = false;
             self.cam_ready = false;
+            self.cam_has_raw_bayer = false;
             self.cam_has_powered_off = true;
             self.cam_last_pwr_off_ms = uptime_ms;
         }
@@ -719,6 +721,7 @@ pub fn HwServices(
                 self.cam_powered = true;
                 self.cam_pwr_on_ms = uptime_ms;
                 self.cam_ready = false;
+                self.cam_has_raw_bayer = false;
                 if (!ext_powered) return;
             }
 
@@ -757,18 +760,10 @@ pub fn HwServices(
             if (builtin.os.tag == .freestanding) {
                 const dma_buf: *[board.camera_ceu_driver.preview_bytes]u8 = @ptrFromInt(sdram_cam_dma_base);
                 if (self.cam_drv.capturePreview224(dma_buf, @intCast(sdram_cam_dma_base))) |_| {
-                    if (board.camera_ceu_driver.resampleLuma(
-                        dma_buf,
-                        board.camera_ceu_driver.preview_width,
-                        board.camera_ceu_driver.preview_height,
-                        board.camera_ceu_driver.preview_width,
-                        &camera_app.preview_luma,
-                        CameraMod.CameraApp.preview_w,
-                        CameraMod.CameraApp.preview_h,
-                    )) |_| {
-                        if (!camera_app.has_preview) camera_app.dirty_refresh = .quality_gc16;
-                        camera_app.has_preview = true;
-                    } else |_| {}
+                    self.cam_has_raw_bayer = true;
+                    media_hooks_mod.bayerRggb8ToPreviewLuma(dma_buf, board.camera_ceu_driver.preview_width, board.camera_ceu_driver.preview_height, &camera_app.preview_luma, CameraMod.CameraApp.preview_w, CameraMod.CameraApp.preview_h);
+                    if (!camera_app.has_preview) camera_app.dirty_refresh = .quality_gc16;
+                    camera_app.has_preview = true;
                 } else |_| {}
             }
         }

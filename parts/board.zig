@@ -201,7 +201,11 @@ const CeuFrameSourceGlue = struct {
         const dst = self.ceu_frame_buf.?[0..total_bytes];
         const w16: u16 = @intCast(@min(shape.width, std.math.maxInt(u16)));
         const h16: u16 = @intCast(@min(shape.lines, std.math.maxInt(u16)));
-        _ = self.imx708.renderCeuFrame(dst, w16, h16);
+        if (self.imx708.hasHostPgm()) {
+            _ = self.imx708.renderCeuFrame(dst, w16, h16);
+        } else {
+            _ = self.imx708.captureBayerRggb8(dst, w16, h16);
+        }
     }
 
     fn onFill(ctx: *anyopaque, row: u32, column: u32, out: []u8) void {

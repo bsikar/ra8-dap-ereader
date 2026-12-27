@@ -19,7 +19,7 @@ pub const sdram_cam_viewer_scratch_base: usize = sdram_wav_scratch_base + sdram_
 pub const sdram_cam_viewer_scratch_size: usize = 256 * 1024;
 pub const sdram_flac_planar_base: usize = sdram_cam_viewer_scratch_base + sdram_cam_viewer_scratch_size;
 pub const sdram_flac_planar_size: usize = 512 * 1024;
-pub const cam_thumb_slot_bytes: usize = 32 * 1024;
+pub const cam_thumb_slot_bytes: usize = 64 * 1024;
 pub const max_reload_thumbs: usize = 8;
 pub const sdram_cam_thumb_base: usize = sdram_flac_planar_base + sdram_flac_planar_size;
 pub const sdram_cam_thumb_size: usize = max_reload_thumbs * cam_thumb_slot_bytes;
@@ -29,8 +29,10 @@ pub const sdram_cue_sheet_base: usize = sdram_mp3_dec_base + sdram_mp3_dec_size;
 pub const sdram_cue_sheet_size: usize = 32 * 1024;
 pub const sdram_rec_wav_base: usize = sdram_cue_sheet_base + sdram_cue_sheet_size;
 pub const sdram_rec_wav_size: usize = 256 * 1024;
+pub const sdram_cam_jpeg_scratch_base: usize = sdram_rec_wav_base + sdram_rec_wav_size;
+pub const sdram_cam_jpeg_scratch_size: usize = 128 * 1024;
 /// First free byte of `SDRAM_APP_ASSETS_CACHE` after the media scratch windows (Wave C hooks start here).
-pub const sdram_media_scratch_end: usize = sdram_rec_wav_base + sdram_rec_wav_size;
+pub const sdram_media_scratch_end: usize = sdram_cam_jpeg_scratch_base + sdram_cam_jpeg_scratch_size;
 
 comptime {
     const cam = board.linker_contract.sdram_camera_capture;
@@ -128,6 +130,49 @@ pub fn recWavBuf() []u8 {
         return p[0..sdram_rec_wav_size];
     }
     return &.{};
+}
+
+pub fn camJpegScratchBuf() []u8 {
+    if (builtin.os.tag == .freestanding) {
+        const p: [*]u8 = @ptrFromInt(sdram_cam_jpeg_scratch_base);
+        return p[0..sdram_cam_jpeg_scratch_size];
+    }
+    return &.{};
+}
+
+/// Convert an RGGB Bayer RAW8 sensor frame (or grayscale host PGM) into a
+/// smooth BT.601 grayscale E-Ink viewfinder preview without Bayer mosaic aliasing.
+pub fn bayerRggb8ToPreviewLuma(
+    raw: []const u8,
+    src_w: u16,
+    src_h: u16,
+    dst: []u8,
+    dst_w: u16,
+    dst_h: u16,
+) void {
+    const sw: usize = src_w;
+    const sh: usize = src_h;
+    const dw: usize = dst_w;
+    const dh: usize = dst_h;
+    if (sw < 2 or sh < 2 or dw == 0 or dh == 0) return;
+    if (raw.len < sw * sh or dst.len < dw * dh) return;
+    const qw: usize = sw / 2;
+    const qh: usize = sh / 2;
+    for (0..dh) |dy| {
+        const sy0: usize = ((dy * qh) / dh) * 2;
+        const row0 = sy0 * sw;
+        const row1 = (sy0 + 1) * sw;
+        const dst_row = dy * dw;
+        for (0..dw) |dx| {
+            const sx0: usize = ((dx * qw) / dw) * 2;
+            const r: u32 = raw[row0 + sx0];
+            const gr: u32 = raw[row0 + sx0 + 1];
+            const gb: u32 = raw[row1 + sx0];
+            const b: u32 = raw[row1 + sx0 + 1];
+            const g: u32 = (gr + gb + 1) >> 1;
+            dst[dst_row + dx] = @intCast((77 * r + 150 * g + 29 * b) >> 8);
+        }
+    }
 }
 
 pub fn deterministicTrackId(name: []const u8) u32 {
@@ -626,15 +671,28 @@ pub fn MediaHooks(
             const self: *Owner = @ptrCast(@alignCast(raw orelse return error.CaptureUnavailable));
             if (!self.sd_svc.isMounted()) return error.SdNotMounted;
             const cam = self.cam_app_ptr orelse return error.CaptureUnavailable;
-            if (!cam.has_preview) return error.CaptureUnavailable;
+            if (!cam.has_preview or !self.cam_has_raw_bayer) return error.CaptureUnavailable;
+
+            const jpg_buf = camJpegScratchBuf();
+            if (builtin.os.tag != .freestanding or jpg_buf.len == 0) return error.CaptureUnavailable;
+            const raw_ptr: [*]const u8 = @ptrFromInt(board.linker_contract.sdram_camera_capture.base);
+            const raw8 = raw_ptr[0..board.camera_ceu_driver.preview_bytes];
+            const jpg_len = board.cam_color_jpeg.demosaicAndEncodeJpeg(
+                raw8,
+                board.camera_ceu_driver.preview_width,
+                board.camera_ceu_driver.preview_height,
+                .{
+                    .pattern = .rggb,
+                    .enable_awb = true,
+                    .enable_gamma = true,
+                    .subsampling = .yuv420,
+                },
+                85,
+                jpg_buf,
+            ) catch return error.CaptureUnavailable;
 
             self.rebindIoPtrs();
-            const kb = self.sd_svc.saveCameraPgm(
-                req.path,
-                CameraMod.CameraApp.preview_w,
-                CameraMod.CameraApp.preview_h,
-                &cam.preview_luma,
-            ) catch |err| switch (err) {
+            const kb = self.sd_svc.saveCameraJpg(req.path, jpg_buf[0..jpg_len]) catch |err| switch (err) {
                 error.CardNotPresent, error.NotMounted, error.HotEjectLatched => return error.SdNotMounted,
                 error.DiskFull, error.DirectoryFull => return error.StorageFull,
                 else => return error.CaptureUnavailable,
@@ -646,7 +704,7 @@ pub fn MediaHooks(
 
             if (self.launcher_app_ptr) |lapp| {
                 var nbuf: [12]u8 = undefined;
-                const fname = board.sd_storage.normalizeCameraPgmName(req.path, &nbuf);
+                const fname = board.sd_storage.normalizeCameraPhotoName(req.path, &nbuf);
                 lapp.recent_feed.record(.photo_capture, "camera", fname, "Saved to SD", req.timestamp_s);
                 self.persistRecentState(lapp);
             }
@@ -659,8 +717,19 @@ pub fn MediaHooks(
             if (!self.sd_svc.isMounted()) return error.SdNotMounted;
             self.rebindIoPtrs();
             var nbuf: [12]u8 = undefined;
-            const fname = board.sd_storage.normalizeCameraPgmName(path, &nbuf);
+            const fname = board.sd_storage.normalizeCameraPhotoName(path, &nbuf);
             const n = try self.sd_svc.readFileToBuf(board.sd_storage.dir_camera, fname, dst);
+            if (n >= 2 and dst[0] == 0xFF and dst[1] == 0xD8) {
+                const jpg_scratch = camJpegScratchBuf();
+                if (jpg_scratch.len >= n) {
+                    @memcpy(jpg_scratch[0..n], dst[0..n]);
+                    const img = try ReaderMod.cbz_decoder.decodeJpegToGray8(jpg_scratch[0..n], dst);
+                    return .{ .pixels = img.pixels, .width = img.width, .height = img.height };
+                }
+                if (n >= dst.len) return error.BufferTooSmall;
+                const img = try ReaderMod.cbz_decoder.decodeJpegToGray8(dst[0..n], dst[n..]);
+                return .{ .pixels = img.pixels, .width = img.width, .height = img.height };
+            }
             const hdr = board.sd_storage.parsePgmHeader(dst[0..n]) orelse return error.CorruptState;
             const px_len: usize = @as(usize, hdr.width) * @as(usize, hdr.height);
             if (hdr.data_offset + px_len > n) return error.CorruptState;
@@ -676,7 +745,7 @@ pub fn MediaHooks(
             if (!self.sd_svc.isMounted()) return error.SdNotMounted;
             self.rebindIoPtrs();
             var nbuf: [12]u8 = undefined;
-            const fname = board.sd_storage.normalizeCameraPgmName(path, &nbuf);
+            const fname = board.sd_storage.normalizeCameraPhotoName(path, &nbuf);
             var full_buf: [64]u8 = undefined;
             const full_path = joinDirAndFile(&full_buf, board.sd_storage.dir_camera, fname) orelse
                 return error.InvalidPath;
@@ -768,7 +837,7 @@ pub fn MediaHooks(
         }
 
         pub fn reloadCameraGallery(self: *Owner, camera_app: *CameraMod.CameraApp) void {
-            const items = self.sd_svc.listDir(board.sd_storage.dir_camera, &self.dir_entries_scratch) catch {
+            const items = self.sd_svc.listCamera(&self.dir_entries_scratch) catch {
                 self.sd_photos_count = 0;
                 return;
             };
@@ -776,9 +845,7 @@ pub fn MediaHooks(
             var max_id: u32 = 0;
             var loaded: usize = 0;
             for (items) |it| {
-                if (it.is_dir) continue;
                 const nm = it.name();
-                if (!endsWithIgnoreCase(nm, ".PGM") and !endsWithIgnoreCase(nm, ".JPG")) continue;
                 if (loaded >= CameraMod.gallery.max_photos) break;
 
                 var path_buf: [CameraMod.gallery.max_path_len]u8 = @splat(0);
@@ -793,19 +860,34 @@ pub fn MediaHooks(
                 };
                 @memcpy(entry.path_buf[0..full_path.len], full_path);
 
-                if (builtin.os.tag == .freestanding and loaded < max_reload_thumbs and endsWithIgnoreCase(nm, ".PGM")) {
+                if (builtin.os.tag == .freestanding and loaded < max_reload_thumbs) {
                     const slot_ptr: [*]u8 = @ptrFromInt(sdram_cam_thumb_base + loaded * cam_thumb_slot_bytes);
                     const slot = slot_ptr[0..cam_thumb_slot_bytes];
-                    if (self.sd_svc.readCameraPgm(full_path, slot)) |pgm| {
-                        entry.width = pgm.header.width;
-                        entry.height = pgm.header.height;
-                        entry.thumb_w = pgm.header.width;
-                        entry.thumb_h = pgm.header.height;
-                        const px_len: usize = @as(usize, pgm.header.width) * @as(usize, pgm.header.height);
-                        if (pgm.header.data_offset + px_len <= pgm.total_bytes) {
-                            entry.thumbnail = slot[pgm.header.data_offset .. pgm.header.data_offset + px_len];
-                        }
-                    } else |_| {}
+                    if (endsWithIgnoreCase(nm, ".JPG")) {
+                        const jpg_scratch = camJpegScratchBuf();
+                        if (self.sd_svc.readFileToBuf(board.sd_storage.dir_camera, nm, jpg_scratch)) |jn| {
+                            if (jn >= 2 and jpg_scratch[0] == 0xFF and jpg_scratch[1] == 0xD8) {
+                                if (ReaderMod.cbz_decoder.decodeJpegToGray8(jpg_scratch[0..jn], slot)) |img| {
+                                    entry.width = img.width;
+                                    entry.height = img.height;
+                                    entry.thumb_w = img.width;
+                                    entry.thumb_h = img.height;
+                                    entry.thumbnail = img.pixels;
+                                } else |_| {}
+                            }
+                        } else |_| {}
+                    } else if (endsWithIgnoreCase(nm, ".PGM")) {
+                        if (self.sd_svc.readCameraPgm(full_path, slot)) |pgm| {
+                            entry.width = pgm.header.width;
+                            entry.height = pgm.header.height;
+                            entry.thumb_w = pgm.header.width;
+                            entry.thumb_h = pgm.header.height;
+                            const px_len: usize = @as(usize, pgm.header.width) * @as(usize, pgm.header.height);
+                            if (pgm.header.data_offset + px_len <= pgm.total_bytes) {
+                                entry.thumbnail = slot[pgm.header.data_offset .. pgm.header.data_offset + px_len];
+                            }
+                        } else |_| {}
+                    }
                 }
                 camera_app.gal.entries[loaded] = entry;
                 loaded += 1;
@@ -842,6 +924,19 @@ test "hw_media_hooks scratch regions, overflow guards, and direct path join are 
     try std.testing.expectEqual(@as(usize, 0x69C0_0000), sdram_epub_scratch_base);
     try std.testing.expect(sdram_wav_scratch_base >= sdram_epub_scratch_base + sdram_epub_scratch_size);
     try std.testing.expect(sdram_cam_viewer_scratch_base >= sdram_wav_scratch_base + sdram_wav_scratch_size);
+    try std.testing.expect(sdram_cam_jpeg_scratch_base >= sdram_rec_wav_base + sdram_rec_wav_size);
+    try std.testing.expect(sdram_cam_jpeg_scratch_base + sdram_cam_jpeg_scratch_size <= assets_cache.base + assets_cache.size);
+
+    // RGGB Bayer preview luma conversion preserves uniform gray and weights RGB by BT.601.
+    const uniform_bayer: [16]u8 = @splat(180);
+    var luma_u: [4]u8 = @splat(0);
+    bayerRggb8ToPreviewLuma(&uniform_bayer, 4, 4, &luma_u, 2, 2);
+    for (luma_u) |v| try std.testing.expectEqual(@as(u8, 180), v);
+
+    const red_bayer = [_]u8{ 255, 0, 0, 0 };
+    var luma_r: [1]u8 = @splat(0);
+    bayerRggb8ToPreviewLuma(&red_bayer, 2, 2, &luma_r, 1, 1);
+    try std.testing.expectEqual(@as(u8, (77 * 255) >> 8), luma_r[0]);
 }
 
 test "finalizeMicWavSlice refuses 0-sample header-only WAV and finalizes real appended PCM" {

@@ -754,7 +754,7 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     try std.testing.expect(crc_cam_live != crc_cam_standby);
     try maybeDumpStage8(state, "09b_camera_live_viewfinder");
 
-    // 3. Trigger shutter -> saves IMG_0001.PGM, let shutter toast finish flushing, then open Gallery (110, 1380).
+    // 3. Trigger shutter -> saves color IMG_0001.JPG, let shutter toast finish flushing, then open Gallery (110, 1380).
     var ctl: [64]u8 = undefined;
     _ = try mounted.control("cam.shutter", "1", &ctl);
     var cr: usize = 0;
@@ -774,7 +774,7 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     for (0..4) |_| try stepCores(sess, &started, false, 2_500_000, 0);
     const crc_post_shutter = state.epd.visibleCrc32();
 
-    // Open Gallery (110, 1380) -> PhotoLoaderHook loads real PGM pixels into SDRAM viewer scratch!
+    // Open Gallery (110, 1380) -> PhotoLoaderHook decodes real color JPEG into grayscale E-Ink SDRAM viewer scratch!
     // Wait until the bright Photo Gallery header (`y=40..104`, <25% dark) replaces the dark viewfinder HUD (>70% dark).
     try tapAndSettle(sess, mounted, state, &started, false, 110, 1380, 6);
     for (0..64) |_| {
@@ -810,7 +810,7 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     defer std.testing.allocator.free(cam_path);
     const cam_img = try ra8.host.disk_file.read(std.testing.allocator, std.testing.io, cam_path, 128 * 1024 * 1024);
     defer std.testing.allocator.free(cam_img);
-    try std.testing.expectError(error.FileNotFound, readFat32FileFromImage(std.testing.allocator, cam_img, "/DCIM/RA8CAM/IMG_0001.PGM"));
+    try std.testing.expectError(error.FileNotFound, readFat32FileFromImage(std.testing.allocator, cam_img, "/DCIM/RA8CAM/IMG_0001.JPG"));
 }
 
 test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings Storage, and Settings Display" {

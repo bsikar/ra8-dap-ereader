@@ -9,28 +9,24 @@
 //! - Fast FSInfo (`LBA + 1`) & sector-batched FAT32 free-space query + updates
 //! - Zero-heap `ensureDir` (`/DCIM/RA8CAM`, `/STATE`, `/BOOKS`, `/MUSIC`) & `deleteFile`
 //! - Category byte tally for `Settings -> Storage`
-//! - Atomic P5 PGM camera capture writer & read-back parser (`Camera` + `Gallery`)
+//! - Atomic color JPEG (`.JPG`) + legacy P5 PGM camera capture writer & parser
 //! - Versioned, IEEE CRC-32 verified `/STATE/{READER,DAP,RECENT}.BIN` state persistence.
 
 const std = @import("std");
 pub const wav_parser = @import("wav_parser.zig");
-
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_DIR_LIST: usize = 32;
 pub const MAX_BOOKMARKS: usize = 16;
 pub const MAX_RECENT: usize = 8;
-
 pub const dir_books = "/BOOKS";
 pub const dir_music = "/MUSIC";
 pub const dir_camera = "/DCIM/RA8CAM";
 pub const dir_fwapps = "/FWAPPS";
 pub const dir_state = "/STATE";
-
 pub const file_reader_state = "READER.BIN";
 pub const file_dap_state = "DAP.BIN";
 pub const file_recent_state = "RECENT.BIN";
-
 const fsinfo_lead_sig: u32 = 0x4161_5252;
 const fsinfo_struct_sig: u32 = 0x6141_7272;
 const fsinfo_trail_sig: u32 = 0xAA55_0000;
@@ -39,7 +35,6 @@ const fsinfo_off_free: usize = 488;
 const fsinfo_off_next: usize = 492;
 const fsinfo_off_trail: usize = 508;
 const fsinfo_unknown: u32 = 0xFFFF_FFFF;
-
 pub const StorageError = error{
     CardNotPresent,
     NotMounted,
@@ -59,14 +54,12 @@ pub const StorageError = error{
     CrcMismatch,
     BadCluster,
 };
-
 pub const CardEvent = enum(u8) {
     unchanged,
     mounted,
     mount_failed,
     hot_ejected,
 };
-
 pub const StorageStats = struct {
     sd_present: bool = false,
     sd_mounted: bool = false,
@@ -83,7 +76,6 @@ pub const StorageStats = struct {
     free_clusters: u32 = 0,
     sectors_per_cluster: u8 = 0,
 };
-
 pub const MediaEntry = struct {
     name_buf: [MAX_NAME_LEN]u8 = @splat(0),
     name_len: u8 = 0,
@@ -93,7 +85,6 @@ pub const MediaEntry = struct {
         return self.name_buf[0..self.name_len];
     }
 };
-
 pub const PgmHeader = struct {
     width: u16,
     height: u16,
@@ -120,11 +111,9 @@ pub fn parsePgmHeader(data: []const u8) ?PgmHeader {
     if (data.len - i < expected) return null;
     return .{ .width = @intCast(w), .height = @intCast(h), .max_val = @intCast(maxv), .data_offset = i };
 }
-
 fn isPgmSpace(ch: u8) bool {
     return ch == ' ' or ch == '\n' or ch == '\r' or ch == '\t';
 }
-
 fn parsePgmUint(data: []const u8, idx: *usize) ?u32 {
     while (idx.* < data.len) {
         if (isPgmSpace(data[idx.*])) {
@@ -144,15 +133,11 @@ fn parsePgmUint(data: []const u8, idx: *usize) ?u32 {
     if (idx.* == start) return null;
     return val;
 }
-/// Extract an uppercase 8.3 `.PGM` filename from a capture path like
-/// `"/DCIM/RA8CAM/IMG_0001.JPG"` -> `"IMG_0001.PGM"`.
-pub fn normalizeCameraPgmName(req_path: []const u8, out: *[12]u8) []const u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, req_path, '/');
-    const base = if (slash) |s| req_path[s + 1 ..] else req_path;
-    const dot = std.mem.indexOfScalar(u8, base, '.') orelse base.len;
-    const raw_stem = base[0..dot];
+fn normalizeCameraNameExt(req_path: []const u8, ext4: *const [4]u8, out: *[12]u8) []const u8 {
+    const base = if (std.mem.lastIndexOfScalar(u8, req_path, '/')) |s| req_path[s + 1 ..] else req_path;
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse base.len;
     var stem_len: usize = 0;
-    for (raw_stem) |ch| {
+    for (base[0..dot]) |ch| {
         if (stem_len >= 8) break;
         if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-') {
             out[stem_len] = std.ascii.toUpper(ch);
@@ -163,13 +148,20 @@ pub fn normalizeCameraPgmName(req_path: []const u8, out: *[12]u8) []const u8 {
         @memcpy(out[0..7], "IMG0001");
         stem_len = 7;
     }
-    @memcpy(out[stem_len .. stem_len + 4], ".PGM");
+    @memcpy(out[stem_len .. stem_len + 4], ext4);
     return out[0 .. stem_len + 4];
+}
+/// Uppercase 8.3 `.JPG` (default) or legacy `.PGM` filename from a camera path.
+pub fn normalizeCameraPhotoName(req_path: []const u8, out: *[12]u8) []const u8 {
+    const base = if (std.mem.lastIndexOfScalar(u8, req_path, '/')) |s| req_path[s + 1 ..] else req_path;
+    return normalizeCameraNameExt(req_path, if (hasAnyExtIgnoreCase(base, &.{".PGM"})) ".PGM" else ".JPG", out);
+}
+pub fn normalizeCameraPgmName(req_path: []const u8, out: *[12]u8) []const u8 {
+    return normalizeCameraNameExt(req_path, ".PGM", out);
 }
 // ---------------------------------------------------------------------------
 // CRC-32 verified fixed-size state persistence records (/STATE/*.BIN)
 // ---------------------------------------------------------------------------
-
 pub const ReaderStateRecord = struct {
     pub const magic = [4]u8{ 'R', '8', 'R', 'D' };
     pub const version: u8 = 1;
@@ -225,7 +217,6 @@ pub const ReaderStateRecord = struct {
         return rec;
     }
 };
-
 pub const DapStateRecord = struct {
     pub const magic = [4]u8{ 'R', '8', 'D', 'P' };
     pub const version: u8 = 1;
@@ -267,7 +258,6 @@ pub const DapStateRecord = struct {
         };
     }
 };
-
 pub const RecentEntryWire = struct {
     kind: u8 = 0,
     app_id_buf: [16]u8 = @splat(0),
@@ -292,7 +282,6 @@ pub const RecentEntryWire = struct {
         return e;
     }
 };
-
 pub const RecentStateRecord = struct {
     pub const magic = [4]u8{ 'R', '8', 'R', 'C' };
     pub const version: u8 = 1;
@@ -667,6 +656,10 @@ pub fn SdStorageService(comptime Comms: type) type {
         pub fn listMusic(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
             return self.listDirByExt(dir_music, &.{ ".WAV", ".FLAC", ".MP3" }, out);
         }
+        /// List camera captures (`*.JPG`, `*.PGM`, case-insensitive) in `/DCIM/RA8CAM`.
+        pub fn listCamera(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
+            return self.listDirByExt(dir_camera, &.{ ".JPG", ".PGM" }, out);
+        }
         /// Delete `/STATE/{READER,DAP,RECENT}.BIN` for factory reset, returning count deleted.
         pub fn wipeStateFiles(self: *Self) StorageError!u8 {
             const v = try self.volume();
@@ -702,8 +695,15 @@ pub fn SdStorageService(comptime Comms: type) type {
             _ = self.refreshStats();
             return freed;
         }
-        /// Atomically save a grayscale P5 PGM capture into `/DCIM/RA8CAM/<IMG_xxxx.PGM>`,
-        /// returning the persisted file size in KiB (`>= 1`).
+        /// Atomically save a baseline JFIF color JPEG into `/DCIM/RA8CAM/<IMG_xxxx.JPG>` (KiB >= 1).
+        pub fn saveCameraJpg(self: *Self, req_path: []const u8, jpeg_bytes: []const u8) StorageError!u32 {
+            if (jpeg_bytes.len < 4 or jpeg_bytes[0] != 0xFF or jpeg_bytes[1] != 0xD8) return StorageError.CorruptState;
+            var name_buf: [12]u8 = undefined;
+            const file_name = normalizeCameraNameExt(req_path, ".JPG", &name_buf);
+            const receipt = try self.writeFileAtomic(dir_camera, file_name, jpeg_bytes);
+            return @max(@as(u32, 1), (receipt.bytes_written + 1023) / 1024);
+        }
+        /// Atomically save a legacy grayscale P5 PGM capture into `/DCIM/RA8CAM/<IMG_xxxx.PGM>`.
         pub fn saveCameraPgm(self: *Self, req_path: []const u8, width: u16, height: u16, pixels: []const u8) StorageError!u32 {
             const expected: usize = @as(usize, width) * @as(usize, height);
             if (expected == 0 or pixels.len < expected) return StorageError.BufferTooSmall;
@@ -972,7 +972,6 @@ pub fn SdStorageService(comptime Comms: type) type {
         }
     };
 }
-
 fn writeDirEntryBytes(dst: []u8, short_name: *const [11]u8, attr: u8, first_cluster: u32, file_size: u32) void {
     @memset(dst, 0);
     @memcpy(dst[0..11], short_name);
@@ -981,19 +980,16 @@ fn writeDirEntryBytes(dst: []u8, short_name: *const [11]u8, attr: u8, first_clus
     std.mem.writeInt(u16, dst[26..28], @truncate(first_cluster & 0xFFFF), .little);
     std.mem.writeInt(u32, dst[28..32], file_size, .little);
 }
-
 fn bytesToMibCeil(bytes: u64) u32 {
     if (bytes == 0) return 0;
     return @intCast(@min((bytes + (1024 * 1024) - 1) / (1024 * 1024), std.math.maxInt(u32)));
 }
-
 fn hasAnyExtIgnoreCase(name: []const u8, exts: []const []const u8) bool {
     for (exts) |ext| {
         if (name.len > ext.len and std.ascii.eqlIgnoreCase(name[name.len - ext.len ..], ext)) return true;
     }
     return false;
 }
-
 test "wav_parser sub-module tests" {
     _ = wav_parser;
 }
@@ -1015,6 +1011,9 @@ test "PGM header codec and camera 8.3 filename normalization" {
     try std.testing.expect(parsePgmHeader(img[0 .. hdr.len + 10]) == null);
 
     var nbuf: [12]u8 = undefined;
+    try std.testing.expectEqualStrings("IMG_0001.JPG", normalizeCameraPhotoName("/DCIM/RA8CAM/img_0001.jpg", &nbuf));
+    try std.testing.expectEqualStrings("IMG_0002.PGM", normalizeCameraPhotoName("/DCIM/RA8CAM/img_0002.pgm", &nbuf));
+    try std.testing.expectEqualStrings("CAPTURE0.JPG", normalizeCameraPhotoName("capture01234", &nbuf));
     try std.testing.expectEqualStrings("IMG_0001.PGM", normalizeCameraPgmName("/DCIM/RA8CAM/img_0001.jpg", &nbuf));
     try std.testing.expectEqualStrings("CAPTURE0.PGM", normalizeCameraPgmName("capture01234.pgm", &nbuf));
 }
@@ -1493,6 +1492,13 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
     try std.testing.expectEqualStrings("IMG_0001.PGM", cam_files[0].name());
 
     var pgm_buf: [256]u8 = undefined;
+    const fake_jpg = [_]u8{ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9 };
+    try std.testing.expectError(StorageError.CorruptState, svc.saveCameraJpg("/DCIM/RA8CAM/IMG_0002.JPG", "NOPE"));
+    const jkb = try svc.saveCameraJpg("/DCIM/RA8CAM/IMG_0002.JPG", &fake_jpg);
+    try std.testing.expectEqual(@as(u32, 1), jkb);
+    var cam_listed_buf: [8]MediaEntry = undefined;
+    const cam_listed = try svc.listCamera(&cam_listed_buf);
+    try std.testing.expectEqual(@as(usize, 2), cam_listed.len);
     const pgm = try svc.readCameraPgm("/DCIM/RA8CAM/IMG_0001.PGM", &pgm_buf);
     try std.testing.expectEqual(@as(u16, 8), pgm.header.width);
     try std.testing.expectEqual(@as(u16, 8), pgm.header.height);

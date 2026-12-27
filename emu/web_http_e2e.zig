@@ -414,7 +414,7 @@ test "web_server loopback E2E: auth, CSP, status, frame, touch, control, elf, sd
         try std.testing.expectEqual(@as(u16, 401), resp.status);
     }
 
-    // 2. GET /?token=... exchanges valid token for HttpOnly SameSite=Strict cookie + 302 to /
+    // 2. GET /?token=... exchanges valid token for HttpOnly SameSite=Lax cookie + 302 to /
     {
         const bad_req = try std.fmt.allocPrint(gpa, "GET /?token=nope HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
         defer gpa.free(bad_req);
@@ -435,7 +435,7 @@ test "web_server loopback E2E: auth, CSP, status, frame, touch, control, elf, sd
         const cookie = good_resp.headerValue("Set-Cookie") orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.mem.indexOf(u8, cookie, "ra8_web_token=" ++ test_token) != null);
         try std.testing.expect(std.mem.indexOf(u8, cookie, "HttpOnly") != null);
-        try std.testing.expect(std.mem.indexOf(u8, cookie, "SameSite=Strict") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cookie, "SameSite=Lax") != null);
         try std.testing.expect(std.mem.indexOf(u8, cookie, "Path=/") != null);
     }
 

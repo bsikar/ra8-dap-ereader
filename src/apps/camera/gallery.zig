@@ -43,7 +43,7 @@ pub const PhotoEntry = struct {
         return self.path_buf[0..self.path_len];
     }
 
-    /// Clean filename without directory prefix (e.g. `"/DCIM/RA8CAM/IMG_0001.PGM"` -> `"IMG_0001.PGM"`).
+    /// Clean filename without directory prefix (e.g. `"/DCIM/RA8CAM/IMG_0001.JPG"` -> `"IMG_0001.JPG"`).
     pub fn displayName(self: *const PhotoEntry) []const u8 {
         const full = self.path();
         if (std.mem.lastIndexOfScalar(u8, full, '/')) |idx| {
@@ -311,7 +311,7 @@ pub const Gallery = struct {
             w.writeByte('I');
             writeUintZeroPad(&w, id % 10_000_000, 7);
         }
-        w.writeSlice(".PGM");
+        w.writeSlice(".JPG");
         return w.written();
     }
 
@@ -502,13 +502,18 @@ test "gallery capture save to SD, error guards, browse wrap, and two-step delete
 
     gal.storage.free_kb = 10_000;
     const p1 = try gal.saveCapture(.binned_1536x864, 0, false, 100);
-    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.PGM", p1.path());
-    try std.testing.expectEqualStrings("IMG_0001.PGM", p1.displayName());
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.JPG", p1.path());
+    try std.testing.expectEqualStrings("IMG_0001.JPG", p1.displayName());
     try std.testing.expect(!p1.hasThumbnail());
     const p2 = try gal.saveCapture(.full_4608x2592, 3, true, 105);
-    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0002.PGM", p2.path());
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0002.JPG", p2.path());
     var p10k_buf: [max_path_len]u8 = undefined;
-    try std.testing.expectEqualStrings("/DCIM/RA8CAM/I0010000.PGM", Gallery.formatCapturePath(&p10k_buf, 10_000));
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/I0010000.JPG", Gallery.formatCapturePath(&p10k_buf, 10_000));
+    var legacy_entry = PhotoEntry{};
+    const leg = "/DCIM/RA8CAM/IMG_0009.PGM";
+    @memcpy(legacy_entry.path_buf[0..leg.len], leg);
+    legacy_entry.path_len = leg.len;
+    try std.testing.expectEqualStrings("IMG_0009.PGM", legacy_entry.displayName());
     try std.testing.expectEqual(@as(usize, 2), gal.count);
     try std.testing.expectEqual(@as(usize, 1), gal.selected_index);
 
@@ -534,7 +539,7 @@ test "gallery capture save to SD, error guards, browse wrap, and two-step delete
     try std.testing.expectEqual(free_before + 220, updated_free);
     try std.testing.expectEqual(@as(usize, 1), gal.count);
     try std.testing.expectEqual(free_before + 220, gal.storage.free_kb);
-    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.PGM", del_state.last_path_buf[0..del_state.last_path_len]);
+    try std.testing.expectEqualStrings("/DCIM/RA8CAM/IMG_0001.JPG", del_state.last_path_buf[0..del_state.last_path_len]);
     const cur_second = gal.current() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), cur_second.id);
 }

@@ -2,9 +2,10 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! RA8P1 low-power mode entry/exit (Sleep, Software Standby, Deep Software Standby),
-//! `WUPEN0`/`WUPEN1` and `DPSIER0..5`/`DPSWCR` wake-source routing aligned with
-//! `fw_os.PowerPolicy.WakeMask`, SDRAM self-refresh (`SDSELF`/`SDSR.SRFST`), and
-//! `MSTPCRA..E` peripheral clock-gate save/restore over `hal_mmio.MmioBus`.
+//! `WUPEN0`/`WUPEN1`, `DSLPWUPIRQEN0..2`, and `DPSIER0..5`/`LPSCR` wake-source routing
+//! aligned with `fw_os.PowerPolicy.WakeMask`, SDRAM self-refresh (`SDRFEN`/`SDSELF`/`SDSR.SRFST`),
+//! CPU1 IPC quiesce enforcement, and `MSTPCRA..E` peripheral clock-gate save/restore
+//! over `hal_mmio.MmioBus`.
 //!
 //! All register addresses match Renesas RA8P1 HUM & `ra8_hal` (`lpm.zig`, `mstp.zig`, `sdramc.zig`).
 
@@ -12,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
+const ipc_layout = @import("ipc_layout.zig");
 const sdram_ospi_init = @import("sdram_ospi_init.zig");
 
 pub const sysc_base: usize = 0x4001_E000;
@@ -22,26 +24,66 @@ pub const scb_scr_addr: usize = 0xE000_ED10;
 pub const off_sbycr: usize = 0x00C;
 pub const off_prcr: usize = 0x3FA;
 pub const off_dpsbycr: usize = 0xA00;
-pub const off_dpswcr: usize = 0xA04;
-/// RA8P1 Deep Standby Interrupt Enable registers (`DPSIER0..3` base + `DPSIER4..5` IRQ16..31).
-pub const off_dpsier: [6]usize = .{ 0xA08, 0xA0C, 0xA10, 0xA14, 0xA40, 0xA44 };
-pub const off_dpsifr: [6]usize = .{ 0xA18, 0xA1C, 0xA20, 0xA24, 0xA48, 0xA4C };
+/// RA8P1 Low Power State Control Register (`LPSCR` @ `R_SYSTEM + 0xA90`, HUM Ch 11.2.21).
+pub const off_lpscr: usize = 0xA90;
+/// RA8P1 Deep Standby Interrupt Enable registers (`DPSIER0..3` `0xA08..0xA14`, `DPSIER4..5` `0xB40..0xB44`).
+pub const off_dpsier: [6]usize = .{ 0xA08, 0xA0C, 0xA10, 0xA14, 0xB40, 0xB44 };
+/// RA8P1 Deep Standby Interrupt Flag registers (`DPSIFR0..3` `0xA18..0xA24`, `DPSIFR4..5` `0xB48..0xB4C`).
+pub const off_dpsifr: [6]usize = .{ 0xA18, 0xA1C, 0xA20, 0xA24, 0xB48, 0xB4C };
 pub const off_wupen0: usize = 0x1A0;
 pub const off_wupen1: usize = 0x1A4;
+/// RA8P1 Deep Sleep / Software Standby ICU wake-up IRQ enable registers (`0x4000_C210..218`).
+pub const off_dslpwupirqen: [3]usize = .{ 0x210, 0x214, 0x218 };
+
+comptime {
+    // Guard against RA8M1 offset drift that would overwrite RSTSR0/2/3 (0xA40/0xA44/0xA48).
+    for (off_dpsier) |off| {
+        if (off == 0xA40 or off == 0xA44 or off == 0xA48) {
+            @compileError("DPSIER offset collides with RSTSR0/2/3");
+        }
+    }
+    for (off_dpsifr) |off| {
+        if (off == 0xA40 or off == 0xA44 or off == 0xA48) {
+            @compileError("DPSIFR offset collides with RSTSR0/2/3");
+        }
+    }
+}
 
 pub const prcr_unlock_lpm: u16 = 0xA502;
 pub const prcr_lock_all: u16 = 0xA500;
 
 pub const scr_sleepdeep: u32 = 1 << 2;
 pub const sbycr_ope: u8 = 1 << 6;
-pub const sbycr_ssby: u8 = 1 << 7;
+pub const dpsbycr_dcssmode_mask: u8 = 0x0C;
+pub const dpsbycr_dcssmode_128us: u8 = 0x04;
+pub const dpsbycr_dcssmode_256us: u8 = 0x08;
+pub const dpsbycr_dcssmode_512us: u8 = 0x0C;
+pub const dpsbycr_reset_val: u8 = 0x14;
 pub const dpsbycr_iokeep: u8 = 1 << 6;
+/// Deprecated RA8M1 bit alias retained temporarily for `board_init.zig` test compatibility;
+/// RA8P1 selects standby via `LPSCR.LPMD[3:0]` and never writes bit 7 of `DPSBYCR`.
 pub const dpsbycr_dpsby: u8 = 1 << 7;
-pub const dpswcr_default_wait: u8 = 0x1E;
 
-/// `WUPEN1` wake bits for non-IRQ system wake sources (RTC alarm & USBHS VBUS).
-pub const wupen1_rtc_alarm: u32 = 1 << 0;
-pub const wupen1_usbhs_vbus: u32 = 1 << 11;
+/// `LPSCR.LPMD[3:0]` RA8P1 low-power mode selector values (HUM Ch 11.2.21).
+pub const lpscr_lpmd_normal: u8 = 0x0;
+pub const lpscr_lpmd_sw_standby: u8 = 0x5;
+pub const lpscr_lpmd_deep_standby_1: u8 = 0x8;
+pub const lpscr_lpmd_deep_standby_2: u8 = 0x9;
+pub const lpscr_lpmd_deep_standby_3: u8 = 0xA;
+
+pub const DeepStandbyTier = enum(u8) {
+    deep_1 = lpscr_lpmd_deep_standby_1,
+    deep_2 = lpscr_lpmd_deep_standby_2,
+    deep_3 = lpscr_lpmd_deep_standby_3,
+};
+
+/// Minimum PCLKB register-read wait cycles required after updating `DPSIER` before clearing `DPSIFR` (HUM p.464).
+pub const dpsier_to_dpsifr_pclkb_reads: usize = 8;
+
+/// `WUPEN0` wake bits for non-IRQ system wake sources on RA8P1 (HUM Ch 14.2.19):
+/// `RTCALM` = bit 24, `USBHS` = bit 26. (`IRQ0..15` -> `WUPEN0[15:0]`, `IRQ16..31` -> `WUPEN1[31:16]`.)
+pub const wupen0_rtc_alarm: u32 = @as(u32, 1) << 24;
+pub const wupen0_usbhs_vbus: u32 = @as(u32, 1) << 26;
 /// `DPSIER2` RTC alarm (`DRTCAIE` bit 3, HUM Ch 11.2.24) & `DPSIER3` USBHS (`DUSBHSIE` bit 1, HUM Ch 11.2.25).
 pub const dpsier2_rtc_alarm: u8 = 1 << 3;
 pub const dpsier3_usbhs_vbus: u8 = 1 << 1;
@@ -92,8 +134,8 @@ pub const PolicyWakeMask = packed struct(u8) {
 pub const WakeRouting = struct {
     wupen0: u32 = 0,
     wupen1: u32 = 0,
+    dslpwupirqen: [3]u32 = @splat(0),
     dpsier: [6]u8 = @splat(0),
-    dpswcr: u8 = dpswcr_default_wait,
 
     comptime {
         const canonical_wake_signals = [_]gpio.Signal{
@@ -107,31 +149,31 @@ pub const WakeRouting = struct {
         };
         for (canonical_wake_signals) |sig| {
             const ch = sig.irq_channel orelse @compileError("canonical wake signal missing irq_channel");
-            if (ch >= 32) @compileError("canonical wake signal irq_channel out of WUPEN0/DPSIER range");
+            if (ch >= 32) @compileError("canonical wake signal irq_channel out of WUPEN/DPSIER range");
         }
     }
 
-    /// Translate an OS `PolicyWakeMask` into exact RA8P1 `WUPEN0/1` and `DPSIER0..5` masks
-    /// using the canonical IRQ assignments from `gpio.zig`.
+    /// Translate an OS `PolicyWakeMask` into exact RA8P1 `WUPEN0/1`, `DSLPWUPIRQEN0..2`,
+    /// and `DPSIER0..5` masks using the canonical IRQ assignments from `gpio.zig`.
     pub fn fromPolicyMask(mask: PolicyWakeMask, mode: HardwareSleepMode) WakeRouting {
         var r: WakeRouting = .{};
         if (mask.power_button) {
-            // POWER_BUTTON_N = P303 / IRQ29-DS (DPSIER5 bit 5)
+            // POWER_BUTTON_N = P303 / IRQ29-DS (WUPEN1[29], DPSIER5[5])
             r.enableSignalIrqDs(gpio.buttons.power_button_n);
         }
         if (mask.hall_cover) {
-            // COVER_INT_N = P412 / IRQ20-DS (DPSIER4 bit 4)
+            // COVER_INT_N = P412 / IRQ20-DS (WUPEN1[20], DPSIER4[4])
             r.enableSignalIrqDs(gpio.buttons.cover_int_n);
         }
         if (mask.usb_vbus) {
-            // Port A PD_INT_N (IRQ8-DS) + Port B PD_B_INT_N (IRQ22-DS) + USBHS VBUS wake
+            // Port A PD_INT_N (IRQ8-DS) + Port B PD_B_INT_N (IRQ22-DS) + USBHS VBUS wake (WUPEN0[26])
             r.enableSignalIrqDs(gpio.power.pd_int_n);
             r.enableSignalIrqDs(gpio.power.pd_b_int_n);
-            r.wupen1 |= wupen1_usbhs_vbus;
+            r.wupen0 |= wupen0_usbhs_vbus;
             r.dpsier[3] |= dpsier3_usbhs_vbus;
         }
         if (mask.rtc_alarm) {
-            r.wupen1 |= wupen1_rtc_alarm;
+            r.wupen0 |= wupen0_rtc_alarm;
             r.dpsier[2] |= dpsier2_rtc_alarm;
         }
         // Page buttons & capacitive touch are allowed in Sleep / Software Standby,
@@ -153,8 +195,13 @@ pub const WakeRouting = struct {
     }
 
     fn enableIrqDs(self: *WakeRouting, irq_ch: u8) void {
-        if (irq_ch < 32) {
+        if (irq_ch < 16) {
             self.wupen0 |= (@as(u32, 1) << @intCast(irq_ch));
+            self.dslpwupirqen[0] |= (@as(u32, 1) << @intCast(irq_ch));
+        } else if (irq_ch < 32) {
+            // RA8P1 HUM Ch 14.2.20: IRQ16..31 map to WUPEN1[31:16], never WUPEN0[31:16].
+            self.wupen1 |= (@as(u32, 1) << @intCast(irq_ch));
+            self.dslpwupirqen[0] |= (@as(u32, 1) << @intCast(irq_ch));
         }
         if (irq_ch < 8) {
             self.dpsier[0] |= (@as(u8, 1) << @intCast(irq_ch));
@@ -174,9 +221,31 @@ pub const MstpSnapshot = struct {
 
 pub const PowerModeError = error{
     NoWakeSourceEnabled,
+    Cpu1NotQuiesced,
     SdramSelfRefreshEnterTimeout,
     SdramSelfRefreshExitTimeout,
 };
+
+/// Compose a legal RA8P1 `DPSBYCR` value preserving `DCSSMODE[3:2] != 00b`
+/// (HUM Ch 11.2.20 prohibits `DCSSMODE == 00b`; bit 7 is reserved 0).
+pub fn sanitizeDpsbycr(current: u8, iokeep: bool) u8 {
+    var dcss = current & dpsbycr_dcssmode_mask;
+    if (dcss == 0) dcss = dpsbycr_dcssmode_128us;
+    const preserved = current & ~@as(u8, dpsbycr_iokeep | dpsbycr_dcssmode_mask | 0x80);
+    return preserved | dcss | (if (iokeep) dpsbycr_iokeep else 0);
+}
+
+/// Check shared IPC mailbox (`0x2218_0000`) to confirm CPU1 (Cortex-M33) is either
+/// not yet released (`cpu1_magic_ack != mailbox_magic`) or has acknowledged quiesce
+/// (`cpu1_ready == 0`) before CPU0 gates `MSTPCRA..E`.
+pub fn isCpu1IpcQuiesced(mmio: hal_mmio.MmioBus) bool {
+    const base = ipc_layout.mailbox_header.base;
+    const ack = mmio.read32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_magic_ack"));
+    if (ack != ipc_layout.mailbox_magic) return true;
+    const ready_word = mmio.read32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready"));
+    const cpu1_ready: u16 = @truncate(ready_word);
+    return cpu1_ready == 0;
+}
 
 pub const WaitFn = *const fn () void;
 
@@ -195,7 +264,9 @@ pub fn saveMstp(mmio: hal_mmio.MmioBus) MstpSnapshot {
 }
 
 /// Gate off non-essential peripherals while preserving `MSTPCRA` bits 0..3 (SRAM0..3 = 0).
-pub fn quiesceMstp(mmio: hal_mmio.MmioBus, keep_running_masks: [mstp_reg_count]u32) void {
+/// Refuses to gate clocks unless CPU1 (M33 audio core) is IPC-quiesced first.
+pub fn quiesceMstp(mmio: hal_mmio.MmioBus, keep_running_masks: [mstp_reg_count]u32) PowerModeError!void {
+    if (!isCpu1IpcQuiesced(mmio)) return error.Cpu1NotQuiesced;
     for (0..mstp_reg_count) |i| {
         var val: u32 = ~keep_running_masks[i];
         if (i == 0) val &= ~mstpcra_sram_running_mask;
@@ -214,8 +285,10 @@ pub fn restoreMstp(mmio: hal_mmio.MmioBus, snap: MstpSnapshot) void {
     mmio.barrier();
 }
 
+/// Disable SDRAM auto-refresh (`SDRFEN = 0`) before entering self-refresh (`SDSELF = 1`).
 pub fn enterSdramSelfRefresh(mmio: hal_mmio.MmioBus, poll_limit: u32) PowerModeError!void {
     const base = sdram_ospi_init.sdramc.base;
+    mmio.write8(base + sdram_ospi_init.sdramc.off_sdrfen, 0x00);
     mmio.write8(base + sdram_ospi_init.sdramc.off_sdself, 0x01);
     var i: u32 = 0;
     while (i < poll_limit) : (i += 1) {
@@ -224,12 +297,17 @@ pub fn enterSdramSelfRefresh(mmio: hal_mmio.MmioBus, poll_limit: u32) PowerModeE
     return error.SdramSelfRefreshEnterTimeout;
 }
 
+/// Exit SDRAM self-refresh (`SDSELF = 0`) and re-enable auto-refresh (`SDRFEN = 1`) once idle.
 pub fn exitSdramSelfRefresh(mmio: hal_mmio.MmioBus, poll_limit: u32) PowerModeError!void {
     const base = sdram_ospi_init.sdramc.base;
     mmio.write8(base + sdram_ospi_init.sdramc.off_sdself, 0x00);
     var i: u32 = 0;
     while (i < poll_limit) : (i += 1) {
-        if ((mmio.read8(base + sdram_ospi_init.sdramc.off_sdsr) & 0x10) == 0) return;
+        if ((mmio.read8(base + sdram_ospi_init.sdramc.off_sdsr) & 0x10) == 0) {
+            mmio.write8(base + sdram_ospi_init.sdramc.off_sdrfen, sdram_ospi_init.sdramc.kick);
+            mmio.barrier();
+            return;
+        }
     }
     return error.SdramSelfRefreshExitTimeout;
 }
@@ -238,6 +316,10 @@ pub const TransitionOptions = struct {
     poll_limit: u32 = 10_000,
     /// Peripheral bits kept un-stopped in Software Standby (0 = stop all non-SRAM).
     standby_mstp_keep: [mstp_reg_count]u32 = @splat(0),
+    /// Deep Software Standby tier (`LPSCR.LPMD = 0x8/0x9/0xA`).
+    deep_standby_tier: DeepStandbyTier = .deep_1,
+    /// Optional extra `DSLPWUPIRQEN0..2` bits OR'd with the external IRQ wake mask.
+    extra_dslpwupirqen: [3]u32 = @splat(0),
     /// Injectable WFI hook for deterministic host unit tests.
     wait_fn: WaitFn = defaultWfi,
 };
@@ -249,7 +331,10 @@ pub fn enterLowPower(
     mask: PolicyWakeMask,
     opts: TransitionOptions,
 ) PowerModeError!WakeRouting {
-    const routing = WakeRouting.fromPolicyMask(mask, mode);
+    var routing = WakeRouting.fromPolicyMask(mask, mode);
+    for (0..3) |i| {
+        routing.dslpwupirqen[i] |= opts.extra_dslpwupirqen[i];
+    }
     if (mode != .sleep and routing.wupen0 == 0 and routing.wupen1 == 0) {
         return error.NoWakeSourceEnabled;
     }
@@ -263,16 +348,22 @@ pub fn enterLowPower(
             return routing;
         },
         .software_standby => {
+            if (!isCpu1IpcQuiesced(mmio)) return error.Cpu1NotQuiesced;
             try enterSdramSelfRefresh(mmio, opts.poll_limit);
             const saved_mstp = saveMstp(mmio);
-            quiesceMstp(mmio, opts.standby_mstp_keep);
+            try quiesceMstp(mmio, opts.standby_mstp_keep);
 
             mmio.write32(icu_base + off_wupen0, routing.wupen0);
             mmio.write32(icu_base + off_wupen1, routing.wupen1);
+            for (off_dslpwupirqen, 0..) |off, i| {
+                mmio.write32(icu_base + off, routing.dslpwupirqen[i]);
+            }
 
             mmio.write16(sysc_base + off_prcr, prcr_unlock_lpm);
-            mmio.write8(sysc_base + off_sbycr, sbycr_ssby | sbycr_ope);
-            mmio.write8(sysc_base + off_dpsbycr, 0x00);
+            const cur_dpsbycr = mmio.read8(sysc_base + off_dpsbycr);
+            mmio.write8(sysc_base + off_sbycr, sbycr_ope);
+            mmio.write8(sysc_base + off_dpsbycr, sanitizeDpsbycr(cur_dpsbycr, false));
+            mmio.write8(sysc_base + off_lpscr, lpscr_lpmd_sw_standby);
             mmio.write16(sysc_base + off_prcr, prcr_lock_all);
 
             const scr = mmio.read32(scb_scr_addr);
@@ -280,28 +371,39 @@ pub fn enterLowPower(
             mmio.barrier();
             opts.wait_fn();
 
-            // Wake sequence: clear SLEEPDEEP and SBYCR.SSBY, restore MSTPCR, exit SDRAM self-refresh.
+            // Wake sequence: clear SLEEPDEEP and LPSCR.LPMD, restore MSTPCR, exit SDRAM self-refresh.
             mmio.write32(scb_scr_addr, scr & ~scr_sleepdeep);
             mmio.write16(sysc_base + off_prcr, prcr_unlock_lpm);
-            mmio.write8(sysc_base + off_sbycr, 0x00);
+            mmio.write8(sysc_base + off_lpscr, lpscr_lpmd_normal);
             mmio.write16(sysc_base + off_prcr, prcr_lock_all);
             restoreMstp(mmio, saved_mstp);
             try exitSdramSelfRefresh(mmio, opts.poll_limit);
             return routing;
         },
         .deep_software_standby => {
+            if (!isCpu1IpcQuiesced(mmio)) return error.Cpu1NotQuiesced;
             try enterSdramSelfRefresh(mmio, opts.poll_limit);
-            quiesceMstp(mmio, @splat(0));
+            try quiesceMstp(mmio, @splat(0));
 
             mmio.write16(sysc_base + off_prcr, prcr_unlock_lpm);
+            // 1. Arm DPSIER0..5 first.
             for (0..off_dpsier.len) |i| {
-                _ = mmio.read8(sysc_base + off_dpsifr[i]);
-                mmio.write8(sysc_base + off_dpsifr[i], 0);
                 mmio.write8(sysc_base + off_dpsier[i], routing.dpsier[i]);
             }
-            mmio.write8(sysc_base + off_dpswcr, routing.dpswcr);
-            mmio.write8(sysc_base + off_sbycr, sbycr_ssby | sbycr_ope);
-            mmio.write8(sysc_base + off_dpsbycr, dpsbycr_dpsby | dpsbycr_iokeep);
+            // 2. Wait >= 6 PCLKB cycles after modifying DPSIER before clearing DPSIFR (HUM p.464).
+            for (0..dpsier_to_dpsifr_pclkb_reads) |_| {
+                _ = mmio.read8(sysc_base + off_dpsier[0]);
+            }
+            mmio.barrier();
+            // 3. Read-then-zero DPSIFR0..5 after settle delay.
+            for (0..off_dpsifr.len) |i| {
+                _ = mmio.read8(sysc_base + off_dpsifr[i]);
+                mmio.write8(sysc_base + off_dpsifr[i], 0);
+            }
+            const cur_dpsbycr = mmio.read8(sysc_base + off_dpsbycr);
+            mmio.write8(sysc_base + off_sbycr, sbycr_ope);
+            mmio.write8(sysc_base + off_dpsbycr, sanitizeDpsbycr(cur_dpsbycr, true));
+            mmio.write8(sysc_base + off_lpscr, @backingInt(opts.deep_standby_tier));
             mmio.write16(sysc_base + off_prcr, prcr_lock_all);
 
             const scr = mmio.read32(scb_scr_addr);
@@ -316,19 +418,31 @@ pub fn enterLowPower(
 const FakeLpmHw = struct {
     scr: u32 = 0,
     sbycr: u8 = 0,
-    dpsbycr: u8 = 0,
-    dpswcr: u8 = 0,
+    dpsbycr: u8 = dpsbycr_reset_val,
+    lpscr: u8 = 0,
     dpsier: [6]u8 = @splat(0),
+    dpsifr: [6]u8 = @splat(0xFF),
+    dpsier_writes_before_first_dpsifr_clear: usize = 0,
+    pclkb_reads_between_dpsier_and_dpsifr: usize = 0,
+    saw_first_dpsifr_clear: bool = false,
+    dpsier_write_count: usize = 0,
+    rstsr_touched: bool = false,
     wupen0: u32 = 0,
     wupen1: u32 = 0,
+    dslpwupirqen: [3]u32 = @splat(0),
     prcr: u16 = prcr_lock_all,
     mstp: [mstp_reg_count]u32 = .{ 0xFFFF_FF00, 0x1234_5678, 0xAAAA_5555, 0x00FF_00FF, 0x0F0F_0F0F },
+    sdrfen: u8 = sdram_ospi_init.sdramc.kick,
+    sdrfen_zero_before_sdself: bool = true,
     sdself: u8 = 0,
     sdsr: u8 = 0,
+    cpu1_magic_ack: u32 = 0,
+    cpu1_ready: u16 = 0,
     fail_srf_enter: bool = false,
     fail_srf_exit: bool = false,
     wfi_seen_srf_active: bool = false,
     wfi_seen_sleepdeep: bool = false,
+    wfi_seen_lpscr: u8 = 0,
     wfi_count: usize = 0,
 
     fn bus(self: *FakeLpmHw) hal_mmio.MmioBus {
@@ -347,11 +461,23 @@ const FakeLpmHw = struct {
     fn r8(ptr: *anyopaque, addr: usize) u8 {
         const self: *FakeLpmHw = @ptrCast(@alignCast(ptr));
         if (addr == sdram_ospi_init.sdramc.base + sdram_ospi_init.sdramc.off_sdsr) return self.sdsr;
+        if (addr == sysc_base + off_dpsbycr) return self.dpsbycr;
+        if (addr == sysc_base + off_dpsier[0]) {
+            if (self.dpsier_write_count == off_dpsier.len and !self.saw_first_dpsifr_clear) {
+                self.pclkb_reads_between_dpsier_and_dpsifr += 1;
+            }
+            return self.dpsier[0];
+        }
         return 0;
     }
     fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
         const self: *FakeLpmHw = @ptrCast(@alignCast(ptr));
+        if (addr == sdram_ospi_init.sdramc.base + sdram_ospi_init.sdramc.off_sdrfen) {
+            self.sdrfen = val;
+            return;
+        }
         if (addr == sdram_ospi_init.sdramc.base + sdram_ospi_init.sdramc.off_sdself) {
+            if (val != 0 and self.sdrfen != 0) self.sdrfen_zero_before_sdself = false;
             self.sdself = val;
             if (val != 0 and !self.fail_srf_enter) self.sdsr |= 0x10;
             if (val == 0 and !self.fail_srf_exit) self.sdsr &= ~@as(u8, 0x10);
@@ -359,11 +485,24 @@ const FakeLpmHw = struct {
         }
         if (addr >= sysc_base and addr < sysc_base + 0x1000) {
             const off = addr - sysc_base;
+            if (off == 0xA40 or off == 0xA44 or off == 0xA48) self.rstsr_touched = true;
             if (off == off_sbycr) self.sbycr = val;
             if (off == off_dpsbycr) self.dpsbycr = val;
-            if (off == off_dpswcr) self.dpswcr = val;
+            if (off == off_lpscr) self.lpscr = val;
             for (off_dpsier, 0..) |doff, i| {
-                if (off == doff) self.dpsier[i] = val;
+                if (off == doff) {
+                    self.dpsier[i] = val;
+                    self.dpsier_write_count += 1;
+                }
+            }
+            for (off_dpsifr, 0..) |foff, i| {
+                if (off == foff) {
+                    if (!self.saw_first_dpsifr_clear) {
+                        self.saw_first_dpsifr_clear = true;
+                        self.dpsier_writes_before_first_dpsifr_clear = self.dpsier_write_count;
+                    }
+                    self.dpsifr[i] = val;
+                }
             }
         }
     }
@@ -377,6 +516,12 @@ const FakeLpmHw = struct {
     fn r32(ptr: *anyopaque, addr: usize) u32 {
         const self: *FakeLpmHw = @ptrCast(@alignCast(ptr));
         if (addr == scb_scr_addr) return self.scr;
+        if (addr == ipc_layout.mailbox_header.base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_magic_ack")) {
+            return self.cpu1_magic_ack;
+        }
+        if (addr == ipc_layout.mailbox_header.base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready")) {
+            return self.cpu1_ready;
+        }
         if (addr >= mstp_base and addr < mstp_base + mstp_reg_count * 4) {
             return self.mstp[(addr - mstp_base) / 4];
         }
@@ -387,6 +532,9 @@ const FakeLpmHw = struct {
         if (addr == scb_scr_addr) self.scr = val;
         if (addr == icu_base + off_wupen0) self.wupen0 = val;
         if (addr == icu_base + off_wupen1) self.wupen1 = val;
+        for (off_dslpwupirqen, 0..) |doff, i| {
+            if (addr == icu_base + doff) self.dslpwupirqen[i] = val;
+        }
         if (addr >= mstp_base and addr < mstp_base + mstp_reg_count * 4) {
             self.mstp[(addr - mstp_base) / 4] = val;
         }
@@ -400,10 +548,11 @@ fn testWfiHook() void {
         hw.wfi_count += 1;
         hw.wfi_seen_srf_active = (hw.sdsr & 0x10) != 0;
         hw.wfi_seen_sleepdeep = (hw.scr & scr_sleepdeep) != 0;
+        hw.wfi_seen_lpscr = hw.lpscr;
     }
 }
 
-test "software standby enters SDRAM self-refresh, saves/restores MSTPCR, preserves SRAM0..3, and routes WUPEN" {
+test "software standby uses RA8P1 LPSCR=0x5, SDRFEN bracket, WUPEN0/1, DSLPWUPIRQEN, and preserves DCSSMODE" {
     var hw: FakeLpmHw = .{};
     test_hw_ptr = &hw;
     defer test_hw_ptr = null;
@@ -416,17 +565,32 @@ test "software standby enters SDRAM self-refresh, saves/restores MSTPCR, preserv
     try std.testing.expectEqual(@as(usize, 1), hw.wfi_count);
     try std.testing.expect(hw.wfi_seen_srf_active);
     try std.testing.expect(hw.wfi_seen_sleepdeep);
-    // After wake: SLEEPDEEP cleared, SDRAM exited self-refresh, MSTPCR restored verbatim, PRCR locked.
+    try std.testing.expectEqual(lpscr_lpmd_sw_standby, hw.wfi_seen_lpscr);
+    try std.testing.expect(hw.sdrfen_zero_before_sdself);
+    try std.testing.expectEqual(sdram_ospi_init.sdramc.kick, hw.sdrfen);
+    try std.testing.expect((hw.dpsbycr & dpsbycr_dcssmode_mask) != 0);
+    try std.testing.expectEqual(@as(u8, 0), hw.dpsbycr & 0x80);
+    try std.testing.expectEqual(@as(u8, 0), hw.sbycr & 0x80);
+    // After wake: SLEEPDEEP and LPSCR cleared, SDRAM exited self-refresh, MSTPCR restored verbatim, PRCR locked.
     try std.testing.expectEqual(@as(u32, 0), hw.scr & scr_sleepdeep);
+    try std.testing.expectEqual(lpscr_lpmd_normal, hw.lpscr);
     try std.testing.expectEqual(@as(u8, 0), hw.sdsr & 0x10);
     try std.testing.expectEqualSlices(u32, &orig_mstp, &hw.mstp);
     try std.testing.expectEqual(@as(u32, 0), hw.mstp[0] & mstpcra_sram_running_mask);
     try std.testing.expectEqual(prcr_lock_all, hw.prcr);
-    try std.testing.expect((routing.wupen0 & (@as(u32, 1) << 29)) != 0); // POWER_BUTTON_N IRQ29
-    try std.testing.expect((routing.wupen0 & (@as(u32, 1) << 20)) != 0); // COVER_INT_N IRQ20
+    // RA8P1 WUPEN0/1 mapping: IRQ16..31 in WUPEN1[31:16], RTCALM in WUPEN0[24], USBHS in WUPEN0[26].
+    try std.testing.expect((routing.wupen1 & (@as(u32, 1) << 29)) != 0); // POWER_BUTTON_N IRQ29
+    try std.testing.expect((routing.wupen1 & (@as(u32, 1) << 20)) != 0); // COVER_INT_N IRQ20
+    try std.testing.expect((routing.wupen1 & (@as(u32, 1) << 22)) != 0); // PD_B_INT_N IRQ22
+    try std.testing.expect((routing.wupen0 & (@as(u32, 1) << 8)) != 0); // PD_INT_N IRQ8
+    try std.testing.expect((routing.wupen0 & wupen0_rtc_alarm) != 0);
+    try std.testing.expect((routing.wupen0 & wupen0_usbhs_vbus) != 0);
+    try std.testing.expectEqual(@as(u32, 0), routing.wupen0 & (@as(u32, 1) << 29));
+    try std.testing.expectEqual(routing.dslpwupirqen[0], hw.dslpwupirqen[0]);
+    try std.testing.expect((hw.dslpwupirqen[0] & (@as(u32, 1) << 29)) != 0);
 }
 
-test "deep software standby blocks pocket wakes, arms DPSIER/DPSWCR, and rejects empty wake mask" {
+test "deep software standby uses DPSIER4/5=0xB40/0xB44, clears DPSIFR after >=6 PCLKB reads, and uses LPSCR" {
     var hw: FakeLpmHw = .{};
     test_hw_ptr = &hw;
     defer test_hw_ptr = null;
@@ -441,10 +605,18 @@ test "deep software standby blocks pocket wakes, arms DPSIER/DPSWCR, and rejects
     };
     const routing = try enterLowPower(hw.bus(), .deep_software_standby, pocket_mask, .{
         .poll_limit = 8,
+        .deep_standby_tier = .deep_2,
         .wait_fn = testWfiHook,
     });
-    try std.testing.expectEqual(dpsbycr_dpsby | dpsbycr_iokeep, hw.dpsbycr);
-    try std.testing.expectEqual(dpswcr_default_wait, hw.dpswcr);
+    try std.testing.expect(!hw.rstsr_touched);
+    try std.testing.expectEqual(lpscr_lpmd_deep_standby_2, hw.lpscr);
+    try std.testing.expect((hw.dpsbycr & dpsbycr_iokeep) != 0);
+    try std.testing.expect((hw.dpsbycr & dpsbycr_dcssmode_mask) != 0);
+    try std.testing.expectEqual(@as(u8, 0), hw.dpsbycr & 0x80);
+    // DPSIER0..5 must all be written BEFORE DPSIFR clear, separated by >= 6 PCLKB reads.
+    try std.testing.expectEqual(@as(usize, 6), hw.dpsier_writes_before_first_dpsifr_clear);
+    try std.testing.expect(hw.pclkb_reads_between_dpsier_and_dpsifr >= 6);
+    for (hw.dpsifr) |f| try std.testing.expectEqual(@as(u8, 0), f);
     // Touch (IRQ6) and Page Prev/Next (IRQ25/24) MUST stay disabled in Deep Software Standby.
     try std.testing.expectEqual(@as(u8, 0), routing.dpsier[0] & (@as(u8, 1) << 6));
     try std.testing.expectEqual(@as(u8, 0), routing.dpsier[5] & ((@as(u8, 1) << 0) | (@as(u8, 1) << 1)));
@@ -468,27 +640,52 @@ test "deep software standby blocks pocket wakes, arms DPSIER/DPSWCR, and rejects
     );
 }
 
-test "power_modes fault injection: SDRAM self-refresh timeouts, pocket-only deep sleep rejection, and SBYCR cleanup" {
+test "power_modes requires CPU1 IPC quiesce before quiesceMstp or standby entry" {
+    var hw: FakeLpmHw = .{
+        .cpu1_magic_ack = ipc_layout.mailbox_magic,
+        .cpu1_ready = 1,
+    };
+    test_hw_ptr = &hw;
+    defer test_hw_ptr = null;
+
+    const orig_mstp = hw.mstp;
+    try std.testing.expect(!isCpu1IpcQuiesced(hw.bus()));
+    try std.testing.expectError(error.Cpu1NotQuiesced, quiesceMstp(hw.bus(), @splat(0)));
+    try std.testing.expectError(
+        error.Cpu1NotQuiesced,
+        enterLowPower(hw.bus(), .software_standby, PolicyWakeMask.sleep_default, .{ .wait_fn = testWfiHook }),
+    );
+    try std.testing.expectEqualSlices(u32, &orig_mstp, &hw.mstp);
+    try std.testing.expectEqual(@as(usize, 0), hw.wfi_count);
+
+    // Once CPU1 clears cpu1_ready = 0, quiesceMstp and standby succeed.
+    hw.cpu1_ready = 0;
+    try std.testing.expect(isCpu1IpcQuiesced(hw.bus()));
+    try quiesceMstp(hw.bus(), @splat(0));
+    try std.testing.expectEqual(@as(u32, 0), hw.mstp[0] & mstpcra_sram_running_mask);
+}
+
+test "power_modes fault injection: SDRAM self-refresh timeouts, pocket-only deep sleep rejection, and LPSCR cleanup" {
     var hw: FakeLpmHw = .{ .fail_srf_enter = true };
     test_hw_ptr = &hw;
     defer test_hw_ptr = null;
 
-    // SDRAM self-refresh entry failure aborts before touching SBYCR/WFI.
+    // SDRAM self-refresh entry failure aborts before touching SBYCR/LPSCR/WFI.
     try std.testing.expectError(
         error.SdramSelfRefreshEnterTimeout,
         enterLowPower(hw.bus(), .software_standby, PolicyWakeMask.sleep_default, .{ .poll_limit = 4, .wait_fn = testWfiHook }),
     );
     try std.testing.expectEqual(@as(usize, 0), hw.wfi_count);
-    try std.testing.expectEqual(@as(u8, 0), hw.sbycr);
+    try std.testing.expectEqual(@as(u8, 0), hw.lpscr);
 
-    // SDRAM self-refresh exit timeout propagates cleanly after wake with SBYCR cleared.
+    // SDRAM self-refresh exit timeout propagates cleanly after wake with LPSCR cleared.
     var hw_exit: FakeLpmHw = .{ .fail_srf_exit = true };
     test_hw_ptr = &hw_exit;
     try std.testing.expectError(
         error.SdramSelfRefreshExitTimeout,
         enterLowPower(hw_exit.bus(), .software_standby, PolicyWakeMask.sleep_default, .{ .poll_limit = 4, .wait_fn = testWfiHook }),
     );
-    try std.testing.expectEqual(@as(u8, 0), hw_exit.sbycr);
+    try std.testing.expectEqual(lpscr_lpmd_normal, hw_exit.lpscr);
     try std.testing.expectEqual(prcr_lock_all, hw_exit.prcr);
 
     // Deep Software Standby with ONLY touch + page buttons suppressed -> NoWakeSourceEnabled.
@@ -516,6 +713,10 @@ test "power_modes fault injection: SDRAM self-refresh timeouts, pocket-only deep
     // restoreMstp always guarantees ECC SRAM0..3 bits (0..3) remain 0 (running).
     restoreMstp(hw_sleep.bus(), .{ .regs = .{ 0xFFFF_FFFF, 0, 0, 0, 0 } });
     try std.testing.expectEqual(@as(u32, 0), hw_sleep.mstp[0] & mstpcra_sram_running_mask);
+
+    // sanitizeDpsbycr never emits prohibited DCSSMODE == 00b or reserved bit 7.
+    try std.testing.expectEqual(@as(u8, dpsbycr_dcssmode_128us), sanitizeDpsbycr(0x80, false));
+    try std.testing.expectEqual(@as(u8, dpsbycr_iokeep | dpsbycr_dcssmode_256us), sanitizeDpsbycr(dpsbycr_dcssmode_256us, true));
 }
 
 test "WakeRouting.enableSignalIrqDs ignores null or out-of-range irq_channel safely" {
@@ -537,9 +738,11 @@ test "WakeRouting.enableSignalIrqDs ignores null or out-of-range irq_channel saf
     r.enableSignalIrqDs(no_irq);
     r.enableSignalIrqDs(oob_irq);
     try std.testing.expectEqual(@as(u32, 0), r.wupen0);
+    try std.testing.expectEqual(@as(u32, 0), r.wupen1);
     for (r.dpsier) |b| try std.testing.expectEqual(@as(u8, 0), b);
 
     r.enableSignalIrqDs(gpio.buttons.power_button_n);
-    try std.testing.expectEqual(@as(u32, 1) << 29, r.wupen0);
+    try std.testing.expectEqual(@as(u32, 0), r.wupen0);
+    try std.testing.expectEqual(@as(u32, 1) << 29, r.wupen1);
     try std.testing.expectEqual(@as(u8, 1) << 5, r.dpsier[5]);
 }

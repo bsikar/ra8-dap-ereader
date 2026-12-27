@@ -1,9 +1,13 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
+//! EMULATOR TRANSPORT BRIDGE (`ra8-emulator` `CEU @ 0x4034_8000`):
 //! Zero-heap freestanding RA8P1 CEU (`0x4034_8000`) + Rear RPi Camera Module 3
 //! (`Sony IMX708 @ 0x1A` + `Dongwoon DW9807 VCM AF @ 0x0C` on `IIC1_CAM`)
-//! capture bridge driver.
+//! capture bridge driver used by `test-emu` and `parts/camera.zig`.
+//!
+//! Real Rev 1.1 RA8P1 silicon wires `IMX708` strictly to dedicated 2-lane
+//! `MIPI_CSI2` (`0x4034_7000`) + `VIN0` (`0x4034_7400`); see `camera_mipi_vin.zig`.
 //!
 //! Responsibilities:
 //! - Programs real RA8P1 CEU Plane-A DMA registers (`CAPSR`, `CMCYR`, `CAPWR`,

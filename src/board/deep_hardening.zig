@@ -43,16 +43,20 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
         }
     }
 
-    // 2. PWPR 5-write unlock/write/lock sequence property.
+    // 2. PWPR + PWPRS 9-write unlock/write/lock sequence property (HUM Ch 20.2.5-20.2.6).
     var trace: TraceMmio = .{};
     hal_mmio.port_io.writePfs(trace.bus(), gpio.epd.d0.port, 0x0001_0004);
-    try std.testing.expectEqual(@as(usize, 5), trace.len);
+    try std.testing.expectEqual(@as(usize, 9), trace.len);
     try std.testing.expectEqual(hal_mmio.port_io.pwpr_addr, trace.ops[0].addr);
     try std.testing.expectEqual(@as(u32, 0), trace.ops[0].val);
     try std.testing.expectEqual(@as(u32, hal_mmio.port_io.pwpr_pfswe), trace.ops[1].val);
-    try std.testing.expectEqual(hal_mmio.port_io.pfsAddr(gpio.epd.d0.port), trace.ops[2].addr);
-    try std.testing.expectEqual(@as(u32, 0), trace.ops[3].val);
-    try std.testing.expectEqual(@as(u32, hal_mmio.port_io.pwpr_b0wi), trace.ops[4].val);
+    try std.testing.expectEqual(hal_mmio.port_io.pwprs_addr, trace.ops[2].addr);
+    try std.testing.expectEqual(@as(u32, hal_mmio.port_io.pwpr_pfswe), trace.ops[3].val);
+    try std.testing.expectEqual(hal_mmio.port_io.pfsAddr(gpio.epd.d0.port), trace.ops[4].addr);
+    try std.testing.expectEqual(@as(u32, 0), trace.ops[5].val);
+    try std.testing.expectEqual(@as(u32, hal_mmio.port_io.pwpr_b0wi), trace.ops[6].val);
+    try std.testing.expectEqual(hal_mmio.port_io.pwprs_addr, trace.ops[7].addr);
+    try std.testing.expectEqual(@as(u32, hal_mmio.port_io.pwpr_b0wi), trace.ops[8].val);
 
     // 3. GPT10 cool & warm frontlight channels NEVER clobber each other across duty/freq updates.
     var pwm_trace: TraceMmio = .{};
@@ -176,16 +180,17 @@ test "power-tree rail-sequencing DAG and pinmux enable-GPIO contract" {
 }
 
 test "DMA, SDRAM, and OSPI0 CS1 timing and window-bounds property tests" {
-    // 1. DMA channel ownership & alignment contract.
+    // 1. DMA channel ownership & alignment contract (DMAC0 = CPU0, DMAC1 Ch 0 = CPU1 AUDIO_SSI1_TX).
     try dma_channels.validateAll();
     var seen_cpu1: u8 = 0;
     for (dma_channels.dmac_channels) |ch| {
         if (ch.owner == .cpu1_m33) {
-            try std.testing.expect(ch.channel == 1 or ch.channel == 2);
+            try std.testing.expectEqual(dma_channels.DmacController.dmac1, ch.controller);
+            try std.testing.expectEqual(@as(u8, 0), ch.channel);
             seen_cpu1 += 1;
         }
     }
-    try std.testing.expectEqual(@as(u8, 2), seen_cpu1);
+    try std.testing.expectEqual(@as(u8, 1), seen_cpu1);
 
     // 2. SDRAMC IS42S16320F-6BLI timing envelope validation.
     const good_sdram: sdram_ospi_init.SdramTimingSpec = .{ .sdclk_hz = 120_000_000 };
@@ -402,7 +407,8 @@ const TraceMmio = struct {
                 hal_mmio.port_io.off_pcntr2;
             if (addr == p5_pcntr2) return @as(u32, 1) << gpio.epd.pwrgood.port.pin;
         }
-        if (addr == hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf0) return s.ospi_jedec_word;
+        if (addr == hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf2) return s.ospi_jedec_word;
+        if (addr == hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_ints) return hal_mmio.ospi0.ints_cmdcmp;
         if (addr >= ipc_layout.mailbox_header.base and addr < ipc_layout.mailbox_header.base + 256) {
             return s.mailbox_words[(addr - ipc_layout.mailbox_header.base) / 4];
         }

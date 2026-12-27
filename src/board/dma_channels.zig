@@ -1,23 +1,46 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Static zero-conflict RA8P1 DMAC0 (8 hardware channels, `0x4000_A000`) and
-//! DTC0 (96 vector table slots, `0x4000_AC00`) channel assignment table covering
-//! EPD, SSI1 audio, OSPI0 NOR, SDHI0 Wi-Fi, SDHI1 microSD, VIN0 Camera, SPI/blit,
-//! RIIC0/1/2 I2C, SCI0/SCI5 UARTs, and GPT10 frontlight PWM.
+//! Static zero-conflict RA8P1 DMAC0 (`0x4000_A000`, CPU0 Cortex-M85),
+//! DMAC1 (`0x4000_B000`, CPU1 Cortex-M33), and DTC0 (`0x4000_AC00`, 96 slots)
+//! channel assignment table covering EPD, OSPI0 NOR, SDHI0 Wi-Fi, SDHI1 microSD,
+//! SPI/blit, SSI1 audio TX, RIIC0/1/2 I2C, SCI0/SCI5 UARTs, and GPT10 frontlight.
 //!
-//! Enforces strict compile-time zero-conflict channel/slot/priority invariants
-//! and dual-core CPU0 (M85) vs CPU1 (M33) ownership isolation.
+//! Hardware-truth notes:
+//! - CPU1 `AUDIO_SSI1_TX` owns `DMAC1 Ch 0` (`0x4000_B000`) exclusively so M85
+//!   `DMAC0` EPD bursts never contend with M33 real-time audio FIFO service.
+//! - Rev 1.1 `SSIE1_B` is half-duplex TX-only (`TLV320ADC5120` capture wires
+//!   exclusively to `XU316`), so there is no `AUDIO_SSI1_RX` DMA channel.
+//! - Rear `IMX708` camera uses `MIPI_CSI2` (`0x4034_7000`) -> `VIN0` (`0x4034_7400`),
+//!   which drives its own internal AXI bus-master DMA (`VNMB1..3`), not DMAC0.
 
 const std = @import("std");
 const hal_mmio = @import("hal_mmio.zig");
 
 pub const dmac0_base_addr: usize = 0x4000_A000;
+pub const dmac1_base_addr: usize = 0x4000_B000;
 pub const dmac_channel_stride: usize = 0x40;
 pub const dmac_channel_count: u8 = 8;
 
 pub const dtc0_base_addr: usize = 0x4000_AC00;
+pub const dtc1_base_addr: usize = 0x4000_BC00;
 pub const dtc_vector_slots: u16 = 96;
+
+/// `VIN0` (`0x4034_7400`) uses its own internal AXI bus-master DMA (`VNMB1..3`),
+/// NOT `DMAC0`. (`0x4034_7000` is `MIPI_CSI2`.)
+pub const vin0_internal_axi_dma_base: usize = 0x4034_7400;
+
+pub const DmacController = enum(u8) {
+    dmac0 = 0,
+    dmac1 = 1,
+
+    pub fn baseAddr(self: DmacController) usize {
+        return switch (self) {
+            .dmac0 => dmac0_base_addr,
+            .dmac1 => dmac1_base_addr,
+        };
+    }
+};
 
 pub const CoreOwner = enum(u8) {
     cpu0_m85,
@@ -38,6 +61,7 @@ pub const TransferWidth = enum(u8) {
 };
 
 pub const DmacAssignment = struct {
+    controller: DmacController = .dmac0,
     channel: u8,
     priority: u8,
     name: []const u8,
@@ -49,7 +73,7 @@ pub const DmacAssignment = struct {
     periph_reg_addr: usize,
 
     pub fn channelRegBase(self: DmacAssignment) usize {
-        return dmac0_base_addr + @as(usize, self.channel) * dmac_channel_stride;
+        return self.controller.baseAddr() + @as(usize, self.channel) * dmac_channel_stride;
     }
 };
 
@@ -63,10 +87,13 @@ pub const DtcAssignment = struct {
     periph_reg_addr: usize,
 };
 
-/// Canonical 8-channel RA8P1 DMAC0 static table (channels 0..7, strictly unique).
-/// CPU1 (M33) exclusively owns channels 1 & 2 for zero-jitter real-time SSI1 audio.
-pub const dmac_channels: [8]DmacAssignment = .{
+/// Canonical RA8P1 DMAC0 (CPU0 M85) + DMAC1 (CPU1 M33) static table.
+/// - `DMAC0` is strictly CPU0-owned (`Ch 0` EPD, `Ch 3` OSPI0, `Ch 4` SDHI0, `Ch 5` SDHI1, `Ch 7` blit).
+/// - `DMAC1` is strictly CPU1-owned (`Ch 0` `AUDIO_SSI1_TX` -> `SSIE1 SSIFTDR`).
+/// - No bogus `AUDIO_SSI1_RX` (half-duplex TX-only) and no bogus `VIN0` (uses internal AXI DMA).
+pub const dmac_channels: [6]DmacAssignment = .{
     .{
+        .controller = .dmac0,
         .channel = 0,
         .priority = 0,
         .name = "EPD_PORT9_STROBE",
@@ -77,28 +104,9 @@ pub const dmac_channels: [8]DmacAssignment = .{
         .periph_reg_addr = hal_mmio.port_io.port9_pcntr3_addr,
     },
     .{
-        .channel = 1,
-        .priority = 1,
-        .name = "AUDIO_SSI1_TX",
-        .subsystem = "audio",
-        .owner = .cpu1_m33,
-        .direction = .memory_to_periph,
-        .width = .word,
-        .periph_reg_addr = 0x4025_D118, // SSIE1 SSIFTDR
-    },
-    .{
-        .channel = 2,
-        .priority = 2,
-        .name = "AUDIO_SSI1_RX",
-        .subsystem = "audio",
-        .owner = .cpu1_m33,
-        .direction = .periph_to_memory,
-        .width = .word,
-        .periph_reg_addr = 0x4025_D11C, // SSIE1 SSIFRDR
-    },
-    .{
+        .controller = .dmac0,
         .channel = 3,
-        .priority = 3,
+        .priority = 1,
         .name = "OSPI0_NOR_BURST",
         .subsystem = "nor",
         .owner = .cpu0_m85,
@@ -107,8 +115,9 @@ pub const dmac_channels: [8]DmacAssignment = .{
         .periph_reg_addr = hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf0,
     },
     .{
+        .controller = .dmac0,
         .channel = 4,
-        .priority = 4,
+        .priority = 2,
         .name = "SDHI0_ESP32_SDIO",
         .subsystem = "radio_esp32",
         .owner = .cpu0_m85,
@@ -117,8 +126,9 @@ pub const dmac_channels: [8]DmacAssignment = .{
         .periph_reg_addr = 0x4025_2060, // SDHI0 SD_BUF0 (0x4025_2000 + 0x60)
     },
     .{
+        .controller = .dmac0,
         .channel = 5,
-        .priority = 5,
+        .priority = 3,
         .name = "SDHI1_MICROSD",
         .subsystem = "microsd",
         .owner = .cpu0_m85,
@@ -127,24 +137,26 @@ pub const dmac_channels: [8]DmacAssignment = .{
         .periph_reg_addr = 0x4025_2460, // SDHI1 SD_BUF0 (0x4025_2400 + 0x60)
     },
     .{
-        .channel = 6,
-        .priority = 6,
-        .name = "VIN0_CAMERA_IMX708",
-        .subsystem = "camera",
-        .owner = .cpu0_m85,
-        .direction = .periph_to_memory,
-        .width = .word,
-        .periph_reg_addr = 0x4034_7000, // MIPI CSI-2 / VIN0 base
-    },
-    .{
+        .controller = .dmac0,
         .channel = 7,
-        .priority = 7,
+        .priority = 4,
         .name = "SPI_MEM_BLIT",
         .subsystem = "spi_mem",
         .owner = .cpu0_m85,
         .direction = .memory_to_memory,
         .width = .word,
         .periph_reg_addr = 0,
+    },
+    .{
+        .controller = .dmac1,
+        .channel = 0,
+        .priority = 0,
+        .name = "AUDIO_SSI1_TX",
+        .subsystem = "audio",
+        .owner = .cpu1_m33,
+        .direction = .memory_to_periph,
+        .width = .word,
+        .periph_reg_addr = 0x4025_D118, // SSIE1 SSIFTDR
     },
 };
 
@@ -168,21 +180,29 @@ pub const DmaError = error{
     DuplicateDmacChannel,
     DuplicateDmacPriority,
     DuplicateAssignmentName,
+    CrossCoreControllerViolation,
     UnalignedPeripheralAddress,
     DtcSlotOutOfRange,
     DuplicateDtcSlot,
 };
 
 pub fn validateDmac(list: []const DmacAssignment) DmaError!void {
-    var seen_ch: [dmac_channel_count]bool = @splat(false);
-    var seen_prio: [dmac_channel_count]bool = @splat(false);
+    var seen_ch: [2][dmac_channel_count]bool = .{ @splat(false), @splat(false) };
+    var seen_prio: [2][dmac_channel_count]bool = .{ @splat(false), @splat(false) };
     for (list, 0..) |entry, i| {
+        const ctrl_idx: usize = @backingInt(entry.controller);
+        // Enforce strict dual-core controller isolation: DMAC0 = CPU0 (M85), DMAC1 = CPU1 (M33).
+        if ((entry.controller == .dmac0 and entry.owner != .cpu0_m85) or
+            (entry.controller == .dmac1 and entry.owner != .cpu1_m33))
+        {
+            return error.CrossCoreControllerViolation;
+        }
         if (entry.channel >= dmac_channel_count) return error.DmacChannelOutOfRange;
         if (entry.priority >= dmac_channel_count) return error.DuplicateDmacPriority;
-        if (seen_ch[entry.channel]) return error.DuplicateDmacChannel;
-        if (seen_prio[entry.priority]) return error.DuplicateDmacPriority;
-        seen_ch[entry.channel] = true;
-        seen_prio[entry.priority] = true;
+        if (seen_ch[ctrl_idx][entry.channel]) return error.DuplicateDmacChannel;
+        if (seen_prio[ctrl_idx][entry.priority]) return error.DuplicateDmacPriority;
+        seen_ch[ctrl_idx][entry.channel] = true;
+        seen_prio[ctrl_idx][entry.priority] = true;
 
         const align_bytes: usize = @backingInt(entry.width);
         if (entry.periph_reg_addr != 0 and (entry.periph_reg_addr % align_bytes) != 0) {
@@ -242,19 +262,27 @@ comptime {
     validateAll() catch |err| @compileError("dma_channels invariant failed: " ++ @errorName(err));
 }
 
-test "static DMAC0 and DTC0 tables have zero conflicts and clean M85/M33 ownership split" {
+test "static DMAC0 (CPU0), DMAC1 (CPU1), and DTC0 tables have zero conflicts and clean controller isolation" {
     try validateAll();
-    try std.testing.expectEqual(@as(usize, 6), countDmacByOwner(.cpu0_m85));
-    try std.testing.expectEqual(@as(usize, 2), countDmacByOwner(.cpu1_m33));
+    try std.testing.expectEqual(@as(usize, 5), countDmacByOwner(.cpu0_m85));
+    try std.testing.expectEqual(@as(usize, 1), countDmacByOwner(.cpu1_m33));
 
     const epd = findDmacByName("EPD_PORT9_STROBE") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(DmacController.dmac0, epd.controller);
     try std.testing.expectEqual(@as(u8, 0), epd.channel);
     try std.testing.expectEqual(hal_mmio.port_io.port9_pcntr3_addr, epd.periph_reg_addr);
     try std.testing.expectEqual(@as(usize, 0x4000_A000), epd.channelRegBase());
 
     const ssi_tx = findDmacByName("AUDIO_SSI1_TX") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(DmacController.dmac1, ssi_tx.controller);
+    try std.testing.expectEqual(@as(u8, 0), ssi_tx.channel);
     try std.testing.expectEqual(CoreOwner.cpu1_m33, ssi_tx.owner);
-    try std.testing.expectEqual(@as(usize, 0x4000_A040), ssi_tx.channelRegBase());
+    try std.testing.expectEqual(@as(usize, 0x4000_B000), ssi_tx.channelRegBase());
+
+    // Bogus AUDIO_SSI1_RX and VIN0 channels must be absent (VIN0 uses internal AXI DMA @ 0x4034_7400).
+    try std.testing.expectEqual(@as(?DmacAssignment, null), findDmacByName("AUDIO_SSI1_RX"));
+    try std.testing.expectEqual(@as(?DmacAssignment, null), findDmacByName("VIN0_CAMERA_IMX708"));
+    try std.testing.expectEqual(@as(usize, 0x4034_7400), vin0_internal_axi_dma_base);
 
     const pwr_i2c_tx = findDtcByName("RIIC2_PWR_TX") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 0x4025_E212), pwr_i2c_tx.periph_reg_addr);
@@ -265,8 +293,9 @@ test "static DMAC0 and DTC0 tables have zero conflicts and clean M85/M33 ownersh
     try std.testing.expectEqual(@as(usize, 0x4025_2460), sdhi1.periph_reg_addr);
 }
 
-test "negative DMAC and DTC validators reject duplicate channels, OOB slots, and misaligned regs" {
+test "negative DMAC and DTC validators reject duplicate channels, cross-core mix, OOB slots, and misaligned regs" {
     const dup_ch = [_]DmacAssignment{ dmac_channels[0], .{
+        .controller = .dmac0,
         .channel = 0,
         .priority = 1,
         .name = "CONFLICT",
@@ -277,6 +306,10 @@ test "negative DMAC and DTC validators reject duplicate channels, OOB slots, and
         .periph_reg_addr = 0x4000_0000,
     } };
     try std.testing.expectError(error.DuplicateDmacChannel, validateDmac(&dup_ch));
+
+    var cross_core = dmac_channels[0];
+    cross_core.owner = .cpu1_m33;
+    try std.testing.expectError(error.CrossCoreControllerViolation, validateDmac(&.{cross_core}));
 
     var oob_ch = dmac_channels[0];
     oob_ch.channel = 8;

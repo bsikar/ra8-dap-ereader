@@ -232,7 +232,8 @@ const SharedBoardHw = struct {
             startup.scb_vtor_addr => s.vtor,
             startup.scb_cpacr_addr => s.cpacr,
             bi.sysc_regs.base + bi.sysc_regs.off_rstsr1 => s.rstsr1,
-            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf0 => s.ospi_jedec_word,
+            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_cdbuf2 => s.ospi_jedec_word,
+            hal_mmio.ospi0.base_addr + hal_mmio.ospi0.off_ints => hal_mmio.ospi0.ints_cmdcmp,
             memory_map.sdram.base + 0x0010_0000 => s.sdram_scratch,
             else => 0,
         };

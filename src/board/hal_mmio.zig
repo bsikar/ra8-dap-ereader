@@ -190,6 +190,18 @@ pub const sci = struct {
     pub const ccr0_re: u32 = 1 << 0;
     pub const ccr0_te: u32 = 1 << 4;
     pub const ccr1_ctse: u32 = 1 << 0;
+    pub const ccr1_spb2dt: u32 = 1 << 4;
+    pub const ccr1_spb2io: u32 = 1 << 5;
+    /// Keep TXD idling HIGH when `TE=0` (HUM Ch 38.2.6 `CCR1.SPB2DT|SPB2IO`).
+    pub const ccr1_tx_idle_high: u32 = ccr1_spb2dt | ccr1_spb2io;
+    /// Default bit-rate modulation duty `MDDR[31:24] = 0xFF` (HUM Ch 38.2.7).
+    pub const ccr2_mddr_default: u32 = @as(u32, 0xFF) << 24;
+    /// Async 8N1 (`LSBF=1<<12`, `CHR=8bit(2)<<8`, `BPEN=1<<7`, `CPHA=0`, `CPOL=0`).
+    pub const ccr3_async_8n1: u32 = 0x0000_1280;
+    /// Defined writable clear mask for `CFCLR` (`ra8_hal/regs/sci.zig`).
+    pub const cfclr_clear_all: u32 = 0x9D07_0010;
+    /// Clear FIFO receive data ready flag in `FFCLR`.
+    pub const ffclr_drc: u32 = 0x0000_0001;
     pub const csr_tdre: u32 = 1 << 29;
     pub const csr_tend: u32 = 1 << 30;
     pub const csr_rdrf: u32 = 1 << 31;
@@ -202,10 +214,11 @@ pub const sci = struct {
     pub fn configureAsyncUart(mmio: MmioBus, channel: u8, brr: u8, hw_flow_ctrl: bool) bool {
         const b = base(channel) orelse return false;
         mmio.write32(b + off_ccr0, 0);
-        mmio.write32(b + off_ccr1, if (hw_flow_ctrl) ccr1_ctse else 0);
-        mmio.write32(b + off_ccr2, (@as(u32, brr) << 8) | 0x0000_0004);
-        mmio.write32(b + off_ccr3, 0x0000_1203); // 8N1 async
-        mmio.write32(b + off_cfclr, 0xFFFF_FFFF);
+        mmio.write32(b + off_ccr1, ccr1_tx_idle_high | (if (hw_flow_ctrl) ccr1_ctse else 0));
+        mmio.write32(b + off_ccr2, (@as(u32, brr) << 8) | ccr2_mddr_default);
+        mmio.write32(b + off_ccr3, ccr3_async_8n1);
+        mmio.write32(b + off_cfclr, cfclr_clear_all);
+        mmio.write32(b + off_ffclr, ffclr_drc);
         mmio.write32(b + off_ccr0, ccr0_re | ccr0_te);
         return true;
     }
@@ -223,6 +236,94 @@ pub const sci = struct {
     }
 };
 
+/// Module Stop Control Registers (`R_MSTP.MSTPCRA..E` @ `0x4020_3000`, HUM Ch 11.2.7-10).
+/// Bit = 0 releases module stop (ungated/running); bit = 1 asserts module stop (clock gated).
+pub const mstp = struct {
+    pub const base_addr: usize = 0x4020_3000;
+    pub const off_mstpcra: usize = 0x00;
+    pub const off_mstpcrb: usize = 0x04;
+    pub const off_mstpcrc: usize = 0x08;
+    pub const off_mstpcrd: usize = 0x0C;
+    pub const off_mstpcre: usize = 0x10;
+
+    pub const mstpcra_dmac0_dtc0: u32 = @as(u32, 1) << 22;
+    pub const mstpcra_dmac1_dtc1: u32 = @as(u32, 1) << 23;
+
+    pub const mstpcrb_iic2: u32 = @as(u32, 1) << 7;
+    pub const mstpcrb_iic1: u32 = @as(u32, 1) << 8;
+    pub const mstpcrb_iic0: u32 = @as(u32, 1) << 9;
+    pub const mstpcrb_usbfs: u32 = @as(u32, 1) << 11;
+    pub const mstpcrb_usbhs: u32 = @as(u32, 1) << 12;
+    pub const mstpcrb_ospi0: u32 = @as(u32, 1) << 16;
+    pub const mstpcrb_sci5: u32 = @as(u32, 1) << 26;
+    pub const mstpcrb_sci0: u32 = @as(u32, 1) << 31;
+
+    pub const mstpcrc_ssie1: u32 = @as(u32, 1) << 7;
+    pub const mstpcrc_sdhi1: u32 = @as(u32, 1) << 11;
+    pub const mstpcrc_sdhi0: u32 = @as(u32, 1) << 12;
+    pub const mstpcrc_ceu: u32 = @as(u32, 1) << 16;
+    pub const mstpcrc_mipi_csi: u32 = @as(u32, 1) << 17;
+
+    pub const mstpcrd_agt0: u32 = @as(u32, 1) << 5;
+    pub const mstpcrd_adc_b: u32 = @as(u32, 1) << 21;
+
+    pub const mstpcre_gpt13: u32 = @as(u32, 1) << 18;
+    pub const mstpcre_gpt12: u32 = @as(u32, 1) << 19;
+    pub const mstpcre_gpt10: u32 = @as(u32, 1) << 21;
+    pub const mstpcre_gpt4_9: u32 = @as(u32, 1) << 27;
+
+    pub fn ungate(mmio: MmioBus, reg_off: usize, mask: u32) void {
+        const addr = base_addr + reg_off;
+        mmio.write32(addr, mmio.read32(addr) & ~mask);
+        _ = mmio.read32(addr);
+        mmio.barrier();
+    }
+
+    pub fn gate(mmio: MmioBus, reg_off: usize, mask: u32) void {
+        const addr = base_addr + reg_off;
+        mmio.write32(addr, mmio.read32(addr) | mask);
+        _ = mmio.read32(addr);
+        mmio.barrier();
+    }
+
+    pub fn ungateAgt0(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcrd, mstpcrd_agt0);
+    }
+    pub fn ungateOspi0(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcrb, mstpcrb_ospi0);
+    }
+    pub fn ungateSsie1(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcrc, mstpcrc_ssie1);
+    }
+    pub fn ungateDmac0(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcra, mstpcra_dmac0_dtc0);
+    }
+    pub fn ungateDmac1(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcra, mstpcra_dmac1_dtc1);
+    }
+    pub fn ungateGpt8(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcre, mstpcre_gpt4_9);
+    }
+    pub fn ungateGpt10(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcre, mstpcre_gpt10);
+    }
+    pub fn ungateGpt12(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcre, mstpcre_gpt12);
+    }
+    pub fn ungateGpt13(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcre, mstpcre_gpt13);
+    }
+    pub fn ungateMipiCsi(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcrc, mstpcrc_mipi_csi);
+    }
+    pub fn ungateAdcB(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcrd, mstpcrd_adc_b);
+    }
+    pub fn ungateUsbhs(mmio: MmioBus) void {
+        ungate(mmio, off_mstpcrb, mstpcrb_usbhs);
+    }
+};
+
 /// OSPI0 / xSPI0 (`IS25LX512M-JHLE` 64 MiB Octal NOR on `OM_0_CS1`, XIP `0x9000_0000`).
 pub const ospi0 = struct {
     pub const base_addr: usize = 0x4026_8000;
@@ -235,13 +336,33 @@ pub const ospi0 = struct {
     pub const off_cmctlch1: usize = 0x06C;
     pub const off_cdctl0: usize = 0x070;
     pub const off_cdbuf0: usize = 0x080;
+    pub const off_cdbuf1: usize = 0x084;
+    pub const off_cdbuf2: usize = 0x088;
+    pub const off_cdbuf3: usize = 0x08C;
     pub const off_lioctl: usize = 0x108;
+    pub const off_ints: usize = 0x190;
+    pub const off_intc: usize = 0x194;
     pub const off_inte: usize = 0x198;
 
     /// `IS25LX512M` chip select sits on CS1 (`CDCTL0.CSSEL` bit 3 = 1).
     pub const cs1_select: u32 = 1 << 3;
     pub const cdctl0_trreq: u32 = 1 << 0;
     pub const lioctl_rstcs1: u32 = 1 << 17;
+    pub const ints_cmdcmp: u32 = 1 << 0;
+
+    /// `CDTBUF0` word for JEDEC RDID (`0x9F`, 1-byte cmd, 0-byte addr, 3-byte read).
+    pub const cdt_read_jedec_id: u32 = 0x9F00_0061;
+
+    /// Pack xSPI `CDTBUF0`: `CMDSIZE[1:0] | ADDSIZE[4:2] | DATASIZE[8:5] | TRTYPE[15] | CMD[31:16]`.
+    pub fn makeCdt(opcode: u8, cmd_bytes: u8, addr_bytes: u8, data_bytes: u8, is_write: bool) u32 {
+        const size: u32 = cmd_bytes & 0x3;
+        const cmd_word: u32 = if (size > 2) 0 else (@as(u32, opcode) << @intCast(8 * (2 - size))) & 0xFFFF;
+        return size |
+            (@as(u32, addr_bytes & 0x7) << 2) |
+            (@as(u32, data_bytes & 0xF) << 5) |
+            (@as(u32, @intFromBool(is_write)) << 15) |
+            (cmd_word << 16);
+    }
 
     pub fn configureCs1XipWindow(mmio: MmioBus, liocfg1_val: u32, bmctl0_val: u32) void {
         mmio.write32(base_addr + off_liocfg1, liocfg1_val);
@@ -251,8 +372,41 @@ pub const ospi0 = struct {
 
     pub fn issueCs1DirectCommand(mmio: MmioBus, cmd_word: u32) void {
         mmio.write32(base_addr + off_cdbuf0, cmd_word);
+        mmio.write32(base_addr + off_cdbuf1, 0);
+        mmio.write32(base_addr + off_cdbuf2, 0);
+        mmio.write32(base_addr + off_cdbuf3, 0);
         mmio.write32(base_addr + off_cdctl0, cs1_select | cdctl0_trreq);
         mmio.barrier();
+    }
+
+    /// Issue a full CS1 direct command (`CDTBUF0`, `CDABUF0`, `CDDBUF0`) and poll `INTS.CMDCMP`.
+    pub fn executeCs1DirectCommand(
+        mmio: MmioBus,
+        cdt: u32,
+        addr: u32,
+        data_out: u32,
+        poll_limit: u32,
+    ) bool {
+        mmio.write32(base_addr + off_cdbuf0, cdt);
+        mmio.write32(base_addr + off_cdbuf1, addr);
+        mmio.write32(base_addr + off_cdbuf2, data_out);
+        mmio.write32(base_addr + off_cdbuf3, 0);
+        mmio.write32(base_addr + off_cdctl0, cs1_select | cdctl0_trreq);
+        mmio.barrier();
+        return waitCmdComplete(mmio, poll_limit);
+    }
+
+    /// Poll `INTS.CMDCMP` (`0x190[0]`) and clear pending `INTS` bits via `INTC` (`0x194`).
+    pub fn waitCmdComplete(mmio: MmioBus, poll_limit: u32) bool {
+        var i: u32 = 0;
+        while (i < poll_limit) : (i += 1) {
+            const st = mmio.read32(base_addr + off_ints);
+            if ((st & ints_cmdcmp) != 0) {
+                mmio.write32(base_addr + off_intc, st);
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -268,6 +422,13 @@ pub const port_io = struct {
     pub const pwprs_addr: usize = 0x4040_0D14;
     pub const pwpr_pfswe: u8 = 1 << 6;
     pub const pwpr_b0wi: u8 = 1 << 7;
+
+    pub const sysc_prcr_addr: usize = 0x4001_E3FA;
+    pub const sysc_vbtictlr_addr: usize = 0x4001_EC4C;
+    pub const prcr_unlock_lpm: u16 = 0xA502;
+    pub const prcr_lock_all: u16 = 0xA500;
+    /// `VBTICTLR.VCH0INEN..VCH2INEN` bits `[2:0]` (`RTCIC0..2` tamper inputs on `P402..P404`).
+    pub const vbtictlr_vch0_2_mask: u8 = 0x07;
 
     /// `PORT9.PCNTR3` address (`0x4040_0000 + 9 * 0x20 + 0x08 = 0x4040_0128`).
     pub const port9_pcntr3_addr: usize = port0_base + (9 * port_stride) + off_pcntr3;
@@ -317,13 +478,28 @@ pub const port_io = struct {
         mmio.write32(port9_pcntr3_addr, encodePort9EpdPcntr3(data, sph_high));
     }
 
-    /// Unlock `PWPR` (`B0WI=0` -> `PFSWE=1`), write `PmnPFS`, and re-lock (`PFSWE=0` -> `B0WI=1`).
+    /// Unlock both `PWPR` (`0x4040_0D0C`) and `PWPRS` (`0x4040_0D14`) (`B0WI=0` -> `PFSWE=1`),
+    /// write `PmnPFS`, and re-lock both (`PFSWE=0` -> `B0WI=1`) per HUM Ch 20.2.5-20.2.6.
     pub fn writePfs(mmio: MmioBus, p: mcu.PortId, pfs_val: u32) void {
         mmio.write8(pwpr_addr, 0);
         mmio.write8(pwpr_addr, pwpr_pfswe);
+        mmio.write8(pwprs_addr, 0);
+        mmio.write8(pwprs_addr, pwpr_pfswe);
         mmio.write32(pfsAddr(p), pfs_val);
         mmio.write8(pwpr_addr, 0);
         mmio.write8(pwpr_addr, pwpr_b0wi);
+        mmio.write8(pwprs_addr, 0);
+        mmio.write8(pwprs_addr, pwpr_b0wi);
+    }
+
+    /// Clear `VBTICTLR.VCH0..2INEN = 0` under `PRCR.PRC1` so VBATT tamper priority
+    /// cannot hijack `SD_DAT0..2` (`P402..P404`) after a warm reset (HUM Table 20.4).
+    pub fn clearVbtictlrTamper(mmio: MmioBus) void {
+        mmio.write16(sysc_prcr_addr, prcr_unlock_lpm);
+        const cur = mmio.read8(sysc_vbtictlr_addr);
+        mmio.write8(sysc_vbtictlr_addr, cur & ~vbtictlr_vch0_2_mask);
+        mmio.write16(sysc_prcr_addr, prcr_lock_all);
+        mmio.barrier();
     }
 };
 
@@ -352,6 +528,14 @@ pub const timers = struct {
     pub const gtwp_unlock: u32 = 0xA500;
     pub const gtwp_lock: u32 = 0xA501;
     pub const gtcr_cst: u32 = 1 << 0;
+    /// Active-high sawtooth PWM: initial HIGH, low at compare match, HIGH at cycle end (`0x9`).
+    pub const gtior_gtioa_pwm_high: u32 = 0x0000_0009;
+    pub const gtior_oae: u32 = @as(u32, 1) << 8;
+    pub const gtior_gtiob_pwm_high: u32 = @as(u32, 0x0009) << 16;
+    pub const gtior_obe: u32 = @as(u32, 1) << 24;
+    pub const gtior_ch_a_pwm: u32 = gtior_oae | gtior_gtioa_pwm_high;
+    pub const gtior_ch_b_pwm: u32 = gtior_obe | gtior_gtiob_pwm_high;
+    pub const gtior_dual_pwm: u32 = gtior_ch_a_pwm | gtior_ch_b_pwm;
 
     pub const agt_base_addr: usize = 0x4022_1000;
     pub const agt_stride: usize = 0x100;
@@ -372,11 +556,14 @@ pub const timers = struct {
         return agt_base_addr + @as(usize, channel) * agt_stride;
     }
 
-    /// Program GPT10 period & Cool (`GTCCRA`) / Warm (`GTCCRB`) frontlight PWM duties with `GTWP` bracketing.
+    /// Program GPT10 `GTCR`, `GTIOR` (`OAE`/`OBE` + active-high PWM), period, and
+    /// Cool (`GTCCRA`) / Warm (`GTCCRB`) frontlight PWM duties with `GTWP` bracketing.
     pub fn setFrontlightPwm(mmio: MmioBus, period: u32, cool_duty: u32, warm_duty: u32) bool {
         if (period == 0 or cool_duty > period or warm_duty > period) return false;
         const b = gptBase(gpt_frontlight_channel) orelse return false;
         mmio.write32(b + off_gtwp, gtwp_unlock);
+        mmio.write32(b + off_gtcr, gtcr_cst);
+        mmio.write32(b + off_gtior, gtior_dual_pwm);
         mmio.write32(b + off_gtpr, period);
         mmio.write32(b + off_gtpbr, period);
         mmio.write32(b + off_gtccra, cool_duty);
@@ -387,11 +574,18 @@ pub const timers = struct {
     }
 
     /// Program a single GPT10 frontlight channel (`GTCCRA` for cool, `GTCCRB` for warm)
-    /// without overwriting the sibling channel's compare register.
+    /// while configuring `GTCR` and its `GTIOR` halfword without overwriting the sibling channel.
     pub fn setFrontlightChannelPwm(mmio: MmioBus, is_warm: bool, period: u32, duty: u32) bool {
         if (period == 0 or duty > period) return false;
         const b = gptBase(gpt_frontlight_channel) orelse return false;
         mmio.write32(b + off_gtwp, gtwp_unlock);
+        mmio.write32(b + off_gtcr, gtcr_cst);
+        const cur_gtior = mmio.read32(b + off_gtior);
+        const next_gtior = if (is_warm)
+            (cur_gtior & 0x0000_FFFF) | gtior_ch_b_pwm
+        else
+            (cur_gtior & 0xFFFF_0000) | gtior_ch_a_pwm;
+        mmio.write32(b + off_gtior, next_gtior);
         mmio.write32(b + off_gtpr, period);
         mmio.write32(b + off_gtpbr, period);
         mmio.write32(b + (if (is_warm) off_gtccrb else off_gtccra), duty);
@@ -657,4 +851,84 @@ test "HardwareMmio rejects null and misaligned 16/32-bit addresses without trapp
     try std.testing.expectEqual(@as(u32, 0), mmio.read32(0x4000_0003));
     mmio.write32(0, 0xDEAD_BEEF);
     mmio.write32(0x4000_0002, 0xDEAD_BEEF);
+}
+
+test "silicon fixes: PWPR+PWPRS writePfs, VBTICTLR tamper clear, GPT10 GTIOR/GTCR, SCI_B, and MSTPCR ungate" {
+    // 1. writePfs unlocks and re-locks both PWPR (0x4040_0D0C) and PWPRS (0x4040_0D14).
+    var pfs_mock: MockMmio = .{};
+    port_io.writePfs(pfs_mock.bus(), gpio.epd.d0.port, 0x0001_0004);
+    try std.testing.expectEqual(@as(usize, 9), pfs_mock.op_count);
+    try std.testing.expectEqual(port_io.pwpr_addr, pfs_mock.ops[0].addr);
+    try std.testing.expectEqual(port_io.pwprs_addr, pfs_mock.ops[2].addr);
+    try std.testing.expectEqual(@as(u32, port_io.pwpr_pfswe), pfs_mock.ops[3].val);
+    try std.testing.expectEqual(port_io.pfsAddr(gpio.epd.d0.port), pfs_mock.ops[4].addr);
+    try std.testing.expectEqual(port_io.pwpr_addr, pfs_mock.ops[6].addr);
+    try std.testing.expectEqual(@as(u32, port_io.pwpr_b0wi), pfs_mock.ops[6].val);
+    try std.testing.expectEqual(port_io.pwprs_addr, pfs_mock.ops[8].addr);
+    try std.testing.expectEqual(@as(u32, port_io.pwpr_b0wi), pfs_mock.ops[8].val);
+
+    // 2. clearVbtictlrTamper unlocks PRCR.PRC1, clears VCH0..2INEN (bits 0..2), and re-locks PRCR.
+    var tamper_mock: MockMmio = .{};
+    port_io.clearVbtictlrTamper(tamper_mock.bus());
+    try std.testing.expectEqual(@as(usize, 3), tamper_mock.op_count);
+    try std.testing.expectEqual(port_io.sysc_prcr_addr, tamper_mock.ops[0].addr);
+    try std.testing.expectEqual(@as(u32, port_io.prcr_unlock_lpm), tamper_mock.ops[0].val);
+    try std.testing.expectEqual(port_io.sysc_vbtictlr_addr, tamper_mock.ops[1].addr);
+    try std.testing.expectEqual(@as(u32, 0), tamper_mock.ops[1].val & port_io.vbtictlr_vch0_2_mask);
+    try std.testing.expectEqual(port_io.sysc_prcr_addr, tamper_mock.ops[2].addr);
+    try std.testing.expectEqual(@as(u32, port_io.prcr_lock_all), tamper_mock.ops[2].val);
+
+    // 3. SCI_B async UART programs CCR1=0x30|CTSE, CCR2=BRR<<8|0xFF<<24 (bit 2 clear), CCR3=0x1280, CFCLR, FFCLR.
+    var sci_mock: MockMmio = .{};
+    try std.testing.expect(sci.configureAsyncUart(sci_mock.bus(), sci.esp32_channel, 0x19, false));
+    const sci0 = sci.base(sci.esp32_channel).?;
+    try std.testing.expectEqual(@as(usize, 7), sci_mock.op_count);
+    try std.testing.expectEqual(sci0 + sci.off_ccr1, sci_mock.ops[1].addr);
+    try std.testing.expectEqual(@as(u32, 0x30), sci_mock.ops[1].val);
+    try std.testing.expectEqual(sci0 + sci.off_ccr2, sci_mock.ops[2].addr);
+    try std.testing.expectEqual(@as(u32, 0xFF00_1900), sci_mock.ops[2].val);
+    try std.testing.expectEqual(sci0 + sci.off_ccr3, sci_mock.ops[3].addr);
+    try std.testing.expectEqual(@as(u32, 0x0000_1280), sci_mock.ops[3].val);
+    try std.testing.expectEqual(sci0 + sci.off_cfclr, sci_mock.ops[4].addr);
+    try std.testing.expectEqual(@as(u32, 0x9D07_0010), sci_mock.ops[4].val);
+    try std.testing.expectEqual(sci0 + sci.off_ffclr, sci_mock.ops[5].addr);
+    try std.testing.expectEqual(@as(u32, 0x1), sci_mock.ops[5].val);
+
+    // 4. GPT10 setFrontlightPwm & setFrontlightChannelPwm program GTCR + GTIOR (OAE/OBE + 0x9 PWM).
+    var gpt_mock: MockMmio = .{};
+    try std.testing.expect(timers.setFrontlightPwm(gpt_mock.bus(), 5000, 1000, 2000));
+    const gpt10 = timers.gptBase(10).?;
+    try std.testing.expectEqual(gpt10 + timers.off_gtcr, gpt_mock.ops[1].addr);
+    try std.testing.expectEqual(timers.gtcr_cst, gpt_mock.ops[1].val);
+    try std.testing.expectEqual(gpt10 + timers.off_gtior, gpt_mock.ops[2].addr);
+    try std.testing.expectEqual(timers.gtior_dual_pwm, gpt_mock.ops[2].val);
+
+    // 5. MSTPCR ungate helpers clear exact RA8P1 module-stop bits.
+    var mstp_mock: MockMmio = .{ .read32_val = 0xFFFF_FFFF };
+    mstp.ungateAgt0(mstp_mock.bus());
+    mstp.ungateOspi0(mstp_mock.bus());
+    mstp.ungateSsie1(mstp_mock.bus());
+    mstp.ungateDmac0(mstp_mock.bus());
+    mstp.ungateDmac1(mstp_mock.bus());
+    mstp.ungateGpt8(mstp_mock.bus());
+    mstp.ungateGpt12(mstp_mock.bus());
+    mstp.ungateGpt13(mstp_mock.bus());
+    mstp.ungateMipiCsi(mstp_mock.bus());
+    mstp.ungateAdcB(mstp_mock.bus());
+    mstp.ungateUsbhs(mstp_mock.bus());
+    try std.testing.expectEqual(@as(usize, 11), mstp_mock.op_count);
+    try std.testing.expectEqual(mstp.base_addr + mstp.off_mstpcrd, mstp_mock.ops[0].addr);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[0].val & mstp.mstpcrd_agt0);
+    try std.testing.expectEqual(mstp.base_addr + mstp.off_mstpcrb, mstp_mock.ops[1].addr);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[1].val & mstp.mstpcrb_ospi0);
+    try std.testing.expectEqual(mstp.base_addr + mstp.off_mstpcrc, mstp_mock.ops[2].addr);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[2].val & mstp.mstpcrc_ssie1);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[3].val & mstp.mstpcra_dmac0_dtc0);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[4].val & mstp.mstpcra_dmac1_dtc1);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[5].val & mstp.mstpcre_gpt4_9);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[6].val & mstp.mstpcre_gpt12);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[7].val & mstp.mstpcre_gpt13);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[8].val & mstp.mstpcrc_mipi_csi);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[9].val & mstp.mstpcrd_adc_b);
+    try std.testing.expectEqual(@as(u32, 0), mstp_mock.ops[10].val & mstp.mstpcrb_usbhs);
 }

@@ -44,6 +44,32 @@ comptime {
         @compileError("aiff_cue_parser.CueSheet exceeds SDRAM window");
 }
 
+pub const MicRecordError = error{
+    NotRecording,
+    NoRxPcmSamples,
+    BufferTooSmall,
+    SdNotMounted,
+    WriteFailed,
+};
+
+/// Finalizes a `WavClipWriter` into `buf` only when live RX PCM frames were appended.
+/// Refuses to emit a header-only 44-byte `0`-sample WAV (`error.NoRxPcmSamples`).
+pub fn finalizeMicWavSlice(
+    writer: *board.dap_extras.WavClipWriter,
+    buf: []u8,
+    written_bytes: usize,
+) MicRecordError![]const u8 {
+    if (writer.data_bytes_written == 0) return error.NoRxPcmSamples;
+    if (buf.len <= board.dap_extras.wav_header_size) return error.BufferTooSmall;
+    var sink = board.dap_extras.SliceSink{
+        .buf = buf,
+        .high_water = @min(written_bytes, buf.len),
+    };
+    const stats = writer.finalize(sink.sink()) catch return error.WriteFailed;
+    if (stats.data_bytes == 0 or stats.frames_written == 0) return error.NoRxPcmSamples;
+    return sink.written();
+}
+
 pub const MusicFileRef = struct {
     track_id: u32 = 0,
     name_buf: [64]u8 = @splat(0),
@@ -546,8 +572,7 @@ pub fn MediaHooks(
             };
             self.sd_svc.saveDapState(&drec) catch return;
             if (self.favorites.count() > 0) {
-                var fbuf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
-                if (self.favorites.encode(&fbuf)) |enc| {
+                if (self.favorites.encode(&self.favs_io_scratch)) |enc| {
                     _ = self.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.dap_extras.favs_file_name, enc) catch {};
                 } else |_| {}
             }
@@ -566,20 +591,33 @@ pub fn MediaHooks(
             self.rec_written_bytes = sink.written().len;
         }
 
-        pub fn finishMicRecording(self: *Owner) void {
-            var writer = self.rec_writer orelse return;
-            self.rec_writer = null;
-            if (!self.sd_svc.isMounted()) return;
+        pub fn appendMicFramesI32(self: *Owner, frames: []const [2]i32) MicRecordError!usize {
+            var writer = &(self.rec_writer orelse return error.NotRecording);
             const buf = recWavBuf();
-            if (buf.len <= board.dap_extras.wav_header_size) return;
-            var sink = board.dap_extras.SliceSink{ .buf = buf, .high_water = @min(self.rec_written_bytes, buf.len) };
-            _ = writer.finalize(sink.sink()) catch return;
+            if (buf.len <= board.dap_extras.wav_header_size) return error.BufferTooSmall;
+            var sink = board.dap_extras.SliceSink{
+                .buf = buf,
+                .high_water = @min(self.rec_written_bytes, buf.len),
+            };
+            const added = writer.appendFramesI32(sink.sink(), frames) catch return error.WriteFailed;
+            self.rec_written_bytes = sink.written().len;
+            return added;
+        }
+
+        pub fn finishMicRecording(self: *Owner) MicRecordError!void {
+            var writer = self.rec_writer orelse return error.NotRecording;
+            self.rec_writer = null;
+            const written = self.rec_written_bytes;
+            self.rec_written_bytes = 0;
+
+            const wav_bytes = try finalizeMicWavSlice(&writer, recWavBuf(), written);
+            if (!self.sd_svc.isMounted()) return error.SdNotMounted;
             var name_buf: [12]u8 = undefined;
             const next_idx: u16 = self.rec_clip_index +| 1;
-            const fname = board.dap_extras.formatClipName(next_idx, &name_buf) catch return;
+            const fname = board.dap_extras.formatClipName(next_idx, &name_buf) catch return error.WriteFailed;
             self.rebindIoPtrs();
             _ = self.sd_svc.ensureDir(board.dap_extras.recordings_dir) catch {};
-            _ = self.sd_svc.writeFileAtomic(board.dap_extras.recordings_dir, fname, sink.written()) catch return;
+            _ = self.sd_svc.writeFileAtomic(board.dap_extras.recordings_dir, fname, wav_bytes) catch return error.WriteFailed;
             self.rec_clip_index = next_idx;
             self.sd_saves_count +|= 1;
         }
@@ -804,4 +842,31 @@ test "hw_media_hooks scratch regions, overflow guards, and direct path join are 
     try std.testing.expectEqual(@as(usize, 0x69C0_0000), sdram_epub_scratch_base);
     try std.testing.expect(sdram_wav_scratch_base >= sdram_epub_scratch_base + sdram_epub_scratch_size);
     try std.testing.expect(sdram_cam_viewer_scratch_base >= sdram_wav_scratch_base + sdram_wav_scratch_size);
+}
+
+test "finalizeMicWavSlice refuses 0-sample header-only WAV and finalizes real appended PCM" {
+    var buf: [256]u8 = @splat(0);
+    const max_pcm: u32 = @intCast(buf.len - board.dap_extras.wav_header_size);
+    var writer = try board.dap_extras.WavClipWriter.init(
+        .{ .sample_rate_hz = 48_000, .channels = 2, .bits_per_sample = 16 },
+        max_pcm,
+    );
+    var sink = board.dap_extras.SliceSink{ .buf = &buf };
+    try writer.begin(sink.sink());
+
+    // 0 PCM samples appended must fail honestly rather than writing a 44-byte empty WAV.
+    try std.testing.expectError(MicRecordError.NoRxPcmSamples, finalizeMicWavSlice(&writer, &buf, sink.written().len));
+
+    // Appending real stereo frames allows clean WAV finalization with non-zero payload.
+    const frames = [_][2]i32{
+        .{ 0x1000_0000, -0x1000_0000 },
+        .{ 0x2000_0000, -0x2000_0000 },
+    };
+    const added = try writer.appendFramesI32(sink.sink(), &frames);
+    try std.testing.expectEqual(@as(usize, 8), added);
+    const wav = try finalizeMicWavSlice(&writer, &buf, sink.written().len);
+    try std.testing.expectEqual(@as(usize, board.dap_extras.wav_header_size + 8), wav.len);
+    try std.testing.expectEqualStrings("RIFF", wav[0..4]);
+    try std.testing.expectEqualStrings("WAVE", wav[8..12]);
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, wav[40..44], .little));
 }

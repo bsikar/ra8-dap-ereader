@@ -791,7 +791,7 @@ pub const ThdCompConfig = struct {
     c3_ch2: i16 = 0,
     enabled: bool = false,
 };
-pub const DacError = error{ I2cNack, I2cBusError, IsolatorRailsOff, InvalidFormat, HighVoltageLockoutOnSe, ThdCoeffOutOfRange, UnexpectedChipId };
+pub const DacError = error{ I2cNack, I2cBusError, IsolatorRailsOff, InvalidFormat, HighVoltageLockoutOnSe, ThdCoeffOutOfRange, UnexpectedChipId, ReadUnavailable };
 pub const I2cWriteFn = *const fn (ctx: ?*anyopaque, addr: u7, reg: u8, value: u8) DacError!void;
 pub const I2cReadFn = *const fn (ctx: ?*anyopaque, addr: u7, reg: u8) DacError!u8;
 
@@ -857,7 +857,7 @@ pub const Es9039Controller = struct {
     }
     pub fn verifyChipId(self: *const Es9039Controller) DacError!u8 {
         try self.ensureIsolatorsReady();
-        const read_fn = self.i2c_read orelse return es9039_reg.expected_chip_id;
+        const read_fn = self.i2c_read orelse return error.ReadUnavailable;
         const id = try read_fn(self.i2c_ctx, self.i2c_addr, es9039_reg.chip_id_read);
         return if (id == es9039_reg.expected_chip_id) id else error.UnexpectedChipId;
     }
@@ -1163,6 +1163,9 @@ test "ES9039Q2M controller enforces U404/U424 rail guard, hearing cap, and mute-
     try std.testing.expectError(DacError.IsolatorRailsOff, dac.setFilterGuarded(.minimum_phase));
 
     hw.rails_ready = true;
+    var dac_no_read = dac;
+    dac_no_read.i2c_read = null;
+    try std.testing.expectError(DacError.ReadUnavailable, dac_no_read.verifyChipId());
     try std.testing.expectEqual(es9039_reg.expected_chip_id, try dac.verifyChipId());
     try dac.initSafeMuted();
     try std.testing.expect(dac.muted);

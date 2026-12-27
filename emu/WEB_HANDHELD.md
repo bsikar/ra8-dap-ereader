@@ -1,0 +1,187 @@
+# Virtual Handheld Web UI (`--web`)
+
+The `ra8-dap-ereader-mcp` host binary can run a self-contained mobile-first
+virtual handheld web server (`--web`) that streams the live `1072x1448`
+`ED060KHE` E-Ink panel, accepts multi-touch and hardware-button input, plays
+live DAC/audio PCM over WebAudio, and accepts hot-swapped `cpu0`/`cpu1` ELFs
+and virtual microSD file uploads directly from a phone or laptop browser.
+
+> **Integration note:** The exact `--web` CLI flags, `WebSession` wiring,
+> `web_server.zig` HTTP/1.1 listener, and embedded `emu/web_ui.html` asset are
+> wired together in Stage 10 integration (`emu/mcp_main.zig` and `build.zig`).
+> Flag names and HTTP endpoints below match the Stage 10 contract.
+
+## Quick Start
+
+### 1. Build the Host Binary and Firmware ELFs
+
+```sh
+# Build freestanding dual-core firmware ELFs (Cortex-M85 cpu0 + Cortex-M33 cpu1)
+zig build freestanding -Doptimize=ReleaseSmall
+
+# Build the ra8-dap-ereader-mcp host server with ra8-emulator integration
+zig build -Dwith-emu=true -Doptimize=ReleaseFast
+```
+
+### 2. Start the Virtual Handheld Server
+
+```sh
+./zig-out/bin/ra8-dap-ereader-mcp \
+  --web \
+  --bind 127.0.0.1 \
+  --port 8080 \
+  --parts-dir parts \
+  --token "$(openssl rand -hex 32)" \
+  --sd-image ./sdcard.img \
+  --sd-writable \
+  --cpu0 zig-out/bin/ra8_dap_ereader_cpu0_m85.elf \
+  --cpu1 zig-out/bin/ra8_dap_ereader_cpu1_m33.elf
+```
+
+Key flags:
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--web` | *(off)* | Start the Virtual Handheld HTTP/1.1 + SSE server |
+| `--bind <addr>` | `127.0.0.1` | Bind address (loopback by default; use a reverse proxy for remote TLS) |
+| `--port <port>` | `8080` | TCP listening port |
+| `--parts-dir <dir>` | `parts` | Path to Rev 1.1 `parts/` manifest and board model assets |
+| `--token <secret>` | *(none)* | Enable Bearer + `HttpOnly` cookie auth (strongly recommended off-loopback) |
+| `--sd-image <path>` | *(none)* | Mount a host FAT32 microSD `.img` file on `SDHI1` |
+| `--sd-writable` | *(off)* | Atomically flush dirty microSD writes back to `--sd-image` |
+| `--cpu0 <elf>` | *(none)* | Initial Cortex-M85 (`cpu0`) ELF image to boot |
+| `--cpu1 <elf>` | *(none)* | Optional Cortex-M33 (`cpu1`) companion ELF image |
+
+### 3. Push Firmware ELFs & SD Files from a Laptop or CI
+
+Use the zero-dependency CLI uploader [`tools/push_elf_web.py`](../tools/push_elf_web.py):
+
+```sh
+export RA8_WEB_TOKEN="<your-token>"
+
+python3 tools/push_elf_web.py \
+  --url https://emu.example.com \
+  --sd ./books/alice.epub:BOOKS/alice.epub \
+  --sd ./music/track01.flac:MUSIC/track01.flac \
+  --cpu0 zig-out/bin/ra8_dap_ereader_cpu0_m85.elf \
+  --cpu1 zig-out/bin/ra8_dap_ereader_cpu1_m33.elf \
+  --wait-status
+```
+
+Pass `--no-reboot` to stage ELFs without triggering an immediate reboot, or
+run `python3 tools/push_elf_web.py --selftest` for an offline in-process test.
+
+## Phone Usage Walkthrough
+
+1. **Authenticate safely from a bookmark or QR code:**
+   Open `https://emu.example.com/?token=<secret>` on your phone. The server
+   verifies `<secret>` in constant time, sets
+   `Set-Cookie: ra8_web_token=<secret>; HttpOnly; SameSite=Strict; Path=/`, and
+   immediately returns `302 Found` to `/`. The token is never kept in the
+   address bar or browser history after the initial redirect.
+2. **Add to Home Screen (iOS Safari / Android Chrome):**
+   In iOS Safari, tap **Share -> Add to Home Screen**. The UI uses
+   `viewport-fit=cover`, `env(safe-area-inset-*)` padding, and `>= 44x44px`
+   coarse-pointer touch targets so the virtual E-Ink bezel fills the screen
+   cleanly without browser chrome overlap.
+3. **Interact with the E-Ink panel:**
+   Tap, long-press, or swipe directly on the `1072x1448` canvas. Pointer events
+   map directly to integer `0..1071 x 0..1447` `TT21100` touch coordinates
+   (`touch-action: none` is scoped strictly to the canvas). Frontlight cool/warm
+   tint updates automatically from `X-Frontlight-Cool` and `X-Frontlight-Warm`
+   frame headers.
+4. **Use hardware buttons and sensors:**
+   - The bottom thumb bar provides quick access to `Page <`, `Page >`, `Vol -`,
+     `Vol +`, `Audio`, `Upload`, and `Controls`.
+   - Tap **Controls** to open the Hardware & Sensors slide-over drawer:
+     hardware button presses, power short (80 ms) / long (1500 ms) / cold cycle,
+     magnetic cover open/closed, 3.5 mm SE and 4.4 mm balanced headphone jacks,
+     microSD card presence, `OPT4001` ambient lux, `LIS2DTW12` orientation,
+     battery SoC, USB-PD contract (`0V`, `5V 3A`, `20V 3A`), audio zone
+     temperature, fault clearing, and live telemetry.
+5. **Upload firmware ELFs and SD card content:**
+   Tap **Upload** to hot-swap `cpu0.elf` / `cpu1.elf` (with optional automatic
+   reboot), upload `.epub`, `.cbz`, `.flac`, `.mp3`, `.wav`, or `.rdic` files
+   into `BOOKS/`, `MUSIC/`, `DICTS/`, `APPS/`, or a custom subfolder, inspect
+   the live SD directory listing, or click **Reboot** / **Pause** / **Resume**.
+6. **Enable live WebAudio:**
+   Tap **Audio** in the bottom thumb bar. Because iOS Safari requires a direct
+   user gesture to unlock `AudioContext`, audio starts muted until tapped and
+   then streams gapless interleaved stereo `i16` PCM from `GET /api/audio`.
+
+## Security Model & Remote Deployment
+
+- **Loopback by default:** `--bind` defaults to `127.0.0.1` so local sessions
+  are never accidentally exposed on a LAN or public interface.
+- **Token authentication:** When `--token` is provided, every request to `/`
+  and `/api/*` requires either `Authorization: Bearer <token>` or
+  `Cookie: ra8_web_token=<token>` compared in constant time. Unauthenticated
+  requests receive `401 Unauthorized`.
+- **Cookie bootstrap:** `GET /?token=<secret>` exchanges the query parameter
+  for an `HttpOnly; SameSite=Strict; Path=/` cookie and redirects to `/`.
+  Always serve remote instances over HTTPS so cookies and Bearer headers are
+  encrypted in transit.
+- **Strict CSP & offline zero-CDN UI:** `GET /` sets `Cache-Control: no-store`
+  and:
+  ```text
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+  ```
+  All HTML, CSS, and JavaScript are embedded directly in the binary via
+  `@embedFile("web_ui.html")` with zero external CDN requests and zero
+  `innerHTML` injection of server or filename strings.
+- **Bounded uploads & path validation:**
+  - `POST /api/elf` enforces `<= 16 MiB` and validates the `\x7fELF` header.
+  - `POST /api/sd/upload` enforces `<= 32 MiB` and rejects `..` traversal,
+    leading `/`, backslashes (`\`), and NUL bytes.
+- **Recommended remote access:** Terminate TLS in front of the loopback or
+  cluster-internal server using one of:
+  - **Reverse proxy (nginx / Caddy)** serving `https://emu.example.com`:
+    disable proxy buffering for SSE (`/api/events`), raise read timeouts for
+    long-lived event streams, and allow up to `34m` request bodies for 32 MiB
+    SD uploads:
+    ```nginx
+    server {
+        listen 443 ssl http2;
+        server_name emu.example.com;
+
+        client_max_body_size 34m;
+
+        location / {
+            proxy_pass http://127.0.0.1:8080;
+            proxy_http_version 1.1;
+            proxy_buffering off;
+            proxy_read_timeout 3600s;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+        }
+    }
+    ```
+  - **Tailscale Serve / SSH tunnel:** Keep `--bind 127.0.0.1 --port 8080` and
+    expose it privately with `tailscale serve https / http://127.0.0.1:8080` or
+    `ssh -L 8080:127.0.0.1:8080 user@emu.example.com`.
+  - **Container / Kubernetes:** See [`deploy/Dockerfile.web`](../deploy/Dockerfile.web)
+    and [`deploy/k8s-web-example.yaml`](../deploy/k8s-web-example.yaml).
+
+## HTTP API Reference
+
+When `--token` is enabled, all endpoints accept `Authorization: Bearer <token>`
+or `Cookie: ra8_web_token=<token>`.
+
+| Method & Path | Query / Body | Response | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET /` | Optional `?token=<secret>` | `200 text/html` (or `302` to `/`) | Embedded `web_ui.html` with strict CSP and `Cache-Control: no-store`; `?token=` sets `HttpOnly` cookie and redirects |
+| `GET /api/status` | *(none)* | `200 application/json` | Loaded ELF names/sizes, `paused`, `refresh_count`, `audio_seq`, telemetry items, active faults, SD summary |
+| `GET /api/frame` | Optional `?after=<gen>` | `200 image/png` or `304 Not Modified` | `1072x1448` grayscale PNG with headers `X-Epd-Refresh`, `X-Epd-Width`, `X-Epd-Height`, `X-Frontlight-Cool`, `X-Frontlight-Warm` |
+| `GET /api/events` | *(none)* | `200 text/event-stream` | Server-Sent Events pushing JSON refresh, telemetry, and `audio_seq` updates plus `: keepalive` comments |
+| `POST /api/touch` | JSON `{"action":"down"\|"move"\|"up"\|"tap","x":0..1071,"y":0..1447,"ms"?:u32}` | `200 application/json` | Injects `TT21100` panel touch event; out-of-range coordinates return `400` |
+| `POST /api/control` | JSON `{"cmd":"<knob>","arg":"<value>"}` | `200 application/json` | Dispatches any `parts/board_controls.zig` knob (`button.press`, `button.set`, `power.button_ms`, `power.cycle`, `als.lux`, `accel.orientation`, `cover.set`, `battery.set`, `pd.contract`, `amp.jack`, `thermal.temp_mc`, `sd.present`, `faults.clear`) |
+| `POST /api/elf` | `?slot=cpu0\|cpu1&name=<file>&reboot=0\|1`; raw ELF bytes | `200 application/json` | Hot-swaps `cpu0` or `cpu1` ELF (`<= 16 MiB`, requires `\x7fELF` magic; returns `400`/`413` on invalid magic/size) |
+| `POST /api/sd/upload` | `?path=<rel/path>`; raw file bytes | `200 application/json` | Writes a file into the virtual FAT32 microSD (`<= 32 MiB`; rejects `..`, leading `/`, `\`, NUL bytes) |
+| `GET /api/sd/list` | *(none)* | `200 application/json` | Lists files and sizes currently stored on the virtual microSD |
+| `POST /api/reboot` | *(empty)* | `200 application/json` | Reboots the dual-core session using the currently loaded ELF images |
+| `POST /api/pause` | *(empty)* | `200 application/json` | Pauses the simulation pump without dropping state |
+| `POST /api/resume` | *(empty)* | `200 application/json` | Resumes a paused simulation pump |
+| `GET /api/audio` | Optional `?since=<seq>` | `200 application/octet-stream` | Interleaved stereo `i16` little-endian PCM chunk with headers `X-Audio-Seq` and `X-Audio-Rate` |
+
+For the full list of `POST /api/control` hardware knobs and argument formats,
+see [`parts/README.md`](../parts/README.md#runtime-control-knobs-mountedcontrol).

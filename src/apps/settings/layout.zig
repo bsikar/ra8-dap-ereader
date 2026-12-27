@@ -10,7 +10,7 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const Rect = ui_gfx.Rect;
 
-pub const menu_count: usize = 9;
+pub const menu_count: usize = 11;
 pub const waveform_count: usize = 4;
 pub const thermal_count: usize = 4;
 
@@ -50,8 +50,6 @@ pub const Layout = struct {
     disp_cool_hit: Rect = .{},
     disp_refresh_row: Rect = .{},
     disp_refresh_pill: Rect = .{},
-    disp_dark_row: Rect = .{},
-    disp_dark_toggle: Rect = .{},
     disp_swatch_label: Rect = .{},
     disp_swatches: [waveform_count]Rect = @splat(.{}),
     disp_spec_card: Rect = .{},
@@ -108,9 +106,10 @@ pub const Layout = struct {
         lo.header_root_title = Rect.init(66, 12, (w -| pad) -| 66, 44).clamp(w, h);
         lo.header_sub_title = Rect.init(170, 12, (w -| pad) -| 170, 44).clamp(w, h);
 
-        // Root menu (exact `y = 84 + i * 96, h = 82` at `h >= 1000`; fluid 9-row stack on compact viewports)
+        // Root menu (exact `y = 84 + i * 96, h = 82` at `h >= 1140`; fluid 11-row stack on shorter viewports).
+        // Rows 0..8 keep their legacy geometry; Apps (9) and Task Manager (10) are appended below.
         const body = hdr_split.rest;
-        if (h >= 1000) {
+        if (h >= 1140) {
             for (&lo.menu_rows, 0..) |*slot, i| {
                 const y: u16 = @intCast(84 + i * 96);
                 slot.* = Rect.init(pad, y, w -| (pad * 2), 82).clamp(w, h);
@@ -121,9 +120,9 @@ pub const Layout = struct {
                 slot.* = list_area.gridCell(1, menu_count, 0, @intCast(i), 0, 6).clamp(w, h);
             }
         }
-        if (h >= 1160 and w >= 560) {
-            lo.root_summary_label = Rect.init(pad +| 4, 968, w -| (pad * 2 +| 8), 24).clamp(w, h);
-            lo.root_summary_card = Rect.init(pad, 998, w -| (pad * 2), 148).clamp(w, h);
+        if (h >= 1330 and w >= 560) {
+            lo.root_summary_label = Rect.init(pad +| 4, 1142, w -| (pad * 2 +| 8), 24).clamp(w, h);
+            lo.root_summary_card = Rect.init(pad, 1172, w -| (pad * 2), 148).clamp(w, h);
             for (&lo.root_summary_cells, 0..) |*cell, idx| {
                 cell.* = lo.root_summary_card.gridCell(4, 1, @intCast(idx), 0, 0, 0);
             }
@@ -145,7 +144,7 @@ pub const Layout = struct {
         if (w >= 200 and h >= 140) lo.bt_toggle = Rect.init(toggle_x, 94, toggle_w, toggle_h).clamp(w, h);
         if (h > 192) lo.bt_dev_list = Rect.init(pad, 176, card_w, h -| 192).clamp(w, h);
 
-        // Display & Frontlight (preserves exact `1072x1408` slider/pill/toggle/swatch hitboxes)
+        // Display & Frontlight (preserves exact `1072x1408` slider/pill/swatch hitboxes)
         const fl_pad: u16 = if (w >= 640) 16 else 12;
         const s_pad: u16 = if (w >= 640) 32 else 20;
         lo.disp_fl_card = Rect.init(fl_pad, 80, w -| (fl_pad * 2), 198).clamp(w, h);
@@ -160,8 +159,6 @@ pub const Layout = struct {
             const px: u16 = if (w >= 640) w -| 392 else w -| (s_pad +| pw);
             lo.disp_refresh_pill = Rect.init(px, 292, pw, 48).clamp(w, h);
         }
-        lo.disp_dark_row = Rect.init(s_pad, 364, w -| (s_pad * 2), 44).clamp(w, h);
-        if (w >= 200 and h >= 412) lo.disp_dark_toggle = Rect.init(toggle_x, 364, toggle_w, toggle_h).clamp(w, h);
 
         if (w >= 360 and h >= 680) {
             lo.disp_swatch_label = Rect.init(s_pad, 430, w -| (s_pad * 2), 20).clamp(w, h);
@@ -286,7 +283,11 @@ test "settings Layout.compute(1072, 1408) and (480, 800) have zero sibling overl
     for (viewports) |vp| {
         const lo = Layout.compute(vp.w, vp.h);
         const bounds = Rect.init(0, 0, vp.w, vp.h);
-
+        if (vp.h == 1408) {
+            // Legacy rows keep their exact geometry (emu E2E taps rows by coordinate).
+            try std.testing.expectEqual(Rect.init(24, 468, 1024, 82), lo.menu_rows[4]);
+            try std.testing.expectEqual(Rect.init(24, 1044, 1024, 82), lo.menu_rows[10]);
+        }
         // Header & root menu rows
         try expectInside(bounds, lo.header);
         try expectInside(lo.header, lo.header_back);
@@ -307,7 +308,6 @@ test "settings Layout.compute(1072, 1408) and (480, 800) have zero sibling overl
             lo.header,
             lo.disp_fl_card,
             lo.disp_refresh_row,
-            lo.disp_dark_row,
             lo.disp_spec_card,
         };
         for (disp_siblings) |r| try expectInside(bounds, r);
@@ -315,7 +315,7 @@ test "settings Layout.compute(1072, 1408) and (480, 800) have zero sibling overl
         for (lo.disp_swatches) |sw| {
             try std.testing.expect(!sw.isEmpty());
             try expectInside(bounds, sw);
-            try std.testing.expect(lo.disp_dark_row.intersect(sw).isEmpty());
+            try std.testing.expect(lo.disp_refresh_row.intersect(sw).isEmpty());
             try std.testing.expect(lo.disp_spec_card.intersect(sw).isEmpty());
         }
         try expectDisjointSlice(&lo.disp_swatches);

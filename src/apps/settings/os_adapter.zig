@@ -10,18 +10,9 @@ const ui_gfx = @import("ui_gfx");
 const settings_app = @import("app.zig");
 const settings_interaction = @import("interaction.zig");
 const settings_render = @import("render.zig");
+const task_manager = @import("task_manager.zig");
 
-const menu_sections = [_]settings_app.Section{
-    .wifi,
-    .bluetooth,
-    .display,
-    .power,
-    .storage,
-    .thermal,
-    .ota,
-    .about,
-    .factory_reset,
-};
+const menu_sections = settings_app.menu_sections;
 
 pub fn Adapter(comptime Os: type) type {
     return struct {
@@ -64,6 +55,7 @@ pub fn Adapter(comptime Os: type) type {
                         },
                         .home => {
                             self.inner.reset.cancel();
+                            self.inner.apps.dismissModal();
                             ctx.goHome() catch {};
                             return true;
                         },
@@ -73,12 +65,49 @@ pub fn Adapter(comptime Os: type) type {
                                 self.inner.dirty_refresh = .fast_du;
                                 return true;
                             }
+                            if (self.inner.section == .apps and self.inner.apps.modal == .none) {
+                                self.inner.apps.selectTab(if (self.inner.apps.tab == .installed) .install_from_sd else .installed);
+                                self.inner.dirty_refresh = .quality_gc16;
+                                return true;
+                            }
+                            if (self.inner.section == .task_manager) {
+                                const next_tab: task_manager.Tab = switch (self.inner.tasks.active_tab) {
+                                    .tasks => .power_rails,
+                                    .power_rails => .memory,
+                                    .memory => .tasks,
+                                };
+                                self.inner.tasks.selectTab(next_tab);
+                                self.inner.dirty_refresh = .quality_gc16;
+                                return true;
+                            }
                             return false;
                         },
                         .page_prev => {
                             if (self.inner.section == .root_menu) {
                                 self.inner.menu_index = (self.inner.menu_index + menu_sections.len - 1) % menu_sections.len;
                                 self.inner.dirty_refresh = .fast_du;
+                                return true;
+                            }
+                            if (self.inner.section == .apps and self.inner.apps.modal == .none) {
+                                self.inner.apps.selectTab(if (self.inner.apps.tab == .installed) .install_from_sd else .installed);
+                                self.inner.dirty_refresh = .quality_gc16;
+                                return true;
+                            }
+                            if (self.inner.section == .task_manager) {
+                                const prev_tab: task_manager.Tab = switch (self.inner.tasks.active_tab) {
+                                    .tasks => .memory,
+                                    .power_rails => .tasks,
+                                    .memory => .power_rails,
+                                };
+                                self.inner.tasks.selectTab(prev_tab);
+                                self.inner.dirty_refresh = .quality_gc16;
+                                return true;
+                            }
+                            return false;
+                        },
+                        .play_pause => {
+                            if (self.inner.section == .root_menu) {
+                                self.inner.handleAction(.{ .open_section = menu_sections[self.inner.menu_index] });
                                 return true;
                             }
                             return false;
@@ -139,11 +168,7 @@ pub fn Adapter(comptime Os: type) type {
             const hint = self.inner.consumeRefreshHint();
             if (hint == .none) return .none;
             var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const theme: *const ui_gfx.Theme = if (self.inner.display.dark_mode)
-                &ui_gfx.Theme.epaper_dark
-            else
-                &ui_gfx.Theme.epaper_light;
-            _ = settings_render.draw(&self.inner, .{ .surf = &surf, .theme = theme });
+            _ = settings_render.draw(&self.inner, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
             surf.commitToFwOsCanvas(canvas);
             return switch (hint) {
                 .none => .none,
@@ -155,6 +180,7 @@ pub fn Adapter(comptime Os: type) type {
         pub fn onSuspend(self: *Self, ctx: *Os.AppContext) void {
             _ = ctx;
             self.inner.reset.cancel();
+            self.inner.apps.dismissModal();
         }
 
         pub fn onResume(self: *Self, ctx: *Os.AppContext) void {
@@ -165,6 +191,7 @@ pub fn Adapter(comptime Os: type) type {
         pub fn deinit(self: *Self, ctx: *Os.AppContext) void {
             _ = ctx;
             self.inner.reset.cancel();
+            self.inner.apps.dismissModal();
         }
     };
 }
@@ -250,9 +277,9 @@ test "settings os_adapter opens sections by tap, updates frontlight via AppConte
     // Tap row 2 -> .display section (rendered y = 84 + 2*96 = 276..356).
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 200, .y = 84 + 2 * 96 + 20 } }));
     try std.testing.expectEqual(settings_app.Section.display, adapter.inner.section);
-    // Tap Eclipse Dark Mode toggle & < BACK button by touch inside detail screen.
-    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 960, .y = 380 } }));
-    try std.testing.expect(adapter.inner.display.dark_mode);
+    // Tap Refresh Waveform pill & < BACK button by touch inside detail screen.
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 800, .y = 310 } }));
+    try std.testing.expectEqual(@import("device.zig").RefreshPreference.balanced_gc4, adapter.inner.display.refresh_pref);
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 80, .y = 32 } }));
     try std.testing.expectEqual(settings_app.Section.root_menu, adapter.inner.section);
     try std.testing.expect(adapter.onEvent(&ctx, .{ .touch = .{ .action = .tap, .x = 200, .y = 84 + 2 * 96 + 20 } }));
@@ -263,6 +290,16 @@ test "settings os_adapter opens sections by tap, updates frontlight via AppConte
     try std.testing.expectEqual(@as(u8, 40), ctx.warm);
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .volume_down, .pressed = true } }));
     try std.testing.expectEqual(@as(u8, 35), ctx.warm);
+
+    // Deep-link into Task Manager, cycle its 3 tabs via page_next/page_prev, and render.
+    adapter.inner.openSection(.task_manager);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .page_next, .pressed = true } }));
+    try std.testing.expectEqual(task_manager.Tab.power_rails, adapter.inner.tasks.active_tab);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .page_next, .pressed = true } }));
+    try std.testing.expectEqual(task_manager.Tab.memory, adapter.inner.tasks.active_tab);
+    try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .page_prev, .pressed = true } }));
+    try std.testing.expectEqual(task_manager.Tab.power_rails, adapter.inner.tasks.active_tab);
+    try std.testing.expectEqual(MockOs.RefreshMode.gc16, adapter.onFrame(&ctx, &canvas));
 
     // Back returns to root_menu, second back returns home.
     try std.testing.expect(adapter.onEvent(&ctx, .{ .button = .{ .button = .back, .pressed = true } }));

@@ -3,10 +3,11 @@
 //!
 //! Zero-heap Settings -> Apps Manager view (`Installed` + `Install from /APPS/`),
 //! Install Review Sheet, Uninstall Confirmation Modal, and `AppInstallerHook`
-//! interface powered by `ui_gfx` (`epaper_light` and `epaper_dark`).
+//! interface powered by `ui_gfx` (`Theme.epaper_light`).
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
+const fmt = @import("text.zig");
 
 const Surface = ui_gfx.Surface;
 const Color = ui_gfx.Color;
@@ -266,6 +267,7 @@ pub const InstalledUserApp = struct {
 /// and `src/board/app_installer.zig`.
 pub const AppInstallerHook = struct {
     ctx: ?*anyopaque = null,
+    list_installed: ?*const fn (ctx: ?*anyopaque, out: []InstalledUserApp) HookError!usize = null,
     scan_packages: ?*const fn (ctx: ?*anyopaque, out: []PackageCandidate) HookError!usize = null,
     inspect_package: ?*const fn (ctx: ?*anyopaque, path: []const u8, allow_dev: bool, out: *PackageReview) HookError!void = null,
     install_package: ?*const fn (ctx: ?*anyopaque, path: []const u8, allow_dev: bool, out: *InstalledUserApp) HookError!void = null,
@@ -379,6 +381,14 @@ pub const AppsManager = struct {
         self.user_app_count = n;
         self.needs_gc16 = true;
     }
+    /// Pulls the installed `.fwapp` registry through `hook.list_installed` (keeps the local list on error).
+    pub fn refreshInstalled(self: *AppsManager) void {
+        const hook = self.hook orelse return;
+        const list_fn = hook.list_installed orelse return;
+        var buf: [MAX_USER_APPS]InstalledUserApp = @splat(.{});
+        const n = list_fn(hook.ctx, &buf) catch return;
+        self.syncUserApps(buf[0..@min(n, MAX_USER_APPS)]);
+    }
     pub fn upsertUserApp(self: *AppsManager, app: InstalledUserApp) bool {
         for (self.user_apps[0..self.user_app_count]) |*existing| {
             if (std.mem.eql(u8, existing.appId(), app.appId())) {
@@ -410,7 +420,10 @@ pub const AppsManager = struct {
         self.tab = tab;
         self.modal = .none;
         self.needs_gc16 = true;
-        if (tab == .install_from_sd) self.scanPackages() else self.clearStatus();
+        if (tab == .install_from_sd) self.scanPackages() else {
+            self.clearStatus();
+            self.refreshInstalled();
+        }
     }
     pub fn toggleAllowDevPackages(self: *AppsManager) void {
         self.allow_dev_packages = !self.allow_dev_packages;
@@ -783,13 +796,13 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         if (is_builtin) {
             const b = BUILTIN_APPS[idx];
             txt(ctx, Rect.init(text_x, row.y +| 8, text_w, 30), .body, b.name, .left, th.ink, row_bg);
-            const sub = std.fmt.bufPrint(&sbuf, "BUILT-IN  v{s}  ({s})", .{ b.version, b.id }) catch "BUILT-IN";
+            const sub = fmt.print(&sbuf, "BUILT-IN  v{s}  ({s})", .{ b.version, b.id });
             txt(ctx, Rect.init(text_x, row.y +| 40, text_w, 22), .caption, sub, .left, th.muted, row_bg);
             drawPillBtn(ctx, launch_r, .caption, "LAUNCH", false, row_bg);
         } else {
             const u = &mgr.user_apps[idx - BUILTIN_APPS.len];
             txt(ctx, Rect.init(text_x, row.y +| 8, text_w, 30), .body, u.name(), .left, th.ink, row_bg);
-            const sub = std.fmt.bufPrint(&sbuf, "{s}  v{s}  {d} B", .{ u.signature_status.badge(), u.version(), u.size_bytes }) catch u.appId();
+            const sub = fmt.print(&sbuf, "{s}  v{s}  {d} B", .{ u.signature_status.badge(), u.version(), u.size_bytes });
             txt(ctx, Rect.init(text_x, row.y +| 40, text_w, 22), .caption, sub, .left, th.muted, row_bg);
             drawPillBtn(ctx, launch_r, .caption, "LAUNCH", true, row_bg);
             drawPillBtn(ctx, lo.rowUninstallBtn(row), .caption, "UNINSTALL", false, row_bg);
@@ -803,9 +816,9 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         const info = if (mgr.status != .none)
             mgr.status.title()
         else
-            std.fmt.bufPrint(&pbuf, "{d} Built-in, {d}/{d} .fwapp  (Page {d}/{d})", .{
+            fmt.print(&pbuf, "{d} Built-in, {d}/{d} .fwapp  (Page {d}/{d})", .{
                 BUILTIN_APPS.len, mgr.user_app_count, MAX_USER_APPS, page + 1, max_page + 1,
-            }) catch "Apps";
+            });
         txt(ctx, lo.pager_bar.insetXY(148, 0), .caption, info, .center, th.muted, th.bg);
     }
 }
@@ -829,7 +842,7 @@ fn drawInstallSdTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
             txt(ctx, Rect.init(sb.x +| 16, sb.y +| 34, sb.w -| 32, 20), .caption, mgr.statusDetail(), .left, th.muted, th.bg);
         } else {
             var cbuf: [64]u8 = undefined;
-            const summary = std.fmt.bufPrint(&cbuf, "{d} package(s) in /APPS/ - tap any package to review", .{mgr.candidate_count}) catch "/APPS/";
+            const summary = fmt.print(&cbuf, "{d} package(s) in /APPS/ - tap any package to review", .{mgr.candidate_count});
             txt(ctx, sb.insetXY(16, 0), .body, summary, .left, th.muted, th.bg);
         }
     }
@@ -854,7 +867,7 @@ fn drawInstallSdTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         const tw = pr.w -| (pill_w +| 84);
         txt(ctx, Rect.init(pr.x +| 54, pr.y +| 8, tw, 30), .body, cand.filename(), .left, th.ink, th.surface);
         var fbuf: [64]u8 = undefined;
-        const sub = std.fmt.bufPrint(&fbuf, "{s}  ({d} B)", .{ cand.path(), cand.size_bytes }) catch cand.path();
+        const sub = fmt.print(&fbuf, "{s}  ({d} B)", .{ cand.path(), cand.size_bytes });
         txt(ctx, Rect.init(pr.x +| 54, pr.y +| 40, tw, 22), .caption, sub, .left, th.muted, th.surface);
         drawPillBtn(ctx, Rect.init(pr.right() -| (pill_w +| 14), pr.y +| (pr.h -| 38) / 2, pill_w, 38), .caption, "REVIEW", false, th.surface);
     }
@@ -872,7 +885,7 @@ fn drawInstallReviewModal(mgr: *const AppsManager, rev: *const PackageReview, ct
     ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 46, inner.w, th.border, false);
 
     var sz_buf: [24]u8 = undefined;
-    const sz_str = std.fmt.bufPrint(&sz_buf, "{d} B", .{rev.size_bytes}) catch "--";
+    const sz_str = fmt.print(&sz_buf, "{d} B", .{rev.size_bytes});
     const rows = [_]struct { k: []const u8, v: []const u8 }{
         .{ .k = "App ID", .v = rev.appId() },
         .{ .k = "Version", .v = rev.version() },
@@ -917,7 +930,7 @@ fn drawUninstallModal(app_name: []const u8, app_id: []const u8, ctx: RenderCtx, 
     txt(ctx, Rect.init(inner.x, inner.y +| 54, inner.w, 40), if (lo.compact) .body else .heading, "UNINSTALL APP?", .center, th.ink, th.surface);
     txt(ctx, Rect.init(inner.x, inner.y +| 110, inner.w, 36), .body, app_name, .center, th.ink, th.surface);
     var ibuf: [64]u8 = undefined;
-    const sub = std.fmt.bufPrint(&ibuf, "Remove {s} from installed .fwapp registry?", .{app_id}) catch app_id;
+    const sub = fmt.print(&ibuf, "Remove {s} from installed .fwapp registry?", .{app_id});
     txt(ctx, Rect.init(inner.x, inner.y +| 154, inner.w, 34), .caption, sub, .center, th.muted, th.surface);
     drawPillBtn(ctx, lo.modal_cancel_btn, .body, "CANCEL", false, th.surface);
     drawPillBtn(ctx, lo.modal_confirm_btn, .body, "UNINSTALL", true, th.surface);
@@ -1058,12 +1071,12 @@ test "apps_manager honors No SD card, empty /APPS/, signature required, review s
     try std.testing.expectEqual(@as(u32, 1), backend.uninstalls);
 }
 
-test "apps_manager renders cleanly across epaper_light, epaper_dark, 1072x1408, and 480x800 with zero OOB" {
+test "apps_manager renders cleanly across epaper_light, 1072x1408, and 480x800 with zero OOB" {
     const viewports = [_]struct { w: u16, h: u16 }{
         .{ .w = 480, .h = 800 },
         .{ .w = 1072, .h = 1408 },
     };
-    const themes = [_]ui_gfx.Theme{ ui_gfx.Theme.epaper_light, ui_gfx.Theme.epaper_dark };
+    const themes = [_]ui_gfx.Theme{ui_gfx.Theme.epaper_light};
     var mgr = AppsManager.init();
     _ = mgr.upsertUserApp(InstalledUserApp.init("hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.storage_read | PermissionsMask.audio_out, .verified));
     mgr.candidates[0] = PackageCandidate.init("/APPS/HELLO.FWAPP", "HELLO.FWAPP", 2048);
@@ -1096,18 +1109,18 @@ test "apps_manager renders cleanly across epaper_light, epaper_dark, 1072x1408, 
         }
     }
 
-    // Verify real pixel framebuffer rendering produces distinct non-empty CRCs across light & dark themes.
+    // Verify real pixel framebuffer rendering produces a non-empty, view-dependent CRC.
     var fb: [(480 * 800) / 2]u8 = undefined;
     var light_surf = Surface.init(480, 800, &fb, .gray4);
     mgr.tab = .install_from_sd;
     mgr.modal = .{ .install_review = PackageReview.init("/APPS/HELLO.FWAPP", "hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.storage_read | PermissionsMask.frontlight, .dev_unsigned) };
     draw(&mgr, .{ .surf = &light_surf, .theme = &ui_gfx.Theme.epaper_light });
-    const crc_light = light_surf.crc32();
+    const crc_review = light_surf.crc32();
     try std.testing.expectEqual(@as(u32, 0), light_surf.oob_writes);
 
-    var dark_surf = Surface.init(480, 800, &fb, .gray4);
-    draw(&mgr, .{ .surf = &dark_surf, .theme = &ui_gfx.Theme.epaper_dark });
-    const crc_dark = dark_surf.crc32();
-    try std.testing.expectEqual(@as(u32, 0), dark_surf.oob_writes);
-    try std.testing.expect(crc_light != crc_dark);
+    mgr.modal = .none;
+    mgr.tab = .installed;
+    draw(&mgr, .{ .surf = &light_surf, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), light_surf.oob_writes);
+    try std.testing.expect(crc_review != light_surf.crc32());
 }

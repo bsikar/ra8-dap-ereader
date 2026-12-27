@@ -4,11 +4,12 @@
 //! Zero-heap 3-tab Task Manager & System Monitor (`Tasks | Power & Rails | Memory`)
 //! accessible from `Settings -> System Monitor` and `QuickShade -> Tasks`.
 //!
-//! Uses `ui_gfx` (`RenderCtx`, `Theme.epaper_light`, `Theme.epaper_dark`, baked AA fonts,
+//! Uses `ui_gfx` (`RenderCtx`, `Theme.epaper_light`, baked AA fonts,
 //! single-source `Layout` geometry) with strictly honest telemetry (`?T = null` -> `"--"`).
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
+const fmt_text = @import("text.zig");
 
 const Rect = ui_gfx.Rect;
 const Color = ui_gfx.Color;
@@ -678,7 +679,7 @@ pub fn handleTouch(app: *TaskManagerApp, vw: u16, vh: u16, input: TouchInput) Hi
     return .none;
 }
 
-/// Render the 3-tab Task Manager & System Monitor into `ctx` (`epaper_light` or `epaper_dark`).
+/// Render the 3-tab Task Manager & System Monitor into `ctx` (`Theme.epaper_light`).
 pub fn draw(app: *const TaskManagerApp, ctx: RenderCtx) void {
     const w = ctx.surf.width();
     const h = ctx.surf.height();
@@ -935,7 +936,7 @@ fn copyTrunc(dst: []u8, src: []const u8) u8 {
 }
 
 fn fmtBuf(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    return std.fmt.bufPrint(buf, fmt, args) catch buf[0..0];
+    return fmt_text.print(buf, fmt, args);
 }
 
 fn formatOptUptime(opt_s: ?u32, buf: []u8) []const u8 {
@@ -1149,7 +1150,7 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
     try std.testing.expect(app.back_requested);
 }
 
-test "TaskManager renders all 3 tabs across epaper_light and epaper_dark with verified contrast and zero OOB" {
+test "TaskManager renders all 3 tabs across epaper_light with verified contrast and zero OOB" {
     var app = TaskManagerApp.init();
     _ = app.registerTask(TaskEntry.init("reader", "E-Book Reader", .built_in, .active, 96, 420, true));
     _ = app.registerTask(TaskEntry.init("dap", "Audiophile DAP", .built_in, .paused, 128, 125, true));
@@ -1208,28 +1209,7 @@ test "TaskManager renders all 3 tabs across epaper_light and epaper_dark with ve
         }
         try std.testing.expect(light_dark_px > 200);
         try std.testing.expect(light_bright_px > 1000);
-
-        // Render epaper_dark
-        var surf_d = ui_gfx.Surface.init(w, h, &fb, .gray4);
-        draw(&app, .{ .surf = &surf_d, .theme = &ui_gfx.Theme.epaper_dark });
-        try std.testing.expectEqual(@as(u32, 0), surf_d.oob_writes);
-        try std.testing.expect(surf_d.has_dirty);
-        const crc_dark = surf_d.crc32();
-        try std.testing.expect(crc_light != crc_dark);
-
-        var dark_bg_px: u32 = 0;
-        var dark_ink_px: u32 = 0;
-        y = 0;
-        while (y < h) : (y += 4) {
-            var x: u16 = 0;
-            while (x < w) : (x += 4) {
-                const g = surf_d.getPixel(x, y).toGray4();
-                if (g <= 3) dark_bg_px += 1;
-                if (g >= 12) dark_ink_px += 1;
-            }
-        }
-        try std.testing.expect(dark_bg_px > 1000);
-        try std.testing.expect(dark_ink_px > 200);
+        _ = crc_light;
     }
 
     // Verify unpolled / no-SD-card state renders cleanly with zero OOB as well.

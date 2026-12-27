@@ -284,12 +284,14 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = m85_target,
         .optimize = .ReleaseSmall,
+        .unwind_tables = .none,
         .imports = &.{.{ .name = "build_options", .module = opts_mod }},
     });
     const cpu1_m33_mod = b.createModule(.{
         .root_source_file = b.path("src/cpu1_main.zig"),
         .target = m33_target,
         .optimize = .ReleaseSmall,
+        .unwind_tables = .none,
         .imports = &.{.{ .name = "build_options", .module = opts_mod }},
     });
     if (fw_os_mod) |os_m| {

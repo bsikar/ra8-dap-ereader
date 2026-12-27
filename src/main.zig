@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const board = @import("board/root.zig");
+const in_place_init = @import("in_place_init.zig");
 pub const hw_services_mod = @import("hw_services.zig");
 
 pub const firmware_name = "ra8-dap-ereader";
@@ -38,34 +39,6 @@ const MinimalSystem = struct {
 
     pub fn deinit(_: *MinimalSystem) void {}
 };
-
-noinline fn initDefaultsInPlace(comptime T: type, ptr: *T) void {
-    @memset(std.mem.asBytes(ptr), 0);
-    initStructFields(T, ptr);
-}
-
-fn initStructFields(comptime T: type, ptr: *T) void {
-    @setEvalBranchQuota(2_000_000);
-    const info = @typeInfo(T);
-    if (info != .@"struct") return;
-    const st = info.@"struct";
-    inline for (st.field_names, st.field_types, st.field_attrs) |fname, FType, fattr| {
-        const fi = @typeInfo(FType);
-        if (fi == .@"struct" and @sizeOf(FType) > 64) {
-            initStructFields(FType, &@field(ptr.*, fname));
-        } else if (fi == .array and @sizeOf(FType) > 64) {
-            if (@typeInfo(fi.array.child) == .@"struct") {
-                for (&@field(ptr.*, fname)) |*elem| {
-                    initStructFields(fi.array.child, elem);
-                }
-            }
-            // Large scalar/byte buffers remain zero-initialized from @memset.
-        } else if (fattr.default_value_ptr) |raw_ptr| {
-            const typed: *const FType = @ptrCast(@alignCast(raw_ptr));
-            @field(ptr.*, fname) = typed.*;
-        }
-    }
-}
 
 fn spi0SendByte(mmio: board.hal_mmio.MmioBus, byte: u8) void {
     mmio.write32(spi0_base_addr + spi0_off_spdr, byte);
@@ -357,11 +330,7 @@ const FullSystem = struct {
     dap_app: dap_mod.os_adapter.Adapter(fw_os) = .{},
     camera_app: camera_mod.os_adapter.Adapter(fw_os) = .{},
     settings_app: settings_mod.os_adapter.Adapter(fw_os) = .{},
-    shared_audio: fw_os_audio.SharedSnapshot = .{},
     flight_recorder: fw_os_diagnostics.flight_recorder.DefaultFlightRecorder = .{},
-    sync_queue: fw_os_sync.sync_queue.SyncQueue(16) = .{},
-    tls_pins: fw_os_security.tls_pinning.TlsPinTable = .{},
-    buttons: fw_os.input_buttons.ButtonInputProcessor = .{},
     last_telemetry: board.telemetry.HardwareTelemetry = .{},
     hw_services: hw_services_mod.HwServices(
         fw_os,
@@ -387,11 +356,31 @@ const FullSystem = struct {
     epd_flushes: u32 = 0,
     tick_count: u32 = 0,
 
+    noinline fn initOsApps(dst: *fw_os.AppManager) void {
+        dst.* = fw_os.AppManager.init(.{});
+    }
+
+    noinline fn initOsCompositor(dst: *fw_os.Compositor) void {
+        dst.* = fw_os.Compositor.init(.{});
+    }
+
+    noinline fn initOsServices(dst: *fw_os.Services) void {
+        dst.* = fw_os.Services.init(.{});
+    }
+
+    noinline fn initOsBus(dst: *fw_os.ServiceBus) void {
+        dst.* = fw_os.ServiceBus.init();
+    }
+
     pub noinline fn init(self: *FullSystem) !void {
-        initDefaultsInPlace(FullSystem, self);
-        // Restore the 4 first-party Launcher app tiles (initDefaultsInPlace zeroes >64B structs).
-        self.launcher_app.inner.reg = launcher_mod.registry.AppRegistry.initWithFirstParty();
-        self.runtime = fw_os.Os.init(.{});
+        in_place_init.initDefaultsInPlace(FullSystem, self, &.{"runtime"});
+        // Restore the 4 first-party Launcher app tiles and fw_os.Os strictly in-place
+        // to stay well clear of CPU0's 16 KiB DTCM stack limit (MSPLIM).
+        self.launcher_app.inner.reg.initWithFirstPartyInPlace();
+        initOsApps(&self.runtime.apps);
+        initOsCompositor(&self.runtime.compositor);
+        initOsServices(&self.runtime.services);
+        initOsBus(&self.runtime.bus);
         _ = try self.runtime.registerApp(self.launcher_app.asApp());
         _ = try self.runtime.registerApp(self.reader_app.asApp());
         _ = try self.runtime.registerApp(self.dap_app.asApp());
@@ -937,6 +926,10 @@ comptime {
 }
 
 pub fn main() void {}
+
+test {
+    _ = in_place_init;
+}
 
 test "firmware identity and board BSP invariants" {
     try std.testing.expectEqualStrings("ra8-dap-ereader", firmware_name);

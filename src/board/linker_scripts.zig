@@ -155,6 +155,12 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\        . = ORIGIN(DTCM) + LENGTH(DTCM) - g_ra8_cpu0_stack_size;
         \\        . = . + g_ra8_cpu0_stack_size;
         \\    } > DTCM
+        \\
+        \\    /DISCARD/ :
+        \\    {
+        \\        *(.ARM.exidx*)
+        \\        *(.ARM.extab*)
+        \\    }
         \\}
         \\
     ;
@@ -222,6 +228,12 @@ pub const ra8p1_cpu1_m33_ld: []const u8 = blk: {
         \\        . = ORIGIN(SRAM_CPU1) + LENGTH(SRAM_CPU1) - g_ra8_cpu1_stack_size;
         \\        . = . + g_ra8_cpu1_stack_size;
         \\    } > SRAM_CPU1
+        \\
+        \\    /DISCARD/ :
+        \\    {
+        \\        *(.ARM.exidx*)
+        \\        *(.ARM.extab*)
+        \\    }
         \\}
         \\
     ;

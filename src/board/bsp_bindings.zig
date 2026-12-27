@@ -183,19 +183,49 @@ pub const HardwareRiicBus = struct {
         return .{ .mmio = mmio, .bus_id = bus_id, .channel = ch };
     }
 
+    const PowerGatedTarget = struct {
+        bus_id: i2c.BusId,
+        addr: u7,
+        enable_port: ?mcu.PortId,
+    };
+
+    const power_gated_targets = blk: {
+        @setEvalBranchQuota(200_000);
+        var count: usize = 0;
+        for (i2c.devices) |dev| {
+            if (dev.power_gated) count += 1;
+        }
+        var out: [count]PowerGatedTarget = undefined;
+        var idx: usize = 0;
+        for (i2c.devices) |dev| {
+            if (!dev.power_gated) continue;
+            const en_port: ?mcu.PortId = if (dev.enable_signal) |en_name|
+                if (pinmux.findBySignal(en_name)) |entry| entry.port else null
+            else
+                null;
+            out[idx] = .{
+                .bus_id = dev.bus,
+                .addr = dev.address_7bit,
+                .enable_port = en_port,
+            };
+            idx += 1;
+        }
+        break :blk out;
+    };
+
     /// Enforce Rev 1.1 hardware safety rules before issuing START on the physical bus.
     pub fn checkAccessPolicy(self: *const HardwareRiicBus, addr: u7) TransferError!void {
         if (!i2c.isValid7BitAddress(addr)) return error.Nack;
         if (self.bus_id == .i2c_pwr and addr == i2c.addr.bq25798) {
             return error.ProxyRequired;
         }
-        if (i2c.findDevice(self.bus_id, addr)) |dev| {
-            if (dev.power_gated) {
-                const en_name = dev.enable_signal orelse return error.IsolatorDisabled;
-                const entry = pinmux.findBySignal(en_name) orelse return error.IsolatorDisabled;
-                if (!readPortPinHigh(self.mmio, entry.port)) {
+        for (power_gated_targets) |tgt| {
+            if (tgt.bus_id == self.bus_id and tgt.addr == addr) {
+                const port = tgt.enable_port orelse return error.IsolatorDisabled;
+                if (!readPortPinHigh(self.mmio, port)) {
                     return error.IsolatorDisabled;
                 }
+                break;
             }
         }
     }

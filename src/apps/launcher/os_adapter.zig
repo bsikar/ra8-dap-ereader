@@ -37,7 +37,7 @@ pub fn Adapter(comptime Os: type) type {
         pub fn init(self: *Self, ctx: *Os.AppContext) anyerror!void {
             _ = ctx;
             if (self.inner.reg.count == 0) {
-                self.inner.reg = launcher_registry.AppRegistry.initWithFirstParty();
+                self.inner.reg.initWithFirstPartyInPlace();
             }
             self.inner.dirty_refresh = .quality_gc16;
         }

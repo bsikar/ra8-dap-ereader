@@ -695,7 +695,9 @@ pub fn hardwareProbes() PlatformProbes {
 pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError!Cpu0BoardHandles {
     if (cfg.core_config.core != .cpu0_m85) return error.StartupFailed;
     startup.initCoreRegisters(mmio, cfg.core_config) catch return error.StartupFailed;
-    dma_channels.validateAll() catch return error.DmaContractFailed;
+    comptime {
+        dma_channels.validateAll() catch @compileError("board DMA/DTC contract validation failed");
+    }
 
     // 1. Read prior crash & persistent VBTBKR state before touching LPM or peripherals.
     const prior_crash = startup.readCrashRecord(mmio);
@@ -781,7 +783,9 @@ pub fn initCpu1Board(mmio: hal_mmio.MmioBus, cfg: Cpu1InitConfig) BoardInitError
     }
     if (cfg.core_config.core != .cpu1_m33) return error.StartupFailed;
     startup.initCoreRegisters(mmio, cfg.core_config) catch return error.StartupFailed;
-    dma_channels.validateAll() catch return error.DmaContractFailed;
+    comptime {
+        dma_channels.validateAll() catch @compileError("board DMA/DTC contract validation failed");
+    }
 
     // 1. Assert safe-muted audio posture BEFORE switching audio MCLK.
     var mute_relay = bsp_bindings.HardwareGpioPin.init(mmio, gpio.audio.mute_relay_n);

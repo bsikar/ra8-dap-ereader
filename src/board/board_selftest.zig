@@ -116,33 +116,41 @@ fn checkPowerKillHeld(mmio: hal_mmio.MmioBus) bool {
 }
 
 fn checkAllFiveI2cBuses(mmio: hal_mmio.MmioBus) bool {
-    if (i2c.buses.len != 5) return false;
-    var mcu_checked: u8 = 0;
-    var private_checked: u8 = 0;
-    for (i2c.buses) |b| {
-        switch (b.kind) {
-            .mcu_hardware_iic => {
-                const ch = hal_mmio.riic.channelForBus(b.id) orelse return false;
-                const base = hal_mmio.riic.base(ch) orelse return false;
-                const iccr1 = mmio.read8(base + hal_mmio.riic.off_iccr1);
-                const iccr2 = mmio.read8(base + hal_mmio.riic.off_iccr2);
-                if ((iccr1 & hal_mmio.riic.iccr1_ice) == 0) return false;
-                if ((iccr2 & hal_mmio.riic.iccr2_bbsy) != 0) return false;
-                mcu_checked += 1;
-            },
-            .private_controller_local => {
-                // Verify each private PD local bus has at least one registered target IC.
-                if (i2c.countDevicesOnBus(b.id) == 0) return false;
-                private_checked += 1;
-            },
+    comptime {
+        if (i2c.buses.len != 5) @compileError("expected 5 board I2C buses");
+        var priv_count: usize = 0;
+        var mcu_count: usize = 0;
+        for (i2c.buses) |b| {
+            switch (b.kind) {
+                .mcu_hardware_iic => mcu_count += 1,
+                .private_controller_local => {
+                    if (i2c.countDevicesOnBus(b.id) == 0) @compileError("private PD I2C bus missing target");
+                    priv_count += 1;
+                },
+            }
+        }
+        if (mcu_count != 3 or priv_count != 2) @compileError("unexpected MCU/private I2C bus split");
+    }
+    inline for (i2c.buses) |b| {
+        if (b.kind == .mcu_hardware_iic) {
+            const ch = comptime hal_mmio.riic.channelForBus(b.id) orelse @compileError("missing RIIC channel");
+            const base = comptime hal_mmio.riic.base(ch) orelse @compileError("missing RIIC base");
+            const iccr1 = mmio.read8(base + hal_mmio.riic.off_iccr1);
+            const iccr2 = mmio.read8(base + hal_mmio.riic.off_iccr2);
+            if ((iccr1 & hal_mmio.riic.iccr1_ice) == 0) return false;
+            if ((iccr2 & hal_mmio.riic.iccr2_bbsy) != 0) return false;
         }
     }
-    return mcu_checked == 3 and private_checked == 2;
+    return true;
+}
+
+comptime {
+    @setEvalBranchQuota(200_000);
+    validate.validateAll() catch @compileError("board pinmux/power/i2c contract validation failed");
+    dma_channels.validateAll() catch @compileError("board DMA/DTC channel contract validation failed");
 }
 
 fn checkDmaAndPinmuxContract() bool {
-    validate.validateAll() catch return false;
-    dma_channels.validateAll() catch return false;
     return true;
 }
 

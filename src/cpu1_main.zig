@@ -92,10 +92,18 @@ const FullAudioCore = struct {
         shared_snapshot_override: ?*fw_os_audio.SharedSnapshot,
     ) void {
         @memset(std.mem.asBytes(self), 0);
+        // Initialize non-zero defaults strictly in-place after @memset(0) to avoid
+        // staging large FlightRecorder(64) (~3.7 KiB) and ParametricEq (~0.7 KiB)
+        // .rodata init templates in MRAM_CPU1.
         self.local_snapshot = .{};
-        self.eq = .{};
+        self.eq.sample_rate_hz = 48_000;
+        self.eq.auto_headroom = true;
+        self.eq.headroom_gain_q30 = fw_drv_audio.biquad_eq.BiquadCoeffs.unity.b0;
+        for (&self.eq.specs) |*s| s.* = .{};
+        for (&self.eq.coeffs) |*c| c.* = fw_drv_audio.biquad_eq.BiquadCoeffs.unity;
         self.rate_ramp = .{};
-        self.flight_recorder = .{};
+        self.flight_recorder.cfg = .{};
+        self.flight_recorder.next_seq = 1;
         self.board_handles = null;
         self.now_ms = 0;
 

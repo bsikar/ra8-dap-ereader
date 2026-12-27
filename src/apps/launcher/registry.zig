@@ -87,6 +87,18 @@ pub const AppRegistry = struct {
     page_index: usize = 0,
     selected_index: usize = 0,
 
+    /// Initialize the 4 first-party Launcher tiles strictly in-place so
+    /// freestanding boot avoids staging a ~3.2 KiB struct on CPU0's 16 KiB stack.
+    pub fn initWithFirstPartyInPlace(self: *AppRegistry) void {
+        @memset(std.mem.asBytes(self), 0);
+        self.grid_cols = 3;
+        self.grid_rows = 3;
+        self.addFirstParty("reader", "E-Reader", default_app_version, .reader);
+        self.addFirstParty("dap", "Music", default_app_version, .music);
+        self.addFirstParty("camera", "Camera", default_app_version, .camera);
+        self.addFirstParty("settings", "Settings", default_app_version, .settings);
+    }
+
     pub fn initWithFirstParty() AppRegistry {
         var reg: AppRegistry = .{};
         reg.addFirstParty("reader", "E-Reader", default_app_version, .reader);

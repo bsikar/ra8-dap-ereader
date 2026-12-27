@@ -133,8 +133,9 @@ fn rectDarkPct(state: *const board.EreaderState, x: u16, y: u16, w: u16, h: u16)
 }
 
 fn maybeDumpStage8(state: *const board.EreaderState, name: []const u8) !void {
-    const dir_c = std.c.getenv("RA8_STAGE9_DIR") orelse std.c.getenv("RA8_STAGE8_DIR") orelse return;
-    const dir_s = std.mem.span(dir_c);
+    var env_map = try std.testing.environ.createMap(std.testing.allocator);
+    defer env_map.deinit();
+    const dir_s = env_map.get("RA8_STAGE9_DIR") orelse env_map.get("RA8_STAGE8_DIR") orelse return;
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.raw", .{ dir_s, name });
     const f = try std.Io.Dir.cwd().createFile(std.testing.io, path, .{});

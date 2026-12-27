@@ -64,8 +64,11 @@ fn readAudioSigMirror(sess: anytype) !AudioSigSnap {
 }
 
 fn maybeDumpStage9(state: *const board.EreaderState, name: []const u8) !void {
-    const dir_c = std.c.getenv("RA8_STAGE9_DIR") orelse return;
-    const dir_s = std.mem.span(dir_c);
+    const dir_s = std.testing.environ.getAlloc(std.testing.allocator, "RA8_STAGE9_DIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return,
+        else => return err,
+    };
+    defer std.testing.allocator.free(dir_s);
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.raw", .{ dir_s, name });
     const f = try std.Io.Dir.cwd().createFile(std.testing.io, path, .{});

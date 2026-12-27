@@ -419,11 +419,14 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
     try std.testing.expect(non_white_bytes > 500);
 
     // Optional live freestanding EPD dump for visual verification artifact generation.
-    if (std.c.getenv("RA8_DUMP_EPD_RAW")) |raw_path_c| {
-        const dump_path = std.mem.span(raw_path_c);
+    if (std.testing.environ.getAlloc(std.testing.allocator, "RA8_DUMP_EPD_RAW")) |dump_path| {
+        defer std.testing.allocator.free(dump_path);
         const f = try std.Io.Dir.cwd().createFile(std.testing.io, dump_path, .{});
         defer f.close(std.testing.io);
         try f.writeStreamingAll(std.testing.io, state.epd.visible);
+    } else |err| switch (err) {
+        error.EnvironmentVariableMissing => {},
+        else => return err,
     }
 
     // 2. Verify honest live hardware telemetry was polled over RIIC2 at boot

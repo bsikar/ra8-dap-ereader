@@ -25,9 +25,6 @@ pub const FontId = enum(u8) {
     serif_24 = 4,
     serif_28 = 5,
     serif_34 = 6,
-
-    /// Backwards-compatible alias for unowned `theme.zig` / `ui_gfx/root.zig` callers.
-    pub const serif_26: FontId = .serif_24;
 };
 
 pub const FaceHeader = struct {
@@ -285,7 +282,6 @@ test "font_data v2 exposes 7 faces with 127 direct + 53 composite Latin-1 glyphs
     try std.testing.expectEqual(FACE_COUNT, faceCount());
     try std.testing.expectEqual(GLYPH_COUNT, PACK_BYTES[6]);
     try std.testing.expectEqual(COMPOSITE_COUNT, PACK_BYTES[7]);
-    try std.testing.expectEqual(FontId.serif_24, FontId.serif_26);
 
     const h20 = faceHeader(.serif_20);
     const h24 = faceHeader(.serif_24);

@@ -220,7 +220,7 @@ pub const PowerTelemetry = struct {
 /// Every `used` counter starts `null` (`"--"`) until genuinely sampled.
 pub const MemoryTelemetry = struct {
     mram_app_a_used_bytes: ?u32 = null,
-    mram_app_a_total_bytes: u32 = 352 * 1024,
+    mram_app_a_total_bytes: u32 = 448 * 1024,
     sram_cpu0_bss_used_bytes: ?u32 = null,
     sram_cpu0_total_bytes: u32 = (1024 * 1024) - 256,
     dtcm_stack_used_bytes: ?u32 = null,

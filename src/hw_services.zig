@@ -827,7 +827,7 @@ pub fn HwServices(
                         Media.pumpWavFrames(self, 256);
                     } else {
                         self.wav_streaming = false;
-            self.flac_dec = null;
+                        self.flac_dec = null;
                         ring.stopStream();
                     }
                 }

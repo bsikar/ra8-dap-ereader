@@ -16,6 +16,7 @@ pub const board = @import("board/root.zig");
 const in_place_init = @import("in_place_init.zig");
 pub const hw_services_mod = @import("hw_services.zig");
 pub const hw_input_wiring = @import("hw_input_wiring.zig");
+pub const hw_wavec_hooks = @import("hw_wavec_hooks.zig");
 
 pub const firmware_name = "ra8-dap-ereader";
 pub const firmware_version = build_options.firmware_version;
@@ -142,6 +143,7 @@ const FullSystem = struct {
     pub const camera_mod = @import("apps/camera/root.zig");
     pub const settings_mod = @import("apps/settings/root.zig");
     pub const launcher_mod = @import("apps/launcher/root.zig");
+    pub const files_mod = @import("apps/files/root.zig");
 
     pub const linked_library_count: usize = 12;
     pub const fb_gray4_bytes: usize = (@as(usize, fw_os.DISPLAY_WIDTH) * @as(usize, fw_os.DISPLAY_HEIGHT)) / 2;
@@ -280,6 +282,16 @@ const FullSystem = struct {
     dap_app: dap_mod.os_adapter.Adapter(fw_os) = .{},
     camera_app: camera_mod.os_adapter.Adapter(fw_os) = .{},
     settings_app: settings_mod.os_adapter.Adapter(fw_os) = .{},
+    files_app: files_mod.os_adapter.Adapter(fw_os) = .{},
+    wavec_hooks: hw_wavec_hooks.WaveCHooks(
+        FullSystem,
+        fw_os,
+        fw_drv_comms,
+        files_mod,
+        settings_mod,
+        launcher_mod,
+        reader_mod,
+    ) = .{},
     flight_recorder: fw_os_diagnostics.flight_recorder.DefaultFlightRecorder = .{},
     last_telemetry: board.telemetry.HardwareTelemetry = .{},
     hw_services: hw_services_mod.HwServices(
@@ -347,7 +359,9 @@ const FullSystem = struct {
         _ = try self.runtime.registerApp(self.dap_app.asApp());
         _ = try self.runtime.registerApp(self.camera_app.asApp());
         _ = try self.runtime.registerApp(self.settings_app.asApp());
+        _ = try self.runtime.registerApp(self.files_app.asApp());
         try self.runtime.launchApp("launcher");
+        self.wavec_hooks.attachAll(self);
         self.runtime.compositor.setMiniPlayerSuppressed(true);
         _ = self.flight_recorder.record(0, .system, .info, 0x0001, @intCast(linked_library_count), "cpu0_init");
     }
@@ -615,6 +629,7 @@ const FullSystem = struct {
 
     pub fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {
         self.hw_services.attach(mmio, &self.runtime, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
+        self.wavec_hooks.attachAll(self);
     }
 
     pub fn pollFastHardwareServices(self: *FullSystem, uptime_ms: u64) void {
@@ -623,6 +638,7 @@ const FullSystem = struct {
 
     pub fn pollHardwareServices(self: *FullSystem, uptime_ms: u64) void {
         self.hw_services.poll(&self.runtime, uptime_ms, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
+        self.wavec_hooks.poll(self, uptime_ms);
     }
 
     pub fn deinit(self: *FullSystem) void {
@@ -875,6 +891,7 @@ test {
     _ = in_place_init;
     _ = hw_services_mod;
     _ = hw_input_wiring;
+    _ = hw_wavec_hooks;
 }
 
 test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard, and sticky-touch timeout" {
@@ -1006,7 +1023,7 @@ test "firmware identity and board BSP invariants" {
     try std.testing.expectEqual(@as(usize, 26), board.linker_contract.all_partitions.len);
 }
 
-test "full cpu0 system wires all 12 reusable libs, registers 5 apps, preserves 4 launcher tiles, and runs ticks" {
+test "full cpu0 system wires all 12 reusable libs, registers 6 apps, preserves 5 launcher tiles, and runs ticks" {
     if (!full_stack_enabled) return;
 
     try std.testing.expectEqual(@as(usize, 12), FullSystem.linked_library_count);
@@ -1015,10 +1032,16 @@ test "full cpu0 system wires all 12 reusable libs, registers 5 apps, preserves 4
     try sys.init();
     defer sys.deinit();
 
-    // Verify all 4 first-party Launcher tiles survived initDefaultsInPlace.
-    try std.testing.expectEqual(@as(usize, 4), sys.launcher_app.inner.reg.count);
+    // Verify all 5 first-party Launcher tiles survived initDefaultsInPlace.
+    try std.testing.expectEqual(@as(usize, 5), sys.launcher_app.inner.reg.count);
 
-    const app_ids = [_][]const u8{ "launcher", "reader", "dap", "camera", "settings", "launcher" };
+    // QuickShade Clean Refresh and long-press section deep-link hooks route cleanly.
+    sys.launcher_app.inner.handleAction(.shade_clean_refresh);
+    try std.testing.expectEqual(@as(u32, 1), sys.input_wiring.clean_refreshes);
+    sys.launcher_app.inner.handleAction(.{ .open_settings_section = .wifi });
+    try std.testing.expectEqual(FullSystem.settings_mod.Section.wifi, sys.settings_app.inner.section);
+
+    const app_ids = [_][]const u8{ "launcher", "reader", "dap", "camera", "settings", "files", "launcher" };
     for (app_ids) |id| {
         try sys.launchApp(id);
         const res = sys.tick(16);

@@ -36,13 +36,24 @@ pub const battery = struct {
     pub const vsys_max_mv: u16 = 8800;
 };
 
-/// Enclosure and silicon thermal policy (`specs/power_budget.json` `thermal_model`).
+/// Enclosure, hot-zone board (`TMP1075` 0x49), and silicon thermal policy
+/// (`specs/power_budget.json` `thermal_model` + `docs/safety_invariants.md` Section 4).
+/// Board hot-zone tiers (45/50/60 C) are distinct from continuous enclosure skin ceiling (55 C)
+/// and RA8P1/regulator silicon die junction limit (125 C).
 pub const thermal = struct {
     pub const ambient_nominal_c: i16 = 25;
     pub const ambient_max_c: i16 = 35;
-    /// Board temperature where Desktop +/-8.5V/+/-12V amp folds back to +/-5.0V portable rails.
+    /// Board/pack temperature entering `.warm_throttle` (45 C; matches `max_battery_charge_temp_c`).
+    pub const warm_throttle_board_c: i16 = 45;
+    pub const warm_throttle_board_dc: i16 = warm_throttle_board_c * 10;
+    /// Board temperature where Desktop +/-8.5V/+/-12V amp folds back to +/-5.0V portable rails (50 C).
     pub const foldback_board_temp_c: i16 = 50;
+    pub const foldback_board_temp_dc: i16 = foldback_board_temp_c * 10;
+    /// Maximum continuous enclosure case temperature ceiling (55 C; latched critical exit hysteresis).
     pub const max_continuous_case_temp_c: i16 = 55;
+    /// Board/pack temperature entering `.critical_shutdown` (60 C; matches `battery.discharge_max_temp_c`).
+    pub const critical_shutdown_board_c: i16 = 60;
+    pub const critical_shutdown_board_dc: i16 = critical_shutdown_board_c * 10;
     pub const max_battery_charge_temp_c: i16 = 45;
     pub const max_silicon_junction_temp_c: i16 = 125;
 };

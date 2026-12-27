@@ -53,6 +53,7 @@ pub const BUILTIN_APP_IDS = [_][]const u8{
     "dap",
     "camera",
     "settings",
+    "files",
 };
 
 pub const InstallError = error{
@@ -559,8 +560,16 @@ pub const InstalledAppRegistry = struct {
         std.mem.writeInt(u32, out[STATE_WIRE_SIZE - 4 ..][0..4], crc, .little);
     }
 
-    /// Decodes and CRC-32 verifies `/STATE/APPS.BIN` back into an `InstalledAppRegistry`.
-    pub fn decodeState(raw: []const u8) InstallError!InstalledAppRegistry {
+    /// Zero-copy in-place reset (avoids ~1.5 KiB by-value stack copy on Cortex-M85).
+    pub fn resetInPlace(self: *InstalledAppRegistry) void {
+        @memset(std.mem.asBytes(&self.entries), 0);
+        self.count = 0;
+        self.allow_dev_packages = false;
+    }
+
+    /// Decodes and CRC-32 verifies `/STATE/APPS.BIN` directly into `self` with zero stack copy.
+    /// Validates every entry before mutating `self` so corrupt files leave existing state intact.
+    pub fn decodeStateInto(self: *InstalledAppRegistry, raw: []const u8) InstallError!void {
         if (raw.len < STATE_WIRE_SIZE) return error.CorruptState;
         if (!std.mem.eql(u8, raw[0..4], &STATE_MAGIC) or raw[4] != STATE_VERSION) {
             return error.CorruptState;
@@ -571,17 +580,10 @@ pub const InstalledAppRegistry = struct {
         }
         const count = raw[6];
         if (count > MAX_USER_APPS) return error.CorruptState;
-
-        var reg = InstalledAppRegistry{
-            .count = count,
-            .allow_dev_packages = (raw[5] & 1) != 0,
-        };
         for (0..count) |idx| {
             const off = 8 + idx * STATE_ENTRY_WIRE_SIZE;
-            const perm_bits = std.mem.readInt(u32, raw[off + 144 ..][0..4], .little);
-            if (PermissionsMask.fromBits(perm_bits).hasUnknownBits()) return error.CorruptState;
-            const sig_raw = raw[off + 168];
-            const sig_status = std.enums.fromInt(SignatureStatus, sig_raw) orelse return error.CorruptState;
+            if (PermissionsMask.fromBits(std.mem.readInt(u32, raw[off + 144 ..][0..4], .little)).hasUnknownBits()) return error.CorruptState;
+            if (std.enums.fromInt(SignatureStatus, raw[off + 168]) == null) return error.CorruptState;
             const id_len = raw[off + 169];
             const name_len = raw[off + 170];
             const ver_len = raw[off + 171];
@@ -592,27 +594,37 @@ pub const InstalledAppRegistry = struct {
             {
                 return error.CorruptState;
             }
-            var e = InstalledApp{
-                .app_id_len = id_len,
-                .name_len = name_len,
-                .version_len = ver_len,
-                .author_len = author_len,
-                .source_path_len = path_len,
-                .permissions = PermissionsMask.fromBits(perm_bits),
-                .code_size = std.mem.readInt(u32, raw[off + 148 ..][0..4], .little),
-                .data_size = std.mem.readInt(u32, raw[off + 152 ..][0..4], .little),
-                .entry_offset = std.mem.readInt(u32, raw[off + 156 ..][0..4], .little),
-                .payload_crc32 = std.mem.readInt(u32, raw[off + 160 ..][0..4], .little),
-                .total_size = std.mem.readInt(u32, raw[off + 164 ..][0..4], .little),
-                .signature_status = sig_status,
-            };
+        }
+        self.resetInPlace();
+        self.count = count;
+        self.allow_dev_packages = (raw[5] & 1) != 0;
+        for (0..count) |idx| {
+            const off = 8 + idx * STATE_ENTRY_WIRE_SIZE;
+            var e = &self.entries[idx];
+            e.app_id_len = raw[off + 169];
+            e.name_len = raw[off + 170];
+            e.version_len = raw[off + 171];
+            e.author_len = raw[off + 172];
+            e.source_path_len = raw[off + 173];
+            e.permissions = PermissionsMask.fromBits(std.mem.readInt(u32, raw[off + 144 ..][0..4], .little));
+            e.code_size = std.mem.readInt(u32, raw[off + 148 ..][0..4], .little);
+            e.data_size = std.mem.readInt(u32, raw[off + 152 ..][0..4], .little);
+            e.entry_offset = std.mem.readInt(u32, raw[off + 156 ..][0..4], .little);
+            e.payload_crc32 = std.mem.readInt(u32, raw[off + 160 ..][0..4], .little);
+            e.total_size = std.mem.readInt(u32, raw[off + 164 ..][0..4], .little);
+            e.signature_status = std.enums.fromInt(SignatureStatus, raw[off + 168]).?;
             @memcpy(&e.app_id_buf, raw[off + 0 .. off + 24]);
             @memcpy(&e.name_buf, raw[off + 24 .. off + 56]);
             @memcpy(&e.version_buf, raw[off + 56 .. off + 72]);
             @memcpy(&e.author_buf, raw[off + 72 .. off + 96]);
             @memcpy(&e.source_path_buf, raw[off + 96 .. off + 144]);
-            reg.entries[idx] = e;
         }
+    }
+
+    /// Decodes and CRC-32 verifies `/STATE/APPS.BIN` back into an `InstalledAppRegistry`.
+    pub fn decodeState(raw: []const u8) InstallError!InstalledAppRegistry {
+        var reg: InstalledAppRegistry = undefined;
+        try reg.decodeStateInto(raw);
         return reg;
     }
 };
@@ -892,4 +904,24 @@ test "PermissionsMask formats all 7 permission labels deterministically" {
     );
     const empty = PermissionsMask.fromBits(0);
     try std.testing.expectEqualStrings("None (Sandboxed)", empty.formatLabels(&buf));
+}
+
+test "BUILTIN_APP_IDS reserves files and decodeStateInto restores cleanly without stack copy" {
+    try std.testing.expect(isBuiltinId("files"));
+    try std.testing.expect(isBuiltinId("FILES"));
+    var pkg_buf: [HEADER_SIZE + 16]u8 = undefined;
+    const pkg = try packTestPackage(&pkg_buf, .{ .app_id = "files", .name = "Spoofed Files" });
+    var reg = InstalledAppRegistry.init();
+    try std.testing.expectError(
+        error.BuiltinIdReserved,
+        reg.installPackageFromPath(pkg, .{ .allow_dev_packages = true }, "/APPS/files.fwapp"),
+    );
+    const ok_pkg = try packTestPackage(&pkg_buf, .{ .app_id = "notes", .name = "Notes" });
+    _ = try reg.installPackageFromPath(ok_pkg, .{ .allow_dev_packages = true }, "/APPS/notes.fwapp");
+    var wire: [STATE_WIRE_SIZE]u8 = undefined;
+    reg.encodeState(&wire);
+    var restored = InstalledAppRegistry.init();
+    try restored.decodeStateInto(&wire);
+    try std.testing.expectEqual(@as(usize, 1), restored.count);
+    try std.testing.expectEqualStrings("notes", restored.installedSlice()[0].appId());
 }

@@ -588,6 +588,15 @@ pub const HttpClient = struct {
         return .{ .transport = transport, .config = config };
     }
 
+    /// Zero-copy in-place initializer (avoids ~1.1 KiB by-value stack copy on Cortex-M85).
+    pub fn initInPlace(self: *HttpClient, transport: ?AtTransport, config: Config) void {
+        self.transport = transport;
+        self.config = config;
+        self.pump = .{};
+        self.polls_used = 0;
+        self.request_start_ms = null;
+    }
+
     pub fn attach(self: *HttpClient, transport: ?AtTransport) void {
         self.transport = transport;
         self.pump = .{};

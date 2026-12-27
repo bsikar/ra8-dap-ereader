@@ -101,7 +101,7 @@ optional `sd_image` / `camera_image` / `sd_writable` defaults in `parts/manifest
 | `battery.set` | `<soc>,<mv>,<ma>` | Set `MAX17261` / `BQ25798` pack SoC %, voltage mV, current mA (`80,7850,-400`) |
 | `frontlight.set` | `<cool>,<warm>[,<hz>]` | Set `TPS61165` cool/warm permille (`0..1000`) and optional PWM Hz (`600,400,25000`) |
 | `epd.fill` | `<gray 0..15>` | Stage uniform 4-bit grayscale fill into `ED060KHE` (`6`) |
-| `epd.refresh` | `a2\|du\|gc4\|gc16\|glr16\|eclipse` | Commit EPD waveform refresh (`gc16`; enforces HV-ready guard) |
+| `epd.refresh` | `a2\|du\|gc4\|gc16\|glr16\|glr16_alt` | Commit EPD waveform refresh (`gc16`; enforces HV-ready guard) |
 | `amp.moisture` | `<j35_mv>,<j44_mv>` | Set `AN003`/`AN007` headphone jack moisture ADC millivolts (`3300,1500`) |
 | `amp.jack` | `<se35 0\|1>,<bal44 0\|1>` | Insert/remove 3.5 mm SE and 4.4 mm balanced headphone plugs (`0,1`) |
 | `cam.af_target` | `<vcm 0..1023>` | Set `IMX708`/`DW9807` optical focus peak position (`640`) |

@@ -236,7 +236,7 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
                             out.pd_watts = @intCast(@min(mw / 1000, std.math.maxInt(u16)));
                         }
                         const port_wet = if (port.is_port_b) out.pd_wet_port_b else out.pd_wet_port_a;
-                        if (port_conn and !out.pd_wet_fault and !port_wet and v_mv >= 9000 and mw >= 15_000) {
+                        if (port_conn and !out.pd_wet_fault and !port_wet and v_mv >= 9000 and mw >= 20_000) {
                             out.pd_desktop_ready = true;
                         }
                     }
@@ -445,6 +445,17 @@ test "pollHardware reads real wet-port GPIOs, polls Port B 0x21, and triggers TP
     // TPS651851 TMST1 bit 7 must have been written before reading TMST_VALUE.
     try std.testing.expect(hw.tmst1_triggered);
     try std.testing.expectEqual(@as(?i16, 290), t_dry.epd_pmic_temp_dc);
+
+    // Sub-20 W contracts (e.g. 9V/2A = 18 W) must NOT unlock pd_desktop_ready (20 W safety gate).
+    hw.port_b_pdo = ((9_000 / 50) << 10) | (2_000 / 10);
+    const t_18w = pollHardware(hw.bus());
+    try std.testing.expectEqual(@as(?u16, 18), t_18w.pd_watts);
+    try std.testing.expect(!t_18w.pd_desktop_ready);
+    // Exact 20 W contract (20V/1A) unlocks pd_desktop_ready when dry.
+    hw.port_b_pdo = ((20_000 / 50) << 10) | (1_000 / 10);
+    const t_20w = pollHardware(hw.bus());
+    try std.testing.expectEqual(@as(?u16, 20), t_20w.pd_watts);
+    try std.testing.expect(t_20w.pd_desktop_ready);
 
     // Asserting WET_PORT_B_FAULT_N (PC12) LOW trips wet fault and locks out desktop mode.
     hw.setPin(gpio.power.wet_port_b_fault_n, false);

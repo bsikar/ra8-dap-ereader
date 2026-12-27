@@ -601,18 +601,22 @@ pub fn SdStorageService(comptime Comms: type) type {
         pub fn writeFileAtomic(self: *Self, dir_path: []const u8, file_name_83: []const u8, data: []const u8) StorageError!Comms.CommitReceipt {
             return self.writeAtomicChunks(dir_path, file_name_83, &.{data});
         }
-        /// Stream-read a file at `abs_path` into `out` (returns exact byte count read).
-        pub fn readFile(self: *Self, abs_path: []const u8, out: []u8) StorageError!usize {
+        /// Stream-read up to `out.len` prefix bytes of `abs_path` and report true file size.
+        pub fn readFileHead(self: *Self, abs_path: []const u8, out: []u8) StorageError!struct { read: usize, size: u32 } {
             const v = try self.volume();
             var f = v.openFile(abs_path) catch |err| return mapFatToStorage(err);
-            if (f.size() > out.len) return StorageError.BufferTooSmall;
             var total: usize = 0;
             while (total < out.len) {
                 const n = f.read(out[total..]) catch |err| return mapFatToStorage(err);
                 if (n == 0) break;
                 total += n;
             }
-            return total;
+            return .{ .read = total, .size = f.size() };
+        }
+        pub fn readFile(self: *Self, abs_path: []const u8, out: []u8) StorageError!usize {
+            const res = try self.readFileHead(abs_path, out);
+            if (res.size > out.len) return StorageError.BufferTooSmall;
+            return res.read;
         }
         /// Zero-heap streaming read of `dir`/`name` into `dst`, rejecting overflow cleanly.
         pub fn readFileToBuf(self: *Self, dir: []const u8, name: []const u8, dst: []u8) StorageError!usize {

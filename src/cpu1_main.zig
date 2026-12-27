@@ -503,20 +503,6 @@ const FullAudioCore = struct {
         _ = self.flight_recorder.record(0, .audio_fault, .info, 0x0100, 0, "cpu1_init");
     }
 
-    pub noinline fn loadDefaultQueue(self: *FullAudioCore) void {
-        var track: fw_os_audio.QueueTrack = .{
-            .track_id = 1,
-            .duration_ms = 240_000,
-            .sample_rate_hz = 96_000,
-            .bit_depth = 24,
-            .codec = .flac,
-        };
-        track.setTitle("Goldberg Variations BWV 988");
-        track.setArtist("Studio Master 24/96");
-        const tracks = [_]fw_os_audio.QueueTrack{track};
-        self.daemon.loadQueue(&tracks, 0, .off, false, 1, false, false) catch {};
-    }
-
     pub fn attachRpc(self: *FullAudioCore, channel: board.ipc_transport.SharedRpcChannel) void {
         self.rpc_channel = channel;
         const wire: fw_rpc.Transport = .{
@@ -728,6 +714,7 @@ fn cpu1SecureFaultHandler() callconv(.c) noreturn {
 }
 
 pub fn bootCpu1() callconv(.c) noreturn {
+    board.startup.writeMspLim(board.linker_contract.cpu1_stack_limit);
     initCpu1RuntimeMemory();
     if (cpu1_data_init_sentinel != 0x5241_3831) {
         trapCpu1Fault(.hard_fault);
@@ -764,9 +751,18 @@ pub fn bootCpu1() callconv(.c) noreturn {
                 var desk = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.desk_en);
                 var hv = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.hp_rail_sel);
                 const is_desk = rail == .desktop_8v5 or rail == .desktop_12v;
-                desk.writeHigh(is_desk);
-                hv.writeHigh(rail == .desktop_12v);
-                aux.writeHigh(rail != .off);
+                if (rail == .off) {
+                    desk.writeHigh(false);
+                    hv.writeHigh(false);
+                    bus.barrier();
+                    aux.writeHigh(false);
+                } else {
+                    aux.writeHigh(true);
+                    bus.barrier();
+                    hv.writeHigh(rail == .desktop_12v);
+                    desk.writeHigh(is_desk);
+                }
+                bus.barrier();
                 return true;
             }
 
@@ -811,9 +807,16 @@ pub fn bootCpu1() callconv(.c) noreturn {
         }
         cpu1_core_storage.attachRpc(hw_chan);
 
+        var cpu1_hw_fault = false;
         cpu1_core_storage.initHardware(mmio, .{
             .require_cpu0_magic = false,
-        }) catch {};
+        }) catch {
+            cpu1_hw_fault = true;
+            _ = HardwareAmpGpio.setDacMute(&HardwareAmpGpio.token, true);
+            _ = HardwareAmpGpio.setAmpStage(&HardwareAmpGpio.token, .off);
+            const mb_rdy = board.ipc_layout.mailbox_header.base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
+            mmio.write32(mb_rdy, (mmio.read32(mb_rdy) & 0x0000_FFFF) | (@as(u32, 0x0001) << 16));
+        };
         cpu1_core_storage.ssie1.init(mmio);
         cpu1_core_storage.attachPcmRing(PcmStagingRing.hardware());
 
@@ -822,8 +825,8 @@ pub fn bootCpu1() callconv(.c) noreturn {
             .pd_desktop_capable = false,
             .battery_soc_pct = 0,
             .battery_discharge_ok = false,
-            .temp_deci_c = 850,
-            .thermal_tier = .hot_disable_desktop_amp,
+            .temp_deci_c = board.power.thermal.critical_shutdown_board_dc,
+            .thermal_tier = if (cpu1_hw_fault) .critical_shutdown else .hot_disable_desktop_amp,
         }, 0);
 
         const mb_base = board.ipc_layout.mailbox_header.base;
@@ -839,19 +842,22 @@ pub fn bootCpu1() callconv(.c) noreturn {
         var last_tel_seq: u32 = 0;
 
         while (true) {
-            if (tel_ptr.magic == board.ipc_layout.mailbox_magic and tel_ptr.seq != last_tel_seq) {
+            if (cpu1_hw_fault) {
+                _ = HardwareAmpGpio.setDacMute(&HardwareAmpGpio.token, true);
+                _ = HardwareAmpGpio.setAmpStage(&HardwareAmpGpio.token, .off);
+            } else if (tel_ptr.magic == board.ipc_layout.mailbox_magic and tel_ptr.seq != last_tel_seq) {
                 last_tel_seq = tel_ptr.seq;
                 const therm_alert = (tel_ptr.therm_alert_active != 0) or !therm_pin.readHigh();
                 const temp_dc: i16 = if (tel_ptr.amp_temp_dc != board.telemetry.unknown_temp_dc)
                     tel_ptr.amp_temp_dc
                 else
-                    850;
+                    board.power.thermal.critical_shutdown_board_dc;
                 const soc: u8 = if (tel_ptr.soc_pct <= 100) tel_ptr.soc_pct else 0;
-                const tier: FullAudioCore.fw_os_audio.protocol.ThermalTier = if (temp_dc >= 850)
+                const tier: FullAudioCore.fw_os_audio.protocol.ThermalTier = if (temp_dc >= board.power.thermal.critical_shutdown_board_dc)
                     .critical_shutdown
-                else if (therm_alert or temp_dc >= 650)
+                else if (therm_alert or temp_dc >= board.power.thermal.foldback_board_temp_dc)
                     .hot_disable_desktop_amp
-                else if (temp_dc >= 500)
+                else if (temp_dc >= board.power.thermal.warm_throttle_board_dc)
                     .warm_throttle
                 else
                     .normal;
@@ -874,7 +880,7 @@ pub fn bootCpu1() callconv(.c) noreturn {
             mirror_ptr.amp_mode = @backingInt(st.amp_mode);
             mirror_ptr.eq_preset = @backingInt(st.eq_preset);
             mirror_ptr.volume_half_db = st.volume_half_db;
-            mirror_ptr.active_faults = tel.active_faults;
+            mirror_ptr.active_faults = tel.active_faults | (if (cpu1_hw_fault) FullAudioCore.fw_os_audio.protocol.FaultBits.dac_fault else 0);
             mirror_ptr.underrun_count = tel.underrun_count +| cpu1_core_storage.signal_analyzer.underrun_count;
             mirror_ptr.frames_rendered = @truncate(tel.frames_rendered +| cpu1_core_storage.signal_analyzer.tx_frames);
             mirror_ptr.rpc_peer_ready = if (cpu1_core_storage.daemon.server_attached and cpu1_core_storage.daemon.server.peer_caps != null) 1 else 0;
@@ -967,7 +973,17 @@ test "full cpu1 audio core wires AudioDaemon, RPC IPC round-trip, and safe muted
     var mock = MockHw{};
     var core: FullAudioCore = undefined;
     core.initInPlace(mock.hw(), null);
-    core.loadDefaultQueue();
+    var test_track: FullAudioCore.fw_os_audio.QueueTrack = .{
+        .track_id = 1,
+        .duration_ms = 240_000,
+        .sample_rate_hz = 96_000,
+        .bit_depth = 24,
+        .codec = .flac,
+    };
+    test_track.setTitle("Test Reference 24/96");
+    test_track.setArtist("Audio Test");
+    const test_tracks = [_]FullAudioCore.fw_os_audio.QueueTrack{test_track};
+    core.daemon.loadQueue(&test_tracks, 0, .off, false, 1, false, false) catch {};
     core.daemon.updateSafety(.{ .pd_desktop_capable = true, .battery_soc_pct = 90 }, 0);
     try std.testing.expect(mock.muted);
     try std.testing.expectEqual(fw_os_audio.AmpRailLevel.off, mock.rail);

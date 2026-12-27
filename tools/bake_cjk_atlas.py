@@ -517,11 +517,7 @@ def bake_from_ttf(font_path: Path, px_size: int, codepoints: list[int], font_ind
 
 
 def _find_zig() -> str | None:
-    found = shutil.which("zig")
-    if found:
-        return found
-    candidate = Path("/home/bsikar/opt/zig-0.17.0/zig")
-    return str(candidate) if candidate.is_file() else None
+    return shutil.which("zig")
 
 
 def run_selftest() -> int:

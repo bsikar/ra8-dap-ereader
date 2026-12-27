@@ -26,7 +26,7 @@ pub const EntryKind = enum(u8) {
         const dot_idx = std.mem.lastIndexOfScalar(u8, entry_name, '.') orelse return .other;
         if (dot_idx + 1 >= entry_name.len) return .other;
         const ext = entry_name[dot_idx + 1 ..];
-        if (extIn(ext, &.{ "epub", "cbz", "txt", "pdf" })) return .book;
+        if (extIn(ext, &.{ "epub", "cbz", "rbook", "txt", "pdf" })) return .book;
         if (extIn(ext, &.{ "wav", "flac", "mp3", "ogg", "opus", "aac", "m4a" })) return .audio;
         if (extIn(ext, &.{ "pgm", "ppm", "bmp", "png", "jpg", "jpeg", "gif" })) return .image;
         if (eqlIgnoreCase(ext, "fwapp")) {

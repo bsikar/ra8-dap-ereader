@@ -35,6 +35,7 @@ pub const BookFormat = enum(u8) {
     longstrip = 4,
     pdf = 5,
     txt = 6,
+    rbook = 7,
 
     pub fn badge(self: BookFormat) []const u8 {
         return switch (self) {
@@ -45,12 +46,13 @@ pub const BookFormat = enum(u8) {
             .longstrip => "STRIP",
             .pdf => "PDF",
             .txt => "TXT",
+            .rbook => "RBOOK",
         };
     }
 
     pub fn isImageBased(self: BookFormat) bool {
         return switch (self) {
-            .cbz, .cbr, .manga, .longstrip => true,
+            .cbz, .cbr, .manga, .longstrip, .rbook => true,
             else => false,
         };
     }
@@ -184,6 +186,7 @@ pub fn detectFormatFromName(filename: []const u8) ?BookFormat {
     const ext = filename[dot..];
     if (asciiEqlIgnoreCase(ext, ".epub")) return .epub;
     if (asciiEqlIgnoreCase(ext, ".cbz")) return .cbz;
+    if (asciiEqlIgnoreCase(ext, ".rbook")) return .rbook;
     if (asciiEqlIgnoreCase(ext, ".txt")) return .txt;
     return null;
 }

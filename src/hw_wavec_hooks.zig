@@ -15,6 +15,7 @@ const ui_gfx = @import("ui_gfx");
 const board = @import("board/root.zig");
 const in_place_init = @import("in_place_init.zig");
 const media = @import("hw_media_hooks.zig");
+const rbook_opt = @import("hw_rbook_opt.zig");
 
 const assets_cache = board.linker_contract.sdram_app_assets_cache;
 
@@ -127,6 +128,7 @@ pub fn WaveCHooks(
 
         sys_ptr: ?*Sys = null,
         files_backend: FilesBackend = .{},
+        rbook_host: rbook_opt.RbookAndStreamHost(Sys, FilesMod, ReaderMod) = .{},
         app_registry: board.app_installer.InstalledAppRegistry = board.app_installer.InstalledAppRegistry.init(),
         power_gov: board.power_governor.PowerGovernor = board.power_governor.PowerGovernor.init(),
 
@@ -186,6 +188,7 @@ pub fn WaveCHooks(
                 .ctx = @ptrCast(self),
                 .open_fn = onFilesOpenTarget,
             });
+            self.rbook_host.attach(sys);
             sys.settings_app.inner.attachAppInstallerHook(.{
                 .ctx = @ptrCast(self),
                 .list_installed = appListInstalled,
@@ -378,10 +381,22 @@ pub fn WaveCHooks(
                 .book => {
                     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
                     const base = if (slash) |idx| path[idx + 1 ..] else path;
+                    var opened_bk = false;
                     for (sys.reader_app.ctrl.shelf.books[0..sys.reader_app.ctrl.shelf.book_count]) |*bk| {
                         if (std.ascii.eqlIgnoreCase(bk.path(), path) or std.ascii.eqlIgnoreCase(bk.path(), base)) {
                             _ = sys.reader_app.openBookFromLibrary(bk.id);
+                            opened_bk = true;
                             break;
+                        }
+                    }
+                    if (!opened_bk and sys.hw_services.attached and sys.hw_services.sd_svc.isMounted()) {
+                        sys.hw_services.rebindIoPtrs();
+                        sys.hw_services.reloadBooksLibrary(&sys.reader_app);
+                        for (sys.reader_app.ctrl.shelf.books[0..sys.reader_app.ctrl.shelf.book_count]) |*bk| {
+                            if (std.ascii.eqlIgnoreCase(bk.path(), path) or std.ascii.eqlIgnoreCase(bk.path(), base)) {
+                                _ = sys.reader_app.openBookFromLibrary(bk.id);
+                                break;
+                            }
                         }
                     }
                     sys.runtime.launchApp("reader") catch return false;
@@ -815,6 +830,7 @@ pub fn WaveCHooks(
 }
 
 test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without aliasing camera capture" {
+    _ = rbook_opt;
     const cam = board.linker_contract.sdram_camera_capture;
     const assets = board.linker_contract.sdram_app_assets_cache;
     try std.testing.expect(sdram_cbz_io_base >= cam.base + cam.size);

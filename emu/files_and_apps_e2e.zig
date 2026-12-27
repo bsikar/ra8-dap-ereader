@@ -14,6 +14,7 @@ const ra8 = @import("ra8");
 const board = @import("parts");
 const e2e_boot = @import("e2e_boot.zig");
 const mcp_main = @import("mcp_main.zig");
+const rbook_format = @import("rbook_format");
 const pins = board.pins;
 
 const ipc_base: u32 = 0x2218_0000;
@@ -320,7 +321,7 @@ fn buildMangaCbz(allocator: std.mem.Allocator) ![]u8 {
         for (0..w) |x| {
             const border = (x < 10 or x >= w - 10 or y < 10 or y >= h - 10 or (y >= 156 and y <= 164));
             const sun = ((x -| 120) * (x -| 120) + (y -| 80) * (y -| 80) < 900);
-            const tone: u8 = if (border) 16 else if (sun) 48 else @intCast(180 + ((x + y) & 63));
+            const tone: u8 = if (border) 16 else if (sun) 48 else if (y > 164 and x > 120) 208 else 248;
             px[y * w + x] = tone;
         }
     }
@@ -515,6 +516,149 @@ fn seedWaveCSdCard(allocator: std.mem.Allocator, brd: anytype, state: *board.Ere
     state.sd.setCardPresent(true);
     state.syncSdhiPresence();
     state.syncInputsToGpio(&brd.pins);
+}
+
+const lfn_char_offsets = [_]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+
+fn readFat32FileLfnFromHostCard(
+    allocator: std.mem.Allocator,
+    img: *const ra8.components.sd_card.image.Image,
+    abs_path: []const u8,
+) ![]u8 {
+    var sec: [512]u8 = undefined;
+    if (!img.read(0, &sec)) return error.InvalidFat32;
+    if (sec[510] != 0x55 or sec[511] != 0xAA) return error.InvalidFat32;
+    const spc: u32 = sec[13];
+    const rsvd: u32 = std.mem.readInt(u16, sec[14..16], .little);
+    const num_fats: u32 = sec[16];
+    const fat_sz: u32 = std.mem.readInt(u32, sec[36..40], .little);
+    const root_clus: u32 = std.mem.readInt(u32, sec[44..48], .little);
+    const fat_start_lba: u32 = rsvd;
+    const data_start_lba: u32 = rsvd + num_fats * fat_sz;
+
+    var cur_clus: u32 = root_clus;
+    var cur_size: u32 = 0;
+    var cur_is_dir = true;
+
+    var it = std.mem.splitScalar(u8, abs_path[1..], '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (!cur_is_dir) return error.NotADirectory;
+        var found = false;
+        var clus: ?u32 = cur_clus;
+        var lfn_buf: [260]u8 = @splat(0);
+        var lfn_valid = false;
+        var lfn_csum: u8 = 0;
+
+        while (clus) |c| {
+            const base_lba = data_start_lba + (c - 2) * spc;
+            var s_idx: u32 = 0;
+            while (s_idx < spc) : (s_idx += 1) {
+                if (!img.read(base_lba + s_idx, &sec)) return error.InvalidFat32;
+                var off: usize = 0;
+                while (off < 512) : (off += 32) {
+                    const ent = sec[off .. off + 32];
+                    if (ent[0] == 0x00) break;
+                    if (ent[0] == 0xE5) {
+                        lfn_valid = false;
+                        continue;
+                    }
+                    if (ent[11] == 0x0F) {
+                        const ord = ent[0];
+                        const seq = ord & 0x1F;
+                        if (seq >= 1 and seq <= 20) {
+                            if ((ord & 0x40) != 0) {
+                                @memset(&lfn_buf, 0);
+                                lfn_valid = true;
+                                lfn_csum = ent[13];
+                            }
+                            if (lfn_valid and ent[13] == lfn_csum) {
+                                const base_pos: usize = @as(usize, seq - 1) * 13;
+                                for (lfn_char_offsets, 0..) |co, ci| {
+                                    const u16v = std.mem.readInt(u16, ent[co..][0..2], .little);
+                                    if (u16v == 0x0000 or u16v == 0xFFFF) break;
+                                    if (base_pos + ci < lfn_buf.len) lfn_buf[base_pos + ci] = @truncate(u16v);
+                                }
+                            } else {
+                                lfn_valid = false;
+                            }
+                        } else {
+                            lfn_valid = false;
+                        }
+                        continue;
+                    }
+                    if ((ent[11] & 0x08) != 0) {
+                        lfn_valid = false;
+                        continue;
+                    }
+                    // Verify LFN checksum matches short name
+                    var sum: u8 = 0;
+                    for (ent[0..11]) |b| sum = ((sum & 1) << 7) +% (sum >> 1) +% b;
+                    var name_matches = false;
+                    if (lfn_valid and sum == lfn_csum) {
+                        const lfn_s = std.mem.sliceTo(&lfn_buf, 0);
+                        if (std.ascii.eqlIgnoreCase(lfn_s, seg)) name_matches = true;
+                    }
+                    lfn_valid = false;
+                    if (!name_matches) {
+                        var nbuf: [13]u8 = undefined;
+                        const stem = std.mem.trimEnd(u8, ent[0..8], " ");
+                        const ext = std.mem.trimEnd(u8, ent[8..11], " ");
+                        var nlen: usize = 0;
+                        @memcpy(nbuf[0..stem.len], stem);
+                        nlen += stem.len;
+                        if (ext.len > 0) {
+                            nbuf[nlen] = '.';
+                            nlen += 1;
+                            @memcpy(nbuf[nlen .. nlen + ext.len], ext);
+                            nlen += ext.len;
+                        }
+                        if (std.ascii.eqlIgnoreCase(nbuf[0..nlen], seg)) name_matches = true;
+                    }
+                    if (name_matches) {
+                        const hi: u32 = std.mem.readInt(u16, ent[20..22], .little);
+                        const lo: u32 = std.mem.readInt(u16, ent[26..28], .little);
+                        cur_clus = (hi << 16) | lo;
+                        cur_size = std.mem.readInt(u32, ent[28..32], .little);
+                        cur_is_dir = (ent[11] & 0x10) != 0;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) break;
+            }
+            if (found) break;
+            const fat_sec_idx = (c * 4) / 512;
+            const fat_ent_off: usize = @intCast((c * 4) % 512);
+            if (!img.read(fat_start_lba + fat_sec_idx, &sec)) return error.InvalidFat32;
+            const next = std.mem.readInt(u32, sec[fat_ent_off..][0..4], .little) & 0x0FFF_FFFF;
+            clus = if (next >= 0x0FFF_FFF8 or next < 2) null else next;
+        }
+        if (!found) return error.FileNotFound;
+    }
+
+    if (cur_is_dir) return error.IsADirectory;
+    const out = try allocator.alloc(u8, cur_size);
+    errdefer allocator.free(out);
+    var copied: usize = 0;
+    var clus: ?u32 = if (cur_clus >= 2) cur_clus else null;
+    while (copied < cur_size and clus != null) {
+        const c = clus.?;
+        const base_lba = data_start_lba + (c - 2) * spc;
+        var s_idx: u32 = 0;
+        while (s_idx < spc and copied < cur_size) : (s_idx += 1) {
+            if (!img.read(base_lba + s_idx, &sec)) return error.InvalidFat32;
+            const take = @min(cur_size - copied, 512);
+            @memcpy(out[copied .. copied + take], sec[0..take]);
+            copied += take;
+        }
+        const fat_sec_idx = (c * 4) / 512;
+        const fat_ent_off: usize = @intCast((c * 4) % 512);
+        if (!img.read(fat_start_lba + fat_sec_idx, &sec)) return error.InvalidFat32;
+        const next = std.mem.readInt(u32, sec[fat_ent_off..][0..4], .little) & 0x0FFF_FFFF;
+        clus = if (next >= 0x0FFF_FFF8 or next < 2) null else next;
+    }
+    return out;
 }
 
 test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Serif/Dog-Ear/3-Tab/CBZ, and Buttons" {
@@ -727,4 +871,117 @@ test "Wave C E2E 2: Settings Apps Manager (.fwapp v3), TaskMgr/PowerGov, and Liv
     try tapAndSettle(sess, mounted, state, &started, true, 382, 130, 2);
     try longPressAndSettle(sess, mounted, state, &started, true, 536, 212, 12, 2);
     try maybeDumpStage9(state, "21_dap_track_sheet");
+}
+
+test "Stage 13 E2E 3: Files Bulk Select, Destructive Optimize (.RBOOK) Modal, Live CBZ->RBOOK Swap + verifyRbook & Reader Render" {
+    var reg = try mcp_main.buildRegistry();
+    const cpu0_elf = try e2e_boot.loadBootElf(
+        std.testing.allocator,
+        std.testing.io,
+        e2e_boot.cpu0_elf_path,
+        e2e_boot.cpu0_vector_vaddr,
+        e2e_boot.cpu0_initial_sp,
+    );
+    defer std.testing.allocator.free(cpu0_elf.bytes);
+    try std.testing.expect(cpu0_elf.is_real_built_elf);
+
+    var opened = try ra8.session.openWithRegistry(
+        std.testing.allocator,
+        std.testing.io,
+        .{ .elf_bytes = cpu0_elf.bytes, .history_frames = 0 },
+        &reg,
+        board.part_name,
+    );
+    defer opened.deinit();
+
+    const sess = opened.session();
+    const brd = opened.board();
+    const state = board.EreaderState.fromBoard(brd) orelse return error.TestUnexpectedResult;
+    const mounted = brd.custom_part orelse return error.TestUnexpectedResult;
+    sess.history = null;
+    board.driveGpioOutput(&brd.pins, pins.power_kill_n, true);
+    try seedWaveCSdCard(std.testing.allocator, brd, state);
+
+    var started = false;
+    const m0 = try bootUntilReady(sess, state, &started, false);
+    try std.testing.expectEqual(@as(u8, 1), m0.sd_mounted);
+    try std.testing.expect(m0.sd_books_count >= 2);
+
+    // 1. Launch Files Explorer (536, 956).
+    const crc_home = state.epd.visibleCrc32();
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 956, 3);
+    const crc_files = state.epd.visibleCrc32();
+    try std.testing.expect(crc_files != crc_home);
+
+    // 2. Tap `Select` pill at (868, 140) -> enter Bulk Select mode -> toggle row 0 at (536, 290).
+    try tapAndSettle(sess, mounted, state, &started, false, 868, 140, 2);
+    const crc_bulk_enter = state.epd.visibleCrc32();
+    try std.testing.expect(crc_bulk_enter != crc_files);
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 290, 2);
+    const crc_bulk_sel = state.epd.visibleCrc32();
+    try std.testing.expect(crc_bulk_sel != crc_bulk_enter);
+    // Verify checkboxes + Bulk Action Bar are cleanly rendered (non-muddy E-Ink contrast).
+    try std.testing.expect(darkPixelFractionPct(state) < 35);
+    try maybeDumpStage9(state, "20b_files_bulk_select");
+
+    // 3. Exit Bulk Select via Done button (960, 1412) -> jump into /BOOKS via `Books` chip (320, 198).
+    try tapAndSettle(sess, mounted, state, &started, false, 960, 1412, 2);
+    try tapAndSettle(sess, mounted, state, &started, false, 320, 198, 3);
+    const crc_books_dir = state.epd.visibleCrc32();
+
+    // 4. Long-press Row 1 (`manga.cbz` at 536, 395) -> Action Sheet -> tap `Optimize (.RBOOK)` at (536, 623).
+    try longPressAndSettle(sess, mounted, state, &started, false, 536, 395, 12, 2);
+    const crc_sheet = state.epd.visibleCrc32();
+    try std.testing.expect(crc_sheet != crc_books_dir);
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 623, 3);
+    const crc_opt_modal = state.epd.visibleCrc32();
+    try std.testing.expect(crc_opt_modal != crc_sheet);
+    // Verify sparse Bayer scrim keeps overall dark pixel fraction crisp (< 40%).
+    try std.testing.expect(darkPixelFractionPct(state) < 40);
+    try maybeDumpStage9(state, "20c_files_optimize_confirm");
+
+    // 5. Confirm `Optimize & Replace` at (705, 913) -> runs live freestanding CBZ -> ~OPTxxxx.TMP -> verifyRbook -> manga.rbook!
+    const flushes_pre_opt = state.epd.refresh_count;
+    try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = 705, .y = 913, .pressure = 128 }));
+    try drainTouch(sess, state, &started, false);
+    try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = 705, .y = 913, .pressure = 0 }));
+    try drainTouch(sess, state, &started, false);
+
+    // Wait for Cortex-M85 optimize + decode + RLE + FAT32 write + read-back CRC verify + atomic swap + UI redraw.
+    var rbook_bytes: ?[]u8 = null;
+    defer if (rbook_bytes) |b| std.testing.allocator.free(b);
+    for (0..80) |_| {
+        try stepCores(sess, &started, false, 5_000_000, 0);
+        if (state.epd.refresh_count > flushes_pre_opt and state.epd.visibleCrc32() != crc_opt_modal) {
+            if (readFat32FileLfnFromHostCard(std.testing.allocator, &brd.host_card.img, "/BOOKS/manga.rbook")) |rb| {
+                rbook_bytes = rb;
+                break;
+            } else |_| {}
+        }
+    }
+    const rb = rbook_bytes orelse return error.TestUnexpectedResult;
+
+    // 6. Verify original `manga.cbz` was removed ONLY after verified replacement, and `manga.rbook` passes full `verifyRbook`!
+    try std.testing.expectError(
+        error.FileNotFound,
+        readFat32FileLfnFromHostCard(std.testing.allocator, &brd.host_card.img, "/BOOKS/manga.cbz"),
+    );
+    try std.testing.expect(rb.len >= rbook_format.HEADER_SIZE);
+    try std.testing.expectEqualStrings("RBOK", rb[0..4]);
+
+    const src = rbook_format.SliceSource{ .data = rb };
+    const verify_scratch = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(verify_scratch);
+    const vrep = try rbook_format.verifyRbook(src.hook(), verify_scratch, null);
+    try std.testing.expectEqual(@as(u32, 1), vrep.page_count);
+    try std.testing.expectEqual(@as(u64, rb.len), vrep.total_size);
+
+    // 7. Tap `manga.rbook` (Row 1 at 536, 395) in Files Explorer -> launches Reader & renders the pre-baked .RBOOK page!
+    const crc_after_opt = state.epd.visibleCrc32();
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 395, 24);
+    const crc_rbook_reader = state.epd.visibleCrc32();
+    try std.testing.expect(crc_rbook_reader != crc_after_opt);
+    const rbook_dark = darkPixelFractionPct(state);
+    try std.testing.expect(rbook_dark >= 1 and rbook_dark < 60);
+    try maybeDumpStage9(state, "20d_reader_rbook_render");
 }

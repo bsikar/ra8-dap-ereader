@@ -26,6 +26,8 @@ const catalog_mod = @import("catalog_scanner.zig");
 const stats_mod = @import("stats.zig");
 const export_mod = @import("export_notes.zig");
 const cbz_pages_mod = @import("cbz_pages.zig");
+const stream_zip_mod = @import("stream_zip.zig");
+const stream_book_mod = @import("stream_book.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const SdBookEntry = library_mod.SdBookEntry;
@@ -83,6 +85,10 @@ pub const ReaderApp = struct {
     dict_popup: DictPopup = DictPopup.init(null),
     stats: ReadingStats = ReadingStats.init(),
     book_loader: ?BookLoaderHook = null,
+    stream_book_hook: ?stream_book_mod.StreamBookSourceHook = null,
+    rbook_hook: ?stream_book_mod.RbookHostHook = null,
+    active_stream_kind: stream_book_mod.ActiveStreamKind = .none,
+    active_stream_zip: ?stream_zip_mod.ReadAtHook = null,
     state_changed_hook: ?StateChangedHook = null,
     vocab_ctx: ?*anyopaque = null,
     on_vocab_save: ?*const fn (?*anyopaque, *const dict_mod.DictPopup, []const u8, u64) void = null,
@@ -118,6 +124,12 @@ pub const ReaderApp = struct {
     pub fn attachStateChangedHook(self: *ReaderApp, hook: ?StateChangedHook) void {
         self.state_changed_hook = hook;
     }
+    pub fn attachStreamBookHook(self: *ReaderApp, hook: ?stream_book_mod.StreamBookSourceHook) void {
+        self.stream_book_hook = hook;
+    }
+    pub fn attachRbookHook(self: *ReaderApp, hook: ?stream_book_mod.RbookHostHook) void {
+        self.rbook_hook = hook;
+    }
 
     /// Binds the long-press dictionary popup to e.g. `SdDict.asDictBackend()` (null = built-in lexicon only).
     pub fn attachDictBackend(self: *ReaderApp, backend: ?dict_mod.DictBackend) void {
@@ -140,10 +152,26 @@ pub const ReaderApp = struct {
     /// Global `ui_gfx` CJK glyph atlas attach (call as `ReaderApp.attachCjkAtlas(&atlas)`).
     pub const attachCjkAtlas = ui_gfx.attachCjkAtlas;
 
+    fn readStreamedCbzPage(ctx: ?*anyopaque, entry_offset: u64, compressed_size: u32, dst: []u8) @import("cbz_decoder.zig").DecodeError![]const u8 {
+        const self: *ReaderApp = @ptrCast(@alignCast(ctx orelse return error.IoFailed));
+        const rh = self.active_stream_zip orelse return error.IoFailed;
+        const comp: []u8 = if (self.stream_book_hook) |sh| sh.comp_scratch else &.{};
+        return stream_book_mod.readStreamCbzEntry(rh, entry_offset, compressed_size, dst, comp);
+    }
     fn drawCbzPage(ctx: *anyopaque, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
         const self: *ReaderApp = @ptrCast(@alignCast(ctx));
         const fmt = self.ctrl.engine.format;
+        if (fmt == .rbook) {
+            const rh = self.rbook_hook orelse return false;
+            return rh.render_page_fn(rh.ctx, self.ctrl.engine.current_page, surf, rect);
+        }
         if (self.cbz.page_count == 0 or !(fmt == .cbz or fmt == .manga)) return false;
+        if (self.active_stream_kind == .stream_cbz and self.active_stream_zip != null) {
+            const prev_loader = self.cbz_pages.loader;
+            self.cbz_pages.loader = .{ .ctx = self, .read_entry = readStreamedCbzPage };
+            defer self.cbz_pages.loader = prev_loader;
+            return self.cbz_pages.renderSpread(&self.cbz, self.ctrl.engine.current_page, surf, rect);
+        }
         const res: []const u8 = if (self.book_loader) |h| h.scratch_buf[0..@min(self.active_archive_len, h.scratch_buf.len)] else &.{};
         self.cbz_pages.resident_archive = res;
         return self.cbz_pages.renderSpread(&self.cbz, self.ctrl.engine.current_page, surf, rect);
@@ -197,18 +225,18 @@ pub const ReaderApp = struct {
         self.ctrl.recordSavedPosition(.{ .book_id = book_id, .chapter_index = chapter_index, .page_index = page_index, .progress_permille = pm, .timestamp_s = timestamp_s });
     }
 
-    fn notifyStateChanged(self: *const ReaderApp) void {
+    pub fn notifyStateChanged(self: *const ReaderApp) void {
         if (self.state_changed_hook) |hook| hook.on_state_changed_fn(hook.ctx, self);
     }
 
-    fn enterReadingView(self: *ReaderApp, book_id: u32) void {
+    pub fn enterReadingView(self: *ReaderApp, book_id: u32) void {
         self.stats.beginSession(book_id, self.ctrl.now_ts);
         self.ctrl.screen = .reading;
         self.ctrl.needs_redraw = true;
         self.ctrl.pending_refresh = .gc16_full;
     }
 
-    fn reflowConfig(self: *const ReaderApp) epub_mod.ReflowConfig {
+    pub fn reflowConfig(self: *const ReaderApp) epub_mod.ReflowConfig {
         return epub_mod.ReflowConfig.fromSettings(self.ctrl.settings, self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h);
     }
 
@@ -338,7 +366,7 @@ pub const ReaderApp = struct {
         return .{ .summary = summary, .chosen_spine = chosen_spine, .chosen_xhtml = chosen_xhtml, .ncx_xml = ncx_xml };
     }
 
-    noinline fn applyNcxToc(self: *ReaderApp, ncx_xml: []const u8, chosen_spine: usize, set_heading: bool) void {
+    pub noinline fn applyNcxToc(self: *ReaderApp, ncx_xml: []const u8, chosen_spine: usize, set_heading: bool) void {
         var nav_pts: [24]epub_mod.TocNavPoint = undefined;
         const n = epub_mod.parseNcx(ncx_xml, &nav_pts) catch 0;
         const pkg_opt = if (self.epub_pkg) |*p| (if (p.manifest_count > 0) p else null) else null;
@@ -353,7 +381,7 @@ pub const ReaderApp = struct {
         }
     }
 
-    noinline fn openEpubArchiveInternal(
+    pub noinline fn openEpubArchiveInternal(
         self: *ReaderApp,
         book_id: u32,
         archive_bytes: []const u8,
@@ -422,7 +450,7 @@ pub const ReaderApp = struct {
         return true;
     }
 
-    noinline fn openTxtBuffer(self: *ReaderApp, book_id: u32, txt_bytes: []const u8, resume_pos: ?controller_mod.SavedPosition) void {
+    pub noinline fn openTxtBuffer(self: *ReaderApp, book_id: u32, txt_bytes: []const u8, resume_pos: ?controller_mod.SavedPosition) void {
         const cfg = self.reflowConfig();
         self.epub_pkg = null;
         epub_mod.indexChapterPagesInto(txt_bytes, 0, cfg, &self.epub_pages);
@@ -444,7 +472,7 @@ pub const ReaderApp = struct {
         self.enterReadingView(book_id);
     }
 
-    noinline fn openCbzFromBytes(self: *ReaderApp, book_id: u32, archive_bytes: []const u8) bool {
+    pub noinline fn openCbzFromBytes(self: *ReaderApp, book_id: u32, archive_bytes: []const u8) bool {
         if (!cbz_pages_mod.indexCbzArchive(&self.cbz, archive_bytes)) return false;
         const spreads = self.openLoadedCbz(book_id) catch return false;
         if (self.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = @intCast(@max(spreads, 1));
@@ -455,54 +483,10 @@ pub const ReaderApp = struct {
     /// enters Reading view, and notifies `on_state_changed_fn`. Fails cleanly with an
     /// honest status notice if no loader is attached or loading fails.
     pub noinline fn openBookFromLibrary(self: *ReaderApp, book_id: u32) bool {
-        const book = self.ctrl.shelf.findBook(book_id) orelse return false;
-        self.ctrl.clearStatusNotice();
-        if (self.ctrl.sync.usb_msc.isLibraryWriteLocked()) return self.failLibraryOpen("Library locked by USB");
-        const hook = self.book_loader orelse return self.failLibraryOpen("No book loader attached");
-        if (book.path_len == 0) return self.failLibraryOpen("Book file path missing");
-        if (hook.scratch_buf.len == 0) return self.failLibraryOpen("Book buffer unavailable");
-
-        var path_buf: [library_mod.MAX_PATH_LEN]u8 = undefined;
-        const path_len = book.path_len;
-        @memcpy(path_buf[0..path_len], book.path());
-        const format = book.format;
-        self.active_chapter_xhtml = null;
-        self.active_archive_len = 0;
-
-        const n = hook.load_book_fn(hook.ctx, path_buf[0..path_len], hook.scratch_buf) catch |err| {
-            return self.failLibraryOpen(switch (err) {
-                error.BufferTooSmall => "Book exceeds memory limit",
-                error.NotFound => "Book file not found",
-                error.NotMounted, error.CardNotPresent => "SD card not mounted",
-                else => "Failed to read book",
-            });
-        };
-        if (n == 0 or n > hook.scratch_buf.len) return self.failLibraryOpen("Book file is empty");
-
-        const raw_bytes = hook.scratch_buf[0..n];
-        const saved = self.ctrl.findSavedPosition(book_id);
-        switch (format) {
-            .epub => {
-                if (hook.scratch_buf.len - n < 1024) return self.failLibraryOpen("Book buffer too small");
-                _ = self.openEpubArchiveInternal(book_id, raw_bytes, hook.scratch_buf[n..], saved, true) catch
-                    return self.failLibraryOpen("Invalid EPUB archive");
-                self.active_archive_len = n;
-            },
-            .txt => self.openTxtBuffer(book_id, raw_bytes, saved),
-            .cbz, .manga => {
-                if (!self.openCbzFromBytes(book_id, raw_bytes)) return self.failLibraryOpen("Invalid CBZ archive");
-                self.active_archive_len = n;
-            },
-            else => return self.failLibraryOpen("Unsupported book format"),
-        }
-
-        self.ctrl.recordSavedPosition(self.ctrl.engine.capturePosition(self.ctrl.now_ts));
-        self.ctrl.engine.markProgressSaved();
-        self.notifyStateChanged();
-        return true;
+        return stream_book_mod.openBookFromLibraryImpl(self, book_id);
     }
 
-    fn failLibraryOpen(self: *ReaderApp, msg: []const u8) bool {
+    pub fn failLibraryOpen(self: *ReaderApp, msg: []const u8) bool {
         self.ctrl.setStatusNotice(msg);
         self.ctrl.screen = .library;
         self.ctrl.needs_redraw = true;
@@ -546,7 +530,7 @@ pub const ReaderApp = struct {
         self.ctrl.needs_redraw = true;
     }
 
-    noinline fn populatePageTextFromXhtml(self: *ReaderApp, xhtml: []const u8, page_index: u32, cfg: epub_mod.ReflowConfig) void {
+    pub noinline fn populatePageTextFromXhtml(self: *ReaderApp, xhtml: []const u8, page_index: u32, cfg: epub_mod.ReflowConfig) void {
         self.ctrl.clearPageText();
         if (self.epub_pages.page_count == 0 or page_index >= self.epub_pages.page_count) return;
         const Sink = struct {
@@ -907,6 +891,11 @@ pub const ReaderApp = struct {
                 _ = self.stats.endSession(self.ctrl.now_ts);
                 self.active_chapter_xhtml = null;
                 self.active_archive_len = 0;
+                if (self.active_stream_kind == .rbook) {
+                    if (self.rbook_hook) |rh| if (rh.close_fn) |cf| cf(rh.ctx);
+                }
+                self.active_stream_kind = .none;
+                self.active_stream_zip = null;
                 self.ctrl.clearPageText();
                 self.notifyStateChanged();
             }
@@ -926,9 +915,13 @@ pub const ReaderApp = struct {
         }
         const chapter_changed = self.ctrl.engine.current_chapter != prev_chapter;
         const page_changed = self.ctrl.engine.current_page != prev_page;
-        if (self.ctrl.engine.current_chapter != self.active_chapter_spine and self.active_archive_len > 0) {
+        if (self.ctrl.engine.current_chapter != self.active_chapter_spine) {
             if (self.book_loader) |hook| {
-                if (self.active_archive_len < hook.scratch_buf.len and
+                if (self.active_stream_kind == .stream_epub and stream_book_mod.extractStreamSpineChapter(self, hook.scratch_buf, self.ctrl.engine.current_chapter)) {
+                    self.notifyStateChanged();
+                    return;
+                }
+                if (self.active_archive_len > 0 and self.active_archive_len < hook.scratch_buf.len and
                     self.extractSpineChapterFromArchive(hook.scratch_buf[0..self.active_archive_len], hook.scratch_buf[self.active_archive_len..], self.ctrl.engine.current_chapter))
                 {
                     self.notifyStateChanged();

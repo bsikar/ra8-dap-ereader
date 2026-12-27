@@ -4,16 +4,11 @@
 //! Zero-heap freestanding microSD FAT32 storage & persistence service for
 //! `bsikar/ra8-dap-ereader`.
 //!
-//! Composes `fw_drv_comms` (`SdhiBlockDevice(4)` + `Fat32Volume` +
-//! `AtomicFileWriter`) with:
-//! - Fast FSInfo (`LBA + 1`) & sector-batched FAT32 free-space query + updates
-//! - Zero-heap `ensureDir` (`/DCIM/RA8CAM`, `/STATE`, `/BOOKS`, `/MUSIC`) & `deleteFile`
-//! - Category byte tally for `Settings -> Storage`
-//! - Atomic color JPEG (`.JPG`) + legacy P5 PGM camera capture writer & parser
-//! - Versioned, IEEE CRC-32 verified `/STATE/{READER,DAP,RECENT}.BIN` state persistence.
+//! Composes `fw_drv_comms` FAT32/SDHI with random-access reads, atomic writes, and state persistence.
 
 const std = @import("std");
 pub const wav_parser = @import("wav_parser.zig");
+pub const sd_stream_io = @import("sd_stream_io.zig");
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_DIR_LIST: usize = 32;
@@ -346,6 +341,7 @@ pub fn SdStorageService(comptime Comms: type) type {
         last_card_present: bool = false,
         cached_free_clusters: u32 = 0,
         temp_seq: u16 = 1,
+        range_cache: sd_stream_io.RangeReadCache = .{},
         stats: StorageStats = .{},
         pub fn init(raw_io: BlockIo) Self {
             return .{ .raw_io = raw_io, .blk = BlkDev.init(raw_io) };
@@ -401,6 +397,7 @@ pub fn SdStorageService(comptime Comms: type) type {
         }
         pub fn mount(self: *Self, opts: Comms.MountOptions) StorageError!void {
             self.mounted = false;
+            self.range_cache.invalidate();
             self.stats = .{};
             self.last_card_present = self.isCardPresent();
             if (!self.last_card_present) return StorageError.CardNotPresent;
@@ -419,6 +416,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             if (self.mounted) _ = self.blk.flushAll() catch {};
             self.mounted = false;
             self.user_ejected = true;
+            self.range_cache.invalidate();
             self.cached_free_clusters = 0;
             self.stats = .{ .sd_present = self.isCardPresent() };
         }
@@ -498,7 +496,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             }
             return total;
         }
-        /// Ensure every 8.3 directory component in `abs_path` exists (e.g. `"/DCIM/RA8CAM"`).
         pub fn ensureDir(self: *Self, abs_path: []const u8) StorageError!u32 {
             const v = try self.volume();
             if (abs_path.len == 0 or abs_path[0] != '/') return StorageError.InvalidPath;
@@ -537,8 +534,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             }
             return parent_clus;
         }
-        /// Atomically write one or more byte slices into `dir_path`/`file_name_83`
-        /// via temp staging, read-back CRC-32 check, and single-sector rename.
         fn joinPath(dir_path: []const u8, name: []const u8, out: []u8) ?[]const u8 {
             const need_slash = dir_path.len == 0 or dir_path[dir_path.len - 1] != '/';
             const total = dir_path.len + @as(usize, @intFromBool(need_slash)) + name.len;
@@ -577,6 +572,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             for (chunks) |chunk| {
                 writer.write(chunk) catch |err| return mapAtomicToStorage(err);
             }
+            self.range_cache.invalidate();
             const receipt = writer.commit(.{ .verify_readback = true }) catch |err|
                 return mapAtomicToStorage(err);
             const used_clus: u32 = if (receipt.bytes_written == 0) 0 else @intCast((receipt.bytes_written + clus_bytes - 1) / clus_bytes);
@@ -590,7 +586,6 @@ pub fn SdStorageService(comptime Comms: type) type {
         pub fn writeFileAtomic(self: *Self, dir_path: []const u8, file_name_83: []const u8, data: []const u8) StorageError!Comms.CommitReceipt {
             return self.writeAtomicChunks(dir_path, file_name_83, &.{data});
         }
-        /// Stream-read up to `out.len` prefix bytes of `abs_path` and report true file size.
         pub fn readFileHead(self: *Self, abs_path: []const u8, out: []u8) StorageError!struct { read: usize, size: u32 } {
             const v = try self.volume();
             var f = v.openFile(abs_path) catch |err| return mapFatToStorage(err);
@@ -607,7 +602,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             if (res.size > out.len) return StorageError.BufferTooSmall;
             return res.read;
         }
-        /// Zero-heap streaming read of `dir`/`name` into `dst`, rejecting overflow cleanly.
         pub fn readFileToBuf(self: *Self, dir: []const u8, name: []const u8, dst: []u8) StorageError!usize {
             if (dir.len == 0 or dir[0] != '/') return StorageError.InvalidPath;
             if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
@@ -648,19 +642,35 @@ pub fn SdStorageService(comptime Comms: type) type {
             }
             return out[0..count];
         }
-        /// List e-book files (`*.EPUB`, `*.CBZ`, `*.TXT`, case-insensitive) in `/BOOKS`.
         pub fn listBooks(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
-            return self.listDirByExt(dir_books, &.{ ".EPUB", ".CBZ", ".TXT" }, out);
+            return self.listDirByExt(dir_books, &.{ ".EPUB", ".CBZ", ".RBOOK", ".TXT" }, out);
         }
-        /// List audio tracks (`*.WAV`, `*.FLAC`, `*.MP3`, case-insensitive) in `/MUSIC`.
+        pub fn statFileSize(self: *Self, abs_path: []const u8) StorageError!u32 {
+            return sd_stream_io.StreamIo(Comms).statFileSize(try self.volume(), abs_path);
+        }
+        pub fn readFileRange(self: *Self, abs_path: []const u8, offset: u64, dst: []u8) StorageError!usize {
+            return sd_stream_io.StreamIo(Comms).readFileRangeCached(try self.volume(), &self.range_cache, abs_path, offset, dst);
+        }
+        pub fn openTempRandomWriter(self: *Self, dir_path: []const u8) StorageError!sd_stream_io.StreamIo(Comms).RandomTempWriter {
+            self.range_cache.invalidate();
+            const seq = self.temp_seq;
+            self.temp_seq +%= 1;
+            return sd_stream_io.StreamIo(Comms).RandomTempWriter.begin(try self.volume(), dir_path, seq);
+        }
+        pub fn commitTempSwap(self: *Self, dir_path: []const u8, temp_name: []const u8, target_name: []const u8, orig_name: []const u8) StorageError!void {
+            self.range_cache.invalidate();
+            const v = try self.volume();
+            try sd_stream_io.StreamIo(Comms).commitTempSwap(v, dir_path, temp_name, target_name, orig_name);
+            self.cached_free_clusters = self.queryFreeClusters() catch self.cached_free_clusters;
+            _ = self.blk.flushAll() catch |err| return mapSdToStorage(err);
+            _ = self.refreshStats();
+        }
         pub fn listMusic(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
             return self.listDirByExt(dir_music, &.{ ".WAV", ".FLAC", ".MP3" }, out);
         }
-        /// List camera captures (`*.JPG`, `*.PGM`, case-insensitive) in `/DCIM/RA8CAM`.
         pub fn listCamera(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
             return self.listDirByExt(dir_camera, &.{ ".JPG", ".PGM" }, out);
         }
-        /// Delete `/STATE/{READER,DAP,RECENT}.BIN` for factory reset, returning count deleted.
         pub fn wipeStateFiles(self: *Self) StorageError!u8 {
             const v = try self.volume();
             if (v.io.isWriteProtected(v.io.ptr)) return StorageError.WriteProtected;
@@ -675,7 +685,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             }
             return deleted;
         }
-        /// Delete a regular 8.3 file and reclaim its FAT32 cluster chain.
         pub fn deleteFile(self: *Self, abs_path: []const u8) StorageError!u32 {
             const v = try self.volume();
             if (abs_path.len < 2 or abs_path[0] != '/') return StorageError.InvalidPath;
@@ -688,6 +697,7 @@ pub fn SdStorageService(comptime Comms: type) type {
                 return StorageError.InvalidFileName;
             const dir_ent = v.statPath(dir_path) catch |err| return mapFatToStorage(err);
             if (!dir_ent.is_dir) return StorageError.NotADirectory;
+            self.range_cache.invalidate();
             const freed = try deleteEntryInDir(v, dir_ent.first_cluster, &short_name);
             self.cached_free_clusters = @min(self.cached_free_clusters +| freed, v.bpb.total_clusters);
             try writeFsInfoFreeClusters(v, self.cached_free_clusters);
@@ -695,7 +705,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             _ = self.refreshStats();
             return freed;
         }
-        /// Atomically save a baseline JFIF color JPEG into `/DCIM/RA8CAM/<IMG_xxxx.JPG>` (KiB >= 1).
         pub fn saveCameraJpg(self: *Self, req_path: []const u8, jpeg_bytes: []const u8) StorageError!u32 {
             if (jpeg_bytes.len < 4 or jpeg_bytes[0] != 0xFF or jpeg_bytes[1] != 0xD8) return StorageError.CorruptState;
             var name_buf: [12]u8 = undefined;
@@ -703,7 +712,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             const receipt = try self.writeFileAtomic(dir_camera, file_name, jpeg_bytes);
             return @max(@as(u32, 1), (receipt.bytes_written + 1023) / 1024);
         }
-        /// Atomically save a legacy grayscale P5 PGM capture into `/DCIM/RA8CAM/<IMG_xxxx.PGM>`.
         pub fn saveCameraPgm(self: *Self, req_path: []const u8, width: u16, height: u16, pixels: []const u8) StorageError!u32 {
             const expected: usize = @as(usize, width) * @as(usize, height);
             if (expected == 0 or pixels.len < expected) return StorageError.BufferTooSmall;
@@ -714,7 +722,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             const receipt = try self.writeAtomicChunks(dir_camera, file_name, &.{ hdr, pixels[0..expected] });
             return @max(@as(u32, 1), (receipt.bytes_written + 1023) / 1024);
         }
-        /// Read a saved PGM file from FAT32 and validate its P5 header.
         pub fn readCameraPgm(self: *Self, abs_path: []const u8, out_buf: []u8) StorageError!struct { header: PgmHeader, total_bytes: usize } {
             const n = try self.readFile(abs_path, out_buf);
             const hdr = parsePgmHeader(out_buf[0..n]) orelse return StorageError.CorruptState;
@@ -748,7 +755,6 @@ pub fn SdStorageService(comptime Comms: type) type {
         pub fn loadRecentState(self: *Self) StorageError!RecentStateRecord {
             return self.loadState(RecentStateRecord, "/STATE/RECENT.BIN");
         }
-        /// Comptime binder producing `camera.Gallery.CaptureSink` wired to `saveCameraPgm`.
         pub fn bindCameraCaptureSink(
             comptime TargetSink: type,
             ctx: *struct { storage: *Self, provider: CameraFrameProvider },
@@ -771,7 +777,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             };
             return .{ .ctx = @ptrCast(ctx), .write_fn = Glue.writeFn };
         }
-        // --- FAT32 internal helpers over Comms.Fat32Volume ---
         fn isValidFsInfo(sec: *const [SECTOR_SIZE]u8) bool {
             return std.mem.readInt(u32, sec[0..4], .little) == fsinfo_lead_sig and
                 std.mem.readInt(u32, sec[fsinfo_off_struct..][0..4], .little) == fsinfo_struct_sig and
@@ -795,8 +800,6 @@ pub fn SdStorageService(comptime Comms: type) type {
             std.mem.writeInt(u32, sec[fsinfo_off_free..][0..4], free_cnt, .little);
             v.io.writeSector(v.io.ptr, lba, &sec) catch return StorageError.IoFailed;
         }
-        /// Scan FAT0 sector-by-sector (128 clusters per block read): when `first_free_out`
-        /// is non-null, stops at the first free cluster; otherwise returns total free count.
         fn scanFat0(v: *FatVol, stop_on_first: bool) StorageError!u32 {
             var count: u32 = 0;
             var sec_buf: [SECTOR_SIZE]u8 = undefined;
@@ -1222,8 +1225,12 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
                 return raw;
             }
             pub fn listDir(self: *@This(), dir_clus: u32, out: []DirEntry) Fat32Error![]DirEntry {
+                const lfn_offs = [_]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
                 var cnt: usize = 0;
                 var cur: ?u32 = dir_clus;
+                var lfn_buf: [260]u8 = @splat(0);
+                var lfn_valid = false;
+                var lfn_csum: u8 = 0;
                 while (cur) |c| {
                     const base = try self.bpb.clusterToLba(c);
                     var s: u32 = 0;
@@ -1233,24 +1240,61 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
                         while (off < SECTOR_SIZE) : (off += 32) {
                             const ent = self.sector_buf[off .. off + 32];
                             if (ent[0] == 0x00) return out[0..cnt];
-                            if (ent[0] == 0xE5 or ent[11] == 0x0F or (ent[11] & 0x08) != 0) continue;
+                            if (ent[0] == 0xE5) {
+                                lfn_valid = false;
+                                continue;
+                            }
+                            if (ent[11] == 0x0F) {
+                                const ord = ent[0];
+                                const seq = ord & 0x1F;
+                                if (seq >= 1 and seq <= 20) {
+                                    if ((ord & 0x40) != 0) {
+                                        @memset(&lfn_buf, 0);
+                                        lfn_valid = true;
+                                        lfn_csum = ent[13];
+                                    }
+                                    if (lfn_valid and ent[13] == lfn_csum) {
+                                        const bp: usize = @as(usize, seq - 1) * 13;
+                                        for (lfn_offs, 0..) |co, ci| {
+                                            const ch = std.mem.readInt(u16, ent[co..][0..2], .little);
+                                            if (ch == 0x0000 or ch == 0xFFFF) break;
+                                            if (bp + ci < lfn_buf.len) lfn_buf[bp + ci] = @truncate(ch);
+                                        }
+                                    } else lfn_valid = false;
+                                } else lfn_valid = false;
+                                continue;
+                            }
+                            if ((ent[11] & 0x08) != 0) {
+                                lfn_valid = false;
+                                continue;
+                            }
                             var item = DirEntry{
                                 .is_dir = (ent[11] & 0x10) != 0,
                                 .first_cluster = (@as(u32, std.mem.readInt(u16, ent[20..22], .little)) << 16) | std.mem.readInt(u16, ent[26..28], .little),
                                 .file_size = std.mem.readInt(u32, ent[28..32], .little),
                             };
-                            const bname = std.mem.trimEnd(u8, ent[0..8], " ");
-                            const ext = std.mem.trimEnd(u8, ent[8..11], " ");
-                            var d: usize = 0;
-                            @memcpy(item.name_buf[0..bname.len], bname);
-                            d += bname.len;
-                            if (ext.len > 0) {
-                                item.name_buf[d] = '.';
-                                d += 1;
-                                @memcpy(item.name_buf[d .. d + ext.len], ext);
-                                d += ext.len;
+                            var sum: u8 = 0;
+                            for (ent[0..11]) |b| sum = ((sum & 1) << 7) +% (sum >> 1) +% b;
+                            if (lfn_valid and sum == lfn_csum) {
+                                const lfn_s = std.mem.sliceTo(&lfn_buf, 0);
+                                const ln = @min(lfn_s.len, item.name_buf.len);
+                                @memcpy(item.name_buf[0..ln], lfn_s[0..ln]);
+                                item.name_len = @intCast(ln);
+                            } else {
+                                const bname = std.mem.trimEnd(u8, ent[0..8], " ");
+                                const ext = std.mem.trimEnd(u8, ent[8..11], " ");
+                                var d: usize = 0;
+                                @memcpy(item.name_buf[0..bname.len], bname);
+                                d += bname.len;
+                                if (ext.len > 0) {
+                                    item.name_buf[d] = '.';
+                                    d += 1;
+                                    @memcpy(item.name_buf[d .. d + ext.len], ext);
+                                    d += ext.len;
+                                }
+                                item.name_len = @intCast(d);
                             }
-                            item.name_len = @intCast(d);
+                            lfn_valid = false;
                             if (std.mem.eql(u8, item.name(), ".") or std.mem.eql(u8, item.name(), "..")) continue;
                             if (cnt < out.len) {
                                 out[cnt] = item;
@@ -1533,6 +1577,79 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
     const freed = try svc2.deleteFile("/DCIM/RA8CAM/IMG_0001.PGM");
     try std.testing.expectEqual(@as(u32, 1), freed);
     try std.testing.expectEqual(free_before_del + 1, svc2.cached_free_clusters);
+
+    // Stage 13: statFileSize, multi-cluster readFileRange, temp random write, verifyRbook, abort, and commitTempSwap -> .RBOOK.
+    {
+        const rbook_mod = @import("rbook_format.zig");
+        _ = try svc2.ensureDir(dir_books);
+        var cbz_data: [3000]u8 = undefined;
+        for (&cbz_data, 0..) |*b, i| b.* = @truncate((i * 37) ^ 0x5A);
+        _ = try svc2.writeFileAtomic(dir_books, "MANGA.CBZ", &cbz_data);
+        try std.testing.expectEqual(@as(u32, 3000), try svc2.statFileSize("/BOOKS/MANGA.CBZ"));
+
+        var range_buf: [512]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 512), try svc2.readFileRange("/BOOKS/MANGA.CBZ", 900, &range_buf));
+        try std.testing.expectEqualSlices(u8, cbz_data[900 .. 900 + 512], &range_buf);
+        try std.testing.expectEqual(@as(usize, 100), try svc2.readFileRange("/BOOKS/MANGA.CBZ", 2900, &range_buf));
+        try std.testing.expectEqualSlices(u8, cbz_data[2900..3000], range_buf[0..100]);
+        try std.testing.expectEqual(@as(usize, 0), try svc2.readFileRange("/BOOKS/MANGA.CBZ", 9999, &range_buf));
+
+        // Abort removes temp and keeps original intact.
+        var tw_abort = try svc2.openTempRandomWriter(dir_books);
+        try tw_abort.writeAt(0, "PARTIAL");
+        try tw_abort.syncDirEntry();
+        tw_abort.abort();
+        try std.testing.expectEqual(@as(u32, 3000), try svc2.statFileSize("/BOOKS/MANGA.CBZ"));
+
+        // Write valid .RBOOK into ~OPTxxxx.TMP -> verifyRbook over readFileRange -> commitTempSwap -> MANGA.RBOOK!
+        var tw = try svc2.openTempRandomWriter(dir_books);
+        errdefer tw.abort();
+        const page_px: [32]u8 = @splat(0x12);
+        const specs = [_]rbook_mod.WritePageSpec{.{ .width = 8, .height = 8, .codec = .rle_gray4, .raw_gray4 = &page_px }};
+        const prov = rbook_mod.SlicePageProvider{ .pages = &specs };
+        var raw_s: [64]u8 = undefined;
+        var enc_s: [128]u8 = undefined;
+        const wrep = try rbook_mod.writeRbookFromPages(
+            tw.rbookWriteHook(),
+            .{ .panel_w = 8, .panel_h = 8, .flags = rbook_mod.FLAG_IMAGE_PAGES | rbook_mod.FLAG_RTL, .title = "Manga" },
+            1,
+            prov.hook(),
+            &.{},
+            &raw_s,
+            &enc_s,
+        );
+        try tw.syncDirEntry();
+
+        var tmp_path_buf: [64]u8 = undefined;
+        const tmp_path = std.fmt.bufPrint(&tmp_path_buf, "/BOOKS/{s}", .{tw.name()}) catch unreachable;
+        const VerifyCtx = struct {
+            svc: *Svc,
+            path: []const u8,
+            fn readAt(raw: ?*anyopaque, off: u64, dst: []u8) bool {
+                const c: *@This() = @ptrCast(@alignCast(raw.?));
+                const n = c.svc.readFileRange(c.path, off, dst) catch return false;
+                return n == dst.len;
+            }
+        };
+        var vctx = VerifyCtx{ .svc = &svc2, .path = tmp_path };
+        const vrep = try rbook_mod.verifyRbook(
+            .{ .ctx = &vctx, .file_size = wrep.total_size, .read_at_fn = VerifyCtx.readAt },
+            &enc_s,
+            null,
+        );
+        try std.testing.expectEqual(@as(u32, 1), vrep.page_count);
+
+        var tname: [12]u8 = undefined;
+        @memcpy(&tname, tw.name());
+        tw.disarm();
+        try svc2.commitTempSwap(dir_books, &tname, "MANGA.RBOOK", "MANGA.CBZ");
+        try std.testing.expectError(StorageError.NotFound, svc2.statFileSize("/BOOKS/MANGA.CBZ"));
+        try std.testing.expectEqual(@as(u32, @intCast(wrep.total_size)), try svc2.statFileSize("/BOOKS/MANGA.RBOOK"));
+        var books_buf: [8]MediaEntry = undefined;
+        const books = try svc2.listBooks(&books_buf);
+        try std.testing.expectEqual(@as(usize, 1), books.len);
+        try std.testing.expect(std.ascii.eqlIgnoreCase(books[0].name(), "MANGA.RBOOK"));
+    }
 
     // Hot-eject detection transitions cleanly to unmounted / stats_valid=false.
     disk.inserted = false;

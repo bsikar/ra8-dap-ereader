@@ -99,7 +99,11 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
 
         fn deleteEntry(ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, is_dir: bool) FileError!void {
             if (is_dir) return rmdir(ctx, dir_path, entry_name);
-            _ = try boundOf(ctx);
+            const b = try boundOf(ctx);
+            if (comptime @hasDecl(Ops, "deleteFile")) {
+                Ops.deleteFile(b.vol, b.io, dir_path, entry_name) catch |err| return mapErr(err);
+                return;
+            }
             return error.Unsupported;
         }
     };

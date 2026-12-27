@@ -71,7 +71,7 @@ pub const DirItem = struct {
 /// Classify a directory entry by directory flag or case-insensitive extension.
 pub fn classifyKind(item_name: []const u8, is_dir: bool) DirItemKind {
     if (is_dir) return .dir;
-    if (hasAnyExtIgnoreCase(item_name, &.{ ".EPUB", ".CBZ", ".TXT", ".PDF", ".MOBI", ".FB2" })) return .book;
+    if (hasAnyExtIgnoreCase(item_name, &.{ ".EPUB", ".CBZ", ".RBOOK", ".TXT", ".PDF", ".MOBI", ".FB2" })) return .book;
     if (hasAnyExtIgnoreCase(item_name, &.{ ".WAV", ".FLAC", ".MP3", ".OGG", ".OPUS", ".AAC", ".M4A", ".ALAC", ".DSF" })) return .audio;
     if (hasAnyExtIgnoreCase(item_name, &.{ ".PGM", ".PPM", ".BMP", ".PNG", ".JPG", ".JPEG", ".GIF", ".WEBP", ".SVG" })) return .image;
     if (hasAnyExtIgnoreCase(item_name, &.{ ".FWAPP", ".FWA" })) return .app_pkg;
@@ -308,6 +308,20 @@ pub fn SdFileOps(comptime Comms: type) type {
             try deleteFoundSlots(block_io, &found);
             try syncDevice(block_io);
 
+            const freed = if (found.first_cluster >= 2) try freeChain(vol, block_io, found.first_cluster) else 0;
+            if (freed > 0) try adjustFsInfoFreeCount(vol, block_io, @as(i64, freed), found.first_cluster);
+            try syncDevice(block_io);
+        }
+
+        /// Remove a regular file (8.3 or LFN), reclaim its cluster chain, and update FSInfo.
+        pub fn deleteFile(vol: *FatVol, block_io: BlockIo, parent_dir: []const u8, name: []const u8) FileOpsError!void {
+            try bindIo(vol, block_io, true);
+            try validateEntryName(name);
+            const parent_clus = try resolveDirPath(vol, block_io, parent_dir, null);
+            const found = (try findInDir(vol, block_io, parent_clus, .{ .by_name = name })) orelse return FileOpsError.NotFound;
+            if (found.is_dir) return FileOpsError.IsADirectory;
+            try deleteFoundSlots(block_io, &found);
+            try syncDevice(block_io);
             const freed = if (found.first_cluster >= 2) try freeChain(vol, block_io, found.first_cluster) else 0;
             if (freed > 0) try adjustFsInfoFreeCount(vol, block_io, @as(i64, freed), found.first_cluster);
             try syncDevice(block_io);

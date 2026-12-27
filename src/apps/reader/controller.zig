@@ -976,6 +976,7 @@ fn mapBookFormat(fmt: BookFormat) DocumentFormat {
         .longstrip => .longstrip,
         .pdf => .pdf,
         .txt => .txt,
+        .rbook => .rbook,
     };
 }
 

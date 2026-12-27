@@ -357,6 +357,11 @@ pub fn build(b: *std.Build) void {
                 .optimize = emu_optimize,
                 .imports = &.{.{ .name = "ra8", .module = ra8_mod }},
             });
+            const rbook_emu_mod = b.createModule(.{
+                .root_source_file = b.path("src/board/rbook_format.zig"),
+                .target = target,
+                .optimize = emu_optimize,
+            });
             const emu_root_mod = b.createModule(.{
                 .root_source_file = b.path("emu/root.zig"),
                 .target = target,
@@ -364,6 +369,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "ra8", .module = ra8_mod },
                     .{ .name = "parts", .module = parts_mod },
+                    .{ .name = "rbook_format", .module = rbook_emu_mod },
                 },
             });
             const mcp_mod = b.createModule(.{

@@ -37,6 +37,7 @@ pub const DocumentFormat = enum(u8) {
     longstrip = 4,
     pdf = 5,
     txt = 6,
+    rbook = 7,
 };
 
 pub const ReadingMode = enum(u8) {
@@ -49,7 +50,7 @@ pub const ReadingMode = enum(u8) {
         return switch (fmt) {
             .manga => .manga_rtl,
             .longstrip => .longstrip,
-            .cbz, .cbr, .pdf => if (rtl_default) .manga_rtl else .paged_fixed,
+            .cbz, .cbr, .pdf, .rbook => if (rtl_default) .manga_rtl else .paged_fixed,
             .epub, .txt => .paged_reflow,
         };
     }
@@ -280,7 +281,7 @@ pub const ReaderEngine = struct {
 
     pub fn setRtl(self: *ReaderEngine, rtl: bool) void {
         self.rtl_active = rtl;
-        if (self.format == .cbz or self.format == .cbr or self.format == .manga) {
+        if (self.format == .cbz or self.format == .cbr or self.format == .manga or self.format == .rbook) {
             self.mode = if (rtl) .manga_rtl else .paged_fixed;
         }
     }

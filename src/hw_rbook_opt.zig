@@ -1,0 +1,599 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Zero-heap freestanding glue for:
+//! - Streaming multi-GB `.EPUB`/`.CBZ` reads (`stream_zip` over `sd_storage.readFileRange`)
+//! - Native O(1) `.RBOOK` reader (`board.rbook_format.RbookReader` + `gray4` direct blit)
+//! - Destructive `.CBZ`/fixed-layout `.EPUB` -> `.RBOOK` optimizer (`FilesApp.setOptimizeHook`)
+//!   with `~OPTxxxx.TMP` staging, full `verifyRbook` read-back CRC verification, and atomic swap.
+//! All heavy helpers are `noinline` so CPU0 stack remains well within 32 KiB `MSPLIM`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const ui_gfx = @import("ui_gfx");
+const board = @import("board/root.zig");
+const wavec = @import("hw_wavec_hooks.zig");
+const media = @import("hw_media_hooks.zig");
+
+const rbook = board.rbook_format;
+const assets_cache = board.linker_contract.sdram_app_assets_cache;
+
+/// Non-aliasing SDRAM scratch windows in `SDRAM_APP_ASSETS_CACHE` after Wave C scratch.
+pub const sdram_rbook_page_base: usize = wavec.sdram_wavec_end;
+pub const sdram_rbook_page_size: usize = 1024 * 1024;
+pub const sdram_rbook_scratch_base: usize = sdram_rbook_page_base + sdram_rbook_page_size;
+pub const sdram_rbook_scratch_size: usize = 1024 * 1024;
+pub const sdram_rbook_io_base: usize = sdram_rbook_scratch_base + sdram_rbook_scratch_size;
+pub const sdram_rbook_io_size: usize = 1024 * 1024;
+pub const sdram_rbook_meta_base: usize = sdram_rbook_io_base + sdram_rbook_io_size;
+pub const sdram_rbook_meta_size: usize = 64 * 1024;
+pub const sdram_rbook_end: usize = sdram_rbook_meta_base + sdram_rbook_meta_size;
+
+pub const MAX_OPT_PAGES: usize = 256;
+
+comptime {
+    if (sdram_rbook_end > assets_cache.base + assets_cache.size)
+        @compileError("hw_rbook_opt SDRAM scratch overflows SDRAM_APP_ASSETS_CACHE");
+    if (sdram_rbook_page_size < rbook.DEFAULT_PANEL_GRAY4_BYTES)
+        @compileError("sdram_rbook_page_size must hold one 1072x1448 gray4 page");
+}
+
+fn sdramSlice(base: usize, size: usize) []u8 {
+    if (builtin.os.tag == .freestanding) {
+        const ptr: [*]u8 = @ptrFromInt(base);
+        return ptr[0..size];
+    }
+    return &.{};
+}
+
+/// Blits a decoded packed `gray4` `.RBOOK` page (`src_w x src_h`) into `surf` inside `rect`
+/// with aspect-preserving fit-contain (direct fast copy when dimensions match).
+pub noinline fn blitGray4PageToSurface(
+    src_gray4: []const u8,
+    src_w: u16,
+    src_h: u16,
+    surf: *ui_gfx.Surface,
+    rect: ui_gfx.Rect,
+) bool {
+    if (src_w == 0 or src_h == 0 or rect.w == 0 or rect.h == 0) return false;
+    const src_stride: usize = (@as(usize, src_w) + 1) / 2;
+    if (src_gray4.len < src_stride * @as(usize, src_h)) return false;
+
+    const rw: u32 = rect.w;
+    const rh: u32 = rect.h;
+    const sw: u32 = src_w;
+    const sh: u32 = src_h;
+    var dst_w: u16 = undefined;
+    var dst_h: u16 = undefined;
+    if (sw * rh >= sh * rw) {
+        dst_w = rect.w;
+        dst_h = @intCast(@max(@as(u32, 1), @min(rh, (sh * rw) / sw)));
+    } else {
+        dst_h = rect.h;
+        dst_w = @intCast(@max(@as(u32, 1), @min(rw, (sw * rh) / sh)));
+    }
+    if (dst_w < rect.w or dst_h < rect.h) surf.fillRect(rect, ui_gfx.Color.WHITE);
+
+    const ox: u16 = rect.x + (rect.w - dst_w) / 2;
+    const oy: u16 = rect.y + (rect.h - dst_h) / 2;
+    const step_x: u32 = (sw << 16) / @as(u32, dst_w);
+    const step_y: u32 = (sh << 16) / @as(u32, dst_h);
+
+    if (surf.format == .gray4 and surf.pixels != null) {
+        const fb = surf.pixels.?;
+        const gx0: usize = @as(usize, surf.clip.x) + ox;
+        const gy0: usize = @as(usize, surf.clip.y) + oy;
+        const max_w: usize = if (gx0 < surf.fb_w) @min(@as(usize, dst_w), surf.fb_w - gx0) else 0;
+        const max_h: usize = if (gy0 < surf.fb_h) @min(@as(usize, dst_h), surf.fb_h - gy0) else 0;
+
+        if (src_w == dst_w and src_h == dst_h and (gx0 & 1) == 0 and (max_w & 1) == 0) {
+            const copy_bytes = max_w >> 1;
+            const dst_x_byte = gx0 >> 1;
+            for (0..max_h) |dy| {
+                const dst_off = (gy0 + dy) * surf.stride_bytes + dst_x_byte;
+                const src_off = dy * src_stride;
+                @memcpy(fb[dst_off .. dst_off + copy_bytes], src_gray4[src_off .. src_off + copy_bytes]);
+            }
+            surf.markDirtyLocal(rect);
+            return true;
+        }
+
+        var ay: u32 = 0;
+        for (0..max_h) |dy| {
+            const sy: usize = @min(@as(usize, ay >> 16), @as(usize, src_h) - 1);
+            ay +%= step_y;
+            const src_row = src_gray4[sy * src_stride ..];
+            const dst_row = fb[(gy0 + dy) * surf.stride_bytes ..];
+            var ax: u32 = 0;
+            for (0..max_w) |dx| {
+                const sx: usize = @min(@as(usize, ax >> 16), @as(usize, src_w) - 1);
+                ax +%= step_x;
+                const sb = src_row[sx >> 1];
+                const g4: u8 = if ((sx & 1) == 0) (sb >> 4) else (sb & 0x0F);
+                const gx = gx0 + dx;
+                const bi = gx >> 1;
+                dst_row[bi] = if ((gx & 1) == 0) (dst_row[bi] & 0x0F) | (g4 << 4) else (dst_row[bi] & 0xF0) | g4;
+            }
+        }
+        surf.markDirtyLocal(rect);
+        return true;
+    }
+
+    var ay: u32 = 0;
+    var dy: u16 = 0;
+    while (dy < dst_h) : (dy += 1) {
+        const sy: usize = @min(@as(usize, ay >> 16), @as(usize, src_h) - 1);
+        ay +%= step_y;
+        const row_off = sy * src_stride;
+        var ax: u32 = 0;
+        var dx: u16 = 0;
+        while (dx < dst_w) : (dx += 1) {
+            const sx: usize = @min(@as(usize, ax >> 16), @as(usize, src_w) - 1);
+            ax +%= step_x;
+            const b = src_gray4[row_off + (sx >> 1)];
+            const g4: u4 = if ((sx & 1) == 0) @truncate(b >> 4) else @truncate(b & 0x0F);
+            surf.setPixelUncheckedDirty(ox + dx, oy + dy, ui_gfx.Color.fromGray4(g4));
+        }
+    }
+    surf.markDirtyLocal(rect);
+    return true;
+}
+
+/// Replaces the extension of `orig_name` (e.g. `"manga.cbz"`) with `".rbook"`.
+pub fn buildRbookTargetName(orig_name: []const u8, out: []u8) ?[]const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, orig_name, '.') orelse return null;
+    if (dot == 0) return null;
+    const stem = orig_name[0..dot];
+    const ext = ".rbook";
+    if (stem.len + ext.len > out.len) return null;
+    @memcpy(out[0..stem.len], stem);
+    @memcpy(out[stem.len .. stem.len + ext.len], ext);
+    return out[0 .. stem.len + ext.len];
+}
+
+pub fn splitParentAndBase(abs_path: []const u8) ?struct { dir: []const u8, base: []const u8 } {
+    if (abs_path.len < 2 or abs_path[0] != '/') return null;
+    const slash = std.mem.lastIndexOfScalar(u8, abs_path, '/') orelse return null;
+    const base = abs_path[slash + 1 ..];
+    if (base.len == 0) return null;
+    const dir = if (slash == 0) "/" else abs_path[0..slash];
+    return .{ .dir = dir, .base = base };
+}
+
+fn naturalLess(a: []const u8, b: []const u8) bool {
+    var ia: usize = 0;
+    var ib: usize = 0;
+    while (ia < a.len and ib < b.len) {
+        const da = std.ascii.isDigit(a[ia]);
+        const db = std.ascii.isDigit(b[ib]);
+        if (da and db) {
+            var va: u64 = 0;
+            var vb: u64 = 0;
+            while (ia < a.len and std.ascii.isDigit(a[ia])) : (ia += 1) {
+                va = va *| 10 +| (a[ia] - '0');
+            }
+            while (ib < b.len and std.ascii.isDigit(b[ib])) : (ib += 1) {
+                vb = vb *| 10 +| (b[ib] - '0');
+            }
+            if (va != vb) return va < vb;
+        } else {
+            const ca = std.ascii.toLower(a[ia]);
+            const cb = std.ascii.toLower(b[ib]);
+            if (ca != cb) return ca < cb;
+            ia += 1;
+            ib += 1;
+        }
+    }
+    return a.len < b.len;
+}
+
+pub fn RbookAndStreamHost(
+    comptime Sys: type,
+    comptime FilesMod: type,
+    comptime ReaderMod: type,
+) type {
+    const StreamZip = ReaderMod.stream_zip;
+    const OptEntry = struct {
+        entry: StreamZip.StreamZipEntry = .{},
+    };
+    const MetaArena = struct {
+        zip_arch: StreamZip.StreamZipArchive = .{},
+        opt_arch: StreamZip.StreamZipArchive = .{},
+        opt_entries: [MAX_OPT_PAGES]OptEntry = undefined,
+    };
+
+    comptime {
+        if (@sizeOf(MetaArena) > sdram_rbook_meta_size)
+            @compileError("RbookAndStreamHost MetaArena exceeds sdram_rbook_meta_size");
+    }
+
+    return struct {
+        const Self = @This();
+        const OptErr = FilesMod.OptimizeError;
+        const OptReport = FilesMod.OptimizeReport;
+
+        sys_ptr: ?*Sys = null,
+        stream_path_buf: [128]u8 = @splat(0),
+        stream_path_len: u8 = 0,
+        stream_size: u64 = 0,
+
+        rbook_path_buf: [128]u8 = @splat(0),
+        rbook_path_len: u8 = 0,
+        rbook_size: u64 = 0,
+        rbook_reader: rbook.RbookReader = .{ .header = .{} },
+        rbook_open: bool = false,
+
+        fn metaArena() ?*MetaArena {
+            if (builtin.os.tag == .freestanding) {
+                return @ptrFromInt(sdram_rbook_meta_base);
+            }
+            return null;
+        }
+
+        pub fn attach(self: *Self, sys: *Sys) void {
+            self.sys_ptr = sys;
+            self.rbook_open = false;
+
+            if (metaArena()) |arena| {
+                sys.reader_app.attachStreamBookHook(.{
+                    .ctx = @ptrCast(self),
+                    .open_fn = openStreamZip,
+                    .archive_storage = &arena.zip_arch,
+                    .comp_scratch = sdramSlice(sdram_rbook_io_base, sdram_rbook_io_size),
+                });
+            }
+            sys.reader_app.attachRbookHook(.{
+                .ctx = @ptrCast(self),
+                .open_fn = openRbookFile,
+                .read_toc_fn = readRbookToc,
+                .render_page_fn = renderRbookPage,
+                .close_fn = closeRbookFile,
+            });
+            sys.files_app.inner.setOptimizeHook(.{
+                .ctx = @ptrCast(self),
+                .optimize_fn = optimizeFileToRbook,
+            });
+        }
+
+        // --- 1. Streaming multi-GB ZIP host glue ---
+
+        fn openStreamZip(raw: ?*anyopaque, path: []const u8) anyerror!StreamZip.ReadAtHook {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            const sys = self.sys_ptr orelse return error.NotMounted;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return error.NotMounted;
+            if (path.len == 0 or path.len > self.stream_path_buf.len) return error.InvalidPath;
+            sys.hw_services.rebindIoPtrs();
+            const sz = try sys.hw_services.sd_svc.statFileSize(path);
+            @memcpy(self.stream_path_buf[0..path.len], path);
+            self.stream_path_len = @intCast(path.len);
+            self.stream_size = sz;
+            return .{
+                .ctx = @ptrCast(self),
+                .file_size = sz,
+                .read_at = readStreamZipAt,
+            };
+        }
+
+        fn readStreamZipAt(raw: ?*anyopaque, offset: u64, dst: []u8) usize {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return 0));
+            const sys = self.sys_ptr orelse return 0;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return 0;
+            if (self.stream_path_len == 0) return 0;
+            sys.hw_services.rebindIoPtrs();
+            return sys.hw_services.sd_svc.readFileRange(
+                self.stream_path_buf[0..self.stream_path_len],
+                offset,
+                dst,
+            ) catch 0;
+        }
+
+        // --- 2. Native O(1) .RBOOK reader host glue ---
+
+        fn rbookReadHook(self: *Self) rbook.ReadAtHook {
+            return .{
+                .ctx = @ptrCast(self),
+                .file_size = self.rbook_size,
+                .read_at_fn = readRbookAt,
+            };
+        }
+
+        fn readRbookAt(raw: ?*anyopaque, offset: u64, dst: []u8) bool {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return false));
+            const sys = self.sys_ptr orelse return false;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return false;
+            if (self.rbook_path_len == 0) return false;
+            sys.hw_services.rebindIoPtrs();
+            const got = sys.hw_services.sd_svc.readFileRange(
+                self.rbook_path_buf[0..self.rbook_path_len],
+                offset,
+                dst,
+            ) catch return false;
+            return got == dst.len;
+        }
+
+        noinline fn openRbookFile(raw: ?*anyopaque, path: []const u8) anyerror!ReaderMod.RbookOpenInfo {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            const sys = self.sys_ptr orelse return error.NotMounted;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return error.NotMounted;
+            if (path.len == 0 or path.len > self.rbook_path_buf.len) return error.InvalidPath;
+            sys.hw_services.rebindIoPtrs();
+            const sz = try sys.hw_services.sd_svc.statFileSize(path);
+            @memcpy(self.rbook_path_buf[0..path.len], path);
+            self.rbook_path_len = @intCast(path.len);
+            self.rbook_size = sz;
+
+            self.rbook_reader = try rbook.RbookReader.open(self.rbookReadHook());
+            self.rbook_open = true;
+
+            const h = &self.rbook_reader.header;
+            var info = ReaderMod.RbookOpenInfo{
+                .page_count = h.page_count,
+                .panel_w = h.panel_w,
+                .panel_h = h.panel_h,
+                .is_rtl = h.isRtl(),
+                .toc_count = h.toc_count,
+            };
+            if (h.title().len > 0) info.setTitle(h.title());
+            if (h.author().len > 0) info.setAuthor(h.author());
+            return info;
+        }
+
+        fn readRbookToc(raw: ?*anyopaque, idx: u32, label_out: []u8, page_out: *u32) bool {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return false));
+            if (!self.rbook_open) return false;
+            const rec = self.rbook_reader.readTocRecord(self.rbookReadHook(), idx) catch return false;
+            const lbl = rec.label();
+            const n = @min(lbl.len, label_out.len -| 1);
+            @memcpy(label_out[0..n], lbl[0..n]);
+            if (n < label_out.len) label_out[n] = 0;
+            page_out.* = rec.page_index;
+            return true;
+        }
+
+        noinline fn renderRbookPage(raw: ?*anyopaque, page_idx: u32, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return false));
+            if (!self.rbook_open) return false;
+            const page_buf = sdramSlice(sdram_rbook_page_base, sdram_rbook_page_size);
+            const scratch = sdramSlice(sdram_rbook_scratch_base, sdram_rbook_scratch_size);
+            if (page_buf.len < rbook.DEFAULT_PANEL_GRAY4_BYTES or scratch.len == 0) return false;
+
+            const hook = self.rbookReadHook();
+            const rec = self.rbook_reader.readPageRecord(hook, page_idx) catch return false;
+            const inflate_fn = rbook.adaptInflate(ReaderMod.zip_reader.inflateRaw);
+            const decoded_len = self.rbook_reader.loadPageGray4(hook, page_idx, scratch, page_buf, inflate_fn) catch return false;
+            return blitGray4PageToSurface(page_buf[0..decoded_len], rec.width, rec.height, surf, rect);
+        }
+
+        fn closeRbookFile(raw: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return));
+            self.rbook_open = false;
+        }
+
+        // --- 3. On-Device .CBZ / Image .EPUB -> Verified .RBOOK Optimizer ---
+
+        const PathReaderCtx = struct {
+            sys: *Sys,
+            path: []const u8,
+            size: u64,
+
+            fn streamZipHook(self: *PathReaderCtx) StreamZip.ReadAtHook {
+                return .{ .ctx = @ptrCast(self), .file_size = self.size, .read_at = readZip };
+            }
+
+            fn rbookReadHook(self: *PathReaderCtx) rbook.ReadAtHook {
+                return .{ .ctx = @ptrCast(self), .file_size = self.size, .read_at_fn = readRbook };
+            }
+
+            fn readZip(raw: ?*anyopaque, offset: u64, dst: []u8) usize {
+                const c: *PathReaderCtx = @ptrCast(@alignCast(raw orelse return 0));
+                c.sys.hw_services.rebindIoPtrs();
+                return c.sys.hw_services.sd_svc.readFileRange(c.path, offset, dst) catch 0;
+            }
+
+            fn readRbook(raw: ?*anyopaque, offset: u64, dst: []u8) bool {
+                const c: *PathReaderCtx = @ptrCast(@alignCast(raw orelse return false));
+                c.sys.hw_services.rebindIoPtrs();
+                const got = c.sys.hw_services.sd_svc.readFileRange(c.path, offset, dst) catch return false;
+                return got == dst.len;
+            }
+        };
+
+        const OptPageProvider = struct {
+            src_hook: StreamZip.ReadAtHook,
+            entries: []const OptEntry,
+            io_buf: []u8,
+            gray8_buf: []u8,
+            decode_buf: []u8,
+
+            fn hook(self: *OptPageProvider) rbook.PageProviderHook {
+                return .{ .ctx = @ptrCast(self), .fetch_page_fn = fetchPage };
+            }
+
+            noinline fn fetchPage(raw: ?*anyopaque, page_idx: u32, raw_gray4: []u8) rbook.Error!rbook.PageMeta {
+                const p: *OptPageProvider = @ptrCast(@alignCast(raw orelse return rbook.Error.InvalidPageIndex));
+                if (page_idx >= p.entries.len) return rbook.Error.InvalidPageIndex;
+                const ent = &p.entries[page_idx].entry;
+                const img_bytes = StreamZip.readEntryData(p.src_hook, ent, p.decode_buf, p.io_buf) catch
+                    return rbook.Error.IoError;
+                _ = ReaderMod.cbz_decoder.decodeImageToGray4Buffer(
+                    img_bytes,
+                    raw_gray4,
+                    rbook.DEFAULT_PANEL_W,
+                    rbook.DEFAULT_PANEL_H,
+                    p.gray8_buf,
+                    p.decode_buf,
+                    .{ .dither = .bayer4x4, .scale_mode = .fit_contain },
+                ) catch return rbook.Error.IoError;
+                return .{
+                    .width = rbook.DEFAULT_PANEL_W,
+                    .height = rbook.DEFAULT_PANEL_H,
+                    .codec = .rle_gray4,
+                };
+            }
+        };
+
+        noinline fn collectSortedImageEntries(
+            arena: *MetaArena,
+            src_hook: StreamZip.ReadAtHook,
+        ) OptErr!usize {
+            StreamZip.StreamZipArchive.openInto(src_hook, &arena.opt_arch) catch return OptErr.NotSupported;
+            const CollectCtx = struct {
+                entries: []OptEntry,
+                count: usize = 0,
+                fn onEntry(raw: ?*anyopaque, entry: *const StreamZip.StreamZipEntry) bool {
+                    const c: *@This() = @ptrCast(@alignCast(raw orelse return false));
+                    if (c.count >= c.entries.len) return false;
+                    const nm = entry.name();
+                    if (nm.len == 0 or entry.isDirectory()) return true;
+                    if (!ReaderMod.cbz_pages.isSupportedImageName(nm)) return true;
+                    c.entries[c.count] = .{ .entry = entry.* };
+                    c.count += 1;
+                    return true;
+                }
+            };
+            var cctx = CollectCtx{ .entries = &arena.opt_entries };
+            _ = arena.opt_arch.iterateEntries(src_hook, &cctx, CollectCtx.onEntry) catch return OptErr.IoError;
+            if (cctx.count == 0) return OptErr.NotSupported;
+
+            // Insertion-sort naturally by archive path.
+            var i: usize = 1;
+            while (i < cctx.count) : (i += 1) {
+                const key = arena.opt_entries[i];
+                var j: usize = i;
+                while (j > 0 and naturalLess(key.entry.name(), arena.opt_entries[j - 1].entry.name())) : (j -= 1) {
+                    arena.opt_entries[j] = arena.opt_entries[j - 1];
+                }
+                arena.opt_entries[j] = key;
+            }
+            return cctx.count;
+        }
+
+        noinline fn optimizeFileToRbook(raw: ?*anyopaque, abs_path: []const u8) OptErr!OptReport {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return OptErr.BackendUnavailable));
+            const sys = self.sys_ptr orelse return OptErr.BackendUnavailable;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return OptErr.SdNotMounted;
+
+            const arena = metaArena() orelse return OptErr.BackendUnavailable;
+            const raw_page = sdramSlice(sdram_rbook_page_base, sdram_rbook_page_size);
+            const enc_scratch = sdramSlice(sdram_rbook_scratch_base, sdram_rbook_scratch_size);
+            const io_buf = sdramSlice(sdram_rbook_io_base, sdram_rbook_io_size);
+            const gray8_buf = sdramSlice(wavec.sdram_cbz_gray8_base, wavec.sdram_cbz_gray8_size);
+            const decode_buf = sdramSlice(wavec.sdram_cbz_decode_base, wavec.sdram_cbz_decode_size);
+            if (raw_page.len < rbook.DEFAULT_PANEL_GRAY4_BYTES or enc_scratch.len < 65536 or io_buf.len == 0) {
+                return OptErr.BackendUnavailable;
+            }
+
+            const parts = splitParentAndBase(abs_path) orelse return OptErr.IoError;
+            const is_cbz = media.endsWithIgnoreCase(parts.base, ".CBZ");
+            const is_epub = media.endsWithIgnoreCase(parts.base, ".EPUB");
+            if (!is_cbz and !is_epub) return OptErr.NotSupported;
+
+            var target_buf: [64]u8 = undefined;
+            const target_name = buildRbookTargetName(parts.base, &target_buf) orelse return OptErr.IoError;
+
+            sys.hw_services.rebindIoPtrs();
+            const orig_size = sys.hw_services.sd_svc.statFileSize(abs_path) catch |err| return switch (err) {
+                error.CardNotPresent, error.NotMounted, error.HotEjectLatched => OptErr.SdNotMounted,
+                else => OptErr.IoError,
+            };
+
+            var src_ctx = PathReaderCtx{ .sys = sys, .path = abs_path, .size = orig_size };
+            const page_count = try collectSortedImageEntries(arena, src_ctx.streamZipHook());
+
+            const dot = std.mem.lastIndexOfScalar(u8, parts.base, '.') orelse parts.base.len;
+            const title_slice = parts.base[0..@min(dot, rbook.HEADER_TITLE_LEN)];
+
+            sys.hw_services.rebindIoPtrs();
+            var tw = sys.hw_services.sd_svc.openTempRandomWriter(parts.dir) catch |err| return switch (err) {
+                error.DiskFull, error.DirectoryFull => OptErr.LowSpace,
+                error.CardNotPresent, error.NotMounted, error.HotEjectLatched => OptErr.SdNotMounted,
+                else => OptErr.IoError,
+            };
+            errdefer tw.abort();
+
+            var provider = OptPageProvider{
+                .src_hook = src_ctx.streamZipHook(),
+                .entries = arena.opt_entries[0..page_count],
+                .io_buf = io_buf,
+                .gray8_buf = gray8_buf,
+                .decode_buf = decode_buf,
+            };
+
+            const write_rep = rbook.writeRbookFromPages(
+                tw.rbookWriteHook(),
+                .{
+                    .flags = rbook.FLAG_IMAGE_PAGES | (if (is_cbz) rbook.FLAG_RTL else 0),
+                    .panel_w = rbook.DEFAULT_PANEL_W,
+                    .panel_h = rbook.DEFAULT_PANEL_H,
+                    .title = title_slice,
+                },
+                @intCast(page_count),
+                provider.hook(),
+                &.{},
+                raw_page,
+                enc_scratch,
+            ) catch {
+                if (tw.last_err) |se| {
+                    if (se == error.DiskFull) return OptErr.LowSpace;
+                }
+                return OptErr.IoError;
+            };
+
+            tw.syncDirEntry() catch return OptErr.IoError;
+
+            // Full read-back CRC-32 verification of ~OPTxxxx.TMP before touching the original!
+            var temp_path_buf: [128]u8 = undefined;
+            const temp_abs = media.joinDirAndFile(&temp_path_buf, parts.dir, tw.name()) orelse return OptErr.IoError;
+            var verify_ctx = PathReaderCtx{ .sys = sys, .path = temp_abs, .size = write_rep.total_size };
+            const inflate_fn = rbook.adaptInflate(ReaderMod.zip_reader.inflateRaw);
+            _ = rbook.verifyRbook(verify_ctx.rbookReadHook(), enc_scratch, inflate_fn) catch {
+                return OptErr.VerificationFailed;
+            };
+
+            // 100% verified: atomically promote ~OPTxxxx.TMP -> <base>.rbook and remove original.
+            var temp_name_copy: [12]u8 = undefined;
+            @memcpy(&temp_name_copy, tw.name());
+            tw.disarm();
+            sys.hw_services.rebindIoPtrs();
+            sys.hw_services.sd_svc.commitTempSwap(parts.dir, &temp_name_copy, target_name, parts.base) catch {
+                // Rename/swap failed: attempt orphan temp cleanup, keeping original 100% intact.
+                _ = sys.hw_services.sd_svc.deleteFile(temp_abs) catch {};
+                return OptErr.IoError;
+            };
+
+            // Refresh Reader's SD book shelf so the new .RBOOK is immediately openable.
+            sys.hw_services.reloadBooksLibrary(&sys.reader_app);
+
+            return .{
+                .original_bytes = orig_size,
+                .optimized_bytes = write_rep.total_size,
+                .saved_bytes = @as(u64, orig_size) -| write_rep.total_size,
+                .pages = write_rep.page_count,
+            };
+        }
+    };
+}
+
+test "hw_rbook_opt target naming, path split, natural sort, and gray4 blit" {
+    var nb: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("manga.rbook", buildRbookTargetName("manga.cbz", &nb).?);
+    try std.testing.expectEqualStrings("Alice.rbook", buildRbookTargetName("Alice.EPUB", &nb).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), buildRbookTargetName("noext", &nb));
+
+    const p1 = splitParentAndBase("/BOOKS/manga.cbz").?;
+    try std.testing.expectEqualStrings("/BOOKS", p1.dir);
+    try std.testing.expectEqualStrings("manga.cbz", p1.base);
+    const p2 = splitParentAndBase("/root.cbz").?;
+    try std.testing.expectEqualStrings("/", p2.dir);
+    try std.testing.expectEqualStrings("root.cbz", p2.base);
+
+    try std.testing.expect(naturalLess("page2.jpg", "page10.jpg"));
+    try std.testing.expect(!naturalLess("page10.jpg", "page2.jpg"));
+
+    var src_px: [2 * 4]u8 = @splat(0x00); // 4x4 all black
+    var dst_fb: [8 * 8 / 2]u8 = @splat(0xFF);
+    var surf = ui_gfx.Surface.init(8, 8, &dst_fb, .gray4);
+    try std.testing.expect(blitGray4PageToSurface(&src_px, 4, 4, &surf, surf.bounds()));
+    try std.testing.expectEqual(@as(u8, 0x00), dst_fb[0]);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+}

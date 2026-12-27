@@ -58,6 +58,45 @@ fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
     mmio.barrier();
 }
 
+/// In-place `FAV1` decoder writing directly into caller-owned `out` (zero 1 KiB
+/// by-value `FavoritesStore` stack copy on CPU0's 32 KiB DTCM stack). Leaves `out`
+/// unmodified on any validation error.
+pub noinline fn decodeFavoritesInto(data: []const u8, out: *board.dap_extras.FavoritesStore) board.dap_extras.FavError!void {
+    const dx = board.dap_extras;
+    if (data.len < dx.favs_header_bytes + dx.favs_crc_bytes) return error.Truncated;
+    if (!std.mem.eql(u8, data[0..4], &dx.favs_magic)) return error.BadMagic;
+    if (std.mem.readInt(u16, data[4..6], .little) != dx.favs_version) return error.UnsupportedVersion;
+    const cnt = std.mem.readInt(u16, data[6..8], .little);
+    if (cnt > dx.max_favorites) return error.TooManyEntries;
+
+    const payload_bytes = @as(usize, cnt) * 8;
+    const expected_len = dx.favs_header_bytes + payload_bytes + dx.favs_crc_bytes;
+    if (data.len < expected_len) return error.Truncated;
+    if (data.len > expected_len) return error.TrailingGarbage;
+
+    const crc_off = dx.favs_header_bytes + payload_bytes;
+    if (std.hash.Crc32.hash(data[0..crc_off]) != std.mem.readInt(u32, data[crc_off..][0..4], .little)) {
+        return error.CrcMismatch;
+    }
+
+    // Validate all IDs before mutating `out` so failures preserve prior state atomically.
+    for (0..cnt) |i| {
+        const id = std.mem.readInt(u64, data[dx.favs_header_bytes + i * 8 ..][0..8], .little);
+        if (id == 0) return error.InvalidId;
+        for (0..i) |j| {
+            const prev = std.mem.readInt(u64, data[dx.favs_header_bytes + j * 8 ..][0..8], .little);
+            if (prev == id) return error.DuplicateEntry;
+        }
+    }
+
+    out.clear();
+    for (0..cnt) |i| {
+        out.ids[i] = std.mem.readInt(u64, data[dx.favs_header_bytes + i * 8 ..][0..8], .little);
+    }
+    out.len = cnt;
+    out.dirty = false;
+}
+
 pub const FrontlightCapped = struct { cool_permille: u16, warm_permille: u16, total_power_mw: u32, capped: bool };
 
 /// Enforce the Rev 1.1 `650 mW` combined cool+warm frontlight power cap against
@@ -282,10 +321,11 @@ pub fn HwServices(
         sd_music_count: u16 = 0,
         last_recent_sig: u64 = 0,
 
-        // Resident .bss directory/library scan scratch (zero 4-7 KiB DTCM stack arrays).
+        // Resident .bss directory/library scan and favorites IO scratch (zero KiB DTCM stack arrays).
         dir_entries_scratch: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined,
         books_scratch: [board.sd_storage.MAX_DIR_LIST]ReaderMod.SdBookEntry = undefined,
         tracks_scratch: [board.sd_storage.MAX_DIR_LIST]DapMod.library.TrackSpec = undefined,
+        favs_io_scratch: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined,
 
         // DAP /MUSIC WAV/FLAC streaming state (SDRAM_APP_ASSETS_CACHE 0x69E0_0000 -> PcmStagingRing)
         music_files: [board.sd_storage.MAX_DIR_LIST]media_hooks_mod.MusicFileRef = @splat(.{}),
@@ -536,12 +576,9 @@ pub fn HwServices(
                 const clamped: i16 = std.math.clamp(drec.volume_half_db, -199, 0);
                 dap_app.dsp_state.volume.step = @intCast(199 + clamped);
             } else |_| {}
-            {
-                var fbuf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
-                if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &fbuf)) |fn_len| {
-                    if (board.dap_extras.FavoritesStore.decode(fbuf[0..fn_len])) |fav| self.favorites = fav else |_| {}
-                } else |_| {}
-            }
+            if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &self.favs_io_scratch)) |fn_len| {
+                decodeFavoritesInto(self.favs_io_scratch[0..fn_len], &self.favorites) catch {};
+            } else |_| {}
 
             if (self.sd_svc.loadRecentState()) |rrec| {
                 self.sd_state_loaded_mask |= 0x04;
@@ -803,7 +840,13 @@ pub fn HwServices(
                         self.ensureMicAdcAwake();
                         Media.beginMicRecording(self);
                     } else {
-                        Media.finishMicRecording(self);
+                        Media.finishMicRecording(self) catch |err| {
+                            if (err == media_hooks_mod.MicRecordError.NoRxPcmSamples and dap_app.recorder.state == .saved) {
+                                dap_app.recorder.saved_clips -|= 1;
+                                dap_app.recorder.state = .idle;
+                                dap_app.recorder.last_error = .backend_unavailable;
+                            }
+                        };
                     }
                     ring.setMicCapture(want_mic);
                     self.mic_capture_active = want_mic;
@@ -1140,3 +1183,26 @@ const MockHwServicesBus = struct {
 
     fn bar(_: *anyopaque) void {}
 };
+
+test "decodeFavoritesInto decodes FAV1 in-place and preserves prior store on errors" {
+    var src = board.dap_extras.FavoritesStore{};
+    _ = try src.add(0x1111_2222_3333_4444);
+    _ = try src.add(0x5555_6666_7777_8888);
+    var enc_buf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
+    const encoded = try src.encode(&enc_buf);
+
+    var dst = board.dap_extras.FavoritesStore{};
+    try decodeFavoritesInto(encoded, &dst);
+    try std.testing.expectEqual(@as(usize, 2), dst.count());
+    try std.testing.expect(dst.contains(0x1111_2222_3333_4444));
+    try std.testing.expect(dst.contains(0x5555_6666_7777_8888));
+    try std.testing.expect(!dst.dirty);
+
+    // Corrupt CRC must fail cleanly and leave `dst` intact.
+    var bad: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
+    @memcpy(bad[0..encoded.len], encoded);
+    bad[encoded.len - 1] ^= 0xFF;
+    try std.testing.expectError(board.dap_extras.FavError.CrcMismatch, decodeFavoritesInto(bad[0..encoded.len], &dst));
+    try std.testing.expectEqual(@as(usize, 2), dst.count());
+    try std.testing.expect(dst.contains(0x1111_2222_3333_4444));
+}

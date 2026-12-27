@@ -659,31 +659,45 @@ const FullAudioCore = struct {
                 var bus = board.bsp_bindings.HardwareRiicBus.init(m.*, .i2c_sens) orelse return error.I2cNack;
                 bus.write(addr, &.{ reg, val }) catch return error.I2cNack;
             }
+            fn i2cRead(ctx: ?*anyopaque, addr: u7, reg: u8) board.audio_dsp_pro.DacError!u8 {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return error.I2cNack));
+                var bus = board.bsp_bindings.HardwareRiicBus.init(m.*, .i2c_sens) orelse return error.I2cNack;
+                var rx: [1]u8 = .{0};
+                bus.writeRead(addr, &.{reg}, &rx) catch return error.I2cNack;
+                return rx[0];
+            }
+            fn writePin(ctx: ?*anyopaque, sig: board.gpio.Signal, high: bool) void {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
+                var p = board.bsp_bindings.HardwareGpioPin.init(m.*, sig);
+                p.writeHigh(high);
+            }
             fn railsReady(ctx: ?*anyopaque) bool {
                 const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return false));
                 return board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.dig_en).readHigh() and
                     board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.aux_en).readHigh();
             }
             fn setMute(ctx: ?*anyopaque, muted: bool) void {
-                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
-                var p = board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.mute_relay_n);
-                p.writeHigh(!muted);
+                writePin(ctx, board.gpio.audio.mute_relay_n, !muted);
             }
             fn setHv(ctx: ?*anyopaque, en: bool) void {
-                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
-                var p = board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.desk_en);
-                p.writeHigh(en);
+                writePin(ctx, board.gpio.audio.desk_en, en);
             }
             fn setRoute(ctx: ?*anyopaque, route: board.audio_dsp_pro.OutputRouteKind) void {
-                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
-                var p = board.bsp_bindings.HardwareGpioPin.init(m.*, board.gpio.audio.out_sel);
-                p.writeHigh(route == .bal_4_4mm);
+                writePin(ctx, board.gpio.audio.out_sel, route == .bal_4_4mm);
             }
-            fn delayMs(_: ?*anyopaque, _: u32) void {}
+            fn delayMs(ctx: ?*anyopaque, ms: u32) void {
+                if (ms == 0) return;
+                if (builtin.os.tag == .freestanding and builtin.cpu.arch == .thumb) {
+                    var i: u32 = @as(u32, @min(ms, 1_000)) * 84_000;
+                    while (i > 0) : (i -= 1) asm volatile ("nop");
+                }
+                if (ctx) |c| @as(*const board.hal_mmio.MmioBus, @ptrCast(@alignCast(c))).barrier();
+            }
         };
         return .{
             .i2c_ctx = @ptrCast(@constCast(mmio_ptr)),
             .i2c_write = H.i2cWrite,
+            .i2c_read = H.i2cRead,
             .guard = .{
                 .ctx = @ptrCast(@constCast(mmio_ptr)),
                 .isolatorRailsReady = H.railsReady,
@@ -1319,4 +1333,101 @@ test "cpu1 SSIE1 TX/RX FIFO, MSTPCRC ungate, live SNR/DC-fault/mic VU, and ABI p
     const rx_m = core.buildSignalMirror();
     try std.testing.expect((rx_m.flags & AudioSignalFlags.mic_rx_active) != 0);
     try std.testing.expect(rx_m.mic_peak_dbfs_dc >= -62 and rx_m.mic_peak_dbfs_dc <= -58);
+}
+
+test "makeEs9039Controller wires real i2c_read and bounded non-blocking mock delayMs" {
+    if (!full_stack_enabled) return;
+
+    const MockEsBus = struct {
+        port_in: [16]u32 = @splat(0),
+        port_out: [16]u32 = @splat(0),
+        barriers: u32 = 0,
+        rx_stage: u8 = 0,
+        chip_id: u8 = board.audio_dsp_pro.es9039_reg.expected_chip_id,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+        fn setPinHigh(self: *@This(), sig: board.gpio.Signal, high: bool) void {
+            const bit: u32 = @as(u32, 1) << sig.port.pin;
+            if (high) self.port_in[sig.port.bank] |= bit else self.port_in[sig.port.bank] &= ~bit;
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6);
+            if (off == board.hal_mmio.riic.off_iccr2) return 0;
+            if (off == board.hal_mmio.riic.off_icdrr) {
+                const st = self.rx_stage;
+                self.rx_stage +|= 1;
+                return if (st == 0) 0 else self.chip_id;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if ((addr & 0xFF) == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_st) != 0) {
+                self.rx_stage = 0;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                return if (off == board.hal_mmio.port_io.off_pcntr2) self.port_in[bank] else self.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    self.port_out[bank] |= (val & 0xFFFF);
+                    self.port_out[bank] &= ~(val >> 16);
+                }
+            }
+        }
+        fn bar(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.barriers +|= 1;
+        }
+    };
+
+    var mock = MockEsBus{};
+    const mmio = mock.bus();
+    var dac = FullAudioCore.makeEs9039Controller(&mmio);
+    try std.testing.expect(dac.i2c_read != null);
+    try std.testing.expectError(board.audio_dsp_pro.DacError.IsolatorRailsOff, dac.verifyChipId());
+
+    mock.setPinHigh(board.gpio.audio.dig_en, true);
+    mock.setPinHigh(board.gpio.audio.aux_en, true);
+    try std.testing.expectEqual(board.audio_dsp_pro.es9039_reg.expected_chip_id, try dac.verifyChipId());
+
+    mock.chip_id = 0xAA;
+    try std.testing.expectError(board.audio_dsp_pro.DacError.UnexpectedChipId, dac.verifyChipId());
+
+    mock.barriers = 0;
+    dac.guard.delayMs(dac.guard.ctx, 0);
+    try std.testing.expectEqual(@as(u32, 0), mock.barriers);
+    dac.guard.delayMs(dac.guard.ctx, 15);
+    try std.testing.expectEqual(@as(u32, 1), mock.barriers);
+
+    try dac.switchOutputRouteGuarded(.bal_4_4mm, false);
+    try std.testing.expect(mock.barriers >= 2);
 }

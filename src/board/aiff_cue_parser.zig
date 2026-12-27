@@ -622,7 +622,7 @@ pub fn parseCueTimestamp(token: []const u8) CueError!CueTimestamp {
 
 /// Parse a CUE sheet into caller-owned `out` without heap allocation.
 pub fn parseCueSheet(text: []const u8, out: *CueSheet) CueError!void {
-    out.* = .{};
+    @memset(std.mem.asBytes(out), 0);
 
     // Strip optional UTF-8 BOM.
     var body = text;
@@ -684,10 +684,8 @@ pub fn parseCueSheet(text: []const u8, out: *CueSheet) CueError!void {
             if (out.track_count >= max_cue_tracks) return CueError.TooManyTracks;
             skipping_non_audio = false;
             const idx: usize = out.track_count;
-            out.tracks[idx] = .{
-                .number = track_num,
-                .file_index = cur_file_idx,
-            };
+            out.tracks[idx].number = track_num;
+            out.tracks[idx].file_index = cur_file_idx;
             out.track_count += 1;
             cur_track_idx = idx;
             continue;
@@ -1011,4 +1009,19 @@ test "parseCueSheet rejects malformed timestamps, missing INDEX 01, and empty sh
         "TITLE Intro\n" ++
         "INDEX 00 00:00:00\n";
     try std.testing.expectError(CueError.MissingIndex01, parseCueSheet(missing_idx01, &sheet));
+
+    // Verify dirty CueSheet memory is cleanly zeroed in-place without stale fields leaking.
+    @memset(std.mem.asBytes(&sheet), 0xAA);
+    const tiny_cue =
+        "FILE test.aiff AIFF\n" ++
+        "TRACK 01 AUDIO\n" ++
+        "INDEX 01 00:01:00\n";
+    try parseCueSheet(tiny_cue, &sheet);
+    try std.testing.expectEqual(@as(u8, 1), sheet.track_count);
+    try std.testing.expectEqual(@as(u8, 1), sheet.file_count);
+    try std.testing.expect(sheet.title.isEmpty());
+    try std.testing.expect(sheet.performer.isEmpty());
+    try std.testing.expect(!sheet.tracks[0].has_index00);
+    try std.testing.expect(sheet.tracks[0].has_index01);
+    try std.testing.expectEqual(@as(u64, 1_000), sheet.tracks[0].startMs());
 }

@@ -199,7 +199,8 @@ pub const Mp3Info = struct {
             const frac: u64 = pct100 % 100;
             const fa: u64 = self.vbr.toc[idx];
             const fb: u64 = if (idx < 99) self.vbr.toc[idx + 1] else 256;
-            const interp: u64 = fa * 100 + (fb - fa) * frac; // 0..25600
+            const delta: u64 = fb -| fa;
+            const interp: u64 = @min(fa * 100 + delta * frac, 25_600); // 0..25600
             const total_b: u64 = if (self.vbr.has_bytes and self.vbr.total_bytes > 0)
                 @min(@as(u64, self.vbr.total_bytes), @as(u64, span))
             else
@@ -340,8 +341,18 @@ pub fn parseVbrHeader(frame_bytes: []const u8, hdr: FrameHeader) ?VbrInfo {
                     p += 4;
                 }
                 if ((flags & 0x04) != 0 and p + 100 <= f.len) {
-                    vbr.has_toc = true;
-                    @memcpy(&vbr.toc, f[p..][0..100]);
+                    const raw_toc = f[p..][0..100];
+                    var monotonic = true;
+                    for (1..100) |ti| {
+                        if (raw_toc[ti] < raw_toc[ti - 1]) {
+                            monotonic = false;
+                            break;
+                        }
+                    }
+                    if (monotonic) {
+                        vbr.has_toc = true;
+                        @memcpy(&vbr.toc, raw_toc);
+                    }
                     p += 100;
                 }
                 if ((flags & 0x08) != 0 and p + 4 <= f.len) {
@@ -1152,4 +1163,55 @@ test "Decoder rejects corrupt frames strictly and resyncs when conceal_errors is
     while (try dec.decodeNextFrame()) total_frames += 1;
     try std.testing.expect(dec.corrupt_frames >= 1);
     try std.testing.expect(total_frames >= 8);
+}
+
+test "parseVbrHeader rejects non-monotonic Xing TOC and seekByteOffset never underflows" {
+    // Build a valid MPEG-1 Layer III 128 kbps 44.1 kHz stereo frame (417 bytes) carrying a
+    // malformed Xing TOC where toc[11] < toc[10], plus trailing quality + LAME fields.
+    var frame: [417]u8 = @splat(0);
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = 0x90;
+    frame[3] = 0x00;
+    const hdr = try parseFrameHeader(&frame);
+    const xing_off = hdr.mainDataOffset();
+    @memcpy(frame[xing_off .. xing_off + 4], "Xing");
+    // flags: frames (0x01) | bytes (0x02) | toc (0x04) | quality (0x08)
+    std.mem.writeInt(u32, frame[xing_off + 4 ..][0..4], 0x0F, .big);
+    std.mem.writeInt(u32, frame[xing_off + 8 ..][0..4], 500, .big);
+    std.mem.writeInt(u32, frame[xing_off + 12 ..][0..4], 200_000, .big);
+    const toc_off = xing_off + 16;
+    for (0..100) |i| frame[toc_off + i] = @intCast((i * 255) / 100);
+    // Inject non-monotonic dip at index 11.
+    frame[toc_off + 10] = 80;
+    frame[toc_off + 11] = 20;
+    std.mem.writeInt(u32, frame[toc_off + 100 ..][0..4], 75, .big);
+
+    const parsed = parseVbrHeader(&frame, hdr) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(VbrTagType.xing, parsed.tag_type);
+    try std.testing.expect(parsed.has_frames);
+    try std.testing.expectEqual(@as(u32, 500), parsed.total_frames);
+    try std.testing.expect(parsed.has_bytes);
+    try std.testing.expectEqual(@as(u32, 200_000), parsed.total_bytes);
+    try std.testing.expect(!parsed.has_toc);
+    try std.testing.expectEqual(@as(u32, 75), parsed.quality);
+
+    // Defense-in-depth: even if a caller populates Mp3Info with a non-monotonic TOC directly,
+    // seekByteOffset clamps fb < fa cleanly without unsigned underflow panic.
+    var direct = Mp3Info{
+        .first_frame = hdr,
+        .vbr = parsed,
+        .audio_offset = 1024,
+        .audio_end = 201_024,
+    };
+    direct.vbr.has_toc = true;
+    for (0..100) |i| direct.vbr.toc[i] = @intCast(i * 2);
+    direct.vbr.toc[50] = 200;
+    direct.vbr.toc[51] = 10;
+
+    const dur = direct.durationMs();
+    try std.testing.expect(dur > 0);
+    const mid_ms = (dur * 505) / 1000; // 50.5% -> idx=50, frac=50, fb < fa
+    const off = direct.seekByteOffset(mid_ms);
+    try std.testing.expect(off >= direct.audio_offset and off <= direct.audio_end);
 }

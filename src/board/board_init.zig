@@ -394,6 +394,9 @@ pub fn ungateBoardPeripherals(mmio: hal_mmio.MmioBus) void {
     comptime {
         if (m.base_addr != power_modes.mstp_base) @compileError("hal_mmio.mstp base drifted from power_modes.mstp_base");
     }
+    // HUM Ch 11.2.7 MSTPCRB Note 3: complete an OCTACKCR SREQ->SRDY->clear handshake
+    // BEFORE releasing MSTPCRB[16] (OSPI0) so the xSPI manual-command engine never wedges.
+    clock_tree_hw.ensureOctaClkHandshake(mmio);
     const gpt2: u32 = @as(u32, 1) << 29;
     m.ungate(mmio, m.off_mstpcra, m.mstpcra_dmac0_dtc0 | m.mstpcra_dmac1_dtc1 | power_modes.mstpcra_sram_running_mask);
     m.ungate(mmio, m.off_mstpcrb, m.mstpcrb_iic0 | m.mstpcrb_iic1 | m.mstpcrb_iic2 | m.mstpcrb_usbhs | m.mstpcrb_ospi0 | m.mstpcrb_sci0 | m.mstpcrb_sci5);

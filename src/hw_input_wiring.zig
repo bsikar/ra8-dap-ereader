@@ -22,11 +22,11 @@ const riic = board.hal_mmio.riic;
 pub const volume_hud_ms: u64 = 1500;
 pub const hud_rect = ui_gfx.Rect.init(296, 1264, 480, 88);
 
-const riic_off_icmr3: usize = 0x04;
-const riic_icmr3_ackbt: u8 = 1 << 3;
-const riic_icmr3_ackwp: u8 = 1 << 4;
-const riic_icmr3_wait: u8 = 1 << 6;
-const riic_icsr2_rdrf: u8 = 1 << 5;
+pub const riic_off_icmr3: usize = 0x04;
+pub const riic_icmr3_ackbt: u8 = 1 << 3;
+pub const riic_icmr3_ackwp: u8 = 1 << 4;
+pub const riic_icmr3_wait: u8 = 1 << 6;
+pub const riic_icsr2_rdrf: u8 = 1 << 5;
 const riic_icsr2_err_stop_mask: u8 = riic.icsr2_stop | riic.icsr2_nackf | riic.icsr2_al;
 
 /// Clamp raw touch coordinates to `ED060KHE` `1072x1448` bounds (`0..1071`, `0..1447`).
@@ -133,6 +133,7 @@ pub fn InputWiring(comptime FwOs: type) type {
         gestures: tg.TouchGestureRecognizer = tg.TouchGestureRecognizer.init(.{}),
         buttons: be.ButtonErgonomics = be.ButtonErgonomics.init(.{}),
         cover_sleeping: bool = false,
+        open_shade_direct: bool = false,
         hud_on_screen: bool = false,
         gestures_routed: u32 = 0,
         buttons_routed: u32 = 0,
@@ -164,6 +165,7 @@ pub fn InputWiring(comptime FwOs: type) type {
                         if (ev.from_top_edge) {
                             // Global QuickShade pull-down from any app (handled in FullSystem.tick).
                             sys.runtime.quick_shade_requested = true;
+                            self.open_shade_direct = true;
                             self.quick_shade_pulls +|= 1;
                             consumed = true;
                             continue;
@@ -196,7 +198,12 @@ pub fn InputWiring(comptime FwOs: type) type {
                 .usb_dac => "USB DAC",
             };
             self.buttons.volume_hud.showFor(now_ms, volume_hud_ms, st.volume_half_db, st.muted, label);
-            sys.runtime.compositor.markDirty(hud_rect, .du);
+            sys.runtime.compositor.markDirty(.{
+                .x = hud_rect.x,
+                .y = hud_rect.y,
+                .w = hud_rect.w,
+                .h = hud_rect.h,
+            }, .du);
         }
 
         /// Route one debounced button/Hall batch into `fw_os` + first-party apps.
@@ -238,6 +245,7 @@ pub fn InputWiring(comptime FwOs: type) type {
                     },
                     .power_long_menu => {
                         sys.runtime.quick_shade_requested = true;
+                        self.open_shade_direct = true;
                         self.power_menus +|= 1;
                     },
                     .cover_closed => {

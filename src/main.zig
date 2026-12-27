@@ -15,6 +15,7 @@ const build_options = @import("build_options");
 pub const board = @import("board/root.zig");
 const in_place_init = @import("in_place_init.zig");
 pub const hw_services_mod = @import("hw_services.zig");
+pub const hw_input_wiring = @import("hw_input_wiring.zig");
 
 pub const firmware_name = "ra8-dap-ereader";
 pub const firmware_version = build_options.firmware_version;
@@ -29,7 +30,7 @@ pub const System = if (full_stack_enabled) FullSystem else MinimalSystem;
 /// + `GPIO_OUT` `P814`/`P514` `PMR=0`).
 pub const use_emu_spi_display_bridge: bool = true;
 pub const tp_pwr_settle_ms: u32 = 10;
-pub const touch_release_timeout_ms: u64 = 400;
+pub const touch_release_timeout_ms: u64 = board.touch_gestures.DEFAULT_WATCHDOG_TIMEOUT_MS;
 /// Rev 1.1 PCB uses non-inverting `U459` (`SN74LVC1G17DBVR`) on NC `J402` (`NBA1-24-001`),
 /// making `HP_JACK_DET_44_N` (`P010`) active-HIGH (LOW empty, HIGH plugged).
 /// Swapping `U459` to pin-compatible `SN74LVC1G14DBVR` (Rev 1.2) restores active-LOW parity.
@@ -44,14 +45,6 @@ const epd_spi_cmd_begin: u8 = 0xF1;
 const epd_spi_cmd_rle: u8 = 0xF2;
 const epd_spi_cmd_lit: u8 = 0xF3;
 const epd_spi_cmd_commit: u8 = 0xF4;
-
-const riic_off_icmr3: usize = 0x04;
-const riic_icmr3_ackbt: u8 = 1 << 3;
-const riic_icmr3_ackwp: u8 = 1 << 4;
-const riic_icmr3_wait: u8 = 1 << 6;
-const riic_icsr2_rdrf: u8 = 1 << 5;
-const riic_icsr2_err_stop_mask: u8 =
-    board.hal_mmio.riic.icsr2_stop | board.hal_mmio.riic.icsr2_nackf | board.hal_mmio.riic.icsr2_al;
 
 /// Decode 4.4mm balanced headphone jack insertion (`HP_JACK_DET_44_N`, `P010`),
 /// accounting for Rev 1.1 `U459` (`SN74LVC1G17` non-inverting buffer -> active-HIGH)
@@ -70,13 +63,9 @@ pub fn isHpJack35Inserted(pin_high: bool) bool {
     return !pin_high;
 }
 
-/// Clamp raw touch coordinates to `ED060KHE` `1072x1448` bounds (`0..1071`, `0..1447`).
-pub fn clampTouchCoord(x: u16, y: u16) struct { x: u16, y: u16 } {
-    return .{
-        .x = @min(x, board.epd_port9_driver.panel_width - 1),
-        .y = @min(y, board.epd_port9_driver.panel_height - 1),
-    };
-}
+/// Re-exported touch coordinate clamp & RIIC0 TT21100 packet reader from `hw_input_wiring.zig`.
+pub const clampTouchCoord = hw_input_wiring.clampTouchCoord;
+pub const readTt21100PacketRiic0 = hw_input_wiring.readTt21100PacketRiic0;
 
 const MinimalSystem = struct {
     pub fn init(self: *MinimalSystem) !void {
@@ -131,79 +120,6 @@ fn streamGray4FrameOverEmuSpi1(mmio: board.hal_mmio.MmioBus, fb: []const u8, mod
     emuSpi1SendByte(mmio, epd_spi_cmd_commit);
     emuSpi1SendByte(mmio, mode);
     mmio.barrier();
-}
-
-fn riicWaitFlag(mmio: board.hal_mmio.MmioBus, base: usize, mask: u8, poll_limit: u32) bool {
-    const riic = board.hal_mmio.riic;
-    var i: u32 = 0;
-    while (i < poll_limit) : (i += 1) {
-        const sr = mmio.read8(base + riic.off_icsr2);
-        if ((sr & (riic.icsr2_nackf | riic.icsr2_al)) != 0) return false;
-        if ((sr & mask) != 0) return true;
-    }
-    return false;
-}
-
-fn riicSetIcmr3(mmio: board.hal_mmio.MmioBus, base: usize, set_mask: u8, clr_mask: u8) void {
-    const next = (mmio.read8(base + riic_off_icmr3) & ~clr_mask) | set_mask;
-    mmio.write8(base + riic_off_icmr3, next | riic_icmr3_ackwp);
-    mmio.write8(base + riic_off_icmr3, next & ~riic_icmr3_ackwp);
-}
-
-fn riicAbortStop(mmio: board.hal_mmio.MmioBus, base: usize) usize {
-    const riic = board.hal_mmio.riic;
-    riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
-    mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
-    mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
-    return 0;
-}
-
-/// Read a TT21100 HID touch report packet over RIIC0 (`0x24`) enforcing the
-/// `HardwareRiicBus` `U304` `PCA9306` isolator guard (`TP_PWR_EN`) and the
-/// Renesas HUM Ch 39.3.4 `ICSR2.RDRF` + `ICMR3.WAIT` / `ACKWP` / `ACKBT` NACK sequence.
-pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
-    if (out.len < 7) return 0;
-    const sens_bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return 0;
-    sens_bus.checkAccessPolicy(board.i2c.addr.tt21100) catch return 0;
-    const base = board.hal_mmio.riic.base(0) orelse return 0;
-    const riic = board.hal_mmio.riic;
-    if ((mmio.read8(base + riic.off_iccr2) & riic.iccr2_bbsy) != 0) return 0;
-
-    mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
-    mmio.write8(base + riic.off_iccr2, riic.iccr2_st);
-    if (!riicWaitFlag(mmio, base, riic.icsr2_tdre, 256)) return riicAbortStop(mmio, base);
-
-    mmio.write8(base + riic.off_icdrt, (@as(u8, board.i2c.addr.tt21100) << 1) | 1);
-    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
-    _ = mmio.read8(base + riic.off_icdrr); // HUM Ch 39.3.4 mandatory dummy read
-
-    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
-    out[0] = mmio.read8(base + riic.off_icdrr);
-    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
-    out[1] = mmio.read8(base + riic.off_icdrr);
-    const pkt_len: usize = @as(usize, out[0]) | (@as(usize, out[1]) << 8);
-    if (pkt_len < 7) {
-        riicSetIcmr3(mmio, base, riic_icmr3_wait | riic_icmr3_ackbt, 0);
-        _ = riicAbortStop(mmio, base);
-        return 2;
-    }
-
-    const want: usize = @min(pkt_len, out.len);
-    for (2..want) |idx| {
-        if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
-        switch (want - idx) {
-            3 => riicSetIcmr3(mmio, base, riic_icmr3_wait, 0),
-            2 => riicSetIcmr3(mmio, base, riic_icmr3_ackbt, 0),
-            1 => {
-                mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
-                mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
-            },
-            else => {},
-        }
-        out[idx] = mmio.read8(base + riic.off_icdrr);
-    }
-    riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
-    return want;
 }
 
 const FullSystem = struct {
@@ -349,6 +265,7 @@ const FullSystem = struct {
         fn flush(ptr: *anyopaque, f: fw_os.FrameFlush) void {
             const self: *FullSystem = @ptrCast(@alignCast(ptr));
             const fb = self.runtime.compositor.framebuffer orelse return;
+            self.input_wiring.drawOverlay(fb, self.hw_services.last_uptime_ms);
             const mmio = if (self.board_handles) |h| h.mmio else board.hal_mmio.HardwareMmio.bus();
             if (comptime use_emu_spi_display_bridge) {
                 streamGray4FrameOverEmuSpi1(mmio, fb, @backingInt(f.mode));
@@ -387,6 +304,7 @@ const FullSystem = struct {
     touch_down: bool = false,
     touch_last_active_ms: u64 = 0,
     touch_events_seen: u32 = 0,
+    input_wiring: hw_input_wiring.InputWiring(fw_os) = .{},
     epd_flushes: u32 = 0,
     tick_count: u32 = 0,
 
@@ -406,11 +324,20 @@ const FullSystem = struct {
         dst.* = fw_os.ServiceBus.init();
     }
 
+    fn onQuickShadeCleanRefresh(raw: ?*anyopaque) void {
+        const self: *FullSystem = @ptrCast(@alignCast(raw orelse return));
+        self.input_wiring.requestCleanRefresh(self);
+    }
+
     pub noinline fn init(self: *FullSystem) !void {
         in_place_init.initDefaultsInPlace(FullSystem, self, &.{"runtime"});
-        // Restore the 4 first-party Launcher app tiles and fw_os.Os strictly in-place
+        // Restore the first-party Launcher app tiles and fw_os.Os strictly in-place
         // to stay well clear of CPU0's 32 KiB DTCM stack limit (MSPLIM).
         self.launcher_app.inner.reg.initWithFirstPartyInPlace();
+        self.launcher_app.inner.attachCleanRefreshHook(.{
+            .ctx = @ptrCast(self),
+            .request_clean_refresh_fn = onQuickShadeCleanRefresh,
+        });
         initOsApps(&self.runtime.apps);
         initOsCompositor(&self.runtime.compositor);
         initOsServices(&self.runtime.services);
@@ -503,38 +430,26 @@ const FullSystem = struct {
         const mmio = if (self.board_handles) |h| h.mmio else return false;
         const int_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.touch.int_n);
         if (int_pin.readHigh()) {
-            // Auto-release sticky touch_down if an up/release report was missed.
-            if (self.touch_down and uptime_ms -| self.touch_last_active_ms >= touch_release_timeout_ms) {
-                self.touch_down = false;
-            }
-            return false;
+            const fired = self.input_wiring.feedTouch(self, null, uptime_ms);
+            self.touch_down = self.input_wiring.gestures.isDown();
+            return fired;
         }
 
         var pkt: [27]u8 = @splat(0);
         const n = readTt21100PacketRiic0(mmio, &pkt);
-        if (n == 2 and pkt[0] == 0 and pkt[1] == 0) {
-            self.touch_down = false;
-            return false;
+        const sample = hw_input_wiring.decodeTt21100(&pkt, n) orelse return false;
+        if (sample.down) {
+            self.touch_last_active_ms = uptime_ms;
+            if (!self.touch_down) self.touch_events_seen +|= 1;
         }
-        if (n < 7 or pkt[2] != 0x01) return false;
+        const fired = self.input_wiring.feedTouch(self, sample, uptime_ms);
+        self.touch_down = self.input_wiring.gestures.isDown();
+        return fired;
+    }
 
-        const count = pkt[6];
-        if (count == 0) {
-            self.touch_down = false;
-            return false;
-        }
-        if (n < 17) return false;
-        self.touch_last_active_ms = uptime_ms;
-        const pt = clampTouchCoord(
-            @as(u16, pkt[9]) | (@as(u16, pkt[10]) << 8),
-            @as(u16, pkt[11]) | (@as(u16, pkt[12]) << 8),
-        );
-        if (!self.touch_down) {
-            self.touch_down = true;
-            self.touch_events_seen +|= 1;
-            return self.runtime.pushTouch(.{ .action = .tap, .x = pt.x, .y = pt.y });
-        }
-        return false;
+    pub fn pollButtonsHardwareAt(self: *FullSystem, uptime_ms: u64) bool {
+        const mmio = if (self.board_handles) |h| h.mmio else return false;
+        return self.input_wiring.pollButtons(self, mmio, uptime_ms);
     }
 
     pub fn pollTouchHardware(self: *FullSystem) bool {
@@ -719,10 +634,13 @@ const FullSystem = struct {
         var on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
         if (self.runtime.quick_shade_requested) {
             self.runtime.quick_shade_requested = false;
+            const open_direct = self.input_wiring.open_shade_direct;
+            self.input_wiring.open_shade_direct = false;
             if (on_launcher) {
-                self.launcher_app.inner.handleAction(.shade_toggle);
+                self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
             } else {
                 self.runtime.goHome() catch {};
+                if (open_direct) self.launcher_app.inner.handleAction(.shade_open);
                 on_launcher = true;
             }
         }
@@ -906,6 +824,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
 
         while (true) {
             _ = cpu0_system_storage.pollTouchHardwareAt(cpu0_clock.now_ms);
+            _ = cpu0_system_storage.pollButtonsHardwareAt(cpu0_clock.now_ms);
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
             const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
             cpu0_system_storage.serviceAudioIpc(cpu1_ready);
@@ -955,6 +874,7 @@ pub fn main() void {}
 test {
     _ = in_place_init;
     _ = hw_services_mod;
+    _ = hw_input_wiring;
 }
 
 test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard, and sticky-touch timeout" {
@@ -990,7 +910,7 @@ test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolato
         fn r8(ptr: *anyopaque, addr: usize) u8 {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             const off = addr & 0xFF;
-            if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | riic_icsr2_rdrf;
+            if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | hw_input_wiring.riic_icsr2_rdrf;
             if (off == board.hal_mmio.riic.off_icdrr) {
                 if (s.rx_idx == 0) {
                     s.rx_idx = 1;
@@ -1005,9 +925,9 @@ test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolato
         fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             const off = addr & 0xFF;
-            if (off == riic_off_icmr3) {
-                if ((val & riic_icmr3_wait) != 0) s.saw_wait = true;
-                if ((val & riic_icmr3_ackbt) != 0) s.saw_nack = true;
+            if (off == hw_input_wiring.riic_off_icmr3) {
+                if ((val & hw_input_wiring.riic_icmr3_wait) != 0) s.saw_wait = true;
+                if ((val & hw_input_wiring.riic_icmr3_ackbt) != 0) s.saw_nack = true;
             }
             if (off == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_sp) != 0) s.saw_stop = true;
         }
@@ -1065,15 +985,15 @@ test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolato
         sys.enableTouchHardwareWithDelay(@ptrCast(&tp_hw), MockTpRiic.delay);
         try std.testing.expect(tp_hw.delay_ms_seen >= tp_pwr_settle_ms);
 
-        // Simulate active touch with out-of-bounds coords (0x0FFF) then missed release (TP_INT_N stays HIGH >= 400 ms).
+        // Simulate active touch with out-of-bounds coords (0x0FFF) then missed release (TP_INT_N stays HIGH >= watchdog).
         tp_hw.rx_idx = 0;
         tp_hw.port_in[board.gpio.touch.int_n.port.bank] &= ~(@as(u32, 1) << board.gpio.touch.int_n.port.pin);
         _ = sys.pollTouchHardwareAt(1000);
         try std.testing.expect(sys.touch_down);
         tp_hw.port_in[board.gpio.touch.int_n.port.bank] |= (@as(u32, 1) << board.gpio.touch.int_n.port.pin);
-        _ = sys.pollTouchHardwareAt(1200);
-        try std.testing.expect(sys.touch_down); // still within timeout
-        _ = sys.pollTouchHardwareAt(1400);
+        _ = sys.pollTouchHardwareAt(1500);
+        try std.testing.expect(sys.touch_down); // still within 1200 ms gesture watchdog
+        _ = sys.pollTouchHardwareAt(2300);
         try std.testing.expect(!sys.touch_down); // sticky touch cleared on missed release
     }
 }

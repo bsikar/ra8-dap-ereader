@@ -11,6 +11,8 @@ const settings_app = @import("app.zig");
 const connectivity = @import("connectivity.zig");
 const device = @import("device.zig");
 const layout = @import("layout.zig");
+const apps_manager = @import("apps_manager.zig");
+const task_manager = @import("task_manager.zig");
 
 pub const TouchKind = enum(u8) { tap, drag };
 
@@ -38,9 +40,10 @@ pub const HitResult = enum(u8) {
     display_cool_slider,
     display_refresh_pill,
     display_refresh_swatch,
-    display_dark_toggle,
     power_limit_80_toggle,
     storage_safe_eject,
+    apps_action,
+    task_manager_action,
     ota_action_button,
     factory_reset_keep_sd_toggle,
 };
@@ -114,17 +117,7 @@ pub fn btCodecPillRect(lo: *const layout.Layout, idx: usize) ui_gfx.Rect {
     return band.gridCell(bt_codecs.len, 1, @intCast(idx), 0, gap, 0);
 }
 
-const menu_sections = [_]settings_app.Section{
-    .wifi,
-    .bluetooth,
-    .display,
-    .power,
-    .storage,
-    .thermal,
-    .ota,
-    .about,
-    .factory_reset,
-};
+const menu_sections = settings_app.menu_sections;
 
 const waveform_prefs = [_]device.RefreshPreference{
     .quality_gc16,
@@ -141,6 +134,8 @@ pub const TouchController = struct {
 
     pub fn handleTouchInViewport(app: *settings_app.SettingsApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         if (vw == 0 or vh == 0) return .none;
+        if (app.section == .apps) return handleApps(app, vw, vh, input);
+        if (app.section == .task_manager) return handleTaskManager(app, vw, vh, input);
         const lo = layout.Layout.compute(vw, vh);
         if (app.section != .root_menu and input.kind == .tap and lo.header_back.contains(input.x, input.y)) {
             app.handleAction(.back);
@@ -157,6 +152,35 @@ pub const TouchController = struct {
             .factory_reset => handleFactoryReset(app, &lo, input),
             else => .none,
         };
+    }
+
+    fn handleApps(app: *settings_app.SettingsApp, vw: u16, vh: u16, input: TouchInput) HitResult {
+        if (input.kind != .tap) return .none;
+        const hit = apps_manager.handleTouch(&app.apps, vw, vh, input.x, input.y);
+        if (hit == .none) return .none;
+        if (hit == .header_back) {
+            app.handleAction(.back);
+            return .header_back;
+        }
+        app.dirty_refresh = if (app.apps.needs_gc16) .quality_gc16 else .fast_du;
+        app.apps.needs_gc16 = false;
+        return .apps_action;
+    }
+
+    fn handleTaskManager(app: *settings_app.SettingsApp, vw: u16, vh: u16, input: TouchInput) HitResult {
+        const tm_kind: task_manager.TouchKind = if (input.kind == .tap) .tap else .drag;
+        const hit = task_manager.handleTouch(&app.tasks, vw, vh, .{ .kind = tm_kind, .x = input.x, .y = input.y });
+        if (hit == .none) return .none;
+        if (hit == .header_back) {
+            app.tasks.back_requested = false;
+            app.handleAction(.back);
+            return .header_back;
+        }
+        if (hit == .charge_limit_toggle or hit == .profile_selected) {
+            app.power.charge_limit_80_pct = app.tasks.power.charge_limit_80_pct;
+        }
+        app.dirty_refresh = if (hit == .tab_selected) .quality_gc16 else .fast_du;
+        return .task_manager_action;
     }
 
     fn sliderPct(hit_rect: ui_gfx.Rect, track_rect: ui_gfx.Rect, x: u16, y: u16) ?u8 {
@@ -262,10 +286,6 @@ pub const TouchController = struct {
         if (input.kind == .tap and lo.disp_refresh_pill.contains(input.x, input.y)) {
             app.handleAction(.display_cycle_refresh);
             return .display_refresh_pill;
-        }
-        if (input.kind == .tap and lo.disp_dark_toggle.contains(input.x, input.y)) {
-            app.handleAction(.display_toggle_dark_mode);
-            return .display_dark_toggle;
         }
         if (input.kind == .tap) {
             for (lo.disp_swatches, 0..) |sw, idx| {
@@ -411,12 +431,10 @@ test "settings interaction hits menu rows, toggles, display sliders, ota button,
     try std.testing.expect(TouchController.commitWifiPassphrase(&s, "secure-passphrase-123"));
     try std.testing.expectEqual(@import("connectivity.zig").WifiState.connecting, s.wifi.state);
 
-    // Display sliders, waveform swatch cards & Eclipse dark mode toggle.
+    // Display sliders & waveform swatch cards.
     s.handleAction(.{ .open_section = .display });
     try std.testing.expectEqual(HitResult.display_warm_slider, TouchController.handleTouch(&s, 1072, .{ .kind = .drag, .x = 536, .y = 148 }));
     try std.testing.expect(s.display.frontlight_warm_pct >= 48 and s.display.frontlight_warm_pct <= 52);
-    try std.testing.expectEqual(HitResult.display_dark_toggle, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 960, .y = 380 }));
-    try std.testing.expect(s.display.dark_mode);
     try std.testing.expectEqual(HitResult.display_refresh_swatch, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 640, .y = 560 }));
     try std.testing.expectEqual(device.RefreshPreference.fast_du, s.display.refresh_pref);
     try std.testing.expectEqual(HitResult.display_refresh_swatch, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 920, .y = 560 }));
@@ -426,6 +444,41 @@ test "settings interaction hits menu rows, toggles, display sliders, ota button,
     s.handleAction(.{ .open_section = .power });
     try std.testing.expectEqual(HitResult.power_limit_80_toggle, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 960, .y = 320 }));
     try std.testing.expect(s.power.charge_limit_80_pct);
+
+    // Root menu rows 9 (Apps) and 10 (Task Manager) open their sections and route touch + back.
+    s.handleAction(.back);
+    const full_lo = layout.Layout.compute(1072, 1408);
+    try std.testing.expectEqual(HitResult.menu_row, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = 536,
+        .y = full_lo.menu_rows[9].y + 20,
+    }));
+    try std.testing.expectEqual(settings_app.Section.apps, s.section);
+    const apps_lo = apps_manager.Layout.compute(1072, 1408);
+    try std.testing.expectEqual(HitResult.apps_action, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = apps_lo.tab_install_sd.x + 20,
+        .y = apps_lo.tab_install_sd.y + 12,
+    }));
+    try std.testing.expectEqual(apps_manager.Tab.install_from_sd, s.apps.tab);
+    try std.testing.expectEqual(HitResult.header_back, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 40, .y = 24 }));
+    try std.testing.expectEqual(settings_app.Section.root_menu, s.section);
+
+    try std.testing.expectEqual(HitResult.menu_row, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = 536,
+        .y = full_lo.menu_rows[10].y + 20,
+    }));
+    try std.testing.expectEqual(settings_app.Section.task_manager, s.section);
+    const tm_lo = task_manager.Layout.compute(1072, 1408);
+    try std.testing.expectEqual(HitResult.task_manager_action, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = tm_lo.tab_rects[1].x + 20,
+        .y = tm_lo.tab_rects[1].y + 12,
+    }));
+    try std.testing.expectEqual(task_manager.Tab.power_rails, s.tasks.active_tab);
+    try std.testing.expectEqual(HitResult.header_back, TouchController.handleTouch(&s, 1072, .{ .kind = .tap, .x = 40, .y = 24 }));
+    try std.testing.expectEqual(settings_app.Section.root_menu, s.section);
 
     // Compact 480x800 viewport touch hit via single-source Layout.
     s.handleAction(.back);

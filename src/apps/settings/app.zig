@@ -2,13 +2,15 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! First-party System Settings application controller unifying Wi-Fi,
-//! Bluetooth, Display/Frontlight, Power/2S Battery/PD, Storage, Thermal,
-//! About/Versions, fw_ota Update, and Factory Reset screens.
+//! Bluetooth, Display/Frontlight, Power/2S Battery/PD, Task Manager, Storage,
+//! Apps (.fwapp), Thermal, About/Versions, fw_ota Update, and Factory Reset screens.
 
 const std = @import("std");
 const connectivity = @import("connectivity.zig");
 const device = @import("device.zig");
 const system = @import("system.zig");
+const apps_manager = @import("apps_manager.zig");
+const task_manager = @import("task_manager.zig");
 
 pub const Section = enum(u8) {
     root_menu,
@@ -16,7 +18,9 @@ pub const Section = enum(u8) {
     bluetooth,
     display,
     power,
+    task_manager,
     storage,
+    apps,
     thermal,
     ota,
     about,
@@ -29,7 +33,9 @@ pub const Section = enum(u8) {
             .bluetooth => "Bluetooth",
             .display => "Display & Frontlight",
             .power => "Power & Battery",
+            .task_manager => "Task Manager",
             .storage => "Storage",
+            .apps => "Apps",
             .thermal => "Thermal",
             .ota => "System Update",
             .about => "About",
@@ -44,13 +50,26 @@ pub const RefreshHint = enum(u8) {
     quality_gc16,
 };
 
-pub const RadioControlHook = connectivity.RadioControlHook;
+/// Root-menu row order shared by layout, render, touch, and key navigation.
+/// Legacy rows keep their indices; Apps and Task Manager are appended.
+pub const menu_sections = [_]Section{
+    .wifi, .bluetooth, .display,       .power, .storage,      .thermal,
+    .ota,  .about,     .factory_reset, .apps,  .task_manager,
+};
 
-/// Global dark-mode propagation hook invoked when the user toggles Eclipse Dark
-/// Mode in Settings -> Display so `fw_os` and all 5 apps switch themes in lockstep.
-pub const ThemeHook = struct {
-    ctx: ?*anyopaque = null,
-    set_dark_mode_fn: *const fn (ctx: ?*anyopaque, dark_mode: bool) void,
+pub const RadioControlHook = connectivity.RadioControlHook;
+pub const AppInstallerHook = apps_manager.AppInstallerHook;
+pub const TaskControlHook = task_manager.TaskControlHook;
+
+/// Live Task Manager feed pushed by the platform (`main.zig`). `null` fields
+/// leave the previous sample untouched; `tasks` replaces the whole task table.
+pub const TaskDataFeed = struct {
+    tasks: ?[]const task_manager.TaskEntry = null,
+    cpu0_active_pct: ?u8 = null,
+    cpu0_wfi_pct: ?u8 = null,
+    audio_state: ?task_manager.AudioDaemonState = null,
+    power: ?task_manager.PowerTelemetry = null,
+    memory: ?task_manager.MemoryTelemetry = null,
 };
 
 pub const Action = union(enum) {
@@ -76,7 +95,6 @@ pub const Action = union(enum) {
     display_set_warm: u8,
     display_set_cool: u8,
     display_set_gc16_cadence: u8,
-    display_toggle_dark_mode,
     power_toggle_charge_limit_80,
     storage_safe_eject_sd,
     ota_check,
@@ -112,8 +130,9 @@ pub const SettingsApp = struct {
     about: system.AboutInfo = .{},
     ota: system.OtaController = system.OtaController.init(),
     reset: system.FactoryResetController = system.FactoryResetController.init(),
+    apps: apps_manager.AppsManager = .{},
+    tasks: task_manager.TaskManagerApp = .{},
     radio_hook: ?RadioControlHook = null,
-    theme_hook: ?ThemeHook = null,
     dirty_refresh: RefreshHint = .quality_gc16,
 
     pub fn init() SettingsApp {
@@ -134,20 +153,50 @@ pub const SettingsApp = struct {
         self.bt.radio_attached = false;
     }
 
-    pub fn attachThemeHook(self: *SettingsApp, hook: ThemeHook) void {
-        self.theme_hook = hook;
+    /// Wires Settings -> Apps to the SD `/APPS/` installer and pulls the installed `.fwapp` list.
+    pub fn attachAppInstallerHook(self: *SettingsApp, hook: AppInstallerHook) void {
+        self.apps.attachHook(hook);
+        self.apps.refreshInstalled();
     }
 
-    pub fn detachThemeHook(self: *SettingsApp) void {
-        self.theme_hook = null;
+    pub fn detachAppInstallerHook(self: *SettingsApp) void {
+        self.apps.detachHook();
     }
 
-    /// Synchronizes global dark mode into Settings without re-firing `theme_hook`.
-    pub fn setDarkMode(self: *SettingsApp, dark_mode: bool) void {
-        if (self.display.dark_mode != dark_mode) {
-            self.display.dark_mode = dark_mode;
-            self.dirty_refresh = .quality_gc16;
+    /// Wires Settings -> Task Manager switch/suspend/stop and power-governor actions.
+    pub fn attachTaskControlHook(self: *SettingsApp, hook: TaskControlHook) void {
+        self.tasks.attachHook(hook);
+    }
+
+    pub fn detachTaskControlHook(self: *SettingsApp) void {
+        self.tasks.hook = null;
+    }
+
+    /// Pushes live task, CPU, power-rail, and memory telemetry into the Task Manager section.
+    pub fn updateTaskData(self: *SettingsApp, feed: TaskDataFeed) void {
+        const tm = &self.tasks;
+        if (feed.tasks) |list| {
+            const sel = tm.selected_task;
+            tm.clearTasks();
+            for (list) |entry| _ = tm.registerTask(entry);
+            tm.selected_task = if (tm.task_count == 0) 0 else @min(sel, tm.task_count - 1);
         }
+        if (feed.cpu0_active_pct != null or feed.cpu0_wfi_pct != null) {
+            tm.updateCpuTelemetry(feed.cpu0_active_pct orelse tm.cpu0_active_pct, feed.cpu0_wfi_pct, feed.audio_state orelse tm.audio_daemon_state);
+        } else if (feed.audio_state) |st| {
+            tm.audio_daemon_state = st;
+        }
+        if (feed.power) |pwr| tm.updatePowerTelemetry(pwr);
+        if (feed.memory) |mem| tm.updateMemoryTelemetry(mem);
+        if (self.section == .task_manager and self.dirty_refresh != .quality_gc16) self.dirty_refresh = .fast_du;
+    }
+
+    /// Deep-links straight into a section (e.g. QuickShade long-press -> Wi-Fi / Bluetooth / Display).
+    pub fn openSection(self: *SettingsApp, section: Section) void {
+        for (menu_sections, 0..) |sec, i| {
+            if (sec == section) self.menu_index = i;
+        }
+        self.handleAction(.{ .open_section = section });
     }
 
     fn joinSelectedWifi(self: *SettingsApp, passphrase: []const u8) void {
@@ -168,9 +217,15 @@ pub const SettingsApp = struct {
                 if (sec != .factory_reset) {
                     self.reset.cancel();
                 }
+                if (sec == .apps) self.apps.refreshInstalled();
                 self.dirty_refresh = .quality_gc16;
             },
             .back => {
+                if (self.section == .apps and self.apps.modal != .none) {
+                    self.apps.dismissModal();
+                    self.dirty_refresh = .quality_gc16;
+                    return;
+                }
                 if (self.section == .factory_reset) {
                     self.reset.cancel();
                 }
@@ -350,15 +405,10 @@ pub const SettingsApp = struct {
                 self.display.setGc16Cadence(pages);
                 self.dirty_refresh = .fast_du;
             },
-            .display_toggle_dark_mode => {
-                self.display.dark_mode = !self.display.dark_mode;
-                if (self.theme_hook) |hook| {
-                    hook.set_dark_mode_fn(hook.ctx, self.display.dark_mode);
-                }
-                self.dirty_refresh = .quality_gc16;
-            },
             .power_toggle_charge_limit_80 => {
-                self.power.charge_limit_80_pct = !self.power.charge_limit_80_pct;
+                // Routed through the Task Manager power hook so both pages share one charger state.
+                self.tasks.power.charge_limit_80_pct = self.power.charge_limit_80_pct;
+                if (self.tasks.toggleChargeLimit80()) self.power.charge_limit_80_pct = self.tasks.power.charge_limit_80_pct;
                 self.dirty_refresh = .fast_du;
             },
             .storage_safe_eject_sd => {
@@ -448,8 +498,15 @@ test "settings navigation across wifi, bt, display, power, storage, thermal, ota
 
     s.handleAction(.{ .open_section = .display });
     s.handleAction(.{ .display_set_warm = 65 });
-    s.handleAction(.display_toggle_dark_mode);
-    try std.testing.expect(s.display.dark_mode);
+    try std.testing.expectEqual(@as(u8, 65), s.display.frontlight_warm_pct);
+    try std.testing.expectEqual(RefreshHint.fast_du, s.consumeRefreshHint());
+
+    // Deep-link (QuickShade long-press) lands on the subpage and syncs the menu cursor.
+    s.openSection(.bluetooth);
+    try std.testing.expectEqual(Section.bluetooth, s.section);
+    try std.testing.expectEqual(@as(usize, 1), s.menu_index);
+    s.openSection(.apps);
+    try std.testing.expectEqual(@as(usize, 9), s.menu_index);
     try std.testing.expectEqual(RefreshHint.quality_gc16, s.consumeRefreshHint());
 
     // Leaving factory reset mid-confirmation cancels safely.
@@ -525,7 +582,79 @@ test "settings exercises bluetooth, power 80% limit, storage eject, thermal, and
     try std.testing.expect(s.reset.wipe_executed);
 }
 
-test "settings RadioControlHook executes all 9 callbacks with honest failure handling and ThemeHook propagates dark mode" {
+test "settings Apps and Task Manager sections drive installer/task hooks and accept the live task feed" {
+    const Mock = struct {
+        installs: u32 = 0,
+        uninstalls: u32 = 0,
+        limit_calls: u32 = 0,
+        last_limit: bool = false,
+        stops: u32 = 0,
+
+        fn list(_: ?*anyopaque, out: []apps_manager.InstalledUserApp) apps_manager.HookError!usize {
+            out[0] = apps_manager.InstalledUserApp.init("notes", "Notes", "0.2.0", "Dev", 4096, 0, .verified);
+            return 1;
+        }
+        fn uninstall(raw: ?*anyopaque, _: []const u8) apps_manager.HookError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.uninstalls += 1;
+        }
+        fn setLimit(raw: *anyopaque, on: bool) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.limit_calls += 1;
+            self.last_limit = on;
+            return true;
+        }
+        fn stop(raw: *anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.stops += 1;
+            return true;
+        }
+    };
+    var mock = Mock{};
+    var s = SettingsApp.init();
+
+    // Apps: attaching the installer hook pulls the installed .fwapp registry.
+    s.attachAppInstallerHook(.{ .ctx = &mock, .list_installed = Mock.list, .uninstall_app = Mock.uninstall });
+    try std.testing.expectEqual(@as(usize, 1), s.apps.user_app_count);
+    try std.testing.expectEqualStrings("Notes", s.apps.user_apps[0].name());
+    s.openSection(.apps);
+    s.apps.requestUninstall(0);
+    // Back closes the uninstall modal first, then leaves the section.
+    s.handleAction(.back);
+    try std.testing.expectEqual(Section.apps, s.section);
+    try std.testing.expect(s.apps.modal == .none);
+    s.apps.requestUninstall(0);
+    try std.testing.expect(s.apps.confirmUninstallModal());
+    try std.testing.expectEqual(@as(u32, 1), mock.uninstalls);
+    s.handleAction(.back);
+    try std.testing.expectEqual(Section.root_menu, s.section);
+
+    // Task Manager: platform feed replaces the task table and telemetry.
+    s.attachTaskControlHook(.{ .ctx = &mock, .set_charge_limit = Mock.setLimit, .stop_app = Mock.stop });
+    const feed_tasks = [_]task_manager.TaskEntry{
+        task_manager.TaskEntry.init("reader", "E-Reader", .built_in, .active, 96, 30, true),
+        task_manager.TaskEntry.init("notes", "Notes", .fwapp, .paused, 40, 5, true),
+    };
+    s.openSection(.task_manager);
+    _ = s.consumeRefreshHint();
+    s.updateTaskData(.{ .tasks = &feed_tasks, .cpu0_active_pct = 30, .power = .{ .soc_pct = 70, .pack_mv = 7700, .current_ma = -200 } });
+    try std.testing.expectEqual(@as(usize, 2), s.tasks.task_count);
+    try std.testing.expectEqual(@as(?u8, 70), s.tasks.cpu0_wfi_pct);
+    try std.testing.expectEqual(@as(?i32, -1540), s.tasks.power.packPowerMw());
+    try std.testing.expectEqual(RefreshHint.fast_du, s.consumeRefreshHint());
+    try std.testing.expect(s.tasks.stopTask(1));
+    try std.testing.expectEqual(@as(u32, 1), mock.stops);
+
+    // Power page 80% toggle routes through the same task power hook.
+    s.handleAction(.{ .open_section = .power });
+    s.handleAction(.power_toggle_charge_limit_80);
+    try std.testing.expect(s.power.charge_limit_80_pct and s.tasks.power.charge_limit_80_pct);
+    try std.testing.expect(mock.last_limit and mock.limit_calls == 1);
+    s.detachTaskControlHook();
+    s.detachAppInstallerHook();
+}
+
+test "settings RadioControlHook executes all 9 callbacks with honest failure handling" {
     const MockPlatform = struct {
         wifi_toggles: u32 = 0,
         last_wifi_enable: bool = false,
@@ -545,8 +674,6 @@ test "settings RadioControlHook executes all 9 callbacks with honest failure han
         bt_disconnects: u32 = 0,
         codec_selects: u32 = 0,
         last_codec: connectivity.BtCodec = .sbc,
-        theme_calls: u32 = 0,
-        last_dark: bool = false,
         allow: bool = true,
         app_ptr: *SettingsApp = undefined,
 
@@ -617,11 +744,6 @@ test "settings RadioControlHook executes all 9 callbacks with honest failure han
             self.last_codec = codec;
             return self.allow;
         }
-        fn setDark(raw: ?*anyopaque, dark: bool) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.theme_calls += 1;
-            self.last_dark = dark;
-        }
     };
 
     var s = SettingsApp.init();
@@ -638,7 +760,6 @@ test "settings RadioControlHook executes all 9 callbacks with honest failure han
         .disconnectBt = MockPlatform.disconnectBt,
         .selectCodec = MockPlatform.selectCodec,
     });
-    s.attachThemeHook(.{ .ctx = &mock, .set_dark_mode_fn = MockPlatform.setDark });
     try std.testing.expect(s.wifi.radio_attached);
     try std.testing.expect(s.bt.radio_attached);
 
@@ -682,13 +803,6 @@ test "settings RadioControlHook executes all 9 callbacks with honest failure han
     s.handleAction(.bt_pair_selected);
     try std.testing.expectEqual(connectivity.BtPairState.discovered, s.bt.devices[0].state);
 
-    // ThemeHook fires on user toggle, not on external setDarkMode sync.
-    s.handleAction(.display_toggle_dark_mode);
-    try std.testing.expect(s.display.dark_mode and mock.last_dark and mock.theme_calls == 1);
-    s.setDarkMode(false);
-    try std.testing.expect(!s.display.dark_mode and mock.theme_calls == 1);
-
     s.detachRadioControlHook();
-    s.detachThemeHook();
     try std.testing.expect(!s.wifi.radio_attached and !s.bt.radio_attached);
 }

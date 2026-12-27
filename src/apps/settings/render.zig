@@ -3,7 +3,7 @@
 //!
 //! Concrete display-agnostic Dieter Rams / Braun Settings renderer powered by
 //! `ui_gfx.RenderCtx`, baked 4-bit AA Liberation 2 fonts, semantic `Theme`
-//! tokens (`epaper_light`, `epaper_dark`), and single-source
+//! tokens (`epaper_light`), and single-source
 //! `layout.Layout` geometry (zero `anytype`, zero raw `u4`).
 
 const std = @import("std");
@@ -13,15 +13,15 @@ const device = @import("device.zig");
 const interaction = @import("interaction.zig");
 const layout = @import("layout.zig");
 const details = @import("render_details.zig");
+const apps_manager = @import("apps_manager.zig");
+const task_manager = @import("task_manager.zig");
 
 const Rect = ui_gfx.Rect;
 const Color = ui_gfx.Color;
 const RenderCtx = ui_gfx.RenderCtx;
 const Layout = layout.Layout;
 
-const menu_sections = [_]settings_app.Section{
-    .wifi, .bluetooth, .display, .power, .storage, .thermal, .ota, .about, .factory_reset,
-};
+const menu_sections = settings_app.menu_sections;
 const waveform_prefs = [_]device.RefreshPreference{ .quality_gc16, .balanced_gc4, .fast_du, .ultra_a2 };
 
 pub const BufFmt = struct {
@@ -66,7 +66,6 @@ pub const BufFmt = struct {
 
 pub const RenderStats = struct {
     section: settings_app.Section,
-    dark_mode: bool,
 };
 
 pub const Renderer = struct {
@@ -78,9 +77,17 @@ pub const draw = renderDraw;
 fn renderDraw(app: *const settings_app.SettingsApp, ctx: RenderCtx) RenderStats {
     const w = ctx.surf.width();
     const h = ctx.surf.height();
+    if (app.section == .apps) {
+        apps_manager.draw(&app.apps, ctx);
+        return .{ .section = app.section };
+    }
+    if (app.section == .task_manager) {
+        task_manager.draw(&app.tasks, ctx);
+        return .{ .section = app.section };
+    }
     const lo = Layout.compute(w, h);
     ctx.surf.clear(ctx.theme.bg);
-    if (w == 0 or h == 0) return .{ .section = app.section, .dark_mode = ctx.theme.is_dark };
+    if (w == 0 or h == 0) return .{ .section = app.section };
 
     drawHeader(app, ctx, &lo);
     switch (app.section) {
@@ -94,8 +101,9 @@ fn renderDraw(app: *const settings_app.SettingsApp, ctx: RenderCtx) RenderStats 
         .ota => details.drawOta(app, ctx, &lo),
         .about => details.drawAbout(app, ctx, &lo),
         .factory_reset => details.drawFactoryReset(app, ctx, &lo),
+        .apps, .task_manager => unreachable,
     }
-    return .{ .section = app.section, .dark_mode = ctx.theme.is_dark };
+    return .{ .section = app.section };
 }
 
 pub fn txt(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, s: []const u8, al: ui_gfx.TextAlign, fg: Color, bg: Color) void {
@@ -112,12 +120,8 @@ pub fn drawPillBtn(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, text: []const
     txt(ctx, r.insetXY(8, 0), role, text, .center, fg_c, fill_c);
 }
 
-pub fn ditherTone(ctx: RenderCtx, level: enum { soft, mid, strong }) u8 {
-    return if (ctx.theme.is_dark) switch (level) {
-        .soft => 96,
-        .mid => 148,
-        .strong => 204,
-    } else switch (level) {
+pub fn ditherTone(_: RenderCtx, level: enum { soft, mid, strong }) u8 {
+    return switch (level) {
         .soft => 228,
         .mid => 168,
         .strong => 76,
@@ -154,6 +158,8 @@ fn sectionIcon(sec: settings_app.Section) ui_gfx.IconKind {
         .display => .display,
         .power => .battery,
         .storage => .storage,
+        .apps => .toc,
+        .task_manager => .sliders,
         .thermal => .thermal,
         .ota => .ota,
         .about => .info,
@@ -171,12 +177,7 @@ fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section,
         .bluetooth => if (app.bt.connectedDevice()) |dev|
             dev.name()
         else if (app.bt.enabled) app.bt.active_codec.label() else "Off",
-        .display => blk: {
-            bf.str(app.display.refresh_pref.label());
-            bf.str(" \xC2\xB7 ");
-            bf.str(if (app.display.dark_mode) "Dark" else "Light");
-            break :blk bf.slice();
-        },
+        .display => app.display.refresh_pref.label(),
         .power => blk: {
             if (app.power.soc_pct) |soc| {
                 bf.u32Dec(@min(soc, 100));
@@ -230,6 +231,21 @@ fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section,
         .ota => if (app.ota.state == .up_to_date) "Up to date" else "Check",
         .about => app.about.firmware_ver,
         .factory_reset => "Reset",
+        .apps => blk: {
+            bf.u32Dec(@intCast(app.apps.totalInstalledCount()));
+            bf.str(" installed");
+            break :blk bf.slice();
+        },
+        .task_manager => blk: {
+            if (app.tasks.task_count > 0) {
+                bf.u32Dec(@intCast(app.tasks.runningTaskCount()));
+                bf.str("/");
+                bf.u32Dec(@intCast(app.tasks.task_count));
+                bf.str(" active");
+                break :blk bf.slice();
+            }
+            break :blk app.tasks.power.profile.shortLabel();
+        },
         .root_menu => "",
     };
 }
@@ -280,7 +296,7 @@ fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const
         switch (sec) {
             .wifi => ui_gfx.drawWifiIcon(ctx.surf, cur_x, icon_y, icon_sz, app.wifi.connectedSignalBars(), th.ink, row_bg),
             .power => ui_gfx.drawBatteryIcon(ctx.surf, cur_x, icon_y, icon_sz, @min(app.power.soc_pct orelse 0, 100), app.power.isCharging(), th.ink, row_bg),
-            .display => ui_gfx.drawIcon(ctx.surf, if (app.display.dark_mode) .moon else .sun, cur_x, icon_y, icon_sz, th.ink, row_bg),
+            .display => ui_gfx.drawIcon(ctx.surf, .sun, cur_x, icon_y, icon_sz, th.ink, row_bg),
             else => ui_gfx.drawIcon(ctx.surf, sectionIcon(sec), cur_x, icon_y, icon_sz, th.ink, row_bg),
         }
         cur_x = cur_x +| icon_sz +| 14;
@@ -329,7 +345,7 @@ fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const
         var b2: [16]u8 = undefined;
         const cells = [_]struct { lbl: []const u8, val: []const u8, sub: []const u8, kind: ui_gfx.IconKind }{
             .{ .lbl = "BATTERY", .val = b0.slice(), .sub = b1.slice(), .kind = .battery },
-            .{ .lbl = "WAVEFORM", .val = app.display.refresh_pref.shortCode(), .sub = if (app.display.dark_mode) "Dark" else "Light", .kind = if (app.display.dark_mode) .moon else .sun },
+            .{ .lbl = "WAVEFORM", .val = app.display.refresh_pref.shortCode(), .sub = app.display.refresh_pref.subtitle(), .kind = .sun },
             .{ .lbl = "TEMPERATURE", .val = device.ThermalTelemetry.formatOptTempC(app.thermal.peakTempDc(), &b2), .sub = if (app.thermal.tier) |t| t.label() else "--", .kind = .thermal },
             .{ .lbl = "FIRMWARE", .val = app.about.firmware_ver, .sub = if (app.about.active_slot == .bank_a) "Bank A" else "Bank B", .kind = .info },
         };
@@ -585,7 +601,7 @@ fn drawWaveformSwatchPreview(ctx: RenderCtx, r: Rect, pref: device.RefreshPrefer
     if (r.w < 16 or r.h < 16) return;
     const th = ctx.theme;
     switch (pref) {
-        .quality_gc16 => ui_gfx.drawGradientBand(ctx.surf, r, if (th.is_dark) 244 else 16, if (th.is_dark) 16 else 244, false),
+        .quality_gc16 => ui_gfx.drawGradientBand(ctx.surf, r, 16, 244, false),
         .balanced_gc4 => {
             const tones = [_]Color{
                 th.ink,
@@ -664,12 +680,6 @@ fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const 
     const ref_lbl_w = if (!lo.disp_refresh_pill.isEmpty()) lo.disp_refresh_pill.x -| (rr.x +| 46) else rr.w -| 40;
     txt(ctx, Rect.init(rr.x +| 38, rr.y, ref_lbl_w, rr.h), .body, "Refresh Waveform", .left, th.ink, th.bg);
     if (!lo.disp_refresh_pill.isEmpty()) drawPillBtn(ctx, lo.disp_refresh_pill, .body, app.display.refresh_pref.label(), true, th.bg);
-
-    // Eclipse Dark Mode row
-    const dr = lo.disp_dark_row;
-    ui_gfx.drawIcon(ctx.surf, .moon, dr.x, dr.y +| 8, 28, th.ink, th.bg);
-    txt(ctx, Rect.init(dr.x +| 38, dr.y, dr.w -| 160, dr.h), .body, "Eclipse Dark Mode", .left, th.ink, th.bg);
-    if (!lo.disp_dark_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.disp_dark_toggle.x, lo.disp_dark_toggle.y, app.display.dark_mode, th.accent, th.bg);
 
     // 4 Tactile Bayer-Dithered Waveform Swatch Cards
     if (!lo.disp_swatches[0].isEmpty()) {
@@ -916,15 +926,15 @@ fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const La
     }
 }
 
-test "settings renderer draws distinct framebuffers across sections and full/compact light/dark E-Ink" {
+test "settings renderer draws distinct framebuffers across all 12 sections and full/compact E-Ink" {
     const sections = [_]settings_app.Section{
-        .root_menu, .wifi,    .bluetooth, .display, .power,
-        .storage,   .thermal, .ota,       .about,   .factory_reset,
+        .root_menu, .wifi, .bluetooth, .display,       .power, .storage,
+        .thermal,   .ota,  .about,     .factory_reset, .apps,  .task_manager,
     };
 
     var s = settings_app.SettingsApp.init();
 
-    // 1. Gray4 E-Ink (1072x1408): unpolled honest defaults vs live telemetry & Light/Dark
+    // 1. Gray4 E-Ink (1072x1408): unpolled honest defaults vs live telemetry
     const g4_buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(1072, .gray4) * 1408);
     defer std.testing.allocator.free(g4_buf);
     var g4_surf = ui_gfx.Surface.init(1072, 1408, g4_buf, .gray4);
@@ -961,11 +971,6 @@ test "settings renderer draws distinct framebuffers across sections and full/com
     const crc_root_light = g4_surf.crc32();
     try std.testing.expect(crc_unpolled != crc_root_light);
 
-    s.handleAction(.display_toggle_dark_mode);
-    _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_dark });
-    const crc_root_dark = g4_surf.crc32();
-    s.handleAction(.display_toggle_dark_mode);
-
     s.handleAction(.{ .open_section = .display });
     _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
     const crc_display_gc16 = g4_surf.crc32();
@@ -977,24 +982,32 @@ test "settings renderer draws distinct framebuffers across sections and full/com
     _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
     const crc_power = g4_surf.crc32();
 
+    s.handleAction(.{ .open_section = .apps });
+    _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
+    const crc_apps = g4_surf.crc32();
+
+    s.handleAction(.{ .open_section = .task_manager });
+    _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
+    const crc_tasks = g4_surf.crc32();
+
     s.handleAction(.{ .open_section = .factory_reset });
     s.handleAction(.factory_reset_begin);
     _ = draw(&s, .{ .surf = &g4_surf, .theme = &ui_gfx.Theme.epaper_light });
     const crc_reset = g4_surf.crc32();
 
     try std.testing.expectEqual(@as(u32, 0), g4_surf.oob_writes);
-    try std.testing.expect(crc_root_light != crc_root_dark);
     try std.testing.expect(crc_display_gc16 != crc_display_a2);
     try std.testing.expect(crc_root_light != crc_power);
     try std.testing.expect(crc_power != crc_reset);
+    try std.testing.expect(crc_apps != crc_tasks);
 
-    // 2. Compact 480x800 gray4 E-Ink (epaper_dark) across all 10 sections
+    // 2. Compact 480x800 gray4 E-Ink (epaper_light) across all 12 sections
     const cmp_buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .gray4) * 800);
     defer std.testing.allocator.free(cmp_buf);
     var cmp_surf = ui_gfx.Surface.init(480, 800, cmp_buf, .gray4);
     for (sections) |sec| {
         s.section = sec;
-        _ = draw(&s, .{ .surf = &cmp_surf, .theme = &ui_gfx.Theme.epaper_dark });
+        _ = draw(&s, .{ .surf = &cmp_surf, .theme = &ui_gfx.Theme.epaper_light });
     }
     try std.testing.expectEqual(@as(u32, 0), cmp_surf.oob_writes);
     try std.testing.expect(cmp_surf.has_dirty);
@@ -1028,8 +1041,8 @@ test "settings renderer survives narrow canvases and clamped extreme storage/sli
         .{ .w = 200, .h = 200 },
     };
     const sections = [_]settings_app.Section{
-        .root_menu, .wifi,    .bluetooth, .display, .power,
-        .storage,   .thermal, .ota,       .about,   .factory_reset,
+        .root_menu, .wifi, .bluetooth, .display,       .power, .storage,
+        .thermal,   .ota,  .about,     .factory_reset, .apps,  .task_manager,
     };
 
     for (dims) |d| {
@@ -1044,15 +1057,15 @@ test "settings renderer survives narrow canvases and clamped extreme storage/sli
         s.storage.sd_total_mib = 0;
         s.storage.nor_total_mib = 0;
         s.section = .storage;
-        _ = draw(&s, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_dark });
+        _ = draw(&s, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     }
 }
 
-test "settings epaper_dark renders high-contrast dark background and crisp foreground across all 10 sections" {
+test "settings epaper_light renders high-contrast light paper and crisp ink across all 12 sections" {
     const sections = [_]settings_app.Section{
-        .root_menu, .wifi,    .bluetooth, .display, .power,
-        .storage,   .thermal, .ota,       .about,   .factory_reset,
+        .root_menu, .wifi, .bluetooth, .display,       .power, .storage,
+        .thermal,   .ota,  .about,     .factory_reset, .apps,  .task_manager,
     };
 
     var s = settings_app.SettingsApp.init();
@@ -1084,19 +1097,11 @@ test "settings epaper_dark renders high-contrast dark background and crisp foreg
 
     for (sections) |sec| {
         s.section = sec;
-        s.display.dark_mode = false;
-        _ = draw(&s, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
-        const crc_light = surf.crc32();
-
-        s.display.dark_mode = true;
-        const st_dark = draw(&s, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_dark });
-        const crc_dark = surf.crc32();
-
-        try std.testing.expect(st_dark.dark_mode);
-        try std.testing.expect(crc_light != crc_dark);
+        const st = draw(&s, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
+        try std.testing.expectEqual(sec, st.section);
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 
-        // Verify dark-theme contrast: dark background dominates and bright foreground ink/borders exist.
+        // Verify light-theme contrast: bright paper background dominates and crisp ink/borders exist.
         var dark_px: usize = 0;
         var bright_px: usize = 0;
         var py: u16 = 0;
@@ -1104,11 +1109,11 @@ test "settings epaper_dark renders high-contrast dark background and crisp foreg
             var px: u16 = 0;
             while (px < w) : (px += 4) {
                 const g = surf.getPixel(px, py).toGray4();
-                if (g <= 2) dark_px += 1;
+                if (g <= 3) dark_px += 1;
                 if (g >= 12) bright_px += 1;
             }
         }
-        try std.testing.expect(dark_px > bright_px);
-        try std.testing.expect(bright_px >= 40);
+        try std.testing.expect(bright_px > dark_px);
+        try std.testing.expect(dark_px >= 40);
     }
 }

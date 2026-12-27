@@ -334,7 +334,7 @@ pub const ReaderApp = struct {
     }
 
     noinline fn applyNcxToc(self: *ReaderApp, ncx_xml: []const u8, chosen_spine: usize, set_heading: bool) void {
-        var nav_pts: [epub_mod.MAX_TOC_POINTS]epub_mod.TocNavPoint = undefined;
+        var nav_pts: [24]epub_mod.TocNavPoint = undefined;
         const n = epub_mod.parseNcx(ncx_xml, &nav_pts) catch 0;
         const pkg_opt = if (self.epub_pkg) |*p| (if (p.manifest_count > 0) p else null) else null;
         for (0..n) |i| {

@@ -598,7 +598,7 @@ const WrapState = struct {
 };
 
 /// Streams XHTML into word-wrapped lines without allocating or buffering full chapters.
-pub fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u32 {
+pub noinline fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u32 {
     var ws = WrapState.init(cfg, sink);
     var skip_depth: usize = 0;
 

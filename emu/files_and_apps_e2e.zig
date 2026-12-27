@@ -132,13 +132,14 @@ fn tapAndSettle(
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = x, .y = y, .pressure = 200 }));
     try drainTouch(sess, state, started, has_cpu1);
     const flushes_at_up = state.epd.refresh_count;
+    const crc_at_up = state.epd.visibleCrc32();
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x, .y = y, .pressure = 0 }));
     try drainTouch(sess, state, started, has_cpu1);
-    const max_rounds = @max(extra_rounds, 16);
+    const max_rounds = @max(extra_rounds, 20);
     var sr: usize = 0;
     while (sr < max_rounds) : (sr += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
-        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up) break;
+        if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up and state.epd.visibleCrc32() != crc_at_up) break;
     }
 }
 
@@ -536,9 +537,8 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     try swipeAndSettle(sess, mounted, state, &started, false, 536, 12, 536, 260, 2);
     try std.testing.expect(darkPixelFractionPct(state) < 50);
     try maybeDumpStage9(state, "15_quickshade_clean_refresh");
-    // Close QuickShade by tapping below panel, then return Home via status bar.
+    // Close QuickShade by tapping below panel (global pull already returned to Launcher Home).
     try tapAndSettle(sess, mounted, state, &started, false, 536, 760, 2);
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 20, 2);
 
     // 4. Launch Reader (275, 182) -> open alice.epub (186, 260) -> tap top-right Dog-Ear (1024, 88).
     try tapAndSettle(sess, mounted, state, &started, false, 275, 182, 2);
@@ -633,16 +633,16 @@ test "Wave C E2E 2: Settings Apps Manager (.fwapp v3), TaskMgr/PowerGov, and Liv
     try std.testing.expect(m0.sd_music_count >= 1);
 
     // 1. Launch Settings (797, 430) -> open Apps Manager row (536, 1029).
-    try tapAndSettle(sess, mounted, state, &started, true, 797, 430, 2);
+    try tapAndSettle(sess, mounted, state, &started, true, 797, 430, 4);
     const crc_set_root = state.epd.visibleCrc32();
-    try tapAndSettle(sess, mounted, state, &started, true, 536, 1029, 3);
+    try tapAndSettle(sess, mounted, state, &started, true, 536, 1029, 4);
     try std.testing.expect(state.epd.visibleCrc32() != crc_set_root);
     try std.testing.expect(darkPixelFractionPct(state) < 35);
     try maybeDumpStage9(state, "22_settings_apps_manager");
 
     // 2. Back to Settings root (84, 74) -> open Task Manager & Power Governor row (536, 1125).
-    try tapAndSettle(sess, mounted, state, &started, true, 84, 74, 2);
-    try tapAndSettle(sess, mounted, state, &started, true, 536, 1125, 3);
+    try tapAndSettle(sess, mounted, state, &started, true, 84, 74, 4);
+    try tapAndSettle(sess, mounted, state, &started, true, 536, 1125, 4);
     try std.testing.expect(state.epd.visibleCrc32() != crc_set_root);
     try std.testing.expect(darkPixelFractionPct(state) < 35);
     try maybeDumpStage9(state, "23_settings_taskmgr_power");

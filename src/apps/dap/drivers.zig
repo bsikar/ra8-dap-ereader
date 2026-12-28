@@ -8,80 +8,18 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const ipc_layout = @import("board").ipc_layout;
 const dap_app = @import("app.zig");
 const dap_dsp = @import("dsp.zig");
 const dap_out = @import("output.zig");
 
-/// ABI-stable shared-SRAM live audio signal & mic VU mirror placed at
-/// `mailbox_header.base + 0xA0` (`0x2218_00A0`, exact 32-byte cacheline
-/// strictly between `AudioIpcMirror` @ `+0x80` and `HwServicesIpcMirror` @ `+0xC0`).
-/// Leaves `src/board/ipc_layout.zig` sizes and offsets completely untouched.
-pub const audio_signal_mirror_magic: u32 = 0x5241_3841;
-pub const audio_signal_mirror_offset: u32 = 0xA0;
-pub const audio_signal_mirror_addr: usize = 0x2218_0000 + audio_signal_mirror_offset;
-pub const unmeasured_i16: i16 = std.math.minInt(i16);
-pub const unmeasured_u16: u16 = std.math.maxInt(u16);
-
-pub const AudioSignalFlags = struct {
-    pub const valid: u16 = 1 << 0;
-    pub const clock_locked_valid: u16 = 1 << 1;
-    pub const clock_locked: u16 = 1 << 2;
-    pub const dc_fault_active: u16 = 1 << 3;
-    pub const mic_rx_active: u16 = 1 << 4;
-};
-
-pub const AudioSignalIpcMirror = extern struct {
-    magic: u32 = audio_signal_mirror_magic,
-    seq: u32 = 0,
-    rms_dbfs_dc: i16 = unmeasured_i16,
-    peak_dbfs_dc: i16 = unmeasured_i16,
-    noise_floor_dbfs_dc: i16 = unmeasured_i16,
-    snr_db_dc: u16 = unmeasured_u16,
-    mic_peak_dbfs_dc: i16 = unmeasured_i16,
-    flags: u16 = 0,
-    underrun_count: u32 = 0,
-    dc_fault_count: u32 = 0,
-    tx_frames: u32 = 0,
-
-    pub fn isValid(self: *const AudioSignalIpcMirror) bool {
-        return self.magic == audio_signal_mirror_magic and (self.flags & AudioSignalFlags.valid) != 0;
-    }
-
-    pub fn clockLocked(self: *const AudioSignalIpcMirror) ?bool {
-        if ((self.flags & AudioSignalFlags.clock_locked_valid) == 0) return null;
-        return (self.flags & AudioSignalFlags.clock_locked) != 0;
-    }
-
-    pub fn micPeakDbfsDc(self: *const AudioSignalIpcMirror) ?i16 {
-        if ((self.flags & AudioSignalFlags.mic_rx_active) == 0) return null;
-        if (self.mic_peak_dbfs_dc == unmeasured_i16) return null;
-        return self.mic_peak_dbfs_dc;
-    }
-
-    pub fn toSignalTelemetry(
-        self: *const AudioSignalIpcMirror,
-        prev: dap_out.AudioSignalTelemetry,
-    ) dap_out.AudioSignalTelemetry {
-        return .{
-            .rms_dbfs_dc = if (self.rms_dbfs_dc == unmeasured_i16) null else self.rms_dbfs_dc,
-            .peak_dbfs_dc = if (self.peak_dbfs_dc == unmeasured_i16) null else self.peak_dbfs_dc,
-            .noise_floor_dbfs_dc = if (self.noise_floor_dbfs_dc == unmeasured_i16) null else self.noise_floor_dbfs_dc,
-            .snr_db_dc = if (self.snr_db_dc == unmeasured_u16) null else self.snr_db_dc,
-            .clock_locked = self.clockLocked(),
-            .underrun_count = self.underrun_count,
-            .dc_fault_count = self.dc_fault_count,
-            .bt_rssi_dbm = prev.bt_rssi_dbm,
-            .bt_snr_db = prev.bt_snr_db,
-            .bt_bitrate_kbps = prev.bt_bitrate_kbps,
-        };
-    }
-};
-
-comptime {
-    if (@sizeOf(AudioSignalIpcMirror) != 32) {
-        @compileError("AudioSignalIpcMirror must fit one exact 32-byte cacheline");
-    }
-}
+pub const audio_signal_mirror_magic = ipc_layout.audio_signal_mirror_magic;
+pub const audio_signal_mirror_offset = ipc_layout.audio_signal_mirror_offset;
+pub const audio_signal_mirror_addr = ipc_layout.audio_signal_mirror_addr;
+pub const unmeasured_i16 = ipc_layout.unmeasured_i16;
+pub const unmeasured_u16 = ipc_layout.unmeasured_u16;
+pub const AudioSignalFlags = ipc_layout.AudioSignalFlags;
+pub const AudioSignalIpcMirror = ipc_layout.AudioSignalIpcMirror;
 
 /// CPU0 bridge reading CPU1's `AudioSignalIpcMirror` (`0x2218_00A0`) into
 /// `DapApp.out_ctrl.signal` and live mic VU in `DAP -> REC`.
@@ -95,6 +33,24 @@ pub const AudioSignalMirrorBridge = struct {
         return @as(*const AudioSignalIpcMirror, @ptrCast(@alignCast(&words))).*;
     }
 
+    pub fn toSignalTelemetry(
+        mirror: AudioSignalIpcMirror,
+        prev: dap_out.AudioSignalTelemetry,
+    ) dap_out.AudioSignalTelemetry {
+        return .{
+            .rms_dbfs_dc = if (mirror.rms_dbfs_dc == unmeasured_i16) null else mirror.rms_dbfs_dc,
+            .peak_dbfs_dc = if (mirror.peak_dbfs_dc == unmeasured_i16) null else mirror.peak_dbfs_dc,
+            .noise_floor_dbfs_dc = if (mirror.noise_floor_dbfs_dc == unmeasured_i16) null else mirror.noise_floor_dbfs_dc,
+            .snr_db_dc = if (mirror.snr_db_dc == unmeasured_u16) null else mirror.snr_db_dc,
+            .clock_locked = mirror.clockLocked(),
+            .underrun_count = mirror.underrun_count,
+            .dc_fault_count = mirror.dc_fault_count,
+            .bt_rssi_dbm = prev.bt_rssi_dbm,
+            .bt_snr_db = prev.bt_snr_db,
+            .bt_bitrate_kbps = prev.bt_bitrate_kbps,
+        };
+    }
+
     /// Mirrors live measured PCM telemetry and RX mic VU into `DapApp`.
     /// Returns `true` when `mirror` had a valid magic header.
     pub fn syncFromMirror(
@@ -103,7 +59,7 @@ pub const AudioSignalMirrorBridge = struct {
         recorder_dt_ms: u32,
     ) bool {
         if (!mirror.isValid()) return false;
-        const next_sig = mirror.toSignalTelemetry(app.out_ctrl.signal);
+        const next_sig = toSignalTelemetry(mirror, app.out_ctrl.signal);
         const changed = !std.meta.eql(app.out_ctrl.signal, next_sig);
         app.out_ctrl.signal = next_sig;
         if (changed) {
@@ -118,48 +74,12 @@ pub const AudioSignalMirrorBridge = struct {
     }
 };
 
-/// Shared-SRAM lock-free SPSC 32-bit PCM word staging ring connecting CPU0
-/// (`/MUSIC/*.WAV` loader in `hw_services.zig`) to CPU1 (`SSIE1` TX pump in `cpu1_main.zig`).
-/// Buffer sits in `IPC_AUDIO_PCM_STAGING_RING` (`0x2218_4400`, 32 KiB = 8192 x `u32`).
-/// Control block sits at start of `IPC_RESERVED_TAIL` (`0x2218_C400`, 64 B = 2 cachelines).
-pub const pcm_staging_magic: u32 = 0x5241_3850;
-pub const pcm_staging_ring_base: usize = 0x2218_4400;
-pub const pcm_staging_ring_words: u32 = 8192;
-pub const pcm_staging_ring_mask: u32 = pcm_staging_ring_words - 1;
-pub const pcm_staging_ctrl_addr: usize = 0x2218_C400;
-
-pub const PcmStagingCtrl = extern struct {
-    // Cacheline 0: written exclusively by CPU0 (Cortex-M85 producer).
-    magic: u32 align(32) = pcm_staging_magic,
-    head_words: u32 = 0,
-    sample_rate_hz: u32 = 48_000,
-    track_id: u32 = 0,
-    generation: u32 = 0,
-    bit_depth: u8 = 16,
-    channels: u8 = 2,
-    stream_active: u8 = 0,
-    mic_capture_en: u8 = 0,
-    fade_atten_q30: u32 = 0,
-    _pad0: [4]u8 = @splat(0),
-
-    // Cacheline 1: written exclusively by CPU1 (Cortex-M33 consumer).
-    tail_words: u32 align(32) = 0,
-    consumed_generation: u32 = 0,
-    ssie_tx_words: u32 = 0,
-    ssie_rx_words: u32 = 0,
-    underrun_count: u32 = 0,
-    dc_fault_count: u32 = 0,
-    _pad1: [8]u8 = @splat(0),
-};
-
-comptime {
-    if (@sizeOf(PcmStagingCtrl) != 64) {
-        @compileError("PcmStagingCtrl must be exactly 64 bytes (2 cachelines)");
-    }
-    if (@offsetOf(PcmStagingCtrl, "tail_words") != 32) {
-        @compileError("PcmStagingCtrl consumer cacheline must start at offset 32");
-    }
-}
+pub const pcm_staging_magic = ipc_layout.pcm_staging_magic;
+pub const pcm_staging_ring_base = ipc_layout.pcm_staging_ring_base;
+pub const pcm_staging_ring_words = ipc_layout.pcm_staging_ring_words;
+pub const pcm_staging_ring_mask = ipc_layout.pcm_staging_ring_mask;
+pub const pcm_staging_ctrl_addr = ipc_layout.pcm_staging_ctrl_addr;
+pub const PcmStagingCtrl = ipc_layout.PcmStagingCtrl;
 
 inline fn pcmBarrier() void {
     if (builtin.cpu.arch == .thumb) {

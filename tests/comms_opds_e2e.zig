@@ -590,8 +590,7 @@ test "E2E Wi-Fi disconnect storm backoff/captive gating and LanDrop PIN lockout/
     var portal = comms.wifi_policy.CaptivePortalFsm.init(.{});
 
     var now_ms: u64 = 1_000;
-    var i: usize = 0;
-    while (i < 10) : (i += 1) {
+    for (0..10) |i| {
         const wait = backoff.recordDisconnect(now_ms, .link_lost);
         portal.resetOnLinkDown();
         try testing.expect(!portal.isSyncAllowed());

@@ -148,7 +148,7 @@ pub fn isSupportedImageName(name: []const u8) bool {
     return false;
 }
 
-const TEST_PGM = "P5\n4 4\n255\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+const test_pgm = "P5\n4 4\n255\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 
 fn testLfh(comptime method: u16, comptime name: []const u8, comptime payload: []const u8) [30 + name.len + payload.len]u8 {
     var out: [30 + name.len + payload.len]u8 = @splat(0);
@@ -162,21 +162,21 @@ fn testLfh(comptime method: u16, comptime name: []const u8, comptime payload: []
 
 test "cbz_pages readLocalEntry: stored, deflate stored-block, and fault injection" {
     var dst: [64]u8 = undefined;
-    const stored = comptime testLfh(0, "p1.pgm", TEST_PGM);
-    try std.testing.expectEqualSlices(u8, TEST_PGM, try readLocalEntry(&stored, 0, TEST_PGM.len, &dst));
+    const stored = comptime testLfh(0, "p1.pgm", test_pgm);
+    try std.testing.expectEqualSlices(u8, test_pgm, try readLocalEntry(&stored, 0, test_pgm.len, &dst));
 
-    const n: u16 = TEST_PGM.len;
-    const defl = [_]u8{ 0x01, @truncate(n), @truncate(n >> 8), @truncate(~n), @truncate(~n >> 8) } ++ TEST_PGM.*;
+    const n: u16 = test_pgm.len;
+    const defl = [_]u8{ 0x01, @truncate(n), @truncate(n >> 8), @truncate(~n), @truncate(~n >> 8) } ++ test_pgm.*;
     const pad = [_]u8{ 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA };
     const deflated = comptime pad ++ testLfh(8, "p2.pgm", &defl);
-    try std.testing.expectEqualSlices(u8, TEST_PGM, try readLocalEntry(&deflated, pad.len, defl.len, &dst));
+    try std.testing.expectEqualSlices(u8, test_pgm, try readLocalEntry(&deflated, pad.len, defl.len, &dst));
 
-    try std.testing.expectError(error.BufferTooSmall, readLocalEntry(&stored, 0, TEST_PGM.len, dst[0..4]));
-    try std.testing.expectError(error.TruncatedInput, readLocalEntry(&stored, 0, TEST_PGM.len + 1, &dst));
+    try std.testing.expectError(error.BufferTooSmall, readLocalEntry(&stored, 0, test_pgm.len, dst[0..4]));
+    try std.testing.expectError(error.TruncatedInput, readLocalEntry(&stored, 0, test_pgm.len + 1, &dst));
     try std.testing.expectError(error.TruncatedInput, readLocalEntry(&stored, stored.len, 0, &dst));
     try std.testing.expectError(error.IoFailed, readLocalEntry(&(pad ++ stored), 0, 1, &dst));
-    const bad_method = comptime testLfh(12, "p.pgm", TEST_PGM);
-    try std.testing.expectError(error.UnsupportedFormat, readLocalEntry(&bad_method, 0, TEST_PGM.len, &dst));
+    const bad_method = comptime testLfh(12, "p.pgm", test_pgm);
+    try std.testing.expectError(error.UnsupportedFormat, readLocalEntry(&bad_method, 0, test_pgm.len, &dst));
 }
 
 test "cbz_pages renderer: mock SD loader spread, resident archive fallback, and unbound/failed states" {
@@ -185,15 +185,15 @@ test "cbz_pages renderer: mock SD loader spread, resident archive fallback, and 
         fn read(ctx: ?*anyopaque, _: u64, _: u32, dst: []u8) DecodeError![]const u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.calls += 1;
-            if (dst.len < TEST_PGM.len) return error.BufferTooSmall;
-            @memcpy(dst[0..TEST_PGM.len], TEST_PGM);
-            return dst[0..TEST_PGM.len];
+            if (dst.len < test_pgm.len) return error.BufferTooSmall;
+            @memcpy(dst[0..test_pgm.len], test_pgm);
+            return dst[0..test_pgm.len];
         }
     };
     var cbz = cbz_mod.CbzAdapter.init(true);
-    try cbz.addPage("p0.pgm", 0, TEST_PGM.len, 0, 0);
-    try cbz.addPage("p1.pgm", 0, TEST_PGM.len, 0, 0);
-    try cbz.addPage("p2.pgm", 0, TEST_PGM.len, 0, 0);
+    try cbz.addPage("p0.pgm", 0, test_pgm.len, 0, 0);
+    try cbz.addPage("p1.pgm", 0, test_pgm.len, 0, 0);
+    try cbz.addPage("p2.pgm", 0, test_pgm.len, 0, 0);
 
     var px: [64 * 32]u8 = undefined;
     var surf = ui_gfx.Surface.init(64, 64, &px, .gray4);
@@ -212,7 +212,7 @@ test "cbz_pages renderer: mock SD loader spread, resident archive fallback, and 
     try std.testing.expect(!r.renderSpread(&cbz, 99, &surf, surf.bounds()));
 
     // Resident archive fallback (no host loader).
-    const archive = comptime testLfh(0, "p0.pgm", TEST_PGM);
+    const archive = comptime testLfh(0, "p0.pgm", test_pgm);
     r.loader = null;
     r.resident_archive = &archive;
     @memset(&px, 0xFF);

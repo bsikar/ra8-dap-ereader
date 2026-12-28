@@ -274,8 +274,7 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
         if (bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr)) |disp_bus_init| {
             var disp_bus = disp_bus_init;
             if (disp_bus.write(i2c.addr.tps651851, &.{ 0x0D, 0x80 })) |_| {
-                var conv_polls: u8 = 0;
-                while (conv_polls < 16) : (conv_polls += 1) {
+                for (0..16) |_| {
                     var tmst1: [1]u8 = .{0};
                     disp_bus.writeRead(i2c.addr.tps651851, &.{0x0D}, &tmst1) catch break;
                     if ((tmst1[0] & 0x20) != 0) break;

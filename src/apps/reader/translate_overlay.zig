@@ -9,10 +9,10 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 
-pub const MAX_BUBBLES: usize = 32;
-pub const MAX_SOURCE_TEXT_LEN: usize = 128;
-pub const MAX_TRANSLATED_TEXT_LEN: usize = 192;
-pub const MAX_STATUS_MSG_LEN: usize = 96;
+pub const max_bubbles: usize = 32;
+pub const max_source_text_len: usize = 128;
+pub const max_translated_text_len: usize = 192;
+pub const max_status_msg_len: usize = 96;
 
 pub const Language = enum(u8) {
     auto = 0,
@@ -124,9 +124,9 @@ pub const Rect = struct {
 pub const TranslatedBubble = struct {
     id: u16 = 0,
     box: Rect = .{},
-    source_buf: [MAX_SOURCE_TEXT_LEN]u8 = @splat(0),
+    source_buf: [max_source_text_len]u8 = @splat(0),
     source_len: u8 = 0,
-    translated_buf: [MAX_TRANSLATED_TEXT_LEN]u8 = @splat(0),
+    translated_buf: [max_translated_text_len]u8 = @splat(0),
     translated_len: u8 = 0,
     confidence_pct: u8 = 0,
     vertical_source: bool = true,
@@ -198,9 +198,9 @@ pub const TranslateOverlay = struct {
     progress_pct: u8 = 0,
     active_book_id: u32 = 0,
     active_page_index: u32 = 0,
-    bubbles: [MAX_BUBBLES]TranslatedBubble = @splat(.{}),
+    bubbles: [max_bubbles]TranslatedBubble = @splat(.{}),
     bubble_count: usize = 0,
-    status_msg_buf: [MAX_STATUS_MSG_LEN]u8 = @splat(0),
+    status_msg_buf: [max_status_msg_len]u8 = @splat(0),
     status_msg_len: u8 = 0,
     backend: ?NpuBackend = null,
 
@@ -337,7 +337,7 @@ pub const TranslateOverlay = struct {
                 self.setStatusMsg("Translating bubbles on Ethos-U55...");
             },
             .completed => |count| {
-                self.bubble_count = @min(count, MAX_BUBBLES);
+                self.bubble_count = @min(count, max_bubbles);
                 for (self.bubbles[0..self.bubble_count]) |*b| {
                     b.confidence_pct = @min(b.confidence_pct, 100);
                 }
@@ -400,10 +400,10 @@ pub const TranslateOverlay = struct {
             .confidence_pct = @min(confidence_pct, 100),
             .vertical_source = vertical_source,
         };
-        const sn = ui_gfx.utf8SafeLen(src[0..@min(src.len, MAX_SOURCE_TEXT_LEN)]);
+        const sn = ui_gfx.utf8SafeLen(src[0..@min(src.len, max_source_text_len)]);
         @memcpy(b.source_buf[0..sn], src[0..sn]);
         b.source_len = @intCast(sn);
-        const dn = ui_gfx.utf8SafeLen(dst[0..@min(dst.len, MAX_TRANSLATED_TEXT_LEN)]);
+        const dn = ui_gfx.utf8SafeLen(dst[0..@min(dst.len, max_translated_text_len)]);
         @memcpy(b.translated_buf[0..dn], dst[0..dn]);
         b.translated_len = @intCast(dn);
         return b;
@@ -414,7 +414,7 @@ pub const TranslateOverlay = struct {
     }
 
     fn setStatusMsg(self: *TranslateOverlay, msg: []const u8) void {
-        const n = ui_gfx.utf8SafeLen(msg[0..@min(msg.len, MAX_STATUS_MSG_LEN)]);
+        const n = ui_gfx.utf8SafeLen(msg[0..@min(msg.len, max_status_msg_len)]);
         @memcpy(self.status_msg_buf[0..n], msg[0..n]);
         self.status_msg_len = @intCast(n);
     }

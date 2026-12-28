@@ -397,9 +397,8 @@ pub const EpdPort9Driver = struct {
 
         // 2. Clock source shift register with GPT13A (EPD_CKH) while DMAC0 Ch 0 streams words.
         self.startGpt13Ckh();
-        var spins: u32 = 0;
         var done = false;
-        while (spins < self.dma_poll_limit) : (spins += 1) {
+        for (0..self.dma_poll_limit) |_| {
             const sts = self.mmio.read8(d.base_addr + d.off_dmsts);
             if ((sts & d.dmsts_dtif) != 0 or (sts & d.dmsts_act) == 0) {
                 done = true;

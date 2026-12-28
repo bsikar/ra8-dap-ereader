@@ -9,10 +9,10 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const reader_mod = @import("reader.zig");
 
-pub const MAX_CBZ_PAGES: usize = 512;
-pub const MAX_PAGE_NAME_LEN: usize = 96;
-pub const MAX_PRELOAD_WINDOW: usize = 6;
-pub const MAX_GUTTER_CROP_PCT: u8 = 20;
+pub const max_cbz_pages: usize = 512;
+pub const max_page_name_len: usize = 96;
+pub const max_preload_window: usize = 6;
+pub const max_gutter_crop_pct: u8 = 20;
 
 pub const CbzError = error{
     ArchiveFull,
@@ -28,7 +28,7 @@ pub const SpreadMode = enum(u8) {
 };
 
 pub const CbzPageEntry = struct {
-    name_buf: [MAX_PAGE_NAME_LEN]u8 = @splat(0),
+    name_buf: [max_page_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     archive_offset: u64 = 0,
     compressed_size: u32 = 0,
@@ -73,7 +73,7 @@ pub const NormalizedViewport = struct {
 };
 
 pub const PreloadWindow = struct {
-    pages: [MAX_PRELOAD_WINDOW]usize = @splat(0),
+    pages: [max_preload_window]usize = @splat(0),
     count: usize = 0,
 
     pub fn slice(self: *const PreloadWindow) []const usize {
@@ -81,7 +81,7 @@ pub const PreloadWindow = struct {
     }
 
     fn pushUnique(self: *PreloadWindow, page_idx: usize) void {
-        if (self.count >= MAX_PRELOAD_WINDOW) return;
+        if (self.count >= max_preload_window) return;
         for (self.pages[0..self.count]) |existing| {
             if (existing == page_idx) return;
         }
@@ -91,7 +91,7 @@ pub const PreloadWindow = struct {
 };
 
 pub const CbzAdapter = struct {
-    pages: [MAX_CBZ_PAGES]CbzPageEntry = @splat(.{}),
+    pages: [max_cbz_pages]CbzPageEntry = @splat(.{}),
     page_count: usize = 0,
     rtl: bool = true,
     spread_mode: SpreadMode = .dual_auto,
@@ -116,14 +116,14 @@ pub const CbzAdapter = struct {
         width_px: u16,
         height_px: u16,
     ) CbzError!void {
-        if (self.page_count >= MAX_CBZ_PAGES) return error.ArchiveFull;
+        if (self.page_count >= max_cbz_pages) return error.ArchiveFull;
         var entry = CbzPageEntry{
             .archive_offset = archive_offset,
             .compressed_size = compressed_size,
             .width_px = width_px,
             .height_px = height_px,
         };
-        const n = ui_gfx.utf8SafeLen(filename[0..@min(filename.len, MAX_PAGE_NAME_LEN)]);
+        const n = ui_gfx.utf8SafeLen(filename[0..@min(filename.len, max_page_name_len)]);
         @memcpy(entry.name_buf[0..n], filename[0..n]);
         entry.name_len = @intCast(n);
         self.pages[self.page_count] = entry;
@@ -159,7 +159,7 @@ pub const CbzAdapter = struct {
     }
 
     pub fn setGutterCropPct(self: *CbzAdapter, pct: u8) void {
-        self.gutter_crop_pct = @min(pct, MAX_GUTTER_CROP_PCT);
+        self.gutter_crop_pct = @min(pct, max_gutter_crop_pct);
     }
 
     pub fn spreadCount(self: *const CbzAdapter) usize {
@@ -244,7 +244,7 @@ pub const CbzAdapter = struct {
         const w = pg.width_px;
         const h = pg.height_px;
         if (w == 0 or h == 0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
-        const pct: u32 = @min(self.gutter_crop_pct, MAX_GUTTER_CROP_PCT);
+        const pct: u32 = @min(self.gutter_crop_pct, max_gutter_crop_pct);
         const crop_px: u16 = @intCast((@as(u32, w) * pct) / 100);
         const usable_w: u16 = @max(w -| crop_px, 1);
         // Inner gutter is the right edge of the left page, and left edge of the right page.
@@ -260,7 +260,7 @@ pub const CbzAdapter = struct {
         viewport_w: u16,
         viewport_h: u16,
     ) NormalizedViewport {
-        const scale: u32 = std.math.clamp(@as(u32, zoom.scale_pct), reader_mod.MIN_ZOOM_PCT, reader_mod.MAX_ZOOM_PCT);
+        const scale: u32 = std.math.clamp(@as(u32, zoom.scale_pct), reader_mod.min_zoom_pct, reader_mod.max_zoom_pct);
         if (scale <= 100 or viewport_w == 0 or viewport_h == 0) return .{};
 
         const w_pm: u16 = @intCast(std.math.clamp((1000 * 100) / scale, 10, 1000));
@@ -452,7 +452,7 @@ test "cbz_adapter fault injection: empty archive, capacity full, crop pct overfl
 
     // Fill to MAX_CBZ_PAGES and assert ArchiveFull on overflow.
     cbz.reset();
-    for (0..MAX_CBZ_PAGES) |_| {
+    for (0..max_cbz_pages) |_| {
         try cbz.addPage("p.jpg", 0, 1, 100, 200);
     }
     try std.testing.expectError(error.ArchiveFull, cbz.addPage("overflow.jpg", 0, 1, 100, 200));

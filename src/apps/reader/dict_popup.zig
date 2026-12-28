@@ -14,9 +14,9 @@ const layout_mod = @import("layout.zig");
 const controller_mod = @import("controller.zig");
 const epub_mod = @import("epub_adapter.zig");
 
-pub const MAX_WORD_LEN: usize = 48;
-pub const MAX_DEF_LEN: usize = 192;
-pub const MAX_HISTORY: usize = 8;
+pub const max_word_len: usize = 48;
+pub const max_def_len: usize = 192;
+pub const max_history: usize = 8;
 
 pub const PartOfSpeech = enum(u8) {
     unknown = 0,
@@ -39,10 +39,10 @@ pub const PartOfSpeech = enum(u8) {
 };
 
 pub const DictEntry = struct {
-    headword_buf: [MAX_WORD_LEN]u8 = @splat(0),
+    headword_buf: [max_word_len]u8 = @splat(0),
     headword_len: u8 = 0,
     pos: PartOfSpeech = .unknown,
-    def_buf: [MAX_DEF_LEN]u8 = @splat(0),
+    def_buf: [max_def_len]u8 = @splat(0),
     def_len: u8 = 0,
     found: bool = false,
     was_stemmed: bool = false,
@@ -84,7 +84,7 @@ const BuiltinLexiconItem = struct {
 };
 
 /// Compact sorted freestanding built-in fallback dictionary.
-const BUILTIN_LEXICON = [_]BuiltinLexiconItem{
+const builtin_lexicon = [_]BuiltinLexiconItem{
     .{ .word = "alacrity", .pos = .noun, .def = "Brisk and cheerful readiness." },
     .{ .word = "ardor", .pos = .noun, .def = "Enthusiasm, passion, or intense warmth of feeling." },
     .{ .word = "chasm", .pos = .noun, .def = "A deep fissure or gorge in the earth or rock." },
@@ -107,15 +107,15 @@ const BUILTIN_LEXICON = [_]BuiltinLexiconItem{
 
 pub const DictPopup = struct {
     visible: bool = false,
-    query_buf: [MAX_WORD_LEN]u8 = @splat(0),
+    query_buf: [max_word_len]u8 = @splat(0),
     query_len: u8 = 0,
     entry: DictEntry = .{},
     bounds: os.Rect = os.Rect.init(0, 0, 0, 0),
     word_rect: os.Rect = os.Rect.init(0, 0, 0, 0),
     caret_x: u16 = 0,
     placed_above: bool = false,
-    history: [MAX_HISTORY][MAX_WORD_LEN]u8 = @splat(@splat(0)),
-    history_lens: [MAX_HISTORY]u8 = @splat(0),
+    history: [max_history][max_word_len]u8 = @splat(@splat(0)),
+    history_lens: [max_history]u8 = @splat(0),
     history_depth: usize = 0,
     backend: ?DictBackend = null,
 
@@ -153,7 +153,7 @@ pub const DictPopup = struct {
         viewport_w: u16,
         viewport_h: u16,
     ) bool {
-        var norm_buf: [MAX_WORD_LEN]u8 = @splat(0);
+        var norm_buf: [max_word_len]u8 = @splat(0);
         const norm = normalizeWord(raw_word, &norm_buf);
         if (norm.len == 0) return false;
 
@@ -327,7 +327,7 @@ pub const DictPopup = struct {
         if (self.lookupExact(norm)) |hit| return hit;
 
         // Morphological inflection fallback (-ies -> -y, -es, -s, -ing, -ed, -er, -est, -ly).
-        var stem_buf: [MAX_WORD_LEN]u8 = @splat(0);
+        var stem_buf: [max_word_len]u8 = @splat(0);
         if (norm.len > 4 and std.mem.endsWith(u8, norm, "ies")) {
             const base = norm.len - 3;
             @memcpy(stem_buf[0..base], norm[0..base]);
@@ -360,12 +360,12 @@ pub const DictPopup = struct {
         }
         // Binary search over sorted BUILTIN_LEXICON.
         var lo: usize = 0;
-        var hi: usize = BUILTIN_LEXICON.len;
+        var hi: usize = builtin_lexicon.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            switch (std.mem.order(u8, word, BUILTIN_LEXICON[mid].word)) {
+            switch (std.mem.order(u8, word, builtin_lexicon[mid].word)) {
                 .eq => {
-                    const item = BUILTIN_LEXICON[mid];
+                    const item = builtin_lexicon[mid];
                     return DictEntry.fromSlices(item.word, item.pos, item.def, false);
                 },
                 .lt => hi = mid,
@@ -376,16 +376,16 @@ pub const DictPopup = struct {
     }
 
     fn pushHistory(self: *DictPopup, word: []const u8) void {
-        if (self.history_depth < MAX_HISTORY) {
+        if (self.history_depth < max_history) {
             self.history_lens[self.history_depth] = copyTrunc(&self.history[self.history_depth], word);
             self.history_depth += 1;
             return;
         }
-        for (0..MAX_HISTORY - 1) |i| {
+        for (0..max_history - 1) |i| {
             self.history[i] = self.history[i + 1];
             self.history_lens[i] = self.history_lens[i + 1];
         }
-        self.history_lens[MAX_HISTORY - 1] = copyTrunc(&self.history[MAX_HISTORY - 1], word);
+        self.history_lens[max_history - 1] = copyTrunc(&self.history[max_history - 1], word);
     }
 };
 
@@ -701,11 +701,7 @@ fn cleanTappedWord(raw: []const u8, out: *[48]u8) ?[]const u8 {
     return out[0..n];
 }
 
-fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyTrunc = ui_gfx.copyUtf8Trunc;
 
 test "dict_popup exact lookup, stemming, punctuation strip, history, and external backend" {
     var popup = DictPopup.init(null);

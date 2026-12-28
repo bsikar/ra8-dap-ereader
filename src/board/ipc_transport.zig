@@ -216,8 +216,7 @@ test "SharedRpcChannel transfers bidirectional byte streams with wraparound and 
     var chunk: [256]u8 = undefined;
     for (&chunk, 0..) |*b, i| b.* = @truncate(i ^ 0x5A);
     var out: [256]u8 = undefined;
-    var round: usize = 0;
-    while (round < 40) : (round += 1) {
+    for (0..40) |_| {
         try std.testing.expect(c0.send(&chunk));
         const got = c1.receive(&out);
         try std.testing.expectEqual(@as(usize, 256), got);

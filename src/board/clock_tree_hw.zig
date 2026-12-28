@@ -156,8 +156,7 @@ pub const Pll2AndPeriphConfig = struct {
 };
 
 fn waitOscsf(mmio: hal_mmio.MmioBus, mask: u8, want_set: bool, limit: u32) bool {
-    var i: u32 = 0;
-    while (i < limit) : (i += 1) {
+    for (0..limit) |_| {
         const is_set = (mmio.read8(system_base + off_oscsf) & mask) != 0;
         if (is_set == want_set) return true;
     }
@@ -165,8 +164,7 @@ fn waitOscsf(mmio: hal_mmio.MmioBus, mask: u8, want_set: bool, limit: u32) bool 
 }
 
 fn waitCkcrFlag(mmio: hal_mmio.MmioBus, off: usize, want_set: bool, limit: u32) bool {
-    var i: u32 = 0;
-    while (i < limit) : (i += 1) {
+    for (0..limit) |_| {
         const is_set = (mmio.read8(system_base + off) & ckcr_srdy) != 0;
         if (is_set == want_set) return true;
     }

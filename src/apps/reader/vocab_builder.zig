@@ -10,12 +10,12 @@
 
 const std = @import("std");
 
-pub const DEFAULT_STATE_PATH: []const u8 = "/STATE/VOCAB.TXT";
-pub const MAX_ENTRIES: usize = 256;
-pub const MAX_WORD_LEN: usize = 48;
-pub const MAX_DEF_LEN: usize = 160;
-pub const MAX_BOOK_LEN: usize = 64;
-pub const MAX_CONTEXT_LEN: usize = 128;
+pub const default_state_path: []const u8 = "/STATE/VOCAB.TXT";
+pub const max_entries: usize = 256;
+pub const max_word_len: usize = 48;
+pub const max_def_len: usize = 160;
+pub const max_book_len: usize = 64;
+pub const max_context_len: usize = 128;
 
 pub const VocabError = error{
     EmptyWord,
@@ -143,14 +143,14 @@ pub const SliceWriter = struct {
 };
 
 pub const VocabEntry = struct {
-    word_buf: [MAX_WORD_LEN]u8 = @splat(0),
+    word_buf: [max_word_len]u8 = @splat(0),
     word_len: u8 = 0,
     pos: PartOfSpeech = .unknown,
-    def_buf: [MAX_DEF_LEN]u8 = @splat(0),
+    def_buf: [max_def_len]u8 = @splat(0),
     def_len: u8 = 0,
-    book_buf: [MAX_BOOK_LEN]u8 = @splat(0),
+    book_buf: [max_book_len]u8 = @splat(0),
     book_len: u8 = 0,
-    context_buf: [MAX_CONTEXT_LEN]u8 = @splat(0),
+    context_buf: [max_context_len]u8 = @splat(0),
     context_len: u8 = 0,
     timestamp_s: u64 = 0,
     lookup_count: u16 = 1,
@@ -244,7 +244,7 @@ fn parseBoolFlag(raw: []const u8) bool {
 
 /// Fixed-capacity freestanding Vocabulary Builder store backed by `/STATE/VOCAB.TXT`.
 pub const VocabStore = struct {
-    entries: [MAX_ENTRIES]VocabEntry = @splat(.{}),
+    entries: [max_entries]VocabEntry = @splat(.{}),
     count: usize = 0,
     dirty: bool = false,
 
@@ -298,7 +298,7 @@ pub const VocabStore = struct {
             return .updated_duplicate;
         }
 
-        if (self.count >= MAX_ENTRIES) return error.StoreFull;
+        if (self.count >= max_entries) return error.StoreFull;
         var entry = VocabEntry{
             .pos = input.pos,
             .timestamp_s = input.timestamp_s,
@@ -505,7 +505,7 @@ pub const VocabStore = struct {
                 continue;
             }
 
-            if (self.count >= MAX_ENTRIES) {
+            if (self.count >= max_entries) {
                 report.truncated_full += 1;
                 continue;
             }
@@ -667,12 +667,12 @@ test "VocabStore parseText tolerates CRLF, comments, 7-column legacy lines, dupl
     // Fill store to MAX_ENTRIES and verify StoreFull guard.
     var full = VocabStore.init();
     var word_buf: [16]u8 = undefined;
-    for (0..MAX_ENTRIES) |i| {
+    for (0..max_entries) |i| {
         var w = SliceWriter.init(&word_buf);
         w.writeSlice("word");
         w.writeUint(i);
         _ = try full.addOrUpdate(.{ .word = w.written() });
     }
-    try std.testing.expectEqual(MAX_ENTRIES, full.len());
+    try std.testing.expectEqual(max_entries, full.len());
     try std.testing.expectError(error.StoreFull, full.addOrUpdate(.{ .word = "overflowword" }));
 }

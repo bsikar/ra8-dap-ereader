@@ -8,21 +8,21 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const adapter = @import("epub_adapter.zig");
 
-pub const MAX_MANIFEST_ITEMS: usize = 64;
-pub const MAX_SPINE_ITEMS: usize = 512;
-pub const MAX_TOC_POINTS: usize = 64;
-pub const MAX_ID_LEN: usize = 48;
-pub const MAX_HREF_LEN: usize = 96;
-pub const MAX_META_LEN: usize = 96;
-pub const MAX_XML_NESTING_DEPTH: usize = 64;
-const MAX_NCX_LOOKAHEAD: usize = 4096;
+pub const max_manifest_items: usize = 64;
+pub const max_spine_items: usize = 512;
+pub const max_toc_points: usize = 64;
+pub const max_id_len: usize = 48;
+pub const max_href_len: usize = 96;
+pub const max_meta_len: usize = 96;
+pub const max_xml_nesting_depth: usize = 64;
+const max_ncx_lookahead: usize = 4096;
 
 pub const EpubError = adapter.EpubError;
 
 pub const ManifestItem = struct {
-    id_buf: [MAX_ID_LEN]u8 = @splat(0),
+    id_buf: [max_id_len]u8 = @splat(0),
     id_len: u8 = 0,
-    href_buf: [MAX_HREF_LEN]u8 = @splat(0),
+    href_buf: [max_href_len]u8 = @splat(0),
     href_len: u8 = 0,
     is_xhtml: bool = false,
     is_ncx: bool = false,
@@ -37,9 +37,9 @@ pub const ManifestItem = struct {
 };
 
 pub const SpineEntry = struct {
-    idref_buf: [MAX_ID_LEN]u8 = @splat(0),
+    idref_buf: [max_id_len]u8 = @splat(0),
     idref_len: u8 = 0,
-    href_buf: [MAX_HREF_LEN]u8 = @splat(0),
+    href_buf: [max_href_len]u8 = @splat(0),
     href_len: u8 = 0,
     manifest_index: ?u16 = null,
 
@@ -53,20 +53,20 @@ pub const SpineEntry = struct {
 };
 
 pub const OpfPackage = struct {
-    title_buf: [MAX_META_LEN]u8 = @splat(0),
+    title_buf: [max_meta_len]u8 = @splat(0),
     title_len: u8 = 0,
-    author_buf: [MAX_META_LEN]u8 = @splat(0),
+    author_buf: [max_meta_len]u8 = @splat(0),
     author_len: u8 = 0,
     lang_buf: [16]u8 = @splat(0),
     lang_len: u8 = 0,
     rtl_progression: bool = false,
-    manifest: [MAX_MANIFEST_ITEMS]ManifestItem = @splat(.{}),
+    manifest: [max_manifest_items]ManifestItem = @splat(.{}),
     manifest_count: usize = 0,
     total_manifest_count: u32 = 0,
-    spine: [MAX_SPINE_ITEMS]SpineEntry = @splat(.{}),
+    spine: [max_spine_items]SpineEntry = @splat(.{}),
     spine_count: usize = 0,
     total_spine_count: u32 = 0,
-    ncx_href_buf: [MAX_HREF_LEN]u8 = @splat(0),
+    ncx_href_buf: [max_href_len]u8 = @splat(0),
     ncx_href_len: u8 = 0,
     truncated: bool = false,
 
@@ -105,9 +105,9 @@ pub const OpfPackage = struct {
 
 pub const TocNavPoint = struct {
     depth: u8 = 0,
-    label_buf: [MAX_META_LEN]u8 = @splat(0),
+    label_buf: [max_meta_len]u8 = @splat(0),
     label_len: u8 = 0,
-    src_buf: [MAX_HREF_LEN]u8 = @splat(0),
+    src_buf: [max_href_len]u8 = @splat(0),
     src_len: u8 = 0,
 
     pub fn label(self: *const TocNavPoint) []const u8 {
@@ -120,9 +120,9 @@ pub const TocNavPoint = struct {
 };
 
 pub const OpfSummary = struct {
-    title_buf: [MAX_META_LEN]u8 = @splat(0),
+    title_buf: [max_meta_len]u8 = @splat(0),
     title_len: u8 = 0,
-    author_buf: [MAX_META_LEN]u8 = @splat(0),
+    author_buf: [max_meta_len]u8 = @splat(0),
     author_len: u8 = 0,
     lang_buf: [16]u8 = @splat(0),
     lang_len: u8 = 0,
@@ -292,7 +292,7 @@ pub fn parseOpfInto(xml: []const u8, pkg: *OpfPackage) EpubError!void {
         if (is_ncx and pkg.ncx_href_len == 0) {
             pkg.ncx_href_len = copyUtf8Trunc(&pkg.ncx_href_buf, href_val);
         }
-        if (pkg.manifest_count < MAX_MANIFEST_ITEMS) {
+        if (pkg.manifest_count < max_manifest_items) {
             var item = ManifestItem{
                 .is_xhtml = std.mem.indexOf(u8, media, "xhtml") != null or std.mem.indexOf(u8, media, "html") != null,
                 .is_ncx = is_ncx,
@@ -328,7 +328,7 @@ pub fn parseOpfInto(xml: []const u8, pkg: *OpfPackage) EpubError!void {
         const idref = extractAttr(tag, "idref") orelse continue;
         if (idref.len == 0) continue;
         pkg.total_spine_count += 1;
-        if (pkg.spine_count >= MAX_SPINE_ITEMS) {
+        if (pkg.spine_count >= max_spine_items) {
             pkg.truncated = true;
             continue;
         }
@@ -375,13 +375,13 @@ pub fn parseNcx(xml: []const u8, out_toc: []TocNavPoint) EpubError!usize {
             continue;
         }
         if (std.mem.startsWith(u8, tag, "<navPoint") and (tag.len > 9 and isTagDelimiter(tag[9]))) {
-            if (depth >= MAX_XML_NESTING_DEPTH) return error.MalformedTag;
+            if (depth >= max_xml_nesting_depth) return error.MalformedTag;
             const cur_depth: u8 = @intCast(@min(depth, 3));
             if (!isSelfClosingTag(tag)) depth += 1;
             if (count >= out_toc.len) continue;
 
             // Search ahead within bounded window to prevent O(N^2) DoS on unclosed navPoints.
-            const look_len = @min(xml.len - cursor, MAX_NCX_LOOKAHEAD);
+            const look_len = @min(xml.len - cursor, max_ncx_lookahead);
             const look_win = xml[cursor .. cursor + look_len];
             const next_open = std.mem.indexOf(u8, look_win, "<navPoint") orelse look_len;
             const next_close = std.mem.indexOf(u8, look_win, "</navPoint") orelse look_len;
@@ -495,9 +495,7 @@ fn copyDecoded(dst: []u8, src: []const u8) u8 {
     return @intCast(ui_gfx.utf8SafeLen(dst[0..out_i]));
 }
 
-fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
-    return ui_gfx.copyUtf8Trunc(dst, src);
-}
+const copyUtf8Trunc = ui_gfx.copyUtf8Trunc;
 
 fn writeEntitySlice(dst: []u8, s: []const u8) usize {
     const n = @min(dst.len, s.len);
@@ -567,7 +565,7 @@ pub noinline fn populateOpfPkgSummary(dst: *?OpfPackage, sum: OpfSummary) void {
     pkg.rtl_progression = sum.rtl_progression;
     pkg.manifest_count = 0;
     pkg.total_manifest_count = sum.manifest_count;
-    pkg.spine_count = @intCast(@min(sum.spine_count, MAX_SPINE_ITEMS));
+    pkg.spine_count = @intCast(@min(sum.spine_count, max_spine_items));
     pkg.total_spine_count = sum.spine_count;
     pkg.ncx_href_len = 0;
     pkg.truncated = false;

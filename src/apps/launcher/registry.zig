@@ -6,6 +6,8 @@
 //! `.fwapp` MPU-sandboxed applications, signature policy, and grid pagination.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
+const copyBounded = ui_gfx.copyBounded;
 
 pub const max_apps: usize = 32;
 pub const max_id_len: usize = 32;
@@ -225,12 +227,6 @@ pub const AppRegistry = struct {
         self.count += 1;
     }
 };
-
-fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
-    const n: usize = @min(src.len, N);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
 
 test "launcher registry ships 5 core apps, enforces fwapp signature policy, and protects core apps" {
     var reg = AppRegistry.initWithFirstParty();

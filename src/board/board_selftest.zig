@@ -102,15 +102,18 @@ fn checkSdramNonDestructive(mmio: hal_mmio.MmioBus, scratch_addr: usize) bool {
     return true;
 }
 
-fn checkOspiJedec(mmio: hal_mmio.MmioBus, out_id: *u32) bool {
-    const id_word = sdram_ospi_init.readOspi0Cs1JedecId(mmio, sdram_ospi_init.nor_xip.default_cmd_poll_limit) catch return false;
-    out_id.* = id_word;
+fn checkOspiJedec(mmio: hal_mmio.MmioBus) ?u32 {
+    const id_word = sdram_ospi_init.readOspi0Cs1JedecId(mmio, sdram_ospi_init.nor_xip.default_cmd_poll_limit) catch return null;
     const mfr: u8 = @truncate(id_word);
     const mem_type: u8 = @truncate(id_word >> 8);
     const cap: u8 = @truncate(id_word >> 16);
-    return mfr == sdram_ospi_init.nor_xip.jedec_manufacturer_issi and
+    if (mfr == sdram_ospi_init.nor_xip.jedec_manufacturer_issi and
         mem_type == sdram_ospi_init.nor_xip.jedec_mem_type_octal_3v and
-        cap == sdram_ospi_init.nor_xip.jedec_capacity_512mbit;
+        cap == sdram_ospi_init.nor_xip.jedec_capacity_512mbit)
+    {
+        return id_word;
+    }
+    return null;
 }
 
 fn checkPowerKillHeld(mmio: hal_mmio.MmioBus) bool {
@@ -202,8 +205,12 @@ pub fn runBootSelftest(mmio: hal_mmio.MmioBus, sdram_scratch_addr: usize) Selfte
         if (checkClocks(mmio)) .pass else .fail;
     report.results[@backingInt(CheckId.sdram_ok)] =
         if (checkSdramNonDestructive(mmio, sdram_scratch_addr)) .pass else .fail;
-    report.results[@backingInt(CheckId.ospi_nor_jedec_ok)] =
-        if (checkOspiJedec(mmio, &report.ospi_jedec_id)) .pass else .fail;
+    if (checkOspiJedec(mmio)) |id_word| {
+        report.ospi_jedec_id = id_word;
+        report.results[@backingInt(CheckId.ospi_nor_jedec_ok)] = .pass;
+    } else {
+        report.results[@backingInt(CheckId.ospi_nor_jedec_ok)] = .fail;
+    }
     report.results[@backingInt(CheckId.power_kill_held)] =
         if (checkPowerKillHeld(mmio)) .pass else .fail;
     report.results[@backingInt(CheckId.i2c_buses_ok)] =

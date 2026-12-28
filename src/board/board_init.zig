@@ -643,8 +643,7 @@ const HardwareBringupCtx = struct {
         self.mmio.write16(cpu_ctrl.base + cpu_ctrl.off_cpu1_actcsr, cpu_ctrl.actcsr_key_actreq);
         self.mmio.barrier();
 
-        var i: u32 = 0;
-        while (i < self.cfg.cpu1_release_poll_limit) : (i += 1) {
+        for (0..self.cfg.cpu1_release_poll_limit) |_| {
             if ((self.mmio.read16(cpu_ctrl.base + cpu_ctrl.off_cpu1_actcsr) & cpu_ctrl.actcsr_act) != 0) {
                 return .ok;
             }

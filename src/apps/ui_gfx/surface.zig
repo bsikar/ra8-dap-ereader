@@ -45,18 +45,18 @@ pub const Color = packed struct(u32) {
     b: u8,
     a: u8 = 255,
 
-    pub const BLACK = fromGray4(0);
-    pub const INK = fromGray4(0);
-    pub const INK_SOFT = fromGray4(2);
-    pub const DARK_GRAY = fromGray4(4);
-    pub const SLATE = fromGray4(6);
-    pub const MID_GRAY = fromGray4(8);
-    pub const SILVER = fromGray4(11);
-    pub const LIGHT_GRAY = fromGray4(12);
-    pub const PAPER_TINT = fromGray4(13);
-    pub const PAPER_WARM = fromGray4(14);
-    pub const WHITE = fromGray4(15);
-    pub const TRANSPARENT = Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    pub const black = fromGray4(0);
+    pub const ink = fromGray4(0);
+    pub const ink_soft = fromGray4(2);
+    pub const dark_gray = fromGray4(4);
+    pub const slate = fromGray4(6);
+    pub const mid_gray = fromGray4(8);
+    pub const silver = fromGray4(11);
+    pub const light_gray = fromGray4(12);
+    pub const paper_tint = fromGray4(13);
+    pub const paper_warm = fromGray4(14);
+    pub const white = fromGray4(15);
+    pub const transparent = Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
 
     pub inline fn fromRgb(r: u8, g: u8, b: u8) Color {
         return .{ .r = r, .g = g, .b = b, .a = 255 };
@@ -407,8 +407,8 @@ pub const Surface = struct {
     }
 
     pub fn getPixel(self: *const Surface, x: u16, y: u16) Color {
-        if (x >= self.clip.w or y >= self.clip.h) return Color.WHITE;
-        return self.readAbsPixel(self.clip.x +| x, self.clip.y +| y, Color.WHITE);
+        if (x >= self.clip.w or y >= self.clip.h) return Color.white;
+        return self.readAbsPixel(self.clip.x +| x, self.clip.y +| y, Color.white);
     }
 
     pub fn blendPixelCov16(self: *Surface, x: u16, y: u16, fg: Color, bg_fallback: Color, cov: u5) void {
@@ -453,8 +453,8 @@ pub const Surface = struct {
             const gx0: usize = self.clip.x +| cl.x;
             const gx1: usize = @min(gx0 + cl.w, self.fb_w);
             if (gx0 < gx1) {
-                var dy: u16 = 0;
-                while (dy < cl.h) : (dy += 1) {
+                for (0..cl.h) |dy_idx| {
+                    const dy: u16 = @intCast(dy_idx);
                     const gy: usize = self.clip.y +| cl.y +| dy;
                     if (gy >= self.fb_h) break;
                     const row_off = gy * self.stride_bytes;
@@ -479,11 +479,11 @@ pub const Surface = struct {
             }
             return;
         }
-        var dy: u16 = 0;
-        while (dy < cl.h) : (dy += 1) {
+        for (0..cl.h) |dy_idx| {
+            const dy: u16 = @intCast(dy_idx);
             const gy = self.clip.y +| cl.y +| dy;
-            var dx: u16 = 0;
-            while (dx < cl.w) : (dx += 1) {
+            for (0..cl.w) |dx_idx| {
+                const dx: u16 = @intCast(dx_idx);
                 self.writeAbsPixel(self.clip.x +| cl.x +| dx, gy, color);
             }
         }
@@ -512,8 +512,8 @@ pub const Surface = struct {
         if (cl.isEmpty()) return;
         self.markDirtyLocal(cl);
         if (self.pixels == null) return;
-        var dy: u16 = 0;
-        while (dy < cl.h) : (dy += 1) {
+        for (0..cl.h) |dy_idx| {
+            const dy: u16 = @intCast(dy_idx);
             const off: usize = @as(usize, dy) * src_stride;
             const py = cl.y +| dy;
             const gy = self.clip.y +| py;

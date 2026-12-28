@@ -146,8 +146,7 @@ pub const SdramConfig = struct {
 };
 
 fn waitSdramIdle(mmio: hal_mmio.MmioBus, limit: u32) bool {
-    var i: u32 = 0;
-    while (i < limit) : (i += 1) {
+    for (0..limit) |_| {
         if ((mmio.read8(sdramc.base + sdramc.off_sdsr) & sdramc.sdsr_busy_mask) == 0) return true;
     }
     return false;

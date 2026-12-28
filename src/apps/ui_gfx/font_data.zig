@@ -10,12 +10,12 @@
 
 const std = @import("std");
 
-pub const PACK_BYTES: []const u8 = @embedFile("fonts_pack.bin");
+pub const pack_bytes: []const u8 = @embedFile("fonts_pack.bin");
 pub const MAGIC = "UIGF";
 pub const PACK_VERSION: u8 = 2;
-pub const FACE_COUNT: u8 = 7;
-pub const GLYPH_COUNT: u8 = 127;
-pub const COMPOSITE_COUNT: u8 = 53;
+pub const face_count: u8 = 7;
+pub const glyph_count: u8 = 127;
+pub const composite_count: u8 = 53;
 
 pub const FontId = enum(u8) {
     sans_18 = 0,
@@ -62,39 +62,39 @@ pub const GlyphLookup = union(enum) {
 };
 
 // Direct bitmap indices in `fonts_pack.bin` matching `tools/bake_fonts.py` `CODEPOINTS`.
-const IDX_MIDDLE_DOT: u8 = 95;
-const IDX_LSQUO: u8 = 96;
-const IDX_RSQUO: u8 = 97;
-const IDX_LDQUO: u8 = 98;
-const IDX_RDQUO: u8 = 99;
-const IDX_NDASH: u8 = 100;
-const IDX_MDASH: u8 = 101;
-const IDX_HELLIP: u8 = 102;
-const IDX_INV_EXCL: u8 = 103;
-const IDX_LAQUO: u8 = 104;
-const IDX_DEGREE: u8 = 105;
-const IDX_RAQUO: u8 = 106;
-const IDX_INV_QUEST: u8 = 107;
-const IDX_EURO: u8 = 108;
-const IDX_AE_UPPER: u8 = 109;
-const IDX_ETH_UPPER: u8 = 110;
-const IDX_TIMES: u8 = 111;
-const IDX_O_STROKE_UPPER: u8 = 112;
-const IDX_THORN_UPPER: u8 = 113;
-const IDX_SHARP_S: u8 = 114;
-const IDX_AE_LOWER: u8 = 115;
-const IDX_ETH_LOWER: u8 = 116;
-const IDX_DIVIDE: u8 = 117;
-const IDX_O_STROKE_LOWER: u8 = 118;
-const IDX_THORN_LOWER: u8 = 119;
-const IDX_DOTLESS_I: u8 = 120;
-const IDX_GRAVE: u8 = '`' - 0x20;
-const IDX_ACUTE: u8 = 121;
-const IDX_CIRCUMFLEX: u8 = 122;
-const IDX_TILDE: u8 = 123;
-const IDX_DIAERESIS: u8 = 124;
-const IDX_RING: u8 = 125;
-const IDX_CEDILLA: u8 = 126;
+const idx_middle_dot: u8 = 95;
+const idx_lsquo: u8 = 96;
+const idx_rsquo: u8 = 97;
+const idx_ldquo: u8 = 98;
+const idx_rdquo: u8 = 99;
+const idx_ndash: u8 = 100;
+const idx_mdash: u8 = 101;
+const idx_hellip: u8 = 102;
+const idx_inv_excl: u8 = 103;
+const idx_laquo: u8 = 104;
+const idx_degree: u8 = 105;
+const idx_raquo: u8 = 106;
+const idx_inv_quest: u8 = 107;
+const idx_euro: u8 = 108;
+const idx_ae_upper: u8 = 109;
+const idx_eth_upper: u8 = 110;
+const idx_times: u8 = 111;
+const idx_o_stroke_upper: u8 = 112;
+const idx_thorn_upper: u8 = 113;
+const idx_sharp_s: u8 = 114;
+const idx_ae_lower: u8 = 115;
+const idx_eth_lower: u8 = 116;
+const idx_divide: u8 = 117;
+const idx_o_stroke_lower: u8 = 118;
+const idx_thorn_lower: u8 = 119;
+const idx_dotless_i: u8 = 120;
+const idx_grave: u8 = '`' - 0x20;
+const idx_acute: u8 = 121;
+const idx_circumflex: u8 = 122;
+const idx_tilde: u8 = 123;
+const idx_diaeresis: u8 = 124;
+const idx_ring: u8 = 125;
+const idx_cedilla: u8 = 126;
 
 const Latin1Raw = union(enum) {
     direct: u8,
@@ -112,73 +112,73 @@ fn asciiIdx(ch: u8) u8 {
 const LATIN1_TABLE: [64]GlyphLookup = blk: {
     const raw = [64]Latin1Raw{
         // 0xC0..0xCF: A-grave..I-diaeresis
-        compPair(asciiIdx('A'), IDX_GRAVE),
-        compPair(asciiIdx('A'), IDX_ACUTE),
-        compPair(asciiIdx('A'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('A'), IDX_TILDE),
-        compPair(asciiIdx('A'), IDX_DIAERESIS),
-        compPair(asciiIdx('A'), IDX_RING),
-        .{ .direct = IDX_AE_UPPER },
-        compPair(asciiIdx('C'), IDX_CEDILLA),
-        compPair(asciiIdx('E'), IDX_GRAVE),
-        compPair(asciiIdx('E'), IDX_ACUTE),
-        compPair(asciiIdx('E'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('E'), IDX_DIAERESIS),
-        compPair(asciiIdx('I'), IDX_GRAVE),
-        compPair(asciiIdx('I'), IDX_ACUTE),
-        compPair(asciiIdx('I'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('I'), IDX_DIAERESIS),
+        compPair(asciiIdx('A'), idx_grave),
+        compPair(asciiIdx('A'), idx_acute),
+        compPair(asciiIdx('A'), idx_circumflex),
+        compPair(asciiIdx('A'), idx_tilde),
+        compPair(asciiIdx('A'), idx_diaeresis),
+        compPair(asciiIdx('A'), idx_ring),
+        .{ .direct = idx_ae_upper },
+        compPair(asciiIdx('C'), idx_cedilla),
+        compPair(asciiIdx('E'), idx_grave),
+        compPair(asciiIdx('E'), idx_acute),
+        compPair(asciiIdx('E'), idx_circumflex),
+        compPair(asciiIdx('E'), idx_diaeresis),
+        compPair(asciiIdx('I'), idx_grave),
+        compPair(asciiIdx('I'), idx_acute),
+        compPair(asciiIdx('I'), idx_circumflex),
+        compPair(asciiIdx('I'), idx_diaeresis),
         // 0xD0..0xDF: Eth..sharp-s
-        .{ .direct = IDX_ETH_UPPER },
-        compPair(asciiIdx('N'), IDX_TILDE),
-        compPair(asciiIdx('O'), IDX_GRAVE),
-        compPair(asciiIdx('O'), IDX_ACUTE),
-        compPair(asciiIdx('O'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('O'), IDX_TILDE),
-        compPair(asciiIdx('O'), IDX_DIAERESIS),
-        .{ .direct = IDX_TIMES },
-        .{ .direct = IDX_O_STROKE_UPPER },
-        compPair(asciiIdx('U'), IDX_GRAVE),
-        compPair(asciiIdx('U'), IDX_ACUTE),
-        compPair(asciiIdx('U'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('U'), IDX_DIAERESIS),
-        compPair(asciiIdx('Y'), IDX_ACUTE),
-        .{ .direct = IDX_THORN_UPPER },
-        .{ .direct = IDX_SHARP_S },
+        .{ .direct = idx_eth_upper },
+        compPair(asciiIdx('N'), idx_tilde),
+        compPair(asciiIdx('O'), idx_grave),
+        compPair(asciiIdx('O'), idx_acute),
+        compPair(asciiIdx('O'), idx_circumflex),
+        compPair(asciiIdx('O'), idx_tilde),
+        compPair(asciiIdx('O'), idx_diaeresis),
+        .{ .direct = idx_times },
+        .{ .direct = idx_o_stroke_upper },
+        compPair(asciiIdx('U'), idx_grave),
+        compPair(asciiIdx('U'), idx_acute),
+        compPair(asciiIdx('U'), idx_circumflex),
+        compPair(asciiIdx('U'), idx_diaeresis),
+        compPair(asciiIdx('Y'), idx_acute),
+        .{ .direct = idx_thorn_upper },
+        .{ .direct = idx_sharp_s },
         // 0xE0..0xEF: a-grave..i-diaeresis
-        compPair(asciiIdx('a'), IDX_GRAVE),
-        compPair(asciiIdx('a'), IDX_ACUTE),
-        compPair(asciiIdx('a'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('a'), IDX_TILDE),
-        compPair(asciiIdx('a'), IDX_DIAERESIS),
-        compPair(asciiIdx('a'), IDX_RING),
-        .{ .direct = IDX_AE_LOWER },
-        compPair(asciiIdx('c'), IDX_CEDILLA),
-        compPair(asciiIdx('e'), IDX_GRAVE),
-        compPair(asciiIdx('e'), IDX_ACUTE),
-        compPair(asciiIdx('e'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('e'), IDX_DIAERESIS),
-        compPair(IDX_DOTLESS_I, IDX_GRAVE),
-        compPair(IDX_DOTLESS_I, IDX_ACUTE),
-        compPair(IDX_DOTLESS_I, IDX_CIRCUMFLEX),
-        compPair(IDX_DOTLESS_I, IDX_DIAERESIS),
+        compPair(asciiIdx('a'), idx_grave),
+        compPair(asciiIdx('a'), idx_acute),
+        compPair(asciiIdx('a'), idx_circumflex),
+        compPair(asciiIdx('a'), idx_tilde),
+        compPair(asciiIdx('a'), idx_diaeresis),
+        compPair(asciiIdx('a'), idx_ring),
+        .{ .direct = idx_ae_lower },
+        compPair(asciiIdx('c'), idx_cedilla),
+        compPair(asciiIdx('e'), idx_grave),
+        compPair(asciiIdx('e'), idx_acute),
+        compPair(asciiIdx('e'), idx_circumflex),
+        compPair(asciiIdx('e'), idx_diaeresis),
+        compPair(idx_dotless_i, idx_grave),
+        compPair(idx_dotless_i, idx_acute),
+        compPair(idx_dotless_i, idx_circumflex),
+        compPair(idx_dotless_i, idx_diaeresis),
         // 0xF0..0xFF: eth..y-diaeresis
-        .{ .direct = IDX_ETH_LOWER },
-        compPair(asciiIdx('n'), IDX_TILDE),
-        compPair(asciiIdx('o'), IDX_GRAVE),
-        compPair(asciiIdx('o'), IDX_ACUTE),
-        compPair(asciiIdx('o'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('o'), IDX_TILDE),
-        compPair(asciiIdx('o'), IDX_DIAERESIS),
-        .{ .direct = IDX_DIVIDE },
-        .{ .direct = IDX_O_STROKE_LOWER },
-        compPair(asciiIdx('u'), IDX_GRAVE),
-        compPair(asciiIdx('u'), IDX_ACUTE),
-        compPair(asciiIdx('u'), IDX_CIRCUMFLEX),
-        compPair(asciiIdx('u'), IDX_DIAERESIS),
-        compPair(asciiIdx('y'), IDX_ACUTE),
-        .{ .direct = IDX_THORN_LOWER },
-        compPair(asciiIdx('y'), IDX_DIAERESIS),
+        .{ .direct = idx_eth_lower },
+        compPair(asciiIdx('n'), idx_tilde),
+        compPair(asciiIdx('o'), idx_grave),
+        compPair(asciiIdx('o'), idx_acute),
+        compPair(asciiIdx('o'), idx_circumflex),
+        compPair(asciiIdx('o'), idx_tilde),
+        compPair(asciiIdx('o'), idx_diaeresis),
+        .{ .direct = idx_divide },
+        .{ .direct = idx_o_stroke_lower },
+        compPair(asciiIdx('u'), idx_grave),
+        compPair(asciiIdx('u'), idx_acute),
+        compPair(asciiIdx('u'), idx_circumflex),
+        compPair(asciiIdx('u'), idx_diaeresis),
+        compPair(asciiIdx('y'), idx_acute),
+        .{ .direct = idx_thorn_lower },
+        compPair(asciiIdx('y'), idx_diaeresis),
     };
     var out: [64]GlyphLookup = undefined;
     var comp_i: u8 = 0;
@@ -196,7 +196,7 @@ const LATIN1_TABLE: [64]GlyphLookup = blk: {
             },
         };
     }
-    if (comp_i != COMPOSITE_COUNT) @compileError("LATIN1_TABLE composite count mismatch");
+    if (comp_i != composite_count) @compileError("LATIN1_TABLE composite count mismatch");
     break :blk out;
 };
 
@@ -205,83 +205,83 @@ pub fn lookupEmbedded(cp: u21) ?GlyphLookup {
     if (cp >= 0x20 and cp <= 0x7E) return .{ .direct = @intCast(cp - 0x20) };
     if (cp >= 0x00C0 and cp <= 0x00FF) return LATIN1_TABLE[cp - 0x00C0];
     return switch (cp) {
-        0x00A1 => .{ .direct = IDX_INV_EXCL },
-        0x00A8 => .{ .direct = IDX_DIAERESIS },
-        0x00AB => .{ .direct = IDX_LAQUO },
-        0x00B0 => .{ .direct = IDX_DEGREE },
-        0x00B4 => .{ .direct = IDX_ACUTE },
-        0x00B7, 0x2022 => .{ .direct = IDX_MIDDLE_DOT },
-        0x00B8 => .{ .direct = IDX_CEDILLA },
-        0x00BB => .{ .direct = IDX_RAQUO },
-        0x00BF => .{ .direct = IDX_INV_QUEST },
-        0x0131 => .{ .direct = IDX_DOTLESS_I },
-        0x02C6 => .{ .direct = IDX_CIRCUMFLEX },
-        0x02DA => .{ .direct = IDX_RING },
-        0x02DC => .{ .direct = IDX_TILDE },
-        0x2013 => .{ .direct = IDX_NDASH },
-        0x2014 => .{ .direct = IDX_MDASH },
-        0x2018 => .{ .direct = IDX_LSQUO },
-        0x2019 => .{ .direct = IDX_RSQUO },
-        0x201C => .{ .direct = IDX_LDQUO },
-        0x201D => .{ .direct = IDX_RDQUO },
-        0x2026 => .{ .direct = IDX_HELLIP },
-        0x20AC => .{ .direct = IDX_EURO },
+        0x00A1 => .{ .direct = idx_inv_excl },
+        0x00A8 => .{ .direct = idx_diaeresis },
+        0x00AB => .{ .direct = idx_laquo },
+        0x00B0 => .{ .direct = idx_degree },
+        0x00B4 => .{ .direct = idx_acute },
+        0x00B7, 0x2022 => .{ .direct = idx_middle_dot },
+        0x00B8 => .{ .direct = idx_cedilla },
+        0x00BB => .{ .direct = idx_raquo },
+        0x00BF => .{ .direct = idx_inv_quest },
+        0x0131 => .{ .direct = idx_dotless_i },
+        0x02C6 => .{ .direct = idx_circumflex },
+        0x02DA => .{ .direct = idx_ring },
+        0x02DC => .{ .direct = idx_tilde },
+        0x2013 => .{ .direct = idx_ndash },
+        0x2014 => .{ .direct = idx_mdash },
+        0x2018 => .{ .direct = idx_lsquo },
+        0x2019 => .{ .direct = idx_rsquo },
+        0x201C => .{ .direct = idx_ldquo },
+        0x201D => .{ .direct = idx_rdquo },
+        0x2026 => .{ .direct = idx_hellip },
+        0x20AC => .{ .direct = idx_euro },
         else => null,
     };
 }
 
 pub fn faceCount() u8 {
-    return if (PACK_BYTES.len >= 8) PACK_BYTES[5] else 0;
+    return if (pack_bytes.len >= 8) pack_bytes[5] else 0;
 }
 
 pub fn faceHeader(id: FontId) FaceHeader {
     const off: usize = 8 + @as(usize, @backingInt(id)) * 12;
     return .{
-        .ascent = PACK_BYTES[off],
-        .descent = PACK_BYTES[off + 1],
-        .line_height = PACK_BYTES[off + 2],
-        .px_size = PACK_BYTES[off + 3],
-        .table_off = std.mem.readInt(u32, PACK_BYTES[off + 4 ..][0..4], .little),
-        .blob_off = std.mem.readInt(u32, PACK_BYTES[off + 8 ..][0..4], .little),
+        .ascent = pack_bytes[off],
+        .descent = pack_bytes[off + 1],
+        .line_height = pack_bytes[off + 2],
+        .px_size = pack_bytes[off + 3],
+        .table_off = std.mem.readInt(u32, pack_bytes[off + 4 ..][0..4], .little),
+        .blob_off = std.mem.readInt(u32, pack_bytes[off + 8 ..][0..4], .little),
     };
 }
 
 pub fn glyphMeta(id: FontId, glyph_idx: u8) GlyphMeta {
     const hdr = faceHeader(id);
-    const idx: usize = if (glyph_idx < GLYPH_COUNT) glyph_idx else ('?' - 0x20);
+    const idx: usize = if (glyph_idx < glyph_count) glyph_idx else ('?' - 0x20);
     const off: usize = @as(usize, hdr.table_off) + idx * 7;
     return .{
-        .data_off = std.mem.readInt(u16, PACK_BYTES[off..][0..2], .little),
-        .width = PACK_BYTES[off + 2],
-        .height = PACK_BYTES[off + 3],
-        .x_off = @bitCast(PACK_BYTES[off + 4]),
-        .y_off = @bitCast(PACK_BYTES[off + 5]),
-        .advance = PACK_BYTES[off + 6],
+        .data_off = std.mem.readInt(u16, pack_bytes[off..][0..2], .little),
+        .width = pack_bytes[off + 2],
+        .height = pack_bytes[off + 3],
+        .x_off = @bitCast(pack_bytes[off + 4]),
+        .y_off = @bitCast(pack_bytes[off + 5]),
+        .advance = pack_bytes[off + 6],
     };
 }
 
 pub fn compositeMarkOffset(id: FontId, comp_idx: u8) MarkOffset {
     const hdr = faceHeader(id);
-    const idx: usize = if (comp_idx < COMPOSITE_COUNT) comp_idx else 0;
-    const off: usize = @as(usize, hdr.table_off) + @as(usize, GLYPH_COUNT) * 7 + idx * 2;
+    const idx: usize = if (comp_idx < composite_count) comp_idx else 0;
+    const off: usize = @as(usize, hdr.table_off) + @as(usize, glyph_count) * 7 + idx * 2;
     return .{
-        .x_off = @bitCast(PACK_BYTES[off]),
-        .y_off = @bitCast(PACK_BYTES[off + 1]),
+        .x_off = @bitCast(pack_bytes[off]),
+        .y_off = @bitCast(pack_bytes[off + 1]),
     };
 }
 
 pub fn glyphRleBytes(id: FontId, meta: GlyphMeta) []const u8 {
     const hdr = faceHeader(id);
     const start: usize = @as(usize, hdr.blob_off) + meta.data_off;
-    return if (start < PACK_BYTES.len) PACK_BYTES[start..] else &.{};
+    return if (start < pack_bytes.len) pack_bytes[start..] else &.{};
 }
 
 test "font_data v2 exposes 7 faces with 127 direct + 53 composite Latin-1 glyphs" {
-    try std.testing.expectEqualStrings(MAGIC, PACK_BYTES[0..4]);
-    try std.testing.expectEqual(PACK_VERSION, PACK_BYTES[4]);
-    try std.testing.expectEqual(FACE_COUNT, faceCount());
-    try std.testing.expectEqual(GLYPH_COUNT, PACK_BYTES[6]);
-    try std.testing.expectEqual(COMPOSITE_COUNT, PACK_BYTES[7]);
+    try std.testing.expectEqualStrings(MAGIC, pack_bytes[0..4]);
+    try std.testing.expectEqual(PACK_VERSION, pack_bytes[4]);
+    try std.testing.expectEqual(face_count, faceCount());
+    try std.testing.expectEqual(glyph_count, pack_bytes[6]);
+    try std.testing.expectEqual(composite_count, pack_bytes[7]);
 
     const h20 = faceHeader(.serif_20);
     const h24 = faceHeader(.serif_24);
@@ -293,7 +293,7 @@ test "font_data v2 exposes 7 faces with 127 direct + 53 composite Latin-1 glyphs
 
     // Every direct extended glyph (indices 95..126) has non-zero advance & bitmap.
     for (std.enums.values(FontId)) |fid| {
-        for (95..GLYPH_COUNT) |gi| {
+        for (95..glyph_count) |gi| {
             const m = glyphMeta(fid, @intCast(gi));
             try std.testing.expect(m.advance > 0);
             try std.testing.expect(m.width > 0 and m.height > 0);

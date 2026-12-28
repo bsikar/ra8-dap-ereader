@@ -112,8 +112,7 @@ fn stepCpu0(sess: anytype, started: *bool, insns: u64) !void {
 }
 
 fn bootUntilReady(sess: anytype, state: *board.EreaderState, started: *bool) !MirrorSnap {
-    var rounds: usize = 0;
-    while (rounds < 60) : (rounds += 1) {
+    for (0..60) |_| {
         try stepCpu0(sess, started, 2_500_000);
         const m = try readMirror(sess);
         if (m.magic == hw_mirror_magic and m.seq >= 2 and state.epd.refresh_count >= 1) {
@@ -152,8 +151,7 @@ fn tapAndSettle(
     }
     try std.testing.expect(!state.touch.report_pending);
 
-    var sr: usize = 0;
-    while (sr < extra_rounds) : (sr += 1) {
+    for (0..extra_rounds) |_| {
         try stepCpu0(sess, started, 2_500_000);
     }
 }
@@ -280,8 +278,7 @@ test "Test A: Detached microSD boots honestly unmounted and Camera refuses captu
 
     // Open Camera and wait >= 215 ms for CAM_PWUP (R374/C367), then press shutter with no SD card -> honestly refuses save.
     try tapAndSettle(sess, mounted, state, &started, 275, 430, 1);
-    var r: usize = 0;
-    while (r < 35) : (r += 1) {
+    for (0..35) |_| {
         try stepCpu0(sess, &started, 10_000_000);
         const m = try readMirror(sess);
         if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
@@ -350,8 +347,7 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
 
         // Tap Camera card (275, 430), wait >= 215 ms for CAM_PWUP (R374/C367) + IMX708 + CEU preview, then press shutter!
         try tapAndSettle(sess, mounted, state, &started, 275, 430, 1);
-        var wait_r: usize = 0;
-        while (wait_r < 35) : (wait_r += 1) {
+        for (0..35) |_| {
             try stepCpu0(sess, &started, 10_000_000);
             const m = try readMirror(sess);
             if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
@@ -364,8 +360,7 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
 
         var ctl: [64]u8 = undefined;
         _ = try mounted.control("cam.shutter", "1", &ctl);
-        var cap_r: usize = 0;
-        while (cap_r < 60) : (cap_r += 1) {
+        for (0..60) |_| {
             try stepCpu0(sess, &started, 2_500_000);
             const m = try readMirror(sess);
             if (m.cam_captures_saved >= 1) break;
@@ -489,15 +484,13 @@ test "Test C: Settings Safe Eject powers down SD rails cleanly (0 faults) vs abr
     try std.testing.expect(!ra8.session.custom_part.faultReport(brd).hasCritical());
 
     // Step CPU0 until it observes card removal, then re-insert card -> auto-mounts!
-    var rm_r: usize = 0;
-    while (rm_r < 12) : (rm_r += 1) {
+    for (0..12) |_| {
         try stepCpu0(sess, &started, 2_500_000);
         if ((try readMirror(sess)).sd_present == 0) break;
     }
     try std.testing.expectEqual(@as(u8, 0), (try readMirror(sess)).sd_present);
     _ = try mounted.control("sd.present", "1", &ctl);
-    var remount_r: usize = 0;
-    while (remount_r < 20) : (remount_r += 1) {
+    for (0..20) |_| {
         try stepCpu0(sess, &started, 2_500_000);
         if ((try readMirror(sess)).sd_mounted == 1) break;
     }
@@ -508,8 +501,7 @@ test "Test C: Settings Safe Eject powers down SD rails cleanly (0 faults) vs abr
     _ = try mounted.control("sd.present", "0", &ctl);
     try std.testing.expect(state.sd.unsafe_hot_eject_latched);
     try std.testing.expect(ra8.session.custom_part.faultReport(brd).hasCritical());
-    var unm_r: usize = 0;
-    while (unm_r < 15) : (unm_r += 1) {
+    for (0..15) |_| {
         try stepCpu0(sess, &started, 2_500_000);
         if ((try readMirror(sess)).sd_mounted == 0) break;
     }
@@ -575,8 +567,7 @@ test "Test D: Live ESP32-C6 SCI0, FSC-BT1058 SCI5, and GPT10 frontlight hardware
     try tapAndSettle(sess, mounted, state, &started, 536, 190, 1);
     try tapAndSettle(sess, mounted, state, &started, 788, 290, 2);
 
-    var radio_r: usize = 0;
-    while (radio_r < 25) : (radio_r += 1) {
+    for (0..25) |_| {
         try stepCpu0(sess, &started, 2_500_000);
         const m = try readMirror(sess);
         if (m.wifi_connected == 1 and m.bt_connected == 1 and m.fl_cool_lvl > 0 and m.fl_warm_lvl > 0) break;

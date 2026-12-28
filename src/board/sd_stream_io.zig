@@ -249,8 +249,8 @@ pub fn StreamIo(comptime Comms: type) type {
 
                         if (batch_cnt > 0) {
                             // Write updated FAT sector to all FAT copies once for the whole batch.
-                            var copy: u8 = 0;
-                            while (copy < v.bpb.num_fats) : (copy += 1) {
+                            for (0..v.bpb.num_fats) |copy_idx| {
+                                const copy: u8 = @intCast(copy_idx);
                                 const lba = v.bpb.fat_start_lba + @as(u32, copy) * v.bpb.fat_size_sectors + fat_sec;
                                 v.io.writeSector(v.io.ptr, lba, &fat_sec_buf) catch return StorageError.IoFailed;
                             }
@@ -430,8 +430,8 @@ pub fn StreamIo(comptime Comms: type) type {
             while (cur) |clus| {
                 last_clus = clus;
                 const base_lba = v.bpb.clusterToLba(clus) catch return StorageError.BadCluster;
-                var s: u32 = 0;
-                while (s < v.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..v.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     const lba = base_lba + s;
                     v.io.readSector(v.io.ptr, lba, &sec) catch return StorageError.IoFailed;
                     var off: usize = 0;
@@ -460,8 +460,8 @@ pub fn StreamIo(comptime Comms: type) type {
         fn allocSingleCluster(v: *FatVol) StorageError!u32 {
             const max_clus: u64 = @as(u64, v.bpb.total_clusters) + 2;
             var sec_buf: [SECTOR_SIZE]u8 = undefined;
-            var fat_sec: u32 = 0;
-            while (fat_sec < v.bpb.fat_size_sectors) : (fat_sec += 1) {
+            for (0..v.bpb.fat_size_sectors) |fat_sec_idx| {
+                const fat_sec: u32 = @intCast(fat_sec_idx);
                 const base_clus: u64 = @as(u64, fat_sec) * 128;
                 if (base_clus >= max_clus) break;
                 v.io.readSector(v.io.ptr, v.bpb.fat_start_lba + fat_sec, &sec_buf) catch
@@ -483,8 +483,8 @@ pub fn StreamIo(comptime Comms: type) type {
         fn zeroCluster(v: *FatVol, cluster: u32) StorageError!void {
             const base_lba = v.bpb.clusterToLba(cluster) catch return StorageError.BadCluster;
             const zero: [SECTOR_SIZE]u8 = @splat(0);
-            var s: u32 = 0;
-            while (s < v.bpb.sectors_per_cluster) : (s += 1) {
+            for (0..v.bpb.sectors_per_cluster) |s_idx| {
+                const s: u32 = @intCast(s_idx);
                 v.io.writeSector(v.io.ptr, base_lba + s, &zero) catch return StorageError.IoFailed;
             }
         }
@@ -495,8 +495,8 @@ pub fn StreamIo(comptime Comms: type) type {
             const ent_off: usize = @intCast(byte_off % SECTOR_SIZE);
             if (sec_off >= v.bpb.fat_size_sectors) return StorageError.BadCluster;
             var sec: [SECTOR_SIZE]u8 = undefined;
-            var copy: u8 = 0;
-            while (copy < v.bpb.num_fats) : (copy += 1) {
+            for (0..v.bpb.num_fats) |copy_idx| {
+                const copy: u8 = @intCast(copy_idx);
                 const lba = v.bpb.fat_start_lba + @as(u32, copy) * v.bpb.fat_size_sectors + sec_off;
                 v.io.readSector(v.io.ptr, lba, &sec) catch return StorageError.IoFailed;
                 const prev = std.mem.readInt(u32, sec[ent_off..][0..4], .little);

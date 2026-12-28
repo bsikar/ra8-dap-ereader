@@ -61,8 +61,8 @@ pub fn ensureCortexMVectorTable(
     var seg_phs: [max_segs]elf_mod.ProgramHeader = undefined;
     var seg_count: usize = 0;
 
-    var idx: u16 = 0;
-    while (idx < hdr.e_phnum) : (idx += 1) {
+    for (0..hdr.e_phnum) |idx_idx| {
+        const idx: u16 = @intCast(idx_idx);
         const ph_off = @as(usize, hdr.e_phoff) + @as(usize, idx) * @as(usize, hdr.e_phentsize);
         if (ph_off + @sizeOf(elf_mod.ProgramHeader) > raw_elf.len) break;
         const ph = std.mem.bytesAsValue(elf_mod.ProgramHeader, raw_elf[ph_off..][0..@sizeOf(elf_mod.ProgramHeader)]).*;
@@ -379,8 +379,7 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
 
     // 1. Boot CPU0 + CPU1 past .bss zeroing and initHardware() into live tick() loops.
     var cpu0_started = false;
-    var rounds: usize = 0;
-    while (rounds < 50) : (rounds += 1) {
+    for (0..50) |_| {
         try sess.setRunBudget(.cpu0, 2_500_000);
         const ended0 = if (!cpu0_started) try sess.run(.cpu0, .run) else try sess.run(.cpu0, .cont);
         cpu0_started = true;
@@ -454,8 +453,7 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
     // 4. Drive Launcher -> Music/DAP via real TT21100 touch (honest empty library; zero fabricated tracks).
     const TapPhase = enum { ready, down_sent, up_sent, done };
     var tap_phase: TapPhase = .ready;
-    var ipc_rounds: usize = 0;
-    while (ipc_rounds < 80) : (ipc_rounds += 1) {
+    for (0..80) |_| {
         if (tap_phase == .ready) {
             try std.testing.expect(mounted.injectTouch(.{
                 .id = 0,
@@ -514,8 +512,7 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
     //    which BOTH CPU0 TelemetryIpcBridge and CPU1 HardwareAmpGpio latch immediately without fw_rpc storm.
     const hb_before_th = try readU32Le(sess, ipc_base + 0x0C);
     _ = try mounted.control("thermal.temp_mc", "82000", &ctl_buf);
-    var th_rounds: usize = 0;
-    while (th_rounds < 20) : (th_rounds += 1) {
+    for (0..20) |_| {
         try sess.setRunBudget(.cpu0, 2_500_000);
         try std.testing.expectEqual(ra8.session.api.Ended.count, try sess.run(.cpu0, .cont));
         try sess.setRunBudget(.cpu1, 250_000);

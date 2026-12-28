@@ -225,8 +225,7 @@ pub const sci = struct {
 
     pub fn writeByteBlocking(mmio: MmioBus, channel: u8, byte: u8, poll_limit: u32) bool {
         const b = base(channel) orelse return false;
-        var tries: u32 = 0;
-        while (tries < poll_limit) : (tries += 1) {
+        for (0..poll_limit) |_| {
             if ((mmio.read32(b + off_csr) & csr_tdre) != 0) {
                 mmio.write32(b + off_tdr, byte);
                 return true;
@@ -398,8 +397,7 @@ pub const ospi0 = struct {
 
     /// Poll `INTS.CMDCMP` (`0x190[0]`) and clear pending `INTS` bits via `INTC` (`0x194`).
     pub fn waitCmdComplete(mmio: MmioBus, poll_limit: u32) bool {
-        var i: u32 = 0;
-        while (i < poll_limit) : (i += 1) {
+        for (0..poll_limit) |_| {
             const st = mmio.read32(base_addr + off_ints);
             if ((st & ints_cmdcmp) != 0) {
                 mmio.write32(base_addr + off_intc, st);
@@ -650,8 +648,8 @@ pub const pmsav8_mpu = struct {
         mmio.write32(base_addr + off_ctrl, 0);
         mmio.write32(base_addr + off_mair0, mair0);
         mmio.write32(base_addr + off_mair1, mair1);
-        var slot: u8 = 0;
-        while (slot < slot_count) : (slot += 1) {
+        for (0..slot_count) |slot_idx| {
+            const slot: u8 = @intCast(slot_idx);
             const slot_bit: u16 = @as(u16, 1) << @intCast(slot);
             if ((used_mask & slot_bit) == 0) {
                 mmio.write32(base_addr + off_rnr, slot);

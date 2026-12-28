@@ -486,8 +486,8 @@ noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *
 
 fn drawSignalBars(ctx: RenderCtx, x: u16, y: u16, bars: u8) void {
     const th = ctx.theme;
-    var b: u8 = 0;
-    while (b < 4) : (b += 1) {
+    for (0..4) |b_idx| {
+        const b: u8 = @intCast(b_idx);
         const bh: u16 = 6 + @as(u16, b) * 5;
         const bx: u16 = x +| @as(u16, b) * 7;
         const by: u16 = y +| (21 -| bh);
@@ -527,8 +527,7 @@ noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderCtx, 
             txt(ctx, er.insetXY(20, 0), .body, msg, .center, th.muted, th.bg);
         }
     } else {
-        var i: usize = 0;
-        while (i < app.bt.device_count) : (i += 1) {
+        for (0..app.bt.device_count) |i| {
             const rr = lo.btDeviceRow(i);
             if (rr.isEmpty()) break;
             if (!codec_card.isEmpty() and rr.bottom() +| 12 > codec_card.y) break;

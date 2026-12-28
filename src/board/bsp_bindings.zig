@@ -253,8 +253,7 @@ pub const HardwareRiicBus = struct {
     }
 
     fn waitIcsr2(self: *const HardwareRiicBus, base: usize, mask: u8) TransferError!void {
-        var i: u32 = 0;
-        while (i < self.poll_limit) : (i += 1) {
+        for (0..self.poll_limit) |_| {
             const sr = self.mmio.read8(base + hal_mmio.riic.off_icsr2);
             if ((sr & hal_mmio.riic.icsr2_nackf) != 0) return error.Nack;
             if ((sr & hal_mmio.riic.icsr2_al) != 0) return error.ArbitrationLost;
@@ -389,8 +388,7 @@ pub const Tps25751ProxyI2cBus = struct {
     /// before reading `DATA1 (0x09)` (rejecting `"!CMD"` immediately).
     fn waitCmd1Complete(self: *Tps25751ProxyI2cBus) TransferError!void {
         var cmd_buf: [5]u8 = @splat(0);
-        var polls: u32 = 0;
-        while (polls < self.cmd_poll_limit) : (polls += 1) {
+        for (0..self.cmd_poll_limit) |_| {
             try self.upstream.writeRead(pd_port_a_addr, &.{reg_cmd1}, &cmd_buf);
             if (cmd_buf[0] < 4) return error.Nack;
             if (std.mem.eql(u8, cmd_buf[1..5], "!CMD")) return error.Nack;

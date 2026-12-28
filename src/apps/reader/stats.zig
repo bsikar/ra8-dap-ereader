@@ -23,12 +23,12 @@ pub fn countWordsInSlice(text: []const u8) u32 {
     return words;
 }
 
-pub const MAX_WPM_SAMPLES: usize = 16;
-pub const MAX_DAILY_LOG: usize = 30;
-pub const DEFAULT_GOAL_MINUTES: u16 = 30;
-pub const MIN_VALID_WPM: u16 = 40;
-pub const MAX_VALID_WPM: u16 = 1200;
-pub const MAX_PAGE_TURN_DT_S: u32 = 300;
+pub const max_wpm_samples: usize = 16;
+pub const max_daily_log: usize = 30;
+pub const default_goal_minutes: u16 = 30;
+pub const min_valid_wpm: u16 = 40;
+pub const max_valid_wpm: u16 = 1200;
+pub const max_page_turn_dt_s: u32 = 300;
 
 pub const STATS_MAGIC = [4]u8{ 'E', 'R', 'S', 'S' };
 pub const STATS_VERSION: u16 = 1;
@@ -61,7 +61,7 @@ pub const SessionSummary = struct {
 };
 
 pub const ReadingStats = struct {
-    daily_goal_minutes: u16 = DEFAULT_GOAL_MINUTES,
+    daily_goal_minutes: u16 = default_goal_minutes,
     longest_streak_days: u16 = 0,
     total_seconds_read: u64 = 0,
     total_pages_read: u64 = 0,
@@ -75,12 +75,12 @@ pub const ReadingStats = struct {
     session_words: u32 = 0,
 
     // Rolling WPM sample ring.
-    wpm_samples: [MAX_WPM_SAMPLES]WpmSample = @splat(.{}),
+    wpm_samples: [max_wpm_samples]WpmSample = @splat(.{}),
     wpm_sample_count: u8 = 0,
     wpm_sample_head: u8 = 0,
 
     // Rolling 30-day log sorted chronologically (newest at end).
-    days: [MAX_DAILY_LOG]DailyReading = @splat(.{}),
+    days: [max_daily_log]DailyReading = @splat(.{}),
     day_count: u8 = 0,
 
     pub fn init() ReadingStats {
@@ -107,7 +107,7 @@ pub const ReadingStats = struct {
     pub fn recordPageTurn(self: *ReadingStats, words_on_page: u16, now_ts: u64) void {
         if (!self.session_active) return;
         const raw_dt: u64 = if (now_ts >= self.session_last_ts) now_ts - self.session_last_ts else 0;
-        const dt_s: u32 = @intCast(@min(raw_dt, MAX_PAGE_TURN_DT_S));
+        const dt_s: u32 = @intCast(@min(raw_dt, max_page_turn_dt_s));
         self.session_last_ts = now_ts;
 
         self.session_elapsed_s +|= dt_s;
@@ -118,7 +118,7 @@ pub const ReadingStats = struct {
 
         if (dt_s >= 3 and words_on_page >= 15) {
             const inst_wpm = (@as(u64, words_on_page) * 60) / @as(u64, dt_s);
-            if (inst_wpm >= MIN_VALID_WPM and inst_wpm <= MAX_VALID_WPM) {
+            if (inst_wpm >= min_valid_wpm and inst_wpm <= max_valid_wpm) {
                 self.pushWpmSample(words_on_page, dt_s);
             }
         }
@@ -131,7 +131,7 @@ pub const ReadingStats = struct {
     pub fn recordElapsed(self: *ReadingStats, now_ts: u64) void {
         if (!self.session_active) return;
         const raw_dt: u64 = if (now_ts >= self.session_last_ts) now_ts - self.session_last_ts else 0;
-        const dt_s: u32 = @intCast(@min(raw_dt, MAX_PAGE_TURN_DT_S));
+        const dt_s: u32 = @intCast(@min(raw_dt, max_page_turn_dt_s));
         self.session_last_ts = now_ts;
         if (dt_s == 0) return;
 
@@ -145,7 +145,7 @@ pub const ReadingStats = struct {
         if (!self.session_active) return .{};
         self.recordElapsed(now_ts);
         const wpm: ?u16 = if (self.session_elapsed_s > 0 and self.session_words > 0)
-            @intCast(std.math.clamp((@as(u64, self.session_words) * 60) / @as(u64, self.session_elapsed_s), MIN_VALID_WPM, MAX_VALID_WPM))
+            @intCast(std.math.clamp((@as(u64, self.session_words) * 60) / @as(u64, self.session_elapsed_s), min_valid_wpm, max_valid_wpm))
         else
             self.rollingWpm();
 
@@ -171,7 +171,7 @@ pub const ReadingStats = struct {
         }
         if (sum_sec == 0) return null;
         const wpm = (sum_words * 60) / sum_sec;
-        return @intCast(std.math.clamp(wpm, MIN_VALID_WPM, MAX_VALID_WPM));
+        return @intCast(std.math.clamp(wpm, min_valid_wpm, max_valid_wpm));
     }
 
     /// Formats rolling WPM honestly (`"-- WPM"` until real reading samples exist).
@@ -195,7 +195,7 @@ pub const ReadingStats = struct {
     pub fn estimateRemainingMinutes(self: *const ReadingStats, remaining_pages: u32, avg_words_per_page: u16) ?u32 {
         if (remaining_pages == 0 or avg_words_per_page == 0) return 0;
         const measured = self.rollingWpm() orelse return null;
-        const wpm: u64 = @max(measured, MIN_VALID_WPM);
+        const wpm: u64 = @max(measured, min_valid_wpm);
         const total_words: u64 = @as(u64, remaining_pages) * @as(u64, avg_words_per_page);
         const mins: u64 = (total_words +| (wpm - 1)) / wpm;
         return @intCast(@min(mins, std.math.maxInt(u32)));
@@ -227,7 +227,7 @@ pub const ReadingStats = struct {
         var streak: u16 = 0;
         while (self.secondsReadOnDay(day) >= goal_s) {
             streak += 1;
-            if (day == 0 or streak >= MAX_DAILY_LOG) break;
+            if (day == 0 or streak >= max_daily_log) break;
             day -= 1;
         }
         return streak;
@@ -300,11 +300,11 @@ pub const ReadingStats = struct {
         st.wpm_sample_head = data[27];
         st.day_count = data[28];
 
-        if (st.wpm_sample_count > MAX_WPM_SAMPLES or st.day_count > MAX_DAILY_LOG) {
+        if (st.wpm_sample_count > max_wpm_samples or st.day_count > max_daily_log) {
             return error.CorruptPayload;
         }
-        if (st.wpm_sample_head >= MAX_WPM_SAMPLES) return error.CorruptPayload;
-        if (st.wpm_sample_count < MAX_WPM_SAMPLES and st.wpm_sample_head != st.wpm_sample_count) {
+        if (st.wpm_sample_head >= max_wpm_samples) return error.CorruptPayload;
+        if (st.wpm_sample_count < max_wpm_samples and st.wpm_sample_head != st.wpm_sample_count) {
             return error.CorruptPayload;
         }
 
@@ -332,8 +332,8 @@ pub const ReadingStats = struct {
 
     fn pushWpmSample(self: *ReadingStats, words: u32, elapsed_s: u32) void {
         self.wpm_samples[self.wpm_sample_head] = .{ .words = words, .elapsed_s = elapsed_s };
-        self.wpm_sample_head = @intCast((@as(usize, self.wpm_sample_head) + 1) % MAX_WPM_SAMPLES);
-        if (self.wpm_sample_count < MAX_WPM_SAMPLES) {
+        self.wpm_sample_head = @intCast((@as(usize, self.wpm_sample_head) + 1) % max_wpm_samples);
+        if (self.wpm_sample_count < max_wpm_samples) {
             self.wpm_sample_count += 1;
         }
     }
@@ -348,7 +348,7 @@ pub const ReadingStats = struct {
                 return;
             }
         }
-        if (self.day_count < MAX_DAILY_LOG) {
+        if (self.day_count < max_daily_log) {
             self.days[self.day_count] = .{
                 .day_index = day_index,
                 .seconds_read = add_sec,
@@ -356,10 +356,10 @@ pub const ReadingStats = struct {
             };
             self.day_count += 1;
         } else {
-            for (0..MAX_DAILY_LOG - 1) |i| {
+            for (0..max_daily_log - 1) |i| {
                 self.days[i] = self.days[i + 1];
             }
-            self.days[MAX_DAILY_LOG - 1] = .{
+            self.days[max_daily_log - 1] = .{
                 .day_index = day_index,
                 .seconds_read = add_sec,
                 .pages_read = add_pages,

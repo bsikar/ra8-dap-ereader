@@ -8,15 +8,15 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 
-pub const MAX_OPDS_CATALOGS: usize = 8;
-pub const MAX_OPDS_ENTRIES: usize = 32;
-pub const MAX_NAV_DEPTH: usize = 8;
-pub const MAX_URL_LEN: usize = 160;
-pub const MAX_STR_LEN: usize = 96;
-pub const MAX_DEVICE_NAME_LEN: usize = 32;
-pub const MAX_DOC_HASH_LEN: usize = 32;
-pub const MAX_LAN_DROP_QUEUE: usize = 16;
-pub const MAX_PENDING_KOSYNC: usize = 16;
+pub const max_opds_catalogs: usize = 8;
+pub const max_opds_entries: usize = 32;
+pub const max_nav_depth: usize = 8;
+pub const max_url_len: usize = 160;
+pub const max_str_len: usize = 96;
+pub const max_device_name_len: usize = 32;
+pub const max_doc_hash_len: usize = 32;
+pub const max_lan_drop_queue: usize = 16;
+pub const max_pending_kosync: usize = 16;
 
 pub const SyncError = error{
     ListFull,
@@ -42,9 +42,9 @@ pub const DownloadState = enum(u8) {
 };
 
 pub const OpdsCatalog = struct {
-    name_buf: [MAX_STR_LEN]u8 = @splat(0),
+    name_buf: [max_str_len]u8 = @splat(0),
     name_len: u8 = 0,
-    url_buf: [MAX_URL_LEN]u8 = @splat(0),
+    url_buf: [max_url_len]u8 = @splat(0),
     url_len: u8 = 0,
     requires_auth: bool = false,
 
@@ -59,11 +59,11 @@ pub const OpdsCatalog = struct {
 
 pub const OpdsEntry = struct {
     kind: OpdsEntryKind = .navigation,
-    title_buf: [MAX_STR_LEN]u8 = @splat(0),
+    title_buf: [max_str_len]u8 = @splat(0),
     title_len: u8 = 0,
-    author_buf: [MAX_STR_LEN]u8 = @splat(0),
+    author_buf: [max_str_len]u8 = @splat(0),
     author_len: u8 = 0,
-    href_buf: [MAX_URL_LEN]u8 = @splat(0),
+    href_buf: [max_url_len]u8 = @splat(0),
     href_len: u8 = 0,
     mime_buf: [48]u8 = @splat(0),
     mime_len: u8 = 0,
@@ -88,14 +88,14 @@ pub const OpdsEntry = struct {
 };
 
 pub const OpdsBrowser = struct {
-    catalogs: [MAX_OPDS_CATALOGS]OpdsCatalog = @splat(.{}),
+    catalogs: [max_opds_catalogs]OpdsCatalog = @splat(.{}),
     catalog_count: usize = 0,
-    feed_title_buf: [MAX_STR_LEN]u8 = @splat(0),
+    feed_title_buf: [max_str_len]u8 = @splat(0),
     feed_title_len: u8 = 0,
-    entries: [MAX_OPDS_ENTRIES]OpdsEntry = @splat(.{}),
+    entries: [max_opds_entries]OpdsEntry = @splat(.{}),
     entry_count: usize = 0,
-    nav_stack: [MAX_NAV_DEPTH][MAX_URL_LEN]u8 = @splat(@splat(0)),
-    nav_lens: [MAX_NAV_DEPTH]u8 = @splat(0),
+    nav_stack: [max_nav_depth][max_url_len]u8 = @splat(@splat(0)),
+    nav_lens: [max_nav_depth]u8 = @splat(0),
     nav_depth: usize = 0,
     selected_entry: usize = 0,
 
@@ -105,7 +105,7 @@ pub const OpdsBrowser = struct {
 
     pub fn addCatalog(self: *OpdsBrowser, cat_name: []const u8, url_str: []const u8, requires_auth: bool) SyncError!void {
         if (url_str.len == 0) return error.EmptyUrl;
-        if (self.catalog_count >= MAX_OPDS_CATALOGS) return error.ListFull;
+        if (self.catalog_count >= max_opds_catalogs) return error.ListFull;
         var c = OpdsCatalog{ .requires_auth = requires_auth };
         c.name_len = copyTrunc(&c.name_buf, cat_name);
         c.url_len = copyTrunc(&c.url_buf, url_str);
@@ -115,20 +115,20 @@ pub const OpdsBrowser = struct {
 
     pub fn pushUrl(self: *OpdsBrowser, url_str: []const u8) SyncError!void {
         if (url_str.len == 0) return error.EmptyUrl;
-        if (self.nav_depth >= MAX_NAV_DEPTH) return error.HistoryFull;
+        if (self.nav_depth >= max_nav_depth) return error.HistoryFull;
         self.nav_lens[self.nav_depth] = copyTrunc(&self.nav_stack[self.nav_depth], url_str);
         self.nav_depth += 1;
     }
 
     pub fn currentUrl(self: *const OpdsBrowser) ?[]const u8 {
-        if (self.nav_depth == 0 or self.nav_depth > MAX_NAV_DEPTH) return null;
+        if (self.nav_depth == 0 or self.nav_depth > max_nav_depth) return null;
         const top = self.nav_depth - 1;
-        const len = @min(@as(usize, self.nav_lens[top]), MAX_URL_LEN);
+        const len = @min(@as(usize, self.nav_lens[top]), max_url_len);
         return self.nav_stack[top][0..len];
     }
 
     pub fn goBack(self: *OpdsBrowser) SyncError![]const u8 {
-        if (self.nav_depth <= 1 or self.nav_depth > MAX_NAV_DEPTH) return error.HistoryEmpty;
+        if (self.nav_depth <= 1 or self.nav_depth > max_nav_depth) return error.HistoryEmpty;
         self.nav_depth -= 1;
         return self.currentUrl() orelse return error.HistoryEmpty;
     }
@@ -152,7 +152,7 @@ pub const OpdsBrowser = struct {
         }
 
         var cursor: usize = first_entry_pos;
-        while (cursor < xml.len and self.entry_count < MAX_OPDS_ENTRIES) {
+        while (cursor < xml.len and self.entry_count < max_opds_entries) {
             const open_idx = findTagOpen(xml, "entry", cursor) orelse break;
             const close_rel = std.mem.indexOf(u8, xml[open_idx..], "</entry>") orelse break;
             const block = xml[open_idx .. open_idx + close_rel];
@@ -188,7 +188,7 @@ pub const LanDropStatus = enum(u8) {
 };
 
 pub const LanDropItem = struct {
-    filename_buf: [MAX_STR_LEN]u8 = @splat(0),
+    filename_buf: [max_str_len]u8 = @splat(0),
     filename_len: u8 = 0,
     bytes_received: u64 = 0,
     bytes_total: u64 = 0,
@@ -210,7 +210,7 @@ pub const LanDropSession = struct {
     port: u16 = 8080,
     pin_code: u32 = 0,
     active_transfer: LanDropItem = .{},
-    received: [MAX_LAN_DROP_QUEUE]LanDropItem = @splat(.{}),
+    received: [max_lan_drop_queue]LanDropItem = @splat(.{}),
     received_count: usize = 0,
 
     pub fn start(self: *LanDropSession, port: u16, pin_code: u32) void {
@@ -236,7 +236,7 @@ pub const LanDropSession = struct {
     }
 
     pub fn onFinishUpload(self: *LanDropSession) SyncError!void {
-        if (self.received_count >= MAX_LAN_DROP_QUEUE) return error.ListFull;
+        if (self.received_count >= max_lan_drop_queue) return error.ListFull;
         self.received[self.received_count] = self.active_transfer;
         self.received_count += 1;
         self.active_transfer = .{};
@@ -252,13 +252,13 @@ pub const LanDropSession = struct {
 };
 
 pub const ProgressSnapshot = struct {
-    doc_hash_buf: [MAX_DOC_HASH_LEN]u8 = @splat(0),
+    doc_hash_buf: [max_doc_hash_len]u8 = @splat(0),
     doc_hash_len: u8 = 0,
     book_id: u32 = 0,
     page_index: u32 = 0,
     progress_permille: u16 = 0,
     timestamp_s: u64 = 0,
-    device_buf: [MAX_DEVICE_NAME_LEN]u8 = @splat(0),
+    device_buf: [max_device_name_len]u8 = @splat(0),
     device_len: u8 = 0,
 
     pub fn make(
@@ -324,7 +324,7 @@ pub const KosyncManager = struct {
     policy: ConflictPolicy = .furthest_progress,
     clock_skew_tolerance_s: u64 = 15,
     pending_conflict: PendingConflict = .{},
-    dirty_queue: [MAX_PENDING_KOSYNC]ProgressSnapshot = @splat(.{}),
+    dirty_queue: [max_pending_kosync]ProgressSnapshot = @splat(.{}),
     dirty_count: usize = 0,
 
     pub fn init(policy: ConflictPolicy) KosyncManager {
@@ -339,7 +339,7 @@ pub const KosyncManager = struct {
                 return;
             }
         }
-        if (self.dirty_count >= MAX_PENDING_KOSYNC) return error.ListFull;
+        if (self.dirty_count >= max_pending_kosync) return error.ListFull;
         self.dirty_queue[self.dirty_count] = snap;
         self.dirty_count += 1;
     }
@@ -601,11 +601,7 @@ fn copyUnescapedUtf8(dst: []u8, src: []const u8) u8 {
     return @intCast(ui_gfx.utf8SafeLen(dst[0..out_i]));
 }
 
-fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyTrunc = ui_gfx.copyUtf8Trunc;
 
 fn absDiffU64(a: u64, b: u64) u64 {
     return if (a >= b) a - b else b - a;
@@ -754,7 +750,7 @@ test "sync OpdsBrowser goBack/currentUrl bounds and extractAttr EOF safety" {
     try std.testing.expectError(error.HistoryEmpty, opds.goBack());
 
     // Corrupted nav_depth exceeding MAX_NAV_DEPTH fails closed without panic/OOB.
-    opds.nav_depth = MAX_NAV_DEPTH + 3;
+    opds.nav_depth = max_nav_depth + 3;
     try std.testing.expect(opds.currentUrl() == null);
     try std.testing.expectError(error.HistoryEmpty, opds.goBack());
 

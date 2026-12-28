@@ -124,8 +124,7 @@ fn stepCores(sess: anytype, started: *bool, has_cpu1: bool, cpu0_insns: u64, cpu
 }
 
 fn bootUntilReady(sess: anytype, state: *board.EreaderState, started: *bool, has_cpu1: bool) !MirrorSnap {
-    var rounds: usize = 0;
-    while (rounds < 70) : (rounds += 1) {
+    for (0..70) |_| {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
         const m = try readHwMirror(sess);
         if (m.magic == hw_mirror_magic and m.seq >= 2 and state.epd.refresh_count >= 1) {
@@ -164,8 +163,7 @@ fn tapAndSettle(
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x, .y = y, .pressure = 0 }));
     try drainTouch(sess, state, started, has_cpu1);
     const max_rounds = @max(extra_rounds * 8, 20);
-    var sr: usize = 0;
-    while (sr < max_rounds) : (sr += 1) {
+    for (0..max_rounds) |sr| {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
         if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up and state.epd.visibleCrc32() != crc_at_up) break;
     }
@@ -222,8 +220,7 @@ fn swipeAndSettle(
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = x1, .y = y1, .pressure = 0 }));
     try drainTouch(sess, state, started, has_cpu1);
     const max_rounds = @max(extra_rounds, 36);
-    var sr: usize = 0;
-    while (sr < max_rounds) : (sr += 1) {
+    for (0..max_rounds) |sr| {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
         if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up and state.epd.visibleCrc32() != crc_at_up) break;
     }
@@ -550,13 +547,14 @@ fn readFat32FileLfnFromHostCard(
         var found = false;
         var clus: ?u32 = cur_clus;
         var lfn_buf: [260]u8 = @splat(0);
+        var lfn_len: usize = 0;
         var lfn_valid = false;
         var lfn_csum: u8 = 0;
 
         while (clus) |c| {
             const base_lba = data_start_lba + (c - 2) * spc;
-            var s_idx: u32 = 0;
-            while (s_idx < spc) : (s_idx += 1) {
+            for (0..spc) |s_idx_idx| {
+                const s_idx: u32 = @intCast(s_idx_idx);
                 if (!img.read(base_lba + s_idx, &sec)) return error.InvalidFat32;
                 var off: usize = 0;
                 while (off < 512) : (off += 32) {
@@ -572,6 +570,7 @@ fn readFat32FileLfnFromHostCard(
                         if (seq >= 1 and seq <= 20) {
                             if ((ord & 0x40) != 0) {
                                 @memset(&lfn_buf, 0);
+                                lfn_len = 0;
                                 lfn_valid = true;
                                 lfn_csum = ent[13];
                             }
@@ -580,7 +579,10 @@ fn readFat32FileLfnFromHostCard(
                                 for (lfn_char_offsets, 0..) |co, ci| {
                                     const u16v = std.mem.readInt(u16, ent[co..][0..2], .little);
                                     if (u16v == 0x0000 or u16v == 0xFFFF) break;
-                                    if (base_pos + ci < lfn_buf.len) lfn_buf[base_pos + ci] = @truncate(u16v);
+                                    if (base_pos + ci < lfn_buf.len) {
+                                        lfn_buf[base_pos + ci] = @truncate(u16v);
+                                        if (base_pos + ci + 1 > lfn_len) lfn_len = base_pos + ci + 1;
+                                    }
                                 }
                             } else {
                                 lfn_valid = false;
@@ -599,7 +601,7 @@ fn readFat32FileLfnFromHostCard(
                     for (ent[0..11]) |b| sum = ((sum & 1) << 7) +% (sum >> 1) +% b;
                     var name_matches = false;
                     if (lfn_valid and sum == lfn_csum) {
-                        const lfn_s = std.mem.sliceTo(&lfn_buf, 0);
+                        const lfn_s = lfn_buf[0..lfn_len];
                         if (std.ascii.eqlIgnoreCase(lfn_s, seg)) name_matches = true;
                     }
                     lfn_valid = false;

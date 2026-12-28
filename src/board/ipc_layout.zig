@@ -220,6 +220,100 @@ pub const AudioIpcMirror = extern struct {
     watchdog_faulted: u32 = 0,
 };
 
+pub const audio_signal_mirror_magic: u32 = 0x5241_3841;
+pub const audio_signal_mirror_offset: u32 = 0xA0;
+pub const audio_signal_mirror_addr: usize = region_base + audio_signal_mirror_offset;
+pub const unmeasured_i16: i16 = std.math.minInt(i16);
+pub const unmeasured_u16: u16 = std.math.maxInt(u16);
+
+pub const AudioSignalFlags = struct {
+    pub const valid: u16 = 1 << 0;
+    pub const clock_locked_valid: u16 = 1 << 1;
+    pub const clock_locked: u16 = 1 << 2;
+    pub const dc_fault_active: u16 = 1 << 3;
+    pub const mic_rx_active: u16 = 1 << 4;
+};
+
+pub const AudioSignalIpcMirror = extern struct {
+    magic: u32 = audio_signal_mirror_magic,
+    seq: u32 = 0,
+    rms_dbfs_dc: i16 = unmeasured_i16,
+    peak_dbfs_dc: i16 = unmeasured_i16,
+    noise_floor_dbfs_dc: i16 = unmeasured_i16,
+    snr_db_dc: u16 = unmeasured_u16,
+    mic_peak_dbfs_dc: i16 = unmeasured_i16,
+    flags: u16 = 0,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    tx_frames: u32 = 0,
+
+    pub fn isValid(self: *const AudioSignalIpcMirror) bool {
+        return self.magic == audio_signal_mirror_magic and (self.flags & AudioSignalFlags.valid) != 0;
+    }
+
+    pub fn clockLocked(self: *const AudioSignalIpcMirror) ?bool {
+        if ((self.flags & AudioSignalFlags.clock_locked_valid) == 0) return null;
+        return (self.flags & AudioSignalFlags.clock_locked) != 0;
+    }
+
+    pub fn micPeakDbfsDc(self: *const AudioSignalIpcMirror) ?i16 {
+        if ((self.flags & AudioSignalFlags.mic_rx_active) == 0) return null;
+        if (self.mic_peak_dbfs_dc == unmeasured_i16) return null;
+        return self.mic_peak_dbfs_dc;
+    }
+};
+
+comptime {
+    if (@sizeOf(AudioSignalIpcMirror) != 32) {
+        @compileError("AudioSignalIpcMirror must fit one exact 32-byte cacheline");
+    }
+    if (audio_signal_mirror_offset + @sizeOf(AudioSignalIpcMirror) > hw_services_mirror_offset) {
+        @compileError("AudioSignalIpcMirror overlaps HwServicesIpcMirror");
+    }
+}
+
+/// Shared-SRAM lock-free SPSC 32-bit PCM word staging ring control block at start of
+/// `IPC_RESERVED_TAIL` (`0x2218_C400`, 64 B = 2 cachelines) paired with
+/// `IPC_AUDIO_PCM_STAGING_RING` (`0x2218_4400`, 32 KiB = 8192 x `u32`).
+pub const pcm_staging_magic: u32 = 0x5241_3850;
+pub const pcm_staging_ring_base: usize = audio_pcm_staging_ring.base;
+pub const pcm_staging_ring_words: u32 = audio_pcm_staging_ring.size / 4;
+pub const pcm_staging_ring_mask: u32 = pcm_staging_ring_words - 1;
+pub const pcm_staging_ctrl_addr: usize = reserved_tail.base;
+
+pub const PcmStagingCtrl = extern struct {
+    // Cacheline 0: written exclusively by CPU0 (Cortex-M85 producer).
+    magic: u32 align(32) = pcm_staging_magic,
+    head_words: u32 = 0,
+    sample_rate_hz: u32 = 48_000,
+    track_id: u32 = 0,
+    generation: u32 = 0,
+    bit_depth: u8 = 16,
+    channels: u8 = 2,
+    stream_active: u8 = 0,
+    mic_capture_en: u8 = 0,
+    fade_atten_q30: u32 = 0,
+    _pad0: [4]u8 = @splat(0),
+
+    // Cacheline 1: written exclusively by CPU1 (Cortex-M33 consumer).
+    tail_words: u32 align(32) = 0,
+    consumed_generation: u32 = 0,
+    ssie_tx_words: u32 = 0,
+    ssie_rx_words: u32 = 0,
+    underrun_count: u32 = 0,
+    dc_fault_count: u32 = 0,
+    _pad1: [8]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(PcmStagingCtrl) != 64) {
+        @compileError("PcmStagingCtrl must be exactly 64 bytes (2 cachelines)");
+    }
+    if (@offsetOf(PcmStagingCtrl, "tail_words") != 32) {
+        @compileError("PcmStagingCtrl consumer cacheline must start at offset 32");
+    }
+}
+
 pub const MailboxHeader = extern struct {
     // Cacheline 0: written exclusively by CPU0 (Cortex-M85).
     magic: u32 align(32) = mailbox_magic,

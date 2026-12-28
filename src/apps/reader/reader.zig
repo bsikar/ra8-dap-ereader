@@ -11,15 +11,15 @@ const settings_mod = @import("settings.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 pub const TapZoneLayout = settings_mod.TapZoneLayout;
-pub const DISPLAY_WIDTH_PX = settings_mod.DISPLAY_WIDTH_PX;
-pub const DISPLAY_HEIGHT_PX = settings_mod.DISPLAY_HEIGHT_PX;
+pub const display_width_px = settings_mod.display_width_px;
+pub const display_height_px = settings_mod.display_height_px;
 
-pub const MAX_TOC_ENTRIES: usize = 64;
-pub const MAX_JUMP_HISTORY: usize = 16;
-pub const MAX_TOC_TITLE_LEN: usize = 64;
-pub const MIN_ZOOM_PCT: u16 = 100;
-pub const MAX_ZOOM_PCT: u16 = 400;
-pub const DOUBLE_TAP_ZOOM_PCT: u16 = 200;
+pub const max_toc_entries: usize = 64;
+pub const max_jump_history: usize = 16;
+pub const max_toc_title_len: usize = 64;
+pub const min_zoom_pct: u16 = 100;
+pub const max_zoom_pct: u16 = 400;
+pub const double_tap_zoom_pct: u16 = 200;
 
 pub const ReaderError = error{
     NoBookOpen,
@@ -96,7 +96,7 @@ pub const TocEntry = struct {
     chapter_index: u16 = 0,
     page_index: u32 = 0,
     depth: u8 = 0,
-    title_buf: [MAX_TOC_TITLE_LEN]u8 = @splat(0),
+    title_buf: [max_toc_title_len]u8 = @splat(0),
     title_len: u8 = 0,
 
     pub fn title(self: *const TocEntry) []const u8 {
@@ -114,32 +114,32 @@ pub const SavedPosition = struct {
 };
 
 pub const ZoomState = struct {
-    scale_pct: u16 = MIN_ZOOM_PCT,
+    scale_pct: u16 = min_zoom_pct,
     pan_x: i32 = 0,
     pan_y: i32 = 0,
     pinch_active: bool = false,
-    pinch_base_scale: u16 = MIN_ZOOM_PCT,
+    pinch_base_scale: u16 = min_zoom_pct,
     pinch_start_dist: u16 = 0,
 
     pub fn reset(self: *ZoomState) void {
-        self.scale_pct = MIN_ZOOM_PCT;
+        self.scale_pct = min_zoom_pct;
         self.pan_x = 0;
         self.pan_y = 0;
         self.pinch_active = false;
     }
 
     pub fn isZoomed(self: ZoomState) bool {
-        return self.scale_pct > MIN_ZOOM_PCT;
+        return self.scale_pct > min_zoom_pct;
     }
 
     pub fn setScale(self: *ZoomState, new_scale_pct: u16, viewport_w: u16, viewport_h: u16) void {
-        self.scale_pct = std.math.clamp(new_scale_pct, MIN_ZOOM_PCT, MAX_ZOOM_PCT);
+        self.scale_pct = std.math.clamp(new_scale_pct, min_zoom_pct, max_zoom_pct);
         self.clampPan(viewport_w, viewport_h);
     }
 
     pub fn stepZoom(self: *ZoomState, delta_pct: i16, viewport_w: u16, viewport_h: u16) void {
         const next: i32 = @as(i32, self.scale_pct) + @as(i32, delta_pct);
-        self.setScale(@intCast(std.math.clamp(next, MIN_ZOOM_PCT, MAX_ZOOM_PCT)), viewport_w, viewport_h);
+        self.setScale(@intCast(std.math.clamp(next, min_zoom_pct, max_zoom_pct)), viewport_w, viewport_h);
     }
 
     pub fn doubleTapToggle(self: *ZoomState, tap_x: u16, tap_y: u16, viewport_w: u16, viewport_h: u16) void {
@@ -147,7 +147,7 @@ pub const ZoomState = struct {
             self.reset();
             return;
         }
-        self.scale_pct = DOUBLE_TAP_ZOOM_PCT;
+        self.scale_pct = double_tap_zoom_pct;
         const scaled_x: i32 = @intCast((@as(u32, tap_x) * @as(u32, self.scale_pct)) / 100);
         const scaled_y: i32 = @intCast((@as(u32, tap_y) * @as(u32, self.scale_pct)) / 100);
         self.pan_x = scaled_x - @as(i32, viewport_w / 2);
@@ -165,7 +165,7 @@ pub const ZoomState = struct {
         if (!self.pinch_active) return;
         const dist: u32 = @max(finger_distance_px, 1);
         const raw: u32 = (@as(u32, self.pinch_base_scale) * dist) / @as(u32, self.pinch_start_dist);
-        self.setScale(@intCast(std.math.clamp(raw, MIN_ZOOM_PCT, MAX_ZOOM_PCT)), viewport_w, viewport_h);
+        self.setScale(@intCast(std.math.clamp(raw, min_zoom_pct, max_zoom_pct)), viewport_w, viewport_h);
     }
 
     pub fn pinchEnd(self: *ZoomState) void {
@@ -199,7 +199,7 @@ pub const OpenBookParams = struct {
     format: DocumentFormat,
     total_pages: u32,
     total_chapters: u16 = 0,
-    page_height_px: u32 = DISPLAY_HEIGHT_PX,
+    page_height_px: u32 = display_height_px,
     rtl_override: ?bool = null,
     resume_pos: ?SavedPosition = null,
 };
@@ -214,15 +214,15 @@ pub const ReaderEngine = struct {
     total_chapters: u16 = 0,
     current_page: u32 = 0,
     current_chapter: u16 = 0,
-    page_height_px: u32 = DISPLAY_HEIGHT_PX,
+    page_height_px: u32 = display_height_px,
     scroll_y_px: u32 = 0,
-    viewport_w: u16 = DISPLAY_WIDTH_PX,
-    viewport_h: u16 = DISPLAY_HEIGHT_PX,
+    viewport_w: u16 = display_width_px,
+    viewport_h: u16 = display_height_px,
     hud_visible: bool = false,
     zoom: ZoomState = .{},
-    toc: [MAX_TOC_ENTRIES]TocEntry = @splat(.{}),
+    toc: [max_toc_entries]TocEntry = @splat(.{}),
     toc_count: usize = 0,
-    jump_history: [MAX_JUMP_HISTORY]JumpEntry = @splat(.{}),
+    jump_history: [max_jump_history]JumpEntry = @splat(.{}),
     jump_history_len: usize = 0,
     pages_since_gc16: u16 = 0,
     last_refresh_hint: RefreshHint = .none,
@@ -298,13 +298,13 @@ pub const ReaderEngine = struct {
     }
 
     pub fn addTocEntry(self: *ReaderEngine, title_text: []const u8, chapter_index: u16, page_index: u32, depth: u8) ReaderError!void {
-        if (self.toc_count >= MAX_TOC_ENTRIES) return error.TocFull;
+        if (self.toc_count >= max_toc_entries) return error.TocFull;
         var entry = TocEntry{
             .chapter_index = chapter_index,
             .page_index = @min(page_index, self.total_pages -| 1),
             .depth = @min(depth, 3),
         };
-        const n = ui_gfx.utf8SafeLen(title_text[0..@min(title_text.len, MAX_TOC_TITLE_LEN)]);
+        const n = ui_gfx.utf8SafeLen(title_text[0..@min(title_text.len, max_toc_title_len)]);
         @memcpy(entry.title_buf[0..n], title_text[0..n]);
         entry.title_len = @intCast(n);
         self.toc[self.toc_count] = entry;
@@ -555,15 +555,15 @@ pub const ReaderEngine = struct {
 
     fn pushJumpHistory(self: *ReaderEngine, chapter_index: u16, page_index: u32) void {
         const entry = JumpEntry{ .chapter_index = chapter_index, .page_index = page_index };
-        if (self.jump_history_len < MAX_JUMP_HISTORY) {
+        if (self.jump_history_len < max_jump_history) {
             self.jump_history[self.jump_history_len] = entry;
             self.jump_history_len += 1;
             return;
         }
-        for (0..MAX_JUMP_HISTORY - 1) |i| {
+        for (0..max_jump_history - 1) |i| {
             self.jump_history[i] = self.jump_history[i + 1];
         }
-        self.jump_history[MAX_JUMP_HISTORY - 1] = entry;
+        self.jump_history[max_jump_history - 1] = entry;
     }
 
     fn syncChapterFromToc(self: *ReaderEngine) void {
@@ -658,7 +658,7 @@ test "reader pinch zoom, double-tap zoom, pan clamping, and longstrip scrolling"
 
     // Pinch zoom 100% -> 250%.
     eng.zoom.pinchBegin(100);
-    eng.zoom.pinchUpdate(250, DISPLAY_WIDTH_PX, DISPLAY_HEIGHT_PX);
+    eng.zoom.pinchUpdate(250, display_width_px, display_height_px);
     eng.zoom.pinchEnd();
     try std.testing.expectEqual(@as(u16, 250), eng.zoom.scale_pct);
 
@@ -729,12 +729,12 @@ test "reader CBR format, alternate tap layouts, bounds, and jump history FIFO" {
     try std.testing.expectEqual(ReaderAction.exit_to_library, eng.handleHardwareButton(.back, settings));
 
     // Jump history ring shifts cleanly when exceeding MAX_JUMP_HISTORY.
-    for (0..MAX_JUMP_HISTORY + 4) |i| {
+    for (0..max_jump_history + 4) |i| {
         _ = try eng.jumpToPage(@intCast(i + 2), true, settings);
     }
-    try std.testing.expectEqual(MAX_JUMP_HISTORY, eng.jump_history_len);
+    try std.testing.expectEqual(max_jump_history, eng.jump_history_len);
     _ = try eng.jumpBack();
-    try std.testing.expectEqual(MAX_JUMP_HISTORY - 1, eng.jump_history_len);
+    try std.testing.expectEqual(max_jump_history - 1, eng.jump_history_len);
 
     // End bound check
     _ = try eng.jumpToPage(29, false, settings);

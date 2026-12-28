@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const board = @import("board/root.zig");
+const board = @import("board");
 
 /// Reader/DAP/Gallery scratch lives in `SDRAM_APP_ASSETS_CACHE` (`0x69C0_0000`, 36 MiB) so it
 /// never aliases the 12 MP `VIN0` frame buffers in `SDRAM_CAMERA_CAPTURE` (`0x6840_0000..0x6940_0000`).
@@ -787,7 +787,7 @@ pub fn MediaHooks(
             const specs = &self.tracks_scratch;
             var count: usize = 0;
             for (items) |*it| {
-                if (count >= board.sd_storage.MAX_DIR_LIST) break;
+                if (count >= board.sd_storage.max_dir_list) break;
                 const nm = it.name();
                 const tid = deterministicTrackId(nm);
                 var ref = MusicFileRef{ .track_id = tid };

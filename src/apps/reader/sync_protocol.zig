@@ -11,14 +11,14 @@ const sync_mod = @import("sync.zig");
 const epub_mod = @import("epub_adapter.zig");
 const opf_mod = @import("epub_opf.zig");
 
-pub const MAX_FEED_ENTRIES: usize = 32;
-pub const MAX_TEXT_LEN: usize = 96;
-pub const MAX_URL_LEN: usize = 160;
-pub const MAX_DOC_LEN: usize = 64;
-pub const MAX_PROGRESS_STR_LEN: usize = 64;
-pub const MAX_DEVICE_LEN: usize = 32;
-pub const MAX_LAN_DROP_BYTES: u64 = 256 * 1024 * 1024;
-pub const MAX_AUTH_FAILURES: u8 = 5;
+pub const max_feed_entries: usize = 32;
+pub const max_text_len: usize = 96;
+pub const max_url_len: usize = 160;
+pub const max_doc_len: usize = 64;
+pub const max_progress_str_len: usize = 64;
+pub const max_device_len: usize = 32;
+pub const max_lan_drop_bytes: u64 = 256 * 1024 * 1024;
+pub const max_auth_failures: u8 = 5;
 
 pub const ProtocolError = error{
     InvalidAtomFeed,
@@ -39,13 +39,13 @@ pub const ProtocolError = error{
 
 pub const OpdsFeedEntry = struct {
     kind: sync_mod.OpdsEntryKind = .navigation,
-    title_buf: [MAX_TEXT_LEN]u8 = @splat(0),
+    title_buf: [max_text_len]u8 = @splat(0),
     title_len: u8 = 0,
-    author_buf: [MAX_TEXT_LEN]u8 = @splat(0),
+    author_buf: [max_text_len]u8 = @splat(0),
     author_len: u8 = 0,
-    id_buf: [MAX_TEXT_LEN]u8 = @splat(0),
+    id_buf: [max_text_len]u8 = @splat(0),
     id_len: u8 = 0,
-    href_buf: [MAX_URL_LEN]u8 = @splat(0),
+    href_buf: [max_url_len]u8 = @splat(0),
     href_len: u8 = 0,
     mime_buf: [48]u8 = @splat(0),
     mime_len: u8 = 0,
@@ -73,13 +73,13 @@ pub const OpdsFeedEntry = struct {
 };
 
 pub const OpdsFeed = struct {
-    title_buf: [MAX_TEXT_LEN]u8 = @splat(0),
+    title_buf: [max_text_len]u8 = @splat(0),
     title_len: u8 = 0,
-    next_href_buf: [MAX_URL_LEN]u8 = @splat(0),
+    next_href_buf: [max_url_len]u8 = @splat(0),
     next_href_len: u8 = 0,
-    search_href_buf: [MAX_URL_LEN]u8 = @splat(0),
+    search_href_buf: [max_url_len]u8 = @splat(0),
     search_href_len: u8 = 0,
-    entries: [MAX_FEED_ENTRIES]OpdsFeedEntry = @splat(.{}),
+    entries: [max_feed_entries]OpdsFeedEntry = @splat(.{}),
     entry_count: usize = 0,
 
     pub fn title(self: *const OpdsFeed) []const u8 {
@@ -129,7 +129,7 @@ pub fn parseOpdsAtomFeed(xml: []const u8) ProtocolError!OpdsFeed {
 
     // Parse <entry> blocks.
     var cursor = first_entry;
-    while (cursor < body.len and feed.entry_count < MAX_FEED_ENTRIES) {
+    while (cursor < body.len and feed.entry_count < max_feed_entries) {
         const open_idx = findXmlTagOpen(body, "entry", cursor) orelse break;
         const close_rel = std.mem.indexOf(u8, body[open_idx..], "</entry>") orelse return error.InvalidAtomFeed;
         const block = body[open_idx .. open_idx + close_rel];
@@ -172,13 +172,13 @@ pub fn parseOpdsAtomFeed(xml: []const u8) ProtocolError!OpdsFeed {
 }
 
 pub const KosyncPayload = struct {
-    document_buf: [MAX_DOC_LEN]u8 = @splat(0),
+    document_buf: [max_doc_len]u8 = @splat(0),
     document_len: u8 = 0,
-    progress_buf: [MAX_PROGRESS_STR_LEN]u8 = @splat(0),
+    progress_buf: [max_progress_str_len]u8 = @splat(0),
     progress_len: u8 = 0,
     progress_permille: u16 = 0,
     page_index: u32 = 0,
-    device_buf: [MAX_DEVICE_LEN]u8 = @splat(0),
+    device_buf: [max_device_len]u8 = @splat(0),
     device_len: u8 = 0,
     timestamp_s: u64 = 0,
 
@@ -295,7 +295,7 @@ pub const LanDropReceiver = struct {
     pin_code: u32 = 0,
     state: ReceiverState = .idle,
     auth_failures: u8 = 0,
-    filename_buf: [MAX_TEXT_LEN]u8 = @splat(0),
+    filename_buf: [max_text_len]u8 = @splat(0),
     filename_len: u8 = 0,
     expected_size: u64 = 0,
     received_bytes: u64 = 0,
@@ -322,17 +322,17 @@ pub const LanDropReceiver = struct {
         expected_size: u64,
         expected_sha256: ?[32]u8,
     ) ProtocolError!void {
-        if (self.state == .locked_out or self.auth_failures >= MAX_AUTH_FAILURES) {
+        if (self.state == .locked_out or self.auth_failures >= max_auth_failures) {
             self.state = .locked_out;
             return error.PinLockedOut;
         }
         if (!constTimeEqU32(supplied_pin, self.pin_code)) {
             self.auth_failures +|= 1;
-            if (self.auth_failures >= MAX_AUTH_FAILURES) self.state = .locked_out;
+            if (self.auth_failures >= max_auth_failures) self.state = .locked_out;
             return error.InvalidPin;
         }
         if (!isSafeFilename(raw_filename)) return error.UnsafeFilename;
-        if (expected_size == 0 or expected_size > MAX_LAN_DROP_BYTES) return error.SizeLimitExceeded;
+        if (expected_size == 0 or expected_size > max_lan_drop_bytes) return error.SizeLimitExceeded;
 
         self.auth_failures = 0;
         self.filename_len = copyUtf8Trunc(&self.filename_buf, raw_filename);
@@ -745,12 +745,7 @@ fn copyUnescapedUtf8(dst: []u8, src: []const u8) u8 {
     return @intCast(ui_gfx.utf8SafeLen(dst[0..out_i]));
 }
 
-fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
-    const n = @min(dst.len, src.len);
-    const safe = ui_gfx.utf8SafeLen(src[0..n]);
-    @memcpy(dst[0..safe], src[0..safe]);
-    return @intCast(safe);
-}
+const copyUtf8Trunc = ui_gfx.copyUtf8Trunc;
 
 fn appendLit(out: []u8, pos: usize, lit: []const u8) ProtocolError!usize {
     if (pos > out.len or lit.len > out.len - pos) return error.BufferTooSmall;
@@ -763,11 +758,7 @@ fn appendUint(out: []u8, pos: usize, val: u64) ProtocolError!usize {
     return appendLit(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
 }
 
-fn appendHexEscape(out: []u8, pos: usize, c: u8) ProtocolError!usize {
-    const hex = "0123456789abcdef";
-    const esc = [_]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xF] };
-    return appendLit(out, pos, &esc);
-}
+const appendHexEscape = ui_gfx.fmt.appendHexEscape;
 
 fn appendJsonEsc(out: []u8, start_pos: usize, s: []const u8) ProtocolError!usize {
     var pos = start_pos;
@@ -857,7 +848,7 @@ test "LAN drop 6-digit PIN receiver enforces auth lockout, path safety, chunk bo
     try std.testing.expectError(error.UnsafeFilename, rx.begin(654321, "dir/book.epub", payload.len, expected_hash));
 
     // Reject wrong PIN and lock out after MAX_AUTH_FAILURES.
-    for (0..MAX_AUTH_FAILURES - 1) |_| {
+    for (0..max_auth_failures - 1) |_| {
         try std.testing.expectError(error.InvalidPin, rx.begin(111111, "book.epub", payload.len, expected_hash));
     }
     try std.testing.expectError(error.InvalidPin, rx.begin(111111, "book.epub", payload.len, expected_hash));

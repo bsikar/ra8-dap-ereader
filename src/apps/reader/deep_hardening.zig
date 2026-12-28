@@ -111,7 +111,7 @@ test "reflow extreme font metrics, margins, and NCX self-closing navPoint depth 
     };
     for (extremes) |cfg| {
         try std.testing.expect(cfg.charsPerLine() >= 12);
-        try std.testing.expect(cfg.charsPerLine() <= epub_mod.MAX_LINE_BYTES);
+        try std.testing.expect(cfg.charsPerLine() <= epub_mod.max_line_bytes);
         try std.testing.expect(cfg.linesPerPage() >= 1);
         const idx = epub_mod.indexChapterPages("<p>Boundary reflow test paragraph.</p>", 0, cfg);
         try std.testing.expect(idx.page_count >= 1);

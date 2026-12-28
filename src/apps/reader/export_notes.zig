@@ -98,7 +98,7 @@ pub fn importJson(json: []const u8, mgr: *AnnotationManager) ExportError!ImportR
             const pg: u32 = parseJsonU32(obj, "page") orelse return error.InvalidJson;
             const ts: u64 = parseJsonU64(obj, "ts") orelse 0;
             const raw_lbl = extractJsonStringRaw(obj, "label") orelse "";
-            var lbl_buf: [ann_mod.MAX_LABEL_LEN]u8 = undefined;
+            var lbl_buf: [ann_mod.max_label_len]u8 = undefined;
             const lbl = try unescapeJsonString(raw_lbl, &lbl_buf);
             _ = mgr.addBookmark(book_id, ch, pg, lbl, ts) catch return error.StoreFull;
             report.bookmarks_imported += 1;
@@ -121,8 +121,8 @@ pub fn importJson(json: []const u8, mgr: *AnnotationManager) ExportError!ImportR
             const raw_quote = extractJsonStringRaw(obj, "quote") orelse return error.InvalidJson;
             const raw_note = extractJsonStringRaw(obj, "note") orelse "";
 
-            var q_buf: [ann_mod.MAX_QUOTE_LEN]u8 = undefined;
-            var n_buf: [ann_mod.MAX_NOTE_LEN]u8 = undefined;
+            var q_buf: [ann_mod.max_quote_len]u8 = undefined;
+            var n_buf: [ann_mod.max_note_len]u8 = undefined;
             const q = try unescapeJsonString(raw_quote, &q_buf);
             const n = try unescapeJsonString(raw_note, &n_buf);
 
@@ -162,7 +162,7 @@ pub fn importMarkdown(md: []const u8, book_id: u32, mgr: *AnnotationManager) Exp
     var report = ImportReport{ .book_id = book_id };
     var section: enum { none, bookmarks, highlights } = .none;
 
-    var pending_quote: [ann_mod.MAX_QUOTE_LEN]u8 = @splat(0);
+    var pending_quote: [ann_mod.max_quote_len]u8 = @splat(0);
     var pending_quote_len: usize = 0;
     var pending_hl_id: ?u32 = null;
 
@@ -256,11 +256,7 @@ fn appendUint(out: []u8, pos: usize, val: u64) ExportError!usize {
     return appendStr(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
 }
 
-fn appendHexEscape(out: []u8, pos: usize, ch: u8) ExportError!usize {
-    const hex = "0123456789abcdef";
-    const esc = [_]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0xF] };
-    return appendStr(out, pos, &esc);
-}
+const appendHexEscape = ui_gfx.fmt.appendHexEscape;
 
 fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) ExportError!usize {
     var pos = start_pos;

@@ -118,8 +118,8 @@ pub fn fillRectDither(surf: *Surface, rect: Rect, gray8: u8) void {
         const gx0: usize = surf.clip.x +| c.x;
         const gx1: usize = @min(gx0 + c.w, surf.fb_w);
         if (gx0 < gx1) {
-            var dy: u16 = 0;
-            while (dy < c.h) : (dy += 1) {
+            for (0..c.h) |dy_idx| {
+                const dy: u16 = @intCast(dy_idx);
                 const gy: usize = surf.clip.y +| c.y +| dy;
                 if (gy >= surf.fb_h) break;
                 const row_off = gy * surf.stride_bytes;
@@ -167,8 +167,8 @@ pub fn fillRectScrim(surf: *Surface, rect: Rect) void {
     if (gx0 >= gx1) return;
     const scrim_g4: u8 = 7;
     const scrim_g8: u8 = scrim_g4 * 17;
-    var dy: u16 = 0;
-    while (dy < c.h) : (dy += 1) {
+    for (0..c.h) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
         const gy: usize = surf.clip.y +| c.y +| dy;
         if (gy >= surf.fb_h) break;
         const row_off = gy * surf.stride_bytes;
@@ -273,12 +273,12 @@ noinline fn fillStrokeRoundedRect(surf: *Surface, rect: Rect, radius: u16, fill_
     const y_bot: u16 = rect.y +| (rect.h - 1);
     const rx_span: u16 = (rect.x +| rect.w) -| cx;
 
-    var dy: u16 = 0;
-    while (dy < cy) : (dy += 1) {
+    for (0..cy) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
         const y0 = rect.y +| dy;
         const y1 = y_bot -| dy;
-        var dx: u16 = 0;
-        while (dx < cx) : (dx += 1) {
+        for (0..cx) |dx_idx| {
+            const dx: u16 = @intCast(dx_idx);
             const sd16 = sdfCorner16(dx, dy, r);
             const cov_out = cov16(8 - sd16);
             if (cov_out == 0) continue;
@@ -303,7 +303,7 @@ noinline fn fillStrokeRoundedRect(surf: *Surface, rect: Rect, radius: u16, fill_
                     if (cov_in == 0) break;
                     continue;
                 }
-                plot4(surf, x0, x1, y0, y1, border, Color.WHITE, cov);
+                plot4(surf, x0, x1, y0, y1, border, Color.white, cov);
             }
         }
     }
@@ -331,20 +331,20 @@ pub fn fillRoundedRectDither(surf: *Surface, rect: Rect, radius: u16, gray8: u8)
     if (surf.pixels == null) return;
     const x_right: u16 = rect.x +| (rect.w - 1);
     const y_bot: u16 = rect.y +| (rect.h - 1);
-    var dy: u16 = 0;
-    while (dy < r) : (dy += 1) {
+    for (0..r) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
         const y0 = rect.y +| dy;
         const y1 = y_bot -| dy;
-        var dx: u16 = 0;
-        while (dx < r) : (dx += 1) {
+        for (0..r) |dx_idx| {
+            const dx: u16 = @intCast(dx_idx);
             const cov = cov16(8 - sdfCorner16(dx, dy, r));
             if (cov == 0) continue;
             const x0 = rect.x +| dx;
             const x1 = x_right -| dx;
-            surf.blendPixelCov16(x0, y0, ditherColorAt(surf, x0, y0, gray8), Color.WHITE, cov);
-            surf.blendPixelCov16(x1, y0, ditherColorAt(surf, x1, y0, gray8), Color.WHITE, cov);
-            surf.blendPixelCov16(x0, y1, ditherColorAt(surf, x0, y1, gray8), Color.WHITE, cov);
-            surf.blendPixelCov16(x1, y1, ditherColorAt(surf, x1, y1, gray8), Color.WHITE, cov);
+            surf.blendPixelCov16(x0, y0, ditherColorAt(surf, x0, y0, gray8), Color.white, cov);
+            surf.blendPixelCov16(x1, y0, ditherColorAt(surf, x1, y0, gray8), Color.white, cov);
+            surf.blendPixelCov16(x0, y1, ditherColorAt(surf, x0, y1, gray8), Color.white, cov);
+            surf.blendPixelCov16(x1, y1, ditherColorAt(surf, x1, y1, gray8), Color.white, cov);
         }
     }
 }
@@ -400,7 +400,7 @@ noinline fn drawDropShadow(surf: *Surface, rect: Rect, radius: u16, elevation: u
             if (sd16 >= blur16) continue;
             const num: i32 = (blur16 - @max(sd16, -8)) * max_cov;
             const cov = cov16(@divTrunc(num + @divTrunc(span16, 2), span16));
-            if (cov > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), Color.BLACK, Color.WHITE, cov);
+            if (cov > 0) surf.blendPixelCov16(@intCast(px), @intCast(py), Color.black, Color.white, cov);
         }
     }
 }
@@ -417,10 +417,10 @@ pub fn drawGradientBand(surf: *Surface, rect: Rect, start_gray8: u8, end_gray8: 
     const s0: i32 = start_gray8;
     const diff: i32 = @as(i32, end_gray8) - s0;
     const denom: i32 = @max(@as(i32, if (vertical) c.h else c.w) - 1, 1);
-    var dy: u16 = 0;
-    while (dy < c.h) : (dy += 1) {
-        var dx: u16 = 0;
-        while (dx < c.w) : (dx += 1) {
+    for (0..c.h) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
+        for (0..c.w) |dx_idx| {
+            const dx: u16 = @intCast(dx_idx);
             const step: i32 = if (vertical) dy else dx;
             const g8: u8 = @intCast(@max(@min(s0 + @divTrunc(diff * step, denom), 255), 0));
             surf.setPixelUncheckedDirty(c.x +| dx, c.y +| dy, ditherColorAt(surf, c.x +| dx, c.y +| dy, g8));
@@ -444,7 +444,7 @@ pub fn drawCardElevated(surf: *Surface, rect: Rect, radius: u16, fill: Color, bo
     fillStrokeRoundedRect(surf, rect, radius, fill, border, bt);
     if (!dark and luma < 250 and rect.w > radius * 2 + 4 and rect.h > 4) {
         const ins = @max(radius, 2);
-        surf.hline(rect.x +| ins, rect.y +| bt, rect.w -| (ins * 2), Color.WHITE);
+        surf.hline(rect.x +| ins, rect.y +| bt, rect.w -| (ins * 2), Color.white);
     }
 }
 
@@ -736,8 +736,8 @@ pub noinline fn drawSegs16(surf: *Surface, ix: i32, iy: i32, si: i32, segs: []co
     var pre: [12]Seg = undefined;
     var min_x: i32 = cw;
     var min_y: i32 = ch;
-    var max_x: i32 = -1;
-    var max_y: i32 = -1;
+    var max_x: ?i32 = null;
+    var max_y: ?i32 = null;
     for (segs, 0..) |sg, i| {
         const x0 = ix + @divTrunc(si * sg[0], 16);
         const y0 = iy + @divTrunc(si * sg[1], 16);
@@ -748,13 +748,15 @@ pub noinline fn drawSegs16(surf: *Surface, ix: i32, iy: i32, si: i32, segs: []co
         pre[i] = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .vx = vx, .vy = vy, .len2 = vx * vx + vy * vy };
         min_x = @min(min_x, @min(x0, x1));
         min_y = @min(min_y, @min(y0, y1));
-        max_x = @max(max_x, @max(x0, x1));
-        max_y = @max(max_y, @max(y0, y1));
+        const hi_x = @max(x0, x1);
+        const hi_y = @max(y0, y1);
+        max_x = if (max_x) |cur| @max(cur, hi_x) else hi_x;
+        max_y = if (max_y) |cur| @max(cur, hi_y) else hi_y;
     }
     const bx0 = @max(min_x - pad, 0);
     const by0 = @max(min_y - pad, 0);
-    const bx1 = @min(max_x + pad, cw - 1);
-    const by1 = @min(max_y + pad, ch - 1);
+    const bx1 = @min((max_x orelse return) + pad, cw - 1);
+    const by1 = @min((max_y orelse return) + pad, ch - 1);
     if (bx0 > bx1 or by0 > by1) return;
 
     var py: i32 = by0;
@@ -789,15 +791,15 @@ pub fn drawChevron(surf: *Surface, x: u16, y: u16, size: u16, dir: ChevronDir, f
 test "SDF rounded-rect AA corners, speckle-free shadow, and zero inverted-surface halo" {
     var fb: [(160 * 120) / 2]u8 = undefined;
     var surf = Surface.init(160, 120, &fb, .gray4);
-    surf.clear(Color.WHITE);
+    surf.clear(Color.white);
 
     // 1. Rounded rect produces genuine 4-bit AA mid-tones on corners and solid straight interior.
-    fillRoundedRect(&surf, Rect.init(16, 16, 64, 48), 14, Color.BLACK);
+    fillRoundedRect(&surf, Rect.init(16, 16, 64, 48), 14, Color.black);
     var has_aa = false;
-    var y: u16 = 16;
-    while (y < 30) : (y += 1) {
-        var x: u16 = 16;
-        while (x < 30) : (x += 1) {
+    for (16..30) |y_idx| {
+        const y: u16 = @intCast(y_idx);
+        for (16..30) |x_idx| {
+            const x: u16 = @intCast(x_idx);
             const g4 = surf.getPixel(x, y).toGray4();
             if (g4 > 0 and g4 < 15) has_aa = true;
         }
@@ -807,8 +809,8 @@ test "SDF rounded-rect AA corners, speckle-free shadow, and zero inverted-surfac
     try std.testing.expectEqual(@as(u4, 15), surf.getPixel(48, 15).toGray4());
 
     // 2. Elevated card shadow fades monotonically without Bayer checkerboard oscillation.
-    surf.clear(Color.WHITE);
-    drawCardElevated(&surf, Rect.init(20, 20, 100, 60), 14, Color.PAPER_WARM, Color.BLACK, 2);
+    surf.clear(Color.white);
+    drawCardElevated(&surf, Rect.init(20, 20, 100, 60), 14, Color.paper_warm, Color.black, 2);
     const s0 = surf.getPixel(70, 80).toGray4();
     const s2 = surf.getPixel(70, 82).toGray4();
     const s4 = surf.getPixel(70, 84).toGray4();
@@ -819,15 +821,15 @@ test "SDF rounded-rect AA corners, speckle-free shadow, and zero inverted-surfac
     try std.testing.expectEqual(s2, surf.getPixel(73, 82).toGray4());
 
     // 3. Inverted-surface elevated card emits ZERO bright-gray shadow halo on BLACK bg.
-    surf.clear(Color.BLACK);
-    drawCardElevated(&surf, Rect.init(20, 20, 100, 60), 14, Color.fromGray4(2), Color.WHITE, 2);
+    surf.clear(Color.black);
+    drawCardElevated(&surf, Rect.init(20, 20, 100, 60), 14, Color.fromGray4(2), Color.white, 2);
     try std.testing.expectEqual(@as(u4, 0), surf.getPixel(70, 81).toGray4());
     try std.testing.expectEqual(@as(u4, 0), surf.getPixel(70, 83).toGray4());
     try std.testing.expectEqual(@as(u4, 0), surf.getPixel(122, 50).toGray4());
 
     // 4. AA triangle, low-permille progress bar, slider, toggle, and round-capped thin arc.
-    surf.clear(Color.WHITE);
-    fillTriangleAA(&surf, 12, 12, 36, 24, 12, 36, Color.BLACK, Color.WHITE);
+    surf.clear(Color.white);
+    fillTriangleAA(&surf, 12, 12, 36, 24, 12, 36, Color.black, Color.white);
     var tri_aa = false;
     var ty: u16 = 12;
     while (ty <= 36) : (ty += 1) {
@@ -838,33 +840,33 @@ test "SDF rounded-rect AA corners, speckle-free shadow, and zero inverted-surfac
         }
     }
     try std.testing.expect(tri_aa);
-    drawProgressBar(&surf, Rect.init(10, 50, 120, 16), 15, Color.BLACK, Color.PAPER_WARM, Color.BLACK, false);
-    drawSlider(&surf, Rect.init(16, 76, 120, 28), 35, Color.BLACK, Color.WHITE, Color.LIGHT_GRAY);
-    drawToggle(&surf, 48, 4, false, Color.BLACK, Color.WHITE);
-    drawArcAA(&surf, 120, 28, 16, 2, -45, 90, Color.BLACK, Color.WHITE);
-    drawChevron(&surf, 134, 14, 20, .right, Color.BLACK, Color.WHITE);
+    drawProgressBar(&surf, Rect.init(10, 50, 120, 16), 15, Color.black, Color.paper_warm, Color.black, false);
+    drawSlider(&surf, Rect.init(16, 76, 120, 28), 35, Color.black, Color.white, Color.light_gray);
+    drawToggle(&surf, 48, 4, false, Color.black, Color.white);
+    drawArcAA(&surf, 120, 28, 16, 2, -45, 90, Color.black, Color.white);
+    drawChevron(&surf, 134, 14, 20, .right, Color.black, Color.white);
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 
     // 5. Gray8 elevated card darkens paper background cleanly without bright halo.
     var fb8: [120 * 100]u8 = undefined;
     var s8 = Surface.init(120, 100, &fb8, .gray8);
-    s8.clear(Color.WHITE);
-    drawCardElevated(&s8, Rect.init(16, 16, 80, 56), 14, Color.PAPER_WARM, Color.BLACK, 2);
+    s8.clear(Color.white);
+    drawCardElevated(&s8, Rect.init(16, 16, 80, 56), 14, Color.paper_warm, Color.black, 2);
     const sh_px = s8.getPixel(56, 73);
-    try std.testing.expect(sh_px.toGray8() < Color.WHITE.toGray8());
+    try std.testing.expect(sh_px.toGray8() < Color.white.toGray8());
     try std.testing.expectEqual(@as(u32, 0), s8.oob_writes);
 
     // 6. Sparse Bayer scrim preserves 68.75% of underlying black & white pixels (never opaque).
-    surf.clear(Color.WHITE);
-    surf.fillRect(Rect.init(16, 16, 32, 32), Color.BLACK);
+    surf.clear(Color.white);
+    surf.fillRect(Rect.init(16, 16, 32, 32), Color.black);
     fillRectScrim(&surf, Rect.init(0, 0, 160, 120));
     var preserved_white: u32 = 0;
     var preserved_black: u32 = 0;
     var scrimmed_px: u32 = 0;
-    var sy: u16 = 16;
-    while (sy < 48) : (sy += 1) {
-        var sx: u16 = 16;
-        while (sx < 80) : (sx += 1) {
+    for (16..48) |sy_idx| {
+        const sy: u16 = @intCast(sy_idx);
+        for (16..80) |sx_idx| {
+            const sx: u16 = @intCast(sx_idx);
             const g4 = surf.getPixel(sx, sy).toGray4();
             if (sx < 48) {
                 if (g4 == 0) preserved_black += 1 else scrimmed_px += 1;

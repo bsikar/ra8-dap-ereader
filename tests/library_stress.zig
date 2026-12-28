@@ -53,10 +53,10 @@ const DeterministicEntropy = struct {
 };
 
 fn fillSyntheticCover(surface: *blit.Surface, seed: u64) void {
-    var y: u16 = 0;
-    while (y < surface.height) : (y += 1) {
-        var x: u16 = 0;
-        while (x < surface.width) : (x += 1) {
+    for (0..surface.height) |y_idx| {
+        const y: u16 = @intCast(y_idx);
+        for (0..surface.width) |x_idx| {
+            const x: u16 = @intCast(x_idx);
             const border = (x < 2 or y < 2 or x + 2 >= surface.width or y + 2 >= surface.height);
             const g: u4 = if (border)
                 0

@@ -5,7 +5,7 @@
 //! and `FactoryResetController` `WipeHook` bridge for `src/hw_services.zig`.
 
 const std = @import("std");
-const board = @import("board/root.zig");
+const board = @import("board");
 
 const mstpcrb_addr: usize = 0x4020_3004;
 const mstp_sci0_bit: u32 = @as(u32, 1) << 31;

@@ -7,11 +7,11 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 
-pub const MAX_BOOKMARKS: usize = 64;
-pub const MAX_HIGHLIGHTS: usize = 128;
-pub const MAX_LABEL_LEN: usize = 64;
-pub const MAX_QUOTE_LEN: usize = 256;
-pub const MAX_NOTE_LEN: usize = 256;
+pub const max_bookmarks: usize = 64;
+pub const max_highlights: usize = 128;
+pub const max_label_len: usize = 64;
+pub const max_quote_len: usize = 256;
+pub const max_note_len: usize = 256;
 
 pub const WIRE_MAGIC = [4]u8{ 'E', 'R', 'A', 'N' };
 pub const WIRE_VERSION: u16 = 1;
@@ -83,7 +83,7 @@ pub const Bookmark = struct {
     chapter_index: u16 = 0,
     page_index: u32 = 0,
     created_ts: u64 = 0,
-    label_buf: [MAX_LABEL_LEN]u8 = @splat(0),
+    label_buf: [max_label_len]u8 = @splat(0),
     label_len: u8 = 0,
 
     pub fn label(self: *const Bookmark) []const u8 {
@@ -97,9 +97,9 @@ pub const Highlight = struct {
     color: HighlightColor = .yellow,
     created_ts: u64 = 0,
     updated_ts: u64 = 0,
-    quote_buf: [MAX_QUOTE_LEN]u8 = @splat(0),
+    quote_buf: [max_quote_len]u8 = @splat(0),
     quote_len: u16 = 0,
-    note_buf: [MAX_NOTE_LEN]u8 = @splat(0),
+    note_buf: [max_note_len]u8 = @splat(0),
     note_len: u16 = 0,
 
     pub fn quote(self: *const Highlight) []const u8 {
@@ -112,9 +112,9 @@ pub const Highlight = struct {
 };
 
 pub const AnnotationManager = struct {
-    bookmarks: [MAX_BOOKMARKS]Bookmark = @splat(.{}),
+    bookmarks: [max_bookmarks]Bookmark = @splat(.{}),
     bookmark_count: usize = 0,
-    highlights: [MAX_HIGHLIGHTS]Highlight = @splat(.{}),
+    highlights: [max_highlights]Highlight = @splat(.{}),
     highlight_count: usize = 0,
     next_id: u32 = 1,
     dirty: bool = false,
@@ -131,7 +131,7 @@ pub const AnnotationManager = struct {
         label_text: []const u8,
         ts: u64,
     ) AnnotationError!u32 {
-        if (self.bookmark_count >= MAX_BOOKMARKS) return error.StoreFull;
+        if (self.bookmark_count >= max_bookmarks) return error.StoreFull;
         const id = self.allocNextId();
 
         var bm = Bookmark{
@@ -199,7 +199,7 @@ pub const AnnotationManager = struct {
         note_text: []const u8,
         ts: u64,
     ) AnnotationError!u32 {
-        if (self.highlight_count >= MAX_HIGHLIGHTS) return error.StoreFull;
+        if (self.highlight_count >= max_highlights) return error.StoreFull;
         const id = self.allocNextId();
 
         var hl = Highlight{
@@ -289,7 +289,7 @@ pub const AnnotationManager = struct {
 
     /// Serializes all bookmarks and highlights into a deterministic CRC-32-protected binary blob.
     pub fn serialize(self: *const AnnotationManager, out: []u8) AnnotationError!usize {
-        if (self.bookmark_count > MAX_BOOKMARKS or self.highlight_count > MAX_HIGHLIGHTS) return error.StoreFull;
+        if (self.bookmark_count > max_bookmarks or self.highlight_count > max_highlights) return error.StoreFull;
         const bm_count_u16 = std.math.cast(u16, self.bookmark_count) orelse return error.StoreFull;
         const hl_count_u16 = std.math.cast(u16, self.highlight_count) orelse return error.StoreFull;
 
@@ -382,7 +382,7 @@ pub const AnnotationManager = struct {
         const hl_count = std.mem.readInt(u16, data[pos..][0..2], .little);
         pos += 2;
 
-        if (bm_count > MAX_BOOKMARKS or hl_count > MAX_HIGHLIGHTS) return error.StoreFull;
+        if (bm_count > max_bookmarks or hl_count > max_highlights) return error.StoreFull;
 
         for (0..bm_count) |i| {
             if (payload_end - pos < 23) return error.CorruptPayload;
@@ -395,7 +395,7 @@ pub const AnnotationManager = struct {
             };
             const llen = data[pos + 22];
             pos += 23;
-            if (llen > MAX_LABEL_LEN or llen > payload_end - pos) return error.CorruptPayload;
+            if (llen > max_label_len or llen > payload_end - pos) return error.CorruptPayload;
             @memcpy(bm.label_buf[0..llen], data[pos .. pos + llen]);
             bm.label_len = llen;
             pos += llen;
@@ -424,7 +424,7 @@ pub const AnnotationManager = struct {
             const qlen = std.mem.readInt(u16, data[pos + 39 ..][0..2], .little);
             const nlen = std.mem.readInt(u16, data[pos + 41 ..][0..2], .little);
             pos += 43;
-            if (qlen > MAX_QUOTE_LEN or nlen > MAX_NOTE_LEN) return error.CorruptPayload;
+            if (qlen > max_quote_len or nlen > max_note_len) return error.CorruptPayload;
             if (@as(usize, qlen) + @as(usize, nlen) > payload_end - pos) return error.CorruptPayload;
             @memcpy(hl.quote_buf[0..qlen], data[pos .. pos + qlen]);
             hl.quote_len = qlen;
@@ -541,8 +541,7 @@ pub const AnnotationManager = struct {
 
     fn allocNextId(self: *AnnotationManager) u32 {
         var candidate: u32 = if (self.next_id == 0) 1 else self.next_id;
-        var tries: usize = 0;
-        while (tries < MAX_BOOKMARKS + MAX_HIGHLIGHTS + 2) : (tries += 1) {
+        for (0..max_bookmarks + max_highlights + 2) |_| {
             if (!self.idInUse(candidate)) break;
             candidate = if (candidate == std.math.maxInt(u32)) 1 else candidate + 1;
         }
@@ -588,11 +587,7 @@ fn appendUint(out: []u8, pos: usize, val: u64) AnnotationError!usize {
     return appendStr(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
 }
 
-fn appendHexEscape(out: []u8, pos: usize, ch: u8) AnnotationError!usize {
-    const hex = "0123456789abcdef";
-    const esc = [_]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0xF] };
-    return appendStr(out, pos, &esc);
-}
+const appendHexEscape = ui_gfx.fmt.appendHexEscape;
 
 fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) AnnotationError!usize {
     var pos = start_pos;
@@ -728,7 +723,7 @@ test "annotations ensureRoom overflow safety and valid-CRC truncated record reje
 
     // Corrupted counts > MAX rejected before u16 cast in serialize.
     var bad_mgr = AnnotationManager.init();
-    bad_mgr.bookmark_count = MAX_BOOKMARKS + 1;
+    bad_mgr.bookmark_count = max_bookmarks + 1;
     var out: [64]u8 = undefined;
     try std.testing.expectError(error.StoreFull, bad_mgr.serialize(&out));
 

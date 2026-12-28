@@ -14,14 +14,14 @@ const Color = ui_gfx.Color;
 const Rect = ui_gfx.Rect;
 const RenderCtx = ui_gfx.RenderCtx;
 
-pub const MAX_USER_APPS: usize = 8;
-pub const MAX_SCAN_PACKAGES: usize = 12;
-pub const APP_ID_LEN: usize = 24;
-pub const NAME_LEN: usize = 32;
-pub const VERSION_LEN: usize = 16;
-pub const AUTHOR_LEN: usize = 24;
-pub const PATH_LEN: usize = 48;
-pub const DETAIL_LEN: usize = 64;
+pub const max_user_apps: usize = 8;
+pub const max_scan_packages: usize = 12;
+pub const max_app_id_len: usize = 24;
+pub const max_name_len: usize = 32;
+pub const max_version_len: usize = 16;
+pub const max_author_len: usize = 24;
+pub const max_path_len: usize = 48;
+pub const max_detail_len: usize = 64;
 
 pub const Tab = enum(u8) { installed, install_from_sd };
 
@@ -118,7 +118,7 @@ pub const BuiltinApp = struct {
     icon: ui_gfx.IconKind,
 };
 
-pub const BUILTIN_APPS = [_]BuiltinApp{
+pub const builtin_apps = [_]BuiltinApp{
     .{ .id = "launcher", .name = "Home Launcher", .version = "0.1.0", .icon = .home },
     .{ .id = "reader", .name = "E-Reader", .version = "0.1.0", .icon = .book },
     .{ .id = "dap", .name = "Music", .version = "0.1.0", .icon = .music },
@@ -143,9 +143,9 @@ pub const HookError = error{
 };
 
 pub const PackageCandidate = struct {
-    path_buf: [PATH_LEN]u8 = @splat(0),
+    path_buf: [max_path_len]u8 = @splat(0),
     path_len: u8 = 0,
-    filename_buf: [NAME_LEN]u8 = @splat(0),
+    filename_buf: [max_name_len]u8 = @splat(0),
     filename_len: u8 = 0,
     size_bytes: u32 = 0,
 
@@ -164,15 +164,15 @@ pub const PackageCandidate = struct {
 };
 
 pub const PackageReview = struct {
-    path_buf: [PATH_LEN]u8 = @splat(0),
+    path_buf: [max_path_len]u8 = @splat(0),
     path_len: u8 = 0,
-    app_id_buf: [APP_ID_LEN]u8 = @splat(0),
+    app_id_buf: [max_app_id_len]u8 = @splat(0),
     app_id_len: u8 = 0,
-    name_buf: [NAME_LEN]u8 = @splat(0),
+    name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
-    version_buf: [VERSION_LEN]u8 = @splat(0),
+    version_buf: [max_version_len]u8 = @splat(0),
     version_len: u8 = 0,
-    author_buf: [AUTHOR_LEN]u8 = @splat(0),
+    author_buf: [max_author_len]u8 = @splat(0),
     author_len: u8 = 0,
     size_bytes: u32 = 0,
     permissions: PermissionsMask = .{},
@@ -218,13 +218,13 @@ pub const PackageReview = struct {
 };
 
 pub const InstalledUserApp = struct {
-    app_id_buf: [APP_ID_LEN]u8 = @splat(0),
+    app_id_buf: [max_app_id_len]u8 = @splat(0),
     app_id_len: u8 = 0,
-    name_buf: [NAME_LEN]u8 = @splat(0),
+    name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
-    version_buf: [VERSION_LEN]u8 = @splat(0),
+    version_buf: [max_version_len]u8 = @splat(0),
     version_len: u8 = 0,
-    author_buf: [AUTHOR_LEN]u8 = @splat(0),
+    author_buf: [max_author_len]u8 = @splat(0),
     author_len: u8 = 0,
     size_bytes: u32 = 0,
     permissions: PermissionsMask = .{},
@@ -308,9 +308,9 @@ pub const Modal = union(enum) {
     none,
     install_review: PackageReview,
     confirm_uninstall: struct {
-        app_id_buf: [APP_ID_LEN]u8 = @splat(0),
+        app_id_buf: [max_app_id_len]u8 = @splat(0),
         app_id_len: u8 = 0,
-        name_buf: [NAME_LEN]u8 = @splat(0),
+        name_buf: [max_name_len]u8 = @splat(0),
         name_len: u8 = 0,
         pub fn appId(self: *const @This()) []const u8 {
             return self.app_id_buf[0..self.app_id_len];
@@ -341,14 +341,14 @@ pub const AppsManager = struct {
     tab: Tab = .installed,
     allow_dev_packages: bool = false,
     sd_present: bool = false,
-    user_apps: [MAX_USER_APPS]InstalledUserApp = @splat(.{}),
+    user_apps: [max_user_apps]InstalledUserApp = @splat(.{}),
     user_app_count: usize = 0,
     installed_page: usize = 0,
-    candidates: [MAX_SCAN_PACKAGES]PackageCandidate = @splat(.{}),
+    candidates: [max_scan_packages]PackageCandidate = @splat(.{}),
     candidate_count: usize = 0,
     modal: Modal = .none,
     status: StatusBanner = .none,
-    detail_buf: [DETAIL_LEN]u8 = @splat(0),
+    detail_buf: [max_detail_len]u8 = @splat(0),
     detail_len: u8 = 0,
     hook: ?AppInstallerHook = null,
     needs_gc16: bool = true,
@@ -374,11 +374,11 @@ pub const AppsManager = struct {
         self.detail_len = 0;
     }
     pub fn totalInstalledCount(self: *const AppsManager) usize {
-        return BUILTIN_APPS.len + self.user_app_count;
+        return builtin_apps.len + self.user_app_count;
     }
     pub fn syncUserApps(self: *AppsManager, apps: []const InstalledUserApp) void {
-        const n = @min(apps.len, MAX_USER_APPS);
-        for (0..n) |i| self.user_apps[i] = apps[i];
+        const n = @min(apps.len, max_user_apps);
+        @memcpy(self.user_apps[0..n], apps[0..n]);
         self.user_app_count = n;
         self.needs_gc16 = true;
     }
@@ -386,9 +386,9 @@ pub const AppsManager = struct {
     pub fn refreshInstalled(self: *AppsManager) void {
         const hook = self.hook orelse return;
         const list_fn = hook.list_installed orelse return;
-        var buf: [MAX_USER_APPS]InstalledUserApp = @splat(.{});
+        var buf: [max_user_apps]InstalledUserApp = @splat(.{});
         const n = list_fn(hook.ctx, &buf) catch return;
-        self.syncUserApps(buf[0..@min(n, MAX_USER_APPS)]);
+        self.syncUserApps(buf[0..@min(n, max_user_apps)]);
     }
     pub fn upsertUserApp(self: *AppsManager, app: InstalledUserApp) bool {
         for (self.user_apps[0..self.user_app_count]) |*existing| {
@@ -397,7 +397,7 @@ pub const AppsManager = struct {
                 return true;
             }
         }
-        if (self.user_app_count >= MAX_USER_APPS) return false;
+        if (self.user_app_count >= max_user_apps) return false;
         self.user_apps[self.user_app_count] = app;
         self.user_app_count += 1;
         return true;
@@ -449,7 +449,7 @@ pub const AppsManager = struct {
             );
         };
         self.sd_present = true;
-        self.candidate_count = @min(n, MAX_SCAN_PACKAGES);
+        self.candidate_count = @min(n, max_scan_packages);
         if (self.candidate_count == 0) self.setStatus(.no_packages, "Drop .fwapp files into /APPS/ and tap RESCAN") else self.clearStatus();
     }
     pub fn openPackageReview(self: *AppsManager, candidate_idx: usize) void {
@@ -703,12 +703,12 @@ pub fn handleTouch(mgr: *AppsManager, vw: u16, vh: u16, x: u16, y: u16) HitResul
             while (idx < end) : (idx += 1) {
                 const row_r = lo.installedRow(idx - start);
                 if (!row_r.contains(x, y)) continue;
-                if (idx < BUILTIN_APPS.len) {
-                    if (std.mem.eql(u8, BUILTIN_APPS[idx].id, "settings")) return .none;
-                    _ = mgr.launchById(BUILTIN_APPS[idx].id);
+                if (idx < builtin_apps.len) {
+                    if (std.mem.eql(u8, builtin_apps[idx].id, "settings")) return .none;
+                    _ = mgr.launchById(builtin_apps[idx].id);
                     return .installed_launch;
                 }
-                const u_idx = idx - BUILTIN_APPS.len;
+                const u_idx = idx - builtin_apps.len;
                 if (lo.rowUninstallBtn(row_r).contains(x, y)) {
                     mgr.requestUninstall(u_idx);
                     return .installed_uninstall;
@@ -727,8 +727,7 @@ pub fn handleTouch(mgr: *AppsManager, vw: u16, vh: u16, x: u16, y: u16) HitResul
                 mgr.scanPackages();
                 return .rescan_packages;
             }
-            var idx: usize = 0;
-            while (idx < mgr.candidate_count) : (idx += 1) {
+            for (0..mgr.candidate_count) |idx| {
                 const pr = lo.packageRow(idx);
                 if (pr.isEmpty()) break;
                 if (pr.contains(x, y)) {
@@ -783,17 +782,17 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
     while (idx < end) : (idx += 1) {
         const row = lo.installedRow(idx - start);
         if (row.isEmpty()) break;
-        const is_builtin = idx < BUILTIN_APPS.len;
+        const is_builtin = idx < builtin_apps.len;
         const row_bg = if (is_builtin) th.bg else th.surface;
         ui_gfx.drawCardElevated(ctx.surf, row, th.radius_card, row_bg, th.border, 1);
-        ui_gfx.drawIcon(ctx.surf, if (is_builtin) BUILTIN_APPS[idx].icon else .storage, row.x +| 14, row.y +| (row.h -| 28) / 2, 28, th.ink, row_bg);
+        ui_gfx.drawIcon(ctx.surf, if (is_builtin) builtin_apps[idx].icon else .storage, row.x +| 14, row.y +| (row.h -| 28) / 2, 28, th.ink, row_bg);
 
         const launch_r = lo.rowLaunchBtn(row, !is_builtin);
         const text_x: u16 = row.x +| 54;
         const text_w: u16 = (if (!launch_r.isEmpty()) launch_r.x -| 12 else row.right() -| 12) -| text_x;
         var sbuf: [64]u8 = undefined;
         if (is_builtin) {
-            const b = BUILTIN_APPS[idx];
+            const b = builtin_apps[idx];
             const is_current = std.mem.eql(u8, b.id, "settings");
             txt(ctx, Rect.init(text_x, row.y +| 8, text_w, 30), .body, b.name, .left, th.ink, row_bg);
             const sub = fmt.print(&sbuf, "Built-in \xC2\xB7 v{s}", .{b.version});
@@ -807,7 +806,7 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
                 drawPillBtn(ctx, launch_r, .caption, "Launch", false, row_bg);
             }
         } else {
-            const u = &mgr.user_apps[idx - BUILTIN_APPS.len];
+            const u = &mgr.user_apps[idx - builtin_apps.len];
             txt(ctx, Rect.init(text_x, row.y +| 8, text_w, 30), .body, u.name(), .left, th.ink, row_bg);
             const sub = fmt.print(&sbuf, "{s} \xC2\xB7 v{s}", .{ u.signature_status.badge(), u.version() });
             txt(ctx, Rect.init(text_x, row.y +| 40, text_w, 22), .caption, sub, .left, th.muted, row_bg);
@@ -826,11 +825,11 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
             mgr.status.title()
         else if (max_page > 0)
             fmt.print(&pbuf, "{d} Built-in \xC2\xB7 {d}/{d} User Apps \xC2\xB7 Page {d}/{d}", .{
-                BUILTIN_APPS.len, mgr.user_app_count, MAX_USER_APPS, page + 1, max_page + 1,
+                builtin_apps.len, mgr.user_app_count, max_user_apps, page + 1, max_page + 1,
             })
         else
             fmt.print(&pbuf, "{d} Built-in \xC2\xB7 {d}/{d} User Apps", .{
-                BUILTIN_APPS.len, mgr.user_app_count, MAX_USER_APPS,
+                builtin_apps.len, mgr.user_app_count, max_user_apps,
             });
         txt(ctx, lo.pager_bar.insetXY(164, 0), .caption, info, .center, th.ink, th.surface);
     }
@@ -869,8 +868,7 @@ fn drawInstallSdTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         return;
     }
 
-    var idx: usize = 0;
-    while (idx < mgr.candidate_count) : (idx += 1) {
+    for (0..mgr.candidate_count) |idx| {
         const pr = lo.packageRow(idx);
         if (pr.isEmpty()) break;
         const cand = &mgr.candidates[idx];
@@ -965,12 +963,7 @@ fn drawPillBtn(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, text: []const u8,
     txt(ctx, r.insetXY(8, 0), role, text, .center, fg_c, fill_c);
 }
 
-fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = @min(dst.len, src.len);
-    @memset(dst, 0);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyTrunc = ui_gfx.copyTruncZero;
 
 test "apps_manager honors No SD card, empty /APPS/, signature required, review sheet, install, launch, and uninstall modal" {
     const MockBackend = struct {
@@ -980,7 +973,7 @@ test "apps_manager honors No SD card, empty /APPS/, signature required, review s
         review_sig: SignatureStatus = .dev_unsigned,
         launches: u32 = 0,
         uninstalls: u32 = 0,
-        last_launched: [APP_ID_LEN]u8 = @splat(0),
+        last_launched: [max_app_id_len]u8 = @splat(0),
         last_launched_len: usize = 0,
 
         fn scan(raw: ?*anyopaque, out: []PackageCandidate) HookError!usize {

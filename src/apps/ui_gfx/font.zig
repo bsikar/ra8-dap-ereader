@@ -17,7 +17,7 @@ pub const Rect = surface.Rect;
 
 pub const TextAlign = enum(u8) { left, center, right };
 
-const FALLBACK_QMARK_IDX: u8 = '?' - 0x20;
+const fallback_qmark_idx: u8 = '?' - 0x20;
 
 var attached_cjk_atlas: ?*cjk_atlas.CjkAtlas = null;
 
@@ -106,7 +106,7 @@ fn codepointAdvance(font: FontId, cp: u21) u8 {
             if (atlas.lookup(@intCast(cp))) |g| return g.meta.advance;
         }
     }
-    return font_data.glyphMeta(font, FALLBACK_QMARK_IDX).advance;
+    return font_data.glyphMeta(font, fallback_qmark_idx).advance;
 }
 
 /// Measures the exact horizontal advance width in pixels of UTF-8 `text` up to newline.
@@ -271,7 +271,7 @@ fn drawCodepoint(surf: *Surface, font: FontId, pen_x: i32, top_y: i32, cp: u21, 
             }
         }
     }
-    return drawDirectGlyph(surf, font, pen_x, top_y, FALLBACK_QMARK_IDX, fg, bg);
+    return drawDirectGlyph(surf, font, pen_x, top_y, fallback_qmark_idx, fg, bg);
 }
 
 /// Draws single-line 4-bit antialiased text at `(x, y)` (top of line box).
@@ -398,10 +398,10 @@ test "font decodes and renders baked UTF-8 typographic punctuation across all 4 
     var fb2: [(360 * 64) / 2]u8 = undefined;
     var s1 = Surface.init(360, 64, &fb1, .gray4);
     var s2 = Surface.init(360, 64, &fb2, .gray4);
-    s1.clear(Color.WHITE);
-    s2.clear(Color.WHITE);
-    drawText(&s1, .serif_24, 8, 12, sample, Color.BLACK, Color.WHITE);
-    drawText(&s2, .serif_24, 8, 12, ascii_fallback, Color.BLACK, Color.WHITE);
+    s1.clear(Color.white);
+    s2.clear(Color.white);
+    drawText(&s1, .serif_24, 8, 12, sample, Color.black, Color.white);
+    drawText(&s2, .serif_24, 8, 12, ascii_fallback, Color.black, Color.white);
     try std.testing.expect(s1.crc32() != s2.crc32());
     try std.testing.expectEqual(@as(u32, 0), s1.oob_writes);
 }
@@ -415,11 +415,11 @@ test "font renders real Western European Latin-1 diacritics and Euro without ASC
     var fb2: [(480 * 64) / 2]u8 = undefined;
     var s1 = Surface.init(480, 64, &fb1, .gray4);
     var s2 = Surface.init(480, 64, &fb2, .gray4);
-    s1.clear(Color.WHITE);
-    s2.clear(Color.WHITE);
+    s1.clear(Color.white);
+    s2.clear(Color.white);
 
-    drawText(&s1, .serif_24, 8, 12, accented, Color.BLACK, Color.WHITE);
-    drawText(&s2, .serif_24, 8, 12, folded, Color.BLACK, Color.WHITE);
+    drawText(&s1, .serif_24, 8, 12, accented, Color.black, Color.white);
+    drawText(&s2, .serif_24, 8, 12, folded, Color.black, Color.white);
     try std.testing.expect(s1.crc32() != s2.crc32());
     try std.testing.expectEqual(@as(u32, 0), s1.oob_writes);
 
@@ -428,10 +428,10 @@ test "font renders real Western European Latin-1 diacritics and Euro without ASC
     var fb_ea: [(48 * 48) / 2]u8 = undefined;
     var se = Surface.init(48, 48, &fb_e, .gray4);
     var sea = Surface.init(48, 48, &fb_ea, .gray4);
-    se.clear(Color.WHITE);
-    sea.clear(Color.WHITE);
-    drawText(&se, .serif_28, 8, 8, "e", Color.BLACK, Color.WHITE);
-    drawText(&sea, .serif_28, 8, 8, "\xC3\xA9", Color.BLACK, Color.WHITE);
+    se.clear(Color.white);
+    sea.clear(Color.white);
+    drawText(&se, .serif_28, 8, 8, "e", Color.black, Color.white);
+    drawText(&sea, .serif_28, 8, 8, "\xC3\xA9", Color.black, Color.white);
     try std.testing.expect(se.crc32() != sea.crc32());
 
     // Sharp-s (U+00DF) and Euro (U+20AC) are distinct from '?'.
@@ -441,12 +441,12 @@ test "font renders real Western European Latin-1 diacritics and Euro without ASC
     var sq = Surface.init(48, 48, &fb_q, .gray4);
     var sss = Surface.init(48, 48, &fb_ss, .gray4);
     var seu = Surface.init(48, 48, &fb_eu, .gray4);
-    sq.clear(Color.WHITE);
-    sss.clear(Color.WHITE);
-    seu.clear(Color.WHITE);
-    drawText(&sq, .sans_24, 8, 8, "?", Color.BLACK, Color.WHITE);
-    drawText(&sss, .sans_24, 8, 8, "\xC3\x9F", Color.BLACK, Color.WHITE);
-    drawText(&seu, .sans_24, 8, 8, "\xE2\x82\xAC", Color.BLACK, Color.WHITE);
+    sq.clear(Color.white);
+    sss.clear(Color.white);
+    seu.clear(Color.white);
+    drawText(&sq, .sans_24, 8, 8, "?", Color.black, Color.white);
+    drawText(&sss, .sans_24, 8, 8, "\xC3\x9F", Color.black, Color.white);
+    drawText(&seu, .sans_24, 8, 8, "\xE2\x82\xAC", Color.black, Color.white);
     try std.testing.expect(sss.crc32() != sq.crc32());
     try std.testing.expect(seu.crc32() != sq.crc32());
 }
@@ -465,10 +465,10 @@ test "font transparently falls back to attached CjkAtlas for >= U+0100 and rever
     var fb_q: [(160 * 48) / 2]u8 = undefined;
     var s_no = Surface.init(160, 48, &fb_no, .gray4);
     var s_q = Surface.init(160, 48, &fb_q, .gray4);
-    s_no.clear(Color.WHITE);
-    s_q.clear(Color.WHITE);
-    drawText(&s_no, .serif_24, 6, 8, jp, Color.BLACK, Color.WHITE);
-    drawText(&s_q, .serif_24, 6, 8, q3, Color.BLACK, Color.WHITE);
+    s_no.clear(Color.white);
+    s_q.clear(Color.white);
+    drawText(&s_no, .serif_24, 6, 8, jp, Color.black, Color.white);
+    drawText(&s_q, .serif_24, 6, 8, q3, Color.black, Color.white);
     try std.testing.expectEqual(s_q.crc32(), s_no.crc32());
 
     // Build compact UIGC v1 atlas containing U+3042, U+65E5, U+672C (sorted).
@@ -516,9 +516,9 @@ test "font transparently falls back to attached CjkAtlas for >= U+0100 and rever
     try std.testing.expectEqual(@as(u16, 66), measureText(.serif_24, jp));
     var fb_yes: [(160 * 48) / 2]u8 = undefined;
     var s_yes = Surface.init(160, 48, &fb_yes, .gray4);
-    s_yes.clear(Color.WHITE);
+    s_yes.clear(Color.white);
     const crc_blank = s_yes.crc32();
-    drawText(&s_yes, .serif_24, 6, 8, jp, Color.BLACK, Color.WHITE);
+    drawText(&s_yes, .serif_24, 6, 8, jp, Color.black, Color.white);
     try std.testing.expect(s_yes.crc32() != crc_blank);
     try std.testing.expect(s_yes.crc32() != s_q.crc32());
     try std.testing.expectEqual(@as(u32, 0), s_yes.oob_writes);

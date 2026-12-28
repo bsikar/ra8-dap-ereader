@@ -8,14 +8,14 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 
-pub const MAX_BOOKS: usize = 128;
-pub const MAX_COLLECTIONS: usize = 32;
-pub const MAX_TITLE_LEN: usize = 96;
-pub const MAX_AUTHOR_LEN: usize = 64;
-pub const MAX_SERIES_LEN: usize = 64;
-pub const MAX_PATH_LEN: usize = 128;
-pub const MAX_COLLECTION_NAME_LEN: usize = 32;
-pub const MAX_SNIPPET_LEN: usize = 96;
+pub const max_books: usize = 128;
+pub const max_collections: usize = 32;
+pub const max_title_len: usize = 96;
+pub const max_author_len: usize = 64;
+pub const max_series_len: usize = 64;
+pub const max_path_len: usize = 128;
+pub const max_collection_name_len: usize = 32;
+pub const max_snippet_len: usize = 96;
 
 pub const LibraryError = error{
     LibraryFull,
@@ -95,7 +95,7 @@ pub const FilterMode = union(enum) {
 pub const Collection = struct {
     id: u5 = 0,
     active: bool = false,
-    name_buf: [MAX_COLLECTION_NAME_LEN]u8 = @splat(0),
+    name_buf: [max_collection_name_len]u8 = @splat(0),
     name_len: u8 = 0,
 
     pub fn name(self: *const Collection) []const u8 {
@@ -105,14 +105,14 @@ pub const Collection = struct {
 
 pub const BookEntry = struct {
     id: u32 = 0,
-    title_buf: [MAX_TITLE_LEN]u8 = @splat(0),
+    title_buf: [max_title_len]u8 = @splat(0),
     title_len: u8 = 0,
-    author_buf: [MAX_AUTHOR_LEN]u8 = @splat(0),
+    author_buf: [max_author_len]u8 = @splat(0),
     author_len: u8 = 0,
-    series_buf: [MAX_SERIES_LEN]u8 = @splat(0),
+    series_buf: [max_series_len]u8 = @splat(0),
     series_len: u8 = 0,
     series_index: u16 = 0,
-    path_buf: [MAX_PATH_LEN]u8 = @splat(0),
+    path_buf: [max_path_len]u8 = @splat(0),
     path_len: u8 = 0,
     format: BookFormat = .epub,
     file_size_bytes: u64 = 0,
@@ -200,14 +200,14 @@ pub fn deterministicSdBookId(path: []const u8) u32 {
     return if (h == 0) 1 else h;
 }
 
-pub fn buildSdBookPath(name: []const u8, out: *[MAX_PATH_LEN]u8) []const u8 {
+pub fn buildSdBookPath(name: []const u8, out: *[max_path_len]u8) []const u8 {
     if (name.len > 0 and name[0] == '/') {
         const n = copyTrunc(out, name);
         return out[0..n];
     }
     const prefix = "/BOOKS/";
     @memcpy(out[0..prefix.len], prefix);
-    const rem_cap = MAX_PATH_LEN - prefix.len;
+    const rem_cap = max_path_len - prefix.len;
     const n = ui_gfx.utf8SafeLen(name[0..@min(rem_cap, name.len)]);
     @memcpy(out[prefix.len .. prefix.len + n], name[0..n]);
     return out[0 .. prefix.len + n];
@@ -249,10 +249,10 @@ pub fn computeDocHashHex(book: *const BookEntry, out: []u8) ?[]const u8 {
     return out[0..32];
 }
 
-pub fn deriveTitleFromFilename(name: []const u8, out: *[MAX_TITLE_LEN]u8) []const u8 {
+pub fn deriveTitleFromFilename(name: []const u8, out: *[max_title_len]u8) []const u8 {
     const base = if (std.mem.lastIndexOfScalar(u8, name, '/')) |slash| name[slash + 1 ..] else name;
     const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| (if (dot > 0) base[0..dot] else base) else base;
-    const raw_len = ui_gfx.utf8SafeLen(stem[0..@min(MAX_TITLE_LEN, stem.len)]);
+    const raw_len = ui_gfx.utf8SafeLen(stem[0..@min(max_title_len, stem.len)]);
     for (0..raw_len) |i| {
         out[i] = if (stem[i] == '_') ' ' else stem[i];
     }
@@ -289,7 +289,7 @@ pub const SearchHit = struct {
     byte_offset: u32 = 0,
     score: u16 = 0,
     from_full_text: bool = false,
-    snippet_buf: [MAX_SNIPPET_LEN]u8 = @splat(0),
+    snippet_buf: [max_snippet_len]u8 = @splat(0),
     snippet_len: u8 = 0,
 
     pub fn snippet(self: *const SearchHit) []const u8 {
@@ -316,9 +316,9 @@ pub const LayoutMetrics = struct {
 };
 
 pub const LibraryShelf = struct {
-    books: [MAX_BOOKS]BookEntry = @splat(.{}),
+    books: [max_books]BookEntry = @splat(.{}),
     book_count: usize = 0,
-    collections: [MAX_COLLECTIONS]Collection = @splat(.{}),
+    collections: [max_collections]Collection = @splat(.{}),
     view_mode: ViewMode = .grid,
     grid_columns: u8 = 3,
     sort_key: SortKey = .recent,
@@ -352,10 +352,10 @@ pub const LibraryShelf = struct {
             if (base.len == 0 or base[0] == '.') continue;
             const fmt = detectFormatFromName(base) orelse continue;
 
-            var path_buf: [MAX_PATH_LEN]u8 = @splat(0);
+            var path_buf: [max_path_len]u8 = @splat(0);
             const full_path = buildSdBookPath(item.name, &path_buf);
 
-            var title_buf: [MAX_TITLE_LEN]u8 = @splat(0);
+            var title_buf: [max_title_len]u8 = @splat(0);
             const title_slice = if (item.title) |t|
                 (if (t.len > 0) t else deriveTitleFromFilename(base, &title_buf))
             else
@@ -388,7 +388,7 @@ pub const LibraryShelf = struct {
 
     pub fn addBook(self: *LibraryShelf, input: BookInput) LibraryError!*BookEntry {
         if (self.findBookIndex(input.id) != null) return error.DuplicateBookId;
-        if (self.book_count >= MAX_BOOKS) return error.LibraryFull;
+        if (self.book_count >= max_books) return error.LibraryFull;
 
         var entry = BookEntry{
             .id = input.id,
@@ -679,11 +679,7 @@ fn comesBefore(shelf: *const LibraryShelf, a_idx: usize, b_idx: usize) bool {
     };
 }
 
-fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyTrunc = ui_gfx.copyUtf8Trunc;
 
 fn asciiEqlIgnoreCase(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;

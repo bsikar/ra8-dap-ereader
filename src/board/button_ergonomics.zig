@@ -30,20 +30,20 @@ const bsp_bindings = @import("bsp_bindings.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 
-pub const DEFAULT_DEBOUNCE_MS: u64 = 30;
-pub const DEFAULT_PAGE_LONG_PRESS_MS: u64 = 500;
-pub const DEFAULT_VOL_REPEAT_DELAY_MS: u64 = 400;
-pub const DEFAULT_VOL_REPEAT_INTERVAL_MS: u64 = 150;
-pub const DEFAULT_SHUTTER_LONG_PRESS_MS: u64 = 600;
-pub const DEFAULT_POWER_LONG_PRESS_MS: u64 = 1500;
-pub const DEFAULT_CHORD_WINDOW_MS: u64 = 120;
-pub const DEFAULT_VOLUME_HUD_MS: u64 = 2000;
+pub const default_debounce_ms: u64 = 30;
+pub const default_page_long_press_ms: u64 = 500;
+pub const default_vol_repeat_delay_ms: u64 = 400;
+pub const default_vol_repeat_interval_ms: u64 = 150;
+pub const default_shutter_long_press_ms: u64 = 600;
+pub const default_power_long_press_ms: u64 = 1500;
+pub const default_chord_window_ms: u64 = 120;
+pub const default_volume_hud_ms: u64 = 2000;
 
 /// +/- 1.0 dB expressed in half-dB units matching `fw_os.AudioStatus.volume_half_db`.
-pub const VOLUME_STEP_HALF_DB: i16 = 2;
+pub const volume_step_half_db: i16 = 2;
 
-pub const MAX_BATCH_EVENTS: usize = 8;
-pub const MAX_OUTPUT_LABEL_LEN: usize = 32;
+pub const max_batch_events: usize = 8;
+pub const max_output_label_len: usize = 32;
 
 pub const ButtonId = enum(u8) {
     page_prev = 0,
@@ -54,16 +54,16 @@ pub const ButtonId = enum(u8) {
     power = 5,
 };
 
-pub const BUTTON_COUNT: usize = 6;
+pub const button_count: usize = 6;
 
 pub const Config = struct {
-    debounce_ms: u64 = DEFAULT_DEBOUNCE_MS,
-    page_long_press_ms: u64 = DEFAULT_PAGE_LONG_PRESS_MS,
-    vol_repeat_delay_ms: u64 = DEFAULT_VOL_REPEAT_DELAY_MS,
-    vol_repeat_interval_ms: u64 = DEFAULT_VOL_REPEAT_INTERVAL_MS,
-    shutter_long_press_ms: u64 = DEFAULT_SHUTTER_LONG_PRESS_MS,
-    power_long_press_ms: u64 = DEFAULT_POWER_LONG_PRESS_MS,
-    chord_window_ms: u64 = DEFAULT_CHORD_WINDOW_MS,
+    debounce_ms: u64 = default_debounce_ms,
+    page_long_press_ms: u64 = default_page_long_press_ms,
+    vol_repeat_delay_ms: u64 = default_vol_repeat_delay_ms,
+    vol_repeat_interval_ms: u64 = default_vol_repeat_interval_ms,
+    shutter_long_press_ms: u64 = default_shutter_long_press_ms,
+    power_long_press_ms: u64 = default_power_long_press_ms,
+    chord_window_ms: u64 = default_chord_window_ms,
 };
 
 pub const RawInputs = struct {
@@ -136,8 +136,8 @@ pub const ButtonEvent = struct {
 
     pub fn volumeDeltaHalfDb(self: ButtonEvent) i16 {
         return switch (self.kind) {
-            .vol_up_step, .vol_up_repeat => VOLUME_STEP_HALF_DB,
-            .vol_down_step, .vol_down_repeat => -VOLUME_STEP_HALF_DB,
+            .vol_up_step, .vol_up_repeat => volume_step_half_db,
+            .vol_down_step, .vol_down_repeat => -volume_step_half_db,
             else => 0,
         };
     }
@@ -165,11 +165,11 @@ pub const ButtonEvent = struct {
 };
 
 pub const EventBatch = struct {
-    items: [MAX_BATCH_EVENTS]ButtonEvent = undefined,
+    items: [max_batch_events]ButtonEvent = undefined,
     len: usize = 0,
 
     pub fn push(self: *EventBatch, ev: ButtonEvent) void {
-        if (self.len < MAX_BATCH_EVENTS) {
+        if (self.len < max_batch_events) {
             self.items[self.len] = ev;
             self.len += 1;
         }
@@ -200,7 +200,7 @@ pub const VolumeHud = struct {
     visible_until_ms: u64 = 0,
     volume_half_db: i16 = 0,
     muted: bool = false,
-    output_label_buf: [MAX_OUTPUT_LABEL_LEN]u8 = @splat(0),
+    output_label_buf: [max_output_label_len]u8 = @splat(0),
     output_label_len: u8 = 0,
 
     pub fn show(
@@ -210,7 +210,7 @@ pub const VolumeHud = struct {
         muted: bool,
         output_label: []const u8,
     ) void {
-        self.showFor(now_ms, DEFAULT_VOLUME_HUD_MS, volume_half_db, muted, output_label);
+        self.showFor(now_ms, default_volume_hud_ms, volume_half_db, muted, output_label);
     }
 
     pub fn showFor(
@@ -224,7 +224,7 @@ pub const VolumeHud = struct {
         self.visible_until_ms = now_ms +| duration_ms;
         self.volume_half_db = volume_half_db;
         self.muted = muted;
-        const n = @min(output_label.len, MAX_OUTPUT_LABEL_LEN);
+        const n = @min(output_label.len, max_output_label_len);
         @memset(&self.output_label_buf, 0);
         if (n > 0) @memcpy(self.output_label_buf[0..n], output_label[0..n]);
         self.output_label_len = @intCast(n);
@@ -306,7 +306,7 @@ const ButtonState = struct {
 
 pub const ButtonErgonomics = struct {
     config: Config = .{},
-    buttons: [BUTTON_COUNT]ButtonState = @splat(.{}),
+    buttons: [button_count]ButtonState = @splat(.{}),
     cover: DebouncedInput = .{},
     volume_hud: VolumeHud = .{},
 
@@ -341,9 +341,9 @@ pub const ButtonErgonomics = struct {
     /// Advance the debounced button, chord, repeat, and Hall cover state machine.
     pub fn update(self: *ButtonErgonomics, raw: RawInputs, now_ms: u64) EventBatch {
         var batch: EventBatch = .{};
-        var released: [BUTTON_COUNT]bool = @splat(false);
+        var released: [button_count]bool = @splat(false);
 
-        inline for (0..BUTTON_COUNT) |idx| {
+        inline for (0..button_count) |idx| {
             const id: ButtonId = @fromBackingInt(@intCast(idx));
             const st = &self.buttons[idx];
             if (st.debounced.update(raw.buttonPressed(id), now_ms, self.config.debounce_ms)) {
@@ -364,7 +364,7 @@ pub const ButtonErgonomics = struct {
         self.checkChord(.vol_up, .vol_down, .chord_play_pause, now_ms, &batch);
 
         // Emit short-press release events for buttons not consumed by a chord or long press.
-        inline for (0..BUTTON_COUNT) |idx| {
+        inline for (0..button_count) |idx| {
             if (released[idx]) {
                 const id: ButtonId = @fromBackingInt(@intCast(idx));
                 const st = &self.buttons[idx];
@@ -384,7 +384,7 @@ pub const ButtonErgonomics = struct {
         }
 
         // Check long-press and volume auto-repeat for currently held buttons.
-        inline for (0..BUTTON_COUNT) |idx| {
+        inline for (0..button_count) |idx| {
             const id: ButtonId = @fromBackingInt(@intCast(idx));
             const st = &self.buttons[idx];
             if (st.debounced.stable and !st.chord_suppressed) {
@@ -764,7 +764,7 @@ test "VolumeHud pill stores state, formats dB, truncates long labels, and expire
     hud.showFor(2500, 1500, 0, true, "Very Long Bluetooth LDAC Output Name Beyond 32 Bytes");
     try std.testing.expect(hud.isVisible(3999));
     try std.testing.expect(!hud.isVisible(4000));
-    try std.testing.expectEqual(@as(usize, MAX_OUTPUT_LABEL_LEN), hud.outputLabel().len);
+    try std.testing.expectEqual(@as(usize, max_output_label_len), hud.outputLabel().len);
     try std.testing.expectEqualStrings("MUTE", hud.formatDb(&db_buf));
 
     hud.hide();

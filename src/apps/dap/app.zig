@@ -730,9 +730,7 @@ pub const DapApp = struct {
         const count = @min(track_ids.len, max_queue_len);
         if (count == 0) return;
         self.persistCurrentAudiobookBookmark();
-        for (0..count) |i| {
-            self.queue[i] = track_ids[i];
-        }
+        @memcpy(self.queue[0..count], track_ids[0..count]);
         self.queue_len = count;
         self.queue_index = @min(start_index, count - 1);
         self.startCurrentTrack(false);

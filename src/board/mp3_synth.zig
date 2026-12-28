@@ -120,7 +120,7 @@ pub fn readScalefactorsMpeg1(
         const slens = [4]u6{ slen1, slen1, slen2, slen2 };
         for (0..4) |grp| {
             if (gr_idx == 1 and scfsi[grp]) {
-                for (ranges[grp][0]..ranges[grp][1]) |sfb| sf.long[sfb] = prev_sf.long[sfb];
+                @memcpy(sf.long[ranges[grp][0]..ranges[grp][1]], prev_sf.long[ranges[grp][0]..ranges[grp][1]]);
             } else {
                 for (ranges[grp][0]..ranges[grp][1]) |sfb| sf.long[sfb] = @intCast(br.readBits(slens[grp]));
             }
@@ -220,10 +220,8 @@ pub fn readScalefactorsMpeg2(
             }
         }
     } else {
-        for (0..21) |sfb| {
-            sf.long[sfb] = raw_vals[sfb];
-            sf.is_illegal_l[sfb] = raw_illegals[sfb];
-        }
+        @memcpy(sf.long[0..21], raw_vals[0..21]);
+        @memcpy(sf.is_illegal_l[0..21], raw_illegals[0..21]);
     }
 }
 

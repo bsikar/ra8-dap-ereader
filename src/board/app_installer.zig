@@ -12,12 +12,12 @@ pub const MAGIC: [4]u8 = .{ 'F', 'W', 'A', 'P' };
 pub const FORMAT_VERSION: u32 = 3;
 pub const ABI_VERSION: u32 = 3;
 
-pub const APP_ID_LEN: usize = 24;
-pub const NAME_LEN: usize = 32;
-pub const VERSION_LEN: usize = 16;
-pub const AUTHOR_LEN: usize = 24;
-pub const SOURCE_PATH_LEN: usize = 48;
-pub const SIG_LEN: usize = 64;
+pub const max_app_id_len: usize = 24;
+pub const max_name_len: usize = 32;
+pub const max_version_len: usize = 16;
+pub const max_author_len: usize = 24;
+pub const max_source_path_len: usize = 48;
+pub const sig_len: usize = 64;
 
 pub const OFF_MAGIC: usize = 0x00;
 pub const OFF_FORMAT_VERSION: usize = 0x04;
@@ -35,19 +35,19 @@ pub const OFF_SIG_ED25519: usize = 0x80;
 pub const OFF_HEADER_CRC32: usize = 0xC0;
 pub const HEADER_SIZE: usize = 0xC4; // 196 bytes
 
-pub const MAX_USER_APPS: usize = 8;
-pub const MAX_CODE_SIZE: u32 = 256 * 1024;
-pub const MAX_DATA_SIZE: u32 = 128 * 1024;
-pub const MAX_PACKAGE_SIZE: usize = HEADER_SIZE + MAX_CODE_SIZE + MAX_DATA_SIZE;
+pub const max_user_apps: usize = 8;
+pub const max_code_size: u32 = 256 * 1024;
+pub const max_data_size: u32 = 128 * 1024;
+pub const max_package_size: usize = HEADER_SIZE + max_code_size + max_data_size;
 
-pub const PACKAGES_DIR: []const u8 = "/APPS";
-pub const STATE_FILE_PATH: []const u8 = "/STATE/APPS.BIN";
+pub const packages_dir: []const u8 = "/APPS";
+pub const state_file_path: []const u8 = "/STATE/APPS.BIN";
 pub const STATE_MAGIC: [4]u8 = .{ 'R', '8', 'A', 'P' };
 pub const STATE_VERSION: u8 = 1;
 pub const STATE_ENTRY_WIRE_SIZE: usize = 176;
-pub const STATE_WIRE_SIZE: usize = 8 + (MAX_USER_APPS * STATE_ENTRY_WIRE_SIZE) + 4; // 1420 bytes
+pub const STATE_WIRE_SIZE: usize = 8 + (max_user_apps * STATE_ENTRY_WIRE_SIZE) + 4; // 1420 bytes
 
-pub const BUILTIN_APP_IDS = [_][]const u8{
+pub const builtin_app_ids = [_][]const u8{
     "launcher",
     "reader",
     "dap",
@@ -216,13 +216,13 @@ pub const PermissionsMask = struct {
 pub const PackageInfo = struct {
     format_version: u32 = FORMAT_VERSION,
     abi_version: u32 = ABI_VERSION,
-    app_id_buf: [APP_ID_LEN]u8 = @splat(0),
+    app_id_buf: [max_app_id_len]u8 = @splat(0),
     app_id_len: u8 = 0,
-    name_buf: [NAME_LEN]u8 = @splat(0),
+    name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
-    version_buf: [VERSION_LEN]u8 = @splat(0),
+    version_buf: [max_version_len]u8 = @splat(0),
     version_len: u8 = 0,
-    author_buf: [AUTHOR_LEN]u8 = @splat(0),
+    author_buf: [max_author_len]u8 = @splat(0),
     author_len: u8 = 0,
     permissions: PermissionsMask = .{},
     code_size: u32 = 0,
@@ -259,15 +259,15 @@ pub const PackageInfo = struct {
 };
 
 pub const InstalledApp = struct {
-    app_id_buf: [APP_ID_LEN]u8 = @splat(0),
+    app_id_buf: [max_app_id_len]u8 = @splat(0),
     app_id_len: u8 = 0,
-    name_buf: [NAME_LEN]u8 = @splat(0),
+    name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
-    version_buf: [VERSION_LEN]u8 = @splat(0),
+    version_buf: [max_version_len]u8 = @splat(0),
     version_len: u8 = 0,
-    author_buf: [AUTHOR_LEN]u8 = @splat(0),
+    author_buf: [max_author_len]u8 = @splat(0),
     author_len: u8 = 0,
-    source_path_buf: [SOURCE_PATH_LEN]u8 = @splat(0),
+    source_path_buf: [max_source_path_len]u8 = @splat(0),
     source_path_len: u8 = 0,
     permissions: PermissionsMask = .{},
     code_size: u32 = 0,
@@ -315,7 +315,7 @@ pub const InstalledApp = struct {
             .total_size = info.total_size,
             .signature_status = info.signature_status,
         };
-        const pn = @min(source_path.len, SOURCE_PATH_LEN);
+        const pn = @min(source_path.len, max_source_path_len);
         @memcpy(entry.source_path_buf[0..pn], source_path[0..pn]);
         entry.source_path_len = @intCast(pn);
         return entry;
@@ -323,7 +323,7 @@ pub const InstalledApp = struct {
 };
 
 pub fn isBuiltinId(app_id: []const u8) bool {
-    for (BUILTIN_APP_IDS) |bid| {
+    for (builtin_app_ids) |bid| {
         if (std.ascii.eqlIgnoreCase(app_id, bid)) return true;
     }
     return false;
@@ -359,7 +359,7 @@ fn isAllZero(bytes: []const u8) bool {
 fn verifySignature(
     header_signed: []const u8,
     payload: []const u8,
-    sig_bytes: *const [SIG_LEN]u8,
+    sig_bytes: *const [sig_len]u8,
     trust_mode: TrustMode,
 ) SignatureStatus {
     if (isAllZero(sig_bytes)) return .dev_unsigned;
@@ -403,8 +403,8 @@ pub fn parseAndValidate(bytes: []const u8, trust_mode: TrustMode) InstallError!P
     const stored_payload_crc = std.mem.readInt(u32, bytes[OFF_PAYLOAD_CRC32..][0..4], .little);
 
     if (code_size == 0) return error.EmptyCode;
-    if (code_size > MAX_CODE_SIZE) return error.CodeTooLarge;
-    if (data_size > MAX_DATA_SIZE) return error.DataTooLarge;
+    if (code_size > max_code_size) return error.CodeTooLarge;
+    if (data_size > max_data_size) return error.DataTooLarge;
     if (entry_offset >= code_size) return error.InvalidEntryOffset;
 
     const payload_len: usize = @as(usize, code_size) + @as(usize, data_size);
@@ -416,17 +416,17 @@ pub fn parseAndValidate(bytes: []const u8, trust_mode: TrustMode) InstallError!P
     const calc_payload_crc = std.hash.Crc32.hash(payload);
     if (stored_payload_crc != calc_payload_crc) return error.PayloadCrcMismatch;
 
-    const app_id_slice = bytes[OFF_APP_ID .. OFF_APP_ID + APP_ID_LEN];
-    const name_slice = bytes[OFF_NAME .. OFF_NAME + NAME_LEN];
-    const ver_slice = bytes[OFF_VERSION .. OFF_VERSION + VERSION_LEN];
-    const author_slice = bytes[OFF_AUTHOR .. OFF_AUTHOR + AUTHOR_LEN];
+    const app_id_slice = bytes[OFF_APP_ID .. OFF_APP_ID + max_app_id_len];
+    const name_slice = bytes[OFF_NAME .. OFF_NAME + max_name_len];
+    const ver_slice = bytes[OFF_VERSION .. OFF_VERSION + max_version_len];
+    const author_slice = bytes[OFF_AUTHOR .. OFF_AUTHOR + max_author_len];
 
     const id_len = try validateFixedField(app_id_slice, false, true);
     const name_len = try validateFixedField(name_slice, false, false);
     const ver_len = try validateFixedField(ver_slice, false, false);
     const author_len = try validateFixedField(author_slice, true, false);
 
-    const sig_ptr: *const [SIG_LEN]u8 = bytes[OFF_SIG_ED25519..][0..SIG_LEN];
+    const sig_ptr: *const [sig_len]u8 = bytes[OFF_SIG_ED25519..][0..sig_len];
     const sig_status = verifySignature(bytes[0..OFF_SIG_ED25519], payload, sig_ptr, trust_mode);
 
     var info = PackageInfo{
@@ -453,7 +453,7 @@ pub fn parseAndValidate(bytes: []const u8, trust_mode: TrustMode) InstallError!P
 }
 
 pub const InstalledAppRegistry = struct {
-    entries: [MAX_USER_APPS]InstalledApp = @splat(.{}),
+    entries: [max_user_apps]InstalledApp = @splat(.{}),
     count: usize = 0,
     allow_dev_packages: bool = false,
 
@@ -508,7 +508,7 @@ pub const InstalledAppRegistry = struct {
             self.entries[existing_idx] = record;
             return &self.entries[existing_idx];
         }
-        if (self.count >= MAX_USER_APPS) return error.RegistryFull;
+        if (self.count >= max_user_apps) return error.RegistryFull;
         const slot = self.count;
         self.entries[slot] = record;
         self.count += 1;
@@ -532,10 +532,10 @@ pub const InstalledAppRegistry = struct {
         @memcpy(out[0..4], &STATE_MAGIC);
         out[4] = STATE_VERSION;
         out[5] = @as(u8, @intFromBool(self.allow_dev_packages));
-        out[6] = @intCast(@min(self.count, MAX_USER_APPS));
+        out[6] = @intCast(@min(self.count, max_user_apps));
         out[7] = 0;
 
-        for (self.entries[0..@min(self.count, MAX_USER_APPS)], 0..) |*e, idx| {
+        for (self.entries[0..@min(self.count, max_user_apps)], 0..) |*e, idx| {
             const off = 8 + idx * STATE_ENTRY_WIRE_SIZE;
             @memcpy(out[off + 0 .. off + 24], &e.app_id_buf);
             @memcpy(out[off + 24 .. off + 56], &e.name_buf);
@@ -549,11 +549,11 @@ pub const InstalledAppRegistry = struct {
             std.mem.writeInt(u32, out[off + 160 ..][0..4], e.payload_crc32, .little);
             std.mem.writeInt(u32, out[off + 164 ..][0..4], e.total_size, .little);
             out[off + 168] = @backingInt(e.signature_status);
-            out[off + 169] = @min(e.app_id_len, APP_ID_LEN);
-            out[off + 170] = @min(e.name_len, NAME_LEN);
-            out[off + 171] = @min(e.version_len, VERSION_LEN);
-            out[off + 172] = @min(e.author_len, AUTHOR_LEN);
-            out[off + 173] = @min(e.source_path_len, SOURCE_PATH_LEN);
+            out[off + 169] = @min(e.app_id_len, max_app_id_len);
+            out[off + 170] = @min(e.name_len, max_name_len);
+            out[off + 171] = @min(e.version_len, max_version_len);
+            out[off + 172] = @min(e.author_len, max_author_len);
+            out[off + 173] = @min(e.source_path_len, max_source_path_len);
         }
 
         const crc = std.hash.Crc32.hash(out[0 .. STATE_WIRE_SIZE - 4]);
@@ -579,7 +579,7 @@ pub const InstalledAppRegistry = struct {
             return error.StateCrcMismatch;
         }
         const count = raw[6];
-        if (count > MAX_USER_APPS) return error.CorruptState;
+        if (count > max_user_apps) return error.CorruptState;
         for (0..count) |idx| {
             const off = 8 + idx * STATE_ENTRY_WIRE_SIZE;
             if (PermissionsMask.fromBits(std.mem.readInt(u32, raw[off + 144 ..][0..4], .little)).hasUnknownBits()) return error.CorruptState;
@@ -589,8 +589,8 @@ pub const InstalledAppRegistry = struct {
             const ver_len = raw[off + 171];
             const author_len = raw[off + 172];
             const path_len = raw[off + 173];
-            if (id_len == 0 or id_len > APP_ID_LEN or name_len == 0 or name_len > NAME_LEN or
-                ver_len == 0 or ver_len > VERSION_LEN or author_len > AUTHOR_LEN or path_len > SOURCE_PATH_LEN)
+            if (id_len == 0 or id_len > max_app_id_len or name_len == 0 or name_len > max_name_len or
+                ver_len == 0 or ver_len > max_version_len or author_len > max_author_len or path_len > max_source_path_len)
             {
                 return error.CorruptState;
             }
@@ -653,8 +653,8 @@ fn writePaddedField(dst: []u8, src: []const u8) InstallError!void {
 /// signed (`.verified`) package when a keypair is provided.
 pub fn packTestPackage(out: []u8, opts: PackOptions) InstallError![]u8 {
     if (opts.code.len == 0) return error.EmptyCode;
-    if (opts.code.len > MAX_CODE_SIZE) return error.CodeTooLarge;
-    if (opts.data.len > MAX_DATA_SIZE) return error.DataTooLarge;
+    if (opts.code.len > max_code_size) return error.CodeTooLarge;
+    if (opts.data.len > max_data_size) return error.DataTooLarge;
     if (opts.entry_offset >= opts.code.len) return error.InvalidEntryOffset;
 
     const total = HEADER_SIZE + opts.code.len + opts.data.len;
@@ -664,10 +664,10 @@ pub fn packTestPackage(out: []u8, opts: PackOptions) InstallError![]u8 {
     @memcpy(out[OFF_MAGIC .. OFF_MAGIC + 4], &MAGIC);
     std.mem.writeInt(u32, out[OFF_FORMAT_VERSION..][0..4], FORMAT_VERSION, .little);
     std.mem.writeInt(u32, out[OFF_ABI_VERSION..][0..4], opts.abi_version, .little);
-    try writePaddedField(out[OFF_APP_ID .. OFF_APP_ID + APP_ID_LEN], opts.app_id);
-    try writePaddedField(out[OFF_NAME .. OFF_NAME + NAME_LEN], opts.name);
-    try writePaddedField(out[OFF_VERSION .. OFF_VERSION + VERSION_LEN], opts.version);
-    try writePaddedField(out[OFF_AUTHOR .. OFF_AUTHOR + AUTHOR_LEN], opts.author);
+    try writePaddedField(out[OFF_APP_ID .. OFF_APP_ID + max_app_id_len], opts.app_id);
+    try writePaddedField(out[OFF_NAME .. OFF_NAME + max_name_len], opts.name);
+    try writePaddedField(out[OFF_VERSION .. OFF_VERSION + max_version_len], opts.version);
+    try writePaddedField(out[OFF_AUTHOR .. OFF_AUTHOR + max_author_len], opts.author);
     std.mem.writeInt(u32, out[OFF_PERMISSIONS_MASK..][0..4], opts.permissions_mask, .little);
     std.mem.writeInt(u32, out[OFF_CODE_SIZE..][0..4], @intCast(opts.code.len), .little);
     std.mem.writeInt(u32, out[OFF_DATA_SIZE..][0..4], @intCast(opts.data.len), .little);
@@ -692,7 +692,7 @@ pub fn packTestPackage(out: []u8, opts: PackOptions) InstallError![]u8 {
         signer.update(out[0..OFF_SIG_ED25519]);
         signer.update(payload);
         const sig = signer.finalize();
-        @memcpy(out[OFF_SIG_ED25519 .. OFF_SIG_ED25519 + SIG_LEN], &sig.toBytes());
+        @memcpy(out[OFF_SIG_ED25519 .. OFF_SIG_ED25519 + sig_len], &sig.toBytes());
     }
 
     const hdr_crc = std.hash.Crc32.hash(out[0..OFF_HEADER_CRC32]);
@@ -799,7 +799,7 @@ test "parseAndValidate rejects corrupt magic, CRCs, ABI mismatch, truncation, an
 
     // Oversized code_size (> MAX_CODE_SIZE) with recomputed header CRC
     bad = buf;
-    std.mem.writeInt(u32, bad[OFF_CODE_SIZE..][0..4], MAX_CODE_SIZE + 4, .little);
+    std.mem.writeInt(u32, bad[OFF_CODE_SIZE..][0..4], max_code_size + 4, .little);
     std.mem.writeInt(u32, bad[OFF_HEADER_CRC32..][0..4], std.hash.Crc32.hash(bad[0..OFF_HEADER_CRC32]), .little);
     try std.testing.expectError(error.CodeTooLarge, parseAndValidate(bad[0..valid.len], .{}));
 
@@ -848,8 +848,7 @@ test "InstalledAppRegistry enforces trust policy, 8-app cap, builtin protection,
 
     // Fill remaining 7 slots up to MAX_USER_APPS = 8, then verify RegistryFull.
     var id_buf: [16]u8 = undefined;
-    var i: usize = 1;
-    while (i < MAX_USER_APPS) : (i += 1) {
+    for (1..max_user_apps) |i| {
         const id_s = try std.fmt.bufPrint(&id_buf, "app_{d}", .{i});
         const p = try packTestPackage(&pkg_buf, .{
             .app_id = id_s,
@@ -858,7 +857,7 @@ test "InstalledAppRegistry enforces trust policy, 8-app cap, builtin protection,
         });
         _ = try reg.installPackage(p, .{ .trusted_pubkey = kp.public_key.toBytes() });
     }
-    try std.testing.expectEqual(MAX_USER_APPS, reg.count);
+    try std.testing.expectEqual(max_user_apps, reg.count);
 
     const overflow_pkg = try packTestPackage(&pkg_buf, .{
         .app_id = "app_overflow",
@@ -888,7 +887,7 @@ test "InstalledAppRegistry enforces trust policy, 8-app cap, builtin protection,
 
     // Uninstall compacts registry cleanly.
     try reg.uninstallById("hello");
-    try std.testing.expectEqual(MAX_USER_APPS - 1, reg.count);
+    try std.testing.expectEqual(max_user_apps - 1, reg.count);
     try std.testing.expect(reg.findById("hello") == null);
     try std.testing.expectError(error.NotFound, reg.uninstallById("hello"));
 }

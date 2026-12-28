@@ -15,23 +15,23 @@
 
 const std = @import("std");
 
-pub const DISPLAY_WIDTH: u16 = 1072;
-pub const DISPLAY_HEIGHT: u16 = 1448;
-pub const MAX_X: u16 = DISPLAY_WIDTH - 1;
-pub const MAX_Y: u16 = DISPLAY_HEIGHT - 1;
+pub const display_width: u16 = 1072;
+pub const display_height: u16 = 1448;
+pub const max_x: u16 = display_width - 1;
+pub const max_y: u16 = display_height - 1;
 
-pub const DEFAULT_DRAG_DEADZONE_PX: u16 = 8;
-pub const DEFAULT_TAP_MAX_DRIFT_PX: u16 = 24;
-pub const DEFAULT_TAP_MAX_DURATION_MS: u64 = 450;
-pub const DEFAULT_LONG_PRESS_MS: u64 = 450;
-pub const DEFAULT_SWIPE_MIN_PX: u16 = 60;
-pub const DEFAULT_TOP_EDGE_MAX_Y: u16 = 48;
-pub const DEFAULT_BOTTOM_EDGE_MIN_Y: u16 = 1396;
-pub const DEFAULT_DOUBLE_TAP_WINDOW_MS: u64 = 350;
-pub const DEFAULT_DOUBLE_TAP_RADIUS_PX: u16 = 48;
-pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 1200;
+pub const default_drag_deadzone_px: u16 = 8;
+pub const default_tap_max_drift_px: u16 = 24;
+pub const default_tap_max_duration_ms: u64 = 450;
+pub const default_long_press_ms: u64 = 450;
+pub const default_swipe_min_px: u16 = 60;
+pub const default_top_edge_max_y: u16 = 48;
+pub const default_bottom_edge_min_y: u16 = 1396;
+pub const default_double_tap_window_ms: u64 = 350;
+pub const default_double_tap_radius_px: u16 = 48;
+pub const default_watchdog_timeout_ms: u64 = 1200;
 
-pub const MAX_BATCH_EVENTS: usize = 4;
+pub const max_batch_events: usize = 4;
 
 pub const GestureKind = enum(u8) {
     down,
@@ -54,16 +54,16 @@ pub const GestureKind = enum(u8) {
 };
 
 pub const Config = struct {
-    drag_deadzone_px: u16 = DEFAULT_DRAG_DEADZONE_PX,
-    tap_max_drift_px: u16 = DEFAULT_TAP_MAX_DRIFT_PX,
-    tap_max_duration_ms: u64 = DEFAULT_TAP_MAX_DURATION_MS,
-    long_press_ms: u64 = DEFAULT_LONG_PRESS_MS,
-    swipe_min_px: u16 = DEFAULT_SWIPE_MIN_PX,
-    top_edge_max_y: u16 = DEFAULT_TOP_EDGE_MAX_Y,
-    bottom_edge_min_y: u16 = DEFAULT_BOTTOM_EDGE_MIN_Y,
-    double_tap_window_ms: u64 = DEFAULT_DOUBLE_TAP_WINDOW_MS,
-    double_tap_radius_px: u16 = DEFAULT_DOUBLE_TAP_RADIUS_PX,
-    watchdog_timeout_ms: u64 = DEFAULT_WATCHDOG_TIMEOUT_MS,
+    drag_deadzone_px: u16 = default_drag_deadzone_px,
+    tap_max_drift_px: u16 = default_tap_max_drift_px,
+    tap_max_duration_ms: u64 = default_tap_max_duration_ms,
+    long_press_ms: u64 = default_long_press_ms,
+    swipe_min_px: u16 = default_swipe_min_px,
+    top_edge_max_y: u16 = default_top_edge_max_y,
+    bottom_edge_min_y: u16 = default_bottom_edge_min_y,
+    double_tap_window_ms: u64 = default_double_tap_window_ms,
+    double_tap_radius_px: u16 = default_double_tap_radius_px,
+    watchdog_timeout_ms: u64 = default_watchdog_timeout_ms,
 };
 
 pub const GestureEvent = struct {
@@ -82,11 +82,11 @@ pub const GestureEvent = struct {
 };
 
 pub const EventBatch = struct {
-    items: [MAX_BATCH_EVENTS]GestureEvent = undefined,
+    items: [max_batch_events]GestureEvent = undefined,
     len: usize = 0,
 
     pub fn push(self: *EventBatch, ev: GestureEvent) void {
-        if (self.len < MAX_BATCH_EVENTS) {
+        if (self.len < max_batch_events) {
             self.items[self.len] = ev;
             self.len += 1;
         }
@@ -113,11 +113,11 @@ pub const EventBatch = struct {
 };
 
 pub fn clampX(x: u16) u16 {
-    return @min(x, MAX_X);
+    return @min(x, max_x);
 }
 
 pub fn clampY(y: u16) u16 {
-    return @min(y, MAX_Y);
+    return @min(y, max_y);
 }
 
 fn distSq(ax: u16, ay: u16, bx: u16, by: u16) u32 {

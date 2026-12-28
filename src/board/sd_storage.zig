@@ -10,10 +10,10 @@ const std = @import("std");
 pub const wav_parser = @import("wav_parser.zig");
 pub const sd_stream_io = @import("sd_stream_io.zig");
 pub const SECTOR_SIZE: usize = 512;
-pub const MAX_NAME_LEN: usize = 128;
-pub const MAX_DIR_LIST: usize = 32;
-pub const MAX_BOOKMARKS: usize = 16;
-pub const MAX_RECENT: usize = 8;
+pub const max_name_len: usize = 128;
+pub const max_dir_list: usize = 32;
+pub const max_bookmarks: usize = 16;
+pub const max_recent: usize = 8;
 pub const dir_books = "/BOOKS";
 pub const dir_music = "/MUSIC";
 pub const dir_camera = "/DCIM/RA8CAM";
@@ -72,7 +72,7 @@ pub const StorageStats = struct {
     sectors_per_cluster: u8 = 0,
 };
 pub const MediaEntry = struct {
-    name_buf: [MAX_NAME_LEN]u8 = @splat(0),
+    name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     is_dir: bool = false,
     file_size: u32 = 0,
@@ -165,7 +165,7 @@ pub const ReaderStateRecord = struct {
     chapter_index: u16 = 0,
     page_index: u16 = 0,
     bookmark_count: u8 = 0,
-    bookmarks: [MAX_BOOKMARKS]u16 = @splat(0),
+    bookmarks: [max_bookmarks]u16 = @splat(0),
     active_path_buf: [64]u8 = @splat(0),
     active_path_len: u8 = 0,
     pub fn activePath(self: *const ReaderStateRecord) []const u8 {
@@ -181,7 +181,7 @@ pub const ReaderStateRecord = struct {
         @memset(out, 0);
         @memcpy(out[0..4], &magic);
         out[4] = version;
-        out[5] = @min(self.bookmark_count, MAX_BOOKMARKS);
+        out[5] = @min(self.bookmark_count, max_bookmarks);
         out[6] = @min(self.active_path_len, 64);
         std.mem.writeInt(u64, out[8..16], self.book_id_64, .little);
         std.mem.writeInt(u16, out[16..18], self.chapter_index, .little);
@@ -202,7 +202,7 @@ pub const ReaderStateRecord = struct {
             .book_id_64 = std.mem.readInt(u64, raw[8..16], .little),
             .chapter_index = std.mem.readInt(u16, raw[16..18], .little),
             .page_index = std.mem.readInt(u16, raw[18..20], .little),
-            .bookmark_count = @min(raw[5], MAX_BOOKMARKS),
+            .bookmark_count = @min(raw[5], max_bookmarks),
             .active_path_len = @min(raw[6], 64),
         };
         for (&rec.bookmarks, 0..) |*bm, idx| {
@@ -281,14 +281,14 @@ pub const RecentStateRecord = struct {
     pub const magic = [4]u8{ 'R', '8', 'R', 'C' };
     pub const version: u8 = 1;
     pub const entry_wire_size: usize = 60;
-    pub const wire_size: usize = 8 + MAX_RECENT * entry_wire_size + 4; // 492 bytes (fits in 1 sector!)
+    pub const wire_size: usize = 8 + max_recent * entry_wire_size + 4; // 492 bytes (fits in 1 sector!)
     count: u8 = 0,
-    entries: [MAX_RECENT]RecentEntryWire = @splat(.{}),
+    entries: [max_recent]RecentEntryWire = @splat(.{}),
     pub fn encode(self: *const RecentStateRecord, out: *[wire_size]u8) void {
         @memset(out, 0);
         @memcpy(out[0..4], &magic);
         out[4] = version;
-        out[5] = @min(self.count, MAX_RECENT);
+        out[5] = @min(self.count, max_recent);
         for (self.entries, 0..) |e, idx| {
             const off = 8 + idx * entry_wire_size;
             out[off] = e.kind;
@@ -306,7 +306,7 @@ pub const RecentStateRecord = struct {
         if (!std.mem.eql(u8, raw[0..4], &magic) or raw[4] != version) return StorageError.CorruptState;
         const stored_crc = std.mem.readInt(u32, raw[wire_size - 4 ..][0..4], .little);
         if (stored_crc != std.hash.Crc32.hash(raw[0 .. wire_size - 4])) return StorageError.CrcMismatch;
-        var rec = RecentStateRecord{ .count = @min(raw[5], MAX_RECENT) };
+        var rec = RecentStateRecord{ .count = @min(raw[5], max_recent) };
         for (&rec.entries, 0..) |*e, idx| {
             const off = 8 + idx * entry_wire_size;
             e.kind = raw[off];
@@ -488,7 +488,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             const v = self.volume() catch return 0;
             const ent = v.statPath(dir_path) catch return 0;
             if (!ent.is_dir) return 0;
-            var list_buf: [MAX_DIR_LIST]Comms.DirEntry = undefined;
+            var list_buf: [max_dir_list]Comms.DirEntry = undefined;
             const items = v.listDir(ent.first_cluster, &list_buf) catch return 0;
             var total: u64 = 0;
             for (items) |it| {
@@ -502,7 +502,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             if (v.io.isWriteProtected(v.io.ptr)) return StorageError.WriteProtected;
             var parent_clus = v.bpb.root_cluster;
             var it = std.mem.splitScalar(u8, abs_path[1..], '/');
-            var list_buf: [MAX_DIR_LIST]Comms.DirEntry = undefined;
+            var list_buf: [max_dir_list]Comms.DirEntry = undefined;
             var created_any = false;
             while (it.next()) |seg| {
                 if (seg.len == 0) continue;
@@ -621,7 +621,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             const v = try self.volume();
             const ent = v.statPath(abs_path) catch |err| return mapFatToStorage(err);
             if (!ent.is_dir) return StorageError.NotADirectory;
-            var raw_buf: [MAX_DIR_LIST]Comms.DirEntry = undefined;
+            var raw_buf: [max_dir_list]Comms.DirEntry = undefined;
             const entries = v.listDir(ent.first_cluster, raw_buf[0..@min(raw_buf.len, out.len)]) catch |err|
                 return mapFatToStorage(err);
             for (entries, 0..) |e, idx| out[idx] = copyMediaEntry(e);
@@ -631,7 +631,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             const v = try self.volume();
             const ent = v.statPath(abs_path) catch |err| return mapFatToStorage(err);
             if (!ent.is_dir) return StorageError.NotADirectory;
-            var raw_buf: [MAX_DIR_LIST]Comms.DirEntry = undefined;
+            var raw_buf: [max_dir_list]Comms.DirEntry = undefined;
             const entries = v.listDir(ent.first_cluster, &raw_buf) catch |err| return mapFatToStorage(err);
             var count: usize = 0;
             for (entries) |e| {
@@ -804,8 +804,8 @@ pub fn SdStorageService(comptime Comms: type) type {
             var count: u32 = 0;
             var sec_buf: [SECTOR_SIZE]u8 = undefined;
             const max_clus: u64 = @as(u64, v.bpb.total_clusters) + 2;
-            var fat_sec: u32 = 0;
-            while (fat_sec < v.bpb.fat_size_sectors) : (fat_sec += 1) {
+            for (0..v.bpb.fat_size_sectors) |fat_sec_idx| {
+                const fat_sec: u32 = @intCast(fat_sec_idx);
                 const base_clus: u64 = @as(u64, fat_sec) * 128;
                 if (base_clus >= max_clus) break;
                 v.io.readSector(v.io.ptr, v.bpb.fat_start_lba + fat_sec, &sec_buf) catch
@@ -837,8 +837,8 @@ pub fn SdStorageService(comptime Comms: type) type {
             const ent_off: usize = @intCast(byte_off % SECTOR_SIZE);
             if (sec_off >= v.bpb.fat_size_sectors) return StorageError.BadCluster;
             var sec: [SECTOR_SIZE]u8 = undefined;
-            var copy: u8 = 0;
-            while (copy < v.bpb.num_fats) : (copy += 1) {
+            for (0..v.bpb.num_fats) |copy_idx| {
+                const copy: u8 = @intCast(copy_idx);
                 const lba = v.bpb.fat_start_lba + @as(u32, copy) * v.bpb.fat_size_sectors + sec_off;
                 v.io.readSector(v.io.ptr, lba, &sec) catch return StorageError.IoFailed;
                 const prev = std.mem.readInt(u32, sec[ent_off..][0..4], .little);
@@ -874,8 +874,8 @@ pub fn SdStorageService(comptime Comms: type) type {
             while (cur) |clus| {
                 last_clus = clus;
                 const base_lba = v.bpb.clusterToLba(clus) catch return StorageError.BadCluster;
-                var s: u32 = 0;
-                while (s < v.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..v.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     const lba = base_lba + s;
                     v.io.readSector(v.io.ptr, lba, &sec) catch return StorageError.IoFailed;
                     var off: usize = 0;
@@ -902,8 +902,8 @@ pub fn SdStorageService(comptime Comms: type) type {
             var sec: [SECTOR_SIZE]u8 = undefined;
             while (cur) |clus| {
                 const base_lba = v.bpb.clusterToLba(clus) catch return StorageError.BadCluster;
-                var s: u32 = 0;
-                while (s < v.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..v.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     const lba = base_lba + s;
                     v.io.readSector(v.io.ptr, lba, &sec) catch return StorageError.IoFailed;
                     var off: usize = 0;
@@ -1229,12 +1229,13 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
                 var cnt: usize = 0;
                 var cur: ?u32 = dir_clus;
                 var lfn_buf: [260]u8 = @splat(0);
+                var lfn_len: usize = 0;
                 var lfn_valid = false;
                 var lfn_csum: u8 = 0;
                 while (cur) |c| {
                     const base = try self.bpb.clusterToLba(c);
-                    var s: u32 = 0;
-                    while (s < self.bpb.sectors_per_cluster) : (s += 1) {
+                    for (0..self.bpb.sectors_per_cluster) |s_idx| {
+                        const s: u32 = @intCast(s_idx);
                         self.io.readSector(self.io.ptr, base + s, &self.sector_buf) catch return Fat32Error.IoFailed;
                         var off: usize = 0;
                         while (off < SECTOR_SIZE) : (off += 32) {
@@ -1250,6 +1251,7 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
                                 if (seq >= 1 and seq <= 20) {
                                     if ((ord & 0x40) != 0) {
                                         @memset(&lfn_buf, 0);
+                                        lfn_len = 0;
                                         lfn_valid = true;
                                         lfn_csum = ent[13];
                                     }
@@ -1258,7 +1260,10 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
                                         for (lfn_offs, 0..) |co, ci| {
                                             const ch = std.mem.readInt(u16, ent[co..][0..2], .little);
                                             if (ch == 0x0000 or ch == 0xFFFF) break;
-                                            if (bp + ci < lfn_buf.len) lfn_buf[bp + ci] = @truncate(ch);
+                                            if (bp + ci < lfn_buf.len) {
+                                                lfn_buf[bp + ci] = @truncate(ch);
+                                                if (bp + ci + 1 > lfn_len) lfn_len = bp + ci + 1;
+                                            }
                                         }
                                     } else lfn_valid = false;
                                 } else lfn_valid = false;
@@ -1276,7 +1281,7 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
                             var sum: u8 = 0;
                             for (ent[0..11]) |b| sum = ((sum & 1) << 7) +% (sum >> 1) +% b;
                             if (lfn_valid and sum == lfn_csum) {
-                                const lfn_s = std.mem.sliceTo(&lfn_buf, 0);
+                                const lfn_s = lfn_buf[0..lfn_len];
                                 const ln = @min(lfn_s.len, item.name_buf.len);
                                 @memcpy(item.name_buf[0..ln], lfn_s[0..ln]);
                                 item.name_len = @intCast(ln);
@@ -1366,8 +1371,8 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
             }
             fn allocOne(self: *@This()) AtomicError!u32 {
                 var sec: [SECTOR_SIZE]u8 = undefined;
-                var c: u32 = 2;
-                while (c < self.vol.bpb.total_clusters + 2) : (c += 1) {
+                for (2..self.vol.bpb.total_clusters + 2) |c_idx| {
+                    const c: u32 = @intCast(c_idx);
                     const so: u32 = @intCast((c * 4) / SECTOR_SIZE);
                     const eo: usize = @intCast((c * 4) % SECTOR_SIZE);
                     self.vol.io.readSector(self.vol.io.ptr, self.vol.bpb.fat_start_lba + so, &sec) catch return AtomicError.IoFailed;

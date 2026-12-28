@@ -66,12 +66,23 @@ pub const RbookOpenInfo = struct {
     }
 };
 
+/// Value-returned `.RBOOK` TOC entry (no NUL-termination or scalar out-params).
+pub const RbookTocEntry = struct {
+    label_buf: [64]u8 = @splat(0),
+    label_len: u8 = 0,
+    page_index: u32 = 0,
+
+    pub fn label(self: *const RbookTocEntry) []const u8 {
+        return self.label_buf[0..self.label_len];
+    }
+};
+
 /// Host-provided O(1) `.RBOOK` reader hook backed by `board.rbook_format.RbookReader`
 /// and `sd_storage.readFileRange`.
 pub const RbookHostHook = struct {
     ctx: ?*anyopaque = null,
     open_fn: *const fn (ctx: ?*anyopaque, path: []const u8) anyerror!RbookOpenInfo,
-    read_toc_fn: ?*const fn (ctx: ?*anyopaque, idx: u32, label_out: []u8, page_out: *u32) bool = null,
+    read_toc_fn: ?*const fn (ctx: ?*anyopaque, idx: u32) ?RbookTocEntry = null,
     render_page_fn: *const fn (ctx: ?*anyopaque, page_idx: u32, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool,
     close_fn: ?*const fn (ctx: ?*anyopaque) void = null,
 };
@@ -181,15 +192,12 @@ pub noinline fn openRbookBook(
     app.loaded_page_index = start_page;
 
     if (hook.read_toc_fn) |read_toc| {
-        var lbl_buf: [64]u8 = undefined;
-        var pg: u32 = 0;
-        var ti: u32 = 0;
         const lim: u32 = @min(info.toc_count, 32);
-        while (ti < lim) : (ti += 1) {
-            if (!read_toc(hook.ctx, ti, &lbl_buf, &pg)) break;
-            const lbl = std.mem.sliceTo(&lbl_buf, 0);
+        for (0..lim) |ti| {
+            const entry = read_toc(hook.ctx, @intCast(ti)) orelse break;
+            const lbl = entry.label();
             if (lbl.len > 0) {
-                app.ctrl.engine.addTocEntry(lbl, 0, @min(pg, pages - 1), 0) catch break;
+                app.ctrl.engine.addTocEntry(lbl, 0, @min(entry.page_index, pages - 1), 0) catch break;
             }
         }
     }
@@ -244,7 +252,7 @@ pub noinline fn openStreamEpubBook(
     if (summary.spine_count == 0) return false;
     epub_opf.populateOpfPkgSummary(&app.epub_pkg, summary);
 
-    var ncx_href_buf: [epub_mod.MAX_HREF_LEN]u8 = @splat(0);
+    var ncx_href_buf: [epub_mod.max_href_len]u8 = @splat(0);
     var ncx_href_len: usize = 0;
     if (epub_opf.findNcxHrefInOpf(opf_xml)) |nh| {
         ncx_href_len = @min(nh.len, ncx_href_buf.len);
@@ -389,7 +397,7 @@ pub noinline fn openBookFromLibraryImpl(app: anytype, book_id: u32) bool {
     if (app.ctrl.sync.usb_msc.isLibraryWriteLocked()) return app.failLibraryOpen("Library locked by USB");
     if (book.path_len == 0) return app.failLibraryOpen("Book file path missing");
 
-    var path_buf: [library_mod.MAX_PATH_LEN]u8 = undefined;
+    var path_buf: [library_mod.max_path_len]u8 = undefined;
     const path_len = book.path_len;
     @memcpy(path_buf[0..path_len], book.path());
     const path = path_buf[0..path_len];
@@ -602,7 +610,7 @@ test "ReaderApp streams >scratch CBZ via StreamBookSourceHook and renders native
         fn render(raw: ?*anyopaque, _: u32, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.renders += 1;
-            surf.fillRect(rect, ui_gfx.Color.BLACK);
+            surf.fillRect(rect, ui_gfx.Color.black);
             return true;
         }
     };

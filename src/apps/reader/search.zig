@@ -11,9 +11,9 @@ const ui_gfx = @import("ui_gfx");
 const epub_mod = @import("epub_adapter.zig");
 const library_mod = @import("library.zig");
 
-pub const MAX_HITS: usize = 64;
-pub const MAX_QUERY_LEN: usize = 64;
-pub const MAX_SNIPPET_LEN: usize = 96;
+pub const max_hits: usize = 64;
+pub const max_query_len: usize = 64;
+pub const max_snippet_len: usize = 96;
 
 pub const SearchOptions = struct {
     case_sensitive: bool = false,
@@ -28,7 +28,7 @@ pub const InBookHit = struct {
     byte_offset: u32 = 0,
     match_len: u16 = 0,
     match_start_in_snippet: u8 = 0,
-    snippet_buf: [MAX_SNIPPET_LEN]u8 = @splat(0),
+    snippet_buf: [max_snippet_len]u8 = @splat(0),
     snippet_len: u8 = 0,
 
     pub fn snippet(self: *const InBookHit) []const u8 {
@@ -37,10 +37,10 @@ pub const InBookHit = struct {
 };
 
 pub const InBookSearch = struct {
-    query_buf: [MAX_QUERY_LEN]u8 = @splat(0),
+    query_buf: [max_query_len]u8 = @splat(0),
     query_len: u8 = 0,
     options: SearchOptions = .{},
-    hits: [MAX_HITS]InBookHit = @splat(.{}),
+    hits: [max_hits]InBookHit = @splat(.{}),
     hit_count: usize = 0,
     active_hit: usize = 0,
     truncated: bool = false,
@@ -63,7 +63,7 @@ pub const InBookSearch = struct {
     pub fn startQuery(self: *InBookSearch, query: []const u8, options: SearchOptions) void {
         self.clear();
         const trimmed = std.mem.trim(u8, query, " \t\r\n");
-        const n = ui_gfx.utf8SafeLen(trimmed[0..@min(trimmed.len, MAX_QUERY_LEN)]);
+        const n = ui_gfx.utf8SafeLen(trimmed[0..@min(trimmed.len, max_query_len)]);
         @memcpy(self.query_buf[0..n], trimmed[0..n]);
         self.query_len = @intCast(n);
         self.options = options;
@@ -83,8 +83,8 @@ pub const InBookSearch = struct {
 
         var added: usize = 0;
         // Rolling normalized window for streaming tag-stripped matching (zero heap!).
-        var ring_bytes: [MAX_QUERY_LEN + 64]u8 = @splat(0);
-        var ring_offsets: [MAX_QUERY_LEN + 64]u32 = @splat(0);
+        var ring_bytes: [max_query_len + 64]u8 = @splat(0);
+        var ring_offsets: [max_query_len + 64]u32 = @splat(0);
         var ring_len: usize = 0;
 
         var skip_depth: usize = 0;
@@ -155,7 +155,7 @@ pub const InBookSearch = struct {
                         };
 
                         if (left_ok and right_ok) {
-                            if (self.hit_count >= MAX_HITS) {
+                            if (self.hit_count >= max_hits) {
                                 self.truncated = true;
                                 return added;
                             }
@@ -213,7 +213,7 @@ pub const InBookSearch = struct {
                 .score = 1000 -| @as(u16, @intCast(idx)),
                 .from_full_text = true,
             };
-            const sn = @min(src.snippet_len, library_mod.MAX_SNIPPET_LEN);
+            const sn = @min(src.snippet_len, library_mod.max_snippet_len);
             @memcpy(dst.snippet_buf[0..sn], src.snippet_buf[0..sn]);
             dst.snippet_len = @intCast(sn);
             out[idx] = dst;
@@ -248,7 +248,7 @@ fn buildSnippet(src: []const u8, match_off: u32, match_len: usize, strip_html: b
     var match_marked = false;
     var i: usize = start_scan;
 
-    while (i < end_scan and out_i < MAX_SNIPPET_LEN) {
+    while (i < end_scan and out_i < max_snippet_len) {
         if (!match_marked and i >= match_off) {
             hit.match_start_in_snippet = @intCast(out_i);
             match_marked = true;
@@ -262,7 +262,7 @@ fn buildSnippet(src: []const u8, match_off: u32, match_len: usize, strip_html: b
             }
             const gt = std.mem.indexOfScalar(u8, src[i..end_scan], '>') orelse break;
             const tag = src[i .. i + gt + 1];
-            if (isBlockTag(tag) and !last_space and out_i < MAX_SNIPPET_LEN) {
+            if (isBlockTag(tag) and !last_space and out_i < max_snippet_len) {
                 hit.snippet_buf[out_i] = ' ';
                 out_i += 1;
                 last_space = true;
@@ -275,7 +275,7 @@ fn buildSnippet(src: []const u8, match_off: u32, match_len: usize, strip_html: b
                 var dec_buf: [8]u8 = undefined;
                 const dlen = epub_mod.decodeEntity(src[i + 1 .. i + semi], &dec_buf);
                 if (dlen > 0) {
-                    const copy_n = @min(dlen, MAX_SNIPPET_LEN - out_i);
+                    const copy_n = @min(dlen, max_snippet_len - out_i);
                     @memcpy(hit.snippet_buf[out_i .. out_i + copy_n], dec_buf[0..copy_n]);
                     out_i += copy_n;
                     last_space = (dec_buf[copy_n - 1] == ' ');
@@ -334,9 +334,7 @@ fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-fn isAsciiSpace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
-}
+const isAsciiSpace = @import("epub_opf.zig").isAsciiSpace;
 
 fn isSelfClosingTag(tag: []const u8) bool {
     return tag.len >= 2 and tag[tag.len - 2] == '/';

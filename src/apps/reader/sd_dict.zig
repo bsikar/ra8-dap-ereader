@@ -18,7 +18,7 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const dict_popup = @import("dict_popup.zig");
 
-pub const DEFAULT_DICT_PATH: []const u8 = "/DICTS/EN.RDIC";
+pub const default_dict_path: []const u8 = "/DICTS/EN.RDIC";
 pub const RDIC_MAGIC: [4]u8 = .{ 'R', 'D', 'I', 'C' };
 pub const RDIC_VERSION: u16 = 1;
 pub const RDIC_HEADER_SIZE: usize = 64;
@@ -29,11 +29,11 @@ pub const RDIC_PREFIX_TABLE_SIZE: usize = RDIC_PREFIX_BUCKETS * RDIC_BUCKET_SIZE
 pub const RDIC_MIN_INDEX_OFFSET: usize = RDIC_PREFIX_TABLE_OFFSET + RDIC_PREFIX_TABLE_SIZE;
 pub const RDIC_INDEX_RECORD_SIZE: usize = 16;
 
-pub const LRU_CACHE_SLOTS: usize = 16;
-pub const MAX_WORD_LEN: usize = dict_popup.MAX_WORD_LEN;
-pub const MAX_DEF_LEN: usize = dict_popup.MAX_DEF_LEN;
-pub const MAX_STARDICT_KEY_LEN: usize = 256;
-pub const STARDICT_SCAN_CHUNK: usize = 512;
+pub const lru_cache_slots: usize = 16;
+pub const max_word_len: usize = dict_popup.max_word_len;
+pub const max_def_len: usize = dict_popup.max_def_len;
+pub const max_stardict_key_len: usize = 256;
+pub const stardict_scan_chunk: usize = 512;
 
 pub const DictError = error{
     IoError,
@@ -122,7 +122,7 @@ pub const CacheStats = struct {
 
 const CacheSlot = struct {
     valid: bool = false,
-    key_buf: [MAX_WORD_LEN]u8 = @splat(0),
+    key_buf: [max_word_len]u8 = @splat(0),
     key_len: u8 = 0,
     entry: dict_popup.DictEntry = .{},
     last_used: u64 = 0,
@@ -133,7 +133,7 @@ const CacheSlot = struct {
 };
 
 pub const LruCache = struct {
-    slots: [LRU_CACHE_SLOTS]CacheSlot = @splat(.{}),
+    slots: [lru_cache_slots]CacheSlot = @splat(.{}),
     tick: u64 = 0,
     stats: CacheStats = .{},
 
@@ -157,7 +157,7 @@ pub const LruCache = struct {
     }
 
     pub fn put(self: *LruCache, norm_key: []const u8, entry: dict_popup.DictEntry) void {
-        if (norm_key.len == 0 or norm_key.len > MAX_WORD_LEN) return;
+        if (norm_key.len == 0 or norm_key.len > max_word_len) return;
         self.tick += 1;
 
         var target_idx: usize = 0;
@@ -261,7 +261,7 @@ pub const SdDict = struct {
     /// 16-slot LRU cache and RDIC index, and falls back to English suffix stemming.
     pub fn lookup(self: *SdDict, raw_word: []const u8) ?dict_popup.DictEntry {
         if (!self.is_open) return null;
-        var norm_buf: [MAX_WORD_LEN]u8 = @splat(0);
+        var norm_buf: [max_word_len]u8 = @splat(0);
         const norm = normalizeWord(raw_word, &norm_buf);
         if (norm.len == 0) return null;
 
@@ -271,7 +271,7 @@ pub const SdDict = struct {
 
     /// Performs an exact normalized-word lookup (LRU cache -> prefix bucket -> binary search).
     pub fn lookupExact(self: *SdDict, norm_word: []const u8) ?dict_popup.DictEntry {
-        if (!self.is_open or norm_word.len == 0 or norm_word.len > MAX_WORD_LEN) return null;
+        if (!self.is_open or norm_word.len == 0 or norm_word.len > max_word_len) return null;
         if (self.cache.get(norm_word)) |cached| {
             return if (cached.found) cached else null;
         }
@@ -341,12 +341,12 @@ pub const SdDict = struct {
 
         var lo: u32 = bucket.start_index;
         var hi: u32 = bucket.start_index + bucket.count;
-        var word_buf: [MAX_WORD_LEN]u8 = undefined;
+        var word_buf: [max_word_len]u8 = undefined;
 
         while (lo < hi) {
             const mid: u32 = lo + (hi - lo) / 2;
             const rec = self.readIndexRecord(hook, mid) orelse return null;
-            if (rec.word_len == 0 or rec.word_len > MAX_WORD_LEN) return null;
+            if (rec.word_len == 0 or rec.word_len > max_word_len) return null;
 
             const ord = self.compareRecord(hook, norm_word, rec, &word_buf) orelse return null;
             switch (ord) {
@@ -363,7 +363,7 @@ pub const SdDict = struct {
         hook: ReadChunkHook,
         query: []const u8,
         rec: IndexRecord,
-        word_buf: *[MAX_WORD_LEN]u8,
+        word_buf: *[max_word_len]u8,
     ) ?std.math.Order {
         const cmp_len: usize = @min(@as(usize, 4), @min(query.len, @as(usize, rec.word_len)));
         const prefix_ord = std.mem.order(u8, query[0..cmp_len], rec.word_prefix[0..cmp_len]);
@@ -387,8 +387,8 @@ pub const SdDict = struct {
         if (@as(u64, rec.def_offset) + @as(u64, rec.def_len) > @as(u64, self.header.data_size)) {
             return null;
         }
-        const read_len: usize = @min(@as(usize, rec.def_len), MAX_DEF_LEN);
-        var def_buf: [MAX_DEF_LEN]u8 = @splat(0);
+        const read_len: usize = @min(@as(usize, rec.def_len), max_def_len);
+        var def_buf: [max_def_len]u8 = @splat(0);
         if (read_len > 0) {
             const abs_def: u64 = @as(u64, self.header.data_offset) + @as(u64, rec.def_offset);
             if (!self.readChecked(hook, abs_def, def_buf[0..read_len])) return null;
@@ -450,7 +450,7 @@ pub const StarDictReader = struct {
     /// Looks up `raw_word` with normalization, LRU cache, and English suffix stemming.
     pub fn lookup(self: *StarDictReader, raw_word: []const u8) ?dict_popup.DictEntry {
         if (!self.is_open) return null;
-        var norm_buf: [MAX_WORD_LEN]u8 = @splat(0);
+        var norm_buf: [max_word_len]u8 = @splat(0);
         const norm = normalizeWord(raw_word, &norm_buf);
         if (norm.len == 0) return null;
 
@@ -460,7 +460,7 @@ pub const StarDictReader = struct {
 
     /// Exact normalized lookup against uncompressed `.idx` + `.dict`.
     pub fn lookupExact(self: *StarDictReader, norm_word: []const u8) ?dict_popup.DictEntry {
-        if (!self.is_open or norm_word.len == 0 or norm_word.len > MAX_WORD_LEN) return null;
+        if (!self.is_open or norm_word.len == 0 or norm_word.len > max_word_len) return null;
         if (self.cache.get(norm_word)) |cached| {
             return if (cached.found) cached else null;
         }
@@ -495,12 +495,12 @@ pub const StarDictReader = struct {
     /// are never confused with key NUL terminators. Stops early on sorted order.
     fn scanIdxForWord(self: *StarDictReader, target: []const u8) ?IdxLocation {
         const idx_hook = self.idx_hook orelse return null;
-        var win: [STARDICT_SCAN_CHUNK]u8 = undefined;
+        var win: [stardict_scan_chunk]u8 = undefined;
         var win_file_off: u64 = 0;
         var win_len: usize = 0;
         var cursor: u64 = 0;
 
-        var key_buf: [MAX_STARDICT_KEY_LEN]u8 = undefined;
+        var key_buf: [max_stardict_key_len]u8 = undefined;
 
         while (cursor < self.idx_size) {
             var key_len: usize = 0;
@@ -549,7 +549,7 @@ pub const StarDictReader = struct {
         self: *StarDictReader,
         hook: ReadChunkHook,
         pos: u64,
-        win: *[STARDICT_SCAN_CHUNK]u8,
+        win: *[stardict_scan_chunk]u8,
         win_file_off: *u64,
         win_len: *usize,
     ) ?u8 {
@@ -567,8 +567,8 @@ pub const StarDictReader = struct {
     fn readDictPayload(self: *StarDictReader, headword: []const u8, offset: u32, length: u32) ?dict_popup.DictEntry {
         const dict_hook = self.dict_hook orelse return null;
         if (@as(u64, offset) + @as(u64, length) > self.dict_size) return null;
-        const read_len: usize = @min(@as(usize, length), MAX_DEF_LEN);
-        var buf: [MAX_DEF_LEN]u8 = @splat(0);
+        const read_len: usize = @min(@as(usize, length), max_def_len);
+        var buf: [max_def_len]u8 = @splat(0);
         if (read_len > 0) {
             self.cache.stats.io_reads += 1;
             if (!dict_hook.read(offset, buf[0..read_len])) return null;
@@ -679,7 +679,7 @@ fn lookupStemmed(
     norm: []const u8,
     comptime exact_fn: fn (@TypeOf(ctx), []const u8) ?dict_popup.DictEntry,
 ) ?dict_popup.DictEntry {
-    var stem_buf: [MAX_WORD_LEN]u8 = @splat(0);
+    var stem_buf: [max_word_len]u8 = @splat(0);
 
     // -ies / -ied / -ier -> -y; -iest -> -y
     const y_suffixes = [_][]const u8{ "iest", "ies", "ied", "ier" };
@@ -741,11 +741,7 @@ fn trimNul(buf: []const u8) []const u8 {
     return buf;
 }
 
-fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyTrunc = ui_gfx.copyUtf8Trunc;
 
 test "sd_dict RDIC v1 open, integrity check, exact lookup, stemming, and DictPopup integration" {
     const items = [_]TestPackItem{

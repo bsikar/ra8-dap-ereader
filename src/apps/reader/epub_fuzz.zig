@@ -17,8 +17,8 @@ const export_mod = @import("export_notes.zig");
 const ann_mod = @import("annotations.zig");
 
 pub const HardeningPolicy = struct {
-    max_entry_uncompressed_bytes: u32 = zip_mod.MAX_UNCOMPRESSED_ENTRY_BYTES,
-    max_compression_ratio: u64 = zip_mod.MAX_COMPRESSION_RATIO,
+    max_entry_uncompressed_bytes: u32 = zip_mod.max_uncompressed_entry_bytes,
+    max_compression_ratio: u64 = zip_mod.max_compression_ratio,
     max_zip_files: u32 = 2048,
 };
 
@@ -43,7 +43,7 @@ pub fn validateEntryLimits(entry: *const zip_mod.ZipEntry, policy: HardeningPoli
     }
     if (entry.method == .deflate and entry.uncompressed_size > 0) {
         if (entry.compressed_size == 0) return error.ZipBombDetected;
-        if (entry.uncompressed_size > zip_mod.ZIP_BOMB_RATIO_THRESHOLD_BYTES and
+        if (entry.uncompressed_size > zip_mod.zip_bomb_ratio_threshold_bytes and
             @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * policy.max_compression_ratio)
         {
             return error.ZipBombDetected;
@@ -169,7 +169,7 @@ test "ZIP hardening rejects zip bombs, 32-bit offset overflows, path traversal, 
     try std.testing.expect(zip_mod.resolveOpfHref("OEBPS/content.opf", "../outside.xhtml", &href_out) == null);
 
     // 6. DEFLATE empty-stored-block flood (> MAX_DEFLATE_BLOCKS) rejected cleanly.
-    const n_blocks = zip_mod.MAX_DEFLATE_BLOCKS + 8;
+    const n_blocks = zip_mod.max_deflate_blocks + 8;
     const flood = try std.testing.allocator.alloc(u8, n_blocks * 5);
     defer std.testing.allocator.free(flood);
     for (0..n_blocks) |bi| {
@@ -196,7 +196,7 @@ test "EPUB XML/NCX/XHTML/pagination/CBZ/JSON hardening fixes prevent panics, O(N
     const hdr = "<ncx><navMap>";
     @memcpy(ncx_buf[npos .. npos + hdr.len], hdr);
     npos += hdr.len;
-    for (0..epub_mod.MAX_XML_NESTING_DEPTH + 4) |_| {
+    for (0..epub_mod.max_xml_nesting_depth + 4) |_| {
         const open = "<navPoint id=\"n\"><navLabel><text>X</text></navLabel>";
         @memcpy(ncx_buf[npos .. npos + open.len], open);
         npos += open.len;
@@ -468,9 +468,9 @@ test "adversarial OPF duplicate manifest IDs, invalid spine refs, zero-byte and 
     };
     const huge_idx = epub_mod.indexChapterPages(huge_xhtml, 0, tiny_page_cfg);
     try std.testing.expect(huge_idx.truncated);
-    try std.testing.expectEqual(epub_mod.MAX_CHAPTER_PAGES, huge_idx.page_count);
+    try std.testing.expectEqual(epub_mod.max_chapter_pages, huge_idx.page_count);
     try std.testing.expectEqual(
-        @as(u32, @intCast(epub_mod.MAX_CHAPTER_PAGES - 1)),
+        @as(u32, @intCast(epub_mod.max_chapter_pages - 1)),
         huge_idx.pageForByteOffset(@intCast(huge_xhtml.len)),
     );
 }

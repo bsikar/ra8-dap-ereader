@@ -12,10 +12,10 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 
-pub const EINK_WIDTH: u16 = 1072;
-pub const EINK_HEIGHT: u16 = 1448;
-pub const EINK_GRAY4_BYTES: usize = (@as(usize, EINK_WIDTH) * @as(usize, EINK_HEIGHT)) / 2;
-pub const MAX_IMAGE_DIM: u16 = 8192;
+pub const eink_width: u16 = 1072;
+pub const eink_height: u16 = 1448;
+pub const eink_gray4_bytes: usize = (@as(usize, eink_width) * @as(usize, eink_height)) / 2;
+pub const max_image_dim: u16 = 8192;
 
 pub const DecodeError = error{
     UnsupportedFormat,
@@ -207,9 +207,7 @@ fn computeInnerGutterCrop(w: u16, h: u16, pct: u8, is_left_slot: bool) ?CropRect
     return if (is_left_slot) .{ .x = 0, .y = 0, .w = usable_w, .h = h } else .{ .x = @min(crop_px, w - 1), .y = 0, .w = usable_w, .h = h };
 }
 
-inline fn isAsciiSpace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
-}
+const isAsciiSpace = @import("epub_opf.zig").isAsciiSpace;
 inline fn readU16Be(bytes: []const u8, off: usize) u16 {
     return std.mem.readInt(u16, bytes[off..][0..2], .big);
 }
@@ -256,7 +254,7 @@ fn parsePgmHeader(bytes: []const u8) DecodeError!PgmHeader {
     const h = try parsePgmToken(bytes, &pos);
     const maxv = try parsePgmToken(bytes, &pos);
     if (w == 0 or h == 0 or maxv == 0) return error.InvalidPgm;
-    if (w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM) return error.InvalidDimensions;
+    if (w > max_image_dim or h > max_image_dim) return error.InvalidDimensions;
     if (maxv > 255) return error.UnsupportedBitDepth;
     if (pos >= bytes.len or !isAsciiSpace(bytes[pos])) return error.InvalidPgm;
     return .{ .width = @intCast(w), .height = @intCast(h), .maxval = @intCast(maxv), .data_offset = pos + 1 };
@@ -290,7 +288,7 @@ fn parsePngHeader(bytes: []const u8) DecodeError!PngHeader {
     const w = readU32Be(bytes, 16);
     const h = readU32Be(bytes, 20);
     if (w == 0 or h == 0) return error.InvalidPng;
-    if (w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM) return error.InvalidDimensions;
+    if (w > max_image_dim or h > max_image_dim) return error.InvalidDimensions;
     if (bytes[26] != 0 or bytes[27] != 0) return error.InvalidPng;
     if (bytes[28] == 1) return error.UnsupportedInterlaced;
     if (bytes[28] != 0) return error.InvalidPng;
@@ -603,7 +601,7 @@ noinline fn parseJpegMarkers(bytes: []const u8, stop_at_sof: bool, st: *JpegStat
                 const h = readU16Be(seg, 1);
                 const w = readU16Be(seg, 3);
                 if (w == 0 or h == 0) return error.InvalidJpeg;
-                if (w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM) return error.InvalidDimensions;
+                if (w > max_image_dim or h > max_image_dim) return error.InvalidDimensions;
                 const nf = seg[5];
                 if (nf != 1 and nf != 3) return error.UnsupportedColorSpace;
                 if (seg.len != 6 + @as(usize, nf) * 3) return error.InvalidJpeg;
@@ -1614,7 +1612,7 @@ test "RTL/LTR manga spread compositing, inner gutter crop, and CbzPageLoaderHook
     try std.testing.expectEqual(@as(u4, 14), surf.getPixel(20, 10).toGray4());
 
     // Packed gray4 SDRAM buffer entry point + EINK_GRAY4_BYTES constant.
-    try std.testing.expectEqual(@as(usize, 776_128), EINK_GRAY4_BYTES);
+    try std.testing.expectEqual(@as(usize, 776_128), eink_gray4_bytes);
     var out_buf: [(20 * 20) / 2]u8 = undefined;
     const decoded_info = try decodeImageToGray4Buffer(p1, &out_buf, 20, 20, &gray_scratch, &dec_scratch, .{ .dither = .bayer4x4 });
     try std.testing.expectEqual(ImageFormat.pgm, decoded_info.format);

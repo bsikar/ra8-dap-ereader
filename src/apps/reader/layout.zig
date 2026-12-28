@@ -265,9 +265,9 @@ pub const TocLayout = struct {
     header_count: Rect,
     rows_area: Rect,
 
-    pub const ROW_TOP: u16 = 72;
-    pub const ROW_PITCH: u16 = 54;
-    pub const ROW_HEIGHT: u16 = 48;
+    pub const row_top: u16 = 72;
+    pub const row_pitch: u16 = 54;
+    pub const row_height: u16 = 48;
 
     pub fn compute(w: u16, h: u16, rtl: bool) TocLayout {
         const vp = Rect.init(0, 0, w, h);
@@ -296,7 +296,7 @@ pub const TocLayout = struct {
             drawer.w -| (if (has_count) @as(u16, 168) else @as(u16, 72)),
             36,
         );
-        const rows_area = Rect.init(drawer.x +| 14, ROW_TOP, drawer.w -| 28, h -| (ROW_TOP +| 12));
+        const rows_area = Rect.init(drawer.x +| 14, row_top, drawer.w -| 28, h -| (row_top +| 12));
 
         return .{
             .viewport = vp,
@@ -310,9 +310,9 @@ pub const TocLayout = struct {
     }
 
     pub fn rowRect(self: TocLayout, index: usize) ?Rect {
-        const y_u32: u32 = @as(u32, ROW_TOP) + @as(u32, @intCast(index)) * ROW_PITCH;
-        if (y_u32 + ROW_PITCH > self.viewport.h -| 12) return null;
-        return Rect.init(self.rows_area.x, @intCast(y_u32), self.rows_area.w, ROW_HEIGHT);
+        const y_u32: u32 = @as(u32, row_top) + @as(u32, @intCast(index)) * row_pitch;
+        if (y_u32 + row_pitch > self.viewport.h -| 12) return null;
+        return Rect.init(self.rows_area.x, @intCast(y_u32), self.rows_area.w, row_height);
     }
 };
 

@@ -35,12 +35,12 @@ pub const ProgressSnapshot = sync_mod.ProgressSnapshot;
 pub const SyncAction = sync_mod.SyncAction;
 pub const UserConflictChoice = sync_mod.UserConflictChoice;
 
-pub const MAX_SAVED_POSITIONS: usize = library_mod.MAX_BOOKS;
-pub const MAX_PAGE_TEXT_LINES: usize = 42;
-pub const MAX_PAGE_LINE_BYTES: usize = 128;
+pub const max_saved_positions: usize = library_mod.max_books;
+pub const max_page_text_lines: usize = 42;
+pub const max_page_line_bytes: usize = 128;
 
 pub const PageTextLine = struct {
-    buf: [MAX_PAGE_LINE_BYTES]u8 = @splat(0),
+    buf: [max_page_line_bytes]u8 = @splat(0),
     len: u8 = 0,
     is_paragraph_end: bool = false,
     is_heading: bool = false,
@@ -99,10 +99,10 @@ pub const ReaderController = struct {
     translate: TranslateOverlay = TranslateOverlay.init(null),
     sync: SyncManager = SyncManager.init(),
 
-    saved_positions: [MAX_SAVED_POSITIONS]SavedPosition = @splat(.{}),
+    saved_positions: [max_saved_positions]SavedPosition = @splat(.{}),
     saved_position_count: usize = 0,
 
-    page_lines: [MAX_PAGE_TEXT_LINES]PageTextLine = @splat(.{}),
+    page_lines: [max_page_text_lines]PageTextLine = @splat(.{}),
     page_line_count: usize = 0,
     chapter_heading_buf: [80]u8 = @splat(0),
     chapter_heading_len: u8 = 0,
@@ -181,13 +181,13 @@ pub const ReaderController = struct {
         is_heading: bool,
         is_indented: bool,
     ) void {
-        if (self.page_line_count >= MAX_PAGE_TEXT_LINES) return;
+        if (self.page_line_count >= max_page_text_lines) return;
         var slot = PageTextLine{
             .is_paragraph_end = is_paragraph_end,
             .is_heading = is_heading,
             .is_indented = is_indented,
         };
-        const n = ui_gfx.utf8SafeLen(line[0..@min(line.len, MAX_PAGE_LINE_BYTES)]);
+        const n = ui_gfx.utf8SafeLen(line[0..@min(line.len, max_page_line_bytes)]);
         @memcpy(slot.buf[0..n], line[0..n]);
         slot.len = @intCast(n);
         self.page_lines[self.page_line_count] = slot;
@@ -304,7 +304,7 @@ pub const ReaderController = struct {
                     self.markDirty(.gc16_full);
                     return true;
                 }
-                if (lo.header.contains(x, y) or y < layout_mod.TocLayout.ROW_TOP) return true;
+                if (lo.header.contains(x, y) or y < layout_mod.TocLayout.row_top) return true;
                 for (0..self.engine.toc_count) |row| {
                     const row_r = lo.rowRect(row) orelse break;
                     if (row_r.contains(x, y)) {
@@ -358,8 +358,8 @@ pub const ReaderController = struct {
         if (self.screen != .reading or !self.engine.book_open) return false;
         const target_pct: u16 = @intCast(std.math.clamp(
             (@as(u32, self.engine.zoom.scale_pct) * @as(u32, @max(scale_permille, 100))) / 1000,
-            reader_mod.MIN_ZOOM_PCT,
-            reader_mod.MAX_ZOOM_PCT,
+            reader_mod.min_zoom_pct,
+            reader_mod.max_zoom_pct,
         ));
         self.engine.zoom.setScale(target_pct, self.engine.viewport_w, self.engine.viewport_h);
         self.markDirty(.du_fast);
@@ -404,7 +404,7 @@ pub const ReaderController = struct {
                 }
                 if (btn == .page_next) {
                     const lo = layout_mod.LibraryLayout.computeForShelf(@max(self.engine.viewport_w, 1), @max(self.engine.viewport_h, 1), self.shelf.shouldShowFilterBar());
-                    var idxs: [library_mod.MAX_BOOKS]usize = undefined;
+                    var idxs: [library_mod.max_books]usize = undefined;
                     const visible = self.shelf.queryShelf("", &idxs);
                     const per_page: usize = @max(lo.shelfMetrics(&self.shelf).items_per_page, 1);
                     const total_pages: usize = @max((visible + per_page - 1) / per_page, 1);
@@ -552,7 +552,7 @@ pub const ReaderController = struct {
         const h = @max(self.engine.viewport_h, 1);
         const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
         if (!lo.content.contains(x, y) or self.shelf.book_count == 0) return null;
-        var indices: [library_mod.MAX_BOOKS]usize = undefined;
+        var indices: [library_mod.max_books]usize = undefined;
         const visible = self.shelf.queryShelf("", &indices);
         if (visible == 0) return null;
 
@@ -897,12 +897,12 @@ pub const ReaderController = struct {
                 break;
             }
         }
-        if (!updated and self.saved_position_count < MAX_SAVED_POSITIONS) {
+        if (!updated and self.saved_position_count < max_saved_positions) {
             self.saved_positions[self.saved_position_count] = pos;
             self.saved_position_count += 1;
         }
 
-        var doc_hash_buf: [sync_mod.MAX_DOC_HASH_LEN]u8 = undefined;
+        var doc_hash_buf: [sync_mod.max_doc_hash_len]u8 = undefined;
         if (self.resolveBookDocHash(pos.book_id, &doc_hash_buf)) |doc_hash| {
             const snap = ProgressSnapshot.make(
                 pos.book_id,
@@ -916,7 +916,7 @@ pub const ReaderController = struct {
         }
     }
 
-    fn resolveBookDocHash(self: *const ReaderController, book_id: u32, out: *[sync_mod.MAX_DOC_HASH_LEN]u8) ?[]const u8 {
+    fn resolveBookDocHash(self: *const ReaderController, book_id: u32, out: *[sync_mod.max_doc_hash_len]u8) ?[]const u8 {
         const book = self.shelf.findBook(book_id) orelse return null;
         return library_mod.computeDocHashHex(book, out);
     }
@@ -945,7 +945,7 @@ pub const ReaderController = struct {
                 break;
             }
         }
-        if (!found and self.saved_position_count < MAX_SAVED_POSITIONS) {
+        if (!found and self.saved_position_count < max_saved_positions) {
             self.saved_positions[self.saved_position_count] = pos;
             self.saved_position_count += 1;
         }

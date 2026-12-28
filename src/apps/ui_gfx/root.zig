@@ -19,6 +19,7 @@ pub const fmt = @import("fmt.zig");
 pub const chrome = @import("chrome.zig");
 pub const keyboard = @import("keyboard.zig");
 pub const sleep_screen = @import("sleep_screen.zig");
+pub const mock_os = @import("mock_os.zig");
 
 pub const PixelFormat = surface.PixelFormat;
 pub const Color = surface.Color;
@@ -55,6 +56,10 @@ pub const drawTextAligned = font.drawTextAligned;
 pub const drawTextWrapped = font.drawTextWrapped;
 pub const utf8SafeLen = font.utf8SafeLen;
 pub const copyUtf8Trunc = font.copyUtf8Trunc;
+pub const copyTrunc = fmt.copyTrunc;
+pub const copyTruncZero = fmt.copyTruncZero;
+pub const copyBounded = fmt.copyBounded;
+pub const copyUtf8Bounded = fmt.copyUtf8Bounded;
 
 pub const CjkAtlas = cjk_atlas.CjkAtlas;
 pub const AtlasReadHook = cjk_atlas.AtlasReadHook;
@@ -164,9 +169,9 @@ test "ui_gfx renders across gray4 and gray8 PixelFormats with the epaper_light T
 }
 
 test "ui_gfx baked Liberation 2 AA fonts decode, measure, wrap, and align cleanly" {
-    try std.testing.expectEqualStrings(font_data.MAGIC, font_data.PACK_BYTES[0..4]);
+    try std.testing.expectEqualStrings(font_data.MAGIC, font_data.pack_bytes[0..4]);
     try std.testing.expectEqual(@as(u8, 7), font_data.faceCount());
-    try std.testing.expect(font_data.PACK_BYTES.len <= 80 * 1024);
+    try std.testing.expect(font_data.pack_bytes.len <= 80 * 1024);
 
     for (std.enums.values(FontId)) |fid| {
         const hdr = font_data.faceHeader(fid);
@@ -188,15 +193,15 @@ test "ui_gfx baked Liberation 2 AA fonts decode, measure, wrap, and align cleanl
 
     var fb: [(320 * 180) / 2]u8 = undefined;
     var surf = Surface.init(320, 180, &fb, .gray4);
-    surf.clear(Color.WHITE);
+    surf.clear(Color.white);
 
-    drawTextAligned(&surf, .sans_34_bold, Rect.init(8, 8, 304, 42), "Peeped upon \xC2\xB7 Caf\xC3\xA9", .center, Color.BLACK, Color.WHITE);
+    drawTextAligned(&surf, .sans_34_bold, Rect.init(8, 8, 304, 42), "Peeped upon \xC2\xB7 Caf\xC3\xA9", .center, Color.black, Color.white);
     // Verify genuine 4-bit antialiased mid-tones exist in rendered heading.
     var has_aa_midtone = false;
-    var y: u16 = 8;
-    while (y < 50) : (y += 1) {
-        var x: u16 = 8;
-        while (x < 312) : (x += 1) {
+    for (8..50) |y_idx| {
+        const y: u16 = @intCast(y_idx);
+        for (8..312) |x_idx| {
+            const x: u16 = @intCast(x_idx);
             const g4 = surf.getPixel(x, y).toGray4();
             if (g4 > 0 and g4 < 15) has_aa_midtone = true;
         }
@@ -209,8 +214,8 @@ test "ui_gfx baked Liberation 2 AA fonts decode, measure, wrap, and align cleanl
         Rect.init(12, 56, 296, 116),
         "Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do.",
         .left,
-        Color.INK,
-        Color.WHITE,
+        Color.ink,
+        Color.white,
         4,
     );
     try std.testing.expect(lines >= 2 and lines <= 4);
@@ -246,7 +251,7 @@ test "ui_gfx zero-copy fw_os.Canvas adapter, subSurface, and all 37 icons" {
     try std.testing.expectEqual(@as(u16, 320), surf.width());
     try std.testing.expectEqual(@as(u16, 200), surf.height());
     for (std.enums.values(IconKind), 0..) |kind, idx| {
-        drawIcon(&surf, kind, @intCast((idx % 10) * 30 + 6), @intCast((idx / 10) * 36 + 6), 24, Color.BLACK, Color.WHITE);
+        drawIcon(&surf, kind, @intCast((idx % 10) * 30 + 6), @intCast((idx / 10) * 36 + 6), 24, Color.black, Color.white);
     }
     surf.commitToFwOsCanvas(&fw_c);
     try std.testing.expectEqual(@as(u32, 1), fw_c.dirty_calls);
@@ -256,7 +261,7 @@ test "ui_gfx zero-copy fw_os.Canvas adapter, subSurface, and all 37 icons" {
 
     // SubSurface clips cleanly to its own bounds without mutating parent outside sub-rect.
     var sub = surf.subSurface(Rect.init(10, 150, 80, 40));
-    sub.clear(Color.BLACK);
+    sub.clear(Color.black);
     try std.testing.expectEqual(@as(u4, 0), surf.getPixel(20, 160).toGray4());
     try std.testing.expectEqual(@as(u32, 0), sub.oob_writes);
 }
@@ -269,7 +274,7 @@ test "ui_gfx sub-modules pass font_data, font, cjk_atlas, fmt, chrome, and keybo
     _ = chrome;
     _ = keyboard;
     _ = sleep_screen;
-    try std.testing.expectEqualStrings("/FONTS/CJK_24.UIGC", cjk_atlas.DEFAULT_SD_PATH);
+    try std.testing.expectEqualStrings("/FONTS/CJK_24.UIGC", cjk_atlas.default_sd_path);
     try std.testing.expect(attachedCjkAtlas() == null);
     std.testing.refAllDecls(font_data);
     std.testing.refAllDecls(cjk_atlas);

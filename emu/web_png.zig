@@ -190,8 +190,7 @@ fn compressScanlinesZlib(
 
     comp.* = try std.compress.flate.Compress.init(&idat_out.writer, window, .zlib, flate_opts);
 
-    var y: usize = 0;
-    while (y < height) : (y += 1) {
+    for (0..height) |y| {
         try comp.writer.writeByte(0); // Filter type 0 (None)
         const off = y * row_bytes;
         try comp.writer.writeAll(pixels[off .. off + row_bytes]);
@@ -213,8 +212,7 @@ fn encodeStoredZlib(
     const raw = try allocator.alloc(u8, total_raw);
     defer allocator.free(raw);
 
-    var y: usize = 0;
-    while (y < height) : (y += 1) {
+    for (0..height) |y| {
         const dst = y * scanline_len;
         const src = y * row_bytes;
         raw[dst] = 0; // Filter type 0 (None)
@@ -322,8 +320,7 @@ test "web_png compresses realistic 1072x1448 Carta 1300 E-Ink page tightly and l
         @memset(fb[off .. off + row_bytes], 0xEE);
         if (y == 39) @memset(fb[off .. off + row_bytes], 0x22);
     }
-    var line: usize = 0;
-    while (line < 35) : (line += 1) {
+    for (0..35) |line| {
         const base_y = 90 + line * 36;
         for (0..18) |dy| {
             const off = (base_y + dy) * row_bytes;

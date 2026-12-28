@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const board = @import("board/root.zig");
+const board = @import("board");
 const media_hooks_mod = @import("hw_media_hooks.zig");
 const radio_hooks_mod = @import("hw_radio_hooks.zig");
 
@@ -204,9 +204,6 @@ pub fn pollOpt4001MilliLux(mmio: board.hal_mmio.MmioBus) ?u32 {
     return if (board.frontlight_auto.pollOpt4001(mmio)) |r| r.milli_lux else null;
 }
 pub const AccelSample = board.orientation_mgr.AccelSample;
-fn decodeLis2dtw12AxisMg(lo: u8, hi: u8, fs_code: u2) i32 {
-    return board.orientation_mgr.decodeLis2dtw12AxisMg(lo, hi, @fromBackingInt(@intCast(fs_code)));
-}
 pub const pollLis2dtw12Accel = board.orientation_mgr.pollLis2dtw12;
 
 pub const PhysicalInputs = struct {
@@ -322,13 +319,13 @@ pub fn HwServices(
         last_recent_sig: u64 = 0,
 
         // Resident .bss directory/library scan and favorites IO scratch (zero KiB DTCM stack arrays).
-        dir_entries_scratch: [board.sd_storage.MAX_DIR_LIST]board.sd_storage.MediaEntry = undefined,
-        books_scratch: [board.sd_storage.MAX_DIR_LIST]ReaderMod.SdBookEntry = undefined,
-        tracks_scratch: [board.sd_storage.MAX_DIR_LIST]DapMod.library.TrackSpec = undefined,
+        dir_entries_scratch: [board.sd_storage.max_dir_list]board.sd_storage.MediaEntry = undefined,
+        books_scratch: [board.sd_storage.max_dir_list]ReaderMod.SdBookEntry = undefined,
+        tracks_scratch: [board.sd_storage.max_dir_list]DapMod.library.TrackSpec = undefined,
         favs_io_scratch: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined,
 
         // DAP /MUSIC WAV/FLAC streaming state (SDRAM_APP_ASSETS_CACHE 0x69E0_0000 -> PcmStagingRing)
-        music_files: [board.sd_storage.MAX_DIR_LIST]media_hooks_mod.MusicFileRef = @splat(.{}),
+        music_files: [board.sd_storage.max_dir_list]media_hooks_mod.MusicFileRef = @splat(.{}),
         music_file_count: usize = 0,
         wav_track_id: u32 = 0,
         wav_loaded_len: usize = 0,
@@ -643,10 +640,9 @@ pub fn HwServices(
             if (!self.sd_svc.isMounted()) return;
             self.rebindIoPtrs();
             var rec = board.sd_storage.RecentStateRecord{
-                .count = @intCast(@min(launcher_app.recent_feed.count, board.sd_storage.MAX_RECENT)),
+                .count = @intCast(@min(launcher_app.recent_feed.count, board.sd_storage.max_recent)),
             };
-            var i: usize = 0;
-            while (i < rec.count) : (i += 1) {
+            for (0..rec.count) |i| {
                 const it = launcher_app.recent_feed.items[i];
                 rec.entries[i] = board.sd_storage.RecentEntryWire.init(
                     @backingInt(it.kind),
@@ -1083,8 +1079,8 @@ test "OPT4001 CRC decode, physical button polling, and LIS2DTW12 axis decode" {
     try std.testing.expect(!e1.page_prev and !e1.vol_down);
 
     // LIS2DTW12 axis decode (+/-4g -> 488 ug/LSB -> +1000 mg ~ 2049 counts << 2 = 0x2004).
-    try std.testing.expectEqual(@as(i32, 999), decodeLis2dtw12AxisMg(0x04, 0x20, 1));
-    try std.testing.expectEqual(@as(i32, -999), decodeLis2dtw12AxisMg(0xFC, 0xDF, 1));
+    try std.testing.expectEqual(@as(i32, 999), board.orientation_mgr.decodeLis2dtw12AxisMg(0x04, 0x20, .g4));
+    try std.testing.expectEqual(@as(i32, -999), board.orientation_mgr.decodeLis2dtw12AxisMg(0xFC, 0xDF, .g4));
 }
 
 const MockHwServicesBus = struct {

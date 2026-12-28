@@ -755,8 +755,8 @@ test "E2E dual-core IPC 256-frame wrap burst with interleaved CRC faults and the
     var seq_resyncs: u32 = 0;
     var expect_seq_gap = false;
     var saw_desktop_lockout = false;
-    var i: u32 = 0;
-    while (i < 256) : (i += 1) {
+    for (0..256) |i_idx| {
+        const i: u32 = @intCast(i_idx);
         // Sweep board temperature up into hot desktop-amp lockout (54 C) and back down across hysteresis.
         const temp_mc: i32 = if (i < 128)
             35_000 + @as(i32, @intCast(i * 150))

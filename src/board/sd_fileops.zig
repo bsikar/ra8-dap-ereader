@@ -15,12 +15,12 @@
 const std = @import("std");
 
 pub const SECTOR_SIZE: usize = 512;
-pub const MAX_NAME_LEN: usize = 128;
+pub const max_name_len: usize = 128;
 
-const MAX_CHAIN_STEPS: u32 = 16_384;
-const MAX_LFN_SLOTS: usize = 20;
-const MAX_TOTAL_SLOTS: usize = MAX_LFN_SLOTS + 1;
-const MAX_DIR_DEPTH: usize = 64;
+const max_chain_steps: u32 = 16_384;
+const max_lfn_slots: usize = 20;
+const max_total_slots: usize = max_lfn_slots + 1;
+const max_dir_depth: usize = 64;
 
 const fsinfo_lead_sig: u32 = 0x4161_5252;
 const fsinfo_struct_sig: u32 = 0x6141_7272;
@@ -56,7 +56,7 @@ pub const DirItemKind = enum(u8) { dir, book, audio, image, app_pkg, other };
 pub const SortMode = enum(u8) { name, size, kind };
 
 pub const DirItem = struct {
-    name_buf: [MAX_NAME_LEN]u8 = @splat(0),
+    name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     size_bytes: u32 = 0,
     first_cluster: u32 = 0,
@@ -80,7 +80,7 @@ pub fn classifyKind(item_name: []const u8, is_dir: bool) DirItemKind {
 
 /// Strictly validate a single FAT32 directory/file name (8.3 or LFN, 7-bit ASCII).
 pub fn validateEntryName(entry_name: []const u8) FileOpsError!void {
-    if (entry_name.len == 0 or entry_name.len > MAX_NAME_LEN) return FileOpsError.InvalidFileName;
+    if (entry_name.len == 0 or entry_name.len > max_name_len) return FileOpsError.InvalidFileName;
     if (std.mem.eql(u8, entry_name, ".") or std.mem.eql(u8, entry_name, "..")) return FileOpsError.InvalidFileName;
     if (entry_name[0] == ' ' or entry_name[entry_name.len - 1] == ' ' or entry_name[entry_name.len - 1] == '.') {
         return FileOpsError.InvalidFileName;
@@ -105,10 +105,10 @@ pub fn SdFileOps(comptime Comms: type) type {
 
         const FoundEntry = struct {
             short_slot: SlotLoc = .{},
-            lfn_slots: [MAX_LFN_SLOTS]SlotLoc = @splat(.{}),
+            lfn_slots: [max_lfn_slots]SlotLoc = @splat(.{}),
             lfn_count: u8 = 0,
             raw_short: [32]u8 = @splat(0),
-            name_buf: [MAX_NAME_LEN]u8 = @splat(0),
+            name_buf: [max_name_len]u8 = @splat(0),
             name_len: u8 = 0,
             short_buf: [12]u8 = @splat(0),
             short_len: u8 = 0,
@@ -124,7 +124,7 @@ pub fn SdFileOps(comptime Comms: type) type {
         };
 
         const SlotRun = struct {
-            slots: [MAX_TOTAL_SLOTS]SlotLoc = @splat(.{}),
+            slots: [max_total_slots]SlotLoc = @splat(.{}),
             count: u8 = 0,
             extended_clusters: u32 = 0,
             mark_next_eod: ?SlotLoc = null,
@@ -147,7 +147,7 @@ pub fn SdFileOps(comptime Comms: type) type {
             fn next(self: *@This(), vol: *const FatVol, io: BlockIo) FileOpsError!?u32 {
                 const c = self.cur orelse return null;
                 self.steps += 1;
-                if (self.steps > MAX_CHAIN_STEPS) return FileOpsError.ClusterLoopDetected;
+                if (self.steps > max_chain_steps) return FileOpsError.ClusterLoopDetected;
                 self.cur = try nextClusterChecked(vol, io, c);
                 if ((self.steps & 1) == 0) {
                     if (self.slow) |sl| self.slow = try nextClusterChecked(vol, io, sl);
@@ -227,7 +227,7 @@ pub fn SdFileOps(comptime Comms: type) type {
             const src_clus = try resolveDirPath(vol, block_io, src_dir, null);
             const found = (try findInDir(vol, block_io, src_clus, .{ .by_name = name })) orelse return FileOpsError.NotFound;
 
-            var ancestors: [MAX_DIR_DEPTH]u32 = @splat(0);
+            var ancestors: [max_dir_depth]u32 = @splat(0);
             var anc_count: usize = 0;
             const dst_clus = try resolveDirPath(vol, block_io, dst_dir, .{ .buf = &ancestors, .count = &anc_count });
 
@@ -445,14 +445,14 @@ pub fn SdFileOps(comptime Comms: type) type {
 
         fn scanDirLiveEntries(vol: *const FatVol, block_io: BlockIo, dir_clus: u32, include_dots: bool, ctx: anytype) FileOpsError!void {
             var lfn = LfnReader{};
-            var lfn_slots: [MAX_LFN_SLOTS]SlotLoc = @splat(.{});
+            var lfn_slots: [max_lfn_slots]SlotLoc = @splat(.{});
             var lfn_slot_cnt: u8 = 0;
             var sec: [SECTOR_SIZE]u8 = undefined;
             var walk = ClusterWalker.init(dir_clus);
             while (try walk.next(vol, block_io)) |clus| {
                 const base_lba = try clusterToLba(vol, clus);
-                var s: u32 = 0;
-                while (s < vol.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..vol.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     const lba = base_lba + s;
                     try readSector(block_io, lba, &sec);
                     var off: usize = 0;
@@ -467,7 +467,7 @@ pub fn SdFileOps(comptime Comms: type) type {
                         if (ent[11] == 0x0F) {
                             if ((ent[0] & 0x40) != 0) lfn_slot_cnt = 0;
                             lfn.feed(ent);
-                            if (lfn.active and lfn_slot_cnt < MAX_LFN_SLOTS) {
+                            if (lfn.active and lfn_slot_cnt < max_lfn_slots) {
                                 lfn_slots[lfn_slot_cnt] = .{ .lba = lba, .offset = @intCast(off) };
                                 lfn_slot_cnt += 1;
                             } else lfn_slot_cnt = 0;
@@ -580,7 +580,7 @@ pub fn SdFileOps(comptime Comms: type) type {
         }
 
         fn allocateContiguousDirSlots(vol: *const FatVol, block_io: BlockIo, dir_clus: u32, needed: u8) FileOpsError!SlotRun {
-            if (needed == 0 or needed > MAX_TOTAL_SLOTS) return FileOpsError.InvalidFileName;
+            if (needed == 0 or needed > max_total_slots) return FileOpsError.InvalidFileName;
             var run = SlotRun{};
             var sec: [SECTOR_SIZE]u8 = undefined;
             var walk = ClusterWalker.init(dir_clus);
@@ -589,8 +589,8 @@ pub fn SdFileOps(comptime Comms: type) type {
             while (try walk.next(vol, block_io)) |clus| {
                 last_clus = clus;
                 const base_lba = try clusterToLba(vol, clus);
-                var s: u32 = 0;
-                while (s < vol.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..vol.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     const lba = base_lba + s;
                     try readSector(block_io, lba, &sec);
                     var off: usize = 0;
@@ -663,8 +663,8 @@ pub fn SdFileOps(comptime Comms: type) type {
             try readSector(block_io, found.short_slot.lba, &sec);
             sec[found.short_slot.offset] = 0xE5;
             try writeSector(block_io, found.short_slot.lba, &sec);
-            var i: u8 = 0;
-            while (i < found.lfn_count) : (i += 1) {
+            for (0..found.lfn_count) |i_idx| {
+                const i: u8 = @intCast(i_idx);
                 const sl = found.lfn_slots[i];
                 try readSector(block_io, sl.lba, &sec);
                 sec[sl.offset] = 0xE5;
@@ -682,8 +682,7 @@ pub fn SdFileOps(comptime Comms: type) type {
 
         fn isClusterAncestorViaDotDot(vol: *const FatVol, block_io: BlockIo, start_clus: u32, candidate: u32) FileOpsError!bool {
             var cur = start_clus;
-            var depth: usize = 0;
-            while (depth < MAX_DIR_DEPTH) : (depth += 1) {
+            for (0..max_dir_depth) |_| {
                 if (cur == candidate) return true;
                 if (cur == 0 or cur == vol.bpb.root_cluster) return false;
                 const dd = (try findInDir(vol, block_io, cur, .dotdot)) orelse return false;
@@ -697,8 +696,8 @@ pub fn SdFileOps(comptime Comms: type) type {
         fn allocCluster(vol: *const FatVol, block_io: BlockIo) FileOpsError!u32 {
             var sec: [SECTOR_SIZE]u8 = undefined;
             const max_clus: u64 = @as(u64, vol.bpb.total_clusters) + 2;
-            var fat_sec: u32 = 0;
-            while (fat_sec < vol.bpb.fat_size_sectors) : (fat_sec += 1) {
+            for (0..vol.bpb.fat_size_sectors) |fat_sec_idx| {
+                const fat_sec: u32 = @intCast(fat_sec_idx);
                 const base_clus: u64 = @as(u64, fat_sec) * 128;
                 if (base_clus >= max_clus) break;
                 try readSector(block_io, vol.bpb.fat_start_lba + fat_sec, &sec);
@@ -722,8 +721,8 @@ pub fn SdFileOps(comptime Comms: type) type {
             const ent_off: usize = @intCast(byte_off % SECTOR_SIZE);
             if (sec_off >= vol.bpb.fat_size_sectors) return FileOpsError.BadCluster;
             var sec: [SECTOR_SIZE]u8 = undefined;
-            var copy: u8 = 0;
-            while (copy < vol.bpb.num_fats) : (copy += 1) {
+            for (0..vol.bpb.num_fats) |copy_idx| {
+                const copy: u8 = @intCast(copy_idx);
                 const lba = vol.bpb.fat_start_lba + @as(u32, copy) * vol.bpb.fat_size_sectors + sec_off;
                 try readSector(block_io, lba, &sec);
                 const prev = std.mem.readInt(u32, sec[ent_off..][0..4], .little);
@@ -837,7 +836,7 @@ const LfnReader = struct {
     active: bool = false,
     expected_seq: u8 = 0,
     checksum: u8 = 0,
-    ucs2: [MAX_NAME_LEN]u16 = @splat(0),
+    ucs2: [max_name_len]u16 = @splat(0),
     max_len: usize = 0,
     fn reset(self: *LfnReader) void {
         self.active = false;
@@ -846,7 +845,7 @@ const LfnReader = struct {
     }
     fn feed(self: *LfnReader, ent: []const u8) void {
         const seq = ent[0] & 0x1F;
-        if (seq == 0 or seq > MAX_LFN_SLOTS) return self.reset();
+        if (seq == 0 or seq > max_lfn_slots) return self.reset();
         if ((ent[0] & 0x40) != 0) {
             self.* = .{ .active = true, .expected_seq = seq, .checksum = ent[13] };
         } else if (!self.active or seq != self.expected_seq or ent[13] != self.checksum) return self.reset();
@@ -864,7 +863,7 @@ const LfnReader = struct {
         }
         self.expected_seq = seq - 1;
     }
-    fn finalize(self: *const LfnReader, expected_csum: u8, out: *[MAX_NAME_LEN]u8) ?u8 {
+    fn finalize(self: *const LfnReader, expected_csum: u8, out: *[max_name_len]u8) ?u8 {
         if (!self.active or self.expected_seq != 0 or self.checksum != expected_csum or self.max_len == 0) return null;
         var dst: usize = 0;
         for (self.ucs2[0..self.max_len]) |cu| {
@@ -1013,7 +1012,7 @@ test "classifyKind and validateEntryName reject illegal names and classify exten
     try std.testing.expectError(FileOpsError.InvalidFileName, validateEntryName("trailing."));
     try std.testing.expectError(FileOpsError.InvalidFileName, validateEntryName(" leading"));
     try std.testing.expectError(FileOpsError.InvalidFileName, validateEntryName("trailing "));
-    const too_long: [MAX_NAME_LEN + 1]u8 = @splat('A');
+    const too_long: [max_name_len + 1]u8 = @splat('A');
     try std.testing.expectError(FileOpsError.InvalidFileName, validateEntryName(&too_long));
 }
 
@@ -1036,7 +1035,7 @@ const TestComms = struct {
     };
 
     pub const DirEntry = struct {
-        name_buf: [MAX_NAME_LEN]u8 = @splat(0),
+        name_buf: [max_name_len]u8 = @splat(0),
         name_len: u8 = 0,
         is_dir: bool = false,
         first_cluster: u32 = 0,
@@ -1148,8 +1147,8 @@ const TestComms = struct {
             var cur: ?u32 = dir_clus;
             while (cur) |c| {
                 const base = try self.bpb.clusterToLba(c);
-                var s: u32 = 0;
-                while (s < self.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..self.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     self.io.readSector(self.io.ptr, base + s, &self.sector_buf) catch return Fat32Error.IoFailed;
                     var off: usize = 0;
                     while (off < SECTOR_SIZE) : (off += 32) {
@@ -1282,8 +1281,8 @@ const TestComms = struct {
             var cur: ?u32 = dir_clus;
             while (cur) |c| {
                 const base = try vol.bpb.clusterToLba(c);
-                var s: u32 = 0;
-                while (s < vol.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..vol.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     const lba = base + s;
                     vol.io.readSector(vol.io.ptr, lba, &sec) catch return AtomicError.IoFailed;
                     var off: usize = 0;
@@ -1300,8 +1299,8 @@ const TestComms = struct {
             const so: u32 = @intCast((clus * 4) / SECTOR_SIZE);
             const eo: usize = @intCast((clus * 4) % SECTOR_SIZE);
             var sec: [SECTOR_SIZE]u8 = undefined;
-            var copy: u8 = 0;
-            while (copy < vol.bpb.num_fats) : (copy += 1) {
+            for (0..vol.bpb.num_fats) |copy_idx| {
+                const copy: u8 = @intCast(copy_idx);
                 const lba = vol.bpb.fat_start_lba + @as(u32, copy) * vol.bpb.fat_size_sectors + so;
                 vol.io.readSector(vol.io.ptr, lba, &sec) catch return AtomicError.IoFailed;
                 std.mem.writeInt(u32, sec[eo..][0..4], val, .little);
@@ -1311,8 +1310,8 @@ const TestComms = struct {
 
         fn allocOne(self: *@This()) AtomicError!u32 {
             var sec: [SECTOR_SIZE]u8 = undefined;
-            var c: u32 = 2;
-            while (c < self.vol.bpb.total_clusters + 2) : (c += 1) {
+            for (2..self.vol.bpb.total_clusters + 2) |c_idx| {
+                const c: u32 = @intCast(c_idx);
                 const so: u32 = @intCast((c * 4) / SECTOR_SIZE);
                 const eo: usize = @intCast((c * 4) % SECTOR_SIZE);
                 self.vol.io.readSector(self.vol.io.ptr, self.vol.bpb.fat_start_lba + so, &sec) catch return AtomicError.IoFailed;
@@ -1405,8 +1404,8 @@ const TestComms = struct {
             var cur_d: ?u32 = self.dir_cluster;
             outer: while (cur_d) |dc| {
                 const base = try self.vol.bpb.clusterToLba(dc);
-                var s: u32 = 0;
-                while (s < self.vol.bpb.sectors_per_cluster) : (s += 1) {
+                for (0..self.vol.bpb.sectors_per_cluster) |s_idx| {
+                    const s: u32 = @intCast(s_idx);
                     const lba = base + s;
                     self.vol.io.readSector(self.vol.io.ptr, lba, &sec) catch return AtomicError.IoFailed;
                     var off: usize = 0;
@@ -1496,8 +1495,8 @@ const TestRamDisk = struct {
 
     fn countFat0Free(self: *const @This()) u32 {
         var free: u32 = 0;
-        var clus: u32 = 2;
-        while (clus < 122) : (clus += 1) {
+        for (2..122) |clus_idx| {
+            const clus: u32 = @intCast(clus_idx);
             const so: usize = @intCast((clus * 4) / SECTOR_SIZE);
             const eo: usize = @intCast((clus * 4) % SECTOR_SIZE);
             if ((std.mem.readInt(u32, self.sectors[4 + so][eo..][0..4], .little) & 0x0FFF_FFFF) == 0) free += 1;

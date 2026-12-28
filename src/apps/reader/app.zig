@@ -46,7 +46,7 @@ pub const BookCatalogEntry = catalog_mod.BookCatalogEntry;
 pub const ReadingStats = stats_mod.ReadingStats;
 pub const ImportReport = export_mod.ImportReport;
 
-pub const APP_DESCRIPTOR = os.AppDescriptor{
+pub const app_descriptor = os.AppDescriptor{
     .id = "reader",
     .title = "E-Reader",
     .icon = .reader,
@@ -110,7 +110,7 @@ pub const ReaderApp = struct {
     }
 
     pub fn asApp(self: *ReaderApp) os.App {
-        return os.App.from(ReaderApp, self, APP_DESCRIPTOR);
+        return os.App.from(ReaderApp, self, app_descriptor);
     }
 
     pub fn attachBookLoader(self: *ReaderApp, hook: ?BookLoaderHook) void {
@@ -320,7 +320,7 @@ pub const ReaderApp = struct {
         if (summary.spine_count == 0) return error.InvalidOpf;
         @import("epub_opf.zig").populateOpfPkgSummary(&self.epub_pkg, summary);
 
-        var ncx_href_buf: [epub_mod.MAX_HREF_LEN]u8 = @splat(0);
+        var ncx_href_buf: [epub_mod.max_href_len]u8 = @splat(0);
         var ncx_href_len: usize = 0;
         if (@import("epub_opf.zig").findNcxHrefInOpf(opf_xml)) |nh| {
             ncx_href_len = @min(nh.len, ncx_href_buf.len);
@@ -551,7 +551,7 @@ pub const ReaderApp = struct {
             }
         };
         var sk = Sink{ .ctrl = &self.ctrl };
-        _ = epub_mod.extractPageLinesWithSink(xhtml, &self.epub_pages, page_index, cfg, controller_mod.MAX_PAGE_TEXT_LINES, .{ .ctx = &sk, .emit_fn = Sink.onLine }) catch 0;
+        _ = epub_mod.extractPageLinesWithSink(xhtml, &self.epub_pages, page_index, cfg, controller_mod.max_page_text_lines, .{ .ctx = &sk, .emit_fn = Sink.onLine }) catch 0;
     }
 
     pub fn searchActiveChapter(self: *ReaderApp, query: []const u8, options: search_mod.SearchOptions, chapter_bytes: []const u8) usize {

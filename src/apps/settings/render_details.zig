@@ -24,8 +24,8 @@ noinline fn fillCapsuleSegment(surf: *ui_gfx.Surface, bar_in: Rect, seg_x: u16, 
     const sx1: u16 = @min(seg_x +| seg_w, bar_in.right());
     if (sx1 <= sx0) return;
 
-    var dy: u16 = 0;
-    while (dy < bar_in.h) : (dy += 1) {
+    for (0..bar_in.h) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
         const py = bar_in.y +| dy;
         var dx_cap: u16 = 0;
         if (r > 0) {

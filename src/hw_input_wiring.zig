@@ -13,7 +13,7 @@
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
-const board = @import("board/root.zig");
+const board = @import("board");
 
 const tg = board.touch_gestures;
 const be = board.button_ergonomics;
@@ -38,8 +38,7 @@ pub fn clampTouchCoord(x: u16, y: u16) struct { x: u16, y: u16 } {
 }
 
 fn riicWaitFlag(mmio: board.hal_mmio.MmioBus, base: usize, mask: u8, poll_limit: u32) bool {
-    var i: u32 = 0;
-    while (i < poll_limit) : (i += 1) {
+    for (0..poll_limit) |_| {
         const sr = mmio.read8(base + riic.off_icsr2);
         if ((sr & (riic.icsr2_nackf | riic.icsr2_al)) != 0) return false;
         if ((sr & mask) != 0) return true;

@@ -12,7 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
-const board = @import("board/root.zig");
+const board = @import("board");
 const in_place_init = @import("in_place_init.zig");
 const media = @import("hw_media_hooks.zig");
 const rbook_opt = @import("hw_rbook_opt.zig");
@@ -265,13 +265,13 @@ pub fn WaveCHooks(
             if (vocabStorePtr()) |vs| {
                 const vbuf = sdramSlice(sdram_vocab_io_base, sdram_vocab_io_size);
                 if (vbuf.len > 0) {
-                    if (sys.hw_services.sd_svc.readFile(ReaderMod.vocab_builder.DEFAULT_STATE_PATH, vbuf)) |vn| {
+                    if (sys.hw_services.sd_svc.readFile(ReaderMod.vocab_builder.default_state_path, vbuf)) |vn| {
                         _ = vs.parseText(vbuf[0..vn], null);
                     } else |_| {}
                 }
             }
             // Restore /STATE/APPS.BIN in-place (zero multi-KiB stack copy) and register tiles into Launcher.
-            if (sys.hw_services.sd_svc.readFile(board.app_installer.STATE_FILE_PATH, &self.apps_state_buf)) |n| {
+            if (sys.hw_services.sd_svc.readFile(board.app_installer.state_file_path, &self.apps_state_buf)) |n| {
                 if (self.app_registry.decodeStateInto(self.apps_state_buf[0..n])) |_| {
                     self.apps_state_loaded = true;
                     for (self.app_registry.installedSlice()) |*inst| {
@@ -292,7 +292,7 @@ pub fn WaveCHooks(
             // Optional SD offline dictionary (/DICTS/EN.RDIC) + paged CJK glyph atlas (/FONTS/CJK_24.UIGC).
             if (builtin.os.tag == .freestanding) {
                 const dict_buf = sdramSlice(sdram_dict_pack_base, sdram_dict_pack_size);
-                if (sys.hw_services.sd_svc.readFile(ReaderMod.sd_dict.DEFAULT_DICT_PATH, dict_buf)) |dn| {
+                if (sys.hw_services.sd_svc.readFile(ReaderMod.sd_dict.default_dict_path, dict_buf)) |dn| {
                     self.dict_slice_src = .{ .data = dict_buf[0..dn] };
                     self.dict.close();
                     if (self.dict.open(self.dict_slice_src.hook())) |_| {
@@ -302,7 +302,7 @@ pub fn WaveCHooks(
                 } else |_| {}
 
                 const cjk_buf = sdramSlice(sdram_cjk_pack_base, sdram_cjk_pack_size);
-                if (sys.hw_services.sd_svc.readFile(ui_gfx.cjk_atlas.DEFAULT_SD_PATH, cjk_buf)) |cn| {
+                if (sys.hw_services.sd_svc.readFile(ui_gfx.cjk_atlas.default_sd_path, cjk_buf)) |cn| {
                     self.cjk_slice_src = .{ .data = cjk_buf[0..cn] };
                     const atlas: *ui_gfx.CjkAtlas = @ptrFromInt(sdram_cjk_atlas_base);
                     in_place_init.initDefaultsInPlace(ui_gfx.CjkAtlas, atlas, &.{});
@@ -455,14 +455,14 @@ pub fn WaveCHooks(
             const sys = self.sys_ptr orelse return AppErr.NoSdCard;
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return AppErr.NoSdCard;
             sys.hw_services.rebindIoPtrs();
-            const items = sys.hw_services.sd_svc.listDir(board.app_installer.PACKAGES_DIR, &sys.hw_services.dir_entries_scratch) catch return 0;
+            const items = sys.hw_services.sd_svc.listDir(board.app_installer.packages_dir, &sys.hw_services.dir_entries_scratch) catch return 0;
             var count: usize = 0;
             for (items) |*it| {
                 if (it.is_dir or count >= out.len) continue;
                 const nm = it.name();
                 if (!media.endsWithIgnoreCase(nm, ".FWAPP")) continue;
                 var pbuf: [64]u8 = undefined;
-                const full = media.joinDirAndFile(&pbuf, board.app_installer.PACKAGES_DIR, nm) orelse continue;
+                const full = media.joinDirAndFile(&pbuf, board.app_installer.packages_dir, nm) orelse continue;
                 out[count] = SettingsMod.PackageCandidate.init(full, nm, it.file_size);
                 count += 1;
             }
@@ -757,7 +757,7 @@ pub fn WaveCHooks(
                 .{ .id = "settings", .title = "Settings", .ram_kib = 64, .can_stop = false },
                 .{ .id = "files", .title = "File Explorer", .ram_kib = 48, .can_stop = true },
             };
-            var tasks: [SettingsMod.task_manager.MAX_TASKS]SettingsMod.TaskEntry = undefined;
+            var tasks: [SettingsMod.task_manager.max_tasks]SettingsMod.TaskEntry = undefined;
             var count: usize = 0;
             for (builtin_rows) |row| {
                 const st: SettingsMod.TaskAppState = if (std.mem.eql(u8, active_id, row.id))

@@ -15,10 +15,10 @@ const Rect = ui_gfx.Rect;
 const Color = ui_gfx.Color;
 const RenderCtx = ui_gfx.RenderCtx;
 
-pub const MAX_TASKS: usize = 12;
-pub const MAX_VISIBLE_ROWS: usize = 6;
-pub const RAIL_COUNT: usize = 9;
-pub const MEMORY_BAR_COUNT: usize = 6;
+pub const max_tasks: usize = 12;
+pub const max_visible_rows: usize = 6;
+pub const rail_count: usize = 9;
+pub const memory_bar_count: usize = 6;
 
 pub const Tab = enum(u8) {
     tasks = 0,
@@ -112,7 +112,7 @@ pub const RailMask = packed struct(u16) {
     xu316: bool = false,
     _reserved: u7 = 0,
 
-    pub const labels: [RAIL_COUNT][]const u8 = .{
+    pub const labels: [rail_count][]const u8 = .{
         "EPD HV",
         "Frontlight",
         "Wi-Fi C6",
@@ -133,7 +133,7 @@ pub const RailMask = packed struct(u16) {
     }
 
     pub fn isOn(self: RailMask, idx: usize) bool {
-        if (idx >= RAIL_COUNT) return false;
+        if (idx >= rail_count) return false;
         return ((self.toU16() >> @intCast(idx)) & 1) != 0;
     }
 
@@ -276,7 +276,7 @@ pub const TaskManagerApp = struct {
     entry_source: EntrySource = .settings_system_monitor,
     back_requested: bool = false,
 
-    tasks: [MAX_TASKS]TaskEntry = @splat(.{}),
+    tasks: [max_tasks]TaskEntry = @splat(.{}),
     task_count: usize = 0,
     selected_task: usize = 0,
     scroll_offset: usize = 0,
@@ -316,7 +316,7 @@ pub const TaskManagerApp = struct {
                 return true;
             }
         }
-        if (self.task_count >= MAX_TASKS) return false;
+        if (self.task_count >= max_tasks) return false;
         self.tasks[self.task_count] = entry;
         self.task_count += 1;
         return true;
@@ -443,7 +443,7 @@ pub const Layout = struct {
 
     // Tasks tab
     cpu_summary_card: Rect = .{},
-    task_rows: [MAX_VISIBLE_ROWS]Rect = @splat(.{}),
+    task_rows: [max_visible_rows]Rect = @splat(.{}),
     visible_rows: usize = 0,
 
     // Power & Rails tab
@@ -453,11 +453,11 @@ pub const Layout = struct {
     charge_limit_card: Rect = .{},
     charge_limit_toggle: Rect = .{},
     rails_card: Rect = .{},
-    rail_chips: [RAIL_COUNT]Rect = @splat(.{}),
+    rail_chips: [rail_count]Rect = @splat(.{}),
     sleep_rails_btn: Rect = .{},
 
     // Memory tab
-    mem_cards: [MEMORY_BAR_COUNT]Rect = @splat(.{}),
+    mem_cards: [memory_bar_count]Rect = @splat(.{}),
 
     pub fn compute(w: u16, h: u16) Layout {
         var lo = Layout{};
@@ -498,8 +498,7 @@ pub const Layout = struct {
         const list_y: u16 = lo.cpu_summary_card.bottom() +| (if (compact) @as(u16, 10) else 16);
         const row_h: u16 = if (compact) 96 else 144;
         const row_gap: u16 = if (compact) 8 else 14;
-        var ri: usize = 0;
-        while (ri < MAX_VISIBLE_ROWS) : (ri += 1) {
+        for (0..max_visible_rows) |ri| {
             const ry: u16 = list_y +| @as(u16, @intCast(ri)) *| (row_h +| row_gap);
             if (ry +| row_h > h -| pad) break;
             lo.task_rows[ri] = Rect.init(body.x, ry, body.w, row_h).clamp(w, h);
@@ -544,8 +543,8 @@ pub const Layout = struct {
         // Memory tab geometry (6 stacked progress-bar cards)
         if (!body.isEmpty()) {
             const m_gap: u16 = if (compact) 8 else 16;
-            const total_gap: u16 = m_gap * @as(u16, MEMORY_BAR_COUNT - 1);
-            const card_h: u16 = @min((body.h -| total_gap) / MEMORY_BAR_COUNT, if (compact) @as(u16, 100) else 156);
+            const total_gap: u16 = m_gap * @as(u16, memory_bar_count - 1);
+            const card_h: u16 = @min((body.h -| total_gap) / memory_bar_count, if (compact) @as(u16, 100) else 156);
             if (card_h >= 48) {
                 for (&lo.mem_cards, 0..) |*mc, idx| {
                     const my: u16 = body.y +| @as(u16, @intCast(idx)) *| (card_h +| m_gap);
@@ -872,7 +871,7 @@ fn drawMemoryTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) 
     const th = ctx.theme;
     const m = &app.memory;
     const Unit = enum { bytes_as_kib, kib_as_mib, mib };
-    const specs = [MEMORY_BAR_COUNT]struct { name: []const u8, sub: []const u8, used: ?u32, total: ?u32, unit: Unit, sd: bool }{
+    const specs = [memory_bar_count]struct { name: []const u8, sub: []const u8, used: ?u32, total: ?u32, unit: Unit, sd: bool }{
         .{ .name = "MRAM_APP_A (CPU0)", .sub = "Internal Execute-in-Place Slot A", .used = m.mram_app_a_used_bytes, .total = m.mram_app_a_total_bytes, .unit = .bytes_as_kib, .sd = false },
         .{ .name = "SRAM_CPU0 .bss", .sub = "Cortex-M85 OS Static RAM", .used = m.sram_cpu0_bss_used_bytes, .total = m.sram_cpu0_total_bytes, .unit = .bytes_as_kib, .sd = false },
         .{ .name = "DTCM Stack (MSP)", .sub = "Live Cortex-M85 Stack Depth / 32 KiB", .used = m.dtcm_stack_used_bytes, .total = m.dtcm_stack_total_bytes, .unit = .bytes_as_kib, .sd = false },
@@ -928,11 +927,7 @@ fn drawPillBtn(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, text: []const u8,
     txt(ctx, r.insetXY(6, 0), role, text, .center, fg_c, fill_c);
 }
 
-fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = @min(dst.len, src.len);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyTrunc = ui_gfx.copyTrunc;
 
 fn fmtBuf(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return fmt_text.print(buf, fmt, args);

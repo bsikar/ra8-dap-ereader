@@ -300,7 +300,7 @@ fn renderSettingsTypographyTab(
     var sw = ui_gfx.fmt.SliceWriter.init(&val_buf);
     sw.writeUint(s.font_size_pt);
     sw.writeSlice(" pt");
-    ops += drawStepperRow(ctx, lo.font_size_row, "Font Size", sw.written(), pill_font, s.font_size_pt <= settings_mod.STEP_FONT_SIZE_MIN_PT, s.font_size_pt >= settings_mod.STEP_FONT_SIZE_MAX_PT);
+    ops += drawStepperRow(ctx, lo.font_size_row, "Font Size", sw.written(), pill_font, s.font_size_pt <= settings_mod.step_font_size_min_pt, s.font_size_pt >= settings_mod.step_font_size_max_pt);
 
     if (!lo.bold_row.isEmpty()) {
         ui_gfx.drawCardElevated(ctx.surf, lo.bold_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
@@ -413,10 +413,10 @@ fn renderSettingsLayoutTab(
         ops += 2;
     }
 
-    ops += drawStepperRow(ctx, lo.margin_h_row, "Left / Right Margin", fmtPx(&val_buf, s.margins.left), pill_font, s.margins.left <= settings_mod.STEP_MARGIN_H_MIN_PX, s.margins.left >= settings_mod.STEP_MARGIN_H_MAX_PX);
-    ops += drawStepperRow(ctx, lo.margin_v_row, "Top / Bottom Margin", fmtPx(&val_buf, s.margins.top), pill_font, s.margins.top <= settings_mod.STEP_MARGIN_V_MIN_PX, s.margins.top >= settings_mod.STEP_MARGIN_V_MAX_PX);
-    ops += drawStepperRow(ctx, lo.line_space_row, "Line Spacing", ui_gfx.fmt.fmtPercent(&val_buf, s.line_spacing_pct), pill_font, s.line_spacing_pct <= settings_mod.STEP_LINE_SPACING_MIN_PCT, s.line_spacing_pct >= settings_mod.STEP_LINE_SPACING_MAX_PCT);
-    ops += drawStepperRow(ctx, lo.para_gap_row, "Paragraph Gap", fmtPx(&val_buf, s.para_spacing_px), pill_font, s.para_spacing_px <= settings_mod.MIN_PARA_SPACING_PX, s.para_spacing_px >= settings_mod.MAX_PARA_SPACING_PX);
+    ops += drawStepperRow(ctx, lo.margin_h_row, "Left / Right Margin", fmtPx(&val_buf, s.margins.left), pill_font, s.margins.left <= settings_mod.step_margin_h_min_px, s.margins.left >= settings_mod.step_margin_h_max_px);
+    ops += drawStepperRow(ctx, lo.margin_v_row, "Top / Bottom Margin", fmtPx(&val_buf, s.margins.top), pill_font, s.margins.top <= settings_mod.step_margin_v_min_px, s.margins.top >= settings_mod.step_margin_v_max_px);
+    ops += drawStepperRow(ctx, lo.line_space_row, "Line Spacing", ui_gfx.fmt.fmtPercent(&val_buf, s.line_spacing_pct), pill_font, s.line_spacing_pct <= settings_mod.step_line_spacing_min_pct, s.line_spacing_pct >= settings_mod.step_line_spacing_max_pct);
+    ops += drawStepperRow(ctx, lo.para_gap_row, "Paragraph Gap", fmtPx(&val_buf, s.para_spacing_px), pill_font, s.para_spacing_px <= settings_mod.min_para_spacing_px, s.para_spacing_px >= settings_mod.max_para_spacing_px);
 
     if (!lo.align_card.isEmpty()) {
         ui_gfx.drawCardElevated(ctx.surf, lo.align_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);

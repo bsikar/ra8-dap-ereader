@@ -6,45 +6,45 @@
 
 const std = @import("std");
 
-pub const DISPLAY_WIDTH_PX: u16 = 1072;
-pub const DISPLAY_HEIGHT_PX: u16 = 1448;
+pub const display_width_px: u16 = 1072;
+pub const display_height_px: u16 = 1448;
 
-pub const MIN_FONT_SIZE_PT: u8 = 8;
-pub const MAX_FONT_SIZE_PT: u8 = 48;
-pub const DEFAULT_FONT_SIZE_PT: u8 = 16;
+pub const min_font_size_pt: u8 = 8;
+pub const max_font_size_pt: u8 = 48;
+pub const default_font_size_pt: u8 = 16;
 
-pub const MIN_MARGIN_PX: u16 = 0;
-pub const MAX_MARGIN_PX: u16 = 120;
-pub const DEFAULT_MARGIN_H_PX: u16 = 48;
-pub const DEFAULT_MARGIN_V_PX: u16 = 56;
+pub const min_margin_px: u16 = 0;
+pub const max_margin_px: u16 = 120;
+pub const default_margin_h_px: u16 = 48;
+pub const default_margin_v_px: u16 = 56;
 
-pub const MIN_LINE_SPACING_PCT: u16 = 100;
-pub const MAX_LINE_SPACING_PCT: u16 = 220;
-pub const DEFAULT_LINE_SPACING_PCT: u16 = 135;
+pub const min_line_spacing_pct: u16 = 100;
+pub const max_line_spacing_pct: u16 = 220;
+pub const default_line_spacing_pct: u16 = 135;
 
-pub const MIN_PARA_SPACING_PX: u8 = 0;
-pub const MAX_PARA_SPACING_PX: u8 = 24;
-pub const DEFAULT_PARA_SPACING_PX: u8 = 12;
-pub const STEP_PARA_SPACING_PX: u8 = 4;
+pub const min_para_spacing_px: u8 = 0;
+pub const max_para_spacing_px: u8 = 24;
+pub const default_para_spacing_px: u8 = 12;
+pub const step_para_spacing_px: u8 = 4;
 
-pub const STEP_MARGIN_H_MIN_PX: u16 = 16;
-pub const STEP_MARGIN_H_MAX_PX: u16 = 120;
-pub const STEP_MARGIN_H_PX: u16 = 8;
-pub const STEP_MARGIN_V_MIN_PX: u16 = 24;
-pub const STEP_MARGIN_V_MAX_PX: u16 = 112;
-pub const STEP_MARGIN_V_PX: u16 = 8;
+pub const step_margin_h_min_px: u16 = 16;
+pub const step_margin_h_max_px: u16 = 120;
+pub const step_margin_h_px: u16 = 8;
+pub const step_margin_v_min_px: u16 = 24;
+pub const step_margin_v_max_px: u16 = 112;
+pub const step_margin_v_px: u16 = 8;
 
-pub const STEP_LINE_SPACING_MIN_PCT: u16 = 110;
-pub const STEP_LINE_SPACING_MAX_PCT: u16 = 210;
-pub const STEP_LINE_SPACING_PCT: u16 = 10;
+pub const step_line_spacing_min_pct: u16 = 110;
+pub const step_line_spacing_max_pct: u16 = 210;
+pub const step_line_spacing_pct: u16 = 10;
 
-pub const STEP_FONT_SIZE_MIN_PT: u8 = 12;
-pub const STEP_FONT_SIZE_MAX_PT: u8 = 36;
-pub const STEP_FONT_SIZE_PT: u8 = 2;
+pub const step_font_size_min_pt: u8 = 12;
+pub const step_font_size_max_pt: u8 = 36;
+pub const step_font_size_pt: u8 = 2;
 
-pub const MAX_GC16_CADENCE: u8 = 30;
-pub const DEFAULT_GC16_CADENCE: u8 = 6;
-pub const GC16_CADENCE_PRESETS = [_]u8{ 0, 3, 6, 12, 20 };
+pub const max_gc16_cadence: u8 = 30;
+pub const default_gc16_cadence: u8 = 6;
+pub const gc16_cadence_presets = [_]u8{ 0, 3, 6, 12, 20 };
 
 pub const SETTINGS_MAGIC = [4]u8{ 'E', 'R', 'S', 'T' };
 pub const SETTINGS_VERSION_V1: u16 = 1;
@@ -259,17 +259,17 @@ pub const FooterStyle = enum(u8) {
 };
 
 pub const Margins = struct {
-    top: u16 = DEFAULT_MARGIN_V_PX,
-    bottom: u16 = DEFAULT_MARGIN_V_PX,
-    left: u16 = DEFAULT_MARGIN_H_PX,
-    right: u16 = DEFAULT_MARGIN_H_PX,
+    top: u16 = default_margin_v_px,
+    bottom: u16 = default_margin_v_px,
+    left: u16 = default_margin_h_px,
+    right: u16 = default_margin_h_px,
 
     pub fn clamped(self: Margins) Margins {
         return .{
-            .top = std.math.clamp(self.top, MIN_MARGIN_PX, MAX_MARGIN_PX),
-            .bottom = std.math.clamp(self.bottom, MIN_MARGIN_PX, MAX_MARGIN_PX),
-            .left = std.math.clamp(self.left, MIN_MARGIN_PX, MAX_MARGIN_PX),
-            .right = std.math.clamp(self.right, MIN_MARGIN_PX, MAX_MARGIN_PX),
+            .top = std.math.clamp(self.top, min_margin_px, max_margin_px),
+            .bottom = std.math.clamp(self.bottom, min_margin_px, max_margin_px),
+            .left = std.math.clamp(self.left, min_margin_px, max_margin_px),
+            .right = std.math.clamp(self.right, min_margin_px, max_margin_px),
         };
     }
 
@@ -357,17 +357,17 @@ pub const FrontlightState = struct {
 
 pub const ReaderSettings = struct {
     font_family: FontFamily = .serif,
-    font_size_pt: u8 = DEFAULT_FONT_SIZE_PT,
+    font_size_pt: u8 = default_font_size_pt,
     margins: Margins = .{},
-    line_spacing_pct: u16 = DEFAULT_LINE_SPACING_PCT,
-    para_spacing_px: u8 = DEFAULT_PARA_SPACING_PX,
+    line_spacing_pct: u16 = default_line_spacing_pct,
+    para_spacing_px: u8 = default_para_spacing_px,
     text_align: TextAlignment = .justified,
     footer_style: FooterStyle = .full,
     footer_info_mode: FooterInfoMode = .page_count,
     show_status_bar: bool = true,
     font_bold: bool = false,
     frontlight: FrontlightState = .{},
-    gc16_cadence: u8 = DEFAULT_GC16_CADENCE,
+    gc16_cadence: u8 = default_gc16_cadence,
     rtl_default: bool = false,
     tap_zone_layout: TapZoneLayout = .standard,
     justify_text: bool = true,
@@ -382,13 +382,13 @@ pub const ReaderSettings = struct {
     }
 
     pub fn normalize(self: *ReaderSettings) void {
-        self.font_size_pt = std.math.clamp(self.font_size_pt, MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT);
+        self.font_size_pt = std.math.clamp(self.font_size_pt, min_font_size_pt, max_font_size_pt);
         self.margins = self.margins.clamped();
-        self.line_spacing_pct = std.math.clamp(self.line_spacing_pct, MIN_LINE_SPACING_PCT, MAX_LINE_SPACING_PCT);
-        self.para_spacing_px = std.math.clamp(self.para_spacing_px, MIN_PARA_SPACING_PX, MAX_PARA_SPACING_PX);
+        self.line_spacing_pct = std.math.clamp(self.line_spacing_pct, min_line_spacing_pct, max_line_spacing_pct);
+        self.para_spacing_px = std.math.clamp(self.para_spacing_px, min_para_spacing_px, max_para_spacing_px);
         self.frontlight.brightness_pct = @min(self.frontlight.brightness_pct, 100);
         self.frontlight.warmth_pct = @min(self.frontlight.warmth_pct, 100);
-        self.gc16_cadence = @min(self.gc16_cadence, MAX_GC16_CADENCE);
+        self.gc16_cadence = @min(self.gc16_cadence, max_gc16_cadence);
     }
 
     pub fn isJustified(self: ReaderSettings) bool {
@@ -432,62 +432,62 @@ pub const ReaderSettings = struct {
 
     pub fn stepFontSize(self: *ReaderSettings, delta_pt: i8) void {
         const next: i16 = @as(i16, self.font_size_pt) + @as(i16, delta_pt);
-        self.font_size_pt = @intCast(std.math.clamp(next, MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT));
+        self.font_size_pt = @intCast(std.math.clamp(next, min_font_size_pt, max_font_size_pt));
     }
 
     pub fn stepFontSizePreset(self: *ReaderSettings, dir: i8) void {
         if (dir == 0) return;
-        const delta: i16 = if (dir > 0) STEP_FONT_SIZE_PT else -@as(i16, STEP_FONT_SIZE_PT);
+        const delta: i16 = if (dir > 0) step_font_size_pt else -@as(i16, step_font_size_pt);
         const next: i16 = @as(i16, self.font_size_pt) + delta;
-        self.font_size_pt = @intCast(std.math.clamp(next, STEP_FONT_SIZE_MIN_PT, STEP_FONT_SIZE_MAX_PT));
+        self.font_size_pt = @intCast(std.math.clamp(next, step_font_size_min_pt, step_font_size_max_pt));
     }
 
     pub fn stepMarginH(self: *ReaderSettings, dir: i8) void {
         if (dir == 0) return;
-        const delta: i32 = if (dir > 0) STEP_MARGIN_H_PX else -@as(i32, STEP_MARGIN_H_PX);
-        const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.left) + delta, STEP_MARGIN_H_MIN_PX, STEP_MARGIN_H_MAX_PX));
+        const delta: i32 = if (dir > 0) step_margin_h_px else -@as(i32, step_margin_h_px);
+        const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.left) + delta, step_margin_h_min_px, step_margin_h_max_px));
         self.margins.left = next;
         self.margins.right = next;
     }
 
     pub fn stepMarginV(self: *ReaderSettings, dir: i8) void {
         if (dir == 0) return;
-        const delta: i32 = if (dir > 0) STEP_MARGIN_V_PX else -@as(i32, STEP_MARGIN_V_PX);
-        const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.top) + delta, STEP_MARGIN_V_MIN_PX, STEP_MARGIN_V_MAX_PX));
+        const delta: i32 = if (dir > 0) step_margin_v_px else -@as(i32, step_margin_v_px);
+        const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.top) + delta, step_margin_v_min_px, step_margin_v_max_px));
         self.margins.top = next;
         self.margins.bottom = next;
     }
 
     pub fn stepLineSpacing(self: *ReaderSettings, delta_pct: i16) void {
         const next: i32 = @as(i32, self.line_spacing_pct) + @as(i32, delta_pct);
-        self.line_spacing_pct = @intCast(std.math.clamp(next, MIN_LINE_SPACING_PCT, MAX_LINE_SPACING_PCT));
+        self.line_spacing_pct = @intCast(std.math.clamp(next, min_line_spacing_pct, max_line_spacing_pct));
     }
 
     pub fn stepLineSpacingPreset(self: *ReaderSettings, dir: i8) void {
         if (dir == 0) return;
-        const delta: i32 = if (dir > 0) STEP_LINE_SPACING_PCT else -@as(i32, STEP_LINE_SPACING_PCT);
+        const delta: i32 = if (dir > 0) step_line_spacing_pct else -@as(i32, step_line_spacing_pct);
         const next: i32 = @as(i32, self.line_spacing_pct) + delta;
-        self.line_spacing_pct = @intCast(std.math.clamp(next, STEP_LINE_SPACING_MIN_PCT, STEP_LINE_SPACING_MAX_PCT));
+        self.line_spacing_pct = @intCast(std.math.clamp(next, step_line_spacing_min_pct, step_line_spacing_max_pct));
     }
 
     pub fn stepParaSpacing(self: *ReaderSettings, dir: i8) void {
         if (dir == 0) return;
-        const delta: i16 = if (dir > 0) STEP_PARA_SPACING_PX else -@as(i16, STEP_PARA_SPACING_PX);
+        const delta: i16 = if (dir > 0) step_para_spacing_px else -@as(i16, step_para_spacing_px);
         const next: i16 = @as(i16, self.para_spacing_px) + delta;
-        self.para_spacing_px = @intCast(std.math.clamp(next, MIN_PARA_SPACING_PX, MAX_PARA_SPACING_PX));
+        self.para_spacing_px = @intCast(std.math.clamp(next, min_para_spacing_px, max_para_spacing_px));
     }
 
     pub fn setUniformMargins(self: *ReaderSettings, px: u16) void {
-        const clamped = std.math.clamp(px, MIN_MARGIN_PX, MAX_MARGIN_PX);
+        const clamped = std.math.clamp(px, min_margin_px, max_margin_px);
         self.margins = .{ .top = clamped, .bottom = clamped, .left = clamped, .right = clamped };
     }
 
     pub fn setGc16Cadence(self: *ReaderSettings, cadence: u8) void {
-        self.gc16_cadence = @min(cadence, MAX_GC16_CADENCE);
+        self.gc16_cadence = @min(cadence, max_gc16_cadence);
     }
 
     pub fn setGc16CadencePreset(self: *ReaderSettings, idx: usize) void {
-        const cad = GC16_CADENCE_PRESETS[@min(idx, GC16_CADENCE_PRESETS.len - 1)];
+        const cad = gc16_cadence_presets[@min(idx, gc16_cadence_presets.len - 1)];
         self.gc16_cadence = cad;
         self.fast_du_turns = (cad != 0);
     }
@@ -495,7 +495,7 @@ pub const ReaderSettings = struct {
     pub fn gc16PresetIndex(self: ReaderSettings) usize {
         var best_idx: usize = 0;
         var best_dist: u16 = std.math.maxInt(u16);
-        for (GC16_CADENCE_PRESETS, 0..) |preset, idx| {
+        for (gc16_cadence_presets, 0..) |preset, idx| {
             const dist: u16 = if (self.gc16_cadence >= preset) self.gc16_cadence - preset else preset - self.gc16_cadence;
             if (dist < best_dist) {
                 best_dist = dist;
@@ -508,7 +508,7 @@ pub const ReaderSettings = struct {
     pub fn stepGc16Cadence(self: *ReaderSettings, dir: i8) void {
         if (dir == 0) return;
         const cur: i32 = @intCast(self.gc16PresetIndex());
-        const next: usize = @intCast(std.math.clamp(cur + (if (dir > 0) @as(i32, 1) else -1), 0, @as(i32, GC16_CADENCE_PRESETS.len - 1)));
+        const next: usize = @intCast(std.math.clamp(cur + (if (dir > 0) @as(i32, 1) else -1), 0, @as(i32, gc16_cadence_presets.len - 1)));
         self.setGc16CadencePreset(next);
     }
 
@@ -589,7 +589,7 @@ pub const ReaderSettings = struct {
                 .right = std.mem.readInt(u16, data[14..16], .little),
             },
             .line_spacing_pct = std.mem.readInt(u16, data[16..18], .little),
-            .para_spacing_px = if (ver == SETTINGS_VERSION) data[24] else DEFAULT_PARA_SPACING_PX,
+            .para_spacing_px = if (ver == SETTINGS_VERSION) data[24] else default_para_spacing_px,
             .text_align = if (ver == SETTINGS_VERSION)
                 try TextAlignment.fromByte(data[25])
             else
@@ -635,19 +635,19 @@ test "settings defaults and clamping bounds" {
     try std.testing.expect(!s.rtl_default);
 
     s.stepFontSize(100);
-    try std.testing.expectEqual(MAX_FONT_SIZE_PT, s.font_size_pt);
+    try std.testing.expectEqual(max_font_size_pt, s.font_size_pt);
     s.stepFontSize(-100);
-    try std.testing.expectEqual(MIN_FONT_SIZE_PT, s.font_size_pt);
+    try std.testing.expectEqual(min_font_size_pt, s.font_size_pt);
 
     s.stepLineSpacing(500);
-    try std.testing.expectEqual(MAX_LINE_SPACING_PCT, s.line_spacing_pct);
+    try std.testing.expectEqual(max_line_spacing_pct, s.line_spacing_pct);
     s.stepLineSpacing(-500);
-    try std.testing.expectEqual(MIN_LINE_SPACING_PCT, s.line_spacing_pct);
+    try std.testing.expectEqual(min_line_spacing_pct, s.line_spacing_pct);
 
     s.setUniformMargins(999);
-    try std.testing.expectEqual(MAX_MARGIN_PX, s.margins.left);
-    try std.testing.expectEqual(@as(u16, DISPLAY_WIDTH_PX - 2 * MAX_MARGIN_PX), s.margins.contentWidth(DISPLAY_WIDTH_PX));
-    try std.testing.expectEqual(@as(u16, DISPLAY_HEIGHT_PX - 2 * MAX_MARGIN_PX), s.margins.contentHeight(DISPLAY_HEIGHT_PX));
+    try std.testing.expectEqual(max_margin_px, s.margins.left);
+    try std.testing.expectEqual(@as(u16, display_width_px - 2 * max_margin_px), s.margins.contentWidth(display_width_px));
+    try std.testing.expectEqual(@as(u16, display_height_px - 2 * max_margin_px), s.margins.contentHeight(display_height_px));
 }
 
 test "frontlight presets and cool/warm PWM duty mixing" {
@@ -765,7 +765,7 @@ test "settings v1 backward-compatible decode, v2 fields roundtrip, and KOReader 
     const dec_v1 = try ReaderSettings.decode(&v1);
     try std.testing.expectEqual(FontFamily.sans_serif, dec_v1.font_family);
     try std.testing.expectEqual(@as(u8, 20), dec_v1.font_size_pt);
-    try std.testing.expectEqual(@as(u8, DEFAULT_PARA_SPACING_PX), dec_v1.para_spacing_px);
+    try std.testing.expectEqual(@as(u8, default_para_spacing_px), dec_v1.para_spacing_px);
     try std.testing.expectEqual(TextAlignment.left, dec_v1.text_align);
     try std.testing.expectEqual(FooterStyle.hidden, dec_v1.footer_style);
     try std.testing.expect(dec_v1.show_status_bar);
@@ -789,31 +789,31 @@ test "settings v1 backward-compatible decode, v2 fields roundtrip, and KOReader 
     // 3. Step helpers clamp cleanly to KOReader bounds.
     var st = ReaderSettings.defaults();
     for (0..30) |_| st.stepMarginH(1);
-    try std.testing.expectEqual(STEP_MARGIN_H_MAX_PX, st.margins.left);
-    try std.testing.expectEqual(STEP_MARGIN_H_MAX_PX, st.margins.right);
+    try std.testing.expectEqual(step_margin_h_max_px, st.margins.left);
+    try std.testing.expectEqual(step_margin_h_max_px, st.margins.right);
     for (0..30) |_| st.stepMarginH(-1);
-    try std.testing.expectEqual(STEP_MARGIN_H_MIN_PX, st.margins.left);
+    try std.testing.expectEqual(step_margin_h_min_px, st.margins.left);
 
     for (0..30) |_| st.stepMarginV(1);
-    try std.testing.expectEqual(STEP_MARGIN_V_MAX_PX, st.margins.top);
-    try std.testing.expectEqual(STEP_MARGIN_V_MAX_PX, st.margins.bottom);
+    try std.testing.expectEqual(step_margin_v_max_px, st.margins.top);
+    try std.testing.expectEqual(step_margin_v_max_px, st.margins.bottom);
     for (0..30) |_| st.stepMarginV(-1);
-    try std.testing.expectEqual(STEP_MARGIN_V_MIN_PX, st.margins.top);
+    try std.testing.expectEqual(step_margin_v_min_px, st.margins.top);
 
     for (0..30) |_| st.stepLineSpacingPreset(1);
-    try std.testing.expectEqual(STEP_LINE_SPACING_MAX_PCT, st.line_spacing_pct);
+    try std.testing.expectEqual(step_line_spacing_max_pct, st.line_spacing_pct);
     for (0..30) |_| st.stepLineSpacingPreset(-1);
-    try std.testing.expectEqual(STEP_LINE_SPACING_MIN_PCT, st.line_spacing_pct);
+    try std.testing.expectEqual(step_line_spacing_min_pct, st.line_spacing_pct);
 
     for (0..15) |_| st.stepParaSpacing(1);
-    try std.testing.expectEqual(MAX_PARA_SPACING_PX, st.para_spacing_px);
+    try std.testing.expectEqual(max_para_spacing_px, st.para_spacing_px);
     for (0..15) |_| st.stepParaSpacing(-1);
-    try std.testing.expectEqual(MIN_PARA_SPACING_PX, st.para_spacing_px);
+    try std.testing.expectEqual(min_para_spacing_px, st.para_spacing_px);
 
     for (0..30) |_| st.stepFontSizePreset(1);
-    try std.testing.expectEqual(STEP_FONT_SIZE_MAX_PT, st.font_size_pt);
+    try std.testing.expectEqual(step_font_size_max_pt, st.font_size_pt);
     for (0..30) |_| st.stepFontSizePreset(-1);
-    try std.testing.expectEqual(STEP_FONT_SIZE_MIN_PT, st.font_size_pt);
+    try std.testing.expectEqual(step_font_size_min_pt, st.font_size_pt);
 
     st.setGc16CadencePreset(0);
     try std.testing.expectEqual(@as(u8, 0), st.gc16_cadence);

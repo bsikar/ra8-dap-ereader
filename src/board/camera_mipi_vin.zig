@@ -231,8 +231,7 @@ pub const MipiVinDriver = struct {
         self.mmio.write32(csi + mipi_csi2.off_mct3, 0);
         self.mmio.write32(csi + mipi_csi2.off_rtct, mipi_csi2.rtct_vsrst);
         var idle = false;
-        var i: u32 = 0;
-        while (i < cfg.poll_limit) : (i += 1) {
+        for (0..cfg.poll_limit) |_| {
             if ((self.mmio.read32(csi + mipi_csi2.off_rtst) & mipi_csi2.rtst_vsrsts) == 0) {
                 idle = true;
                 break;
@@ -302,8 +301,7 @@ pub const MipiVinDriver = struct {
         self.mmio.write32(v + vin0.off_mc, mc_now & ~vin0.mc_me);
         self.mmio.write32(v + vin0.off_mtcstop, vin0.mtcstop_req);
         var drained = false;
-        var i: u32 = 0;
-        while (i < poll_limit) : (i += 1) {
+        for (0..poll_limit) |_| {
             if ((self.mmio.read32(v + vin0.off_mtcstop) & vin0.mtcstop_outstand) == 0) {
                 drained = true;
                 break;

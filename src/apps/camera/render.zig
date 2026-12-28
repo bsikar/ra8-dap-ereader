@@ -669,8 +669,7 @@ pub const Renderer = struct {
         const row = y * pw;
         const yu = (if (y > 0) y - 1 else 0) * pw;
         const yd = @min(y + 1, ph - 1) * pw;
-        var x: usize = 0;
-        while (x < pw) : (x += 1) {
+        for (0..pw) |x| {
             const xl = if (x > 0) x - 1 else 0;
             const xr = @min(x + 1, pw - 1);
             const p: i32 = app.preview_luma[row + x];
@@ -693,15 +692,15 @@ pub const Renderer = struct {
         var row_buf: [1088]u8 = undefined;
         var srow0: [cam_app.CameraApp.preview_w]u8 = undefined;
         var srow1: [cam_app.CameraApp.preview_w]u8 = undefined;
-        var cached_y0: usize = std.math.maxInt(usize);
+        var cached_y0: ?usize = null;
         const draw_w: u16 = @min(dst.w, @as(u16, @intCast(row_buf.len)));
         const x_denom: u32 = @max(@as(u32, draw_w) -| 1, 1);
         const y_denom: u32 = @max(@as(u32, dst.h) -| 1, 1);
         const sx_step_q16: u32 = ((pw - 1) << 16) / x_denom;
         const sy_step_q16: u32 = ((ph - 1) << 16) / y_denom;
         var sy_q16: u32 = 0;
-        var dy: u16 = 0;
-        while (dy < dst.h) : (dy += 1) {
+        for (0..dst.h) |dy_idx| {
+            const dy: u16 = @intCast(dy_idx);
             const sy_fp: u32 = sy_q16 >> 8;
             const y0: usize = @min(sy_fp >> 8, ph - 1);
             const y1: usize = @min(y0 + 1, ph - 1);
@@ -713,8 +712,8 @@ pub const Renderer = struct {
             const fy: u32 = sy_fp & 0xFF;
             const iy: u32 = 256 - fy;
             var sx_q16: u32 = 0;
-            var dx: u16 = 0;
-            while (dx < draw_w) : (dx += 1) {
+            for (0..draw_w) |dx_idx| {
+                const dx: u16 = @intCast(dx_idx);
                 const sx_fp: u32 = sx_q16 >> 8;
                 const x0: usize = @min(sx_fp >> 8, pw - 1);
                 const x1: usize = @min(x0 + 1, pw - 1);
@@ -735,8 +734,7 @@ pub const Renderer = struct {
                 const row_off: usize = @as(usize, gy) * surf.stride_bytes + ((surf.clip.x +| dst.x) >> 1);
                 const pairs: usize = draw_w >> 1;
                 if (row_off + pairs <= buf.len) {
-                    var p: usize = 0;
-                    while (p < pairs) : (p += 1) {
+                    for (0..pairs) |p| {
                         const px0: u16 = dst.x +| @as(u16, @intCast(p << 1));
                         const g0: u8 = ui_gfx.bayerGray4(px0, py, row_buf[p << 1]);
                         const g1: u8 = ui_gfx.bayerGray4(px0 + 1, py, row_buf[(p << 1) + 1]);
@@ -759,12 +757,12 @@ pub const Renderer = struct {
         }
         var row_buf: [1088]u8 = undefined;
         const draw_w: u16 = @min(dst.w, @as(u16, @intCast(row_buf.len)));
-        var dy: u16 = 0;
-        while (dy < dst.h) : (dy += 1) {
+        for (0..dst.h) |dy_idx| {
+            const dy: u16 = @intCast(dy_idx);
             const sy: usize = (@as(u32, dy) * src_h) / dst.h;
             const row_off = sy * src_w;
-            var dx: u16 = 0;
-            while (dx < draw_w) : (dx += 1) {
+            for (0..draw_w) |dx_idx| {
+                const dx: u16 = @intCast(dx_idx);
                 const sx: usize = (@as(u32, dx) * src_w) / draw_w;
                 row_buf[dx] = src[row_off + sx];
             }
@@ -1304,10 +1302,10 @@ test "camera delete confirmation modal uses sparse Bayer scrim preserving photo 
 
     var preserved: usize = 0;
     var scrimmed: usize = 0;
-    var y: u16 = sample_y0;
-    while (y < sample_y0 + 64) : (y += 1) {
-        var x: u16 = sample_x0;
-        while (x < sample_x0 + 64) : (x += 1) {
+    for (sample_y0..sample_y0 + 64) |y_idx| {
+        const y: u16 = @intCast(y_idx);
+        for (sample_x0..sample_x0 + 64) |x_idx| {
+            const x: u16 = @intCast(x_idx);
             const g_before = surf_gal.getPixel(x, y).toGray4();
             const g_after = surf_mod.getPixel(x, y).toGray4();
             if (g_before == g_after) {

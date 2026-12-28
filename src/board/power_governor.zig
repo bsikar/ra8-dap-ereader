@@ -700,8 +700,7 @@ pub const PowerGovernor = struct {
             writePortPin(mmio, gpio.epd.pwrup.port, true);
             mmio.barrier();
             var pg_ok = false;
-            var poll_i: u32 = 0;
-            while (poll_i < 64) : (poll_i += 1) {
+            for (0..64) |_| {
                 if (readPortPin(mmio, gpio.epd.pwrgood.port)) {
                     pg_ok = true;
                     break;

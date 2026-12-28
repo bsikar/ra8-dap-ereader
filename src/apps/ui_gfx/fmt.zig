@@ -5,6 +5,7 @@
 //! Avoids heavy `std.fmt.bufPrint` monomorphizations in `.ReleaseSmall` builds.
 
 const std = @import("std");
+const font = @import("font.zig");
 
 /// Bounded cursor writer over a caller-provided byte slice (never panics or allocates).
 pub const SliceWriter = struct {
@@ -69,8 +70,7 @@ pub const SliceWriter = struct {
         }
         const digits = tmp.len - i;
         if (digits < min_width) {
-            var p: usize = 0;
-            while (p < min_width - digits) : (p += 1) {
+            for (0..min_width - digits) |_| {
                 self.writeByte(pad_ch);
             }
         }
@@ -204,18 +204,18 @@ pub fn fmtPercent(buf: []u8, pct: u32) []u8 {
 
 /// Formats a byte count using IEC binary units (`"512 B"`, `"142 KiB"`, `"18.4 MiB"`, `"2.5 GiB"`).
 pub fn fmtSizeBytes(buf: []u8, bytes: u64) []u8 {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * 1024 * 1024;
+    const kib_bytes: u64 = 1024;
+    const mib_bytes: u64 = 1024 * 1024;
+    const gib_bytes: u64 = 1024 * 1024 * 1024;
 
     var w = SliceWriter.init(buf);
-    if (bytes < KIB) {
+    if (bytes < kib_bytes) {
         w.writeUint(bytes);
         w.writeSlice(" B");
         return w.written();
     }
-    if (bytes < MIB) {
-        const kib = (bytes + (KIB / 2)) / KIB;
+    if (bytes < mib_bytes) {
+        const kib = (bytes + (kib_bytes / 2)) / kib_bytes;
         if (kib < 1024) {
             w.writeUint(kib);
             w.writeSlice(" KiB");
@@ -224,10 +224,10 @@ pub fn fmtSizeBytes(buf: []u8, bytes: u64) []u8 {
         w.writeSlice("1.0 MiB");
         return w.written();
     }
-    if (bytes < GIB) {
-        const whole = bytes / MIB;
-        const rem = bytes % MIB;
-        const tenths = whole * 10 + (rem * 10 + (MIB / 2)) / MIB;
+    if (bytes < gib_bytes) {
+        const whole = bytes / mib_bytes;
+        const rem = bytes % mib_bytes;
+        const tenths = whole * 10 + (rem * 10 + (mib_bytes / 2)) / mib_bytes;
         if (tenths < 10240) {
             w.writeDeciUnsigned(tenths);
             w.writeSlice(" MiB");
@@ -236,9 +236,9 @@ pub fn fmtSizeBytes(buf: []u8, bytes: u64) []u8 {
         w.writeSlice("1.0 GiB");
         return w.written();
     }
-    const whole_g = bytes / GIB;
-    const rem_g = bytes % GIB;
-    const frac_g = (rem_g * 10 + (GIB / 2)) / GIB;
+    const whole_g = bytes / gib_bytes;
+    const rem_g = bytes % gib_bytes;
+    const frac_g = (rem_g * 10 + (gib_bytes / 2)) / gib_bytes;
     const tenths_g = whole_g *| 10 +| frac_g;
     w.writeDeciUnsigned(tenths_g);
     w.writeSlice(" GiB");
@@ -274,26 +274,42 @@ pub fn joinPath(buf: []u8, dir: []const u8, name: []const u8) []u8 {
     return w.written();
 }
 
-fn utf8SafePrefix(slice: []const u8) usize {
-    if (slice.len == 0) return 0;
-    var end = slice.len;
-    var cont: usize = 0;
-    while (end > 0 and (slice[end - 1] & 0xC0) == 0x80 and cont < 4) : (cont += 1) {
-        end -= 1;
-    }
-    if (end == 0) return 0;
-    const lead = slice[end - 1];
-    const expected: usize = if (lead < 0x80)
-        1
-    else if ((lead & 0xE0) == 0xC0)
-        2
-    else if ((lead & 0xF0) == 0xE0)
-        3
-    else if ((lead & 0xF8) == 0xF0)
-        4
-    else
-        return end - 1;
-    return if (expected <= slice.len - (end - 1)) slice.len else end - 1;
+/// Copies `src` into `dst`, truncating to `@min(dst.len, src.len)`.
+pub fn copyTrunc(dst: []u8, src: []const u8) u8 {
+    const n = @min(dst.len, src.len);
+    @memcpy(dst[0..n], src[0..n]);
+    return @intCast(n);
+}
+
+/// Zeroes `dst`, then copies `src` into `dst`, truncating to `@min(dst.len, src.len)`.
+pub fn copyTruncZero(dst: []u8, src: []const u8) u8 {
+    const n = @min(dst.len, src.len);
+    @memset(dst, 0);
+    @memcpy(dst[0..n], src[0..n]);
+    return @intCast(n);
+}
+
+/// Copies `src` into fixed-capacity buffer `dst`, truncating to `@min(src.len, N)`.
+pub fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
+    const n: usize = @min(src.len, N);
+    @memcpy(dst[0..n], src[0..n]);
+    return @intCast(n);
+}
+
+/// Copies `src` into fixed-capacity buffer `dst`, truncating on a UTF-8 codepoint boundary.
+pub fn copyUtf8Bounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
+    const n: usize = font.utf8SafeLen(src[0..@min(src.len, N)]);
+    @memcpy(dst[0..n], src[0..n]);
+    return @intCast(n);
+}
+
+/// Appends a JSON `\u00XX` hex escape sequence for byte `ch` into `out` at `pos`.
+pub fn appendHexEscape(out: []u8, pos: usize, ch: u8) error{BufferTooSmall}!usize {
+    const hex = "0123456789abcdef";
+    const esc = [_]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0xF] };
+    if (pos > out.len or esc.len > out.len - pos) return error.BufferTooSmall;
+    @memcpy(out[pos .. pos + esc.len], &esc);
+    return pos + esc.len;
 }
 
 /// Copies `text` into `buf`, truncating with `"..."` when `text.len` exceeds `max_chars` (or `buf.len`).
@@ -306,11 +322,11 @@ pub fn truncateEllipsis(buf: []u8, text: []const u8, max_chars: usize) []u8 {
         return buf[0..text.len];
     }
     if (limit <= 3) {
-        const safe = utf8SafePrefix(text[0..limit]);
+        const safe = font.utf8SafeLen(text[0..limit]);
         @memcpy(buf[0..safe], text[0..safe]);
         return buf[0..safe];
     }
-    const prefix_len = utf8SafePrefix(text[0 .. limit - 3]);
+    const prefix_len = font.utf8SafeLen(text[0 .. limit - 3]);
     @memcpy(buf[0..prefix_len], text[0..prefix_len]);
     @memcpy(buf[prefix_len..][0..3], "...");
     return buf[0 .. prefix_len + 3];

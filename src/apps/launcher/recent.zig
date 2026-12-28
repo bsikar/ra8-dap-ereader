@@ -102,11 +102,7 @@ pub const RecentActivity = struct {
     }
 };
 
-fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
-    const n: usize = ui_gfx.utf8SafeLen(src[0..@min(src.len, N)]);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyBounded = ui_gfx.copyUtf8Bounded;
 
 test "recent activity promotes duplicates to head and bounds capacity" {
     var rec = RecentActivity.init();

@@ -12,7 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-pub const board = @import("board/root.zig");
+pub const board = @import("board");
 const in_place_init = @import("in_place_init.zig");
 pub const hw_services_mod = @import("hw_services.zig");
 pub const hw_input_wiring = @import("hw_input_wiring.zig");
@@ -31,7 +31,7 @@ pub const System = if (full_stack_enabled) FullSystem else MinimalSystem;
 /// + `GPIO_OUT` `P814`/`P514` `PMR=0`).
 pub const use_emu_spi_display_bridge: bool = true;
 pub const tp_pwr_settle_ms: u32 = 10;
-pub const touch_release_timeout_ms: u64 = board.touch_gestures.DEFAULT_WATCHDOG_TIMEOUT_MS;
+pub const touch_release_timeout_ms: u64 = board.touch_gestures.default_watchdog_timeout_ms;
 /// Rev 1.1 PCB uses non-inverting `U459` (`SN74LVC1G17DBVR`) on NC `J402` (`NBA1-24-001`),
 /// making `HP_JACK_DET_44_N` (`P010`) active-HIGH (LOW empty, HIGH plugged).
 /// Swapping `U459` to pin-compatible `SN74LVC1G14DBVR` (Rev 1.2) restores active-LOW parity.

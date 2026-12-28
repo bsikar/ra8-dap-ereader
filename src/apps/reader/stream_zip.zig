@@ -11,13 +11,13 @@
 const std = @import("std");
 const zip_mod = @import("zip_reader.zig");
 
-pub const MAX_ENTRY_NAME_LEN: usize = zip_mod.MAX_ENTRY_NAME_LEN;
-pub const MAX_CACHED_ENTRIES: usize = 64;
-pub const STREAM_WINDOW_BYTES: usize = 4096;
-pub const MAX_EOCD_TAIL_BYTES: u64 = 22 + 65535;
-pub const MAX_UNCOMPRESSED_ENTRY_BYTES: u32 = zip_mod.MAX_UNCOMPRESSED_ENTRY_BYTES;
-pub const MAX_COMPRESSION_RATIO: u64 = zip_mod.MAX_COMPRESSION_RATIO;
-pub const ZIP_BOMB_RATIO_THRESHOLD_BYTES: u32 = zip_mod.ZIP_BOMB_RATIO_THRESHOLD_BYTES;
+pub const max_entry_name_len: usize = zip_mod.max_entry_name_len;
+pub const max_cached_entries: usize = 64;
+pub const stream_window_bytes: usize = 4096;
+pub const max_eocd_tail_bytes: u64 = 22 + 65535;
+pub const max_uncompressed_entry_bytes: u32 = zip_mod.max_uncompressed_entry_bytes;
+pub const max_compression_ratio: u64 = zip_mod.max_compression_ratio;
+pub const zip_bomb_ratio_threshold_bytes: u32 = zip_mod.zip_bomb_ratio_threshold_bytes;
 
 pub const isSafeZipPath = zip_mod.isSafeZipPath;
 pub const CompressionMethod = zip_mod.CompressionMethod;
@@ -87,7 +87,7 @@ pub const SliceSource = struct {
 
 /// Metadata for a single ZIP Central Directory entry.
 pub const StreamZipEntry = struct {
-    name_buf: [MAX_ENTRY_NAME_LEN]u8 = @splat(0),
+    name_buf: [max_entry_name_len]u8 = @splat(0),
     name_len: u16 = 0,
     method: CompressionMethod = .stored,
     crc32: u32 = 0,
@@ -111,7 +111,7 @@ pub const EntryCallback = *const fn (ctx: ?*anyopaque, entry: *const StreamZipEn
 /// Streaming ZIP archive handle with a bounded in-place cache of the first
 /// `MAX_CACHED_ENTRIES` file entries and O(1)-RAM Central Directory streaming.
 pub const StreamZipArchive = struct {
-    entries: [MAX_CACHED_ENTRIES]StreamZipEntry = @splat(.{}),
+    entries: [max_cached_entries]StreamZipEntry = @splat(.{}),
     entry_count: usize = 0,
     central_dir_offset: u64 = 0,
     central_dir_size: u64 = 0,
@@ -197,9 +197,8 @@ pub const StreamZipArchive = struct {
         var reader = ChunkReader.init(hook, self.central_dir_offset, cd_end);
         var entry: StreamZipEntry = .{};
         var delivered: usize = 0;
-        var seen: u32 = 0;
 
-        while (seen < self.total_entries) : (seen += 1) {
+        for (0..self.total_entries) |_| {
             const parsed = try readNextCdEntry(&reader, &entry);
             if (!parsed.name_fits) continue;
             delivered += 1;
@@ -263,7 +262,7 @@ fn readEntryDataImpl(
         return error.Zip64Unsupported;
     }
 
-    if (entry.uncompressed_size > MAX_UNCOMPRESSED_ENTRY_BYTES) {
+    if (entry.uncompressed_size > max_uncompressed_entry_bytes) {
         return error.ZipBombDetected;
     }
 
@@ -276,8 +275,8 @@ fn readEntryDataImpl(
         .deflate => {
             if (entry.uncompressed_size > 0) {
                 if (entry.compressed_size == 0) return error.ZipBombDetected;
-                if (entry.uncompressed_size > ZIP_BOMB_RATIO_THRESHOLD_BYTES and
-                    @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * MAX_COMPRESSION_RATIO)
+                if (entry.uncompressed_size > zip_bomb_ratio_threshold_bytes and
+                    @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * max_compression_ratio)
                 {
                     return error.ZipBombDetected;
                 }
@@ -358,15 +357,15 @@ const EocdInfo = struct {
 noinline fn locateEocd(hook: ReadAtHook) StreamZipError!EocdInfo {
     if (hook.file_size < 22) return error.TruncatedArchive;
 
-    const max_tail = @min(hook.file_size, MAX_EOCD_TAIL_BYTES);
+    const max_tail = @min(hook.file_size, max_eocd_tail_bytes);
     const search_start = hook.file_size - max_tail;
 
-    var window: [STREAM_WINDOW_BYTES]u8 = undefined;
+    var window: [stream_window_bytes]u8 = undefined;
     var win_end: u64 = hook.file_size;
 
     while (win_end >= search_start + 22) {
         const span = win_end - search_start;
-        const chunk_len: usize = @intCast(@min(span, STREAM_WINDOW_BYTES));
+        const chunk_len: usize = @intCast(@min(span, stream_window_bytes));
         const win_start = win_end - @as(u64, chunk_len);
         try readExact(hook, win_start, window[0..chunk_len]);
 
@@ -442,14 +441,13 @@ noinline fn populateCacheFromCd(hook: ReadAtHook, out: *StreamZipArchive) Stream
 
     var reader = ChunkReader.init(hook, out.central_dir_offset, cd_end);
     var entry: StreamZipEntry = .{};
-    var seen: u32 = 0;
 
-    while (seen < out.total_entries) : (seen += 1) {
+    for (0..out.total_entries) |_| {
         const parsed = try readNextCdEntry(&reader, &entry);
         if (parsed.is_dir) continue;
 
         out.total_file_count += 1;
-        if (!parsed.name_fits or out.entry_count >= MAX_CACHED_ENTRIES) {
+        if (!parsed.name_fits or out.entry_count >= max_cached_entries) {
             out.truncated_entries = true;
             continue;
         }
@@ -473,9 +471,8 @@ noinline fn findEntryInCd(
 
     var reader = ChunkReader.init(hook, self.central_dir_offset, cd_end);
     var entry: StreamZipEntry = .{};
-    var seen: u32 = 0;
 
-    while (seen < self.total_entries) : (seen += 1) {
+    for (0..self.total_entries) |_| {
         const parsed = try readNextCdEntry(&reader, &entry);
         if (parsed.name_fits and std.mem.eql(u8, entry.name(), target_name)) {
             return entry;
@@ -522,11 +519,11 @@ fn readNextCdEntry(reader: *ChunkReader, entry: *StreamZipEntry) StreamZipError!
     var name_fits = false;
     var is_dir = false;
 
-    if (name_len <= MAX_ENTRY_NAME_LEN) {
+    if (name_len <= max_entry_name_len) {
         const nlen: usize = @intCast(name_len);
         try reader.readExactBytes(entry.name_buf[0..nlen]);
-        if (nlen < MAX_ENTRY_NAME_LEN) {
-            @memset(entry.name_buf[nlen..MAX_ENTRY_NAME_LEN], 0);
+        if (nlen < max_entry_name_len) {
+            @memset(entry.name_buf[nlen..max_entry_name_len], 0);
         }
         entry.name_len = name_len;
         if (!isSafeZipPath(entry.name())) return error.UnsafePath;
@@ -606,7 +603,7 @@ const ChunkReader = struct {
     hook: ReadAtHook,
     limit: u64,
     pos: u64,
-    buf: [STREAM_WINDOW_BYTES]u8 = undefined,
+    buf: [stream_window_bytes]u8 = undefined,
     buf_len: usize = 0,
     buf_cursor: usize = 0,
 
@@ -625,7 +622,7 @@ const ChunkReader = struct {
     fn refill(self: *ChunkReader) StreamZipError!void {
         const rem = self.remaining();
         if (rem == 0) return error.TruncatedArchive;
-        const to_read: usize = @intCast(@min(rem, STREAM_WINDOW_BYTES));
+        const to_read: usize = @intCast(@min(rem, stream_window_bytes));
         try readExact(self.hook, self.pos, self.buf[0..to_read]);
         self.buf_len = to_read;
         self.buf_cursor = 0;
@@ -664,7 +661,7 @@ const ChunkReader = struct {
 fn readChunked(hook: ReadAtHook, start_offset: u64, dst: []u8) StreamZipError!void {
     var done: usize = 0;
     while (done < dst.len) {
-        const step = @min(dst.len - done, STREAM_WINDOW_BYTES);
+        const step = @min(dst.len - done, stream_window_bytes);
         try readExact(hook, start_offset + @as(u64, done), dst[done .. done + step]);
         done += step;
     }
@@ -683,13 +680,8 @@ fn readExact(hook: ReadAtHook, offset: u64, dst: []u8) StreamZipError!void {
     }
 }
 
-fn readU16Le(data: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, data[off..][0..2], .little);
-}
-
-fn readU32Le(data: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, data[off..][0..4], .little);
-}
+const readU16Le = zip_mod.readU16Le;
+const readU32Le = zip_mod.readU32Le;
 
 test "stream_zip multi-entry stored and deflate roundtrip via SliceSource" {
     const mime = "application/epub+zip";
@@ -714,7 +706,7 @@ test "stream_zip multi-entry stored and deflate roundtrip via SliceSource" {
         .{
             .name = "OEBPS/rle.txt",
             .method = .deflate,
-            .compressed = &FIXED_DEFLATE_AAAAA,
+            .compressed = &fixed_deflate_aaaaa,
             .uncompressed_len = 5,
             .crc32 = std.hash.Crc32.hash("AAAAA"),
         },
@@ -789,51 +781,51 @@ test "stream_zip multi-entry stored and deflate roundtrip via SliceSource" {
 }
 
 test "stream_zip synthetic sparse 2 GiB archive succeeds with O(1) RAM and < 50 KiB read" {
-    const VIRTUAL_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2.0 GiB
-    const TARGET_LFH_OFF: u64 = 2_050_000_000; // > 1.9 GiB (1.909 GiB)
-    const ENTRY_COUNT: u16 = 80; // > MAX_CACHED_ENTRIES (64) to exercise CD streaming
-    const TARGET_IDX: usize = 75;
-    const TARGET_NAME = "manga/page_0075.txt";
+    const virtual_size: u64 = 2 * 1024 * 1024 * 1024; // 2.0 GiB
+    const target_lfh_off: u64 = 2_050_000_000; // > 1.9 GiB (1.909 GiB)
+    const entry_count: u16 = 80; // > MAX_CACHED_ENTRIES (64) to exercise CD streaming
+    const target_idx: usize = 75;
+    const target_name = "manga/page_0075.txt";
 
     // Build real LFH + fixed-Huffman DEFLATE payload ("AAAAA") at > 1.9 GiB.
-    var lfh_region: [30 + TARGET_NAME.len + FIXED_DEFLATE_AAAAA.len]u8 = @splat(0);
+    var lfh_region: [30 + target_name.len + fixed_deflate_aaaaa.len]u8 = @splat(0);
     const target_crc = std.hash.Crc32.hash("AAAAA");
     std.mem.writeInt(u32, lfh_region[0..4], LFH_SIG, .little);
     std.mem.writeInt(u16, lfh_region[8..10], @backingInt(CompressionMethod.deflate), .little);
     std.mem.writeInt(u32, lfh_region[14..18], target_crc, .little);
-    std.mem.writeInt(u32, lfh_region[18..22], FIXED_DEFLATE_AAAAA.len, .little);
+    std.mem.writeInt(u32, lfh_region[18..22], fixed_deflate_aaaaa.len, .little);
     std.mem.writeInt(u32, lfh_region[22..26], 5, .little);
-    std.mem.writeInt(u16, lfh_region[26..28], TARGET_NAME.len, .little);
-    @memcpy(lfh_region[30 .. 30 + TARGET_NAME.len], TARGET_NAME);
-    @memcpy(lfh_region[30 + TARGET_NAME.len ..], &FIXED_DEFLATE_AAAAA);
+    std.mem.writeInt(u16, lfh_region[26..28], target_name.len, .little);
+    @memcpy(lfh_region[30 .. 30 + target_name.len], target_name);
+    @memcpy(lfh_region[30 + target_name.len ..], &fixed_deflate_aaaaa);
 
     // Build real Central Directory for 80 entries right before EOCD at EOF.
-    const REC_LEN: usize = 46 + TARGET_NAME.len; // 65 bytes per entry
-    const CD_SIZE: usize = @as(usize, ENTRY_COUNT) * REC_LEN; // 5200 bytes
-    var cd_region: [CD_SIZE]u8 = @splat(0);
-    var name_tmp: [TARGET_NAME.len]u8 = undefined;
+    const rec_len: usize = 46 + target_name.len; // 65 bytes per entry
+    const cd_size: usize = @as(usize, entry_count) * rec_len; // 5200 bytes
+    var cd_region: [cd_size]u8 = @splat(0);
+    var name_tmp: [target_name.len]u8 = undefined;
 
-    for (0..ENTRY_COUNT) |i| {
-        const off = i * REC_LEN;
+    for (0..entry_count) |i| {
+        const off = i * rec_len;
         _ = std.fmt.bufPrint(&name_tmp, "manga/page_{d:0>4}.txt", .{i}) catch unreachable;
         std.mem.writeInt(u32, cd_region[off..][0..4], CDH_SIG, .little);
         std.mem.writeInt(u16, cd_region[off + 10 ..][0..2], @backingInt(CompressionMethod.deflate), .little);
         std.mem.writeInt(u32, cd_region[off + 16 ..][0..4], target_crc, .little);
-        std.mem.writeInt(u32, cd_region[off + 20 ..][0..4], FIXED_DEFLATE_AAAAA.len, .little);
+        std.mem.writeInt(u32, cd_region[off + 20 ..][0..4], fixed_deflate_aaaaa.len, .little);
         std.mem.writeInt(u32, cd_region[off + 24 ..][0..4], 5, .little);
-        std.mem.writeInt(u16, cd_region[off + 28 ..][0..2], TARGET_NAME.len, .little);
-        const lfh_pos: u32 = if (i == TARGET_IDX) @intCast(TARGET_LFH_OFF) else @intCast(i * 64);
+        std.mem.writeInt(u16, cd_region[off + 28 ..][0..2], target_name.len, .little);
+        const lfh_pos: u32 = if (i == target_idx) @intCast(target_lfh_off) else @intCast(i * 64);
         std.mem.writeInt(u32, cd_region[off + 42 ..][0..4], lfh_pos, .little);
-        @memcpy(cd_region[off + 46 .. off + 46 + TARGET_NAME.len], &name_tmp);
+        @memcpy(cd_region[off + 46 .. off + 46 + target_name.len], &name_tmp);
     }
 
-    const eocd_off: u64 = VIRTUAL_SIZE - 22;
-    const cd_off: u64 = eocd_off - @as(u64, CD_SIZE);
+    const eocd_off: u64 = virtual_size - 22;
+    const cd_off: u64 = eocd_off - @as(u64, cd_size);
     var eocd_region: [22]u8 = @splat(0);
     std.mem.writeInt(u32, eocd_region[0..4], EOCD_SIG, .little);
-    std.mem.writeInt(u16, eocd_region[8..10], ENTRY_COUNT, .little);
-    std.mem.writeInt(u16, eocd_region[10..12], ENTRY_COUNT, .little);
-    std.mem.writeInt(u32, eocd_region[12..16], @intCast(CD_SIZE), .little);
+    std.mem.writeInt(u16, eocd_region[8..10], entry_count, .little);
+    std.mem.writeInt(u16, eocd_region[10..12], entry_count, .little);
+    std.mem.writeInt(u32, eocd_region[12..16], @intCast(cd_size), .little);
     std.mem.writeInt(u32, eocd_region[16..20], @intCast(cd_off), .little);
 
     const Sparse2GiB = struct {
@@ -871,7 +863,7 @@ test "stream_zip synthetic sparse 2 GiB archive succeeds with O(1) RAM and < 50 
     };
 
     var sparse = Sparse2GiB{
-        .lfh_off = TARGET_LFH_OFF,
+        .lfh_off = target_lfh_off,
         .lfh_bytes = &lfh_region,
         .cd_off = cd_off,
         .cd_bytes = &cd_region,
@@ -880,22 +872,22 @@ test "stream_zip synthetic sparse 2 GiB archive succeeds with O(1) RAM and < 50 
     };
     const hook = ReadAtHook{
         .ctx = @ptrCast(&sparse),
-        .file_size = VIRTUAL_SIZE,
+        .file_size = virtual_size,
         .read_at = Sparse2GiB.readAt,
     };
 
     var archive: StreamZipArchive = undefined;
     try StreamZipArchive.openInto(hook, &archive);
 
-    try std.testing.expectEqual(@as(u32, ENTRY_COUNT), archive.total_entries);
-    try std.testing.expectEqual(@as(usize, MAX_CACHED_ENTRIES), archive.entry_count);
+    try std.testing.expectEqual(@as(u32, entry_count), archive.total_entries);
+    try std.testing.expectEqual(@as(usize, max_cached_entries), archive.entry_count);
     try std.testing.expect(archive.truncated_entries);
     try std.testing.expectEqual(cd_off, archive.central_dir_offset);
 
     // Entry #75 is past the 64-entry cache; must be found via streaming CD scan.
-    try std.testing.expect(archive.findCachedEntry(TARGET_NAME) == null);
-    const entry = (try archive.findEntryByName(hook, TARGET_NAME)) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(TARGET_LFH_OFF, entry.local_header_offset);
+    try std.testing.expect(archive.findCachedEntry(target_name) == null);
+    const entry = (try archive.findEntryByName(hook, target_name)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(target_lfh_off, entry.local_header_offset);
 
     var scratch: [32]u8 = undefined;
     var out_buf: [16]u8 = undefined;
@@ -1069,7 +1061,7 @@ test "stream_zip rejects corrupt CRC, truncated CD, ZIP64 sentinel, path travers
             .name_len = 8,
             .method = .deflate,
             .compressed_size = 200_000,
-            .uncompressed_size = MAX_UNCOMPRESSED_ENTRY_BYTES + 1,
+            .uncompressed_size = max_uncompressed_entry_bytes + 1,
             .local_header_offset = 0,
         };
         @memcpy(bomb_huge.name_buf[0..8], "huge.bin");
@@ -1092,36 +1084,36 @@ test "stream_zip rejects corrupt CRC, truncated CD, ZIP64 sentinel, path travers
 }
 
 test "stream_zip 4096-entry virtual archive O(1)-RAM lookup and iteration" {
-    const TOTAL: u16 = 4096;
-    const NAME_LEN: usize = 16; // "p/img_000000.jpg"
-    const REC_LEN: usize = 46 + NAME_LEN; // 62 bytes
-    const CD_SIZE: u64 = @as(u64, TOTAL) * @as(u64, REC_LEN);
-    const CD_OFF: u64 = 1024 * 1024;
-    const EOCD_OFF: u64 = CD_OFF + CD_SIZE;
-    const FILE_SIZE: u64 = EOCD_OFF + 22;
+    const total: u16 = 4096;
+    const max_name_len: usize = 16; // "p/img_000000.jpg"
+    const rec_len: usize = 46 + max_name_len; // 62 bytes
+    const cd_size: u64 = @as(u64, total) * @as(u64, rec_len);
+    const cd_off: u64 = 1024 * 1024;
+    const eocd_off: u64 = cd_off + cd_size;
+    const file_size: u64 = eocd_off + 22;
 
     const Synth4096 = struct {
         fn readAt(_: ?*anyopaque, offset: u64, dst: []u8) usize {
             var eocd: [22]u8 = @splat(0);
             std.mem.writeInt(u32, eocd[0..4], EOCD_SIG, .little);
-            std.mem.writeInt(u16, eocd[8..10], TOTAL, .little);
-            std.mem.writeInt(u16, eocd[10..12], TOTAL, .little);
-            std.mem.writeInt(u32, eocd[12..16], @intCast(CD_SIZE), .little);
-            std.mem.writeInt(u32, eocd[16..20], @intCast(CD_OFF), .little);
+            std.mem.writeInt(u16, eocd[8..10], total, .little);
+            std.mem.writeInt(u16, eocd[10..12], total, .little);
+            std.mem.writeInt(u32, eocd[12..16], @intCast(cd_size), .little);
+            std.mem.writeInt(u32, eocd[16..20], @intCast(cd_off), .little);
 
             for (dst, 0..) |*byte, i| {
                 const pos = offset + @as(u64, i);
-                if (pos >= EOCD_OFF and pos < FILE_SIZE) {
-                    byte.* = eocd[@intCast(pos - EOCD_OFF)];
-                } else if (pos >= CD_OFF and pos < EOCD_OFF) {
-                    const rel = pos - CD_OFF;
-                    const idx: usize = @intCast(rel / REC_LEN);
-                    const in_rec: usize = @intCast(rel % REC_LEN);
-                    var rec: [REC_LEN]u8 = @splat(0);
+                if (pos >= eocd_off and pos < file_size) {
+                    byte.* = eocd[@intCast(pos - eocd_off)];
+                } else if (pos >= cd_off and pos < eocd_off) {
+                    const rel = pos - cd_off;
+                    const idx: usize = @intCast(rel / rec_len);
+                    const in_rec: usize = @intCast(rel % rec_len);
+                    var rec: [rec_len]u8 = @splat(0);
                     std.mem.writeInt(u32, rec[0..4], CDH_SIG, .little);
-                    std.mem.writeInt(u16, rec[28..30], NAME_LEN, .little);
+                    std.mem.writeInt(u16, rec[28..30], max_name_len, .little);
                     std.mem.writeInt(u32, rec[42..46], @intCast(idx * 64), .little);
-                    _ = std.fmt.bufPrint(rec[46..REC_LEN], "p/img_{d:0>6}.jpg", .{idx}) catch unreachable;
+                    _ = std.fmt.bufPrint(rec[46..rec_len], "p/img_{d:0>6}.jpg", .{idx}) catch unreachable;
                     byte.* = rec[in_rec];
                 } else {
                     byte.* = 0;
@@ -1133,15 +1125,15 @@ test "stream_zip 4096-entry virtual archive O(1)-RAM lookup and iteration" {
 
     const hook = ReadAtHook{
         .ctx = null,
-        .file_size = FILE_SIZE,
+        .file_size = file_size,
         .read_at = Synth4096.readAt,
     };
 
     var archive: StreamZipArchive = undefined;
     try StreamZipArchive.openInto(hook, &archive);
-    try std.testing.expectEqual(@as(u32, TOTAL), archive.total_entries);
-    try std.testing.expectEqual(@as(u32, TOTAL), archive.total_file_count);
-    try std.testing.expectEqual(@as(usize, MAX_CACHED_ENTRIES), archive.entry_count);
+    try std.testing.expectEqual(@as(u32, total), archive.total_entries);
+    try std.testing.expectEqual(@as(u32, total), archive.total_file_count);
+    try std.testing.expectEqual(@as(usize, max_cached_entries), archive.entry_count);
     try std.testing.expect(archive.truncated_entries);
 
     const last = (try archive.findEntryByName(hook, "p/img_004095.jpg")) orelse return error.TestUnexpectedResult;
@@ -1157,8 +1149,8 @@ test "stream_zip 4096-entry virtual archive O(1)-RAM lookup and iteration" {
     };
     var counter: Counter = .{};
     const visited = try archive.iterateEntries(hook, &counter, Counter.visit);
-    try std.testing.expectEqual(@as(usize, TOTAL), visited);
-    try std.testing.expectEqual(@as(usize, TOTAL), counter.n);
+    try std.testing.expectEqual(@as(usize, total), visited);
+    try std.testing.expectEqual(@as(usize, total), counter.n);
 }
 
 const TestZipItem = struct {
@@ -1222,7 +1214,7 @@ fn buildTestZip(buf: []u8, items: []const TestZipItem, comment_len: u16) usize {
 }
 
 // Fixed-Huffman raw DEFLATE stream: literal 'A' + (len=4, dist=1) -> "AAAAA".
-const FIXED_DEFLATE_AAAAA = [_]u8{
+const fixed_deflate_aaaaa = [_]u8{
     0b0111_0011,
     0b0000_0100,
     0b0000_0001,

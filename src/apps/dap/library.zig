@@ -6,6 +6,8 @@
 //! views with bounded fixed-capacity storage and resume bookmark tracking.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
+const copyBounded = ui_gfx.copyUtf8Bounded;
 
 pub const max_tracks: usize = 64;
 pub const max_cue_sheets: usize = 16;
@@ -330,9 +332,7 @@ pub const MusicLibrary = struct {
         cue.title_len = copyBounded(max_name_len, &cue.title_buf, title_str);
         cue.path_len = copyBounded(max_path_len, &cue.path_buf, path_str);
         const n = @min(track_ids.len, max_cue_tracks);
-        for (0..n) |i| {
-            cue.track_ids[i] = track_ids[i];
-        }
+        @memcpy(cue.track_ids[0..n], track_ids[0..n]);
         cue.track_count = @intCast(n);
         self.cue_sheets[self.cue_count] = cue;
         self.cue_count += 1;
@@ -490,23 +490,6 @@ fn appendUint(out: []u8, pos: *usize, val: u64) bool {
         tmp[i] = @intCast('0' + (v % 10));
     }
     return appendSlice(out, pos, tmp[i..]);
-}
-
-fn utf8SafeLen(s: []const u8) usize {
-    var i: usize = 0;
-    while (i < s.len) {
-        const b = s[i];
-        const seq: usize = if (b < 0x80) 1 else if ((b & 0xE0) == 0xC0) 2 else if ((b & 0xF0) == 0xE0) 3 else if ((b & 0xF8) == 0xF0) 4 else 1;
-        if (i + seq > s.len) break;
-        i += seq;
-    }
-    return i;
-}
-
-fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
-    const n: usize = utf8SafeLen(src[0..@min(src.len, N)]);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
 }
 
 fn containsSlice(haystack: []const []const u8, needle: []const u8) bool {

@@ -40,6 +40,14 @@ pub fn build(b: *std.Build) void {
     const ui_gfx_fs_mod = b.createModule(.{
         .root_source_file = b.path("src/apps/ui_gfx/root.zig"),
     });
+    const board_mod = b.createModule(.{
+        .root_source_file = b.path("src/board/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const board_fs_mod = b.createModule(.{
+        .root_source_file = b.path("src/board/root.zig"),
+    });
 
     // Standalone tests (always available without external checkouts).
     const parts_ics_mod = b.addModule("parts_ics", .{
@@ -65,6 +73,9 @@ pub fn build(b: *std.Build) void {
         });
         if (std.mem.startsWith(u8, root_path, "src/apps/")) {
             mod.addImport("ui_gfx", ui_gfx_mod);
+        }
+        if (std.mem.eql(u8, root_path, "src/apps/dap/root.zig")) {
+            mod.addImport("board", board_mod);
         }
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
@@ -257,11 +268,14 @@ pub fn build(b: *std.Build) void {
         cpu0_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
         cpu0_mod.addImport("ui_gfx", ui_gfx_mod);
+        cpu0_mod.addImport("board", board_mod);
 
         cpu1_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
         cpu1_mod.addImport("fw_drv_audio", fw_drv_audio_mod.?);
         cpu1_mod.addImport("fw_os_diagnostics", fw_os_diagnostics_mod.?);
+        cpu1_mod.addImport("board", board_mod);
+        cpu1_mod.addImport("ui_gfx", ui_gfx_mod);
     }
 
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu0_mod })).step);
@@ -310,11 +324,13 @@ pub fn build(b: *std.Build) void {
         cpu0_m85_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_m85_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
         cpu0_m85_mod.addImport("ui_gfx", ui_gfx_fs_mod);
+        cpu0_m85_mod.addImport("board", board_fs_mod);
 
         cpu1_m33_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_m33_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
         cpu1_m33_mod.addImport("fw_drv_audio", fw_drv_audio_mod.?);
         cpu1_m33_mod.addImport("fw_os_diagnostics", fw_os_diagnostics_mod.?);
+        cpu1_m33_mod.addImport("board", board_fs_mod);
     }
     const ld_files = b.addWriteFiles();
     const cpu0_ld = ld_files.add("ra8p1_cpu0_m85.ld", linker_scripts.ra8p1_cpu0_m85_ld);

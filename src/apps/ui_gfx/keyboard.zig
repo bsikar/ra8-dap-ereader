@@ -20,11 +20,11 @@ pub const Rect = surface.Rect;
 pub const Theme = theme_mod.Theme;
 pub const FontRole = theme_mod.FontRole;
 
-pub const MAX_CAPACITY: usize = 96;
-pub const KEY_COUNT: usize = 32;
+pub const max_capacity: usize = 96;
+pub const key_count: usize = 32;
 
 /// Default bottom-docked keyboard bounds for `1072x1448` (above 40px status bar / `1072x1408` app viewport).
-pub const DEFAULT_BOUNDS = Rect.init(0, 860, 1072, 548);
+pub const default_bounds = Rect.init(0, 860, 1072, 548);
 
 pub const KeyboardMode = enum(u8) {
     lower,
@@ -63,40 +63,40 @@ pub const KeyboardLayout = struct {
     text_rect: Rect = .{},
     counter_rect: Rect = .{},
     clear_btn: Rect = .{},
-    keys: [KEY_COUNT]KeySlot = @splat(.{}),
+    keys: [key_count]KeySlot = @splat(.{}),
 
     pub fn isEmpty(self: *const KeyboardLayout) bool {
         return self.tray.isEmpty();
     }
 };
 
-const ROW0_LOWER: *const [10]u8 = "qwertyuiop";
-const ROW0_UPPER: *const [10]u8 = "QWERTYUIOP";
-const ROW0_SYMS: *const [10]u8 = "1234567890";
+const row0_lower: *const [10]u8 = "qwertyuiop";
+const row0_upper: *const [10]u8 = "QWERTYUIOP";
+const row0_syms: *const [10]u8 = "1234567890";
 
-const ROW1_LOWER: *const [9]u8 = "asdfghjkl";
-const ROW1_UPPER: *const [9]u8 = "ASDFGHJKL";
-const ROW1_SYMS: *const [9]u8 = "-_/:@#$&*";
+const row1_lower: *const [9]u8 = "asdfghjkl";
+const row1_upper: *const [9]u8 = "ASDFGHJKL";
+const row1_syms: *const [9]u8 = "-_/:@#$&*";
 
-const ROW2_LOWER: *const [7]u8 = "zxcvbnm";
-const ROW2_UPPER: *const [7]u8 = "ZXCVBNM";
-const ROW2_SYMS: *const [7]u8 = ".,?!+=%";
+const row2_lower: *const [7]u8 = "zxcvbnm";
+const row2_upper: *const [7]u8 = "ZXCVBNM";
+const row2_syms: *const [7]u8 = ".,?!+=%";
 
-const ROW2_WEIGHTS = [_]u16{ 15, 10, 10, 10, 10, 10, 10, 10, 15 };
-const ROW3_WEIGHTS = [_]u16{ 18, 15, 45, 22 };
+const row2_weights = [_]u16{ 15, 10, 10, 10, 10, 10, 10, 10, 15 };
+const row3_weights = [_]u16{ 18, 15, 45, 22 };
 
 pub const KeyboardState = struct {
-    buf: [MAX_CAPACITY]u8 = @splat(0),
+    buf: [max_capacity]u8 = @splat(0),
     len: usize = 0,
-    max_len: usize = MAX_CAPACITY,
+    max_len: usize = max_capacity,
     mode: KeyboardMode = .lower,
-    bounds: Rect = DEFAULT_BOUNDS,
+    bounds: Rect = default_bounds,
     placeholder: []const u8 = "",
     active_key: ?u8 = null,
 
     pub fn init(initial_text: []const u8, max_len: usize) KeyboardState {
         var kb = KeyboardState{
-            .max_len = @max(@min(max_len, MAX_CAPACITY), 1),
+            .max_len = @max(@min(max_len, max_capacity), 1),
         };
         kb.setText(initial_text);
         return kb;
@@ -132,7 +132,7 @@ pub const KeyboardState = struct {
     }
 
     pub fn pushChar(self: *KeyboardState, ch: u8) bool {
-        if (self.len >= self.max_len or self.len >= MAX_CAPACITY) return false;
+        if (self.len >= self.max_len or self.len >= max_capacity) return false;
         self.buf[self.len] = ch;
         self.len += 1;
         return true;
@@ -224,8 +224,8 @@ pub const KeyboardState = struct {
         const r2_y = r1_y +| row_h +| gap_y;
         const r2_avail: u16 = inner.w -| (gap_x * 8);
         x = inner.x;
-        for (ROW2_WEIGHTS, 0..) |wt, c| {
-            const kw: u16 = if (c == ROW2_WEIGHTS.len - 1)
+        for (row2_weights, 0..) |wt, c| {
+            const kw: u16 = if (c == row2_weights.len - 1)
                 inner.right() -| x
             else
                 @intCast((@as(u32, r2_avail) * wt) / 100);
@@ -240,8 +240,8 @@ pub const KeyboardState = struct {
         const r3_avail: u16 = inner.w -| (gap_x * 3);
         const r3_kinds = [_]KeyKind{ .cancel, .mode_toggle, .space, .done };
         x = inner.x;
-        for (ROW3_WEIGHTS, 0..) |wt, c| {
-            const kw: u16 = if (c == ROW3_WEIGHTS.len - 1)
+        for (row3_weights, 0..) |wt, c| {
+            const kw: u16 = if (c == row3_weights.len - 1)
                 inner.right() -| x
             else
                 @intCast((@as(u32, r3_avail) * wt) / 100);
@@ -258,22 +258,22 @@ pub const KeyboardState = struct {
         if (slot.kind != .char) return null;
         return switch (slot.row) {
             0 => switch (mode) {
-                .lower => ROW0_LOWER[slot.col],
-                .upper => ROW0_UPPER[slot.col],
-                .symbols => ROW0_SYMS[slot.col],
+                .lower => row0_lower[slot.col],
+                .upper => row0_upper[slot.col],
+                .symbols => row0_syms[slot.col],
             },
             1 => switch (mode) {
-                .lower => ROW1_LOWER[slot.col],
-                .upper => ROW1_UPPER[slot.col],
-                .symbols => ROW1_SYMS[slot.col],
+                .lower => row1_lower[slot.col],
+                .upper => row1_upper[slot.col],
+                .symbols => row1_syms[slot.col],
             },
             2 => blk: {
                 if (slot.col < 1 or slot.col > 7) break :blk null;
                 const i = slot.col - 1;
                 break :blk switch (mode) {
-                    .lower => ROW2_LOWER[i],
-                    .upper => ROW2_UPPER[i],
-                    .symbols => ROW2_SYMS[i],
+                    .lower => row2_lower[i],
+                    .upper => row2_upper[i],
+                    .symbols => row2_syms[i],
                 };
             },
             else => null,
@@ -293,7 +293,7 @@ pub const KeyboardState = struct {
 
         if (lo.clear_btn.contains(x, y)) {
             if (self.clear()) {
-                self.active_key = KEY_COUNT;
+                self.active_key = key_count;
                 return .changed;
             }
             return .none;
@@ -375,7 +375,7 @@ pub const KeyboardState = struct {
         font.drawTextAligned(ctx.surf, ctx.font(.caption), lo.counter_rect, cnt_str, .right, th.muted, th.bg);
 
         // Clear button
-        const clr_active = self.active_key != null and self.active_key.? == KEY_COUNT;
+        const clr_active = self.active_key != null and self.active_key.? == key_count;
         const clr_rad = @min(@as(u16, 10), lo.clear_btn.h / 2);
         const clr_fill = if (clr_active) th.accent else th.surface;
         const clr_fg = if (clr_active) th.accent_fg else if (self.len > 0) th.ink else th.muted;
@@ -440,7 +440,7 @@ fn findKindRect(lo: *const KeyboardLayout, kind: KeyKind) ?Rect {
 }
 
 test "KeyboardState geometry is non-overlapping and generous on 1072x1448" {
-    const lo = KeyboardState.computeLayout(DEFAULT_BOUNDS);
+    const lo = KeyboardState.computeLayout(default_bounds);
     try std.testing.expect(!lo.isEmpty());
     try std.testing.expect(lo.preview_box.h >= 60);
     try std.testing.expect(lo.clear_btn.w >= 58);
@@ -512,7 +512,7 @@ test "KeyboardState typing, modes, backspace, clear, max_len, done, and cancel" 
     try std.testing.expectEqualStrings("a", kb_min.text());
 
     var kb_utf8 = KeyboardState.init("a\xC3\xA9", 200);
-    try std.testing.expectEqual(@as(usize, MAX_CAPACITY), kb_utf8.max_len);
+    try std.testing.expectEqual(@as(usize, max_capacity), kb_utf8.max_len);
     try std.testing.expect(kb_utf8.backspace());
     try std.testing.expectEqualStrings("a", kb_utf8.text());
 }

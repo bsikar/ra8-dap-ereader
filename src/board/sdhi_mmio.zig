@@ -187,8 +187,7 @@ pub fn deinitController(mmio: hal_mmio.MmioBus, channel: u8) void {
 }
 
 fn pollMask(mmio: hal_mmio.MmioBus, addr: usize, mask: u32, budget: u32) bool {
-    var i: u32 = 0;
-    while (i < budget) : (i += 1) {
+    for (0..budget) |_| {
         if ((mmio.read32(addr) & mask) != 0) return true;
     }
     return false;
@@ -231,8 +230,7 @@ pub fn readSingleBlock(
     if (!pollMask(mmio, b + regs.off_sd_info2, regs.info2_bre, budget)) {
         return SdhiError.Timeout;
     }
-    var w: usize = 0;
-    while (w < WORDS_PER_SECTOR) : (w += 1) {
+    for (0..WORDS_PER_SECTOR) |w| {
         const word = mmio.read32(b + regs.off_sd_buf0);
         std.mem.writeInt(u32, out[w * 4 ..][0..4], word, .little);
     }
@@ -258,8 +256,7 @@ pub fn writeSingleBlock(
     if (!pollMask(mmio, b + regs.off_sd_info2, regs.info2_bwe, budget)) {
         return SdhiError.Timeout;
     }
-    var w: usize = 0;
-    while (w < WORDS_PER_SECTOR) : (w += 1) {
+    for (0..WORDS_PER_SECTOR) |w| {
         const word = std.mem.readInt(u32, data[w * 4 ..][0..4], .little);
         mmio.write32(b + regs.off_sd_buf0, word);
     }
@@ -339,8 +336,7 @@ pub const HardwareSdhiBlockIo = struct {
 
     /// Poll `SD_READY` (`P407`) until HIGH (`U103` 12-28 ms supervisor delay) before `CMD0`.
     pub fn waitSdReady(self: *const HardwareSdhiBlockIo) bool {
-        var i: u32 = 0;
-        while (i < self.ready_poll_budget) : (i += 1) {
+        for (0..self.ready_poll_budget) |_| {
             if (self.isReadyPinHigh()) return true;
         }
         return false;
@@ -366,9 +362,8 @@ pub const HardwareSdhiBlockIo = struct {
             delay_fn(self.delay_ctx, guard_us);
         } else {
             // Freestanding >= 1 us guard via bounded Port 4 input reads (guaranteed not optimized away).
-            var spin: u32 = 0;
             const reads_per_us: u32 = 16;
-            while (spin < guard_us * reads_per_us) : (spin += 1) {
+            for (0..guard_us * reads_per_us) |_| {
                 _ = self.ready.readHigh();
             }
         }
@@ -412,8 +407,7 @@ pub const HardwareSdhiBlockIo = struct {
         // CMD55 + ACMD41 until OCR busy bit clears
         var ocr: u32 = 0;
         var ready = false;
-        var round: u16 = 0;
-        while (round < self.acmd41_max_rounds) : (round += 1) {
+        for (0..self.acmd41_max_rounds) |_| {
             const r55 = sendCommand(self.mmio, self.channel, regs.cmd_app_cmd, 0, self.poll_budget) orelse
                 return SdhiError.Timeout;
             if ((r55[0] & regs.r1_error_mask) != 0) return SdhiError.IoError;

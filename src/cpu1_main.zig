@@ -10,87 +10,22 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-pub const board = @import("board/root.zig");
+pub const board = @import("board");
 
 pub const daemon_core = "cortex-m33";
 pub const full_stack_enabled = build_options.has_fw_libs;
 
-/// Shared-SRAM live audio signal & mic VU mirror placed at
-/// `mailbox_header.base + 0xA0` (`0x2218_00A0`, exact 32-byte cacheline
-/// matching `src/apps/dap/drivers.zig` `AudioSignalIpcMirror`).
-pub const audio_signal_mirror_magic: u32 = 0x5241_3841;
-pub const audio_signal_mirror_offset: u32 = 0xA0;
-pub const unmeasured_i16: i16 = std.math.minInt(i16);
-pub const unmeasured_u16: u16 = std.math.maxInt(u16);
+pub const audio_signal_mirror_magic = board.ipc_layout.audio_signal_mirror_magic;
+pub const audio_signal_mirror_offset = board.ipc_layout.audio_signal_mirror_offset;
+pub const unmeasured_i16 = board.ipc_layout.unmeasured_i16;
+pub const unmeasured_u16 = board.ipc_layout.unmeasured_u16;
+pub const AudioSignalFlags = board.ipc_layout.AudioSignalFlags;
+pub const AudioSignalIpcMirror = board.ipc_layout.AudioSignalIpcMirror;
 
-pub const AudioSignalFlags = struct {
-    pub const valid: u16 = 1 << 0;
-    pub const clock_locked_valid: u16 = 1 << 1;
-    pub const clock_locked: u16 = 1 << 2;
-    pub const dc_fault_active: u16 = 1 << 3;
-    pub const mic_rx_active: u16 = 1 << 4;
-};
-
-pub const AudioSignalIpcMirror = extern struct {
-    magic: u32 = audio_signal_mirror_magic,
-    seq: u32 = 0,
-    rms_dbfs_dc: i16 = unmeasured_i16,
-    peak_dbfs_dc: i16 = unmeasured_i16,
-    noise_floor_dbfs_dc: i16 = unmeasured_i16,
-    snr_db_dc: u16 = unmeasured_u16,
-    mic_peak_dbfs_dc: i16 = unmeasured_i16,
-    flags: u16 = 0,
-    underrun_count: u32 = 0,
-    dc_fault_count: u32 = 0,
-    tx_frames: u32 = 0,
-};
-
-comptime {
-    if (@sizeOf(AudioSignalIpcMirror) != 32) {
-        @compileError("AudioSignalIpcMirror must fit one 32-byte cacheline");
-    }
-    if (audio_signal_mirror_offset + @sizeOf(AudioSignalIpcMirror) > board.ipc_layout.hw_services_mirror_offset) {
-        @compileError("AudioSignalIpcMirror overlaps HwServicesIpcMirror");
-    }
-}
-
-/// Shared-SRAM SPSC 32-bit PCM word staging ring control block at start of
-/// `IPC_RESERVED_TAIL` (`0x2218_C400`, 64 B = 2 cachelines) paired with
-/// `IPC_AUDIO_PCM_STAGING_RING` (`0x2218_4400`, 32 KiB = 8192 x `u32`).
-pub const pcm_staging_magic: u32 = 0x5241_3850;
-pub const pcm_staging_ring_words: u32 = board.ipc_layout.audio_pcm_staging_ring.size / 4;
-pub const pcm_staging_ctrl_addr: usize = board.ipc_layout.reserved_tail.base;
-
-pub const PcmStagingCtrl = extern struct {
-    magic: u32 align(32) = pcm_staging_magic,
-    head_words: u32 = 0,
-    sample_rate_hz: u32 = 48_000,
-    track_id: u32 = 0,
-    generation: u32 = 0,
-    bit_depth: u8 = 16,
-    channels: u8 = 2,
-    stream_active: u8 = 0,
-    mic_capture_en: u8 = 0,
-    fade_atten_q30: u32 = 0,
-    _pad0: [4]u8 = @splat(0),
-
-    tail_words: u32 align(32) = 0,
-    consumed_generation: u32 = 0,
-    ssie_tx_words: u32 = 0,
-    ssie_rx_words: u32 = 0,
-    underrun_count: u32 = 0,
-    dc_fault_count: u32 = 0,
-    _pad1: [8]u8 = @splat(0),
-};
-
-comptime {
-    if (@sizeOf(PcmStagingCtrl) != 64) {
-        @compileError("PcmStagingCtrl must be 64 bytes (2 cachelines)");
-    }
-    if (@offsetOf(PcmStagingCtrl, "tail_words") != 32) {
-        @compileError("PcmStagingCtrl consumer line must start at offset 32");
-    }
-}
+pub const pcm_staging_magic = board.ipc_layout.pcm_staging_magic;
+pub const pcm_staging_ring_words = board.ipc_layout.pcm_staging_ring_words;
+pub const pcm_staging_ctrl_addr = board.ipc_layout.pcm_staging_ctrl_addr;
+pub const PcmStagingCtrl = board.ipc_layout.PcmStagingCtrl;
 
 inline fn pcmMemoryBarrier() void {
     if (builtin.cpu.arch == .thumb) {

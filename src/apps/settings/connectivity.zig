@@ -5,6 +5,8 @@
 //! machines for the first-party System Settings app.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
+const copyBounded = ui_gfx.copyBounded;
 
 pub const max_wifi_aps: usize = 16;
 pub const max_bt_devices: usize = 16;
@@ -589,12 +591,6 @@ pub const BluetoothSettings = struct {
     }
 };
 
-fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
-    const n: usize = @min(src.len, N);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
-
 test "wifi esp32-c6 scan, connect, forget, and radio off cleanup" {
     var wifi = WifiSettings.init();
     try std.testing.expect(!wifi.startScan());
@@ -703,8 +699,7 @@ test "connectivity disconnect storms preserve wifi ipv4/rssi and single-connecte
     try std.testing.expectEqual(WifiState.disconnected, wifi.state);
 
     // 30-cycle Wi-Fi auth-fail / connect / disconnect storm never leaks stale RSSI or IP.
-    var cycle: usize = 0;
-    while (cycle < 30) : (cycle += 1) {
+    for (0..30) |cycle| {
         try std.testing.expect(wifi.connectSelected());
         if ((cycle % 3) == 0) {
             wifi.onAuthFailed();

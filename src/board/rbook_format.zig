@@ -38,16 +38,16 @@ pub const VERSION: u16 = 1;
 pub const HEADER_SIZE: usize = 128;
 pub const PAGE_RECORD_SIZE: usize = 32;
 pub const TOC_RECORD_SIZE: usize = 32;
-pub const HEADER_TITLE_LEN: usize = 44;
-pub const HEADER_AUTHOR_LEN: usize = 24;
-pub const TOC_LABEL_LEN: usize = 24;
+pub const header_title_len: usize = 44;
+pub const header_author_len: usize = 24;
+pub const toc_label_len: usize = 24;
 
-pub const DEFAULT_PANEL_W: u16 = 1072;
-pub const DEFAULT_PANEL_H: u16 = 1448;
-pub const DEFAULT_PANEL_GRAY4_BYTES: usize = (@as(usize, DEFAULT_PANEL_W) * @as(usize, DEFAULT_PANEL_H)) / 2;
-pub const MAX_PANEL_DIM: u16 = 4096;
-pub const MAX_PAGE_COUNT: u32 = 65_536;
-pub const MAX_TOC_COUNT: u32 = 4096;
+pub const default_panel_w: u16 = 1072;
+pub const default_panel_h: u16 = 1448;
+pub const default_panel_gray4_bytes: usize = (@as(usize, default_panel_w) * @as(usize, default_panel_h)) / 2;
+pub const max_panel_dim: u16 = 4096;
+pub const max_page_count: u32 = 65_536;
+pub const max_toc_count: u32 = 4096;
 
 pub const FLAG_RTL: u16 = 1 << 0;
 pub const FLAG_IMAGE_PAGES: u16 = 1 << 1;
@@ -88,12 +88,12 @@ const TOC_OFF_FLAGS: usize = 4;
 const TOC_OFF_LABEL: usize = 8;
 
 comptime {
-    std.debug.assert(HDR_OFF_AUTHOR == HDR_OFF_TITLE + HEADER_TITLE_LEN);
-    std.debug.assert(HDR_OFF_AUTHOR + HEADER_AUTHOR_LEN == HEADER_SIZE);
+    std.debug.assert(HDR_OFF_AUTHOR == HDR_OFF_TITLE + header_title_len);
+    std.debug.assert(HDR_OFF_AUTHOR + header_author_len == HEADER_SIZE);
     std.debug.assert(HEADER_SIZE == 128);
     std.debug.assert(REC_OFF_RESERVED + 6 == PAGE_RECORD_SIZE);
     std.debug.assert(PAGE_RECORD_SIZE == 32);
-    std.debug.assert(TOC_OFF_LABEL + TOC_LABEL_LEN == TOC_RECORD_SIZE);
+    std.debug.assert(TOC_OFF_LABEL + toc_label_len == TOC_RECORD_SIZE);
     std.debug.assert(TOC_RECORD_SIZE == 32);
 }
 
@@ -238,8 +238,8 @@ pub const RbookHeader = struct {
     version: u16 = VERSION,
     flags: u16 = FLAG_IMAGE_PAGES,
     page_count: u32 = 0,
-    panel_w: u16 = DEFAULT_PANEL_W,
-    panel_h: u16 = DEFAULT_PANEL_H,
+    panel_w: u16 = default_panel_w,
+    panel_h: u16 = default_panel_h,
     page_table_offset: u64 = HEADER_SIZE,
     toc_offset: u64 = 0,
     payload_offset: u64 = HEADER_SIZE,
@@ -247,8 +247,8 @@ pub const RbookHeader = struct {
     toc_count: u32 = 0,
     index_crc32: u32 = 0,
     header_crc32: u32 = 0,
-    title_buf: [HEADER_TITLE_LEN]u8 = @splat(0),
-    author_buf: [HEADER_AUTHOR_LEN]u8 = @splat(0),
+    title_buf: [header_title_len]u8 = @splat(0),
+    author_buf: [header_author_len]u8 = @splat(0),
 
     pub fn title(self: *const RbookHeader) []const u8 {
         return trimNul(&self.title_buf);
@@ -276,8 +276,8 @@ pub const PageRecord = struct {
     stored_len: u32 = 0,
     raw_len: u32 = 0,
     crc32: u32 = 0,
-    width: u16 = DEFAULT_PANEL_W,
-    height: u16 = DEFAULT_PANEL_H,
+    width: u16 = default_panel_w,
+    height: u16 = default_panel_h,
     codec: PageCodec = .rle_gray4,
     flags: u8 = 0,
     reserved: [6]u8 = @splat(0),
@@ -286,7 +286,7 @@ pub const PageRecord = struct {
 pub const TocRecord = struct {
     page_index: u32 = 0,
     flags: u32 = 0,
-    label_buf: [TOC_LABEL_LEN]u8 = @splat(0),
+    label_buf: [toc_label_len]u8 = @splat(0),
 
     pub fn init(page_index: u32, flags: u32, text: []const u8) TocRecord {
         var rec = TocRecord{ .page_index = page_index, .flags = flags };
@@ -309,16 +309,16 @@ pub const VerifyReport = struct {
 
 pub const WriteOptions = struct {
     flags: u16 = FLAG_IMAGE_PAGES,
-    panel_w: u16 = DEFAULT_PANEL_W,
-    panel_h: u16 = DEFAULT_PANEL_H,
+    panel_w: u16 = default_panel_w,
+    panel_h: u16 = default_panel_h,
     title: []const u8 = "",
     author: []const u8 = "",
     deflate_fn: ?DeflateFn = null,
 };
 
 pub const PageMeta = struct {
-    width: u16 = DEFAULT_PANEL_W,
-    height: u16 = DEFAULT_PANEL_H,
+    width: u16 = default_panel_w,
+    height: u16 = default_panel_h,
     codec: PageCodec = .rle_gray4,
     flags: u8 = 0,
 };
@@ -330,8 +330,8 @@ pub const PageProviderHook = struct {
 };
 
 pub const WritePageSpec = struct {
-    width: u16 = DEFAULT_PANEL_W,
-    height: u16 = DEFAULT_PANEL_H,
+    width: u16 = default_panel_w,
+    height: u16 = default_panel_h,
     codec: PageCodec = .rle_gray4,
     flags: u8 = 0,
     raw_gray4: []const u8,
@@ -370,7 +370,7 @@ pub const WriteReport = struct {
 
 /// Returns exact packed 4-bit gray4 byte count for a `width x height` page.
 pub fn gray4PageByteLen(width: u16, height: u16) Error!u32 {
-    if (width == 0 or height == 0 or width > MAX_PANEL_DIM or height > MAX_PANEL_DIM) {
+    if (width == 0 or height == 0 or width > max_panel_dim or height > max_panel_dim) {
         return error.InvalidDimensions;
     }
     return ((@as(u32, width) + 1) / 2) * @as(u32, height);
@@ -401,8 +401,8 @@ pub fn buildRbookHeader(hdr: RbookHeader, out: *[HEADER_SIZE]u8) void {
     std.mem.writeInt(u64, out[HDR_OFF_TOTAL_SIZE..][0..8], hdr.total_size, .little);
     std.mem.writeInt(u32, out[HDR_OFF_TOC_COUNT..][0..4], hdr.toc_count, .little);
     std.mem.writeInt(u32, out[HDR_OFF_INDEX_CRC..][0..4], hdr.index_crc32, .little);
-    @memcpy(out[HDR_OFF_TITLE .. HDR_OFF_TITLE + HEADER_TITLE_LEN], &hdr.title_buf);
-    @memcpy(out[HDR_OFF_AUTHOR .. HDR_OFF_AUTHOR + HEADER_AUTHOR_LEN], &hdr.author_buf);
+    @memcpy(out[HDR_OFF_TITLE .. HDR_OFF_TITLE + header_title_len], &hdr.title_buf);
+    @memcpy(out[HDR_OFF_AUTHOR .. HDR_OFF_AUTHOR + header_author_len], &hdr.author_buf);
     std.mem.writeInt(u32, out[HDR_OFF_HEADER_CRC..][0..4], computeHeaderCrc32(out), .little);
 }
 
@@ -428,14 +428,14 @@ pub fn decodeRbookHeader(raw: *const [HEADER_SIZE]u8) Error!RbookHeader {
         .index_crc32 = std.mem.readInt(u32, raw[HDR_OFF_INDEX_CRC..][0..4], .little),
         .header_crc32 = stored_crc,
     };
-    @memcpy(&hdr.title_buf, raw[HDR_OFF_TITLE .. HDR_OFF_TITLE + HEADER_TITLE_LEN]);
-    @memcpy(&hdr.author_buf, raw[HDR_OFF_AUTHOR .. HDR_OFF_AUTHOR + HEADER_AUTHOR_LEN]);
+    @memcpy(&hdr.title_buf, raw[HDR_OFF_TITLE .. HDR_OFF_TITLE + header_title_len]);
+    @memcpy(&hdr.author_buf, raw[HDR_OFF_AUTHOR .. HDR_OFF_AUTHOR + header_author_len]);
 
-    if (hdr.panel_w == 0 or hdr.panel_h == 0 or hdr.panel_w > MAX_PANEL_DIM or hdr.panel_h > MAX_PANEL_DIM) {
+    if (hdr.panel_w == 0 or hdr.panel_h == 0 or hdr.panel_w > max_panel_dim or hdr.panel_h > max_panel_dim) {
         return error.InvalidDimensions;
     }
-    if (hdr.page_count > MAX_PAGE_COUNT) return error.TooManyPages;
-    if (hdr.toc_count > MAX_TOC_COUNT) return error.TooManyTocEntries;
+    if (hdr.page_count > max_page_count) return error.TooManyPages;
+    if (hdr.toc_count > max_toc_count) return error.TooManyTocEntries;
     return hdr;
 }
 
@@ -482,7 +482,7 @@ pub fn decodePageRecord(raw: *const [PAGE_RECORD_SIZE]u8) Error!PageRecord {
 pub fn encodeTocRecord(rec: TocRecord, out: *[TOC_RECORD_SIZE]u8) void {
     std.mem.writeInt(u32, out[TOC_OFF_PAGE_INDEX..][0..4], rec.page_index, .little);
     std.mem.writeInt(u32, out[TOC_OFF_FLAGS..][0..4], rec.flags, .little);
-    @memcpy(out[TOC_OFF_LABEL .. TOC_OFF_LABEL + TOC_LABEL_LEN], &rec.label_buf);
+    @memcpy(out[TOC_OFF_LABEL .. TOC_OFF_LABEL + toc_label_len], &rec.label_buf);
 }
 
 /// Decodes a 32-byte `TocRecord`.
@@ -491,7 +491,7 @@ pub fn decodeTocRecord(raw: *const [TOC_RECORD_SIZE]u8) TocRecord {
         .page_index = std.mem.readInt(u32, raw[TOC_OFF_PAGE_INDEX..][0..4], .little),
         .flags = std.mem.readInt(u32, raw[TOC_OFF_FLAGS..][0..4], .little),
     };
-    @memcpy(&rec.label_buf, raw[TOC_OFF_LABEL .. TOC_OFF_LABEL + TOC_LABEL_LEN]);
+    @memcpy(&rec.label_buf, raw[TOC_OFF_LABEL .. TOC_OFF_LABEL + toc_label_len]);
     return rec;
 }
 
@@ -674,8 +674,8 @@ pub const RbookReader = struct {
 pub fn verifyRbook(hook: ReadAtHook, scratch: []u8, inflate_fn: ?InflateFn) Error!VerifyReport {
     if (scratch.len == 0) return error.ScratchTooSmall;
     const reader = try RbookReader.open(hook);
-    var ti: u32 = 0;
-    while (ti < reader.header.toc_count) : (ti += 1) {
+    for (0..reader.header.toc_count) |ti_idx| {
+        const ti: u32 = @intCast(ti_idx);
         _ = try reader.readTocRecord(hook, ti);
     }
 
@@ -684,8 +684,8 @@ pub fn verifyRbook(hook: ReadAtHook, scratch: []u8, inflate_fn: ?InflateFn) Erro
         .toc_count = reader.header.toc_count,
         .total_size = reader.header.total_size,
     };
-    var pi: u32 = 0;
-    while (pi < reader.header.page_count) : (pi += 1) {
+    for (0..reader.header.page_count) |pi_idx| {
+        const pi: u32 = @intCast(pi_idx);
         const rec = try reader.readPageRecord(hook, pi);
         try verifySinglePage(hook, rec, scratch, inflate_fn);
         report.total_raw_bytes += rec.raw_len;
@@ -704,11 +704,11 @@ pub fn writeRbookFromPages(
     raw_scratch: []u8,
     enc_scratch: []u8,
 ) Error!WriteReport {
-    if (opts.panel_w == 0 or opts.panel_h == 0 or opts.panel_w > MAX_PANEL_DIM or opts.panel_h > MAX_PANEL_DIM) {
+    if (opts.panel_w == 0 or opts.panel_h == 0 or opts.panel_w > max_panel_dim or opts.panel_h > max_panel_dim) {
         return error.InvalidDimensions;
     }
-    if (page_count > MAX_PAGE_COUNT) return error.TooManyPages;
-    if (toc.len > MAX_TOC_COUNT) return error.TooManyTocEntries;
+    if (page_count > max_page_count) return error.TooManyPages;
+    if (toc.len > max_toc_count) return error.TooManyTocEntries;
     for (toc) |entry| {
         if (entry.page_index >= page_count) return error.InvalidTocEntry;
     }
@@ -724,8 +724,8 @@ pub fn writeRbookFromPages(
     var total_raw: u64 = 0;
     var total_stored: u64 = 0;
 
-    var pi: u32 = 0;
-    while (pi < page_count) : (pi += 1) {
+    for (0..page_count) |pi_idx| {
+        const pi: u32 = @intCast(pi_idx);
         const meta = try provider.fetch_page_fn(provider.ctx, pi, raw_scratch);
         const raw_len_u32 = try gray4PageByteLen(meta.width, meta.height);
         const raw_len: usize = @intCast(raw_len_u32);
@@ -914,13 +914,13 @@ test "rbook header, page record, and toc record binary layout proofs" {
     try std.testing.expectEqual(@as(usize, 128), HEADER_SIZE);
     try std.testing.expectEqual(@as(usize, 32), PAGE_RECORD_SIZE);
     try std.testing.expectEqual(@as(usize, 32), TOC_RECORD_SIZE);
-    try std.testing.expectEqual(@as(usize, 776_128), DEFAULT_PANEL_GRAY4_BYTES);
+    try std.testing.expectEqual(@as(usize, 776_128), default_panel_gray4_bytes);
 
     var hdr = RbookHeader{
         .flags = FLAG_RTL | FLAG_IMAGE_PAGES,
         .page_count = 12,
-        .panel_w = DEFAULT_PANEL_W,
-        .panel_h = DEFAULT_PANEL_H,
+        .panel_w = default_panel_w,
+        .panel_h = default_panel_h,
         .page_table_offset = HEADER_SIZE,
         .toc_offset = HEADER_SIZE + 12 * PAGE_RECORD_SIZE,
         .payload_offset = HEADER_SIZE + 12 * PAGE_RECORD_SIZE + 2 * TOC_RECORD_SIZE,
@@ -971,15 +971,14 @@ test "rbook header, page record, and toc record binary layout proofs" {
 
 test "rle gray4 manga compression ratio > 10x, random noise worst case, and corrupt rejection" {
     const TestBufs = struct {
-        var manga_page: [DEFAULT_PANEL_GRAY4_BYTES]u8 = undefined;
-        var encoded: [DEFAULT_PANEL_GRAY4_BYTES + 8192]u8 = undefined;
-        var decoded: [DEFAULT_PANEL_GRAY4_BYTES]u8 = undefined;
+        var manga_page: [default_panel_gray4_bytes]u8 = undefined;
+        var encoded: [default_panel_gray4_bytes + 8192]u8 = undefined;
+        var decoded: [default_panel_gray4_bytes]u8 = undefined;
     };
 
     @memset(&TestBufs.manga_page, 0xFF);
-    const row_bytes: usize = DEFAULT_PANEL_W / 2;
-    var y: usize = 80;
-    while (y < 1368) : (y += 1) {
+    const row_bytes: usize = default_panel_w / 2;
+    for (80..1368) |y| {
         const row_off = y * row_bytes;
         if (y < 92 or y >= 1356 or (y >= 700 and y < 712)) {
             @memset(TestBufs.manga_page[row_off + 30 .. row_off + row_bytes - 30], 0x00);

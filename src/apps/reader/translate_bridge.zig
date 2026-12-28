@@ -17,15 +17,15 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const overlay = @import("translate_overlay.zig");
 
-pub const DEFAULT_OCR_MODEL_PATH: []const u8 = "/MODELS/MANGA_OCR.VELA";
-pub const DEFAULT_NMT_MODEL_PATH: []const u8 = "/MODELS/MANGA_NMT.VELA";
+pub const default_ocr_model_path: []const u8 = "/MODELS/MANGA_OCR.VELA";
+pub const default_nmt_model_path: []const u8 = "/MODELS/MANGA_NMT.VELA";
 
-pub const MAX_ENDPOINT_URL_LEN: usize = 160;
-pub const MAX_API_KEY_LEN: usize = 96;
-pub const MAX_HTTP_REQ_LEN: usize = 1024;
-pub const MAX_HTTP_RESP_LEN: usize = 8192;
-pub const MAX_JSON_DEPTH: usize = 8;
-pub const MIN_VELA_MODEL_BYTES: u64 = 16;
+pub const max_endpoint_url_len: usize = 160;
+pub const max_api_key_len: usize = 96;
+pub const max_http_req_len: usize = 1024;
+pub const max_http_resp_len: usize = 8192;
+pub const max_json_depth: usize = 8;
+pub const min_vela_model_bytes: u64 = 16;
 
 pub const BridgeError = error{
     BufferTooSmall,
@@ -66,7 +66,7 @@ pub const ModelFileStatus = struct {
     valid_vela_header: bool = false,
 
     pub fn isReady(self: ModelFileStatus) bool {
-        return self.exists and self.size_bytes >= MIN_VELA_MODEL_BYTES and self.valid_vela_header;
+        return self.exists and self.size_bytes >= min_vela_model_bytes and self.valid_vela_header;
     }
 };
 
@@ -150,9 +150,9 @@ pub const TranslateBridge = struct {
     http_hook: ?TranslateHttpHook = null,
 
     wifi_enabled: bool = false,
-    endpoint_buf: [MAX_ENDPOINT_URL_LEN]u8 = @splat(0),
+    endpoint_buf: [max_endpoint_url_len]u8 = @splat(0),
     endpoint_len: u16 = 0,
-    api_key_buf: [MAX_API_KEY_LEN]u8 = @splat(0),
+    api_key_buf: [max_api_key_len]u8 = @splat(0),
     api_key_len: u16 = 0,
 
     last_probe: ModelProbeReport = .{},
@@ -166,9 +166,9 @@ pub const TranslateBridge = struct {
         .target_lang = .en,
     },
     pending_opts: RequestOptions = .{},
-    req_buf: [MAX_HTTP_REQ_LEN]u8 = @splat(0),
+    req_buf: [max_http_req_len]u8 = @splat(0),
     req_len: usize = 0,
-    resp_buf: [MAX_HTTP_RESP_LEN]u8 = @splat(0),
+    resp_buf: [max_http_resp_len]u8 = @splat(0),
 
     pub fn init(model_probe: ?ModelProbeHook, http_hook: ?TranslateHttpHook) TranslateBridge {
         return .{
@@ -197,8 +197,8 @@ pub const TranslateBridge = struct {
     /// Rejects non-HTTP(S) schemes, empty hosts, and control characters.
     pub fn configureWifi(self: *TranslateBridge, endpoint_url: []const u8, api_key: []const u8) BridgeError!void {
         if (!isSafeHttpEndpoint(endpoint_url)) return error.InvalidEndpoint;
-        if (endpoint_url.len > MAX_ENDPOINT_URL_LEN) return error.BufferTooSmall;
-        if (api_key.len > MAX_API_KEY_LEN) return error.BufferTooSmall;
+        if (endpoint_url.len > max_endpoint_url_len) return error.BufferTooSmall;
+        if (api_key.len > max_api_key_len) return error.BufferTooSmall;
         for (api_key) |c| {
             if (c < 0x20 or c == 0x7F) return error.InvalidEndpoint;
         }
@@ -236,8 +236,8 @@ pub const TranslateBridge = struct {
         };
         const report = ModelProbeReport{
             .probed = true,
-            .ocr = hook.probe(DEFAULT_OCR_MODEL_PATH),
-            .nmt = hook.probe(DEFAULT_NMT_MODEL_PATH),
+            .ocr = hook.probe(default_ocr_model_path),
+            .nmt = hook.probe(default_nmt_model_path),
         };
         self.last_probe = report;
         return report;
@@ -574,7 +574,7 @@ const JsonParser = struct {
         try self.expectChar('[');
         self.skipWs();
         var count: usize = 0;
-        const limit = @min(out.len, overlay.MAX_BUBBLES);
+        const limit = @min(out.len, overlay.max_bubbles);
 
         if (self.consumeIf(']')) return 0;
 
@@ -605,9 +605,9 @@ const JsonParser = struct {
         var conf: ?u8 = null;
         var vertical: bool = true;
 
-        var src_buf: [overlay.MAX_SOURCE_TEXT_LEN]u8 = @splat(0);
+        var src_buf: [overlay.max_source_text_len]u8 = @splat(0);
         var src_len: ?usize = null;
-        var tr_buf: [overlay.MAX_TRANSLATED_TEXT_LEN]u8 = @splat(0);
+        var tr_buf: [overlay.max_translated_text_len]u8 = @splat(0);
         var tr_len: ?usize = null;
         var key_buf: [32]u8 = undefined;
 
@@ -786,7 +786,7 @@ const JsonParser = struct {
     }
 
     fn skipValue(self: *JsonParser, depth: usize) BridgeError!void {
-        if (depth >= MAX_JSON_DEPTH) return error.NestingTooDeep;
+        if (depth >= max_json_depth) return error.NestingTooDeep;
         self.skipWs();
         const ch = self.peek() orelse return error.InvalidJson;
         switch (ch) {
@@ -893,7 +893,7 @@ test "translate_bridge honest Vela model probe returns fallback_model_missing wh
 
         fn probe(ctx: ?*anyopaque, path: []const u8) ModelFileStatus {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (std.mem.eql(u8, path, DEFAULT_OCR_MODEL_PATH)) {
+            if (std.mem.eql(u8, path, default_ocr_model_path)) {
                 self.probed_ocr += 1;
                 return .{
                     .exists = self.has_ocr,
@@ -901,7 +901,7 @@ test "translate_bridge honest Vela model probe returns fallback_model_missing wh
                     .valid_vela_header = self.has_ocr,
                 };
             }
-            if (std.mem.eql(u8, path, DEFAULT_NMT_MODEL_PATH)) {
+            if (std.mem.eql(u8, path, default_nmt_model_path)) {
                 self.probed_nmt += 1;
                 return .{
                     .exists = self.has_nmt,
@@ -950,7 +950,7 @@ test "translate_bridge Wi-Fi HTTP JSON round-trip populates TranslateOverlay bub
         outcome: HttpPostOutcome = .ok,
         response_json: []const u8 = "",
         last_body_len: usize = 0,
-        last_body: [MAX_HTTP_REQ_LEN]u8 = @splat(0),
+        last_body: [max_http_req_len]u8 = @splat(0),
         last_endpoint_len: usize = 0,
 
         fn isOnline(ctx: ?*anyopaque) bool {

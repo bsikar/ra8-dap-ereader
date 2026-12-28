@@ -318,8 +318,7 @@ fn parseVorbisComment(body: []const u8, info: *FlacInfo) void {
     p += vendor_len;
     const count = readLe32(body, p) orelse return;
     p += 4;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
+    for (0..count) |_| {
         const len = readLe32(body, p) orelse return;
         p += 4;
         if (len > body.len - p) return;

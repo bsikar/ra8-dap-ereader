@@ -11,7 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
-const board = @import("board/root.zig");
+const board = @import("board");
 const wavec = @import("hw_wavec_hooks.zig");
 const media = @import("hw_media_hooks.zig");
 
@@ -29,12 +29,12 @@ pub const sdram_rbook_meta_base: usize = sdram_rbook_io_base + sdram_rbook_io_si
 pub const sdram_rbook_meta_size: usize = 64 * 1024;
 pub const sdram_rbook_end: usize = sdram_rbook_meta_base + sdram_rbook_meta_size;
 
-pub const MAX_OPT_PAGES: usize = 256;
+pub const max_opt_pages: usize = 256;
 
 comptime {
     if (sdram_rbook_end > assets_cache.base + assets_cache.size)
         @compileError("hw_rbook_opt SDRAM scratch overflows SDRAM_APP_ASSETS_CACHE");
-    if (sdram_rbook_page_size < rbook.DEFAULT_PANEL_GRAY4_BYTES)
+    if (sdram_rbook_page_size < rbook.default_panel_gray4_bytes)
         @compileError("sdram_rbook_page_size must hold one 1072x1448 gray4 page");
 }
 
@@ -72,7 +72,7 @@ pub noinline fn blitGray4PageToSurface(
         dst_h = rect.h;
         dst_w = @intCast(@max(@as(u32, 1), @min(rw, (sw * rh) / sh)));
     }
-    if (dst_w < rect.w or dst_h < rect.h) surf.fillRect(rect, ui_gfx.Color.WHITE);
+    if (dst_w < rect.w or dst_h < rect.h) surf.fillRect(rect, ui_gfx.Color.white);
 
     const ox: u16 = rect.x + (rect.w - dst_w) / 2;
     const oy: u16 = rect.y + (rect.h - dst_h) / 2;
@@ -120,14 +120,14 @@ pub noinline fn blitGray4PageToSurface(
     }
 
     var ay: u32 = 0;
-    var dy: u16 = 0;
-    while (dy < dst_h) : (dy += 1) {
+    for (0..dst_h) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
         const sy: usize = @min(@as(usize, ay >> 16), @as(usize, src_h) - 1);
         ay +%= step_y;
         const row_off = sy * src_stride;
         var ax: u32 = 0;
-        var dx: u16 = 0;
-        while (dx < dst_w) : (dx += 1) {
+        for (0..dst_w) |dx_idx| {
+            const dx: u16 = @intCast(dx_idx);
             const sx: usize = @min(@as(usize, ax >> 16), @as(usize, src_w) - 1);
             ax +%= step_x;
             const b = src_gray4[row_off + (sx >> 1)];
@@ -199,7 +199,7 @@ pub fn RbookAndStreamHost(
     const MetaArena = struct {
         zip_arch: StreamZip.StreamZipArchive = .{},
         opt_arch: StreamZip.StreamZipArchive = .{},
-        opt_entries: [MAX_OPT_PAGES]OptEntry = undefined,
+        opt_entries: [max_opt_pages]OptEntry = undefined,
     };
 
     comptime {
@@ -338,16 +338,16 @@ pub fn RbookAndStreamHost(
             return info;
         }
 
-        fn readRbookToc(raw: ?*anyopaque, idx: u32, label_out: []u8, page_out: *u32) bool {
-            const self: *Self = @ptrCast(@alignCast(raw orelse return false));
-            if (!self.rbook_open) return false;
-            const rec = self.rbook_reader.readTocRecord(self.rbookReadHook(), idx) catch return false;
+        fn readRbookToc(raw: ?*anyopaque, idx: u32) ?ReaderMod.stream_book.RbookTocEntry {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return null));
+            if (!self.rbook_open) return null;
+            const rec = self.rbook_reader.readTocRecord(self.rbookReadHook(), idx) catch return null;
             const lbl = rec.label();
-            const n = @min(lbl.len, label_out.len -| 1);
-            @memcpy(label_out[0..n], lbl[0..n]);
-            if (n < label_out.len) label_out[n] = 0;
-            page_out.* = rec.page_index;
-            return true;
+            var entry: ReaderMod.stream_book.RbookTocEntry = .{ .page_index = rec.page_index };
+            const n = @min(lbl.len, entry.label_buf.len);
+            @memcpy(entry.label_buf[0..n], lbl[0..n]);
+            entry.label_len = @intCast(n);
+            return entry;
         }
 
         noinline fn renderRbookPage(raw: ?*anyopaque, page_idx: u32, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
@@ -355,7 +355,7 @@ pub fn RbookAndStreamHost(
             if (!self.rbook_open) return false;
             const page_buf = sdramSlice(sdram_rbook_page_base, sdram_rbook_page_size);
             const scratch = sdramSlice(sdram_rbook_scratch_base, sdram_rbook_scratch_size);
-            if (page_buf.len < rbook.DEFAULT_PANEL_GRAY4_BYTES or scratch.len == 0) return false;
+            if (page_buf.len < rbook.default_panel_gray4_bytes or scratch.len == 0) return false;
 
             const hook = self.rbookReadHook();
             const rec = self.rbook_reader.readPageRecord(hook, page_idx) catch return false;
@@ -418,15 +418,15 @@ pub fn RbookAndStreamHost(
                 _ = ReaderMod.cbz_decoder.decodeImageToGray4Buffer(
                     img_bytes,
                     raw_gray4,
-                    rbook.DEFAULT_PANEL_W,
-                    rbook.DEFAULT_PANEL_H,
+                    rbook.default_panel_w,
+                    rbook.default_panel_h,
                     p.gray8_buf,
                     p.decode_buf,
                     .{ .dither = .bayer4x4, .scale_mode = .fit_contain },
                 ) catch return rbook.Error.IoError;
                 return .{
-                    .width = rbook.DEFAULT_PANEL_W,
-                    .height = rbook.DEFAULT_PANEL_H,
+                    .width = rbook.default_panel_w,
+                    .height = rbook.default_panel_h,
                     .codec = .rle_gray4,
                 };
             }
@@ -479,7 +479,7 @@ pub fn RbookAndStreamHost(
             const io_buf = sdramSlice(sdram_rbook_io_base, sdram_rbook_io_size);
             const gray8_buf = sdramSlice(wavec.sdram_cbz_gray8_base, wavec.sdram_cbz_gray8_size);
             const decode_buf = sdramSlice(wavec.sdram_cbz_decode_base, wavec.sdram_cbz_decode_size);
-            if (raw_page.len < rbook.DEFAULT_PANEL_GRAY4_BYTES or enc_scratch.len < 65536 or io_buf.len == 0) {
+            if (raw_page.len < rbook.default_panel_gray4_bytes or enc_scratch.len < 65536 or io_buf.len == 0) {
                 return OptErr.BackendUnavailable;
             }
 
@@ -501,7 +501,7 @@ pub fn RbookAndStreamHost(
             const page_count = try collectSortedImageEntries(arena, src_ctx.streamZipHook());
 
             const dot = std.mem.lastIndexOfScalar(u8, parts.base, '.') orelse parts.base.len;
-            const title_slice = parts.base[0..@min(dot, rbook.HEADER_TITLE_LEN)];
+            const title_slice = parts.base[0..@min(dot, rbook.header_title_len)];
 
             sys.hw_services.rebindIoPtrs();
             var tw = sys.hw_services.sd_svc.openTempRandomWriter(parts.dir) catch |err| return switch (err) {
@@ -523,8 +523,8 @@ pub fn RbookAndStreamHost(
                 tw.rbookWriteHook(),
                 .{
                     .flags = rbook.FLAG_IMAGE_PAGES | (if (is_cbz) rbook.FLAG_RTL else 0),
-                    .panel_w = rbook.DEFAULT_PANEL_W,
-                    .panel_h = rbook.DEFAULT_PANEL_H,
+                    .panel_w = rbook.default_panel_w,
+                    .panel_h = rbook.default_panel_h,
                     .title = title_slice,
                 },
                 @intCast(page_count),

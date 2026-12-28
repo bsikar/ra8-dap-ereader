@@ -23,9 +23,9 @@ const screensaver = disp.screensaver;
 const transitions = disp.transitions;
 const wsched = disp.waveform_sched;
 
-const PANEL_W: u16 = 320;
-const PANEL_H: u16 = 240;
-const STRIDE: usize = (@as(usize, PANEL_W) + 1) / 2;
+const panel_w: u16 = 320;
+const panel_h: u16 = 240;
+const stride: usize = (@as(usize, panel_w) + 1) / 2;
 
 const DemoPanelCtx = struct {
     pal: widgets.Palette = widgets.Palette.forTheme(.light),
@@ -174,8 +174,8 @@ test "E2E: Light theme across DisplayPrefs, StatusBarController, fw_drv_display.
     try std.testing.expectEqual(os.BLACK, sb_canvas.getPixel(1, sb_h - 1));
 
     // 2. Display-driver Compositor + widgets on the light theme (no polarity inversion).
-    var front_buf: [STRIDE * PANEL_H]u8 = @splat(0xFF);
-    var front = try blit.Surface.init(&front_buf, PANEL_W, PANEL_H);
+    var front_buf: [stride * panel_h]u8 = @splat(0xFF);
+    var front = try blit.Surface.init(&front_buf, panel_w, panel_h);
 
     var panel_ctx = DemoPanelCtx{};
     var comp = dcomp.Compositor{};
@@ -246,7 +246,7 @@ test "E2E: RTL locales (ar-SA, he-IL), locale formatting, and high-contrast font
 }
 
 test "E2E: Critical modal preemption, focus trap, Quick Shade preemption, and z-ordered compositor layers" {
-    const vp = os.Rect.init(0, 0, PANEL_W, PANEL_H);
+    const vp = os.Rect.init(0, 0, panel_w, panel_h);
     var ov = os.OverlayController.init(.{ .shade_inactivity_timeout_ms = 12_000 });
     const app = launcher.LauncherApp.init();
     const shade_snap = os.ui.ShadeSnapshot{};
@@ -284,8 +284,8 @@ test "E2E: Critical modal preemption, focus trap, Quick Shade preemption, and z-
     try std.testing.expectEqual(os.RefreshMode.gc16, exported.recommended_refresh);
     try std.testing.expect(exported.traps_input);
 
-    var fb: [STRIDE * PANEL_H]u8 = @splat(0xFF);
-    var surface = try blit.Surface.init(&fb, PANEL_W, PANEL_H);
+    var fb: [stride * panel_h]u8 = @splat(0xFF);
+    var surface = try blit.Surface.init(&fb, panel_w, panel_h);
     var bg_ctx = DemoPanelCtx{};
     var modal_ctx = ModalLayerCtx{};
     var comp = dcomp.Compositor{};
@@ -405,10 +405,10 @@ test "E2E: Hardware button debouncer, power+vol_down screenshot chord, handednes
 }
 
 test "E2E: fw_drv_display widgets + HitMap touch dispatch drives LauncherApp and Compositor diff schedule" {
-    var front_buf: [STRIDE * PANEL_H]u8 = @splat(0xFF);
-    var prev_buf: [STRIDE * PANEL_H]u8 = @splat(0xFF);
-    var front = try blit.Surface.init(&front_buf, PANEL_W, PANEL_H);
-    var prev = try blit.Surface.init(&prev_buf, PANEL_W, PANEL_H);
+    var front_buf: [stride * panel_h]u8 = @splat(0xFF);
+    var prev_buf: [stride * panel_h]u8 = @splat(0xFF);
+    var front = try blit.Surface.init(&front_buf, panel_w, panel_h);
+    var prev = try blit.Surface.init(&prev_buf, panel_w, panel_h);
     var sched = wsched.WaveformScheduler{};
 
     var panel_ctx = DemoPanelCtx{};
@@ -514,8 +514,8 @@ test "E2E: Sleep -> screensaver render -> GC16 commit -> HV-off transition with 
     try std.testing.expectEqual(@as(u8, 24), restored_app.shade.frontlight_cool_pct);
 
     // 3. Render sleep screensaver, drain dim -> GC16 commit -> HV-off transition.
-    var fb: [STRIDE * PANEL_H]u8 = @splat(0xFF);
-    var surface = try blit.Surface.init(&fb, PANEL_W, PANEL_H);
+    var fb: [stride * panel_h]u8 = @splat(0xFF);
+    var surface = try blit.Surface.init(&fb, panel_w, panel_h);
     var planner = transitions.TransitionPlanner{};
     var sched = wsched.WaveformScheduler{};
 
@@ -552,7 +552,7 @@ test "E2E: Sleep -> screensaver render -> GC16 commit -> HV-off transition with 
 }
 
 test "E2E: out-of-bounds touch coordinates, modal overflow/cancel recovery, and huge button debounce dt_ms" {
-    const vp = os.Rect.init(0, 0, PANEL_W, PANEL_H);
+    const vp = os.Rect.init(0, 0, panel_w, panel_h);
     var ov = os.OverlayController.init(.{ .shade_inactivity_timeout_ms = 5_000 });
     const shade_snap = os.ui.ShadeSnapshot{};
 
@@ -632,8 +632,7 @@ test "E2E: multi-app switching under thermal and low-battery pressure preserves 
     const app_ids = [_][]const u8{ "reader", "dap", "camera", "settings" };
 
     // Escalate thermal & battery pressure while rapidly switching across all 4 first-party apps.
-    var step: usize = 0;
-    while (step < 16) : (step += 1) {
+    for (0..16) |step| {
         try os_inst.launchApp(app_ids[step % app_ids.len]);
         const batt: u8 = @intCast(20 -| step);
         const amp_temp: i16 = @intCast(380 + step * 22);

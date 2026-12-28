@@ -457,13 +457,11 @@ pub fn encodeGray4ToPng(gpa: std.mem.Allocator, packed_gray4: []const u8, width:
     defer gpa.free(raw);
 
     const packed_stride: usize = (@as(usize, width) + 1) / 2;
-    var y: usize = 0;
-    while (y < height) : (y += 1) {
+    for (0..height) |y| {
         const dst_off = y * row_bytes;
         raw[dst_off] = 0; // PNG filter type 0 (None)
         const src_off = y * packed_stride;
-        var x: usize = 0;
-        while (x < width) : (x += 1) {
+        for (0..width) |x| {
             const idx = src_off + (x >> 1);
             const b: u8 = if (idx < packed_gray4.len) packed_gray4[idx] else 0xFF;
             const nib: u8 = if ((x & 1) == 0) (b >> 4) else (b & 0x0F);

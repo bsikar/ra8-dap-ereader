@@ -508,8 +508,7 @@ pub const CueSheet = struct {
     /// Compute track durations for a single-file (or uniform duration) CUE sheet
     /// from subsequent `INDEX 01` timestamps and `total_file_duration_ms`.
     pub fn computeDurations(self: *CueSheet, total_file_duration_ms: u32) void {
-        var i: usize = 0;
-        while (i < self.track_count) : (i += 1) {
+        for (0..self.track_count) |i| {
             const cur = &self.tracks[i];
             const start_ms = cur.index01.toMs();
             const end_ms: u64 = if (i + 1 < self.track_count and
@@ -525,8 +524,7 @@ pub const CueSheet = struct {
 
     /// Compute track durations for a multi-file CUE sheet given per-file durations (ms).
     pub fn computeFileDurations(self: *CueSheet, file_durations_ms: []const u32) void {
-        var i: usize = 0;
-        while (i < self.track_count) : (i += 1) {
+        for (0..self.track_count) |i| {
             const cur = &self.tracks[i];
             const start_ms = cur.index01.toMs();
             const file_dur: u64 = if (cur.file_index < file_durations_ms.len)

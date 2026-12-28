@@ -12,10 +12,10 @@ const zip_mod = @import("zip_reader.zig");
 const epub_mod = @import("epub_adapter.zig");
 const library_mod = @import("library.zig");
 
-pub const MAX_TITLE_LEN: usize = 96;
-pub const MAX_AUTHOR_LEN: usize = 64;
-pub const MAX_LANG_LEN: usize = 16;
-pub const MAX_OPF_PATH_LEN: usize = 96;
+pub const max_title_len: usize = 96;
+pub const max_author_len: usize = 64;
+pub const max_lang_len: usize = 16;
+pub const max_opf_path_len: usize = 96;
 
 pub const ScanError = zip_mod.ZipError || epub_mod.EpubError || error{
     MissingRootfile,
@@ -23,13 +23,13 @@ pub const ScanError = zip_mod.ZipError || epub_mod.EpubError || error{
 
 pub const BookCatalogEntry = struct {
     book_id_64: u64 = 0,
-    title_buf: [MAX_TITLE_LEN]u8 = @splat(0),
+    title_buf: [max_title_len]u8 = @splat(0),
     title_len: u8 = 0,
-    author_buf: [MAX_AUTHOR_LEN]u8 = @splat(0),
+    author_buf: [max_author_len]u8 = @splat(0),
     author_len: u8 = 0,
-    lang_buf: [MAX_LANG_LEN]u8 = @splat(0),
+    lang_buf: [max_lang_len]u8 = @splat(0),
     lang_len: u8 = 0,
-    opf_path_buf: [MAX_OPF_PATH_LEN]u8 = @splat(0),
+    opf_path_buf: [max_opf_path_len]u8 = @splat(0),
     opf_path_len: u8 = 0,
     rtl_progression: bool = false,
     manifest_count: u32 = 0,
@@ -145,11 +145,7 @@ fn fnvUpdate(seed: u64, bytes: []const u8) u64 {
     return h;
 }
 
-fn copyTrunc(dst: []u8, src: []const u8) u8 {
-    const n = ui_gfx.utf8SafeLen(src[0..@min(dst.len, src.len)]);
-    @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
+const copyTrunc = ui_gfx.copyUtf8Trunc;
 
 test "catalog_scanner sweeps all 4 fixture EPUBs in content/library with zero failures" {
     var lib_dir = try std.Io.Dir.cwd().openDir(std.testing.io, "content/library", .{ .iterate = true });

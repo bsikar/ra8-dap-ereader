@@ -244,8 +244,7 @@ test "e2e mode-3 --mcp-http: live PR #2358 server serves well-known, 401 auth, i
     defer gpa.free(wk_req);
 
     var wk_resp: ?HttpResponse = null;
-    var attempt: usize = 0;
-    while (attempt < 60) : (attempt += 1) {
+    for (0..60) |_| {
         if (rawHttpRequest(gpa, io, port, wk_req)) |resp| {
             wk_resp = resp;
             break;

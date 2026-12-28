@@ -210,8 +210,7 @@ const AudioTapRing = struct {
         const max_out_frames: u64 = @intCast(out_pcm.len / 2);
         const copy_frames: usize = @intCast(@min(avail_frames, max_out_frames));
 
-        var i: usize = 0;
-        while (i < copy_frames) : (i += 1) {
+        for (0..copy_frames) |i| {
             const slot: usize = @intCast((start + i) % audio_ring_frames);
             out_pcm[i * 2] = self.ring[slot * 2];
             out_pcm[i * 2 + 1] = self.ring[slot * 2 + 1];

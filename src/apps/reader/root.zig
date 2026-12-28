@@ -100,7 +100,7 @@ pub const StreamBookSourceHook = stream_book.StreamBookSourceHook;
 pub const RbookHostHook = stream_book.RbookHostHook;
 pub const RbookOpenInfo = stream_book.RbookOpenInfo;
 pub const StateChangedHook = app.StateChangedHook;
-pub const APP_DESCRIPTOR = app.APP_DESCRIPTOR;
+pub const app_descriptor = app.app_descriptor;
 pub const HardeningPolicy = epub_fuzz.HardeningPolicy;
 pub const auditZipArchive = epub_fuzz.auditZipArchive;
 

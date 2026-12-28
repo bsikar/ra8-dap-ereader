@@ -8,17 +8,17 @@
 const std = @import("std");
 const epub_mod = @import("epub_adapter.zig");
 
-pub const MAX_ZIP_ENTRIES: usize = 128;
-pub const MAX_ENTRY_NAME_LEN: usize = 128;
-pub const MAX_UNCOMPRESSED_ENTRY_BYTES: u32 = 8 * 1024 * 1024;
-pub const MAX_COMPRESSION_RATIO: u64 = 100;
-pub const ZIP_BOMB_RATIO_THRESHOLD_BYTES: u32 = 64 * 1024;
-pub const MAX_DEFLATE_BLOCKS: usize = 4096;
+pub const max_zip_entries: usize = 128;
+pub const max_entry_name_len: usize = 128;
+pub const max_uncompressed_entry_bytes: u32 = 8 * 1024 * 1024;
+pub const max_compression_ratio: u64 = 100;
+pub const zip_bomb_ratio_threshold_bytes: u32 = 64 * 1024;
+pub const max_deflate_blocks: usize = 4096;
 
 const EOCD_SIG: u32 = 0x0605_4b50;
 const CDH_SIG: u32 = 0x0201_4b50;
 const LFH_SIG: u32 = 0x0403_4b50;
-const MAX_BITS: usize = 15;
+const max_bits: usize = 15;
 
 pub const ZipError = error{
     InvalidArchive,
@@ -61,7 +61,7 @@ pub const CompressionMethod = enum(u16) {
 };
 
 pub const ZipEntry = struct {
-    name_buf: [MAX_ENTRY_NAME_LEN]u8 = @splat(0),
+    name_buf: [max_entry_name_len]u8 = @splat(0),
     name_len: u16 = 0,
     method: CompressionMethod = .stored,
     crc32: u32 = 0,
@@ -79,7 +79,7 @@ pub const ZipEntry = struct {
 };
 
 pub const ZipArchive = struct {
-    entries: [MAX_ZIP_ENTRIES]ZipEntry = @splat(.{}),
+    entries: [max_zip_entries]ZipEntry = @splat(.{}),
     entry_count: usize = 0,
     central_dir_offset: u32 = 0,
     central_dir_size: u32 = 0,
@@ -132,7 +132,7 @@ pub const ZipArchive = struct {
             // Skip explicit directory records so bounded slot capacity stays available for files.
             if (name_slice.len > 0 and name_slice[name_slice.len - 1] == '/') continue;
             archive.total_file_count += 1;
-            if (archive.entry_count >= MAX_ZIP_ENTRIES) {
+            if (archive.entry_count >= max_zip_entries) {
                 archive.truncated_entries = true;
                 continue;
             }
@@ -144,7 +144,7 @@ pub const ZipArchive = struct {
                 .uncompressed_size = uncomp_sz,
                 .local_header_offset = lfh_off,
             };
-            if (name_slice.len > MAX_ENTRY_NAME_LEN) {
+            if (name_slice.len > max_entry_name_len) {
                 archive.truncated_entries = true;
                 continue;
             }
@@ -174,13 +174,13 @@ pub const ZipArchive = struct {
         out_buf: []u8,
     ) ZipError![]const u8 {
         _ = self;
-        if (entry.uncompressed_size > MAX_UNCOMPRESSED_ENTRY_BYTES) {
+        if (entry.uncompressed_size > max_uncompressed_entry_bytes) {
             return error.ZipBombDetected;
         }
         if (entry.method == .deflate and entry.uncompressed_size > 0) {
             if (entry.compressed_size == 0) return error.ZipBombDetected;
-            if (entry.uncompressed_size > ZIP_BOMB_RATIO_THRESHOLD_BYTES and
-                @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * MAX_COMPRESSION_RATIO)
+            if (entry.uncompressed_size > zip_bomb_ratio_threshold_bytes and
+                @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * max_compression_ratio)
             {
                 return error.ZipBombDetected;
             }
@@ -315,7 +315,7 @@ pub fn findEntryStreaming(data: []const u8, target_name: []const u8) ZipError!Zi
                 .uncompressed_size = uncomp_sz,
                 .local_header_offset = lfh_off,
             };
-            const copy_n = @min(name_slice.len, MAX_ENTRY_NAME_LEN);
+            const copy_n = @min(name_slice.len, max_entry_name_len);
             @memcpy(entry.name_buf[0..copy_n], name_slice[0..copy_n]);
             entry.name_len = @intCast(copy_n);
             return entry;
@@ -391,7 +391,7 @@ pub noinline fn inflateRaw(src: []const u8, out: []u8) ZipError!usize {
 
     while (true) {
         block_count += 1;
-        if (block_count > MAX_DEFLATE_BLOCKS) return error.ZipBombDetected;
+        if (block_count > max_deflate_blocks) return error.ZipBombDetected;
         const bfinal = try br.readBits(1);
         const btype = try br.readBits(2);
 
@@ -527,7 +527,7 @@ const BitReader = struct {
 
 fn HuffmanTree(comptime MAX_SYMS: usize) type {
     return struct {
-        counts: [MAX_BITS + 1]u16 = @splat(0),
+        counts: [max_bits + 1]u16 = @splat(0),
         symbols: [MAX_SYMS]u16 = @splat(0),
 
         const Self = @This();
@@ -535,21 +535,21 @@ fn HuffmanTree(comptime MAX_SYMS: usize) type {
         fn build(self: *Self, lengths: []const u8) ZipError!void {
             self.counts = @splat(0);
             for (lengths) |l| {
-                if (l > MAX_BITS) return error.InvalidHuffmanTree;
+                if (l > max_bits) return error.InvalidHuffmanTree;
                 self.counts[l] += 1;
             }
             if (self.counts[0] == lengths.len) return;
 
             var left: i32 = 1;
-            for (1..MAX_BITS + 1) |bits| {
+            for (1..max_bits + 1) |bits| {
                 left <<= 1;
                 left -= @as(i32, self.counts[bits]);
                 if (left < 0) return error.InvalidHuffmanTree;
             }
 
-            var offsets: [MAX_BITS + 1]u16 = @splat(0);
+            var offsets: [max_bits + 1]u16 = @splat(0);
             var sum: u16 = 0;
-            for (1..MAX_BITS + 1) |bits| {
+            for (1..max_bits + 1) |bits| {
                 offsets[bits] = sum;
                 sum += self.counts[bits];
             }
@@ -566,7 +566,7 @@ fn HuffmanTree(comptime MAX_SYMS: usize) type {
             var code: i32 = 0;
             var first: i32 = 0;
             var index: usize = 0;
-            for (1..MAX_BITS + 1) |bits| {
+            for (1..max_bits + 1) |bits| {
                 code |= @intCast(try br.readBits(1));
                 const count: i32 = self.counts[bits];
                 if (code - count < first) {
@@ -639,11 +639,11 @@ fn decodeHuffmanBlock(
     return out_pos;
 }
 
-fn readU16Le(data: []const u8, off: usize) u16 {
+pub fn readU16Le(data: []const u8, off: usize) u16 {
     return std.mem.readInt(u16, data[off..][0..2], .little);
 }
 
-fn readU32Le(data: []const u8, off: usize) u32 {
+pub fn readU32Le(data: []const u8, off: usize) u32 {
     return std.mem.readInt(u32, data[off..][0..4], .little);
 }
 
@@ -654,10 +654,10 @@ pub fn ieeeCrc32(bytes: []const u8) u32 {
 /// Streams `entry_name` from a resident archive into `out_buf` with zip-bomb, size, and CRC checks.
 pub noinline fn readEntryDirect(archive_bytes: []const u8, entry_name: []const u8, out_buf: []u8) ZipError![]const u8 {
     const entry = try findEntryStreaming(archive_bytes, entry_name);
-    if (entry.uncompressed_size > MAX_UNCOMPRESSED_ENTRY_BYTES) return error.ZipBombDetected;
+    if (entry.uncompressed_size > max_uncompressed_entry_bytes) return error.ZipBombDetected;
     if (entry.method == .deflate and entry.uncompressed_size > 0) {
-        if (entry.compressed_size == 0 or (entry.uncompressed_size > ZIP_BOMB_RATIO_THRESHOLD_BYTES and
-            @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * MAX_COMPRESSION_RATIO))
+        if (entry.compressed_size == 0 or (entry.uncompressed_size > zip_bomb_ratio_threshold_bytes and
+            @as(u64, entry.uncompressed_size) > @as(u64, entry.compressed_size) * max_compression_ratio))
             return error.ZipBombDetected;
     }
     const lfh_off: u64 = entry.local_header_offset;
@@ -848,7 +848,7 @@ test "zip_reader fault injection: corrupt archives, traversal paths, crc/size mi
 
     // Zip bomb guards: uncompressed > MAX or zero compressed deflate size.
     var bomb = parsed.entries[0];
-    bomb.uncompressed_size = MAX_UNCOMPRESSED_ENTRY_BYTES + 1;
+    bomb.uncompressed_size = max_uncompressed_entry_bytes + 1;
     try std.testing.expectError(error.ZipBombDetected, parsed.readEntry(zip_buf[0..zip_len], &bomb, &out_buf));
     var zero_comp = parsed.entries[0];
     zero_comp.method = .deflate;
@@ -961,9 +961,9 @@ test "zip_reader skips entries with names exceeding MAX_ENTRY_NAME_LEN without i
     try std.testing.expect(archive.truncated_entries);
     try std.testing.expectEqual(@as(u32, 2), archive.total_file_count);
     try std.testing.expectEqual(@as(usize, 1), archive.entry_count);
-    try std.testing.expect(archive.findEntry(long_name[0..MAX_ENTRY_NAME_LEN]) == null);
+    try std.testing.expect(archive.findEntry(long_name[0..max_entry_name_len]) == null);
     var out: [32]u8 = undefined;
-    try std.testing.expectError(error.EntryNotFound, archive.readEntryByName(buf[0..p], long_name[0..MAX_ENTRY_NAME_LEN], &out));
+    try std.testing.expectError(error.EntryNotFound, archive.readEntryByName(buf[0..p], long_name[0..max_entry_name_len], &out));
     const got = try archive.readEntryByName(buf[0..p], ok_name, &out);
     try std.testing.expectEqualStrings(ok_body, got);
 }

@@ -15,15 +15,15 @@ const opf_mod = @import("epub_opf.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 
-pub const MAX_MANIFEST_ITEMS = opf_mod.MAX_MANIFEST_ITEMS;
-pub const MAX_SPINE_ITEMS = opf_mod.MAX_SPINE_ITEMS;
-pub const MAX_TOC_POINTS = opf_mod.MAX_TOC_POINTS;
-pub const MAX_CHAPTER_PAGES: usize = 256;
-pub const MAX_LINE_BYTES: usize = 128;
-pub const MAX_ID_LEN = opf_mod.MAX_ID_LEN;
-pub const MAX_HREF_LEN = opf_mod.MAX_HREF_LEN;
-pub const MAX_META_LEN = opf_mod.MAX_META_LEN;
-pub const MAX_XML_NESTING_DEPTH = opf_mod.MAX_XML_NESTING_DEPTH;
+pub const max_manifest_items = opf_mod.max_manifest_items;
+pub const max_spine_items = opf_mod.max_spine_items;
+pub const max_toc_points = opf_mod.max_toc_points;
+pub const max_chapter_pages: usize = 256;
+pub const max_line_bytes: usize = 128;
+pub const max_id_len = opf_mod.max_id_len;
+pub const max_href_len = opf_mod.max_href_len;
+pub const max_meta_len = opf_mod.max_meta_len;
+pub const max_xml_nesting_depth = opf_mod.max_xml_nesting_depth;
 
 pub const EpubError = error{
     InvalidOpf,
@@ -103,7 +103,7 @@ pub fn proseMetrics(
     font_size_pt: u8,
     line_spacing_pct: u16,
 ) ProseMetrics {
-    return proseMetricsEx(page_w, font, font_size_pt, line_spacing_pct, settings_mod.DEFAULT_PARA_SPACING_PX);
+    return proseMetricsEx(page_w, font, font_size_pt, line_spacing_pct, settings_mod.default_para_spacing_px);
 }
 
 pub fn proseMetricsEx(
@@ -121,13 +121,13 @@ pub fn proseMetricsEx(
     const extra_pt_gap: u16 = if (pt_delta > 0) @intCast(@divTrunc(pt_delta * 3, 2)) else 0;
     const pct: u32 = std.math.clamp(
         line_spacing_pct,
-        settings_mod.MIN_LINE_SPACING_PCT,
-        settings_mod.MAX_LINE_SPACING_PCT,
+        settings_mod.min_line_spacing_pct,
+        settings_mod.max_line_spacing_pct,
     );
     const raw_step: u16 = @intCast((@as(u32, base_lh) * pct) / 100);
     const line_step: u16 = @max(raw_step +| extra_pt_gap, base_lh +| 4);
     const line_gap: u16 = line_step -| base_lh;
-    const raw_pg: u16 = std.math.clamp(para_spacing_px, settings_mod.MIN_PARA_SPACING_PX, settings_mod.MAX_PARA_SPACING_PX);
+    const raw_pg: u16 = std.math.clamp(para_spacing_px, settings_mod.min_para_spacing_px, settings_mod.max_para_spacing_px);
     const para_gap: u16 = if (indent_px > 0) (if (raw_pg == 0) 0 else std.math.clamp(raw_pg / 2, 4, 12)) else raw_pg;
     return .{
         .pad_x = pad_x,
@@ -141,18 +141,18 @@ pub fn proseMetricsEx(
 }
 
 pub const ReflowConfig = struct {
-    viewport_w: u16 = settings_mod.DISPLAY_WIDTH_PX,
-    viewport_h: u16 = settings_mod.DISPLAY_HEIGHT_PX,
+    viewport_w: u16 = settings_mod.display_width_px,
+    viewport_h: u16 = settings_mod.display_height_px,
     margins: settings_mod.Margins = .{},
-    font_size_pt: u8 = settings_mod.DEFAULT_FONT_SIZE_PT,
-    line_spacing_pct: u16 = settings_mod.DEFAULT_LINE_SPACING_PCT,
-    para_spacing_px: u8 = settings_mod.DEFAULT_PARA_SPACING_PX,
+    font_size_pt: u8 = settings_mod.default_font_size_pt,
+    line_spacing_pct: u16 = settings_mod.default_line_spacing_pct,
+    para_spacing_px: u8 = settings_mod.default_para_spacing_px,
     font: ?ui_gfx.FontId = null,
     monospace: bool = false,
     font_bold: bool = false,
     show_status_bar: bool = true,
     footer_style: settings_mod.FooterStyle = .full,
-    max_line_bytes: u8 = MAX_LINE_BYTES,
+    max_line_bytes: u8 = max_line_bytes,
     first_line_indent_px: u16 = 0,
     heading_reserve_px: u16 = 0,
     initial_indent: bool = false,
@@ -162,10 +162,10 @@ pub const ReflowConfig = struct {
         const vw = @max(viewport_w, 64);
         const vh = @max(viewport_h, 64);
         const m = s.margins.clamped();
-        const pt = std.math.clamp(s.font_size_pt, settings_mod.MIN_FONT_SIZE_PT, settings_mod.MAX_FONT_SIZE_PT);
+        const pt = std.math.clamp(s.font_size_pt, settings_mod.min_font_size_pt, settings_mod.max_font_size_pt);
         const fid = bodyFontForSettings(s.font_family, pt, s.font_bold);
-        const lsp = std.math.clamp(s.line_spacing_pct, settings_mod.MIN_LINE_SPACING_PCT, settings_mod.MAX_LINE_SPACING_PCT);
-        const psp = std.math.clamp(s.para_spacing_px, settings_mod.MIN_PARA_SPACING_PX, settings_mod.MAX_PARA_SPACING_PX);
+        const lsp = std.math.clamp(s.line_spacing_pct, settings_mod.min_line_spacing_pct, settings_mod.max_line_spacing_pct);
+        const psp = std.math.clamp(s.para_spacing_px, settings_mod.min_para_spacing_px, settings_mod.max_para_spacing_px);
         const pm = proseMetricsEx(m.contentWidth(vw), fid, pt, lsp, psp);
         return .{
             .viewport_w = vw,
@@ -179,7 +179,7 @@ pub const ReflowConfig = struct {
             .font_bold = s.font_bold,
             .show_status_bar = s.show_status_bar,
             .footer_style = s.effectiveFooterStyle(),
-            .max_line_bytes = MAX_LINE_BYTES,
+            .max_line_bytes = max_line_bytes,
             .first_line_indent_px = pm.indent_px,
             .heading_reserve_px = 80,
             .initial_indent = false,
@@ -209,7 +209,7 @@ pub const ReflowConfig = struct {
     pub fn charsPerLine(self: ReflowConfig) usize {
         const cw: u32 = self.margins.contentWidth(self.viewport_w);
         const char_px: u32 = @max((@as(u32, self.font_size_pt) * 5) / 4, 8);
-        return std.math.clamp(@as(usize, @intCast(cw / char_px)), 12, MAX_LINE_BYTES);
+        return std.math.clamp(@as(usize, @intCast(cw / char_px)), 12, max_line_bytes);
     }
 
     pub fn linesPerPage(self: ReflowConfig) usize {
@@ -231,7 +231,7 @@ pub const ReflowConfig = struct {
 };
 
 pub const ReflowLine = struct {
-    buf: [MAX_LINE_BYTES]u8 = @splat(0),
+    buf: [max_line_bytes]u8 = @splat(0),
     len: u8 = 0,
     start_byte: u32 = 0,
     end_byte: u32 = 0,
@@ -268,7 +268,7 @@ pub const ChapterLocation = struct {
 
 pub const ChapterPageIndex = struct {
     spine_index: u16 = 0,
-    pages: [MAX_CHAPTER_PAGES]PageSpan = @splat(.{}),
+    pages: [max_chapter_pages]PageSpan = @splat(.{}),
     page_count: usize = 0,
     total_lines: u32 = 0,
     truncated: bool = false,
@@ -308,9 +308,9 @@ pub const decodeEntity = opf_mod.decodeEntity;
 const WrapState = struct {
     line: ReflowLine = .{},
     line_px: u16 = 0,
-    word_buf: [MAX_LINE_BYTES]u8 = @splat(0),
-    word_src_start: [MAX_LINE_BYTES]u32 = @splat(0),
-    word_src_end: [MAX_LINE_BYTES]u32 = @splat(0),
+    word_buf: [max_line_bytes]u8 = @splat(0),
+    word_src_start: [max_line_bytes]u32 = @splat(0),
+    word_src_end: [max_line_bytes]u32 = @splat(0),
     word_len: usize = 0,
     word_start_byte: u32 = 0,
     emitted: u32 = 0,
@@ -334,8 +334,8 @@ const WrapState = struct {
         const tw: u16 = if (fid != null) cfg.contentTextWidth() else 0;
         const ind: u16 = if (fid != null) @min(cfg.first_line_indent_px, tw / 3) else 0;
         return .{
-            .max_cols = @min(cfg.charsPerLine(), MAX_LINE_BYTES),
-            .max_bytes = @min(@max(@as(usize, cfg.max_line_bytes), 12), MAX_LINE_BYTES),
+            .max_cols = @min(cfg.charsPerLine(), max_line_bytes),
+            .max_bytes = @min(@max(@as(usize, cfg.max_line_bytes), 12), max_line_bytes),
             .font = fid,
             .monospace = cfg.monospace,
             .font_bold = cfg.font_bold,
@@ -394,11 +394,11 @@ const WrapState = struct {
     }
 
     fn appendWordBytes(self: *WrapState, bytes: []const u8, src_start: u32, src_end: u32) void {
-        if (bytes.len > MAX_LINE_BYTES -| self.word_len) {
+        if (bytes.len > max_line_bytes -| self.word_len) {
             self.flushWord(src_start);
             self.word_start_byte = src_start;
         }
-        const n = @min(bytes.len, MAX_LINE_BYTES -| self.word_len);
+        const n = @min(bytes.len, max_line_bytes -| self.word_len);
         for (0..n) |k| {
             self.word_buf[self.word_len + k] = bytes[k];
             self.word_src_start[self.word_len + k] = src_start;
@@ -410,9 +410,9 @@ const WrapState = struct {
     fn flushWord(self: *WrapState, word_end_byte: u32) void {
         if (self.word_len == 0) return;
         const orig_len = self.word_len;
-        var rem_buf: [MAX_LINE_BYTES]u8 = @splat(0);
-        var rem_s: [MAX_LINE_BYTES]u32 = @splat(0);
-        var rem_e: [MAX_LINE_BYTES]u32 = @splat(0);
+        var rem_buf: [max_line_bytes]u8 = @splat(0);
+        var rem_s: [max_line_bytes]u32 = @splat(0);
+        var rem_e: [max_line_bytes]u32 = @splat(0);
         @memcpy(rem_buf[0..orig_len], self.word_buf[0..orig_len]);
         @memcpy(rem_s[0..orig_len], self.word_src_start[0..orig_len]);
         @memcpy(rem_e[0..orig_len], self.word_src_end[0..orig_len]);
@@ -427,9 +427,9 @@ const WrapState = struct {
         var split_root_indented: bool = false;
         var split_root_after_heading: bool = false;
 
-        var clean_buf: [MAX_LINE_BYTES]u8 = @splat(0);
-        var clean_s: [MAX_LINE_BYTES]u32 = @splat(0);
-        var clean_e: [MAX_LINE_BYTES]u32 = @splat(0);
+        var clean_buf: [max_line_bytes]u8 = @splat(0);
+        var clean_s: [max_line_bytes]u32 = @splat(0);
+        var clean_e: [max_line_bytes]u32 = @splat(0);
 
         while (rem.len > 0) {
             const clean_len = stripSoftHyphensWithOffsets(
@@ -490,7 +490,7 @@ const WrapState = struct {
                         split_root_indented = if (self.line.len > 0) self.line.is_indented else line_will_indent;
                         split_root_after_heading = if (self.line.len > 0) self.line.after_heading_before else self.after_heading;
                     }
-                    var part_buf: [MAX_LINE_BYTES]u8 = @splat(0);
+                    var part_buf: [max_line_bytes]u8 = @splat(0);
                     var plen = stripSoftHyphens(rem[0..brk.prefix_end], &part_buf);
                     if (brk.append_hyphen and plen < part_buf.len) {
                         part_buf[plen] = '-';
@@ -583,7 +583,7 @@ pub noinline fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: Li
             const tag = xhtml[i .. i + gt_rel + 1];
             const tag_end: u32 = @intCast(i + gt_rel + 1);
             if (isSkippedContainerOpen(tag) and !isSelfClosingTag(tag)) {
-                if (skip_depth < MAX_XML_NESTING_DEPTH) skip_depth += 1;
+                if (skip_depth < max_xml_nesting_depth) skip_depth += 1;
             } else if (isSkippedContainerClose(tag)) {
                 if (skip_depth > 0) skip_depth -= 1;
             } else if (skip_depth == 0) {
@@ -683,7 +683,7 @@ pub noinline fn indexChapterPagesInto(xhtml: []const u8, spine_index: u16, cfg: 
             }
 
             if (self.lines_in_cur_page == 0) {
-                if (self.index.page_count >= MAX_CHAPTER_PAGES) {
+                if (self.index.page_count >= max_chapter_pages) {
                     self.index.truncated = true;
                     return;
                 }

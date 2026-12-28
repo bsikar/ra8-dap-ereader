@@ -169,8 +169,7 @@ fn stepCores(sess: anytype, started: *bool, has_cpu1: bool, cpu0_insns: u64, cpu
 }
 
 fn bootUntilReady(sess: anytype, state: *board.EreaderState, started: *bool, has_cpu1: bool) !MirrorSnap {
-    var rounds: usize = 0;
-    while (rounds < 70) : (rounds += 1) {
+    for (0..70) |_| {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
         const m = try readHwMirror(sess);
         if (m.magic == hw_mirror_magic and m.seq >= 2 and state.epd.refresh_count >= 1) {
@@ -216,8 +215,7 @@ fn tapAndSettle(
     try std.testing.expect(!state.touch.report_pending);
 
     const max_rounds = @max(extra_rounds, 32);
-    var sr: usize = 0;
-    while (sr < max_rounds) : (sr += 1) {
+    for (0..max_rounds) |sr| {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
         if (sr + 1 >= extra_rounds and state.epd.refresh_count > flushes_at_up and state.epd.visibleCrc32() != crc_at_up) break;
     }
@@ -634,8 +632,7 @@ test "Full Device E2E 2: Live /MUSIC/tone_48k.wav -> PcmStagingRing -> CPU1 SSIE
     try tapAndSettle(sess, mounted, state, &started, true, 797, 182, 2);
     try tapAndSettle(sess, mounted, state, &started, true, 536, 212, 6);
 
-    var r: usize = 0;
-    while (r < 40) : (r += 1) {
+    for (0..40) |_| {
         try stepCores(sess, &started, true, 2_500_000, 400_000);
         const sig = try readAudioSigMirror(sess);
         if (state.dac.frames_rx >= 64 and sig.magic == audio_sig_mirror_magic and sig.tx_frames >= 64) break;
@@ -682,8 +679,7 @@ test "Full Device E2E 2: Live /MUSIC/tone_48k.wav -> PcmStagingRing -> CPU1 SSIE
     state.adc.setInputTone(1000, -120);
     try tapAndSettle(sess, mounted, state, &started, true, 964, 1410, 2); // REC tab
     try tapAndSettle(sess, mounted, state, &started, true, 190, 510, 6); // REC start button
-    var mr: usize = 0;
-    while (mr < 25) : (mr += 1) {
+    for (0..25) |_| {
         try stepCores(sess, &started, true, 2_500_000, 300_000);
         const msig = try readAudioSigMirror(sess);
         if ((msig.flags & (1 << 4)) != 0 and msig.mic_peak_dbfs_dc > -300) break;
@@ -741,8 +737,7 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     try maybeDumpStage8(state, "09a_camera_standby");
 
     // 2. Wait >= 215 ms for CAM_PWUP (R374/C367) + IMX708 + CEU preview, then wait for live viewfinder EPD flush.
-    var pr: usize = 0;
-    while (pr < 35) : (pr += 1) {
+    for (0..35) |_| {
         try stepCores(sess, &started, false, 10_000_000, 0);
         const m = try readHwMirror(sess);
         if (m.cam_backend_ready == 1 and m.cam_has_preview == 1) break;
@@ -758,8 +753,7 @@ test "Full Device E2E 3: Camera capture -> Gallery PhotoLoaderHook -> PhotoDelet
     // 3. Trigger shutter -> saves color IMG_0001.JPG, let shutter toast finish flushing, then open Gallery (110, 1380).
     var ctl: [64]u8 = undefined;
     _ = try mounted.control("cam.shutter", "1", &ctl);
-    var cr: usize = 0;
-    while (cr < 50) : (cr += 1) {
+    for (0..50) |_| {
         try stepCores(sess, &started, false, 2_500_000, 0);
         if ((try readHwMirror(sess)).cam_captures_saved >= 1) break;
     }

@@ -559,8 +559,8 @@ test "E2E: multi-epoch monotonic OTA roll-forward, replay veto, and torn WAL pow
     };
 
     var saved_manifests: [3]sec.OtaFirmwareManifest = undefined;
-    var step: u32 = 0;
-    while (step < 3) : (step += 1) {
+    for (0..3) |step_idx| {
+        const step: u32 = @intCast(step_idx);
         var img: [192]u8 = undefined;
         for (&img, 0..) |*b, i| b.* = @truncate((i * 29 + step * 7) ^ 0x3A);
         var m: sec.OtaFirmwareManifest = .{

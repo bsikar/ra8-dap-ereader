@@ -207,8 +207,7 @@ pub const TouchController = struct {
             app.handleAction(.wifi_scan);
             return .wifi_scan;
         }
-        var idx: usize = 0;
-        while (idx < app.wifi.ap_count) : (idx += 1) {
+        for (0..app.wifi.ap_count) |idx| {
             const rr = lo.wifiApRow(idx);
             if (rr.contains(input.x, input.y)) {
                 app.handleAction(.{ .wifi_select = idx });
@@ -244,8 +243,7 @@ pub const TouchController = struct {
             }
         }
         const codec_card = btCodecCardRect(lo, app.bt.device_count);
-        var idx: usize = 0;
-        while (idx < app.bt.device_count) : (idx += 1) {
+        for (0..app.bt.device_count) |idx| {
             const rr = lo.btDeviceRow(idx);
             if (rr.isEmpty()) break;
             if (!codec_card.isEmpty() and rr.bottom() +| 12 > codec_card.y) break;

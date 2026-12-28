@@ -14,12 +14,12 @@ pub const MAGIC: [4]u8 = "UIGC".*;
 pub const VERSION: u8 = 1;
 pub const HEADER_SIZE: usize = 32;
 pub const INDEX_ENTRY_SIZE: usize = 16;
-pub const CACHE_SLOTS: usize = 64;
-pub const MAX_GLYPH_RLE_BYTES: usize = 512;
+pub const cache_slots: usize = 64;
+pub const max_glyph_rle_bytes: usize = 512;
 
-pub const DEFAULT_SD_PATH: []const u8 = "/FONTS/CJK_24.UIGC";
+pub const default_sd_path: []const u8 = "/FONTS/CJK_24.UIGC";
 /// Default Octal-NOR XIP partition base (`linker_contract.nor_fonts_ui.base`).
-pub const DEFAULT_NOR_FONTS_UI_BASE: usize = 0x9074_0000;
+pub const default_nor_fonts_ui_base: usize = 0x9074_0000;
 
 /// Storage-agnostic random-access reader hook (microSD FatFS file or XIP NOR).
 pub const AtlasReadHook = struct {
@@ -116,7 +116,7 @@ const CacheSlot = struct {
     last_used: u64 = 0,
     meta: GlyphMeta = .{},
     rle_len: u16 = 0,
-    rle_buf: [MAX_GLYPH_RLE_BYTES]u8 = undefined,
+    rle_buf: [max_glyph_rle_bytes]u8 = undefined,
 };
 
 pub fn crc32Ieee(bytes: []const u8) u32 {
@@ -141,7 +141,7 @@ pub const CjkAtlas = struct {
     mounted: bool = false,
     lru_clock: u64 = 0,
     cache_stats: CacheStats = .{},
-    slots: [CACHE_SLOTS]CacheSlot = @splat(.{}),
+    slots: [cache_slots]CacheSlot = @splat(.{}),
 
     pub fn init() CjkAtlas {
         return .{};
@@ -242,7 +242,7 @@ pub const CjkAtlas = struct {
         }
 
         const entry = self.binarySearchIndex(codepoint) orelse return null;
-        if (entry.data_len > MAX_GLYPH_RLE_BYTES) {
+        if (entry.data_len > max_glyph_rle_bytes) {
             self.cache_stats.read_errors += 1;
             return null;
         }
@@ -428,14 +428,14 @@ test "cjk_atlas mounts UIGC v1, binary-searches sorted codepoints, and enforces 
     for (1..64) |i| {
         try std.testing.expect(atlas.lookup(cps[i]) != null);
     }
-    try std.testing.expectEqual(@as(usize, CACHE_SLOTS), atlas.cachedCount());
+    try std.testing.expectEqual(@as(usize, cache_slots), atlas.cachedCount());
     try std.testing.expectEqual(@as(u32, 0), atlas.stats().evictions);
 
     // Touch cps[0] so cps[1] (0x03A9) is now the LRU victim.
     _ = atlas.lookup(cps[0]);
     try std.testing.expect(atlas.lookup(cps[64]) != null);
     try std.testing.expectEqual(@as(u32, 1), atlas.stats().evictions);
-    try std.testing.expectEqual(@as(usize, CACHE_SLOTS), atlas.cachedCount());
+    try std.testing.expectEqual(@as(usize, cache_slots), atlas.cachedCount());
 
     // cps[0] must still be a zero-I/O cache hit; cps[1] was evicted and triggers a miss.
     const reads_chk = atlas.stats().io_reads;

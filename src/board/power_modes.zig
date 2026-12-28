@@ -287,8 +287,7 @@ pub fn enterSdramSelfRefresh(mmio: hal_mmio.MmioBus, poll_limit: u32) PowerModeE
     const base = sdram_ospi_init.sdramc.base;
     mmio.write8(base + sdram_ospi_init.sdramc.off_sdrfen, 0x00);
     mmio.write8(base + sdram_ospi_init.sdramc.off_sdself, 0x01);
-    var i: u32 = 0;
-    while (i < poll_limit) : (i += 1) {
+    for (0..poll_limit) |_| {
         if ((mmio.read8(base + sdram_ospi_init.sdramc.off_sdsr) & 0x10) != 0) return;
     }
     return error.SdramSelfRefreshEnterTimeout;
@@ -298,8 +297,7 @@ pub fn enterSdramSelfRefresh(mmio: hal_mmio.MmioBus, poll_limit: u32) PowerModeE
 pub fn exitSdramSelfRefresh(mmio: hal_mmio.MmioBus, poll_limit: u32) PowerModeError!void {
     const base = sdram_ospi_init.sdramc.base;
     mmio.write8(base + sdram_ospi_init.sdramc.off_sdself, 0x00);
-    var i: u32 = 0;
-    while (i < poll_limit) : (i += 1) {
+    for (0..poll_limit) |_| {
         if ((mmio.read8(base + sdram_ospi_init.sdramc.off_sdsr) & 0x10) == 0) {
             mmio.write8(base + sdram_ospi_init.sdramc.off_sdrfen, sdram_ospi_init.sdramc.kick);
             mmio.barrier();

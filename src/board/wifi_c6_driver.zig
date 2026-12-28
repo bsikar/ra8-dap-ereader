@@ -11,7 +11,10 @@
 
 const std = @import("std");
 const gpio = @import("gpio.zig");
+const at_util = @import("at_util.zig");
 const hal_mmio = @import("hal_mmio.zig");
+const copyBounded = at_util.copyBounded;
+const stripAtPrefix = at_util.stripAtPrefix;
 const mcu = @import("mcu.zig");
 
 pub const sci_channel: u8 = hal_mmio.sci.esp32_channel;
@@ -312,21 +315,6 @@ fn isPlaceholder(tok: []const u8) bool {
         std.ascii.eqlIgnoreCase(tok, "na") or
         std.ascii.eqlIgnoreCase(tok, "n/a") or
         std.mem.eql(u8, tok, "0.0.0.0");
-}
-
-fn copyBounded(comptime N: usize, dst: *[N]u8, src: []const u8) u8 {
-    const n = @min(src.len, N);
-    if (n > 0) @memcpy(dst[0..n], src[0..n]);
-    return @intCast(n);
-}
-
-fn stripAtPrefix(line: []const u8, prefix: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    if (trimmed.len <= prefix.len) return null;
-    if (!std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
-    const sep = trimmed[prefix.len];
-    if (sep != '=' and sep != ':') return null;
-    return std.mem.trim(u8, trimmed[prefix.len + 1 ..], " \t");
 }
 
 fn parseOptI8(raw: []const u8) ?i8 {

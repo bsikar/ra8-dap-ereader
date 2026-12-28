@@ -218,8 +218,8 @@ pub fn encodePgmStrided(
     if (out.len < total) return error.BufferTooSmall;
 
     var dst_off: usize = hdr.len;
-    var row: u16 = 0;
-    while (row < height) : (row += 1) {
+    for (0..height) |row_idx| {
+        const row: u16 = @intCast(row_idx);
         const src_off: usize = @as(usize, row) * @as(usize, stride);
         @memcpy(out[dst_off .. dst_off + width], pixels[src_off .. src_off + width]);
         dst_off += width;
@@ -251,8 +251,8 @@ pub fn writePgmToSink(
     try sink.writeAll(hdr);
 
     var total: usize = hdr.len;
-    var row: u16 = 0;
-    while (row < height) : (row += 1) {
+    for (0..height) |row_idx| {
+        const row: u16 = @intCast(row_idx);
         const src_off: usize = @as(usize, row) * @as(usize, stride);
         try sink.writeAll(pixels[src_off .. src_off + width]);
         total += width;
@@ -277,13 +277,13 @@ pub fn resampleLuma(
     if (src.len < min_src) return error.ShortCapture;
     if (dst.len < @as(usize, dst_w) * @as(usize, dst_h)) return error.BufferTooSmall;
 
-    var dy: u16 = 0;
-    while (dy < dst_h) : (dy += 1) {
+    for (0..dst_h) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
         const sy: usize = (@as(usize, dy) * @as(usize, src_h)) / @as(usize, dst_h);
         const src_row = sy * @as(usize, src_stride);
         const dst_row = @as(usize, dy) * @as(usize, dst_w);
-        var dx: u16 = 0;
-        while (dx < dst_w) : (dx += 1) {
+        for (0..dst_w) |dx_idx| {
+            const dx: u16 = @intCast(dx_idx);
             const sx: usize = (@as(usize, dx) * @as(usize, src_w)) / @as(usize, dst_w);
             dst[dst_row + dx] = src[src_row + sx];
         }
@@ -351,9 +351,8 @@ pub const CameraCeuDriver = struct {
         self.mmio.barrier();
         self.mmio.write32(base + ceu_regs.off_capsr, ceu_regs.capsr_ce);
 
-        var polls: u32 = 0;
         var completed = false;
-        while (polls < self.capture_poll_limit) : (polls += 1) {
+        for (0..self.capture_poll_limit) |_| {
             if ((self.mmio.read32(base + ceu_regs.off_cetcr) & ceu_regs.cetcr_cpe) != 0) {
                 completed = true;
                 break;
@@ -571,10 +570,8 @@ const MockCeuHw = struct {
                     const stride: usize = if (self.cdwdr != 0) self.cdwdr & 0x1FFF else w;
                     if (self.dma_target) |buf| {
                         if (self.cdayr == self.dma_base_addr) {
-                            var y: usize = 0;
-                            while (y < h) : (y += 1) {
-                                var x: usize = 0;
-                                while (x < w) : (x += 1) {
+                            for (0..h) |y| {
+                                for (0..w) |x| {
                                     const off = y * stride + x;
                                     if (off < buf.len) {
                                         buf[off] = @truncate((x + y * 3) & 0xFF);

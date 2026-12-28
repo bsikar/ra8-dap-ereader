@@ -261,7 +261,7 @@ pub noinline fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, 
     }
 
     // Book shelf cards (grid or list).
-    var indices: [library_mod.MAX_BOOKS]usize = undefined;
+    var indices: [library_mod.max_books]usize = undefined;
     const total_visible = ctrl.shelf.queryShelf(search_query, &indices);
     const metrics = lo.shelfMetrics(&ctrl.shelf);
     const per_page: usize = @max(metrics.items_per_page, 1);
@@ -854,8 +854,8 @@ fn drawDogEarCorner(ctx: RenderCtx, w: u16, h: u16, rule_y: u16) u32 {
     if (max_sz < 20) return 0;
     const sz: u16 = @min(@max(rule_y, @min(@as(u16, 32), max_sz)), max_sz);
     const x0: u16 = w -| sz;
-    var row: u16 = 0;
-    while (row < sz) : (row += 1) {
+    for (0..sz) |row_idx| {
+        const row: u16 = @intCast(row_idx);
         if (row > 0) {
             ctx.surf.hline(x0, row, row, ctx.theme.bg);
             if (row >= 3) ctx.surf.hline(x0 +| (row - 3), row, 3, ctx.theme.surface);
@@ -1312,10 +1312,10 @@ test "3-tab Reading Settings light contrast, footer tap cycle modes, Book Action
 
         var light_bg: usize = 0;
         var dark_ink: usize = 0;
-        var y: u16 = 0;
-        while (y < h) : (y += 1) {
-            var x: u16 = 0;
-            while (x < w) : (x += 1) {
+        for (0..h) |y_idx| {
+            const y: u16 = @intCast(y_idx);
+            for (0..w) |x_idx| {
+                const x: u16 = @intCast(x_idx);
                 const gl = sl.getPixel(x, y).toGray4();
                 if (gl >= 12) light_bg += 1;
                 if (gl <= 5) dark_ink += 1;

@@ -610,13 +610,13 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
     if (!lo.shade_shadow.isEmpty()) {
         const sh = lo.shade_shadow.clamp(ctx.surf.width(), ctx.surf.height());
         const fade_h: u16 = @min(sh.h, 12);
-        var sdy: u16 = 0;
-        while (sdy < fade_h) : (sdy += 1) {
+        for (0..fade_h) |sdy_idx| {
+            const sdy: u16 = @intCast(sdy_idx);
             const cov: u5 = @intCast((@as(u32, fade_h - sdy) * 4 + fade_h / 2) / fade_h);
             if (cov == 0) break;
             var sx: u16 = sh.x;
             while (sx < sh.right()) : (sx += 1) {
-                ctx.surf.blendPixelCov16(sx, sh.y +| sdy, ui_gfx.Color.BLACK, th.bg, cov);
+                ctx.surf.blendPixelCov16(sx, sh.y +| sdy, ui_gfx.Color.black, th.bg, cov);
             }
         }
     }

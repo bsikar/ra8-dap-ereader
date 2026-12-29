@@ -9,11 +9,13 @@
 //! Freestanding Cortex-M85 compatible (<= 5 KiB stack).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zip_mod = @import("zip_reader.zig");
 
 pub const max_entry_name_len: usize = zip_mod.max_entry_name_len;
 pub const max_cached_entries: usize = 64;
 pub const stream_window_bytes: usize = 4096;
+pub const scan_window_bytes: usize = 1024;
 pub const max_eocd_tail_bytes: u64 = 22 + 65535;
 pub const max_uncompressed_entry_bytes: u32 = zip_mod.max_uncompressed_entry_bytes;
 pub const max_compression_ratio: u64 = zip_mod.max_compression_ratio;
@@ -134,9 +136,12 @@ pub const StreamZipArchive = struct {
         try populateCacheFromCd(hook, out);
     }
 
-    /// Convenience wrapper that returns a `StreamZipArchive` by value.
-    /// Embedded callers with tight DTCM stacks should prefer `openInto`.
+    /// Convenience wrapper that returns a `StreamZipArchive` by value (host/tests only).
+    /// Embedded callers with tight DTCM stacks must use `openInto`.
     pub fn open(hook: ReadAtHook) StreamZipError!StreamZipArchive {
+        if (builtin.os.tag == .freestanding) {
+            @compileError("StreamZipArchive.open returns ~10 KiB by value; use StreamZipArchive.openInto on freestanding");
+        }
         var archive: StreamZipArchive = undefined;
         try openInto(hook, &archive);
         return archive;
@@ -194,7 +199,8 @@ pub const StreamZipArchive = struct {
             return error.TruncatedArchive;
         }
 
-        var reader = ChunkReader.init(hook, self.central_dir_offset, cd_end);
+        var window: [scan_window_bytes]u8 = undefined;
+        var reader = ChunkReader.init(hook, self.central_dir_offset, cd_end, &window);
         var entry: StreamZipEntry = .{};
         var delivered: usize = 0;
 
@@ -360,12 +366,12 @@ noinline fn locateEocd(hook: ReadAtHook) StreamZipError!EocdInfo {
     const max_tail = @min(hook.file_size, max_eocd_tail_bytes);
     const search_start = hook.file_size - max_tail;
 
-    var window: [stream_window_bytes]u8 = undefined;
+    var window: [scan_window_bytes]u8 = undefined;
     var win_end: u64 = hook.file_size;
 
     while (win_end >= search_start + 22) {
         const span = win_end - search_start;
-        const chunk_len: usize = @intCast(@min(span, stream_window_bytes));
+        const chunk_len: usize = @intCast(@min(span, scan_window_bytes));
         const win_start = win_end - @as(u64, chunk_len);
         try readExact(hook, win_start, window[0..chunk_len]);
 
@@ -439,7 +445,8 @@ noinline fn populateCacheFromCd(hook: ReadAtHook, out: *StreamZipArchive) Stream
         return error.TruncatedArchive;
     }
 
-    var reader = ChunkReader.init(hook, out.central_dir_offset, cd_end);
+    var window: [scan_window_bytes]u8 = undefined;
+    var reader = ChunkReader.init(hook, out.central_dir_offset, cd_end, &window);
     var entry: StreamZipEntry = .{};
 
     for (0..out.total_entries) |_| {
@@ -469,7 +476,8 @@ noinline fn findEntryInCd(
         return error.TruncatedArchive;
     }
 
-    var reader = ChunkReader.init(hook, self.central_dir_offset, cd_end);
+    var window: [scan_window_bytes]u8 = undefined;
+    var reader = ChunkReader.init(hook, self.central_dir_offset, cd_end, &window);
     var entry: StreamZipEntry = .{};
 
     for (0..self.total_entries) |_| {
@@ -603,15 +611,16 @@ const ChunkReader = struct {
     hook: ReadAtHook,
     limit: u64,
     pos: u64,
-    buf: [stream_window_bytes]u8 = undefined,
+    buf: []u8,
     buf_len: usize = 0,
     buf_cursor: usize = 0,
 
-    fn init(hook: ReadAtHook, start: u64, limit: u64) ChunkReader {
+    fn init(hook: ReadAtHook, start: u64, limit: u64, buf: []u8) ChunkReader {
         return .{
             .hook = hook,
             .limit = limit,
             .pos = start,
+            .buf = buf,
         };
     }
 
@@ -622,7 +631,7 @@ const ChunkReader = struct {
     fn refill(self: *ChunkReader) StreamZipError!void {
         const rem = self.remaining();
         if (rem == 0) return error.TruncatedArchive;
-        const to_read: usize = @intCast(@min(rem, stream_window_bytes));
+        const to_read: usize = @intCast(@min(rem, @as(u64, self.buf.len)));
         try readExact(self.hook, self.pos, self.buf[0..to_read]);
         self.buf_len = to_read;
         self.buf_cursor = 0;
@@ -894,9 +903,10 @@ test "stream_zip synthetic sparse 2 GiB archive succeeds with O(1) RAM and < 50 
     const got = try readEntryData(hook, &entry, &scratch, &out_buf);
     try std.testing.expectEqualStrings("AAAAA", got);
 
-    // Total bytes read across openInto + findEntryByName + readEntryData < 50 KiB!
-    try std.testing.expectEqual(@as(u64, 14_530), sparse.bytes_read);
-    try std.testing.expectEqual(@as(u64, 7), sparse.read_calls);
+    // Total bytes read across openInto + findEntryByName + readEntryData < 50 KiB
+    // (1024B EOCD + 5200B CD open + 5120B CD seek to #75 + 30B LFH + 4B compressed = 11,378B in 14 reads).
+    try std.testing.expectEqual(@as(u64, 11_378), sparse.bytes_read);
+    try std.testing.expectEqual(@as(u64, 14), sparse.read_calls);
     try std.testing.expect(sparse.bytes_read < 50 * 1024);
 }
 

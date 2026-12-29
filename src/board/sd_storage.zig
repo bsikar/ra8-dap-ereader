@@ -9,11 +9,16 @@
 const std = @import("std");
 pub const wav_parser = @import("wav_parser.zig");
 pub const sd_stream_io = @import("sd_stream_io.zig");
+pub const sd_state_records = @import("sd_state_records.zig");
 pub const SECTOR_SIZE: usize = 512;
 pub const max_name_len: usize = 128;
 pub const max_dir_list: usize = 32;
-pub const max_bookmarks: usize = 16;
-pub const max_recent: usize = 8;
+pub const max_bookmarks: usize = sd_state_records.max_bookmarks;
+pub const max_recent: usize = sd_state_records.max_recent;
+pub const ReaderStateRecord = sd_state_records.ReaderStateRecord;
+pub const DapStateRecord = sd_state_records.DapStateRecord;
+pub const RecentEntryWire = sd_state_records.RecentEntryWire;
+pub const RecentStateRecord = sd_state_records.RecentStateRecord;
 pub const dir_books = "/BOOKS";
 pub const dir_music = "/MUSIC";
 pub const dir_camera = "/DCIM/RA8CAM";
@@ -154,171 +159,6 @@ pub fn normalizeCameraPhotoName(req_path: []const u8, out: *[12]u8) []const u8 {
 pub fn normalizeCameraPgmName(req_path: []const u8, out: *[12]u8) []const u8 {
     return normalizeCameraNameExt(req_path, ".PGM", out);
 }
-// ---------------------------------------------------------------------------
-// CRC-32 verified fixed-size state persistence records (/STATE/*.BIN)
-// ---------------------------------------------------------------------------
-pub const ReaderStateRecord = struct {
-    pub const magic = [4]u8{ 'R', '8', 'R', 'D' };
-    pub const version: u8 = 1;
-    pub const wire_size: usize = 120;
-    book_id_64: u64 = 0,
-    chapter_index: u16 = 0,
-    page_index: u16 = 0,
-    bookmark_count: u8 = 0,
-    bookmarks: [max_bookmarks]u16 = @splat(0),
-    active_path_buf: [64]u8 = @splat(0),
-    active_path_len: u8 = 0,
-    pub fn activePath(self: *const ReaderStateRecord) []const u8 {
-        return self.active_path_buf[0..self.active_path_len];
-    }
-    pub fn setActivePath(self: *ReaderStateRecord, path: []const u8) void {
-        const n = @min(path.len, self.active_path_buf.len);
-        @memset(&self.active_path_buf, 0);
-        @memcpy(self.active_path_buf[0..n], path[0..n]);
-        self.active_path_len = @intCast(n);
-    }
-    pub fn encode(self: *const ReaderStateRecord, out: *[wire_size]u8) void {
-        @memset(out, 0);
-        @memcpy(out[0..4], &magic);
-        out[4] = version;
-        out[5] = @min(self.bookmark_count, max_bookmarks);
-        out[6] = @min(self.active_path_len, 64);
-        std.mem.writeInt(u64, out[8..16], self.book_id_64, .little);
-        std.mem.writeInt(u16, out[16..18], self.chapter_index, .little);
-        std.mem.writeInt(u16, out[18..20], self.page_index, .little);
-        for (self.bookmarks, 0..) |bm, idx| {
-            std.mem.writeInt(u16, out[20 + idx * 2 ..][0..2], bm, .little);
-        }
-        @memcpy(out[52..116], &self.active_path_buf);
-        const crc = std.hash.Crc32.hash(out[0..116]);
-        std.mem.writeInt(u32, out[116..120], crc, .little);
-    }
-    pub fn decode(raw: []const u8) StorageError!ReaderStateRecord {
-        if (raw.len < wire_size) return StorageError.CorruptState;
-        if (!std.mem.eql(u8, raw[0..4], &magic) or raw[4] != version) return StorageError.CorruptState;
-        const stored_crc = std.mem.readInt(u32, raw[116..120], .little);
-        if (stored_crc != std.hash.Crc32.hash(raw[0..116])) return StorageError.CrcMismatch;
-        var rec = ReaderStateRecord{
-            .book_id_64 = std.mem.readInt(u64, raw[8..16], .little),
-            .chapter_index = std.mem.readInt(u16, raw[16..18], .little),
-            .page_index = std.mem.readInt(u16, raw[18..20], .little),
-            .bookmark_count = @min(raw[5], max_bookmarks),
-            .active_path_len = @min(raw[6], 64),
-        };
-        for (&rec.bookmarks, 0..) |*bm, idx| {
-            bm.* = std.mem.readInt(u16, raw[20 + idx * 2 ..][0..2], .little);
-        }
-        @memcpy(&rec.active_path_buf, raw[52..116]);
-        return rec;
-    }
-};
-pub const DapStateRecord = struct {
-    pub const magic = [4]u8{ 'R', '8', 'D', 'P' };
-    pub const version: u8 = 1;
-    pub const wire_size: usize = 32;
-    volume_half_db: i16 = -60,
-    route: u8 = 0,
-    amp_mode: u8 = 0,
-    eq_preset: u8 = 0,
-    dac_filter: u8 = 0,
-    last_track_id: u32 = 0,
-    resume_pos_ms: u32 = 0,
-    pub fn encode(self: *const DapStateRecord, out: *[wire_size]u8) void {
-        @memset(out, 0);
-        @memcpy(out[0..4], &magic);
-        out[4] = version;
-        out[5] = self.route;
-        out[6] = self.amp_mode;
-        out[7] = self.eq_preset;
-        out[8] = self.dac_filter;
-        std.mem.writeInt(i16, out[10..12], self.volume_half_db, .little);
-        std.mem.writeInt(u32, out[12..16], self.last_track_id, .little);
-        std.mem.writeInt(u32, out[16..20], self.resume_pos_ms, .little);
-        const crc = std.hash.Crc32.hash(out[0..28]);
-        std.mem.writeInt(u32, out[28..32], crc, .little);
-    }
-    pub fn decode(raw: []const u8) StorageError!DapStateRecord {
-        if (raw.len < wire_size) return StorageError.CorruptState;
-        if (!std.mem.eql(u8, raw[0..4], &magic) or raw[4] != version) return StorageError.CorruptState;
-        const stored_crc = std.mem.readInt(u32, raw[28..32], .little);
-        if (stored_crc != std.hash.Crc32.hash(raw[0..28])) return StorageError.CrcMismatch;
-        return .{
-            .route = raw[5],
-            .amp_mode = raw[6],
-            .eq_preset = raw[7],
-            .dac_filter = raw[8],
-            .volume_half_db = std.mem.readInt(i16, raw[10..12], .little),
-            .last_track_id = std.mem.readInt(u32, raw[12..16], .little),
-            .resume_pos_ms = std.mem.readInt(u32, raw[16..20], .little),
-        };
-    }
-};
-pub const RecentEntryWire = struct {
-    kind: u8 = 0,
-    app_id_buf: [16]u8 = @splat(0),
-    app_id_len: u8 = 0,
-    label_buf: [32]u8 = @splat(0),
-    label_len: u8 = 0,
-    timestamp_s: u64 = 0,
-    pub fn appId(self: *const RecentEntryWire) []const u8 {
-        return self.app_id_buf[0..self.app_id_len];
-    }
-    pub fn label(self: *const RecentEntryWire) []const u8 {
-        return self.label_buf[0..self.label_len];
-    }
-    pub fn init(kind: u8, app_id: []const u8, lbl: []const u8, ts_s: u64) RecentEntryWire {
-        var e = RecentEntryWire{ .kind = kind, .timestamp_s = ts_s };
-        const an = @min(app_id.len, e.app_id_buf.len);
-        const ln = @min(lbl.len, e.label_buf.len);
-        @memcpy(e.app_id_buf[0..an], app_id[0..an]);
-        @memcpy(e.label_buf[0..ln], lbl[0..ln]);
-        e.app_id_len = @intCast(an);
-        e.label_len = @intCast(ln);
-        return e;
-    }
-};
-pub const RecentStateRecord = struct {
-    pub const magic = [4]u8{ 'R', '8', 'R', 'C' };
-    pub const version: u8 = 1;
-    pub const entry_wire_size: usize = 60;
-    pub const wire_size: usize = 8 + max_recent * entry_wire_size + 4; // 492 bytes (fits in 1 sector!)
-    count: u8 = 0,
-    entries: [max_recent]RecentEntryWire = @splat(.{}),
-    pub fn encode(self: *const RecentStateRecord, out: *[wire_size]u8) void {
-        @memset(out, 0);
-        @memcpy(out[0..4], &magic);
-        out[4] = version;
-        out[5] = @min(self.count, max_recent);
-        for (self.entries, 0..) |e, idx| {
-            const off = 8 + idx * entry_wire_size;
-            out[off] = e.kind;
-            out[off + 1] = @min(e.app_id_len, 16);
-            out[off + 2] = @min(e.label_len, 32);
-            @memcpy(out[off + 4 .. off + 20], &e.app_id_buf);
-            @memcpy(out[off + 20 .. off + 52], &e.label_buf);
-            std.mem.writeInt(u64, out[off + 52 ..][0..8], e.timestamp_s, .little);
-        }
-        const crc = std.hash.Crc32.hash(out[0 .. wire_size - 4]);
-        std.mem.writeInt(u32, out[wire_size - 4 ..][0..4], crc, .little);
-    }
-    pub fn decode(raw: []const u8) StorageError!RecentStateRecord {
-        if (raw.len < wire_size) return StorageError.CorruptState;
-        if (!std.mem.eql(u8, raw[0..4], &magic) or raw[4] != version) return StorageError.CorruptState;
-        const stored_crc = std.mem.readInt(u32, raw[wire_size - 4 ..][0..4], .little);
-        if (stored_crc != std.hash.Crc32.hash(raw[0 .. wire_size - 4])) return StorageError.CrcMismatch;
-        var rec = RecentStateRecord{ .count = @min(raw[5], max_recent) };
-        for (&rec.entries, 0..) |*e, idx| {
-            const off = 8 + idx * entry_wire_size;
-            e.kind = raw[off];
-            e.app_id_len = @min(raw[off + 1], 16);
-            e.label_len = @min(raw[off + 2], 32);
-            @memcpy(&e.app_id_buf, raw[off + 4 .. off + 20]);
-            @memcpy(&e.label_buf, raw[off + 20 .. off + 52]);
-            e.timestamp_s = std.mem.readInt(u64, raw[off + 52 ..][0..8], .little);
-        }
-        return rec;
-    }
-};
 /// Optional camera pixel-frame provider callback for `makeCameraCaptureSink`.
 pub const CameraFrameProvider = struct {
     ptr: *anyopaque,
@@ -556,12 +396,12 @@ pub fn SdStorageService(comptime Comms: type) type {
             _ = try self.ensureDir(dir_path);
             const v = try self.volume();
             const clus_bytes: u32 = @as(u32, v.bpb.sectors_per_cluster) * @as(u32, SECTOR_SIZE);
-            var full_path_buf: [128]u8 = undefined;
+            var full_path_buf: [256]u8 = undefined;
             const prev_clus: u32 = blk: {
                 const full_p = joinPath(dir_path, file_name_83, &full_path_buf) orelse break :blk 0;
                 const old_ent = v.statPath(full_p) catch break :blk 0;
                 if (old_ent.is_dir or old_ent.file_size == 0) break :blk 0;
-                break :blk @intCast((old_ent.file_size + clus_bytes - 1) / clus_bytes);
+                break :blk bytesToClustersCeil(old_ent.file_size, clus_bytes);
             };
             const pre_free = self.cached_free_clusters;
             const seq = self.temp_seq;
@@ -575,7 +415,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             self.range_cache.invalidate();
             const receipt = writer.commit(.{ .verify_readback = true }) catch |err|
                 return mapAtomicToStorage(err);
-            const used_clus: u32 = if (receipt.bytes_written == 0) 0 else @intCast((receipt.bytes_written + clus_bytes - 1) / clus_bytes);
+            const used_clus: u32 = bytesToClustersCeil(receipt.bytes_written, clus_bytes);
             const freed_clus: u32 = if (receipt.replaced_existing) prev_clus else 0;
             self.cached_free_clusters = @min((pre_free +| freed_clus) -| used_clus, v.bpb.total_clusters);
             try writeFsInfoFreeClusters(v, self.cached_free_clusters);
@@ -710,7 +550,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             var name_buf: [12]u8 = undefined;
             const file_name = normalizeCameraNameExt(req_path, ".JPG", &name_buf);
             const receipt = try self.writeFileAtomic(dir_camera, file_name, jpeg_bytes);
-            return @max(@as(u32, 1), (receipt.bytes_written + 1023) / 1024);
+            return @max(@as(u32, 1), bytesToClustersCeil(receipt.bytes_written, 1024));
         }
         pub fn saveCameraPgm(self: *Self, req_path: []const u8, width: u16, height: u16, pixels: []const u8) StorageError!u32 {
             const expected: usize = @as(usize, width) * @as(usize, height);
@@ -720,7 +560,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             var name_buf: [12]u8 = undefined;
             const file_name = normalizeCameraPgmName(req_path, &name_buf);
             const receipt = try self.writeAtomicChunks(dir_camera, file_name, &.{ hdr, pixels[0..expected] });
-            return @max(@as(u32, 1), (receipt.bytes_written + 1023) / 1024);
+            return @max(@as(u32, 1), bytesToClustersCeil(receipt.bytes_written, 1024));
         }
         pub fn readCameraPgm(self: *Self, abs_path: []const u8, out_buf: []u8) StorageError!struct { header: PgmHeader, total_bytes: usize } {
             const n = try self.readFile(abs_path, out_buf);
@@ -983,6 +823,12 @@ fn writeDirEntryBytes(dst: []u8, short_name: *const [11]u8, attr: u8, first_clus
     std.mem.writeInt(u16, dst[26..28], @truncate(first_cluster & 0xFFFF), .little);
     std.mem.writeInt(u32, dst[28..32], file_size, .little);
 }
+/// Overflow-safe ceiling division of `bytes` by `cluster_bytes` in `u64`, clamped to `u32`.
+pub fn bytesToClustersCeil(bytes: u64, cluster_bytes: u32) u32 {
+    if (bytes == 0 or cluster_bytes == 0) return 0;
+    const cb: u64 = cluster_bytes;
+    return @intCast(@min(((bytes - 1) / cb) +| 1, std.math.maxInt(u32)));
+}
 fn bytesToMibCeil(bytes: u64) u32 {
     if (bytes == 0) return 0;
     return @intCast(@min((bytes + (1024 * 1024) - 1) / (1024 * 1024), std.math.maxInt(u32)));
@@ -993,8 +839,21 @@ fn hasAnyExtIgnoreCase(name: []const u8, exts: []const []const u8) bool {
     }
     return false;
 }
-test "wav_parser sub-module tests" {
+test "wav_parser and sd_state_records sub-module tests" {
     _ = wav_parser;
+    _ = sd_state_records;
+}
+
+test "bytesToClustersCeil avoids u32 overflow near 4 GiB and 256B path join handles nested dirs" {
+    try std.testing.expectEqual(@as(u32, 0), bytesToClustersCeil(0, 32768));
+    try std.testing.expectEqual(@as(u32, 0), bytesToClustersCeil(1024, 0));
+    try std.testing.expectEqual(@as(u32, 1), bytesToClustersCeil(1, 512));
+    try std.testing.expectEqual(@as(u32, 1), bytesToClustersCeil(512, 512));
+    try std.testing.expectEqual(@as(u32, 2), bytesToClustersCeil(513, 512));
+    // Values where `(bytes + clus_bytes - 1)` would overflow u32!
+    try std.testing.expectEqual(@as(u32, 131_072), bytesToClustersCeil(std.math.maxInt(u32), 32_768));
+    try std.testing.expectEqual(@as(u32, 8_388_608), bytesToClustersCeil(std.math.maxInt(u32), 512));
+    try std.testing.expectEqual(@as(u32, 131_072), bytesToClustersCeil(std.math.maxInt(u32) - 100, 32_768));
 }
 
 test "PGM header codec and camera 8.3 filename normalization" {
@@ -1655,6 +1514,14 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
         try std.testing.expectEqual(@as(usize, 1), books.len);
         try std.testing.expect(std.ascii.eqlIgnoreCase(books[0].name(), "MANGA.RBOOK"));
     }
+
+    // Overwriting a file under a >128B nested path must reclaim previous clusters in FSInfo without leaking.
+    const deep_dir = "/A1234567/B1234567/C1234567/D1234567/E1234567/F1234567/G1234567/H1234567/I1234567/J1234567/K1234567/L1234567/M1234567/N1234567/O1234567";
+    try std.testing.expect(deep_dir.len > 128);
+    _ = try svc2.writeFileAtomic(deep_dir, "OVER.BIN", "FIRST_PAYLOAD_DATA");
+    const free_after_first = svc2.cached_free_clusters;
+    _ = try svc2.writeFileAtomic(deep_dir, "OVER.BIN", "SECOND_PAYLOAD_DATA");
+    try std.testing.expectEqual(free_after_first, svc2.cached_free_clusters);
 
     // Hot-eject detection transitions cleanly to unmounted / stats_valid=false.
     disk.inserted = false;

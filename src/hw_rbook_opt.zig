@@ -30,6 +30,32 @@ pub const sdram_rbook_meta_size: usize = 64 * 1024;
 pub const sdram_rbook_end: usize = sdram_rbook_meta_base + sdram_rbook_meta_size;
 
 pub const max_opt_pages: usize = 256;
+pub const max_opt_path_len: usize = 256;
+
+/// Compute `.RBOOK` header flags from source archive type and parsed OPF RTL progression.
+pub fn resolveRbookFlags(is_cbz: bool, opf_rtl: bool) u16 {
+    return rbook.FLAG_IMAGE_PAGES | (if (is_cbz or opf_rtl) rbook.FLAG_RTL else 0);
+}
+
+/// Inspect `META-INF/container.xml` and the root OPF inside an open streaming EPUB
+/// archive to detect `<spine page-progression-direction="rtl">` without stack buffers.
+pub noinline fn detectStreamEpubRtl(
+    comptime ReaderMod: type,
+    arch: *const ReaderMod.stream_zip.StreamZipArchive,
+    src_hook: ReaderMod.stream_zip.ReadAtHook,
+    comp_buf: []u8,
+    work_buf: []u8,
+) bool {
+    if (work_buf.len < 2048) return false;
+    const cont_cap = @min(work_buf.len / 4, 4096);
+    const cont_buf = work_buf[0..cont_cap];
+    const opf_buf = work_buf[cont_cap..];
+    const cont_xml = arch.readEntryByName(src_hook, "META-INF/container.xml", comp_buf, cont_buf) catch return false;
+    const opf_path = ReaderMod.zip_reader.extractContainerRootfile(cont_xml) orelse return false;
+    const opf_xml = arch.readEntryByName(src_hook, opf_path, comp_buf, opf_buf) catch return false;
+    const summary = ReaderMod.epub_adapter.parseOpfMetadata(opf_xml) catch return false;
+    return summary.rtl_progression;
+}
 
 comptime {
     if (sdram_rbook_end > assets_cache.base + assets_cache.size)
@@ -213,12 +239,12 @@ pub fn RbookAndStreamHost(
         const OptReport = FilesMod.OptimizeReport;
 
         sys_ptr: ?*Sys = null,
-        stream_path_buf: [128]u8 = @splat(0),
-        stream_path_len: u8 = 0,
+        stream_path_buf: [max_opt_path_len]u8 = @splat(0),
+        stream_path_len: u16 = 0,
         stream_size: u64 = 0,
 
-        rbook_path_buf: [128]u8 = @splat(0),
-        rbook_path_len: u8 = 0,
+        rbook_path_buf: [max_opt_path_len]u8 = @splat(0),
+        rbook_path_len: u16 = 0,
         rbook_size: u64 = 0,
         rbook_reader: rbook.RbookReader = .{ .header = .{} },
         rbook_open: bool = false,
@@ -488,7 +514,7 @@ pub fn RbookAndStreamHost(
             const is_epub = media.endsWithIgnoreCase(parts.base, ".EPUB");
             if (!is_cbz and !is_epub) return OptErr.NotSupported;
 
-            var target_buf: [64]u8 = undefined;
+            var target_buf: [128]u8 = undefined;
             const target_name = buildRbookTargetName(parts.base, &target_buf) orelse return OptErr.IoError;
 
             sys.hw_services.rebindIoPtrs();
@@ -499,6 +525,10 @@ pub fn RbookAndStreamHost(
 
             var src_ctx = PathReaderCtx{ .sys = sys, .path = abs_path, .size = orig_size };
             const page_count = try collectSortedImageEntries(arena, src_ctx.streamZipHook());
+            const opf_rtl = if (is_epub)
+                detectStreamEpubRtl(ReaderMod, &arena.opt_arch, src_ctx.streamZipHook(), io_buf, enc_scratch)
+            else
+                false;
 
             const dot = std.mem.lastIndexOfScalar(u8, parts.base, '.') orelse parts.base.len;
             const title_slice = parts.base[0..@min(dot, rbook.header_title_len)];
@@ -522,7 +552,7 @@ pub fn RbookAndStreamHost(
             const write_rep = rbook.writeRbookFromPages(
                 tw.rbookWriteHook(),
                 .{
-                    .flags = rbook.FLAG_IMAGE_PAGES | (if (is_cbz) rbook.FLAG_RTL else 0),
+                    .flags = resolveRbookFlags(is_cbz, opf_rtl),
                     .panel_w = rbook.default_panel_w,
                     .panel_h = rbook.default_panel_h,
                     .title = title_slice,
@@ -542,7 +572,7 @@ pub fn RbookAndStreamHost(
             tw.syncDirEntry() catch return OptErr.IoError;
 
             // Full read-back CRC-32 verification of ~OPTxxxx.TMP before touching the original!
-            var temp_path_buf: [128]u8 = undefined;
+            var temp_path_buf: [max_opt_path_len]u8 = undefined;
             const temp_abs = media.joinDirAndFile(&temp_path_buf, parts.dir, tw.name()) orelse return OptErr.IoError;
             var verify_ctx = PathReaderCtx{ .sys = sys, .path = temp_abs, .size = write_rep.total_size };
             const inflate_fn = rbook.adaptInflate(ReaderMod.zip_reader.inflateRaw);
@@ -596,4 +626,122 @@ test "hw_rbook_opt target naming, path split, natural sort, and gray4 blit" {
     try std.testing.expect(blitGray4PageToSurface(&src_px, 4, 4, &surf, surf.bounds()));
     try std.testing.expectEqual(@as(u8, 0x00), dst_fb[0]);
     try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+}
+
+test "hw_rbook_opt propagates OPF RTL flag and supports 256B nested temp paths" {
+    const reader_mod = @import("apps/reader/root.zig");
+    const StreamZip = reader_mod.stream_zip;
+
+    try std.testing.expectEqual(rbook.FLAG_IMAGE_PAGES | rbook.FLAG_RTL, resolveRbookFlags(true, false));
+    try std.testing.expectEqual(rbook.FLAG_IMAGE_PAGES | rbook.FLAG_RTL, resolveRbookFlags(false, true));
+    try std.testing.expectEqual(rbook.FLAG_IMAGE_PAGES, resolveRbookFlags(false, false));
+
+    const ZipBuilder = struct {
+        fn buildStoredZip(out: []u8, entries: []const struct { name: []const u8, body: []const u8 }) usize {
+            var pos: usize = 0;
+            var offsets: [4]u32 = @splat(0);
+            for (entries, 0..) |e, idx| {
+                offsets[idx] = @intCast(pos);
+                const crc = std.hash.Crc32.hash(e.body);
+                std.mem.writeInt(u32, out[pos..][0..4], 0x0403_4b50, .little);
+                std.mem.writeInt(u16, out[pos + 4 ..][0..2], 20, .little);
+                std.mem.writeInt(u16, out[pos + 6 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 8 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 10 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 12 ..][0..2], 0, .little);
+                std.mem.writeInt(u32, out[pos + 14 ..][0..4], crc, .little);
+                std.mem.writeInt(u32, out[pos + 18 ..][0..4], @intCast(e.body.len), .little);
+                std.mem.writeInt(u32, out[pos + 22 ..][0..4], @intCast(e.body.len), .little);
+                std.mem.writeInt(u16, out[pos + 26 ..][0..2], @intCast(e.name.len), .little);
+                std.mem.writeInt(u16, out[pos + 28 ..][0..2], 0, .little);
+                pos += 30;
+                @memcpy(out[pos .. pos + e.name.len], e.name);
+                pos += e.name.len;
+                @memcpy(out[pos .. pos + e.body.len], e.body);
+                pos += e.body.len;
+            }
+            const cd_start: u32 = @intCast(pos);
+            for (entries, 0..) |e, idx| {
+                const crc = std.hash.Crc32.hash(e.body);
+                std.mem.writeInt(u32, out[pos..][0..4], 0x0201_4b50, .little);
+                std.mem.writeInt(u16, out[pos + 4 ..][0..2], 20, .little);
+                std.mem.writeInt(u16, out[pos + 6 ..][0..2], 20, .little);
+                std.mem.writeInt(u16, out[pos + 8 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 10 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 12 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 14 ..][0..2], 0, .little);
+                std.mem.writeInt(u32, out[pos + 16 ..][0..4], crc, .little);
+                std.mem.writeInt(u32, out[pos + 20 ..][0..4], @intCast(e.body.len), .little);
+                std.mem.writeInt(u32, out[pos + 24 ..][0..4], @intCast(e.body.len), .little);
+                std.mem.writeInt(u16, out[pos + 28 ..][0..2], @intCast(e.name.len), .little);
+                std.mem.writeInt(u16, out[pos + 30 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 32 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 34 ..][0..2], 0, .little);
+                std.mem.writeInt(u16, out[pos + 36 ..][0..2], 0, .little);
+                std.mem.writeInt(u32, out[pos + 38 ..][0..4], 0, .little);
+                std.mem.writeInt(u32, out[pos + 42 ..][0..4], offsets[idx], .little);
+                pos += 46;
+                @memcpy(out[pos .. pos + e.name.len], e.name);
+                pos += e.name.len;
+            }
+            const cd_size: u32 = @intCast(pos - cd_start);
+            std.mem.writeInt(u32, out[pos..][0..4], 0x0605_4b50, .little);
+            std.mem.writeInt(u16, out[pos + 4 ..][0..2], 0, .little);
+            std.mem.writeInt(u16, out[pos + 6 ..][0..2], 0, .little);
+            std.mem.writeInt(u16, out[pos + 8 ..][0..2], @intCast(entries.len), .little);
+            std.mem.writeInt(u16, out[pos + 10 ..][0..2], @intCast(entries.len), .little);
+            std.mem.writeInt(u32, out[pos + 12 ..][0..4], cd_size, .little);
+            std.mem.writeInt(u32, out[pos + 16 ..][0..4], cd_start, .little);
+            std.mem.writeInt(u16, out[pos + 20 ..][0..2], 0, .little);
+            return pos + 22;
+        }
+    };
+
+    const container_xml =
+        \\<?xml version="1.0"?>
+        \\<container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>
+    ;
+    const rtl_opf =
+        \\<package><metadata><dc:title>Manga</dc:title></metadata>
+        \\<manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/></manifest>
+        \\<spine page-progression-direction="rtl"><itemref idref="p1"/></spine></package>
+    ;
+    const ltr_opf =
+        \\<package><metadata><dc:title>Novel</dc:title></metadata>
+        \\<manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/></manifest>
+        \\<spine page-progression-direction="ltr"><itemref idref="p1"/></spine></package>
+    ;
+
+    var zip_buf: [2048]u8 = @splat(0);
+    var comp_buf: [2048]u8 = undefined;
+    var work_buf: [8192]u8 = undefined;
+
+    const rtl_len = ZipBuilder.buildStoredZip(&zip_buf, &.{
+        .{ .name = "META-INF/container.xml", .body = container_xml },
+        .{ .name = "OEBPS/content.opf", .body = rtl_opf },
+    });
+    var rtl_src = StreamZip.SliceSource.init(zip_buf[0..rtl_len]);
+    var arch: StreamZip.StreamZipArchive = .{};
+    try StreamZip.StreamZipArchive.openInto(rtl_src.hook(), &arch);
+    const rtl_flag = detectStreamEpubRtl(reader_mod, &arch, rtl_src.hook(), &comp_buf, &work_buf);
+    try std.testing.expect(rtl_flag);
+    try std.testing.expectEqual(rbook.FLAG_IMAGE_PAGES | rbook.FLAG_RTL, resolveRbookFlags(false, rtl_flag));
+
+    const ltr_len = ZipBuilder.buildStoredZip(&zip_buf, &.{
+        .{ .name = "META-INF/container.xml", .body = container_xml },
+        .{ .name = "OEBPS/content.opf", .body = ltr_opf },
+    });
+    var ltr_src = StreamZip.SliceSource.init(zip_buf[0..ltr_len]);
+    try StreamZip.StreamZipArchive.openInto(ltr_src.hook(), &arch);
+    const ltr_flag = detectStreamEpubRtl(reader_mod, &arch, ltr_src.hook(), &comp_buf, &work_buf);
+    try std.testing.expect(!ltr_flag);
+    try std.testing.expectEqual(rbook.FLAG_IMAGE_PAGES, resolveRbookFlags(false, ltr_flag));
+
+    // Verify 256B temp path buffer accepts deeply nested directories > 114B.
+    const deep_dir = "/BOOKS/JAPANESE_MANGA/COLLECTION_2026/PUBLISHER_ARCHIVE/SERIES_VOLUME_01/SUBFOLDER_ALPHA/CHAPTERS_HIGHRES/EDITION_DELUXE";
+    try std.testing.expect(deep_dir.len > 114);
+    var temp_path_buf: [max_opt_path_len]u8 = undefined;
+    const joined = media.joinDirAndFile(&temp_path_buf, deep_dir, "~OPT0001.TMP") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(joined.len > 128);
+    try std.testing.expect(std.mem.endsWith(u8, joined, "/~OPT0001.TMP"));
 }

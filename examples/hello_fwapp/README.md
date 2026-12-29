@@ -2,7 +2,7 @@
 
 This directory shows how to build, pack, inspect, and install a third-party
 `.fwapp` v3 application on `ra8-dap-ereader` using the unified 224-byte
-`"FWAP"` `HeaderV3` contract shared with `bsikar/ra8-firmware` (`libs/os/fw_app`).
+`"FWAP"` `HeaderV3` contract shared with [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware) (`libs/os/fw_app`).
 
 ## Files
 

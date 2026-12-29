@@ -6,7 +6,7 @@ audiophile DAP board.
 
 Every ball, port, alternate function, IRQ channel, voltage domain, clock source,
 I2C bus/address, memory window, and open bringup TBD is derived 100% read-only
-from `bsikar/ra8-hardware`:
+from [bsikar/ra8-hardware](https://github.com/bsikar/ra8-hardware):
 - `specs/ra8p1_pinmux.json` (v1.1.0, `RA8HW-78`)
 - `specs/specialty_modules.json` (v1.1.0, `RA8HW-76`)
 - `specs/power_budget.json` (v1.0.0, `RA8HW-77`)
@@ -93,6 +93,34 @@ from `bsikar/ra8-hardware`:
   duplicate balls/ports/signals/IRQs, zero overlap with dedicated PHY/power
   balls, valid non-reserved 7-bit I2C addresses unique per bus, and memory-map
   non-overlap.
+
+### Storage, Formats & Runtime Services
+
+- `device_state.zig` -- Unified zero-heap RFC 8259 JSON device state
+  (`/STATE/DEVICE.JSN`) consolidating Reader, DAP, Recent Activity, and Power
+  Governor state.
+- `dap_extras.zig` -- Extended M3U favorites (`/STATE/FAVS.M3U`), deterministic
+  seeded shuffle queue, repeat/A-B loop, sleep timer, pocket hold lock, and
+  streaming RIFF/WAVE clip recorder (`/RECORDINGS/REC_0001.WAV`).
+- `rbook_format.zig` -- Native E-Ink `.RBOOK` (`"RBOK"` v1) reader/writer/verifier
+  with `deflate_gray4` default compression, stored-payload CRC-32, and
+  longstrip/webtoon page slicing.
+- `app_installer.zig` -- Unified `.fwapp` v3 (`"FWAP"` 224-byte `HeaderV3`
+  shared with `ra8-firmware` `fw_app`) validator, Ed25519 signature verifier,
+  and `/STATE/APPS.BIN` installed-app registry.
+- `sd_storage.zig`, `sd_fileops.zig`, `sd_stream_io.zig`, `sdhi_mmio.zig`,
+  `fat32_names.zig` -- Zero-heap FAT32/SDHI1 random-access storage, atomic file
+  operations, and 8.3/LFN name helpers.
+- `power_governor.zig`, `frontlight_auto.zig`, `button_ergonomics.zig`,
+  `touch_gestures.zig`, `telemetry.zig`, `ipc_transport.zig` -- Power policy,
+  ALS frontlight curve, ergonomic button/touch decoding, telemetry, and M85/M33
+  IPC transport glue.
+- `epd_port9_driver.zig`, `audio_dsp_pro.zig`, `es9039_controller.zig`,
+  `flac_decoder.zig`, `wav_parser.zig`, `aiff_cue_parser.zig`,
+  `camera_ceu_driver.zig`, `camera_mipi_vin.zig`, `cam_color_jpeg.zig`,
+  `bt_fsc_driver.zig`, `wifi_c6_driver.zig`, `wifi_http_client.zig`,
+  `at_util.zig` -- Freestanding hardware drivers and media codecs wired into
+  `src/main.zig` and `src/cpu1_main.zig`.
 
 ## Usage
 

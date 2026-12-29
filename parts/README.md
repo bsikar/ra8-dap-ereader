@@ -108,13 +108,16 @@ optional `sd_image` / `camera_image` / `sd_writable` defaults in `parts/manifest
 | `amp.jack` | `<se35 0\|1>,<bal44 0\|1>` | Insert/remove 3.5 mm SE and 4.4 mm balanced headphone plugs (`0,1`) |
 | `cam.af_target` | `<vcm 0..1023>` | Set `IMX708`/`DW9807` optical focus peak position (`640`) |
 | `cam.shutter` | `0\|1` | Press/release `CAM_SHUTTER_N` (`P909` / IRQ21-DS) shutter button (`1`) |
-| `cam.image` | `<pgm_path>` | Load host 8-bit PGM image into virtual `IMX708` `CEU` frame provider |
+| `cam.ov5640_populated` | `0\|1` | Toggle virtual `OV5640` legacy-sensor population test hook (`0`) |
+| `button.press` | `<kind>[,<ms>]` | Timed press (`page_prev`, `page_next`, `vol_down`, `vol_up`, `cam_shutter`; default `80` ms) |
+| `button.set` | `<kind>,<0\|1>` | Hold or release a hardware button (`vol_up,1`) |
 | `power.button_ms` | `<duration_ms>` | Inject `LTC2954` pushbutton press duration in ms (`2000`) |
 | `power.cycle` | *(empty)* | Cold-cycle `LTC2954` to clear latched `KILL#` shutdown |
 | `sd.present` | `0\|1` | Insert (`1`) or hot-eject (`0`) microSD; flags `SD_UNSAFE_HOT_EJECT` if active |
 | `wifi.fault` | `timeout\|drop\|clear` | Inject or clear `ESP32-C6` Wi-Fi link/transport faults (`drop`) |
-| `wifi.link` | `<rssi>,<noise>,<ch>,<mbps>` | Override live `ESP32-C6` RSSI/noise-floor/channel/rate telemetry (`-54,-92,36,866`) |
-| `bt.link` | `<rssi>,<snr>,<lq>,<kbps>` | Override live `FSC-BT1058` BLE/A2DP link telemetry (`-62,28,94,990`) |
+| `wifi.telemetry` | `<rssi>,<noise>,<ch>,<mbps>` | Override live `ESP32-C6` RSSI/noise-floor/channel/rate telemetry (`-54,-92,36,866`) |
+| `bt.link` | `<rssi>,<txp>,<snr>,<lq>,<codec>,<kbps>[,<batt>]` | Override live `FSC-BT1058` BLE/A2DP link telemetry (`-62,4,28,94,LDAC,990,88`) |
+| `bt.connect` | `<addr>,<name>[,<codec>[,<batt>]]` | Connect a simulated `FSC-BT1058` Bluetooth audio peer (`112233445566,FocalUtopia,LDAC,88`) |
 | `accel.orientation` | `portrait\|landscape_cw\|portrait_inv\|landscape_ccw\|flat` | Set `LIS2DTW12` gravity orientation preset (`landscape_cw`) |
 | `accel.drop` | `freefall\|impact\|clear` | Inject/clear `LIS2DTW12` freefall or impact event (`freefall`) |
 | `cover.set` | `open\|closed\|0\|1` | Open or close `DRV5032` magnetic cover (`closed`) |

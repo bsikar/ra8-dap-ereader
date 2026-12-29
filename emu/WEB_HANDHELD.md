@@ -118,8 +118,9 @@ run `python3 tools/push_elf_web.py --selftest` for an offline in-process test.
      temperature, fault clearing, and live telemetry.
 5. **Upload firmware ELFs and SD card content:**
    Tap **Upload** to hot-swap `cpu0.elf` / `cpu1.elf` (with optional automatic
-   reboot), upload `.epub`, `.cbz`, `.flac`, `.mp3`, `.wav`, or `.rdic` files
-   into `BOOKS/`, `MUSIC/`, `DICTS/`, `APPS/`, or a custom subfolder, inspect
+   reboot), upload `.epub`, `.cbz`, `.rbook`, `.flac`, `.mp3`, `.wav`, `.rdic`,
+   `.ttf`, or `.fwapp` files into `BOOKS/`, `MUSIC/`, `DICTS/`, `FONTS/`,
+   `APPS/`, or a custom subfolder, inspect
    the live SD directory listing, or click **Reboot** / **Pause** / **Resume**.
 6. **Enable live WebAudio:**
    Tap **Audio** in the bottom thumb bar. Because iOS Safari requires a direct

@@ -49,7 +49,7 @@ Any step failure runs reverse-order rollback hooks (`FaultReport.traceSlice()`),
 | `NOINIT_CRASHLOG` | `0x220F_FF00` | 256 B | CRC-32 crash record preserved across warm/standby reset |
 | `SRAM_CPU1` | `0x2219_0000` | 64 KiB | CPU1 M33 private scratch & audio DMA buffers |
 | `SDRAM` (`U100`) | `0x6800_0000` | 64 MiB | Triple `1072x1448` EPD framebuffers, audio rings, `.fwapp` arenas |
-| `OSPI0_CS1_NOR` (`U101`) | `0x9000_0000` | 64 MiB | State store, fonts/UI (8 MiB), NPU models (32 MiB), `.fwapp` bundles |
+| `OSPI0_CS1_NOR` (`U101`) | `0x9000_0000` | 64 MiB | State store, `NOR_FONTS_UI` (`0x9074_0000`, 8 MiB XIP `.TTF`/`.OTF`), `NOR_NPU_MODELS` (`0x90F4_0000`, 32 MiB `NPU1`/`TMNT`), `.fwapp` v3 (`"FWAP"`) bundles |
 
 ### `VBTBKR` Retention Map (`R_SYSTEM + 0xD00` / `0x4001_ED00`)
 
@@ -111,7 +111,7 @@ zig build mcp-http -Dwith-emu=true --fork /path/to/ra8-emulator
 python3 tools/check_driver_parity.py --root . --fw-root /path/to/ra8-firmware
 python3 tools/check_ereader_hygiene.py --root .
 python3 tools/gen_release_sbom.py --root . --selftest
-python3 tools/verify_library_manifest.py --root .
+python3 tools/verify_library_manifest.py --root . --expected-count 4
 ```
 
 ### Live Virtual-Board Fault Injection (`parts/board.zig` `Mounted.control`)

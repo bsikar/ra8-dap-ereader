@@ -47,6 +47,8 @@ pub const Pin = struct {
 };
 
 pub const pins = struct {
+    pub const epd_oeh: Pin = .{ .port = 10, .pin = 7 }; // PA07 (GTIOC7A)
+    pub const epd_leh: Pin = .{ .port = 1, .pin = 10 }; // P110 (GTIOC9B)
     pub const epd_wakeup: Pin = .{ .port = 9, .pin = 5 }; // P905
     pub const epd_pwrup: Pin = .{ .port = 9, .pin = 6 }; // P906
     pub const epd_vcom_ctrl: Pin = .{ .port = 9, .pin = 7 }; // P907
@@ -67,9 +69,9 @@ pub const pins = struct {
     pub const audio_src_sel0: Pin = .{ .port = 3, .pin = 4 }; // P304
     pub const audio_src_sel1: Pin = .{ .port = 3, .pin = 5 }; // P305
     pub const audio_mute_relay_n: Pin = .{ .port = 6, .pin = 0 }; // P600
-    pub const audio_therm_alert_n: Pin = .{ .port = 1, .pin = 8 }; // P108
+    pub const audio_therm_alert_n: Pin = .{ .port = 8, .pin = 5 }; // P805 (IRQ30)
     pub const audio_fault_n: Pin = .{ .port = 0, .pin = 8 }; // P008
-    pub const audio_adc_int_n: Pin = .{ .port = 9, .pin = 8 }; // P908
+    pub const audio_adc_int_n: Pin = .{ .port = 12, .pin = 13 }; // PC13 (IRQ1)
     pub const hp_jack_det_35_n: Pin = .{ .port = 0, .pin = 9 }; // P009
     pub const hp_jack_det_44_n: Pin = .{ .port = 0, .pin = 10 }; // P010
     pub const xu_core_en: Pin = .{ .port = 11, .pin = 0 }; // PB00
@@ -77,6 +79,7 @@ pub const pins = struct {
     pub const xu_clk_sel: Pin = .{ .port = 7, .pin = 11 }; // P711
     pub const xu_int_n: Pin = .{ .port = 0, .pin = 12 }; // P012
     pub const usb_hub_reset_n: Pin = .{ .port = 13, .pin = 7 }; // PD07
+    pub const usb_portb_hub_en: Pin = .{ .port = 8, .pin = 6 }; // P806
     pub const cover_int_n: Pin = .{ .port = 4, .pin = 12 }; // P412 (IRQ20-DS)
     pub const als_int_n: Pin = .{ .port = 0, .pin = 11 }; // P011 (IRQ16)
     pub const sens_int1: Pin = .{ .port = 3, .pin = 6 }; // P306 (IRQ28-DS)
@@ -251,6 +254,7 @@ pub const EreaderState = struct {
     buttons: ButtonState = .{},
     bt: ics.fsc_bt1058.FscBt1058 = .{},
     amp: ics.amp_relay.AmpRelayMonitor = .{},
+    // Power-gated I2C bus isolators: U301/U304/U328/U424 are PCA9306DCUR; U404 is TCA9617BDCUR (uses same bus-gate model).
     u301_epd_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U301_EPD", ics.pca9306.u301_pmic_settle_ns),
     u304_tp_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U304_TP", ics.pca9306.u304_tp_settle_ns),
     u404_audio_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U404_AUDIO", ics.pca9306.u404_audio_settle_ns),
@@ -364,10 +368,10 @@ pub const EreaderState = struct {
         self.driveInput(g, pins.epd_int_n, self.pmic.intNPin(), true);
         self.driveInput(g, pins.tp_int_n, self.touch.intNPin(), true);
         self.driveInput(g, pins.audio_aux_pg, self.amp.audioAuxPgPin(), false);
-        self.driveInput(g, pins.audio_therm_alert_n, self.therm.alertNPin(), false);
+        self.driveInput(g, pins.audio_therm_alert_n, self.therm.alertNPin(), true);
         const eff_audio_fault_n = self.amp.pins.audio_fault_n and self.dac.faultNPin();
         self.driveInput(g, pins.audio_fault_n, eff_audio_fault_n, true);
-        self.driveInput(g, pins.audio_adc_int_n, self.adc.intNPin(), false);
+        self.driveInput(g, pins.audio_adc_int_n, self.adc.intNPin(), true);
         self.driveInput(g, pins.hp_jack_det_35_n, self.amp.pins.hp_jack_det_35_n, true);
         self.driveInput(g, pins.hp_jack_det_44_n, self.amp.pins.hp_jack_det_44_n, true);
         self.driveInput(g, pins.pd_pwr_good, self.pd_a.pdPwrGoodPin(), false);
@@ -535,7 +539,7 @@ pub const EreaderState = struct {
         self.pd_a.setPeriph5vEn(false);
         self.pd_b.setPeriph5vEn(false);
 
-        // Rev 1.1 hardware reset: gated rails and PCA9306 isolators start OFF
+        // Rev 1.1 hardware reset: gated rails and I2C isolators (U301/U304/U328/U424 PCA9306, U404 TCA9617B) start OFF
         // (R283/R314 PERIPH_5V_EN PD, R315 TP_PWR_EN PD, R425/R427 AUDIO PD, R364 CAM PD).
         self.u301_epd_iso.setGate(false, false, 0);
         self.pmic.attachIsolatorPtr(&self.u301_epd_iso);
@@ -842,4 +846,12 @@ test "EreaderState.parseBoolArg strictly accepts 0/1/true/false and rejects garb
     try std.testing.expectError(error.InvalidArg, EreaderState.parseBoolArg("yes"));
     try std.testing.expectError(error.InvalidArg, EreaderState.parseBoolArg("2"));
     try std.testing.expectError(error.InvalidArg, EreaderState.parseBoolArg("TRUE"));
+}
+
+test "ereader virtual board pin table matches Rev 1.1 ECO relocations" {
+    try std.testing.expectEqual(Pin{ .port = 10, .pin = 7 }, pins.epd_oeh);
+    try std.testing.expectEqual(Pin{ .port = 1, .pin = 10 }, pins.epd_leh);
+    try std.testing.expectEqual(Pin{ .port = 8, .pin = 5 }, pins.audio_therm_alert_n);
+    try std.testing.expectEqual(Pin{ .port = 12, .pin = 13 }, pins.audio_adc_int_n);
+    try std.testing.expectEqual(Pin{ .port = 8, .pin = 6 }, pins.usb_portb_hub_en);
 }

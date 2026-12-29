@@ -4,7 +4,7 @@
 //! Complete 199-port RA8P1 BGA289 (`R7KA8P1KFLCAC#UC0`) board pinmux table.
 //! Every port ball, signal name, peripheral function, direction, IRQ channel,
 //! pull configuration, drive class, and voltage domain is derived 100% read-only
-//! from `bsikar/ra8-hardware` `specs/ra8p1_pinmux.json` (v1.1.0, 2026-12-18).
+//! from `bsikar/ra8-hardware` `specs/ra8p1_pinmux.json` (v1.1.0, 2026-12-26).
 
 const std = @import("std");
 const mcu = @import("mcu.zig");
@@ -23,6 +23,7 @@ pub const Subsystem = enum(u8) {
     frontlight,
     i2c_pwr,
     i2c_sens,
+    internal_sd_nand,
     microsd,
     nor,
     power_2s,
@@ -32,6 +33,7 @@ pub const Subsystem = enum(u8) {
     touch,
     usb,
     usb_c_pd_wetport,
+    usb_pd,
 };
 
 pub const Direction = enum(u8) {
@@ -120,7 +122,7 @@ pub const entries: [199]PinMuxEntry = .{
     .{ .ball = Ball.init('E', 4), .port = PortId.init(0x6, 12), .signal = "SDRAM_DQ14", .subsystem = .sdram, .function = "DQ14", .direction = .bidirectional, .pull = .none, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('C', 2), .port = PortId.init(0x6, 13), .signal = "SDRAM_DQ15", .subsystem = .sdram, .function = "DQ15", .direction = .bidirectional, .pull = .none, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('F', 5), .port = PortId.init(0xC, 14), .signal = "AUDIO_AUX_PG", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .open_drain_ext_up, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('J', 5), .port = PortId.init(0xC, 13), .signal = "SPARE_PC13", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
+    .{ .ball = Ball.init('J', 5), .port = PortId.init(0xC, 13), .signal = "AUDIO_ADC_INT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .external_up, .drive = .input_hi_z, .irq = .{ .channel = 1, .deep_standby_wake = false }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('G', 5), .port = PortId.init(0xC, 12), .signal = "WET_PORT_B_FAULT_N", .subsystem = .power_2s, .function = "IRQ2", .direction = .input_irq, .pull = .open_drain_ext_up, .drive = .input_hi_z, .irq = .{ .channel = 2, .deep_standby_wake = false }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('H', 5), .port = PortId.init(0xC, 11), .signal = "USB_OTG_FAULT_N", .subsystem = .power_2s, .function = "IRQ3", .direction = .input_irq, .pull = .open_drain_ext_up, .drive = .input_hi_z, .irq = .{ .channel = 3, .deep_standby_wake = false }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('M', 5), .port = PortId.init(0xC, 10), .signal = "USB_PORT_SEL", .subsystem = .power_2s, .function = "GPIO_OUT", .direction = .output, .pull = .external_down, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
@@ -129,11 +131,11 @@ pub const entries: [199]PinMuxEntry = .{
     .{ .ball = Ball.init('K', 5), .port = PortId.init(0xC, 7), .signal = "SPARE_PC07", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('N', 4), .port = PortId.init(0xC, 6), .signal = "SPARE_PC06", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('L', 5), .port = PortId.init(0xC, 5), .signal = "PD_B_PWR_GOOD", .subsystem = .power_2s, .function = "GPIO_IN", .direction = .input, .pull = .none, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('L', 3), .port = PortId.init(0xC, 4), .signal = "SPARE_PC04", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
-    .{ .ball = Ball.init('L', 1), .port = PortId.init(0xC, 3), .signal = "SPARE_PC03", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
-    .{ .ball = Ball.init('L', 2), .port = PortId.init(0xC, 2), .signal = "SPARE_PC02", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
+    .{ .ball = Ball.init('L', 3), .port = PortId.init(0xC, 4), .signal = "INT_SD_MISO", .subsystem = .internal_sd_nand, .function = "MISO7_C", .direction = .input, .pull = .external_up, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('L', 1), .port = PortId.init(0xC, 3), .signal = "INT_SD_MOSI", .subsystem = .internal_sd_nand, .function = "MOSI7_C", .direction = .output, .pull = .external_up, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('L', 2), .port = PortId.init(0xC, 2), .signal = "INT_SD_SCK", .subsystem = .internal_sd_nand, .function = "SCK7_C", .direction = .output, .pull = .none, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('M', 3), .port = PortId.init(0xC, 1), .signal = "SPARE_PC01", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
-    .{ .ball = Ball.init('M', 1), .port = PortId.init(0xC, 0), .signal = "SPARE_PC00", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
+    .{ .ball = Ball.init('M', 1), .port = PortId.init(0xC, 0), .signal = "INT_SD_CS_N", .subsystem = .internal_sd_nand, .function = "SS7_C", .direction = .output, .pull = .external_up, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('M', 2), .port = PortId.init(0x6, 7), .signal = "SPARE_P607", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('C', 1), .port = PortId.init(0xA, 6), .signal = "SDRAM_CKE", .subsystem = .sdram, .function = "CKE", .direction = .output, .pull = .external_down, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('E', 1), .port = PortId.init(0xA, 15), .signal = "SDRAM_CLK", .subsystem = .sdram, .function = "SDCLK", .direction = .clock, .pull = .none, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
@@ -185,11 +187,11 @@ pub const entries: [199]PinMuxEntry = .{
     .{ .ball = Ball.init('D', 12), .port = PortId.init(0x9, 12), .signal = "EPD_D6", .subsystem = .epd, .function = "LCD_DATA6_B", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('E', 12), .port = PortId.init(0x9, 13), .signal = "EPD_D7", .subsystem = .epd, .function = "LCD_DATA7_B", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('P', 15), .port = PortId.init(0x5, 15), .signal = "EPD_CKH", .subsystem = .epd, .function = "LCD_CLK_B", .direction = .clock, .pull = .none, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('T', 14), .port = PortId.init(0x8, 6), .signal = "SPARE_P806", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
-    .{ .ball = Ball.init('P', 12), .port = PortId.init(0x8, 5), .signal = "SPARE_P805", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
+    .{ .ball = Ball.init('T', 14), .port = PortId.init(0x8, 6), .signal = "USB_PORTB_HUB_EN", .subsystem = .usb_pd, .function = "GPIO_OUT", .direction = .output, .pull = .external_down, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('P', 12), .port = PortId.init(0x8, 5), .signal = "AUDIO_THERM_ALERT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .open_drain_ext_up, .drive = .input_hi_z, .irq = .{ .channel = 30, .deep_standby_wake = false }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('N', 11), .port = PortId.init(0x8, 7), .signal = "SPARE_P807", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('R', 13), .port = PortId.init(0x5, 13), .signal = "EPD_SPV", .subsystem = .epd, .function = "LCD_TCON3_B", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('R', 14), .port = PortId.init(0x5, 14), .signal = "EPD_OEH", .subsystem = .epd, .function = "GPIO_OUT", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('R', 14), .port = PortId.init(0x5, 14), .signal = "SPARE_P514", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('T', 15), .port = PortId.init(0x7, 15), .signal = "EPD_OEV", .subsystem = .epd, .function = "GTIOC12A", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('N', 14), .port = PortId.init(0x7, 14), .signal = "EPD_XON", .subsystem = .epd, .function = "GTIOC12B", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('N', 16), .port = PortId.init(0x7, 13), .signal = "EPD_BORDER", .subsystem = .epd, .function = "GTIOC2A", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
@@ -206,7 +208,7 @@ pub const entries: [199]PinMuxEntry = .{
     .{ .ball = Ball.init('P', 13), .port = PortId.init(0x5, 12), .signal = "CAM_SCL", .subsystem = .camera, .function = "SCL1_A*1", .direction = .bidirectional, .pull = .external_up, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('U', 15), .port = PortId.init(0x5, 11), .signal = "CAM_SDA", .subsystem = .camera, .function = "SDA1_A*1", .direction = .bidirectional, .pull = .external_up, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('R', 15), .port = PortId.init(0x4, 15), .signal = "CAM_PWR_EN", .subsystem = .camera, .function = "GPIO_OUT", .direction = .output, .pull = .external_down, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('B', 13), .port = PortId.init(0x9, 8), .signal = "AUDIO_ADC_INT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .external_up, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('B', 13), .port = PortId.init(0x9, 8), .signal = "SPARE_P908", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('B', 14), .port = PortId.init(0x9, 9), .signal = "CAM_SHUTTER_N", .subsystem = .buttons_sensors, .function = "IRQ21-DS", .direction = .input_irq_ds, .pull = .external_up, .drive = .input_hi_z, .irq = .{ .channel = 21, .deep_standby_wake = true }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('B', 15), .port = PortId.init(0x2, 6), .signal = "FLASH_STROBE", .subsystem = .camera, .function = "GPIO_OUT", .direction = .output, .pull = .external_down, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('C', 16), .port = PortId.init(0xD, 5), .signal = "RADIO_SDIO_CLK", .subsystem = .radio_esp32, .function = "SD0CLK_C", .direction = .clock, .pull = .none, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
@@ -274,14 +276,14 @@ pub const entries: [199]PinMuxEntry = .{
     .{ .ball = Ball.init('D', 11), .port = PortId.init(0x3, 6), .signal = "SENS_INT1", .subsystem = .buttons_sensors, .function = "IRQ28-DS", .direction = .input_irq_ds, .pull = .none, .drive = .input_hi_z, .irq = .{ .channel = 28, .deep_standby_wake = true }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('N', 10), .port = PortId.init(0x0, 11), .signal = "ALS_INT_N", .subsystem = .buttons_sensors, .function = "IRQ16", .direction = .input_irq, .pull = .external_up, .drive = .input_hi_z, .irq = .{ .channel = 16, .deep_standby_wake = false }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('C', 5), .port = PortId.init(0x2, 0), .signal = "MCU_NMI", .subsystem = .clocks_debug, .function = "NMI", .direction = .input, .pull = .external_up, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('U', 16), .port = PortId.init(0x8, 14), .signal = "EPD_LEH", .subsystem = .epd, .function = "GPIO_OUT", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3_isolated_ioff },
+    .{ .ball = Ball.init('U', 16), .port = PortId.init(0x8, 14), .signal = "SPARE_P814", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('T', 16), .port = PortId.init(0x8, 15), .signal = "EPD_CKV", .subsystem = .epd, .function = "GTIOC8A", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3_isolated_ioff },
     .{ .ball = Ball.init('C', 9), .port = PortId.init(0x3, 8), .signal = "CHG_CE_N", .subsystem = .power_2s, .function = "GPIO_OUT", .direction = .output, .pull = .external_down, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('C', 13), .port = PortId.init(0x3, 12), .signal = "PD_B_INT_N", .subsystem = .power_2s, .function = "IRQ22-DS", .direction = .input_irq, .pull = .open_drain_ext_up, .drive = .input_hi_z, .irq = .{ .channel = 22, .deep_standby_wake = true }, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('D', 8), .port = PortId.init(0x1, 8), .signal = "AUDIO_THERM_ALERT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .open_drain_ext_up, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('D', 8), .port = PortId.init(0x1, 8), .signal = "SPARE_P108", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('D', 7), .port = PortId.init(0x1, 9), .signal = "SPARE_P109", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('C', 8), .port = PortId.init(0x1, 10), .signal = "SPARE_P110", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('G', 4), .port = PortId.init(0xA, 7), .signal = "SPARE_PA07", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('C', 8), .port = PortId.init(0x1, 10), .signal = "EPD_LEH", .subsystem = .epd, .function = "GTIOC9B", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3_isolated_ioff },
+    .{ .ball = Ball.init('G', 4), .port = PortId.init(0xA, 7), .signal = "EPD_OEH", .subsystem = .epd, .function = "GTIOC7A", .direction = .output, .pull = .none, .drive = .medium, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('R', 12), .port = PortId.init(0x0, 3), .signal = "JACK35_MOIST_ADC", .subsystem = .audio, .function = "AN003", .direction = .input, .pull = .none, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('T', 12), .port = PortId.init(0x0, 7), .signal = "JACK44_MOIST_ADC", .subsystem = .audio, .function = "AN007", .direction = .input, .pull = .none, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('N', 9), .port = PortId.init(0x0, 13), .signal = "SPARE_P013", .subsystem = .spare, .function = "ANALOG/SPARE", .direction = .spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
@@ -335,14 +337,16 @@ pub fn countActiveIrqs() usize {
     return n;
 }
 
-test "pinmux has exact 199 port balls and 25 active IRQs" {
+test "pinmux has exact 199 port balls and 27 active IRQs" {
     try std.testing.expectEqual(@as(usize, mcu.port_balls), entries.len);
-    try std.testing.expectEqual(@as(usize, 25), countActiveIrqs());
+    try std.testing.expectEqual(@as(usize, 27), countActiveIrqs());
     try std.testing.expectEqual(@as(usize, 22), countBySubsystem(.epd));
     try std.testing.expectEqual(@as(usize, 31), countBySubsystem(.audio));
     try std.testing.expectEqual(@as(usize, 39), countBySubsystem(.sdram));
     try std.testing.expectEqual(@as(usize, 12), countBySubsystem(.nor));
-    try std.testing.expectEqual(@as(usize, 19), countBySubsystem(.spare));
+    try std.testing.expectEqual(@as(usize, 4), countBySubsystem(.internal_sd_nand));
+    try std.testing.expectEqual(@as(usize, 1), countBySubsystem(.usb_pd));
+    try std.testing.expectEqual(@as(usize, 14), countBySubsystem(.spare));
 }
 
 test "pinmux Rev 1.1 hardware audit invariants hold with zero TBD pull entries" {
@@ -352,10 +356,10 @@ test "pinmux Rev 1.1 hardware audit invariants hold with zero TBD pull entries" 
     try std.testing.expectEqual(Pull.external_down, findBySignal("DBG_SWCLK").?.pull);
     try std.testing.expectEqual(IoDomain.v3v3_aon, findBySignal("RTC_XCIN").?.io_domain);
     try std.testing.expectEqual(IoDomain.v3v3_aon, findBySignal("RTC_XCOUT").?.io_domain);
-    try std.testing.expectEqualStrings("GPIO_OUT", findBySignal("EPD_LEH").?.function);
-    try std.testing.expectEqualStrings("GPIO_OUT", findBySignal("EPD_OEH").?.function);
-    try std.testing.expectEqual(@as(?Irq, null), findBySignal("AUDIO_THERM_ALERT_N").?.irq);
-    try std.testing.expectEqual(@as(?Irq, null), findBySignal("AUDIO_ADC_INT_N").?.irq);
+    try std.testing.expectEqualStrings("GTIOC9B", findBySignal("EPD_LEH").?.function);
+    try std.testing.expectEqualStrings("GTIOC7A", findBySignal("EPD_OEH").?.function);
+    try std.testing.expectEqual(@as(?Irq, .{ .channel = 30, .deep_standby_wake = false }), findBySignal("AUDIO_THERM_ALERT_N").?.irq);
+    try std.testing.expectEqual(@as(?Irq, .{ .channel = 1, .deep_standby_wake = false }), findBySignal("AUDIO_ADC_INT_N").?.irq);
     try std.testing.expectEqual(@as(?Irq, null), findBySignal("VBUS_DET").?.irq);
     try std.testing.expectEqual(Pull.external_up, findBySignal("EPD_INT_N").?.pull);
     try std.testing.expectEqual(Pull.external_up, findBySignal("TP_INT_N").?.pull);
@@ -366,4 +370,93 @@ test "pinmux Rev 1.1 hardware audit invariants hold with zero TBD pull entries" 
     try std.testing.expectEqual(Pull.external_up, findBySignal("VOL_UP_N").?.pull);
     try std.testing.expectEqual(Pull.none, findBySignal("COVER_INT_N").?.pull);
     try std.testing.expectEqual(Pull.none, findBySignal("SENS_INT1").?.pull);
+}
+
+test "pinmux matches Rev 1.1 ECO 13-pin parity contract against ra8p1_pinmux.json" {
+    const ExpectedPin = struct {
+        port: PortId,
+        ball: Ball,
+        signal: []const u8,
+        subsystem: Subsystem,
+        function: []const u8,
+        direction: Direction,
+        pull: Pull,
+        irq_ch: ?u8,
+        external_domain: ExternalDomain,
+    };
+    const rev11_eco_pins = [_]ExpectedPin{
+        // Relocated active signals (4)
+        .{ .port = PortId.init(0xA, 7), .ball = Ball.init('G', 4), .signal = "EPD_OEH", .subsystem = .epd, .function = "GTIOC7A", .direction = .output, .pull = .none, .irq_ch = null, .external_domain = .v3v3 },
+        .{ .port = PortId.init(0x1, 10), .ball = Ball.init('C', 8), .signal = "EPD_LEH", .subsystem = .epd, .function = "GTIOC9B", .direction = .output, .pull = .none, .irq_ch = null, .external_domain = .v3v3_isolated_ioff },
+        .{ .port = PortId.init(0x8, 5), .ball = Ball.init('P', 12), .signal = "AUDIO_THERM_ALERT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .open_drain_ext_up, .irq_ch = 30, .external_domain = .v3v3 },
+        .{ .port = PortId.init(0xC, 13), .ball = Ball.init('J', 5), .signal = "AUDIO_ADC_INT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .external_up, .irq_ch = 1, .external_domain = .v3v3 },
+        // Vacated legacy ports (4)
+        .{ .port = PortId.init(0x5, 14), .ball = Ball.init('R', 14), .signal = "SPARE_P514", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
+        .{ .port = PortId.init(0x8, 14), .ball = Ball.init('U', 16), .signal = "SPARE_P814", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
+        .{ .port = PortId.init(0x1, 8), .ball = Ball.init('D', 8), .signal = "SPARE_P108", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
+        .{ .port = PortId.init(0x9, 8), .ball = Ball.init('B', 13), .signal = "SPARE_P908", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
+        // Added internal SD NAND SCI7_C (4) + Port B hub mux (1)
+        .{ .port = PortId.init(0xC, 0), .ball = Ball.init('M', 1), .signal = "INT_SD_CS_N", .subsystem = .internal_sd_nand, .function = "SS7_C", .direction = .output, .pull = .external_up, .irq_ch = null, .external_domain = .v3v3 },
+        .{ .port = PortId.init(0xC, 2), .ball = Ball.init('L', 2), .signal = "INT_SD_SCK", .subsystem = .internal_sd_nand, .function = "SCK7_C", .direction = .output, .pull = .none, .irq_ch = null, .external_domain = .v3v3 },
+        .{ .port = PortId.init(0xC, 3), .ball = Ball.init('L', 1), .signal = "INT_SD_MOSI", .subsystem = .internal_sd_nand, .function = "MOSI7_C", .direction = .output, .pull = .external_up, .irq_ch = null, .external_domain = .v3v3 },
+        .{ .port = PortId.init(0xC, 4), .ball = Ball.init('L', 3), .signal = "INT_SD_MISO", .subsystem = .internal_sd_nand, .function = "MISO7_C", .direction = .input, .pull = .external_up, .irq_ch = null, .external_domain = .v3v3 },
+        .{ .port = PortId.init(0x8, 6), .ball = Ball.init('T', 14), .signal = "USB_PORTB_HUB_EN", .subsystem = .usb_pd, .function = "GPIO_OUT", .direction = .output, .pull = .external_down, .irq_ch = null, .external_domain = .v3v3 },
+    };
+
+    for (rev11_eco_pins) |exp| {
+        const by_port = findByPort(exp.port) orelse return error.TestUnexpectedResult;
+        const by_sig = findBySignal(exp.signal) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(by_port.port.eql(by_sig.port));
+        try std.testing.expect(by_port.ball.eql(exp.ball));
+        try std.testing.expectEqualStrings(exp.signal, by_port.signal);
+        try std.testing.expectEqual(exp.subsystem, by_port.subsystem);
+        try std.testing.expectEqualStrings(exp.function, by_port.function);
+        try std.testing.expectEqual(exp.direction, by_port.direction);
+        try std.testing.expectEqual(exp.pull, by_port.pull);
+        try std.testing.expectEqual(exp.external_domain, by_port.external_domain);
+        if (exp.irq_ch) |ch| {
+            const irq = by_port.irq orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(ch, irq.channel);
+            const by_irq = findByIrq(ch) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(exp.signal, by_irq.signal);
+        } else {
+            try std.testing.expectEqual(@as(?Irq, null), by_port.irq);
+        }
+    }
+
+    // Verify collision-free IRQ ownership after ECO relocations.
+    try std.testing.expectEqualStrings("AUDIO_ADC_INT_N", findByIrq(1).?.signal);
+    try std.testing.expectEqualStrings("WET_PORT_FAULT_N", findByIrq(11).?.signal);
+    try std.testing.expectEqualStrings("PAGE_NEXT_N", findByIrq(24).?.signal);
+    try std.testing.expectEqualStrings("AUDIO_THERM_ALERT_N", findByIrq(30).?.signal);
+
+    // Exact per-subsystem ball accounting across all 19 subsystems matches ra8p1_pinmux.json (199 total).
+    const expected_counts = [_]struct { sub: Subsystem, n: usize }{
+        .{ .sub = .audio, .n = 31 },
+        .{ .sub = .buttons_sensors, .n = 9 },
+        .{ .sub = .camera, .n = 4 },
+        .{ .sub = .clocks_debug, .n = 10 },
+        .{ .sub = .epd, .n = 22 },
+        .{ .sub = .frontlight, .n = 2 },
+        .{ .sub = .i2c_pwr, .n = 2 },
+        .{ .sub = .i2c_sens, .n = 2 },
+        .{ .sub = .internal_sd_nand, .n = 4 },
+        .{ .sub = .microsd, .n = 10 },
+        .{ .sub = .nor, .n = 12 },
+        .{ .sub = .power_2s, .n = 16 },
+        .{ .sub = .radio_esp32, .n = 15 },
+        .{ .sub = .sdram, .n = 39 },
+        .{ .sub = .spare, .n = 14 },
+        .{ .sub = .touch, .n = 3 },
+        .{ .sub = .usb, .n = 2 },
+        .{ .sub = .usb_c_pd_wetport, .n = 1 },
+        .{ .sub = .usb_pd, .n = 1 },
+    };
+    var total: usize = 0;
+    for (expected_counts) |item| {
+        const actual = countBySubsystem(item.sub);
+        try std.testing.expectEqual(item.n, actual);
+        total += actual;
+    }
+    try std.testing.expectEqual(@as(usize, mcu.port_balls), total);
 }

@@ -10,6 +10,10 @@
 //!   + Dongwoon `DW9807` VCM AF at `0x0C`), superseding `Pcam 5C / OV5640 (0x3C)`.
 //! - `BQ25798RQMR` (`0x6B`) sits on private `I2C_PD_LOCAL` behind `TPS25751` Port A (`0x20`)
 //!   `I2Cr`/`I2Cw` 4CC proxy (zero multi-master contention on `I2C_PWR`).
+//! - Power-gated I2C isolators: `U301` (`TPS651851`), `U304` (`TT21100`), `U328` (`IIC1_CAM`),
+//!   and `U424` (`ES9039Q2M`) are 0V-offset `TI PCA9306DCUR` switches, while `U404`
+//!   (`I2C_SENS` -> `+3V3_AUDIO_DIG` for `XU316`/`TLV320ADC5120` and upstream of `U424`)
+//!   is `TI TCA9617BDCUR`.
 
 const std = @import("std");
 const mcu = @import("mcu.zig");
@@ -179,10 +183,10 @@ pub const devices: [17]DeviceSpec = .{
     .{ .bus = .i2c_pwr, .name = "EPD HV PMIC", .mpn = "TPS651851RSLR", .address_7bit = addr.tps651851, .alt_address_7bit = addr.tps651851_alt_factory, .bus_voltage_mv = 3300, .power_domain = "+5V0_PERIPH / +3V3_SYS", .power_gated = true, .enable_signal = "PERIPH_5V_EN", .isolator = "TI PCA9306DCUR (U301)" },
     .{ .bus = .i2c_sens, .name = "3-Axis Accelerometer", .mpn = "LIS2DTW12TR", .address_7bit = addr.lis2dtw12, .bus_voltage_mv = 3300, .power_domain = "+3V3_MCU", .power_gated = false },
     .{ .bus = .i2c_sens, .name = "Capacitive Touch Controller", .mpn = "TT21100-56LQI44", .address_7bit = addr.tt21100, .bus_voltage_mv = 1800, .power_domain = "VDD_TOUCH_1V8", .power_gated = true, .enable_signal = "TP_PWR_EN", .isolator = "TI PCA9306DCUR (U304)" },
-    .{ .bus = .i2c_sens, .name = "USB Audio Bridge Control Target", .mpn = "XU316-1024-QF60B-C24", .address_7bit = addr.xu316_ctrl, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI PCA9306DCUR (U404)" },
+    .{ .bus = .i2c_sens, .name = "USB Audio Bridge Control Target", .mpn = "XU316-1024-QF60B-C24", .address_7bit = addr.xu316_ctrl, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI TCA9617BDCUR (U404)" },
     .{ .bus = .i2c_sens, .name = "Ambient Light Sensor", .mpn = "OPT4001DTSR", .address_7bit = addr.opt4001, .bus_voltage_mv = 3300, .power_domain = "+3V3_MCU", .power_gated = false },
-    .{ .bus = .i2c_sens, .name = "Stereo Reference Audio DAC", .mpn = "ES9039Q2M", .address_7bit = addr.es9039q2m, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG / +3V3_DAC_AVCC", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .secondary_enable_signal = "AUDIO_AUX_EN", .isolator = "TI PCA9306DCUR (U404 + U424)" },
-    .{ .bus = .i2c_sens, .name = "2-Ch 120dB Audio ADC", .mpn = "TLV320ADC5120IRTER", .address_7bit = addr.tlv320adc5120, .alt_address_7bit = addr.tlv320adc5120_alt, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI PCA9306DCUR (U404)" },
+    .{ .bus = .i2c_sens, .name = "Stereo Reference Audio DAC", .mpn = "ES9039Q2M", .address_7bit = addr.es9039q2m, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG / +3V3_DAC_AVCC", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .secondary_enable_signal = "AUDIO_AUX_EN", .isolator = "TI TCA9617BDCUR (U404) + PCA9306DCUR (U424)" },
+    .{ .bus = .i2c_sens, .name = "2-Ch 120dB Audio ADC", .mpn = "TLV320ADC5120IRTER", .address_7bit = addr.tlv320adc5120, .alt_address_7bit = addr.tlv320adc5120_alt, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI TCA9617BDCUR (U404)" },
     .{ .bus = .iic1_cam, .name = "Rear 12MP PDAF Camera Sensor", .mpn = "Sony IMX708 (RPi Cam 3 SC1223)", .address_7bit = addr.imx708, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)" },
     .{ .bus = .iic1_cam, .name = "Rear Camera VCM Autofocus Actuator", .mpn = "Dongwoon DW9807", .address_7bit = addr.dw9807_vcm, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V/2.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)" },
     .{ .bus = .i2c_pdb_local, .name = "TPS25751 Port B Patch EEPROM (U202B)", .mpn = "CAT24C512WI-GT3", .address_7bit = addr.cat24c512_port_b, .bus_voltage_mv = 3300, .power_domain = "U201B LDO_3V3", .power_gated = false },
@@ -248,6 +252,15 @@ test "i2c registry lookups match hardware buses and addresses" {
     const dac = findDevice(.i2c_sens, addr.es9039q2m) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("AUDIO_DIG_EN", dac.enable_signal.?);
     try std.testing.expectEqualStrings("AUDIO_AUX_EN", dac.secondary_enable_signal.?);
+
+    // Verify Rev 1.1 isolator part assignments (U301/U304/U328/U424 PCA9306DCUR, U404 TCA9617BDCUR).
+    try std.testing.expectEqualStrings("TI PCA9306DCUR (U301)", pmic.isolator.?);
+    try std.testing.expectEqualStrings("TI PCA9306DCUR (U304)", findDevice(.i2c_sens, addr.tt21100).?.isolator.?);
+    try std.testing.expectEqualStrings("TI TCA9617BDCUR (U404)", findDevice(.i2c_sens, addr.xu316_ctrl).?.isolator.?);
+    try std.testing.expectEqualStrings("TI TCA9617BDCUR (U404) + PCA9306DCUR (U424)", dac.isolator.?);
+    try std.testing.expectEqualStrings("TI TCA9617BDCUR (U404)", findDevice(.i2c_sens, addr.tlv320adc5120).?.isolator.?);
+    try std.testing.expectEqualStrings("TI PCA9306DCUR (U328)", cam.isolator.?);
+    try std.testing.expectEqualStrings("TI PCA9306DCUR (U328)", findDevice(.iic1_cam, addr.dw9807_vcm).?.isolator.?);
 
     for ([_]BusId{ .i2c_pd_local, .i2c_pwr, .i2c_sens, .iic1_cam, .i2c_pdb_local }) |bid| {
         try std.testing.expectEqual(bid, busSpec(bid).id);

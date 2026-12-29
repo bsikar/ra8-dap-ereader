@@ -327,8 +327,11 @@ pub const tmp1075_default_thigh_c: i8 = 75;
 pub const max17261_expected_dev_name: u16 = 0x4033;
 
 /// Encode RA8P1 `PmnPFS` register value from a `pinmux.PinMuxEntry` (HUM Ch 20).
-/// Enforces Rev 1.1 workarounds: `P814`/`P514` stay `PMR=0` (`GPIO_OUT`),
-/// `P108`/`P908`/`P408` stay `ISEL=0`, and `POWER_KILL_N` (`P207`) sets `NCODR=1`.
+/// Encodes Rev 1.1 ECO assignments: `EPD_LEH` (`P110` `GTIOC9B`) & `EPD_OEH` (`PA07`
+/// `GTIOC7A`) use `PSEL=0x03` (`PMR=1`), `INT_SD_*` (`PC00/PC02/PC03/PC04`) use `SCI7_C`
+/// (`PSEL=0x05`), `AUDIO_THERM_ALERT_N` (`P805` `IRQ30`) & `AUDIO_ADC_INT_N` (`PC13`
+/// `IRQ1`) set `ISEL=1`, `P408` (`VBUS_DET`) stays `ISEL=0`, and `POWER_KILL_N` (`P207`)
+/// sets `NCODR=1`.
 pub fn encodePinmuxPfs(entry: pinmux.PinMuxEntry) u32 {
     if (std.mem.startsWith(u8, entry.function, "AN0")) return 1 << 15; // ASEL=1, PMR=0, PDR=0
     const dscr: u32 = switch (entry.drive) {
@@ -336,20 +339,17 @@ pub fn encodePinmuxPfs(entry: pinmux.PinMuxEntry) u32 {
         .high => 3 << 10,
         else => 0,
     };
-    const is_no_isel = (entry.port.bank == 0x1 and entry.port.pin == 8) or // P108 IRQ24 collision
-        (entry.port.bank == 0x9 and entry.port.pin == 8) or // P908 IRQ11 collision
-        (entry.port.bank == 0x4 and entry.port.pin == 8); // P408 USBHS_VBUS IRQ7 collision
+    const is_no_isel = (entry.port.bank == 0x4 and entry.port.pin == 8); // P408 USBHS_VBUS IRQ7 collision
     const isel: u32 = if (entry.irq != null and !is_no_isel) (1 << 14) else 0;
-    const is_forced_gpio = (entry.port.bank == 0x8 and entry.port.pin == 14) or // P814 USBFS hijack
-        (entry.port.bank == 0x5 and entry.port.pin == 14); // P514 GPT13 contention
     if (entry.direction == .output_od) return (1 << 6) | (1 << 2) | (1 << 0) | dscr; // NCODR=1,PDR=1,PODR=1
-    if (is_forced_gpio or std.mem.eql(u8, entry.function, "GPIO_OUT")) return (1 << 2) | dscr;
+    if (std.mem.eql(u8, entry.function, "GPIO_OUT")) return (1 << 2) | dscr;
     if (std.mem.eql(u8, entry.function, "GPIO_IN") or std.mem.startsWith(u8, entry.function, "IRQ")) {
         return isel | dscr;
     }
     const psel: u32 = switch (entry.subsystem) {
         .sdram => 0x0B,
         .nor => 0x1C,
+        .internal_sd_nand => 0x05, // SCI7_C (odd SCI channel)
         .microsd => 0x15,
         .i2c_pwr, .i2c_sens, .camera => 0x07,
         .frontlight => 0x03,
@@ -1632,11 +1632,20 @@ test "boot pinmux, MSTPCR ungating, IIC1_CAM FMPE, and touch >=10ms power sequen
         }
     }.get;
     try std.testing.expect((pfsOf(&hw, gpio.power.kill_n.port) & (1 << 6)) != 0); // P207 NCODR=1
-    try std.testing.expect((pfsOf(&hw, gpio.epd.leh.port) & (1 << 16)) == 0); // P814 PMR=0
-    try std.testing.expect((pfsOf(&hw, gpio.epd.oeh.port) & (1 << 16)) == 0); // P514 PMR=0
-    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x1, 8)) & (1 << 14)) == 0); // P108 ISEL=0
-    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x9, 8)) & (1 << 14)) == 0); // P908 ISEL=0
+    // Rev 1.1 ECO: EPD_LEH (P110 GTIOC9B) & EPD_OEH (PA07 GTIOC7A) use GPT PSEL=0x03, PMR=1; vacated P814/P514 stay PMR=0.
+    try std.testing.expectEqual(@as(u32, (0x03 << 24) | (1 << 16)), pfsOf(&hw, gpio.epd.leh.port) & ((0x1F << 24) | (1 << 16)));
+    try std.testing.expectEqual(@as(u32, (0x03 << 24) | (1 << 16)), pfsOf(&hw, gpio.epd.oeh.port) & ((0x1F << 24) | (1 << 16)));
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x8, 14)) & (1 << 16)) == 0); // vacated P814 PMR=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x5, 14)) & (1 << 16)) == 0); // vacated P514 PMR=0
+    // Rev 1.1 ECO: AUDIO_THERM_ALERT_N (P805 IRQ30) & AUDIO_ADC_INT_N (PC13 IRQ1) set ISEL=1; vacated P108/P908 & P408 stay ISEL=0.
+    try std.testing.expect((pfsOf(&hw, gpio.audio.therm_alert_n.port) & (1 << 14)) != 0); // P805 ISEL=1
+    try std.testing.expect((pfsOf(&hw, gpio.audio.adc_int_n.port) & (1 << 14)) != 0); // PC13 ISEL=1
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x1, 8)) & (1 << 14)) == 0); // vacated P108 ISEL=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x9, 8)) & (1 << 14)) == 0); // vacated P908 ISEL=0
     try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x4, 8)) & (1 << 14)) == 0); // P408 ISEL=0
+    // Rev 1.1 ECO: internal SD NAND (SCI7_C PSEL=0x05) & USB_PORTB_HUB_EN (P806 GPIO_OUT).
+    try std.testing.expectEqual(@as(u32, (0x05 << 24) | (1 << 16)), pfsOf(&hw, gpio.internal_sd_nand.sck.port) & ((0x1F << 24) | (1 << 16)));
+    try std.testing.expectEqual(@as(u32, 1 << 2), pfsOf(&hw, gpio.usb.portb_hub_en.port) & ((1 << 16) | (1 << 2)));
 
     // 2. MSTPCR ungated for DMAC0/1, OSPI0, USBHS, AGT0, ADC_B, GPT8/12/13; USBFS bit 11 remains stopped (1).
     try std.testing.expectEqual(@as(u32, 0), hw.mstp[0] & ((@as(u32, 1) << 22) | (@as(u32, 1) << 23)));

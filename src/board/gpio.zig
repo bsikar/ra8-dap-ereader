@@ -57,11 +57,11 @@ pub const epd = struct {
     pub const sph: Signal = .{ .name = "EPD_SPH", .port = PortId.init(0x9, 4), .ball = Ball.init('A', 16), .active = .active_low };
     pub const ckh: Signal = .{ .name = "EPD_CKH", .port = PortId.init(0x5, 15), .ball = Ball.init('P', 15), .active = .active_high };
     pub const spv: Signal = .{ .name = "EPD_SPV", .port = PortId.init(0x5, 13), .ball = Ball.init('R', 13), .active = .active_low };
-    pub const oeh: Signal = .{ .name = "EPD_OEH", .port = PortId.init(0x5, 14), .ball = Ball.init('R', 14), .active = .active_high };
+    pub const oeh: Signal = .{ .name = "EPD_OEH", .port = PortId.init(0xA, 7), .ball = Ball.init('G', 4), .active = .active_high };
     pub const oev: Signal = .{ .name = "EPD_OEV", .port = PortId.init(0x7, 15), .ball = Ball.init('T', 15), .active = .active_high };
     pub const xon: Signal = .{ .name = "EPD_XON", .port = PortId.init(0x7, 14), .ball = Ball.init('N', 14), .active = .active_low };
     pub const border: Signal = .{ .name = "EPD_BORDER", .port = PortId.init(0x7, 13), .ball = Ball.init('N', 16), .active = .active_high };
-    pub const leh: Signal = .{ .name = "EPD_LEH", .port = PortId.init(0x8, 14), .ball = Ball.init('U', 16), .active = .active_high };
+    pub const leh: Signal = .{ .name = "EPD_LEH", .port = PortId.init(0x1, 10), .ball = Ball.init('C', 8), .active = .active_high };
     pub const ckv: Signal = .{ .name = "EPD_CKV", .port = PortId.init(0x8, 15), .ball = Ball.init('T', 16), .active = .active_high };
     pub const wakeup: Signal = .{ .name = "EPD_WAKEUP", .port = PortId.init(0x9, 5), .ball = Ball.init('A', 14), .active = .active_high };
     pub const pwrup: Signal = .{ .name = "EPD_PWRUP", .port = PortId.init(0x9, 6), .ball = Ball.init('A', 13), .active = .active_high };
@@ -108,8 +108,8 @@ pub const audio = struct {
     pub const hp_jack_det_35_n: Signal = .{ .name = "HP_JACK_DET_35_N", .port = PortId.init(0x0, 9), .ball = Ball.init('P', 11), .active = .active_low, .irq_channel = 13 };
     pub const hp_jack_det_44_n: Signal = .{ .name = "HP_JACK_DET_44_N", .port = PortId.init(0x0, 10), .ball = Ball.init('P', 10), .active = .active_low, .irq_channel = 14 };
     pub const fault_n: Signal = .{ .name = "AUDIO_FAULT_N", .port = PortId.init(0x0, 8), .ball = Ball.init('U', 11), .active = .active_low, .irq_channel = 12 };
-    pub const therm_alert_n: Signal = .{ .name = "AUDIO_THERM_ALERT_N", .port = PortId.init(0x1, 8), .ball = Ball.init('D', 8), .active = .active_low };
-    pub const adc_int_n: Signal = .{ .name = "AUDIO_ADC_INT_N", .port = PortId.init(0x9, 8), .ball = Ball.init('B', 13), .active = .active_low };
+    pub const therm_alert_n: Signal = .{ .name = "AUDIO_THERM_ALERT_N", .port = PortId.init(0x8, 5), .ball = Ball.init('P', 12), .active = .active_low, .irq_channel = 30 };
+    pub const adc_int_n: Signal = .{ .name = "AUDIO_ADC_INT_N", .port = PortId.init(0xC, 13), .ball = Ball.init('J', 5), .active = .active_low, .irq_channel = 1 };
     pub const jack35_moist_adc: Signal = .{ .name = "JACK35_MOIST_ADC", .port = PortId.init(0x0, 3), .ball = Ball.init('R', 12), .active = .active_high };
     pub const jack44_moist_adc: Signal = .{ .name = "JACK44_MOIST_ADC", .port = PortId.init(0x0, 7), .ball = Ball.init('T', 12), .active = .active_high };
     pub const xu_core_en: Signal = .{ .name = "XU_CORE_EN", .port = PortId.init(0xB, 0), .ball = Ball.init('E', 16), .active = .active_high };
@@ -129,6 +129,7 @@ pub const usb = struct {
     pub const otg_a_en: Signal = .{ .name = "USB_OTG_A_EN", .port = PortId.init(0xC, 9), .ball = Ball.init('L', 4), .active = .active_high };
     pub const otg_b_en: Signal = .{ .name = "USB_OTG_B_EN", .port = PortId.init(0xC, 8), .ball = Ball.init('M', 4), .active = .active_high };
     pub const otg_fault_n: Signal = .{ .name = "USB_OTG_FAULT_N", .port = PortId.init(0xC, 11), .ball = Ball.init('H', 5), .active = .active_low, .irq_channel = 3 };
+    pub const portb_hub_en: Signal = .{ .name = "USB_PORTB_HUB_EN", .port = PortId.init(0x8, 6), .ball = Ball.init('T', 14), .active = .active_high };
 };
 
 pub const power = struct {
@@ -176,6 +177,13 @@ pub const nor = struct {
     pub const int_n: Signal = .{ .name = "NOR_INT_N", .port = PortId.init(0x1, 5), .ball = Ball.init('N', 7), .active = .active_low, .irq_channel = 0 };
 };
 
+pub const internal_sd_nand = struct {
+    pub const cs_n: Signal = .{ .name = "INT_SD_CS_N", .port = PortId.init(0xC, 0), .ball = Ball.init('M', 1), .active = .active_low };
+    pub const sck: Signal = .{ .name = "INT_SD_SCK", .port = PortId.init(0xC, 2), .ball = Ball.init('L', 2), .active = .active_high };
+    pub const mosi: Signal = .{ .name = "INT_SD_MOSI", .port = PortId.init(0xC, 3), .ball = Ball.init('L', 1), .active = .active_high };
+    pub const miso: Signal = .{ .name = "INT_SD_MISO", .port = PortId.init(0xC, 4), .ball = Ball.init('L', 3), .active = .active_high };
+};
+
 pub const all_named_signals = [_]Signal{
     epd.d0,                 epd.d1,                 epd.d2,                 epd.d3,                 epd.d4,                   epd.d5,                 epd.d6,                 epd.d7,
     epd.sph,                epd.ckh,                epd.spv,                epd.oeh,                epd.oev,                  epd.xon,                epd.border,             epd.leh,
@@ -188,7 +196,8 @@ pub const all_named_signals = [_]Signal{
     power.pd_b_int_n,       power.pd_pwr_good,      power.pd_b_pwr_good,    power.wet_port_fault_n, power.wet_port_b_fault_n, power.chg_ce_n,         power.chg_int_n,        power.chg_stat,
     power.gauge_alert_n,    microsd.cd_n,           microsd.pwr_en,         microsd.io_req,         microsd.ready,            radio.wifi_pwr_en,      radio.reset_req_n,      radio.boot,
     radio.data_ready,       radio.handshake,        buttons.power_button_n, buttons.page_prev_n,    buttons.page_next_n,      buttons.vol_down_n,     buttons.vol_up_n,       buttons.cover_int_n,
-    buttons.sens_int1,      buttons.als_int_n,      nor.int_n,
+    usb.portb_hub_en,       buttons.sens_int1,      buttons.als_int_n,      nor.int_n,
+    internal_sd_nand.cs_n,  internal_sd_nand.sck,   internal_sd_nand.mosi,  internal_sd_nand.miso,
 };
 
 test "EPD D0..D7 and SPH share Port 9 for atomic DMAC PCNTR3 updates" {
@@ -220,4 +229,37 @@ test "Signal.pinmuxEntry resolves canonical signals and falls back safely for sy
     try std.testing.expect(fb.ball.eql(synth.ball));
     const fb_irq = fb.irq orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 7), fb_irq.channel);
+}
+
+test "Rev 1.1 ECO GPIO signals match pinmux ports, balls, and IRQ channels" {
+    try std.testing.expect(epd.oeh.port.eql(PortId.init(0xA, 7)));
+    try std.testing.expect(epd.leh.port.eql(PortId.init(0x1, 10)));
+    try std.testing.expect(audio.therm_alert_n.port.eql(PortId.init(0x8, 5)));
+    try std.testing.expectEqual(@as(?u8, 30), audio.therm_alert_n.irq_channel);
+    try std.testing.expect(audio.adc_int_n.port.eql(PortId.init(0xC, 13)));
+    try std.testing.expectEqual(@as(?u8, 1), audio.adc_int_n.irq_channel);
+    try std.testing.expect(usb.portb_hub_en.port.eql(PortId.init(0x8, 6)));
+    try std.testing.expect(internal_sd_nand.cs_n.port.eql(PortId.init(0xC, 0)));
+    try std.testing.expect(internal_sd_nand.sck.port.eql(PortId.init(0xC, 2)));
+    try std.testing.expect(internal_sd_nand.mosi.port.eql(PortId.init(0xC, 3)));
+    try std.testing.expect(internal_sd_nand.miso.port.eql(PortId.init(0xC, 4)));
+
+    for ([_]Signal{
+        epd.oeh,
+        epd.leh,
+        audio.therm_alert_n,
+        audio.adc_int_n,
+        usb.portb_hub_en,
+        internal_sd_nand.cs_n,
+        internal_sd_nand.sck,
+        internal_sd_nand.mosi,
+        internal_sd_nand.miso,
+    }) |sig| {
+        const entry = sig.tryPinmuxEntry() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(entry.port.eql(sig.port));
+        try std.testing.expect(entry.ball.eql(sig.ball));
+        if (sig.irq_channel) |ch| {
+            try std.testing.expectEqual(ch, entry.irq.?.channel);
+        }
+    }
 }

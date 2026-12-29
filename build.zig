@@ -12,6 +12,11 @@ pub fn build(b: *std.Build) void {
     // PRs merge onto ra8-firmware / ra8-emulator dev branches).
     const fw_root = b.option([]const u8, "fw-root", "Path to local bsikar/ra8-firmware checkout with libs/{core,os,drivers,boards,hal,codecs,net,security}/");
     const with_emu = b.option(bool, "with-emu", "Enable ra8-emulator CustomPart/BoardRegistry integration & MCP targets") orelse false;
+    const emu_bridges = b.option(
+        bool,
+        "emu-bridges",
+        "Use emulator SPI1 EPD and CEU camera bridges (defaults to false on silicon; tracks -Dwith-emu when omitted)",
+    ) orelse with_emu;
 
     // Resolve reusable ra8-firmware libs from -Dfw-root when provided, or fall
     // back to the pinned .ra8_firmware dependency in build.zig.zon so standalone
@@ -26,6 +31,7 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption(bool, "has_fw_libs", true);
     build_options.addOption([]const u8, "firmware_version", "0.1.0");
+    build_options.addOption(bool, "emu_bridges", emu_bridges);
     const opts_mod = build_options.createModule();
 
     const test_step = b.step("test", "Run host unit and integration tests for ra8-dap-ereader");

@@ -17,6 +17,19 @@ fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
     mmio.barrier();
 }
 
+/// FSC-BT1058 3-stage Power-On Reset state machine (Rev 1.1 datasheet):
+/// 1. `wait_sys_ctrl`: `BT_PWR_EN=1, BT_RESET_N=0, BT_SYS_CTRL=0` for >= 100 ms.
+/// 2. `wait_reset_release`: `BT_PWR_EN=1, BT_SYS_CTRL=1, BT_RESET_N=0` for >= 25 ms (> 20 ms min).
+/// 3. `idle`: release `BT_RESET_N=1` (`pwr=1, sys=1, rst=1`), radio ready for SCI5 AT traffic.
+pub const BtPorStage = enum(u8) {
+    idle = 0,
+    wait_sys_ctrl = 1,
+    wait_reset_release = 2,
+};
+
+pub const bt_por_sys_ctrl_delay_ms: u64 = 100;
+pub const bt_por_reset_release_delay_ms: u64 = 25;
+
 pub fn rssiToBars(rssi: ?i8) u8 {
     const r = rssi orelse return 0;
     if (r >= -55) return 4;
@@ -204,22 +217,26 @@ pub fn RadioHooks(
             var rst = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_reset_n);
             var sys = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_sys_ctrl);
             if (enable) {
-                const was_pwr = pwr.readHigh();
-                pwr.writeHigh(true);
-                rst.writeHigh(true);
-                if (was_pwr) {
-                    sys.writeHigh(true);
-                } else {
-                    self.bt_sys_ctrl_pending = true;
+                const was_ready = pwr.readHigh() and rst.readHigh() and sys.readHigh();
+                if (was_ready and self.bt_por_stage == .idle) {
+                    _ = ensureBtReady(self);
+                } else if (self.bt_por_stage == .idle) {
+                    // FSC-BT1058 Stage 1: pwr=1, rst=0, sys=0; hold >= 100 ms before sys=1.
+                    sys.writeHigh(false);
+                    rst.writeHigh(false);
+                    pwr.writeHigh(true);
+                    self.mmio.barrier();
+                    self.bt_por_stage = .wait_sys_ctrl;
                     self.bt_pwr_on_ms = self.last_uptime_ms;
+                    self.bt_sys_ctrl_on_ms = 0;
                 }
-                self.mmio.barrier();
-                _ = ensureBtReady(self);
             } else {
                 if (ensureBtReady(self)) {
                     _ = self.bt_drv.disconnectA2dp() catch {};
                 }
-                self.bt_sys_ctrl_pending = false;
+                self.bt_por_stage = .idle;
+                self.bt_pwr_on_ms = 0;
+                self.bt_sys_ctrl_on_ms = 0;
                 sys.writeHigh(false);
                 rst.writeHigh(false);
                 pwr.writeHigh(false);
@@ -352,11 +369,27 @@ pub fn RadioHooks(
             settings_app: *SettingsMod.SettingsApp,
             dap_app: *DapMod.DapApp,
         ) void {
-            if (self.bt_sys_ctrl_pending and uptime_ms -| self.bt_pwr_on_ms >= 110) {
-                var sys = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_sys_ctrl);
-                sys.writeHigh(true);
-                self.mmio.barrier();
-                self.bt_sys_ctrl_pending = false;
+            switch (self.bt_por_stage) {
+                .idle => {},
+                .wait_sys_ctrl => {
+                    // FSC-BT1058 Stage 2: after >= 100 ms, raise sys=1 while holding rst=0.
+                    if (uptime_ms -| self.bt_pwr_on_ms >= bt_por_sys_ctrl_delay_ms) {
+                        var sys = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_sys_ctrl);
+                        sys.writeHigh(true);
+                        self.mmio.barrier();
+                        self.bt_sys_ctrl_on_ms = uptime_ms;
+                        self.bt_por_stage = .wait_reset_release;
+                    }
+                },
+                .wait_reset_release => {
+                    // FSC-BT1058 Stage 3: after +25 ms (> 20 ms min), release rst=1.
+                    if (uptime_ms -| self.bt_sys_ctrl_on_ms >= bt_por_reset_release_delay_ms) {
+                        var rst = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.bt_reset_n);
+                        rst.writeHigh(true);
+                        self.mmio.barrier();
+                        self.bt_por_stage = .idle;
+                    }
+                },
             }
 
             if (ensureWifiReady(self)) {
@@ -701,8 +734,9 @@ test "RadioHooks manages Wi-Fi and BT power, scan, connect, 110 ms BT holdoff, c
         bt_drv: board.bt_fsc_driver.BtFscDriver = .{},
         bt_configured: bool = false,
         bt_ver_polled: bool = false,
-        bt_sys_ctrl_pending: bool = false,
+        bt_por_stage: BtPorStage = .idle,
         bt_pwr_on_ms: u64 = 0,
+        bt_sys_ctrl_on_ms: u64 = 0,
         last_bt: board.bt_fsc_driver.BtTelemetry = .{},
         runtime_ptr: ?*StubOs.Os = null,
         settings_app_ptr: ?*StubSettings.SettingsApp = null,
@@ -773,22 +807,50 @@ test "RadioHooks manages Wi-Fi and BT power, scan, connect, 110 ms BT holdoff, c
     try std.testing.expect(!owner.last_wifi.connected);
     try std.testing.expect(!sapp.wifi.enabled and !lapp.shade.wifi_enabled);
 
-    // 4. BT cold power-on enforces >= 110 ms bt_sys_ctrl holdoff before BT becomes ready.
+    // 4. BT cold power-on enforces FSC-BT1058 3-stage POR:
+    //    Stage 1: pwr=1, rst=0, sys=0 -> wait 100 ms
+    //    Stage 2: sys=1, rst=0        -> wait +25 ms
+    //    Stage 3: rst=1               -> SCI5 ready
     owner.last_uptime_ms = 1000;
     try std.testing.expect(Hooks.toggleBt(@ptrCast(&owner), true));
     try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_pwr_en));
-    try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_reset_n));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
-    try std.testing.expect(owner.bt_sys_ctrl_pending);
+    try std.testing.expectEqual(BtPorStage.wait_sys_ctrl, owner.bt_por_stage);
+    try std.testing.expect(!Hooks.scanBt(@ptrCast(&owner)));
+    try std.testing.expectEqual(mstp_sci5_bit, mock.mstpcrb & mstp_sci5_bit);
+
+    // Duplicate toggleBt(true) mid-POR must NOT prematurely release sys_ctrl or reset_n.
+    owner.last_uptime_ms = 1050;
+    try std.testing.expect(Hooks.toggleBt(@ptrCast(&owner), true));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
+    try std.testing.expectEqual(@as(u64, 1000), owner.bt_pwr_on_ms);
+
+    // 99 ms elapsed: still Stage 1 (sys=0, rst=0).
+    Hooks.pollRadios(&owner, &rt, 1099, &sapp, &dapp);
+    try std.testing.expectEqual(BtPorStage.wait_sys_ctrl, owner.bt_por_stage);
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
+
+    // 100 ms elapsed: Stage 2 raises sys=1 while still holding rst=0 for +25 ms.
+    Hooks.pollRadios(&owner, &rt, 1100, &sapp, &dapp);
+    try std.testing.expectEqual(BtPorStage.wait_reset_release, owner.bt_por_stage);
+    try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
     try std.testing.expect(!Hooks.scanBt(@ptrCast(&owner)));
 
-    Hooks.pollRadios(&owner, &rt, 1109, &sapp, &dapp);
-    try std.testing.expect(owner.bt_sys_ctrl_pending);
-    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    // +24 ms after sys=1: still holding rst=0.
+    Hooks.pollRadios(&owner, &rt, 1124, &sapp, &dapp);
+    try std.testing.expectEqual(BtPorStage.wait_reset_release, owner.bt_por_stage);
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
 
-    Hooks.pollRadios(&owner, &rt, 1110, &sapp, &dapp);
-    try std.testing.expect(!owner.bt_sys_ctrl_pending);
+    // +25 ms after sys=1 (125 ms total): Stage 3 releases rst=1 and ungates SCI5.
+    Hooks.pollRadios(&owner, &rt, 1125, &sapp, &dapp);
+    try std.testing.expectEqual(BtPorStage.idle, owner.bt_por_stage);
+    try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_pwr_en));
     try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_reset_n));
     try std.testing.expectEqual(@as(u32, 0), mock.mstpcrb & mstp_sci5_bit);
 
     // 5. BT scan + launcher codec validation (rejects unknown label, accepts LDAC).
@@ -805,6 +867,17 @@ test "RadioHooks manages Wi-Fi and BT power, scan, connect, 110 ms BT holdoff, c
     // 6. BT disable drives all three BT pins LOW and clears link state.
     mock.setSci5Reply("OK\r\n");
     try std.testing.expect(Hooks.toggleBt(@ptrCast(&owner), false));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_pwr_en));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    try std.testing.expectEqual(BtPorStage.idle, owner.bt_por_stage);
+
+    // 6b. Disabling BT mid-POR cancels the pending sequence cleanly and drives all 3 pins LOW.
+    owner.last_uptime_ms = 2000;
+    try std.testing.expect(Hooks.toggleBt(@ptrCast(&owner), true));
+    try std.testing.expectEqual(BtPorStage.wait_sys_ctrl, owner.bt_por_stage);
+    try std.testing.expect(Hooks.toggleBt(@ptrCast(&owner), false));
+    try std.testing.expectEqual(BtPorStage.idle, owner.bt_por_stage);
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_pwr_en));
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));

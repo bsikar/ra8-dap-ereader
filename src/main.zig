@@ -26,16 +26,16 @@ pub const full_stack_enabled = build_options.has_fw_libs;
 pub const System = if (full_stack_enabled) FullSystem else MinimalSystem;
 
 /// Emulator-only SPI1 RLE EPD transport bridge (`0x4035_C100`, `MSTPCRB[18]`),
-/// paired with `parts/epd_spi_bridge.zig` so `zig build test-emu` stays 100% green.
-/// Real Rev 1.1 silicon (`ED060KHE`) uses 8-bit parallel direct-drive via
-/// `board.epd_port9_driver` (`PORT9.PCNTR3` `0x4040_0128` + `GPT13A` + `DMAC0 Ch 0`
-/// + `GPIO_OUT` `P814`/`P514` `PMR=0`).
-pub const use_emu_spi_display_bridge: bool = true;
+/// paired with `parts/epd_spi_bridge.zig` when `-Demu-bridges=true` (or `-Dwith-emu=true`).
+/// Real Rev 1.1 silicon (`ED060KHE`, default `-Demu-bridges=false`) drives Port 9 directly
+/// via `board.epd_port9_driver.EpdPort9Driver` (`PORT9.PCNTR3` `0x4040_0128` + `GPT13A`
+/// + `DMAC0 Ch 0` + `GPIO_OUT` `P814`/`P514` `PMR=0`).
+pub const use_emu_spi_display_bridge: bool = build_options.emu_bridges;
 pub const tp_pwr_settle_ms: u32 = 10;
 pub const touch_release_timeout_ms: u64 = board.touch_gestures.default_watchdog_timeout_ms;
-/// Rev 1.1 PCB uses non-inverting `U459` (`SN74LVC1G17DBVR`) on NC `J402` (`NBA1-24-001`),
-/// making `HP_JACK_DET_44_N` (`P010`) active-HIGH (LOW empty, HIGH plugged).
-/// Swapping `U459` to pin-compatible `SN74LVC1G14DBVR` (Rev 1.2) restores active-LOW parity.
+/// Rev 1.1 PCB uses inverting `U459` (`SN74LVC1G14DBVR`) on NC `J402` (`NBA1-24-001`),
+/// making `HP_JACK_DET_44_N` (`P010`) active-LOW (HIGH empty, LOW plugged), matching
+/// `parts/amp_relay.zig` and `board.gpio.audio.hp_jack_det_44_n`.
 pub const hp_jack_44_rev11_u459_active_high = cpu0_boot_hw.hp_jack_44_rev11_u459_active_high;
 pub const isHpJack44Inserted = cpu0_boot_hw.isHpJack44Inserted;
 pub const readHpJack44Inserted = cpu0_boot_hw.readHpJack44Inserted;
@@ -161,10 +161,12 @@ const FullSystem = struct {
         }
     };
 
-    /// Emulator EPD transport bridge (`SPI1` -> `parts/epd_spi_bridge.zig`), gated by
-    /// `use_emu_spi_display_bridge`. Real Rev 1.1 silicon (`ED060KHE`) drives Port 9 directly
-    /// via `board.epd_port9_driver.EpdPort9Driver`.
+    /// EPD display flush sink: selects `board.epd_port9_driver.EpdPort9Driver` on Rev 1.1
+    /// silicon (`-Demu-bridges=false`, default) or the emulator `SPI1` RLE bridge
+    /// (`parts/epd_spi_bridge.zig`) when `-Demu-bridges=true`.
     const SpiDisplaySinkGlue = struct {
+        var dma_strobe_buf: [board.epd_port9_driver.strobes_per_line]u32 align(32) = @splat(0);
+
         fn flush(ptr: *anyopaque, f: fw_os.FrameFlush) void {
             const self: *FullSystem = @ptrCast(@alignCast(ptr));
             const fb = self.runtime.compositor.framebuffer orelse return;
@@ -172,6 +174,18 @@ const FullSystem = struct {
             const mmio = if (self.board_handles) |h| h.mmio else board.hal_mmio.HardwareMmio.bus();
             if (comptime use_emu_spi_display_bridge) {
                 streamGray4FrameOverEmuSpi1(mmio, fb, @backingInt(f.mode));
+            } else {
+                if (self.epd_drv == null) {
+                    self.epd_drv = board.epd_port9_driver.EpdPort9Driver.init(mmio);
+                }
+                var drv = &(self.epd_drv.?);
+                drv.mmio = mmio;
+                if (builtin.os.tag == .freestanding) {
+                    const dma_addr: u32 = @intCast(@intFromPtr(&dma_strobe_buf));
+                    drv.flushGray4Framebuffer(fb, @backingInt(f.mode), &dma_strobe_buf, dma_addr) catch return;
+                } else {
+                    drv.flushGray4Framebuffer(fb, @backingInt(f.mode), null, 0) catch return;
+                }
             }
             self.epd_flushes +|= 1;
         }
@@ -218,6 +232,7 @@ const FullSystem = struct {
     touch_last_active_ms: u64 = 0,
     touch_events_seen: u32 = 0,
     input_wiring: hw_input_wiring.InputWiring(fw_os) = .{},
+    epd_drv: ?board.epd_port9_driver.EpdPort9Driver = null,
     epd_flushes: u32 = 0,
     tick_count: u32 = 0,
 
@@ -790,13 +805,15 @@ test {
 }
 
 test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard, and sticky-touch timeout" {
-    // Rev 1.1 U459 (SN74LVC1G17 non-inverting) -> active-HIGH; Rev 1.2 (SN74LVC1G14) -> active-LOW.
-    try std.testing.expect(!isHpJack44Inserted(false, hp_jack_44_rev11_u459_active_high));
-    try std.testing.expect(isHpJack44Inserted(true, hp_jack_44_rev11_u459_active_high));
-    try std.testing.expect(isHpJack44Inserted(false, false));
-    try std.testing.expect(!isHpJack44Inserted(true, false));
+    // Rev 1.1 U459 (SN74LVC1G14 inverting) -> active-LOW default; legacy SN74LVC1G17 -> explicit true.
+    try std.testing.expect(!hp_jack_44_rev11_u459_active_high);
+    try std.testing.expect(isHpJack44Inserted(false, hp_jack_44_rev11_u459_active_high));
+    try std.testing.expect(!isHpJack44Inserted(true, hp_jack_44_rev11_u459_active_high));
+    try std.testing.expect(!isHpJack44Inserted(false, true));
+    try std.testing.expect(isHpJack44Inserted(true, true));
     try std.testing.expect(isHpJack35Inserted(false));
     try std.testing.expect(!isHpJack35Inserted(true));
+    try std.testing.expectEqual(build_options.emu_bridges, use_emu_spi_display_bridge);
 
     // Touch coordinates clamp cleanly to 1072x1448 (0..1071, 0..1447).
     const clamped = clampTouchCoord(4095, 9999);
@@ -1291,9 +1308,9 @@ test "pollHardwareTelemetry wraps telemetry_seq past u32 max and samples 3.5mm/4
     };
 
     var hw: MockTelHw = .{};
-    // Both jacks unplugged: 3.5mm SE active-LOW -> HIGH; 4.4mm BAL Rev 1.1 U459 active-HIGH -> LOW.
+    // Both jacks unplugged: 3.5mm SE (U444) and 4.4mm BAL (Rev 1.1 U459 SN74LVC1G14) active-LOW -> HIGH.
     hw.port_in[board.gpio.audio.hp_jack_det_35_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_35_n.port.pin);
-    hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] &= ~(@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
+    hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
 
     sys.telemetry_seq = std.math.maxInt(u32);
     sys.pollHardwareTelemetry(hw.bus(), 60_000);
@@ -1303,9 +1320,9 @@ test "pollHardwareTelemetry wraps telemetry_seq past u32 max and samples 3.5mm/4
     try std.testing.expect(!sys.dap_app.inner.out_ctrl.env.se_jack_inserted);
     try std.testing.expect(!sys.dap_app.inner.out_ctrl.env.bal_jack_inserted);
 
-    // Plug in both jacks: 3.5mm SE -> LOW; 4.4mm BAL -> HIGH.
+    // Plug in both jacks: both 3.5mm SE and 4.4mm BAL active-LOW -> LOW.
     hw.port_in[board.gpio.audio.hp_jack_det_35_n.port.bank] &= ~(@as(u32, 1) << board.gpio.audio.hp_jack_det_35_n.port.pin);
-    hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
+    hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] &= ~(@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
 
     sys.pollHardwareTelemetry(hw.bus(), 120_000);
     try std.testing.expectEqual(@as(u32, 2), sys.telemetry_seq);

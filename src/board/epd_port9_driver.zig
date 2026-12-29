@@ -117,6 +117,36 @@ pub const DriveCode = enum(u2) {
     hold = 0b11,
 };
 
+/// Single ED060KHE waveform phase thresholds (packed gray4 0..15 -> darken/lighten/nop).
+pub const WaveformPhase = struct {
+    dark_thresh: u4,
+    light_thresh: u4,
+    border_high: bool = false,
+};
+
+pub const fast_waveform_phases = [_]WaveformPhase{
+    .{ .dark_thresh = 7, .light_thresh = 8, .border_high = false },
+};
+pub const gc4_waveform_phases = [_]WaveformPhase{
+    .{ .dark_thresh = 5, .light_thresh = 10, .border_high = false },
+    .{ .dark_thresh = 7, .light_thresh = 8, .border_high = false },
+};
+pub const gc16_waveform_phases = [_]WaveformPhase{
+    .{ .dark_thresh = 3, .light_thresh = 12, .border_high = true },
+    .{ .dark_thresh = 5, .light_thresh = 10, .border_high = false },
+    .{ .dark_thresh = 7, .light_thresh = 8, .border_high = false },
+};
+
+/// Map `fw_os.RefreshMode` backing code (0=none/fast, 1=a2, 2=du, 3=gc4, >=4=gc16)
+/// onto a deterministic ED060KHE phase schedule.
+pub fn waveformPhasesForMode(mode: u8) []const WaveformPhase {
+    return switch (mode) {
+        0, 1, 2 => &fast_waveform_phases,
+        3 => &gc4_waveform_phases,
+        else => &gc16_waveform_phases,
+    };
+}
+
 pub const Error = error{
     PowerNotGood,
     InvalidPmrInvariant,
@@ -486,6 +516,60 @@ pub const EpdPort9Driver = struct {
             self.frame_active = false;
         }
     }
+
+    /// Flush `row_count` packed 4-bpp gray4 scanlines (`gray4_bytes_per_line` bytes each)
+    /// over `PORT9.PCNTR3` using the phase schedule for `mode`. Uses `clockScanlineDma`
+    /// when `dma_strobe_buf != null and dma_strobe_addr != 0`, otherwise `clockScanlineDirect`.
+    /// Fails closed if `EPD_PWRGOOD` (`P500`) is LOW or Rev 1.1 `PMR=0` invariants fail.
+    pub fn flushGray4Rows(
+        self: *EpdPort9Driver,
+        fb: []const u8,
+        row_count: usize,
+        mode: u8,
+        dma_strobe_buf: ?*[strobes_per_line]u32,
+        dma_strobe_addr: u32,
+    ) Error!void {
+        if (row_count == 0 or row_count > panel_height) return error.InvalidGeometry;
+        if (fb.len < row_count * gray4_bytes_per_line) return error.InvalidGeometry;
+        if (!self.initialized) try self.configureHardware();
+
+        const phases = waveformPhasesForMode(mode);
+        var drive_bytes: [strobes_per_line]u8 = undefined;
+        var local_strobes: [strobes_per_line]u32 = undefined;
+        const strobes: *[strobes_per_line]u32 = dma_strobe_buf orelse &local_strobes;
+
+        for (phases) |phase| {
+            const lut = buildPhaseLut(phase.dark_thresh, phase.light_thresh);
+            try self.beginFrame(phase.border_high);
+            errdefer self.endFrame();
+
+            var row: usize = 0;
+            while (row < row_count) : (row += 1) {
+                const row_off = row * gray4_bytes_per_line;
+                const row_slice = fb[row_off .. row_off + gray4_bytes_per_line];
+                _ = try packGray4RowToDriveBytes(row_slice, &lut, &drive_bytes);
+                _ = try buildScanlineStrobes(&drive_bytes, strobes);
+                if (dma_strobe_buf != null and dma_strobe_addr != 0) {
+                    try self.clockScanlineDma(strobes, dma_strobe_addr);
+                } else {
+                    try self.clockScanlineDirect(strobes);
+                }
+            }
+            self.endFrame();
+        }
+    }
+
+    /// Flush a full `1072x1448` packed 4-bpp gray4 framebuffer (`776,128` bytes)
+    /// directly to the Rev 1.1 `ED060KHE` panel.
+    pub fn flushGray4Framebuffer(
+        self: *EpdPort9Driver,
+        fb: []const u8,
+        mode: u8,
+        dma_strobe_buf: ?*[strobes_per_line]u32,
+        dma_strobe_addr: u32,
+    ) Error!void {
+        return self.flushGray4Rows(fb, panel_height, mode, dma_strobe_buf, dma_strobe_addr);
+    }
 };
 
 test "ED060KHE pixel packing and Port 9 scanline strobe masks preserve non-EPD pins" {
@@ -584,6 +668,7 @@ test "scanline DMA and GPIO control sequencing enforces PWRGOOD, DMAC0 Ch 0, and
     var ckv_hi_idx: ?usize = null;
     const p8_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.leh.port.bank);
     const p5_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.oeh.port.bank);
+    const ckv_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.ckv.port.bank);
     const leh_bit: u32 = @as(u32, 1) << gpio.epd.leh.port.pin;
     const oeh_bit: u32 = @as(u32, 1) << gpio.epd.oeh.port.pin;
     const ckv_bit: u32 = @as(u32, 1) << gpio.epd.ckv.port.pin;
@@ -598,7 +683,7 @@ test "scanline DMA and GPIO control sequencing enforces PWRGOOD, DMAC0 Ch 0, and
         if (op.addr == p8_pcntr3 and op.val == leh_bit and leh_hi_idx == null) leh_hi_idx = i;
         if (op.addr == p8_pcntr3 and op.val == (leh_bit << 16) and leh_hi_idx != null and leh_lo_idx == null) leh_lo_idx = i;
         if (op.addr == p5_pcntr3 and op.val == oeh_bit and oeh_hi_idx == null) oeh_hi_idx = i;
-        if (op.addr == p8_pcntr3 and op.val == ckv_bit and ckv_hi_idx == null) ckv_hi_idx = i;
+        if (op.addr == ckv_pcntr3 and op.val == ckv_bit and ckv_hi_idx == null) ckv_hi_idx = i;
     }
     try std.testing.expect(seen_dmdar);
     try std.testing.expect(seen_gpt_start);
@@ -840,4 +925,32 @@ test "clockScanlineDma links ICU DELSR0 to GPT13 overflow, completes all beats d
     try std.testing.expectEqual(@as(u32, 0), hw.beats_transferred);
     try std.testing.expect(!hw.gpt13_running);
     try std.testing.expectEqual(@as(u8, 0), hw.dmcnt);
+}
+
+test "flushGray4Rows drives direct and DMA Port 9 phases and fails closed on short buffer or low PWRGOOD" {
+    var hw: MockEpdHw = .{};
+    var drv = EpdPort9Driver.init(hw.bus());
+    var two_rows: [2 * gray4_bytes_per_line]u8 = @splat(0x0F);
+
+    try std.testing.expectError(error.InvalidGeometry, drv.flushGray4Framebuffer(&two_rows, 2, null, 0));
+    try std.testing.expectEqual(@as(u32, 0), drv.frames_completed);
+
+    try std.testing.expectError(error.PowerNotGood, drv.flushGray4Rows(&two_rows, 2, 2, null, 0));
+    try std.testing.expect(!drv.frame_active);
+    try std.testing.expectEqual(@as(u32, 0), drv.frames_completed);
+
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    try drv.flushGray4Rows(&two_rows, 2, 2, null, 0);
+    try std.testing.expect(drv.initialized);
+    try std.testing.expect(!drv.frame_active);
+    try std.testing.expectEqual(@as(u32, 1), drv.frames_completed);
+    try std.testing.expectEqual(@as(u32, 2), drv.lines_clocked);
+    try std.testing.expect(verifyRev11PmrInvariants(hw.bus()));
+
+    var dma_buf: [strobes_per_line]u32 align(32) = @splat(0);
+    hw.beats_transferred = 0;
+    try drv.flushGray4Rows(&two_rows, 2, 4, &dma_buf, 0x2200_4000);
+    try std.testing.expectEqual(@as(u32, 4), drv.frames_completed);
+    try std.testing.expectEqual(@as(u32, 6 * strobes_per_line), hw.beats_transferred);
+    try std.testing.expect(!hw.gpt13_running);
 }

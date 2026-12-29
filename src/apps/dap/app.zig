@@ -195,6 +195,7 @@ pub const DapApp = struct {
     recorder: output.MicRecorderStub = output.MicRecorderStub.init(),
 
     queue: [max_queue_len]u32 = @splat(0),
+    natural_queue: [max_queue_len]u32 = @splat(0),
     queue_len: usize = 0,
     queue_index: usize = 0,
 
@@ -205,6 +206,7 @@ pub const DapApp = struct {
     gapless_status: GaplessStatus = .idle,
     repeat: RepeatMode = .off,
     shuffle: bool = false,
+    shuffle_seed: u32 = 0x5241_3853,
     cover_art: CoverArtHook = .{},
 
     suspended: bool = false,
@@ -255,10 +257,11 @@ pub const DapApp = struct {
         }
 
         if (self.queue_len > 0) {
+            const old_len = self.queue_len;
             var kept: usize = 0;
             var new_index: usize = 0;
             var active_survived = false;
-            for (self.queue[0..self.queue_len]) |qid| {
+            for (self.queue[0..old_len]) |qid| {
                 if (self.lib.findTrack(qid) != null) {
                     if (active_tid != null and qid == active_tid.?) {
                         new_index = kept;
@@ -267,6 +270,16 @@ pub const DapApp = struct {
                     self.queue[kept] = qid;
                     kept += 1;
                 }
+            }
+            var nat_kept: usize = 0;
+            for (self.natural_queue[0..old_len]) |qid| {
+                if (self.lib.findTrack(qid) != null and nat_kept < kept) {
+                    self.natural_queue[nat_kept] = qid;
+                    nat_kept += 1;
+                }
+            }
+            if (nat_kept != kept) {
+                @memcpy(self.natural_queue[0..kept], self.queue[0..kept]);
             }
             self.queue_len = kept;
             if (kept == 0 or !active_survived) {
@@ -501,7 +514,16 @@ pub const DapApp = struct {
             },
             .toggle_shuffle => {
                 self.shuffle = !self.shuffle;
+                if (self.queue_len > 0) {
+                    if (self.shuffle) {
+                        self.applyShuffleOrder();
+                    } else {
+                        self.restoreNaturalOrder();
+                    }
+                }
+                self.refreshGaplessState();
                 self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
             },
             .volume_up => |steps| {
                 self.dsp_state.volume.stepUp(steps);
@@ -694,6 +716,7 @@ pub const DapApp = struct {
         if (self.lib.findTrack(track_id) == null) return;
         if (self.queue_len == 0) {
             self.queue[0] = track_id;
+            self.natural_queue[0] = track_id;
             self.queue_len = 1;
             self.queue_index = 0;
         } else {
@@ -702,12 +725,26 @@ pub const DapApp = struct {
                 self.dirty_refresh = .fast_du;
                 return;
             }
+            const cur_tid = self.queue[self.queue_index];
             const new_len = @min(self.queue_len + 1, max_queue_len);
             var i: usize = new_len - 1;
             while (i > insert_at) : (i -= 1) {
                 self.queue[i] = self.queue[i - 1];
             }
             self.queue[insert_at] = track_id;
+            var nat_insert: usize = self.queue_len;
+            for (self.natural_queue[0..self.queue_len], 0..) |tid, idx| {
+                if (tid == cur_tid) {
+                    nat_insert = idx + 1;
+                    break;
+                }
+            }
+            nat_insert = @min(nat_insert, new_len - 1);
+            var ni: usize = new_len - 1;
+            while (ni > nat_insert) : (ni -= 1) {
+                self.natural_queue[ni] = self.natural_queue[ni - 1];
+            }
+            self.natural_queue[nat_insert] = track_id;
             self.queue_len = new_len;
         }
         self.refreshGaplessState();
@@ -721,6 +758,7 @@ pub const DapApp = struct {
             return;
         }
         self.queue[self.queue_len] = track_id;
+        self.natural_queue[self.queue_len] = track_id;
         self.queue_len += 1;
         self.refreshGaplessState();
         self.dirty_refresh = .fast_du;
@@ -731,11 +769,56 @@ pub const DapApp = struct {
         if (count == 0) return;
         self.persistCurrentAudiobookBookmark();
         @memcpy(self.queue[0..count], track_ids[0..count]);
+        @memcpy(self.natural_queue[0..count], track_ids[0..count]);
         self.queue_len = count;
         self.queue_index = @min(start_index, count - 1);
+        if (self.shuffle) self.applyShuffleOrder();
         self.startCurrentTrack(false);
         self.pushScreen(.now_playing);
         self.dirty_refresh = .quality_gc16;
+    }
+
+    fn xorshift32(state: *u32) u32 {
+        var x = state.*;
+        if (x == 0) x = 0x9E37_79B9;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        state.* = x;
+        return x;
+    }
+
+    fn applyShuffleOrder(self: *DapApp) void {
+        if (self.queue_len <= 1) return;
+        const cur_idx = @min(self.queue_index, self.queue_len - 1);
+        if (cur_idx != 0) {
+            const tmp = self.queue[0];
+            self.queue[0] = self.queue[cur_idx];
+            self.queue[cur_idx] = tmp;
+        }
+        self.queue_index = 0;
+        if (self.queue_len <= 2) return;
+        var i: usize = self.queue_len - 1;
+        while (i > 1) : (i -= 1) {
+            const span: u32 = @intCast(i);
+            const j: usize = 1 + @as(usize, xorshift32(&self.shuffle_seed) % span);
+            const tmp = self.queue[i];
+            self.queue[i] = self.queue[j];
+            self.queue[j] = tmp;
+        }
+    }
+
+    fn restoreNaturalOrder(self: *DapApp) void {
+        if (self.queue_len == 0) return;
+        const cur_tid = self.queue[@min(self.queue_index, self.queue_len - 1)];
+        @memcpy(self.queue[0..self.queue_len], self.natural_queue[0..self.queue_len]);
+        self.queue_index = 0;
+        for (self.queue[0..self.queue_len], 0..) |tid, idx| {
+            if (tid == cur_tid) {
+                self.queue_index = idx;
+                break;
+            }
+        }
     }
 
     fn startCurrentTrack(self: *DapApp, seamless_gapless: bool) void {
@@ -1248,4 +1331,78 @@ test "dap Track Action Sheet queue actions, track info, back dismiss, and seekBy
     dap.seekByMs(-15_000);
     dap.seekByMs(-15_000);
     try std.testing.expectEqual(@as(u32, 0), dap.position_ms);
+}
+
+test "dap toggle_shuffle permutes queue, pins active track, fires notifyStateChanged, and restores natural order" {
+    const StateTracker = struct {
+        saves: u32 = 0,
+        fn onChanged(raw: ?*anyopaque, _: *const DapApp) void {
+            const s: *@This() = @ptrCast(@alignCast(raw orelse return));
+            s.saves += 1;
+        }
+    };
+
+    var tracker: StateTracker = .{};
+    var dap = DapApp.init();
+    dap.setOnStateChanged(@ptrCast(&tracker), StateTracker.onChanged);
+
+    var id: u32 = 1;
+    while (id <= 8) : (id += 1) {
+        try dap.lib.addTrack(.{ .id = id, .title = "Track", .artist = "Artist", .album = "Album", .duration_ms = 10_000 });
+    }
+    dap.handleAction(.{ .play_album = "Album" });
+    dap.handleAction(.next_track); // move to track 2
+    dap.handleAction(.next_track); // move to track 3
+    try std.testing.expectEqual(@as(u32, 3), dap.currentTrack().?.id);
+
+    const saves_before = tracker.saves;
+    dap.handleAction(.toggle_shuffle);
+    try std.testing.expect(dap.shuffle);
+    try std.testing.expectEqual(saves_before + 1, tracker.saves);
+    // Currently playing track 3 stays pinned at queue[0] (queue_index == 0).
+    try std.testing.expectEqual(@as(usize, 0), dap.queue_index);
+    try std.testing.expectEqual(@as(u32, 3), dap.currentTrack().?.id);
+
+    // Every track 1..8 appears exactly once in the shuffled permutation and order differs from natural 1..8.
+    var seen: [9]bool = @splat(false);
+    var differs = false;
+    for (dap.queue[0..dap.queue_len], 0..) |qid, idx| {
+        try std.testing.expect(qid >= 1 and qid <= 8);
+        try std.testing.expect(!seen[qid]);
+        seen[qid] = true;
+        if (qid != dap.natural_queue[idx]) differs = true;
+    }
+    try std.testing.expect(differs);
+
+    // Stepping forward through the entire shuffled queue visits all 8 tracks without duplicates,
+    // and retreating returns to the exact previous shuffled track.
+    var visited: [8]u32 = undefined;
+    visited[0] = dap.currentTrack().?.id;
+    for (1..8) |step| {
+        dap.handleAction(.next_track);
+        visited[step] = dap.currentTrack().?.id;
+    }
+    try std.testing.expectEqualSlices(u32, dap.queue[0..8], &visited);
+    dap.handleAction(.prev_track);
+    try std.testing.expectEqual(visited[6], dap.currentTrack().?.id);
+    const active_before_unshuffle = dap.currentTrack().?.id;
+
+    // Turning shuffle OFF restores exact natural order 1..8 while pinning active_before_unshuffle.
+    const saves_before_off = tracker.saves;
+    dap.handleAction(.toggle_shuffle);
+    try std.testing.expect(!dap.shuffle);
+    try std.testing.expectEqual(saves_before_off + 1, tracker.saves);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, dap.queue[0..8]);
+    try std.testing.expectEqual(active_before_unshuffle, dap.currentTrack().?.id);
+    try std.testing.expectEqual(@as(usize, active_before_unshuffle - 1), dap.queue_index);
+
+    // Loading a new album while shuffle is already ON shuffles immediately.
+    dap.handleAction(.toggle_shuffle);
+    dap.handleAction(.{ .play_album = "Album" });
+    try std.testing.expectEqual(@as(u32, 1), dap.currentTrack().?.id);
+    var album_differs = false;
+    for (dap.queue[0..8], 0..) |qid, idx| {
+        if (qid != idx + 1) album_differs = true;
+    }
+    try std.testing.expect(album_differs);
 }

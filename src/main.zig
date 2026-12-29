@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const board = @import("board");
+pub const cpu0_boot_hw = @import("cpu0_boot_hw.zig");
 const in_place_init = @import("in_place_init.zig");
 pub const hw_services_mod = @import("hw_services.zig");
 pub const hw_input_wiring = @import("hw_input_wiring.zig");
@@ -35,34 +36,13 @@ pub const touch_release_timeout_ms: u64 = board.touch_gestures.default_watchdog_
 /// Rev 1.1 PCB uses non-inverting `U459` (`SN74LVC1G17DBVR`) on NC `J402` (`NBA1-24-001`),
 /// making `HP_JACK_DET_44_N` (`P010`) active-HIGH (LOW empty, HIGH plugged).
 /// Swapping `U459` to pin-compatible `SN74LVC1G14DBVR` (Rev 1.2) restores active-LOW parity.
-pub const hp_jack_44_rev11_u459_active_high: bool = true;
-
-const emu_spi1_base_addr: usize = 0x4035_C100;
-const emu_spi1_off_spdr: usize = 0x00;
-const emu_spi1_off_spcr: usize = 0x08;
-const emu_spi1_spcr_spe: u32 = 0x0000_0001;
-
-const epd_spi_cmd_begin: u8 = 0xF1;
-const epd_spi_cmd_rle: u8 = 0xF2;
-const epd_spi_cmd_lit: u8 = 0xF3;
-const epd_spi_cmd_commit: u8 = 0xF4;
-
-/// Decode 4.4mm balanced headphone jack insertion (`HP_JACK_DET_44_N`, `P010`),
-/// accounting for Rev 1.1 `U459` (`SN74LVC1G17` non-inverting buffer -> active-HIGH)
-/// vs Rev 1.2 (`SN74LVC1G14` inverting Schmitt -> active-LOW).
-pub fn isHpJack44Inserted(pin_high: bool, rev11_u459_non_inverting: bool) bool {
-    return if (rev11_u459_non_inverting) pin_high else !pin_high;
-}
-
-pub fn readHpJack44Inserted(mmio: board.hal_mmio.MmioBus, rev11_u459_non_inverting: bool) bool {
-    const high = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_jack_det_44_n).readHigh();
-    return isHpJack44Inserted(high, rev11_u459_non_inverting);
-}
-
-/// Decode 3.5mm SE headphone jack insertion (`HP_JACK_DET_35_N`, `P009`, `U444` active-LOW).
-pub fn isHpJack35Inserted(pin_high: bool) bool {
-    return !pin_high;
-}
+pub const hp_jack_44_rev11_u459_active_high = cpu0_boot_hw.hp_jack_44_rev11_u459_active_high;
+pub const isHpJack44Inserted = cpu0_boot_hw.isHpJack44Inserted;
+pub const readHpJack44Inserted = cpu0_boot_hw.readHpJack44Inserted;
+pub const isHpJack35Inserted = cpu0_boot_hw.isHpJack35Inserted;
+pub const readHpJack35Inserted = cpu0_boot_hw.readHpJack35Inserted;
+const FreestandingClock = cpu0_boot_hw.FreestandingClock;
+const streamGray4FrameOverEmuSpi1 = cpu0_boot_hw.streamGray4FrameOverEmuSpi1;
 
 /// Re-exported touch coordinate clamp & RIIC0 TT21100 packet reader from `hw_input_wiring.zig`.
 pub const clampTouchCoord = hw_input_wiring.clampTouchCoord;
@@ -75,53 +55,6 @@ const MinimalSystem = struct {
 
     pub fn deinit(_: *MinimalSystem) void {}
 };
-
-fn emuSpi1SendByte(mmio: board.hal_mmio.MmioBus, byte: u8) void {
-    mmio.write32(emu_spi1_base_addr + emu_spi1_off_spdr, byte);
-    _ = mmio.read32(emu_spi1_base_addr + emu_spi1_off_spdr);
-}
-
-/// Emulator-only SPI1 RLE transport bridge (`parts/epd_spi_bridge.zig`).
-/// Real silicon uses `board.epd_port9_driver.EpdPort9Driver`.
-fn streamGray4FrameOverEmuSpi1(mmio: board.hal_mmio.MmioBus, fb: []const u8, mode: u8) void {
-    // Cancel RA8P1 module-stop for SPI1 (MSTPCRB bit 18) and read back to settle.
-    const mstpcrb_addr: usize = 0x4020_3004;
-    const spi1_mstp_bit: u32 = @as(u32, 1) << 18;
-    mmio.write32(mstpcrb_addr, mmio.read32(mstpcrb_addr) & ~spi1_mstp_bit);
-    _ = mmio.read32(mstpcrb_addr);
-    mmio.barrier();
-    mmio.write32(emu_spi1_base_addr + emu_spi1_off_spcr, emu_spi1_spcr_spe);
-    emuSpi1SendByte(mmio, epd_spi_cmd_begin);
-
-    var i: usize = 0;
-    while (i < fb.len) {
-        const first = fb[i];
-        var run_len: usize = 1;
-        while (i + run_len < fb.len and run_len < 256 and fb[i + run_len] == first) : (run_len += 1) {}
-        if (run_len >= 3) {
-            emuSpi1SendByte(mmio, epd_spi_cmd_rle);
-            emuSpi1SendByte(mmio, @intCast(run_len - 1));
-            emuSpi1SendByte(mmio, first);
-            i += run_len;
-            continue;
-        }
-        const lit_start = i;
-        var lit_len: usize = 0;
-        while (i + lit_len < fb.len and lit_len < 256) {
-            if (i + lit_len + 2 < fb.len and fb[i + lit_len] == fb[i + lit_len + 1] and fb[i + lit_len] == fb[i + lit_len + 2]) break;
-            lit_len += 1;
-        }
-        if (lit_len == 0) lit_len = 1;
-        emuSpi1SendByte(mmio, epd_spi_cmd_lit);
-        emuSpi1SendByte(mmio, @intCast(lit_len - 1));
-        for (fb[lit_start .. lit_start + lit_len]) |b| emuSpi1SendByte(mmio, b);
-        i += lit_len;
-    }
-
-    emuSpi1SendByte(mmio, epd_spi_cmd_commit);
-    emuSpi1SendByte(mmio, mode);
-    mmio.barrier();
-}
 
 const FullSystem = struct {
     pub const fw_os = @import("fw_os");
@@ -471,7 +404,7 @@ const FullSystem = struct {
     }
 
     /// Service `AudioClient` RPC handshake, user-driven DAP commands, and lock-free `SharedSnapshot` polling.
-    pub noinline fn serviceAudioIpc(self: *FullSystem, cpu1_ready: bool) void {
+    pub noinline fn serviceAudioIpc(self: *FullSystem, cpu1_ready: bool, dt_ms: u32) void {
         if (!self.audio_ipc_attached or !cpu1_ready) return;
 
         if (!self.dap_app.inner.recorder.backend_attached) {
@@ -483,14 +416,27 @@ const FullSystem = struct {
         }
 
         _ = self.audio_client.poll() catch {};
+        const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
+
+        // Flush pending user-driven DAP commands BEFORE polling CPU1's SharedSnapshot
+        // so stale pre-command CPU1 state never clobbers pending volume/mute/route changes.
+        if (self.audio_client.isReady() and self.dap_app.inner.last_command.kind != .none) {
+            if (Bridge.flushCommand(&self.dap_app.inner, &self.audio_client)) {
+                self.dap_app.inner.last_command.kind = .none;
+            } else |_| {}
+        }
+
         var st: fw_os_audio.AudioStatus = undefined;
         if (self.audio_client.pollStatus(&st)) {
-            const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
+            const has_pending_cmd = (self.dap_app.inner.last_command.kind != .none) or
+                (self.audio_client.rpc_client.pending.count() > 0);
             const sd_streaming = self.hw_services.wav_streaming;
             const prev_play = self.dap_app.inner.playback;
             const prev_pos = self.dap_app.inner.position_ms;
             const prev_dur = self.dap_app.inner.duration_ms;
-            Bridge.syncFromStatus(&self.dap_app.inner, st);
+            if (!has_pending_cmd) {
+                Bridge.syncFromStatus(&self.dap_app.inner, st);
+            }
             if (sd_streaming and prev_play == .playing) {
                 self.dap_app.inner.playback = .playing;
                 self.dap_app.inner.position_ms = prev_pos;
@@ -501,26 +447,28 @@ const FullSystem = struct {
                 .playing = (st.state == .playing) or (sd_streaming and prev_play == .playing),
                 .title = if (cur_track) |tr| tr.title() else "",
                 .artist = if (cur_track) |tr| tr.artist() else "",
-                .route = switch (st.route) {
+                .route = if (has_pending_cmd) switch (self.dap_app.inner.out_ctrl.route) {
+                    .se_3_5mm => .se_3_5mm,
+                    .bal_4_4mm => .bal_4_4mm,
+                    .bluetooth => .bluetooth,
+                    .usb_dac => .usb_dac,
+                } else switch (st.route) {
                     .se_3_5mm => .se_3_5mm,
                     .bal_4_4mm => .bal_4_4mm,
                     .bluetooth => .bluetooth,
                     .usb_dac => .usb_dac,
                 },
-                .desktop_amp_active = (st.amp_mode == .desktop),
+                .desktop_amp_active = if (has_pending_cmd)
+                    (self.dap_app.inner.out_ctrl.amp_mode == .desktop)
+                else
+                    (st.amp_mode == .desktop),
             });
             _ = self.runtime.services.audio.poll();
         }
 
         if (builtin.os.tag == .freestanding) {
             const sig_mirror = dap_mod.AudioSignalMirrorBridge.readHardware(dap_mod.drivers.audio_signal_mirror_addr);
-            _ = dap_mod.AudioSignalMirrorBridge.syncFromMirror(&self.dap_app.inner, sig_mirror, 16);
-        }
-
-        if (self.audio_client.isReady() and self.dap_app.inner.last_command.kind != .none) {
-            const Bridge = dap_mod.drivers.AudioBridge(fw_os_audio);
-            Bridge.flushCommand(&self.dap_app.inner, &self.audio_client) catch return;
-            self.dap_app.inner.last_command.kind = .none;
+            _ = dap_mod.AudioSignalMirrorBridge.syncFromMirror(&self.dap_app.inner, sig_mirror, dt_ms);
         }
     }
 
@@ -530,7 +478,8 @@ const FullSystem = struct {
     pub noinline fn pollHardwareTelemetry(self: *FullSystem, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) void {
         const hw = board.telemetry.pollHardware(mmio);
         self.last_telemetry = hw;
-        self.telemetry_seq +|= 1;
+        self.telemetry_seq +%= 1;
+        if (self.telemetry_seq == 0) self.telemetry_seq = 1;
         hw.writeToIpcBridge(mmio, self.telemetry_seq);
 
         // 1. Update fw_os status bar clock from real elapsed uptime (honest 00:00+, never hardcoded 12:00).
@@ -624,12 +573,14 @@ const FullSystem = struct {
             null;
         self.settings_app.inner.handleAction(.{ .update_thermal = therm });
 
-        // 5. Push live PD + thermal state into DapApp output controller.
+        // 5. Push live PD + thermal + headphone jack state into DapApp output controller.
         var env = self.dap_app.inner.out_ctrl.env;
         env.board_temp_dc = hw.amp_temp_dc;
         env.pd_desktop_capable = hw.pd_polled and hw.pd_desktop_ready and !hw.therm_alert_active;
         env.pd_watts = if (!hw.pd_polled) null else if (hw.pd_connected) (hw.pd_watts orelse 0) else 0;
         env.thermal_tier = ([_]@TypeOf(env.thermal_tier){ .normal, .warm_throttle, .hot_disable_desktop_amp, .critical_shutdown })[tier_idx];
+        env.se_jack_inserted = readHpJack35Inserted(mmio);
+        env.bal_jack_inserted = readHpJack44Inserted(mmio, hp_jack_44_rev11_u459_active_high);
         _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
     }
 
@@ -678,148 +629,6 @@ const FullSystem = struct {
 var cpu0_system_storage: System = undefined;
 /// Non-zero `.data` sentinel verified after `board.startup.initDataAndBss` at reset.
 var cpu0_data_init_sentinel: u32 = 0x5241_3830;
-
-const FreestandingClock = struct {
-    const demcr_addr: usize = 0xE000_EDFC;
-    const demcr_trcena: u32 = 1 << 24;
-    const dwt_ctrl_addr: usize = 0xE000_1000;
-    const dwt_ctrl_cyccntena: u32 = 1 << 0;
-    const dwt_cyccnt_addr: usize = 0xE000_1004;
-    const syst_rvr_addr: usize = 0xE000_E014;
-    const syst_cvr_addr: usize = 0xE000_E018;
-    const syst_val_mask: u32 = 0x00FF_FFFF;
-    const cycles_per_ms: u64 = 1_000_000; // RA8P1 Cortex-M85 CPUCLK0 = 1 GHz
-    const unclocked_probe_spins: u32 = 64;
-
-    now_ms: u64 = 1,
-    last_cyccnt: u32 = 0,
-    sub_cycles: u64 = 0,
-    last_systick: u32 = 0,
-    last_agt: u16 = 32_767,
-    sub_agt_num: u64 = 0,
-    dwt_seen: bool = false,
-    systick_seen: bool = false,
-    agt_seen: bool = false,
-    mmio_valid: bool = false,
-
-    fn start(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus) void {
-        self.* = .{ .now_ms = @max(self.now_ms, 1) };
-        mmio.write32(demcr_addr, mmio.read32(demcr_addr) | demcr_trcena);
-        mmio.write32(dwt_cyccnt_addr, 0);
-        mmio.write32(dwt_ctrl_addr, mmio.read32(dwt_ctrl_addr) | dwt_ctrl_cyccntena);
-        self.last_cyccnt = mmio.read32(dwt_cyccnt_addr);
-        self.last_systick = mmio.read32(syst_cvr_addr) & syst_val_mask;
-        _ = board.hal_mmio.timers.startAgtPeriodic(mmio, 0, 32_767, 0x40, 0x00);
-        if (board.hal_mmio.timers.agtBase(0)) |base| {
-            self.last_agt = mmio.read16(base + board.hal_mmio.timers.off_agt);
-            self.mmio_valid = true;
-        }
-    }
-
-    fn hasHardwareClock(self: *const FreestandingClock) bool {
-        return self.dwt_seen or self.systick_seen or self.agt_seen;
-    }
-
-    fn addCycles(self: *FreestandingClock, delta: u64) u32 {
-        self.sub_cycles +|= delta;
-        const ms: u32 = @intCast(self.sub_cycles / cycles_per_ms);
-        if (ms > 0) {
-            self.sub_cycles -= @as(u64, ms) * cycles_per_ms;
-            self.now_ms +|= ms;
-        }
-        return ms;
-    }
-
-    /// Read real elapsed ms from DWT_CYCCNT, SysTick, or AGT0 without fabricating
-    /// `fallback_dt_ms` once any hardware counter is live.
-    fn sampleDtMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, fallback_dt_ms: u32) u32 {
-        if (self.mmio_valid) {
-            const cur_cyc = mmio.read32(dwt_cyccnt_addr);
-            const delta_cyc = cur_cyc -% self.last_cyccnt;
-            if (delta_cyc != 0) {
-                self.dwt_seen = true;
-                self.last_cyccnt = cur_cyc;
-                return self.addCycles(delta_cyc);
-            }
-            if (self.dwt_seen) return 0;
-
-            const rvr = mmio.read32(syst_rvr_addr) & syst_val_mask;
-            if (rvr != 0) {
-                const cur_syst = mmio.read32(syst_cvr_addr) & syst_val_mask;
-                if (cur_syst != self.last_systick) {
-                    const prev = self.last_systick;
-                    self.last_systick = cur_syst;
-                    self.systick_seen = true;
-                    if (prev > rvr) return 0;
-                    const delta_syst: u64 = if (prev >= cur_syst) prev - cur_syst else (@as(u64, rvr) + 1 - cur_syst) + prev;
-                    return self.addCycles(delta_syst);
-                }
-                if (self.systick_seen) return 0;
-            }
-
-            if (board.hal_mmio.timers.agtBase(0)) |base| {
-                const cur = mmio.read16(base + board.hal_mmio.timers.off_agt);
-                if (cur != self.last_agt) {
-                    self.agt_seen = true;
-                    const delta: u64 = if (self.last_agt >= cur) self.last_agt - cur else (32_768 - @as(u64, cur)) + self.last_agt;
-                    self.last_agt = cur;
-                    self.sub_agt_num +|= delta * 1000;
-                    const ms: u32 = @intCast(self.sub_agt_num / 32_768);
-                    if (ms > 0) {
-                        self.sub_agt_num -= @as(u64, ms) * 32_768;
-                        self.now_ms +|= ms;
-                    }
-                    return ms;
-                }
-                if (self.agt_seen) return 0;
-            }
-        }
-        self.now_ms +|= fallback_dt_ms;
-        return fallback_dt_ms;
-    }
-
-    fn noteSleepMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, agt_slept_ms: u32) u32 {
-        const active_ms = self.sampleDtMs(mmio, 0);
-        if (agt_slept_ms <= active_ms) return active_ms;
-        self.now_ms +|= agt_slept_ms - active_ms;
-        if (self.mmio_valid) {
-            self.last_cyccnt = mmio.read32(dwt_cyccnt_addr);
-            self.last_systick = mmio.read32(syst_cvr_addr) & syst_val_mask;
-        }
-        return agt_slept_ms;
-    }
-
-    fn nowMs(ptr: *anyopaque) u64 {
-        const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
-        if (self.mmio_valid) _ = self.sampleDtMs(board.hal_mmio.HardwareMmio.bus(), 0);
-        return self.now_ms;
-    }
-
-    fn delayMsWithMmio(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, ms: u32) void {
-        if (ms == 0) return;
-        _ = self.sampleDtMs(mmio, 0);
-        const target_ms = self.now_ms +| ms;
-        const start_cyc = self.sub_cycles;
-        const start_agt = self.sub_agt_num;
-        var unclocked_spins: u32 = 0;
-        while (true) {
-            _ = self.sampleDtMs(mmio, 0);
-            if (self.hasHardwareClock()) {
-                const sub_ok = if (self.dwt_seen or self.systick_seen) self.sub_cycles >= start_cyc else self.sub_agt_num >= start_agt;
-                if (self.now_ms > target_ms or (self.now_ms == target_ms and sub_ok)) return;
-                unclocked_spins = 0;
-            } else {
-                unclocked_spins += 1;
-                if (unclocked_spins >= unclocked_probe_spins) return;
-            }
-        }
-    }
-
-    fn delayMs(ptr: *anyopaque, ms: u32) void {
-        const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
-        self.delayMsWithMmio(board.hal_mmio.HardwareMmio.bus(), ms);
-    }
-};
 
 var cpu0_clock: FreestandingClock = .{};
 
@@ -938,12 +747,22 @@ pub fn bootCpu0() callconv(.c) noreturn {
         const cpu0_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu0_heartbeat_ms");
 
         var pacer: hw_wavec_hooks.Cpu0LoopPacer = .{};
+        var last_audio_ipc_ms: u64 = cpu0_clock.now_ms;
         while (true) {
             const touch_ev = cpu0_system_storage.pollTouchHardwareAt(cpu0_clock.now_ms);
             const btn_ev = cpu0_system_storage.pollButtonsHardwareAt(cpu0_clock.now_ms);
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
-            cpu0_system_storage.serviceAudioIpc((mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0);
             pacer.accumulate(cpu0_clock.sampleDtMs(mmio, 16));
+            const ipc_dt_ms: u32 = @intCast(@min(cpu0_clock.now_ms -| last_audio_ipc_ms, std.math.maxInt(u32)));
+            last_audio_ipc_ms = cpu0_clock.now_ms;
+            const dap_active = if (cpu0_system_storage.runtime.apps.activeApp()) |a|
+                std.mem.eql(u8, a.id, FullSystem.dap_mod.DapApp.app_id)
+            else
+                false;
+            cpu0_system_storage.serviceAudioIpc(
+                (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0,
+                if (dap_active) 0 else ipc_dt_ms,
+            );
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
             const has_work = touch_ev or btn_ev or cpu0_system_storage.tick_count == 0 or
                 cpu0_system_storage.runtime.quick_shade_requested or cpu0_system_storage.runtime.compositor.dirty.isDirty();
@@ -995,6 +814,7 @@ comptime {
 pub fn main() void {}
 
 test {
+    _ = cpu0_boot_hw;
     _ = in_place_init;
     _ = hw_services_mod;
     _ = hw_input_wiring;
@@ -1364,4 +1184,164 @@ test "FullSystem.tick accepts dt_ms=0 cleanly without fabricating elapsed time" 
     const res = sys.tick(0);
     try std.testing.expectEqualStrings("launcher", res.active_app_id);
     try std.testing.expectEqual(@as(u32, 1), sys.tick_count);
+}
+
+test "serviceAudioIpc flushes pending volume/mute before stale SharedSnapshot sync" {
+    if (!full_stack_enabled) return;
+    var sys: FullSystem = undefined;
+    try sys.init();
+    defer sys.deinit();
+
+    // Shared loopback RPC channel between CPU0 client and an in-process CPU1 AudioDaemon.
+    var pair: board.ipc_transport.LoopbackPair = .{};
+    pair.init();
+    const cpu0_chan = pair.cpu0Channel();
+    var cpu1_chan = pair.cpu1Channel();
+
+    var snapshot: FullSystem.fw_os_audio.SharedSnapshot = .{};
+    sys.attachAudioIpc(cpu0_chan, &snapshot);
+
+    const DaemonTransport = struct {
+        fn send(ctx: *anyopaque, bytes: []const u8) FullSystem.fw_rpc.Transport.Error!void {
+            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
+            if (!ch.send(bytes)) return error.LinkFull;
+        }
+        fn receive(ctx: *anyopaque, into: []u8) FullSystem.fw_rpc.Transport.Error!usize {
+            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
+            return ch.receive(into);
+        }
+        fn poll(ctx: *anyopaque) usize {
+            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
+            return ch.poll();
+        }
+        const vtable: FullSystem.fw_rpc.Transport.VTable = .{ .send = send, .receive = receive, .poll = poll };
+    };
+
+    var daemon_rx: [FullSystem.fw_os_audio.protocol.Env.max_frame]u8 = @splat(0);
+    var daemon_tx: [FullSystem.fw_os_audio.protocol.Env.max_frame]u8 = @splat(0);
+    var daemon = FullSystem.fw_os_audio.AudioDaemon.init(
+        FullSystem.fw_os_audio.AudioPipeline.noop(),
+        FullSystem.fw_os_audio.AmpHardware.noop(),
+        .{},
+        &snapshot,
+    );
+    daemon.attachRpc(.{ .ctx = @ptrCast(&cpu1_chan), .vtable = &DaemonTransport.vtable }, &daemon_rx);
+
+    // Complete hello handshake and publish an initial baseline CPU1 snapshot (-40 half-dB, unmuted).
+    sys.serviceAudioIpc(true, 0);
+    daemon.tick(10, &daemon_tx, 0);
+    daemon.publishSnapshot();
+    sys.serviceAudioIpc(true, 0);
+    try std.testing.expect(sys.audio_client.isReady());
+
+    // Simulate user pressing Volume Up (+4 steps) while CPU1 publishes a stale snapshot.
+    const step_before = sys.dap_app.inner.dsp_state.volume.step;
+    sys.dap_app.inner.handleAction(.{ .volume_up = 4 });
+    const expected_step = sys.dap_app.inner.dsp_state.volume.step;
+    try std.testing.expectEqual(step_before + 4, expected_step);
+    const expected_atten: i16 = -@as(i16, sys.dap_app.inner.dsp_state.volume.attenuationHalfDb());
+
+    // CPU1 republishes stale pre-command snapshot right before CPU0 services IPC.
+    daemon.publishSnapshot();
+    sys.serviceAudioIpc(true, 0);
+    // Pending command must be flushed and UI volume step must NOT be clobbered by stale snapshot.
+    try std.testing.expectEqual(FullSystem.dap_mod.app.DaemonCommandKind.none, sys.dap_app.inner.last_command.kind);
+    try std.testing.expectEqual(expected_step, sys.dap_app.inner.dsp_state.volume.step);
+
+    // CPU1 processes the flushed command and publishes updated snapshot; CPU0 syncs cleanly.
+    daemon.tick(20, &daemon_tx, 0);
+    daemon.publishSnapshot();
+    sys.serviceAudioIpc(true, 0);
+    try std.testing.expectEqual(expected_atten, daemon.buildStatus().volume_half_db);
+    try std.testing.expectEqual(expected_step, sys.dap_app.inner.dsp_state.volume.step);
+
+    // Verify Toggle Mute also survives a concurrent stale snapshot and propagates to CPU1.
+    sys.dap_app.inner.handleAction(.toggle_mute);
+    try std.testing.expect(sys.dap_app.inner.dsp_state.volume.muted);
+    daemon.publishSnapshot();
+    sys.serviceAudioIpc(true, 0);
+    try std.testing.expect(sys.dap_app.inner.dsp_state.volume.muted);
+    daemon.tick(30, &daemon_tx, 0);
+    daemon.publishSnapshot();
+    sys.serviceAudioIpc(true, 0);
+    try std.testing.expect(daemon.buildStatus().muted);
+    try std.testing.expectEqual(expected_atten, daemon.buildStatus().volume_half_db);
+    try std.testing.expect(sys.dap_app.inner.dsp_state.volume.muted);
+    try std.testing.expectEqual(expected_step, sys.dap_app.inner.dsp_state.volume.step);
+
+    // Unmuting restores playback at the exact preserved volume step.
+    sys.dap_app.inner.handleAction(.toggle_mute);
+    daemon.publishSnapshot();
+    sys.serviceAudioIpc(true, 0);
+    daemon.tick(40, &daemon_tx, 0);
+    daemon.publishSnapshot();
+    sys.serviceAudioIpc(true, 0);
+    try std.testing.expect(!daemon.buildStatus().muted);
+    try std.testing.expectEqual(expected_atten, daemon.buildStatus().volume_half_db);
+    try std.testing.expect(!sys.dap_app.inner.dsp_state.volume.muted);
+    try std.testing.expectEqual(expected_step, sys.dap_app.inner.dsp_state.volume.step);
+}
+
+test "pollHardwareTelemetry wraps telemetry_seq past u32 max and samples 3.5mm/4.4mm jack-detect GPIOs" {
+    if (!full_stack_enabled) return;
+    var sys: FullSystem = undefined;
+    try sys.init();
+    defer sys.deinit();
+
+    const MockTelHw = struct {
+        port_in: [16]u32 = @splat(0),
+        ipc_words: [8]u32 = @splat(0),
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr2) return s.port_in[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const tel_base = board.ipc_layout.mailbox_header.base + board.ipc_layout.telemetry_bridge_offset;
+            if (addr >= tel_base and addr < tel_base + 32) {
+                s.ipc_words[(addr - tel_base) / 4] = val;
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: MockTelHw = .{};
+    // Both jacks unplugged: 3.5mm SE active-LOW -> HIGH; 4.4mm BAL Rev 1.1 U459 active-HIGH -> LOW.
+    hw.port_in[board.gpio.audio.hp_jack_det_35_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_35_n.port.pin);
+    hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] &= ~(@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
+
+    sys.telemetry_seq = std.math.maxInt(u32);
+    sys.pollHardwareTelemetry(hw.bus(), 60_000);
+    // Must wrap past u32 max to 1 (skipping 0), never saturating.
+    try std.testing.expectEqual(@as(u32, 1), sys.telemetry_seq);
+    try std.testing.expectEqual(@as(u32, 2), hw.ipc_words[1]);
+    try std.testing.expect(!sys.dap_app.inner.out_ctrl.env.se_jack_inserted);
+    try std.testing.expect(!sys.dap_app.inner.out_ctrl.env.bal_jack_inserted);
+
+    // Plug in both jacks: 3.5mm SE -> LOW; 4.4mm BAL -> HIGH.
+    hw.port_in[board.gpio.audio.hp_jack_det_35_n.port.bank] &= ~(@as(u32, 1) << board.gpio.audio.hp_jack_det_35_n.port.pin);
+    hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
+
+    sys.pollHardwareTelemetry(hw.bus(), 120_000);
+    try std.testing.expectEqual(@as(u32, 2), sys.telemetry_seq);
+    try std.testing.expectEqual(@as(u32, 4), hw.ipc_words[1]);
+    try std.testing.expect(sys.dap_app.inner.out_ctrl.env.se_jack_inserted);
+    try std.testing.expect(sys.dap_app.inner.out_ctrl.env.bal_jack_inserted);
 }

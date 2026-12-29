@@ -39,10 +39,15 @@ entrypoint consuming the top-level Rev 1.1 virtual hardware catalog in
   `ra8-dap-ereader-mcp` CLI and JSON-RPC 2.0 server registering `ereader` in
   `ra8.board.BoardRegistry` with `--parts-dir`, persistent host FAT32 microSD
   images, and virtual camera PGM input.
-- `emu/web_server.zig`, `emu/web_http.zig`, `emu/web_session.zig`,
-  `emu/web_session_json.zig`, `emu/web_audio.zig`, `emu/web_sd.zig`, &
-  `emu/web_sd_fat.zig`: Virtual Handheld HTTP/SSE server, dual-core session
-  engine, audio tap ring, and streaming FAT32 microSD storage.
+- `emu/files_and_apps_e2e.zig` & `emu/full_device_e2e.zig`: End-to-end FAT32
+  file manager, `.fwapp` v3 installer, reader/DAP cold-reboot persistence
+  (`/STATE/DEVICE.JSN`), and full-device interactive suites.
+- `emu/web_server.zig`, `emu/web_http.zig`, `emu/web_http_e2e.zig`,
+  `emu/web_session.zig`, `emu/web_session_json.zig`, `emu/web_audio.zig`,
+  `emu/web_png.zig`, `emu/web_sd.zig`, `emu/web_sd_fat.zig`, &
+  `emu/web_ui.html`: Virtual Handheld HTTP/SSE server, dual-core session
+  engine, audio tap ring, and streaming FAT32 microSD storage (see
+  [`WEB_HANDHELD.md`](WEB_HANDHELD.md)).
 
 ## Running Live Dual-Core Boot, Persistent SD & MCP
 
@@ -82,7 +87,7 @@ session shutdown.
 | `ereader_run` | `rounds`, `cpu0_steps`, `cpu1_steps`, `until_epd_refresh`, `until_audio_playing` | Step CPU0/CPU1 in lockstep rounds |
 | `ereader_sd_attach` | `image_path`, `size_mb`, `format_fat32`, `label`, `writable` | Mount a host FAT32 `.img` or format a fresh card on `SDHI1` |
 | `ereader_sd_eject` | `sync_to_disk` (default `true`) | Eject microSD from `SDHI1` and atomically flush writable changes to disk |
-| `ereader_control` | `cmd`, optional `arg` | Invoke any `parts/` `Mounted.control` knob (e.g. `pd.contract`, `thermal.temp_mc`, `sd.present`, `wifi.link`, `bt.link`) |
+| `ereader_control` | `cmd`, optional `arg` | Invoke any `parts/` `Mounted.control` knob (e.g. `pd.contract`, `thermal.temp_mc`, `sd.present`, `wifi.telemetry`, `bt.link`, `button.press`) |
 | `ereader_peripheral_state` | *(none)* | Read live EPD, touch, PMIC, SDHI, audio/IPC, and board fault telemetry |
 | `ereader_capture_epd` | `output_path`, `include_base64` | Capture `1072x1448` grayscale PNG of the `ED060KHE` framebuffer |
 | `ereader_touch_tap` | `x`, `y`, `pressure`, `run_rounds` | Inject a `TT21100` touch tap and step through EPD refresh |
@@ -90,5 +95,6 @@ session shutdown.
 | `ereader_reset` | *(none)* | Flush writable SD state and tear down the active session |
 
 For the complete `Mounted.control` command catalog (`pd.contract`, `sd.present`,
-`amp.jack`, `cam.image`, `wifi.link`, `bt.link`, `faults.clear`, and more), see
+`amp.jack`, `button.press`, `wifi.telemetry`, `bt.link`, `bt.connect`,
+`faults.clear`, and more), see
 [`parts/README.md`](../parts/README.md#runtime-control-knobs-mountedcontrol).

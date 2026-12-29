@@ -645,16 +645,16 @@ pub fn HwServices(
             }
         }
 
-        /// Honestly gates microphone WAV capture on an active RX PCM sample feeder
-        /// (`mic_rx_pcm_attached`). Without a live CPU1->CPU0 RX PCM path, recording
-        /// attempts fail immediately with `.backend_unavailable` instead of ticking
-        /// silently and discarding the clip on stop.
+        /// Coordinates live TLV320ADC5120 wake + CPU1 SSIE1 RX Mic VU metering
+        /// (`ring.setMicCapture`) with honest WAV clip persistence: if no RX PCM
+        /// frames arrived via `feedMicRxFramesI32`, stopping rolls back `.saved`
+        /// cleanly to `.idle` with `.backend_unavailable` instead of saving an empty file.
         pub fn serviceMicRecorder(
             self: *Self,
             dap_app: *DapMod.DapApp,
             ring: DapMod.PcmStagingRing,
         ) void {
-            if (!self.mic_rx_pcm_attached) {
+            if (!dap_app.recorder.backend_attached) {
                 if (self.mic_capture_active) {
                     self.rec_writer = null;
                     self.rec_written_bytes = 0;
@@ -670,17 +670,22 @@ pub fn HwServices(
                 }
                 return;
             }
-            const want_mic = dap_app.recorder.backend_attached and dap_app.recorder.state == .recording;
+            const want_mic = dap_app.recorder.state == .recording;
             if (want_mic != self.mic_capture_active) {
                 if (want_mic) {
                     self.ensureMicAdcAwake();
                     Media.beginMicRecording(self);
                 } else {
                     Media.finishMicRecording(self) catch |err| {
-                        if (err == media_hooks_mod.MicRecordError.NoRxPcmSamples and dap_app.recorder.state == .saved) {
+                        if ((err == media_hooks_mod.MicRecordError.NoRxPcmSamples or !self.mic_rx_pcm_attached) and
+                            dap_app.recorder.state == .saved)
+                        {
                             dap_app.recorder.saved_clips -|= 1;
                             dap_app.recorder.state = .idle;
+                            dap_app.recorder.elapsed_ms = 0;
+                            dap_app.recorder.peak_dbfs_tenths = null;
                             dap_app.recorder.last_error = .backend_unavailable;
+                            dap_app.dirty_refresh = .fast_du;
                         }
                     };
                 }
@@ -1292,7 +1297,7 @@ test "restoreDapStateRecord restores eq_preset, dac_filter, route, and SE-clampe
     try std.testing.expectEqual(TestStubDap.dsp.DacFilterPreset.linear_phase_fast_apodizing, dapp_bal.dsp_state.dac_filter);
 }
 
-test "serviceMicRecorder honestly gates recording when no RX PCM feeder is attached" {
+test "serviceMicRecorder activates live SSIE1 mic capture and rolls back empty clips honestly on stop" {
     const Svc = HwServices(
         TestStubOs,
         TestStubComms,
@@ -1306,18 +1311,36 @@ test "serviceMicRecorder honestly gates recording when no RX PCM feeder is attac
     var mmio_mock = TestMockMmio{};
     var svc = Svc{ .mmio = mmio_mock.bus() };
     var dapp = TestStubDap.DapApp{};
-    dapp.recorder.backend_attached = true;
-    dapp.recorder.state = .recording;
-    dapp.recorder.elapsed_ms = 250;
-
     var ctrl = board.ipc_layout.PcmStagingCtrl{};
     var ring_words: [8]u32 = @splat(0);
     const ring = TestStubDap.PcmStagingRing.fromSlice(&ctrl, &ring_words);
 
+    // 1. Without CPU1 audio backend attached, recording is rejected immediately.
+    dapp.recorder.backend_attached = false;
+    dapp.recorder.state = .recording;
+    dapp.recorder.elapsed_ms = 250;
     svc.serviceMicRecorder(&dapp, ring);
     try std.testing.expectEqual(@as(u8, 0), ctrl.mic_capture_en);
     try std.testing.expect(!svc.mic_capture_active);
     try std.testing.expectEqual(.idle, dapp.recorder.state);
     try std.testing.expectEqual(@as(u32, 0), dapp.recorder.elapsed_ms);
+    try std.testing.expectEqual(.backend_unavailable, dapp.recorder.last_error);
+
+    // 2. With CPU1 audio backend attached, recording activates SSIE1 RX capture for live Mic VU.
+    dapp.recorder.backend_attached = true;
+    dapp.recorder.last_error = .none;
+    dapp.recorder.state = .recording;
+    svc.serviceMicRecorder(&dapp, ring);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.mic_capture_en);
+    try std.testing.expect(svc.mic_capture_active);
+
+    // 3. Stopping without any RX PCM frames fed honestly rolls back saved_clips and sets backend_unavailable.
+    dapp.recorder.saved_clips = 1;
+    dapp.recorder.state = .saved;
+    svc.serviceMicRecorder(&dapp, ring);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.mic_capture_en);
+    try std.testing.expect(!svc.mic_capture_active);
+    try std.testing.expectEqual(@as(u16, 0), dapp.recorder.saved_clips);
+    try std.testing.expectEqual(.idle, dapp.recorder.state);
     try std.testing.expectEqual(.backend_unavailable, dapp.recorder.last_error);
 }

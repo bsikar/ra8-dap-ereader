@@ -106,14 +106,14 @@ pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
     const pkt_len: usize = @as(usize, out[0]) | (@as(usize, out[1]) << 8);
     if (pkt_len < 7) {
         // HUM Ch 39.3.4 clean idle abort: set WAIT|ACKBT, wait trailing byte, issue STOP,
-        // dummy-read ICDRR to release SCL, wait for ICSR2.STOP, then clear flags + WAIT/ACKBT.
+        // dummy-read ICDRR to release SCL, clear WAIT|ACKBT so deferred STOP fires, then wait STOP.
         riicSetIcmr3(mmio, base, riic_icmr3_wait | riic_icmr3_ackbt, 0);
         _ = riicWaitFlag(mmio, base, riic_icsr2_rdrf, riic_poll_limit);
         mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
         mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
         _ = mmio.read8(base + riic.off_icdrr);
-        _ = riicWaitStopAndClear(mmio, base, riic_poll_limit);
         riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
+        _ = riicWaitStopAndClear(mmio, base, riic_poll_limit);
         return 2;
     }
 
@@ -131,8 +131,8 @@ pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
         }
         out[idx] = mmio.read8(base + riic.off_icdrr);
     }
-    _ = riicWaitStopAndClear(mmio, base, riic_poll_limit);
     riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
+    _ = riicWaitStopAndClear(mmio, base, riic_poll_limit);
     return want;
 }
 
@@ -652,7 +652,7 @@ test "readTt21100PacketRiic0 handles idle < 7 packet with HUM Ch 39.3.4 dummy IC
             if (off == riic.off_iccr2) return s.iccr2;
             if (off == riic_off_icmr3) return s.icmr3;
             if (off == riic.off_icsr2) {
-                if (s.stop_pending and !s.awaiting_icdrr_release) {
+                if (s.stop_pending and !s.awaiting_icdrr_release and (s.icmr3 & riic_icmr3_wait) == 0) {
                     if (s.cur_stop_wait > 0) s.cur_stop_wait -= 1;
                     if (s.cur_stop_wait == 0) {
                         s.stop_pending = false;

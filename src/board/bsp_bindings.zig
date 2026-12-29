@@ -299,6 +299,7 @@ pub const HardwareRiicBus = struct {
     fn clearIcmr3WaitAndNack(self: *const HardwareRiicBus, base: usize) void {
         const mr3 = self.mmio.read8(base + riic_off_icmr3);
         const cleared = mr3 & ~(riic_icmr3_wait | riic_icmr3_ackbt);
+        self.mmio.write8(base + riic_off_icmr3, mr3 | riic_icmr3_ackwp);
         self.mmio.write8(base + riic_off_icmr3, cleared | riic_icmr3_ackwp);
         self.mmio.write8(base + riic_off_icmr3, cleared & ~riic_icmr3_ackwp);
     }
@@ -379,8 +380,10 @@ pub const HardwareRiicBus = struct {
             }
             slot.* = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
         }
-        // HUM Ch 39.3.4: wait for ICSR2.STOP and clear STOP/NACKF/AL, then clear WAIT and ACKBT.
-        defer self.clearIcmr3WaitAndNack(base);
+        // HUM Ch 39.3.4: clear WAIT and ACKBT immediately after the final ICDRR read so the
+        // deferred STOP condition fires cleanly on RA8P1 silicon and ra8-emulator RIIC, then
+        // wait for ICSR2.STOP and clear STOP/NACKF/AL before the next START.
+        self.clearIcmr3WaitAndNack(base);
         try self.waitStopAndClear(base);
     }
 
@@ -733,7 +736,7 @@ const TestMmio = struct {
         const self: *TestMmio = @ptrCast(@alignCast(ptr));
         const off = addr & 0xFF;
         if (off == hal_mmio.riic.off_icsr2) {
-            if (self.stop_pending and !self.stall_stop_forever and !self.require_icdrr_release) {
+            if (self.stop_pending and !self.stall_stop_forever and !self.require_icdrr_release and (self.icmr3_val & HardwareRiicBus.riic_icmr3_wait) == 0) {
                 if (self.stop_delay_polls > 0) {
                     self.stop_delay_polls -= 1;
                 }

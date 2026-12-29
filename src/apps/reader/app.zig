@@ -149,8 +149,8 @@ pub const ReaderApp = struct {
         self.ctrl.needs_redraw = true;
     }
 
-    /// Global `ui_gfx` CJK glyph atlas attach (call as `ReaderApp.attachCjkAtlas(&atlas)`).
-    pub const attachCjkAtlas = ui_gfx.attachCjkAtlas;
+    /// Global `ui_gfx` TrueType fallback font attach (call as `ReaderApp.attachFallbackFont(&font)`).
+    pub const attachFallbackFont = ui_gfx.attachFallbackFont;
 
     fn readStreamedCbzPage(ctx: ?*anyopaque, entry_offset: u64, compressed_size: u32, dst: []u8) @import("cbz_decoder.zig").DecodeError![]const u8 {
         const self: *ReaderApp = @ptrCast(@alignCast(ctx orelse return error.IoFailed));
@@ -1597,11 +1597,11 @@ test "ReaderApp host bindings: dict backend, NPU translate backend, CJK atlas, a
     try std.testing.expect(!reader_app.lookupWord("melange", 300, 300));
     reader_app.dict_popup.close();
 
-    // (d) CJK atlas passthrough to the global `ui_gfx` font fallback.
-    var atlas = ui_gfx.CjkAtlas.init();
-    ReaderApp.attachCjkAtlas(&atlas);
-    try std.testing.expect(ui_gfx.attachedCjkAtlas() == &atlas);
-    ui_gfx.detachCjkAtlas();
+    // (d) TrueType fallback font passthrough to the global `ui_gfx` font engine.
+    var fb_font = ui_gfx.FallbackFont.init();
+    ReaderApp.attachFallbackFont(&fb_font);
+    try std.testing.expect(ui_gfx.attachedFallbackFont() == &fb_font);
+    ui_gfx.detachFallbackFont();
 
     // (c) CBZ page loader bound to a mock SD reader + caller-owned decode scratch.
     const MockSd = struct {

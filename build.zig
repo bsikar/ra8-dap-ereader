@@ -30,16 +30,33 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run host unit and integration tests for ra8-dap-ereader");
 
+    const FwPathHelper = struct {
+        fn resolve(builder: *std.Build, local_root: ?[]const u8, dep: ?*std.Build.Dependency, rel: []const u8) std.Build.LazyPath {
+            if (local_root) |fw| {
+                return .{ .cwd_relative = builder.pathJoin(&.{ fw, rel }) };
+            }
+            return dep.?.path(rel);
+        }
+    };
+    const fw_ttf_mod = b.createModule(.{
+        .root_source_file = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/codecs/fw_ttf/src/root.zig"),
+    });
+    const literata_latin1_ttf = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/os/fw_fonts/literata_latin1.ttf");
+
     // Shared concrete display-agnostic graphics/font/icon engine (ui_gfx).
     const ui_gfx_mod = b.createModule(.{
         .root_source_file = b.path("src/apps/ui_gfx/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "fw_ttf", .module = fw_ttf_mod }},
     });
+    ui_gfx_mod.addAnonymousImport("literata_latin1.ttf", .{ .root_source_file = literata_latin1_ttf });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui_gfx_mod })).step);
     const ui_gfx_fs_mod = b.createModule(.{
         .root_source_file = b.path("src/apps/ui_gfx/root.zig"),
+        .imports = &.{.{ .name = "fw_ttf", .module = fw_ttf_mod }},
     });
+    ui_gfx_fs_mod.addAnonymousImport("literata_latin1.ttf", .{ .root_source_file = literata_latin1_ttf });
     const board_mod = b.createModule(.{
         .root_source_file = b.path("src/board/root.zig"),
         .target = target,
@@ -81,14 +98,6 @@ pub fn build(b: *std.Build) void {
     }
 
     // Wire all 12 reusable firmware libraries from -Dfw-root or pinned .ra8_firmware.
-    const FwPathHelper = struct {
-        fn resolve(builder: *std.Build, local_root: ?[]const u8, dep: ?*std.Build.Dependency, rel: []const u8) std.Build.LazyPath {
-            if (local_root) |fw| {
-                return .{ .cwd_relative = builder.pathJoin(&.{ fw, rel }) };
-            }
-            return dep.?.path(rel);
-        }
-    };
     const fw_audio_dsp_mod = b.createModule(.{
         .root_source_file = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/drivers/fw_audio/src/dsp/root.zig"),
     });

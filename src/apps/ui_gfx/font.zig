@@ -1,40 +1,394 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Freestanding 4-bit antialiased RLE font renderer, UTF-8 decoder with real
-//! Latin-1 Extended diacritic rendering, optional paged CJK/multilingual atlas
-//! fallback, measurement, alignment, and word-wrapping engine for `ui_gfx`.
+//! Freestanding `fw_ttf`-backed 4-bit antialiased TrueType font renderer for `ui_gfx`.
+//!
+//! Replaces the offline pre-baked `"UIGF"` (`fonts_pack.bin`) and `"UIGC"`
+//! (`CJK_24.UIGC`) binary formats with live TrueType outline rasterization over
+//! embedded `literata_latin1.ttf` plus drop-in standard `.TTF`/`.OTF`/`.TTC`
+//! fallback fonts from microSD or Octal-NOR XIP, backed by a bounded zero-heap
+//! static LRU packed-`gray4` glyph bitmap cache (zero per-pixel integer division).
 
 const std = @import("std");
+const fw_ttf = @import("fw_ttf");
 const surface = @import("surface.zig");
-const font_data = @import("font_data.zig");
-const cjk_atlas = @import("cjk_atlas.zig");
+const ttf_fallback = @import("ttf_fallback.zig");
 
-pub const FontId = font_data.FontId;
 pub const Surface = surface.Surface;
 pub const Color = surface.Color;
 pub const Rect = surface.Rect;
 
+/// Embedded Latin-1 Literata TrueType face from `ra8-firmware/libs/os/fw_fonts`.
+pub const embedded_ttf_bytes: []const u8 = @embedFile("literata_latin1.ttf");
+
+/// Preserved semantic font face identifiers across all `ra8-dap-ereader` apps.
+pub const FontId = enum(u8) {
+    sans_18 = 0,
+    sans_24 = 1,
+    sans_34_bold = 2,
+    serif_20 = 3,
+    serif_24 = 4,
+    serif_28 = 5,
+    serif_34 = 6,
+};
+
+pub const FaceSpec = struct {
+    px_height: u8,
+    bold: bool,
+};
+
+pub const FaceMetrics = struct {
+    ascent: u16,
+    descent: u16,
+    line_height: u16,
+};
+
 pub const TextAlign = enum(u8) { left, center, right };
 
-const fallback_qmark_idx: u8 = '?' - 0x20;
+pub const min_px_height: u8 = 8;
+pub const max_px_height: u8 = 64;
 
-var attached_cjk_atlas: ?*cjk_atlas.CjkAtlas = null;
+/// Bounded static LRU cache parameters (zero heap, lives in `.bss`).
+pub const cache_pool_bytes: usize = 24 * 1024;
+pub const cache_max_entries: usize = 192;
+const hash_buckets: usize = 256;
+const empty_bucket: u8 = 0;
+const ttf_scratch_bytes: usize = 16 * 1024;
+const raster_max_dim: usize = 64;
 
-/// Attaches a caller-owned paged `CjkAtlas` for transparent fallback rendering
-/// and measurement of Unicode codepoints `>= U+0100` outside the embedded pack.
-pub fn attachCjkAtlas(atlas: *cjk_atlas.CjkAtlas) void {
-    attached_cjk_atlas = atlas;
+pub const CacheStats = struct {
+    hits: u32 = 0,
+    misses: u32 = 0,
+    evictions: u32 = 0,
+    compactions: u32 = 0,
+    pool_used: usize = 0,
+    entry_count: usize = 0,
+};
+
+const CacheKey = struct {
+    cp: u21,
+    px_h: u8,
+    flags: u8, // bit 0 = bold, bit 1 = fallback_face
+};
+
+const CacheEntry = struct {
+    cp: u21 = 0,
+    px_h: u8 = 0,
+    flags: u8 = 0,
+    width: u8 = 0,
+    height: u8 = 0,
+    x_off: i8 = 0,
+    y_off: i8 = 0,
+    advance: u8 = 0,
+    pool_off: u16 = 0,
+    pool_len: u16 = 0,
+    last_used: u32 = 0,
+};
+
+const GlyphCache = struct {
+    pool: [cache_pool_bytes]u8 = @splat(0),
+    entries: [cache_max_entries]CacheEntry = @splat(.{}),
+    hash_table: [hash_buckets]u8 = @splat(empty_bucket),
+    ttf_scratch: [ttf_scratch_bytes]u8 = @splat(0),
+    gray8_buf: [raster_max_dim * raster_max_dim]u8 = @splat(0),
+    pool_used: usize = 0,
+    entry_count: usize = 0,
+    clock: u32 = 0,
+    hits: u32 = 0,
+    misses: u32 = 0,
+    evictions: u32 = 0,
+    compactions: u32 = 0,
+
+    fn reset(self: *GlyphCache) void {
+        @memset(&self.hash_table, empty_bucket);
+        self.pool_used = 0;
+        self.entry_count = 0;
+        self.clock = 0;
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+        self.compactions = 0;
+    }
+
+    inline fn hashKey(key: CacheKey) usize {
+        var h: u32 = @as(u32, key.cp) *% 2654435761;
+        h ^= (@as(u32, key.px_h) << 8) | @as(u32, key.flags);
+        h ^= h >> 16;
+        return @intCast(h & (hash_buckets - 1));
+    }
+
+    fn lookup(self: *GlyphCache, key: CacheKey) ?*const CacheEntry {
+        if (self.entry_count == 0) return null;
+        var idx = hashKey(key);
+        var probes: usize = 0;
+        while (probes < hash_buckets) : (probes += 1) {
+            const raw_slot = self.hash_table[idx];
+            if (raw_slot == empty_bucket) return null;
+            const e = &self.entries[raw_slot - 1];
+            if (e.cp == key.cp and e.px_h == key.px_h and e.flags == key.flags) {
+                self.clock +%= 1;
+                if (self.clock == 0) self.clock = 1;
+                e.last_used = self.clock;
+                self.hits += 1;
+                return e;
+            }
+            idx = (idx + 1) & (hash_buckets - 1);
+        }
+        return null;
+    }
+
+    fn insertHash(self: *GlyphCache, key: CacheKey, slot: u8) void {
+        var idx = hashKey(key);
+        var probes: usize = 0;
+        while (probes < hash_buckets) : (probes += 1) {
+            if (self.hash_table[idx] == empty_bucket) {
+                self.hash_table[idx] = slot + 1;
+                return;
+            }
+            idx = (idx + 1) & (hash_buckets - 1);
+        }
+    }
+
+    fn rebuildHash(self: *GlyphCache) void {
+        @memset(&self.hash_table, empty_bucket);
+        for (0..self.entry_count) |i| {
+            const e = &self.entries[i];
+            self.insertHash(.{ .cp = e.cp, .px_h = e.px_h, .flags = e.flags }, @intCast(i));
+        }
+    }
+
+    fn ensureSpace(self: *GlyphCache, need_bytes: usize) bool {
+        if (need_bytes > cache_pool_bytes) return false;
+        if (self.entry_count < cache_max_entries and self.pool_used + need_bytes <= cache_pool_bytes) {
+            return true;
+        }
+        const target_free = @max(need_bytes, cache_pool_bytes / 4);
+        var dead: [cache_max_entries]bool = @splat(false);
+        var live_count: usize = self.entry_count;
+        var live_bytes: usize = self.pool_used;
+
+        while (live_count > 0 and (live_count >= cache_max_entries or (cache_pool_bytes - live_bytes) < target_free)) {
+            var victim: usize = 0;
+            var found = false;
+            var min_ts: u32 = std.math.maxInt(u32);
+            for (0..self.entry_count) |i| {
+                if (dead[i]) continue;
+                if (!found or self.entries[i].last_used < min_ts) {
+                    min_ts = self.entries[i].last_used;
+                    victim = i;
+                    found = true;
+                }
+            }
+            if (!found) break;
+            dead[victim] = true;
+            live_count -= 1;
+            live_bytes -= self.entries[victim].pool_len;
+            self.evictions += 1;
+        }
+
+        // Compact surviving entries in ascending pool_off order (always non-overlapping).
+        var dst_idx: usize = 0;
+        var dst_off: usize = 0;
+        for (0..self.entry_count) |i| {
+            if (dead[i]) continue;
+            var e = self.entries[i];
+            if (e.pool_len > 0 and dst_off != e.pool_off) {
+                std.mem.copyForwards(
+                    u8,
+                    self.pool[dst_off .. dst_off + e.pool_len],
+                    self.pool[e.pool_off .. e.pool_off + e.pool_len],
+                );
+            }
+            e.pool_off = @intCast(dst_off);
+            dst_off += e.pool_len;
+            self.entries[dst_idx] = e;
+            dst_idx += 1;
+        }
+        self.entry_count = dst_idx;
+        self.pool_used = dst_off;
+        self.compactions += 1;
+        self.rebuildHash();
+        return self.entry_count < cache_max_entries and self.pool_used + need_bytes <= cache_pool_bytes;
+    }
+
+    fn rasterizeAndInsert(
+        self: *GlyphCache,
+        key: CacheKey,
+        face: *const fw_ttf.Font,
+        gid: u16,
+        scale: f32,
+        bold: bool,
+    ) ?*const CacheEntry {
+        self.misses += 1;
+        const adv = glyphAdvancePx(face, gid, scale, bold);
+        const bbox = face.glyphBitmapBox(gid, scale, scale) catch fw_ttf.BitmapBox{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 };
+
+        var out_w: u8 = 0;
+        var out_h: u8 = 0;
+        var out_x: i8 = 0;
+        var out_y: i8 = 0;
+        var need_bytes: usize = 0;
+
+        const raw_w = bbox.width();
+        const raw_h = bbox.height();
+        const bold_extra: u32 = if (bold and raw_w > 0) 1 else 0;
+        const final_w = raw_w + bold_extra;
+
+        if (!bbox.isEmpty() and final_w <= raster_max_dim and raw_h <= raster_max_dim) {
+            const w_usize: usize = @intCast(raw_w);
+            const fw_usize: usize = @intCast(final_w);
+            const h_usize: usize = @intCast(raw_h);
+            var scratch = fw_ttf.Scratch.init(&self.ttf_scratch);
+            const gray_slice = self.gray8_buf[0 .. fw_usize * h_usize];
+            @memset(gray_slice, 0);
+
+            if (face.makeGlyphBitmap(gid, scale, scale, gray_slice, raw_w, raw_h, fw_usize, &scratch)) |_| {
+                if (bold and w_usize > 0) {
+                    var ry: usize = 0;
+                    while (ry < h_usize) : (ry += 1) {
+                        const row = gray_slice[ry * fw_usize .. ry * fw_usize + fw_usize];
+                        row[w_usize] = row[w_usize - 1];
+                        var rx: usize = w_usize - 1;
+                        while (rx > 0) : (rx -= 1) {
+                            row[rx] = @max(row[rx], row[rx - 1]);
+                        }
+                    }
+                }
+                const stride: usize = (fw_usize + 1) >> 1;
+                need_bytes = stride * h_usize;
+                out_w = @intCast(final_w);
+                out_h = @intCast(raw_h);
+                out_x = @intCast(std.math.clamp(bbox.x0, -128, 127));
+                out_y = @intCast(std.math.clamp(bbox.y0, -128, 127));
+            } else |_| {}
+        }
+
+        if (!self.ensureSpace(need_bytes)) return null;
+
+        const pool_off: u16 = @intCast(self.pool_used);
+        if (need_bytes > 0) {
+            const fw_usize: usize = out_w;
+            const h_usize: usize = out_h;
+            const stride: usize = (fw_usize + 1) >> 1;
+            const dst = self.pool[self.pool_used .. self.pool_used + need_bytes];
+            @memset(dst, 0);
+            var ry: usize = 0;
+            while (ry < h_usize) : (ry += 1) {
+                const src_row = self.gray8_buf[ry * fw_usize .. ry * fw_usize + fw_usize];
+                const dst_row = dst[ry * stride .. ry * stride + stride];
+                var rx: usize = 0;
+                while (rx < fw_usize) : (rx += 1) {
+                    // Exact 0..255 -> 0..15 rounding with zero integer division.
+                    const a4: u4 = @intCast((@as(u16, src_row[rx]) * 15 + 128) >> 8);
+                    if ((rx & 1) == 0) {
+                        dst_row[rx >> 1] = @as(u8, a4) << 4;
+                    } else {
+                        dst_row[rx >> 1] |= a4;
+                    }
+                }
+            }
+            self.pool_used += need_bytes;
+        }
+
+        self.clock +%= 1;
+        if (self.clock == 0) self.clock = 1;
+        const slot_idx: usize = self.entry_count;
+        self.entries[slot_idx] = .{
+            .cp = key.cp,
+            .px_h = key.px_h,
+            .flags = key.flags,
+            .width = out_w,
+            .height = out_h,
+            .x_off = out_x,
+            .y_off = out_y,
+            .advance = adv,
+            .pool_off = pool_off,
+            .pool_len = @intCast(need_bytes),
+            .last_used = self.clock,
+        };
+        self.entry_count += 1;
+        self.insertHash(key, @intCast(slot_idx));
+        return &self.entries[slot_idx];
+    }
+};
+
+var primary_font_parsed: ?fw_ttf.Font = null;
+var attached_fallback_font: ?*const ttf_fallback.FallbackFont = null;
+var glyph_cache: GlyphCache = .{};
+
+fn getPrimaryFont() *const fw_ttf.Font {
+    if (primary_font_parsed == null) {
+        primary_font_parsed = fw_ttf.Font.init(embedded_ttf_bytes) catch unreachable;
+    }
+    return &primary_font_parsed.?;
 }
 
-/// Detaches any active `CjkAtlas` so non-embedded codepoints fall back to `'?'`.
-pub fn detachCjkAtlas() void {
-    attached_cjk_atlas = null;
+/// Maps semantic `FontId` values to optically matched Literata em sizes so
+/// measure, cap-height, and line-height match the ereader UI and reader layouts.
+pub fn faceSpec(font: FontId) FaceSpec {
+    return switch (font) {
+        .sans_18 => .{ .px_height = 16, .bold = false },
+        .sans_24 => .{ .px_height = 21, .bold = false },
+        .sans_34_bold => .{ .px_height = 30, .bold = true },
+        .serif_20 => .{ .px_height = 17, .bold = false },
+        .serif_24 => .{ .px_height = 21, .bold = false },
+        .serif_28 => .{ .px_height = 25, .bold = false },
+        .serif_34 => .{ .px_height = 30, .bold = false },
+    };
 }
 
-/// Returns the currently attached `CjkAtlas`, if any.
-pub fn attachedCjkAtlas() ?*cjk_atlas.CjkAtlas {
-    return attached_cjk_atlas;
+inline fn clampPxHeight(px_height: u8) u8 {
+    return std.math.clamp(px_height, min_px_height, max_px_height);
+}
+
+/// Computes `(ascent, descent, line_height)` for arbitrary em pixel size `px_height`.
+pub fn faceMetricsPx(px_height: u8) FaceMetrics {
+    const px = clampPxHeight(px_height);
+    const px_f: f32 = @floatFromInt(px);
+    const asc_i: i32 = @intFromFloat(@round(px_f * 1.04));
+    const desc_i: i32 = @intFromFloat(@round(px_f * 0.28));
+    const asc: u16 = @intCast(@max(asc_i, 1));
+    const desc: u16 = @intCast(@max(desc_i, 1));
+    return .{
+        .ascent = asc,
+        .descent = desc,
+        .line_height = asc +| desc,
+    };
+}
+
+/// Attaches a caller-owned `FallbackFont` (standard `.TTF`/`.OTF`/`.TTC`) for
+/// transparent rendering and measurement of codepoints outside `literata_latin1.ttf`.
+pub fn attachFallbackFont(fb: *const ttf_fallback.FallbackFont) void {
+    attached_fallback_font = fb;
+    glyph_cache.reset();
+}
+
+/// Detaches any active `FallbackFont` so non-embedded codepoints fall back to `'?'`.
+pub fn detachFallbackFont() void {
+    attached_fallback_font = null;
+    glyph_cache.reset();
+}
+
+/// Returns the currently attached `FallbackFont`, if any.
+pub fn attachedFallbackFont() ?*const ttf_fallback.FallbackFont {
+    return attached_fallback_font;
+}
+
+/// Returns current LRU glyph cache hit/miss/eviction statistics.
+pub fn glyphCacheStats() CacheStats {
+    return .{
+        .hits = glyph_cache.hits,
+        .misses = glyph_cache.misses,
+        .evictions = glyph_cache.evictions,
+        .compactions = glyph_cache.compactions,
+        .pool_used = glyph_cache.pool_used,
+        .entry_count = glyph_cache.entry_count,
+    };
+}
+
+/// Clears all entries from the static LRU glyph cache.
+pub fn resetGlyphCache() void {
+    glyph_cache.reset();
 }
 
 /// Returns the longest prefix length `<= slice.len` that does not split a UTF-8 codepoint.
@@ -84,205 +438,206 @@ const Utf8CodepointIter = struct {
     }
 };
 
+const ResolvedGlyph = struct {
+    face: *const fw_ttf.Font,
+    gid: u16,
+    scale: f32,
+    key_cp: u21,
+    is_fallback: bool,
+};
+
+fn resolveCodepoint(px_h: u8, cp: u21) ResolvedGlyph {
+    const px_f: f32 = @floatFromInt(px_h);
+    const primary = getPrimaryFont();
+    const pgid = primary.findGlyphIndex(cp);
+    if (pgid != 0) {
+        return .{
+            .face = primary,
+            .gid = pgid,
+            .scale = primary.scaleForMappingEmToPixels(px_f),
+            .key_cp = cp,
+            .is_fallback = false,
+        };
+    }
+    if (attached_fallback_font) |fb| {
+        if (fb.font()) |fb_face| {
+            const fgid = fb_face.findGlyphIndex(cp);
+            if (fgid != 0) {
+                return .{
+                    .face = fb_face,
+                    .gid = fgid,
+                    .scale = fb_face.scaleForMappingEmToPixels(px_f),
+                    .key_cp = cp,
+                    .is_fallback = true,
+                };
+            }
+        }
+    }
+    const qgid = primary.findGlyphIndex('?');
+    return .{
+        .face = primary,
+        .gid = qgid,
+        .scale = primary.scaleForMappingEmToPixels(px_f),
+        .key_cp = '?',
+        .is_fallback = false,
+    };
+}
+
+fn glyphAdvancePx(face: *const fw_ttf.Font, gid: u16, scale: f32, bold: bool) u8 {
+    const hm = face.glyphHMetrics(gid);
+    const raw = @as(f32, @floatFromInt(hm.advance_width)) * scale;
+    const rounded: i32 = @intFromFloat(@round(raw));
+    const extra: i32 = if (bold and hm.advance_width > 0) 1 else 0;
+    const min_adv: i32 = if (hm.advance_width > 0) 1 else 0;
+    return @intCast(std.math.clamp(rounded + extra, min_adv, 255));
+}
+
+fn codepointAdvancePx(px_h: u8, bold: bool, cp: u21) u8 {
+    const r = resolveCodepoint(px_h, cp);
+    return glyphAdvancePx(r.face, r.gid, r.scale, bold);
+}
+
+/// Returns the natural line height in pixels for arbitrary `px_height`.
+pub fn lineHeightPx(px_height: u8) u16 {
+    return faceMetricsPx(px_height).line_height;
+}
+
+/// Returns the ascent (top-of-line to baseline) in pixels for arbitrary `px_height`.
+pub fn ascentPx(px_height: u8) u16 {
+    return faceMetricsPx(px_height).ascent;
+}
+
 /// Returns the natural line height in pixels for `font`.
 pub fn lineHeight(font: FontId) u16 {
-    return font_data.faceHeader(font).line_height;
+    return lineHeightPx(faceSpec(font).px_height);
 }
 
 /// Returns the ascent (top-of-line to baseline) in pixels for `font`.
 pub fn ascent(font: FontId) u16 {
-    return font_data.faceHeader(font).ascent;
+    return ascentPx(faceSpec(font).px_height);
 }
 
-fn codepointAdvance(font: FontId, cp: u21) u8 {
-    if (font_data.lookupEmbedded(cp)) |res| {
-        return switch (res) {
-            .direct => |idx| font_data.glyphMeta(font, idx).advance,
-            .composite => |c| font_data.glyphMeta(font, c.base_idx).advance,
-        };
-    }
-    if (cp >= 0x0100) {
-        if (attached_cjk_atlas) |atlas| {
-            if (atlas.lookup(@intCast(cp))) |g| return g.meta.advance;
-        }
-    }
-    return font_data.glyphMeta(font, fallback_qmark_idx).advance;
-}
-
-/// Measures the exact horizontal advance width in pixels of UTF-8 `text` up to newline.
-pub fn measureText(font: FontId, text: []const u8) u16 {
+/// Measures the exact horizontal advance width in pixels of UTF-8 `text` at `px_height`.
+pub fn measureTextPx(px_height: u8, bold: bool, text: []const u8) u16 {
+    const px_h = clampPxHeight(px_height);
     var it = Utf8CodepointIter{ .text = text };
     var total: u32 = 0;
     while (it.next()) |cp| {
         if (cp == '\n') break;
-        total += codepointAdvance(font, cp);
+        total += codepointAdvancePx(px_h, bold, cp);
     }
     return @intCast(@min(total, std.math.maxInt(u16)));
 }
 
-inline fn emitAlphaPixel(surf: *Surface, px: i32, py: i32, alpha4: u4, fg: Color, bg: Color, overlay: bool) void {
-    if (alpha4 == 0 or px < 0 or py < 0) return;
-    if (px >= surf.width() or py >= surf.height()) return;
-    const ux: u16 = @intCast(px);
-    const uy: u16 = @intCast(py);
-    if (alpha4 == 15) {
-        surf.setPixelUncheckedDirty(ux, uy, fg);
-    } else {
-        // Map 4-bit alpha 1..14 to 1..15 coverage out of 16.
-        const cov: u5 = @intCast(@as(u8, alpha4) + (if (alpha4 >= 8) @as(u8, 1) else 0));
-        const dst_bg = if (overlay) surf.getPixel(ux, uy) else bg;
-        surf.blendPixelCov16(ux, uy, fg, dst_bg, cov);
-    }
+/// Measures the exact horizontal advance width in pixels of UTF-8 `text` up to newline.
+pub fn measureText(font: FontId, text: []const u8) u16 {
+    const spec = faceSpec(font);
+    return measureTextPx(spec.px_height, spec.bold, text);
 }
 
-fn blitRle4(
+/// Blits a packed 4-bit grayscale glyph bitmap (`2 px/byte`, row-aligned) with
+/// pre-clipped bounds and ZERO per-pixel integer division.
+fn blitGray4(
     surf: *Surface,
-    rle: []const u8,
+    bits: []const u8,
     width: u8,
     height: u8,
     gx0: i32,
     gy0: i32,
     fg: Color,
     bg: Color,
-    overlay: bool,
 ) void {
     if (width == 0 or height == 0) return;
     const sw: i32 = surf.width();
     const sh: i32 = surf.height();
     if (gx0 >= sw or gy0 >= sh or gx0 + width <= 0 or gy0 + height <= 0) return;
 
-    const total: usize = @as(usize, width) * height;
-    const gw: usize = width;
-    var pixel_i: usize = 0;
-    var pos: usize = 0;
+    const stride: usize = (@as(usize, width) + 1) >> 1;
+    const rx_start: usize = @intCast(@max(@as(i32, 0), -gx0));
+    const ry_start: usize = @intCast(@max(@as(i32, 0), -gy0));
+    const rx_end: usize = @intCast(@min(@as(i32, width), sw - gx0));
+    const ry_end: usize = @intCast(@min(@as(i32, height), sh - gy0));
+    if (rx_start >= rx_end or ry_start >= ry_end) return;
 
-    while (pixel_i < total and pos < rle.len) {
-        const b = rle[pos];
-        pos += 1;
-        const tag = b >> 6;
-        if (tag == 0) {
-            pixel_i += @as(usize, b & 0x3F) + 1;
-        } else if (tag == 1) {
-            const cnt: usize = @as(usize, b & 0x3F) + 1;
-            var k: usize = 0;
-            while (k < cnt and pixel_i < total) : ({
-                k += 1;
-                pixel_i += 1;
-            }) {
-                const rx: i32 = @intCast(pixel_i % gw);
-                const ry: i32 = @intCast(pixel_i / gw);
-                emitAlphaPixel(surf, gx0 + rx, gy0 + ry, 15, fg, bg, overlay);
-            }
-        } else if (tag == 3) {
-            const cnt: usize = @as(usize, (b >> 4) & 0x03) + 1;
-            const a4: u4 = @truncate(b & 0x0F);
-            var k: usize = 0;
-            while (k < cnt and pixel_i < total) : ({
-                k += 1;
-                pixel_i += 1;
-            }) {
-                const rx: i32 = @intCast(pixel_i % gw);
-                const ry: i32 = @intCast(pixel_i / gw);
-                emitAlphaPixel(surf, gx0 + rx, gy0 + ry, a4, fg, bg, overlay);
-            }
-        } else {
-            const cnt: usize = @as(usize, b & 0x3F) + 1;
-            var cur_byte: u8 = 0;
-            var k: usize = 0;
-            while (k < cnt and pixel_i < total) : ({
-                k += 1;
-                pixel_i += 1;
-            }) {
-                const a4: u4 = if ((k & 1) == 0) blk: {
-                    if (pos >= rle.len) break :blk 0;
-                    cur_byte = rle[pos];
-                    pos += 1;
-                    break :blk @truncate(cur_byte >> 4);
-                } else @truncate(cur_byte & 0x0F);
-                const rx: i32 = @intCast(pixel_i % gw);
-                const ry: i32 = @intCast(pixel_i / gw);
-                emitAlphaPixel(surf, gx0 + rx, gy0 + ry, a4, fg, bg, overlay);
+    var ry: usize = ry_start;
+    while (ry < ry_end) : (ry += 1) {
+        const py: u16 = @intCast(gy0 + @as(i32, @intCast(ry)));
+        const row = bits[ry * stride .. ry * stride + stride];
+        var rx: usize = rx_start;
+        while (rx < rx_end) : (rx += 1) {
+            const b = row[rx >> 1];
+            const a4: u4 = if ((rx & 1) == 0) @truncate(b >> 4) else @truncate(b & 0x0F);
+            if (a4 == 0) continue;
+            const px: u16 = @intCast(gx0 + @as(i32, @intCast(rx)));
+            if (a4 == 15) {
+                surf.setPixelUncheckedDirty(px, py, fg);
+            } else {
+                const cov: u5 = @intCast(@as(u8, a4) + (if (a4 >= 8) @as(u8, 1) else 0));
+                surf.blendPixelCov16(px, py, fg, bg, cov);
             }
         }
     }
 
-    const dx0: u16 = @intCast(@max(gx0, 0));
-    const dy0: u16 = @intCast(@max(gy0, 0));
-    const dx1: u16 = @intCast(@min(gx0 + width, sw));
-    const dy1: u16 = @intCast(@min(gy0 + height, sh));
-    if (dx1 > dx0 and dy1 > dy0) surf.markDirtyLocal(Rect.init(dx0, dy0, dx1 - dx0, dy1 - dy0));
+    surf.markDirtyLocal(Rect.init(
+        @intCast(gx0 + @as(i32, @intCast(rx_start))),
+        @intCast(gy0 + @as(i32, @intCast(ry_start))),
+        @intCast(rx_end - rx_start),
+        @intCast(ry_end - ry_start),
+    ));
 }
 
-fn drawDirectGlyph(surf: *Surface, font: FontId, pen_x: i32, top_y: i32, glyph_idx: u8, fg: Color, bg: Color) u8 {
-    const meta = font_data.glyphMeta(font, glyph_idx);
-    if (meta.width > 0 and meta.height > 0) {
-        const rle = font_data.glyphRleBytes(font, meta);
-        blitRle4(surf, rle, meta.width, meta.height, pen_x + meta.x_off, top_y + meta.y_off, fg, bg, false);
+fn drawCodepointPx(
+    surf: *Surface,
+    px_h: u8,
+    bold: bool,
+    base_ascent: i32,
+    pen_x: i32,
+    top_y: i32,
+    cp: u21,
+    fg: Color,
+    bg: Color,
+) u8 {
+    const r = resolveCodepoint(px_h, cp);
+    const flags: u8 = (@as(u8, @intFromBool(bold))) | (@as(u8, @intFromBool(r.is_fallback)) << 1);
+    const key = CacheKey{ .cp = r.key_cp, .px_h = px_h, .flags = flags };
+
+    const entry = glyph_cache.lookup(key) orelse
+        glyph_cache.rasterizeAndInsert(key, r.face, r.gid, r.scale, bold) orelse
+        return glyphAdvancePx(r.face, r.gid, r.scale, bold);
+
+    if (entry.width > 0 and entry.height > 0) {
+        const bits = glyph_cache.pool[entry.pool_off .. entry.pool_off + entry.pool_len];
+        blitGray4(
+            surf,
+            bits,
+            entry.width,
+            entry.height,
+            pen_x + entry.x_off,
+            top_y + base_ascent + entry.y_off,
+            fg,
+            bg,
+        );
     }
-    return meta.advance;
+    return entry.advance;
 }
 
-fn drawCodepoint(surf: *Surface, font: FontId, pen_x: i32, top_y: i32, cp: u21, fg: Color, bg: Color) u8 {
-    if (font_data.lookupEmbedded(cp)) |res| {
-        switch (res) {
-            .direct => |idx| return drawDirectGlyph(surf, font, pen_x, top_y, idx, fg, bg),
-            .composite => |c| {
-                const adv = drawDirectGlyph(surf, font, pen_x, top_y, c.base_idx, fg, bg);
-                const mark_meta = font_data.glyphMeta(font, c.mark_idx);
-                if (mark_meta.width > 0 and mark_meta.height > 0) {
-                    const m_off = font_data.compositeMarkOffset(font, c.comp_idx);
-                    const rle = font_data.glyphRleBytes(font, mark_meta);
-                    blitRle4(
-                        surf,
-                        rle,
-                        mark_meta.width,
-                        mark_meta.height,
-                        pen_x + m_off.x_off,
-                        top_y + m_off.y_off,
-                        fg,
-                        bg,
-                        true,
-                    );
-                }
-                return adv;
-            },
-        }
-    }
-    if (cp >= 0x0100) {
-        if (attached_cjk_atlas) |atlas| {
-            if (atlas.header()) |hdr| {
-                if (atlas.lookup(@intCast(cp))) |g| {
-                    if (g.meta.width > 0 and g.meta.height > 0) {
-                        const baseline_shift: i32 = @as(i32, font_data.faceHeader(font).ascent) - @as(i32, hdr.ascent);
-                        blitRle4(
-                            surf,
-                            g.rle_bytes,
-                            g.meta.width,
-                            g.meta.height,
-                            pen_x + g.meta.x_off,
-                            top_y + baseline_shift + g.meta.y_off,
-                            fg,
-                            bg,
-                            false,
-                        );
-                    }
-                    return g.meta.advance;
-                }
-            }
-        }
-    }
-    return drawDirectGlyph(surf, font, pen_x, top_y, fallback_qmark_idx, fg, bg);
-}
-
-/// Draws single-line 4-bit antialiased text at `(x, y)` (top of line box).
-pub fn drawText(surf: *Surface, font: FontId, x: i32, y: i32, text: []const u8, fg: Color, bg: Color) void {
+/// Draws single-line 4-bit antialiased text at arbitrary pixel height `px_height`.
+pub fn drawTextPx(surf: *Surface, px_height: u8, bold: bool, x: i32, y: i32, text: []const u8, fg: Color, bg: Color) void {
+    const px_h = clampPxHeight(px_height);
+    const base_ascent: i32 = @intCast(faceMetricsPx(px_h).ascent);
     var it = Utf8CodepointIter{ .text = text };
     var px: i32 = x;
     const sw: i32 = surf.width();
     while (it.next()) |cp| {
         if (cp == '\n' or px >= sw) break;
-        px += drawCodepoint(surf, font, px, y, cp, fg, bg);
+        px += drawCodepointPx(surf, px_h, bold, base_ascent, px, y, cp, fg, bg);
     }
+}
+
+/// Draws single-line 4-bit antialiased text at `(x, y)` (top of line box).
+pub fn drawText(surf: *Surface, font: FontId, x: i32, y: i32, text: []const u8, fg: Color, bg: Color) void {
+    const spec = faceSpec(font);
+    drawTextPx(surf, spec.px_height, spec.bold, x, y, text, fg, bg);
 }
 
 fn drawTextClipped(surf: *Surface, font: FontId, x: i32, y: i32, max_w: u16, text: []const u8, fg: Color, bg: Color) void {
@@ -291,6 +646,8 @@ fn drawTextClipped(surf: *Surface, font: FontId, x: i32, y: i32, max_w: u16, tex
         drawText(surf, font, x, y, text, fg, bg);
         return;
     }
+    const spec = faceSpec(font);
+    const base_ascent: i32 = @intCast(faceMetricsPx(spec.px_height).ascent);
     const ell_w = measureText(font, "\xE2\x80\xA6");
     const limit: u16 = if (max_w > ell_w) max_w - ell_w else max_w;
     var it = Utf8CodepointIter{ .text = text };
@@ -298,9 +655,9 @@ fn drawTextClipped(surf: *Surface, font: FontId, x: i32, y: i32, max_w: u16, tex
     var used: u16 = 0;
     while (it.next()) |cp| {
         if (cp == '\n') break;
-        const adv: u16 = codepointAdvance(font, cp);
+        const adv: u16 = codepointAdvancePx(spec.px_height, spec.bold, cp);
         if (used +| adv > limit) break;
-        px += drawCodepoint(surf, font, px, y, cp, fg, bg);
+        px += drawCodepointPx(surf, spec.px_height, spec.bold, base_ascent, px, y, cp, fg, bg);
         used = used +| adv;
     }
     if (max_w >= ell_w) drawText(surf, font, px, y, "\xE2\x80\xA6", fg, bg);
@@ -319,9 +676,9 @@ inline fn alignX(r: Rect, content_w: u16, align_h: TextAlign) i32 {
 /// ascent/descent compensation so ALL-CAPS pill labels sit dead-center, elided with ellipsis).
 pub fn drawTextAligned(surf: *Surface, font: FontId, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color) void {
     if (rect.isEmpty() or text.len == 0) return;
-    const hdr = font_data.faceHeader(font);
-    const lh = hdr.line_height;
-    const descent: u16 = lh -| hdr.ascent;
+    const m = faceMetricsPx(faceSpec(font).px_height);
+    const lh = m.line_height;
+    const descent: u16 = m.descent;
     const ty: i32 = if (rect.h > lh) blk: {
         const slack = rect.h - lh;
         const opt_shift: u16 = @min((descent +| 2) / 3, (slack +| 1) / 2);
@@ -378,7 +735,7 @@ pub fn drawTextWrapped(surf: *Surface, font: FontId, rect: Rect, text: []const u
     return lines;
 }
 
-test "font decodes and renders baked UTF-8 typographic punctuation across all 4 serif sizes" {
+test "font decodes and renders UTF-8 typographic punctuation across all 4 serif sizes" {
     const sample = "\xE2\x80\x9CWait\xE2\x80\x94don\xE2\x80\x99t go\xE2\x80\xA6\xE2\x80\x9D \xE2\x80\x98a\xE2\x80\x93b\xE2\x80\x99 \xC2\xB7 end";
     const ascii_fallback = "\"Wait--don't go...\" 'a-b' . end";
     const serifs = [_]FontId{ .serif_20, .serif_24, .serif_28, .serif_34 };
@@ -389,7 +746,7 @@ test "font decodes and renders baked UTF-8 typographic punctuation across all 4 
         try std.testing.expect(w > prev_w);
         prev_w = w;
 
-        // Real em-dash is strictly wider than ASCII hyphen and renders distinct pixels.
+        // Real em-dash and en-dash are strictly wider than ASCII hyphen.
         try std.testing.expect(measureText(fid, "\xE2\x80\x94") > measureText(fid, "-"));
         try std.testing.expect(measureText(fid, "\xE2\x80\x93") > measureText(fid, "-"));
     }
@@ -406,10 +763,9 @@ test "font decodes and renders baked UTF-8 typographic punctuation across all 4 
     try std.testing.expectEqual(@as(u32, 0), s1.oob_writes);
 }
 
-test "font renders real Western European Latin-1 diacritics and Euro without ASCII folding" {
-    // Inverted !, guillemets, degree, inverted ?, Euro, and Latin-1 accented letters.
-    const accented = "\xC2\xA1Caf\xC3\xA9 \xC2\xAB12\xC2\xB0C\xC2\xBB \xC2\xBF9\xE2\x82\xAC? \xC3\x80\xC3\x87\xC3\x91\xC3\x9F\xC3\xB1\xC3\xBC\xC3\xBF";
-    const folded = "!Cafe <<12*C>> ?9E? ACN?nuy";
+test "font renders real Western European Latin-1 diacritics and symbols without ASCII folding" {
+    const accented = "\xC2\xA1Caf\xC3\xA9 \xC2\xAB12\xC2\xB0C\xC2\xBB \xC2\xBF\xC2\xA39? \xC3\x80\xC3\x87\xC3\x91\xC3\x9F\xC3\xB1\xC3\xBC\xC3\xBF";
+    const folded = "!Cafe <<12*C>> ?L9? ACN?nuy";
 
     var fb1: [(480 * 64) / 2]u8 = undefined;
     var fb2: [(480 * 64) / 2]u8 = undefined;
@@ -423,7 +779,7 @@ test "font renders real Western European Latin-1 diacritics and Euro without ASC
     try std.testing.expect(s1.crc32() != s2.crc32());
     try std.testing.expectEqual(@as(u32, 0), s1.oob_writes);
 
-    // Individual diacritic check: 'e' with acute (U+00E9) renders strictly more ink than 'e'.
+    // Individual diacritic check: 'e' with acute (U+00E9) renders distinct pixels from 'e'.
     var fb_e: [(48 * 48) / 2]u8 = undefined;
     var fb_ea: [(48 * 48) / 2]u8 = undefined;
     var se = Surface.init(48, 48, &fb_e, .gray4);
@@ -434,32 +790,32 @@ test "font renders real Western European Latin-1 diacritics and Euro without ASC
     drawText(&sea, .serif_28, 8, 8, "\xC3\xA9", Color.black, Color.white);
     try std.testing.expect(se.crc32() != sea.crc32());
 
-    // Sharp-s (U+00DF) and Euro (U+20AC) are distinct from '?'.
+    // Sharp-s (U+00DF) and Pound (U+00A3) are distinct from '?'.
     var fb_q: [(48 * 48) / 2]u8 = undefined;
     var fb_ss: [(48 * 48) / 2]u8 = undefined;
-    var fb_eu: [(48 * 48) / 2]u8 = undefined;
+    var fb_gbp: [(48 * 48) / 2]u8 = undefined;
     var sq = Surface.init(48, 48, &fb_q, .gray4);
     var sss = Surface.init(48, 48, &fb_ss, .gray4);
-    var seu = Surface.init(48, 48, &fb_eu, .gray4);
+    var sgbp = Surface.init(48, 48, &fb_gbp, .gray4);
     sq.clear(Color.white);
     sss.clear(Color.white);
-    seu.clear(Color.white);
+    sgbp.clear(Color.white);
     drawText(&sq, .sans_24, 8, 8, "?", Color.black, Color.white);
     drawText(&sss, .sans_24, 8, 8, "\xC3\x9F", Color.black, Color.white);
-    drawText(&seu, .sans_24, 8, 8, "\xE2\x82\xAC", Color.black, Color.white);
+    drawText(&sgbp, .sans_24, 8, 8, "\xC2\xA3", Color.black, Color.white);
     try std.testing.expect(sss.crc32() != sq.crc32());
-    try std.testing.expect(seu.crc32() != sq.crc32());
+    try std.testing.expect(sgbp.crc32() != sq.crc32());
 }
 
-test "font transparently falls back to attached CjkAtlas for >= U+0100 and reverts to '?' when detached" {
-    detachCjkAtlas();
-    defer detachCjkAtlas();
+test "font transparently falls back to attached TTF FallbackFont for CJK and reverts when detached" {
+    detachFallbackFont();
+    defer detachFallbackFont();
 
     // U+65E5 U+672C (Nihon) + U+3042 (Hiragana a)
     const jp = "\xE6\x97\xA5\xE6\x9C\xAC\xE3\x81\x82";
     const q3 = "???";
 
-    // Without atlas mounted, measurement and pixels match '???'.
+    // Without fallback TTF mounted, measurement and pixels match '???'.
     try std.testing.expectEqual(measureText(.serif_24, q3), measureText(.serif_24, jp));
     var fb_no: [(160 * 48) / 2]u8 = undefined;
     var fb_q: [(160 * 48) / 2]u8 = undefined;
@@ -471,49 +827,21 @@ test "font transparently falls back to attached CjkAtlas for >= U+0100 and rever
     drawText(&s_q, .serif_24, 6, 8, q3, Color.black, Color.white);
     try std.testing.expectEqual(s_q.crc32(), s_no.crc32());
 
-    // Build compact UIGC v1 atlas containing U+3042, U+65E5, U+672C (sorted).
-    var buf: [512]u8 = undefined;
-    const cps = [_]u32{ 0x3042, 0x65E5, 0x672C };
-    const rle = [_]u8{ 0x47, 0x40, 0x05, 0x40, 0x40, 0x05, 0x40, 0x47 }; // 8x4 = 32 px
-    const idx_off: u32 = cjk_atlas.HEADER_SIZE;
-    const blob_off: u32 = idx_off + @as(u32, @intCast(cps.len * cjk_atlas.INDEX_ENTRY_SIZE));
-    const blob_size: u32 = @intCast(cps.len * rle.len);
-    @memcpy(buf[0..4], &cjk_atlas.MAGIC);
-    buf[4] = cjk_atlas.VERSION;
-    buf[5] = 24;
-    buf[6] = 20;
-    buf[7] = 4;
-    buf[8] = 24;
-    buf[9] = 0;
-    std.mem.writeInt(u16, buf[10..12], 0, .little);
-    std.mem.writeInt(u32, buf[12..16], cps.len, .little);
-    std.mem.writeInt(u32, buf[16..20], idx_off, .little);
-    std.mem.writeInt(u32, buf[20..24], blob_off, .little);
-    std.mem.writeInt(u32, buf[24..28], blob_size, .little);
-    std.mem.writeInt(u32, buf[28..32], cjk_atlas.crc32Ieee(buf[0..28]), .little);
-    for (cps, 0..) |cp, i| {
-        const ioff = idx_off + i * cjk_atlas.INDEX_ENTRY_SIZE;
-        const doff: u32 = @intCast(i * rle.len);
-        std.mem.writeInt(u32, buf[ioff..][0..4], cp, .little);
-        std.mem.writeInt(u32, buf[ioff + 4 ..][0..4], doff, .little);
-        std.mem.writeInt(u16, buf[ioff + 8 ..][0..2], rle.len, .little);
-        buf[ioff + 10] = 8;
-        buf[ioff + 11] = 4;
-        buf[ioff + 12] = 2;
-        buf[ioff + 13] = 8;
-        buf[ioff + 14] = 22;
-        buf[ioff + 15] = 0;
-        @memcpy(buf[blob_off + doff .. blob_off + doff + rle.len], &rle);
-    }
+    // Mount synthetic TrueType fallback font containing U+3042, U+65E5, U+672C.
+    const cps = [_]u16{ 0x3042, 0x65E5, 0x672C };
+    var ttf_buf: [2048]u8 = undefined;
+    const ttf_bytes = ttf_fallback.buildSyntheticTestTtf(&ttf_buf, &cps, 900);
+    var fallback = ttf_fallback.FallbackFont.init();
+    try fallback.mountBytes(ttf_bytes);
+    attachFallbackFont(&fallback);
+    try std.testing.expect(attachedFallbackFont() != null);
 
-    const reader = cjk_atlas.SliceReader.init(buf[0 .. blob_off + blob_size]);
-    var atlas = cjk_atlas.CjkAtlas.init();
-    try atlas.mount(reader.hook());
-    attachCjkAtlas(&atlas);
-    try std.testing.expect(attachedCjkAtlas() != null);
+    // Measure scales dynamically with FontId (serif_24 -> 28px * 0.9 = 25px * 3 = 75px; serif_34 larger).
+    const w24 = measureText(.serif_24, jp);
+    const w34 = measureText(.serif_34, jp);
+    try std.testing.expect(w24 > measureText(.serif_24, q3));
+    try std.testing.expect(w34 > w24);
 
-    // Measure uses atlas advances (3 * 22 = 66 px), draw produces distinct non-blank pixels.
-    try std.testing.expectEqual(@as(u16, 66), measureText(.serif_24, jp));
     var fb_yes: [(160 * 48) / 2]u8 = undefined;
     var s_yes = Surface.init(160, 48, &fb_yes, .gray4);
     s_yes.clear(Color.white);
@@ -523,8 +851,64 @@ test "font transparently falls back to attached CjkAtlas for >= U+0100 and rever
     try std.testing.expect(s_yes.crc32() != s_q.crc32());
     try std.testing.expectEqual(@as(u32, 0), s_yes.oob_writes);
 
+    // Second render hits the unified LRU glyph cache with zero extra misses.
+    const misses_before = glyphCacheStats().misses;
+    drawText(&s_yes, .serif_24, 6, 8, jp, Color.black, Color.white);
+    try std.testing.expectEqual(misses_before, glyphCacheStats().misses);
+    try std.testing.expect(glyphCacheStats().hits >= 3);
+
     // Detach cleanly restores '?' fallback.
-    detachCjkAtlas();
-    try std.testing.expect(attachedCjkAtlas() == null);
+    detachFallbackFont();
+    try std.testing.expect(attachedFallbackFont() == null);
     try std.testing.expectEqual(measureText(.serif_24, q3), measureText(.serif_24, jp));
+}
+
+test "font supports arbitrary pixel heights, faux-bold, and bounded LRU cache compaction" {
+    resetGlyphCache();
+
+    // Arbitrary sizes scale monotonically.
+    const w14 = measureTextPx(14, false, "Typography 123");
+    const w26 = measureTextPx(26, false, "Typography 123");
+    const w44 = measureTextPx(44, false, "Typography 123");
+    try std.testing.expect(w14 > 0 and w14 < w26 and w26 < w44);
+    try std.testing.expect(lineHeightPx(14) < lineHeightPx(26));
+    try std.testing.expect(lineHeightPx(26) < lineHeightPx(44));
+
+    // Bold face is strictly wider than regular at identical size.
+    try std.testing.expect(measureText(.sans_34_bold, "HEADING") > measureText(.serif_34, "HEADING"));
+
+    var fb: [(320 * 80) / 2]u8 = undefined;
+    var surf = Surface.init(320, 80, &fb, .gray4);
+    surf.clear(Color.white);
+    drawTextPx(&surf, 44, false, 4, 4, "Custom 44px", Color.black, Color.white);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+    // Drive > cache_max_entries unique glyphs to verify LRU eviction + in-place compaction.
+    const sizes = [_]u8{ 16, 22, 30, 38 };
+    const chunks = [_][]const u8{
+        "ABCDEFGH", "IJKLMNOP", "QRSTUVWX", "YZabcdef",
+        "ghijklmn", "opqrstuv", "wxyz0123", "456789!?",
+    };
+    for (sizes) |sz| {
+        for (chunks) |ch| {
+            drawTextPx(&surf, sz, false, 0, 0, ch, Color.black, Color.white);
+        }
+    }
+    const st = glyphCacheStats();
+    try std.testing.expect(st.evictions > 0);
+    try std.testing.expect(st.compactions > 0);
+    try std.testing.expect(st.entry_count <= cache_max_entries);
+    try std.testing.expect(st.pool_used <= cache_pool_bytes);
+
+    // Re-rendering after compaction still produces valid deterministic output.
+    var fb_a: [(200 * 48) / 2]u8 = undefined;
+    var fb_b: [(200 * 48) / 2]u8 = undefined;
+    var sa = Surface.init(200, 48, &fb_a, .gray4);
+    var sb = Surface.init(200, 48, &fb_b, .gray4);
+    sa.clear(Color.white);
+    sb.clear(Color.white);
+    drawText(&sa, .serif_24, 4, 4, "Cache check!", Color.black, Color.white);
+    resetGlyphCache();
+    drawText(&sb, .serif_24, 4, 4, "Cache check!", Color.black, Color.white);
+    try std.testing.expectEqual(sa.crc32(), sb.crc32());
 }

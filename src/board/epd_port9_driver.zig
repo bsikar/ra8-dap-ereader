@@ -584,6 +584,7 @@ test "scanline DMA and GPIO control sequencing enforces PWRGOOD, DMAC0 Ch 0, and
     var ckv_hi_idx: ?usize = null;
     const p8_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.leh.port.bank);
     const p5_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.oeh.port.bank);
+    const ckv_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.ckv.port.bank);
     const leh_bit: u32 = @as(u32, 1) << gpio.epd.leh.port.pin;
     const oeh_bit: u32 = @as(u32, 1) << gpio.epd.oeh.port.pin;
     const ckv_bit: u32 = @as(u32, 1) << gpio.epd.ckv.port.pin;
@@ -598,7 +599,7 @@ test "scanline DMA and GPIO control sequencing enforces PWRGOOD, DMAC0 Ch 0, and
         if (op.addr == p8_pcntr3 and op.val == leh_bit and leh_hi_idx == null) leh_hi_idx = i;
         if (op.addr == p8_pcntr3 and op.val == (leh_bit << 16) and leh_hi_idx != null and leh_lo_idx == null) leh_lo_idx = i;
         if (op.addr == p5_pcntr3 and op.val == oeh_bit and oeh_hi_idx == null) oeh_hi_idx = i;
-        if (op.addr == p8_pcntr3 and op.val == ckv_bit and ckv_hi_idx == null) ckv_hi_idx = i;
+        if (op.addr == ckv_pcntr3 and op.val == ckv_bit and ckv_hi_idx == null) ckv_hi_idx = i;
     }
     try std.testing.expect(seen_dmdar);
     try std.testing.expect(seen_gpt_start);

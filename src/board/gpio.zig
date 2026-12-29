@@ -196,8 +196,7 @@ pub const all_named_signals = [_]Signal{
     power.pd_b_int_n,       power.pd_pwr_good,      power.pd_b_pwr_good,    power.wet_port_fault_n, power.wet_port_b_fault_n, power.chg_ce_n,         power.chg_int_n,        power.chg_stat,
     power.gauge_alert_n,    microsd.cd_n,           microsd.pwr_en,         microsd.io_req,         microsd.ready,            radio.wifi_pwr_en,      radio.reset_req_n,      radio.boot,
     radio.data_ready,       radio.handshake,        buttons.power_button_n, buttons.page_prev_n,    buttons.page_next_n,      buttons.vol_down_n,     buttons.vol_up_n,       buttons.cover_int_n,
-    usb.portb_hub_en,       buttons.sens_int1,      buttons.als_int_n,      nor.int_n,
-    internal_sd_nand.cs_n,  internal_sd_nand.sck,   internal_sd_nand.mosi,  internal_sd_nand.miso,
+    usb.portb_hub_en,       buttons.sens_int1,      buttons.als_int_n,      nor.int_n,              internal_sd_nand.cs_n,    internal_sd_nand.sck,   internal_sd_nand.mosi,  internal_sd_nand.miso,
 };
 
 test "EPD D0..D7 and SPH share Port 9 for atomic DMAC PCNTR3 updates" {

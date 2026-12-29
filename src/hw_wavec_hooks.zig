@@ -280,14 +280,13 @@ pub fn WaveCHooks(
                 } else |_| {}
             } else |_| {}
 
-            // Restore /STATE/POWER.BIN into PowerGovernor.
-            var pwr_raw: [board.power_governor.encoded_state_size]u8 = undefined;
-            if (sys.hw_services.sd_svc.readFile(board.power_governor.state_file_path, &pwr_raw)) |n| {
-                if (board.power_governor.PowerGovernor.decodeState(pwr_raw[0..n])) |st| {
+            // Restore power section from unified /STATE/DEVICE.JSN into PowerGovernor.
+            if (sys.hw_services.device_state.has_power) {
+                if (board.power_governor.PowerGovernor.fromDeviceStateRecord(sys.hw_services.device_state.power)) |st| {
                     self.power_gov.applyPersistedState(st);
                     self.power_state_loaded = true;
                 } else |_| {}
-            } else |_| {}
+            }
 
             // Optional SD offline dictionary (/DICTS/EN.RDIC) + paged CJK glyph atlas (/FONTS/CJK_24.UIGC).
             if (builtin.os.tag == .freestanding) {
@@ -345,10 +344,9 @@ pub fn WaveCHooks(
 
         fn savePowerState(self: *Self, sys: *Sys) void {
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return;
-            sys.hw_services.rebindIoPtrs();
-            var buf: [board.power_governor.encoded_state_size]u8 = undefined;
-            const raw = self.power_gov.encodeState(&buf) catch return;
-            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.power_governor.state_file_name, raw) catch {};
+            sys.hw_services.device_state.power = self.power_gov.toDeviceStateRecord();
+            sys.hw_services.device_state.has_power = true;
+            _ = sys.hw_services.persistDeviceState();
         }
 
         fn onQuickShadeOpenSection(raw: ?*anyopaque, section: LauncherMod.SettingsSection) void {

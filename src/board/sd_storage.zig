@@ -7,21 +7,25 @@
 //! Composes `fw_drv_comms` FAT32/SDHI with random-access reads, atomic writes, and state persistence.
 
 const std = @import("std");
+pub const device_state = @import("device_state.zig");
 pub const wav_parser = @import("wav_parser.zig");
 pub const sd_stream_io = @import("sd_stream_io.zig");
 pub const SECTOR_SIZE: usize = 512;
 pub const max_name_len: usize = 128;
 pub const max_dir_list: usize = 32;
-pub const max_bookmarks: usize = 16;
-pub const max_recent: usize = 8;
+pub const max_bookmarks: usize = device_state.max_bookmarks;
+pub const max_recent: usize = device_state.max_recent;
 pub const dir_books = "/BOOKS";
 pub const dir_music = "/MUSIC";
 pub const dir_camera = "/DCIM/RA8CAM";
 pub const dir_fwapps = "/FWAPPS";
 pub const dir_state = "/STATE";
-pub const file_reader_state = "READER.BIN";
-pub const file_dap_state = "DAP.BIN";
-pub const file_recent_state = "RECENT.BIN";
+pub const file_device_state = device_state.state_file_name;
+pub const ReaderStateRecord = device_state.ReaderStateRecord;
+pub const DapStateRecord = device_state.DapStateRecord;
+pub const RecentEntryWire = device_state.RecentEntryWire;
+pub const RecentStateRecord = device_state.RecentStateRecord;
+pub const DeviceState = device_state.DeviceState;
 const fsinfo_lead_sig: u32 = 0x4161_5252;
 const fsinfo_struct_sig: u32 = 0x6141_7272;
 const fsinfo_trail_sig: u32 = 0xAA55_0000;
@@ -154,171 +158,6 @@ pub fn normalizeCameraPhotoName(req_path: []const u8, out: *[12]u8) []const u8 {
 pub fn normalizeCameraPgmName(req_path: []const u8, out: *[12]u8) []const u8 {
     return normalizeCameraNameExt(req_path, ".PGM", out);
 }
-// ---------------------------------------------------------------------------
-// CRC-32 verified fixed-size state persistence records (/STATE/*.BIN)
-// ---------------------------------------------------------------------------
-pub const ReaderStateRecord = struct {
-    pub const magic = [4]u8{ 'R', '8', 'R', 'D' };
-    pub const version: u8 = 1;
-    pub const wire_size: usize = 120;
-    book_id_64: u64 = 0,
-    chapter_index: u16 = 0,
-    page_index: u16 = 0,
-    bookmark_count: u8 = 0,
-    bookmarks: [max_bookmarks]u16 = @splat(0),
-    active_path_buf: [64]u8 = @splat(0),
-    active_path_len: u8 = 0,
-    pub fn activePath(self: *const ReaderStateRecord) []const u8 {
-        return self.active_path_buf[0..self.active_path_len];
-    }
-    pub fn setActivePath(self: *ReaderStateRecord, path: []const u8) void {
-        const n = @min(path.len, self.active_path_buf.len);
-        @memset(&self.active_path_buf, 0);
-        @memcpy(self.active_path_buf[0..n], path[0..n]);
-        self.active_path_len = @intCast(n);
-    }
-    pub fn encode(self: *const ReaderStateRecord, out: *[wire_size]u8) void {
-        @memset(out, 0);
-        @memcpy(out[0..4], &magic);
-        out[4] = version;
-        out[5] = @min(self.bookmark_count, max_bookmarks);
-        out[6] = @min(self.active_path_len, 64);
-        std.mem.writeInt(u64, out[8..16], self.book_id_64, .little);
-        std.mem.writeInt(u16, out[16..18], self.chapter_index, .little);
-        std.mem.writeInt(u16, out[18..20], self.page_index, .little);
-        for (self.bookmarks, 0..) |bm, idx| {
-            std.mem.writeInt(u16, out[20 + idx * 2 ..][0..2], bm, .little);
-        }
-        @memcpy(out[52..116], &self.active_path_buf);
-        const crc = std.hash.Crc32.hash(out[0..116]);
-        std.mem.writeInt(u32, out[116..120], crc, .little);
-    }
-    pub fn decode(raw: []const u8) StorageError!ReaderStateRecord {
-        if (raw.len < wire_size) return StorageError.CorruptState;
-        if (!std.mem.eql(u8, raw[0..4], &magic) or raw[4] != version) return StorageError.CorruptState;
-        const stored_crc = std.mem.readInt(u32, raw[116..120], .little);
-        if (stored_crc != std.hash.Crc32.hash(raw[0..116])) return StorageError.CrcMismatch;
-        var rec = ReaderStateRecord{
-            .book_id_64 = std.mem.readInt(u64, raw[8..16], .little),
-            .chapter_index = std.mem.readInt(u16, raw[16..18], .little),
-            .page_index = std.mem.readInt(u16, raw[18..20], .little),
-            .bookmark_count = @min(raw[5], max_bookmarks),
-            .active_path_len = @min(raw[6], 64),
-        };
-        for (&rec.bookmarks, 0..) |*bm, idx| {
-            bm.* = std.mem.readInt(u16, raw[20 + idx * 2 ..][0..2], .little);
-        }
-        @memcpy(&rec.active_path_buf, raw[52..116]);
-        return rec;
-    }
-};
-pub const DapStateRecord = struct {
-    pub const magic = [4]u8{ 'R', '8', 'D', 'P' };
-    pub const version: u8 = 1;
-    pub const wire_size: usize = 32;
-    volume_half_db: i16 = -60,
-    route: u8 = 0,
-    amp_mode: u8 = 0,
-    eq_preset: u8 = 0,
-    dac_filter: u8 = 0,
-    last_track_id: u32 = 0,
-    resume_pos_ms: u32 = 0,
-    pub fn encode(self: *const DapStateRecord, out: *[wire_size]u8) void {
-        @memset(out, 0);
-        @memcpy(out[0..4], &magic);
-        out[4] = version;
-        out[5] = self.route;
-        out[6] = self.amp_mode;
-        out[7] = self.eq_preset;
-        out[8] = self.dac_filter;
-        std.mem.writeInt(i16, out[10..12], self.volume_half_db, .little);
-        std.mem.writeInt(u32, out[12..16], self.last_track_id, .little);
-        std.mem.writeInt(u32, out[16..20], self.resume_pos_ms, .little);
-        const crc = std.hash.Crc32.hash(out[0..28]);
-        std.mem.writeInt(u32, out[28..32], crc, .little);
-    }
-    pub fn decode(raw: []const u8) StorageError!DapStateRecord {
-        if (raw.len < wire_size) return StorageError.CorruptState;
-        if (!std.mem.eql(u8, raw[0..4], &magic) or raw[4] != version) return StorageError.CorruptState;
-        const stored_crc = std.mem.readInt(u32, raw[28..32], .little);
-        if (stored_crc != std.hash.Crc32.hash(raw[0..28])) return StorageError.CrcMismatch;
-        return .{
-            .route = raw[5],
-            .amp_mode = raw[6],
-            .eq_preset = raw[7],
-            .dac_filter = raw[8],
-            .volume_half_db = std.mem.readInt(i16, raw[10..12], .little),
-            .last_track_id = std.mem.readInt(u32, raw[12..16], .little),
-            .resume_pos_ms = std.mem.readInt(u32, raw[16..20], .little),
-        };
-    }
-};
-pub const RecentEntryWire = struct {
-    kind: u8 = 0,
-    app_id_buf: [16]u8 = @splat(0),
-    app_id_len: u8 = 0,
-    label_buf: [32]u8 = @splat(0),
-    label_len: u8 = 0,
-    timestamp_s: u64 = 0,
-    pub fn appId(self: *const RecentEntryWire) []const u8 {
-        return self.app_id_buf[0..self.app_id_len];
-    }
-    pub fn label(self: *const RecentEntryWire) []const u8 {
-        return self.label_buf[0..self.label_len];
-    }
-    pub fn init(kind: u8, app_id: []const u8, lbl: []const u8, ts_s: u64) RecentEntryWire {
-        var e = RecentEntryWire{ .kind = kind, .timestamp_s = ts_s };
-        const an = @min(app_id.len, e.app_id_buf.len);
-        const ln = @min(lbl.len, e.label_buf.len);
-        @memcpy(e.app_id_buf[0..an], app_id[0..an]);
-        @memcpy(e.label_buf[0..ln], lbl[0..ln]);
-        e.app_id_len = @intCast(an);
-        e.label_len = @intCast(ln);
-        return e;
-    }
-};
-pub const RecentStateRecord = struct {
-    pub const magic = [4]u8{ 'R', '8', 'R', 'C' };
-    pub const version: u8 = 1;
-    pub const entry_wire_size: usize = 60;
-    pub const wire_size: usize = 8 + max_recent * entry_wire_size + 4; // 492 bytes (fits in 1 sector!)
-    count: u8 = 0,
-    entries: [max_recent]RecentEntryWire = @splat(.{}),
-    pub fn encode(self: *const RecentStateRecord, out: *[wire_size]u8) void {
-        @memset(out, 0);
-        @memcpy(out[0..4], &magic);
-        out[4] = version;
-        out[5] = @min(self.count, max_recent);
-        for (self.entries, 0..) |e, idx| {
-            const off = 8 + idx * entry_wire_size;
-            out[off] = e.kind;
-            out[off + 1] = @min(e.app_id_len, 16);
-            out[off + 2] = @min(e.label_len, 32);
-            @memcpy(out[off + 4 .. off + 20], &e.app_id_buf);
-            @memcpy(out[off + 20 .. off + 52], &e.label_buf);
-            std.mem.writeInt(u64, out[off + 52 ..][0..8], e.timestamp_s, .little);
-        }
-        const crc = std.hash.Crc32.hash(out[0 .. wire_size - 4]);
-        std.mem.writeInt(u32, out[wire_size - 4 ..][0..4], crc, .little);
-    }
-    pub fn decode(raw: []const u8) StorageError!RecentStateRecord {
-        if (raw.len < wire_size) return StorageError.CorruptState;
-        if (!std.mem.eql(u8, raw[0..4], &magic) or raw[4] != version) return StorageError.CorruptState;
-        const stored_crc = std.mem.readInt(u32, raw[wire_size - 4 ..][0..4], .little);
-        if (stored_crc != std.hash.Crc32.hash(raw[0 .. wire_size - 4])) return StorageError.CrcMismatch;
-        var rec = RecentStateRecord{ .count = @min(raw[5], max_recent) };
-        for (&rec.entries, 0..) |*e, idx| {
-            const off = 8 + idx * entry_wire_size;
-            e.kind = raw[off];
-            e.app_id_len = @min(raw[off + 1], 16);
-            e.label_len = @min(raw[off + 2], 32);
-            @memcpy(&e.app_id_buf, raw[off + 4 .. off + 20]);
-            @memcpy(&e.label_buf, raw[off + 20 .. off + 52]);
-            e.timestamp_s = std.mem.readInt(u64, raw[off + 52 ..][0..8], .little);
-        }
-        return rec;
-    }
-};
 /// Optional camera pixel-frame provider callback for `makeCameraCaptureSink`.
 pub const CameraFrameProvider = struct {
     ptr: *anyopaque,
@@ -674,7 +513,10 @@ pub fn SdStorageService(comptime Comms: type) type {
         pub fn wipeStateFiles(self: *Self) StorageError!u8 {
             const v = try self.volume();
             if (v.io.isWriteProtected(v.io.ptr)) return StorageError.WriteProtected;
-            const paths = [_][]const u8{ dir_state ++ "/" ++ file_reader_state, dir_state ++ "/" ++ file_dap_state, dir_state ++ "/" ++ file_recent_state };
+            const paths = [_][]const u8{
+                device_state.state_file_path,
+                "/STATE/FAVS.M3U",
+            };
             var deleted: u8 = 0;
             for (paths) |p| {
                 _ = self.deleteFile(p) catch |err| switch (err) {
@@ -727,33 +569,18 @@ pub fn SdStorageService(comptime Comms: type) type {
             const hdr = parsePgmHeader(out_buf[0..n]) orelse return StorageError.CorruptState;
             return .{ .header = hdr, .total_bytes = n };
         }
-        fn saveState(self: *Self, comptime Rec: type, file_name: []const u8, rec: *const Rec) StorageError!void {
-            var wire: [Rec.wire_size]u8 = undefined;
-            rec.encode(&wire);
-            _ = try self.writeFileAtomic(dir_state, file_name, &wire);
+        /// Atomically persists unified `/STATE/DEVICE.JSN` using caller-supplied `.bss` scratch.
+        pub fn saveDeviceState(self: *Self, state: *const DeviceState, scratch: []u8) StorageError!void {
+            const json = state.encode(scratch) catch |err| switch (err) {
+                error.BufferTooSmall => return StorageError.BufferTooSmall,
+                else => return StorageError.CorruptState,
+            };
+            _ = try self.writeFileAtomic(dir_state, file_device_state, json);
         }
-        fn loadState(self: *Self, comptime Rec: type, abs_path: []const u8) StorageError!Rec {
-            var wire: [Rec.wire_size]u8 = undefined;
-            const n = try self.readFile(abs_path, &wire);
-            return Rec.decode(wire[0..n]);
-        }
-        pub fn saveReaderState(self: *Self, rec: *const ReaderStateRecord) StorageError!void {
-            return self.saveState(ReaderStateRecord, file_reader_state, rec);
-        }
-        pub fn loadReaderState(self: *Self) StorageError!ReaderStateRecord {
-            return self.loadState(ReaderStateRecord, "/STATE/READER.BIN");
-        }
-        pub fn saveDapState(self: *Self, rec: *const DapStateRecord) StorageError!void {
-            return self.saveState(DapStateRecord, file_dap_state, rec);
-        }
-        pub fn loadDapState(self: *Self) StorageError!DapStateRecord {
-            return self.loadState(DapStateRecord, "/STATE/DAP.BIN");
-        }
-        pub fn saveRecentState(self: *Self, rec: *const RecentStateRecord) StorageError!void {
-            return self.saveState(RecentStateRecord, file_recent_state, rec);
-        }
-        pub fn loadRecentState(self: *Self) StorageError!RecentStateRecord {
-            return self.loadState(RecentStateRecord, "/STATE/RECENT.BIN");
+        /// Reads and parses `/STATE/DEVICE.JSN` directly into caller-owned `out` using `scratch`.
+        pub fn loadDeviceStateInto(self: *Self, out: *DeviceState, scratch: []u8) StorageError!void {
+            const n = try self.readFile(device_state.state_file_path, scratch);
+            DeviceState.decodeInto(scratch[0..n], out) catch return StorageError.CorruptState;
         }
         pub fn bindCameraCaptureSink(
             comptime TargetSink: type,
@@ -1021,53 +848,46 @@ test "PGM header codec and camera 8.3 filename normalization" {
     try std.testing.expectEqualStrings("CAPTURE0.PGM", normalizeCameraPgmName("capture01234.pgm", &nbuf));
 }
 
-test "Reader, DAP, and Launcher state records round-trip and reject CRC-32 corruption" {
-    var r = ReaderStateRecord{
-        .book_id_64 = 0x1122_3344_5566_7788,
-        .chapter_index = 4,
-        .page_index = 19,
-        .bookmark_count = 2,
+test "Unified DeviceState JSON round-trips Reader, DAP, and Launcher records and rejects corruption" {
+    var st = DeviceState{
+        .has_reader = true,
+        .reader = .{
+            .book_id_64 = 0x1122_3344_5566_7788,
+            .chapter_index = 4,
+            .page_index = 19,
+            .bookmark_count = 2,
+        },
+        .has_dap = true,
+        .dap = .{
+            .volume_half_db = -36,
+            .route = 2,
+            .amp_mode = 1,
+            .eq_preset = 3,
+            .dac_filter = 5,
+            .last_track_id = 42,
+            .resume_pos_ms = 98_765,
+        },
+        .has_recent = true,
+        .recent = .{ .count = 2 },
     };
-    r.bookmarks[0] = 7;
-    r.bookmarks[1] = 19;
-    r.setActivePath("/BOOKS/ALICE.EPUB");
-    var r_wire: [ReaderStateRecord.wire_size]u8 = undefined;
-    r.encode(&r_wire);
-    const r_dec = try ReaderStateRecord.decode(&r_wire);
-    try std.testing.expectEqual(r.book_id_64, r_dec.book_id_64);
-    try std.testing.expectEqual(@as(u16, 19), r_dec.page_index);
-    try std.testing.expectEqualStrings("/BOOKS/ALICE.EPUB", r_dec.activePath());
-    r_wire[12] ^= 0x01;
-    try std.testing.expectError(StorageError.CrcMismatch, ReaderStateRecord.decode(&r_wire));
+    st.reader.bookmarks[0] = 7;
+    st.reader.bookmarks[1] = 19;
+    st.reader.setActivePath("/BOOKS/ALICE.EPUB");
+    st.recent.entries[0] = RecentEntryWire.init(1, "reader", "Frankenstein", 1234);
+    st.recent.entries[1] = RecentEntryWire.init(3, "camera", "IMG_0001.PGM", 5678);
 
-    const d = DapStateRecord{
-        .volume_half_db = -36,
-        .route = 2,
-        .amp_mode = 1,
-        .eq_preset = 3,
-        .dac_filter = 5,
-        .last_track_id = 42,
-        .resume_pos_ms = 98_765,
-    };
-    var d_wire: [DapStateRecord.wire_size]u8 = undefined;
-    d.encode(&d_wire);
-    const d_dec = try DapStateRecord.decode(&d_wire);
-    try std.testing.expectEqual(d.volume_half_db, d_dec.volume_half_db);
-    try std.testing.expectEqual(d.resume_pos_ms, d_dec.resume_pos_ms);
-    d_wire[15] ^= 0x80;
-    try std.testing.expectError(StorageError.CrcMismatch, DapStateRecord.decode(&d_wire));
-
-    var rec = RecentStateRecord{ .count = 2 };
-    rec.entries[0] = RecentEntryWire.init(1, "reader", "Frankenstein", 1234);
-    rec.entries[1] = RecentEntryWire.init(3, "camera", "IMG_0001.PGM", 5678);
-    var rec_wire: [RecentStateRecord.wire_size]u8 = undefined;
-    rec.encode(&rec_wire);
-    const rec_dec = try RecentStateRecord.decode(&rec_wire);
-    try std.testing.expectEqual(@as(u8, 2), rec_dec.count);
-    try std.testing.expectEqualStrings("reader", rec_dec.entries[0].appId());
-    try std.testing.expectEqualStrings("IMG_0001.PGM", rec_dec.entries[1].label());
-    rec_wire[100] ^= 0xFF;
-    try std.testing.expectError(StorageError.CrcMismatch, RecentStateRecord.decode(&rec_wire));
+    var buf: [device_state.max_json_bytes]u8 = undefined;
+    const json = try st.encode(&buf);
+    const dec = try DeviceState.decode(json);
+    try std.testing.expectEqual(st.reader.book_id_64, dec.reader.book_id_64);
+    try std.testing.expectEqual(@as(u16, 19), dec.reader.page_index);
+    try std.testing.expectEqualStrings("/BOOKS/ALICE.EPUB", dec.reader.activePath());
+    try std.testing.expectEqual(@as(i16, -36), dec.dap.volume_half_db);
+    try std.testing.expectEqual(@as(u32, 98_765), dec.dap.resume_pos_ms);
+    try std.testing.expectEqual(@as(u8, 2), dec.recent.count);
+    try std.testing.expectEqualStrings("reader", dec.recent.entries[0].appId());
+    try std.testing.expectEqualStrings("IMG_0001.PGM", dec.recent.entries[1].label());
+    try std.testing.expectError(device_state.StateError.InvalidJson, DeviceState.decode(json[0 .. json.len - 1]));
 }
 
 test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/state R/W, delete, and hot-eject" {
@@ -1553,29 +1373,31 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
     try std.testing.expectEqual(@as(u16, 8), pgm.header.height);
     try std.testing.expectEqualSlices(u8, &pixels, pgm_buf[pgm.header.data_offset .. pgm.header.data_offset + 64]);
 
-    // Persist Reader, DAP, and Recent state records, then simulate cold reboot remount.
-    var r_st = ReaderStateRecord{ .book_id_64 = 0xCAFE_BABE, .chapter_index = 2, .page_index = 11, .bookmark_count = 1 };
-    r_st.bookmarks[0] = 11;
-    r_st.setActivePath("/BOOKS/DUNE.EPUB");
-    try svc.saveReaderState(&r_st);
-
-    const d_st = DapStateRecord{ .volume_half_db = -24, .route = 1, .amp_mode = 2, .eq_preset = 4, .dac_filter = 3, .last_track_id = 7, .resume_pos_ms = 45_000 };
-    try svc.saveDapState(&d_st);
-
-    var rc_st = RecentStateRecord{ .count = 1 };
-    rc_st.entries[0] = RecentEntryWire.init(3, "camera", "IMG_0001.PGM", 999);
-    try svc.saveRecentState(&rc_st);
+    // Persist unified /STATE/DEVICE.JSN (Reader + DAP + Recent), then simulate cold reboot remount.
+    var dev_st = DeviceState{
+        .has_reader = true,
+        .reader = .{ .book_id_64 = 0xCAFE_BABE, .chapter_index = 2, .page_index = 11, .bookmark_count = 1 },
+        .has_dap = true,
+        .dap = .{ .volume_half_db = -24, .route = 1, .amp_mode = 2, .eq_preset = 4, .dac_filter = 3, .last_track_id = 7, .resume_pos_ms = 45_000 },
+        .has_recent = true,
+        .recent = .{ .count = 1 },
+    };
+    dev_st.reader.bookmarks[0] = 11;
+    dev_st.reader.setActivePath("/BOOKS/DUNE.EPUB");
+    dev_st.recent.entries[0] = RecentEntryWire.init(3, "camera", "IMG_0001.PGM", 999);
+    var state_scratch: [device_state.max_json_bytes]u8 = undefined;
+    try svc.saveDeviceState(&dev_st, &state_scratch);
 
     // Cold reboot: brand new SdStorageService instance over the exact same disk bytes!
     var svc2 = Svc.init(disk.io());
     try svc2.mount(.{ .enforce_min_fat32_clusters = false });
-    const r_loaded = try svc2.loadReaderState();
-    try std.testing.expectEqual(@as(u64, 0xCAFE_BABE), r_loaded.book_id_64);
-    try std.testing.expectEqualStrings("/BOOKS/DUNE.EPUB", r_loaded.activePath());
-    const d_loaded = try svc2.loadDapState();
-    try std.testing.expectEqual(@as(i16, -24), d_loaded.volume_half_db);
-    const rc_loaded = try svc2.loadRecentState();
-    try std.testing.expectEqualStrings("IMG_0001.PGM", rc_loaded.entries[0].label());
+    var loaded = DeviceState{};
+    try svc2.loadDeviceStateInto(&loaded, &state_scratch);
+    try std.testing.expect(loaded.has_reader and loaded.has_dap and loaded.has_recent);
+    try std.testing.expectEqual(@as(u64, 0xCAFE_BABE), loaded.reader.book_id_64);
+    try std.testing.expectEqualStrings("/BOOKS/DUNE.EPUB", loaded.reader.activePath());
+    try std.testing.expectEqual(@as(i16, -24), loaded.dap.volume_half_db);
+    try std.testing.expectEqualStrings("IMG_0001.PGM", loaded.recent.entries[0].label());
 
     // Delete persisted PGM and confirm cluster reclamation + updated free count.
     const free_before_del = svc2.cached_free_clusters;
@@ -1840,10 +1662,10 @@ test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" 
         wp: bool = false,
         fn initDisk() @This() {
             var d = @This(){};
-            // Populate /STATE cluster 14 (LBA = 8 + 12 = 20) with READER.BIN and RECENT.BIN.
+            // Populate /STATE cluster 14 (LBA = 8 + 12 = 20) with DEVICE.JSN and FAVS.M3U.
             var dir_sec = &d.sectors[20];
-            writeDirEntryBytes(dir_sec[0..32], "READER  BIN", 0x20, 40, 120);
-            writeDirEntryBytes(dir_sec[32..64], "RECENT  BIN", 0x20, 41, 492);
+            writeDirEntryBytes(dir_sec[0..32], "DEVICE  JSN", 0x20, 40, 256);
+            writeDirEntryBytes(dir_sec[32..64], "FAVS    M3U", 0x20, 41, 64);
             return d;
         }
         fn io(self: *@This()) MediaTestComms.BlockIo {
@@ -1907,7 +1729,7 @@ test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" 
     try std.testing.expectError(StorageError.InvalidFileName, svc.readFileToBuf("/BOOKS", "../SECRET.TXT", &dst));
     try std.testing.expectError(StorageError.InvalidPath, svc.readFileToBuf("BOOKS", "NOTES.txt", &dst));
 
-    // wipeStateFiles deletes present state files (2 of 3), ignores missing DAP.BIN, then returns 0.
+    // wipeStateFiles deletes present state files (DEVICE.JSN + FAVS.M3U), then returns 0.
     disk.wp = true;
     try std.testing.expectError(StorageError.WriteProtected, svc.wipeStateFiles());
     disk.wp = false;

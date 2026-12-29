@@ -58,44 +58,8 @@ fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
     mmio.barrier();
 }
 
-/// In-place `FAV1` decoder writing directly into caller-owned `out` (zero 1 KiB
-/// by-value `FavoritesStore` stack copy on CPU0's 32 KiB DTCM stack). Leaves `out`
-/// unmodified on any validation error.
-pub noinline fn decodeFavoritesInto(data: []const u8, out: *board.dap_extras.FavoritesStore) board.dap_extras.FavError!void {
-    const dx = board.dap_extras;
-    if (data.len < dx.favs_header_bytes + dx.favs_crc_bytes) return error.Truncated;
-    if (!std.mem.eql(u8, data[0..4], &dx.favs_magic)) return error.BadMagic;
-    if (std.mem.readInt(u16, data[4..6], .little) != dx.favs_version) return error.UnsupportedVersion;
-    const cnt = std.mem.readInt(u16, data[6..8], .little);
-    if (cnt > dx.max_favorites) return error.TooManyEntries;
-
-    const payload_bytes = @as(usize, cnt) * 8;
-    const expected_len = dx.favs_header_bytes + payload_bytes + dx.favs_crc_bytes;
-    if (data.len < expected_len) return error.Truncated;
-    if (data.len > expected_len) return error.TrailingGarbage;
-
-    const crc_off = dx.favs_header_bytes + payload_bytes;
-    if (std.hash.Crc32.hash(data[0..crc_off]) != std.mem.readInt(u32, data[crc_off..][0..4], .little)) {
-        return error.CrcMismatch;
-    }
-
-    // Validate all IDs before mutating `out` so failures preserve prior state atomically.
-    for (0..cnt) |i| {
-        const id = std.mem.readInt(u64, data[dx.favs_header_bytes + i * 8 ..][0..8], .little);
-        if (id == 0) return error.InvalidId;
-        for (0..i) |j| {
-            const prev = std.mem.readInt(u64, data[dx.favs_header_bytes + j * 8 ..][0..8], .little);
-            if (prev == id) return error.DuplicateEntry;
-        }
-    }
-
-    out.clear();
-    for (0..cnt) |i| {
-        out.ids[i] = std.mem.readInt(u64, data[dx.favs_header_bytes + i * 8 ..][0..8], .little);
-    }
-    out.len = cnt;
-    out.dirty = false;
-}
+/// Single-sourced in-place Extended M3U favorites decoder (delegates to `board.dap_extras`).
+pub const decodeFavoritesInto = board.dap_extras.FavoritesStore.decodeInto;
 
 pub const FrontlightCapped = struct { cool_permille: u16, warm_permille: u16, total_power_mw: u32, capped: bool };
 
@@ -323,6 +287,8 @@ pub fn HwServices(
         books_scratch: [board.sd_storage.max_dir_list]ReaderMod.SdBookEntry = undefined,
         tracks_scratch: [board.sd_storage.max_dir_list]DapMod.library.TrackSpec = undefined,
         favs_io_scratch: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined,
+        state_io_scratch: [board.device_state.max_json_bytes]u8 = undefined,
+        device_state: board.device_state.DeviceState = .{},
 
         // DAP /MUSIC WAV/FLAC streaming state (SDRAM_APP_ASSETS_CACHE 0x69E0_0000 -> PcmStagingRing)
         music_files: [board.sd_storage.max_dir_list]media_hooks_mod.MusicFileRef = @splat(.{}),
@@ -553,8 +519,15 @@ pub fn HwServices(
                 return;
             };
 
-            if (self.sd_svc.loadReaderState()) |rrec| {
+            self.device_state = .{};
+            const have_state = if (self.sd_svc.loadDeviceStateInto(&self.device_state, &self.state_io_scratch)) |_|
+                true
+            else |_|
+                false;
+
+            if (have_state and self.device_state.has_reader) {
                 self.sd_state_loaded_mask |= 0x01;
+                const rrec = &self.device_state.reader;
                 if (rrec.book_id_64 != 0) {
                     reader_app.restoreSavedPosition(
                         @truncate(rrec.book_id_64),
@@ -563,23 +536,24 @@ pub fn HwServices(
                         0,
                     );
                 }
-            } else |_| {}
+            }
 
             Media.reloadBooksLibrary(self, reader_app);
             Media.reloadMusicLibrary(self, dap_app);
             Media.reloadCameraGallery(self, camera_app);
 
-            if (self.sd_svc.loadDapState()) |drec| {
+            if (have_state and self.device_state.has_dap) {
                 self.sd_state_loaded_mask |= 0x02;
-                const clamped: i16 = std.math.clamp(drec.volume_half_db, -199, 0);
+                const clamped: i16 = std.math.clamp(self.device_state.dap.volume_half_db, -199, 0);
                 dap_app.dsp_state.volume.step = @intCast(199 + clamped);
-            } else |_| {}
+            }
             if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &self.favs_io_scratch)) |fn_len| {
                 decodeFavoritesInto(self.favs_io_scratch[0..fn_len], &self.favorites) catch {};
             } else |_| {}
 
-            if (self.sd_svc.loadRecentState()) |rrec| {
+            if (have_state and self.device_state.has_recent) {
                 self.sd_state_loaded_mask |= 0x04;
+                const rrec = &self.device_state.recent;
                 launcher_app.recent_feed.count = 0;
                 var idx: usize = rrec.count;
                 while (idx > 0) {
@@ -594,7 +568,7 @@ pub fn HwServices(
                     launcher_app.recent_feed.record(kind, e.appId(), e.label(), "Restored", e.timestamp_s);
                 }
                 self.last_recent_sig = computeRecentSig(launcher_app);
-            } else |_| {}
+            }
 
             if (self.sd_photos_count > 0) self.sd_state_loaded_mask |= 0x08;
             self.pushStorageToApps(runtime, settings_app, camera_app);
@@ -636,9 +610,16 @@ pub fn HwServices(
             });
         }
 
+        pub fn persistDeviceState(self: *Self) bool {
+            if (!self.sd_svc.isMounted()) return false;
+            self.rebindIoPtrs();
+            self.sd_svc.saveDeviceState(&self.device_state, &self.state_io_scratch) catch return false;
+            self.sd_saves_count +|= 1;
+            return true;
+        }
+
         pub fn persistRecentState(self: *Self, launcher_app: *const LauncherMod.LauncherApp) void {
             if (!self.sd_svc.isMounted()) return;
-            self.rebindIoPtrs();
             var rec = board.sd_storage.RecentStateRecord{
                 .count = @intCast(@min(launcher_app.recent_feed.count, board.sd_storage.max_recent)),
             };
@@ -651,8 +632,9 @@ pub fn HwServices(
                     it.timestamp_s,
                 );
             }
-            self.sd_svc.saveRecentState(&rec) catch return;
-            self.sd_saves_count +|= 1;
+            self.device_state.recent = rec;
+            self.device_state.has_recent = true;
+            if (!self.persistDeviceState()) return;
             self.last_recent_sig = computeRecentSig(launcher_app);
         }
 
@@ -1179,25 +1161,22 @@ const MockHwServicesBus = struct {
     fn bar(_: *anyopaque) void {}
 };
 
-test "decodeFavoritesInto decodes FAV1 in-place and preserves prior store on errors" {
+test "decodeFavoritesInto decodes FAVS.M3U in-place and preserves prior store on errors" {
     var src = board.dap_extras.FavoritesStore{};
-    _ = try src.add(0x1111_2222_3333_4444);
-    _ = try src.add(0x5555_6666_7777_8888);
+    _ = try src.add("/MUSIC/01_Bach.FLAC");
+    _ = try src.add("/MUSIC/02_Miles.WAV");
     var enc_buf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
     const encoded = try src.encode(&enc_buf);
 
     var dst = board.dap_extras.FavoritesStore{};
     try decodeFavoritesInto(encoded, &dst);
     try std.testing.expectEqual(@as(usize, 2), dst.count());
-    try std.testing.expect(dst.contains(0x1111_2222_3333_4444));
-    try std.testing.expect(dst.contains(0x5555_6666_7777_8888));
+    try std.testing.expect(dst.contains("/MUSIC/01_Bach.FLAC"));
+    try std.testing.expect(dst.contains("/MUSIC/02_Miles.WAV"));
     try std.testing.expect(!dst.dirty);
 
-    // Corrupt CRC must fail cleanly and leave `dst` intact.
-    var bad: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
-    @memcpy(bad[0..encoded.len], encoded);
-    bad[encoded.len - 1] ^= 0xFF;
-    try std.testing.expectError(board.dap_extras.FavError.CrcMismatch, decodeFavoritesInto(bad[0..encoded.len], &dst));
+    // Malformed M3U must fail cleanly and leave `dst` intact.
+    try std.testing.expectError(board.dap_extras.FavError.InvalidFormat, decodeFavoritesInto("NOT_M3U\n", &dst));
     try std.testing.expectEqual(@as(usize, 2), dst.count());
-    try std.testing.expect(dst.contains(0x1111_2222_3333_4444));
+    try std.testing.expect(dst.contains("/MUSIC/01_Bach.FLAC"));
 }

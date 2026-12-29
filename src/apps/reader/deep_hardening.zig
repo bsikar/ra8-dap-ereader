@@ -183,21 +183,14 @@ test "annotations UTF-8 safe truncation, RFC 8259 control escaping, u32 ID wrap,
     }
     try std.testing.expect(std.mem.indexOf(u8, js, "\\u0000\\u0001\\u001f") != null);
 
-    // Serialize -> tamper next_id lower than existing item -> deserialize still avoids ID collision.
-    var bin: [2048]u8 = undefined;
-    const n = try mgr.serialize(&bin);
-    // Corrupt every byte position with single-bit flip: every mutation must be caught by CRC/magic/version.
-    for (0..n) |i| {
-        bin[i] ^= 0x01;
-        try std.testing.expectError(
-            if (i < 4) error.InvalidMagic else if (i < 6) error.UnsupportedVersion else error.ChecksumMismatch,
-            annotations_mod.AnnotationManager.deserialize(bin[0..n]),
-        );
-        bin[i] ^= 0x01;
-    }
-    // Truncated blobs rejected cleanly.
+    // JSON serialize -> round-trip & truncation safety, and next_id collision guard.
+    var json_out: [4096]u8 = undefined;
+    const n = try mgr.serialize(&json_out);
+    const restored_ann = try annotations_mod.AnnotationManager.deserialize(json_out[0..n]);
+    try std.testing.expectEqual(mgr.bookmark_count, restored_ann.bookmark_count);
+    try std.testing.expectEqual(mgr.highlight_count, restored_ann.highlight_count);
     for (0..n) |cut| {
-        const res = annotations_mod.AnnotationManager.deserialize(bin[0..cut]);
+        const res = annotations_mod.AnnotationManager.deserialize(json_out[0..cut]);
         try std.testing.expect(std.meta.isError(res));
     }
 }
@@ -235,28 +228,25 @@ test "stats overflow clamping, WPM ring-gap corruption rejection, and settings d
     const eta = st.estimateRemainingMinutes(std.math.maxInt(u32), std.math.maxInt(u16));
     try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), eta);
 
-    // Corrupt WPM ring gap (count=2, head=5 with valid recomputed CRC) rejected as CorruptPayload!
-    var st_buf: [512]u8 = undefined;
+    // Corrupt WPM ring gap in JSON (count=0, wpm_head=3) rejected as CorruptPayload!
+    var st_buf: [1024]u8 = undefined;
     const st_len = try st.serialize(&st_buf);
-    var forged = st_buf;
-    // wpm_sample_count at offset 26, wpm_sample_head at offset 27.
-    forged[26] = 0;
-    forged[27] = 3;
-    const payload_end = st_len - 4;
-    std.mem.writeInt(u32, forged[payload_end..][0..4], std.hash.Crc32.hash(forged[0..payload_end]), .little);
-    try std.testing.expectError(error.CorruptPayload, stats_mod.ReadingStats.deserialize(forged[0..st_len]));
+    const st_ok = try stats_mod.ReadingStats.deserialize(st_buf[0..st_len]);
+    try std.testing.expectEqual(st.total_pages_read, st_ok.total_pages_read);
+    try std.testing.expectError(
+        error.CorruptPayload,
+        stats_mod.ReadingStats.deserialize("{\"version\":1,\"goal_min\":30,\"longest_streak\":0,\"total_sec\":60,\"total_pages\":1,\"wpm_head\":3,\"wpm\":[],\"days\":[]}"),
+    );
 
-    // Settings bit-flip & truncation matrix.
+    // Settings JSON round-trip & truncation rejection matrix.
     var s = settings_mod.ReaderSettings.defaults();
     var sbuf: [settings_mod.ENCODED_LEN]u8 = undefined;
     const slen = try s.encode(&sbuf);
-    for (0..slen) |i| {
-        sbuf[i] ^= 0x80;
-        const dec = settings_mod.ReaderSettings.decode(sbuf[0..slen]);
-        try std.testing.expect(std.meta.isError(dec));
-        sbuf[i] ^= 0x80;
+    const sdec = try settings_mod.ReaderSettings.decode(sbuf[0..slen]);
+    try std.testing.expectEqual(s, sdec);
+    for (0..slen) |cut| {
+        try std.testing.expect(std.meta.isError(settings_mod.ReaderSettings.decode(sbuf[0..cut])));
     }
-    try std.testing.expectError(error.BufferTooSmall, settings_mod.ReaderSettings.decode(sbuf[0 .. slen - 1]));
 }
 
 test "OPDS attributed tags, comments, numeric entities, KOSync JSON edge cases, and LAN drop overflow" {

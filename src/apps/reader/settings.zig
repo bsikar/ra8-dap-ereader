@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! E-Reader typography, margins, frontlight presets, E-Ink GC16 cadence, and
-//! default reading-direction settings with CRC-32 binary persistence.
+//! default reading-direction settings with zero-heap RFC 8259 JSON persistence.
 
 const std = @import("std");
 
@@ -46,17 +46,14 @@ pub const max_gc16_cadence: u8 = 30;
 pub const default_gc16_cadence: u8 = 6;
 pub const gc16_cadence_presets = [_]u8{ 0, 3, 6, 12, 20 };
 
-pub const SETTINGS_MAGIC = [4]u8{ 'E', 'R', 'S', 'T' };
 pub const SETTINGS_VERSION_V1: u16 = 1;
 pub const SETTINGS_VERSION: u16 = 2;
-pub const ENCODED_LEN_V1: usize = 32;
-pub const ENCODED_LEN: usize = 40;
+pub const ENCODED_LEN: usize = 512;
 
 pub const SettingsError = error{
     BufferTooSmall,
-    InvalidMagic,
+    InvalidJson,
     UnsupportedVersion,
-    ChecksumMismatch,
     InvalidEnumValue,
 };
 
@@ -77,15 +74,12 @@ pub const FontFamily = enum(u8) {
         };
     }
 
-    pub fn fromByte(b: u8) SettingsError!FontFamily {
-        return switch (b) {
-            0 => .serif,
-            1 => .sans_serif,
-            2 => .monospace,
-            3 => .dyslexic,
-            4 => .cjk_mincho,
-            else => error.InvalidEnumValue,
-        };
+    pub fn name(self: FontFamily) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromName(s: []const u8) SettingsError!FontFamily {
+        return std.meta.stringToEnum(FontFamily, s) orelse error.InvalidEnumValue;
     }
 };
 
@@ -108,16 +102,12 @@ pub const FrontlightPreset = enum(u8) {
         };
     }
 
-    pub fn fromByte(b: u8) SettingsError!FrontlightPreset {
-        return switch (b) {
-            0 => .off,
-            1 => .daylight,
-            2 => .reading_warm,
-            3 => .night_amber,
-            4 => .bright_cool,
-            5 => .custom,
-            else => error.InvalidEnumValue,
-        };
+    pub fn name(self: FrontlightPreset) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromName(s: []const u8) SettingsError!FrontlightPreset {
+        return std.meta.stringToEnum(FrontlightPreset, s) orelse error.InvalidEnumValue;
     }
 };
 
@@ -139,14 +129,12 @@ pub const TapZoneLayout = enum(u8) {
         };
     }
 
-    pub fn fromByte(b: u8) SettingsError!TapZoneLayout {
-        return switch (b) {
-            0 => .standard,
-            1 => .left_handed,
-            2 => .one_hand_right,
-            3 => .edges_only,
-            else => error.InvalidEnumValue,
-        };
+    pub fn name(self: TapZoneLayout) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromName(s: []const u8) SettingsError!TapZoneLayout {
+        return std.meta.stringToEnum(TapZoneLayout, s) orelse error.InvalidEnumValue;
     }
 };
 
@@ -204,14 +192,12 @@ pub const FooterInfoMode = enum(u8) {
         };
     }
 
-    pub fn fromByte(b: u8) SettingsError!FooterInfoMode {
-        return switch (b) {
-            0 => .page_count,
-            1 => .percent,
-            2 => .time_left,
-            3 => .clock_battery,
-            else => error.InvalidEnumValue,
-        };
+    pub fn name(self: FooterInfoMode) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromName(s: []const u8) SettingsError!FooterInfoMode {
+        return std.meta.stringToEnum(FooterInfoMode, s) orelse error.InvalidEnumValue;
     }
 };
 
@@ -226,12 +212,12 @@ pub const TextAlignment = enum(u8) {
         };
     }
 
-    pub fn fromByte(b: u8) SettingsError!TextAlignment {
-        return switch (b) {
-            0 => .justified,
-            1 => .left,
-            else => error.InvalidEnumValue,
-        };
+    pub fn name(self: TextAlignment) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromName(s: []const u8) SettingsError!TextAlignment {
+        return std.meta.stringToEnum(TextAlignment, s) orelse error.InvalidEnumValue;
     }
 };
 
@@ -248,13 +234,12 @@ pub const FooterStyle = enum(u8) {
         };
     }
 
-    pub fn fromByte(b: u8) SettingsError!FooterStyle {
-        return switch (b) {
-            0 => .full,
-            1 => .compact,
-            2 => .hidden,
-            else => error.InvalidEnumValue,
-        };
+    pub fn name(self: FooterStyle) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromName(s: []const u8) SettingsError!FooterStyle {
+        return std.meta.stringToEnum(FooterStyle, s) orelse error.InvalidEnumValue;
     }
 };
 
@@ -518,106 +503,112 @@ pub const ReaderSettings = struct {
         return pages_since_gc16 >= self.gc16_cadence;
     }
 
+    /// Serializes settings into compact RFC 8259 JSON (zero heap).
     pub fn encode(self: ReaderSettings, out: []u8) SettingsError!usize {
-        if (out.len < ENCODED_LEN) return error.BufferTooSmall;
         var norm = self;
         norm.normalize();
-
-        @memset(out[0..ENCODED_LEN], 0);
-        @memcpy(out[0..4], &SETTINGS_MAGIC);
-        std.mem.writeInt(u16, out[4..6], SETTINGS_VERSION, .little);
-        out[6] = @backingInt(norm.font_family);
-        out[7] = norm.font_size_pt;
-        std.mem.writeInt(u16, out[8..10], norm.margins.top, .little);
-        std.mem.writeInt(u16, out[10..12], norm.margins.bottom, .little);
-        std.mem.writeInt(u16, out[12..14], norm.margins.left, .little);
-        std.mem.writeInt(u16, out[14..16], norm.margins.right, .little);
-        std.mem.writeInt(u16, out[16..18], norm.line_spacing_pct, .little);
-        out[18] = @backingInt(norm.frontlight.preset);
-        out[19] = norm.frontlight.brightness_pct;
-        out[20] = norm.frontlight.warmth_pct;
-        out[21] = norm.gc16_cadence;
-        out[22] = @backingInt(norm.tap_zone_layout);
-        var flags: u8 = 0;
-        if (norm.rtl_default) flags |= 1 << 0;
-        if (norm.justify_text) flags |= 1 << 1;
-        if (norm.show_progress_bar) flags |= 1 << 2;
-        if (norm.show_clock_in_footer) flags |= 1 << 3;
-        if (norm.auto_crop_margins) flags |= 1 << 4;
-        if (norm.fast_du_turns) flags |= 1 << 5;
-        if (norm.a2_for_scroll) flags |= 1 << 6;
-        out[23] = flags;
-        out[24] = norm.para_spacing_px;
-        out[25] = @backingInt(norm.text_align);
-        out[26] = @backingInt(norm.footer_style);
-        var flags2: u8 = 0;
-        if (norm.show_status_bar) flags2 |= 1 << 0;
-        if (norm.font_bold) flags2 |= 1 << 1;
-        out[27] = flags2;
-        out[28] = @backingInt(norm.footer_info_mode);
-
-        const crc = std.hash.Crc32.hash(out[0..36]);
-        std.mem.writeInt(u32, out[36..40], crc, .little);
-        return ENCODED_LEN;
+        const slice = std.fmt.bufPrint(
+            out,
+            "{{\"v\":{d},\"font\":\"{s}\",\"size\":{d},\"mt\":{d},\"mb\":{d},\"ml\":{d},\"mr\":{d}," ++
+                "\"ls\":{d},\"ps\":{d},\"align\":\"{s}\",\"footer\":\"{s}\",\"finfo\":\"{s}\"," ++
+                "\"sb\":{s},\"bold\":{s},\"fl_p\":\"{s}\",\"fl_b\":{d},\"fl_w\":{d},\"gc16\":{d}," ++
+                "\"rtl\":{s},\"tap\":\"{s}\",\"just\":{s},\"prog\":{s},\"clk\":{s},\"crop\":{s}," ++
+                "\"du\":{s},\"a2\":{s}}}",
+            .{
+                SETTINGS_VERSION,
+                norm.font_family.name(),
+                norm.font_size_pt,
+                norm.margins.top,
+                norm.margins.bottom,
+                norm.margins.left,
+                norm.margins.right,
+                norm.line_spacing_pct,
+                norm.para_spacing_px,
+                norm.text_align.name(),
+                norm.footer_style.name(),
+                norm.footer_info_mode.name(),
+                boolStr(norm.show_status_bar),
+                boolStr(norm.font_bold),
+                norm.frontlight.preset.name(),
+                norm.frontlight.brightness_pct,
+                norm.frontlight.warmth_pct,
+                norm.gc16_cadence,
+                boolStr(norm.rtl_default),
+                norm.tap_zone_layout.name(),
+                boolStr(norm.justify_text),
+                boolStr(norm.show_progress_bar),
+                boolStr(norm.show_clock_in_footer),
+                boolStr(norm.auto_crop_margins),
+                boolStr(norm.fast_du_turns),
+                boolStr(norm.a2_for_scroll),
+            },
+        ) catch return error.BufferTooSmall;
+        return slice.len;
     }
 
+    /// Parses strict zero-heap RFC 8259 JSON settings (supports schema v1 and v2).
     pub fn decode(data: []const u8) SettingsError!ReaderSettings {
-        if (data.len < ENCODED_LEN_V1) return error.BufferTooSmall;
-        if (!std.mem.eql(u8, data[0..4], &SETTINGS_MAGIC)) return error.InvalidMagic;
-        const ver = std.mem.readInt(u16, data[4..6], .little);
+        const trimmed = std.mem.trim(u8, data, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
+            return error.InvalidJson;
+        }
+        const ver = parseJsonU16(trimmed, "v") orelse return error.InvalidJson;
         if (ver != SETTINGS_VERSION_V1 and ver != SETTINGS_VERSION) return error.UnsupportedVersion;
 
-        if (ver == SETTINGS_VERSION) {
-            if (data.len < ENCODED_LEN) return error.BufferTooSmall;
-            const expected_crc = std.mem.readInt(u32, data[36..40], .little);
-            if (std.hash.Crc32.hash(data[0..36]) != expected_crc) return error.ChecksumMismatch;
-        } else {
-            const expected_crc = std.mem.readInt(u32, data[28..32], .little);
-            if (std.hash.Crc32.hash(data[0..28]) != expected_crc) return error.ChecksumMismatch;
-        }
+        const font_str = extractJsonStr(trimmed, "font") orelse return error.InvalidJson;
+        const fl_str = extractJsonStr(trimmed, "fl_p") orelse return error.InvalidJson;
+        const tap_str = extractJsonStr(trimmed, "tap") orelse return error.InvalidJson;
+        const just_flag = parseJsonBool(trimmed, "just") orelse return error.InvalidJson;
+        const prog_flag = parseJsonBool(trimmed, "prog") orelse return error.InvalidJson;
 
-        const flags = data[23];
-        const justify_flag = (flags & (1 << 1)) != 0;
-        const prog_flag = (flags & (1 << 2)) != 0;
         var s = ReaderSettings{
-            .font_family = try FontFamily.fromByte(data[6]),
-            .font_size_pt = data[7],
+            .font_family = try FontFamily.fromName(font_str),
+            .font_size_pt = parseJsonU8(trimmed, "size") orelse return error.InvalidJson,
             .margins = .{
-                .top = std.mem.readInt(u16, data[8..10], .little),
-                .bottom = std.mem.readInt(u16, data[10..12], .little),
-                .left = std.mem.readInt(u16, data[12..14], .little),
-                .right = std.mem.readInt(u16, data[14..16], .little),
+                .top = parseJsonU16(trimmed, "mt") orelse return error.InvalidJson,
+                .bottom = parseJsonU16(trimmed, "mb") orelse return error.InvalidJson,
+                .left = parseJsonU16(trimmed, "ml") orelse return error.InvalidJson,
+                .right = parseJsonU16(trimmed, "mr") orelse return error.InvalidJson,
             },
-            .line_spacing_pct = std.mem.readInt(u16, data[16..18], .little),
-            .para_spacing_px = if (ver == SETTINGS_VERSION) data[24] else default_para_spacing_px,
-            .text_align = if (ver == SETTINGS_VERSION)
-                try TextAlignment.fromByte(data[25])
+            .line_spacing_pct = parseJsonU16(trimmed, "ls") orelse return error.InvalidJson,
+            .para_spacing_px = if (ver == SETTINGS_VERSION)
+                (parseJsonU8(trimmed, "ps") orelse return error.InvalidJson)
             else
-                (if (justify_flag) .justified else .left),
+                default_para_spacing_px,
+            .text_align = if (ver == SETTINGS_VERSION)
+                try TextAlignment.fromName(extractJsonStr(trimmed, "align") orelse return error.InvalidJson)
+            else
+                (if (just_flag) .justified else .left),
             .footer_style = if (ver == SETTINGS_VERSION)
-                try FooterStyle.fromByte(data[26])
+                try FooterStyle.fromName(extractJsonStr(trimmed, "footer") orelse return error.InvalidJson)
             else
                 (if (prog_flag) .full else .hidden),
             .footer_info_mode = if (ver == SETTINGS_VERSION)
-                try FooterInfoMode.fromByte(data[28])
+                try FooterInfoMode.fromName(extractJsonStr(trimmed, "finfo") orelse return error.InvalidJson)
             else
                 .page_count,
-            .show_status_bar = if (ver == SETTINGS_VERSION) (data[27] & (1 << 0)) != 0 else true,
-            .font_bold = if (ver == SETTINGS_VERSION) (data[27] & (1 << 1)) != 0 else false,
+            .show_status_bar = if (ver == SETTINGS_VERSION)
+                (parseJsonBool(trimmed, "sb") orelse return error.InvalidJson)
+            else
+                true,
+            .font_bold = if (ver == SETTINGS_VERSION)
+                (parseJsonBool(trimmed, "bold") orelse return error.InvalidJson)
+            else
+                false,
             .frontlight = .{
-                .preset = try FrontlightPreset.fromByte(data[18]),
-                .brightness_pct = data[19],
-                .warmth_pct = data[20],
+                .preset = try FrontlightPreset.fromName(fl_str),
+                .brightness_pct = parseJsonU8(trimmed, "fl_b") orelse return error.InvalidJson,
+                .warmth_pct = parseJsonU8(trimmed, "fl_w") orelse return error.InvalidJson,
             },
-            .gc16_cadence = data[21],
-            .tap_zone_layout = try TapZoneLayout.fromByte(data[22]),
-            .rtl_default = (flags & (1 << 0)) != 0,
-            .justify_text = justify_flag,
+            .gc16_cadence = parseJsonU8(trimmed, "gc16") orelse return error.InvalidJson,
+            .rtl_default = parseJsonBool(trimmed, "rtl") orelse return error.InvalidJson,
+            .tap_zone_layout = try TapZoneLayout.fromName(tap_str),
+            .justify_text = just_flag,
             .show_progress_bar = prog_flag,
-            .show_clock_in_footer = (flags & (1 << 3)) != 0,
-            .auto_crop_margins = (flags & (1 << 4)) != 0,
-            .fast_du_turns = (flags & (1 << 5)) != 0,
-            .a2_for_scroll = (flags & (1 << 6)) != 0,
+            .show_clock_in_footer = parseJsonBool(trimmed, "clk") orelse return error.InvalidJson,
+            .auto_crop_margins = parseJsonBool(trimmed, "crop") orelse return error.InvalidJson,
+            .fast_du_turns = parseJsonBool(trimmed, "du") orelse return error.InvalidJson,
+            .a2_for_scroll = parseJsonBool(trimmed, "a2") orelse return error.InvalidJson,
         };
         s.normalize();
         return s;
@@ -625,6 +616,94 @@ pub const ReaderSettings = struct {
 };
 
 pub const ReadingSettings = ReaderSettings;
+
+fn boolStr(v: bool) []const u8 {
+    return if (v) "true" else "false";
+}
+
+fn isWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn findKeyVal(obj: []const u8, key: []const u8) ?usize {
+    var i: usize = 0;
+    var depth: usize = 0;
+    while (i < obj.len) {
+        const c = obj[i];
+        if (c == '"') {
+            const start = i + 1;
+            i += 1;
+            while (i < obj.len) : (i += 1) {
+                if (obj[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (obj[i] == '"') break;
+            }
+            if (i >= obj.len) return null;
+            const k = obj[start..i];
+            i += 1;
+            var j = i;
+            while (j < obj.len and isWs(obj[j])) : (j += 1) {}
+            if (j < obj.len and obj[j] == ':') {
+                if (depth == 1 and std.mem.eql(u8, k, key)) {
+                    j += 1;
+                    while (j < obj.len and isWs(obj[j])) : (j += 1) {}
+                    return if (j < obj.len) j else null;
+                }
+                i = j + 1;
+            }
+            continue;
+        }
+        if (c == '{' or c == '[') depth += 1 else if ((c == '}' or c == ']') and depth > 0) depth -= 1;
+        i += 1;
+    }
+    return null;
+}
+
+fn parseJsonU16(obj: []const u8, key: []const u8) ?u16 {
+    var i = findKeyVal(obj, key) orelse return null;
+    if (i >= obj.len or !std.ascii.isDigit(obj[i])) return null;
+    var acc: u32 = 0;
+    while (i < obj.len and std.ascii.isDigit(obj[i])) : (i += 1) {
+        acc = acc * 10 + (obj[i] - '0');
+        if (acc > std.math.maxInt(u16)) return null;
+    }
+    if (i < obj.len and obj[i] != ',' and obj[i] != '}' and !isWs(obj[i])) return null;
+    return @intCast(acc);
+}
+
+fn parseJsonU8(obj: []const u8, key: []const u8) ?u8 {
+    const v = parseJsonU16(obj, key) orelse return null;
+    return std.math.cast(u8, v);
+}
+
+fn parseJsonBool(obj: []const u8, key: []const u8) ?bool {
+    const i = findKeyVal(obj, key) orelse return null;
+    if (std.mem.startsWith(u8, obj[i..], "true")) {
+        const end = i + 4;
+        if (end < obj.len and obj[end] != ',' and obj[end] != '}' and !isWs(obj[end])) return null;
+        return true;
+    }
+    if (std.mem.startsWith(u8, obj[i..], "false")) {
+        const end = i + 5;
+        if (end < obj.len and obj[end] != ',' and obj[end] != '}' and !isWs(obj[end])) return null;
+        return false;
+    }
+    return null;
+}
+
+fn extractJsonStr(obj: []const u8, key: []const u8) ?[]const u8 {
+    var i = findKeyVal(obj, key) orelse return null;
+    if (i >= obj.len or obj[i] != '"') return null;
+    i += 1;
+    const start = i;
+    while (i < obj.len and obj[i] != '"') : (i += 1) {
+        if (obj[i] == '\\' or obj[i] < 0x20) return null;
+    }
+    if (i >= obj.len) return null;
+    return obj[start..i];
+}
 
 test "settings defaults and clamping bounds" {
     var s = ReaderSettings.defaults();
@@ -681,7 +760,7 @@ test "gc16 cadence trigger policy" {
     try std.testing.expect(s.shouldTriggerGc16(0));
 }
 
-test "settings binary encode/decode round-trip and corruption detection" {
+test "settings zero-heap JSON encode/decode round-trip and validation" {
     const orig = ReaderSettings{
         .font_family = .cjk_mincho,
         .font_size_pt = 22,
@@ -701,18 +780,15 @@ test "settings binary encode/decode round-trip and corruption detection" {
 
     var buf: [ENCODED_LEN]u8 = undefined;
     const written = try orig.encode(&buf);
-    try std.testing.expectEqual(ENCODED_LEN, written);
+    try std.testing.expect(written > 0 and written <= ENCODED_LEN);
+    try std.testing.expectEqual(@as(u8, '{'), buf[0]);
 
-    const decoded = try ReaderSettings.decode(&buf);
+    const decoded = try ReaderSettings.decode(buf[0..written]);
     try std.testing.expectEqual(orig, decoded);
 
-    buf[10] ^= 0x01;
-    try std.testing.expectError(error.ChecksumMismatch, ReaderSettings.decode(&buf));
-
-    buf[0] = 'X';
-    try std.testing.expectError(error.InvalidMagic, ReaderSettings.decode(&buf));
-
-    try std.testing.expectError(error.BufferTooSmall, ReaderSettings.decode(buf[0..16]));
+    try std.testing.expectError(error.InvalidJson, ReaderSettings.decode(buf[0 .. written - 1]));
+    try std.testing.expectError(error.InvalidJson, ReaderSettings.decode("not json"));
+    try std.testing.expectError(error.BufferTooSmall, orig.encode(buf[0..16]));
 }
 
 test "settings version, enum errors, and frontlight delta clamping" {
@@ -728,41 +804,25 @@ test "settings version, enum errors, and frontlight delta clamping" {
     fl.adjustWarmth(127);
     try std.testing.expectEqual(@as(u8, 100), fl.warmth_pct);
 
-    var buf: [ENCODED_LEN]u8 = undefined;
-    _ = try ReaderSettings.defaults().encode(&buf);
+    try std.testing.expectError(error.UnsupportedVersion, ReaderSettings.decode("{\"v\":99,\"font\":\"serif\"}"));
 
-    // Unsupported version
-    std.mem.writeInt(u16, buf[4..6], 99, .little);
-    try std.testing.expectError(error.UnsupportedVersion, ReaderSettings.decode(&buf));
-
-    // Invalid enum with recomputed CRC
-    _ = try ReaderSettings.defaults().encode(&buf);
-    buf[6] = 250;
-    std.mem.writeInt(u32, buf[36..40], std.hash.Crc32.hash(buf[0..36]), .little);
-    try std.testing.expectError(error.InvalidEnumValue, ReaderSettings.decode(&buf));
+    const bad_enum =
+        "{\"v\":2,\"font\":\"comic_sans\",\"size\":16,\"mt\":56,\"mb\":56,\"ml\":48,\"mr\":48," ++
+        "\"ls\":135,\"ps\":12,\"align\":\"justified\",\"footer\":\"full\",\"finfo\":\"page_count\"," ++
+        "\"sb\":true,\"bold\":false,\"fl_p\":\"reading_warm\",\"fl_b\":45,\"fl_w\":55,\"gc16\":6," ++
+        "\"rtl\":false,\"tap\":\"standard\",\"just\":true,\"prog\":true,\"clk\":true,\"crop\":false," ++
+        "\"du\":true,\"a2\":true}";
+    try std.testing.expectError(error.InvalidEnumValue, ReaderSettings.decode(bad_enum));
 }
 
-test "settings v1 backward-compatible decode, v2 fields roundtrip, and KOReader step helpers" {
-    // 1. Construct a genuine v1 32-byte payload and decode it cleanly into v2 struct.
-    var v1: [ENCODED_LEN_V1]u8 = @splat(0);
-    @memcpy(v1[0..4], &SETTINGS_MAGIC);
-    std.mem.writeInt(u16, v1[4..6], SETTINGS_VERSION_V1, .little);
-    v1[6] = @backingInt(FontFamily.sans_serif);
-    v1[7] = 20;
-    std.mem.writeInt(u16, v1[8..10], 40, .little);
-    std.mem.writeInt(u16, v1[10..12], 40, .little);
-    std.mem.writeInt(u16, v1[12..14], 32, .little);
-    std.mem.writeInt(u16, v1[14..16], 32, .little);
-    std.mem.writeInt(u16, v1[16..18], 150, .little);
-    v1[18] = @backingInt(FrontlightPreset.daylight);
-    v1[19] = 65;
-    v1[20] = 25;
-    v1[21] = 12;
-    v1[22] = @backingInt(TapZoneLayout.left_handed);
-    v1[23] = (1 << 0) | (1 << 5); // rtl_default=true, justify_text=false, show_progress_bar=false, fast_du_turns=true
-    std.mem.writeInt(u32, v1[28..32], std.hash.Crc32.hash(v1[0..28]), .little);
+test "settings v1 backward-compatible JSON decode, v2 fields roundtrip, and KOReader step helpers" {
+    const v1_json =
+        "{\"v\":1,\"font\":\"sans_serif\",\"size\":20,\"mt\":40,\"mb\":40,\"ml\":32,\"mr\":32," ++
+        "\"ls\":150,\"fl_p\":\"daylight\",\"fl_b\":65,\"fl_w\":25,\"gc16\":12," ++
+        "\"rtl\":true,\"tap\":\"left_handed\",\"just\":false,\"prog\":false,\"clk\":false," ++
+        "\"crop\":false,\"du\":true,\"a2\":false}";
 
-    const dec_v1 = try ReaderSettings.decode(&v1);
+    const dec_v1 = try ReaderSettings.decode(v1_json);
     try std.testing.expectEqual(FontFamily.sans_serif, dec_v1.font_family);
     try std.testing.expectEqual(@as(u8, 20), dec_v1.font_size_pt);
     try std.testing.expectEqual(@as(u8, default_para_spacing_px), dec_v1.para_spacing_px);
@@ -772,7 +832,6 @@ test "settings v1 backward-compatible decode, v2 fields roundtrip, and KOReader 
     try std.testing.expect(!dec_v1.font_bold);
     try std.testing.expect(!dec_v1.isJustified());
 
-    // 2. v2 full roundtrip including all new fields.
     var v2 = ReaderSettings.defaults();
     v2.para_spacing_px = 20;
     v2.setTextAlign(.left);
@@ -781,12 +840,11 @@ test "settings v1 backward-compatible decode, v2 fields roundtrip, and KOReader 
     v2.font_bold = true;
     v2.setGc16CadencePreset(4);
     var v2_buf: [ENCODED_LEN]u8 = undefined;
-    try std.testing.expectEqual(ENCODED_LEN, try v2.encode(&v2_buf));
-    const dec_v2 = try ReaderSettings.decode(&v2_buf);
+    const v2_len = try v2.encode(&v2_buf);
+    const dec_v2 = try ReaderSettings.decode(v2_buf[0..v2_len]);
     try std.testing.expectEqual(v2, dec_v2);
     try std.testing.expectEqual(FooterStyle.compact, dec_v2.effectiveFooterStyle());
 
-    // 3. Step helpers clamp cleanly to KOReader bounds.
     var st = ReaderSettings.defaults();
     for (0..30) |_| st.stepMarginH(1);
     try std.testing.expectEqual(step_margin_h_max_px, st.margins.left);
@@ -846,21 +904,19 @@ test "margin presets, footer info cycle persistence, and one-handed tap-zone pre
     try std.testing.expectEqual(@as(u16, 80), s.margins.top);
     try std.testing.expectEqual(@as(?MarginPreset, .wide), s.matchingMarginPreset());
 
-    // Footer tap cycle order: page_count -> percent -> time_left -> clock_battery -> page_count.
     try std.testing.expectEqual(FooterInfoMode.page_count, s.footer_info_mode);
     try std.testing.expectEqual(FooterInfoMode.percent, s.cycleFooterInfoMode());
     try std.testing.expectEqual(FooterInfoMode.time_left, s.cycleFooterInfoMode());
     try std.testing.expectEqual(FooterInfoMode.clock_battery, s.cycleFooterInfoMode());
 
-    // Persist footer_info_mode + one_hand_left through CRC-32 v2 encode/decode.
     s.tap_zone_layout = .one_hand_left;
     try std.testing.expectEqual(TapZoneLayout.left_handed, s.tap_zone_layout);
     try std.testing.expectEqualStrings("One-Hand L", s.tap_zone_layout.label());
     try std.testing.expectEqualStrings("One-Hand R", TapZoneLayout.one_hand_right.label());
 
     var buf: [ENCODED_LEN]u8 = undefined;
-    try std.testing.expectEqual(ENCODED_LEN, try s.encode(&buf));
-    const dec = try ReaderSettings.decode(&buf);
+    const len = try s.encode(&buf);
+    const dec = try ReaderSettings.decode(buf[0..len]);
     try std.testing.expectEqual(FooterInfoMode.clock_battery, dec.footer_info_mode);
     try std.testing.expectEqual(TapZoneLayout.one_hand_left, dec.tap_zone_layout);
     try std.testing.expectEqual(@as(?MarginPreset, .wide), dec.matchingMarginPreset());

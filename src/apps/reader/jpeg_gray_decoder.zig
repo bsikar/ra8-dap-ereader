@@ -442,7 +442,13 @@ pub noinline fn decodeJpegToGray8(bytes: []const u8, dst_gray8: []u8) DecodeErro
 test "jpeg_gray_decoder probeJpegHeader and caller-owned JpegState decode match" {
     const sof0_1x1_hdr = [_]u8{
         0xFF, 0xD8,
-        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC0,
+        0x00, 0x0B,
+        0x08, 0x00,
+        0x08, 0x00,
+        0x10, 0x01,
+        0x01, 0x11,
+        0x00,
     };
     const info = try probeJpegHeader(&sof0_1x1_hdr);
     try std.testing.expectEqual(@as(u16, 16), info.width);

@@ -192,7 +192,7 @@ pub const HardwareRiicBus = struct {
     const riic_icsr2_rdrf: u8 = 1 << 5;
     const riic_icsr2_tend: u8 = 1 << 6;
     const riic_icsr2_err_stop_mask: u8 =
-        hal_mmio.riic.icsr2_stop | hal_mmio.riic.icsr2_nackf | hal_mmio.riic.icsr2_al;
+        hal_mmio.riic.icsr2_start | hal_mmio.riic.icsr2_stop | hal_mmio.riic.icsr2_nackf | hal_mmio.riic.icsr2_al;
 
     const PowerGatedTarget = struct {
         bus_id: i2c.BusId,
@@ -332,30 +332,35 @@ pub const HardwareRiicBus = struct {
         try self.waitStopAndClear(base);
     }
 
-    pub fn read(self: *HardwareRiicBus, addr: u7, out: []u8) TransferError!void {
-        try self.checkAccessPolicy(addr);
-        const base = hal_mmio.riic.base(self.channel) orelse return error.IoError;
-        if ((self.mmio.read8(base + hal_mmio.riic.off_iccr2) & hal_mmio.riic.iccr2_bbsy) != 0) {
-            return error.BusBusy;
+    /// HUM Ch 39.11 (Issuing a Restart Condition): wait for hardware to auto-clear
+    /// `ICCR2.RS` before writing the read address to `ICDRT` (a write while `RS = 1`
+    /// is silently dropped on RA8P1 silicon and `ra8-emulator`).
+    fn waitRestartClear(self: *const HardwareRiicBus, base: usize) TransferError!void {
+        for (0..self.poll_limit) |_| {
+            const sr = self.mmio.read8(base + hal_mmio.riic.off_icsr2);
+            if ((sr & hal_mmio.riic.icsr2_nackf) != 0) return error.Nack;
+            if ((sr & hal_mmio.riic.icsr2_al) != 0) return error.ArbitrationLost;
+            if ((self.mmio.read8(base + hal_mmio.riic.off_iccr2) & hal_mmio.riic.iccr2_rs) == 0) {
+                return;
+            }
         }
-        self.clearIcsr2Flags(base);
-        self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_st);
-        var stop_sent = false;
-        errdefer if (!stop_sent) {
-            self.clearIcmr3WaitAndNack(base);
-            self.clearIcsr2Flags(base);
-            self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
-            // HUM Ch 39.3.4: dummy ICDRR read releases SCL if receive held it LOW on NACK/abort.
-            _ = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
-            self.waitStopAndClear(base) catch {};
-        };
+        return error.Timeout;
+    }
+
+    fn readAfterStart(
+        self: *HardwareRiicBus,
+        base: usize,
+        addr: u7,
+        out: []u8,
+        stop_sent: *bool,
+    ) TransferError!void {
         try self.waitIcsr2(base, hal_mmio.riic.icsr2_tdre);
         self.mmio.write8(base + hal_mmio.riic.off_icdrt, (@as(u8, addr) << 1) | 1);
         // HUM Ch 39.3.4: wait for RDRF after read-address phase (also detects NACKF/AL).
         try self.waitIcsr2(base, riic_icsr2_rdrf);
         if (out.len == 0) {
             self.clearIcsr2Flags(base);
-            stop_sent = true;
+            stop_sent.* = true;
             self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
             _ = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
             try self.waitStopAndClear(base);
@@ -373,7 +378,7 @@ pub const HardwareRiicBus = struct {
                 2 => self.setIcmr3Nack(base),
                 1 => {
                     self.clearIcsr2Flags(base);
-                    stop_sent = true;
+                    stop_sent.* = true;
                     self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
                 },
                 else => {},
@@ -387,9 +392,60 @@ pub const HardwareRiicBus = struct {
         try self.waitStopAndClear(base);
     }
 
+    pub fn read(self: *HardwareRiicBus, addr: u7, out: []u8) TransferError!void {
+        try self.checkAccessPolicy(addr);
+        const base = hal_mmio.riic.base(self.channel) orelse return error.IoError;
+        if ((self.mmio.read8(base + hal_mmio.riic.off_iccr2) & hal_mmio.riic.iccr2_bbsy) != 0) {
+            return error.BusBusy;
+        }
+        self.clearIcsr2Flags(base);
+        self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_st);
+        var stop_sent = false;
+        errdefer if (!stop_sent) {
+            self.clearIcmr3WaitAndNack(base);
+            self.clearIcsr2Flags(base);
+            self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+            // HUM Ch 39.3.4: dummy ICDRR read releases SCL if receive held it LOW on NACK/abort.
+            _ = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
+            self.waitStopAndClear(base) catch {};
+        };
+        try self.readAfterStart(base, addr, out, &stop_sent);
+    }
+
+    /// Combined write-then-read transaction using a Repeated START (`ICCR2.RS`,
+    /// HUM Ch 39.11) without releasing the bus between register pointer write and read.
     pub fn writeRead(self: *HardwareRiicBus, addr: u7, tx: []const u8, rx: []u8) TransferError!void {
-        try self.write(addr, tx);
-        try self.read(addr, rx);
+        if (tx.len == 0) return self.read(addr, rx);
+        try self.checkAccessPolicy(addr);
+        const base = hal_mmio.riic.base(self.channel) orelse return error.IoError;
+        if ((self.mmio.read8(base + hal_mmio.riic.off_iccr2) & hal_mmio.riic.iccr2_bbsy) != 0) {
+            return error.BusBusy;
+        }
+        self.clearIcsr2Flags(base);
+        self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_st);
+        var stop_sent = false;
+        var in_read_phase = false;
+        errdefer if (!stop_sent) {
+            if (in_read_phase) self.clearIcmr3WaitAndNack(base);
+            self.clearIcsr2Flags(base);
+            self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_sp);
+            if (in_read_phase) _ = self.mmio.read8(base + hal_mmio.riic.off_icdrr);
+            self.waitStopAndClear(base) catch {};
+        };
+        try self.waitIcsr2(base, hal_mmio.riic.icsr2_tdre);
+        self.mmio.write8(base + hal_mmio.riic.off_icdrt, (@as(u8, addr) << 1) | 0);
+        for (tx) |byte| {
+            try self.waitIcsr2(base, hal_mmio.riic.icsr2_tdre);
+            self.mmio.write8(base + hal_mmio.riic.off_icdrt, byte);
+        }
+        // HUM Ch 39.3.3 / 39.11: wait for TEND, then emit Repeated START (ICCR2.RS)
+        // and wait for RS to auto-clear before issuing the SLA+R address byte.
+        try self.waitIcsr2(base, riic_icsr2_tend);
+        self.clearIcsr2Flags(base);
+        self.mmio.write8(base + hal_mmio.riic.off_iccr2, hal_mmio.riic.iccr2_rs);
+        try self.waitRestartClear(base);
+        in_read_phase = true;
+        try self.readAfterStart(base, addr, rx, &stop_sent);
     }
 
     pub fn bind(self: *HardwareRiicBus, comptime TargetI2c: type) TargetI2c {
@@ -455,8 +511,9 @@ pub const Tps25751ProxyI2cBus = struct {
         var raw: [20]u8 = @splat(0);
         const cap = @min(self.max_payload, raw.len - 2);
         if (out.len == 0 or out.len > cap) return error.InvalidLength;
-        // TI TPS25751S 4CC I2Cr DATA1 payload: [reg_data1, 3, target_7bit, reg_addr, read_len]
-        try self.upstream.write(pd_port_a_addr, &.{ reg_data1, 3, addr, reg_addr, @intCast(out.len) });
+        // TI TPS25751S SLVUCR8 4CC I2Cr DATA1 payload:
+        // [reg_data1, 4, target_7bit, read_len, offset_len=1, reg_addr]
+        try self.upstream.write(pd_port_a_addr, &.{ reg_data1, 4, addr, @intCast(out.len), 1, reg_addr });
         try self.upstream.write(pd_port_a_addr, &.{ reg_cmd1, 4, 'I', '2', 'C', 'r' });
         try self.waitCmd1Complete();
         // SMBus DATA1 readback format: [byte_count, status(0=ok), rx_bytes...]
@@ -706,7 +763,14 @@ const TestMmio = struct {
     require_icdrr_release: bool = false,
     icdrr_released_after_sp: bool = false,
     inject_nack_after_addr: bool = false,
+    inject_nack_on_read_addr: bool = false,
     stall_stop_forever: bool = false,
+    stall_rs_forever: bool = false,
+    rs_pending: bool = false,
+    rs_count: usize = 0,
+    rs_while_idle: usize = 0,
+    rs_dropped_writes: usize = 0,
+    st_count: usize = 0,
     stop_observed_count: usize = 0,
     stop_cleared_count: usize = 0,
     icmr3_val: u8 = 0,
@@ -749,7 +813,14 @@ const TestMmio = struct {
             }
             return hal_mmio.riic.icsr2_tdre | HardwareRiicBus.riic_icsr2_tend | HardwareRiicBus.riic_icsr2_rdrf | self.icsr2_sticky;
         }
-        if (off == hal_mmio.riic.off_iccr2) return self.iccr2_val;
+        if (off == hal_mmio.riic.off_iccr2) {
+            const ans = self.iccr2_val;
+            if (self.rs_pending and !self.stall_rs_forever) {
+                self.rs_pending = false;
+                self.iccr2_val &= ~hal_mmio.riic.iccr2_rs;
+            }
+            return ans;
+        }
         if (off == HardwareRiicBus.riic_off_icmr3) return self.icmr3_val;
         if (off == hal_mmio.riic.off_icdrr) {
             if (self.stop_pending and self.require_icdrr_release) {
@@ -783,14 +854,28 @@ const TestMmio = struct {
         const off = addr & 0xFF;
         if (off == hal_mmio.riic.off_iccr2) {
             if ((val & hal_mmio.riic.iccr2_st) != 0) {
+                self.st_count += 1;
                 self.tx_in_xfer = 0;
                 self.rx_in_xfer = 0;
-                self.iccr2_val |= hal_mmio.riic.iccr2_bbsy;
+                self.rs_pending = false;
+                self.iccr2_val = (self.iccr2_val & ~hal_mmio.riic.iccr2_rs) | hal_mmio.riic.iccr2_bbsy;
                 self.icsr2_sticky &= ~hal_mmio.riic.icsr2_stop;
                 self.stop_pending = false;
             }
+            if ((val & hal_mmio.riic.iccr2_rs) != 0) {
+                if ((self.iccr2_val & hal_mmio.riic.iccr2_bbsy) == 0) {
+                    self.rs_while_idle += 1;
+                }
+                self.rs_count += 1;
+                self.tx_in_xfer = 0;
+                self.rx_in_xfer = 0;
+                self.rs_pending = true;
+                self.iccr2_val |= hal_mmio.riic.iccr2_rs;
+                self.icsr2_sticky |= hal_mmio.riic.icsr2_start;
+            }
             if ((val & hal_mmio.riic.iccr2_sp) != 0) {
-                self.iccr2_val |= hal_mmio.riic.iccr2_sp;
+                self.rs_pending = false;
+                self.iccr2_val = (self.iccr2_val & ~hal_mmio.riic.iccr2_rs) | hal_mmio.riic.iccr2_sp;
                 self.stop_pending = true;
                 self.stop_delay_polls = self.default_stop_delay;
             }
@@ -804,9 +889,14 @@ const TestMmio = struct {
             if ((val & HardwareRiicBus.riic_icmr3_wait) != 0) self.saw_wait_set = true;
             if ((val & HardwareRiicBus.riic_icmr3_ackbt) != 0) self.saw_ackbt_set = true;
         } else if (off == hal_mmio.riic.off_icdrt) {
-            if (self.tx_in_xfer == 0 and self.inject_nack_after_addr) {
+            if (self.rs_pending) {
+                self.rs_dropped_writes += 1;
+                return;
+            }
+            if (self.tx_in_xfer == 0 and (self.inject_nack_after_addr or (self.inject_nack_on_read_addr and (val & 1) != 0))) {
                 self.icsr2_sticky |= hal_mmio.riic.icsr2_nackf;
                 self.inject_nack_after_addr = false;
+                self.inject_nack_on_read_addr = false;
                 if ((val & 1) != 0) self.require_icdrr_release = true;
             }
             if (self.tx_in_xfer == 1) self.last_reg_ptr = val;
@@ -879,14 +969,29 @@ test "BQ25798 direct I2C_PWR access is rejected and routed through TPS25751S 4CC
     try std.testing.expect(hw.saw_wait_set);
     try std.testing.expect(hw.saw_ackbt_set);
     try std.testing.expectEqual(@as(u8, 0), hw.icmr3_val & (HardwareRiicBus.riic_icmr3_wait | HardwareRiicBus.riic_icmr3_ackbt));
-    // Verify TI 4CC I2Cr framing on wire: [addr_w, reg_data1=0x09, len=3, bq=0x6B, reg=0x10, read_len=1].
+    // Verify TI SLVUCR8 4CC I2Cr 4-byte framing on wire:
+    // [addr_w, reg_data1=0x09, len=4, bq=0x6B, read_len=1, offset_len=1, reg=0x10].
     try std.testing.expectEqual(@as(u8, 0x09), hw.tx_log[1]);
-    try std.testing.expectEqual(@as(u8, 3), hw.tx_log[2]);
+    try std.testing.expectEqual(@as(u8, 4), hw.tx_log[2]);
     try std.testing.expectEqual(@as(u8, i2c.addr.bq25798), hw.tx_log[3]);
-    try std.testing.expectEqual(@as(u8, 0x10), hw.tx_log[4]);
+    try std.testing.expectEqual(@as(u8, 1), hw.tx_log[4]);
     try std.testing.expectEqual(@as(u8, 1), hw.tx_log[5]);
+    try std.testing.expectEqual(@as(u8, 0x10), hw.tx_log[6]);
     // First address byte on wire must target TPS25751 Port A (0x20), never BQ25798 directly.
     try std.testing.expectEqual(@as(u8, (@as(u8, i2c.addr.tps25751_port_a) << 1)), hw.tx_log[0]);
+
+    // Verify multi-byte I2Cr read framing: [addr_w, 0x09, 4, 0x6B, read_len=2, offset_len=1, reg=0x1C].
+    hw.tx_len = 0;
+    hw.rx_seq = &.{ 3, 0x00, 0x6B, 0x22 };
+    hw.rx_seq_idx = 0;
+    var rx2: [2]u8 = .{ 0, 0 };
+    try proxy.writeRead(i2c.addr.bq25798, &.{0x1C}, &rx2);
+    try std.testing.expectEqualSlices(u8, &.{ 0x6B, 0x22 }, &rx2);
+    try std.testing.expectEqualSlices(
+        u8,
+        &.{ (@as(u8, i2c.addr.tps25751_port_a) << 1), 0x09, 4, i2c.addr.bq25798, 2, 1, 0x1C },
+        hw.tx_log[0..7],
+    );
 
     // Verify I2Cw also polls CMD1 and rejects non-zero DATA1[1] status.
     hw.rx_seq = &.{ 1, 0x00 };
@@ -1134,29 +1239,43 @@ test "HardwareRegBus rejects null, overflow, and misaligned 16/32-bit offsets cl
     try std.testing.expectEqual(@as(usize, 1), hw.reads);
 }
 
-test "HardwareRiicBus waits for ICSR2.STOP across back-to-back writeRead and recovers read NACK cleanly" {
+test "HardwareRiicBus writeRead uses Repeated START (ICCR2.RS), waits for RS/STOP clear, and recovers NACK/timeout" {
     var hw: TestMmio = .{ .default_stop_delay = 8, .rx_seq = &.{ 0x12, 0x34 } };
     var pwr_bus = HardwareRiicBus.init(hw.bus(), .i2c_pwr) orelse return error.TestUnexpectedResult;
     try std.testing.expect(pwr_bus.poll_limit >= 32_768);
 
-    // Back-to-back writeRead() exercises write() -> STOP wait -> BBSY=0 -> read() -> STOP wait.
+    // writeRead() must emit ST -> tx -> Repeated START (RS, while BBSY=1) -> rx -> single STOP.
     var rx: [2]u8 = .{ 0, 0 };
     try pwr_bus.writeRead(i2c.addr.tmp1075, &.{0x00}, &rx);
     try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, &rx);
-    try std.testing.expectEqual(@as(usize, 2), hw.stop_observed_count);
-    try std.testing.expectEqual(@as(usize, 2), hw.stop_cleared_count);
+    try std.testing.expectEqual(@as(usize, 1), hw.st_count);
+    try std.testing.expectEqual(@as(usize, 1), hw.rs_count);
+    try std.testing.expectEqual(@as(usize, 0), hw.rs_while_idle);
+    try std.testing.expectEqual(@as(usize, 0), hw.rs_dropped_writes);
+    try std.testing.expectEqual(@as(usize, 1), hw.stop_observed_count);
+    try std.testing.expectEqual(@as(usize, 1), hw.stop_cleared_count);
     try std.testing.expectEqual(@as(u8, 0), hw.iccr2_val & hal_mmio.riic.iccr2_bbsy);
     try std.testing.expectEqual(@as(u8, 0), hw.icsr2_sticky & hal_mmio.riic.icsr2_stop);
+
+    // Empty tx slice falls back cleanly to plain START+read without emitting RS.
+    hw.rx_seq = &.{ 0x55, 0x66 };
+    hw.rx_seq_idx = 0;
+    try pwr_bus.writeRead(i2c.addr.tmp1075, &.{}, &rx);
+    try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x66 }, &rx);
+    try std.testing.expectEqual(@as(usize, 2), hw.st_count);
+    try std.testing.expectEqual(@as(usize, 1), hw.rs_count);
+    try std.testing.expectEqual(@as(usize, 2), hw.stop_observed_count);
 
     // Second immediate write() must also succeed without BusBusy.
     try pwr_bus.write(i2c.addr.tmp1075, &.{ 0x01, 0x60 });
     try std.testing.expectEqual(@as(usize, 3), hw.stop_observed_count);
     try std.testing.expectEqual(@as(usize, 3), hw.stop_cleared_count);
 
-    // Read address NACK must issue SP, dummy-read ICDRR to release SCL, wait STOP, and clear flags
-    // so a subsequent writeRead() succeeds immediately.
-    hw.inject_nack_after_addr = true;
-    try std.testing.expectError(error.Nack, pwr_bus.read(i2c.addr.tmp1075, &rx));
+    // Read address NACK after Repeated START must issue SP, dummy-read ICDRR to release SCL,
+    // wait STOP, and clear flags so a subsequent writeRead() succeeds immediately.
+    hw.inject_nack_on_read_addr = true;
+    hw.icdrr_released_after_sp = false;
+    try std.testing.expectError(error.Nack, pwr_bus.writeRead(i2c.addr.tmp1075, &.{0x00}, &rx));
     try std.testing.expect(hw.icdrr_released_after_sp);
     try std.testing.expectEqual(@as(u8, 0), hw.iccr2_val & hal_mmio.riic.iccr2_bbsy);
     try std.testing.expectEqual(@as(u8, 0), hw.icsr2_sticky & (hal_mmio.riic.icsr2_stop | hal_mmio.riic.icsr2_nackf));
@@ -1165,9 +1284,17 @@ test "HardwareRiicBus waits for ICSR2.STOP across back-to-back writeRead and rec
     hw.rx_seq_idx = 0;
     try pwr_bus.writeRead(i2c.addr.tmp1075, &.{0x02}, &rx);
     try std.testing.expectEqualSlices(u8, &.{ 0xAB, 0xCD }, &rx);
+    try std.testing.expectEqual(@as(usize, 0), hw.rs_dropped_writes);
+
+    // If ICCR2.RS remains stuck HIGH, writeRead() times out cleanly and issues STOP via errdefer.
+    hw.stall_rs_forever = true;
+    pwr_bus.poll_limit = 8;
+    const stops_before_rs_to = hw.stop_observed_count;
+    try std.testing.expectError(error.Timeout, pwr_bus.writeRead(i2c.addr.tmp1075, &.{0x00}, &rx));
+    try std.testing.expectEqual(stops_before_rs_to + 1, hw.stop_observed_count);
+    hw.stall_rs_forever = false;
 
     // If BBSY remains stuck HIGH after STOP, write() times out cleanly instead of hanging.
     hw.stall_stop_forever = true;
-    pwr_bus.poll_limit = 8;
     try std.testing.expectError(error.Timeout, pwr_bus.write(i2c.addr.tmp1075, &.{0x00}));
 }

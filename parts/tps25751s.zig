@@ -410,7 +410,8 @@ pub const Tps25751s = struct {
                     self.data1_len = 1;
                 }
             } else if (self.data1_len == 3) {
-                // Combined reg-select + read: [target_7bit, reg_addr, read_len]
+                // Legacy 3-byte emulator test shim ([target_7bit, reg_addr, read_len]);
+                // real TPS25751S silicon requires the 4-byte TI SLVUCR8 format below.
                 const target: u7 = @truncate(self.data1[0] & 0x7F);
                 const reg_addr = self.data1[1];
                 const read_len: usize = @min(self.data1[2], 60);
@@ -428,11 +429,30 @@ pub const Tps25751s = struct {
                     self.data1_len = 1;
                 }
             } else if (self.data1_len >= 4) {
-                // TI TPS25751 TRM extended I2Cr: [target_7bit, read_len, offset_len, offset_bytes...]
+                // TI TPS25751 SLVUCR8 canonical I2Cr: [target_7bit, read_len, offset_len, offset_bytes...]
                 const target: u7 = @truncate(self.data1[0] & 0x7F);
                 const read_len: usize = @min(self.data1[1], 60);
                 const offset_len: usize = self.data1[2];
-                if (read_len > 0 and offset_len >= 1 and offset_len <= self.data1_len - 3) {
+                if (read_len > 0 and offset_len == 0) {
+                    if (self.proxyReadCurrent(target, resp[0..read_len])) |n| {
+                        self.data1[0] = 0x00;
+                        @memcpy(self.data1[1 .. 1 + n], resp[0..n]);
+                        self.data1_len = 1 + n;
+                    } else |_| {
+                        self.data1[0] = 0x01;
+                        self.data1_len = 1;
+                    }
+                } else if (read_len > 0 and offset_len == 1 and self.data1_len >= 4) {
+                    const reg_addr = self.data1[3];
+                    if (self.proxyReadReg(target, reg_addr, resp[0..read_len])) |n| {
+                        self.data1[0] = 0x00;
+                        @memcpy(self.data1[1 .. 1 + n], resp[0..n]);
+                        self.data1_len = 1 + n;
+                    } else |_| {
+                        self.data1[0] = 0x01;
+                        self.data1_len = 1;
+                    }
+                } else if (read_len > 0 and offset_len > 1 and offset_len <= self.data1_len - 3) {
                     const reg_addr = self.data1[3];
                     const extra = self.data1[4 .. 3 + offset_len];
                     if (self.proxyWriteReg(target, reg_addr, extra)) |_| {
@@ -701,4 +721,45 @@ test "TPS25751S proxyWriteReg rejects payloads exceeding 31-byte local buffer" {
     const oversized: [32]u8 = @splat(0x55);
     try std.testing.expectError(error.InvalidLength, pd.proxyWriteReg(bq25798.address, 0x00, &oversized));
     try std.testing.expectEqual(@as(u64, 0), pd.proxy_ops);
+}
+
+test "TPS25751S canonical 4-byte TI SLVUCR8 I2Cr [addr, len, 1, reg] handles single/multi-byte reads and rejects bad offset_len" {
+    var chg = bq25798.Bq25798{};
+    var pd = Tps25751s{};
+    pd.attachLocalCharger(&chg);
+
+    // 1. Canonical 4-byte I2Cr reading BQ25798 PART_INFO (1 byte) increments proxy_ops once.
+    const ops_before = pd.proxy_ops;
+    try pd.i2cWrite(&.{ reg.data1, 4, bq25798.address, 1, 1, bq25798.reg.part_info });
+    try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'r' });
+    _ = try pollCmd1Ready(&pd);
+    try pd.i2cWrite(&.{reg.data1});
+    var buf: [6]u8 = @splat(0);
+    _ = try pd.i2cRead(&buf);
+    try std.testing.expectEqual(@as(u8, 2), buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x00), buf[1]);
+    try std.testing.expectEqual(bq25798.default_part_info, buf[2]);
+    try std.testing.expectEqual(ops_before + 1, pd.proxy_ops);
+
+    // 2. Canonical 4-byte I2Cr reading 2 consecutive bytes (VREG_HI..VREG_LO).
+    try pd.i2cWrite(&.{ reg.data1, 4, bq25798.address, 2, 1, bq25798.reg.vreg_hi });
+    try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'r' });
+    _ = try pollCmd1Ready(&pd);
+    try pd.i2cWrite(&.{reg.data1});
+    buf = @splat(0);
+    _ = try pd.i2cRead(&buf);
+    try std.testing.expectEqual(@as(u8, 3), buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x00), buf[1]);
+    try std.testing.expectEqual(ops_before + 2, pd.proxy_ops);
+
+    // 3. Truncated offset_len (> data1_len - 3) fails closed with status 0x01.
+    try pd.i2cWrite(&.{ reg.data1, 4, bq25798.address, 1, 3, bq25798.reg.part_info });
+    try pd.i2cWrite(&.{ reg.cmd1, 4, 'I', '2', 'C', 'r' });
+    _ = try pollCmd1Ready(&pd);
+    try pd.i2cWrite(&.{reg.data1});
+    buf = @splat(0xFF);
+    _ = try pd.i2cRead(&buf);
+    try std.testing.expectEqual(@as(u8, 1), buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x01), buf[1]);
+    try std.testing.expectEqual(ops_before + 2, pd.proxy_ops);
 }

@@ -19,14 +19,7 @@ pub fn Adapter(comptime Os: type) type {
         inner: files_app.FilesApp = files_app.FilesApp.init(),
 
         pub fn descriptor() Os.AppDescriptor {
-            return .{
-                .id = files_app.FilesApp.app_id,
-                .title = files_app.FilesApp.display_name,
-                .icon = .folder,
-                .kind = .first_party,
-                .memory_budget_kb = 192,
-                .keep_alive_background = false,
-            };
+            return ui_gfx.surface.firstPartyDescriptor(Os, files_app.FilesApp.app_id, files_app.FilesApp.display_name, .folder, 192, false);
         }
 
         pub fn asApp(self: *Self) Os.App {
@@ -63,7 +56,7 @@ pub fn Adapter(comptime Os: type) type {
                                     } else {
                                         self.inner.handleAction(.go_home);
                                         _ = self.inner.consumeExitRequest();
-                                        ctx.goHome() catch {};
+                                        ui_gfx.surface.goHome(ctx);
                                     }
                                 },
                             }
@@ -72,7 +65,7 @@ pub fn Adapter(comptime Os: type) type {
                         .home => {
                             self.inner.handleAction(.go_home);
                             _ = self.inner.consumeExitRequest();
-                            ctx.goHome() catch {};
+                            ui_gfx.surface.goHome(ctx);
                             return true;
                         },
                         .page_next => {
@@ -109,7 +102,7 @@ pub fn Adapter(comptime Os: type) type {
                         .{ .kind = kind, .x = t.x, .y = t.y },
                     );
                     if (self.inner.consumeExitRequest()) {
-                        ctx.goHome() catch {};
+                        ui_gfx.surface.goHome(ctx);
                     }
                     return hit != .none;
                 },
@@ -127,19 +120,7 @@ pub fn Adapter(comptime Os: type) type {
 
         pub fn onFrame(self: *Self, ctx: *Os.AppContext, canvas: *Os.Canvas) Os.RefreshMode {
             _ = ctx;
-            const hint = self.inner.consumeRefreshHint();
-            if (hint == .none) return .none;
-            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            _ = files_render.Renderer.draw(&self.inner, .{
-                .surf = &surf,
-                .theme = &ui_gfx.Theme.epaper_light,
-            });
-            surf.commitToFwOsCanvas(canvas);
-            return switch (hint) {
-                .none => .none,
-                .fast_du => .du,
-                .quality_gc16 => .gc16,
-            };
+            return ui_gfx.surface.renderAdapterFrame(Os, &self.inner, canvas, files_render.Renderer.draw);
         }
 
         pub fn onSuspend(self: *Self, ctx: *Os.AppContext) void {

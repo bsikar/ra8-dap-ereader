@@ -16,7 +16,7 @@ const RenderCtx = ui_gfx.RenderCtx;
 
 pub const max_user_apps: usize = 8;
 pub const max_scan_packages: usize = 12;
-pub const max_app_id_len: usize = 24;
+pub const max_app_id_len: usize = 31;
 pub const max_name_len: usize = 32;
 pub const max_version_len: usize = 16;
 pub const max_author_len: usize = 24;
@@ -39,46 +39,64 @@ pub const SignatureStatus = enum(u8) {
     }
 };
 
-pub const Permission = enum(u5) {
-    storage_read = 0,
-    storage_write = 1,
-    audio_out = 2,
-    wifi = 3,
-    bluetooth = 4,
+/// Canonical 64-bit capability flags aligned with `ra8-firmware` `fw_app` `CapMask`.
+pub const Permission = enum(u6) {
+    display = 0,
+    storage = 1,
+    network = 2,
+    led = 3,
+    audio = 4,
     camera = 5,
-    frontlight = 6,
+    ipc = 6,
+    crypto = 7,
+    sensors = 8,
+    bluetooth = 9,
+    usb = 10,
+    timer_hr = 11,
+    rtc = 12,
+    power = 13,
+    clipboard = 14,
+    notifications = 15,
 
-    pub fn bit(self: Permission) u32 {
-        return @as(u32, 1) << @backingInt(self);
+    pub fn bit(self: Permission) u64 {
+        return @as(u64, 1) << @backingInt(self);
     }
 
     pub fn label(self: Permission) []const u8 {
         return switch (self) {
-            .storage_read => "Storage Read",
-            .storage_write => "Storage Write",
-            .audio_out => "Audio Output",
-            .wifi => "Wi-Fi",
-            .bluetooth => "Bluetooth",
+            .display => "Display",
+            .storage => "Storage",
+            .network => "Network",
+            .led => "Frontlight",
+            .audio => "Audio",
             .camera => "Camera",
-            .frontlight => "Frontlight",
+            .ipc => "IPC",
+            .crypto => "Crypto",
+            .sensors => "Sensors",
+            .bluetooth => "Bluetooth",
+            .usb => "USB",
+            .timer_hr => "Timer",
+            .rtc => "RTC",
+            .power => "Power",
+            .clipboard => "Clipboard",
+            .notifications => "Alerts",
         };
     }
 };
 
 pub const PermissionsMask = struct {
-    bits: u32 = 0,
-
-    pub const storage_read: u32 = Permission.storage_read.bit();
-    pub const storage_write: u32 = Permission.storage_write.bit();
-    pub const audio_out: u32 = Permission.audio_out.bit();
-    pub const wifi: u32 = Permission.wifi.bit();
-    pub const bluetooth: u32 = Permission.bluetooth.bit();
-    pub const camera: u32 = Permission.camera.bit();
-    pub const frontlight: u32 = Permission.frontlight.bit();
-    pub const known_mask: u32 =
-        storage_read | storage_write | audio_out | wifi | bluetooth | camera | frontlight;
+    bits: u64 = 0,
+    pub const display: u64 = Permission.display.bit();
+    pub const storage: u64 = Permission.storage.bit();
+    pub const network: u64 = Permission.network.bit();
+    pub const led: u64 = Permission.led.bit();
+    pub const audio: u64 = Permission.audio.bit();
+    pub const camera: u64 = Permission.camera.bit();
+    pub const bluetooth: u64 = Permission.bluetooth.bit();
+    pub const known_mask: u64 = 0x0000_0000_0000_FFFF;
     pub const all = [_]Permission{
-        .storage_read, .storage_write, .audio_out, .wifi, .bluetooth, .camera, .frontlight,
+        .display, .storage,   .network, .led,      .audio, .camera, .ipc,       .crypto,
+        .sensors, .bluetooth, .usb,     .timer_hr, .rtc,   .power,  .clipboard, .notifications,
     };
 
     pub fn has(self: PermissionsMask, perm: Permission) bool {
@@ -185,7 +203,7 @@ pub const PackageReview = struct {
         version_str: []const u8,
         author_str: []const u8,
         size_bytes: u32,
-        perms_bits: u32,
+        perms_bits: u64,
         sig_status: SignatureStatus,
     ) PackageReview {
         var r = PackageReview{
@@ -236,7 +254,7 @@ pub const InstalledUserApp = struct {
         version_str: []const u8,
         author_str: []const u8,
         size_bytes: u32,
-        perms_bits: u32,
+        perms_bits: u64,
         sig_status: SignatureStatus,
     ) InstalledUserApp {
         var a = InstalledUserApp{
@@ -986,14 +1004,14 @@ test "apps_manager honors No SD card, empty /APPS/, signature required, review s
         fn inspect(raw: ?*anyopaque, path_str: []const u8, _: bool, out: *PackageReview) HookError!void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (!self.sd_present) return error.NoSdCard;
-            out.* = PackageReview.init(path_str, "hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 1024, PermissionsMask.storage_read | PermissionsMask.frontlight, self.review_sig);
+            out.* = PackageReview.init(path_str, "hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 1024, PermissionsMask.display | PermissionsMask.storage | PermissionsMask.led, self.review_sig);
         }
         fn install(raw: ?*anyopaque, _: []const u8, allow_dev: bool, out: *InstalledUserApp) HookError!void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (!self.sd_present) return error.NoSdCard;
             if (self.fail_install) return error.InstallFailed;
             if (self.review_sig == .dev_unsigned and !allow_dev) return error.SignatureRequired;
-            out.* = InstalledUserApp.init("hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 1024, PermissionsMask.storage_read | PermissionsMask.frontlight, self.review_sig);
+            out.* = InstalledUserApp.init("hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 1024, PermissionsMask.display | PermissionsMask.storage | PermissionsMask.led, self.review_sig);
         }
         fn uninstall(raw: ?*anyopaque, _: []const u8) HookError!void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -1090,7 +1108,7 @@ test "apps_manager renders cleanly across epaper_light, 1072x1408, and 480x800 w
     };
     const themes = [_]ui_gfx.Theme{ui_gfx.Theme.epaper_light};
     var mgr = AppsManager.init();
-    _ = mgr.upsertUserApp(InstalledUserApp.init("hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.storage_read | PermissionsMask.audio_out, .verified));
+    _ = mgr.upsertUserApp(InstalledUserApp.init("hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.storage | PermissionsMask.audio, .verified));
     mgr.candidates[0] = PackageCandidate.init("/APPS/HELLO.FWAPP", "HELLO.FWAPP", 2048);
     mgr.candidate_count = 1;
     mgr.sd_present = true;
@@ -1111,7 +1129,7 @@ test "apps_manager renders cleanly across epaper_light, 1072x1408, and 480x800 w
             try std.testing.expect(surf.has_dirty);
 
             mgr.tab = .install_from_sd;
-            mgr.modal = .{ .install_review = PackageReview.init("/APPS/HELLO.FWAPP", "hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.storage_read | PermissionsMask.frontlight, .dev_unsigned) };
+            mgr.modal = .{ .install_review = PackageReview.init("/APPS/HELLO.FWAPP", "hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.display | PermissionsMask.storage | PermissionsMask.led, .dev_unsigned) };
             draw(&mgr, ctx);
             try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 
@@ -1125,7 +1143,7 @@ test "apps_manager renders cleanly across epaper_light, 1072x1408, and 480x800 w
     var fb: [(480 * 800) / 2]u8 = undefined;
     var light_surf = Surface.init(480, 800, &fb, .gray4);
     mgr.tab = .install_from_sd;
-    mgr.modal = .{ .install_review = PackageReview.init("/APPS/HELLO.FWAPP", "hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.storage_read | PermissionsMask.frontlight, .dev_unsigned) };
+    mgr.modal = .{ .install_review = PackageReview.init("/APPS/HELLO.FWAPP", "hello.fwapp", "Hello E-Reader", "0.1.0", "RA8 Developer", 2048, PermissionsMask.display | PermissionsMask.storage | PermissionsMask.led, .dev_unsigned) };
     draw(&mgr, .{ .surf = &light_surf, .theme = &ui_gfx.Theme.epaper_light });
     const crc_review = light_surf.crc32();
     try std.testing.expectEqual(@as(u32, 0), light_surf.oob_writes);

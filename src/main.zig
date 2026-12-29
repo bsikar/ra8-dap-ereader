@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Brighton Sikarskie
 
 //! Cortex-M85 (cpu0) primary OS and application entrypoint for `ra8-dap-ereader`.
-//! Wires `board.board_init.initCpu0Board()`, all 12 reusable `ra8-firmware`
-//! libraries (`fw_os`, `fw_os_audio`, `fw_os_security`, `fw_os_sync`,
-//! `fw_os_diagnostics`, `fw_drv_{audio,display,power,camera,sensors,comms,rtc}`),
+//! Wires `board.board_init.initCpu0Board()`, the runtime-active `ra8-firmware`
+//! libraries (`fw_os`, `fw_os_audio`, `fw_os_diagnostics`, `fw_drv_comms`, and
+//! `fw_app` via `board.app_installer`, plus `fw_rpc`),
 //! all 6 first-party apps (`launcher`, `reader`, `dap`, `camera`, `settings`, `files`),
 //! RA8P1 SDRAM `1072x1448` gray4 framebuffer + SPI1 EPD flush bridge,
 //! `TT21100` RIIC0 touch polling, and shared-SRAM `AudioClient` IPC.
@@ -127,16 +127,8 @@ const FullSystem = struct {
     pub const fw_os = @import("fw_os");
     pub const fw_rpc = @import("fw_rpc");
     pub const fw_os_audio = @import("fw_os_audio");
-    pub const fw_os_security = @import("fw_os_security");
-    pub const fw_os_sync = @import("fw_os_sync");
     pub const fw_os_diagnostics = @import("fw_os_diagnostics");
-    pub const fw_drv_audio = @import("fw_drv_audio");
-    pub const fw_drv_display = @import("fw_drv_display");
-    pub const fw_drv_power = @import("fw_drv_power");
-    pub const fw_drv_camera = @import("fw_drv_camera");
-    pub const fw_drv_sensors = @import("fw_drv_sensors");
     pub const fw_drv_comms = @import("fw_drv_comms");
-    pub const fw_drv_rtc = @import("fw_drv_rtc");
 
     pub const reader_mod = @import("apps/reader/root.zig");
     pub const dap_mod = @import("apps/dap/root.zig");
@@ -145,43 +137,19 @@ const FullSystem = struct {
     pub const launcher_mod = @import("apps/launcher/root.zig");
     pub const files_mod = @import("apps/files/root.zig");
 
-    pub const linked_library_count: usize = 12;
+    /// Runtime-active `ra8-firmware` libraries linked into CPU0
+    /// (`fw_os`, `fw_os_audio`, `fw_os_diagnostics`, `fw_drv_comms`, `fw_app` via `board.app_installer`).
+    pub const linked_library_count: usize = 5;
     pub const fb_gray4_bytes: usize = (@as(usize, fw_os.DISPLAY_WIDTH) * @as(usize, fw_os.DISPLAY_HEIGHT)) / 2;
 
     comptime {
-        // Cross-check BSP geometry, I2C addresses, IPC layout, and all 12 reusable libs.
+        // Cross-check BSP display geometry and dual-core IPC window invariants.
         if (fw_os.DISPLAY_WIDTH != 1072 or fw_os.DISPLAY_HEIGHT != 1448)
             @compileError("fw_os display geometry mismatch with ED060KHE Carta 1300");
         if (fb_gray4_bytes > board.linker_contract.sdram_epd_fb_front.size)
             @compileError("1072x1448 gray4 framebuffer exceeds SDRAM_EPD_FB_FRONT");
-        for (.{
-            .{ fw_drv_display.tps651851.default_addr, 0x68 },
-            .{ fw_drv_display.tt21100.default_addr, 0x24 },
-            .{ fw_drv_display.tps61052.default_addr, 0x33 },
-            .{ fw_drv_camera.imx708.i2c_addr, 0x1A },
-            .{ fw_drv_camera.dw9807.i2c_addr, 0x0C },
-            .{ fw_drv_power.bq25798.default_addr, 0x6B },
-            .{ fw_drv_power.max17261.default_addr, 0x36 },
-            .{ fw_drv_power.tmp1075.default_addr, 0x49 },
-            .{ fw_drv_audio.es9039q2m.default_i2c_addr, 0x48 },
-            .{ fw_drv_audio.tlv320adc5120.default_i2c_addr, 0x4E },
-            .{ fw_drv_sensors.als.default_addr, 0x44 },
-            .{ fw_drv_sensors.accel.default_addr, 0x18 },
-            .{ fw_drv_sensors.tt21100.default_addr, 0x24 },
-        }) |pair| {
-            if (pair[0] != pair[1]) @compileError("BSP I2C address mismatch");
-        }
         if (board.ipc_layout.seqlock_audio_snapshot.size < @sizeOf(fw_os_audio.SharedSnapshot))
             @compileError("IPC seqlock_audio_snapshot window too small for SharedSnapshot");
-        _ = .{
-            fw_os_security.keystore.KeyStore,            fw_os_security.tls_pinning.TlsPinTable,
-            fw_os_security.ota_verify.OtaStreamVerifier, fw_os_sync.sync_queue.SyncQueue(16),
-            fw_os_sync.sync_journal.SyncJournal,         fw_os_diagnostics.flight_recorder.DefaultFlightRecorder,
-            fw_os_diagnostics.suite.SuiteRunner,         fw_drv_comms.esp32_c6.Esp32C6,
-            fw_drv_comms.http_client.HttpClient,         fw_drv_comms.fat32.Fat32Volume,
-            fw_drv_rtc.rtc.Ra8Rtc,                       fw_drv_rtc.dst_engine.DstProfile,
-            board.epd_port9_driver.EpdPort9Driver,
-        };
     }
 
     const RpcTransportGlue = struct {
@@ -1091,10 +1059,10 @@ test "firmware identity and board BSP invariants" {
     try std.testing.expectEqual(@as(usize, 25), board.linker_contract.all_partitions.len);
 }
 
-test "full cpu0 system wires all 12 reusable libs, registers 6 apps, preserves 5 launcher tiles, and runs ticks" {
+test "full cpu0 system wires active firmware libs, registers 6 apps, preserves 5 launcher tiles, and runs ticks" {
     if (!full_stack_enabled) return;
 
-    try std.testing.expectEqual(@as(usize, 12), FullSystem.linked_library_count);
+    try std.testing.expectEqual(@as(usize, 5), FullSystem.linked_library_count);
 
     var sys: FullSystem = undefined;
     try sys.init();

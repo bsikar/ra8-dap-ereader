@@ -57,13 +57,19 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "fw_ttf", .module = fw_ttf_mod }},
     });
     ui_gfx_fs_mod.addAnonymousImport("literata_latin1.ttf", .{ .root_source_file = literata_latin1_ttf });
+    const fw_app_mod = b.createModule(.{
+        .root_source_file = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/os/fw_app/src/fw_app.zig"),
+    });
+
     const board_mod = b.createModule(.{
         .root_source_file = b.path("src/board/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "fw_app", .module = fw_app_mod }},
     });
     const board_fs_mod = b.createModule(.{
         .root_source_file = b.path("src/board/root.zig"),
+        .imports = &.{.{ .name = "fw_app", .module = fw_app_mod }},
     });
 
     // Standalone tests (always available without external checkouts).
@@ -88,6 +94,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
+        if (std.mem.eql(u8, root_path, "src/board/root.zig")) {
+            mod.addImport("fw_app", fw_app_mod);
+        }
         if (std.mem.startsWith(u8, root_path, "src/apps/")) {
             mod.addImport("ui_gfx", ui_gfx_mod);
         }
@@ -97,7 +106,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
 
-    // Wire all 12 reusable firmware libraries from -Dfw-root or pinned .ra8_firmware.
+    // Wire all reusable firmware libraries from -Dfw-root or pinned .ra8_firmware.
     const fw_audio_dsp_mod = b.createModule(.{
         .root_source_file = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/drivers/fw_audio/src/dsp/root.zig"),
     });
@@ -140,9 +149,6 @@ pub fn build(b: *std.Build) void {
     const fw_drv_camera_mod: ?*std.Build.Module = b.createModule(.{
         .root_source_file = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/drivers/fw_drv_camera/src/root.zig"),
     });
-    const fw_drv_sensors_mod: ?*std.Build.Module = b.createModule(.{
-        .root_source_file = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/drivers/fw_drv_sensors/src/root.zig"),
-    });
     const fw_drv_comms_mod: ?*std.Build.Module = b.createModule(.{
         .root_source_file = FwPathHelper.resolve(b, fw_root, fw_dep, "libs/drivers/fw_drv_comms/src/root.zig"),
     });
@@ -169,6 +175,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/board/root.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "fw_app", .module = fw_app_mod }},
         });
         const launcher_e2e_mod = b.createModule(.{
             .root_source_file = b.path("src/apps/launcher/root.zig"),
@@ -266,16 +273,8 @@ pub fn build(b: *std.Build) void {
         cpu0_mod.addImport("fw_os", os_m);
         cpu0_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu0_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
-        cpu0_mod.addImport("fw_os_security", fw_os_security_mod.?);
-        cpu0_mod.addImport("fw_os_sync", fw_os_sync_mod.?);
         cpu0_mod.addImport("fw_os_diagnostics", fw_os_diagnostics_mod.?);
-        cpu0_mod.addImport("fw_drv_audio", fw_drv_audio_mod.?);
-        cpu0_mod.addImport("fw_drv_display", fw_drv_display_mod.?);
-        cpu0_mod.addImport("fw_drv_power", fw_drv_power_mod.?);
-        cpu0_mod.addImport("fw_drv_camera", fw_drv_camera_mod.?);
-        cpu0_mod.addImport("fw_drv_sensors", fw_drv_sensors_mod.?);
         cpu0_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
-        cpu0_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
         cpu0_mod.addImport("ui_gfx", ui_gfx_mod);
         cpu0_mod.addImport("board", board_mod);
 
@@ -322,16 +321,8 @@ pub fn build(b: *std.Build) void {
         cpu0_m85_mod.addImport("fw_os", os_m);
         cpu0_m85_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu0_m85_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
-        cpu0_m85_mod.addImport("fw_os_security", fw_os_security_mod.?);
-        cpu0_m85_mod.addImport("fw_os_sync", fw_os_sync_mod.?);
         cpu0_m85_mod.addImport("fw_os_diagnostics", fw_os_diagnostics_mod.?);
-        cpu0_m85_mod.addImport("fw_drv_audio", fw_drv_audio_mod.?);
-        cpu0_m85_mod.addImport("fw_drv_display", fw_drv_display_mod.?);
-        cpu0_m85_mod.addImport("fw_drv_power", fw_drv_power_mod.?);
-        cpu0_m85_mod.addImport("fw_drv_camera", fw_drv_camera_mod.?);
-        cpu0_m85_mod.addImport("fw_drv_sensors", fw_drv_sensors_mod.?);
         cpu0_m85_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
-        cpu0_m85_mod.addImport("fw_drv_rtc", fw_drv_rtc_mod.?);
         cpu0_m85_mod.addImport("ui_gfx", ui_gfx_fs_mod);
         cpu0_m85_mod.addImport("board", board_fs_mod);
 

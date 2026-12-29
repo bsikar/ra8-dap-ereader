@@ -400,7 +400,7 @@ test "pollHardware reads real wet-port GPIOs, polls Port B 0x21, and triggers TP
         fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             const off = addr & 0xFF;
-            if (off == hal_mmio.riic.off_iccr2 and (val & hal_mmio.riic.iccr2_st) != 0) {
+            if (off == hal_mmio.riic.off_iccr2 and (val & (hal_mmio.riic.iccr2_st | hal_mmio.riic.iccr2_rs)) != 0) {
                 s.tx_idx = 0;
                 s.rx_pos = 0;
                 s.rx_primed = false;

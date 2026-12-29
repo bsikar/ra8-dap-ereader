@@ -166,7 +166,7 @@ pub fn collectFaults(self: *const EreaderState, sink: *cp.FaultSink) void {
             .code = "AUDIO_I2C_ISOLATION_VIOLATION",
             .subsystem = "audio",
             .severity = .critical,
-            .message = "Audio I2C target accessed while U404 PCA9306 isolator / AUDIO_DIG_EN was off",
+            .message = "Audio I2C target accessed while U404 TCA9617B isolator / AUDIO_DIG_EN was off",
             .timestamp_ns = self.now_ns,
         });
     }

@@ -2,7 +2,7 @@
 //!
 //! 12-bit signed big-endian temperature register (0.0625 C/LSB in bits [15:4])
 //! with hardware comparator hysteresis between `HLIM` (default 80 C) and
-//! `LLIM` (default 75 C) driving active-low `AUDIO_THERM_ALERT_N` (P108),
+//! `LLIM` (default 75 C) driving active-low `AUDIO_THERM_ALERT_N` (P805 / IRQ30),
 //! which hardware-gates `AUDIO_DESK_ACTIVE` (Safety #4).
 const std = @import("std");
 const i2c = @import("i2c_bus.zig");

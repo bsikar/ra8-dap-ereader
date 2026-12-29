@@ -224,12 +224,19 @@ def _check_isolator_and_proxy_rules(
             report.isolators_checked += 1
             en_match = re.search(r'\.enable_signal\s*=\s*"([^"]+)"', body)
             iso_match = re.search(r'\.isolator\s*=\s*"([^"]+)"', body)
-            if not en_match or not iso_match or "PCA9306" not in iso_match.group(1):
+            if (
+                not en_match
+                or not iso_match
+                or (
+                    "PCA9306" not in iso_match.group(1)
+                    and "TCA9617B" not in iso_match.group(1)
+                )
+            ):
                 report.findings.append(
                     ParityFinding(
                         "pca9306",
                         "error",
-                        f"power-gated I2C device missing PCA9306 isolator/enable_signal: {body[:80]}",
+                        f"power-gated I2C device missing PCA9306/TCA9617B isolator/enable_signal: {body[:80]}",
                     )
                 )
             elif en_match.group(1).upper() not in pinmux_map:
@@ -560,6 +567,19 @@ def run_selftest() -> int:
         rep_iso = run_parity_check(bad_iso, fw_iso)
         cats_iso = {f.category for f in rep_iso.errors}
         assert "bq25798-proxy" in cats_iso and "pca9306" in cats_iso
+
+        # TCA9617B isolator label (e.g. U404) is accepted alongside PCA9306.
+        ok_tca = t / "ok_tca"
+        fw_tca = _write_synthetic_repo(ok_tca)
+        i2c_tca = ok_tca / "src" / "board" / "i2c.zig"
+        i2c_tca.write_text(
+            i2c_tca.read_text(encoding="ascii").replace(
+                "TI PCA9306DCUR (U328)", "TI TCA9617BDCUR (U404)"
+            ),
+            encoding="ascii",
+        )
+        rep_tca = run_parity_check(ok_tca, fw_tca)
+        assert not rep_tca.errors, rep_tca.findings
 
         # Missing bsp_bindings.zig guard token & missing pca9306.zig caught.
         bad_bsp = t / "bad_bsp"

@@ -94,7 +94,7 @@ pub const rails: [31]RailSpec = .{
     .{ .name = "+3V3_EPD", .regulator = "TPS651851RSLR", .enable_gpio = "EPD_PWRUP" },
     .{ .name = "+3V3_EPD_LOGIC", .regulator = "TPS22950CDDCR", .enable_gpio = "PERIPH_5V_EN" },
     .{ .name = "+3V3_TP", .regulator = "TPS22950CDDCR", .enable_gpio = "TP_PWR_EN" },
-    .{ .name = "VDD_TOUCH_1V8", .regulator = "TPS7A2018PDBVR", .enable_gpio = "TP_PWR_EN" },
+    .{ .name = "VDD_TOUCH_1V8", .regulator = "TPS22950CDDCR", .enable_gpio = "TP_PWR_EN" },
     .{ .name = "+3V3_AUDIO_DIG", .regulator = "TPS22950CDDCR", .enable_gpio = "AUDIO_DIG_EN" },
     .{ .name = "+3V3_DAC_AVCC", .regulator = "LT3042IMSE#PBF", .enable_gpio = "AUDIO_AUX_EN" },
     .{ .name = "+2V5_MIC", .regulator = "TPS7A2025PDBVR", .enable_gpio = "AUDIO_DIG_EN" },
@@ -133,7 +133,7 @@ pub const rail_dependencies = [_]RailDependency{
     .{ .parent = "+3V3_SYS", .child = "+3V3_SD" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_RADIO" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_TP" },
-    .{ .parent = "+3V3_SYS", .child = "VDD_TOUCH_1V8" },
+    .{ .parent = "+1V8_SYS", .child = "VDD_TOUCH_1V8" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_AUDIO_DIG" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_EPD_LOGIC" },
     .{ .parent = "+3V3_SYS", .child = "+3V3_FLASH" },
@@ -236,7 +236,12 @@ test "battery, thermal, and display safety bounds are consistent" {
         try std.testing.expect(findRail(name) != null);
     }
     // Verify corrected Rev 1.1 schematic parent-child edges.
-    try validateRailPowerOnOrder(&.{ "VSYS", "+1V8_SYS" });
+    const vdd_touch = findRail("VDD_TOUCH_1V8") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("TPS22950CDDCR", vdd_touch.regulator);
+    try std.testing.expectEqualStrings("TP_PWR_EN", vdd_touch.enable_gpio.?);
+    try validateRailPowerOnOrder(&.{ "VSYS", "+1V8_SYS", "VDD_TOUCH_1V8" });
+    try std.testing.expectError(error.ParentRailNotEnabled, validateRailPowerOnOrder(&.{ "VSYS", "+3V3_SYS", "VDD_TOUCH_1V8" }));
+    try std.testing.expectError(error.ChildRailStillEnabled, validateRailPowerOffOrder(&.{ "VSYS", "+1V8_SYS", "VDD_TOUCH_1V8" }, &.{"+1V8_SYS"}));
     try validateRailPowerOnOrder(&.{ "VSYS", "+3V3_SYS", "+3V3_MCU", "+1V8_MIPI_HOST" });
     try validateRailPowerOnOrder(&.{ "VSYS", "+5V0_PERIPH", "CAM_3V3", "PP5V_A", "PP5V_B" });
     try std.testing.expectError(error.ParentRailNotEnabled, validateRailPowerOnOrder(&.{ "VSYS", "+3V3_SYS", "+3V3_AUDIO_DIG", "-5V5_AUDIO_PRE" }));

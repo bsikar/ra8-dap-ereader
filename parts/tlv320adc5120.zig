@@ -1,5 +1,5 @@
 //! TI TLV320ADC5120IRTER virtual 2-ch 120 dB audio capture ADC (`I2C_SENS`
-//! @ 0x4E, isolated via U404 PCA9306DCUR gated by `AUDIO_DIG_EN`).
+//! @ 0x4E, isolated via U404 TCA9617BDCUR gated by `AUDIO_DIG_EN`).
 //!
 //! EMULATOR-BRIDGE SCOPE (`U450` on `SSIE1 RX` vs Rev 1.1 `XU316` Wiring):
 //! On Rev 1.1 silicon (`audio_hp_guard_jacks_adc.kicad_sch`,
@@ -12,7 +12,7 @@
 //!
 //! Models CTIA 3.5 mm headset mic (CH1) + onboard IM73A135 MEMS mic (CH2),
 //! sleep/wake, ASI format/rate, PGA gain/MICBIAS, active-low `AUDIO_ADC_INT_N`
-//! (`P908`) headset button IRQ, and an emulator-bridge RX PCM generator/buffer
+//! (`PC13` / `IRQ1`) headset button IRQ, and an emulator-bridge RX PCM generator/buffer
 //! (`nextPcmWord`).
 const std = @import("std");
 const pca9306 = @import("pca9306.zig");
@@ -124,7 +124,7 @@ pub const Tlv320adc5120 = struct {
         self.headset_button_irq = asserted;
     }
 
-    /// Active-low `AUDIO_ADC_INT_N` (`P908`).
+    /// Active-low `AUDIO_ADC_INT_N` (`PC13` / `IRQ1`).
     pub fn intNPin(self: *const Tlv320adc5120) bool {
         return !self.headset_button_irq;
     }

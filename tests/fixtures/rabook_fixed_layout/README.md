@@ -2,12 +2,11 @@
 
 An unzipped, redistributable, fully-synthetic fixed-layout EPUB3 -- a comic /
 manga "CBZ-in-EPUB-clothing": three pre-paginated spine documents, each a
-single full-page raster with no flowable text. It exercises the fixed-layout
-content model end to end through `tools/epub_compile/src/epub_compile.py` and is
-the fixture that compiler's built-in selftest consumes: the selftest zips this
-directory in memory, compiles it, compiles an equivalent CBZ built from the
-same page images, and asserts the two `.rabook` blobs share the one-image-per-page
-shape and byte-identical 4bpp image payloads.
+single full-page raster with no flowable text. It provides a synthetic fixed-layout EPUB3 reference corpus for offline book
+packers (see `tools/optimize_rbook.py`, which replaced the removed legacy
+`epub_compile` prototype) and fixed-layout parser tests: zipping this
+directory produces a three-page pre-paginated EPUB3 whose page rasters match
+an equivalent CBZ built from the same `OEBPS/images/page*.png` inputs.
 
 ## Layout (what each part probes)
 

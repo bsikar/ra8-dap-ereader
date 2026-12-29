@@ -11,9 +11,9 @@ entrypoint consuming the top-level Rev 1.1 virtual hardware catalog in
   (`parts/manifest.toml`, `parts/board.zig`, `parts/board_controls.zig`) with
   25 IC/panel models wired onto real RA8P1 buses (`RIIC0/1/2`, `SDHI1`,
   `SCI0`, `SCI5`, `SPI1`, `GPT10`, `CEU`, `SSIE1`, `ADC_B`, `GPIO/IRQ`).
-- `emu/driver_parity.zig` & `emu/fw_cross_driver.zig`: Live `ra8p1`
-  RIIC/GPIO parity suites proving `OPT4001`, `LIS2DTW12`, `DRV5032` Hall cover,
-  and `XU316` match `fw_drv_sensors` and `fw_drv_audio`.
+- `emu/driver_parity.zig`: Live `ra8p1` RIIC/GPIO parity suite proving
+  `OPT4001`, `LIS2DTW12`, `DRV5032` Hall cover, and `XU316` match the
+  mounted virtual hardware register contracts.
 - `emu/scenarios.zig`: End-to-end Rev 1.1 safety-invariant, real-bus, and
   recovery suites running through `ra8.session.openWithRegistry`.
 - `emu/e2e_boot.zig`: Live dual-core boot test loading compiled
@@ -28,17 +28,21 @@ entrypoint consuming the top-level Rev 1.1 virtual hardware catalog in
 - `emu/rewind_e2e.zig`: Live `history_frames = 240` capture, rewind, and
   restore E2E test plus `verify.zon` contract alignment checks.
 - `emu/mcp_http_e2e.zig`: Live `--mcp-http` E2E test verifying RFC 9728
-  well-known metadata, Bearer 401, `initialize`, `tools/list`, SSE
+  well-known metadata, Bearer 401, JSON-RPC `"initialize"` / `"tools/list"`, SSE
   `: keepalive`, and `DELETE /mcp`.
 - `emu/fault_soak.zig`: Automated dual-core fault-injection and soak suite
   covering `TPS651851` NACK recovery, `TMP1075` stuck-low thermal foldback,
   `OPT4001` CRC fault + dark-pocket Hall wake veto, `LIS2DTW12` freefall ->
   impact, `BQ25798` `I2C_PD_LOCAL` brownout, `XU316` mute/rate switches, and
   `history_frames = 240` rewind determinism.
-- `emu/mcp_main.zig` & `emu/mcp_server.zig`: `ra8-dap-ereader-mcp` CLI and
-  JSON-RPC 2.0 server registering `ereader` in `ra8.board.BoardRegistry` with
-  `--parts-dir`, persistent host FAT32 microSD images, and virtual camera PGM
-  input.
+- `emu/mcp_main.zig`, `emu/mcp_server.zig`, & `emu/mcp_protocol.zig`:
+  `ra8-dap-ereader-mcp` CLI and JSON-RPC 2.0 server registering `ereader` in
+  `ra8.board.BoardRegistry` with `--parts-dir`, persistent host FAT32 microSD
+  images, and virtual camera PGM input.
+- `emu/web_server.zig`, `emu/web_http.zig`, `emu/web_session.zig`,
+  `emu/web_session_json.zig`, `emu/web_audio.zig`, `emu/web_sd.zig`, &
+  `emu/web_sd_fat.zig`: Virtual Handheld HTTP/SSE server, dual-core session
+  engine, audio tap ring, and streaming FAT32 microSD storage.
 
 ## Running Live Dual-Core Boot, Persistent SD & MCP
 

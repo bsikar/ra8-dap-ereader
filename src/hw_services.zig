@@ -15,7 +15,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const board = @import("board");
+
+/// Select emulator CEU camera bridge (`parts/camera.zig`) when `-Demu-bridges=true`.
+/// Rev 1.1 silicon (`-Demu-bridges=false`, default) has zero camera on CEU and binds
+/// `IMX708` to 2-lane `MIPI_CSI2` (`0x4034_7000`) + `VIN0` (`0x4034_7400`).
+pub const use_emu_camera_bridge: bool = build_options.emu_bridges;
 const board_controls_mod = @import("hw_board_controls.zig");
 const media_hooks_mod = @import("hw_media_hooks.zig");
 const radio_hooks_mod = @import("hw_radio_hooks.zig");
@@ -145,13 +151,17 @@ pub fn HwServices(
         bt_drv: board.bt_fsc_driver.BtFscDriver = .{},
         bt_configured: bool = false,
         bt_ver_polled: bool = false,
-        bt_sys_ctrl_pending: bool = false,
+        bt_por_stage: radio_hooks_mod.BtPorStage = .idle,
         bt_pwr_on_ms: u64 = 0,
+        bt_sys_ctrl_on_ms: u64 = 0,
         last_bt: board.bt_fsc_driver.BtTelemetry = .{},
 
-        // Camera (RIIC1 IMX708 + CEU DMA + TPS61052 @ 0x33)
+        // Camera (RIIC1 IMX708 + Rev 1.1 MIPI CSI-2/VIN0 silicon driver or emulator CEU bridge)
         cam_riic: board.bsp_bindings.HardwareRiicBus = undefined,
-        cam_drv: board.camera_ceu_driver.CameraCeuDriver = undefined,
+        cam_drv: if (use_emu_camera_bridge)
+            board.camera_ceu_driver.CameraCeuDriver
+        else
+            board.camera_mipi_vin.MipiVinDriver = undefined,
         cam_powered: bool = false,
         cam_self_powered: bool = false,
         cam_pwr_on_ms: u64 = 0,
@@ -217,11 +227,17 @@ pub fn HwServices(
             self.bt_drv = board.bt_fsc_driver.BtFscDriver.init(null);
             self.bt_configured = false;
             self.bt_ver_polled = false;
-            self.bt_sys_ctrl_pending = false;
+            self.bt_por_stage = .idle;
+            self.bt_pwr_on_ms = 0;
+            self.bt_sys_ctrl_on_ms = 0;
 
             self.cam_riic = board.bsp_bindings.HardwareRiicBus.init(mmio, .iic1_cam).?;
-            self.cam_drv = board.camera_ceu_driver.CameraCeuDriver.init(mmio, null);
-            self.cam_drv.capture_poll_limit = 2048;
+            if (comptime use_emu_camera_bridge) {
+                self.cam_drv = board.camera_ceu_driver.CameraCeuDriver.init(mmio, null);
+                self.cam_drv.capture_poll_limit = 2048;
+            } else {
+                self.cam_drv = board.camera_mipi_vin.MipiVinDriver.init(mmio, null);
+            }
 
             reader_app.attachBookLoader(.{
                 .ctx = @ptrCast(self),
@@ -532,10 +548,50 @@ pub fn HwServices(
             _ = board.frontlight_auto.applyToGpt10(self.mmio, pwm);
         }
 
+        fn pollMipiImx708Ae(self: *const Self) board.camera_ceu_driver.AeTelemetry {
+            if (!self.cam_drv.isCameraPowered()) return .{};
+            const bus = self.cam_drv.i2c_bus orelse return .{};
+            const imx = board.camera_mipi_vin.imx708;
+            const exp_tx = [2]u8{ @truncate(imx.reg_coarse_exp_hi >> 8), @truncate(imx.reg_coarse_exp_hi & 0xFF) };
+            var exp_rx: [2]u8 = .{ 0, 0 };
+            bus.writeRead(imx.address, &exp_tx, &exp_rx) catch return .{};
+            const gain_tx = [2]u8{ @truncate(imx.reg_ana_gain_hi >> 8), @truncate(imx.reg_ana_gain_hi & 0xFF) };
+            var gain_rx: [2]u8 = .{ 0, 0 };
+            bus.writeRead(imx.address, &gain_tx, &gain_rx) catch return .{};
+            const coarse: u16 = (@as(u16, exp_rx[0]) << 8) | exp_rx[1];
+            const gain_code: u16 = ((@as(u16, gain_rx[0]) << 8) | gain_rx[1]) & 0x03FF;
+            return .{
+                .exposure_us = board.camera_ceu_driver.exposureUsFromCoarseLines(coarse, board.camera_ceu_driver.default_line_time_ns),
+                .iso = board.camera_ceu_driver.isoFromAnalogGainCode(gain_code),
+                .aperture_tenths = board.camera_ceu_driver.rpi_cam3_aperture_tenths,
+            };
+        }
+
+        fn captureMipiVinFrame(self: *Self, poll_limit: u32) bool {
+            const v = board.camera_mipi_vin.vin0;
+            self.mmio.write32(v.base_addr + v.off_ints, v.int_w1c_mask);
+            self.cam_drv.startCapture(true) catch return false;
+            defer self.cam_drv.stopCapture(256) catch {};
+            for (0..poll_limit) |_| {
+                const ints = self.mmio.read32(v.base_addr + v.off_ints);
+                if ((ints & v.int_axi_err) != 0) return false;
+                if ((ints & (v.int_fme | v.int_eof)) != 0) return true;
+            }
+            return false;
+        }
+
         fn stopCameraRails(self: *Self, uptime_ms: u64) void {
             _ = setCameraFlash(self.mmio, .shutdown, 0, false);
-            self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
-            self.cam_drv.setStreaming(false) catch {};
+            const cam_i2c = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
+            self.cam_drv.i2c_bus = cam_i2c;
+            if (comptime use_emu_camera_bridge) {
+                self.cam_drv.setStreaming(false) catch {};
+            } else {
+                self.cam_drv.stopCapture(256) catch {};
+                const imx = board.camera_mipi_vin.imx708;
+                const standby_tx = [3]u8{ @truncate(imx.reg_mode_select >> 8), @truncate(imx.reg_mode_select & 0xFF), 0x00 };
+                cam_i2c.write(imx.address, &standby_tx) catch {};
+            }
             var cam_pwr_pin = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.pwr_en);
             cam_pwr_pin.writeHigh(false);
             self.mmio.barrier();
@@ -591,17 +647,36 @@ pub fn HwServices(
             if (!self.cam_ready) {
                 // Wait >= 215 ms for CAM_PWUP (R374=220k/C367=1uF + 50 ms SCCB settle).
                 if (!ext_powered and uptime_ms -| self.cam_pwr_on_ms < cam_pwup_settle_ms) return;
-                ungateMstpBit(self.mmio, mstpcrc_addr, mstp_ceu_bit);
                 self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
-                self.cam_drv.probeImx708() catch return;
-                self.cam_drv.setStreaming(true) catch return;
+                if (comptime use_emu_camera_bridge) {
+                    ungateMstpBit(self.mmio, mstpcrc_addr, mstp_ceu_bit);
+                    self.cam_drv.probeImx708() catch return;
+                    self.cam_drv.setStreaming(true) catch return;
+                } else {
+                    self.cam_drv.configurePipeline(.{
+                        .lanes = 2,
+                        .csi_data_type = board.camera_mipi_vin.vin0.csi_dt_raw8,
+                        .width = board.camera_ceu_driver.preview_width,
+                        .height = board.camera_ceu_driver.preview_height,
+                        .stride_px = board.camera_ceu_driver.preview_width,
+                        .mb1_addr = @intCast(sdram_cam_dma_base),
+                        .bypass_csc = true,
+                        .continuous = false,
+                        .poll_limit = 2048,
+                    }) catch return;
+                    self.cam_drv.initImx708Sccb(
+                        board.camera_ceu_driver.preview_width,
+                        board.camera_ceu_driver.preview_height,
+                        true,
+                    ) catch return;
+                }
                 self.cam_ready = true;
                 camera_app.sensor_ctrl.attachBackend(true);
                 if (camera_app.sensor_ctrl.state == .off) camera_app.onEnter();
             }
 
             self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
-            const next_ae = self.cam_drv.pollAeTelemetry();
+            const next_ae = if (comptime use_emu_camera_bridge) self.cam_drv.pollAeTelemetry() else self.pollMipiImx708Ae();
             if (next_ae.exposure_us != self.last_ae.exposure_us or
                 next_ae.iso != self.last_ae.iso or
                 next_ae.aperture_tenths != self.last_ae.aperture_tenths)
@@ -615,12 +690,16 @@ pub fn HwServices(
             }
             if (builtin.os.tag == .freestanding) {
                 const dma_buf: *[board.camera_ceu_driver.preview_bytes]u8 = @ptrFromInt(sdram_cam_dma_base);
-                if (self.cam_drv.capturePreview224(dma_buf, @intCast(sdram_cam_dma_base))) |_| {
+                const captured = if (comptime use_emu_camera_bridge)
+                    if (self.cam_drv.capturePreview224(dma_buf, @intCast(sdram_cam_dma_base))) |_| true else |_| false
+                else
+                    self.captureMipiVinFrame(2048);
+                if (captured) {
                     self.cam_has_raw_bayer = true;
                     media_hooks_mod.bayerRggb8ToPreviewLuma(dma_buf, board.camera_ceu_driver.preview_width, board.camera_ceu_driver.preview_height, &camera_app.preview_luma, CameraMod.CameraApp.preview_w, CameraMod.CameraApp.preview_h);
                     if (!camera_app.has_preview) camera_app.dirty_refresh = .quality_gc16;
                     camera_app.has_preview = true;
-                } else |_| {}
+                }
             }
         }
 
@@ -1493,4 +1572,196 @@ test "wakeMicAdcHardware enforces Riic0BusLock and only latches adc_woken when a
     // 5. Subsequent call is an idempotent no-op once woken.
     try std.testing.expect(svc.wakeMicAdcHardware());
     try std.testing.expectEqual(@as(u32, 4), hw.tx_starts);
+}
+
+test "Rev 1.1 silicon default wires camera_mipi_vin instead of CEU and drains VIN0 on rail stop" {
+    try std.testing.expectEqual(build_options.emu_bridges, use_emu_camera_bridge);
+    if (comptime use_emu_camera_bridge) return;
+
+    const StubOs = struct {
+        pub const Os = struct {
+            apps: struct {
+                pub fn activeApp(_: *const @This()) ?struct { id: []const u8 } {
+                    return .{ .id = "camera" };
+                }
+            } = .{},
+        };
+    };
+    const StubCamera = struct {
+        pub const CameraApp = struct {
+            pub const preview_w: usize = 8;
+            pub const preview_h: usize = 8;
+            screen: enum { viewfinder, gallery } = .viewfinder,
+            sensor_ctrl: struct {
+                state: enum { off, active } = .off,
+                attached: bool = false,
+                pub fn attachBackend(self: *@This(), ok: bool) void {
+                    self.attached = ok;
+                }
+            } = .{},
+            preview_luma: [preview_w * preview_h]u8 = @splat(0),
+            has_preview: bool = false,
+            dirty_refresh: enum { none, quality_gc16 } = .none,
+            ae_updates: u32 = 0,
+            last_iso: ?u16 = null,
+            pub fn onEnter(self: *@This()) void {
+                self.sensor_ctrl.state = .active;
+            }
+            pub fn handleAction(self: *@This(), act: anytype) void {
+                self.ae_updates += 1;
+                self.last_iso = act.update_ae.iso;
+            }
+        };
+        pub const gallery = TestStubCamera.gallery;
+        pub const PhotoEntry = TestStubCamera.PhotoEntry;
+        pub const PhotoPixels = TestStubCamera.PhotoPixels;
+    };
+
+    const Svc = HwServices(StubOs, TestStubComms, TestStubSettings, StubCamera, TestStubDap, TestStubLauncher, TestStubReader);
+    try std.testing.expect(@FieldType(Svc, "cam_drv") == board.camera_mipi_vin.MipiVinDriver);
+
+    const MockMipiCamHw = struct {
+        mstpcrc: u32 = 0xFFFF_FFFF,
+        port_out: [16]u32 = @splat(0),
+        csi_mct0: u32 = 0,
+        csi_mct3: u32 = 0,
+        vin_mb1: u32 = 0,
+        vin_ints: u32 = board.camera_mipi_vin.vin0.int_fme,
+        vin_mtcstop_writes: u32 = 0,
+        ceu_touched: bool = false,
+        riic_rx_mode: enum { none, model_id, exp, gain } = .none,
+        riic_rx_pos: usize = 0,
+        riic_tx_stage: usize = 0,
+        riic_last_reg_hi: u8 = 0,
+        riic_last_reg_lo: u8 = 0,
+        saw_standby_write: bool = false,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const riic1 = board.hal_mmio.riic.base(1).?;
+            if (addr >= riic1 and addr < riic1 + 0x40) {
+                const off = addr - riic1;
+                if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6) | board.hal_mmio.riic.icsr2_stop;
+                if (off == board.hal_mmio.riic.off_icdrr) {
+                    const pos = s.riic_rx_pos;
+                    s.riic_rx_pos += 1;
+                    if (pos == 0) return 0;
+                    return switch (s.riic_rx_mode) {
+                        .model_id => if (pos == 1) 0x07 else 0x08,
+                        .exp => if (pos == 1) 0x01 else 0x00,
+                        .gain => if (pos == 1) 0x00 else 0x00,
+                        .none => 0,
+                    };
+                }
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const riic1 = board.hal_mmio.riic.base(1).?;
+            if (addr >= riic1 and addr < riic1 + 0x40) {
+                const off = addr - riic1;
+                if (off == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_st) != 0) {
+                    s.riic_tx_stage = 0;
+                    s.riic_rx_pos = 0;
+                } else if (off == board.hal_mmio.riic.off_icdrt) {
+                    if (s.riic_tx_stage == 1) s.riic_last_reg_hi = val;
+                    if (s.riic_tx_stage == 2) {
+                        s.riic_last_reg_lo = val;
+                        const reg: u16 = (@as(u16, s.riic_last_reg_hi) << 8) | val;
+                        if (reg == board.camera_mipi_vin.imx708.reg_model_id_hi) {
+                            s.riic_rx_mode = .model_id;
+                        } else if (reg == board.camera_mipi_vin.imx708.reg_coarse_exp_hi) {
+                            s.riic_rx_mode = .exp;
+                        } else if (reg == board.camera_mipi_vin.imx708.reg_ana_gain_hi) {
+                            s.riic_rx_mode = .gain;
+                        }
+                    }
+                    if (s.riic_tx_stage == 3) {
+                        const reg: u16 = (@as(u16, s.riic_last_reg_hi) << 8) | s.riic_last_reg_lo;
+                        if (reg == board.camera_mipi_vin.imx708.reg_mode_select and val == 0x00) {
+                            s.saw_standby_write = true;
+                        }
+                    }
+                    s.riic_tx_stage += 1;
+                }
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == mstpcrc_addr) return s.mstpcrc;
+            if (addr == board.camera_mipi_vin.vin0.base_addr + board.camera_mipi_vin.vin0.off_ints) return s.vin_ints;
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr2) return s.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == mstpcrc_addr) {
+                s.mstpcrc = val;
+            } else if (addr >= board.camera_ceu_driver.ceu_regs.base_addr and addr < board.camera_ceu_driver.ceu_regs.base_addr + 0x100) {
+                s.ceu_touched = true;
+            } else if (addr == board.camera_mipi_vin.mipi_csi2.base_addr + board.camera_mipi_vin.mipi_csi2.off_mct0) {
+                s.csi_mct0 = val;
+            } else if (addr == board.camera_mipi_vin.mipi_csi2.base_addr + board.camera_mipi_vin.mipi_csi2.off_mct3) {
+                s.csi_mct3 = val;
+            } else if (addr == board.camera_mipi_vin.vin0.base_addr + board.camera_mipi_vin.vin0.off_mb1) {
+                s.vin_mb1 = val;
+            } else if (addr == board.camera_mipi_vin.vin0.base_addr + board.camera_mipi_vin.vin0.off_mtcstop) {
+                s.vin_mtcstop_writes += 1;
+            } else if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    s.port_out[bank] |= (val & 0xFFFF);
+                    s.port_out[bank] &= ~(val >> 16);
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: MockMipiCamHw = .{};
+    var rt: StubOs.Os = .{};
+    var cam_app: StubCamera.CameraApp = .{};
+    var svc = Svc{
+        .mmio = hw.bus(),
+        .cam_riic = board.bsp_bindings.HardwareRiicBus.init(hw.bus(), .iic1_cam).?,
+        .cam_drv = board.camera_mipi_vin.MipiVinDriver.init(hw.bus(), null),
+    };
+
+    svc.pollCamera(&rt, 100, &cam_app);
+    try std.testing.expect(svc.cam_powered);
+    try std.testing.expect(!svc.cam_ready);
+
+    svc.pollCamera(&rt, 320, &cam_app);
+    try std.testing.expect(svc.cam_ready);
+    try std.testing.expect(!hw.ceu_touched);
+    try std.testing.expectEqual(mstp_ceu_bit, hw.mstpcrc & mstp_ceu_bit);
+    try std.testing.expectEqual(@as(u32, 0), hw.mstpcrc & (@as(u32, 1) << 17));
+    try std.testing.expectEqual(
+        board.camera_mipi_vin.mipi_csi2.mct0_vdln_2lanes | board.camera_mipi_vin.mipi_csi2.mct0_eccv13,
+        hw.csi_mct0,
+    );
+    try std.testing.expectEqual(@as(u32, @intCast(sdram_cam_dma_base)), hw.vin_mb1);
+    try std.testing.expect(cam_app.ae_updates >= 1);
+    try std.testing.expectEqual(@as(?u16, 100), cam_app.last_iso);
+    try std.testing.expect(svc.captureMipiVinFrame(16));
+
+    hw.saw_standby_write = false;
+    cam_app.screen = .gallery;
+    svc.pollCamera(&rt, 400, &cam_app);
+    try std.testing.expect(!svc.cam_powered);
+    try std.testing.expect(hw.vin_mtcstop_writes >= 1);
+    try std.testing.expect(hw.saw_standby_write);
 }

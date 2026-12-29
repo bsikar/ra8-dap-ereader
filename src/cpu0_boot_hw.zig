@@ -8,10 +8,11 @@
 const std = @import("std");
 pub const board = @import("board");
 
-/// Rev 1.1 PCB uses non-inverting `U459` (`SN74LVC1G17DBVR`) on NC `J402` (`NBA1-24-001`),
-/// making `HP_JACK_DET_44_N` (`P010`) active-HIGH (LOW empty, HIGH plugged).
-/// Swapping `U459` to pin-compatible `SN74LVC1G14DBVR` (Rev 1.2) restores active-LOW parity.
-pub const hp_jack_44_rev11_u459_active_high: bool = true;
+/// Rev 1.1 PCB uses inverting `U459` (`SN74LVC1G14DBVR`) on NC `J402` (`NBA1-24-001`),
+/// making `HP_JACK_DET_44_N` (`P010`) active-LOW (HIGH empty, LOW plugged), matching
+/// `parts/amp_relay.zig` and `board.gpio.audio.hp_jack_det_44_n` (`.active_low`).
+/// Set `rev11_u459_non_inverting = true` only on legacy boards populated with `SN74LVC1G17DBVR`.
+pub const hp_jack_44_rev11_u459_active_high: bool = false;
 
 const emu_spi1_base_addr: usize = 0x4035_C100;
 const emu_spi1_off_spdr: usize = 0x00;
@@ -24,8 +25,8 @@ const epd_spi_cmd_lit: u8 = 0xF3;
 const epd_spi_cmd_commit: u8 = 0xF4;
 
 /// Decode 4.4mm balanced headphone jack insertion (`HP_JACK_DET_44_N`, `P010`),
-/// accounting for Rev 1.1 `U459` (`SN74LVC1G17` non-inverting buffer -> active-HIGH)
-/// vs Rev 1.2 (`SN74LVC1G14` inverting Schmitt -> active-LOW).
+/// accounting for Rev 1.1 `U459` (`SN74LVC1G14` inverting Schmitt -> active-LOW default)
+/// vs optional non-inverting `SN74LVC1G17` (`rev11_u459_non_inverting = true` -> active-HIGH).
 pub fn isHpJack44Inserted(pin_high: bool, rev11_u459_non_inverting: bool) bool {
     return if (rev11_u459_non_inverting) pin_high else !pin_high;
 }
@@ -235,10 +236,13 @@ pub const FreestandingClock = struct {
 };
 
 test "jack-detect polarity helpers and SPI1 RLE/LIT display streamer" {
-    try std.testing.expect(!isHpJack44Inserted(false, hp_jack_44_rev11_u459_active_high));
-    try std.testing.expect(isHpJack44Inserted(true, hp_jack_44_rev11_u459_active_high));
-    try std.testing.expect(isHpJack44Inserted(false, false));
-    try std.testing.expect(!isHpJack44Inserted(true, false));
+    // Rev 1.1 U459 is inverting SN74LVC1G14DBVR (active-LOW): HIGH empty, LOW plugged.
+    try std.testing.expect(!hp_jack_44_rev11_u459_active_high);
+    try std.testing.expect(isHpJack44Inserted(false, hp_jack_44_rev11_u459_active_high));
+    try std.testing.expect(!isHpJack44Inserted(true, hp_jack_44_rev11_u459_active_high));
+    // Explicit non-inverting override (legacy SN74LVC1G17DBVR) remains selectable.
+    try std.testing.expect(!isHpJack44Inserted(false, true));
+    try std.testing.expect(isHpJack44Inserted(true, true));
     try std.testing.expect(isHpJack35Inserted(false));
     try std.testing.expect(!isHpJack35Inserted(true));
 
@@ -283,10 +287,13 @@ test "jack-detect polarity helpers and SPI1 RLE/LIT display streamer" {
     };
 
     var hw: MockSpiAndGpio = .{};
-    // Both pins HIGH: 3.5mm SE (active-LOW) unplugged, 4.4mm BAL (Rev 1.1 U459 active-HIGH) plugged.
+    // Both pins HIGH: both 3.5mm SE (U444) and 4.4mm BAL (Rev 1.1 U459 SN74LVC1G14) active-LOW -> unplugged.
     hw.port_in[board.gpio.audio.hp_jack_det_35_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_35_n.port.pin);
     hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
     try std.testing.expect(!readHpJack35Inserted(hw.bus()));
+    try std.testing.expect(!readHpJack44Inserted(hw.bus(), hp_jack_44_rev11_u459_active_high));
+    // Drive 4.4mm BAL pin LOW -> plugged.
+    hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] &= ~(@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
     try std.testing.expect(readHpJack44Inserted(hw.bus(), hp_jack_44_rev11_u459_active_high));
 
     // Stream mixed RLE + literal payload and check MSTPCRB ungate and protocol bytes.

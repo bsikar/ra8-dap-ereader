@@ -27,6 +27,8 @@ const bsp_bindings = @import("bsp_bindings.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const i2c = @import("i2c.zig");
+const linker_contract = @import("linker_contract.zig");
+const memory_map = @import("memory_map.zig");
 
 /// Default CEU square 8-bit luma preview geometry (`224x224`, 50,176 bytes).
 pub const preview_width: u16 = 224;
@@ -494,7 +496,7 @@ const MockCeuHw = struct {
     arm_count: u32 = 0,
     inject_timeout: bool = false,
     inject_short_bytes: ?u32 = null,
-    dma_base_addr: u32 = 0x6000_0000,
+    dma_base_addr: u32 = linker_contract.sdram_camera_capture.base,
     dma_target: ?[]u8 = null,
 
     fn bus(self: *MockCeuHw) hal_mmio.MmioBus {
@@ -675,6 +677,8 @@ const MockCameraI2c = struct {
 test "CEU captures 224x224 luma preview, clears CETCR cleanly, and resamples to 160x120" {
     var preview_buf: [preview_bytes]u8 = @splat(0);
     var hw: MockCeuHw = .{ .dma_target = &preview_buf };
+    try std.testing.expectEqual(linker_contract.sdram_camera_capture.base, hw.dma_base_addr);
+    try std.testing.expect(memory_map.sdram.region.containsRange(hw.dma_base_addr, preview_bytes));
     var drv = CameraCeuDriver.init(hw.bus(), null);
 
     const landed = try drv.capturePreview224(&preview_buf, hw.dma_base_addr);

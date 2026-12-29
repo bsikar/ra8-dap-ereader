@@ -90,10 +90,16 @@ const FullSystem = struct {
             return @ptrCast(@alignCast(ctx));
         }
         fn send(ctx: *anyopaque, bytes: []const u8) fw_rpc.Transport.Error!void {
-            if (!ch(ctx).send(bytes)) return error.LinkFull;
+            ch(ctx).send(bytes) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
         }
         fn receive(ctx: *anyopaque, into: []u8) fw_rpc.Transport.Error!usize {
-            return ch(ctx).receive(into);
+            return ch(ctx).receive(into) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
         }
         fn poll(ctx: *anyopaque) usize {
             return ch(ctx).poll();
@@ -692,10 +698,8 @@ pub fn bootCpu0() callconv(.c) noreturn {
         cpu0_system_storage.init() catch faultSpin();
 
         // Ensure shared-SRAM RPC rings are initialized before releasing CPU1.
-        const hw_chan = board.ipc_transport.SharedRpcChannel.cpu0Hardware();
-        if (hw_chan.tx.ctrl.capacity != board.ipc_transport.ring_capacity or
-            hw_chan.rx.ctrl.capacity != board.ipc_transport.ring_capacity)
-        {
+        var hw_chan = board.ipc_transport.SharedRpcChannel.cpu0Hardware();
+        if (!hw_chan.isInitialized()) {
             hw_chan.resetBoth();
         }
 
@@ -1189,11 +1193,17 @@ test "serviceAudioIpc flushes pending volume/mute before stale SharedSnapshot sy
     const DaemonTransport = struct {
         fn send(ctx: *anyopaque, bytes: []const u8) FullSystem.fw_rpc.Transport.Error!void {
             const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
-            if (!ch.send(bytes)) return error.LinkFull;
+            ch.send(bytes) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
         }
         fn receive(ctx: *anyopaque, into: []u8) FullSystem.fw_rpc.Transport.Error!usize {
             const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
-            return ch.receive(into);
+            return ch.receive(into) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
         }
         fn poll(ctx: *anyopaque) usize {
             const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
@@ -1329,4 +1339,22 @@ test "pollHardwareTelemetry wraps telemetry_seq past u32 max and samples 3.5mm/4
     try std.testing.expectEqual(@as(u32, 4), hw.ipc_words[1]);
     try std.testing.expect(sys.dap_app.inner.out_ctrl.env.se_jack_inserted);
     try std.testing.expect(sys.dap_app.inner.out_ctrl.env.bal_jack_inserted);
+}
+
+test "RpcTransportGlue surfaces corrupted ring indices as BadMessage instead of silent hang" {
+    if (!full_stack_enabled) return;
+    var pair: board.ipc_transport.LoopbackPair = .{};
+    pair.init();
+    var ch = pair.cpu0Channel();
+    const wire: FullSystem.fw_rpc.Transport = .{
+        .ctx = @ptrCast(&ch),
+        .vtable = &FullSystem.RpcTransportGlue.vtable,
+    };
+
+    pair.evt_ctrl.head = board.ipc_transport.ring_capacity + 33;
+    pair.evt_ctrl.tail = 0;
+    try std.testing.expectEqual(@as(usize, 1), wire.poll());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.BadMessage, wire.receive(&buf));
+    try std.testing.expectError(error.BadMessage, wire.send("hi"));
 }

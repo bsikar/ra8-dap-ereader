@@ -108,15 +108,49 @@ pub const on_chip = struct {
     pub const m33_ccache_bytes: u32 = 16 * 1024;
     pub const m33_scache_bytes: u32 = 16 * 1024;
 
+    /// Named dual-core MRAM/SRAM split profile within RA8P1 1 MiB MRAM and 1664 KiB user SRAM.
+    pub const DualCoreProfile = struct {
+        name: []const u8,
+        mram_cpu0: Region,
+        mram_cpu1: Region,
+        sram_ipc: Region,
+        sram_cpu1: Region,
+    };
+
+    /// Canonical RA8P1 dual-core MRAM/SRAM split profiles:
+    /// - `ra8p1_dap_ereader`: active product profile (960 KiB CPU0 = 64 KiB bootloader +
+    ///   896 KiB M85 OS/6-app slot; 64 KiB CPU1 @ 0x020F_0000 for zero-heap audio DSP).
+    /// - `ra8p1_sdk_dualcore`: upstream `ra8-firmware` generic SDK dual-core profile
+    ///   (768 KiB CPU0 + 256 KiB CPU1 @ 0x020C_0000).
+    pub const profiles = struct {
+        pub const ra8p1_dap_ereader: DualCoreProfile = .{
+            .name = "ra8p1_dap_ereader",
+            .mram_cpu0 = .{ .name = "MRAM_CPU0", .base = 0x0200_0000, .size = 960 * 1024, .access = .rx, .kind = .internal_mram },
+            .mram_cpu1 = .{ .name = "MRAM_CPU1", .base = 0x020F_0000, .size = 64 * 1024, .access = .rx, .kind = .internal_mram },
+            .sram_ipc = .{ .name = "SRAM_IPC_MAILBOX", .base = 0x2218_0000, .size = 64 * 1024, .access = .rw, .kind = .internal_sram },
+            .sram_cpu1 = .{ .name = "SRAM_CPU1", .base = 0x2219_0000, .size = 64 * 1024, .access = .rwx, .kind = .internal_sram },
+        };
+
+        pub const ra8p1_sdk_dualcore: DualCoreProfile = .{
+            .name = "ra8p1_sdk_dualcore",
+            .mram_cpu0 = .{ .name = "MRAM_CPU0", .base = 0x0200_0000, .size = 768 * 1024, .access = .rx, .kind = .internal_mram },
+            .mram_cpu1 = .{ .name = "MRAM_CPU1", .base = 0x020C_0000, .size = 256 * 1024, .access = .rx, .kind = .internal_mram },
+            .sram_ipc = .{ .name = "SRAM_IPC_MAILBOX", .base = 0x2218_0000, .size = 64 * 1024, .access = .rw, .kind = .internal_sram },
+            .sram_cpu1 = .{ .name = "SRAM_CPU1", .base = 0x2219_0000, .size = 64 * 1024, .access = .rwx, .kind = .internal_sram },
+        };
+    };
+
+    pub const active_profile: DualCoreProfile = profiles.ra8p1_dap_ereader;
+
     pub const itcm: Region = .{ .name = "ITCM", .base = 0x0000_0000, .size = m85_itcm_floor_bytes, .access = .rwx, .kind = .internal_tcm };
-    pub const mram_cpu0: Region = .{ .name = "MRAM_CPU0", .base = 0x0200_0000, .size = 960 * 1024, .access = .rx, .kind = .internal_mram };
-    pub const mram_cpu1: Region = .{ .name = "MRAM_CPU1", .base = 0x020F_0000, .size = 64 * 1024, .access = .rx, .kind = .internal_mram };
+    pub const mram_cpu0: Region = active_profile.mram_cpu0;
+    pub const mram_cpu1: Region = active_profile.mram_cpu1;
     pub const ofs_cfg: Region = .{ .name = "OFS_CFG", .base = 0x02C9_F000, .size = 2 * 1024, .access = .r, .kind = .internal_option_memory };
     pub const ofs_otp: Region = .{ .name = "OFS_OTP", .base = 0x02E0_7000, .size = 68 * 1024, .access = .r, .kind = .internal_option_memory };
     pub const dtcm: Region = .{ .name = "DTCM", .base = 0x2000_0000, .size = m85_dtcm_floor_bytes, .access = .rwx, .kind = .internal_tcm };
     pub const sram_cpu0: Region = .{ .name = "SRAM_CPU0", .base = 0x2200_0000, .size = (1024 * 1024) - 256, .access = .rwx, .kind = .internal_sram };
     pub const noinit_crashlog: Region = .{ .name = "NOINIT_CRASHLOG", .base = 0x220F_FF00, .size = 256, .access = .rw, .kind = .internal_noinit };
-    pub const sram_cpu1: Region = .{ .name = "SRAM_CPU1", .base = 0x2219_0000, .size = 64 * 1024, .access = .rwx, .kind = .internal_sram };
+    pub const sram_cpu1: Region = active_profile.sram_cpu1;
     pub const ns_mram_alias: Region = .{ .name = "NS_MRAM_ALIAS", .base = 0x1208_0000, .size = 512 * 1024, .access = .rx, .kind = .non_secure_alias, .is_alias = true };
     pub const ns_sram_alias: Region = .{ .name = "NS_SRAM_ALIAS", .base = 0x3210_0000, .size = 640 * 1024, .access = .rwx, .kind = .non_secure_alias, .is_alias = true };
 };
@@ -159,4 +193,19 @@ test "physical memory map is strictly ordered, non-overlapping, and hosts 64 MiB
     try std.testing.expectEqualStrings("SDRAM_IS42S16320F", sdram_reg.name);
     try std.testing.expectEqualStrings("OSPI0_CS1_NOR_IS25LX512M", nor_reg.name);
     try std.testing.expectEqual(@as(?Region, null), findPhysicalRegion(0x9400_0000));
+
+    // Both named dual-core profiles tile the full 1 MiB MRAM and upper SRAM cleanly.
+    for ([_]on_chip.DualCoreProfile{
+        on_chip.profiles.ra8p1_dap_ereader,
+        on_chip.profiles.ra8p1_sdk_dualcore,
+    }) |prof| {
+        try std.testing.expectEqual(@as(u32, 0x0200_0000), prof.mram_cpu0.base);
+        try std.testing.expectEqual(prof.mram_cpu0.endExclusive(), @as(u64, prof.mram_cpu1.base));
+        try std.testing.expectEqual(@as(u32, 1024 * 1024), prof.mram_cpu0.size + prof.mram_cpu1.size);
+        try std.testing.expect(!prof.mram_cpu0.overlaps(prof.mram_cpu1));
+        try std.testing.expectEqual(prof.sram_ipc.endExclusive(), @as(u64, prof.sram_cpu1.base));
+        try std.testing.expectEqual(@as(u64, 0x221A_0000), prof.sram_cpu1.endExclusive());
+    }
+    try std.testing.expectEqual(@as(u32, 0x020F_0000), on_chip.mram_cpu1.base);
+    try std.testing.expectEqual(@as(u32, 0x020C_0000), on_chip.profiles.ra8p1_sdk_dualcore.mram_cpu1.base);
 }

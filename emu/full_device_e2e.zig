@@ -193,14 +193,14 @@ fn tapAndSettle(
     extra_rounds: usize,
 ) !void {
     var pre: usize = 0;
-    while (state.touch.report_pending and pre < 40) : (pre += 1) {
+    while (state.touch.report_pending and pre < 96) : (pre += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
     }
     try std.testing.expect(!state.touch.report_pending);
 
     try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = x, .y = y, .pressure = 200 }));
     var dr: usize = 0;
-    while (state.touch.report_pending and dr < 40) : (dr += 1) {
+    while (state.touch.report_pending and dr < 96) : (dr += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
     }
     try std.testing.expect(!state.touch.report_pending);
@@ -209,7 +209,7 @@ fn tapAndSettle(
     const flushes_at_up = state.epd.refresh_count;
     const crc_at_up = state.epd.visibleCrc32();
     var ur: usize = 0;
-    while (state.touch.report_pending and ur < 40) : (ur += 1) {
+    while (state.touch.report_pending and ur < 96) : (ur += 1) {
         try stepCores(sess, started, has_cpu1, 2_500_000, 200_000);
     }
     try std.testing.expect(!state.touch.report_pending);

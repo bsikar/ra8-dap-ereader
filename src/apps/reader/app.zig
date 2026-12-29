@@ -26,6 +26,7 @@ const catalog_mod = @import("catalog_scanner.zig");
 const stats_mod = @import("stats.zig");
 const export_mod = @import("export_notes.zig");
 const cbz_pages_mod = @import("cbz_pages.zig");
+const pdf_pages_mod = @import("pdf_pages.zig");
 const stream_zip_mod = @import("stream_zip.zig");
 const stream_book_mod = @import("stream_book.zig");
 const book_loader_mod = @import("book_loader.zig");
@@ -94,6 +95,7 @@ pub const ReaderApp = struct {
     vocab_ctx: ?*anyopaque = null,
     on_vocab_save: ?*const fn (?*anyopaque, *const dict_mod.DictPopup, []const u8, u64) void = null,
     cbz_pages: cbz_pages_mod.CbzPageRenderer = .{},
+    pdf_pages: pdf_pages_mod.PdfPageRenderer = .{},
     initialized: bool = false,
     frame_count: u32 = 0,
     last_render_stats: RenderStats = .{},
@@ -147,6 +149,20 @@ pub const ReaderApp = struct {
     pub fn attachCbzPageLoader(self: *ReaderApp, loader: ?cbz_pages_mod.CbzPageLoaderHook, bufs: ?cbz_pages_mod.CbzRenderBuffers) void {
         self.cbz_pages.loader = loader;
         self.cbz_pages.bufs = bufs;
+        if (bufs) |b| {
+            self.pdf_pages.bufs = .{
+                .band_scratch = b.gray8_scratch,
+                .work_scratch = b.decode_scratch,
+                .content_scratch = b.io_scratch,
+            };
+        } else {
+            self.pdf_pages.bufs = null;
+        }
+        self.ctrl.needs_redraw = true;
+    }
+
+    pub fn attachPdfRenderBuffers(self: *ReaderApp, bufs: ?pdf_pages_mod.PdfRenderBuffers) void {
+        self.pdf_pages.bufs = bufs;
         self.ctrl.needs_redraw = true;
     }
 
@@ -165,6 +181,9 @@ pub const ReaderApp = struct {
         if (fmt == .rbook) {
             const rh = self.rbook_hook orelse return false;
             return rh.render_page_fn(rh.ctx, self.ctrl.engine.current_page, surf, rect);
+        }
+        if (fmt == .pdf or fmt == .djvu) {
+            return self.pdf_pages.renderPage(self.ctrl.engine.current_page, surf, rect);
         }
         if (self.cbz.page_count == 0 or !(fmt == .cbz or fmt == .manga)) return false;
         if (self.active_stream_kind == .stream_cbz and self.active_stream_zip != null) {
@@ -275,6 +294,64 @@ pub const ReaderApp = struct {
 
     pub noinline fn openCbzFromBytes(self: *ReaderApp, book_id: u32, archive_bytes: []const u8) bool {
         return book_loader_mod.openCbzFromBytes(self, book_id, archive_bytes);
+    }
+
+    pub noinline fn openPdfFromBytes(
+        self: *ReaderApp,
+        book_id: u32,
+        pdf_bytes: []const u8,
+        resume_pos: ?controller_mod.SavedPosition,
+    ) bool {
+        const sum = self.pdf_pages.openPdf(pdf_bytes) catch return false;
+        const pages = @max(sum.page_count, 1);
+        const start_page: u32 = if (resume_pos) |rp| @min(rp.page_index, pages - 1) else 0;
+        if (self.ctrl.shelf.findBookMut(book_id)) |b| {
+            if (sum.title().len > 0) b.setTitle(sum.title());
+            if (sum.author().len > 0) b.setAuthor(sum.author());
+            b.total_pages = pages;
+        }
+        self.active_chapter_xhtml = null;
+        self.active_chapter_book_id = book_id;
+        self.ctrl.clearPageText();
+        self.ctrl.clearStatusNotice();
+        self.ctrl.engine.openBook(.{
+            .book_id = book_id,
+            .format = .pdf,
+            .total_pages = pages,
+            .total_chapters = 1,
+            .resume_pos = resume_pos,
+        }, self.ctrl.settings);
+        self.ctrl.engine.current_page = start_page;
+        self.loaded_page_index = start_page;
+        self.enterReadingView(book_id);
+        return true;
+    }
+
+    pub noinline fn openDjvuFromBytes(
+        self: *ReaderApp,
+        book_id: u32,
+        djvu_bytes: []const u8,
+        resume_pos: ?controller_mod.SavedPosition,
+    ) bool {
+        const sum = self.pdf_pages.openDjvu(djvu_bytes) catch return false;
+        const pages = @max(sum.page_count, 1);
+        const start_page: u32 = if (resume_pos) |rp| @min(rp.page_index, pages - 1) else 0;
+        if (self.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = pages;
+        self.active_chapter_xhtml = null;
+        self.active_chapter_book_id = book_id;
+        self.ctrl.clearPageText();
+        self.ctrl.clearStatusNotice();
+        self.ctrl.engine.openBook(.{
+            .book_id = book_id,
+            .format = .djvu,
+            .total_pages = pages,
+            .total_chapters = 1,
+            .resume_pos = resume_pos,
+        }, self.ctrl.settings);
+        self.ctrl.engine.current_page = start_page;
+        self.loaded_page_index = start_page;
+        self.enterReadingView(book_id);
+        return true;
     }
 
     /// Loads a book tapped in Library via `BookLoaderHook`, parses/binds active prose,
@@ -641,6 +718,7 @@ pub const ReaderApp = struct {
                 }
                 self.active_stream_kind = .none;
                 self.active_stream_zip = null;
+                self.pdf_pages.close();
                 self.ctrl.clearPageText();
                 self.notifyStateChanged();
             }

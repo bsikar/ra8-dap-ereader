@@ -26,6 +26,16 @@
             .hash = "ra8_target_model-0.1.2-Pd-ljRL1AACRmxA0EvJb71EYvluB1UkP8BJ9BNocSdtb",
             .lazy = true,
         },
+        .fw_pdf = .{
+            .url = "https://github.com/bsikar/fw-pdf/archive/refs/tags/v0.1.1.tar.gz",
+            .hash = "fw_pdf-0.1.1-NcvFNoPqBQDgiVa5BI10KK0-rJsd-wJI9N0CR5iTiQVJ",
+            .lazy = true,
+        },
+        .fw_translate = .{
+            .url = "https://github.com/bsikar/fw-translate/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "fw_translate-0.2.0-tn8VG7DdCQAHfnX3IpMRcnIOtjaEFq9pYOUMKNrzgXX5",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",

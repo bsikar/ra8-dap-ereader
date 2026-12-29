@@ -43,7 +43,11 @@ pub const sdram_vocab_store_base: usize = sdram_fwapp_scratch_base + sdram_fwapp
 pub const sdram_vocab_store_size: usize = 128 * 1024;
 pub const sdram_vocab_io_base: usize = sdram_vocab_store_base + sdram_vocab_store_size;
 pub const sdram_vocab_io_size: usize = 64 * 1024;
-pub const sdram_wavec_end: usize = sdram_vocab_io_base + sdram_vocab_io_size;
+pub const sdram_translate_asset_base: usize = sdram_vocab_io_base + sdram_vocab_io_size;
+pub const sdram_translate_asset_size: usize = 4 * 1024 * 1024;
+pub const sdram_translate_work_base: usize = sdram_translate_asset_base + sdram_translate_asset_size;
+pub const sdram_translate_work_size: usize = 2 * 1024 * 1024;
+pub const sdram_wavec_end: usize = sdram_translate_work_base + sdram_translate_work_size;
 
 comptime {
     if (sdram_wavec_end > assets_cache.base + assets_cache.size)
@@ -132,6 +136,7 @@ pub fn WaveCHooks(
             .{ .ctx = null, .probe_file = noopProbeModel },
             .{ .ctx = null, .is_online = noopIsOnline, .post_json = noopPostJson },
         ),
+        local_translate_runner: ReaderMod.LocalTranslateRunner = .{},
 
         apps_state_buf: [board.app_installer.STATE_WIRE_SIZE]u8 = @splat(0),
         sd_was_mounted: bool = false,
@@ -216,7 +221,16 @@ pub fn WaveCHooks(
             };
             self.http_client.initInPlace(self.wifi_adapter.transport(), .{});
             in_place_init.initDefaultsInPlace(ReaderMod.TranslateBridge, &self.translate_bridge, &.{});
+            self.local_translate_runner = .{};
+            self.local_translate_runner.setFileHook(.{ .ctx = @ptrCast(self), .read_file = readTranslateAssetOnSd });
+            if (builtin.os.tag == .freestanding) {
+                self.local_translate_runner.setBuffers(.{
+                    .asset_scratch = sdramSlice(sdram_translate_asset_base, sdram_translate_asset_size),
+                    .work_scratch = sdramSlice(sdram_translate_work_base, sdram_translate_work_size),
+                });
+            }
             self.translate_bridge.setModelProbe(.{ .ctx = @ptrCast(self), .probe_file = probeVelaModelOnSd });
+            self.translate_bridge.setLocalRunner(self.local_translate_runner.asNpuBackend());
             self.translate_bridge.setHttpHook(TranslateHttpAdapter.hook(&self.http_client));
             sys.reader_app.attachTranslateBackend(self.translate_bridge.asNpuBackend());
             if (vocabStorePtr()) |vs| {
@@ -687,13 +701,17 @@ pub fn WaveCHooks(
             const sys = self.sys_ptr orelse return .{};
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return .{};
             sys.hw_services.rebindIoPtrs();
-            var head: [64]u8 = undefined;
+            var head: [96]u8 = undefined;
             const res = sys.hw_services.sd_svc.readFileHead(path, &head) catch return .{};
-            return .{
-                .exists = true,
-                .size_bytes = res.size,
-                .valid_vela_header = ReaderMod.translate_bridge.isValidVelaHeader(head[0..res.read]),
-            };
+            return ReaderMod.translate_bridge.ModelFileStatus.fromHeaderPrefix(head[0..res.read], res.size);
+        }
+
+        fn readTranslateAssetOnSd(raw: ?*anyopaque, path: []const u8, dst: []u8) ?usize {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return null));
+            const sys = self.sys_ptr orelse return null;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted() or dst.len == 0) return null;
+            sys.hw_services.rebindIoPtrs();
+            return sys.hw_services.sd_svc.readFile(path, dst) catch null;
         }
 
         fn syncTaskManager(self: *Self, sys: *Sys, uptime_ms: u64) void {
@@ -711,5 +729,7 @@ test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without alias
     try std.testing.expect(sdram_cbz_io_base >= cam.base + cam.size);
     try std.testing.expect(sdram_cbz_io_base >= assets.base);
     try std.testing.expect(sdram_wavec_end <= assets.base + assets.size);
+    try std.testing.expect(sdram_translate_work_base >= sdram_translate_asset_base + sdram_translate_asset_size);
     try std.testing.expectEqual(@as(usize, 0), sdram_cjk_font_base % 16);
+    try std.testing.expectEqual(@as(usize, 0), sdram_translate_asset_base % 16);
 }

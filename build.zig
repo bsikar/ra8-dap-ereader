@@ -29,6 +29,10 @@ pub fn build(b: *std.Build) void {
     const fw_rpc_mod = fw_rpc_dep.module("fw_rpc");
     const ra8_target_model_dep = b.lazyDependency("ra8_target_model", .{}) orelse return;
     const ra8_target_model_mod = ra8_target_model_dep.module("ra8_target_model");
+    const fw_pdf_dep = b.lazyDependency("fw_pdf", .{}) orelse return;
+    const fw_pdf_mod = fw_pdf_dep.module("fw_pdf");
+    const fw_translate_dep = b.lazyDependency("fw_translate", .{}) orelse return;
+    const fw_translate_mod = fw_translate_dep.module("fw_translate");
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "has_fw_libs", true);
@@ -180,6 +184,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "fw_os", .module = fw_os_mod.? },
+                .{ .name = "fw_pdf", .module = fw_pdf_mod },
+                .{ .name = "fw_translate", .module = fw_translate_mod },
             },
         });
         reader_mod.addImport("ui_gfx", ui_gfx_mod);
@@ -295,6 +301,8 @@ pub fn build(b: *std.Build) void {
         cpu0_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_mod.addImport("ui_gfx", ui_gfx_mod);
         cpu0_mod.addImport("board", board_mod);
+        cpu0_mod.addImport("fw_pdf", fw_pdf_mod);
+        cpu0_mod.addImport("fw_translate", fw_translate_mod);
 
         cpu1_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_mod.addImport("fw_os_audio", fw_os_audio_mod.?);
@@ -343,6 +351,8 @@ pub fn build(b: *std.Build) void {
         cpu0_m85_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_m85_mod.addImport("ui_gfx", ui_gfx_fs_mod);
         cpu0_m85_mod.addImport("board", board_fs_mod);
+        cpu0_m85_mod.addImport("fw_pdf", fw_pdf_mod);
+        cpu0_m85_mod.addImport("fw_translate", fw_translate_mod);
 
         cpu1_m33_mod.addImport("fw_rpc", fw_rpc_mod);
         cpu1_m33_mod.addImport("fw_os_audio", fw_os_audio_mod.?);

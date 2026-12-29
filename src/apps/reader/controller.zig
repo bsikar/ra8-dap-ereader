@@ -742,6 +742,7 @@ fn mapBookFormat(fmt: BookFormat) DocumentFormat {
         .pdf => .pdf,
         .txt => .txt,
         .rbook => .rbook,
+        .djvu => .djvu,
     };
 }
 

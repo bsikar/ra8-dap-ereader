@@ -36,6 +36,7 @@ pub const BookFormat = enum(u8) {
     pdf = 5,
     txt = 6,
     rbook = 7,
+    djvu = 8,
 
     pub fn badge(self: BookFormat) []const u8 {
         return switch (self) {
@@ -47,12 +48,13 @@ pub const BookFormat = enum(u8) {
             .pdf => "PDF",
             .txt => "TXT",
             .rbook => "RBOOK",
+            .djvu => "DJVU",
         };
     }
 
     pub fn isImageBased(self: BookFormat) bool {
         return switch (self) {
-            .cbz, .cbr, .manga, .longstrip, .rbook => true,
+            .cbz, .cbr, .manga, .longstrip, .pdf, .rbook, .djvu => true,
             else => false,
         };
     }
@@ -187,6 +189,8 @@ pub fn detectFormatFromName(filename: []const u8) ?BookFormat {
     if (asciiEqlIgnoreCase(ext, ".epub")) return .epub;
     if (asciiEqlIgnoreCase(ext, ".cbz")) return .cbz;
     if (asciiEqlIgnoreCase(ext, ".rbook")) return .rbook;
+    if (asciiEqlIgnoreCase(ext, ".pdf")) return .pdf;
+    if (asciiEqlIgnoreCase(ext, ".djvu") or asciiEqlIgnoreCase(ext, ".djv")) return .djvu;
     if (asciiEqlIgnoreCase(ext, ".txt")) return .txt;
     return null;
 }
@@ -918,4 +922,24 @@ test "library syncFromSd filters supported formats, preserves honest empty state
     // Re-sync with 0 books clears back to honest empty state.
     try std.testing.expectEqual(@as(usize, 0), shelf.syncFromSd(&.{}));
     try std.testing.expectEqual(@as(usize, 0), shelf.book_count);
+}
+
+test "library detectFormatFromName and syncFromSd accept .pdf and .djvu books (M5)" {
+    try std.testing.expectEqual(@as(?BookFormat, .pdf), detectFormatFromName("manual.pdf"));
+    try std.testing.expectEqual(@as(?BookFormat, .pdf), detectFormatFromName("SPEC_V2.PDF"));
+    try std.testing.expectEqual(@as(?BookFormat, .djvu), detectFormatFromName("scan.djvu"));
+    try std.testing.expectEqual(@as(?BookFormat, .djvu), detectFormatFromName("BOOK.DJV"));
+    try std.testing.expectEqualStrings("PDF", BookFormat.pdf.badge());
+    try std.testing.expectEqualStrings("DJVU", BookFormat.djvu.badge());
+    try std.testing.expect(BookFormat.pdf.isImageBased());
+    try std.testing.expect(BookFormat.djvu.isImageBased());
+
+    var shelf = LibraryShelf.init();
+    const entries = [_]SdBookEntry{
+        .{ .name = "RA8P1_HUM.PDF", .file_size_bytes = 2_400_000 },
+        .{ .name = "CLASSIC_TEXT.DJVU", .file_size_bytes = 980_000 },
+    };
+    try std.testing.expectEqual(@as(usize, 2), shelf.syncFromSd(&entries));
+    try std.testing.expectEqual(BookFormat.pdf, shelf.books[0].format);
+    try std.testing.expectEqual(BookFormat.djvu, shelf.books[1].format);
 }

@@ -143,6 +143,10 @@ const FullAudioCore = struct {
     es_dac_last_vol_half_db: i16 = -40,
     es_dac_last_muted: bool = true,
     es_dac_last_err: ?board.audio_dsp_pro.DacError = null,
+    es_dac_mclk_family: ?board.clocks.audio_mclk.Family = null,
+    es_dac_target_filter: board.audio_dsp_pro.DacFilterPreset = .linear_phase_fast_apodizing,
+    es_dac_target_rate: board.audio_dsp_pro.DacSampleRate = .pcm_48k,
+    es_dac_target_depth: board.audio_dsp_pro.DacBitDepth = .bits_32,
     now_ms: u64 = 0,
 
     pub noinline fn initInPlace(
@@ -171,6 +175,10 @@ const FullAudioCore = struct {
         self.signal_analyzer = .{};
         self.es_dac_last_vol_half_db = -40;
         self.es_dac_last_muted = true;
+        self.es_dac_mclk_family = null;
+        self.es_dac_target_filter = .linear_phase_fast_apodizing;
+        self.es_dac_target_rate = .pcm_48k;
+        self.es_dac_target_depth = .bits_32;
 
         const snap_ptr = shared_snapshot_override orelse &self.local_snapshot;
         snap_ptr.* = .{};
@@ -366,6 +374,8 @@ const FullAudioCore = struct {
                 self.dsp_pro.setSampleRate(ctrl.sample_rate_hz) catch {
                     self.dsp_pro.eq.sample_rate_hz = ctrl.sample_rate_hz;
                 };
+                self.es_dac_target_rate = cpu1_audio_io.dacSampleRateFromHz(ctrl.sample_rate_hz);
+                self.es_dac_target_depth = cpu1_audio_io.dacBitDepthFromBits(ctrl.bit_depth);
                 self.dsp_sync_valid = false;
             }
             if (ctrl.stream_active == 0) {
@@ -384,8 +394,15 @@ const FullAudioCore = struct {
             if (builtin.os.tag == .freestanding) {
                 var dig = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.dig_en);
                 var aux = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.aux_en);
-                if (!dig.readHigh()) dig.writeHigh(true);
-                if (!aux.readHigh()) aux.writeHigh(true);
+                if (!dig.readHigh() or !aux.readHigh()) {
+                    var mute_n = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.mute_relay_n);
+                    mute_n.writeHigh(false);
+                    mmio.barrier();
+                    if (!dig.readHigh()) dig.writeHigh(true);
+                    if (!aux.readHigh()) aux.writeHigh(true);
+                    mmio.barrier();
+                    _ = cpu1_audio_io.pollAudioAuxPowerGood(mmio, cpu1_audio_io.default_aux_pg_poll_limit);
+                }
             }
             var sent: u32 = 0;
             while (sent < max_tx_frames) {
@@ -475,16 +492,49 @@ const FullAudioCore = struct {
         return @intCast(max_step - clamped_atten);
     }
 
+    /// Sets the target ES9039Q2M digital reconstruction filter applied via `setFilterGuarded`.
+    pub fn setDacFilter(self: *FullAudioCore, preset: board.audio_dsp_pro.DacFilterPreset) void {
+        self.es_dac_target_filter = preset;
+    }
+
+    fn desiredSampleRateAndDepth(self: *const FullAudioCore) struct {
+        rate: board.audio_dsp_pro.DacSampleRate,
+        depth: board.audio_dsp_pro.DacBitDepth,
+    } {
+        if (self.pcm_ring) |ring| {
+            const ctrl = ring.ctrl;
+            if (ctrl.magic == pcm_staging_magic and ctrl.sample_rate_hz >= 8_000 and ctrl.sample_rate_hz <= 768_000) {
+                return .{
+                    .rate = cpu1_audio_io.dacSampleRateFromHz(ctrl.sample_rate_hz),
+                    .depth = cpu1_audio_io.dacBitDepthFromBits(ctrl.bit_depth),
+                };
+            }
+        }
+        return .{ .rate = self.es_dac_target_rate, .depth = self.es_dac_target_depth };
+    }
+
     /// Guarded ES9039Q2M lifecycle: defers cleanly while `AUDIO_DIG_EN`/`AUDIO_AUX_EN`
     /// are off, retries with bounded backoff on RIIC0 contention, re-initializes if
-    /// rails power-cycle, and syncs live volume/mute once ready.
+    /// rails power-cycle, and applies guarded MCLK (`selectAudioMclk`), format
+    /// (`setFormatGuarded`), filter (`setFilterGuarded`), route (`switchOutputRouteGuarded`),
+    /// volume, and mute transitions.
     pub fn serviceEs9039Dac(
         self: *FullAudioCore,
         dac: *board.audio_dsp_pro.Es9039Controller,
     ) bool {
+        const mmio_opt: ?board.hal_mmio.MmioBus = if (self.board_handles) |h| h.mmio else null;
+        return self.serviceEs9039DacWithBus(dac, mmio_opt);
+    }
+
+    pub fn serviceEs9039DacWithBus(
+        self: *FullAudioCore,
+        dac: *board.audio_dsp_pro.Es9039Controller,
+        mmio_opt: ?board.hal_mmio.MmioBus,
+    ) bool {
         if (!dac.guard.isolatorRailsReady(dac.guard.ctx)) {
             self.es_dac_initialized = false;
             self.es_dac_deferred = true;
+            self.es_dac_mclk_family = null;
             self.es_dac_last_err = error.IsolatorRailsOff;
             return false;
         }
@@ -493,13 +543,21 @@ const FullAudioCore = struct {
             .bal_4_4mm
         else
             .se_3_5mm;
+        const want_desktop_hv = (route == .bal_4_4mm) and
+            (self.daemon.routing.active_mode == .desktop) and
+            !self.daemon.routing.hasCriticalFault() and
+            !self.last_hw_therm_alert;
         const vol_step = volumeStepFromHalfDb(self.daemon.dsp.volume_half_db);
+        const fmt_target = self.desiredSampleRateAndDepth();
+        self.es_dac_target_rate = fmt_target.rate;
+        self.es_dac_target_depth = fmt_target.depth;
 
         if (!self.es_dac_initialized) {
             if (self.es_dac_init_attempts > 0 and self.now_ms < self.es_dac_retry_at_ms) {
                 return false;
             }
             dac.route = route;
+            dac.filter = self.es_dac_target_filter;
             dac.vol_left_step = vol_step;
             dac.vol_right_step = vol_step;
             dac.initSafeMuted() catch |err| {
@@ -508,6 +566,19 @@ const FullAudioCore = struct {
                 if (self.es_dac_init_attempts == 0) {
                     _ = self.flight_recorder.record(self.now_ms, .audio_fault, .warn, 0x01F2, 0, "es9039_defer");
                 }
+                self.es_dac_init_attempts +|= 1;
+                self.es_dac_retry_at_ms = self.now_ms +| 50;
+                return false;
+            };
+            cpu1_audio_io.applyGuardedFormatAndMclk(
+                dac,
+                mmio_opt,
+                &self.es_dac_mclk_family,
+                fmt_target.rate,
+                fmt_target.depth,
+            ) catch |err| {
+                self.es_dac_deferred = true;
+                self.es_dac_last_err = err;
                 self.es_dac_init_attempts +|= 1;
                 self.es_dac_retry_at_ms = self.now_ms +| 50;
                 return false;
@@ -522,8 +593,36 @@ const FullAudioCore = struct {
             return true;
         }
 
-        dac.route = route;
-        if (self.daemon.dsp.volume_half_db != self.es_dac_last_vol_half_db) {
+        if (dac.route != route or dac.desktop_hv_enabled != want_desktop_hv) {
+            dac.switchOutputRouteGuarded(route, want_desktop_hv) catch |err| {
+                self.es_dac_last_err = err;
+                if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;
+                return self.es_dac_initialized;
+            };
+            self.es_dac_last_vol_half_db = self.daemon.dsp.volume_half_db;
+        }
+
+        if (self.es_dac_initialized) {
+            cpu1_audio_io.applyGuardedFormatAndMclk(
+                dac,
+                mmio_opt,
+                &self.es_dac_mclk_family,
+                fmt_target.rate,
+                fmt_target.depth,
+            ) catch |err| {
+                self.es_dac_last_err = err;
+                if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;
+            };
+        }
+
+        if (self.es_dac_initialized and dac.filter != self.es_dac_target_filter) {
+            dac.setFilterGuarded(self.es_dac_target_filter) catch |err| {
+                self.es_dac_last_err = err;
+                if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;
+            };
+        }
+
+        if (self.es_dac_initialized and self.daemon.dsp.volume_half_db != self.es_dac_last_vol_half_db) {
             if (dac.setVolumeLR(vol_step, vol_step)) |_| {
                 self.es_dac_last_vol_half_db = self.daemon.dsp.volume_half_db;
             } else |err| {
@@ -686,22 +785,13 @@ pub fn bootCpu1() callconv(.c) noreturn {
             }
             fn setAmpStage(_: *anyopaque, rail: FullAudioCore.fw_os_audio.protocol.AmpRailLevel) bool {
                 const bus = board.hal_mmio.HardwareMmio.bus();
-                var aux = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.aux_en);
-                var desk = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.desk_en);
-                var hv = board.bsp_bindings.HardwareGpioPin.init(bus, board.gpio.audio.hp_rail_sel);
-                if (rail == .off) {
-                    desk.writeHigh(false);
-                    hv.writeHigh(false);
-                    bus.barrier();
-                    aux.writeHigh(false);
-                } else {
-                    aux.writeHigh(true);
-                    bus.barrier();
-                    hv.writeHigh(rail == .desktop_12v);
-                    desk.writeHigh(rail == .desktop_8v5 or rail == .desktop_12v);
-                }
-                bus.barrier();
-                return true;
+                const stage: cpu1_audio_io.AmpRailStage = switch (rail) {
+                    .off => .off,
+                    .portable_5v => .portable_5v,
+                    .desktop_8v5 => .desktop_8v5,
+                    .desktop_12v => .desktop_12v,
+                };
+                return cpu1_audio_io.applyAmpRailStage(bus, stage, cpu1_audio_io.default_aux_pg_poll_limit);
             }
             fn readFaults(_: *anyopaque) u16 {
                 const bus = board.hal_mmio.HardwareMmio.bus();
@@ -740,7 +830,7 @@ pub fn bootCpu1() callconv(.c) noreturn {
         };
         cpu1_core_storage.ssie1.init(mmio);
         var es_dac = FullAudioCore.makeEs9039Controller(&mmio);
-        _ = cpu1_core_storage.serviceEs9039Dac(&es_dac);
+        _ = cpu1_core_storage.serviceEs9039DacWithBus(&es_dac, mmio);
         cpu1_core_storage.attachPcmRing(PcmStagingRing.hardware());
 
         // Fail-closed safety defaults until CPU0 publishes real live RIIC2 telemetry.
@@ -780,7 +870,7 @@ pub fn bootCpu1() callconv(.c) noreturn {
             const prev_tx = cpu1_core_storage.ssie1.tx_words;
             const prev_rx = cpu1_core_storage.ssie1.rx_words;
             cpu1_core_storage.pumpAudioIo(mmio, 32, 16);
-            if (!cpu1_hw_fault) _ = cpu1_core_storage.serviceEs9039Dac(&es_dac);
+            if (!cpu1_hw_fault) _ = cpu1_core_storage.serviceEs9039DacWithBus(&es_dac, mmio);
             if (cpu1_core_storage.ssie1.tx_words != prev_tx or cpu1_core_storage.ssie1.rx_words != prev_rx) state_changed = true;
             if (state_changed) {
                 published_initial = true;
@@ -1151,10 +1241,11 @@ test "cpu1 SSIE1 TX/RX FIFO, MSTPCRC ungate, live SNR/DC-fault/mic VU, and ABI p
     core.pumpAudioIo(fake.bus(), 64, 0);
     try std.testing.expect(core.signal_analyzer.dc_fault_count >= 1);
 
-    // Mic RX capture reads live samples from SSIFRDR (~-6.0 dBFS) and mirrors mic_peak_dbfs_dc.
+    // Mic RX capture reads live samples from SSIFRDR (~-6.0 dBFS) only when SSIFSR.RDC >= 2 (C6).
     ctrl.stream_active = 0;
     ctrl.mic_capture_en = 1;
     fake.rx_sample = 1_073_741_824; // 0.5 FS = -6.0 dBFS (-60 dc)
+    fake.ssifsr = Ssie1Hw.ssifsr_tde | Ssie1Hw.ssifsr_rdf | (@as(u32, 2) << Ssie1Hw.ssifsr_rdc_shift);
     core.pumpAudioIo(fake.bus(), 0, 8);
     try std.testing.expect((fake.ssicr & Ssie1Hw.ssicr_ren) != 0);
     const rx_m = core.buildSignalMirror();
@@ -1718,4 +1809,157 @@ test "serviceEs9039Dac defers when AUDIO_AUX_EN=0, backs off on RIIC0 contention
     try std.testing.expect(core.serviceEs9039Dac(&dac));
     try std.testing.expect(core.es_dac_initialized);
     try std.testing.expect(mock.i2c_writes > prev_writes);
+}
+
+test "serviceEs9039DacWithBus wires selectAudioMclk, setFormatGuarded, setFilterGuarded, and switchOutputRouteGuarded (M1)" {
+    if (!full_stack_enabled) return;
+
+    const MockM1Bus = struct {
+        port_in: [16]u32 = @splat(0),
+        port_out: [16]u32 = @splat(0),
+        stop_seen: bool = false,
+        i2c_regs: [128]u8 = @splat(0),
+        i2c_vals: [128]u8 = @splat(0),
+        i2c_len: usize = 0,
+        last_reg_pending: bool = false,
+        last_reg: u8 = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+        fn setPinHigh(self: *@This(), sig: board.gpio.Signal, high: bool) void {
+            const bit: u32 = @as(u32, 1) << sig.port.pin;
+            if (high) {
+                self.port_in[sig.port.bank] |= bit;
+                self.port_out[sig.port.bank] |= bit;
+            } else {
+                self.port_in[sig.port.bank] &= ~bit;
+                self.port_out[sig.port.bank] &= ~bit;
+            }
+        }
+        fn outHigh(self: *const @This(), sig: board.gpio.Signal) bool {
+            return (self.port_out[sig.port.bank] & (@as(u32, 1) << sig.port.pin)) != 0;
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_icsr2) {
+                return board.hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6) |
+                    (if (self.stop_seen) board.hal_mmio.riic.icsr2_stop else 0);
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_iccr2) {
+                if ((val & board.hal_mmio.riic.iccr2_st) != 0) {
+                    self.stop_seen = false;
+                    self.last_reg_pending = false;
+                }
+                if ((val & board.hal_mmio.riic.iccr2_sp) != 0) self.stop_seen = true;
+            } else if (off == board.hal_mmio.riic.off_icsr2 and (val & board.hal_mmio.riic.icsr2_stop) == 0) {
+                self.stop_seen = false;
+            } else if (off == board.hal_mmio.riic.off_icdrt) {
+                // First byte after START is SLA+W (0x90), then reg, then val.
+                if (val == (@as(u8, board.audio_dsp_pro.es9039_reg.default_i2c_addr) << 1) and !self.last_reg_pending) {
+                    return;
+                }
+                if (!self.last_reg_pending) {
+                    self.last_reg = val;
+                    self.last_reg_pending = true;
+                } else {
+                    if (self.i2c_len < self.i2c_regs.len) {
+                        self.i2c_regs[self.i2c_len] = self.last_reg;
+                        self.i2c_vals[self.i2c_len] = val;
+                        self.i2c_len += 1;
+                    }
+                    self.last_reg_pending = false;
+                }
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                return if (off == board.hal_mmio.port_io.off_pcntr2) self.port_in[bank] else self.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    self.port_out[bank] |= (val & 0xFFFF);
+                    self.port_out[bank] &= ~(val >> 16);
+                    self.port_in[bank] |= (val & 0xFFFF);
+                    self.port_in[bank] &= ~(val >> 16);
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    const lock = riic0LockPtr();
+    lock.* = .{};
+
+    var mock = MockM1Bus{};
+    mock.setPinHigh(board.gpio.audio.dig_en, true);
+    mock.setPinHigh(board.gpio.audio.aux_en, true);
+    mock.setPinHigh(board.gpio.audio.aux_pg, true);
+    mock.setPinHigh(board.gpio.audio.therm_alert_n, true);
+    mock.setPinHigh(board.gpio.audio.fault_n, true);
+
+    const mmio = mock.bus();
+    var core: FullAudioCore = undefined;
+    core.initInPlace(FullAudioCore.fw_os_audio.AmpHardware.noop(), null);
+    var ctrl: PcmStagingCtrl = .{ .magic = pcm_staging_magic, .sample_rate_hz = 48_000, .bit_depth = 24 };
+    var words: [16]u32 = @splat(0);
+    core.attachPcmRing(PcmStagingRing.fromSlice(&ctrl, &words));
+
+    var dac = FullAudioCore.makeEs9039Controller(&mmio);
+    try std.testing.expect(core.serviceEs9039DacWithBus(&dac, mmio));
+    try std.testing.expectEqual(board.clocks.audio_mclk.Family.family_48k, core.es_dac_mclk_family.?);
+    try std.testing.expectEqual(board.clocks.audio_mclk.sel_48k_level, mock.outHigh(board.gpio.audio.xu_clk_sel));
+    try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.pcm_48k, dac.sample_rate);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacBitDepth.bits_24, dac.bit_depth);
+
+    // Switch to 44.1 kHz / 16-bit -> updates XU_CLK_SEL to 44.1 kHz family and ES9039 clock gears.
+    ctrl.sample_rate_hz = 44_100;
+    ctrl.bit_depth = 16;
+    try std.testing.expect(core.serviceEs9039DacWithBus(&dac, mmio));
+    try std.testing.expectEqual(board.clocks.audio_mclk.Family.family_44k1, core.es_dac_mclk_family.?);
+    try std.testing.expectEqual(board.clocks.audio_mclk.sel_44k1_level, mock.outHigh(board.gpio.audio.xu_clk_sel));
+    try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.pcm_44k1, dac.sample_rate);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacBitDepth.bits_16, dac.bit_depth);
+
+    // Update DAC filter preset -> setFilterGuarded writes filter_shape register.
+    core.setDacFilter(.minimum_phase_slow);
+    try std.testing.expect(core.serviceEs9039DacWithBus(&dac, mmio));
+    try std.testing.expectEqual(board.audio_dsp_pro.DacFilterPreset.minimum_phase_slow, dac.filter);
+
+    // Switch output route to 4.4mm balanced desktop -> switchOutputRouteGuarded engages OUT_SEL and DESK_EN.
+    core.daemon.routing.active_route = .bal_4_4mm;
+    core.daemon.routing.active_mode = .desktop;
+    try std.testing.expect(core.serviceEs9039DacWithBus(&dac, mmio));
+    try std.testing.expectEqual(board.audio_dsp_pro.OutputRouteKind.bal_4_4mm, dac.route);
+    try std.testing.expect(dac.desktop_hv_enabled);
+    try std.testing.expect(mock.outHigh(board.gpio.audio.out_sel));
+    try std.testing.expect(mock.outHigh(board.gpio.audio.desk_en));
 }

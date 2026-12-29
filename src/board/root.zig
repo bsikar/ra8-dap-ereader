@@ -32,6 +32,7 @@ pub const bringup = @import("bringup.zig");
 pub const board_init = @import("board_init.zig");
 pub const deep_hardening = @import("deep_hardening.zig");
 pub const sdhi_mmio = @import("sdhi_mmio.zig");
+pub const device_state = @import("device_state.zig");
 pub const sd_storage = @import("sd_storage.zig");
 pub const wav_parser = @import("wav_parser.zig");
 pub const wifi_c6_driver = @import("wifi_c6_driver.zig");
@@ -97,6 +98,7 @@ test {
     _ = board_init;
     _ = deep_hardening;
     _ = sdhi_mmio;
+    _ = device_state;
     _ = sd_storage;
     _ = wav_parser;
     _ = wifi_c6_driver;

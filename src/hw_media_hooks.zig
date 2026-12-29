@@ -240,15 +240,15 @@ pub fn MediaHooks(
         pub noinline fn readerStateChanged(raw: ?*anyopaque, app: *const ReaderMod.ReaderApp) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
             if (!self.sd_svc.isMounted()) return;
-            self.rebindIoPtrs();
             var rec = board.sd_storage.ReaderStateRecord{
                 .book_id_64 = app.ctrl.engine.book_id,
                 .chapter_index = app.ctrl.engine.current_chapter,
                 .page_index = @intCast(@min(app.ctrl.engine.current_page, std.math.maxInt(u16))),
             };
             if (app.activeBookPath()) |p| rec.setActivePath(p);
-            self.sd_svc.saveReaderState(&rec) catch return;
-            self.sd_saves_count +|= 1;
+            self.device_state.reader = rec;
+            self.device_state.has_reader = true;
+            if (!self.persistDeviceState()) return;
             if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
         }
 
@@ -605,8 +605,7 @@ pub fn MediaHooks(
         pub fn dapStateChanged(raw: ?*anyopaque, app: *const DapMod.DapApp) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
             if (!self.sd_svc.isMounted()) return;
-            self.rebindIoPtrs();
-            const drec = board.sd_storage.DapStateRecord{
+            self.device_state.dap = .{
                 .volume_half_db = -@as(i16, app.dsp_state.volume.attenuationHalfDb()),
                 .route = @backingInt(app.out_ctrl.route),
                 .amp_mode = @backingInt(app.out_ctrl.amp_mode),
@@ -615,13 +614,13 @@ pub fn MediaHooks(
                 .last_track_id = if (app.currentTrack()) |t| t.id else 0,
                 .resume_pos_ms = app.position_ms,
             };
-            self.sd_svc.saveDapState(&drec) catch return;
+            self.device_state.has_dap = true;
+            if (!self.persistDeviceState()) return;
             if (self.favorites.count() > 0) {
                 if (self.favorites.encode(&self.favs_io_scratch)) |enc| {
                     _ = self.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.dap_extras.favs_file_name, enc) catch {};
                 } else |_| {}
             }
-            self.sd_saves_count +|= 1;
             if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
         }
 

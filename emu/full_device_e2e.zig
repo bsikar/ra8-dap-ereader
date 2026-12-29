@@ -540,13 +540,12 @@ test "Full Device E2E 1: Live FAT32 /BOOKS/alice.epub open, QuickShade, and /STA
     const saved_img = try ra8.host.disk_file.read(std.testing.allocator, std.testing.io, img_path, 128 * 1024 * 1024);
     defer std.testing.allocator.free(saved_img);
 
-    const reader_bin = try readFat32FileFromImage(std.testing.allocator, saved_img, "/STATE/READER.BIN");
-    defer std.testing.allocator.free(reader_bin);
-    try std.testing.expect(reader_bin.len >= 120);
-    try std.testing.expectEqualStrings("R8RD", reader_bin[0..4]);
-    try std.testing.expectEqual(std.hash.Crc32.hash(reader_bin[0..116]), std.mem.readInt(u32, reader_bin[116..120], .little));
-    try std.testing.expect(std.mem.readInt(u64, reader_bin[8..16], .little) != 0);
-    try std.testing.expect(std.mem.readInt(u16, reader_bin[18..20], .little) >= 1);
+    const state_json = try readFat32FileFromImage(std.testing.allocator, saved_img, "/STATE/DEVICE.JSN");
+    defer std.testing.allocator.free(state_json);
+    try std.testing.expect(state_json.len >= 20 and state_json[0] == '{' and state_json[state_json.len - 1] == '}');
+    try std.testing.expect(std.mem.indexOf(u8, state_json, "\"reader\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_json, "\"book_id\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_json, "\"page\":0") == null);
 
     // Cold reboot from saved_img -> verify CPU0 restores /STATE/READER.BIN (mask bit 0).
     {
@@ -660,11 +659,10 @@ test "Full Device E2E 2: Live /MUSIC/tone_48k.wav -> PcmStagingRing -> CPU1 SSIE
     defer std.testing.allocator.free(dap_path);
     const dap_img = try ra8.host.disk_file.read(std.testing.allocator, std.testing.io, dap_path, 128 * 1024 * 1024);
     defer std.testing.allocator.free(dap_img);
-    const dap_bin = try readFat32FileFromImage(std.testing.allocator, dap_img, "/STATE/DAP.BIN");
-    defer std.testing.allocator.free(dap_bin);
-    try std.testing.expect(dap_bin.len >= 32);
-    try std.testing.expectEqualStrings("R8DP", dap_bin[0..4]);
-    try std.testing.expectEqual(std.hash.Crc32.hash(dap_bin[0..28]), std.mem.readInt(u32, dap_bin[28..32], .little));
+    const dap_json = try readFat32FileFromImage(std.testing.allocator, dap_img, "/STATE/DEVICE.JSN");
+    defer std.testing.allocator.free(dap_json);
+    try std.testing.expect(dap_json.len >= 20 and dap_json[0] == '{' and dap_json[dap_json.len - 1] == '}');
+    try std.testing.expect(std.mem.indexOf(u8, dap_json, "\"dap\":{") != null);
 
     // Switch directly to AMP tab at screen (749, 1410) = viewport (642..856, 1332..1408) and wait past
     // any in-flight Now Playing audio SNR refreshes so 07_dap_amp genuinely captures the Amp/DAC/SNR panel.

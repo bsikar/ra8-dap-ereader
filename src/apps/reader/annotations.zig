@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Bookmarks, highlights, notes, CRC-32 binary serialization, and Markdown/JSON
+//! Bookmarks, highlights, notes, zero-heap JSON persistence, and Markdown/JSON
 //! export/import round-trip aligned with `packages/fw_library`. Freestanding Zig.
 
 const std = @import("std");
@@ -13,16 +13,13 @@ pub const max_label_len: usize = 64;
 pub const max_quote_len: usize = 256;
 pub const max_note_len: usize = 256;
 
-pub const WIRE_MAGIC = [4]u8{ 'E', 'R', 'A', 'N' };
-pub const WIRE_VERSION: u16 = 1;
+pub const JSON_VERSION: u16 = 1;
 
 pub const AnnotationError = error{
     StoreFull,
     NotFound,
     BufferTooSmall,
-    InvalidMagic,
     UnsupportedVersion,
-    ChecksumMismatch,
     CorruptPayload,
     InvalidJson,
 };
@@ -43,18 +40,6 @@ pub const HighlightColor = enum(u8) {
             .pink => "pink",
             .orange => "orange",
             .underline => "underline",
-        };
-    }
-
-    pub fn fromByte(b: u8) AnnotationError!HighlightColor {
-        return switch (b) {
-            0 => .yellow,
-            1 => .green,
-            2 => .blue,
-            3 => .pink,
-            4 => .orange,
-            5 => .underline,
-            else => error.CorruptPayload,
         };
     }
 
@@ -287,159 +272,135 @@ pub const AnnotationManager = struct {
         return n;
     }
 
-    /// Serializes all bookmarks and highlights into a deterministic CRC-32-protected binary blob.
+    /// Serializes all bookmarks and highlights into deterministic RFC 8259 JSON (zero heap).
     pub fn serialize(self: *const AnnotationManager, out: []u8) AnnotationError!usize {
         if (self.bookmark_count > max_bookmarks or self.highlight_count > max_highlights) return error.StoreFull;
-        const bm_count_u16 = std.math.cast(u16, self.bookmark_count) orelse return error.StoreFull;
-        const hl_count_u16 = std.math.cast(u16, self.highlight_count) orelse return error.StoreFull;
-
         var pos: usize = 0;
-        try ensureRoom(out, pos, 14);
-        @memcpy(out[pos .. pos + 4], &WIRE_MAGIC);
-        pos += 4;
-        std.mem.writeInt(u16, out[pos..][0..2], WIRE_VERSION, .little);
-        pos += 2;
-        std.mem.writeInt(u32, out[pos..][0..4], self.next_id, .little);
-        pos += 4;
-        std.mem.writeInt(u16, out[pos..][0..2], bm_count_u16, .little);
-        pos += 2;
-        std.mem.writeInt(u16, out[pos..][0..2], hl_count_u16, .little);
-        pos += 2;
+        pos = try appendStr(out, pos, "{\"version\":");
+        pos = try appendUint(out, pos, JSON_VERSION);
+        pos = try appendStr(out, pos, ",\"next_id\":");
+        pos = try appendUint(out, pos, self.next_id);
+        pos = try appendStr(out, pos, ",\"bookmarks\":[");
 
-        for (self.bookmarks[0..self.bookmark_count]) |bm| {
-            const rec_len = 23 + @as(usize, bm.label_len);
-            try ensureRoom(out, pos, rec_len);
-            std.mem.writeInt(u32, out[pos..][0..4], bm.id, .little);
-            pos += 4;
-            std.mem.writeInt(u32, out[pos..][0..4], bm.book_id, .little);
-            pos += 4;
-            std.mem.writeInt(u16, out[pos..][0..2], bm.chapter_index, .little);
-            pos += 2;
-            std.mem.writeInt(u32, out[pos..][0..4], bm.page_index, .little);
-            pos += 4;
-            std.mem.writeInt(u64, out[pos..][0..8], bm.created_ts, .little);
-            pos += 8;
-            out[pos] = bm.label_len;
-            pos += 1;
-            @memcpy(out[pos .. pos + bm.label_len], bm.label());
-            pos += bm.label_len;
+        for (self.bookmarks[0..self.bookmark_count], 0..) |bm, idx| {
+            if (idx > 0) pos = try appendStr(out, pos, ",");
+            pos = try appendStr(out, pos, "{\"id\":");
+            pos = try appendUint(out, pos, bm.id);
+            pos = try appendStr(out, pos, ",\"book_id\":");
+            pos = try appendUint(out, pos, bm.book_id);
+            pos = try appendStr(out, pos, ",\"ch\":");
+            pos = try appendUint(out, pos, bm.chapter_index);
+            pos = try appendStr(out, pos, ",\"page\":");
+            pos = try appendUint(out, pos, bm.page_index);
+            pos = try appendStr(out, pos, ",\"ts\":");
+            pos = try appendUint(out, pos, bm.created_ts);
+            pos = try appendStr(out, pos, ",\"label\":\"");
+            pos = try appendJsonEscaped(out, pos, bm.label());
+            pos = try appendStr(out, pos, "\"}");
         }
 
-        for (self.highlights[0..self.highlight_count]) |hl| {
-            const rec_len = 43 + @as(usize, hl.quote_len) + @as(usize, hl.note_len);
-            try ensureRoom(out, pos, rec_len);
-            std.mem.writeInt(u32, out[pos..][0..4], hl.id, .little);
-            pos += 4;
-            std.mem.writeInt(u32, out[pos..][0..4], hl.locator.book_id, .little);
-            pos += 4;
-            std.mem.writeInt(u16, out[pos..][0..2], hl.locator.chapter_index, .little);
-            pos += 2;
-            std.mem.writeInt(u32, out[pos..][0..4], hl.locator.page_index, .little);
-            pos += 4;
-            std.mem.writeInt(u32, out[pos..][0..4], hl.locator.start_offset, .little);
-            pos += 4;
-            std.mem.writeInt(u32, out[pos..][0..4], hl.locator.end_offset, .little);
-            pos += 4;
-            out[pos] = @backingInt(hl.color);
-            pos += 1;
-            std.mem.writeInt(u64, out[pos..][0..8], hl.created_ts, .little);
-            pos += 8;
-            std.mem.writeInt(u64, out[pos..][0..8], hl.updated_ts, .little);
-            pos += 8;
-            std.mem.writeInt(u16, out[pos..][0..2], hl.quote_len, .little);
-            pos += 2;
-            std.mem.writeInt(u16, out[pos..][0..2], hl.note_len, .little);
-            pos += 2;
-            @memcpy(out[pos .. pos + hl.quote_len], hl.quote());
-            pos += hl.quote_len;
-            @memcpy(out[pos .. pos + hl.note_len], hl.note());
-            pos += hl.note_len;
+        pos = try appendStr(out, pos, "],\"highlights\":[");
+        for (self.highlights[0..self.highlight_count], 0..) |hl, idx| {
+            if (idx > 0) pos = try appendStr(out, pos, ",");
+            pos = try appendStr(out, pos, "{\"id\":");
+            pos = try appendUint(out, pos, hl.id);
+            pos = try appendStr(out, pos, ",\"book_id\":");
+            pos = try appendUint(out, pos, hl.locator.book_id);
+            pos = try appendStr(out, pos, ",\"ch\":");
+            pos = try appendUint(out, pos, hl.locator.chapter_index);
+            pos = try appendStr(out, pos, ",\"page\":");
+            pos = try appendUint(out, pos, hl.locator.page_index);
+            pos = try appendStr(out, pos, ",\"start\":");
+            pos = try appendUint(out, pos, hl.locator.start_offset);
+            pos = try appendStr(out, pos, ",\"end\":");
+            pos = try appendUint(out, pos, hl.locator.end_offset);
+            pos = try appendStr(out, pos, ",\"color\":\"");
+            pos = try appendStr(out, pos, hl.color.name());
+            pos = try appendStr(out, pos, "\",\"ts\":");
+            pos = try appendUint(out, pos, hl.created_ts);
+            pos = try appendStr(out, pos, ",\"updated_ts\":");
+            pos = try appendUint(out, pos, hl.updated_ts);
+            pos = try appendStr(out, pos, ",\"quote\":\"");
+            pos = try appendJsonEscaped(out, pos, hl.quote());
+            pos = try appendStr(out, pos, "\",\"note\":\"");
+            pos = try appendJsonEscaped(out, pos, hl.note());
+            pos = try appendStr(out, pos, "\"}");
         }
-
-        try ensureRoom(out, pos, 4);
-        const crc = std.hash.Crc32.hash(out[0..pos]);
-        std.mem.writeInt(u32, out[pos..][0..4], crc, .little);
-        pos += 4;
+        pos = try appendStr(out, pos, "]}");
         return pos;
     }
 
+    /// Parses strict zero-heap RFC 8259 JSON produced by `serialize` back into `AnnotationManager`.
     pub fn deserialize(data: []const u8) AnnotationError!AnnotationManager {
-        if (data.len < 18) return error.CorruptPayload;
-        if (!std.mem.eql(u8, data[0..4], &WIRE_MAGIC)) return error.InvalidMagic;
-        const ver = std.mem.readInt(u16, data[4..6], .little);
-        if (ver != WIRE_VERSION) return error.UnsupportedVersion;
-
-        const payload_end = data.len - 4;
-        const expected_crc = std.mem.readInt(u32, data[payload_end..][0..4], .little);
-        if (std.hash.Crc32.hash(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
+        const trimmed = std.mem.trim(u8, data, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
+            return error.InvalidJson;
+        }
+        const ver = parseJsonU32(trimmed, "version") orelse return error.InvalidJson;
+        if (ver != JSON_VERSION) return error.UnsupportedVersion;
 
         var mgr = AnnotationManager.init();
-        var pos: usize = 6;
-        mgr.next_id = @max(std.mem.readInt(u32, data[pos..][0..4], .little), 1);
-        pos += 4;
-        const bm_count = std.mem.readInt(u16, data[pos..][0..2], .little);
-        pos += 2;
-        const hl_count = std.mem.readInt(u16, data[pos..][0..2], .little);
-        pos += 2;
+        mgr.next_id = @max(parseJsonU32(trimmed, "next_id") orelse return error.InvalidJson, 1);
 
-        if (bm_count > max_bookmarks or hl_count > max_highlights) return error.StoreFull;
-
-        for (0..bm_count) |i| {
-            if (payload_end - pos < 23) return error.CorruptPayload;
+        const bm_arr = (try extractJsonArray(trimmed, "bookmarks")) orelse return error.InvalidJson;
+        var bm_cur: usize = 0;
+        while (nextJsonObject(bm_arr, &bm_cur)) |obj| {
+            if (mgr.bookmark_count >= max_bookmarks) return error.StoreFull;
+            const ch_u32 = parseJsonU32(obj, "ch") orelse return error.InvalidJson;
+            if (ch_u32 > std.math.maxInt(u16)) return error.CorruptPayload;
+            const raw_lbl = extractJsonStringRaw(obj, "label") orelse return error.InvalidJson;
             var bm = Bookmark{
-                .id = std.mem.readInt(u32, data[pos..][0..4], .little),
-                .book_id = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little),
-                .chapter_index = std.mem.readInt(u16, data[pos + 8 ..][0..2], .little),
-                .page_index = std.mem.readInt(u32, data[pos + 10 ..][0..4], .little),
-                .created_ts = std.mem.readInt(u64, data[pos + 14 ..][0..8], .little),
+                .id = parseJsonU32(obj, "id") orelse return error.InvalidJson,
+                .book_id = parseJsonU32(obj, "book_id") orelse return error.InvalidJson,
+                .chapter_index = @intCast(ch_u32),
+                .page_index = parseJsonU32(obj, "page") orelse return error.InvalidJson,
+                .created_ts = parseJsonU64(obj, "ts") orelse return error.InvalidJson,
             };
-            const llen = data[pos + 22];
-            pos += 23;
-            if (llen > max_label_len or llen > payload_end - pos) return error.CorruptPayload;
-            @memcpy(bm.label_buf[0..llen], data[pos .. pos + llen]);
-            bm.label_len = llen;
-            pos += llen;
-            mgr.bookmarks[i] = bm;
+            const lbl = try unescapeJsonString(raw_lbl, &bm.label_buf);
+            bm.label_len = @intCast(ui_gfx.utf8SafeLen(lbl));
+            mgr.bookmarks[mgr.bookmark_count] = bm;
+            mgr.bookmark_count += 1;
             if (bm.id >= mgr.next_id) {
                 mgr.next_id = if (bm.id == std.math.maxInt(u32)) 1 else bm.id + 1;
             }
         }
-        mgr.bookmark_count = bm_count;
+        if (!isOnlyWsAndCommas(bm_arr[bm_cur..])) return error.InvalidJson;
 
-        for (0..hl_count) |i| {
-            if (payload_end - pos < 43) return error.CorruptPayload;
+        const hl_arr = (try extractJsonArray(trimmed, "highlights")) orelse return error.InvalidJson;
+        var hl_cur: usize = 0;
+        while (nextJsonObject(hl_arr, &hl_cur)) |obj| {
+            if (mgr.highlight_count >= max_highlights) return error.StoreFull;
+            const ch_u32 = parseJsonU32(obj, "ch") orelse return error.InvalidJson;
+            if (ch_u32 > std.math.maxInt(u16)) return error.CorruptPayload;
+            const color_raw = extractJsonStringRaw(obj, "color") orelse return error.InvalidJson;
+            const color = HighlightColor.fromName(color_raw) orelse return error.CorruptPayload;
+            const raw_q = extractJsonStringRaw(obj, "quote") orelse return error.InvalidJson;
+            const raw_n = extractJsonStringRaw(obj, "note") orelse return error.InvalidJson;
             var hl = Highlight{
-                .id = std.mem.readInt(u32, data[pos..][0..4], .little),
+                .id = parseJsonU32(obj, "id") orelse return error.InvalidJson,
                 .locator = .{
-                    .book_id = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little),
-                    .chapter_index = std.mem.readInt(u16, data[pos + 8 ..][0..2], .little),
-                    .page_index = std.mem.readInt(u32, data[pos + 10 ..][0..4], .little),
-                    .start_offset = std.mem.readInt(u32, data[pos + 14 ..][0..4], .little),
-                    .end_offset = std.mem.readInt(u32, data[pos + 18 ..][0..4], .little),
+                    .book_id = parseJsonU32(obj, "book_id") orelse return error.InvalidJson,
+                    .chapter_index = @intCast(ch_u32),
+                    .page_index = parseJsonU32(obj, "page") orelse return error.InvalidJson,
+                    .start_offset = parseJsonU32(obj, "start") orelse return error.InvalidJson,
+                    .end_offset = parseJsonU32(obj, "end") orelse return error.InvalidJson,
                 },
-                .color = try HighlightColor.fromByte(data[pos + 22]),
-                .created_ts = std.mem.readInt(u64, data[pos + 23 ..][0..8], .little),
-                .updated_ts = std.mem.readInt(u64, data[pos + 31 ..][0..8], .little),
+                .color = color,
+                .created_ts = parseJsonU64(obj, "ts") orelse return error.InvalidJson,
+                .updated_ts = parseJsonU64(obj, "updated_ts") orelse return error.InvalidJson,
             };
-            const qlen = std.mem.readInt(u16, data[pos + 39 ..][0..2], .little);
-            const nlen = std.mem.readInt(u16, data[pos + 41 ..][0..2], .little);
-            pos += 43;
-            if (qlen > max_quote_len or nlen > max_note_len) return error.CorruptPayload;
-            if (@as(usize, qlen) + @as(usize, nlen) > payload_end - pos) return error.CorruptPayload;
-            @memcpy(hl.quote_buf[0..qlen], data[pos .. pos + qlen]);
-            hl.quote_len = qlen;
-            pos += qlen;
-            @memcpy(hl.note_buf[0..nlen], data[pos .. pos + nlen]);
-            hl.note_len = nlen;
-            pos += nlen;
-            mgr.highlights[i] = hl;
+            const q = try unescapeJsonString(raw_q, &hl.quote_buf);
+            hl.quote_len = @intCast(ui_gfx.utf8SafeLen(q));
+            const n = try unescapeJsonString(raw_n, &hl.note_buf);
+            hl.note_len = @intCast(ui_gfx.utf8SafeLen(n));
+            mgr.highlights[mgr.highlight_count] = hl;
+            mgr.highlight_count += 1;
             if (hl.id >= mgr.next_id) {
                 mgr.next_id = if (hl.id == std.math.maxInt(u32)) 1 else hl.id + 1;
             }
         }
-        mgr.highlight_count = hl_count;
+        if (!isOnlyWsAndCommas(hl_arr[hl_cur..])) return error.InvalidJson;
 
-        if (pos != payload_end) return error.CorruptPayload;
         mgr.dirty = false;
         return mgr;
     }
@@ -611,6 +572,214 @@ fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) AnnotationError
     return pos;
 }
 
+fn findJsonValueStart(obj: []const u8, key: []const u8) ?usize {
+    var i: usize = 0;
+    var depth: usize = 0;
+    while (i < obj.len) {
+        const c = obj[i];
+        if (c == '"') {
+            const start = i + 1;
+            i += 1;
+            while (i < obj.len) : (i += 1) {
+                if (obj[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (obj[i] == '"') break;
+            }
+            if (i >= obj.len) return null;
+            const str_slice = obj[start..i];
+            i += 1;
+            var j = i;
+            while (j < obj.len and isWs(obj[j])) : (j += 1) {}
+            if (j < obj.len and obj[j] == ':') {
+                if (depth == 1 and std.mem.eql(u8, str_slice, key)) {
+                    j += 1;
+                    while (j < obj.len and isWs(obj[j])) : (j += 1) {}
+                    return if (j < obj.len) j else null;
+                }
+                i = j + 1;
+            }
+            continue;
+        }
+        if (c == '{' or c == '[') depth += 1 else if ((c == '}' or c == ']') and depth > 0) depth -= 1;
+        i += 1;
+    }
+    return null;
+}
+
+fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
+    var i = findJsonValueStart(obj, key) orelse return null;
+    if (i >= obj.len or !std.ascii.isDigit(obj[i])) return null;
+    var acc: u64 = 0;
+    while (i < obj.len and std.ascii.isDigit(obj[i])) : (i += 1) {
+        const mul = @mulWithOverflow(acc, 10);
+        if (mul[1] != 0) return null;
+        const add = @addWithOverflow(mul[0], @as(u64, obj[i] - '0'));
+        if (add[1] != 0) return null;
+        acc = add[0];
+    }
+    return acc;
+}
+
+fn parseJsonU32(obj: []const u8, key: []const u8) ?u32 {
+    const v = parseJsonU64(obj, key) orelse return null;
+    return std.math.cast(u32, v);
+}
+
+fn extractJsonStringRaw(obj: []const u8, key: []const u8) ?[]const u8 {
+    var i = findJsonValueStart(obj, key) orelse return null;
+    if (i >= obj.len or obj[i] != '"') return null;
+    i += 1;
+    const start = i;
+    while (i < obj.len) : (i += 1) {
+        if (obj[i] == '\\') {
+            if (i + 1 >= obj.len) return null;
+            i += 1;
+            continue;
+        }
+        if (obj[i] == '"') return obj[start..i];
+    }
+    return null;
+}
+
+fn extractJsonArray(obj: []const u8, key: []const u8) AnnotationError!?[]const u8 {
+    var i = findJsonValueStart(obj, key) orelse return null;
+    if (i >= obj.len or obj[i] != '[') return error.InvalidJson;
+    const start = i + 1;
+    var depth: usize = 1;
+    var in_str = false;
+    i += 1;
+    while (i < obj.len) : (i += 1) {
+        const c = obj[i];
+        if (in_str) {
+            if (c == '\\') {
+                if (i + 1 >= obj.len) return error.InvalidJson;
+                i += 1;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') in_str = true else if (c == '[') depth += 1 else if (c == ']') {
+            depth -= 1;
+            if (depth == 0) return obj[start..i];
+        }
+    }
+    return error.InvalidJson;
+}
+
+fn nextJsonObject(arr: []const u8, cursor: *usize) ?[]const u8 {
+    var i = cursor.*;
+    while (i < arr.len and (isWs(arr[i]) or arr[i] == ',')) : (i += 1) {}
+    if (i >= arr.len or arr[i] != '{') return null;
+    const start = i;
+    var depth: usize = 0;
+    var in_str = false;
+    while (i < arr.len) : (i += 1) {
+        const c = arr[i];
+        if (in_str) {
+            if (c == '\\') {
+                if (i + 1 >= arr.len) return null;
+                i += 1;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') in_str = true else if (c == '{') depth += 1 else if (c == '}') {
+            if (depth == 0) return null;
+            depth -= 1;
+            if (depth == 0) {
+                cursor.* = i + 1;
+                return arr[start .. i + 1];
+            }
+        }
+    }
+    return null;
+}
+
+fn unescapeJsonString(raw: []const u8, out: []u8) AnnotationError![]const u8 {
+    var out_i: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\\') {
+            if (raw.len - i < 2) return error.InvalidJson;
+            const esc = raw[i + 1];
+            switch (esc) {
+                '"', '\\', '/' => {
+                    if (out_i < out.len) {
+                        out[out_i] = esc;
+                        out_i += 1;
+                    }
+                    i += 2;
+                },
+                'b', 'f', 'n', 'r', 't' => {
+                    const ch: u8 = switch (esc) {
+                        'b' => 0x08,
+                        'f' => 0x0C,
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        else => unreachable,
+                    };
+                    if (out_i < out.len) {
+                        out[out_i] = ch;
+                        out_i += 1;
+                    }
+                    i += 2;
+                },
+                'u' => {
+                    if (raw.len - i < 6) return error.InvalidJson;
+                    const cp = parseHex4(raw[i + 2 .. i + 6]) orelse return error.InvalidJson;
+                    var ubuf: [4]u8 = undefined;
+                    const ulen = std.unicode.utf8Encode(cp, &ubuf) catch return error.InvalidJson;
+                    if (out_i + ulen <= out.len) {
+                        @memcpy(out[out_i .. out_i + ulen], ubuf[0..ulen]);
+                        out_i += ulen;
+                    }
+                    i += 6;
+                },
+                else => return error.InvalidJson,
+            }
+        } else {
+            if (raw[i] < 0x20) return error.InvalidJson;
+            if (out_i < out.len) {
+                out[out_i] = raw[i];
+                out_i += 1;
+            }
+            i += 1;
+        }
+    }
+    return out[0..out_i];
+}
+
+fn parseHex4(s: []const u8) ?u21 {
+    if (s.len != 4) return null;
+    var v: u21 = 0;
+    for (s) |c| {
+        const d: u21 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+fn isWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn isOnlyWsAndCommas(s: []const u8) bool {
+    for (s) |c| {
+        if (!isWs(c) and c != ',') return false;
+    }
+    return true;
+}
+
 test "bookmark toggle and highlight CRUD" {
     var mgr = AnnotationManager.init();
     const added = try mgr.toggleBookmark(7, 2, 18, "Turning point", 1000);
@@ -639,7 +808,7 @@ test "bookmark toggle and highlight CRUD" {
     try std.testing.expectEqual(@as(usize, 0), mgr.highlightsOnPage(7, 18, &idxs));
 }
 
-test "annotations binary serialize/deserialize round-trip and CRC check" {
+test "annotations zero-heap JSON serialize/deserialize round-trip and validation" {
     var mgr = AnnotationManager.init();
     _ = try mgr.addBookmark(42, 1, 5, "Intro", 5000);
     _ = try mgr.addBookmark(42, 4, 88, "Climax", 5500);
@@ -653,6 +822,8 @@ test "annotations binary serialize/deserialize round-trip and CRC check" {
 
     var wire: [2048]u8 = undefined;
     const len = try mgr.serialize(&wire);
+    try std.testing.expectEqual(@as(u8, '{'), wire[0]);
+    try std.testing.expectEqual(@as(u8, '}'), wire[len - 1]);
 
     const restored = try AnnotationManager.deserialize(wire[0..len]);
     try std.testing.expectEqual(mgr.bookmark_count, restored.bookmark_count);
@@ -663,8 +834,10 @@ test "annotations binary serialize/deserialize round-trip and CRC check" {
     try std.testing.expectEqualStrings("Key motif", restored.highlights[0].note());
     try std.testing.expectEqual(HighlightColor.pink, restored.highlights[0].color);
 
-    wire[len / 2] ^= 0x80;
-    try std.testing.expectError(error.ChecksumMismatch, AnnotationManager.deserialize(wire[0..len]));
+    // Truncated JSON, bad version, and invalid highlight color rejected cleanly.
+    try std.testing.expectError(error.InvalidJson, AnnotationManager.deserialize(wire[0 .. len - 1]));
+    try std.testing.expectError(error.UnsupportedVersion, AnnotationManager.deserialize("{\"version\":99,\"next_id\":1,\"bookmarks\":[],\"highlights\":[]}"));
+    try std.testing.expectError(error.CorruptPayload, AnnotationManager.deserialize("{\"version\":1,\"next_id\":2,\"bookmarks\":[],\"highlights\":[{\"id\":1,\"book_id\":1,\"ch\":0,\"page\":0,\"start\":0,\"end\":1,\"color\":\"neon\",\"ts\":0,\"updated_ts\":0,\"quote\":\"a\",\"note\":\"\"}]}"));
 }
 
 test "annotations markdown and json export" {
@@ -711,37 +884,20 @@ test "annotations multi-book isolation, empty export, and error handling" {
 
     var tiny: [8]u8 = undefined;
     try std.testing.expectError(error.BufferTooSmall, mgr.serialize(&tiny));
-    try std.testing.expectError(error.CorruptPayload, AnnotationManager.deserialize(&tiny));
+    try std.testing.expectError(error.InvalidJson, AnnotationManager.deserialize(&tiny));
 }
 
-test "annotations ensureRoom overflow safety and valid-CRC truncated record rejection" {
+test "annotations ensureRoom overflow safety and malformed JSON rejection" {
     const buf: [16]u8 = @splat(0);
-    // Large needed or pos past len must reject via BufferTooSmall without wrapping pos + needed.
     try std.testing.expectError(error.BufferTooSmall, ensureRoom(&buf, 8, std.math.maxInt(usize)));
     try std.testing.expectError(error.BufferTooSmall, ensureRoom(&buf, 20, 1));
     try ensureRoom(&buf, 16, 0);
 
-    // Corrupted counts > MAX rejected before u16 cast in serialize.
     var bad_mgr = AnnotationManager.init();
     bad_mgr.bookmark_count = max_bookmarks + 1;
     var out: [64]u8 = undefined;
     try std.testing.expectError(error.StoreFull, bad_mgr.serialize(&out));
 
-    // Valid-CRC frame claiming 1 bookmark with truncated payload rejected as CorruptPayload.
-    var trunc_bm: [22]u8 = @splat(0);
-    @memcpy(trunc_bm[0..4], &WIRE_MAGIC);
-    std.mem.writeInt(u16, trunc_bm[4..6], WIRE_VERSION, .little);
-    std.mem.writeInt(u32, trunc_bm[6..10], 1, .little);
-    std.mem.writeInt(u16, trunc_bm[10..12], 1, .little);
-    std.mem.writeInt(u32, trunc_bm[18..22], std.hash.Crc32.hash(trunc_bm[0..18]), .little);
-    try std.testing.expectError(error.CorruptPayload, AnnotationManager.deserialize(&trunc_bm));
-
-    // Valid-CRC frame claiming 1 highlight with truncated payload rejected as CorruptPayload.
-    var trunc_hl: [22]u8 = @splat(0);
-    @memcpy(trunc_hl[0..4], &WIRE_MAGIC);
-    std.mem.writeInt(u16, trunc_hl[4..6], WIRE_VERSION, .little);
-    std.mem.writeInt(u32, trunc_hl[6..10], 1, .little);
-    std.mem.writeInt(u16, trunc_hl[12..14], 1, .little);
-    std.mem.writeInt(u32, trunc_hl[18..22], std.hash.Crc32.hash(trunc_hl[0..18]), .little);
-    try std.testing.expectError(error.CorruptPayload, AnnotationManager.deserialize(&trunc_hl));
+    try std.testing.expectError(error.InvalidJson, AnnotationManager.deserialize("{\"version\":1,\"next_id\":1,\"bookmarks\":[{\"id\":1}],\"highlights\":[]}"));
+    try std.testing.expectError(error.InvalidJson, AnnotationManager.deserialize("{\"version\":1,\"next_id\":1,\"bookmarks\":[],\"highlights\":[{\"id\":1}]}"));
 }

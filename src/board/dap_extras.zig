@@ -4,7 +4,7 @@
 //! Zero-heap freestanding DAP Extras feature modules for `bsikar/ra8-dap-ereader`:
 //! - Deterministic seeded Fisher-Yates `ShuffleQueue` & `RepeatMode` (`off`, `all`,
 //!   `one`, `ab_loop`) with `AbLoopState` millisecond A/B loop markers
-//! - Persistent CRC-32 verified `FavoritesStore` (`/STATE/FAVS.BIN`)
+//! - Persistent standard Extended M3U `FavoritesStore` (`/STATE/FAVS.M3U`)
 //! - `SleepTimer` (`off`, 15/30/45/60/90 min, `end_of_track`) with 30 s fade-out
 //! - `PocketHoldLock` state machine (touch/button guard, optional volume pass,
 //!   clean Power double-tap / long-press / switch unlock)
@@ -210,44 +210,46 @@ pub const ShuffleQueue = struct {
 };
 
 // ============================================================================
-// 2. Persistent Favorites Binary Store (`/STATE/FAVS.BIN`, IEEE CRC-32)
+// 2. Persistent Favorites Playlist Store (`/STATE/FAVS.M3U`, Extended M3U)
 // ============================================================================
 
-pub const favs_file_path = "/STATE/FAVS.BIN";
-pub const favs_file_name = "FAVS.BIN";
-pub const favs_magic: [4]u8 = .{ 'F', 'A', 'V', '1' };
-pub const favs_version: u16 = 1;
-pub const max_favorites: usize = 128;
-pub const favs_header_bytes: usize = 8;
-pub const favs_crc_bytes: usize = 4;
-pub const max_favs_serialized_bytes: usize = favs_header_bytes + max_favorites * 8 + favs_crc_bytes;
+pub const favs_file_path = "/STATE/FAVS.M3U";
+pub const favs_file_name = "FAVS.M3U";
+pub const favs_m3u_header = "#EXTM3U\n";
+pub const max_favorites: usize = 64;
+pub const max_fav_path_len: usize = 64;
+pub const max_favs_serialized_bytes: usize = favs_m3u_header.len + max_favorites * (max_fav_path_len + 1);
 
 pub const FavError = error{
     StoreFull,
-    InvalidId,
+    InvalidPath,
     BufferTooSmall,
-    Truncated,
-    BadMagic,
-    UnsupportedVersion,
+    InvalidFormat,
     TooManyEntries,
-    TrailingGarbage,
-    CrcMismatch,
     DuplicateEntry,
 };
 
-/// Deterministic 64-bit FNV-1a path hash (case-insensitive ASCII). Never returns 0.
-pub fn hashTrackPath(path: []const u8) u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for (path) |c| {
-        const norm = std.ascii.toLower(c);
-        h ^= norm;
-        h *%= 0x100000001b3;
+pub const FavoriteEntry = struct {
+    path_buf: [max_fav_path_len]u8 = @splat(0),
+    path_len: u8 = 0,
+
+    pub fn path(self: *const FavoriteEntry) []const u8 {
+        return self.path_buf[0..self.path_len];
     }
-    return if (h == 0) 1 else h;
+};
+
+fn isValidFavPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > max_fav_path_len) return false;
+    if (path[0] == '#') return false;
+    if (std.mem.indexOf(u8, path, "..") != null) return false;
+    for (path) |c| {
+        if (c < 0x20 or c == 0x7F) return false;
+    }
+    return true;
 }
 
 pub const FavoritesStore = struct {
-    ids: [max_favorites]u64 = @splat(0),
+    entries: [max_favorites]FavoriteEntry = @splat(.{}),
     len: u16 = 0,
     dirty: bool = false,
 
@@ -255,40 +257,43 @@ pub const FavoritesStore = struct {
         return self.len;
     }
 
-    pub fn items(self: *const FavoritesStore) []const u64 {
-        return self.ids[0..self.len];
+    pub fn entryAt(self: *const FavoritesStore, idx: usize) ?[]const u8 {
+        if (idx >= self.len) return null;
+        return self.entries[idx].path();
     }
 
-    pub fn contains(self: *const FavoritesStore, id: u64) bool {
-        if (id == 0) return false;
-        for (self.ids[0..self.len]) |entry| {
-            if (entry == id) return true;
+    pub fn contains(self: *const FavoritesStore, path: []const u8) bool {
+        if (path.len == 0) return false;
+        for (self.entries[0..self.len]) |*entry| {
+            if (std.ascii.eqlIgnoreCase(entry.path(), path)) return true;
         }
         return false;
     }
 
-    /// Adds `id` if absent. Returns `true` if inserted, `false` if already present.
-    pub fn add(self: *FavoritesStore, id: u64) FavError!bool {
-        if (id == 0) return error.InvalidId;
-        if (self.contains(id)) return false;
+    /// Adds `path` if absent (case-insensitive deduplication). Returns `true` if inserted.
+    pub fn add(self: *FavoritesStore, path: []const u8) FavError!bool {
+        if (!isValidFavPath(path)) return error.InvalidPath;
+        if (self.contains(path)) return false;
         if (self.len >= max_favorites) return error.StoreFull;
-        self.ids[self.len] = id;
+        var ent = FavoriteEntry{ .path_len = @intCast(path.len) };
+        @memcpy(ent.path_buf[0..path.len], path);
+        self.entries[self.len] = ent;
         self.len += 1;
         self.dirty = true;
         return true;
     }
 
-    /// Removes `id` preserving relative order. Returns `true` if removed.
-    pub fn remove(self: *FavoritesStore, id: u64) bool {
-        if (id == 0) return false;
+    /// Removes `path` (case-insensitive) preserving relative order. Returns `true` if removed.
+    pub fn remove(self: *FavoritesStore, path: []const u8) bool {
+        if (path.len == 0) return false;
         for (0..self.len) |i| {
-            if (self.ids[i] == id) {
+            if (std.ascii.eqlIgnoreCase(self.entries[i].path(), path)) {
                 var j = i;
                 while (j + 1 < self.len) : (j += 1) {
-                    self.ids[j] = self.ids[j + 1];
+                    self.entries[j] = self.entries[j + 1];
                 }
                 self.len -= 1;
-                self.ids[self.len] = 0;
+                self.entries[self.len] = .{};
                 self.dirty = true;
                 return true;
             }
@@ -297,71 +302,85 @@ pub const FavoritesStore = struct {
     }
 
     /// Toggles membership. Returns `true` if now favorited, `false` if removed.
-    pub fn toggle(self: *FavoritesStore, id: u64) FavError!bool {
-        if (id == 0) return error.InvalidId;
-        if (self.remove(id)) return false;
-        _ = try self.add(id);
+    pub fn toggle(self: *FavoritesStore, path: []const u8) FavError!bool {
+        if (!isValidFavPath(path)) return error.InvalidPath;
+        if (self.remove(path)) return false;
+        _ = try self.add(path);
         return true;
     }
 
     pub fn clear(self: *FavoritesStore) void {
-        self.ids = @splat(0);
+        self.entries = @splat(.{});
         self.len = 0;
         self.dirty = true;
     }
 
     pub fn serializedSize(self: *const FavoritesStore) usize {
-        return favs_header_bytes + @as(usize, self.len) * 8 + favs_crc_bytes;
+        var total: usize = favs_m3u_header.len;
+        for (self.entries[0..self.len]) |*e| {
+            total += @as(usize, e.path_len) + 1;
+        }
+        return total;
     }
 
-    /// Serializes header + IDs + IEEE CRC-32 trailer into `out`.
+    /// Serializes favorites as portable Extended M3U (`#EXTM3U` + one track path per line).
     pub fn encode(self: *const FavoritesStore, out: []u8) FavError![]const u8 {
         const needed = self.serializedSize();
         if (out.len < needed) return error.BufferTooSmall;
-        @memcpy(out[0..4], &favs_magic);
-        std.mem.writeInt(u16, out[4..6], favs_version, .little);
-        std.mem.writeInt(u16, out[6..8], self.len, .little);
-        var pos: usize = favs_header_bytes;
-        for (self.ids[0..self.len]) |id| {
-            std.mem.writeInt(u64, out[pos..][0..8], id, .little);
-            pos += 8;
+        var pos: usize = 0;
+        @memcpy(out[pos .. pos + favs_m3u_header.len], favs_m3u_header);
+        pos += favs_m3u_header.len;
+        for (self.entries[0..self.len]) |*e| {
+            const p = e.path();
+            @memcpy(out[pos .. pos + p.len], p);
+            pos += p.len;
+            out[pos] = '\n';
+            pos += 1;
         }
-        const crc = std.hash.Crc32.hash(out[0..pos]);
-        std.mem.writeInt(u32, out[pos..][0..4], crc, .little);
-        return out[0..needed];
+        return out[0..pos];
     }
 
-    /// Overflow-safe deserializer verifying magic, version, exact length, CRC-32,
-    /// non-zero IDs, and duplicate rejection.
-    pub fn decode(data: []const u8) FavError!FavoritesStore {
-        if (data.len < favs_header_bytes + favs_crc_bytes) return error.Truncated;
-        if (!std.mem.eql(u8, data[0..4], &favs_magic)) return error.BadMagic;
-        const ver = std.mem.readInt(u16, data[4..6], .little);
-        if (ver != favs_version) return error.UnsupportedVersion;
-        const cnt = std.mem.readInt(u16, data[6..8], .little);
-        if (cnt > max_favorites) return error.TooManyEntries;
+    /// Single-sourced in-place Extended M3U decoder writing directly into `out`
+    /// (zero multi-KiB stack copy on CPU0 DTCM). Leaves `out` unmodified on error.
+    pub noinline fn decodeInto(data: []const u8, out: *FavoritesStore) FavError!void {
+        // Pass 1: validate header, line syntax, bounds, and case-insensitive uniqueness.
+        var saw_header = false;
+        var seen_slices: [max_favorites][]const u8 = undefined;
+        var seen_count: usize = 0;
 
-        const payload_bytes = @as(usize, cnt) * 8;
-        const expected_len = favs_header_bytes + payload_bytes + favs_crc_bytes;
-        if (data.len < expected_len) return error.Truncated;
-        if (data.len > expected_len) return error.TrailingGarbage;
-
-        const crc_off = favs_header_bytes + payload_bytes;
-        const expected_crc = std.mem.readInt(u32, data[crc_off..][0..4], .little);
-        const actual_crc = std.hash.Crc32.hash(data[0..crc_off]);
-        if (actual_crc != expected_crc) return error.CrcMismatch;
-
-        var store = FavoritesStore{};
-        var pos: usize = favs_header_bytes;
-        for (0..cnt) |_| {
-            const id = std.mem.readInt(u64, data[pos..][0..8], .little);
-            pos += 8;
-            if (id == 0) return error.InvalidId;
-            if (store.contains(id)) return error.DuplicateEntry;
-            store.ids[store.len] = id;
-            store.len += 1;
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            if (!saw_header) {
+                if (!std.mem.eql(u8, line, "#EXTM3U")) return error.InvalidFormat;
+                saw_header = true;
+                continue;
+            }
+            if (line[0] == '#') continue;
+            if (!isValidFavPath(line)) return error.InvalidPath;
+            if (seen_count >= max_favorites) return error.TooManyEntries;
+            for (seen_slices[0..seen_count]) |prev| {
+                if (std.ascii.eqlIgnoreCase(prev, line)) return error.DuplicateEntry;
+            }
+            seen_slices[seen_count] = line;
+            seen_count += 1;
         }
-        store.dirty = false;
+        if (!saw_header) return error.InvalidFormat;
+
+        // Pass 2: commit atomically into `out`.
+        out.clear();
+        for (seen_slices[0..seen_count], 0..) |p, i| {
+            out.entries[i].path_len = @intCast(p.len);
+            @memcpy(out.entries[i].path_buf[0..p.len], p);
+        }
+        out.len = @intCast(seen_count);
+        out.dirty = false;
+    }
+
+    pub fn decode(data: []const u8) FavError!FavoritesStore {
+        var store = FavoritesStore{};
+        try decodeInto(data, &store);
         return store;
     }
 };
@@ -887,47 +906,38 @@ test "shuffle queue produces deterministic complete permutation and handles repe
     try std.testing.expect(!ab.active);
 }
 
-test "FAVS.BIN favorites store roundtrips cleanly and rejects CRC corruption and malformed data" {
+test "FAVS.M3U favorites store roundtrips cleanly and rejects malformed playlists" {
     var store = FavoritesStore{};
-    const id_a = hashTrackPath("/MUSIC/01_Bach.FLAC");
-    const id_b = hashTrackPath("/MUSIC/02_Miles.WAV");
-    try std.testing.expectEqual(id_a, hashTrackPath("/music/01_bach.flac"));
+    const path_a = "/MUSIC/01_Bach.FLAC";
+    const path_b = "/MUSIC/02_Miles.WAV";
 
-    try std.testing.expect(try store.add(id_a));
-    try std.testing.expect(!try store.add(id_a));
-    try std.testing.expect(try store.toggle(id_b));
+    try std.testing.expect(try store.add(path_a));
+    try std.testing.expect(!try store.add("/music/01_bach.flac"));
+    try std.testing.expect(try store.toggle(path_b));
     try std.testing.expectEqual(@as(usize, 2), store.count());
-    try std.testing.expect(store.contains(id_a));
-    try std.testing.expect(store.contains(id_b));
+    try std.testing.expect(store.contains(path_a));
+    try std.testing.expect(store.contains("/music/02_miles.wav"));
 
     var buf: [max_favs_serialized_bytes]u8 = undefined;
     const encoded = try store.encode(&buf);
-    try std.testing.expectEqual(@as(usize, 8 + 16 + 4), encoded.len);
+    try std.testing.expect(std.mem.startsWith(u8, encoded, "#EXTM3U\n"));
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "/MUSIC/01_Bach.FLAC\n") != null);
 
-    const decoded = try FavoritesStore.decode(encoded);
-    try std.testing.expectEqualSlices(u64, store.items(), decoded.items());
+    var decoded = FavoritesStore{};
+    try FavoritesStore.decodeInto(encoded, &decoded);
+    try std.testing.expectEqual(@as(usize, 2), decoded.count());
+    try std.testing.expectEqualStrings(path_a, decoded.entryAt(0).?);
+    try std.testing.expectEqualStrings(path_b, decoded.entryAt(1).?);
 
-    // Flip 1 bit in payload -> must fail CRC-32 check.
-    var corrupt: [64]u8 = undefined;
-    @memcpy(corrupt[0..encoded.len], encoded);
-    corrupt[10] ^= 0x01;
-    try std.testing.expectError(FavError.CrcMismatch, FavoritesStore.decode(corrupt[0..encoded.len]));
+    // Missing #EXTM3U header, duplicate paths, and path traversal rejected cleanly.
+    try std.testing.expectError(FavError.InvalidFormat, FavoritesStore.decodeInto("/MUSIC/01_Bach.FLAC\n", &decoded));
+    try std.testing.expectError(FavError.DuplicateEntry, FavoritesStore.decodeInto("#EXTM3U\n/MUSIC/a.wav\n/music/A.WAV\n", &decoded));
+    try std.testing.expectError(FavError.InvalidPath, FavoritesStore.decodeInto("#EXTM3U\n/MUSIC/../secret.wav\n", &decoded));
+    // Prior decoded store preserved on error.
+    try std.testing.expectEqual(@as(usize, 2), decoded.count());
 
-    // Bad magic, bad version, oversized count, and trailing garbage rejected.
-    @memcpy(corrupt[0..encoded.len], encoded);
-    corrupt[0] = 'X';
-    try std.testing.expectError(FavError.BadMagic, FavoritesStore.decode(corrupt[0..encoded.len]));
-
-    @memcpy(corrupt[0..encoded.len], encoded);
-    std.mem.writeInt(u16, corrupt[6..8], 500, .little);
-    try std.testing.expectError(FavError.TooManyEntries, FavoritesStore.decode(corrupt[0..encoded.len]));
-
-    @memcpy(corrupt[0..encoded.len], encoded);
-    corrupt[encoded.len] = 0xAA;
-    try std.testing.expectError(FavError.TrailingGarbage, FavoritesStore.decode(corrupt[0 .. encoded.len + 1]));
-
-    try std.testing.expect(!try store.toggle(id_a));
-    try std.testing.expect(!store.contains(id_a));
+    try std.testing.expect(!try store.toggle(path_a));
+    try std.testing.expect(!store.contains(path_a));
     try std.testing.expectEqual(@as(usize, 1), store.count());
 }
 

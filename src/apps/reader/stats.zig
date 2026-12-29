@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap reading session timer, rolling WPM estimator, daily reading-goal
-//! progress, streak tracker, book completion ETA, and CRC-32 serializable
+//! progress, streak tracker, book completion ETA, and RFC 8259 JSON serializable
 //! snapshot. Freestanding Cortex-M85 compatible.
 
 const std = @import("std");
@@ -30,15 +30,13 @@ pub const min_valid_wpm: u16 = 40;
 pub const max_valid_wpm: u16 = 1200;
 pub const max_page_turn_dt_s: u32 = 300;
 
-pub const STATS_MAGIC = [4]u8{ 'E', 'R', 'S', 'S' };
 pub const STATS_VERSION: u16 = 1;
 
 pub const StatsError = error{
     BufferTooSmall,
-    InvalidMagic,
     UnsupportedVersion,
-    ChecksumMismatch,
     CorruptPayload,
+    InvalidJson,
 };
 
 pub const WpmSample = struct {
@@ -233,100 +231,96 @@ pub const ReadingStats = struct {
         return streak;
     }
 
-    /// Serializes stats snapshot into a CRC-32-protected binary record.
+    /// Serializes stats snapshot into compact RFC 8259 JSON (zero heap).
     pub fn serialize(self: *const ReadingStats, out: []u8) StatsError!usize {
-        const needed: usize = 30 + @as(usize, self.wpm_sample_count) * 8 + @as(usize, self.day_count) * 12 + 4;
-        if (out.len < needed) return error.BufferTooSmall;
-
         var pos: usize = 0;
-        @memcpy(out[pos .. pos + 4], &STATS_MAGIC);
-        pos += 4;
-        std.mem.writeInt(u16, out[pos..][0..2], STATS_VERSION, .little);
-        pos += 2;
-        std.mem.writeInt(u16, out[pos..][0..2], self.daily_goal_minutes, .little);
-        pos += 2;
-        std.mem.writeInt(u16, out[pos..][0..2], self.longest_streak_days, .little);
-        pos += 2;
-        std.mem.writeInt(u64, out[pos..][0..8], self.total_seconds_read, .little);
-        pos += 8;
-        std.mem.writeInt(u64, out[pos..][0..8], self.total_pages_read, .little);
-        pos += 8;
-        out[pos] = self.wpm_sample_count;
-        pos += 1;
-        out[pos] = self.wpm_sample_head;
-        pos += 1;
-        out[pos] = self.day_count;
-        pos += 1;
-        out[pos] = 0;
-        pos += 1;
-
-        for (self.wpm_samples[0..self.wpm_sample_count]) |s| {
-            std.mem.writeInt(u32, out[pos..][0..4], s.words, .little);
-            pos += 4;
-            std.mem.writeInt(u32, out[pos..][0..4], s.elapsed_s, .little);
-            pos += 4;
+        pos = try appendStr(out, pos, "{\"version\":");
+        pos = try appendUint(out, pos, STATS_VERSION);
+        pos = try appendStr(out, pos, ",\"goal_min\":");
+        pos = try appendUint(out, pos, self.daily_goal_minutes);
+        pos = try appendStr(out, pos, ",\"longest_streak\":");
+        pos = try appendUint(out, pos, self.longest_streak_days);
+        pos = try appendStr(out, pos, ",\"total_sec\":");
+        pos = try appendUint(out, pos, self.total_seconds_read);
+        pos = try appendStr(out, pos, ",\"total_pages\":");
+        pos = try appendUint(out, pos, self.total_pages_read);
+        pos = try appendStr(out, pos, ",\"wpm_head\":");
+        pos = try appendUint(out, pos, self.wpm_sample_head);
+        pos = try appendStr(out, pos, ",\"wpm\":[");
+        for (self.wpm_samples[0..self.wpm_sample_count], 0..) |s, idx| {
+            if (idx > 0) pos = try appendStr(out, pos, ",");
+            pos = try appendStr(out, pos, "{\"w\":");
+            pos = try appendUint(out, pos, s.words);
+            pos = try appendStr(out, pos, ",\"s\":");
+            pos = try appendUint(out, pos, s.elapsed_s);
+            pos = try appendStr(out, pos, "}");
         }
-        for (self.days[0..self.day_count]) |d| {
-            std.mem.writeInt(u32, out[pos..][0..4], d.day_index, .little);
-            pos += 4;
-            std.mem.writeInt(u32, out[pos..][0..4], d.seconds_read, .little);
-            pos += 4;
-            std.mem.writeInt(u32, out[pos..][0..4], d.pages_read, .little);
-            pos += 4;
+        pos = try appendStr(out, pos, "],\"days\":[");
+        for (self.days[0..self.day_count], 0..) |d, idx| {
+            if (idx > 0) pos = try appendStr(out, pos, ",");
+            pos = try appendStr(out, pos, "{\"d\":");
+            pos = try appendUint(out, pos, d.day_index);
+            pos = try appendStr(out, pos, ",\"s\":");
+            pos = try appendUint(out, pos, d.seconds_read);
+            pos = try appendStr(out, pos, ",\"p\":");
+            pos = try appendUint(out, pos, d.pages_read);
+            pos = try appendStr(out, pos, "}");
         }
-
-        const crc = std.hash.Crc32.hash(out[0..pos]);
-        std.mem.writeInt(u32, out[pos..][0..4], crc, .little);
-        pos += 4;
+        pos = try appendStr(out, pos, "]}");
         return pos;
     }
 
+    /// Parses strict zero-heap RFC 8259 JSON produced by `serialize` back into `ReadingStats`.
     pub fn deserialize(data: []const u8) StatsError!ReadingStats {
-        if (data.len < 34) return error.CorruptPayload;
-        if (!std.mem.eql(u8, data[0..4], &STATS_MAGIC)) return error.InvalidMagic;
-        const ver = std.mem.readInt(u16, data[4..6], .little);
+        const trimmed = std.mem.trim(u8, data, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
+            return error.InvalidJson;
+        }
+        const ver = parseJsonU32(trimmed, "version") orelse return error.InvalidJson;
         if (ver != STATS_VERSION) return error.UnsupportedVersion;
 
-        const payload_end = data.len - 4;
-        const expected_crc = std.mem.readInt(u32, data[payload_end..][0..4], .little);
-        if (std.hash.Crc32.hash(data[0..payload_end]) != expected_crc) return error.ChecksumMismatch;
-
         var st = ReadingStats.init();
-        st.daily_goal_minutes = std.math.clamp(std.mem.readInt(u16, data[6..8], .little), 1, 600);
-        st.longest_streak_days = std.mem.readInt(u16, data[8..10], .little);
-        st.total_seconds_read = std.mem.readInt(u64, data[10..18], .little);
-        st.total_pages_read = std.mem.readInt(u64, data[18..26], .little);
-        st.wpm_sample_count = data[26];
-        st.wpm_sample_head = data[27];
-        st.day_count = data[28];
+        const goal = parseJsonU32(trimmed, "goal_min") orelse return error.InvalidJson;
+        st.daily_goal_minutes = @intCast(std.math.clamp(goal, 1, 600));
+        const streak = parseJsonU32(trimmed, "longest_streak") orelse return error.InvalidJson;
+        if (streak > std.math.maxInt(u16)) return error.CorruptPayload;
+        st.longest_streak_days = @intCast(streak);
+        st.total_seconds_read = parseJsonU64(trimmed, "total_sec") orelse return error.InvalidJson;
+        st.total_pages_read = parseJsonU64(trimmed, "total_pages") orelse return error.InvalidJson;
 
-        if (st.wpm_sample_count > max_wpm_samples or st.day_count > max_daily_log) {
-            return error.CorruptPayload;
+        const wpm_head_u32 = parseJsonU32(trimmed, "wpm_head") orelse return error.InvalidJson;
+        if (wpm_head_u32 >= max_wpm_samples) return error.CorruptPayload;
+        st.wpm_sample_head = @intCast(wpm_head_u32);
+
+        const wpm_arr = (try extractJsonArray(trimmed, "wpm")) orelse return error.InvalidJson;
+        var cur: usize = 0;
+        while (nextJsonObject(wpm_arr, &cur)) |obj| {
+            if (st.wpm_sample_count >= max_wpm_samples) return error.CorruptPayload;
+            st.wpm_samples[st.wpm_sample_count] = .{
+                .words = parseJsonU32(obj, "w") orelse return error.InvalidJson,
+                .elapsed_s = parseJsonU32(obj, "s") orelse return error.InvalidJson,
+            };
+            st.wpm_sample_count += 1;
         }
-        if (st.wpm_sample_head >= max_wpm_samples) return error.CorruptPayload;
+        if (!isOnlyWsAndCommas(wpm_arr[cur..])) return error.InvalidJson;
+
         if (st.wpm_sample_count < max_wpm_samples and st.wpm_sample_head != st.wpm_sample_count) {
             return error.CorruptPayload;
         }
 
-        const expected_len: usize = 30 + @as(usize, st.wpm_sample_count) * 8 + @as(usize, st.day_count) * 12;
-        if (expected_len != payload_end) return error.CorruptPayload;
+        const days_arr = (try extractJsonArray(trimmed, "days")) orelse return error.InvalidJson;
+        var dcur: usize = 0;
+        while (nextJsonObject(days_arr, &dcur)) |obj| {
+            if (st.day_count >= max_daily_log) return error.CorruptPayload;
+            st.days[st.day_count] = .{
+                .day_index = parseJsonU32(obj, "d") orelse return error.InvalidJson,
+                .seconds_read = parseJsonU32(obj, "s") orelse return error.InvalidJson,
+                .pages_read = parseJsonU32(obj, "p") orelse return error.InvalidJson,
+            };
+            st.day_count += 1;
+        }
+        if (!isOnlyWsAndCommas(days_arr[dcur..])) return error.InvalidJson;
 
-        var pos: usize = 30;
-        for (0..st.wpm_sample_count) |i| {
-            st.wpm_samples[i] = .{
-                .words = std.mem.readInt(u32, data[pos..][0..4], .little),
-                .elapsed_s = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little),
-            };
-            pos += 8;
-        }
-        for (0..st.day_count) |i| {
-            st.days[i] = .{
-                .day_index = std.mem.readInt(u32, data[pos..][0..4], .little),
-                .seconds_read = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little),
-                .pages_read = std.mem.readInt(u32, data[pos + 8 ..][0..4], .little),
-            };
-            pos += 12;
-        }
         return st;
     }
 
@@ -370,16 +364,125 @@ pub const ReadingStats = struct {
     }
 };
 
+fn appendStr(out: []u8, pos: usize, s: []const u8) StatsError!usize {
+    if (pos > out.len or s.len > out.len - pos) return error.BufferTooSmall;
+    @memcpy(out[pos .. pos + s.len], s);
+    return pos + s.len;
+}
+
+fn appendUint(out: []u8, pos: usize, val: u64) StatsError!usize {
+    var tmp: [20]u8 = undefined;
+    return appendStr(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
+}
+
+fn findJsonValueStart(obj: []const u8, key: []const u8) ?usize {
+    var i: usize = 0;
+    var depth: usize = 0;
+    while (i < obj.len) {
+        const c = obj[i];
+        if (c == '"') {
+            const start = i + 1;
+            i += 1;
+            while (i < obj.len) : (i += 1) {
+                if (obj[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (obj[i] == '"') break;
+            }
+            if (i >= obj.len) return null;
+            const str_slice = obj[start..i];
+            i += 1;
+            var j = i;
+            while (j < obj.len and isWs(obj[j])) : (j += 1) {}
+            if (j < obj.len and obj[j] == ':') {
+                if (depth == 1 and std.mem.eql(u8, str_slice, key)) {
+                    j += 1;
+                    while (j < obj.len and isWs(obj[j])) : (j += 1) {}
+                    return if (j < obj.len) j else null;
+                }
+                i = j + 1;
+            }
+            continue;
+        }
+        if (c == '{' or c == '[') depth += 1 else if ((c == '}' or c == ']') and depth > 0) depth -= 1;
+        i += 1;
+    }
+    return null;
+}
+
+fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
+    var i = findJsonValueStart(obj, key) orelse return null;
+    if (i >= obj.len or !std.ascii.isDigit(obj[i])) return null;
+    var acc: u64 = 0;
+    while (i < obj.len and std.ascii.isDigit(obj[i])) : (i += 1) {
+        const mul = @mulWithOverflow(acc, 10);
+        if (mul[1] != 0) return null;
+        const add = @addWithOverflow(mul[0], @as(u64, obj[i] - '0'));
+        if (add[1] != 0) return null;
+        acc = add[0];
+    }
+    return acc;
+}
+
+fn parseJsonU32(obj: []const u8, key: []const u8) ?u32 {
+    const v = parseJsonU64(obj, key) orelse return null;
+    return std.math.cast(u32, v);
+}
+
+fn extractJsonArray(obj: []const u8, key: []const u8) StatsError!?[]const u8 {
+    var i = findJsonValueStart(obj, key) orelse return null;
+    if (i >= obj.len or obj[i] != '[') return error.InvalidJson;
+    const start = i + 1;
+    var depth: usize = 1;
+    i += 1;
+    while (i < obj.len) : (i += 1) {
+        if (obj[i] == '[') depth += 1 else if (obj[i] == ']') {
+            depth -= 1;
+            if (depth == 0) return obj[start..i];
+        }
+    }
+    return error.InvalidJson;
+}
+
+fn nextJsonObject(arr: []const u8, cursor: *usize) ?[]const u8 {
+    var i = cursor.*;
+    while (i < arr.len and (isWs(arr[i]) or arr[i] == ',')) : (i += 1) {}
+    if (i >= arr.len or arr[i] != '{') return null;
+    const start = i;
+    var depth: usize = 0;
+    while (i < arr.len) : (i += 1) {
+        if (arr[i] == '{') depth += 1 else if (arr[i] == '}') {
+            if (depth == 0) return null;
+            depth -= 1;
+            if (depth == 0) {
+                cursor.* = i + 1;
+                return arr[start .. i + 1];
+            }
+        }
+    }
+    return null;
+}
+
+fn isWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn isOnlyWsAndCommas(s: []const u8) bool {
+    for (s) |c| {
+        if (!isWs(c) and c != ',') return false;
+    }
+    return true;
+}
+
 test "reading stats session WPM, ETA, daily goal, and multi-day streak" {
     var st = ReadingStats.init();
-    // Before any real reading samples, WPM and ETA are honestly null ("-- WPM").
     try std.testing.expectEqual(@as(?u16, null), st.rollingWpm());
     try std.testing.expectEqual(@as(?u32, null), st.estimateRemainingMinutes(60, 300));
     var wpm_buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("-- WPM", st.formatWpm(&wpm_buf));
     st.setDailyGoalMinutes(10); // 600s/day
 
-    // Day 100: 10 minutes reading at 300 WPM (250 words / 50s per page x 12 pages)
     const day100: u64 = 100 * 86400;
     st.beginSession(1, day100);
     for (1..13) |i| {
@@ -392,7 +495,6 @@ test "reading stats session WPM, ETA, daily goal, and multi-day streak" {
     try std.testing.expectEqual(@as(u16, 1000), st.dailyGoalPermille(100));
     try std.testing.expectEqual(@as(u16, 1), st.currentStreakDays(100));
 
-    // Day 101: another 10 minutes -> streak becomes 2!
     const day101: u64 = 101 * 86400;
     st.beginSession(1, day101);
     for (1..13) |i| {
@@ -400,17 +502,14 @@ test "reading stats session WPM, ETA, daily goal, and multi-day streak" {
     }
     _ = st.endSession(day101 + 600);
     try std.testing.expectEqual(@as(u16, 2), st.currentStreakDays(101));
-    // Day 102 morning (not yet read today) still keeps active 2-day streak from yesterday!
     try std.testing.expectEqual(@as(u16, 2), st.currentStreakDays(102));
-    // Day 103 (missed day 102) resets streak to 0.
     try std.testing.expectEqual(@as(u16, 0), st.currentStreakDays(103));
     try std.testing.expectEqual(@as(u16, 2), st.longest_streak_days);
 
-    // Book ETA: 60 remaining pages * 300 words / 300 WPM = 60 minutes.
     try std.testing.expectEqual(@as(?u32, 60), st.estimateRemainingMinutes(60, 300));
 }
 
-test "reading stats CRC-32 serialize/deserialize round-trip and corruption check" {
+test "reading stats zero-heap JSON serialize/deserialize round-trip and validation" {
     var st = ReadingStats.init();
     st.setDailyGoalMinutes(20);
     const base_ts: u64 = 200 * 86400;
@@ -421,16 +520,19 @@ test "reading stats CRC-32 serialize/deserialize round-trip and corruption check
 
     var buf: [1024]u8 = undefined;
     const len = try st.serialize(&buf);
-    const restored = try ReadingStats.deserialize(buf[0..len]);
+    try std.testing.expectEqual(@as(u8, '{'), buf[0]);
+    try std.testing.expectEqual(@as(u8, '}'), buf[len - 1]);
 
+    const restored = try ReadingStats.deserialize(buf[0..len]);
     try std.testing.expectEqual(st.daily_goal_minutes, restored.daily_goal_minutes);
     try std.testing.expectEqual(st.total_seconds_read, restored.total_seconds_read);
     try std.testing.expectEqual(st.total_pages_read, restored.total_pages_read);
     try std.testing.expectEqual(st.rollingWpm(), restored.rollingWpm());
     try std.testing.expectEqual(st.day_count, restored.day_count);
 
-    // Bit flip caught by CRC-32.
-    buf[len / 2] ^= 0x04;
-    try std.testing.expectError(error.ChecksumMismatch, ReadingStats.deserialize(buf[0..len]));
-    try std.testing.expectError(error.CorruptPayload, ReadingStats.deserialize(buf[0..10]));
+    // Truncation, bad version, and ring-gap corruption rejected cleanly.
+    try std.testing.expectError(error.InvalidJson, ReadingStats.deserialize(buf[0 .. len - 1]));
+    try std.testing.expectError(error.InvalidJson, ReadingStats.deserialize(buf[0..10]));
+    try std.testing.expectError(error.UnsupportedVersion, ReadingStats.deserialize("{\"version\":2,\"goal_min\":20,\"longest_streak\":0,\"total_sec\":0,\"total_pages\":0,\"wpm_head\":0,\"wpm\":[],\"days\":[]}"));
+    try std.testing.expectError(error.CorruptPayload, ReadingStats.deserialize("{\"version\":1,\"goal_min\":20,\"longest_streak\":0,\"total_sec\":0,\"total_pages\":0,\"wpm_head\":3,\"wpm\":[],\"days\":[]}"));
 }

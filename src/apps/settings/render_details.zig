@@ -355,3 +355,106 @@ pub noinline fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: Rend
         }
     }
 }
+
+test "render_details draws Storage, Thermal, OTA, About, and Factory Reset across viewports with zero OOB" {
+    const viewports = [_]struct { w: u16, h: u16 }{
+        .{ .w = 480, .h = 800 },
+        .{ .w = 1072, .h = 1408 },
+    };
+    const th = ui_gfx.Theme.epaper_light;
+
+    // 1. Default/unpolled honest states across both viewports.
+    var empty_app = settings_app.SettingsApp.init();
+    for (viewports) |vp| {
+        const lo = Layout.compute(vp.w, vp.h);
+        var surf = ui_gfx.Surface.headless(vp.w, vp.h, .gray4);
+        const ctx = RenderCtx{ .surf = &surf, .theme = &th };
+
+        drawStorage(&empty_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        drawThermal(&empty_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        drawOta(&empty_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        drawAbout(&empty_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        drawFactoryReset(&empty_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    }
+
+    // 2. Populated telemetry, active OTA states, and Factory Reset modal stages.
+    var full_app = settings_app.SettingsApp.init();
+    full_app.storage = .{
+        .sd_present = true,
+        .sd_mounted = true,
+        .stats_valid = true,
+        .sd_total_mib = 65_536,
+        .sd_books_mib = 2_048,
+        .sd_audio_mib = 18_432,
+        .sd_photos_mib = 512,
+        .sd_apps_mib = 128,
+        .sd_other_mib = 256,
+        .nor_total_mib = 64,
+        .nor_used_mib = 24,
+    };
+    full_app.thermal = .{
+        .board_temp_dc = 385,
+        .amp_temp_dc = 512,
+        .epd_pmic_temp_dc = 340,
+        .battery_temp_dc = 290,
+        .tier = .warm_throttle,
+    };
+    full_app.power.soc_pct = 75;
+    full_app.about.active_slot = .bank_b;
+    full_app.about.c6_fw_ver = "1.2.3";
+    full_app.about.bt_fw_ver = "2.0.1";
+    full_app.about.xu316_fw_ver = "3.4.0";
+
+    const ota_states = [_]@FieldType(@TypeOf(full_app.ota), "state"){
+        .idle, .checking, .up_to_date, .update_available, .downloading, .verifying_signature, .ready_to_reboot, .rebooting, .failed,
+    };
+    const reset_stages = [_]@FieldType(@TypeOf(full_app.reset), "stage"){
+        .idle, .warning_prompt, .final_confirmation, .unavailable,
+    };
+
+    for (viewports) |vp| {
+        const lo = Layout.compute(vp.w, vp.h);
+        var surf = ui_gfx.Surface.headless(vp.w, vp.h, .gray4);
+        const ctx = RenderCtx{ .surf = &surf, .theme = &th };
+
+        drawStorage(&full_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        drawThermal(&full_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        drawAbout(&full_app, ctx, &lo);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+        for (ota_states) |st| {
+            full_app.ota.state = st;
+            full_app.ota.download_pct = 62;
+            drawOta(&full_app, ctx, &lo);
+            try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        }
+
+        for (reset_stages) |stage| {
+            full_app.reset.stage = stage;
+            drawFactoryReset(&full_app, ctx, &lo);
+            try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        }
+    }
+
+    // 3. Real pixel framebuffer renders distinct output for absent vs populated Storage.
+    var fb: [(480 * 800) / 2]u8 = undefined;
+    var px_surf = ui_gfx.Surface.init(480, 800, &fb, .gray4);
+    const px_ctx = RenderCtx{ .surf = &px_surf, .theme = &th };
+    const lo_sm = Layout.compute(480, 800);
+    px_surf.clear(th.bg);
+    drawStorage(&empty_app, px_ctx, &lo_sm);
+    const crc_empty = px_surf.crc32();
+    try std.testing.expectEqual(@as(u32, 0), px_surf.oob_writes);
+
+    px_surf.clear(th.bg);
+    drawStorage(&full_app, px_ctx, &lo_sm);
+    try std.testing.expectEqual(@as(u32, 0), px_surf.oob_writes);
+    try std.testing.expect(crc_empty != px_surf.crc32());
+}

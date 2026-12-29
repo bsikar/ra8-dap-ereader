@@ -10,6 +10,7 @@
 //! fabricated fallback values.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const gpio = @import("gpio.zig");
 const at_util = @import("at_util.zig");
 const hal_mmio = @import("hal_mmio.zig");
@@ -27,43 +28,19 @@ pub const max_ip_len: usize = 20;
 pub const max_fw_ver_len: usize = 48;
 pub const max_scan_results: usize = 16;
 pub const max_response_bytes: usize = 1024;
-pub const max_cmd_bytes: usize = 128;
-
-pub const Error = error{
-    NotAttached,
-    IoFailed,
-    Timeout,
-    CommandRejected,
-    MalformedResponse,
-    ResponseTooLarge,
-    InvalidArgument,
-};
-
+pub const max_cmd_bytes: usize = at_util.max_cmd_bytes;
+pub const Error = at_util.Error;
 /// Freestanding zero-heap byte transport (mockable on host, SCI0 on silicon).
-pub const ByteTransport = struct {
-    ptr: *anyopaque,
-    writeFn: *const fn (*anyopaque, data: []const u8) Error!usize,
-    readFn: *const fn (*anyopaque, out: []u8) Error!usize,
-
-    pub fn writeAll(self: ByteTransport, data: []const u8) Error!void {
-        var sent: usize = 0;
-        while (sent < data.len) {
-            const n = try self.writeFn(self.ptr, data[sent..]);
-            if (n == 0) return error.Timeout;
-            sent += n;
-        }
-    }
-
-    pub fn read(self: ByteTransport, out: []u8) Error!usize {
-        return self.readFn(self.ptr, out);
-    }
-};
+pub const ByteTransport = at_util.ByteTransport;
 
 /// Direct `hal_mmio` RA8P1 `SCI0` UART helper implementing `ByteTransport`.
 pub const Sci0Transport = struct {
     mmio: hal_mmio.MmioBus,
     channel: u8 = sci_channel,
     poll_limit: u32 = 4096,
+    clock_ctx: ?*anyopaque = null,
+    now_ms_fn: ?*const fn (?*anyopaque) u64 = null,
+    delay_us_fn: ?*const fn (?*anyopaque, us: u32) void = null,
 
     pub fn init(mmio: hal_mmio.MmioBus) Sci0Transport {
         return .{ .mmio = mmio, .channel = sci_channel };
@@ -74,11 +51,29 @@ pub const Sci0Transport = struct {
     }
 
     pub fn transport(self: *Sci0Transport) ByteTransport {
+        const delay_fn: ?*const fn (*anyopaque, u32) void = if (self.delay_us_fn != null)
+            delayUsImpl
+        else if (builtin.os.tag == .freestanding)
+            at_util.defaultFreestandingDelayUs
+        else
+            null;
         return .{
             .ptr = self,
             .writeFn = writeImpl,
             .readFn = readImpl,
+            .nowMsFn = if (self.now_ms_fn != null) nowMsImpl else null,
+            .delayUsFn = delay_fn,
         };
+    }
+
+    fn nowMsImpl(raw: *anyopaque) u64 {
+        const self: *Sci0Transport = @ptrCast(@alignCast(raw));
+        return self.now_ms_fn.?(self.clock_ctx);
+    }
+
+    fn delayUsImpl(raw: *anyopaque, us: u32) void {
+        const self: *Sci0Transport = @ptrCast(@alignCast(raw));
+        self.delay_us_fn.?(self.clock_ctx, us);
     }
 
     fn writeImpl(raw: *anyopaque, data: []const u8) Error!usize {
@@ -684,7 +679,9 @@ pub fn parseJoinLine(line: []const u8, out: *WifiTelemetry) bool {
 /// Zero-heap freestanding ESP32-C6 AT client driver.
 pub const WifiC6Driver = struct {
     transport: ?ByteTransport = null,
-    read_polls: u32 = 64,
+    read_polls: u32 = at_util.default_read_polls,
+    timeout_ms: u32 = at_util.default_timeout_ms,
+    poll_delay_us: u32 = at_util.default_poll_delay_us,
     rx_buf: [max_response_bytes]u8 = @splat(0),
     telemetry: WifiTelemetry = .{},
 
@@ -701,37 +698,11 @@ pub const WifiC6Driver = struct {
 
     /// Send an AT command and read reply lines until `OK` or `ERROR`.
     pub fn exchangeCommand(self: *WifiC6Driver, cmd: []const u8) Error![]const u8 {
-        const xport = self.transport orelse return error.NotAttached;
-        if (cmd.len == 0 or cmd.len + 2 > max_cmd_bytes) return error.InvalidArgument;
-
-        var tx_buf: [max_cmd_bytes]u8 = undefined;
-        @memcpy(tx_buf[0..cmd.len], cmd);
-        var tx_len = cmd.len;
-        if (!std.mem.endsWith(u8, cmd, "\n")) {
-            tx_buf[tx_len] = '\r';
-            tx_buf[tx_len + 1] = '\n';
-            tx_len += 2;
-        }
-        try xport.writeAll(tx_buf[0..tx_len]);
-
-        var rx_len: usize = 0;
-        var idle_polls: u32 = 0;
-        while (idle_polls < self.read_polls) {
-            if (rx_len >= self.rx_buf.len) return error.ResponseTooLarge;
-            const n = try xport.read(self.rx_buf[rx_len..]);
-            if (n == 0) {
-                idle_polls += 1;
-                continue;
-            }
-            idle_polls = 0;
-            rx_len += n;
-            const slice = self.rx_buf[0..rx_len];
-            if (findTerminalStatus(slice)) |is_ok| {
-                if (!is_ok) return error.CommandRejected;
-                return slice;
-            }
-        }
-        return error.Timeout;
+        return at_util.exchangeCommand(self.transport, cmd, &self.rx_buf, .{
+            .read_polls = self.read_polls,
+            .timeout_ms = self.timeout_ms,
+            .poll_delay_us = self.poll_delay_us,
+        });
     }
 
     /// Query `AT+VER` and populate `telemetry.fwVersion()`.
@@ -836,16 +807,6 @@ fn hasControlChars(s: []const u8) bool {
         if (ch < 0x20 or ch == 0x7F) return true;
     }
     return false;
-}
-
-fn findTerminalStatus(buf: []const u8) ?bool {
-    var it = std.mem.splitScalar(u8, buf, '\n');
-    while (it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (std.mem.eql(u8, line, "OK")) return true;
-        if (std.mem.eql(u8, line, "ERROR")) return false;
-    }
-    return null;
 }
 
 test "ESP32-C6 AT exchange parses VER, STAT (CSV and KV), RSSI, SCAN, and computes SNR" {
@@ -1250,4 +1211,72 @@ test "Sci0Transport drives RA8P1 SCI0 MMIO registers cleanly" {
     const resp = try drv.exchangeCommand("AT");
     try std.testing.expectEqualStrings("AT\r\n", hw.tx[0..hw.tx_len]);
     try std.testing.expect(std.mem.indexOf(u8, resp, "OK") != null);
+}
+
+test "WifiC6Driver honors clock-based timeout and Sci0Transport clock hooks" {
+    const ClockedSci0 = struct {
+        now_us: u64 = 0,
+        delays: u32 = 0,
+        rx: []const u8 = "\r\n+VER=ESP32-C6,V1.2.0\r\nOK\r\n",
+        rx_pos: usize = 0,
+        silent: bool = false,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn bar(_: *anyopaque) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const base = hal_mmio.sci.base(sci_channel).?;
+            if (addr == base + hal_mmio.sci.off_csr) {
+                var flags: u32 = hal_mmio.sci.csr_tdre;
+                if (!s.silent and s.now_us / 1000 >= 20 and s.rx_pos < s.rx.len) flags |= hal_mmio.sci.csr_rdrf;
+                return flags;
+            }
+            if (addr == base + hal_mmio.sci.off_rdr and !s.silent and s.rx_pos < s.rx.len) {
+                const b = s.rx[s.rx_pos];
+                s.rx_pos += 1;
+                return b;
+            }
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn nowMs(raw: ?*anyopaque) u64 {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            return s.now_us / 1000;
+        }
+        fn delayUs(raw: ?*anyopaque, us: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            s.delays += 1;
+            s.now_us += us;
+        }
+    };
+
+    var hw: ClockedSci0 = .{};
+    var sci0 = Sci0Transport.init(hw.bus());
+    sci0.clock_ctx = &hw;
+    sci0.now_ms_fn = ClockedSci0.nowMs;
+    sci0.delay_us_fn = ClockedSci0.delayUs;
+
+    var drv = WifiC6Driver.init(sci0.transport());
+    drv.read_polls = 2;
+    drv.timeout_ms = 100;
+    drv.poll_delay_us = 1000;
+    const ver = try drv.queryVersion();
+    try std.testing.expectEqualStrings("ESP32-C6,V1.2.0", ver);
+    try std.testing.expect(hw.delays >= 20);
+
+    hw.silent = true;
+    drv.timeout_ms = 30;
+    const before_ms = hw.now_us / 1000;
+    try std.testing.expectError(error.Timeout, drv.queryVersion());
+    try std.testing.expectEqual(@as(u64, 30), hw.now_us / 1000 - before_ms);
 }

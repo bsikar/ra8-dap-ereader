@@ -12,6 +12,7 @@
 //! fallback numbers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const at_util = @import("at_util.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const copyBounded = at_util.copyBounded;
@@ -25,43 +26,19 @@ pub const max_fw_ver_len: usize = 48;
 pub const max_paired_devices: usize = 16;
 pub const max_scan_peers: usize = 16;
 pub const max_response_bytes: usize = 1024;
-pub const max_cmd_bytes: usize = 128;
-
-pub const Error = error{
-    NotAttached,
-    IoFailed,
-    Timeout,
-    CommandRejected,
-    MalformedResponse,
-    ResponseTooLarge,
-    InvalidArgument,
-};
-
+pub const max_cmd_bytes: usize = at_util.max_cmd_bytes;
+pub const Error = at_util.Error;
 /// Freestanding zero-heap byte transport (mockable on host, SCI5 on silicon).
-pub const ByteTransport = struct {
-    ptr: *anyopaque,
-    writeFn: *const fn (*anyopaque, data: []const u8) Error!usize,
-    readFn: *const fn (*anyopaque, out: []u8) Error!usize,
-
-    pub fn writeAll(self: ByteTransport, data: []const u8) Error!void {
-        var sent: usize = 0;
-        while (sent < data.len) {
-            const n = try self.writeFn(self.ptr, data[sent..]);
-            if (n == 0) return error.Timeout;
-            sent += n;
-        }
-    }
-
-    pub fn read(self: ByteTransport, out: []u8) Error!usize {
-        return self.readFn(self.ptr, out);
-    }
-};
+pub const ByteTransport = at_util.ByteTransport;
 
 /// Direct `hal_mmio` RA8P1 `SCI5` UART helper implementing `ByteTransport`.
 pub const Sci5Transport = struct {
     mmio: hal_mmio.MmioBus,
     channel: u8 = sci_channel,
     poll_limit: u32 = 4096,
+    clock_ctx: ?*anyopaque = null,
+    now_ms_fn: ?*const fn (?*anyopaque) u64 = null,
+    delay_us_fn: ?*const fn (?*anyopaque, us: u32) void = null,
 
     pub fn init(mmio: hal_mmio.MmioBus) Sci5Transport {
         return .{ .mmio = mmio, .channel = sci_channel };
@@ -72,11 +49,29 @@ pub const Sci5Transport = struct {
     }
 
     pub fn transport(self: *Sci5Transport) ByteTransport {
+        const delay_fn: ?*const fn (*anyopaque, u32) void = if (self.delay_us_fn != null)
+            delayUsImpl
+        else if (builtin.os.tag == .freestanding)
+            at_util.defaultFreestandingDelayUs
+        else
+            null;
         return .{
             .ptr = self,
             .writeFn = writeImpl,
             .readFn = readImpl,
+            .nowMsFn = if (self.now_ms_fn != null) nowMsImpl else null,
+            .delayUsFn = delay_fn,
         };
+    }
+
+    fn nowMsImpl(raw: *anyopaque) u64 {
+        const self: *Sci5Transport = @ptrCast(@alignCast(raw));
+        return self.now_ms_fn.?(self.clock_ctx);
+    }
+
+    fn delayUsImpl(raw: *anyopaque, us: u32) void {
+        const self: *Sci5Transport = @ptrCast(@alignCast(raw));
+        self.delay_us_fn.?(self.clock_ctx, us);
     }
 
     fn writeImpl(raw: *anyopaque, data: []const u8) Error!usize {
@@ -511,7 +506,9 @@ pub fn parseLinkStatLine(line: []const u8, out: *BtTelemetry) bool {
 /// Zero-heap freestanding FSC-BT1058 Bluetooth AT client driver.
 pub const BtFscDriver = struct {
     transport: ?ByteTransport = null,
-    read_polls: u32 = 64,
+    read_polls: u32 = at_util.default_read_polls,
+    timeout_ms: u32 = at_util.default_timeout_ms,
+    poll_delay_us: u32 = at_util.default_poll_delay_us,
     rx_buf: [max_response_bytes]u8 = @splat(0),
     telemetry: BtTelemetry = .{},
 
@@ -528,37 +525,11 @@ pub const BtFscDriver = struct {
 
     /// Send an AT command over SCI5 / `ByteTransport` and read until `OK` or `ERROR`.
     pub fn exchangeCommand(self: *BtFscDriver, cmd: []const u8) Error![]const u8 {
-        const xport = self.transport orelse return error.NotAttached;
-        if (cmd.len == 0 or cmd.len + 2 > max_cmd_bytes) return error.InvalidArgument;
-
-        var tx_buf: [max_cmd_bytes]u8 = undefined;
-        @memcpy(tx_buf[0..cmd.len], cmd);
-        var tx_len = cmd.len;
-        if (!std.mem.endsWith(u8, cmd, "\n")) {
-            tx_buf[tx_len] = '\r';
-            tx_buf[tx_len + 1] = '\n';
-            tx_len += 2;
-        }
-        try xport.writeAll(tx_buf[0..tx_len]);
-
-        var rx_len: usize = 0;
-        var idle_polls: u32 = 0;
-        while (idle_polls < self.read_polls) {
-            if (rx_len >= self.rx_buf.len) return error.ResponseTooLarge;
-            const n = try xport.read(self.rx_buf[rx_len..]);
-            if (n == 0) {
-                idle_polls += 1;
-                continue;
-            }
-            idle_polls = 0;
-            rx_len += n;
-            const slice = self.rx_buf[0..rx_len];
-            if (findTerminalStatus(slice)) |is_ok| {
-                if (!is_ok) return error.CommandRejected;
-                return slice;
-            }
-        }
-        return error.Timeout;
+        return at_util.exchangeCommand(self.transport, cmd, &self.rx_buf, .{
+            .read_polls = self.read_polls,
+            .timeout_ms = self.timeout_ms,
+            .poll_delay_us = self.poll_delay_us,
+        });
     }
 
     /// Query `AT+VER` and populate `telemetry.fwVersion()`.
@@ -727,16 +698,6 @@ fn hasAlpha(s: []const u8) bool {
         if (std.ascii.isAlphabetic(ch)) return true;
     }
     return false;
-}
-
-fn findTerminalStatus(buf: []const u8) ?bool {
-    var it = std.mem.splitScalar(u8, buf, '\n');
-    while (it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (std.mem.eql(u8, line, "OK")) return true;
-        if (std.mem.eql(u8, line, "ERROR")) return false;
-    }
-    return null;
 }
 
 const MockBtUart = struct {
@@ -1095,4 +1056,55 @@ test "Sci5Transport drives RA8P1 SCI5 MMIO registers cleanly" {
     const ver = try drv.queryVersion();
     try std.testing.expectEqualStrings("AT+VER\r\n", hw.tx[0..hw.tx_len]);
     try std.testing.expectEqualStrings("FSC-BT1058,QCC5181,V1.4.2", ver);
+}
+
+test "BtFscDriver honors clock-based timeout and inter-poll pacing on slow UART" {
+    _ = at_util;
+    const SlowBt = struct {
+        now_us: u64 = 0,
+        reply_at_ms: u64 = 20,
+        reply: []const u8 = "\r\n+VER=FSC-BT1058,QCC5181,V1.4.2\r\nOK\r\n",
+        pos: usize = 0,
+        delays: u32 = 0,
+        silent: bool = false,
+
+        fn xport(self: *@This()) ByteTransport {
+            return .{ .ptr = self, .writeFn = w, .readFn = r, .nowMsFn = nowMs, .delayUsFn = delayUs };
+        }
+        fn w(_: *anyopaque, data: []const u8) Error!usize {
+            return data.len;
+        }
+        fn r(ptr: *anyopaque, out: []u8) Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.silent or self.now_us / 1000 < self.reply_at_ms or self.pos >= self.reply.len) return 0;
+            const n = @min(self.reply.len - self.pos, out.len);
+            @memcpy(out[0..n], self.reply[self.pos .. self.pos + n]);
+            self.pos += n;
+            return n;
+        }
+        fn nowMs(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.now_us / 1000;
+        }
+        fn delayUs(ptr: *anyopaque, us: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.delays += 1;
+            self.now_us += us;
+        }
+    };
+
+    var slow: SlowBt = .{};
+    var drv = BtFscDriver.init(slow.xport());
+    drv.read_polls = 2;
+    drv.timeout_ms = 100;
+    drv.poll_delay_us = 1000;
+    const ver = try drv.queryVersion();
+    try std.testing.expectEqualStrings("FSC-BT1058,QCC5181,V1.4.2", ver);
+    try std.testing.expect(slow.delays >= 20);
+
+    slow.silent = true;
+    drv.timeout_ms = 30;
+    const before_ms = slow.now_us / 1000;
+    try std.testing.expectError(error.Timeout, drv.queryVersion());
+    try std.testing.expectEqual(@as(u64, 30), slow.now_us / 1000 - before_ms);
 }

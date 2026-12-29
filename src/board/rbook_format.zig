@@ -8,7 +8,7 @@
 //! - Header (128 bytes at offset 0):
 //!     [0..4]     magic[4] = "RBOK"
 //!     [4..6]     version(u16) = 1
-//!     [6..8]     flags(u16): bit0=rtl, bit1=image_pages, bit2=reflow_text
+//!     [6..8]     flags(u16): bit0=rtl, bit1=image_pages, bit2=reflow_text, bit3=crc_stored
 //!     [8..12]    page_count(u32)
 //!     [12..14]   panel_w(u16) (default 1072)
 //!     [14..16]   panel_h(u16) (default 1448)
@@ -22,9 +22,11 @@
 //!     [60..104]  title[44] (NUL-padded UTF-8/ASCII)
 //!     [104..128] author[24] (NUL-padded UTF-8/ASCII)
 //! - PageRecord table (page_count * 32 bytes at page_table_offset):
-//!     offset(u64), stored_len(u32), raw_len(u32), crc32(u32) over uncompressed
-//!     gray4 bytes, width(u16), height(u16), codec(u8: 0=raw,1=rle,2=deflate),
-//!     flags(u8), reserved[6] (zero in v1).
+//!     offset(u64), stored_len(u32), raw_len(u32), crc32(u32) over stored bytes
+//!     when FLAG_CRC_STORED is set (else uncompressed gray4 bytes for legacy v1),
+//!     width(u16), height(u16), codec(u8: 0=raw,1=rle,2=deflate),
+//!     flags(u8: bit0=double_spread, bit1=blank, bit2=longstrip_slice),
+//!     reserved[6] (zero in v1).
 //! - Optional TocRecord table (toc_count * 32 bytes at toc_offset):
 //!     page_index(u32), flags(u32), label[24] (NUL-padded UTF-8/ASCII).
 //! - Page payloads: packed 4-bit gray4 (((w + 1) / 2) * h bytes, even x in high
@@ -52,8 +54,10 @@ pub const max_toc_count: u32 = 4096;
 pub const FLAG_RTL: u16 = 1 << 0;
 pub const FLAG_IMAGE_PAGES: u16 = 1 << 1;
 pub const FLAG_REFLOW_TEXT: u16 = 1 << 2;
+pub const FLAG_CRC_STORED: u16 = 1 << 3;
 pub const PAGE_FLAG_DOUBLE_SPREAD: u8 = 1 << 0;
 pub const PAGE_FLAG_BLANK: u8 = 1 << 1;
+pub const PAGE_FLAG_LONGSTRIP_SLICE: u8 = 1 << 2;
 pub const RLE_MAX_LITERAL: usize = 128;
 pub const RLE_MAX_RUN: usize = 129;
 
@@ -269,6 +273,10 @@ pub const RbookHeader = struct {
     pub fn hasReflowText(self: *const RbookHeader) bool {
         return (self.flags & FLAG_REFLOW_TEXT) != 0;
     }
+
+    pub fn hasCrcStored(self: *const RbookHeader) bool {
+        return (self.flags & FLAG_CRC_STORED) != 0;
+    }
 };
 
 pub const PageRecord = struct {
@@ -308,7 +316,7 @@ pub const VerifyReport = struct {
 };
 
 pub const WriteOptions = struct {
-    flags: u16 = FLAG_IMAGE_PAGES,
+    flags: u16 = FLAG_IMAGE_PAGES | FLAG_CRC_STORED,
     panel_w: u16 = default_panel_w,
     panel_h: u16 = default_panel_h,
     title: []const u8 = "",
@@ -642,29 +650,47 @@ pub const RbookReader = struct {
         inflate_fn: ?InflateFn,
     ) Error!usize {
         const rec = try self.readPageRecord(hook, page_idx);
+        return self.loadPageRecordGray4(hook, rec, scratch, out_gray4, inflate_fn);
+    }
+
+    /// Loads an already-validated `PageRecord` into packed 4-bit `out_gray4` + IEEE CRC-32 check.
+    /// When `FLAG_CRC_STORED` is set, validates CRC-32 over the stored payload before decoding.
+    pub fn loadPageRecordGray4(
+        self: *const RbookReader,
+        hook: ReadAtHook,
+        rec: PageRecord,
+        scratch: []u8,
+        out_gray4: []u8,
+        inflate_fn: ?InflateFn,
+    ) Error!usize {
         const raw_len: usize = @intCast(rec.raw_len);
         const stored_len: usize = @intCast(rec.stored_len);
         if (out_gray4.len < raw_len) return error.OutputBufferTooSmall;
         const dst = out_gray4[0..raw_len];
+        const crc_stored = self.header.hasCrcStored();
 
         switch (rec.codec) {
             .raw_gray4 => {
                 if (stored_len != raw_len) return error.SizeMismatch;
                 try hook.readAt(rec.offset, dst);
+                if (std.hash.Crc32.hash(dst) != rec.crc32) return error.PageCrcMismatch;
             },
             .rle_gray4 => {
                 if (scratch.len < stored_len) return error.ScratchTooSmall;
                 try hook.readAt(rec.offset, scratch[0..stored_len]);
+                if (crc_stored and std.hash.Crc32.hash(scratch[0..stored_len]) != rec.crc32) return error.PageCrcMismatch;
                 if (try decodeRleGray4(scratch[0..stored_len], dst) != raw_len) return error.SizeMismatch;
+                if (!crc_stored and std.hash.Crc32.hash(dst) != rec.crc32) return error.PageCrcMismatch;
             },
             .deflate_gray4 => {
                 const inflate = inflate_fn orelse return error.MissingInflateCallback;
                 if (scratch.len < stored_len) return error.ScratchTooSmall;
                 try hook.readAt(rec.offset, scratch[0..stored_len]);
+                if (crc_stored and std.hash.Crc32.hash(scratch[0..stored_len]) != rec.crc32) return error.PageCrcMismatch;
                 if (try inflate(scratch[0..stored_len], dst) != raw_len) return error.SizeMismatch;
+                if (!crc_stored and std.hash.Crc32.hash(dst) != rec.crc32) return error.PageCrcMismatch;
             },
         }
-        if (std.hash.Crc32.hash(dst) != rec.crc32) return error.PageCrcMismatch;
         return raw_len;
     }
 };
@@ -684,10 +710,11 @@ pub fn verifyRbook(hook: ReadAtHook, scratch: []u8, inflate_fn: ?InflateFn) Erro
         .toc_count = reader.header.toc_count,
         .total_size = reader.header.total_size,
     };
+    const crc_stored = reader.header.hasCrcStored();
     for (0..reader.header.page_count) |pi_idx| {
         const pi: u32 = @intCast(pi_idx);
         const rec = try reader.readPageRecord(hook, pi);
-        try verifySinglePage(hook, rec, scratch, inflate_fn);
+        try verifySinglePage(hook, rec, crc_stored, scratch, inflate_fn);
         report.total_raw_bytes += rec.raw_len;
         report.total_stored_bytes += rec.stored_len;
     }
@@ -724,6 +751,7 @@ pub fn writeRbookFromPages(
     var total_raw: u64 = 0;
     var total_stored: u64 = 0;
 
+    const crc_stored = (opts.flags & FLAG_CRC_STORED) != 0;
     for (0..page_count) |pi_idx| {
         const pi: u32 = @intCast(pi_idx);
         const meta = try provider.fetch_page_fn(provider.ctx, pi, raw_scratch);
@@ -731,7 +759,6 @@ pub fn writeRbookFromPages(
         const raw_len: usize = @intCast(raw_len_u32);
         if (raw_scratch.len < raw_len) return error.OutputBufferTooSmall;
         const raw_px = raw_scratch[0..raw_len];
-        const page_crc = std.hash.Crc32.hash(raw_px);
 
         const stored: []const u8 = switch (meta.codec) {
             .raw_gray4 => raw_px,
@@ -742,6 +769,7 @@ pub fn writeRbookFromPages(
             },
         };
         if (stored.len == 0 or stored.len > std.math.maxInt(u32)) return error.SizeMismatch;
+        const page_crc = if (crc_stored) std.hash.Crc32.hash(stored) else std.hash.Crc32.hash(raw_px);
         try sink.writeAt(cursor, stored);
 
         var raw_rec: [PAGE_RECORD_SIZE]u8 = undefined;
@@ -801,7 +829,7 @@ pub fn writeRbookFromPages(
     };
 }
 
-fn verifySinglePage(hook: ReadAtHook, rec: PageRecord, scratch: []u8, inflate_fn: ?InflateFn) Error!void {
+fn verifySinglePage(hook: ReadAtHook, rec: PageRecord, crc_stored: bool, scratch: []u8, inflate_fn: ?InflateFn) Error!void {
     switch (rec.codec) {
         .raw_gray4 => {
             if (rec.stored_len != rec.raw_len) return error.SizeMismatch;
@@ -815,7 +843,7 @@ fn verifySinglePage(hook: ReadAtHook, rec: PageRecord, scratch: []u8, inflate_fn
             }
             if (crc.final() != rec.crc32) return error.PageCrcMismatch;
         },
-        .rle_gray4 => try verifyRlePageStreaming(hook, rec, scratch),
+        .rle_gray4 => try verifyRlePageStreaming(hook, rec, crc_stored, scratch),
         .deflate_gray4 => {
             const inflate = inflate_fn orelse return error.MissingInflateCallback;
             const stored_len: usize = @intCast(rec.stored_len);
@@ -823,14 +851,15 @@ fn verifySinglePage(hook: ReadAtHook, rec: PageRecord, scratch: []u8, inflate_fn
             const needed = std.math.add(usize, stored_len, raw_len) catch return error.ScratchTooSmall;
             if (scratch.len < needed) return error.ScratchTooSmall;
             try hook.readAt(rec.offset, scratch[0..stored_len]);
+            if (crc_stored and std.hash.Crc32.hash(scratch[0..stored_len]) != rec.crc32) return error.PageCrcMismatch;
             const out = scratch[stored_len .. stored_len + raw_len];
             if (try inflate(scratch[0..stored_len], out) != raw_len) return error.SizeMismatch;
-            if (std.hash.Crc32.hash(out) != rec.crc32) return error.PageCrcMismatch;
+            if (!crc_stored and std.hash.Crc32.hash(out) != rec.crc32) return error.PageCrcMismatch;
         },
     }
 }
 
-fn verifyRlePageStreaming(hook: ReadAtHook, rec: PageRecord, scratch: []u8) Error!void {
+fn verifyRlePageStreaming(hook: ReadAtHook, rec: PageRecord, crc_stored: bool, scratch: []u8) Error!void {
     const State = enum { ctrl, literal, repeat_val };
     var state: State = .ctrl;
     var rem_lit: usize = 0;
@@ -843,6 +872,7 @@ fn verifyRlePageStreaming(hook: ReadAtHook, rec: PageRecord, scratch: []u8) Erro
     while (pos < rec.stored_len) {
         const take: usize = @intCast(@min(@as(u64, rec.stored_len) - pos, @as(u64, scratch.len)));
         try hook.readAt(rec.offset + pos, scratch[0..take]);
+        if (crc_stored) crc.update(scratch[0..take]);
         pos += take;
 
         var i: usize = 0;
@@ -861,7 +891,7 @@ fn verifyRlePageStreaming(hook: ReadAtHook, rec: PageRecord, scratch: []u8) Erro
                 },
                 .literal => {
                     const step = @min(rem_lit, take - i);
-                    crc.update(scratch[i .. i + step]);
+                    if (!crc_stored) crc.update(scratch[i .. i + step]);
                     decoded_len += step;
                     if (decoded_len > rec.raw_len) return error.SizeMismatch;
                     i += step;
@@ -873,8 +903,10 @@ fn verifyRlePageStreaming(hook: ReadAtHook, rec: PageRecord, scratch: []u8) Erro
                     i += 1;
                     decoded_len += rep_count;
                     if (decoded_len > rec.raw_len) return error.SizeMismatch;
-                    @memset(repeat_buf[0..rep_count], val);
-                    crc.update(repeat_buf[0..rep_count]);
+                    if (!crc_stored) {
+                        @memset(repeat_buf[0..rep_count], val);
+                        crc.update(repeat_buf[0..rep_count]);
+                    }
                     state = .ctrl;
                 },
             }
@@ -1178,4 +1210,89 @@ test "rbook deflate_gray4 pluggable callback roundtrip and error paths" {
     var verify_scratch: [1200]u8 = undefined;
     const vr = try verifyRbook(src.hook(), &verify_scratch, adapted_inflate);
     try std.testing.expectEqual(@as(u32, 1), vr.page_count);
+    try std.testing.expect(reader.header.hasCrcStored());
+
+    // Tampering stored deflate payload fails immediately with PageCrcMismatch (before inflate).
+    var tampered: [2048]u8 = undefined;
+    @memcpy(tampered[0..sink.written_len], sink.written());
+    const rec0 = try reader.readPageRecord(src.hook(), 0);
+    try std.testing.expectEqual(
+        std.hash.Crc32.hash(sink.written()[@intCast(rec0.offset)..@intCast(rec0.offset + rec0.stored_len)]),
+        rec0.crc32,
+    );
+    try std.testing.expect(rec0.crc32 != std.hash.Crc32.hash(&page));
+    tampered[@intCast(rec0.offset + 2)] ^= 0x55;
+    const bad_src = SliceSource{ .data = tampered[0..sink.written_len] };
+    try std.testing.expectError(error.PageCrcMismatch, reader.loadPageGray4(bad_src.hook(), 0, &enc_scratch, &out_page, adapted_inflate));
+    try std.testing.expectError(error.PageCrcMismatch, verifyRbook(bad_src.hook(), &verify_scratch, adapted_inflate));
+}
+
+test "rbook FLAG_CRC_STORED vs legacy v1 uncompressed CRC backward compatibility and longstrip page flag" {
+    const w: u16 = 64;
+    const h: u16 = 32;
+    var p0: [1024]u8 = @splat(0xEE);
+    @memset(p0[64..320], 0x22);
+    const specs = [_]WritePageSpec{
+        .{ .width = w, .height = h, .codec = .rle_gray4, .flags = PAGE_FLAG_LONGSTRIP_SLICE, .raw_gray4 = &p0 },
+    };
+    const prov = SlicePageProvider{ .pages = &specs };
+    var raw_scratch: [1024]u8 = undefined;
+    var enc_scratch: [1200]u8 = undefined;
+    var out_page: [1024]u8 = undefined;
+    var tiny_scratch: [64]u8 = undefined;
+
+    // 1. Default WriteOptions sets FLAG_CRC_STORED -> crc32 covers stored RLE bytes.
+    var stored_buf: [4096]u8 = undefined;
+    var stored_sink = SliceSink{ .buf = &stored_buf };
+    _ = try writeRbookFromPages(
+        stored_sink.hook(),
+        .{ .panel_w = w, .panel_h = h, .title = "Fast CRC" },
+        specs.len,
+        prov.hook(),
+        &.{},
+        &raw_scratch,
+        &enc_scratch,
+    );
+    const s_src = stored_sink.asSource();
+    const s_reader = try RbookReader.open(s_src.hook());
+    try std.testing.expect(s_reader.header.hasCrcStored());
+    const s_rec = try s_reader.readPageRecord(s_src.hook(), 0);
+    try std.testing.expectEqual(PAGE_FLAG_LONGSTRIP_SLICE, s_rec.flags);
+    try std.testing.expectEqual(
+        std.hash.Crc32.hash(stored_sink.written()[@intCast(s_rec.offset)..@intCast(s_rec.offset + s_rec.stored_len)]),
+        s_rec.crc32,
+    );
+    try std.testing.expect(s_rec.crc32 != std.hash.Crc32.hash(&p0));
+    try std.testing.expectEqual(@as(usize, 1024), try s_reader.loadPageGray4(s_src.hook(), 0, &enc_scratch, &out_page, null));
+    try std.testing.expectEqualSlices(u8, &p0, &out_page);
+    _ = try verifyRbook(s_src.hook(), &tiny_scratch, null);
+
+    // Tamper stored RLE byte -> rejected by both loadPageGray4 and verifyRbook.
+    var bad_buf: [4096]u8 = undefined;
+    @memcpy(bad_buf[0..stored_sink.written_len], stored_sink.written());
+    bad_buf[@intCast(s_rec.offset + 1)] ^= 0xFF;
+    const bad_s = SliceSource{ .data = bad_buf[0..stored_sink.written_len] };
+    try std.testing.expectError(error.PageCrcMismatch, s_reader.loadPageGray4(bad_s.hook(), 0, &enc_scratch, &out_page, null));
+    try std.testing.expectError(error.PageCrcMismatch, verifyRbook(bad_s.hook(), &tiny_scratch, null));
+
+    // 2. Legacy v1 without FLAG_CRC_STORED -> crc32 covers uncompressed raw_gray4 bytes.
+    var legacy_buf: [4096]u8 = undefined;
+    var legacy_sink = SliceSink{ .buf = &legacy_buf };
+    _ = try writeRbookFromPages(
+        legacy_sink.hook(),
+        .{ .flags = FLAG_IMAGE_PAGES, .panel_w = w, .panel_h = h, .title = "Legacy v1" },
+        specs.len,
+        prov.hook(),
+        &.{},
+        &raw_scratch,
+        &enc_scratch,
+    );
+    const l_src = legacy_sink.asSource();
+    const l_reader = try RbookReader.open(l_src.hook());
+    try std.testing.expect(!l_reader.header.hasCrcStored());
+    const l_rec = try l_reader.readPageRecord(l_src.hook(), 0);
+    try std.testing.expectEqual(std.hash.Crc32.hash(&p0), l_rec.crc32);
+    try std.testing.expectEqual(@as(usize, 1024), try l_reader.loadPageGray4(l_src.hook(), 0, &enc_scratch, &out_page, null));
+    try std.testing.expectEqualSlices(u8, &p0, &out_page);
+    _ = try verifyRbook(l_src.hook(), &tiny_scratch, null);
 }

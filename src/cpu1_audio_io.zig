@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const board = @import("board");
 
 pub inline fn pcmMemoryBarrier() void {
@@ -451,13 +452,24 @@ pub const Ssie1Hw = struct {
     }
 
     /// Non-blocking stereo RX read from `SSIFRDR` (`0x4025_D11C`) when `REN == 1`.
-    /// Checks `SSIFSR.RDC >= 2` BEFORE popping `SSIFRDR` so a single-word arrival
-    /// never splits an L/R stereo pair and causes permanent channel desync.
-    /// Note: on Rev 1.1 hardware `TLV320ADC5120 SDOUT` routes to `XU316`, not
-    /// `SSIE1_B`, so `RDC` remains 0 unless `XU316`/loopback feeds `SSIE1` RX.
+    /// On silicon (`!build_options.emu_bridges`), strictly checks `SSIFSR.RDC >= 2`
+    /// BEFORE popping `SSIFRDR` so a single-word arrival never splits an L/R stereo pair
+    /// and causes permanent channel desync (Rev 1.1 `TLV320ADC5120 SDOUT` routes to
+    /// `XU316`, not `SSIE1_B`). Under `-Demu-bridges=true` (`-Dwith-emu=true`),
+    /// `ra8-emulator`'s `ssie.zig` serves attached `rx_source` words on `SSIFRDR` reads
+    /// with `RDC == 0`, so `RDC == 0` falls back to non-zero sample reads while `RDC == 1`
+    /// remains strictly blocked.
     pub fn tryReadStereoFrame(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus) ?[2]i32 {
         if (!self.rx_enabled) return null;
-        if (rxFifoAvailWords(mmio) < 2) return null;
+        const rdc = rxFifoAvailWords(mmio);
+        if (rdc < 2) {
+            if (!build_options.emu_bridges or rdc != 0) return null;
+            const wl = mmio.read32(base_addr + off_ssifrdr);
+            const wr = mmio.read32(base_addr + off_ssifrdr);
+            if (wl == 0 and wr == 0) return null;
+            self.rx_words +|= 2;
+            return .{ @bitCast(wl), @bitCast(wr) };
+        }
         const wl = mmio.read32(base_addr + off_ssifrdr);
         const wr = mmio.read32(base_addr + off_ssifrdr);
         self.rx_words +|= 2;

@@ -125,13 +125,18 @@ pub const PcmStagingRing = struct {
         bit_depth: u8,
         channels: u8,
     ) void {
+        // Quiesce stream_active before mutating track metadata and never move
+        // head_words backwards toward a concurrently advancing tail_words.
+        self.ctrl.stream_active = 0;
+        pcmBarrier();
         self.ctrl.magic = pcm_staging_magic;
         self.ctrl.track_id = track_id;
         self.ctrl.sample_rate_hz = if (sample_rate_hz > 0) sample_rate_hz else 48_000;
         self.ctrl.bit_depth = if (bit_depth > 0) bit_depth else 16;
         self.ctrl.channels = if (channels > 0) channels else 2;
-        self.ctrl.head_words = self.ctrl.tail_words;
+        pcmBarrier();
         self.ctrl.generation +%= 1;
+        pcmBarrier();
         self.ctrl.stream_active = 1;
         pcmBarrier();
     }
@@ -190,17 +195,26 @@ pub const PcmStagingRing = struct {
         return to_write;
     }
 
-    pub fn readStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
+    pub fn peekStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
         if (self.availableWords() < 2 or self.cap_words < 2) return null;
         pcmBarrier();
         const mask = self.cap_words - 1;
         const t = self.ctrl.tail_words;
         const l: i32 = @bitCast(self.words[@intCast(t & mask)]);
         const r: i32 = @bitCast(self.words[@intCast((t +% 1) & mask)]);
-        pcmBarrier();
-        self.ctrl.tail_words = t +% 2;
-        pcmBarrier();
         return .{ l, r };
+    }
+
+    pub fn consumeStereoFrame(self: *const PcmStagingRing) void {
+        pcmBarrier();
+        self.ctrl.tail_words +%= 2;
+        pcmBarrier();
+    }
+
+    pub fn readStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
+        const fr = self.peekStereoFrame() orelse return null;
+        self.consumeStereoFrame();
+        return fr;
     }
 };
 
@@ -588,4 +602,40 @@ test "PcmStagingRing transfers stereo PCM frames with wraparound and generation 
     try std.testing.expectEqual(@as(u8, 1), ctrl.mic_capture_en);
     ring.stopStream();
     try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
+}
+
+test "PcmStagingRing beginTrack never regresses head_words behind tail_words and supports peek-before-pop" {
+    var ctrl: PcmStagingCtrl = .{};
+    var buf: [16]u32 = @splat(0);
+    const ring = PcmStagingRing.fromSlice(&ctrl, &buf);
+    ring.resetProducer();
+    ring.beginTrack(1, 48_000, 16, 2);
+    const gen1 = ctrl.generation;
+
+    // Stage 3 frames; simulate consumer reading 1 frame while 2 remain queued.
+    try std.testing.expect(ring.writeStereoFrame(10, -10));
+    try std.testing.expect(ring.writeStereoFrame(20, -20));
+    try std.testing.expect(ring.writeStereoFrame(30, -30));
+    const first = ring.peekStereoFrame() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i32, 10), first[0]);
+    try std.testing.expectEqual(@as(u32, 0), ctrl.tail_words);
+    // Repeated peek returns the exact same unconsumed frame.
+    const first_again = ring.peekStereoFrame() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(first, first_again);
+    ring.consumeStereoFrame();
+    try std.testing.expectEqual(@as(u32, 2), ctrl.tail_words);
+
+    // Switching tracks keeps head_words monotonic (>= tail_words) while incrementing generation.
+    const head_before = ctrl.head_words;
+    ring.beginTrack(2, 96_000, 24, 2);
+    try std.testing.expectEqual(gen1 +% 1, ctrl.generation);
+    try std.testing.expectEqual(head_before, ctrl.head_words);
+    try std.testing.expectEqual(@as(u32, 96_000), ctrl.sample_rate_hz);
+    try std.testing.expectEqual(@as(u8, 24), ctrl.bit_depth);
+    try std.testing.expectEqual(@as(u32, 4), ring.availableWords());
+    // Concurrent consumer advancing tail_words cannot make head_words wrap behind tail_words.
+    ring.consumeStereoFrame();
+    try std.testing.expectEqual(@as(u32, 2), ring.availableWords());
+    try std.testing.expect(ring.writeStereoFrame(400, -400));
+    try std.testing.expectEqual(@as(u32, 4), ring.availableWords());
 }

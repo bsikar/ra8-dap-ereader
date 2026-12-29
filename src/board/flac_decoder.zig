@@ -203,25 +203,27 @@ const BitReader = struct {
     /// Bit position from the start of `data`.
     pos: usize = 0,
 
-    fn readBits(self: *BitReader, n: u6) FlacError!u32 {
+    fn readBits(self: *BitReader, n: u6) FlacError!u64 {
         if (n == 0) return 0;
+        if (n > 56) return FlacError.InvalidSubframe;
         const byte_idx = self.pos >> 3;
-        const bit_off: u6 = @intCast(self.pos & 7);
-        const total: u6 = bit_off + n;
-        const nbytes: usize = (@as(usize, total) + 7) >> 3;
+        const bit_off: usize = self.pos & 7;
+        const total: usize = bit_off + @as(usize, n);
+        const nbytes: usize = (total + 7) >> 3;
         if (byte_idx + nbytes > self.data.len) return FlacError.Truncated;
         var acc: u64 = 0;
         for (self.data[byte_idx .. byte_idx + nbytes]) |b| acc = (acc << 8) | b;
         acc >>= @intCast(nbytes * 8 - total);
         self.pos += n;
-        return @truncate(acc & ((@as(u64, 1) << n) - 1));
+        return acc & ((@as(u64, 1) << n) - 1);
     }
 
-    /// Read an `n`-bit (1..32) two's complement value.
-    fn readSigned(self: *BitReader, n: u6) FlacError!i32 {
+    /// Read an `n`-bit (1..56, incl. 33-bit stereo side) two's complement value.
+    fn readSigned(self: *BitReader, n: u6) FlacError!i64 {
+        if (n == 0 or n > 56) return FlacError.InvalidSubframe;
         const raw = try self.readBits(n);
-        const sh: u5 = @intCast(32 - @as(u32, n));
-        return @as(i32, @bitCast(raw << sh)) >> sh;
+        const sh: u6 = @intCast(64 - @as(u32, n));
+        return @as(i64, @bitCast(raw << sh)) >> sh;
     }
 
     /// Count zero bits up to (and consuming) the terminating one bit.
@@ -245,13 +247,12 @@ const BitReader = struct {
         }
     }
 
-    fn readRice(self: *BitReader, k: u6) FlacError!i32 {
+    fn readRice(self: *BitReader, k: u6) FlacError!i64 {
         const q: u64 = try self.readUnary();
+        if (q > (@as(u64, std.math.maxInt(u64)) >> k)) return FlacError.InvalidResidual;
         const low: u64 = try self.readBits(k);
         const v = (q << k) | low;
-        if (v > std.math.maxInt(u32)) return FlacError.InvalidResidual;
-        const u: u32 = @intCast(v);
-        return @bitCast((u >> 1) ^ (0 -% (u & 1)));
+        return @bitCast((v >> 1) ^ (0 -% (v & 1)));
     }
 
     fn alignToByte(self: *BitReader) void {
@@ -497,105 +498,144 @@ pub fn parseFrameHeader(si: *const StreamInfo, bytes: []const u8) FlacError!Fram
     };
 }
 
-fn decodeResidual(br: *BitReader, out: []i32, order: usize) FlacError!void {
-    const method = try br.readBits(2);
-    if (method > 1) return FlacError.InvalidResidual;
-    const param_bits: u6 = if (method == 0) 4 else 5;
-    const escape: u32 = if (method == 0) 15 else 31;
-    const part_order: u5 = @intCast(try br.readBits(4));
-    const parts: usize = @as(usize, 1) << part_order;
-    const part_len = out.len >> part_order;
-    if ((part_len << part_order) != out.len or part_len < order) return FlacError.InvalidResidual;
-    var idx: usize = order;
-    for (0..parts) |p| {
-        const end = (p + 1) * part_len;
-        const k = try br.readBits(param_bits);
-        if (k == escape) {
-            const nbits: u6 = @intCast(try br.readBits(5));
-            if (nbits == 0) {
-                @memset(out[idx..end], 0);
-            } else {
-                for (out[idx..end]) |*s| s.* = try br.readSigned(nbits);
-            }
-        } else {
-            const kk: u6 = @intCast(k);
-            for (out[idx..end]) |*s| s.* = try br.readRice(kk);
-        }
-        idx = end;
-    }
-}
+const ResidualReader = struct {
+    param_bits: u6,
+    escape: u64,
+    part_len: usize,
+    part_rem: usize = 0,
+    is_escape: bool = false,
+    k_or_nbits: u6 = 0,
 
-inline fn addWrap(residual: i32, prediction: i64) i32 {
-    return @truncate(@as(i64, residual) + prediction);
-}
-
-fn restoreFixed(out: []i32, order: usize) void {
-    var i: usize = order;
-    while (i < out.len) : (i += 1) {
-        const a: i64 = if (order >= 1) out[i - 1] else 0;
-        const b: i64 = if (order >= 2) out[i - 2] else 0;
-        const c: i64 = if (order >= 3) out[i - 3] else 0;
-        const d: i64 = if (order >= 4) out[i - 4] else 0;
-        const pred: i64 = switch (order) {
-            0 => 0,
-            1 => a,
-            2 => 2 * a - b,
-            3 => 3 * a - 3 * b + c,
-            else => 4 * a - 6 * b + 4 * c - d,
+    fn init(br: *BitReader, block_len: usize, order: usize) FlacError!ResidualReader {
+        const method = try br.readBits(2);
+        if (method > 1) return FlacError.InvalidResidual;
+        const part_order: u5 = @intCast(try br.readBits(4));
+        const part_len = block_len >> part_order;
+        if ((part_len << part_order) != block_len or part_len < order) return FlacError.InvalidResidual;
+        var self: ResidualReader = .{
+            .param_bits = if (method == 0) 4 else 5,
+            .escape = if (method == 0) 15 else 31,
+            .part_len = part_len,
+            .part_rem = part_len - order,
         };
-        out[i] = addWrap(out[i], pred);
+        try self.beginPartition(br);
+        return self;
+    }
+
+    fn beginPartition(self: *ResidualReader, br: *BitReader) FlacError!void {
+        const k = try br.readBits(self.param_bits);
+        if (k == self.escape) {
+            self.is_escape = true;
+            self.k_or_nbits = @intCast(try br.readBits(5));
+        } else {
+            self.is_escape = false;
+            self.k_or_nbits = @intCast(k);
+        }
+    }
+
+    fn next(self: *ResidualReader, br: *BitReader) FlacError!i64 {
+        if (self.part_rem == 0) {
+            try self.beginPartition(br);
+            self.part_rem = self.part_len;
+        }
+        self.part_rem -= 1;
+        if (self.is_escape) {
+            return if (self.k_or_nbits == 0) 0 else try br.readSigned(self.k_or_nbits);
+        }
+        return try br.readRice(self.k_or_nbits);
+    }
+};
+
+inline fn shiftWasted(sample: i64, wasted: u5) i64 {
+    return @bitCast(@as(u64, @bitCast(sample)) << wasted);
+}
+
+inline fn emitSubframeSample(out: []i32, mid_ch: ?[]i32, i: usize, sample: i64) void {
+    if (mid_ch) |mid| {
+        const m64: i64 = mid[i];
+        const mid2: i64 = (m64 * 2) | (sample & 1);
+        mid[i] = @truncate((mid2 +% sample) >> 1);
+        out[i] = @truncate((mid2 -% sample) >> 1);
+    } else {
+        out[i] = @truncate(sample);
     }
 }
 
-fn restoreLpc(out: []i32, coefs: []const i32, shift: u6) void {
-    const order = coefs.len;
-    var i: usize = order;
-    while (i < out.len) : (i += 1) {
-        var sum: i64 = 0;
-        for (coefs, 1..) |q, j| sum += @as(i64, q) * out[i - j];
-        out[i] = addWrap(out[i], sum >> shift);
-    }
-}
-
-fn decodeSubframe(br: *BitReader, out: []i32, subframe_bits: u8) FlacError!void {
+fn decodeSubframe(br: *BitReader, out: []i32, subframe_bits: u8, mid_ch: ?[]i32) FlacError!void {
     if (try br.readBits(1) != 0) return FlacError.InvalidSubframe;
-    const kind = try br.readBits(6);
-    var wasted: u32 = 0;
+    const kind: u8 = @intCast(try br.readBits(6));
+    var wasted_u32: u32 = 0;
     if (try br.readBits(1) == 1) {
-        wasted = (try br.readUnary()) +| 1;
-        if (wasted >= subframe_bits) return FlacError.InvalidSubframe;
+        wasted_u32 = (try br.readUnary()) +| 1;
+        if (wasted_u32 >= subframe_bits or wasted_u32 >= 32) return FlacError.InvalidSubframe;
     }
-    const bits: u6 = @intCast(subframe_bits - wasted);
+    const wasted: u5 = @intCast(wasted_u32);
+    const bits: u6 = @intCast(subframe_bits - wasted_u32);
     switch (kind) {
-        0 => @memset(out, try br.readSigned(bits)),
-        1 => for (out) |*s| {
-            s.* = try br.readSigned(bits);
+        0 => {
+            const v = shiftWasted(try br.readSigned(bits), wasted);
+            for (0..out.len) |i| emitSubframeSample(out, mid_ch, i, v);
+        },
+        1 => {
+            for (0..out.len) |i| {
+                emitSubframeSample(out, mid_ch, i, shiftWasted(try br.readSigned(bits), wasted));
+            }
         },
         8...12 => {
             const order: usize = kind - 8;
             if (order > out.len) return FlacError.InvalidSubframe;
-            for (out[0..order]) |*s| s.* = try br.readSigned(bits);
-            try decodeResidual(br, out, order);
-            restoreFixed(out, order);
+            var hist: [max_lpc_order]i64 = @splat(0);
+            for (0..order) |i| {
+                const s = try br.readSigned(bits);
+                hist[i & 31] = s;
+                emitSubframeSample(out, mid_ch, i, shiftWasted(s, wasted));
+            }
+            var rr = try ResidualReader.init(br, out.len, order);
+            for (order..out.len) |i| {
+                const a: i64 = if (order >= 1) hist[(i - 1) & 31] else 0;
+                const b: i64 = if (order >= 2) hist[(i - 2) & 31] else 0;
+                const c: i64 = if (order >= 3) hist[(i - 3) & 31] else 0;
+                const d: i64 = if (order >= 4) hist[(i - 4) & 31] else 0;
+                const pred: i64 = switch (order) {
+                    0 => 0,
+                    1 => a,
+                    2 => 2 *% a -% b,
+                    3 => 3 *% a -% 3 *% b +% c,
+                    else => 4 *% a -% 6 *% b +% 4 *% c -% d,
+                };
+                const s = (try rr.next(br)) +% pred;
+                hist[i & 31] = s;
+                emitSubframeSample(out, mid_ch, i, shiftWasted(s, wasted));
+            }
         },
         32...63 => {
             const order: usize = kind - 31;
             if (order > out.len) return FlacError.InvalidSubframe;
-            for (out[0..order]) |*s| s.* = try br.readSigned(bits);
-            const precision = try br.readBits(4) + 1;
+            var hist: [max_lpc_order]i64 = @splat(0);
+            for (0..order) |i| {
+                const s = try br.readSigned(bits);
+                hist[i & 31] = s;
+                emitSubframeSample(out, mid_ch, i, shiftWasted(s, wasted));
+            }
+            const precision: u6 = @intCast((try br.readBits(4)) + 1);
             if (precision == 16) return FlacError.InvalidSubframe;
-            const shift = try br.readSigned(5);
-            if (shift < 0) return FlacError.InvalidSubframe;
+            const shift_i = try br.readSigned(5);
+            if (shift_i < 0) return FlacError.InvalidSubframe;
+            const shift: u6 = @intCast(shift_i);
             var coefs: [max_lpc_order]i32 = undefined;
-            for (coefs[0..order]) |*q| q.* = try br.readSigned(@intCast(precision));
-            try decodeResidual(br, out, order);
-            restoreLpc(out, coefs[0..order], @intCast(shift));
+            for (coefs[0..order]) |*q| q.* = @intCast(try br.readSigned(precision));
+            var rr = try ResidualReader.init(br, out.len, order);
+            for (order..out.len) |i| {
+                var sum: i64 = 0;
+                for (coefs[0..order], 1..) |q, j| {
+                    sum +%= @as(i64, q) *% hist[(i - j) & 31];
+                }
+                const s = (try rr.next(br)) +% (sum >> shift);
+                hist[i & 31] = s;
+                emitSubframeSample(out, mid_ch, i, shiftWasted(s, wasted));
+            }
         },
         else => return FlacError.InvalidSubframe,
-    }
-    if (wasted > 0) {
-        const sh: u5 = @intCast(wasted);
-        for (out) |*s| s.* = @bitCast(@as(u32, @bitCast(s.*)) << sh);
     }
 }
 
@@ -603,16 +643,16 @@ fn decorrelate(assignment: ChannelAssignment, ch0: []i32, ch1: []i32) void {
     switch (assignment) {
         .independent => {},
         .left_side => for (ch0, ch1) |l, *s| {
-            s.* = l -% s.*;
+            s.* = @truncate(@as(i64, l) -% @as(i64, s.*));
         },
         .right_side => for (ch0, ch1) |*s, r| {
-            s.* = s.* +% r;
+            s.* = @truncate(@as(i64, s.*) +% @as(i64, r));
         },
         .mid_side => for (ch0, ch1) |*m, *s| {
-            const side = s.*;
-            const mid: i32 = @bitCast((@as(u32, @bitCast(m.*)) << 1) | @as(u32, @bitCast(side & 1)));
-            m.* = (mid +% side) >> 1;
-            s.* = (mid -% side) >> 1;
+            const side: i64 = s.*;
+            const mid2: i64 = (@as(i64, m.*) * 2) | (side & 1);
+            m.* = @truncate((mid2 +% side) >> 1);
+            s.* = @truncate((mid2 -% side) >> 1);
         },
     }
 }
@@ -631,14 +671,20 @@ pub fn decodeFrame(si: *const StreamInfo, bytes: []const u8, planar: []i32) Flac
             .left_side, .mid_side => c == 1,
             .right_side => c == 0,
         };
-        try decodeSubframe(&br, planar[c * bs ..][0..bs], hdr.bits_per_sample + @intFromBool(side));
+        const mid_ch: ?[]i32 = if (hdr.channels == 2 and hdr.assignment == .mid_side and c == 1)
+            planar[0..bs]
+        else
+            null;
+        try decodeSubframe(&br, planar[c * bs ..][0..bs], hdr.bits_per_sample + @intFromBool(side), mid_ch);
     }
     br.alignToByte();
     const crc_pos = br.pos >> 3;
     if (data.len < crc_pos + 2) return FlacError.Truncated;
     if (crc16(data[0..crc_pos]) != std.mem.readInt(u16, data[crc_pos..][0..2], .big))
         return FlacError.BadFrameCrc;
-    if (hdr.channels == 2) decorrelate(hdr.assignment, planar[0..bs], planar[bs .. 2 * bs]);
+    if (hdr.channels == 2 and hdr.assignment != .mid_side) {
+        decorrelate(hdr.assignment, planar[0..bs], planar[bs .. 2 * bs]);
+    }
     return .{ .header = hdr, .frame_len = crc_pos + 2 };
 }
 
@@ -1619,6 +1665,178 @@ test "Decoder decodes ffmpeg-encoded 16-bit and 24-bit reference FLAC files bit-
         }
         try std.testing.expectEqual(v.frames, dec.frames_decoded);
         try std.testing.expectEqual(Md5Status.match, dec.md5Status());
+    }
+}
+
+fn encodeStereo32Frame(
+    out: []u8,
+    assignment: ChannelAssignment,
+    left: []const i32,
+    right: []const i32,
+    wasted_side: u8,
+    sub_kind: SubKind,
+) usize {
+    const n = left.len;
+    var w: TestWriter = .{ .buf = out };
+    w.put(0x3FFE, 14);
+    w.put(0, 1);
+    w.put(0, 1);
+    w.put(6, 4); // 8-bit block size - 1
+    w.put(10, 4); // 48 kHz
+    const ch_code: u64 = switch (assignment) {
+        .independent => 1,
+        .left_side => 8,
+        .right_side => 9,
+        .mid_side => 10,
+    };
+    w.put(ch_code, 4);
+    w.put(7, 3); // ss_code == 7 -> 32-bit PCM
+    w.put(0, 1);
+    w.put(0, 8); // frame number 0
+    w.put(n - 1, 8);
+    w.put(crc8(out[0..w.len()]), 8);
+
+    const writeSub64 = struct {
+        fn call(tw: *TestWriter, vals: []const i64, sub_bits: u8, wasted: u8, kind: SubKind) void {
+            tw.put(0, 1);
+            tw.put(switch (kind) {
+                .constant => 0,
+                .verbatim => 1,
+                .fixed => 9, // FIXED order 1
+                .lpc => 32, // LPC order 1
+            }, 6);
+            if (wasted > 0) {
+                tw.put(1, 1);
+                tw.putUnary(wasted - 1);
+            } else {
+                tw.put(0, 1);
+            }
+            const eb: u7 = @intCast(sub_bits - wasted);
+            const sh: u6 = @intCast(wasted);
+            switch (kind) {
+                .constant => tw.putSigned(vals[0] >> sh, eb),
+                .verbatim => for (vals) |v| tw.putSigned(v >> sh, eb),
+                .fixed => {
+                    tw.putSigned(vals[0] >> sh, eb);
+                    tw.put(1, 2); // Rice2
+                    tw.put(0, 4); // part_order = 0
+                    tw.put(31, 5); // escape partition
+                    tw.put(31, 5); // 31-bit raw residuals
+                    for (1..vals.len) |i| {
+                        const diff = (vals[i] >> sh) - (vals[i - 1] >> sh);
+                        tw.putSigned(diff, 31);
+                    }
+                },
+                .lpc => {
+                    tw.putSigned(vals[0] >> sh, eb);
+                    tw.put(3, 4); // precision = 4 bits
+                    tw.put(0, 5); // shift = 0
+                    tw.putSigned(1, 4); // coef = 1 (s[i-1])
+                    tw.put(1, 2); // Rice2
+                    tw.put(0, 4); // part_order = 0
+                    tw.put(31, 5); // escape partition
+                    tw.put(31, 5); // 31-bit raw residuals
+                    for (1..vals.len) |i| {
+                        const diff = (vals[i] >> sh) - (vals[i - 1] >> sh);
+                        tw.putSigned(diff, 31);
+                    }
+                },
+            }
+        }
+    }.call;
+
+    var ch0: [32]i64 = undefined;
+    var ch1: [32]i64 = undefined;
+    for (0..n) |i| {
+        const l: i64 = left[i];
+        const r: i64 = right[i];
+        ch0[i] = switch (assignment) {
+            .independent, .left_side => l,
+            .right_side => l - r,
+            .mid_side => (l + r) >> 1,
+        };
+        ch1[i] = switch (assignment) {
+            .independent, .right_side => r,
+            .left_side, .mid_side => l - r,
+        };
+    }
+    const side0 = assignment == .right_side;
+    const side1 = assignment == .left_side or assignment == .mid_side;
+    writeSub64(&w, ch0[0..n], 32 + @as(u8, @intFromBool(side0)), if (side0) wasted_side else 0, sub_kind);
+    writeSub64(&w, ch1[0..n], 32 + @as(u8, @intFromBool(side1)), if (side1) wasted_side else 0, sub_kind);
+    w.alignByte();
+    w.put(crc16(out[0..w.len()]), 16);
+    return w.len();
+}
+
+test "decodeFrame handles 32-bit stereo (ss_code == 7) left_side/right_side/mid_side and rejects wasted == 32" {
+    const si = testStreamInfo(2, 32, 48_000, 16);
+    const max_i32 = std.math.maxInt(i32);
+    const min_i32 = std.math.minInt(i32);
+    const left = [_]i32{
+        max_i32,       min_i32,        0,           -1,
+        1_500_000_000, -1_234_567,     max_i32 - 7, min_i32 + 5,
+        2_000_000_000, -2_000_000_000, 42,          -42,
+        1_073_741_824, -1_073_741_824, 1,           -2,
+    };
+    const right = [_]i32{
+        min_i32,        max_i32,       0,           0,
+        -1_500_000_000, 1_234_567,     min_i32 + 3, max_i32 - 9,
+        -1_999_999_999, 1_999_999_999, -42,         42,
+        -1_073_741_824, 1_073_741_824, -1,          2,
+    };
+    var buf: [2048]u8 = undefined;
+    var planar: [32]i32 = undefined;
+
+    // 1. Full-scale 32-bit stereo VERBATIM across left_side, right_side, and mid_side (33-bit side!).
+    for ([_]ChannelAssignment{ .left_side, .right_side, .mid_side }) |mode| {
+        @memset(&planar, 0);
+        const flen = encodeStereo32Frame(&buf, mode, &left, &right, 0, .verbatim);
+        const fr = try decodeFrame(&si, buf[0..flen], &planar);
+        try std.testing.expectEqual(@as(u8, 32), fr.header.bits_per_sample);
+        try std.testing.expectEqual(mode, fr.header.assignment);
+        try std.testing.expectEqualSlices(i32, &left, planar[0..16]);
+        try std.testing.expectEqualSlices(i32, &right, planar[16..32]);
+    }
+
+    // 2. CONSTANT, FIXED, and LPC subframes on 32-bit stereo mid_side and left_side.
+    const c_left: [16]i32 = @splat(max_i32);
+    const c_right: [16]i32 = @splat(min_i32);
+    for ([_]ChannelAssignment{ .left_side, .mid_side }) |mode| {
+        const flen = encodeStereo32Frame(&buf, mode, &c_left, &c_right, 0, .constant);
+        _ = try decodeFrame(&si, buf[0..flen], &planar);
+        try std.testing.expectEqualSlices(i32, &c_left, planar[0..16]);
+        try std.testing.expectEqualSlices(i32, &c_right, planar[16..32]);
+    }
+    var smooth_l: [16]i32 = undefined;
+    var smooth_r: [16]i32 = undefined;
+    for (0..16) |i| {
+        const off: i32 = @intCast(i * 1000);
+        smooth_l[i] = max_i32 - 20_000 + off;
+        smooth_r[i] = min_i32 + 20_000 - off;
+    }
+    for ([_]SubKind{ .fixed, .lpc }) |kind| {
+        for ([_]ChannelAssignment{ .left_side, .mid_side }) |mode| {
+            const flen = encodeStereo32Frame(&buf, mode, &smooth_l, &smooth_r, 0, kind);
+            _ = try decodeFrame(&si, buf[0..flen], &planar);
+            try std.testing.expectEqualSlices(i32, &smooth_l, planar[0..16]);
+            try std.testing.expectEqualSlices(i32, &smooth_r, planar[16..32]);
+        }
+    }
+
+    // 3. wasted == 31 on 33-bit side subframe decodes cleanly without panic.
+    const w31_l: [16]i32 = @splat(min_i32);
+    const w31_r: [16]i32 = @splat(0);
+    const flen_w31 = encodeStereo32Frame(&buf, .mid_side, &w31_l, &w31_r, 31, .constant);
+    _ = try decodeFrame(&si, buf[0..flen_w31], &planar);
+    try std.testing.expectEqualSlices(i32, &w31_l, planar[0..16]);
+    try std.testing.expectEqualSlices(i32, &w31_r, planar[16..32]);
+
+    // 4. wasted == 32 on 33-bit side subframe returns InvalidSubframe cleanly (zero u5 cast panic!).
+    const zero: [16]i32 = @splat(0);
+    for ([_]ChannelAssignment{ .left_side, .mid_side }) |mode| {
+        const flen_w32 = encodeStereo32Frame(&buf, mode, &zero, &zero, 32, .constant);
+        try std.testing.expectError(FlacError.InvalidSubframe, decodeFrame(&si, buf[0..flen_w32], &planar));
     }
 }
 

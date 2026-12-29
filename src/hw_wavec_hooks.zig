@@ -100,6 +100,171 @@ fn mapGovProfile(p: board.power_governor.PowerProfile, comptime Dst: type) Dst {
     };
 }
 
+const standby_sdram_poll_limit: u32 = 64;
+
+/// Real-time CPU0 main-loop pacer: accumulates hardware elapsed milliseconds across
+/// pre-tick, post-tick, and WFI/Standby sleep intervals without ever fabricating
+/// synthetic `dt_ms = 1` on sub-millisecond idle spins.
+pub const Cpu0LoopPacer = struct {
+    pub const telemetry_period_ms: u32 = 16;
+
+    pending_dt_ms: u32 = 0,
+    telemetry_accum_ms: u32 = 0,
+
+    pub fn accumulate(self: *Cpu0LoopPacer, dt_ms: u32) void {
+        self.pending_dt_ms +|= dt_ms;
+    }
+
+    /// Return real elapsed ms to pass to `FullSystem.tick(dt)`, `0` when immediate
+    /// input/render work arrived mid-ms, or `null` to skip timer-only ticks while idle.
+    pub fn takeStepDt(self: *Cpu0LoopPacer, has_immediate_work: bool) ?u32 {
+        if (self.pending_dt_ms > 0) {
+            const dt = self.pending_dt_ms;
+            self.pending_dt_ms = 0;
+            return dt;
+        }
+        return if (has_immediate_work) 0 else null;
+    }
+
+    pub fn pollTelemetryDue(
+        self: *Cpu0LoopPacer,
+        elapsed_ms: u32,
+        tick_count: u32,
+        did_tick: bool,
+        therm_changed: bool,
+    ) bool {
+        self.telemetry_accum_ms +|= elapsed_ms;
+        const due = therm_changed or
+            self.telemetry_accum_ms >= telemetry_period_ms or
+            (did_tick and (tick_count & 15) == 0);
+        if (due) self.telemetry_accum_ms = 0;
+        return due;
+    }
+};
+
+pub const PowerStepResult = struct {
+    slept_ms: u32 = 0,
+    entered_standby: bool = false,
+    entered_wfi: bool = false,
+    sleep_action: board.power_governor.SleepAction = .none,
+};
+
+/// Execute one CPU0 power-governor pass: step the Hall-cover/power-button sleep FSM,
+/// gate unused rails on Standby entry, enter RA8P1 `LPSCR` Software Standby when safe
+/// (audio inactive, CPU1 quiesced, SDRAM self-refresh supported), and otherwise enter
+/// Armv8-M Sleep `WFI` on every quiescent idle pass with `AGT0` duty metering.
+pub fn runPowerGovernorStep(
+    gov: *board.power_governor.PowerGovernor,
+    mmio: board.hal_mmio.MmioBus,
+    snap: board.power_governor.ActivitySnapshot,
+    dt_ms: u32,
+    uptime_ms: u64,
+    had_input: bool,
+    touch_down: bool,
+    btn_press_start_ms: *u64,
+    btn_was_pressed: *bool,
+    wait_fn: board.power_modes.WaitFn,
+) PowerStepResult {
+    const wake = board.power_governor.readWakePins(mmio);
+    if (wake.power_button_pressed and !btn_was_pressed.*) {
+        btn_press_start_ms.* = uptime_ms;
+    }
+    btn_was_pressed.* = wake.power_button_pressed;
+    const hold_ms: u32 = if (wake.power_button_pressed)
+        @truncate(uptime_ms -| btn_press_start_ms.*)
+    else
+        0;
+
+    gov.current_rails = board.power_governor.RailMask.readFromHardware(mmio);
+    const sleep_act = gov.stepSleepFsm(.{
+        .cover_closed = wake.cover_closed,
+        .power_button_pressed = wake.power_button_pressed,
+        .power_button_hold_ms = hold_ms,
+        .user_activity = had_input or touch_down,
+        .audio_playing = snap.audio_playing,
+        .dt_ms = dt_ms,
+    });
+    if (sleep_act == .enter_standby or sleep_act == .enter_deep_standby) {
+        const sleep_actions = gov.sleepUnusedRails(snap);
+        gov.applyRailActionsAt(mmio, sleep_actions, uptime_ms);
+    }
+
+    const desired = gov.computeDesiredRails(snap);
+    const quiescent = !had_input and
+        sleep_act != .wake and
+        !snap.epd_refresh_active and
+        !snap.camera_active and
+        !snap.sd_io_active;
+    const want_standby = quiescent and !snap.audio_playing and
+        (sleep_act == .enter_standby or
+            sleep_act == .enter_deep_standby or
+            gov.sleep_state == .standby or
+            gov.sleep_state == .deep_standby);
+    const want_wfi = quiescent and
+        (sleep_act == .enter_wfi or
+            gov.sleep_state == .wfi_idle or
+            gov.sleep_state == .standby or
+            gov.sleep_state == .deep_standby or
+            desired.recommend_wfi);
+
+    if (want_standby) {
+        _ = gov.sampleAgt0(mmio, false);
+        const wake_mask = board.power_governor.wakeMaskForAction(.enter_standby);
+        var keep_mstp: [board.power_modes.mstp_reg_count]u32 = @splat(0);
+        keep_mstp[3] = board.hal_mmio.mstp.mstpcrd_agt0;
+        if (board.power_modes.enterLowPower(mmio, .software_standby, wake_mask, .{
+            .poll_limit = standby_sdram_poll_limit,
+            .standby_mstp_keep = keep_mstp,
+            .wait_fn = wait_fn,
+        })) |_| {
+            return .{
+                .slept_ms = gov.sampleAgt0(mmio, true),
+                .entered_standby = true,
+                .sleep_action = sleep_act,
+            };
+        } else |err| {
+            if (err == error.SdramSelfRefreshExitTimeout) {
+                return .{
+                    .slept_ms = gov.sampleAgt0(mmio, true),
+                    .entered_standby = true,
+                    .sleep_action = sleep_act,
+                };
+            }
+            if (err == error.SdramSelfRefreshEnterTimeout) {
+                const sd_base = board.sdram_ospi_init.sdramc.base;
+                mmio.write8(sd_base + board.sdram_ospi_init.sdramc.off_sdself, 0x00);
+                mmio.write8(sd_base + board.sdram_ospi_init.sdramc.off_sdrfen, board.sdram_ospi_init.sdramc.kick);
+                mmio.barrier();
+            }
+            _ = board.power_modes.enterLowPower(mmio, .sleep, wake_mask, .{ .wait_fn = wait_fn }) catch {
+                wait_fn();
+            };
+            return .{
+                .slept_ms = gov.sampleAgt0(mmio, true),
+                .entered_wfi = true,
+                .sleep_action = sleep_act,
+            };
+        }
+    }
+
+    if (want_wfi) {
+        _ = gov.sampleAgt0(mmio, false);
+        _ = board.power_modes.enterLowPower(mmio, .sleep, board.power_modes.PolicyWakeMask.sleep_default, .{
+            .wait_fn = wait_fn,
+        }) catch {
+            wait_fn();
+        };
+        return .{
+            .slept_ms = gov.sampleAgt0(mmio, true),
+            .entered_wfi = true,
+            .sleep_action = sleep_act,
+        };
+    }
+
+    _ = gov.sampleAgt0(mmio, false);
+    return .{ .sleep_action = sleep_act };
+}
+
 fn unmapGovProfile(p: anytype) board.power_governor.PowerProfile {
     return switch (p) {
         .performance => .performance,
@@ -153,6 +318,8 @@ pub fn WaveCHooks(
         power_state_loaded: bool = false,
         power_btn_press_start_ms: u64 = 0,
         power_btn_was_pressed: bool = false,
+        standby_entries: u32 = 0,
+        wfi_entries: u32 = 0,
 
         fn dummyWrite(_: *anyopaque, _: []const u8) board.wifi_c6_driver.Error!usize {
             return error.NotAttached;
@@ -621,7 +788,7 @@ pub fn WaveCHooks(
             };
         }
 
-        /// Step the Hall-cover/power-button sleep FSM and execute real `WFI` + `AGT0` duty metering.
+        /// Step the Hall-cover/power-button sleep FSM and execute real `LPSCR` Standby / `WFI` + `AGT0` duty metering.
         pub noinline fn stepPowerGovernor(
             self: *Self,
             sys: *Sys,
@@ -629,45 +796,24 @@ pub fn WaveCHooks(
             dt_ms: u32,
             uptime_ms: u64,
             had_input: bool,
-        ) void {
-            const wake = board.power_governor.readWakePins(mmio);
-            if (wake.power_button_pressed and !self.power_btn_was_pressed) {
-                self.power_btn_press_start_ms = uptime_ms;
-            }
-            self.power_btn_was_pressed = wake.power_button_pressed;
-            const hold_ms: u32 = if (wake.power_button_pressed)
-                @truncate(uptime_ms -| self.power_btn_press_start_ms)
-            else
-                0;
-
+        ) u32 {
             const snap = buildActivitySnapshot(sys, uptime_ms);
-            self.power_gov.current_rails = board.power_governor.RailMask.readFromHardware(mmio);
-            const sleep_act = self.power_gov.stepSleepFsm(.{
-                .cover_closed = wake.cover_closed,
-                .power_button_pressed = wake.power_button_pressed,
-                .power_button_hold_ms = hold_ms,
-                .user_activity = had_input or sys.touch_down,
-                .audio_playing = snap.audio_playing,
-                .dt_ms = dt_ms,
-            });
-            if (sleep_act == .enter_standby or sleep_act == .enter_deep_standby) {
-                const sleep_actions = self.power_gov.sleepUnusedRails(snap);
-                self.power_gov.applyRailActionsAt(mmio, sleep_actions, uptime_ms);
-            }
-            const desired = self.power_gov.computeDesiredRails(snap);
-            const should_wfi = !had_input and !snap.epd_refresh_active and !snap.camera_active and !snap.sd_io_active and
-                ((sys.tick_count & 31) == 0) and
-                (sleep_act == .enter_wfi or
-                    self.power_gov.sleep_state == .standby or
-                    self.power_gov.sleep_state == .deep_standby or
-                    desired.recommend_wfi);
-            if (should_wfi) {
-                _ = self.power_gov.sampleAgt0(mmio, false);
-                board.power_modes.defaultWfi();
-                _ = self.power_gov.sampleAgt0(mmio, true);
-            } else {
-                _ = self.power_gov.sampleAgt0(mmio, false);
-            }
+            const res = runPowerGovernorStep(
+                &self.power_gov,
+                mmio,
+                snap,
+                dt_ms,
+                uptime_ms,
+                had_input,
+                sys.touch_down,
+                &self.power_btn_press_start_ms,
+                &self.power_btn_was_pressed,
+                board.power_modes.defaultWfi,
+            );
+            if (res.sleep_action == .wake) sys.touch_last_active_ms = uptime_ms;
+            if (res.entered_standby) self.standby_entries +|= 1;
+            if (res.entered_wfi) self.wfi_entries +|= 1;
+            return res.slept_ms;
         }
 
         fn taskSleepUnusedRails(raw: *anyopaque) bool {
@@ -837,4 +983,323 @@ test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without alias
     try std.testing.expect(sdram_cbz_io_base >= assets.base);
     try std.testing.expect(sdram_wavec_end <= assets.base + assets.size);
     try std.testing.expectEqual(@as(usize, 0), sdram_cjk_atlas_base % 16);
+}
+
+test "Cpu0LoopPacer skips sub-ms idle ticks, accumulates real ms, and serves immediate work with dt=0" {
+    var pacer: Cpu0LoopPacer = .{};
+
+    // Sub-ms idle spins must never fabricate synthetic dt=1.
+    for (0..32) |_| {
+        pacer.accumulate(0);
+        try std.testing.expectEqual(@as(?u32, null), pacer.takeStepDt(false));
+    }
+
+    // Immediate input/render work mid-ms runs immediately with dt=0 (zero latency, zero time skew).
+    try std.testing.expectEqual(@as(?u32, 0), pacer.takeStepDt(true));
+
+    // Real elapsed ms accumulates cleanly across pre/post/sleep samples.
+    pacer.accumulate(3);
+    pacer.accumulate(7);
+    try std.testing.expectEqual(@as(?u32, 10), pacer.takeStepDt(false));
+    try std.testing.expectEqual(@as(?u32, null), pacer.takeStepDt(false));
+
+    // Telemetry triggers on elapsed period, 16-tick boundary, or thermal change.
+    try std.testing.expect(!pacer.pollTelemetryDue(10, 1, true, false));
+    try std.testing.expect(pacer.pollTelemetryDue(6, 2, true, false));
+    try std.testing.expect(!pacer.pollTelemetryDue(1, 3, true, false));
+    try std.testing.expect(pacer.pollTelemetryDue(0, 3, false, true));
+}
+
+test "runPowerGovernorStep sleeps every quiescent idle pass (no 31/32 busy-spin) and enters LPSCR Standby safely" {
+    const MockPowerHw = struct {
+        port_in: [16]u32 = @splat(0xFFFF),
+        port_out: [16]u32 = @splat(0),
+        scr: u32 = 0,
+        sbycr: u8 = 0,
+        dpsbycr: u8 = board.power_modes.dpsbycr_reset_val,
+        lpscr: u8 = 0,
+        prcr: u16 = board.power_modes.prcr_lock_all,
+        wupen0: u32 = 0,
+        wupen1: u32 = 0,
+        dslpwupirqen: [3]u32 = @splat(0),
+        mstp: [board.power_modes.mstp_reg_count]u32 = .{ 0xFFFF_FF00, 0, 0, 0, 0 },
+        sdrfen: u8 = board.sdram_ospi_init.sdramc.kick,
+        sdself: u8 = 0,
+        sdsr: u8 = 0,
+        sdram_ack_self_refresh: bool = true,
+        cpu1_magic_ack: u32 = 0,
+        cpu1_ready: u16 = 0,
+        agt_cnt: u16 = 32_767,
+        wfi_agt_step: u16 = 328, // ~10 ms @ 32.768 kHz LOCO
+
+        wait_calls: u32 = 0,
+        seen_lpscr_at_wait: u8 = 0,
+        seen_scr_at_wait: u32 = 0,
+        seen_sdself_at_wait: u8 = 0,
+        seen_mstpd_at_wait: u32 = 0,
+        seen_wupen1_at_wait: u32 = 0,
+
+        var active_inst: ?*@This() = null;
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+
+        fn setPinHigh(self: *@This(), sig: board.gpio.Signal, high: bool) void {
+            const bit = @as(u32, 1) << sig.port.pin;
+            if (high) {
+                self.port_in[sig.port.bank] |= bit;
+            } else {
+                self.port_in[sig.port.bank] &= ~bit;
+            }
+        }
+
+        fn waitHook() void {
+            const s = active_inst orelse return;
+            s.wait_calls += 1;
+            s.seen_lpscr_at_wait = s.lpscr;
+            s.seen_scr_at_wait = s.scr;
+            s.seen_sdself_at_wait = s.sdself;
+            s.seen_mstpd_at_wait = s.mstp[3];
+            s.seen_wupen1_at_wait = s.wupen1;
+            // Advance AGT0 down-counter to simulate real sleep time while CPU0 is halted.
+            if (s.agt_cnt >= s.wfi_agt_step) {
+                s.agt_cnt -= s.wfi_agt_step;
+            } else {
+                s.agt_cnt = @intCast(32_768 - (s.wfi_agt_step - s.agt_cnt));
+            }
+        }
+
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const sysc = board.power_modes.sysc_base;
+            const sd = board.sdram_ospi_init.sdramc.base;
+            if (addr == sysc + board.power_modes.off_sbycr) return s.sbycr;
+            if (addr == sysc + board.power_modes.off_dpsbycr) return s.dpsbycr;
+            if (addr == sysc + board.power_modes.off_lpscr) return s.lpscr;
+            if (addr == sd + board.sdram_ospi_init.sdramc.off_sdrfen) return s.sdrfen;
+            if (addr == sd + board.sdram_ospi_init.sdramc.off_sdself) return s.sdself;
+            if (addr == sd + board.sdram_ospi_init.sdramc.off_sdsr) return s.sdsr;
+            return 0;
+        }
+
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const sysc = board.power_modes.sysc_base;
+            const sd = board.sdram_ospi_init.sdramc.base;
+            const unlocked = (s.prcr == board.power_modes.prcr_unlock_lpm);
+            if (addr == sysc + board.power_modes.off_sbycr and unlocked) s.sbycr = val;
+            if (addr == sysc + board.power_modes.off_dpsbycr and unlocked) s.dpsbycr = val;
+            if (addr == sysc + board.power_modes.off_lpscr and unlocked) s.lpscr = val;
+            if (addr == sd + board.sdram_ospi_init.sdramc.off_sdrfen) s.sdrfen = val;
+            if (addr == sd + board.sdram_ospi_init.sdramc.off_sdself) {
+                s.sdself = val;
+                if (s.sdram_ack_self_refresh) {
+                    s.sdsr = if ((val & 1) != 0) 0x10 else 0x00;
+                }
+            }
+        }
+
+        fn r16(ptr: *anyopaque, addr: usize) u16 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (board.hal_mmio.timers.agtBase(0)) |agt_base| {
+                if (addr == agt_base + board.hal_mmio.timers.off_agt) return s.agt_cnt;
+            }
+            if (addr == board.power_modes.sysc_base + board.power_modes.off_prcr) return s.prcr;
+            return 0;
+        }
+
+        fn w16(ptr: *anyopaque, addr: usize, val: u16) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == board.power_modes.sysc_base + board.power_modes.off_prcr) s.prcr = val;
+        }
+
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == board.power_modes.scb_scr_addr) return s.scr;
+            if (addr == board.power_modes.icu_base + board.power_modes.off_wupen0) return s.wupen0;
+            if (addr == board.power_modes.icu_base + board.power_modes.off_wupen1) return s.wupen1;
+            const mb = board.ipc_layout.mailbox_header.base;
+            if (addr == mb + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_magic_ack")) return s.cpu1_magic_ack;
+            if (addr == mb + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready")) return s.cpu1_ready;
+            if (addr >= board.power_modes.mstp_base and addr < board.power_modes.mstp_base + board.power_modes.mstp_reg_count * 4) {
+                return s.mstp[(addr - board.power_modes.mstp_base) / 4];
+            }
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                return if (off == board.hal_mmio.port_io.off_pcntr2) s.port_in[bank] else s.port_out[bank];
+            }
+            return 0;
+        }
+
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == board.power_modes.scb_scr_addr) s.scr = val;
+            if (addr == board.power_modes.icu_base + board.power_modes.off_wupen0) s.wupen0 = val;
+            if (addr == board.power_modes.icu_base + board.power_modes.off_wupen1) s.wupen1 = val;
+            for (board.power_modes.off_dslpwupirqen, 0..) |off, i| {
+                if (addr == board.power_modes.icu_base + off) s.dslpwupirqen[i] = val;
+            }
+            if (addr >= board.power_modes.mstp_base and addr < board.power_modes.mstp_base + board.power_modes.mstp_reg_count * 4) {
+                s.mstp[(addr - board.power_modes.mstp_base) / 4] = val;
+            }
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    s.port_out[bank] |= (val & 0xFFFF);
+                    s.port_out[bank] &= ~(val >> 16);
+                }
+            }
+        }
+
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: MockPowerHw = .{};
+    MockPowerHw.active_inst = &hw;
+    defer MockPowerHw.active_inst = null;
+
+    var gov = board.power_governor.PowerGovernor.init();
+    var btn_start: u64 = 0;
+    var btn_was: bool = false;
+
+    // 1. Prime idle_ms past balanced wfi_idle_threshold_ms (50 ms), then verify ALL 32/32
+    //    quiescent idle passes enter WFI (proving the old 31/32 busy-spin throttle is gone).
+    const idle_snap: board.power_governor.ActivitySnapshot = .{ .user_idle_ms = 100 };
+    var uptime: u64 = 1000;
+    for (0..32) |_| {
+        const res = runPowerGovernorStep(
+            &gov,
+            hw.bus(),
+            idle_snap,
+            10,
+            uptime,
+            false,
+            false,
+            &btn_start,
+            &btn_was,
+            MockPowerHw.waitHook,
+        );
+        try std.testing.expect(res.entered_wfi);
+        try std.testing.expect(!res.entered_standby);
+        try std.testing.expect(res.slept_ms >= 9);
+        try std.testing.expectEqual(@as(u8, 0), hw.seen_lpscr_at_wait);
+        try std.testing.expectEqual(@as(u32, 0), hw.seen_scr_at_wait & board.power_modes.scr_sleepdeep);
+        uptime += 10;
+    }
+    try std.testing.expectEqual(@as(u32, 32), hw.wait_calls);
+
+    // Input or active EPD refresh suppresses WFI immediately.
+    const busy_res = runPowerGovernorStep(
+        &gov,
+        hw.bus(),
+        .{ .user_idle_ms = 100, .epd_refresh_active = true },
+        10,
+        uptime,
+        false,
+        false,
+        &btn_start,
+        &btn_was,
+        MockPowerHw.waitHook,
+    );
+    try std.testing.expect(!busy_res.entered_wfi and !busy_res.entered_standby);
+    try std.testing.expectEqual(@as(u32, 32), hw.wait_calls);
+
+    // 2. Closing Hall cover with audio inactive + CPU1 quiesced enters real RA8P1 LPSCR Software Standby
+    //    keeping AGT0 running, and cleanly restores LPSCR/SCR/SDRAM/MSTPCR on wake.
+    hw.setPinHigh(board.gpio.buttons.cover_int_n, false); // active-LOW cover closed
+    const sby_res = runPowerGovernorStep(
+        &gov,
+        hw.bus(),
+        idle_snap,
+        10,
+        uptime,
+        false,
+        false,
+        &btn_start,
+        &btn_was,
+        MockPowerHw.waitHook,
+    );
+    try std.testing.expect(sby_res.entered_standby);
+    try std.testing.expectEqual(board.power_governor.SleepAction.enter_standby, sby_res.sleep_action);
+    try std.testing.expectEqual(board.power_modes.lpscr_lpmd_sw_standby, hw.seen_lpscr_at_wait);
+    try std.testing.expect((hw.seen_scr_at_wait & board.power_modes.scr_sleepdeep) != 0);
+    try std.testing.expectEqual(@as(u8, 1), hw.seen_sdself_at_wait);
+    try std.testing.expectEqual(@as(u32, 0), hw.seen_mstpd_at_wait & board.hal_mmio.mstp.mstpcrd_agt0);
+    try std.testing.expect(hw.seen_wupen1_at_wait != 0);
+    // Verify post-wake hardware restore.
+    try std.testing.expectEqual(board.power_modes.lpscr_lpmd_normal, hw.lpscr);
+    try std.testing.expectEqual(@as(u32, 0), hw.scr & board.power_modes.scr_sleepdeep);
+    try std.testing.expectEqual(@as(u8, 0), hw.sdself);
+    try std.testing.expectEqual(board.sdram_ospi_init.sdramc.kick, hw.sdrfen);
+
+    // 3. Opening Hall cover wakes cleanly without immediately re-entering WFI/Standby.
+    hw.setPinHigh(board.gpio.buttons.cover_int_n, true);
+    const calls_before_wake = hw.wait_calls;
+    const wake_res = runPowerGovernorStep(
+        &gov,
+        hw.bus(),
+        idle_snap,
+        10,
+        uptime + 10,
+        false,
+        false,
+        &btn_start,
+        &btn_was,
+        MockPowerHw.waitHook,
+    );
+    try std.testing.expectEqual(board.power_governor.SleepAction.wake, wake_res.sleep_action);
+    try std.testing.expect(!wake_res.entered_wfi and !wake_res.entered_standby);
+    try std.testing.expectEqual(calls_before_wake, hw.wait_calls);
+
+    // 4. Standby safety fallback: when CPU1 is active (not quiesced), fall back to Sleep WFI without touching LPSCR.
+    hw.cpu1_magic_ack = board.ipc_layout.mailbox_magic;
+    hw.cpu1_ready = 1;
+    hw.setPinHigh(board.gpio.buttons.cover_int_n, false);
+    const cpu1_fb = runPowerGovernorStep(
+        &gov,
+        hw.bus(),
+        idle_snap,
+        10,
+        uptime + 20,
+        false,
+        false,
+        &btn_start,
+        &btn_was,
+        MockPowerHw.waitHook,
+    );
+    try std.testing.expect(cpu1_fb.entered_wfi and !cpu1_fb.entered_standby);
+    try std.testing.expectEqual(board.power_modes.lpscr_lpmd_normal, hw.seen_lpscr_at_wait);
+
+    // 5. Standby safety fallback: when SDRAM self-refresh is unimplemented (SDSR stays 0),
+    //    restore SDSELF=0/SDRFEN=kick cleanly and fall back to Sleep WFI.
+    hw.cpu1_ready = 0;
+    hw.sdram_ack_self_refresh = false;
+    const sd_fb = runPowerGovernorStep(
+        &gov,
+        hw.bus(),
+        idle_snap,
+        10,
+        uptime + 30,
+        false,
+        false,
+        &btn_start,
+        &btn_was,
+        MockPowerHw.waitHook,
+    );
+    try std.testing.expect(sd_fb.entered_wfi and !sd_fb.entered_standby);
+    try std.testing.expectEqual(@as(u8, 0), hw.sdself);
+    try std.testing.expectEqual(board.sdram_ospi_init.sdramc.kick, hw.sdrfen);
+    try std.testing.expectEqual(board.power_modes.lpscr_lpmd_normal, hw.lpscr);
 }

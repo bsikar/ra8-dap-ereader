@@ -685,38 +685,53 @@ const FreestandingClock = struct {
     const dwt_ctrl_addr: usize = 0xE000_1000;
     const dwt_ctrl_cyccntena: u32 = 1 << 0;
     const dwt_cyccnt_addr: usize = 0xE000_1004;
+    const syst_rvr_addr: usize = 0xE000_E014;
+    const syst_cvr_addr: usize = 0xE000_E018;
+    const syst_val_mask: u32 = 0x00FF_FFFF;
     const cycles_per_ms: u64 = 1_000_000; // RA8P1 Cortex-M85 CPUCLK0 = 1 GHz
+    const unclocked_probe_spins: u32 = 64;
 
     now_ms: u64 = 1,
     last_cyccnt: u32 = 0,
     sub_cycles: u64 = 0,
-    dwt_seen: bool = false,
+    last_systick: u32 = 0,
     last_agt: u16 = 32_767,
-    sub_ticks: u32 = 0,
+    sub_agt_num: u64 = 0,
+    dwt_seen: bool = false,
+    systick_seen: bool = false,
     agt_seen: bool = false,
     mmio_valid: bool = false,
 
     fn start(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus) void {
-        // Enable Armv8-M DWT_CYCCNT (1 ns / 1 GHz monotonic cycle counter when CPU0 is active).
+        self.* = .{ .now_ms = @max(self.now_ms, 1) };
         mmio.write32(demcr_addr, mmio.read32(demcr_addr) | demcr_trcena);
         mmio.write32(dwt_cyccnt_addr, 0);
         mmio.write32(dwt_ctrl_addr, mmio.read32(dwt_ctrl_addr) | dwt_ctrl_cyccntena);
         self.last_cyccnt = mmio.read32(dwt_cyccnt_addr);
-        self.sub_cycles = 0;
-        self.dwt_seen = false;
-        // Also arm AGT0 (32.768 kHz LOCO) as secondary low-power timebase.
+        self.last_systick = mmio.read32(syst_cvr_addr) & syst_val_mask;
         _ = board.hal_mmio.timers.startAgtPeriodic(mmio, 0, 32_767, 0x40, 0x00);
         if (board.hal_mmio.timers.agtBase(0)) |base| {
             self.last_agt = mmio.read16(base + board.hal_mmio.timers.off_agt);
             self.mmio_valid = true;
         }
-        if (self.now_ms == 0) self.now_ms = 1;
     }
 
-    /// Read real elapsed milliseconds from DWT_CYCCNT (1 GHz CPUCLK0) or AGT0
-    /// (32.768 kHz LOCO). Never fabricates `fallback_dt_ms` once a real hardware
-    /// counter is live (prevents idle spin loops from racing `now_ms` ahead of
-    /// touch-gesture / button-debounce timers).
+    fn hasHardwareClock(self: *const FreestandingClock) bool {
+        return self.dwt_seen or self.systick_seen or self.agt_seen;
+    }
+
+    fn addCycles(self: *FreestandingClock, delta: u64) u32 {
+        self.sub_cycles +|= delta;
+        const ms: u32 = @intCast(self.sub_cycles / cycles_per_ms);
+        if (ms > 0) {
+            self.sub_cycles -= @as(u64, ms) * cycles_per_ms;
+            self.now_ms +|= ms;
+        }
+        return ms;
+    }
+
+    /// Read real elapsed ms from DWT_CYCCNT, SysTick, or AGT0 without fabricating
+    /// `fallback_dt_ms` once any hardware counter is live.
     fn sampleDtMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, fallback_dt_ms: u32) u32 {
         if (self.mmio_valid) {
             const cur_cyc = mmio.read32(dwt_cyccnt_addr);
@@ -724,34 +739,37 @@ const FreestandingClock = struct {
             if (delta_cyc != 0) {
                 self.dwt_seen = true;
                 self.last_cyccnt = cur_cyc;
-                self.sub_cycles +|= delta_cyc;
-                const ms: u32 = @intCast(self.sub_cycles / cycles_per_ms);
-                if (ms > 0) {
-                    self.sub_cycles -= @as(u64, ms) * cycles_per_ms;
-                    self.now_ms +|= ms;
-                    return ms;
-                }
-                return 0;
+                return self.addCycles(delta_cyc);
             }
             if (self.dwt_seen) return 0;
+
+            const rvr = mmio.read32(syst_rvr_addr) & syst_val_mask;
+            if (rvr != 0) {
+                const cur_syst = mmio.read32(syst_cvr_addr) & syst_val_mask;
+                if (cur_syst != self.last_systick) {
+                    const prev = self.last_systick;
+                    self.last_systick = cur_syst;
+                    self.systick_seen = true;
+                    if (prev > rvr) return 0;
+                    const delta_syst: u64 = if (prev >= cur_syst) prev - cur_syst else (@as(u64, rvr) + 1 - cur_syst) + prev;
+                    return self.addCycles(delta_syst);
+                }
+                if (self.systick_seen) return 0;
+            }
 
             if (board.hal_mmio.timers.agtBase(0)) |base| {
                 const cur = mmio.read16(base + board.hal_mmio.timers.off_agt);
                 if (cur != self.last_agt) {
                     self.agt_seen = true;
-                    const delta: u32 = if (self.last_agt >= cur)
-                        @as(u32, self.last_agt - cur)
-                    else
-                        (32_768 - @as(u32, cur)) + @as(u32, self.last_agt);
+                    const delta: u64 = if (self.last_agt >= cur) self.last_agt - cur else (32_768 - @as(u64, cur)) + self.last_agt;
                     self.last_agt = cur;
-                    self.sub_ticks +|= delta;
-                    const ms: u32 = (self.sub_ticks * 1000) / 32_768;
+                    self.sub_agt_num +|= delta * 1000;
+                    const ms: u32 = @intCast(self.sub_agt_num / 32_768);
                     if (ms > 0) {
-                        self.sub_ticks -|= (ms * 32_768) / 1000;
+                        self.sub_agt_num -= @as(u64, ms) * 32_768;
                         self.now_ms +|= ms;
-                        return ms;
                     }
-                    return 0;
+                    return ms;
                 }
                 if (self.agt_seen) return 0;
             }
@@ -760,22 +778,46 @@ const FreestandingClock = struct {
         return fallback_dt_ms;
     }
 
+    fn noteSleepMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, agt_slept_ms: u32) u32 {
+        const active_ms = self.sampleDtMs(mmio, 0);
+        if (agt_slept_ms <= active_ms) return active_ms;
+        self.now_ms +|= agt_slept_ms - active_ms;
+        if (self.mmio_valid) {
+            self.last_cyccnt = mmio.read32(dwt_cyccnt_addr);
+            self.last_systick = mmio.read32(syst_cvr_addr) & syst_val_mask;
+        }
+        return agt_slept_ms;
+    }
+
     fn nowMs(ptr: *anyopaque) u64 {
         const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
-        if (self.mmio_valid) {
-            _ = self.sampleDtMs(board.hal_mmio.HardwareMmio.bus(), 0);
-        }
+        if (self.mmio_valid) _ = self.sampleDtMs(board.hal_mmio.HardwareMmio.bus(), 0);
         return self.now_ms;
+    }
+
+    fn delayMsWithMmio(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, ms: u32) void {
+        if (ms == 0) return;
+        _ = self.sampleDtMs(mmio, 0);
+        const target_ms = self.now_ms +| ms;
+        const start_cyc = self.sub_cycles;
+        const start_agt = self.sub_agt_num;
+        var unclocked_spins: u32 = 0;
+        while (true) {
+            _ = self.sampleDtMs(mmio, 0);
+            if (self.hasHardwareClock()) {
+                const sub_ok = if (self.dwt_seen or self.systick_seen) self.sub_cycles >= start_cyc else self.sub_agt_num >= start_agt;
+                if (self.now_ms > target_ms or (self.now_ms == target_ms and sub_ok)) return;
+                unclocked_spins = 0;
+            } else {
+                unclocked_spins += 1;
+                if (unclocked_spins >= unclocked_probe_spins) return;
+            }
+        }
     }
 
     fn delayMs(ptr: *anyopaque, ms: u32) void {
         const self: *FreestandingClock = @ptrCast(@alignCast(ptr));
-        const target = self.now_ms +| ms;
-        var spins: u32 = 0;
-        while (self.now_ms < target and spins < 4096) : (spins += 1) {
-            _ = self.sampleDtMs(board.hal_mmio.HardwareMmio.bus(), 1);
-        }
-        if (self.now_ms < target) self.now_ms = target;
+        self.delayMsWithMmio(board.hal_mmio.HardwareMmio.bus(), ms);
     }
 };
 
@@ -895,35 +937,32 @@ pub fn bootCpu0() callconv(.c) noreturn {
         const cpu1_ready_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
         const cpu0_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu0_heartbeat_ms");
 
+        var pacer: hw_wavec_hooks.Cpu0LoopPacer = .{};
         while (true) {
             const touch_ev = cpu0_system_storage.pollTouchHardwareAt(cpu0_clock.now_ms);
             const btn_ev = cpu0_system_storage.pollButtonsHardwareAt(cpu0_clock.now_ms);
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
-            const cpu1_ready = (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0;
-            cpu0_system_storage.serviceAudioIpc(cpu1_ready);
-            const dt_ms = cpu0_clock.sampleDtMs(mmio, 16);
+            cpu0_system_storage.serviceAudioIpc((mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0);
+            pacer.accumulate(cpu0_clock.sampleDtMs(mmio, 16));
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
-            const step_dt = if (dt_ms > 0) dt_ms else 1;
-            _ = cpu0_system_storage.tick(step_dt);
-            _ = cpu0_clock.sampleDtMs(mmio, 0);
+            const has_work = touch_ev or btn_ev or cpu0_system_storage.tick_count == 0 or
+                cpu0_system_storage.runtime.quick_shade_requested or cpu0_system_storage.runtime.compositor.dirty.isDirty();
+            const step_opt = pacer.takeStepDt(has_work);
+            const gov_dt_ms: u32 = if (step_opt) |step_dt| blk: {
+                _ = cpu0_system_storage.tick(step_dt);
+                break :blk step_dt;
+            } else 0;
+            pacer.accumulate(cpu0_clock.sampleDtMs(mmio, 0));
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
             cpu0_system_storage.pollFastHardwareServices(cpu0_clock.now_ms);
-            const therm_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n);
-            const therm_alert_now = !therm_pin.readHigh();
-            if ((cpu0_system_storage.tick_count & 15) == 0 or
-                therm_alert_now != cpu0_system_storage.last_telemetry.therm_alert_active)
-            {
+            const therm_alert_now = !board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n).readHigh();
+            if (pacer.pollTelemetryDue(gov_dt_ms, cpu0_system_storage.tick_count, step_opt != null, therm_alert_now != cpu0_system_storage.last_telemetry.therm_alert_active)) {
                 cpu0_system_storage.pollHardwareTelemetry(mmio, cpu0_clock.now_ms);
                 cpu0_system_storage.pollHardwareServices(cpu0_clock.now_ms);
             }
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
-            cpu0_system_storage.wavec_hooks.stepPowerGovernor(
-                &cpu0_system_storage,
-                mmio,
-                dt_ms,
-                cpu0_clock.now_ms,
-                touch_ev or btn_ev,
-            );
+            const slept_ms = cpu0_system_storage.wavec_hooks.stepPowerGovernor(&cpu0_system_storage, mmio, gov_dt_ms, cpu0_clock.now_ms, touch_ev or btn_ev);
+            if (slept_ms > 0) pacer.accumulate(cpu0_clock.noteSleepMs(mmio, slept_ms));
         }
     }
     while (true) {}
@@ -1177,4 +1216,152 @@ test "cpu0 system fault injection: unknown app launch, initHardware failure/roll
     try sys.init();
     try std.testing.expectEqual(@as(?board.board_init.Cpu0BoardHandles, null), sys.board_handles);
     try std.testing.expectEqual(@as(usize, 1), sys.flight_recorder.count);
+}
+
+test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4096 spins) without skewing now_ms" {
+    const MockClockHw = struct {
+        dwt: u32 = 0,
+        dwt_step: u32 = 0,
+        syst_rvr: u32 = 0,
+        syst_cvr: u32 = 0,
+        syst_step: u32 = 0,
+        agt_cnt: u16 = 32_767,
+        agt_step: u16 = 0,
+        reads: u32 = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(ptr: *anyopaque, addr: usize) u16 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (board.hal_mmio.timers.agtBase(0)) |agt_base| {
+                if (addr == agt_base + board.hal_mmio.timers.off_agt) {
+                    s.reads += 1;
+                    if (s.agt_step > 0) {
+                        if (s.agt_cnt >= s.agt_step) {
+                            s.agt_cnt -= s.agt_step;
+                        } else {
+                            s.agt_cnt = @intCast(32_768 - (s.agt_step - s.agt_cnt));
+                        }
+                    }
+                    return s.agt_cnt;
+                }
+            }
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == FreestandingClock.dwt_cyccnt_addr) {
+                s.reads += 1;
+                s.dwt +%= s.dwt_step;
+                return s.dwt;
+            }
+            if (addr == FreestandingClock.syst_rvr_addr) return s.syst_rvr;
+            if (addr == FreestandingClock.syst_cvr_addr) {
+                s.reads += 1;
+                if (s.syst_step > 0 and s.syst_rvr > 0) {
+                    const period = s.syst_rvr + 1;
+                    if (s.syst_cvr >= s.syst_step) {
+                        s.syst_cvr -= s.syst_step;
+                    } else {
+                        s.syst_cvr = period - (s.syst_step - s.syst_cvr);
+                    }
+                }
+                return s.syst_cvr;
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == FreestandingClock.dwt_cyccnt_addr) s.dwt = val;
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    // 1. DWT_CYCCNT active @ 200 cycles/read: 2 ms = 2,000,000 cycles = 10,000 reads (> 4096 cap!).
+    //    Start near 32-bit wraparound and with sub_cycles = 600,000 to verify wrap + full duration.
+    var dwt_hw: MockClockHw = .{ .dwt_step = 200 };
+    var clk: FreestandingClock = .{};
+    clk.start(dwt_hw.bus());
+    dwt_hw.dwt = 0xFFFF_FE00;
+    clk.last_cyccnt = dwt_hw.dwt;
+    clk.sub_cycles = 600_000;
+    clk.now_ms = 50;
+    dwt_hw.reads = 0;
+
+    clk.delayMsWithMmio(dwt_hw.bus(), 2);
+    // Must NOT exit early at 4096 spins; must wait >= 10,000 reads (~2.0 ms).
+    try std.testing.expect(dwt_hw.reads >= 10_000);
+    try std.testing.expectEqual(@as(u64, 52), clk.now_ms);
+    try std.testing.expect(clk.sub_cycles >= 600_000);
+
+    // 2. SysTick down-counter fallback when DWT is stopped (10 ms reload @ 1 GHz, 500 cycles/read).
+    var syst_hw: MockClockHw = .{
+        .dwt_step = 0,
+        .syst_rvr = 10_000_000 - 1,
+        .syst_cvr = 500_000,
+        .syst_step = 500,
+    };
+    var syst_clk: FreestandingClock = .{};
+    syst_clk.start(syst_hw.bus());
+    syst_hw.reads = 0;
+    const syst_start_ms = syst_clk.now_ms;
+    syst_clk.delayMsWithMmio(syst_hw.bus(), 3); // crosses SysTick 0->9,999,999 reload!
+    try std.testing.expect(syst_clk.systick_seen and !syst_clk.dwt_seen);
+    try std.testing.expect(syst_hw.reads >= 6_000);
+    try std.testing.expectEqual(syst_start_ms + 3, syst_clk.now_ms);
+
+    // 3. AGT0 (32.768 kHz LOCO) fallback when DWT and SysTick are stopped.
+    var agt_hw: MockClockHw = .{ .agt_cnt = 100, .agt_step = 8 };
+    var agt_clk: FreestandingClock = .{};
+    agt_clk.start(agt_hw.bus());
+    const agt_start_ms = agt_clk.now_ms;
+    agt_clk.delayMsWithMmio(agt_hw.bus(), 5); // ~164 ticks -> wraps across 0->32,767
+    try std.testing.expect(agt_clk.agt_seen and !agt_clk.dwt_seen and !agt_clk.systick_seen);
+    try std.testing.expectEqual(agt_start_ms + 5, agt_clk.now_ms);
+
+    // 4. Unclocked stub MMIO bus: returns cleanly after bounded probe without skewing now_ms.
+    var stub_hw: MockClockHw = .{};
+    var stub_clk: FreestandingClock = .{};
+    stub_clk.start(stub_hw.bus());
+    stub_clk.now_ms = 123;
+    stub_clk.delayMsWithMmio(stub_hw.bus(), 50);
+    try std.testing.expect(!stub_clk.hasHardwareClock());
+    try std.testing.expectEqual(@as(u64, 123), stub_clk.now_ms);
+
+    // 5. noteSleepMs: real silicon (DWT paused during WFI, AGT0 advanced 10 ms) advances now_ms by 10;
+    //    emulator (DWT already advanced 10 ms alongside AGT0) never double-counts.
+    dwt_hw.dwt_step = 0;
+    const before_si = clk.now_ms;
+    try std.testing.expectEqual(@as(u32, 10), clk.noteSleepMs(dwt_hw.bus(), 10));
+    try std.testing.expectEqual(before_si + 10, clk.now_ms);
+
+    dwt_hw.dwt +%= 10_000_000;
+    const before_emu = clk.now_ms;
+    try std.testing.expectEqual(@as(u32, 10), clk.noteSleepMs(dwt_hw.bus(), 10));
+    try std.testing.expectEqual(before_emu + 10, clk.now_ms);
+}
+
+test "FullSystem.tick accepts dt_ms=0 cleanly without fabricating elapsed time" {
+    if (!full_stack_enabled) return;
+    var sys: FullSystem = undefined;
+    try sys.init();
+    defer sys.deinit();
+    const res = sys.tick(0);
+    try std.testing.expectEqualStrings("launcher", res.active_app_id);
+    try std.testing.expectEqual(@as(u32, 1), sys.tick_count);
 }

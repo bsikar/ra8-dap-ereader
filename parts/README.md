@@ -65,7 +65,9 @@ zig test parts/sdcard.zig
 
 `parts/manifest.toml` declares `[board]` (`name = "ra8-dap-ereader"`,
 `base_mcu = "ra8p1"`, `sd_writable = true`) and all 25 custom Rev 1.1 `[[part]]`
-entries in the exact schema parsed by `ra8-emulator` `src/board/parts_manifest.zig`.
+entries in the exact schema parsed by
+[bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator)
+(`ra8.board.parts_manifest`).
 
 ```sh
 # Run standalone ra8_emulator CLI with declarative parts directory + writable FAT32 SD image:

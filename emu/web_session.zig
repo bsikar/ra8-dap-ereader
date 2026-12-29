@@ -7,222 +7,47 @@
 //! Hosts CPU0 (Cortex-M85) + optional CPU1 (Cortex-M33), lock-stepped simulation
 //! pumping, `TT21100` touch injection (`0..1071 x 0..1447`), full `parts/board_controls.zig`
 //! forwarding, `ED060KHE` generation-tracked 4-bit grayscale PNG encoding (`web_png.zig`),
-//! live `SSIE1` stereo `i16` PCM ring tapping (teeing non-destructively ahead of
-//! `ES9039Q2M`), traversal-safe virtual FAT32 microSD upload/listing (`web_sd.zig`),
-//! and structured JSON status/telemetry/fault serialization.
+//! live `SSIE1` stereo `i16` PCM ring tapping (`web_audio.zig`), traversal-safe
+//! virtual FAT32 microSD upload/listing (`web_sd.zig`), and JSON status/telemetry
+//! serialization (`web_session_json.zig`).
 const std = @import("std");
 const ra8 = @import("ra8");
 
 const board = @import("parts");
 const e2e_boot = @import("e2e_boot.zig");
+const web_audio = @import("web_audio.zig");
 const web_png = @import("web_png.zig");
 const web_sd = @import("web_sd.zig");
+const web_session_json = @import("web_session_json.zig");
 
 const pins = board.pins;
 const cp = ra8.board.custom_part;
-const elf_mod = ra8.board.image.elf;
 const ssie = ra8.chip.periph.ssie;
 
-pub const max_elf_bytes: usize = 16 * 1024 * 1024;
+pub const max_elf_bytes = web_session_json.max_elf_bytes;
 pub const max_sd_file_bytes: usize = web_sd.max_sd_file_bytes;
 pub const max_sd_path_len: usize = web_sd.max_sd_path_len;
-pub const max_elf_name_len: usize = 128;
-pub const panel_width: u16 = board.epd_ed060khe.width;
-pub const panel_height: u16 = board.epd_ed060khe.height;
-pub const audio_ring_frames: usize = 32_768;
+pub const max_elf_name_len = web_session_json.max_elf_name_len;
+pub const panel_width = web_session_json.panel_width;
+pub const panel_height = web_session_json.panel_height;
+pub const audio_ring_frames = web_audio.audio_ring_frames;
 
 pub const validateSdRelPath = web_sd.validateSdRelPath;
 pub const writeJsonEscaped = web_sd.writeJsonEscaped;
 pub const StreamReadError = web_sd.StreamReadError;
 pub const StreamReadFn = web_sd.StreamReadFn;
 
-pub const ElfSlot = enum {
-    cpu0,
-    cpu1,
-};
+pub const ElfSlot = web_session_json.ElfSlot;
+pub const TouchAction = web_session_json.TouchAction;
+pub const Options = web_session_json.Options;
+pub const AudioChunk = web_audio.AudioChunk;
+pub const FrameResult = web_session_json.FrameResult;
+pub const EventState = web_session_json.EventState;
+pub const SessionError = web_session_json.SessionError;
+pub const validateElfBytes = web_session_json.validateElfBytes;
 
-pub const TouchAction = enum {
-    down,
-    move,
-    up,
-    cancel,
-
-    fn toCustomPart(self: TouchAction) cp.TouchAction {
-        return switch (self) {
-            .down => .down,
-            .move => .move,
-            .up => .up,
-            .cancel => .cancel,
-        };
-    }
-};
-
-pub const Options = struct {
-    io: std.Io,
-    cpu0_elf: ?[]const u8 = null,
-    cpu0_name: []const u8 = "cpu0.elf",
-    cpu1_elf: ?[]const u8 = null,
-    cpu1_name: []const u8 = "cpu1.elf",
-    cpu0_elf_path: ?[]const u8 = null,
-    cpu1_elf_path: ?[]const u8 = null,
-    sd_image_path: ?[]const u8 = null,
-    sd_writable: bool = false,
-    paused: bool = false,
-    cpu0_insns_per_ms: u64 = 250_000,
-    cpu1_insns_per_ms: u64 = 20_000,
-    tick_ms: u32 = 10,
-    png_compression: web_png.Compression = .fast,
-};
-
-pub const AudioChunk = struct {
-    samples_copied: usize,
-    sample_rate_hz: u32,
-    seq: u64,
-    dropped_frames: u64 = 0,
-};
-
-pub const FrameResult = struct {
-    /// Owned PNG bytes (`null` when `after_gen` matches current `refresh_count`).
-    png: ?[]u8,
-    refresh_count: u64,
-    width: u16,
-    height: u16,
-    frontlight_cool: u16,
-    frontlight_warm: u16,
-};
-
-pub const EventState = struct {
-    refresh_count: u64,
-    audio_seq: u64,
-    paused: bool,
-    frontlight_cool: u16,
-    frontlight_warm: u16,
-    fault_count: u32,
-    has_critical_fault: bool,
-    sim_time_ns: u64,
-    boot_generation: u32,
-};
-
-pub const SessionError = error{
-    InvalidElfMagic,
-    ElfTooLarge,
-    InvalidElfImage,
-    NoSession,
-    NoBoardState,
-    InvalidTouchCoords,
-    TouchInjectFailed,
-    InvalidSdPath,
-    SdFileTooLarge,
-};
-
-/// Validate an uploaded ELF image (`\x7fELF` header, <= 16 MiB, parseable by `ra8`).
-pub fn validateElfBytes(bytes: []const u8) error{ ElfTooLarge, InvalidElfMagic, InvalidElfImage }!void {
-    if (bytes.len > max_elf_bytes) return error.ElfTooLarge;
-    if (bytes.len < 52 or !std.mem.eql(u8, bytes[0..4], "\x7fELF")) return error.InvalidElfMagic;
-    _ = elf_mod.Image.init(bytes) catch return error.InvalidElfImage;
-}
-
-const AudioTapRing = struct {
-    ring: [audio_ring_frames * 2]i16 = @splat(0),
-    total_frames: u64 = 0,
-    pending_left: i16 = 0,
-    word_phase: u1 = 0,
-    prev_tap: ?ssie.tap.Tap = null,
-    ssie_ch: ?*const ssie.Channel = null,
-    dac: ?*const board.ics.es9039q2m.Es9039q2m = null,
-
-    fn resetStream(self: *AudioTapRing) void {
-        self.pending_left = 0;
-        self.word_phase = 0;
-        self.prev_tap = null;
-        self.ssie_ch = null;
-        self.dac = null;
-    }
-
-    fn tapThunk(ctx: *anyopaque, word: u32) void {
-        const self: *AudioTapRing = @ptrCast(@alignCast(ctx));
-        if (self.prev_tap) |prev| {
-            prev.sample(prev.context, word);
-        }
-        const s16 = self.decodeSampleI16(word);
-        if (self.word_phase == 0) {
-            self.pending_left = s16;
-            self.word_phase = 1;
-        } else {
-            self.word_phase = 0;
-            self.pushStereoFrame(self.pending_left, s16);
-        }
-    }
-
-    fn decodeSampleI16(self: *const AudioTapRing, word: u32) i16 {
-        const raw: i32 = @bitCast(word);
-        if (self.ssie_ch) |ch| {
-            if (ssie.tap.shape(ch.ssicr)) |sh| {
-                const v = sh.value(word);
-                if (sh.data_bits <= 16) {
-                    const shift: u4 = @intCast(16 - sh.data_bits);
-                    const s16_raw: i16 = @truncate(@as(i32, @bitCast(v)));
-                    return s16_raw << shift;
-                }
-                const down: u5 = @intCast(sh.data_bits - 16);
-                const sign_shift: u5 = @intCast(32 - sh.data_bits);
-                const signed: i32 = @as(i32, @bitCast(v << sign_shift)) >> sign_shift;
-                return @truncate(signed >> down);
-            }
-        }
-        const bits: u8 = if (self.dac) |d| d.bit_depth else 16;
-        if (bits == 16) {
-            const upper = word & 0xFFFF_0000;
-            if (upper == 0x0000_0000 or upper == 0xFFFF_0000) {
-                return @truncate(raw);
-            }
-        } else if (bits == 24) {
-            const upper = word & 0xFF00_0000;
-            if (upper == 0x0000_0000 or upper == 0xFF00_0000) {
-                const s24: i24 = @truncate(raw);
-                return @truncate(s24 >> 8);
-            }
-        }
-        return @truncate(raw >> 16);
-    }
-
-    fn pushStereoFrame(self: *AudioTapRing, left: i16, right: i16) void {
-        const slot: usize = @intCast(self.total_frames % audio_ring_frames);
-        self.ring[slot * 2] = left;
-        self.ring[slot * 2 + 1] = right;
-        self.total_frames +%= 1;
-    }
-
-    fn readSince(self: *const AudioTapRing, since_seq: u64, out_pcm: []i16, sample_rate_hz: u32) AudioChunk {
-        const head = self.total_frames;
-        if (since_seq >= head or out_pcm.len < 2) {
-            return .{
-                .samples_copied = 0,
-                .sample_rate_hz = sample_rate_hz,
-                .seq = head,
-                .dropped_frames = 0,
-            };
-        }
-        const oldest = head -| audio_ring_frames;
-        const dropped: u64 = if (since_seq < oldest) oldest - since_seq else 0;
-        const start = @max(since_seq, oldest);
-        const avail_frames = head - start;
-        const max_out_frames: u64 = @intCast(out_pcm.len / 2);
-        const copy_frames: usize = @intCast(@min(avail_frames, max_out_frames));
-
-        for (0..copy_frames) |i| {
-            const slot: usize = @intCast((start + i) % audio_ring_frames);
-            out_pcm[i * 2] = self.ring[slot * 2];
-            out_pcm[i * 2 + 1] = self.ring[slot * 2 + 1];
-        }
-        return .{
-            .samples_copied = copy_frames * 2,
-            .sample_rate_hz = sample_rate_hz,
-            .seq = start + copy_frames,
-            .dropped_frames = dropped,
-        };
-    }
-};
+const AudioTapRing = web_audio.AudioTapRing;
+const readBoundedFileAlloc = web_session_json.readBoundedFileAlloc;
 
 pub const WebSession = struct {
     allocator: std.mem.Allocator,
@@ -599,30 +424,8 @@ pub const WebSession = struct {
     pub fn eventState(self: *WebSession) EventState {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-
-        var out: EventState = .{
-            .refresh_count = 0,
-            .audio_seq = self.audio_tap.total_frames,
-            .paused = self.paused,
-            .frontlight_cool = 0,
-            .frontlight_warm = 0,
-            .fault_count = 0,
-            .has_critical_fault = false,
-            .sim_time_ns = 0,
-            .boot_generation = self.boot_generation,
-        };
-        const op = &(self.opened orelse return out);
-        const brd = op.board();
-        if (board.EreaderState.fromBoard(brd)) |st| {
-            out.refresh_count = st.epd.refresh_count;
-            out.frontlight_cool = st.epd.frontlight.cool_permille;
-            out.frontlight_warm = st.epd.frontlight.warm_permille;
-            out.sim_time_ns = st.now_ns;
-        }
-        const frep = ra8.session.custom_part.faultReport(brd);
-        out.fault_count = @intCast(frep.faults.count);
-        out.has_critical_fault = frep.hasCritical();
-        return out;
+        const brd: ?*ra8.board.board.Board = if (self.opened) |*op| op.board() else null;
+        return web_session_json.buildEventState(brd, self.audio_tap.total_frames, self.paused, self.boot_generation);
     }
 
     pub fn maxSdUploadBytes(self: *const WebSession) u64 {
@@ -768,33 +571,33 @@ pub const WebSession = struct {
         const store: web_sd.SectorStore = if (self.disk_sd) |dc| dc.store() else .{ .mem_ro = &brd.host_card.img };
         const sd_sum: web_sd.SdSummary = if (st.sd.card_present) web_sd.summarizeStore(self.allocator, store) else .{};
 
-        try writer.writeAll("{\"board\":");
-        try writeJsonEscaped(writer, sinfo.part_name);
-        try writer.print(",\"paused\":{},\"boot_generation\":{d},\"sim_time_ns\":{d},\"refresh_count\":{d}", .{ self.paused, self.boot_generation, st.now_ns, st.epd.refresh_count });
-        try writer.print(",\"panel\":{{\"width\":{d},\"height\":{d}}}", .{ panel_width, panel_height });
-        try writer.print(",\"frontlight\":{{\"cool_permille\":{d},\"warm_permille\":{d},\"enabled\":{}}}", .{ st.epd.frontlight.cool_permille, st.epd.frontlight.warm_permille, st.epd.frontlight.enabled() });
-
-        const audio_snap = sinfo.audio orelse cp.AudioSnapshot{};
-        try writer.print(",\"audio_seq\":{d},\"audio\":{{\"seq\":{d},\"sample_rate_hz\":{d},\"muted\":{},\"volume_half_db\":{d},\"route\":", .{
-            self.audio_tap.total_frames, self.audio_tap.total_frames, audio_snap.sample_rate_hz, audio_snap.muted, audio_snap.volume_half_db,
-        });
-        try writeJsonEscaped(writer, audio_snap.route);
-        try writer.writeAll(",\"amp_mode\":");
-        try writeJsonEscaped(writer, audio_snap.amp_mode);
-        try writer.writeAll("},\"elfs\":{\"cpu0\":{\"loaded\":");
-        try writer.print("{},\"name\":", .{self.cpu0_elf_bytes != null});
-        try writeJsonEscaped(writer, self.cpu0Name());
-        try writer.print(",\"size\":{d},\"fallback\":{}}},\"cpu1\":{{\"loaded\":{},\"name\":", .{
-            if (self.cpu0_elf_bytes) |b| b.len else 0, self.cpu0_is_fallback, self.cpu1_loaded,
-        });
-        try writeJsonEscaped(writer, self.cpu1Name());
-        try writer.print(",\"size\":{d}}}}}", .{if (self.cpu1_elf_bytes) |b| b.len else 0});
-        try writer.print(
-            ",\"sd\":{{\"present\":{},\"mounted\":{},\"capacity_bytes\":{d},\"file_count\":{d},\"total_bytes\":{d},\"max_upload_bytes\":{d},\"disk_backed\":{}}}",
-            .{ st.sd.card_present, st.sd.mounted_on_sdhi, st.sd.capacity_bytes, sd_sum.file_count, sd_sum.total_bytes, self.maxSdUploadBytes(), self.isSdDiskBacked() },
-        );
-
-        try web_sd.writeTelemetryAndFaultsJson(&sinfo.telemetry, &sinfo.faults, writer);
+        try web_session_json.writeStatusJson(.{
+            .part_name = sinfo.part_name,
+            .paused = self.paused,
+            .boot_generation = self.boot_generation,
+            .sim_time_ns = st.now_ns,
+            .refresh_count = st.epd.refresh_count,
+            .frontlight_cool = st.epd.frontlight.cool_permille,
+            .frontlight_warm = st.epd.frontlight.warm_permille,
+            .frontlight_enabled = st.epd.frontlight.enabled(),
+            .audio_seq = self.audio_tap.total_frames,
+            .audio_snap = sinfo.audio orelse cp.AudioSnapshot{},
+            .cpu0_loaded = self.cpu0_elf_bytes != null,
+            .cpu0_name = self.cpu0Name(),
+            .cpu0_size = if (self.cpu0_elf_bytes) |b| b.len else 0,
+            .cpu0_is_fallback = self.cpu0_is_fallback,
+            .cpu1_loaded = self.cpu1_loaded,
+            .cpu1_name = self.cpu1Name(),
+            .cpu1_size = if (self.cpu1_elf_bytes) |b| b.len else 0,
+            .sd_present = st.sd.card_present,
+            .sd_mounted = st.sd.mounted_on_sdhi,
+            .sd_capacity_bytes = st.sd.capacity_bytes,
+            .sd_summary = sd_sum,
+            .max_sd_upload_bytes = self.maxSdUploadBytes(),
+            .sd_disk_backed = self.isSdDiskBacked(),
+            .telemetry = &sinfo.telemetry,
+            .faults = &sinfo.faults,
+        }, writer);
     }
 
     pub fn statusJsonAlloc(self: *WebSession, allocator: std.mem.Allocator) ![]u8 {
@@ -977,20 +780,6 @@ pub const WebSession = struct {
         }
     }
 };
-
-fn readBoundedFileAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) ![]u8 {
-    var f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
-    defer f.close(io);
-    const st = try f.stat(io);
-    if (st.kind != .file or st.size == 0) return error.InvalidElfImage;
-    if (st.size > max_bytes) return error.ElfTooLarge;
-    const buf = try allocator.alloc(u8, @intCast(st.size));
-    errdefer allocator.free(buf);
-    var rbuf: [4096]u8 = undefined;
-    var r = f.reader(io, &rbuf);
-    try r.interface.readSliceAll(buf);
-    return buf;
-}
 
 test "web_session validates ELF headers and strictly rejects SD path traversal" {
     const gpa = std.testing.allocator;

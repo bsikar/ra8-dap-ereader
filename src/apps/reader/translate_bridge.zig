@@ -3,10 +3,12 @@
 //!
 //! Honest zero-heap translation bridge for `src/apps/reader/translate_overlay.zig`.
 //!
-//! 1. Real microSD Ethos-U55 Vela model probe (`ModelProbeHook`) inspecting
-//!    `/MODELS/MANGA_OCR.VELA` and `/MODELS/MANGA_NMT.VELA`. Returns honest
-//!    `.model_missing` (-> `.fallback_model_missing`) when models are absent or
-//!    invalid, and NEVER fabricates translations or fake confidence scores.
+//! 1. Real microSD Ethos-U55 `NPU1` (`.npub`) + `TMNT` (`.tmnt`) model probe
+//!    (`ModelProbeHook`) inspecting `/MODELS/MANGA_OCR.NPUB` (+ optional
+//!    `/MODELS/MANGA_DET.NPUB`) and `/MODELS/MANGA_NMT.TMNT`, plus `TRN1`
+//!    (`.trn1`) chapter sidecar probing. Returns honest `.model_missing`
+//!    (-> `.fallback_model_missing`) when models are absent or invalid, and
+//!    NEVER fabricates translations or fake confidence scores.
 //! 2. Optional user-configured Wi-Fi translation bridge (`TranslateHttpHook`):
 //!    deterministic HTTP POST JSON request builder + strict bounded JSON
 //!    response parser populating `TranslateOverlay` speech bubbles with real
@@ -16,16 +18,38 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const overlay = @import("translate_overlay.zig");
+pub const npu_probe = @import("npu_model_probe.zig");
 
-pub const default_ocr_model_path: []const u8 = "/MODELS/MANGA_OCR.VELA";
-pub const default_nmt_model_path: []const u8 = "/MODELS/MANGA_NMT.VELA";
+pub const ContainerError = npu_probe.ContainerError;
+pub const ModelContainerFormat = npu_probe.ModelContainerFormat;
+pub const Npu1Header = npu_probe.Npu1Header;
+pub const Npu1Region = npu_probe.Npu1Region;
+pub const Npu1RegionRole = npu_probe.Npu1RegionRole;
+pub const Npu1BlobInfo = npu_probe.Npu1BlobInfo;
+pub const TmntHeader = npu_probe.TmntHeader;
+pub const Trn1Header = npu_probe.Trn1Header;
+pub const detectContainerFormat = npu_probe.detectContainerFormat;
+pub const validateNpu1Header = npu_probe.validateNpu1Header;
+pub const validateNpu1Blob = npu_probe.validateNpu1Blob;
+pub const validateTmntHeader = npu_probe.validateTmntHeader;
+pub const validateTrn1Header = npu_probe.validateTrn1Header;
+pub const validateTrn1Sidecar = npu_probe.validateTrn1Sidecar;
+pub const isValidNpu1Header = npu_probe.isValidNpu1Header;
+pub const isValidTmntHeader = npu_probe.isValidTmntHeader;
+pub const isValidTrn1Header = npu_probe.isValidTrn1Header;
+pub const isValidModelHeader = npu_probe.isValidModelHeader;
+
+pub const default_det_model_path: []const u8 = "/MODELS/MANGA_DET.NPUB";
+pub const default_ocr_model_path: []const u8 = "/MODELS/MANGA_OCR.NPUB";
+pub const default_nmt_model_path: []const u8 = "/MODELS/MANGA_NMT.TMNT";
+pub const default_sidecar_dir: []const u8 = "/TRANSLATIONS";
 
 pub const max_endpoint_url_len: usize = 160;
 pub const max_api_key_len: usize = 96;
 pub const max_http_req_len: usize = 1024;
 pub const max_http_resp_len: usize = 8192;
 pub const max_json_depth: usize = 8;
-pub const min_vela_model_bytes: u64 = 16;
+pub const min_npu_model_bytes: u64 = npu_probe.npu1_header_bytes;
 
 pub const BridgeError = error{
     BufferTooSmall,
@@ -63,14 +87,47 @@ pub const BridgeFailure = enum(u8) {
 pub const ModelFileStatus = struct {
     exists: bool = false,
     size_bytes: u64 = 0,
+    format: ModelContainerFormat = .unknown,
+    valid_header: bool = false,
+    /// Compatibility alias populated by SD head-probe hooks.
     valid_vela_header: bool = false,
 
     pub fn isReady(self: ModelFileStatus) bool {
-        return self.exists and self.size_bytes >= min_vela_model_bytes and self.valid_vela_header;
+        return self.exists and self.size_bytes >= min_npu_model_bytes and (self.valid_header or self.valid_vela_header);
+    }
+
+    pub fn isReadyAs(self: ModelFileStatus, expected: ModelContainerFormat) bool {
+        if (!self.isReady()) return false;
+        const min_sz: u64 = switch (expected) {
+            .npu1 => npu_probe.npu1_header_bytes,
+            .tmnt => npu_probe.tmnt_header_bytes,
+            .trn1 => npu_probe.trn1_header_bytes,
+            .unknown => min_npu_model_bytes,
+        };
+        if (self.size_bytes < min_sz) return false;
+        return self.format == .unknown or self.format == expected;
+    }
+
+    /// Construct a validated `ModelFileStatus` from a file prefix read off microSD.
+    pub fn fromHeaderPrefix(head: []const u8, file_size: u64) ModelFileStatus {
+        const fmt = detectContainerFormat(head);
+        const valid = switch (fmt) {
+            .npu1 => if (validateNpu1Header(head, file_size)) |_| true else |_| false,
+            .tmnt => if (validateTmntHeader(head, file_size)) |_| true else |_| false,
+            .trn1 => if (validateTrn1Header(head, file_size)) |_| true else |_| false,
+            .unknown => false,
+        };
+        return .{
+            .exists = true,
+            .size_bytes = file_size,
+            .format = fmt,
+            .valid_header = valid,
+            .valid_vela_header = valid,
+        };
     }
 };
 
-/// Pluggable microSD model probe checking Ethos-U55 Vela binary presence and header magic.
+/// Pluggable microSD probe validating `NPU1` (`.npub`), `TMNT` (`.tmnt`), and `TRN1` (`.trn1`) headers.
 pub const ModelProbeHook = struct {
     ctx: ?*anyopaque = null,
     probe_file: *const fn (ctx: ?*anyopaque, path: []const u8) ModelFileStatus,
@@ -82,22 +139,27 @@ pub const ModelProbeHook = struct {
 
 pub const ModelProbeReport = struct {
     probed: bool = false,
+    det: ModelFileStatus = .{},
     ocr: ModelFileStatus = .{},
     nmt: ModelFileStatus = .{},
+    sidecar: ModelFileStatus = .{},
 
     pub fn bothReady(self: ModelProbeReport) bool {
-        return self.probed and self.ocr.isReady() and self.nmt.isReady();
+        if (!self.probed) return false;
+        if (!self.ocr.isReadyAs(.npu1) or !self.nmt.isReadyAs(.tmnt)) return false;
+        if (self.det.exists and !self.det.isReadyAs(.npu1)) return false;
+        return true;
+    }
+
+    pub fn hasSidecar(self: ModelProbeReport) bool {
+        return self.sidecar.isReadyAs(.trn1);
     }
 };
 
-/// Checks whether a file prefix carries a valid TFLite/Vela flatbuffer identifier
-/// (`"TFL3"` at bytes `4..8`) or explicit `"VELA"` magic at `0..4` / `4..8`.
+/// Compatibility wrapper used by SD head probes; validates real `NPU1` (`.npub`)
+/// and `TMNT` (`.tmnt`) headers only (rejects raw `"TFL3"` / `"VELA"` bytes).
 pub fn isValidVelaHeader(head: []const u8) bool {
-    if (head.len < 8) return false;
-    if (std.mem.eql(u8, head[4..8], "TFL3")) return true;
-    if (std.mem.eql(u8, head[0..4], "VELA")) return true;
-    if (std.mem.eql(u8, head[4..8], "VELA")) return true;
-    return false;
+    return isValidModelHeader(head);
 }
 
 pub const HttpPostRequest = struct {
@@ -228,7 +290,8 @@ pub const TranslateBridge = struct {
         self.pending_opts = opts;
     }
 
-    /// Probes `/MODELS/MANGA_OCR.VELA` and `/MODELS/MANGA_NMT.VELA` on microSD.
+    /// Probes `/MODELS/MANGA_OCR.NPUB`, optional `/MODELS/MANGA_DET.NPUB`, and
+    /// `/MODELS/MANGA_NMT.TMNT` on microSD.
     pub fn probeModels(self: *TranslateBridge) ModelProbeReport {
         const hook = self.model_probe orelse {
             self.last_probe = .{ .probed = false };
@@ -236,11 +299,24 @@ pub const TranslateBridge = struct {
         };
         const report = ModelProbeReport{
             .probed = true,
+            .det = hook.probe(default_det_model_path),
             .ocr = hook.probe(default_ocr_model_path),
             .nmt = hook.probe(default_nmt_model_path),
+            .sidecar = self.last_probe.sidecar,
         };
         self.last_probe = report;
         return report;
+    }
+
+    /// Probes a cached `TRN1` (`.trn1`) chapter translation sidecar on microSD.
+    pub fn probeSidecar(self: *TranslateBridge, path: []const u8) ModelFileStatus {
+        const hook = self.model_probe orelse {
+            self.last_probe.sidecar = .{};
+            return .{};
+        };
+        const st = hook.probe(path);
+        self.last_probe.sidecar = st;
+        return st;
     }
 
     /// Returns a drop-in `translate_overlay.NpuBackend` vtable for `TranslateOverlay`.
@@ -884,10 +960,15 @@ fn appendJsonEscaped(out: []u8, start_pos: usize, text: []const u8) BridgeError!
     return pos;
 }
 
-test "translate_bridge honest Vela model probe returns fallback_model_missing when absent" {
+test {
+    _ = npu_probe;
+}
+
+test "translate_bridge NPU1/TMNT/TRN1 probe returns fallback_model_missing when absent and rejects raw TFL3/VELA" {
     const MockSdProbe = struct {
         has_ocr: bool = false,
         has_nmt: bool = false,
+        has_trn1: bool = false,
         probed_ocr: u32 = 0,
         probed_nmt: u32 = 0,
 
@@ -898,7 +979,8 @@ test "translate_bridge honest Vela model probe returns fallback_model_missing wh
                 return .{
                     .exists = self.has_ocr,
                     .size_bytes = if (self.has_ocr) 2_400_000 else 0,
-                    .valid_vela_header = self.has_ocr,
+                    .format = if (self.has_ocr) .npu1 else .unknown,
+                    .valid_header = self.has_ocr,
                 };
             }
             if (std.mem.eql(u8, path, default_nmt_model_path)) {
@@ -906,7 +988,16 @@ test "translate_bridge honest Vela model probe returns fallback_model_missing wh
                 return .{
                     .exists = self.has_nmt,
                     .size_bytes = if (self.has_nmt) 6_100_000 else 0,
-                    .valid_vela_header = self.has_nmt,
+                    .format = if (self.has_nmt) .tmnt else .unknown,
+                    .valid_header = self.has_nmt,
+                };
+            }
+            if (std.mem.eql(u8, path, "/TRANSLATIONS/CH01.TRN1")) {
+                return .{
+                    .exists = self.has_trn1,
+                    .size_bytes = if (self.has_trn1) 1024 else 0,
+                    .format = if (self.has_trn1) .trn1 else .unknown,
+                    .valid_header = self.has_trn1,
                 };
             }
             return .{};
@@ -924,23 +1015,42 @@ test "translate_bridge honest Vela model probe returns fallback_model_missing wh
     try std.testing.expectEqual(@as(u32, 1), sd.probed_ocr);
     try std.testing.expectEqual(@as(u32, 1), sd.probed_nmt);
 
-    // Only OCR present, NMT still missing -> still fallback_model_missing.
+    // Only OCR .npub present, NMT .tmnt still missing -> still fallback_model_missing.
     sd.has_ocr = true;
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_model_missing, ov.requestPage(1, 1));
     try std.testing.expect(!bridge.last_probe.bothReady());
 
-    // Both Vela models present, but no local Ethos-U55 runtime bound -> honest fallback_no_npu.
+    // Both NPU1 OCR and TMNT NMT present, but no local Ethos-U55 runtime bound -> honest fallback_no_npu.
     sd.has_nmt = true;
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_no_npu, ov.requestPage(1, 2));
     try std.testing.expect(bridge.last_probe.bothReady());
     try std.testing.expectEqual(BridgeFailure.npu_runtime_unbound, bridge.last_failure);
     try std.testing.expectEqual(@as(usize, 0), ov.bubble_count);
 
-    // Vela header helper accepts TFL3 and VELA magic, rejects garbage.
-    try std.testing.expect(isValidVelaHeader("\x20\x00\x00\x00TFL3extra"));
-    try std.testing.expect(isValidVelaHeader("VELA\x01\x00\x00\x00"));
+    // TRN1 sidecar probe reports readiness cleanly.
+    try std.testing.expect(!bridge.probeSidecar("/TRANSLATIONS/CH01.TRN1").isReadyAs(.trn1));
+    sd.has_trn1 = true;
+    try std.testing.expect(bridge.probeSidecar("/TRANSLATIONS/CH01.TRN1").isReadyAs(.trn1));
+    try std.testing.expect(bridge.last_probe.hasSidecar());
+
+    // Raw uncontainerized TFL3/VELA headers are now rejected.
+    try std.testing.expect(!isValidVelaHeader("\x20\x00\x00\x00TFL3extra"));
+    try std.testing.expect(!isValidVelaHeader("VELA\x01\x00\x00\x00"));
     try std.testing.expect(!isValidVelaHeader("GARBAGE0"));
     try std.testing.expect(!isValidVelaHeader("short"));
+
+    // Valid NPU1 32-byte header prefix passes fromHeaderPrefix and isValidVelaHeader.
+    var npu_hdr: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, npu_hdr[0..4], npu_probe.npu1_magic, .little);
+    std.mem.writeInt(u32, npu_hdr[4..8], npu_probe.npu1_version, .little);
+    std.mem.writeInt(u32, npu_hdr[8..12], 4096, .little);
+    std.mem.writeInt(u32, npu_hdr[12..16], 1, .little);
+    std.mem.writeInt(u32, npu_hdr[16..20], 48, .little);
+    std.mem.writeInt(u32, npu_hdr[20..24], 128, .little);
+    try std.testing.expect(isValidVelaHeader(&npu_hdr));
+    const st = ModelFileStatus.fromHeaderPrefix(&npu_hdr, 4096);
+    try std.testing.expect(st.isReadyAs(.npu1));
+    try std.testing.expect(!st.isReadyAs(.tmnt));
 }
 
 test "translate_bridge Wi-Fi HTTP JSON round-trip populates TranslateOverlay bubbles and peek" {

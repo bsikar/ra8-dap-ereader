@@ -383,24 +383,32 @@ fn buildSampleRdic(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn buildSampleFwappV3(allocator: std.mem.Allocator) ![]u8 {
-    const hdr_sz: usize = 0xC4;
+    const hdr_sz: usize = 224;
     const code = [_]u8{ 0x00, 0xBF, 0x70, 0x47, 0x00, 0xBF, 0x70, 0x47 }; // nop; bx lr
     const out = try allocator.alloc(u8, hdr_sz + code.len);
     errdefer allocator.free(out);
     @memset(out, 0);
     @memcpy(out[0x00..0x04], "FWAP");
-    std.mem.writeInt(u32, out[0x04..0x08], 3, .little);
-    std.mem.writeInt(u32, out[0x08..0x0C], 3, .little);
-    @memcpy(out[0x0C..][0..11], "hello.fwapp");
-    @memcpy(out[0x24..][0..11], "Hello App!!");
-    @memcpy(out[0x44..][0..5], "0.1.0");
-    @memcpy(out[0x54..][0..7], "RA8 Lab");
-    std.mem.writeInt(u32, out[0x6C..0x70], 0x01, .little); // storage_read
-    std.mem.writeInt(u32, out[0x70..0x74], code.len, .little);
-    std.mem.writeInt(u32, out[0x74..0x78], 0, .little);
-    std.mem.writeInt(u32, out[0x78..0x7C], 0, .little);
-    std.mem.writeInt(u32, out[0x7C..0x80], std.hash.Crc32.hash(&code), .little);
-    std.mem.writeInt(u32, out[0xC0..0xC4], std.hash.Crc32.hash(out[0..0xC0]), .little);
+    std.mem.writeInt(u32, out[0x04..0x08], 3, .little); // format_version = 3
+    std.mem.writeInt(u16, out[0x08..0x0A], 3, .little); // abi_major = 3
+    std.mem.writeInt(u16, out[0x0A..0x0C], 0, .little); // abi_minor = 0
+    std.mem.writeInt(u16, out[0x0C..0x0E], 0, .little); // app_version_major
+    std.mem.writeInt(u16, out[0x0E..0x10], 1, .little); // app_version_minor
+    std.mem.writeInt(u16, out[0x10..0x12], 0, .little); // app_version_patch
+    std.mem.writeInt(u16, out[0x12..0x14], 0x0001, .little); // flags = pic_code
+    std.mem.writeInt(u32, out[0x14..0x18], 0, .little); // entry_offset
+    std.mem.writeInt(u32, out[0x18..0x1C], code.len, .little); // code_size
+    std.mem.writeInt(u32, out[0x1C..0x20], 0, .little); // data_size
+    std.mem.writeInt(u32, out[0x20..0x24], 0, .little); // bss_size
+    std.mem.writeInt(u32, out[0x24..0x28], 4096, .little); // stack_size
+    std.mem.writeInt(u32, out[0x28..0x2C], 32 * 1024, .little); // ram_cap_bytes
+    std.mem.writeInt(u32, out[0x2C..0x30], 64 * 1024, .little); // flash_cap_bytes
+    std.mem.writeInt(u64, out[0x30..0x38], 0x0003, .little); // display | storage
+    @memcpy(out[0x38..][0..11], "hello.fwapp");
+    @memcpy(out[0x58..][0..11], "Hello App!!");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&code, &digest, .{});
+    @memcpy(out[0x80..0xA0], &digest);
     @memcpy(out[hdr_sz..], &code);
     return out;
 }

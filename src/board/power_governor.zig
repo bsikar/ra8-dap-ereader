@@ -640,6 +640,8 @@ pub const PowerGovernor = struct {
     /// Timestamped Rev 1.1 hardware-sequenced rail application enforcing:
     /// - Audio pre-drop anti-back-powering (`AUDIO_MUTE_RELAY_N=0`, `AUDIO_DESK_EN=0`, `XU_CLK_SEL=0`,
     ///   `AUDIO_SRC_SEL0/1=0`, `XU_RESET_N=0`) before dropping `aux_en`/`dig_en`/`xu_core_en`
+    /// - Pop-free `AUDIO_MUTE_RELAY_N=0` when Desktop HV (`AUDIO_DESK_EN`/`AUDIO_HP_RAIL_SEL`)
+    ///   transitions HIGH -> LOW, while leaving active Portable playback unmuted when Desktop HV is already LOW
     /// - EPD anti-back-powering (`EPD_VCOM_CTRL=0`, `EPD_PWRUP=0`, `EPD_WAKEUP=0`, Port 9 LOW)
     /// - `PERIPH_5V_EN` (`P501`) asserted BEFORE `EPD_WAKEUP -> EPD_PWRUP -> EPD_PWRGOOD -> EPD_VCOM_CTRL`
     ///   and BEFORE `CAM_PWR_EN` (`P415`, gated by `>= 500 ms` `C367` discharge holdoff).
@@ -651,7 +653,11 @@ pub const PowerGovernor = struct {
         const dropping_audio_bus = actions.rails_to_disable.audio_amp or
             actions.rails_to_disable.audio_dig or
             actions.rails_to_disable.xu316;
-        if (actions.disable_audio_desk_hv or dropping_audio_bus) {
+        const desk_hv_active = readPortPin(mmio, gpio.audio.desk_en.port) or
+            readPortPin(mmio, gpio.audio.hp_rail_sel.port);
+        const dropping_desk_hv = actions.disable_audio_desk_hv and desk_hv_active;
+        const audio_amp_shutdown = !actions.desired_rails.audio_amp;
+        if (dropping_desk_hv or dropping_audio_bus or audio_amp_shutdown) {
             writePortPin(mmio, gpio.audio.mute_relay_n.port, false);
             writePortPin(mmio, gpio.audio.desk_en.port, false);
             writePortPin(mmio, gpio.audio.hp_rail_sel.port, false);
@@ -661,6 +667,11 @@ pub const PowerGovernor = struct {
                 writePortPin(mmio, gpio.audio.src_sel1.port, false);
                 writePortPin(mmio, gpio.audio.xu_reset_n.port, false);
             }
+            mmio.barrier();
+        } else if (actions.disable_audio_desk_hv) {
+            // Steady-state Portable playback: keep Desktop HV pins LOW without muting active audio.
+            writePortPin(mmio, gpio.audio.desk_en.port, false);
+            writePortPin(mmio, gpio.audio.hp_rail_sel.port, false);
             mmio.barrier();
         }
         if (actions.rails_to_disable.audio_amp) writePortPin(mmio, gpio.audio.aux_en.port, false);
@@ -1149,6 +1160,112 @@ test "PowerGovernor.applyRailActionsAt enforces Rev 1.1 anti-back-powering, PERI
     try std.testing.expect((hw.ports_out[gpio.epd.wakeup.port.bank] & (@as(u16, 1) << gpio.epd.wakeup.port.pin)) == 0);
     try std.testing.expect((hw.ports_out[gpio.audio.mute_relay_n.port.bank] & (@as(u16, 1) << gpio.audio.mute_relay_n.port.pin)) == 0);
     try std.testing.expect((hw.ports_out[gpio.audio.xu_clk_sel.port.bank] & (@as(u16, 1) << gpio.audio.xu_clk_sel.port.pin)) == 0);
+}
+
+test "applyRailActionsAt keeps Portable playback unmuted under disable_audio_desk_hv while preserving Desktop HV pop-free mute" {
+    const pinHigh = struct {
+        fn check(hw: *const FakeGovernorMmio, sig: gpio.Signal) bool {
+            return (hw.ports_out[sig.port.bank] & (@as(u16, 1) << sig.port.pin)) != 0;
+        }
+        fn set(hw: *FakeGovernorMmio, sig: gpio.Signal, high: bool) void {
+            const bit: u16 = @as(u16, 1) << sig.port.pin;
+            if (high) {
+                hw.ports_out[sig.port.bank] |= bit;
+            } else {
+                hw.ports_out[sig.port.bank] &= ~bit;
+            }
+        }
+    };
+
+    var gov = PowerGovernor.init();
+    var hw: FakeGovernorMmio = .{};
+
+    // 1. Steady-state Portable playback: audio rails & MUTE_RELAY_N HIGH, DESK_EN & HP_RAIL_SEL LOW.
+    pinHigh.set(&hw, gpio.audio.mute_relay_n, true);
+    pinHigh.set(&hw, gpio.audio.aux_en, true);
+    pinHigh.set(&hw, gpio.audio.dig_en, true);
+    pinHigh.set(&hw, gpio.audio.xu_core_en, true);
+    pinHigh.set(&hw, gpio.audio.xu_clk_sel, true);
+    pinHigh.set(&hw, gpio.camera.pwr_en, true);
+    gov.current_rails = RailMask.readFromHardware(hw.bus());
+
+    const portable_act: ActivitySnapshot = .{
+        .audio_playing = true,
+        .dap_idle = false,
+        .audio_desktop_hv_requested = false,
+    };
+    const port_actions = gov.sleepUnusedRails(portable_act);
+    try std.testing.expect(port_actions.disable_audio_desk_hv);
+    try std.testing.expect(port_actions.desired_rails.audio_amp);
+    try std.testing.expect(port_actions.desired_rails.audio_dig);
+    try std.testing.expect(port_actions.desired_rails.xu316);
+    gov.applyRailActionsAt(hw.bus(), port_actions, 100);
+
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.mute_relay_n));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.desk_en));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.hp_rail_sel));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.aux_en));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.dig_en));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.xu_core_en));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.camera.pwr_en));
+
+    // 2. Active Desktop HV playback: DESK_EN, HP_RAIL_SEL, and MUTE_RELAY_N all stay HIGH.
+    pinHigh.set(&hw, gpio.audio.desk_en, true);
+    pinHigh.set(&hw, gpio.audio.hp_rail_sel, true);
+    gov.current_rails = RailMask.readFromHardware(hw.bus());
+    const desk_actions = gov.sleepUnusedRails(.{
+        .audio_playing = true,
+        .dap_idle = false,
+        .audio_desktop_hv_requested = true,
+    });
+    try std.testing.expect(!desk_actions.disable_audio_desk_hv);
+    gov.applyRailActionsAt(hw.bus(), desk_actions, 200);
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.mute_relay_n));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.desk_en));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.hp_rail_sel));
+
+    // 3. Desktop HV -> Portable transition (thermal foldback / mode switch):
+    //    must assert MUTE_RELAY_N=0 BEFORE dropping DESK_EN/HP_RAIL_SEL, without tearing down Portable rails.
+    hw.write_count = 0;
+    gov.current_rails = RailMask.readFromHardware(hw.bus());
+    const foldback_actions = gov.computeDesiredRails(portable_act);
+    try std.testing.expect(foldback_actions.disable_audio_desk_hv);
+    gov.applyRailActionsAt(hw.bus(), foldback_actions, 300);
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.mute_relay_n));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.desk_en));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.hp_rail_sel));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.aux_en));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.dig_en));
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.xu_clk_sel));
+
+    // Verify MUTE_RELAY_N PORR write preceded DESK_EN PORR write for pop-free transition.
+    const mute_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.audio.mute_relay_n.port.bank);
+    const desk_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.audio.desk_en.port.bank);
+    const mute_porr: u32 = @as(u32, 1) << (@as(u5, gpio.audio.mute_relay_n.port.pin) + 16);
+    const desk_porr: u32 = @as(u32, 1) << (@as(u5, gpio.audio.desk_en.port.pin) + 16);
+    var mute_idx: ?usize = null;
+    var desk_idx: ?usize = null;
+    for (0..hw.write_count) |i| {
+        if (mute_idx == null and hw.write_order[i] == mute_pcntr3 and hw.write_vals[i] == mute_porr) mute_idx = i;
+        if (desk_idx == null and hw.write_order[i] == desk_pcntr3 and hw.write_vals[i] == desk_porr) desk_idx = i;
+    }
+    try std.testing.expect(mute_idx != null and desk_idx != null and mute_idx.? < desk_idx.?);
+
+    // Once DAP unmutes on Portable, subsequent governor passes keep MUTE_RELAY_N HIGH.
+    pinHigh.set(&hw, gpio.audio.mute_relay_n, true);
+    gov.current_rails = RailMask.readFromHardware(hw.bus());
+    gov.applyRailActionsAt(hw.bus(), gov.computeDesiredRails(portable_act), 350);
+    try std.testing.expect(pinHigh.check(&hw, gpio.audio.mute_relay_n));
+
+    // 4. Full playback stop / shutdown from Portable still asserts MUTE_RELAY_N=0 and clears audio bus pins.
+    gov.current_rails = RailMask.readFromHardware(hw.bus());
+    const stop_actions = gov.sleepUnusedRails(.{ .audio_playing = false, .dap_idle = true });
+    gov.applyRailActionsAt(hw.bus(), stop_actions, 400);
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.mute_relay_n));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.xu_clk_sel));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.aux_en));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.dig_en));
+    try std.testing.expect(!pinHigh.check(&hw, gpio.audio.xu_core_en));
 }
 
 test "POWER.BIN encodeState/decodeState verifies CRC-32, rejects corruption, and round-trips cleanly" {

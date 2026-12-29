@@ -15,6 +15,8 @@ const annotations_mod = @import("annotations.zig");
 const translate_mod = @import("translate_overlay.zig");
 const sync_mod = @import("sync.zig");
 const cbz_pages_mod = @import("cbz_pages.zig");
+const position_sync_mod = @import("position_sync.zig");
+const settings_input_mod = @import("settings_input.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 pub const LibraryShelf = library_mod.LibraryShelf;
@@ -446,37 +448,11 @@ pub const ReaderController = struct {
 
     /// Reconciles remote KOSync position against local state; opens conflict modal if needed.
     pub fn applyRemoteKosync(self: *ReaderController, remote: ProgressSnapshot) SyncAction {
-        const local_pos = self.findSavedPosition(remote.book_id) orelse SavedPosition{
-            .book_id = remote.book_id,
-        };
-        const local = ProgressSnapshot.make(
-            remote.book_id,
-            remote.docHash(),
-            local_pos.page_index,
-            local_pos.progress_permille,
-            local_pos.timestamp_s,
-            "ereader",
-        );
-        const res = self.sync.kosync.reconcile(local, remote);
-        switch (res.action) {
-            .pull_remote => self.applyWinningSnapshot(res.winner),
-            .conflict_pending => {
-                self.screen = .kosync_conflict;
-                self.markDirty(.gc16_full);
-            },
-            .in_sync, .push_local => {},
-        }
-        return res.action;
+        return position_sync_mod.applyRemoteKosync(self, remote);
     }
 
     pub fn resolveKosyncConflict(self: *ReaderController, choice: UserConflictChoice) ControllerError!SyncAction {
-        const res = self.sync.kosync.resolvePendingConflict(choice) catch return error.NoPendingConflict;
-        if (res.action == .pull_remote) {
-            self.applyWinningSnapshot(res.winner);
-        }
-        self.screen = if (self.engine.book_open) .reading else .library;
-        self.markDirty(.gc16_full);
-        return res.action;
+        return position_sync_mod.resolveKosyncConflict(self, choice);
     }
 
     pub fn updateFrontlightPreset(self: *ReaderController, preset: settings_mod.FrontlightPreset) void {
@@ -537,10 +513,7 @@ pub const ReaderController = struct {
     }
 
     pub fn findSavedPosition(self: *const ReaderController, book_id: u32) ?SavedPosition {
-        for (self.saved_positions[0..self.saved_position_count]) |pos| {
-            if (pos.book_id == book_id) return pos;
-        }
-        return null;
+        return position_sync_mod.findSavedPosition(&self.saved_positions, self.saved_position_count, book_id);
     }
 
     pub fn recordSavedPosition(self: *ReaderController, pos: SavedPosition) void {
@@ -604,12 +577,7 @@ pub const ReaderController = struct {
     fn deleteBookFromLibrary(self: *ReaderController, book_id: u32) void {
         if (self.engine.book_open and self.engine.book_id == book_id) _ = self.engine.closeBook(self.now_ts);
         self.shelf.removeBook(book_id) catch return;
-        for (0..self.saved_position_count) |i| {
-            if (self.saved_positions[i].book_id != book_id) continue;
-            std.mem.copyForwards(SavedPosition, self.saved_positions[i .. self.saved_position_count - 1], self.saved_positions[i + 1 .. self.saved_position_count]);
-            self.saved_position_count -= 1;
-            break;
-        }
+        position_sync_mod.removeSavedPosition(&self.saved_positions, &self.saved_position_count, book_id);
         self.setStatusNotice("Book removed from library");
         self.settings_dirty = true;
         self.markDirty(.gc16_full);
@@ -745,227 +713,24 @@ pub const ReaderController = struct {
     }
 
     pub fn handleSettingsSliderDrag(self: *ReaderController, x: u16, y: u16) bool {
-        if (self.screen != .settings or self.settings_tab != .display) return false;
-        const w = @max(self.engine.viewport_w, 1);
-        const h = @max(self.engine.viewport_h, 1);
-        const lo = layout_mod.SettingsLayout.compute(w, h);
-        return self.handleFrontlightSliders(lo, x, y);
-    }
-
-    fn handleFrontlightSliders(self: *ReaderController, lo: layout_mod.SettingsLayout, x: u16, y: u16) bool {
-        if (lo.bright_hit.contains(x, y) and lo.bright_hit.w > 0) {
-            const pct: u8 = @intCast(@min((@as(u32, x - lo.bright_hit.x) * 100) / lo.bright_hit.w, 100));
-            self.settings.frontlight.setCustom(pct, self.settings.frontlight.warmth_pct);
-            self.frontlight_dirty = true;
-            self.settings_dirty = true;
-            self.markDirty(.du_fast);
-            return true;
-        }
-        if (lo.warm_hit.contains(x, y) and lo.warm_hit.w > 0) {
-            const pct: u8 = @intCast(@min((@as(u32, x - lo.warm_hit.x) * 100) / lo.warm_hit.w, 100));
-            self.settings.frontlight.setCustom(self.settings.frontlight.brightness_pct, pct);
-            self.frontlight_dirty = true;
-            self.settings_dirty = true;
-            self.markDirty(.du_fast);
-            return true;
-        }
-        return false;
-    }
-
-    fn markFormattingChanged(self: *ReaderController) void {
-        self.reflow_dirty = true;
-        self.settings_dirty = true;
-        self.markDirty(.gc16_full);
+        return settings_input_mod.handleSettingsSliderDrag(self, x, y);
     }
 
     fn handleSettingsTap(self: *ReaderController, x: u16, y: u16) bool {
-        const w = @max(self.engine.viewport_w, 1);
-        const h = @max(self.engine.viewport_h, 1);
-        const lo = layout_mod.SettingsLayout.compute(w, h);
-
-        if (lo.header.contains(x, y)) {
-            if (lo.back_pill.contains(x, y)) {
-                self.screen = if (self.engine.book_open) .reading else .library;
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            return false;
-        }
-
-        const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display };
-        if (hitPill(&lo.tab_pills, x, y)) |idx| {
-            self.settings_tab = tabs[idx];
-            self.markDirty(.gc16_full);
-            return true;
-        }
-
-        switch (self.settings_tab) {
-            .typography => {
-                const fonts = [_]settings_mod.FontFamily{ .serif, .sans_serif, .monospace, .dyslexic, .cjk_mincho };
-                if (hitPill(&lo.font_pills, x, y)) |idx| {
-                    self.settings.font_family = fonts[idx];
-                    self.markFormattingChanged();
-                    return true;
-                }
-                const fdir: i8 = if (lo.font_size_row.dec_pill.contains(x, y)) -1 else if (lo.font_size_row.inc_pill.contains(x, y)) 1 else 0;
-                if (fdir != 0) {
-                    self.settings.stepFontSizePreset(fdir);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (lo.bold_row.contains(x, y)) {
-                    self.settings.font_bold = !self.settings.font_bold;
-                    self.markFormattingChanged();
-                    return true;
-                }
-            },
-            .layout => {
-                const margin_presets = [_]settings_mod.MarginPreset{ .narrow, .balanced, .wide };
-                if (hitPill(&lo.margin_preset_pills, x, y)) |idx| {
-                    self.settings.applyMarginPreset(margin_presets[idx]);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                const step_rows = [_]layout_mod.StepperRow{ lo.margin_h_row, lo.margin_v_row, lo.line_space_row, lo.para_gap_row };
-                for (step_rows, 0..) |sr, kind| {
-                    const dir: i8 = if (sr.dec_pill.contains(x, y)) -1 else if (sr.inc_pill.contains(x, y)) 1 else 0;
-                    if (dir == 0) continue;
-                    switch (kind) {
-                        0 => self.settings.stepMarginH(dir),
-                        1 => self.settings.stepMarginV(dir),
-                        2 => self.settings.stepLineSpacingPreset(dir),
-                        else => self.settings.stepParaSpacing(dir),
-                    }
-                    self.markFormattingChanged();
-                    return true;
-                }
-                const aligns = [_]settings_mod.TextAlignment{ .justified, .left };
-                if (hitPill(&lo.align_pills, x, y)) |idx| {
-                    self.settings.setTextAlign(aligns[idx]);
-                    self.markFormattingChanged();
-                    return true;
-                }
-            },
-            .display => {
-                if (hitPill(&lo.gc16_pills, x, y)) |idx| {
-                    self.settings.setGc16CadencePreset(idx);
-                    self.cadence_dirty = true;
-                    self.settings_dirty = true;
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-                const fstyles = [_]settings_mod.FooterStyle{ .full, .compact, .hidden };
-                if (hitPill(&lo.footer_pills, x, y)) |idx| {
-                    self.settings.setFooterStyle(fstyles[idx]);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                if (hitPill(&lo.status_bar_pills, x, y)) |idx| {
-                    self.settings.show_status_bar = (idx == 0);
-                    self.markFormattingChanged();
-                    return true;
-                }
-                const zones = [_]settings_mod.TapZoneLayout{ .standard, .one_hand_left, .one_hand_right, .edges_only };
-                if (hitPill(&lo.tap_zone_pills, x, y)) |idx| {
-                    self.settings.tap_zone_layout = zones[idx];
-                    self.settings_dirty = true;
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-                if (lo.rtl_row.contains(x, y)) {
-                    self.settings.rtl_default = !self.settings.rtl_default;
-                    if (self.engine.book_open and self.engine.mode != .longstrip) {
-                        self.engine.setRtl(self.settings.rtl_default);
-                    }
-                    self.settings_dirty = true;
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-                if (self.handleFrontlightSliders(lo, x, y)) return true;
-            },
-        }
-        return false;
+        return settings_input_mod.handleSettingsTap(self, x, y);
     }
 
     fn persistPosition(self: *ReaderController, pos: SavedPosition) void {
-        _ = self.shelf.updateProgress(pos.book_id, pos.page_index, self.engine.total_pages, pos.timestamp_s) catch {};
-        var updated = false;
-        for (self.saved_positions[0..self.saved_position_count]) |*slot| {
-            if (slot.book_id == pos.book_id) {
-                slot.* = pos;
-                updated = true;
-                break;
-            }
-        }
-        if (!updated and self.saved_position_count < max_saved_positions) {
-            self.saved_positions[self.saved_position_count] = pos;
-            self.saved_position_count += 1;
-        }
-
-        var doc_hash_buf: [sync_mod.max_doc_hash_len]u8 = undefined;
-        if (self.resolveBookDocHash(pos.book_id, &doc_hash_buf)) |doc_hash| {
-            const snap = ProgressSnapshot.make(
-                pos.book_id,
-                doc_hash,
-                pos.page_index,
-                pos.progress_permille,
-                pos.timestamp_s,
-                "ereader",
-            );
-            self.sync.kosync.enqueueLocalProgress(snap) catch {};
-        }
+        position_sync_mod.persistPosition(self, pos);
     }
 
-    fn resolveBookDocHash(self: *const ReaderController, book_id: u32, out: *[sync_mod.max_doc_hash_len]u8) ?[]const u8 {
-        const book = self.shelf.findBook(book_id) orelse return null;
-        return library_mod.computeDocHashHex(book, out);
-    }
-
-    fn applyWinningSnapshot(self: *ReaderController, win: ProgressSnapshot) void {
-        const total = if (self.shelf.findBook(win.book_id)) |b| b.total_pages else self.engine.total_pages;
-        _ = self.shelf.updateProgress(win.book_id, win.page_index, total, win.timestamp_s) catch {};
-        if (self.engine.book_open and self.engine.book_id == win.book_id) {
-            _ = self.engine.jumpToPage(
-                @min(win.page_index, self.engine.total_pages -| 1),
-                false,
-                self.settings,
-            ) catch {};
-        }
-        const pos = SavedPosition{
-            .book_id = win.book_id,
-            .page_index = win.page_index,
-            .progress_permille = win.progress_permille,
-            .timestamp_s = win.timestamp_s,
-        };
-        var found = false;
-        for (self.saved_positions[0..self.saved_position_count]) |*slot| {
-            if (slot.book_id == pos.book_id) {
-                slot.* = pos;
-                found = true;
-                break;
-            }
-        }
-        if (!found and self.saved_position_count < max_saved_positions) {
-            self.saved_positions[self.saved_position_count] = pos;
-            self.saved_position_count += 1;
-        }
-        self.markDirty(.gc16_full);
-    }
-
-    fn markDirty(self: *ReaderController, hint: RefreshHint) void {
+    pub fn markDirty(self: *ReaderController, hint: RefreshHint) void {
         self.needs_redraw = true;
         if (@backingInt(hint) > @backingInt(self.pending_refresh)) {
             self.pending_refresh = hint;
         }
     }
 };
-
-fn hitPill(rects: []const layout_mod.Rect, x: u16, y: u16) ?usize {
-    for (rects, 0..) |r, idx| {
-        if (r.contains(x, y)) return idx;
-    }
-    return null;
-}
 
 fn mapBookFormat(fmt: BookFormat) DocumentFormat {
     return switch (fmt) {

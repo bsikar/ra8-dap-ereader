@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const board = @import("board");
+const board_controls_mod = @import("hw_board_controls.zig");
 const media_hooks_mod = @import("hw_media_hooks.zig");
 const radio_hooks_mod = @import("hw_radio_hooks.zig");
 
@@ -30,18 +31,37 @@ pub const cam_pwup_settle_ms: u64 = 215; // R374=220k / C367=1uF (119-163 ms) + 
 pub const cam_max_burst_ms: u64 = 30_000; // U317 CAM_3V3 SOT-23-5 thermal burst cap (<= 30 s)
 pub const cam_c367_discharge_off_ms: u64 = 500; // >= 500 ms off-time for C367 discharge
 pub const cam_shutter_debounce_ms: u64 = 50;
-pub const button_debounce_ms: u64 = 25;
-pub const relay_mute_settle_ms: u64 = 10; // >= 10 ms mute settle before K400..405 switching
 
-// Rev 1.1 dual TPS61165 frontlight parameters (R326/327 = 10 Ohm -> 20 mA max/string).
-pub const fl_cool_vf_mv: u32 = 21_000; // 7 white LEDs in series
-pub const fl_warm_vf_mv: u32 = 18_000; // 6 warm LEDs in series
-pub const fl_max_string_ma: u32 = 20;
-pub const fl_power_cap_mw: u32 = 650;
-
-// Rev 1.1 TPS61052 @ 0x33 rear camera flash/torch caps.
-pub const flash_max_ma: u16 = 300;
-pub const torch_max_ma: u16 = 200;
+// Re-export board control primitives split into `src/hw_board_controls.zig`.
+pub const button_debounce_ms = board_controls_mod.button_debounce_ms;
+pub const relay_mute_settle_ms = board_controls_mod.relay_mute_settle_ms;
+pub const fl_cool_vf_mv = board_controls_mod.fl_cool_vf_mv;
+pub const fl_warm_vf_mv = board_controls_mod.fl_warm_vf_mv;
+pub const fl_max_string_ma = board_controls_mod.fl_max_string_ma;
+pub const fl_power_cap_mw = board_controls_mod.fl_power_cap_mw;
+pub const flash_max_ma = board_controls_mod.flash_max_ma;
+pub const torch_max_ma = board_controls_mod.torch_max_ma;
+pub const decodeFavoritesInto = board_controls_mod.decodeFavoritesInto;
+pub const FrontlightCapped = board_controls_mod.FrontlightCapped;
+pub const capFrontlightPower = board_controls_mod.capFrontlightPower;
+pub const DebouncedButton = board_controls_mod.DebouncedButton;
+pub const FlashMode = board_controls_mod.FlashMode;
+pub const FlashCurrentCode = board_controls_mod.FlashCurrentCode;
+pub const encodeTps61052FlashCurrent = board_controls_mod.encodeTps61052FlashCurrent;
+pub const encodeTps61052TorchCurrent = board_controls_mod.encodeTps61052TorchCurrent;
+pub const setCameraFlash = board_controls_mod.setCameraFlash;
+pub const computeOpt4001Crc = board_controls_mod.computeOpt4001Crc;
+pub const decodeOpt4001MilliLux = board_controls_mod.decodeOpt4001MilliLux;
+pub const pollOpt4001MilliLux = board_controls_mod.pollOpt4001MilliLux;
+pub const AccelSample = board_controls_mod.AccelSample;
+pub const pollLis2dtw12Accel = board_controls_mod.pollLis2dtw12Accel;
+pub const PhysicalInputs = board_controls_mod.PhysicalInputs;
+pub const readPhysicalInputsRaw = board_controls_mod.readPhysicalInputsRaw;
+pub const AudioRelaySequencer = board_controls_mod.AudioRelaySequencer;
+pub const prepareAudioRailDrop = board_controls_mod.prepareAudioRailDrop;
+pub const safePowerDownAudioRails = board_controls_mod.safePowerDownAudioRails;
+pub const prepareEpdRailDrop = board_controls_mod.prepareEpdRailDrop;
+pub const safePowerDownEpdRails = board_controls_mod.safePowerDownEpdRails;
 
 const mstpcrc_addr: usize = 0x4020_3008;
 const mstpcre_addr: usize = 0x4020_3010;
@@ -51,205 +71,7 @@ const mstp_gpt10_bit: u32 = @as(u32, 1) << 21;
 const fl_pwm_period: u32 = 5000; // 125 MHz / 5000 = 25 kHz (TPS61165 optimal band)
 const sdram_cam_dma_base: usize = board.linker_contract.sdram_camera_capture.base;
 const tlv320_i2c_addr: u7 = 0x4E;
-
-fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
-    mmio.write32(reg_addr, mmio.read32(reg_addr) & ~bit);
-    _ = mmio.read32(reg_addr);
-    mmio.barrier();
-}
-
-/// Single-sourced in-place Extended M3U favorites decoder (delegates to `board.dap_extras`).
-pub const decodeFavoritesInto = board.dap_extras.FavoritesStore.decodeInto;
-
-pub const FrontlightCapped = struct { cool_permille: u16, warm_permille: u16, total_power_mw: u32, capped: bool };
-
-/// Enforce the Rev 1.1 `650 mW` combined cool+warm frontlight power cap against
-/// `R326/327 = 10 Ohm` (`20 mA` max/string -> `420 mW` cool + `360 mW` warm = `780 mW` raw),
-/// scaling both channels proportionally to preserve correlated color temperature.
-pub fn capFrontlightPower(cool_pct: u8, warm_pct: u8) FrontlightCapped {
-    const cool_max_mw: u32 = (fl_cool_vf_mv * fl_max_string_ma) / 1000;
-    const warm_max_mw: u32 = (fl_warm_vf_mv * fl_max_string_ma) / 1000;
-    var cool_pm: u32 = @as(u32, @min(cool_pct, 100)) * 10;
-    var warm_pm: u32 = @as(u32, @min(warm_pct, 100)) * 10;
-    const raw_uw: u32 = cool_max_mw * cool_pm + warm_max_mw * warm_pm;
-    const cap_uw: u32 = fl_power_cap_mw * 1000;
-    const capped = raw_uw > cap_uw and raw_uw > 0;
-    if (capped) {
-        cool_pm = (cool_pm * cap_uw) / raw_uw;
-        warm_pm = (warm_pm * cap_uw) / raw_uw;
-    }
-    return .{
-        .cool_permille = @intCast(cool_pm),
-        .warm_permille = @intCast(warm_pm),
-        .total_power_mw = (cool_max_mw * cool_pm + warm_max_mw * warm_pm) / 1000,
-        .capped = capped,
-    };
-}
-
-/// Mechanical switch debouncer: fires on clean leading edge and suppresses bounce
-/// until the switch has been released continuously for `debounce_ms`.
-pub const DebouncedButton = struct {
-    debounce_ms: u64 = button_debounce_ms,
-    armed: bool = true,
-    is_pressed: bool = false,
-    last_trigger_ms: u64 = 0,
-    release_start_ms: ?u64 = null,
-
-    pub fn update(self: *DebouncedButton, pressed: bool, uptime_ms: u64) bool {
-        self.is_pressed = pressed;
-        if (pressed) {
-            self.release_start_ms = null;
-            if (!self.armed) return false;
-            self.armed = false;
-            self.last_trigger_ms = uptime_ms;
-            return true;
-        }
-        if (!self.armed) {
-            const rel = self.release_start_ms orelse blk: {
-                self.release_start_ms = uptime_ms;
-                break :blk uptime_ms;
-            };
-            if (uptime_ms -| rel >= self.debounce_ms and uptime_ms -| self.last_trigger_ms >= self.debounce_ms) {
-                self.armed = true;
-                self.release_start_ms = null;
-            }
-        }
-        return false;
-    }
-};
-
-pub const FlashMode = enum(u2) { shutdown = 0, torch = 1, flash = 2 };
-pub const FlashCurrentCode = struct { code: u3, actual_ma: u16 };
-
-/// Encode TPS61052 `CTRL1[2:0]` flash current code strictly capped `<= 300 mA` (max `0b010`).
-pub fn encodeTps61052FlashCurrent(requested_ma: u16) FlashCurrentCode {
-    const clamped = @min(requested_ma, flash_max_ma);
-    if (clamped >= 300) return .{ .code = 0b010, .actual_ma = 300 };
-    if (clamped >= 200) return .{ .code = 0b001, .actual_ma = 200 };
-    return .{ .code = 0b000, .actual_ma = 150 };
-}
-
-/// Encode TPS61052 `CTRL0[2:0]` torch current code (`<= 200 mA`).
-pub fn encodeTps61052TorchCurrent(requested_ma: u16) FlashCurrentCode {
-    const clamped = @min(requested_ma, torch_max_ma);
-    const steps = [_]u16{ 0, 50, 75, 100, 125, 150, 175, 200 };
-    for (steps, 0..) |ma, idx| {
-        if (clamped <= ma) return .{ .code = @intCast(idx), .actual_ma = ma };
-    }
-    return .{ .code = 7, .actual_ma = 200 };
-}
-
-/// Control `TPS61052 @ 0x33` (`I2C_PWR`) + `FLASH_STROBE` (`P206`), enforcing `<= 300 mA` flash cap.
-pub fn setCameraFlash(mmio: board.hal_mmio.MmioBus, mode: FlashMode, requested_ma: u16, strobe_high: bool) bool {
-    var strobe_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.camera.flash_strobe);
-    if (mode == .shutdown or !strobe_high) strobe_pin.writeHigh(false);
-    var pwr_bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr) orelse return false;
-    const fc = encodeTps61052FlashCurrent(requested_ma);
-    const tc = encodeTps61052TorchCurrent(requested_ma);
-    const ctrl0: u8 = (@as(u8, @backingInt(mode)) << 6) | @as(u8, tc.code);
-    pwr_bus.write(board.i2c.addr.tps61052, &.{ 0x01, @as(u8, fc.code) }) catch {
-        strobe_pin.writeHigh(false);
-        return false;
-    };
-    pwr_bus.write(board.i2c.addr.tps61052, &.{ 0x00, ctrl0 }) catch {
-        strobe_pin.writeHigh(false);
-        return false;
-    };
-    strobe_pin.writeHigh(mode != .shutdown and strobe_high);
-    mmio.barrier();
-    return true;
-}
-
-pub const computeOpt4001Crc = board.frontlight_auto.computeOpt4001Crc;
-pub fn decodeOpt4001MilliLux(hi: u16, lo: u16) ?u32 {
-    return if (board.frontlight_auto.decodeOpt4001Raw(hi, lo)) |r| r.milli_lux else null;
-}
-pub fn pollOpt4001MilliLux(mmio: board.hal_mmio.MmioBus) ?u32 {
-    return if (board.frontlight_auto.pollOpt4001(mmio)) |r| r.milli_lux else null;
-}
-pub const AccelSample = board.orientation_mgr.AccelSample;
-pub const pollLis2dtw12Accel = board.orientation_mgr.pollLis2dtw12;
-
-pub const PhysicalInputs = struct {
-    cover_closed: bool = false,
-    page_prev: bool = false,
-    page_next: bool = false,
-    vol_up: bool = false,
-    vol_down: bool = false,
-};
-
-/// Read live active-LOW state of `COVER_INT_N`, `PAGE_PREV_N`, `PAGE_NEXT_N`, `VOL_UP_N`, `VOL_DOWN_N`.
-pub fn readPhysicalInputsRaw(mmio: board.hal_mmio.MmioBus) PhysicalInputs {
-    const b = board.gpio.buttons;
-    return .{
-        .cover_closed = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.cover_int_n).readHigh(),
-        .page_prev = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.page_prev_n).readHigh(),
-        .page_next = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.page_next_n).readHigh(),
-        .vol_up = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.vol_up_n).readHigh(),
-        .vol_down = !board.bsp_bindings.HardwareGpioPin.init(mmio, b.vol_down_n).readHigh(),
-    };
-}
-
-/// Enforces `>= 10 ms` mute settle (`AUDIO_MUTE_RELAY_N = 0`, `AUDIO_DESK_EN = 0`)
-/// before toggling `AUDIO_OUT_SEL` (`PC15`) for Omron `K400..405` relay switching.
-pub const AudioRelaySequencer = struct {
-    pending: bool = false,
-    target_bal_44: bool = false,
-    mute_asserted_ms: u64 = 0,
-    switches_completed: u32 = 0,
-
-    pub fn requestRouteSwitch(self: *AudioRelaySequencer, mmio: board.hal_mmio.MmioBus, target_bal_44: bool, uptime_ms: u64) void {
-        var mute_n = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.mute_relay_n);
-        var desk_en = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.desk_en);
-        mute_n.writeHigh(false);
-        desk_en.writeHigh(false);
-        mmio.barrier();
-        self.pending = true;
-        self.target_bal_44 = target_bal_44;
-        self.mute_asserted_ms = uptime_ms;
-    }
-
-    pub fn step(self: *AudioRelaySequencer, mmio: board.hal_mmio.MmioBus, uptime_ms: u64) bool {
-        if (!self.pending or uptime_ms -| self.mute_asserted_ms < relay_mute_settle_ms) return false;
-        var out_sel = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.out_sel);
-        out_sel.writeHigh(self.target_bal_44);
-        mmio.barrier();
-        self.pending = false;
-        self.switches_completed +|= 1;
-        return true;
-    }
-};
-
-fn driveSignalsLow(mmio: board.hal_mmio.MmioBus, signals: []const board.gpio.Signal) void {
-    for (signals) |sig| {
-        var pin = board.bsp_bindings.HardwareGpioPin.init(mmio, sig);
-        pin.writeHigh(false);
-    }
-    mmio.barrier();
-}
-
-/// Anti-back-powering pre-drop guard: force `XU_CLK_SEL=0`, `AUDIO_SRC_SEL0/1=0`,
-/// `AUDIO_MUTE_RELAY_N=0`, `AUDIO_DESK_EN=0`, `XU_RESET_N=0` before dropping audio rails.
-pub fn prepareAudioRailDrop(mmio: board.hal_mmio.MmioBus) void {
-    const a = board.gpio.audio;
-    driveSignalsLow(mmio, &.{ a.mute_relay_n, a.desk_en, a.xu_clk_sel, a.src_sel0, a.src_sel1, a.xu_reset_n });
-}
-
-pub fn safePowerDownAudioRails(mmio: board.hal_mmio.MmioBus) void {
-    prepareAudioRailDrop(mmio);
-    const a = board.gpio.audio;
-    driveSignalsLow(mmio, &.{ a.aux_en, a.dig_en, a.xu_core_en });
-}
-
-/// Anti-back-powering pre-drop guard: force `EPD_VCOM_CTRL=EPD_PWRUP=EPD_WAKEUP=0` + Port 9 pins LOW.
-pub fn prepareEpdRailDrop(mmio: board.hal_mmio.MmioBus) void {
-    board.epd_port9_driver.preparePowerDown(mmio);
-}
-
-pub fn safePowerDownEpdRails(mmio: board.hal_mmio.MmioBus, drop_periph_5v: bool) void {
-    prepareEpdRailDrop(mmio);
-    if (drop_periph_5v) driveSignalsLow(mmio, &.{board.gpio.power.periph_5v_en});
-}
+const ungateMstpBit = board_controls_mod.ungateMstpBit;
 
 pub fn HwServices(
     comptime FwOs: type,
@@ -302,9 +124,9 @@ pub fn HwServices(
         wav_frame_cursor: u64 = 0,
         wav_streaming: bool = false,
         mic_capture_active: bool = false,
+        mic_rx_pcm_attached: bool = false,
         adc_woken: bool = false,
         relay_seq: AudioRelaySequencer = .{},
-        shuffle_queue: board.dap_extras.ShuffleQueue = .{},
         favorites: board.dap_extras.FavoritesStore = .{},
         sleep_timer: board.dap_extras.SleepTimer = .{},
         last_sleep_tick_ms: u64 = 0,
@@ -474,12 +296,22 @@ pub fn HwServices(
             self.relay_seq.requestRouteSwitch(self.mmio, target_bal_44, uptime_ms);
         }
 
+        pub fn setFrontlightAuto(self: *Self, enabled: bool) void {
+            self.fl_ctrl.setAutoEnabled(enabled);
+        }
+
+        pub fn feedMicRxFramesI32(self: *Self, frames: []const [2]i32) media_hooks_mod.MicRecordError!usize {
+            self.mic_rx_pcm_attached = true;
+            return Media.appendMicFramesI32(self, frames);
+        }
+
         pub fn pollSensors(self: *Self) void {
             if (board.frontlight_auto.pollOpt4001(self.mmio)) |reading| {
                 self.last_als_mlux = reading.milli_lux;
                 const pwm = self.fl_ctrl.updateAlsMilliLux(reading.milli_lux);
                 if (self.fl_ctrl.isAutoActive()) {
                     self.last_fl_power_mw = pwm.total_mw;
+                    ungateMstpBit(self.mmio, mstpcre_addr, mstp_gpt10_bit);
                     _ = board.frontlight_auto.applyToGpt10(self.mmio, pwm);
                 }
             }
@@ -489,17 +321,53 @@ pub fn HwServices(
             }
         }
 
-        fn ensureMicAdcAwake(self: *Self) void {
-            if (builtin.os.tag != .freestanding or self.adc_woken) return;
+        pub fn wakeMicAdcHardware(self: *Self) bool {
+            if (self.adc_woken) return true;
             var dig = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.dig_en);
             dig.writeHigh(true);
             self.mmio.barrier();
-            var bus = board.bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_sens) orelse return;
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x02, 0x81 }) catch {};
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x73, 0xC0 }) catch {};
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x74, 0xC0 }) catch {};
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x75, 0xE0 }) catch {};
+            var bus = board.bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_sens) orelse return false;
+            const lock = board.ipc_layout.riic0LockPtr();
+            if (!lock.tryAcquireCpu0(self.mmio, 32)) return false;
+            defer lock.releaseCpu0(self.mmio);
+            const init_regs = [_][2]u8{
+                .{ 0x02, 0x81 },
+                .{ 0x73, 0xC0 },
+                .{ 0x74, 0xC0 },
+                .{ 0x75, 0xE0 },
+            };
+            for (init_regs) |reg_pair| {
+                bus.write(tlv320_i2c_addr, &reg_pair) catch return false;
+            }
             self.adc_woken = true;
+            return true;
+        }
+
+        fn ensureMicAdcAwake(self: *Self) void {
+            if (builtin.os.tag != .freestanding or self.adc_woken) return;
+            _ = self.wakeMicAdcHardware();
+        }
+
+        pub fn restoreDapStateRecord(dap_app: *DapMod.DapApp, drec: board.sd_storage.DapStateRecord) void {
+            if (std.enums.fromInt(DapMod.output.OutputRoute, drec.route)) |saved_route| {
+                _ = dap_app.out_ctrl.setRoute(saved_route);
+            }
+            const vol_cap: u8 = if (dap_app.out_ctrl.route == .se_3_5mm)
+                DapMod.dsp.VolumeControl.se_route_cap_step
+            else
+                DapMod.dsp.VolumeControl.max_step;
+            dap_app.dsp_state.volume.setLimit(vol_cap);
+            const max_step_i16: i16 = @intCast(DapMod.dsp.VolumeControl.max_step);
+            const clamped_half_db: i16 = std.math.clamp(drec.volume_half_db, -max_step_i16, 0);
+            const raw_step: u8 = @intCast(max_step_i16 + clamped_half_db);
+            dap_app.dsp_state.volume.setStep(raw_step);
+
+            if (std.enums.fromInt(DapMod.dsp.EqPreset, drec.eq_preset)) |preset| {
+                dap_app.dsp_state.applyPreset(preset);
+            }
+            if (std.enums.fromInt(DapMod.dsp.DacFilterPreset, drec.dac_filter)) |flt| {
+                dap_app.dsp_state.dac_filter = flt;
+            }
         }
 
         fn mountAndRestore(
@@ -544,8 +412,7 @@ pub fn HwServices(
 
             if (have_state and self.device_state.has_dap) {
                 self.sd_state_loaded_mask |= 0x02;
-                const clamped: i16 = std.math.clamp(self.device_state.dap.volume_half_db, -199, 0);
-                dap_app.dsp_state.volume.step = @intCast(199 + clamped);
+                restoreDapStateRecord(dap_app, self.device_state.dap);
             }
             if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &self.favs_io_scratch)) |fn_len| {
                 decodeFavoritesInto(self.favs_io_scratch[0..fn_len], &self.favorites) catch {};
@@ -638,13 +505,24 @@ pub fn HwServices(
             self.last_recent_sig = computeRecentSig(launcher_app);
         }
 
-        fn syncFrontlightGpt10(self: *Self, runtime: *const FwOs.Os) void {
+        pub fn syncFrontlightGpt10(self: *Self, runtime: *const FwOs.Os) void {
             const fl = runtime.compositor.frontlight;
             if (fl.cool == self.last_fl_cool and fl.warm == self.last_fl_warm and fl.enabled == self.last_fl_enabled) return;
+            const is_initial = self.last_fl_cool == 0xFF and self.last_fl_warm == 0xFF;
+            const level_changed = !is_initial and (fl.cool != self.last_fl_cool or fl.warm != self.last_fl_warm);
             self.last_fl_cool = fl.cool;
             self.last_fl_warm = fl.warm;
             self.last_fl_enabled = fl.enabled;
             self.fl_ctrl.setEnabled(fl.enabled);
+            if (level_changed) {
+                const cool_c: u8 = @min(fl.cool, 100);
+                const warm_c: u8 = @min(fl.warm, 100);
+                self.fl_ctrl.setBrightness(@max(cool_c, warm_c));
+                const sum: u32 = @as(u32, cool_c) + @as(u32, warm_c);
+                if (sum > 0) {
+                    self.fl_ctrl.setWarmth(@intCast((@as(u32, warm_c) * 100) / sum));
+                }
+            }
             ungateMstpBit(self.mmio, mstpcre_addr, mstp_gpt10_bit);
             const pwm = if (fl.enabled)
                 board.frontlight_auto.enforcePowerCap(@as(u16, @min(fl.cool, 100)) * 10, @as(u16, @min(fl.warm, 100)) * 10, fl_power_cap_mw, fl_pwm_period)
@@ -765,6 +643,89 @@ pub fn HwServices(
             _ = dap_app.syncLibraryFromSd(&.{});
         }
 
+        /// Services active PCM decoder pumping against `DapApp.playback`:
+        /// - `.playing`: pumps frames into `ring`, re-arming `stream_active = 1` on resume from `.paused`.
+        /// - `.paused`: pauses pumping and clears `stream_active = 0` while preserving active decoders & cursor.
+        /// - `.stopped`: tears down all decoders and stops the ring stream.
+        pub fn servicePlaybackStream(
+            self: *Self,
+            playback: @FieldType(DapMod.DapApp, "playback"),
+            ring: DapMod.PcmStagingRing,
+            file_bytes: []const u8,
+        ) void {
+            if (!self.wav_streaming) return;
+            switch (playback) {
+                .playing => {
+                    const was_paused = ring.ctrl.stream_active == 0;
+                    Media.pumpWavFramesInto(self, ring, file_bytes, 256);
+                    if (was_paused and self.wav_streaming) {
+                        ring.ctrl.stream_active = 1;
+                        self.mmio.barrier();
+                    }
+                },
+                .paused => {
+                    if (ring.ctrl.stream_active != 0) ring.stopStream();
+                },
+                .stopped => {
+                    self.wav_streaming = false;
+                    self.wav_info = null;
+                    self.flac_dec = null;
+                    self.aiff_info = null;
+                    self.mp3_active = false;
+                    ring.stopStream();
+                },
+            }
+        }
+
+        /// Coordinates live TLV320ADC5120 wake + CPU1 SSIE1 RX Mic VU metering
+        /// (`ring.setMicCapture`) with honest WAV clip persistence: if no RX PCM
+        /// frames arrived via `feedMicRxFramesI32`, stopping rolls back `.saved`
+        /// cleanly to `.idle` with `.backend_unavailable` instead of saving an empty file.
+        pub fn serviceMicRecorder(
+            self: *Self,
+            dap_app: *DapMod.DapApp,
+            ring: DapMod.PcmStagingRing,
+        ) void {
+            if (!dap_app.recorder.backend_attached) {
+                if (self.mic_capture_active) {
+                    self.rec_writer = null;
+                    self.rec_written_bytes = 0;
+                    ring.setMicCapture(false);
+                    self.mic_capture_active = false;
+                }
+                if (dap_app.recorder.state == .recording or dap_app.recorder.state == .paused) {
+                    dap_app.recorder.state = .idle;
+                    dap_app.recorder.elapsed_ms = 0;
+                    dap_app.recorder.peak_dbfs_tenths = null;
+                    dap_app.recorder.last_error = .backend_unavailable;
+                    dap_app.dirty_refresh = .fast_du;
+                }
+                return;
+            }
+            const want_mic = dap_app.recorder.state == .recording;
+            if (want_mic != self.mic_capture_active) {
+                if (want_mic) {
+                    self.ensureMicAdcAwake();
+                    Media.beginMicRecording(self);
+                } else {
+                    Media.finishMicRecording(self) catch |err| {
+                        if ((err == media_hooks_mod.MicRecordError.NoRxPcmSamples or !self.mic_rx_pcm_attached) and
+                            dap_app.recorder.state == .saved)
+                        {
+                            dap_app.recorder.saved_clips -|= 1;
+                            dap_app.recorder.state = .idle;
+                            dap_app.recorder.elapsed_ms = 0;
+                            dap_app.recorder.peak_dbfs_tenths = null;
+                            dap_app.recorder.last_error = .backend_unavailable;
+                            dap_app.dirty_refresh = .fast_du;
+                        }
+                    };
+                }
+                ring.setMicCapture(want_mic);
+                self.mic_capture_active = want_mic;
+            }
+        }
+
         pub fn pollFast(
             self: *Self,
             runtime: *FwOs.Os,
@@ -794,40 +755,16 @@ pub fn HwServices(
                     const act = self.sleep_timer.tick(dt);
                     ring.setFadeGainQ30(self.sleep_timer.fadeGainQ30());
                     if (act == .pause_now) {
-                        self.wav_streaming = false;
+                        if (dap_app.playback == .playing) {
+                            dap_app.handleAction(.toggle_play_pause);
+                        }
                         ring.stopStream();
                         runtime.services.audio.stop() catch {};
                     }
                 }
                 self.last_sleep_tick_ms = uptime_ms;
-                if (self.wav_streaming) {
-                    if (dap_app.playback == .playing) {
-                        Media.pumpWavFrames(self, 256);
-                    } else {
-                        self.wav_streaming = false;
-                        self.flac_dec = null;
-                        self.aiff_info = null;
-                        self.mp3_active = false;
-                        ring.stopStream();
-                    }
-                }
-                const want_mic = dap_app.recorder.backend_attached and dap_app.recorder.state == .recording;
-                if (want_mic != self.mic_capture_active) {
-                    if (want_mic) {
-                        self.ensureMicAdcAwake();
-                        Media.beginMicRecording(self);
-                    } else {
-                        Media.finishMicRecording(self) catch |err| {
-                            if (err == media_hooks_mod.MicRecordError.NoRxPcmSamples and dap_app.recorder.state == .saved) {
-                                dap_app.recorder.saved_clips -|= 1;
-                                dap_app.recorder.state = .idle;
-                                dap_app.recorder.last_error = .backend_unavailable;
-                            }
-                        };
-                    }
-                    ring.setMicCapture(want_mic);
-                    self.mic_capture_active = want_mic;
-                }
+                self.servicePlaybackStream(dap_app.playback, ring, media_hooks_mod.wavScratchBuf());
+                self.serviceMicRecorder(dap_app, ring);
             }
 
             if (self.sd_svc.isMounted() and !settings_app.storage.sd_mounted) {
@@ -967,116 +904,20 @@ pub fn HwServices(
     };
 }
 
-test "hw_services enforces 650 mW frontlight cap, 300 mA flash cap, debounce, relays, and anti-back-powering" {
+test {
+    _ = board_controls_mod;
     _ = media_hooks_mod;
-    try std.testing.expectEqual(@as(u8, 0), radio_hooks_mod.rssiToBars(null));
-    try std.testing.expectEqual(@as(u8, 4), radio_hooks_mod.rssiToBars(-52));
-
-    // 1. Frontlight 650 mW combined power cap (R326/327 = 10 Ohm, 20 mA/string).
-    const half = capFrontlightPower(50, 50);
-    try std.testing.expect(!half.capped);
-    try std.testing.expectEqual(@as(u16, 500), half.cool_permille);
-    try std.testing.expectEqual(@as(u16, 500), half.warm_permille);
-    try std.testing.expectEqual(@as(u32, 390), half.total_power_mw);
-
-    const full = capFrontlightPower(100, 100);
-    try std.testing.expect(full.capped);
-    try std.testing.expect(full.total_power_mw <= fl_power_cap_mw);
-    try std.testing.expectEqual(full.cool_permille, full.warm_permille);
-
-    // 2. TPS61052 <= 300 mA flash cap + FLASH_STROBE pin control.
-    const fc_over = encodeTps61052FlashCurrent(1200);
-    try std.testing.expectEqual(@as(u3, 0b010), fc_over.code);
-    try std.testing.expectEqual(@as(u16, 300), fc_over.actual_ma);
-    var hw: MockHwServicesBus = .{};
-    try std.testing.expect(setCameraFlash(hw.bus(), .flash, 900, true));
-    try std.testing.expect(hw.pinOutHigh(board.gpio.camera.flash_strobe));
-    try std.testing.expectEqual(@as(u8, (@as(u8, board.i2c.addr.tps61052) << 1)), hw.tx_log[0]);
-    try std.testing.expectEqual(@as(u8, 0x01), hw.tx_log[1]);
-    try std.testing.expectEqual(@as(u8, 0b010), hw.tx_log[2]); // strictly <= 300 mA
-    try std.testing.expect(setCameraFlash(hw.bus(), .shutdown, 0, false));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.camera.flash_strobe));
-
-    // 3. DebouncedButton suppresses switch bounce within debounce window and re-arms after clean release.
-    var btn = DebouncedButton{ .debounce_ms = cam_shutter_debounce_ms };
-    try std.testing.expect(btn.update(true, 100)); // clean leading edge
-    try std.testing.expect(!btn.update(true, 110)); // held
-    try std.testing.expect(!btn.update(false, 120)); // brief bounce release
-    try std.testing.expect(!btn.update(true, 130)); // bounce re-press suppressed
-    try std.testing.expect(!btn.update(false, 140)); // release starts
-    try std.testing.expect(!btn.update(false, 189)); // 49 ms < 50 ms
-    try std.testing.expect(!btn.update(false, 190)); // 50 ms -> re-armed
-    try std.testing.expect(btn.update(true, 200)); // second real press triggers
-
-    // 4. >= 10 ms mute settle before K400..405 AUDIO_OUT_SEL relay switch.
-    var rseq: AudioRelaySequencer = .{};
-    hw.port_out = @splat(0xFFFF);
-    rseq.requestRouteSwitch(hw.bus(), true, 1000);
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.mute_relay_n));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.desk_en));
-    try std.testing.expect(!rseq.step(hw.bus(), 1009));
-    try std.testing.expect(rseq.step(hw.bus(), 1010));
-    try std.testing.expect(hw.pinOutHigh(board.gpio.audio.out_sel));
-    try std.testing.expectEqual(@as(u32, 1), rseq.switches_completed);
-
-    // 5. Anti-back-powering rail drop clears XU_CLK_SEL, AUDIO_SRC_SEL0/1, and EPD_WAKEUP/PWRUP/VCOM_CTRL.
-    hw.port_out = @splat(0xFFFF);
-    safePowerDownAudioRails(hw.bus());
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.xu_clk_sel));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.src_sel0));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.src_sel1));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.dig_en));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.audio.aux_en));
-
-    hw.port_out = @splat(0xFFFF);
-    safePowerDownEpdRails(hw.bus(), true);
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.epd.wakeup));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.epd.pwrup));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.epd.vcom_ctrl));
-    try std.testing.expect(!hw.pinOutHigh(board.gpio.power.periph_5v_en));
+    _ = radio_hooks_mod;
 }
 
-test "OPT4001 CRC decode, physical button polling, and LIS2DTW12 axis decode" {
-    // Valid OPT4001 sample with exact CRC vs corrupted CRC.
-    const exp: u4 = 3;
-    const mant: u20 = 0x12345;
-    const cnt: u4 = 5;
-    const crc = computeOpt4001Crc(exp, mant, cnt);
-    const hi: u16 = (@as(u16, exp) << 12) | @as(u16, @intCast(mant >> 8));
-    const lo: u16 = (@as(u16, @intCast(mant & 0xFF)) << 8) | (@as(u16, cnt) << 4) | crc;
-    const mlux = decodeOpt4001MilliLux(hi, lo) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(mlux > 250_000);
-    try std.testing.expectEqual(@as(?u32, null), decodeOpt4001MilliLux(hi, lo ^ 0x0001));
-
-    var hw: MockHwServicesBus = .{};
-    hw.rx_seq = &.{ @truncate(hi >> 8), @truncate(hi), @truncate(lo >> 8), @truncate(lo) };
-    try std.testing.expectEqual(@as(?u32, mlux), pollOpt4001MilliLux(hw.bus()));
-
-    // Physical active-LOW inputs: COVER_INT_N, PAGE_PREV_N, PAGE_NEXT_N, VOL_UP_N, VOL_DOWN_N.
-    hw.setPinIn(board.gpio.buttons.cover_int_n, false);
-    hw.setPinIn(board.gpio.buttons.page_next_n, false);
-    hw.setPinIn(board.gpio.buttons.vol_up_n, false);
-    const e1 = readPhysicalInputsRaw(hw.bus());
-    try std.testing.expect(e1.cover_closed and e1.page_next and e1.vol_up);
-    try std.testing.expect(!e1.page_prev and !e1.vol_down);
-
-    // LIS2DTW12 axis decode (+/-4g -> 488 ug/LSB -> +1000 mg ~ 2049 counts << 2 = 0x2004).
-    try std.testing.expectEqual(@as(i32, 999), board.orientation_mgr.decodeLis2dtw12AxisMg(0x04, 0x20, .g4));
-    try std.testing.expectEqual(@as(i32, -999), board.orientation_mgr.decodeLis2dtw12AxisMg(0xFC, 0xDF, .g4));
-}
-
-const MockHwServicesBus = struct {
-    port_in: [16]u32 = @splat(0xFFFF),
-    port_out: [16]u32 = @splat(0),
-    tx_log: [64]u8 = @splat(0),
-    tx_len: usize = 0,
+const TestMockMmio = struct {
+    mstpcre: u32 = mstp_gpt10_bit, // GPT10 starts clock-gated
+    gpt10_writes: u32 = 0,
+    gpt10_written_while_gated: bool = false,
     rx_seq: []const u8 = &.{},
     rx_idx: usize = 0,
-    write_addrs: [64]usize = @splat(0),
-    write_vals: [64]u32 = @splat(0),
-    write_count: usize = 0,
 
-    fn bus(self: *MockHwServicesBus) board.hal_mmio.MmioBus {
+    fn bus(self: *TestMockMmio) board.hal_mmio.MmioBus {
         return .{
             .ptr = self,
             .read8Fn = r8,
@@ -1089,19 +930,10 @@ const MockHwServicesBus = struct {
         };
     }
 
-    fn setPinIn(self: *MockHwServicesBus, sig: board.gpio.Signal, high: bool) void {
-        const bit: u32 = @as(u32, 1) << sig.port.pin;
-        if (high) self.port_in[sig.port.bank] |= bit else self.port_in[sig.port.bank] &= ~bit;
-    }
-
-    fn pinOutHigh(self: *const MockHwServicesBus, sig: board.gpio.Signal) bool {
-        return ((self.port_out[sig.port.bank] >> sig.port.pin) & 1) != 0;
-    }
-
     fn r8(ptr: *anyopaque, addr: usize) u8 {
-        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
+        const self: *TestMockMmio = @ptrCast(@alignCast(ptr));
         const off = addr & 0xFF;
-        if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6);
+        if (off == board.hal_mmio.riic.off_icsr2) return board.hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6) | board.hal_mmio.riic.icsr2_stop;
         if (off == board.hal_mmio.riic.off_iccr2) return 0;
         if (off == board.hal_mmio.riic.off_icdrr) {
             if (self.rx_idx == 0) {
@@ -1116,11 +948,7 @@ const MockHwServicesBus = struct {
     }
 
     fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
-        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
-        if ((addr & 0xFF) == board.hal_mmio.riic.off_icdrt and self.tx_len < self.tx_log.len) {
-            self.tx_log[self.tx_len] = val;
-            self.tx_len += 1;
-        }
+        const self: *TestMockMmio = @ptrCast(@alignCast(ptr));
         if ((addr & 0xFF) == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_st) != 0) {
             self.rx_idx = 0;
         }
@@ -1132,51 +960,537 @@ const MockHwServicesBus = struct {
     fn w16(_: *anyopaque, _: usize, _: u16) void {}
 
     fn r32(ptr: *anyopaque, addr: usize) u32 {
-        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
-        if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
-            const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
-            const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
-            return if (off == board.hal_mmio.port_io.off_pcntr2) self.port_in[bank] else self.port_out[bank];
-        }
+        const self: *TestMockMmio = @ptrCast(@alignCast(ptr));
+        if (addr == mstpcre_addr) return self.mstpcre;
         return 0;
     }
 
     fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
-        const self: *MockHwServicesBus = @ptrCast(@alignCast(ptr));
-        if (self.write_count < self.write_addrs.len) {
-            self.write_addrs[self.write_count] = addr;
-            self.write_vals[self.write_count] = val;
-            self.write_count += 1;
+        const self: *TestMockMmio = @ptrCast(@alignCast(ptr));
+        if (addr == mstpcre_addr) {
+            self.mstpcre = val;
+            return;
         }
-        if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
-            const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
-            const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
-            if (off == board.hal_mmio.port_io.off_pcntr3) {
-                self.port_out[bank] |= (val & 0xFFFF);
-                self.port_out[bank] &= ~(val >> 16);
-            }
+        const gpt10_base = board.hal_mmio.timers.gptBase(10).?;
+        if (addr >= gpt10_base and addr < gpt10_base + 0x100) {
+            if ((self.mstpcre & mstp_gpt10_bit) != 0) self.gpt10_written_while_gated = true;
+            self.gpt10_writes += 1;
         }
     }
 
     fn bar(_: *anyopaque) void {}
 };
 
-test "decodeFavoritesInto decodes FAVS.M3U in-place and preserves prior store on errors" {
-    var src = board.dap_extras.FavoritesStore{};
-    _ = try src.add("/MUSIC/01_Bach.FLAC");
-    _ = try src.add("/MUSIC/02_Miles.WAV");
-    var enc_buf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
-    const encoded = try src.encode(&enc_buf);
+const TestStubOs = struct {
+    pub const Os = struct {
+        compositor: struct {
+            frontlight: struct { cool: u8 = 40, warm: u8 = 35, enabled: bool = true } = .{},
+        } = .{},
+    };
+};
 
-    var dst = board.dap_extras.FavoritesStore{};
-    try decodeFavoritesInto(encoded, &dst);
-    try std.testing.expectEqual(@as(usize, 2), dst.count());
-    try std.testing.expect(dst.contains("/MUSIC/01_Bach.FLAC"));
-    try std.testing.expect(dst.contains("/MUSIC/02_Miles.WAV"));
-    try std.testing.expect(!dst.dirty);
+const TestStubComms = @import("fw_drv_comms");
 
-    // Malformed M3U must fail cleanly and leave `dst` intact.
-    try std.testing.expectError(board.dap_extras.FavError.InvalidFormat, decodeFavoritesInto("NOT_M3U\n", &dst));
-    try std.testing.expectEqual(@as(usize, 2), dst.count());
-    try std.testing.expect(dst.contains("/MUSIC/01_Bach.FLAC"));
+const TestStubSettings = struct {
+    pub const connectivity = struct {
+        pub const max_wifi_aps: usize = 4;
+        pub const max_bt_devices: usize = 4;
+        pub const WifiSecurity = enum(u8) { open, wpa2, wpa3 };
+        pub const BtCodec = enum(u8) { sbc, aac, aptx, aptx_hd, ldac };
+    };
+    pub const RadioControlHook = struct {};
+    pub const SettingsApp = struct {};
+};
+
+const TestStubCamera = struct {
+    pub const gallery = struct {
+        pub const max_photos: usize = 4;
+        pub const max_path_len: usize = 64;
+        pub const CaptureRequest = struct { path: []const u8 = "", timestamp_s: u32 = 0 };
+        pub const CaptureError = error{ CaptureUnavailable, SdNotMounted, StorageFull };
+    };
+    pub const PhotoEntry = struct {};
+    pub const PhotoPixels = struct { pixels: []const u8 = &.{}, width: u16 = 0, height: u16 = 0 };
+    pub const CameraApp = struct {
+        pub const preview_w: u16 = 8;
+        pub const preview_h: u16 = 8;
+        has_preview: bool = false,
+        preview_luma: [64]u8 = @splat(0),
+    };
+};
+
+const TestStubLauncher = struct {
+    pub const RadioControlHook = struct {};
+    pub const LauncherApp = struct {};
+};
+
+const TestStubReader = struct {
+    pub const SdBookEntry = struct { name: []const u8 = "", file_size_bytes: u32 = 0, is_dir: bool = false };
+    pub const ReaderApp = struct {};
+};
+
+const TestStubDap = struct {
+    pub const PlaybackState = enum(u8) { stopped, playing, paused };
+    pub const RepeatMode = enum(u8) { off, all, one };
+    pub const TrackLoadError = error{ LoaderUnavailable, SdNotMounted, TrackNotFound, BufferTooSmall, UnsupportedFormat, IoFailed };
+    pub const LoadedTrackInfo = struct {
+        track_id: u32 = 0,
+        codec: ?enum { wav, flac, mp3, aiff } = null,
+        sample_rate_hz: u32 = 0,
+        channels: u8 = 0,
+        bits_per_sample: u8 = 0,
+        duration_ms: u32 = 0,
+        total_bytes: usize = 0,
+        pcm_data_offset: usize = 0,
+        pcm_data_len: usize = 0,
+    };
+    pub const library = struct {
+        pub const Codec = enum { wav, flac, mp3, aiff };
+        pub const TrackMeta = struct { id: u32 = 0 };
+        pub const TrackSpec = struct {
+            id: u32 = 0,
+            title: []const u8 = "",
+            artist: []const u8 = "",
+            album: []const u8 = "",
+            folder: []const u8 = "",
+            codec: Codec = .wav,
+            sample_rate_hz: u32 = 0,
+            bit_depth: u8 = 0,
+            duration_ms: u32 = 0,
+            track_no: u16 = 0,
+        };
+    };
+    pub const output = struct {
+        pub const OutputRoute = enum(u8) { se_3_5mm, bal_4_4mm, bluetooth, usb_dac };
+        pub const AmpMode = enum(u8) { portable, desktop };
+    };
+    pub const dsp = struct {
+        pub const EqPreset = enum(u8) { flat, reference, bass_boost, vocal, classical, jazz, rock, electronic, warm_tube, custom };
+        pub const DacFilterPreset = enum(u3) {
+            minimum_phase = 0,
+            linear_phase_fast_apodizing = 1,
+            linear_phase_fast = 2,
+            linear_phase_fast_low_ripple = 3,
+            linear_phase_slow = 4,
+            minimum_phase_fast = 5,
+            minimum_phase_slow = 6,
+            minimum_phase_slow_low_dispersion = 7,
+        };
+        pub const VolumeControl = struct {
+            pub const max_step: u8 = 199;
+            pub const se_route_cap_step: u8 = 155;
+            step: u8 = 120,
+            limit_step: u8 = max_step,
+            pub fn setLimit(self: *@This(), cap: u8) void {
+                self.limit_step = @min(cap, max_step);
+                if (self.step > self.limit_step) self.step = self.limit_step;
+            }
+            pub fn setStep(self: *@This(), target: u8) void {
+                self.step = @min(target, self.limit_step);
+            }
+        };
+    };
+    pub const PcmStagingRing = struct {
+        ctrl: *volatile board.ipc_layout.PcmStagingCtrl,
+        words: [*]volatile u32,
+        cap_words: u32,
+
+        pub fn fromSlice(ctrl: *board.ipc_layout.PcmStagingCtrl, buf: []u32) @This() {
+            return .{ .ctrl = ctrl, .words = buf.ptr, .cap_words = @intCast(buf.len) };
+        }
+        pub fn stopStream(self: *const @This()) void {
+            self.ctrl.stream_active = 0;
+        }
+        pub fn setMicCapture(self: *const @This(), enabled: bool) void {
+            self.ctrl.mic_capture_en = @intFromBool(enabled);
+        }
+        pub fn availableWords(self: *const @This()) u32 {
+            const used = self.ctrl.head_words -% self.ctrl.tail_words;
+            return if (used > self.cap_words) 0 else used;
+        }
+        pub fn freeWords(self: *const @This()) u32 {
+            return self.cap_words -| self.availableWords();
+        }
+        pub fn writeStereoFrame(self: *const @This(), left: i32, right: i32) bool {
+            if (self.freeWords() < 2) return false;
+            const mask = self.cap_words - 1;
+            const h = self.ctrl.head_words;
+            self.words[@intCast(h & mask)] = @bitCast(left);
+            self.words[@intCast((h +% 1) & mask)] = @bitCast(right);
+            self.ctrl.head_words = h +% 2;
+            return true;
+        }
+    };
+    pub const DapApp = struct {
+        playback: PlaybackState = .stopped,
+        repeat: RepeatMode = .off,
+        dirty_refresh: enum(u8) { none, fast_du } = .none,
+        out_ctrl: struct {
+            route: output.OutputRoute = .se_3_5mm,
+            amp_mode: output.AmpMode = .portable,
+            pub fn setRoute(self: *@This(), r: output.OutputRoute) void {
+                self.route = r;
+            }
+        } = .{},
+        dsp_state: struct {
+            preset: dsp.EqPreset = .flat,
+            dac_filter: dsp.DacFilterPreset = .linear_phase_fast_apodizing,
+            volume: dsp.VolumeControl = .{},
+            applied_preset_count: u32 = 0,
+            pub fn applyPreset(self: *@This(), p: dsp.EqPreset) void {
+                self.preset = p;
+                self.applied_preset_count += 1;
+            }
+        } = .{},
+        recorder: struct {
+            backend_attached: bool = true,
+            state: enum(u8) { idle, recording, paused, saved } = .idle,
+            elapsed_ms: u32 = 0,
+            peak_dbfs_tenths: ?i16 = null,
+            last_error: enum(u8) { none, backend_unavailable } = .none,
+            saved_clips: u32 = 0,
+        } = .{},
+    };
+};
+
+test "servicePlaybackStream preserves decoders across Pause -> Resume and tears down on Stopped" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+
+    // Build an 8-frame 16-bit stereo 48 kHz WAV (44 + 32 = 76 bytes).
+    var wav_bytes: [76]u8 = @splat(0);
+    @memcpy(wav_bytes[0..4], "RIFF");
+    std.mem.writeInt(u32, wav_bytes[4..8], 68, .little);
+    @memcpy(wav_bytes[8..12], "WAVE");
+    @memcpy(wav_bytes[12..16], "fmt ");
+    std.mem.writeInt(u32, wav_bytes[16..20], 16, .little);
+    std.mem.writeInt(u16, wav_bytes[20..22], 1, .little);
+    std.mem.writeInt(u16, wav_bytes[22..24], 2, .little);
+    std.mem.writeInt(u32, wav_bytes[24..28], 48_000, .little);
+    std.mem.writeInt(u32, wav_bytes[28..32], 192_000, .little);
+    std.mem.writeInt(u16, wav_bytes[32..34], 4, .little);
+    std.mem.writeInt(u16, wav_bytes[34..36], 16, .little);
+    @memcpy(wav_bytes[36..40], "data");
+    std.mem.writeInt(u32, wav_bytes[40..44], 32, .little);
+    for (0..8) |i| {
+        const s: i16 = @intCast((i + 1) * 512);
+        std.mem.writeInt(i16, wav_bytes[44 + i * 4 ..][0..2], s, .little);
+        std.mem.writeInt(i16, wav_bytes[44 + i * 4 + 2 ..][0..2], -s, .little);
+    }
+
+    var mmio_mock = TestMockMmio{};
+    var dapp = TestStubDap.DapApp{ .playback = .playing, .repeat = .off };
+    var svc = Svc{
+        .mmio = mmio_mock.bus(),
+        .wav_streaming = true,
+        .wav_loaded_len = wav_bytes.len,
+        .wav_info = try board.wav_parser.parseWavHeader(&wav_bytes),
+        .dap_app_ptr = &dapp,
+    };
+
+    // Ring holds 4 stereo frames (8 u32 words) so first pump stops at frame 4.
+    var ctrl = board.ipc_layout.PcmStagingCtrl{ .stream_active = 1 };
+    var ring_words: [8]u32 = @splat(0);
+    const ring = TestStubDap.PcmStagingRing.fromSlice(&ctrl, &ring_words);
+
+    svc.servicePlaybackStream(.playing, ring, &wav_bytes);
+    try std.testing.expectEqual(@as(u64, 4), svc.wav_frame_cursor);
+    try std.testing.expectEqual(@as(u32, 8), ctrl.head_words);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.stream_active);
+
+    // Pause: clears stream_active but preserves wav_streaming, wav_info, and exact cursor.
+    svc.servicePlaybackStream(.paused, ring, &wav_bytes);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
+    try std.testing.expect(svc.wav_streaming);
+    try std.testing.expect(svc.wav_info != null);
+    try std.testing.expectEqual(@as(u64, 4), svc.wav_frame_cursor);
+
+    // Consumer drains buffered words while paused; paused poll must not pump new frames.
+    ctrl.tail_words = ctrl.head_words;
+    svc.servicePlaybackStream(.paused, ring, &wav_bytes);
+    try std.testing.expectEqual(@as(u64, 4), svc.wav_frame_cursor);
+    try std.testing.expectEqual(@as(u32, 8), ctrl.head_words);
+
+    // Resume: seamlessly pumps remaining frames 4..8 and re-arms stream_active = 1.
+    svc.servicePlaybackStream(.playing, ring, &wav_bytes);
+    try std.testing.expectEqual(@as(u64, 8), svc.wav_frame_cursor);
+    try std.testing.expectEqual(@as(u32, 16), ctrl.head_words);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.stream_active);
+    try std.testing.expect(svc.wav_streaming);
+
+    // Stop: tears down decoder state and clears stream_active.
+    svc.mp3_active = true;
+    svc.servicePlaybackStream(.stopped, ring, &wav_bytes);
+    try std.testing.expect(!svc.wav_streaming);
+    try std.testing.expect(svc.wav_info == null);
+    try std.testing.expect(!svc.mp3_active);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
+}
+
+test "frontlight manual slider engages manual_override and pollSensors ungates GPT10" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+
+    const exp: u4 = 3;
+    const mant: u20 = 0x12345;
+    const cnt: u4 = 5;
+    const crc = computeOpt4001Crc(exp, mant, cnt);
+    const hi: u16 = (@as(u16, exp) << 12) | @as(u16, @intCast(mant >> 8));
+    const lo: u16 = (@as(u16, @intCast(mant & 0xFF)) << 8) | (@as(u16, cnt) << 4) | crc;
+
+    var mmio_mock = TestMockMmio{
+        .mstpcre = mstp_gpt10_bit,
+        .rx_seq = &.{ @truncate(hi >> 8), @truncate(hi), @truncate(lo >> 8), @truncate(lo) },
+    };
+    var svc = Svc{ .mmio = mmio_mock.bus() };
+    var os = TestStubOs.Os{};
+
+    // Initial boot sync keeps auto-brightness active.
+    svc.syncFrontlightGpt10(&os);
+    try std.testing.expect(svc.fl_ctrl.isAutoActive());
+    try std.testing.expect(!mmio_mock.gpt10_written_while_gated);
+
+    // Re-gate GPT10 (simulating PowerGovernor); pollSensors must ungate before writing GPT10.
+    mmio_mock.mstpcre = mstp_gpt10_bit;
+    const writes_before_auto = mmio_mock.gpt10_writes;
+    svc.pollSensors();
+    try std.testing.expect(svc.last_als_mlux != null);
+    try std.testing.expectEqual(@as(u32, 0), mmio_mock.mstpcre & mstp_gpt10_bit);
+    try std.testing.expect(!mmio_mock.gpt10_written_while_gated);
+    try std.testing.expect(mmio_mock.gpt10_writes > writes_before_auto);
+
+    // Manual slider adjustment engages manual_override so OPT4001 no longer clobbers GPT10.
+    os.compositor.frontlight.cool = 80;
+    os.compositor.frontlight.warm = 20;
+    svc.syncFrontlightGpt10(&os);
+    try std.testing.expect(svc.fl_ctrl.manual_override);
+    try std.testing.expect(!svc.fl_ctrl.isAutoActive());
+
+    const writes_after_manual = mmio_mock.gpt10_writes;
+    const manual_mw = svc.last_fl_power_mw;
+    svc.pollSensors();
+    try std.testing.expectEqual(writes_after_manual, mmio_mock.gpt10_writes);
+    try std.testing.expectEqual(manual_mw, svc.last_fl_power_mw);
+
+    // Explicit auto-mode re-enable clears manual_override.
+    svc.setFrontlightAuto(true);
+    try std.testing.expect(svc.fl_ctrl.isAutoActive());
+}
+
+test "restoreDapStateRecord restores eq_preset, dac_filter, route, and SE-clamped volume" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+
+    // 3.5mm SE route must clamp restored volume at se_route_cap_step (155) even if DEVICE.JSN had 0 dB.
+    var dapp = TestStubDap.DapApp{};
+    Svc.restoreDapStateRecord(&dapp, .{
+        .volume_half_db = 0,
+        .route = @backingInt(TestStubDap.output.OutputRoute.se_3_5mm),
+        .eq_preset = @backingInt(TestStubDap.dsp.EqPreset.vocal),
+        .dac_filter = @backingInt(TestStubDap.dsp.DacFilterPreset.minimum_phase_slow),
+    });
+    try std.testing.expectEqual(TestStubDap.output.OutputRoute.se_3_5mm, dapp.out_ctrl.route);
+    try std.testing.expectEqual(TestStubDap.dsp.VolumeControl.se_route_cap_step, dapp.dsp_state.volume.step);
+    try std.testing.expectEqual(TestStubDap.dsp.EqPreset.vocal, dapp.dsp_state.preset);
+    try std.testing.expectEqual(TestStubDap.dsp.DacFilterPreset.minimum_phase_slow, dapp.dsp_state.dac_filter);
+
+    // 4.4mm BAL route allows full range up to 199; invalid enum bytes are ignored safely.
+    var dapp_bal = TestStubDap.DapApp{};
+    Svc.restoreDapStateRecord(&dapp_bal, .{
+        .volume_half_db = -10,
+        .route = @backingInt(TestStubDap.output.OutputRoute.bal_4_4mm),
+        .eq_preset = 0xFE,
+        .dac_filter = 0xFF,
+    });
+    try std.testing.expectEqual(TestStubDap.output.OutputRoute.bal_4_4mm, dapp_bal.out_ctrl.route);
+    try std.testing.expectEqual(@as(u8, 189), dapp_bal.dsp_state.volume.step);
+    try std.testing.expectEqual(TestStubDap.dsp.EqPreset.flat, dapp_bal.dsp_state.preset);
+    try std.testing.expectEqual(TestStubDap.dsp.DacFilterPreset.linear_phase_fast_apodizing, dapp_bal.dsp_state.dac_filter);
+}
+
+test "serviceMicRecorder activates live SSIE1 mic capture and rolls back empty clips honestly on stop" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+
+    var mmio_mock = TestMockMmio{};
+    var svc = Svc{ .mmio = mmio_mock.bus() };
+    var dapp = TestStubDap.DapApp{};
+    var ctrl = board.ipc_layout.PcmStagingCtrl{};
+    var ring_words: [8]u32 = @splat(0);
+    const ring = TestStubDap.PcmStagingRing.fromSlice(&ctrl, &ring_words);
+
+    // 1. Without CPU1 audio backend attached, recording is rejected immediately.
+    dapp.recorder.backend_attached = false;
+    dapp.recorder.state = .recording;
+    dapp.recorder.elapsed_ms = 250;
+    svc.serviceMicRecorder(&dapp, ring);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.mic_capture_en);
+    try std.testing.expect(!svc.mic_capture_active);
+    try std.testing.expectEqual(.idle, dapp.recorder.state);
+    try std.testing.expectEqual(@as(u32, 0), dapp.recorder.elapsed_ms);
+    try std.testing.expectEqual(.backend_unavailable, dapp.recorder.last_error);
+
+    // 2. With CPU1 audio backend attached, recording activates SSIE1 RX capture for live Mic VU.
+    dapp.recorder.backend_attached = true;
+    dapp.recorder.last_error = .none;
+    dapp.recorder.state = .recording;
+    svc.serviceMicRecorder(&dapp, ring);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.mic_capture_en);
+    try std.testing.expect(svc.mic_capture_active);
+
+    // 3. Stopping without any RX PCM frames fed honestly rolls back saved_clips and sets backend_unavailable.
+    dapp.recorder.saved_clips = 1;
+    dapp.recorder.state = .saved;
+    svc.serviceMicRecorder(&dapp, ring);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.mic_capture_en);
+    try std.testing.expect(!svc.mic_capture_active);
+    try std.testing.expectEqual(@as(u16, 0), dapp.recorder.saved_clips);
+    try std.testing.expectEqual(.idle, dapp.recorder.state);
+    try std.testing.expectEqual(.backend_unavailable, dapp.recorder.last_error);
+}
+
+test "wakeMicAdcHardware enforces Riic0BusLock and only latches adc_woken when all 4 I2C writes succeed" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+
+    const MicAdcMockBus = struct {
+        port_in: [16]u32 = @splat(0),
+        port_out: [16]u32 = @splat(0),
+        iccr2: u8 = 0,
+        tx_starts: u32 = 0,
+        nack_on_start: u32 = 0,
+        tx_bytes: [16]u8 = @splat(0),
+        tx_len: usize = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_iccr2) return s.iccr2;
+            if (off == board.hal_mmio.riic.off_icsr2) {
+                if (s.nack_on_start != 0 and s.tx_starts == s.nack_on_start) {
+                    return board.hal_mmio.riic.icsr2_nackf | board.hal_mmio.riic.icsr2_stop;
+                }
+                return board.hal_mmio.riic.icsr2_tdre | (1 << 6) | board.hal_mmio.riic.icsr2_stop;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_st) != 0) {
+                s.tx_starts += 1;
+            } else if (off == board.hal_mmio.riic.off_icdrt and s.tx_len < s.tx_bytes.len) {
+                s.tx_bytes[s.tx_len] = val;
+                s.tx_len += 1;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                return if (off == board.hal_mmio.port_io.off_pcntr2) s.port_in[bank] else s.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    s.port_out[bank] |= (val & 0xFFFF);
+                    s.port_out[bank] &= ~(val >> 16);
+                    s.port_in[bank] = s.port_out[bank];
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: MicAdcMockBus = .{};
+    var svc = Svc{ .mmio = hw.bus() };
+
+    // 1. CPU1 holds Riic0BusLock -> wake backs off without latching adc_woken.
+    const lock = board.ipc_layout.riic0LockPtr();
+    try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
+    try std.testing.expect(!svc.wakeMicAdcHardware());
+    try std.testing.expect(!svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 0), hw.tx_starts);
+    lock.releaseCpu1(hw.bus());
+
+    // 2. Transient hardware BusBusy -> fails cleanly without latching adc_woken.
+    hw.iccr2 = board.hal_mmio.riic.iccr2_bbsy;
+    try std.testing.expect(!svc.wakeMicAdcHardware());
+    try std.testing.expect(!svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 0), hw.tx_starts);
+    hw.iccr2 = 0;
+
+    // 3. Partial failure (NACK on 3rd register write) -> MUST NOT latch adc_woken.
+    hw.nack_on_start = 3;
+    try std.testing.expect(!svc.wakeMicAdcHardware());
+    try std.testing.expect(!svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 3), hw.tx_starts);
+
+    // 4. Retry once bus is healthy -> all 4 writes succeed and adc_woken latches true.
+    hw.nack_on_start = 0;
+    hw.tx_starts = 0;
+    hw.tx_len = 0;
+    try std.testing.expect(svc.wakeMicAdcHardware());
+    try std.testing.expect(svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 4), hw.tx_starts);
+    try std.testing.expectEqual(@as(usize, 12), hw.tx_len);
+    const addr_wr: u8 = @as(u8, tlv320_i2c_addr) << 1;
+    try std.testing.expectEqualSlices(u8, &.{
+        addr_wr, 0x02, 0x81,
+        addr_wr, 0x73, 0xC0,
+        addr_wr, 0x74, 0xC0,
+        addr_wr, 0x75, 0xE0,
+    }, hw.tx_bytes[0..12]);
+
+    // 5. Subsequent call is an idempotent no-op once woken.
+    try std.testing.expect(svc.wakeMicAdcHardware());
+    try std.testing.expectEqual(@as(u32, 4), hw.tx_starts);
 }

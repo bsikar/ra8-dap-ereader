@@ -15,7 +15,14 @@ const ui_gfx = @import("ui_gfx");
 const board = @import("board");
 const in_place_init = @import("in_place_init.zig");
 const media = @import("hw_media_hooks.zig");
+const power_tasks = @import("hw_power_tasks.zig");
 const rbook_opt = @import("hw_rbook_opt.zig");
+
+pub const Cpu0LoopPacer = power_tasks.Cpu0LoopPacer;
+pub const PowerStepResult = power_tasks.PowerStepResult;
+pub const buildActivitySnapshot = power_tasks.buildActivitySnapshot;
+pub const runPowerGovernorStep = power_tasks.runPowerGovernorStep;
+pub const syncTaskManager = power_tasks.syncTaskManager;
 
 const assets_cache = board.linker_contract.sdram_app_assets_cache;
 
@@ -88,22 +95,6 @@ fn mapSigStatus(st: board.app_installer.SignatureStatus, comptime Dst: type) Dst
     };
 }
 
-fn mapGovProfile(p: board.power_governor.PowerProfile, comptime Dst: type) Dst {
-    return switch (p) {
-        .performance => .performance,
-        .balanced => .balanced,
-        .ultra_battery => .ultra_battery,
-    };
-}
-
-fn unmapGovProfile(p: anytype) board.power_governor.PowerProfile {
-    return switch (p) {
-        .performance => .performance,
-        .balanced => .balanced,
-        .ultra_battery => .ultra_battery,
-    };
-}
-
 pub fn WaveCHooks(
     comptime Sys: type,
     comptime FwOs: type,
@@ -149,6 +140,8 @@ pub fn WaveCHooks(
         power_state_loaded: bool = false,
         power_btn_press_start_ms: u64 = 0,
         power_btn_was_pressed: bool = false,
+        standby_entries: u32 = 0,
+        wfi_entries: u32 = 0,
 
         fn dummyWrite(_: *anyopaque, _: []const u8) board.wifi_c6_driver.Error!usize {
             return error.NotAttached;
@@ -583,7 +576,7 @@ pub fn WaveCHooks(
         fn taskSetProfile(raw: *anyopaque, profile: SettingsMod.TaskPowerProfile) bool {
             const self: *Self = @ptrCast(@alignCast(raw));
             const sys = self.sys_ptr orelse return false;
-            self.power_gov.setProfile(unmapGovProfile(profile));
+            self.power_gov.setProfile(power_tasks.unmapGovProfile(profile));
             self.savePowerState(sys);
             return true;
         }
@@ -605,28 +598,7 @@ pub fn WaveCHooks(
             return true;
         }
 
-        fn buildActivitySnapshot(sys: *Sys, uptime_ms: u64) board.power_governor.ActivitySnapshot {
-            const active_id = if (sys.runtime.apps.activeApp()) |a| a.id else "launcher";
-            const fl = sys.runtime.compositor.frontlight;
-            const sd_mounted = sys.hw_services.attached and sys.hw_services.sd_svc.isMounted();
-            const playing = sys.dap_app.inner.playback == .playing;
-            return .{
-                .epd_refresh_active = sys.runtime.compositor.dirty.isDirty(),
-                .frontlight_cool_permille = if (fl.enabled) @as(u16, fl.cool) * 10 else 0,
-                .frontlight_warm_permille = if (fl.enabled) @as(u16, fl.warm) * 10 else 0,
-                .camera_active = std.mem.eql(u8, active_id, "camera"),
-                .audio_playing = playing,
-                .dap_idle = !playing,
-                .wifi_enabled = sys.hw_services.last_wifi.connected,
-                .bt_enabled = sys.hw_services.last_bt.connected,
-                .sd_present = sys.hw_services.attached and sys.hw_services.sd_hw.isCardInserted(),
-                .sd_mounted = sd_mounted,
-                .sd_io_active = sys.hw_services.wav_streaming,
-                .user_idle_ms = @truncate(uptime_ms -| sys.touch_last_active_ms),
-            };
-        }
-
-        /// Step the Hall-cover/power-button sleep FSM and execute real `WFI` + `AGT0` duty metering.
+        /// Step the Hall-cover/power-button sleep FSM and execute real `LPSCR` Standby / `WFI` + `AGT0` duty metering.
         pub noinline fn stepPowerGovernor(
             self: *Self,
             sys: *Sys,
@@ -634,52 +606,31 @@ pub fn WaveCHooks(
             dt_ms: u32,
             uptime_ms: u64,
             had_input: bool,
-        ) void {
-            const wake = board.power_governor.readWakePins(mmio);
-            if (wake.power_button_pressed and !self.power_btn_was_pressed) {
-                self.power_btn_press_start_ms = uptime_ms;
-            }
-            self.power_btn_was_pressed = wake.power_button_pressed;
-            const hold_ms: u32 = if (wake.power_button_pressed)
-                @truncate(uptime_ms -| self.power_btn_press_start_ms)
-            else
-                0;
-
-            const snap = buildActivitySnapshot(sys, uptime_ms);
-            self.power_gov.current_rails = board.power_governor.RailMask.readFromHardware(mmio);
-            const sleep_act = self.power_gov.stepSleepFsm(.{
-                .cover_closed = wake.cover_closed,
-                .power_button_pressed = wake.power_button_pressed,
-                .power_button_hold_ms = hold_ms,
-                .user_activity = had_input or sys.touch_down,
-                .audio_playing = snap.audio_playing,
-                .dt_ms = dt_ms,
-            });
-            if (sleep_act == .enter_standby or sleep_act == .enter_deep_standby) {
-                const sleep_actions = self.power_gov.sleepUnusedRails(snap);
-                self.power_gov.applyRailActionsAt(mmio, sleep_actions, uptime_ms);
-            }
-            const desired = self.power_gov.computeDesiredRails(snap);
-            const should_wfi = !had_input and !snap.epd_refresh_active and !snap.camera_active and !snap.sd_io_active and
-                ((sys.tick_count & 31) == 0) and
-                (sleep_act == .enter_wfi or
-                    self.power_gov.sleep_state == .standby or
-                    self.power_gov.sleep_state == .deep_standby or
-                    desired.recommend_wfi);
-            if (should_wfi) {
-                _ = self.power_gov.sampleAgt0(mmio, false);
-                board.power_modes.defaultWfi();
-                _ = self.power_gov.sampleAgt0(mmio, true);
-            } else {
-                _ = self.power_gov.sampleAgt0(mmio, false);
-            }
+        ) u32 {
+            const snap = power_tasks.buildActivitySnapshot(sys, uptime_ms);
+            const res = power_tasks.runPowerGovernorStep(
+                &self.power_gov,
+                mmio,
+                snap,
+                dt_ms,
+                uptime_ms,
+                had_input,
+                sys.touch_down,
+                &self.power_btn_press_start_ms,
+                &self.power_btn_was_pressed,
+                board.power_modes.defaultWfi,
+            );
+            if (res.sleep_action == .wake) sys.touch_last_active_ms = uptime_ms;
+            if (res.entered_standby) self.standby_entries +|= 1;
+            if (res.entered_wfi) self.wfi_entries +|= 1;
+            return res.slept_ms;
         }
 
         fn taskSleepUnusedRails(raw: *anyopaque) bool {
             const self: *Self = @ptrCast(@alignCast(raw));
             const sys = self.sys_ptr orelse return false;
             const uptime_ms = sys.hw_services.last_uptime_ms;
-            const snap = buildActivitySnapshot(sys, uptime_ms);
+            const snap = power_tasks.buildActivitySnapshot(sys, uptime_ms);
             if (sys.board_handles) |h| {
                 self.power_gov.current_rails = board.power_governor.RailMask.readFromHardware(h.mmio);
             }
@@ -746,95 +697,14 @@ pub fn WaveCHooks(
         }
 
         fn syncTaskManager(self: *Self, sys: *Sys, uptime_ms: u64) void {
-            const mmio = if (sys.board_handles) |h| h.mmio else board.hal_mmio.HardwareMmio.bus();
-            if (sys.board_handles != null) {
-                _ = self.power_gov.sampleAgt0(mmio, false);
-            }
-            const active_id = if (sys.runtime.apps.activeApp()) |a| a.id else "launcher";
-            const uptime_s: u32 = @truncate(uptime_ms / 1000);
-            const dap_playing = sys.dap_app.inner.playback == .playing;
-
-            const builtin_rows = [_]struct { id: []const u8, title: []const u8, ram_kib: u16, can_stop: bool }{
-                .{ .id = "launcher", .title = "Home Launcher", .ram_kib = 44, .can_stop = false },
-                .{ .id = "reader", .title = "E-Reader", .ram_kib = 148, .can_stop = true },
-                .{ .id = "dap", .title = "Hi-Res DAP", .ram_kib = 96, .can_stop = true },
-                .{ .id = "camera", .title = "Monochrome Camera", .ram_kib = 72, .can_stop = true },
-                .{ .id = "settings", .title = "Settings", .ram_kib = 64, .can_stop = false },
-                .{ .id = "files", .title = "File Explorer", .ram_kib = 48, .can_stop = true },
-            };
-            var tasks: [SettingsMod.task_manager.max_tasks]SettingsMod.TaskEntry = undefined;
-            var count: usize = 0;
-            for (builtin_rows) |row| {
-                const st: SettingsMod.TaskAppState = if (std.mem.eql(u8, active_id, row.id))
-                    .active
-                else if (std.mem.eql(u8, row.id, "dap") and dap_playing)
-                    .active
-                else
-                    .suspended;
-                tasks[count] = SettingsMod.TaskEntry.init(row.id, row.title, .built_in, st, row.ram_kib, uptime_s, row.can_stop);
-                count += 1;
-            }
-            for (self.app_registry.installedSlice()) |*inst| {
-                if (count >= tasks.len) break;
-                const st: SettingsMod.TaskAppState = if (std.mem.eql(u8, active_id, inst.appId())) .active else .stopped;
-                const kib: u16 = @intCast(@min(512, (inst.code_size + inst.data_size + 1023) / 1024));
-                tasks[count] = SettingsMod.TaskEntry.init(inst.appId(), inst.name(), .fwapp, st, kib, uptime_s, true);
-                count += 1;
-            }
-
-            const rails_hw = if (sys.board_handles != null)
-                board.power_governor.RailMask.readFromHardware(mmio)
-            else
-                board.power_governor.RailMask{};
-            const rails_ui: SettingsMod.TaskRailMask = @bitCast(rails_hw.toU16());
-            const hw = sys.last_telemetry;
-            const audio_st: SettingsMod.TaskAudioDaemonState = if (!sys.audio_ipc_attached)
-                .offline
-            else if (dap_playing)
-                .playing
-            else if (sys.dap_app.inner.playback == .paused)
-                .paused
-            else
-                .idle;
-
-            const sd_mounted = sys.hw_services.attached and sys.hw_services.sd_svc.isMounted();
-            const stats = if (sys.hw_services.attached) sys.hw_services.sd_svc.stats else board.sd_storage.StorageStats{};
-            const sd_total_mib: ?u32 = if (sd_mounted and stats.stats_valid) stats.sd_total_mib else null;
-            const sd_used_mib: ?u32 = if (sd_mounted and stats.stats_valid) stats.sd_total_mib -| stats.sd_free_mib else null;
-
-            sys.settings_app.inner.updateTaskData(.{
-                .tasks = tasks[0..count],
-                .cpu0_active_pct = self.power_gov.cpu0ActivePct(),
-                .cpu0_wfi_pct = self.power_gov.cpu0WfiPct(),
-                .audio_state = audio_st,
-                .power = .{
-                    .soc_pct = hw.soc_pct,
-                    .pack_mv = hw.pack_mv,
-                    .current_ma = hw.current_ma,
-                    .tte_min = hw.tte_min,
-                    .charging = hw.isCharging(),
-                    .profile = mapGovProfile(self.power_gov.profile, SettingsMod.TaskPowerProfile),
-                    .charge_limit_80_pct = self.power_gov.charge_limit_80_pct,
-                    .rails = rails_ui,
-                },
-                .memory = .{
-                    .mram_app_a_total_bytes = board.linker_contract.mram_app_slot_a.size,
-                    .sram_cpu0_total_bytes = board.linker_contract.sram_cpu0_os.size,
-                    .dtcm_stack_total_bytes = board.linker_contract.cpu0_default_stack_size,
-                    .sram_cpu1_total_bytes = board.linker_contract.sram_cpu1_audio.size,
-                    .sdram_total_kib = board.memory_map.sdram.size_bytes / 1024,
-                    .sd_present = sys.hw_services.attached and sys.hw_services.sd_hw.isCardInserted(),
-                    .sd_mounted = sd_mounted,
-                    .sd_used_mib = sd_used_mib,
-                    .sd_total_mib = sd_total_mib,
-                },
-            });
+            power_tasks.syncTaskManager(SettingsMod, &self.power_gov, &self.app_registry, sys, uptime_ms);
             _ = FwOs;
         }
     };
 }
 
 test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without aliasing camera capture" {
+    _ = power_tasks;
     _ = rbook_opt;
     const cam = board.linker_contract.sdram_camera_capture;
     const assets = board.linker_contract.sdram_app_assets_cache;

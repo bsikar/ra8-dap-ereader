@@ -26,6 +26,8 @@ pub const DapStateRecord = device_state.DapStateRecord;
 pub const RecentEntryWire = device_state.RecentEntryWire;
 pub const RecentStateRecord = device_state.RecentStateRecord;
 pub const DeviceState = device_state.DeviceState;
+pub const file_apps_state = "APPS.BIN";
+pub const file_vocab_state = "VOCAB.TXT";
 const fsinfo_lead_sig: u32 = 0x4161_5252;
 const fsinfo_struct_sig: u32 = 0x6141_7272;
 const fsinfo_trail_sig: u32 = 0xAA55_0000;
@@ -181,6 +183,7 @@ pub fn SdStorageService(comptime Comms: type) type {
         cached_free_clusters: u32 = 0,
         temp_seq: u16 = 1,
         range_cache: sd_stream_io.RangeReadCache = .{},
+        dir_list_scratch: [max_dir_list]Comms.DirEntry = undefined,
         stats: StorageStats = .{},
         pub fn init(raw_io: BlockIo) Self {
             return .{ .raw_io = raw_io, .blk = BlkDev.init(raw_io) };
@@ -323,30 +326,28 @@ pub fn SdStorageService(comptime Comms: type) type {
             };
             return self.stats;
         }
-        fn tallyDirBytes(self: *Self, dir_path: []const u8) u64 {
+        noinline fn tallyDirBytes(self: *Self, dir_path: []const u8) u64 {
             const v = self.volume() catch return 0;
             const ent = v.statPath(dir_path) catch return 0;
             if (!ent.is_dir) return 0;
-            var list_buf: [max_dir_list]Comms.DirEntry = undefined;
-            const items = v.listDir(ent.first_cluster, &list_buf) catch return 0;
+            const items = v.listDir(ent.first_cluster, &self.dir_list_scratch) catch return 0;
             var total: u64 = 0;
             for (items) |it| {
                 if (!it.is_dir) total +|= it.file_size;
             }
             return total;
         }
-        pub fn ensureDir(self: *Self, abs_path: []const u8) StorageError!u32 {
+        pub noinline fn ensureDir(self: *Self, abs_path: []const u8) StorageError!u32 {
             const v = try self.volume();
             if (abs_path.len == 0 or abs_path[0] != '/') return StorageError.InvalidPath;
             if (v.io.isWriteProtected(v.io.ptr)) return StorageError.WriteProtected;
             var parent_clus = v.bpb.root_cluster;
             var it = std.mem.splitScalar(u8, abs_path[1..], '/');
-            var list_buf: [max_dir_list]Comms.DirEntry = undefined;
             var created_any = false;
             while (it.next()) |seg| {
                 if (seg.len == 0) continue;
                 if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return StorageError.InvalidPath;
-                const entries = v.listDir(parent_clus, &list_buf) catch |err| return mapFatToStorage(err);
+                const entries = v.listDir(parent_clus, &self.dir_list_scratch) catch |err| return mapFatToStorage(err);
                 var existing: ?Comms.DirEntry = null;
                 for (entries) |e| {
                     if (std.ascii.eqlIgnoreCase(e.name(), seg)) {
@@ -395,12 +396,12 @@ pub fn SdStorageService(comptime Comms: type) type {
             _ = try self.ensureDir(dir_path);
             const v = try self.volume();
             const clus_bytes: u32 = @as(u32, v.bpb.sectors_per_cluster) * @as(u32, SECTOR_SIZE);
-            var full_path_buf: [128]u8 = undefined;
+            var full_path_buf: [256]u8 = undefined;
             const prev_clus: u32 = blk: {
                 const full_p = joinPath(dir_path, file_name_83, &full_path_buf) orelse break :blk 0;
                 const old_ent = v.statPath(full_p) catch break :blk 0;
                 if (old_ent.is_dir or old_ent.file_size == 0) break :blk 0;
-                break :blk @intCast((old_ent.file_size + clus_bytes - 1) / clus_bytes);
+                break :blk bytesToClustersCeil(old_ent.file_size, clus_bytes);
             };
             const pre_free = self.cached_free_clusters;
             const seq = self.temp_seq;
@@ -414,7 +415,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             self.range_cache.invalidate();
             const receipt = writer.commit(.{ .verify_readback = true }) catch |err|
                 return mapAtomicToStorage(err);
-            const used_clus: u32 = if (receipt.bytes_written == 0) 0 else @intCast((receipt.bytes_written + clus_bytes - 1) / clus_bytes);
+            const used_clus: u32 = bytesToClustersCeil(receipt.bytes_written, clus_bytes);
             const freed_clus: u32 = if (receipt.replaced_existing) prev_clus else 0;
             self.cached_free_clusters = @min((pre_free +| freed_clus) -| used_clus, v.bpb.total_clusters);
             try writeFsInfoFreeClusters(v, self.cached_free_clusters);
@@ -456,22 +457,20 @@ pub fn SdStorageService(comptime Comms: type) type {
             return m;
         }
         /// List entries inside `abs_path` into caller-provided fixed slice.
-        pub fn listDir(self: *Self, abs_path: []const u8, out: []MediaEntry) StorageError![]MediaEntry {
+        pub noinline fn listDir(self: *Self, abs_path: []const u8, out: []MediaEntry) StorageError![]MediaEntry {
             const v = try self.volume();
             const ent = v.statPath(abs_path) catch |err| return mapFatToStorage(err);
             if (!ent.is_dir) return StorageError.NotADirectory;
-            var raw_buf: [max_dir_list]Comms.DirEntry = undefined;
-            const entries = v.listDir(ent.first_cluster, raw_buf[0..@min(raw_buf.len, out.len)]) catch |err|
+            const entries = v.listDir(ent.first_cluster, self.dir_list_scratch[0..@min(self.dir_list_scratch.len, out.len)]) catch |err|
                 return mapFatToStorage(err);
             for (entries, 0..) |e, idx| out[idx] = copyMediaEntry(e);
             return out[0..entries.len];
         }
-        fn listDirByExt(self: *Self, abs_path: []const u8, exts: []const []const u8, out: []MediaEntry) StorageError![]MediaEntry {
+        noinline fn listDirByExt(self: *Self, abs_path: []const u8, exts: []const []const u8, out: []MediaEntry) StorageError![]MediaEntry {
             const v = try self.volume();
             const ent = v.statPath(abs_path) catch |err| return mapFatToStorage(err);
             if (!ent.is_dir) return StorageError.NotADirectory;
-            var raw_buf: [max_dir_list]Comms.DirEntry = undefined;
-            const entries = v.listDir(ent.first_cluster, &raw_buf) catch |err| return mapFatToStorage(err);
+            const entries = v.listDir(ent.first_cluster, &self.dir_list_scratch) catch |err| return mapFatToStorage(err);
             var count: usize = 0;
             for (entries) |e| {
                 if (count >= out.len) break;
@@ -505,7 +504,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             _ = self.refreshStats();
         }
         pub fn listMusic(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
-            return self.listDirByExt(dir_music, &.{ ".WAV", ".FLAC", ".MP3" }, out);
+            return self.listDirByExt(dir_music, &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }, out);
         }
         pub fn listCamera(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
             return self.listDirByExt(dir_camera, &.{ ".JPG", ".PGM" }, out);
@@ -516,6 +515,8 @@ pub fn SdStorageService(comptime Comms: type) type {
             const paths = [_][]const u8{
                 device_state.state_file_path,
                 "/STATE/FAVS.M3U",
+                dir_state ++ "/" ++ file_apps_state,
+                dir_state ++ "/" ++ file_vocab_state,
             };
             var deleted: u8 = 0;
             for (paths) |p| {
@@ -552,7 +553,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             var name_buf: [12]u8 = undefined;
             const file_name = normalizeCameraNameExt(req_path, ".JPG", &name_buf);
             const receipt = try self.writeFileAtomic(dir_camera, file_name, jpeg_bytes);
-            return @max(@as(u32, 1), (receipt.bytes_written + 1023) / 1024);
+            return @max(@as(u32, 1), bytesToClustersCeil(receipt.bytes_written, 1024));
         }
         pub fn saveCameraPgm(self: *Self, req_path: []const u8, width: u16, height: u16, pixels: []const u8) StorageError!u32 {
             const expected: usize = @as(usize, width) * @as(usize, height);
@@ -562,7 +563,7 @@ pub fn SdStorageService(comptime Comms: type) type {
             var name_buf: [12]u8 = undefined;
             const file_name = normalizeCameraPgmName(req_path, &name_buf);
             const receipt = try self.writeAtomicChunks(dir_camera, file_name, &.{ hdr, pixels[0..expected] });
-            return @max(@as(u32, 1), (receipt.bytes_written + 1023) / 1024);
+            return @max(@as(u32, 1), bytesToClustersCeil(receipt.bytes_written, 1024));
         }
         pub fn readCameraPgm(self: *Self, abs_path: []const u8, out_buf: []u8) StorageError!struct { header: PgmHeader, total_bytes: usize } {
             const n = try self.readFile(abs_path, out_buf);
@@ -810,6 +811,12 @@ fn writeDirEntryBytes(dst: []u8, short_name: *const [11]u8, attr: u8, first_clus
     std.mem.writeInt(u16, dst[26..28], @truncate(first_cluster & 0xFFFF), .little);
     std.mem.writeInt(u32, dst[28..32], file_size, .little);
 }
+/// Overflow-safe ceiling division of `bytes` by `cluster_bytes` in `u64`, clamped to `u32`.
+pub fn bytesToClustersCeil(bytes: u64, cluster_bytes: u32) u32 {
+    if (bytes == 0 or cluster_bytes == 0) return 0;
+    const cb: u64 = cluster_bytes;
+    return @intCast(@min(((bytes - 1) / cb) +| 1, std.math.maxInt(u32)));
+}
 fn bytesToMibCeil(bytes: u64) u32 {
     if (bytes == 0) return 0;
     return @intCast(@min((bytes + (1024 * 1024) - 1) / (1024 * 1024), std.math.maxInt(u32)));
@@ -820,8 +827,21 @@ fn hasAnyExtIgnoreCase(name: []const u8, exts: []const []const u8) bool {
     }
     return false;
 }
-test "wav_parser sub-module tests" {
+test "wav_parser and device_state sub-module tests" {
     _ = wav_parser;
+    _ = device_state;
+}
+
+test "bytesToClustersCeil avoids u32 overflow near 4 GiB and 256B path join handles nested dirs" {
+    try std.testing.expectEqual(@as(u32, 0), bytesToClustersCeil(0, 32768));
+    try std.testing.expectEqual(@as(u32, 0), bytesToClustersCeil(1024, 0));
+    try std.testing.expectEqual(@as(u32, 1), bytesToClustersCeil(1, 512));
+    try std.testing.expectEqual(@as(u32, 1), bytesToClustersCeil(512, 512));
+    try std.testing.expectEqual(@as(u32, 2), bytesToClustersCeil(513, 512));
+    // Values where `(bytes + clus_bytes - 1)` would overflow u32!
+    try std.testing.expectEqual(@as(u32, 131_072), bytesToClustersCeil(std.math.maxInt(u32), 32_768));
+    try std.testing.expectEqual(@as(u32, 8_388_608), bytesToClustersCeil(std.math.maxInt(u32), 512));
+    try std.testing.expectEqual(@as(u32, 131_072), bytesToClustersCeil(std.math.maxInt(u32) - 100, 32_768));
 }
 
 test "PGM header codec and camera 8.3 filename normalization" {
@@ -1478,6 +1498,14 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
         try std.testing.expect(std.ascii.eqlIgnoreCase(books[0].name(), "MANGA.RBOOK"));
     }
 
+    // Overwriting a file under a >128B nested path must reclaim previous clusters in FSInfo without leaking.
+    const deep_dir = "/A1234567/B1234567/C1234567/D1234567/E1234567/F1234567/G1234567/H1234567/I1234567/J1234567/K1234567/L1234567/M1234567/N1234567/O1234567";
+    try std.testing.expect(deep_dir.len > 128);
+    _ = try svc2.writeFileAtomic(deep_dir, "OVER.BIN", "FIRST_PAYLOAD_DATA");
+    const free_after_first = svc2.cached_free_clusters;
+    _ = try svc2.writeFileAtomic(deep_dir, "OVER.BIN", "SECOND_PAYLOAD_DATA");
+    try std.testing.expectEqual(free_after_first, svc2.cached_free_clusters);
+
     // Hot-eject detection transitions cleanly to unmounted / stats_valid=false.
     disk.inserted = false;
     try std.testing.expectEqual(CardEvent.hot_ejected, svc2.pollCardDetect(.{ .enforce_min_fat32_clusters = false }));
@@ -1491,10 +1519,13 @@ test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" 
     try std.testing.expect(hasAnyExtIgnoreCase("notes.TxT", &.{ ".EPUB", ".CBZ", ".TXT" }));
     try std.testing.expect(!hasAnyExtIgnoreCase(".TXT", &.{ ".EPUB", ".CBZ", ".TXT" }));
     try std.testing.expect(!hasAnyExtIgnoreCase("IMAGE.PGM", &.{ ".EPUB", ".CBZ", ".TXT" }));
-    try std.testing.expect(hasAnyExtIgnoreCase("01_Goldberg.FLAC", &.{ ".WAV", ".FLAC", ".MP3" }));
-    try std.testing.expect(hasAnyExtIgnoreCase("track.wav", &.{ ".WAV", ".FLAC", ".MP3" }));
-    try std.testing.expect(hasAnyExtIgnoreCase("SONG.Mp3", &.{ ".WAV", ".FLAC", ".MP3" }));
-    try std.testing.expect(!hasAnyExtIgnoreCase("COVER.JPG", &.{ ".WAV", ".FLAC", ".MP3" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("01_Goldberg.FLAC", &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("track.wav", &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("SONG.Mp3", &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("MASTER.AIFF", &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("clip.aif", &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }));
+    try std.testing.expect(hasAnyExtIgnoreCase("ALBUM.Cue", &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }));
+    try std.testing.expect(!hasAnyExtIgnoreCase("COVER.JPG", &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }));
 
     const MediaTestComms = struct {
         pub const BusError = error{ IoError, Timeout, NotReady, BufferFull, MediaRemoved, OutOfRange, WriteProtected };
@@ -1609,6 +1640,9 @@ test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" 
                         DirEntry.init("01_Bach.FLAC", false, 31, 8192),
                         DirEntry.init("sine440.wav", false, 32, 44),
                         DirEntry.init("PODCAST.Mp3", false, 33, 2048),
+                        DirEntry.init("MASTER.AIFF", false, 34, 4096),
+                        DirEntry.init("sample.aif", false, 35, 1024),
+                        DirEntry.init("ALBUM.cue", false, 36, 256),
                     },
                     else => &.{},
                 };
@@ -1662,10 +1696,11 @@ test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" 
         wp: bool = false,
         fn initDisk() @This() {
             var d = @This(){};
-            // Populate /STATE cluster 14 (LBA = 8 + 12 = 20) with DEVICE.JSN and FAVS.M3U.
+            // Populate /STATE cluster 14 (LBA = 8 + 12 = 20) with 3 of 4 state files (omitting VOCAB.TXT).
             var dir_sec = &d.sectors[20];
             writeDirEntryBytes(dir_sec[0..32], "DEVICE  JSN", 0x20, 40, 256);
             writeDirEntryBytes(dir_sec[32..64], "FAVS    M3U", 0x20, 41, 64);
+            writeDirEntryBytes(dir_sec[64..96], "APPS    BIN", 0x20, 42, 256);
             return d;
         }
         fn io(self: *@This()) MediaTestComms.BlockIo {
@@ -1712,13 +1747,16 @@ test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" 
     try std.testing.expectEqualStrings("COMIC01.CBZ", books[1].name());
     try std.testing.expectEqualStrings("NOTES.txt", books[2].name());
 
-    // listMusic filters *.WAV, *.FLAC, *.MP3 case-insensitively.
+    // listMusic filters *.WAV, *.FLAC, *.MP3, *.AIFF, *.AIF, *.CUE case-insensitively.
     var music_buf: [8]MediaEntry = undefined;
     const music = try svc.listMusic(&music_buf);
-    try std.testing.expectEqual(@as(usize, 3), music.len);
+    try std.testing.expectEqual(@as(usize, 6), music.len);
     try std.testing.expectEqualStrings("01_Bach.FLAC", music[0].name());
     try std.testing.expectEqualStrings("sine440.wav", music[1].name());
     try std.testing.expectEqualStrings("PODCAST.Mp3", music[2].name());
+    try std.testing.expectEqualStrings("MASTER.AIFF", music[3].name());
+    try std.testing.expectEqualStrings("sample.aif", music[4].name());
+    try std.testing.expectEqualStrings("ALBUM.cue", music[5].name());
 
     // readFileToBuf streams exact bytes and rejects overflow/path traversal cleanly.
     var dst: [32]u8 = undefined;
@@ -1729,10 +1767,10 @@ test "SdStorageService listBooks, listMusic, readFileToBuf, and wipeStateFiles" 
     try std.testing.expectError(StorageError.InvalidFileName, svc.readFileToBuf("/BOOKS", "../SECRET.TXT", &dst));
     try std.testing.expectError(StorageError.InvalidPath, svc.readFileToBuf("BOOKS", "NOTES.txt", &dst));
 
-    // wipeStateFiles deletes present state files (DEVICE.JSN + FAVS.M3U), then returns 0.
+    // wipeStateFiles deletes all present state files (3 of 4), ignores missing VOCAB.TXT, then returns 0.
     disk.wp = true;
     try std.testing.expectError(StorageError.WriteProtected, svc.wipeStateFiles());
     disk.wp = false;
-    try std.testing.expectEqual(@as(u8, 2), try svc.wipeStateFiles());
+    try std.testing.expectEqual(@as(u8, 3), try svc.wipeStateFiles());
     try std.testing.expectEqual(@as(u8, 0), try svc.wipeStateFiles());
 }

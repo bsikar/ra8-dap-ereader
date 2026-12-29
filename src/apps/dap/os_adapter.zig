@@ -18,14 +18,7 @@ pub fn Adapter(comptime Os: type) type {
         inner: dap_app.DapApp = dap_app.DapApp.init(),
 
         pub fn descriptor() Os.AppDescriptor {
-            return .{
-                .id = dap_app.DapApp.app_id,
-                .title = dap_app.DapApp.app_title,
-                .icon = .music,
-                .kind = .first_party,
-                .memory_budget_kb = 256,
-                .keep_alive_background = true,
-            };
+            return ui_gfx.surface.firstPartyDescriptor(Os, dap_app.DapApp.app_id, dap_app.DapApp.app_title, .music, 256, true);
         }
 
         pub fn asApp(self: *Self) Os.App {
@@ -86,14 +79,14 @@ pub fn Adapter(comptime Os: type) type {
                             if (self.inner.track_modal != .none) {
                                 self.inner.handleAction(.dismiss_track_modal);
                             } else if (self.inner.screen == .library) {
-                                ctx.goHome() catch {};
+                                ui_gfx.surface.goHome(ctx);
                             } else {
                                 self.inner.handleAction(.back);
                             }
                             return true;
                         },
                         .home => {
-                            ctx.goHome() catch {};
+                            ui_gfx.surface.goHome(ctx);
                             return true;
                         },
                         else => return false,
@@ -116,7 +109,7 @@ pub fn Adapter(comptime Os: type) type {
                         .{ .kind = kind, .x = t.x, .y = t.y },
                     );
                     if (hit == .header_back and was_library) {
-                        ctx.goHome() catch {};
+                        ui_gfx.surface.goHome(ctx);
                     }
                     return hit != .none;
                 },
@@ -134,17 +127,7 @@ pub fn Adapter(comptime Os: type) type {
 
         pub fn onFrame(self: *Self, ctx: *Os.AppContext, canvas: *Os.Canvas) Os.RefreshMode {
             _ = ctx;
-            const hint = self.inner.consumeRefreshHint();
-            if (hint == .none) return .none;
-            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const theme: *const ui_gfx.Theme = &ui_gfx.Theme.epaper_light;
-            _ = dap_render.draw(&self.inner, .{ .surf = &surf, .theme = theme });
-            surf.commitToFwOsCanvas(canvas);
-            return switch (hint) {
-                .none => .none,
-                .fast_du => .du,
-                .quality_gc16 => .gc16,
-            };
+            return ui_gfx.surface.renderAdapterFrame(Os, &self.inner, canvas, dap_render.draw);
         }
 
         pub fn onSuspend(self: *Self, ctx: *Os.AppContext) void {

@@ -24,13 +24,43 @@ pub const AudioSignalIpcMirror = ipc_layout.AudioSignalIpcMirror;
 /// CPU0 bridge reading CPU1's `AudioSignalIpcMirror` (`0x2218_00A0`) into
 /// `DapApp.out_ctrl.signal` and live mic VU in `DAP -> REC`.
 pub const AudioSignalMirrorBridge = struct {
-    pub fn readHardware(base_addr: usize) AudioSignalIpcMirror {
-        var words: [8]u32 = undefined;
-        for (&words, 0..) |*w, i| {
-            const p: *const volatile u32 = @ptrFromInt(base_addr + i * 4);
-            w.* = p.*;
+    pub const max_seqlock_retries: usize = 8;
+
+    fn readSeqlock(
+        ctx: *const anyopaque,
+        readWord: *const fn (*const anyopaque, usize) u32,
+    ) AudioSignalIpcMirror {
+        const invalid: AudioSignalIpcMirror = .{ .magic = 0, .seq = 0, .flags = 0 };
+        for (0..max_seqlock_retries) |_| {
+            const seq1 = readWord(ctx, 1);
+            if (seq1 == 0 or (seq1 & 1) != 0) continue;
+            pcmBarrier();
+            var words: [8]u32 = undefined;
+            words[0] = readWord(ctx, 0);
+            if (words[0] != audio_signal_mirror_magic) return invalid;
+            words[1] = seq1;
+            for (2..8) |i| {
+                words[i] = readWord(ctx, i);
+            }
+            pcmBarrier();
+            const seq2 = readWord(ctx, 1);
+            if (seq1 == seq2) {
+                return @as(*const AudioSignalIpcMirror, @ptrCast(@alignCast(&words))).*;
+            }
         }
-        return @as(*const AudioSignalIpcMirror, @ptrCast(@alignCast(&words))).*;
+        return invalid;
+    }
+
+    pub fn readHardware(base_addr: usize) AudioSignalIpcMirror {
+        if (base_addr == 0) return .{ .magic = 0, .seq = 0, .flags = 0 };
+        const H = struct {
+            fn readWord(ctx: *const anyopaque, idx: usize) u32 {
+                const addr: *const usize = @ptrCast(@alignCast(ctx));
+                const p: *const volatile u32 = @ptrFromInt(addr.* + idx * 4);
+                return p.*;
+            }
+        };
+        return readSeqlock(@ptrCast(&base_addr), H.readWord);
     }
 
     pub fn toSignalTelemetry(
@@ -125,13 +155,18 @@ pub const PcmStagingRing = struct {
         bit_depth: u8,
         channels: u8,
     ) void {
+        // Quiesce stream_active before mutating track metadata and never move
+        // head_words backwards toward a concurrently advancing tail_words.
+        self.ctrl.stream_active = 0;
+        pcmBarrier();
         self.ctrl.magic = pcm_staging_magic;
         self.ctrl.track_id = track_id;
         self.ctrl.sample_rate_hz = if (sample_rate_hz > 0) sample_rate_hz else 48_000;
         self.ctrl.bit_depth = if (bit_depth > 0) bit_depth else 16;
         self.ctrl.channels = if (channels > 0) channels else 2;
-        self.ctrl.head_words = self.ctrl.tail_words;
+        pcmBarrier();
         self.ctrl.generation +%= 1;
+        pcmBarrier();
         self.ctrl.stream_active = 1;
         pcmBarrier();
     }
@@ -190,17 +225,26 @@ pub const PcmStagingRing = struct {
         return to_write;
     }
 
-    pub fn readStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
+    pub fn peekStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
         if (self.availableWords() < 2 or self.cap_words < 2) return null;
         pcmBarrier();
         const mask = self.cap_words - 1;
         const t = self.ctrl.tail_words;
         const l: i32 = @bitCast(self.words[@intCast(t & mask)]);
         const r: i32 = @bitCast(self.words[@intCast((t +% 1) & mask)]);
-        pcmBarrier();
-        self.ctrl.tail_words = t +% 2;
-        pcmBarrier();
         return .{ l, r };
+    }
+
+    pub fn consumeStereoFrame(self: *const PcmStagingRing) void {
+        pcmBarrier();
+        self.ctrl.tail_words +%= 2;
+        pcmBarrier();
+    }
+
+    pub fn readStereoFrame(self: *const PcmStagingRing) ?[2]i32 {
+        const fr = self.peekStereoFrame() orelse return null;
+        self.consumeStereoFrame();
+        return fr;
     }
 };
 
@@ -285,9 +329,13 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                     _ = try client.seekMs(app.last_command.position_ms);
                 },
                 .set_volume_half_db => {
-                    const atten: i16 = -@as(i16, app.dsp_state.volume.attenuationHalfDb());
-                    _ = try client.setVolumeHalfDb(atten);
+                    // Use raw step attenuation (not attenuationHalfDb(), which returns max_step when muted)
+                    // so muting preserves the user's volume step across CPU1 snapshot sync and unmute.
+                    const atten: i16 = -@as(i16, dap_dsp.VolumeControl.max_step -| app.dsp_state.volume.step);
+                    // Send mute state before volume: AudioClient.setMuted re-sends cached_status.volume_half_db,
+                    // whereas setVolumeHalfDb preserves the mute state (mute_action = 2) and applies `atten`.
                     _ = try client.setMuted(app.dsp_state.volume.muted);
+                    _ = try client.setVolumeHalfDb(atten);
                 },
                 .set_output_route => {
                     _ = try client.setOutputRoute(mapRoute(app.last_command.route));
@@ -347,9 +395,6 @@ pub fn AudioBridge(comptime AudioMod: type) type {
             }
             if (@hasField(AudioMod.AudioStatus, "underrun_count")) {
                 app.out_ctrl.signal.underrun_count = status.underrun_count;
-            }
-            if (@hasField(AudioMod.AudioStatus, "active_faults")) {
-                app.out_ctrl.signal.dc_fault_count = status.active_faults;
             }
         }
     };
@@ -529,7 +574,7 @@ test "AudioSignalMirrorBridge syncs honest idle nulls, live SNR/clock/faults, BT
     try std.testing.expect(!AudioSignalMirrorBridge.syncFromMirror(&dap, bad, 10));
 
     // Valid idle mirror keeps all measured metrics honestly null while preserving BT telemetry.
-    const idle_m = AudioSignalIpcMirror{ .seq = 1, .flags = AudioSignalFlags.valid };
+    const idle_m = AudioSignalIpcMirror{ .seq = 2, .flags = AudioSignalFlags.valid };
     try std.testing.expect(AudioSignalMirrorBridge.syncFromMirror(&dap, idle_m, 10));
     try std.testing.expectEqual(@as(?i16, null), dap.out_ctrl.signal.rms_dbfs_dc);
     try std.testing.expectEqual(@as(?i16, null), dap.out_ctrl.signal.peak_dbfs_dc);
@@ -542,7 +587,7 @@ test "AudioSignalMirrorBridge syncs honest idle nulls, live SNR/clock/faults, BT
     dap.recorder.attachBackend(true);
     dap.handleAction(.recorder_start);
     const live_m = AudioSignalIpcMirror{
-        .seq = 2,
+        .seq = 4,
         .rms_dbfs_dc = -31,
         .peak_dbfs_dc = -1,
         .noise_floor_dbfs_dc = -1260,
@@ -588,4 +633,197 @@ test "PcmStagingRing transfers stereo PCM frames with wraparound and generation 
     try std.testing.expectEqual(@as(u8, 1), ctrl.mic_capture_en);
     ring.stopStream();
     try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
+}
+
+test "PcmStagingRing beginTrack never regresses head_words behind tail_words and supports peek-before-pop" {
+    var ctrl: PcmStagingCtrl = .{};
+    var buf: [16]u32 = @splat(0);
+    const ring = PcmStagingRing.fromSlice(&ctrl, &buf);
+    ring.resetProducer();
+    ring.beginTrack(1, 48_000, 16, 2);
+    const gen1 = ctrl.generation;
+
+    // Stage 3 frames; simulate consumer reading 1 frame while 2 remain queued.
+    try std.testing.expect(ring.writeStereoFrame(10, -10));
+    try std.testing.expect(ring.writeStereoFrame(20, -20));
+    try std.testing.expect(ring.writeStereoFrame(30, -30));
+    const first = ring.peekStereoFrame() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i32, 10), first[0]);
+    try std.testing.expectEqual(@as(u32, 0), ctrl.tail_words);
+    // Repeated peek returns the exact same unconsumed frame.
+    const first_again = ring.peekStereoFrame() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(first, first_again);
+    ring.consumeStereoFrame();
+    try std.testing.expectEqual(@as(u32, 2), ctrl.tail_words);
+
+    // Switching tracks keeps head_words monotonic (>= tail_words) while incrementing generation.
+    const head_before = ctrl.head_words;
+    ring.beginTrack(2, 96_000, 24, 2);
+    try std.testing.expectEqual(gen1 +% 1, ctrl.generation);
+    try std.testing.expectEqual(head_before, ctrl.head_words);
+    try std.testing.expectEqual(@as(u32, 96_000), ctrl.sample_rate_hz);
+    try std.testing.expectEqual(@as(u8, 24), ctrl.bit_depth);
+    try std.testing.expectEqual(@as(u32, 4), ring.availableWords());
+    // Concurrent consumer advancing tail_words cannot make head_words wrap behind tail_words.
+    ring.consumeStereoFrame();
+    try std.testing.expectEqual(@as(u32, 2), ring.availableWords());
+    try std.testing.expect(ring.writeStereoFrame(400, -400));
+    try std.testing.expectEqual(@as(u32, 4), ring.availableWords());
+}
+
+test "AudioSignalMirrorBridge seqlock validates even seq, retries torn reads, and rejects odd/zero" {
+    var mem: AudioSignalIpcMirror = .{
+        .magic = audio_signal_mirror_magic,
+        .seq = 0,
+        .rms_dbfs_dc = -45,
+        .peak_dbfs_dc = -3,
+        .flags = AudioSignalFlags.valid,
+        .tx_frames = 128,
+    };
+    // seq == 0 (uninitialized) is rejected.
+    try std.testing.expect(!AudioSignalMirrorBridge.readHardware(@intFromPtr(&mem)).isValid());
+
+    // Odd seq (write in progress) is rejected.
+    mem.seq = 3;
+    try std.testing.expect(!AudioSignalMirrorBridge.readHardware(@intFromPtr(&mem)).isValid());
+
+    // Non-zero even seq with valid magic succeeds cleanly.
+    mem.seq = 4;
+    const ok_m = AudioSignalMirrorBridge.readHardware(@intFromPtr(&mem));
+    try std.testing.expect(ok_m.isValid());
+    try std.testing.expectEqual(@as(u32, 4), ok_m.seq);
+    try std.testing.expectEqual(@as(i16, -45), ok_m.rms_dbfs_dc);
+    try std.testing.expectEqual(@as(u32, 128), ok_m.tx_frames);
+
+    // Wrong magic is rejected even with valid even seq.
+    mem.magic = 0x1234_5678;
+    try std.testing.expect(!AudioSignalMirrorBridge.readHardware(@intFromPtr(&mem)).isValid());
+
+    // Simulated torn read on attempt 1 (seq1=2 -> seq2=4), odd on attempt 2 (seq1=5), coherent even on attempt 3 (seq1=seq2=6).
+    const TornReader = struct {
+        seq_reads: usize = 0,
+        const seq_schedule = [_]u32{ 2, 4, 5, 6, 6 };
+
+        fn readWord(ctx: *const anyopaque, idx: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            if (idx == 1) {
+                const pos = @min(s.seq_reads, seq_schedule.len - 1);
+                s.seq_reads += 1;
+                return seq_schedule[pos];
+            }
+            const snap: AudioSignalIpcMirror = .{
+                .magic = audio_signal_mirror_magic,
+                .seq = 6,
+                .rms_dbfs_dc = if (s.seq_reads <= 2) -999 else -18,
+                .flags = AudioSignalFlags.valid,
+                .dc_fault_count = 7,
+            };
+            const words: *const [8]u32 = @ptrCast(@alignCast(&snap));
+            return words[idx];
+        }
+    };
+    var torn: TornReader = .{};
+    const recovered = AudioSignalMirrorBridge.readSeqlock(@ptrCast(&torn), TornReader.readWord);
+    try std.testing.expect(recovered.isValid());
+    try std.testing.expectEqual(@as(u32, 6), recovered.seq);
+    try std.testing.expectEqual(@as(i16, -18), recovered.rms_dbfs_dc);
+    try std.testing.expectEqual(@as(u32, 7), recovered.dc_fault_count);
+
+    // Permanently torn reader returns invalid once retries are exhausted.
+    const AlwaysTorn = struct {
+        n: u32 = 2,
+        fn readWord(ctx: *const anyopaque, idx: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            if (idx == 0) return audio_signal_mirror_magic;
+            if (idx == 1) {
+                const v = s.n;
+                s.n +%= 2;
+                return v;
+            }
+            return 0;
+        }
+    };
+    var bad_torn: AlwaysTorn = .{};
+    try std.testing.expect(!AudioSignalMirrorBridge.readSeqlock(@ptrCast(&bad_torn), AlwaysTorn.readWord).isValid());
+}
+
+test "AudioBridge syncFromStatus preserves dc_fault_count and flushCommand orders mute before volume" {
+    const FaultStatusAudioMod = struct {
+        pub const OutputRoute = StubAudioMod.OutputRoute;
+        pub const AmpMode = StubAudioMod.AmpMode;
+        pub const EqPreset = StubAudioMod.EqPreset;
+        pub const CrossfeedPreset = StubAudioMod.CrossfeedPreset;
+        pub const LoudnessNormMode = StubAudioMod.LoudnessNormMode;
+        pub const RepeatMode = StubAudioMod.RepeatMode;
+        pub const PlaybackState = StubAudioMod.PlaybackState;
+        pub const DesktopLockout = StubAudioMod.DesktopLockout;
+        pub const AudioStatus = struct {
+            state: PlaybackState = .playing,
+            position_ms: u32 = 0,
+            duration_ms: u32 = 10_000,
+            route: OutputRoute = .se_3_5mm,
+            amp_mode: AmpMode = .portable,
+            desktop_lockout_reason: DesktopLockout = .none,
+            volume_half_db: i16 = -40,
+            muted: bool = false,
+            underrun_count: u32 = 3,
+            active_faults: u16 = 0x00FF,
+        };
+        pub const AudioClient = struct {
+            cached_vol: i16 = -40,
+            last_vol_half_db: i16 = -40,
+            last_muted: bool = false,
+            pub fn play(_: *AudioClient) !u32 {
+                return 1;
+            }
+            pub fn pause(_: *AudioClient) !u32 {
+                return 1;
+            }
+            pub fn seekMs(_: *AudioClient, _: u32) !u32 {
+                return 1;
+            }
+            pub fn setVolumeHalfDb(self: *AudioClient, v: i16) !u32 {
+                self.last_vol_half_db = v;
+                return 1;
+            }
+            pub fn setMuted(self: *AudioClient, m: bool) !u32 {
+                // Mirrors fw_os_audio.AudioClient.setMuted re-sending cached_status.volume_half_db.
+                self.last_vol_half_db = self.cached_vol;
+                self.last_muted = m;
+                return 1;
+            }
+            pub fn setOutputRoute(_: *AudioClient, _: OutputRoute) !u32 {
+                return 1;
+            }
+            pub fn setAmpMode(_: *AudioClient, _: AmpMode) !u32 {
+                return 1;
+            }
+            pub fn setEq(_: *AudioClient, _: bool, _: EqPreset, _: [10]i8) !u32 {
+                return 1;
+            }
+            pub fn setCrossfeed(_: *AudioClient, _: bool, _: CrossfeedPreset) !u32 {
+                return 1;
+            }
+            pub fn setLoudnessNorm(_: *AudioClient, _: LoudnessNormMode, _: i16) !u32 {
+                return 1;
+            }
+        };
+    };
+
+    var dap = dap_app.DapApp.init();
+    dap.out_ctrl.signal.dc_fault_count = 4;
+    const Bridge = AudioBridge(FaultStatusAudioMod);
+
+    // active_faults bitmask must NOT clobber dc_fault_count.
+    Bridge.syncFromStatus(&dap, .{ .active_faults = 0x00FF, .underrun_count = 9 });
+    try std.testing.expectEqual(@as(u32, 4), dap.out_ctrl.signal.dc_fault_count);
+    try std.testing.expectEqual(@as(u32, 9), dap.out_ctrl.signal.underrun_count);
+
+    // flushCommand sends setMuted before setVolumeHalfDb so stale cached_vol does not overwrite new volume.
+    var client: FaultStatusAudioMod.AudioClient = .{ .cached_vol = -40 };
+    dap.handleAction(.{ .volume_up = 6 });
+    const want_atten: i16 = -@as(i16, dap.dsp_state.volume.attenuationHalfDb());
+    try Bridge.flushCommand(&dap, &client);
+    try std.testing.expectEqual(want_atten, client.last_vol_half_db);
+    try std.testing.expect(!client.last_muted);
 }

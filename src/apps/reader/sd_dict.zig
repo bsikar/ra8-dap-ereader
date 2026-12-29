@@ -17,6 +17,11 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const dict_popup = @import("dict_popup.zig");
+const sd_dict_ja = @import("sd_dict_ja.zig");
+const isCjkDelimiter3 = sd_dict_ja.isCjkDelimiter3;
+const hasNonAscii = sd_dict_ja.hasNonAscii;
+const prevUtf8Boundary = sd_dict_ja.prevUtf8Boundary;
+const lookupJapaneseStemmed = sd_dict_ja.lookupJapaneseStemmed;
 
 pub const default_dict_path: []const u8 = "/DICTS/EN.RDIC";
 pub const RDIC_MAGIC: [4]u8 = .{ 'R', 'D', 'I', 'C' };
@@ -34,6 +39,7 @@ pub const max_word_len: usize = dict_popup.max_word_len;
 pub const max_def_len: usize = dict_popup.max_def_len;
 pub const max_stardict_key_len: usize = 256;
 pub const stardict_scan_chunk: usize = 512;
+const stardict_linear_window: u64 = 1024;
 
 pub const DictError = error{
     IoError,
@@ -525,24 +531,177 @@ pub const StarDictReader = struct {
         return self.lookup(normalized_word);
     }
 
-    /// Streams `.idx` cleanly in fixed 512-byte chunks so big-endian `u32` zero bytes
-    /// are never confused with key NUL terminators. Stops early on sorted order.
+    const SyncedEntry = struct {
+        rec_start: u64,
+        rec_end: u64,
+        key_len: usize,
+        offset: u32,
+        length: u32,
+    };
+
+    /// O(log N) binary search over sorted StarDict `.idx` entries with boundary
+    /// synchronization onto verified NUL + 8-byte record boundaries and exact
+    /// linear fallback for the final <= 1 KiB window.
     fn scanIdxForWord(self: *StarDictReader, target: []const u8) ?IdxLocation {
         const idx_hook = self.idx_hook orelse return null;
         var win: [stardict_scan_chunk]u8 = undefined;
         var win_file_off: u64 = 0;
         var win_len: usize = 0;
-        var cursor: u64 = 0;
-
         var key_buf: [max_stardict_key_len]u8 = undefined;
 
-        while (cursor < self.idx_size) {
+        var lo: u64 = 0;
+        var hi: u64 = self.idx_size;
+
+        while (hi > lo and hi - lo > stardict_linear_window) {
+            const mid: u64 = lo + (hi - lo) / 2;
+            const synced = self.syncAndParseMidEntry(
+                idx_hook,
+                lo,
+                hi,
+                mid,
+                &win,
+                &win_file_off,
+                &win_len,
+                &key_buf,
+            ) orelse break;
+
+            const ord = starDictCaseOrder(key_buf[0..synced.key_len], target);
+            switch (ord) {
+                .eq => return .{ .offset = synced.offset, .length = synced.length },
+                .lt => {
+                    if (synced.rec_end <= lo or synced.rec_end > hi) break;
+                    lo = synced.rec_end;
+                },
+                .gt => {
+                    if (synced.rec_start >= hi or synced.rec_start <= lo) break;
+                    hi = synced.rec_start;
+                },
+            }
+        }
+
+        return self.scanIdxLinear(idx_hook, target, lo, hi, &win, &win_file_off, &win_len, &key_buf);
+    }
+
+    fn syncAndParseMidEntry(
+        self: *StarDictReader,
+        hook: ReadChunkHook,
+        lo: u64,
+        hi: u64,
+        mid: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+        key_buf: *[max_stardict_key_len]u8,
+    ) ?SyncedEntry {
+        const scan_start: u64 = if (mid > lo + 9) mid - 9 else lo + 1;
+        const scan_limit: u64 = @min(hi, mid + @as(u64, max_stardict_key_len) + 24);
+        var p: u64 = scan_start;
+        var key2_buf: [max_stardict_key_len]u8 = undefined;
+
+        while (p + 9 < scan_limit and p + 9 < hi) : (p += 1) {
+            const cur_b = self.readIdxByte(hook, p, win, win_file_off, win_len) orelse return null;
+            if (cur_b != 0) continue;
+
+            // True key NUL must be preceded by a valid non-NUL headword byte and
+            // followed by an in-bounds 8-byte (offset, length) record.
+            const prev_b = self.readIdxByte(hook, p - 1, win, win_file_off, win_len) orelse continue;
+            if (!isStarDictKeyByte(prev_b)) continue;
+
+            const prev_meta = self.readIdxMeta(hook, p + 1, win, win_file_off, win_len) orelse continue;
+            if (@as(u64, prev_meta.offset) + @as(u64, prev_meta.length) > self.dict_size) continue;
+
+            const rec_start: u64 = p + 9;
+            if (rec_start <= lo or rec_start >= hi) continue;
+
+            const e1 = self.parseVerifiedEntryAt(hook, rec_start, hi, win, win_file_off, win_len, key_buf) orelse continue;
+            // If another entry follows inside [lo, hi), verify it parses cleanly and is sorted.
+            if (e1.rec_end < hi) {
+                const e2 = self.parseVerifiedEntryAt(hook, e1.rec_end, hi, win, win_file_off, win_len, &key2_buf) orelse continue;
+                if (starDictCaseOrder(key_buf[0..e1.key_len], key2_buf[0..e2.key_len]) == .gt) continue;
+            }
+            return e1;
+        }
+        return null;
+    }
+
+    fn parseVerifiedEntryAt(
+        self: *StarDictReader,
+        hook: ReadChunkHook,
+        start_pos: u64,
+        limit: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+        out_key: *[max_stardict_key_len]u8,
+    ) ?SyncedEntry {
+        var cursor: u64 = start_pos;
+        var key_len: usize = 0;
+        var found_nul = false;
+
+        while (cursor < limit) {
+            const byte = self.readIdxByte(hook, cursor, win, win_file_off, win_len) orelse return null;
+            cursor += 1;
+            if (byte == 0) {
+                found_nul = true;
+                break;
+            }
+            if (!isStarDictKeyByte(byte) or key_len >= out_key.len) return null;
+            out_key[key_len] = byte;
+            key_len += 1;
+        }
+        if (!found_nul or key_len == 0 or cursor + 8 > limit) return null;
+        const meta = self.readIdxMeta(hook, cursor, win, win_file_off, win_len) orelse return null;
+        if (@as(u64, meta.offset) + @as(u64, meta.length) > self.dict_size) return null;
+
+        return .{
+            .rec_start = start_pos,
+            .rec_end = cursor + 8,
+            .key_len = key_len,
+            .offset = meta.offset,
+            .length = meta.length,
+        };
+    }
+
+    fn readIdxMeta(
+        self: *StarDictReader,
+        hook: ReadChunkHook,
+        pos: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+    ) ?IdxLocation {
+        if (pos + 8 > self.idx_size) return null;
+        var meta: [8]u8 = undefined;
+        for (0..8) |i| {
+            meta[i] = self.readIdxByte(hook, pos + i, win, win_file_off, win_len) orelse return null;
+        }
+        return .{
+            .offset = std.mem.readInt(u32, meta[0..4], .big),
+            .length = std.mem.readInt(u32, meta[4..8], .big),
+        };
+    }
+
+    fn scanIdxLinear(
+        self: *StarDictReader,
+        idx_hook: ReadChunkHook,
+        target: []const u8,
+        start_pos: u64,
+        end_pos: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+        key_buf: *[max_stardict_key_len]u8,
+    ) ?IdxLocation {
+        var cursor: u64 = start_pos;
+        const limit: u64 = @min(end_pos, self.idx_size);
+
+        while (cursor < limit) {
             var key_len: usize = 0;
             var key_overflow = false;
             var found_nul = false;
 
-            while (cursor < self.idx_size) {
-                const byte = self.readIdxByte(idx_hook, cursor, &win, &win_file_off, &win_len) orelse return null;
+            while (cursor < limit) {
+                const byte = self.readIdxByte(idx_hook, cursor, win, win_file_off, win_len) orelse return null;
                 cursor += 1;
                 if (byte == 0) {
                     found_nul = true;
@@ -558,25 +717,21 @@ pub const StarDictReader = struct {
             if (!found_nul) return null;
             if (cursor + 8 > self.idx_size) return null;
 
-            var meta: [8]u8 = undefined;
-            for (0..8) |i| {
-                meta[i] = self.readIdxByte(idx_hook, cursor + i, &win, &win_file_off, &win_len) orelse return null;
-            }
+            const meta = self.readIdxMeta(idx_hook, cursor, win, win_file_off, win_len) orelse return null;
             cursor += 8;
 
             if (key_overflow) continue;
             const raw_key = key_buf[0..key_len];
             const ord = starDictCaseOrder(raw_key, target);
-            if (ord == .eq) {
-                return .{
-                    .offset = std.mem.readInt(u32, meta[0..4], .big),
-                    .length = std.mem.readInt(u32, meta[4..8], .big),
-                };
-            }
+            if (ord == .eq) return meta;
             // Standard StarDict `.idx` is sorted ascending in ASCII case-insensitive order.
             if (ord == .gt) return null;
         }
         return null;
+    }
+
+    fn isStarDictKeyByte(b: u8) bool {
+        return b >= 0x20 and b != 0x7F;
     }
 
     fn readIdxByte(
@@ -680,38 +835,6 @@ pub fn normalizeWord(raw: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
-fn isCjkDelimiter3(seq: []const u8) bool {
-    if (seq.len < 3) return false;
-    // U+3000..U+3002 (space, ideographic comma/period), U+300A..U+3011 (CJK brackets),
-    // U+30FB (katakana middle dot), U+FF01/FF08/FF09/FF0C/FF0E/FF1F (fullwidth punct).
-    const delims = [_][3]u8{
-        .{ 0xE3, 0x80, 0x80 }, .{ 0xE3, 0x80, 0x81 }, .{ 0xE3, 0x80, 0x82 },
-        .{ 0xE3, 0x80, 0x8A }, .{ 0xE3, 0x80, 0x8B }, .{ 0xE3, 0x80, 0x8C },
-        .{ 0xE3, 0x80, 0x8D }, .{ 0xE3, 0x80, 0x8E }, .{ 0xE3, 0x80, 0x8F },
-        .{ 0xE3, 0x80, 0x90 }, .{ 0xE3, 0x80, 0x91 }, .{ 0xE3, 0x83, 0xBB },
-        .{ 0xEF, 0xBC, 0x81 }, .{ 0xEF, 0xBC, 0x88 }, .{ 0xEF, 0xBC, 0x89 },
-        .{ 0xEF, 0xBC, 0x8C }, .{ 0xEF, 0xBC, 0x8E }, .{ 0xEF, 0xBC, 0x9F },
-    };
-    for (delims) |d| {
-        if (seq[0] == d[0] and seq[1] == d[1] and seq[2] == d[2]) return true;
-    }
-    return false;
-}
-
-fn hasNonAscii(s: []const u8) bool {
-    for (s) |b| {
-        if (b >= 0x80) return true;
-    }
-    return false;
-}
-
-fn prevUtf8Boundary(s: []const u8, pos: usize) usize {
-    if (pos == 0) return 0;
-    var p = pos - 1;
-    while (p > 0 and (s[p] & 0xC0) == 0x80) : (p -= 1) {}
-    return p;
-}
-
 fn decodePos(raw: u8) dict_popup.PartOfSpeech {
     return switch (raw) {
         1 => .noun,
@@ -804,115 +927,6 @@ fn lookupStemmed(
             // Collapse doubled trailing consonant (e.g. running -> run, stopped -> stop).
             if (stem.len >= 3 and stem[stem.len - 1] == stem[stem.len - 2]) {
                 if (exact_fn(ctx, stem[0 .. stem.len - 1])) |hit| return markStemmed(hit);
-            }
-        }
-    }
-    return null;
-}
-
-fn tryCandidate(
-    ctx: anytype,
-    comptime exact_fn: fn (@TypeOf(ctx), []const u8) ?dict_popup.DictEntry,
-    base: []const u8,
-    tail: []const u8,
-    buf: *[max_word_len]u8,
-) ?dict_popup.DictEntry {
-    if (base.len == 0 or base.len + tail.len > buf.len) return null;
-    @memcpy(buf[0..base.len], base);
-    @memcpy(buf[base.len .. base.len + tail.len], tail);
-    if (exact_fn(ctx, buf[0 .. base.len + tail.len])) |hit| return markStemmed(hit);
-    return null;
-}
-
-fn lookupJapaneseStemmed(
-    ctx: anytype,
-    norm: []const u8,
-    comptime exact_fn: fn (@TypeOf(ctx), []const u8) ?dict_popup.DictEntry,
-) ?dict_popup.DictEntry {
-    var buf: [max_word_len]u8 = @splat(0);
-
-    // Polite verb endings: mashita, masen, mashite, masu (3-byte hiragana UTF-8).
-    const polite_sufs = [_][]const u8{
-        "\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f", // mashita
-        "\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93", // masen
-        "\xe3\x81\xbe\xe3\x81\x97\xe3\x81\xa6", // mashite
-        "\xe3\x81\xbe\xe3\x81\x99", // masu
-    };
-    const godan_i_to_u = [_]struct { i_kana: [3]u8, u_kana: [3]u8 }{
-        .{ .i_kana = .{ 0xE3, 0x81, 0x84 }, .u_kana = .{ 0xE3, 0x81, 0x86 } }, // i -> u
-        .{ .i_kana = .{ 0xE3, 0x81, 0x8D }, .u_kana = .{ 0xE3, 0x81, 0x8F } }, // ki -> ku
-        .{ .i_kana = .{ 0xE3, 0x81, 0x8E }, .u_kana = .{ 0xE3, 0x81, 0x90 } }, // gi -> gu
-        .{ .i_kana = .{ 0xE3, 0x81, 0x97 }, .u_kana = .{ 0xE3, 0x81, 0x99 } }, // shi -> su
-        .{ .i_kana = .{ 0xE3, 0x81, 0xA1 }, .u_kana = .{ 0xE3, 0x81, 0xA4 } }, // chi -> tsu
-        .{ .i_kana = .{ 0xE3, 0x81, 0xAB }, .u_kana = .{ 0xE3, 0x81, 0xAC } }, // ni -> nu
-        .{ .i_kana = .{ 0xE3, 0x81, 0xB3 }, .u_kana = .{ 0xE3, 0x81, 0xB6 } }, // bi -> bu
-        .{ .i_kana = .{ 0xE3, 0x81, 0xBF }, .u_kana = .{ 0xE3, 0x82, 0x80 } }, // mi -> mu
-        .{ .i_kana = .{ 0xE3, 0x82, 0x8A }, .u_kana = .{ 0xE3, 0x82, 0x8B } }, // ri -> ru
-    };
-    const kana_ru = "\xe3\x82\x8b";
-    const kana_i = "\xe3\x81\x84";
-    const kana_shi = "\xe3\x81\x97";
-
-    for (polite_sufs) |suf| {
-        if (norm.len > suf.len and std.mem.endsWith(u8, norm, suf)) {
-            const stem = norm[0 .. norm.len - suf.len];
-            // Ichidan verb: stem + ru (tabemasu -> taberu).
-            if (tryCandidate(ctx, exact_fn, stem, kana_ru, &buf)) |hit| return hit;
-            // Godan continuative stem: i-row -> u-row (yomimashita -> yomu, kakimashita -> kaku).
-            if (stem.len >= 3) {
-                const last3 = stem[stem.len - 3 ..];
-                for (godan_i_to_u) |pair| {
-                    if (std.mem.eql(u8, last3, &pair.i_kana)) {
-                        if (tryCandidate(ctx, exact_fn, stem[0 .. stem.len - 3], &pair.u_kana, &buf)) |hit| return hit;
-                    }
-                }
-                // Suru-verb stem ending in shi -> bare verbal noun.
-                if (stem.len > 3 and std.mem.eql(u8, last3, kana_shi)) {
-                    if (exact_fn(ctx, stem[0 .. stem.len - 3])) |hit| return markStemmed(hit);
-                }
-            }
-            if (exact_fn(ctx, stem)) |hit| return markStemmed(hit);
-        }
-    }
-
-    // i-adjective conjugations: katta, kunai, kute, ku, sa -> + i (utsukushiku -> utsukushii).
-    const adj_sufs = [_][]const u8{
-        "\xe3\x81\x8b\xe3\x81\xa3\xe3\x81\x9f", // katta
-        "\xe3\x81\x8f\xe3\x81\xaa\xe3\x81\x84", // kunai
-        "\xe3\x81\x8f\xe3\x81\xa6", // kute
-        "\xe3\x81\x8f", // ku
-        "\xe3\x81\x95", // sa
-    };
-    for (adj_sufs) |suf| {
-        if (norm.len > suf.len and std.mem.endsWith(u8, norm, suf)) {
-            if (tryCandidate(ctx, exact_fn, norm[0 .. norm.len - suf.len], kana_i, &buf)) |hit| return hit;
-        }
-    }
-
-    // Plain past/te-form euphonic stems (onbin) & ichidan te/ta.
-    const onbin_rules = [_]struct { suf: []const u8, tails: []const []const u8 }{
-        .{ .suf = "\xe3\x81\xa3\xe3\x81\x9f", .tails = &.{ "\xe3\x81\x86", "\xe3\x81\xa4", kana_ru } }, // tta
-        .{ .suf = "\xe3\x81\xa3\xe3\x81\xa6", .tails = &.{ "\xe3\x81\x86", "\xe3\x81\xa4", kana_ru } }, // tte
-        .{ .suf = "\xe3\x82\x93\xe3\x81\xa0", .tails = &.{ "\xe3\x82\x80", "\xe3\x81\xb6", "\xe3\x81\xac" } }, // nda
-        .{ .suf = "\xe3\x82\x93\xe3\x81\xa7", .tails = &.{ "\xe3\x82\x80", "\xe3\x81\xb6", "\xe3\x81\xac" } }, // nde
-        .{ .suf = "\xe3\x81\x84\xe3\x81\x9f", .tails = &.{"\xe3\x81\x8f"} }, // ita -> ku
-        .{ .suf = "\xe3\x81\x84\xe3\x81\xa6", .tails = &.{"\xe3\x81\x8f"} }, // ite -> ku
-        .{ .suf = "\xe3\x81\x84\xe3\x81\xa0", .tails = &.{"\xe3\x81\x90"} }, // ida -> gu
-        .{ .suf = "\xe3\x81\x84\xe3\x81\xa7", .tails = &.{"\xe3\x81\x90"} }, // ide -> gu
-        .{ .suf = "\xe3\x81\x97\xe3\x81\x9f", .tails = &.{ "\xe3\x81\x99", "" } }, // shita
-        .{ .suf = "\xe3\x81\x97\xe3\x81\xa6", .tails = &.{ "\xe3\x81\x99", "" } }, // shite
-        .{ .suf = "\xe3\x81\xa6", .tails = &.{kana_ru} }, // te (ichidan)
-        .{ .suf = "\xe3\x81\x9f", .tails = &.{kana_ru} }, // ta (ichidan)
-    };
-    for (onbin_rules) |rule| {
-        if (norm.len > rule.suf.len and std.mem.endsWith(u8, norm, rule.suf)) {
-            const stem = norm[0 .. norm.len - rule.suf.len];
-            for (rule.tails) |t| {
-                if (t.len == 0) {
-                    if (exact_fn(ctx, stem)) |hit| return markStemmed(hit);
-                } else if (tryCandidate(ctx, exact_fn, stem, t, &buf)) |hit| {
-                    return hit;
-                }
             }
         }
     }
@@ -1106,6 +1120,52 @@ test "sd_dict StarDict .idx/.dict zero-heap lookup, POS extraction, and DictBack
     var popup = dict_popup.DictPopup.init(reader.asDictBackend());
     try std.testing.expect(popup.openForWord("zenith", 300, 300, 1072, 1448));
     try std.testing.expectEqualStrings("The highest point reached in the heavens.", popup.entry.definition());
+}
+
+test "sd_dict StarDict binary search is O(log N) over 4096-entry idx with zero-byte metadata" {
+    const entry_count: usize = 4096;
+    const items = try std.testing.allocator.alloc(TestPackItem, entry_count);
+    defer std.testing.allocator.free(items);
+    const word_storage = try std.testing.allocator.alloc([12]u8, entry_count);
+    defer std.testing.allocator.free(word_storage);
+    const def_storage = try std.testing.allocator.alloc([24]u8, entry_count);
+    defer std.testing.allocator.free(def_storage);
+
+    for (0..entry_count) |i| {
+        const w = std.fmt.bufPrint(&word_storage[i], "word_{d:0>4}", .{i}) catch unreachable;
+        const d = std.fmt.bufPrint(&def_storage[i], "n. entry #{d:0>4}", .{i}) catch unreachable;
+        items[i] = .{ .word = w, .pos = .noun, .def = d };
+    }
+
+    const sd = try buildTestStarDict(std.testing.allocator, items);
+    defer std.testing.allocator.free(sd.idx);
+    defer std.testing.allocator.free(sd.dict);
+    // Sanity: idx is ~73 KiB (~144 chunks of 512 bytes if linearly scanned).
+    try std.testing.expect(sd.idx.len > 64 * 1024);
+
+    const idx_src = SliceChunkSource{ .data = sd.idx };
+    const dict_src = SliceChunkSource{ .data = sd.dict };
+    var reader = StarDictReader.init();
+    reader.open(idx_src.hook(), sd.idx.len, dict_src.hook(), sd.dict.len);
+
+    // Probe first, early, mid, late, and final entries; verify exact definitions and O(log N) I/O.
+    const probe_indices = [_]usize{ 0, 1, 17, 511, 1024, 2047, 2048, 3333, 4094, 4095 };
+    for (probe_indices) |idx| {
+        reader.cache.reset();
+        const hit = reader.lookupExact(items[idx].word) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(items[idx].word, hit.headword());
+        try std.testing.expectEqualStrings(items[idx].def[3..], hit.definition());
+        // Linear scan to entry 4095 would take >140 reads; binary search must stay <= 24 reads.
+        try std.testing.expect(reader.stats().io_reads <= 24);
+    }
+
+    // Verify misses before start, between keys, and past end all return null in O(log N) reads.
+    const misses = [_][]const u8{ "aaaa", "word_0000a", "word_2047z", "zzzz" };
+    for (misses) |miss| {
+        reader.cache.reset();
+        try std.testing.expectEqual(@as(?dict_popup.DictEntry, null), reader.lookupExact(miss));
+        try std.testing.expect(reader.stats().io_reads <= 24);
+    }
 }
 
 test "sd_dict empty pack and failing I/O hook handled cleanly" {

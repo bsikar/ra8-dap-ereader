@@ -33,6 +33,10 @@ pub fn RadioHooks(
     comptime LauncherMod: type,
 ) type {
     return struct {
+        // Static .bss scan buffers keep ScanEntry/ScanPeer arrays off CPU0's 32 KiB DTCM stack.
+        var wifi_scan_scratch: [SettingsMod.connectivity.max_wifi_aps]board.wifi_c6_driver.ScanEntry = undefined;
+        var bt_scan_scratch: [SettingsMod.connectivity.max_bt_devices]board.bt_fsc_driver.ScanPeer = undefined;
+
         fn mapWifiSec(sec: board.wifi_c6_driver.WifiSecurity) SettingsMod.connectivity.WifiSecurity {
             return switch (sec) {
                 .open => .open,
@@ -151,8 +155,8 @@ pub fn RadioHooks(
         pub fn scanWifi(raw: ?*anyopaque) bool {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
             if (!ensureWifiReady(self)) return false;
-            var entries: [SettingsMod.connectivity.max_wifi_aps]board.wifi_c6_driver.ScanEntry = undefined;
-            const n = self.wifi_drv.scan(&entries) catch return false;
+            const entries = &wifi_scan_scratch;
+            const n = self.wifi_drv.scan(entries) catch return false;
             if (self.settings_app_ptr) |sapp| {
                 sapp.wifi.clearScanResults();
                 for (entries[0..n]) |*ap| {
@@ -235,8 +239,8 @@ pub fn RadioHooks(
         pub fn scanBt(raw: ?*anyopaque) bool {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
             if (!ensureBtReady(self)) return false;
-            var peers: [SettingsMod.connectivity.max_bt_devices]board.bt_fsc_driver.ScanPeer = undefined;
-            const n = self.bt_drv.btScan(&peers) catch return false;
+            const peers = &bt_scan_scratch;
+            const n = self.bt_drv.btScan(peers) catch return false;
             if (self.settings_app_ptr) |sapp| {
                 sapp.bt.clearDevices();
                 for (peers[0..n], 0..) |*peer, idx| {
@@ -402,4 +406,413 @@ pub fn RadioHooks(
             return true;
         }
     };
+}
+
+test "rssiToBars maps signal thresholds cleanly" {
+    try std.testing.expectEqual(@as(u8, 0), rssiToBars(null));
+    try std.testing.expectEqual(@as(u8, 1), rssiToBars(-90));
+    try std.testing.expectEqual(@as(u8, 1), rssiToBars(-79));
+    try std.testing.expectEqual(@as(u8, 2), rssiToBars(-78));
+    try std.testing.expectEqual(@as(u8, 2), rssiToBars(-68));
+    try std.testing.expectEqual(@as(u8, 3), rssiToBars(-67));
+    try std.testing.expectEqual(@as(u8, 3), rssiToBars(-56));
+    try std.testing.expectEqual(@as(u8, 4), rssiToBars(-55));
+    try std.testing.expectEqual(@as(u8, 4), rssiToBars(-35));
+}
+
+const RadioMockMmio = struct {
+    port_out: [16]u32 = @splat(0),
+    mstpcrb: u32 = mstp_sci0_bit | mstp_sci5_bit,
+    sci0_rx: []const u8 = &.{},
+    sci0_rx_pos: usize = 0,
+    sci5_rx: []const u8 = &.{},
+    sci5_rx_pos: usize = 0,
+    sci0_tx_buf: [256]u8 = @splat(0),
+    sci0_tx_len: usize = 0,
+    sci5_tx_buf: [256]u8 = @splat(0),
+    sci5_tx_len: usize = 0,
+
+    fn bus(self: *RadioMockMmio) board.hal_mmio.MmioBus {
+        return .{
+            .ptr = self,
+            .read8Fn = r8,
+            .write8Fn = w8,
+            .read16Fn = r16,
+            .write16Fn = w16,
+            .read32Fn = r32,
+            .write32Fn = w32,
+            .barrierFn = bar,
+        };
+    }
+
+    fn setSci0Reply(self: *RadioMockMmio, reply: []const u8) void {
+        self.sci0_rx = reply;
+        self.sci0_rx_pos = 0;
+    }
+
+    fn setSci5Reply(self: *RadioMockMmio, reply: []const u8) void {
+        self.sci5_rx = reply;
+        self.sci5_rx_pos = 0;
+    }
+
+    fn pinOutHigh(self: *const RadioMockMmio, sig: board.gpio.Signal) bool {
+        return ((self.port_out[sig.port.bank] >> sig.port.pin) & 1) != 0;
+    }
+
+    fn r8(_: *anyopaque, _: usize) u8 {
+        return 0;
+    }
+    fn w8(_: *anyopaque, _: usize, _: u8) void {}
+    fn r16(_: *anyopaque, _: usize) u16 {
+        return 0;
+    }
+    fn w16(_: *anyopaque, _: usize, _: u16) void {}
+
+    fn r32(ptr: *anyopaque, addr: usize) u32 {
+        const self: *RadioMockMmio = @ptrCast(@alignCast(ptr));
+        if (addr == mstpcrb_addr) return self.mstpcrb;
+        if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+            const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+            return self.port_out[bank];
+        }
+        const sci0 = board.hal_mmio.sci.base(board.hal_mmio.sci.esp32_channel).?;
+        if (addr == sci0 + board.hal_mmio.sci.off_csr) {
+            var csr: u32 = board.hal_mmio.sci.csr_tdre | board.hal_mmio.sci.csr_tend;
+            if (self.sci0_rx_pos < self.sci0_rx.len) csr |= board.hal_mmio.sci.csr_rdrf;
+            return csr;
+        }
+        if (addr == sci0 + board.hal_mmio.sci.off_rdr) {
+            if (self.sci0_rx_pos < self.sci0_rx.len) {
+                const b = self.sci0_rx[self.sci0_rx_pos];
+                self.sci0_rx_pos += 1;
+                return b;
+            }
+            return 0;
+        }
+        const sci5 = board.hal_mmio.sci.base(board.hal_mmio.sci.bt_channel).?;
+        if (addr == sci5 + board.hal_mmio.sci.off_csr) {
+            var csr: u32 = board.hal_mmio.sci.csr_tdre | board.hal_mmio.sci.csr_tend;
+            if (self.sci5_rx_pos < self.sci5_rx.len) csr |= board.hal_mmio.sci.csr_rdrf;
+            return csr;
+        }
+        if (addr == sci5 + board.hal_mmio.sci.off_rdr) {
+            if (self.sci5_rx_pos < self.sci5_rx.len) {
+                const b = self.sci5_rx[self.sci5_rx_pos];
+                self.sci5_rx_pos += 1;
+                return b;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+        const self: *RadioMockMmio = @ptrCast(@alignCast(ptr));
+        if (addr == mstpcrb_addr) {
+            self.mstpcrb = val;
+            return;
+        }
+        if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+            const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+            const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+            if (off == board.hal_mmio.port_io.off_pcntr3) {
+                self.port_out[bank] |= (val & 0xFFFF);
+                self.port_out[bank] &= ~(val >> 16);
+            }
+            return;
+        }
+        const sci0 = board.hal_mmio.sci.base(board.hal_mmio.sci.esp32_channel).?;
+        if (addr == sci0 + board.hal_mmio.sci.off_tdr and self.sci0_tx_len < self.sci0_tx_buf.len) {
+            self.sci0_tx_buf[self.sci0_tx_len] = @truncate(val);
+            self.sci0_tx_len += 1;
+            return;
+        }
+        const sci5 = board.hal_mmio.sci.base(board.hal_mmio.sci.bt_channel).?;
+        if (addr == sci5 + board.hal_mmio.sci.off_tdr and self.sci5_tx_len < self.sci5_tx_buf.len) {
+            self.sci5_tx_buf[self.sci5_tx_len] = @truncate(val);
+            self.sci5_tx_len += 1;
+        }
+    }
+
+    fn bar(_: *anyopaque) void {}
+};
+
+test "RadioHooks manages Wi-Fi and BT power, scan, connect, 110 ms BT holdoff, codec, and factory wipe" {
+    const StubOs = struct {
+        pub const Os = struct {
+            wifi_connected: bool = false,
+            wifi_bars: u8 = 0,
+            bt_connected: bool = false,
+            bt_audio: bool = false,
+            pub fn setConnectivityStatus(self: *@This(), wc: bool, wb: u8, bc: bool, ba: bool) void {
+                self.wifi_connected = wc;
+                self.wifi_bars = wb;
+                self.bt_connected = bc;
+                self.bt_audio = ba;
+            }
+        };
+    };
+    const StubSettings = struct {
+        pub const connectivity = struct {
+            pub const max_wifi_aps: usize = 4;
+            pub const max_bt_devices: usize = 4;
+            pub const WifiSecurity = enum(u8) { open, wpa2, wpa3 };
+            pub const BtCodec = enum(u8) { sbc, aac, aptx, aptx_hd, ldac };
+        };
+        pub const RadioControlHook = struct {
+            ctx: ?*anyopaque = null,
+            toggleWifi: *const fn (?*anyopaque, bool) bool,
+            scanWifi: *const fn (?*anyopaque) bool,
+            joinWifi: *const fn (?*anyopaque, []const u8, []const u8) bool,
+            leaveWifi: *const fn (?*anyopaque) bool,
+            toggleBt: *const fn (?*anyopaque, bool) bool,
+            scanBt: *const fn (?*anyopaque) bool,
+            connectBt: *const fn (?*anyopaque, []const u8) bool,
+            disconnectBt: *const fn (?*anyopaque) bool,
+            selectCodec: *const fn (?*anyopaque, connectivity.BtCodec) bool,
+        };
+        pub const SettingsApp = struct {
+            about: struct { c6_fw_ver: []const u8 = "", bt_fw_ver: []const u8 = "" } = .{},
+            wifi: struct {
+                enabled: bool = false,
+                scan_count: usize = 0,
+                scan_finished: bool = false,
+                first_sec: connectivity.WifiSecurity = .open,
+                second_sec: connectivity.WifiSecurity = .open,
+                connected_ip_buf: [20]u8 = @splat(0),
+                connected_ip_len: usize = 0,
+                pub fn setEnabled(self: *@This(), on: bool) void {
+                    self.enabled = on;
+                }
+                pub fn clearScanResults(self: *@This()) void {
+                    self.scan_count = 0;
+                    self.scan_finished = false;
+                }
+                pub fn addScanResultDetailed(
+                    self: *@This(),
+                    _: []const u8,
+                    _: i8,
+                    _: ?i8,
+                    _: ?u8,
+                    _: u8,
+                    sec: connectivity.WifiSecurity,
+                    _: bool,
+                ) error{Full}!void {
+                    if (self.scan_count == 0) self.first_sec = sec;
+                    if (self.scan_count == 1) self.second_sec = sec;
+                    self.scan_count += 1;
+                }
+                pub fn finishScan(self: *@This()) void {
+                    self.scan_finished = true;
+                }
+                pub fn onConnected(self: *@This(), ip: []const u8) void {
+                    const n = @min(ip.len, self.connected_ip_buf.len);
+                    @memcpy(self.connected_ip_buf[0..n], ip[0..n]);
+                    self.connected_ip_len = n;
+                }
+            } = .{},
+            bt: struct {
+                const Dev = struct { id: u32 };
+                enabled: bool = false,
+                dev_count: usize = 0,
+                discovering: bool = true,
+                selected: ?Dev = .{ .id = 1 },
+                last_codec: connectivity.BtCodec = .sbc,
+                paired_count: u32 = 0,
+                pub fn setEnabled(self: *@This(), on: bool) void {
+                    self.enabled = on;
+                }
+                pub fn clearDevices(self: *@This()) void {
+                    self.dev_count = 0;
+                }
+                pub fn addDeviceWithAddr(self: *@This(), _: u32, _: []const u8, _: []const u8, _: connectivity.BtCodec, _: enum { discovered }, _: ?i8) error{Full}!void {
+                    self.dev_count += 1;
+                }
+                pub fn setDiscovering(self: *@This(), d: bool) bool {
+                    self.discovering = d;
+                    return d;
+                }
+                pub fn selectedDevice(self: *const @This()) ?Dev {
+                    return self.selected;
+                }
+                pub fn completePairAndConnect(self: *@This(), _: u32, codec: connectivity.BtCodec, _: ?u8) bool {
+                    self.last_codec = codec;
+                    self.paired_count += 1;
+                    return true;
+                }
+                pub fn selectCodec(self: *@This(), codec: connectivity.BtCodec) void {
+                    self.last_codec = codec;
+                }
+            } = .{},
+            wifi_telemetry_updates: u32 = 0,
+            bt_telemetry_updates: u32 = 0,
+            pub fn handleAction(self: *@This(), act: anytype) void {
+                if (@hasField(@TypeOf(act), "update_wifi_radio")) self.wifi_telemetry_updates += 1;
+                if (@hasField(@TypeOf(act), "update_bt_radio")) self.bt_telemetry_updates += 1;
+            }
+        };
+    };
+    const StubDap = struct {
+        pub const DapApp = struct {
+            out_ctrl: struct {
+                signal: struct {
+                    bt_rssi_dbm: ?i8 = null,
+                    bt_snr_db: ?u8 = null,
+                    bt_bitrate_kbps: ?u16 = null,
+                } = .{},
+            } = .{},
+            pub fn updateSignalTelemetry(self: *@This(), sig: anytype) void {
+                self.out_ctrl.signal = sig;
+            }
+        };
+    };
+    const StubLauncher = struct {
+        pub const RadioControlHook = struct {
+            ctx: ?*anyopaque = null,
+            toggleWifi: *const fn (?*anyopaque, bool) bool,
+            scanWifi: *const fn (?*anyopaque) bool,
+            joinWifi: *const fn (?*anyopaque, []const u8, []const u8) bool,
+            leaveWifi: *const fn (?*anyopaque) bool,
+            toggleBt: *const fn (?*anyopaque, bool) bool,
+            scanBt: *const fn (?*anyopaque) bool,
+            connectBt: *const fn (?*anyopaque, []const u8) bool,
+            disconnectBt: *const fn (?*anyopaque) bool,
+            selectCodec: *const fn (?*anyopaque, []const u8) bool,
+        };
+        pub const LauncherApp = struct {
+            shade: struct { wifi_enabled: bool = false, bt_enabled: bool = false } = .{},
+            recent_feed: struct {
+                cleared: bool = false,
+                pub fn clear(self: *@This()) void {
+                    self.cleared = true;
+                }
+            } = .{},
+        };
+    };
+    const StubOwner = struct {
+        mmio: board.hal_mmio.MmioBus,
+        last_uptime_ms: u64 = 1000,
+        wifi_sci: board.wifi_c6_driver.Sci0Transport,
+        wifi_drv: board.wifi_c6_driver.WifiC6Driver = .{},
+        wifi_configured: bool = false,
+        wifi_ver_polled: bool = false,
+        last_wifi: board.wifi_c6_driver.WifiTelemetry = .{},
+        bt_sci: board.bt_fsc_driver.Sci5Transport,
+        bt_drv: board.bt_fsc_driver.BtFscDriver = .{},
+        bt_configured: bool = false,
+        bt_ver_polled: bool = false,
+        bt_sys_ctrl_pending: bool = false,
+        bt_pwr_on_ms: u64 = 0,
+        last_bt: board.bt_fsc_driver.BtTelemetry = .{},
+        runtime_ptr: ?*StubOs.Os = null,
+        settings_app_ptr: ?*StubSettings.SettingsApp = null,
+        dap_app_ptr: ?*StubDap.DapApp = null,
+        launcher_app_ptr: ?*StubLauncher.LauncherApp = null,
+        sd_state_loaded_mask: u16 = 0x0F,
+        sd_saves_count: u16 = 0,
+        storage_applied: u32 = 0,
+        sd_svc: struct {
+            mounted: bool = true,
+            wiped: bool = false,
+            pub fn isMounted(self: *const @This()) bool {
+                return self.mounted;
+            }
+            pub fn wipeStateFiles(self: *@This()) !u8 {
+                self.wiped = true;
+                return 3;
+            }
+        } = .{},
+        pub fn rebindIoPtrs(_: *@This()) void {}
+        pub fn applySettingsStorage(self: *@This(), _: *StubSettings.SettingsApp) void {
+            self.storage_applied += 1;
+        }
+    };
+
+    var mock = RadioMockMmio{};
+    var rt = StubOs.Os{};
+    var sapp = StubSettings.SettingsApp{};
+    var dapp = StubDap.DapApp{};
+    var lapp = StubLauncher.LauncherApp{};
+    var owner = StubOwner{
+        .mmio = mock.bus(),
+        .wifi_sci = board.wifi_c6_driver.Sci0Transport.init(mock.bus()),
+        .bt_sci = board.bt_fsc_driver.Sci5Transport.init(mock.bus()),
+        .runtime_ptr = &rt,
+        .settings_app_ptr = &sapp,
+        .dap_app_ptr = &dapp,
+        .launcher_app_ptr = &lapp,
+    };
+    owner.wifi_sci.poll_limit = 64;
+    owner.bt_sci.poll_limit = 64;
+
+    const Hooks = RadioHooks(StubOwner, StubOs, StubSettings, StubDap, StubLauncher);
+
+    // 1. Scan fails cleanly when Wi-Fi rail is off; toggleWifi(true) powers rail + ungates SCI0.
+    try std.testing.expect(!Hooks.scanWifi(@ptrCast(&owner)));
+    try std.testing.expect(Hooks.toggleWifi(@ptrCast(&owner), true));
+    try std.testing.expect(mock.pinOutHigh(board.gpio.radio.wifi_pwr_en));
+    try std.testing.expect(mock.pinOutHigh(board.gpio.radio.reset_req_n));
+    try std.testing.expectEqual(@as(u32, 0), mock.mstpcrb & mstp_sci0_bit);
+    try std.testing.expect(owner.wifi_configured);
+    try std.testing.expect(sapp.wifi.enabled and lapp.shade.wifi_enabled);
+
+    // 2. Wi-Fi scan parses multiple APs and maps unknown security -> .wpa2.
+    mock.setSci0Reply("+SCAN=Studio,-54,6,OPEN\r\n+SCAN=Lab,-68,11,WEP\r\nOK\r\n");
+    try std.testing.expect(Hooks.scanWifi(@ptrCast(&owner)));
+    try std.testing.expectEqual(@as(usize, 2), sapp.wifi.scan_count);
+    try std.testing.expect(sapp.wifi.scan_finished);
+    try std.testing.expectEqual(StubSettings.connectivity.WifiSecurity.open, sapp.wifi.first_sec);
+    try std.testing.expectEqual(StubSettings.connectivity.WifiSecurity.wpa2, sapp.wifi.second_sec);
+
+    // 3. Wi-Fi disable drives rails LOW and clears link state.
+    mock.setSci0Reply("OK\r\n");
+    owner.last_wifi.connected = true;
+    try std.testing.expect(Hooks.toggleWifi(@ptrCast(&owner), false));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.radio.wifi_pwr_en));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.radio.reset_req_n));
+    try std.testing.expect(!owner.last_wifi.connected);
+    try std.testing.expect(!sapp.wifi.enabled and !lapp.shade.wifi_enabled);
+
+    // 4. BT cold power-on enforces >= 110 ms bt_sys_ctrl holdoff before BT becomes ready.
+    owner.last_uptime_ms = 1000;
+    try std.testing.expect(Hooks.toggleBt(@ptrCast(&owner), true));
+    try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_pwr_en));
+    try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_reset_n));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    try std.testing.expect(owner.bt_sys_ctrl_pending);
+    try std.testing.expect(!Hooks.scanBt(@ptrCast(&owner)));
+
+    Hooks.pollRadios(&owner, &rt, 1109, &sapp, &dapp);
+    try std.testing.expect(owner.bt_sys_ctrl_pending);
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+
+    Hooks.pollRadios(&owner, &rt, 1110, &sapp, &dapp);
+    try std.testing.expect(!owner.bt_sys_ctrl_pending);
+    try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+    try std.testing.expectEqual(@as(u32, 0), mock.mstpcrb & mstp_sci5_bit);
+
+    // 5. BT scan + launcher codec validation (rejects unknown label, accepts LDAC).
+    mock.setSci5Reply("+SCAN=AA:BB:CC:DD:EE:FF,-52,Headphones\r\nOK\r\n");
+    try std.testing.expect(Hooks.scanBt(@ptrCast(&owner)));
+    try std.testing.expectEqual(@as(usize, 1), sapp.bt.dev_count);
+    try std.testing.expect(!sapp.bt.discovering);
+    try std.testing.expect(!Hooks.selectBtCodecLauncher(@ptrCast(&owner), "INVALID_CODEC"));
+
+    mock.setSci5Reply("OK\r\n");
+    try std.testing.expect(Hooks.selectBtCodecLauncher(@ptrCast(&owner), "LDAC"));
+    try std.testing.expectEqual(StubSettings.connectivity.BtCodec.ldac, sapp.bt.last_codec);
+
+    // 6. BT disable drives all three BT pins LOW and clears link state.
+    mock.setSci5Reply("OK\r\n");
+    try std.testing.expect(Hooks.toggleBt(@ptrCast(&owner), false));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_pwr_en));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
+    try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
+
+    // 7. factoryResetWipe wipes SD state files, clears recent feed, and refreshes settings.
+    try std.testing.expect(Hooks.factoryResetWipe(@ptrCast(&owner), true));
+    try std.testing.expect(owner.sd_svc.wiped);
+    try std.testing.expectEqual(@as(u16, 0), owner.sd_state_loaded_mask);
+    try std.testing.expect(lapp.recent_feed.cleared);
+    try std.testing.expectEqual(@as(u32, 1), owner.storage_applied);
 }

@@ -48,6 +48,7 @@ pub const resolveSpineHrefInOpf = opf_mod.resolveSpineHrefInOpf;
 pub const parseOpfInto = opf_mod.parseOpfInto;
 pub const parseOpf = opf_mod.parseOpf;
 pub const parseNcx = opf_mod.parseNcx;
+pub const parseNcxWithSink = opf_mod.parseNcxWithSink;
 
 const isSelfClosingTag = opf_mod.isSelfClosingTag;
 const isTagDelimiter = opf_mod.isTagDelimiter;
@@ -410,16 +411,13 @@ const WrapState = struct {
     fn flushWord(self: *WrapState, word_end_byte: u32) void {
         if (self.word_len == 0) return;
         const orig_len = self.word_len;
-        var rem_buf: [max_line_bytes]u8 = @splat(0);
-        var rem_s: [max_line_bytes]u32 = @splat(0);
-        var rem_e: [max_line_bytes]u32 = @splat(0);
-        @memcpy(rem_buf[0..orig_len], self.word_buf[0..orig_len]);
-        @memcpy(rem_s[0..orig_len], self.word_src_start[0..orig_len]);
-        @memcpy(rem_e[0..orig_len], self.word_src_end[0..orig_len]);
-        var rem: []const u8 = rem_buf[0..orig_len];
-        var rem_start_slice: []const u32 = rem_s[0..orig_len];
-        var rem_end_slice: []const u32 = rem_e[0..orig_len];
         self.word_len = 0;
+
+        // Slice self.word_* directly in-place (nothing mutates word_* during flushWord),
+        // cutting ~2.3 KiB of scratch arrays off the DTCM stack frame.
+        var rem: []const u8 = self.word_buf[0..orig_len];
+        var rem_start_slice: []const u32 = self.word_src_start[0..orig_len];
+        var rem_end_slice: []const u32 = self.word_src_end[0..orig_len];
 
         var cur_word_start: u32 = self.word_start_byte;
         var split_root_byte: u32 = 0;
@@ -427,19 +425,10 @@ const WrapState = struct {
         var split_root_indented: bool = false;
         var split_root_after_heading: bool = false;
 
-        var clean_buf: [max_line_bytes]u8 = @splat(0);
-        var clean_s: [max_line_bytes]u32 = @splat(0);
-        var clean_e: [max_line_bytes]u32 = @splat(0);
+        var clean_buf: [max_line_bytes]u8 = undefined;
 
         while (rem.len > 0) {
-            const clean_len = stripSoftHyphensWithOffsets(
-                rem,
-                rem_start_slice,
-                rem_end_slice,
-                &clean_buf,
-                &clean_s,
-                &clean_e,
-            );
+            const clean_len = stripSoftHyphens(rem, &clean_buf);
             if (clean_len == 0) break;
 
             const sep: usize = if (self.line.len > 0) 1 else 0;
@@ -490,10 +479,10 @@ const WrapState = struct {
                         split_root_indented = if (self.line.len > 0) self.line.is_indented else line_will_indent;
                         split_root_after_heading = if (self.line.len > 0) self.line.after_heading_before else self.after_heading;
                     }
-                    var part_buf: [max_line_bytes]u8 = @splat(0);
-                    var plen = stripSoftHyphens(rem[0..brk.prefix_end], &part_buf);
-                    if (brk.append_hyphen and plen < part_buf.len) {
-                        part_buf[plen] = '-';
+                    // Reuse clean_buf for the hyphenated prefix before looping.
+                    var plen = stripSoftHyphens(rem[0..brk.prefix_end], &clean_buf);
+                    if (brk.append_hyphen and plen < clean_buf.len) {
+                        clean_buf[plen] = '-';
                         plen += 1;
                     }
                     if (self.line.len == 0) {
@@ -503,7 +492,7 @@ const WrapState = struct {
                         self.line.len += 1;
                     }
                     const copy_n = @min(plen, limit_bytes -| self.line.len);
-                    @memcpy(self.line.buf[self.line.len .. self.line.len + copy_n], part_buf[0..copy_n]);
+                    @memcpy(self.line.buf[self.line.len .. self.line.len + copy_n], clean_buf[0..copy_n]);
                     self.line.len += @intCast(copy_n);
                     const next_start_byte: u32 = if (brk.next_start < rem_start_slice.len) rem_start_slice[brk.next_start] else word_end_byte;
                     self.line.end_byte = if (brk.append_hyphen) next_start_byte else rem_end_slice[brk.prefix_end - 1];
@@ -540,20 +529,19 @@ const WrapState = struct {
             @memcpy(self.line.buf[0..cut], clean_buf[0..cut]);
             self.line.len = @intCast(cut);
             self.line_px = if (self.font) |fid| measureProseText(fid, clean_buf[0..cut], self.monospace, self.font_bold) else 0;
-            self.line.end_byte = if (cut < clean_len) clean_e[cut - 1] else word_end_byte;
-            self.line.word_end_byte = word_end_byte;
             if (cut < clean_len) {
+                const raw_cut = mapCleanCutToRaw(rem, cut);
+                self.line.end_byte = rem_end_slice[raw_cut.last_kept_raw];
+                self.line.word_end_byte = word_end_byte;
                 self.emitMidLine();
                 split_line_offset += 1;
-                const tail_len = clean_len - cut;
-                @memcpy(rem_buf[0..tail_len], clean_buf[cut..clean_len]);
-                @memcpy(rem_s[0..tail_len], clean_s[cut..clean_len]);
-                @memcpy(rem_e[0..tail_len], clean_e[cut..clean_len]);
-                rem = rem_buf[0..tail_len];
-                rem_start_slice = rem_s[0..tail_len];
-                rem_end_slice = rem_e[0..tail_len];
-                cur_word_start = rem_s[0];
+                rem = rem[raw_cut.next_raw..];
+                rem_start_slice = rem_start_slice[raw_cut.next_raw..];
+                rem_end_slice = rem_end_slice[raw_cut.next_raw..];
+                cur_word_start = if (rem_start_slice.len > 0) rem_start_slice[0] else word_end_byte;
             } else {
+                self.line.end_byte = word_end_byte;
+                self.line.word_end_byte = word_end_byte;
                 break;
             }
         }
@@ -838,28 +826,28 @@ fn stripSoftHyphens(src: []const u8, dst: []u8) usize {
     return out_i;
 }
 
-fn stripSoftHyphensWithOffsets(
-    src: []const u8,
-    src_start: []const u32,
-    src_end: []const u32,
-    dst: []u8,
-    dst_start: []u32,
-    dst_end: []u32,
-) usize {
-    var out_i: usize = 0;
+const RawCut = struct {
+    last_kept_raw: usize,
+    next_raw: usize,
+};
+
+/// Maps a byte offset `cut` in the soft-hyphen-stripped buffer back into `rem`
+/// without allocating 1 KiB of parallel offset arrays on the stack.
+fn mapCleanCutToRaw(rem: []const u8, cut: usize) RawCut {
+    var kept: usize = 0;
     var i: usize = 0;
-    while (i < src.len and out_i < dst.len) {
-        if (src[i] == 0xC2 and src.len - i > 1 and src[i + 1] == 0xAD) {
+    var last_kept: usize = 0;
+    while (i < rem.len and kept < cut) {
+        if (rem[i] == 0xC2 and rem.len - i > 1 and rem[i + 1] == 0xAD) {
             i += 2;
             continue;
         }
-        dst[out_i] = src[i];
-        dst_start[out_i] = src_start[i];
-        dst_end[out_i] = src_end[i];
-        out_i += 1;
+        last_kept = i;
+        kept += 1;
         i += 1;
     }
-    return out_i;
+    while (i + 1 < rem.len and rem[i] == 0xC2 and rem[i + 1] == 0xAD) : (i += 2) {}
+    return .{ .last_kept_raw = last_kept, .next_raw = i };
 }
 
 fn findHyphenBreak(word: []const u8, avail: usize) ?HyphenBreak {

@@ -9,6 +9,7 @@
 //! until an actual I2C transfer succeeds with valid data.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const bsp_bindings = @import("bsp_bindings.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
@@ -89,9 +90,12 @@ pub const HardwareTelemetry = struct {
 
     pub fn writeToIpcBridge(self: *const HardwareTelemetry, mmio: hal_mmio.MmioBus, seq: u32) void {
         const base = ipc_layout.mailbox_header.base + ipc_layout.telemetry_bridge_offset;
+        const raw_even: u32 = seq *% 2;
+        const even_seq: u32 = if (raw_even == 0) 2 else raw_even;
+        const odd_seq: u32 = even_seq -% 1;
         const bridge: ipc_layout.TelemetryIpcBridge = .{
             .magic = ipc_layout.mailbox_magic,
-            .seq = seq,
+            .seq = even_seq,
             .soc_pct = self.soc_pct orelse unknown_u8,
             .pd_desktop_capable = if (self.pd_desktop_ready) 1 else 0,
             .therm_alert_active = if (self.therm_alert_active) 1 else 0,
@@ -107,12 +111,41 @@ pub const HardwareTelemetry = struct {
             .valid_mask = self.validMask(),
         };
         const words: *const [8]u32 = @ptrCast(&bridge);
-        for (words, 0..) |w, idx| {
+        // Even/odd seqlock write protocol:
+        // 1. Mark update in progress with odd sequence number + barrier.
+        mmio.write32(base + 4, odd_seq);
+        mmio.barrier();
+        // 2. Write magic (word 0) and payload words 2..7 + barrier.
+        mmio.write32(base + 0, words[0]);
+        for (words[2..], 2..) |w, idx| {
             mmio.write32(base + idx * 4, w);
         }
         mmio.barrier();
+        // 3. Commit coherent snapshot with even sequence number + barrier.
+        mmio.write32(base + 4, even_seq);
+        mmio.barrier();
     }
 };
+
+/// Lock-free seqlock snapshot read of CPU0's `TelemetryIpcBridge` (`0x2218_0040`).
+/// Returns `null` if uninitialized (`seq == 0`), magic mismatches, write is active
+/// (`seq` odd), or the sequence number changed mid-read (torn read).
+pub fn tryReadTelemetrySnapshot(
+    tel_ptr: *const volatile ipc_layout.TelemetryIpcBridge,
+) ?ipc_layout.TelemetryIpcBridge {
+    const raw_words: *const volatile [8]u32 = @ptrCast(@alignCast(tel_ptr));
+    const seq1 = raw_words[1];
+    if (seq1 == 0 or (seq1 & 1) != 0) return null;
+    if (builtin.cpu.arch == .thumb) asm volatile ("dsb sy" ::: .{ .memory = true });
+    var copy: [8]u32 = undefined;
+    copy[0] = raw_words[0];
+    if (copy[0] != ipc_layout.mailbox_magic) return null;
+    copy[1] = seq1;
+    for (2..8) |i| copy[i] = raw_words[i];
+    if (builtin.cpu.arch == .thumb) asm volatile ("dsb sy" ::: .{ .memory = true });
+    if (raw_words[1] != seq1) return null;
+    return @as(*const ipc_layout.TelemetryIpcBridge, @ptrCast(@alignCast(&copy))).*;
+}
 
 pub fn decodeTmp1075DeciC(raw_be: [2]u8) i16 {
     const raw_u16 = std.mem.readInt(u16, &raw_be, .big);
@@ -462,4 +495,84 @@ test "pollHardware reads real wet-port GPIOs, polls Port B 0x21, and triggers TP
     try std.testing.expect(t_wet.pd_wet_port_b);
     try std.testing.expect(t_wet.pd_wet_fault);
     try std.testing.expect(!t_wet.pd_desktop_ready);
+}
+
+test "writeToIpcBridge publishes even/odd seqlock with barriers bracketing payload writes" {
+    const Op = struct { is_barrier: bool = false, addr: usize = 0, val: u32 = 0 };
+    const TraceBus = struct {
+        ops: [32]Op = @splat(.{}),
+        count: usize = 0,
+        mem: [8]u32 = @splat(0),
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.count < self.ops.len) {
+                self.ops[self.count] = .{ .is_barrier = false, .addr = addr, .val = val };
+                self.count += 1;
+            }
+            const base = ipc_layout.mailbox_header.base + ipc_layout.telemetry_bridge_offset;
+            if (addr >= base and addr < base + 32) {
+                self.mem[(addr - base) / 4] = val;
+            }
+        }
+        fn bar(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.count < self.ops.len) {
+                self.ops[self.count] = .{ .is_barrier = true };
+                self.count += 1;
+            }
+        }
+    };
+
+    const base = ipc_layout.mailbox_header.base + ipc_layout.telemetry_bridge_offset;
+    var trace: TraceBus = .{};
+    const tel: HardwareTelemetry = .{
+        .soc_pct = 77,
+        .pd_desktop_ready = true,
+        .therm_alert_active = false,
+        .amp_temp_dc = 365,
+        .pack_mv = 7950,
+        .pd_watts = 45,
+        .charge_phase = .fast_charge,
+    };
+    tel.writeToIpcBridge(trace.bus(), 3);
+
+    // Exact seqlock sequence: odd seq (5), barrier, magic + words 2..7, barrier, even seq (6), barrier.
+    try std.testing.expectEqual(@as(usize, 12), trace.count);
+    try std.testing.expect(!trace.ops[0].is_barrier);
+    try std.testing.expectEqual(base + 4, trace.ops[0].addr);
+    try std.testing.expectEqual(@as(u32, 5), trace.ops[0].val);
+    try std.testing.expect(trace.ops[1].is_barrier);
+    try std.testing.expectEqual(base + 0, trace.ops[2].addr);
+    try std.testing.expectEqual(ipc_layout.mailbox_magic, trace.ops[2].val);
+    for (2..8) |w_idx| {
+        try std.testing.expectEqual(base + w_idx * 4, trace.ops[1 + w_idx].addr);
+    }
+    try std.testing.expect(trace.ops[9].is_barrier);
+    try std.testing.expect(!trace.ops[10].is_barrier);
+    try std.testing.expectEqual(base + 4, trace.ops[10].addr);
+    try std.testing.expectEqual(@as(u32, 6), trace.ops[10].val);
+    try std.testing.expect(trace.ops[11].is_barrier);
+
+    const snap: *const ipc_layout.TelemetryIpcBridge = @ptrCast(@alignCast(&trace.mem));
+    try std.testing.expectEqual(ipc_layout.mailbox_magic, snap.magic);
+    try std.testing.expectEqual(@as(u32, 6), snap.seq);
+    try std.testing.expectEqual(@as(u8, 77), snap.soc_pct);
+    try std.testing.expectEqual(@as(u8, 1), snap.pd_desktop_capable);
+    try std.testing.expectEqual(@as(i16, 365), snap.amp_temp_dc);
+    try std.testing.expectEqual(@as(u16, 45), snap.pd_watts);
 }

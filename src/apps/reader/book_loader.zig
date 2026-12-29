@@ -1,0 +1,377 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Archive open, spine extraction, NCX TOC streaming, TXT/CBZ opening, and
+//! chapter prose reflow helpers extracted from `app.zig`.
+
+const std = @import("std");
+const controller_mod = @import("controller.zig");
+const epub_mod = @import("epub_adapter.zig");
+const epub_opf = @import("epub_opf.zig");
+const cbz_mod = @import("cbz_adapter.zig");
+const cbz_pages_mod = @import("cbz_pages.zig");
+const zip_mod = @import("zip_reader.zig");
+const catalog_mod = @import("catalog_scanner.zig");
+
+pub const ExtractedEpub = struct {
+    summary: epub_mod.OpfSummary,
+    chosen_spine: usize,
+    chosen_xhtml: []const u8,
+    ncx_xml: ?[]const u8,
+};
+
+pub noinline fn probeLibraryEpubMetadata(app: anytype) void {
+    if (app.ctrl.engine.book_open) return;
+    const hook = app.book_loader orelse return;
+    if (hook.scratch_buf.len < 2048) return;
+    for (app.ctrl.shelf.books[0..app.ctrl.shelf.book_count]) |*book| {
+        if (book.format != .epub or book.path_len == 0) continue;
+        const n = hook.load_book_fn(hook.ctx, book.path(), hook.scratch_buf) catch continue;
+        if (n == 0 or n >= hook.scratch_buf.len or hook.scratch_buf.len - n < 512) continue;
+        if (catalog_mod.probeEpubOpfMeta(hook.scratch_buf[0..n], hook.scratch_buf[n..])) |sum| {
+            app.ctrl.shelf.updateBookMetadata(book.id, sum.title(), sum.author());
+        }
+    }
+}
+
+pub fn loadEpubChapter(
+    app: anytype,
+    book_id: u32,
+    opf_xml: []const u8,
+    ncx_xml: ?[]const u8,
+    chapter_xhtml: []const u8,
+    spine_index: u16,
+) epub_mod.EpubError!usize {
+    app.epub_pkg = .{};
+    try epub_mod.parseOpfInto(opf_xml, &app.epub_pkg.?);
+    const pkg = &app.epub_pkg.?;
+    const cfg = app.reflowConfig();
+    epub_mod.indexChapterPagesInto(chapter_xhtml, spine_index, cfg, &app.epub_pages);
+    const pages_u32: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+
+    app.ctrl.engine.openBook(.{
+        .book_id = book_id,
+        .format = .epub,
+        .total_pages = pages_u32,
+        .total_chapters = @intCast(@min(pkg.spine_count, std.math.maxInt(u16))),
+        .rtl_override = if (pkg.rtl_progression) true else null,
+    }, app.ctrl.settings);
+    app.ctrl.engine.current_chapter = spine_index;
+    app.active_chapter_xhtml = chapter_xhtml;
+    app.active_chapter_book_id = book_id;
+    app.active_chapter_spine = spine_index;
+    app.loaded_page_index = 0;
+    if (ncx_xml) |ncx| applyNcxToc(app, ncx, spine_index, false);
+    populatePageTextFromXhtml(app, chapter_xhtml, 0, cfg);
+    app.enterReadingView(book_id);
+    return app.epub_pages.page_count;
+}
+
+pub fn openLoadedCbz(app: anytype, book_id: u32) cbz_mod.CbzError!usize {
+    if (app.cbz.page_count == 0) return error.EmptyArchive;
+    app.cbz.sortNatural();
+    const spreads = @max(app.cbz.spreadCount(), 1);
+    app.active_chapter_xhtml = null;
+    app.active_chapter_book_id = book_id;
+    app.ctrl.clearPageText();
+    app.ctrl.engine.openBook(.{
+        .book_id = book_id,
+        .format = if (app.cbz.rtl) .manga else .cbz,
+        .total_pages = @intCast(spreads),
+        .rtl_override = app.cbz.rtl,
+    }, app.ctrl.settings);
+    app.loaded_page_index = 0;
+    app.enterReadingView(book_id);
+    return spreads;
+}
+
+noinline fn tryExtractSpine(
+    app: anytype,
+    archive_bytes: []const u8,
+    opf_path: []const u8,
+    opf_xml: []const u8,
+    spine_idx: usize,
+    work_buf: []u8,
+    cfg: epub_mod.ReflowConfig,
+) ?usize {
+    const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_idx) catch null) orelse return null;
+    if (href.len == 0) return null;
+    var ch_path_buf: [160]u8 = undefined;
+    const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return null;
+    const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, work_buf) catch return null;
+    epub_mod.indexChapterPagesInto(xhtml, @intCast(spine_idx), cfg, &app.epub_pages);
+    return xhtml.len;
+}
+
+noinline fn extractEpubEntries(
+    app: anytype,
+    archive_bytes: []const u8,
+    scratch_buf: []u8,
+    cfg: epub_mod.ReflowConfig,
+    preferred_spine: ?u16,
+) (zip_mod.ZipError || epub_mod.EpubError)!ExtractedEpub {
+    // Reuse scratch_buf for container.xml to avoid a 1 KiB DTCM stack buffer.
+    const cont_xml = try zip_mod.readEntryDirect(archive_bytes, "META-INF/container.xml", scratch_buf);
+    const opf_path_raw = zip_mod.extractContainerRootfile(cont_xml) orelse return error.InvalidOpf;
+    const opf_n = @min(opf_path_raw.len, app.active_opf_path_buf.len);
+    @memcpy(app.active_opf_path_buf[0..opf_n], opf_path_raw[0..opf_n]);
+    app.active_opf_path_len = @intCast(opf_n);
+    const opf_path = app.active_opf_path_buf[0..opf_n];
+
+    const opf_xml = try zip_mod.readEntryDirect(archive_bytes, opf_path, scratch_buf);
+    const summary = try epub_mod.parseOpfMetadata(opf_xml);
+    if (summary.spine_count == 0) return error.InvalidOpf;
+    epub_opf.populateOpfPkgSummary(&app.epub_pkg, summary);
+
+    var ncx_href_buf: [epub_mod.max_href_len]u8 = @splat(0);
+    var ncx_href_len: usize = 0;
+    if (epub_opf.findNcxHrefInOpf(opf_xml)) |nh| {
+        ncx_href_len = @min(nh.len, ncx_href_buf.len);
+        @memcpy(ncx_href_buf[0..ncx_href_len], nh[0..ncx_href_len]);
+    }
+
+    const work_buf = scratch_buf[opf_xml.len..];
+    var chosen_spine: usize = 0;
+    var chosen_len: usize = 0;
+    if (preferred_spine) |pref| {
+        if (pref < summary.spine_count) {
+            if (tryExtractSpine(app, archive_bytes, opf_path, opf_xml, pref, work_buf, cfg)) |len| {
+                chosen_spine = pref;
+                chosen_len = len;
+            }
+        }
+    }
+    if (chosen_len == 0) {
+        for (0..@min(summary.spine_count, 32)) |si| {
+            const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, si) catch null) orelse continue;
+            if (href.len == 0 or (summary.spine_count > 1 and epub_opf.isFrontMatterHref(href))) continue;
+            if (tryExtractSpine(app, archive_bytes, opf_path, opf_xml, si, work_buf, cfg)) |len| {
+                chosen_spine = si;
+                chosen_len = len;
+                if (summary.spine_count == 1 or app.epub_pages.total_lines >= 8) break;
+            }
+        }
+    }
+    if (chosen_len == 0) {
+        chosen_len = tryExtractSpine(app, archive_bytes, opf_path, opf_xml, 0, work_buf, cfg) orelse return error.InvalidOpf;
+        chosen_spine = 0;
+    }
+
+    if (opf_xml.len > 0 and chosen_len > 0) std.mem.copyForwards(u8, scratch_buf[0..chosen_len], work_buf[0..chosen_len]);
+    const chosen_xhtml = scratch_buf[0..chosen_len];
+    var ncx_xml: ?[]const u8 = null;
+    if (ncx_href_len > 0 and chosen_len < scratch_buf.len) {
+        var ncx_path_buf: [160]u8 = undefined;
+        if (zip_mod.resolveOpfHref(opf_path, ncx_href_buf[0..ncx_href_len], &ncx_path_buf)) |ncx_path| {
+            ncx_xml = zip_mod.readEntryDirect(archive_bytes, ncx_path, scratch_buf[chosen_len..]) catch null;
+        }
+    }
+    return .{ .summary = summary, .chosen_spine = chosen_spine, .chosen_xhtml = chosen_xhtml, .ncx_xml = ncx_xml };
+}
+
+/// Streams NCX `<navPoint>` entries directly into `ctrl.engine` TOC without
+/// allocating a `[24]TocNavPoint` (~4.7 KiB) array on DTCM stack.
+pub noinline fn applyNcxToc(app: anytype, ncx_xml: []const u8, chosen_spine: usize, set_heading: bool) void {
+    const pkg_opt: ?*const epub_mod.OpfPackage = if (app.epub_pkg) |*p| (if (p.manifest_count > 0) p else null) else null;
+    const Ctx = struct {
+        ctrl: *controller_mod.ReaderController,
+        pkg: ?*const epub_mod.OpfPackage,
+        chosen_spine: usize,
+        set_heading: bool,
+        idx: usize = 0,
+
+        fn onPoint(raw: ?*anyopaque, pt: *const epub_mod.TocNavPoint) bool {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            if (s.idx >= 24) return false;
+            const i = s.idx;
+            s.idx += 1;
+            const ch_idx: u16 = if (s.pkg) |pkg|
+                (if (pkg.findSpineByHref(pt.src())) |si| @intCast(si) else @intCast(i))
+            else
+                @intCast(i);
+            s.ctrl.engine.addTocEntry(pt.label(), ch_idx, 0, pt.depth) catch return false;
+            if (s.set_heading and ch_idx == s.chosen_spine) s.ctrl.setChapterHeading(pt.label());
+            return s.idx < 24;
+        }
+    };
+    var ctx = Ctx{
+        .ctrl = &app.ctrl,
+        .pkg = pkg_opt,
+        .chosen_spine = chosen_spine,
+        .set_heading = set_heading,
+    };
+    _ = epub_mod.parseNcxWithSink(ncx_xml, &ctx, Ctx.onPoint) catch 0;
+}
+
+pub noinline fn openEpubArchiveInternal(
+    app: anytype,
+    book_id: u32,
+    archive_bytes: []const u8,
+    scratch_buf: []u8,
+    resume_pos: ?controller_mod.SavedPosition,
+    bind_xhtml: bool,
+) (zip_mod.ZipError || epub_mod.EpubError)!usize {
+    const cfg = app.reflowConfig();
+    const pref_spine: ?u16 = if (resume_pos) |rp| rp.chapter_index else null;
+    const ext = try extractEpubEntries(app, archive_bytes, scratch_buf, cfg, pref_spine);
+    const sum = ext.summary;
+
+    const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    const total_chapters: u16 = @intCast(@min(sum.spine_count, std.math.maxInt(u16)));
+    const resumed_same_ch = if (resume_pos) |rp| (rp.chapter_index == ext.chosen_spine) else false;
+    const start_page: u32 = if (resumed_same_ch) @min(resume_pos.?.page_index, ch_pages - 1) else 0;
+
+    app.active_chapter_xhtml = if (bind_xhtml) ext.chosen_xhtml else null;
+    app.active_chapter_book_id = book_id;
+    app.active_chapter_spine = @intCast(ext.chosen_spine);
+    app.loaded_page_index = start_page;
+
+    if (app.ctrl.shelf.findBookMut(book_id)) |shelf_book| {
+        if (sum.title().len > 0) shelf_book.setTitle(sum.title());
+        if (sum.author().len > 0) shelf_book.setAuthor(sum.author());
+        shelf_book.total_pages = ch_pages;
+    }
+
+    app.ctrl.clearStatusNotice();
+    app.ctrl.engine.openBook(.{
+        .book_id = book_id,
+        .format = .epub,
+        .total_pages = ch_pages,
+        .total_chapters = total_chapters,
+        .rtl_override = if (sum.rtl_progression) true else null,
+        .resume_pos = if (resumed_same_ch) resume_pos else null,
+    }, app.ctrl.settings);
+    app.ctrl.engine.current_chapter = @intCast(ext.chosen_spine);
+    app.ctrl.engine.current_page = start_page;
+
+    if (ext.ncx_xml) |ncx| applyNcxToc(app, ncx, ext.chosen_spine, true);
+    populatePageTextFromXhtml(app, ext.chosen_xhtml, start_page, cfg);
+    app.enterReadingView(book_id);
+    return app.epub_pages.page_count;
+}
+
+pub noinline fn extractSpineChapterFromArchive(
+    app: anytype,
+    archive_bytes: []const u8,
+    extract_buf: []u8,
+    spine_index: u16,
+) bool {
+    if (spine_index >= app.ctrl.engine.total_chapters or app.active_opf_path_len == 0) return false;
+    const opf_path = app.active_opf_path_buf[0..app.active_opf_path_len];
+    const opf_xml = zip_mod.readEntryDirect(archive_bytes, opf_path, extract_buf) catch return false;
+    const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_index) catch null) orelse return false;
+    if (href.len == 0) return false;
+    var ch_path_buf: [160]u8 = undefined;
+    const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return false;
+    const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, extract_buf) catch return false;
+    const cfg = app.reflowConfig();
+    epub_mod.indexChapterPagesInto(xhtml, spine_index, cfg, &app.epub_pages);
+    const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    app.ctrl.engine.total_pages = ch_pages;
+    app.ctrl.engine.current_page = @min(app.ctrl.engine.current_page, ch_pages - 1);
+    app.active_chapter_xhtml = xhtml;
+    app.active_chapter_spine = spine_index;
+    populatePageTextFromXhtml(app, xhtml, app.ctrl.engine.current_page, cfg);
+    app.loaded_page_index = app.ctrl.engine.current_page;
+    app.ctrl.needs_redraw = true;
+    return true;
+}
+
+pub noinline fn openTxtBuffer(app: anytype, book_id: u32, txt_bytes: []const u8, resume_pos: ?controller_mod.SavedPosition) void {
+    const cfg = app.reflowConfig();
+    app.epub_pkg = null;
+    epub_mod.indexChapterPagesInto(txt_bytes, 0, cfg, &app.epub_pages);
+    const pages_u32: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    const start_page: u32 = if (resume_pos) |rp| @min(rp.page_index, pages_u32 - 1) else 0;
+    if (app.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = pages_u32;
+    app.ctrl.clearStatusNotice();
+    app.ctrl.engine.openBook(.{
+        .book_id = book_id,
+        .format = .txt,
+        .total_pages = pages_u32,
+        .total_chapters = 1,
+        .resume_pos = resume_pos,
+    }, app.ctrl.settings);
+    app.ctrl.engine.current_page = start_page;
+    app.bindChapterXhtml(book_id, 0, txt_bytes);
+    app.loaded_page_index = start_page;
+    populatePageTextFromXhtml(app, txt_bytes, start_page, cfg);
+    app.enterReadingView(book_id);
+}
+
+pub noinline fn openCbzFromBytes(app: anytype, book_id: u32, archive_bytes: []const u8) bool {
+    if (!cbz_pages_mod.indexCbzArchive(&app.cbz, archive_bytes)) return false;
+    const spreads = openLoadedCbz(app, book_id) catch return false;
+    if (app.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = @intCast(@max(spreads, 1));
+    return true;
+}
+
+pub noinline fn reflowActiveChapter(app: anytype) void {
+    const xhtml = app.active_chapter_xhtml orelse return;
+    if (!app.ctrl.engine.book_open or app.active_chapter_book_id != app.ctrl.engine.book_id) return;
+    const cur_byte: u32 = if (app.epub_pages.page_count > 0)
+        app.epub_pages.pages[@min(app.ctrl.engine.current_page, app.epub_pages.page_count - 1)].start_byte
+    else
+        0;
+    const cfg = app.reflowConfig();
+    epub_mod.indexChapterPagesInto(xhtml, app.active_chapter_spine, cfg, &app.epub_pages);
+    const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    app.ctrl.engine.total_pages = ch_pages;
+    if (app.ctrl.shelf.findBookMut(app.ctrl.engine.book_id)) |b| b.total_pages = ch_pages;
+    const mapped: u32 = @min(app.epub_pages.pageForByteOffset(cur_byte), ch_pages - 1);
+    app.ctrl.engine.current_page = mapped;
+    populatePageTextFromXhtml(app, xhtml, mapped, cfg);
+    app.loaded_page_index = mapped;
+    app.ctrl.needs_redraw = true;
+    app.ctrl.pending_refresh = .gc16_full;
+}
+
+pub noinline fn populatePageTextFromXhtml(app: anytype, xhtml: []const u8, page_index: u32, cfg: epub_mod.ReflowConfig) void {
+    app.ctrl.clearPageText();
+    if (app.epub_pages.page_count == 0 or page_index >= app.epub_pages.page_count) return;
+    const Sink = struct {
+        ctrl: *controller_mod.ReaderController,
+        idx: usize = 0,
+        fn onLine(ctx: *anyopaque, ln: *const epub_mod.ReflowLine) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = s.idx;
+            s.idx += 1;
+            const txt = ln.text();
+            if (txt.len == 0) return;
+            const is_hdr = ln.is_heading or (idx == 0 and ln.is_paragraph_end and txt.len <= 48);
+            if (is_hdr and s.ctrl.chapterHeading().len == 0) {
+                s.ctrl.setChapterHeading(txt);
+                return;
+            }
+            s.ctrl.appendPageTextLineIndented(txt, ln.is_paragraph_end, is_hdr, ln.is_indented);
+        }
+    };
+    var sk = Sink{ .ctrl = &app.ctrl };
+    _ = epub_mod.extractPageLinesWithSink(xhtml, &app.epub_pages, page_index, cfg, controller_mod.max_page_text_lines, .{ .ctx = &sk, .emit_fn = Sink.onLine }) catch 0;
+}
+
+pub fn advanceChapterIfResident(app: anytype, delta: i8) bool {
+    if (app.active_archive_len == 0 or !app.ctrl.engine.book_open) return false;
+    const hook = app.book_loader orelse return false;
+    if (app.active_archive_len >= hook.scratch_buf.len) return false;
+
+    var target: i32 = @as(i32, app.ctrl.engine.current_chapter) + delta;
+    while (target >= 0 and target < @as(i32, app.ctrl.engine.total_chapters)) : (target += delta) {
+        const spine: u16 = @intCast(target);
+        app.ctrl.engine.current_chapter = spine;
+        app.ctrl.engine.current_page = if (delta > 0) 0 else std.math.maxInt(u32);
+        if (extractSpineChapterFromArchive(
+            app,
+            hook.scratch_buf[0..app.active_archive_len],
+            hook.scratch_buf[app.active_archive_len..],
+            spine,
+        )) {
+            app.ctrl.recordSavedPosition(app.ctrl.engine.capturePosition(app.ctrl.now_ts));
+            app.ctrl.engine.markProgressSaved();
+            app.ctrl.pending_refresh = .gc16_full;
+            app.notifyStateChanged();
+            return true;
+        }
+    }
+    return false;
+}

@@ -20,14 +20,7 @@ pub fn Adapter(comptime Os: type) type {
         inner: launcher_app.LauncherApp = launcher_app.LauncherApp.init(),
 
         pub fn descriptor() Os.AppDescriptor {
-            return .{
-                .id = launcher_app.LauncherApp.app_id,
-                .title = launcher_app.LauncherApp.app_title,
-                .icon = .launcher,
-                .kind = .first_party,
-                .memory_budget_kb = 192,
-                .keep_alive_background = true,
-            };
+            return ui_gfx.surface.firstPartyDescriptor(Os, launcher_app.LauncherApp.app_id, launcher_app.LauncherApp.app_title, .launcher, 192, true);
         }
 
         pub fn asApp(self: *Self) Os.App {
@@ -130,23 +123,9 @@ pub fn Adapter(comptime Os: type) type {
 
         pub fn onFrame(self: *Self, ctx: *Os.AppContext, canvas: *Os.Canvas) Os.RefreshMode {
             _ = ctx;
-            const hint = self.inner.consumeRefreshHint();
-            if (hint == .none) return .none;
-            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const rctx = ui_gfx.RenderCtx{
-                .surf = &surf,
-                .theme = &ui_gfx.Theme.epaper_light,
-            };
-            _ = launcher_render.draw(&self.inner, rctx);
-            surf.commitToFwOsCanvas(canvas);
-            if (self.inner.shade.consumeManualRefresh()) {
-                return .gc16;
-            }
-            return switch (hint) {
-                .none => .none,
-                .fast_du => .du,
-                .quality_gc16 => .gc16,
-            };
+            const mode = ui_gfx.surface.renderAdapterFrame(Os, &self.inner, canvas, launcher_render.draw);
+            if (mode == .none) return .none;
+            return if (self.inner.shade.consumeManualRefresh()) .gc16 else mode;
         }
 
         pub fn onSuspend(self: *Self, ctx: *Os.AppContext) void {

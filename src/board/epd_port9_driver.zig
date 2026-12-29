@@ -72,6 +72,12 @@ pub const pfs_dscr_high: u32 = 3 << 10;
 pub const pfs_pmr_periph: u32 = 1 << 16;
 pub const pfs_psel_gpt: u32 = 0x03 << 24;
 
+/// RA8P1 ICU DMAC0 Ch 0 Event Link Setting Register (`R_ICU->DELSR[0]` @ `0x4000_C280`,
+/// HUM Ch 14 / Ch 16, `BSP_FEATURE_DMAC_HAS_DELSR == 0` on RA8P1).
+pub const icu_delsr0_addr: usize = 0x4000_C280;
+/// RA8P1 `ELC_EVENT_GPT13_COUNTER_OVERFLOW` (`ra8p1/bsp_elc.h`, `DELS[9:0]`).
+pub const elc_event_gpt13_overflow: u32 = 0x1FC;
+
 /// RA8P1 DMAC0 Channel 0 register map (`0x4000_A000`, HUM Ch 16).
 pub const dmac0_ch0 = struct {
     pub const base_addr: usize = dma_channels.dmac0_base_addr;
@@ -92,6 +98,10 @@ pub const dmac0_ch0 = struct {
     pub const dmtmd_word_normal: u16 = 0x0201;
     /// Source increment (`SM=10` bits [15:14]), destination fixed (`DM=00` bits [7:6]).
     pub const dmamd_src_inc_dst_fixed: u16 = 0x8000;
+    /// Transfer end interrupt flag enable (`DMINT.DTIE`, bit 4) so `DMSTS.DTIF` asserts on completion.
+    pub const dmint_dtie: u8 = 1 << 4;
+    /// Normal-mode 16-bit remaining transfer count mask (`DMCRA.DMCRAL` bits [15:0]).
+    pub const dmcra_low_mask: u32 = 0x0000_FFFF;
     pub const dmcnt_dte: u8 = 1 << 0;
     pub const dmreq_swreq: u8 = 1 << 0;
     pub const dmsts_dtif: u8 = 1 << 4;
@@ -266,7 +276,7 @@ pub fn preparePowerDown(mmio: hal_mmio.MmioBus) void {
 pub const EpdPort9Driver = struct {
     mmio: hal_mmio.MmioBus,
     ckh_period_counts: u32 = default_ckh_period_counts,
-    dma_poll_limit: u32 = 4096,
+    dma_poll_limit: u32 = 32_768,
     initialized: bool = false,
     frame_active: bool = false,
     lines_clocked: u32 = 0,
@@ -330,6 +340,9 @@ pub const EpdPort9Driver = struct {
         configureControlPinmux(self.mmio);
         if (!verifyRev11PmrInvariants(self.mmio)) return error.InvalidPmrInvariant;
         self.ungatePeripherals();
+        // Link GPT13 counter overflow (ELC 0x1FC) to DMAC0 Ch 0 via ICU DELSR0 (0x4000_C280).
+        self.mmio.write8(dmac0_ch0.base_addr + dmac0_ch0.off_dmcnt, 0);
+        self.mmio.write32(icu_delsr0_addr, elc_event_gpt13_overflow);
         self.configureGpt13Ckh();
 
         // Idle safe control levels: SPH/SPV/XON deasserted HIGH, LEH/OEH/OEV/CKV/BORDER LOW.
@@ -382,25 +395,32 @@ pub const EpdPort9Driver = struct {
         self.setPin(gpio.epd.oeh, false);
         self.setPin(gpio.epd.leh, false);
 
-        // 1. Configure DMAC0 Ch 0: src = strobe buffer, dst = PORT9.PCNTR3 (0x4040_0128).
+        // 1. Configure DMAC0 Ch 0: src = strobe buffer, dst = PORT9.PCNTR3 (0x4040_0128),
+        //    and keep ICU DELSR0 linked to GPT13 counter overflow (clearing stale DELSR0.IR).
         self.mmio.write8(d.base_addr + d.off_dmcnt, 0);
         self.mmio.write8(d.base_addr + d.off_dmsts, 0);
+        self.mmio.write32(icu_delsr0_addr, elc_event_gpt13_overflow);
         self.mmio.write32(d.base_addr + d.off_dmsar, src_dma_addr);
         self.mmio.write32(d.base_addr + d.off_dmdar, @intCast(port9_pcntr3_addr));
         self.mmio.write32(d.base_addr + d.off_dmcra, @intCast(strobe_words.len));
         self.mmio.write16(d.base_addr + d.off_dmcrb, 0);
         self.mmio.write16(d.base_addr + d.off_dmtmd, d.dmtmd_word_normal);
+        self.mmio.write8(d.base_addr + d.off_dmint, d.dmint_dtie);
         self.mmio.write16(d.base_addr + d.off_dmamd, d.dmamd_src_inc_dst_fixed);
         self.mmio.write8(d.dmast_addr, d.dmast_dmst);
         self.mmio.write8(d.base_addr + d.off_dmcnt, d.dmcnt_dte);
         self.mmio.barrier();
 
         // 2. Clock source shift register with GPT13A (EPD_CKH) while DMAC0 Ch 0 streams words.
+        //    HUM Ch 16: DMSTS.ACT is 0 before beat 0 and between peripheral triggers, so never
+        //    treat ACT==0 as completion; wait for DMSTS.DTIF or (DMCNT.DTE==0 and DMCRAL==0).
         self.startGpt13Ckh();
         var done = false;
         for (0..self.dma_poll_limit) |_| {
             const sts = self.mmio.read8(d.base_addr + d.off_dmsts);
-            if ((sts & d.dmsts_dtif) != 0 or (sts & d.dmsts_act) == 0) {
+            const cnt = self.mmio.read8(d.base_addr + d.off_dmcnt);
+            const cra = self.mmio.read32(d.base_addr + d.off_dmcra);
+            if ((sts & d.dmsts_dtif) != 0 or ((cnt & d.dmcnt_dte) == 0 and (cra & d.dmcra_low_mask) == 0)) {
                 done = true;
                 break;
             }
@@ -616,8 +636,20 @@ const MockEpdHw = struct {
     mstpcra: u32 = mstp_dmac0_bit,
     mstpcrb: u32 = mstp_usbfs_bit,
     mstpcre: u32 = mstp_gpt13_bit,
-    dmsts_val: u8 = dmac0_ch0.dmsts_dtif,
+    delsr0: u32 = 0,
+    dmcra: u32 = 0,
+    dmcnt: u8 = 0,
+    dmint: u8 = 0,
+    dmast: u8 = 0,
+    dmsts_val: u8 = 0, // Idle ACT=0, DTIF=0 before beat 0 (real RA8P1 silicon behavior)
     gpt13_gtior: u32 = 0,
+    gpt13_running: bool = false,
+    idle_polls_before_beat: u32 = 3,
+    idle_polls_rem: u32 = 3,
+    beats_transferred: u32 = 0,
+    dmsts_polls: u32 = 0,
+    stall_dma: bool = false,
+    suppress_dtif: bool = false,
     pwpr_unlocked: bool = false,
     pwprs_unlocked: bool = false,
 
@@ -654,7 +686,36 @@ const MockEpdHw = struct {
 
     fn r8(ptr: *anyopaque, addr: usize) u8 {
         const self: *MockEpdHw = @ptrCast(@alignCast(ptr));
-        if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmsts) return self.dmsts_val;
+        if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmcnt) return self.dmcnt;
+        if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmsts) {
+            self.dmsts_polls += 1;
+            const armed = self.gpt13_running and
+                (self.dmast & dmac0_ch0.dmast_dmst) != 0 and
+                (self.dmcnt & dmac0_ch0.dmcnt_dte) != 0 and
+                (self.delsr0 & 0x3FF) == elc_event_gpt13_overflow and
+                !self.stall_dma;
+            if (armed and (self.dmcra & dmac0_ch0.dmcra_low_mask) > 0) {
+                if (self.idle_polls_rem > 0) {
+                    self.idle_polls_rem -= 1;
+                    // Return ACT=0, DTIF=0 while waiting for first GPT13 overflow trigger.
+                    return 0;
+                }
+                self.dmcra -= 1;
+                self.beats_transferred += 1;
+                if ((self.dmcra & dmac0_ch0.dmcra_low_mask) == 0) {
+                    self.dmcnt &= ~dmac0_ch0.dmcnt_dte;
+                    if (!self.suppress_dtif and (self.dmint & dmac0_ch0.dmint_dtie) != 0) {
+                        self.dmsts_val = dmac0_ch0.dmsts_dtif;
+                    } else {
+                        self.dmsts_val = 0;
+                    }
+                } else {
+                    // Between peripheral triggers ACT returns to 0 on real silicon.
+                    self.dmsts_val = if ((self.beats_transferred & 1) != 0) dmac0_ch0.dmsts_act else 0;
+                }
+            }
+            return self.dmsts_val;
+        }
         return 0;
     }
 
@@ -665,6 +726,17 @@ const MockEpdHw = struct {
             self.pwpr_unlocked = (val & hal_mmio.port_io.pwpr_pfswe) != 0;
         } else if (addr == hal_mmio.port_io.pwprs_addr) {
             self.pwprs_unlocked = (val & hal_mmio.port_io.pwpr_pfswe) != 0;
+        } else if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmcnt) {
+            self.dmcnt = val;
+            if ((val & dmac0_ch0.dmcnt_dte) != 0) {
+                self.idle_polls_rem = self.idle_polls_before_beat;
+            }
+        } else if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmint) {
+            self.dmint = val;
+        } else if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmsts) {
+            self.dmsts_val &= val;
+        } else if (addr == dmac0_ch0.dmast_addr) {
+            self.dmast = val;
         }
     }
 
@@ -682,6 +754,8 @@ const MockEpdHw = struct {
         if (addr == mstpcra_addr) return self.mstpcra;
         if (addr == mstpcrb_addr) return self.mstpcrb;
         if (addr == mstpcre_addr) return self.mstpcre;
+        if (addr == icu_delsr0_addr) return self.delsr0;
+        if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmcra) return self.dmcra;
         if (pfsIndex(addr)) |idx| return self.pfs_regs[idx];
         if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * 0x20) {
             const bank = (addr - hal_mmio.port_io.port0_base) / 0x20;
@@ -701,8 +775,16 @@ const MockEpdHw = struct {
             self.mstpcrb = val;
         } else if (addr == mstpcre_addr) {
             self.mstpcre = val;
+        } else if (addr == icu_delsr0_addr) {
+            self.delsr0 = val;
+        } else if (addr == dmac0_ch0.base_addr + dmac0_ch0.off_dmcra) {
+            self.dmcra = val;
         } else if (addr == gpt13_base_addr + hal_mmio.timers.off_gtior) {
             self.gpt13_gtior = val;
+        } else if (addr == gpt13_base_addr + hal_mmio.timers.off_gtstr) {
+            if ((val & (@as(u32, 1) << gpt13_channel)) != 0) self.gpt13_running = true;
+        } else if (addr == gpt13_base_addr + hal_mmio.timers.off_gtstp) {
+            if ((val & (@as(u32, 1) << gpt13_channel)) != 0) self.gpt13_running = false;
         } else if (pfsIndex(addr)) |idx| {
             if (self.pwpr_unlocked and self.pwprs_unlocked) {
                 self.pfs_regs[idx] = val;
@@ -719,3 +801,43 @@ const MockEpdHw = struct {
 
     fn bar(_: *anyopaque) void {}
 };
+
+test "clockScanlineDma links ICU DELSR0 to GPT13 overflow, completes all beats despite ACT=0, and times out on stall" {
+    var hw: MockEpdHw = .{ .idle_polls_before_beat = 5 };
+    var drv = EpdPort9Driver.init(hw.bus());
+    try drv.configureHardware();
+    try std.testing.expectEqual(elc_event_gpt13_overflow, hw.delsr0);
+
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    try drv.beginFrame(false);
+
+    var drive_bytes: [8]u8 = .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    var strobes: [8]u32 = undefined;
+    _ = try buildScanlineStrobes(&drive_bytes, &strobes);
+
+    // 1. Must NOT abort on iteration 0 when DMSTS.ACT == 0; must wait for all 8 beats to complete.
+    try drv.clockScanlineDma(&strobes, 0x2200_2000);
+    try std.testing.expectEqual(@as(u32, 8), hw.beats_transferred);
+    try std.testing.expectEqual(@as(u32, 0), hw.dmcra);
+    try std.testing.expect(hw.dmsts_polls >= 5 + 8);
+    try std.testing.expect(!hw.gpt13_running);
+    try std.testing.expectEqual(@as(u8, 0), hw.dmcnt);
+    try std.testing.expectEqual(@as(u32, 1), drv.lines_clocked);
+
+    // 2. Also completes via (DMCNT.DTE == 0 and DMCRAL == 0) even if DTIF is suppressed.
+    hw.beats_transferred = 0;
+    hw.suppress_dtif = true;
+    try drv.clockScanlineDma(&strobes, 0x2200_2000);
+    try std.testing.expectEqual(@as(u32, 8), hw.beats_transferred);
+    try std.testing.expectEqual(@as(u32, 2), drv.lines_clocked);
+
+    // 3. Stalled DMA with DMSTS.ACT == 0 forever must return error.DmaTimeout (not false success).
+    hw.suppress_dtif = false;
+    hw.stall_dma = true;
+    hw.beats_transferred = 0;
+    drv.dma_poll_limit = 16;
+    try std.testing.expectError(error.DmaTimeout, drv.clockScanlineDma(&strobes, 0x2200_2000));
+    try std.testing.expectEqual(@as(u32, 0), hw.beats_transferred);
+    try std.testing.expect(!hw.gpt13_running);
+    try std.testing.expectEqual(@as(u8, 0), hw.dmcnt);
+}

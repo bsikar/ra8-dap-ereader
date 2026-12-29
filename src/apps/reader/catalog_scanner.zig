@@ -74,22 +74,30 @@ pub const BookCatalogEntry = struct {
 };
 
 /// Extracts `dc:title` and `dc:creator` from an EPUB archive using caller-owned `opf_scratch`.
+/// Reuses `opf_scratch` for `META-INF/container.xml` to avoid a 1 KiB DTCM stack buffer.
 pub noinline fn probeEpubOpfMeta(archive_bytes: []const u8, opf_scratch: []u8) ?epub_mod.OpfSummary {
     if (opf_scratch.len < 256) return null;
-    var cont_buf: [1024]u8 = undefined;
-    const cont_xml = zip_mod.readEntryDirect(archive_bytes, "META-INF/container.xml", &cont_buf) catch return null;
-    const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return null;
+    const cont_xml = zip_mod.readEntryDirect(archive_bytes, "META-INF/container.xml", opf_scratch) catch return null;
+    const opf_path_raw = zip_mod.extractContainerRootfile(cont_xml) orelse return null;
+    var opf_path_buf: [160]u8 = undefined;
+    if (opf_path_raw.len == 0 or opf_path_raw.len > opf_path_buf.len) return null;
+    @memcpy(opf_path_buf[0..opf_path_raw.len], opf_path_raw);
+    const opf_path = opf_path_buf[0..opf_path_raw.len];
     const opf_xml = zip_mod.readEntryDirect(archive_bytes, opf_path, opf_scratch) catch return null;
     return epub_mod.parseOpfMetadata(opf_xml) catch null;
 }
 
-/// Scans an EPUB archive byte slice in O(1) RAM using `scratch_buf` for the OPF XML.
+/// Scans an EPUB archive byte slice in O(1) RAM using `scratch_buf` for both
+/// `META-INF/container.xml` and the OPF XML (avoiding a 2 KiB DTCM stack buffer).
 pub fn scanEpubBytes(archive_bytes: []const u8, scratch_buf: []u8) ScanError!BookCatalogEntry {
     const cd_info = try zip_mod.inspectCentralDir(archive_bytes);
 
-    var cont_buf: [2048]u8 = undefined;
-    const cont_xml = try zip_mod.readEntryByNameStreaming(archive_bytes, "META-INF/container.xml", &cont_buf);
-    const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return error.MissingRootfile;
+    const cont_xml = try zip_mod.readEntryByNameStreaming(archive_bytes, "META-INF/container.xml", scratch_buf);
+    const opf_path_raw = zip_mod.extractContainerRootfile(cont_xml) orelse return error.MissingRootfile;
+    var opf_path_buf: [160]u8 = undefined;
+    if (opf_path_raw.len == 0 or opf_path_raw.len > opf_path_buf.len) return error.MissingRootfile;
+    @memcpy(opf_path_buf[0..opf_path_raw.len], opf_path_raw);
+    const opf_path = opf_path_buf[0..opf_path_raw.len];
 
     const opf_xml = try zip_mod.readEntryByNameStreaming(archive_bytes, opf_path, scratch_buf);
     const summary = try epub_mod.parseOpfMetadata(opf_xml);

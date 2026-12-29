@@ -114,8 +114,11 @@ pub fn flacPlanarBuf() []i32 {
     return &.{};
 }
 
+var test_mp3_dec_ptr: ?*board.mp3_decoder.Decoder = null;
+
 pub fn mp3DecoderPtr() ?*board.mp3_decoder.Decoder {
     if (builtin.os.tag == .freestanding) return @ptrFromInt(sdram_mp3_dec_base);
+    if (builtin.is_test) return test_mp3_dec_ptr;
     return null;
 }
 
@@ -254,9 +257,19 @@ pub fn MediaHooks(
 
         pub fn pumpWavFrames(self: *Owner, max_frames: usize) void {
             if (builtin.os.tag != .freestanding or !self.wav_streaming) return;
-            const ring = DapMod.PcmStagingRing.hardware();
+            pumpWavFramesInto(self, DapMod.PcmStagingRing.hardware(), wavScratchBuf(), max_frames);
+        }
+
+        pub fn pumpWavFramesInto(
+            self: *Owner,
+            ring: DapMod.PcmStagingRing,
+            wav_buf: []const u8,
+            max_frames: usize,
+        ) void {
+            if (!self.wav_streaming) return;
             if (self.flac_dec) |*dec| {
                 var sent: usize = 0;
+                var rewound_since_frame = false;
                 var frames_buf: [32]board.flac_decoder.PcmFrameI32 = undefined;
                 while (sent < max_frames and ring.freeWords() >= 2) {
                     const free_frames: usize = ring.freeWords() / 2;
@@ -268,16 +281,18 @@ pub fn MediaHooks(
                         break;
                     };
                     if (got == 0) {
-                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
-                        if (loop_ok) {
+                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat == .one else false;
+                        if (loop_ok and !rewound_since_frame) {
                             dec.rewind();
                             self.wav_frame_cursor = 0;
+                            rewound_since_frame = true;
                             continue;
                         }
                         self.wav_streaming = false;
                         ring.stopStream();
                         break;
                     }
+                    rewound_since_frame = false;
                     for (frames_buf[0..got]) |fr| {
                         if (!ring.writeStereoFrame(fr.left, fr.right)) break;
                     }
@@ -289,6 +304,7 @@ pub fn MediaHooks(
             if (self.mp3_active) {
                 const mdec = mp3DecoderPtr() orelse return;
                 var sent: usize = 0;
+                var rewound_since_frame = false;
                 var frames_buf: [32]board.mp3_decoder.PcmFrameI32 = undefined;
                 while (sent < max_frames and ring.freeWords() >= 2) {
                     const free_frames: usize = ring.freeWords() / 2;
@@ -301,10 +317,11 @@ pub fn MediaHooks(
                         break;
                     };
                     if (got == 0) {
-                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
-                        if (loop_ok) {
+                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat == .one else false;
+                        if (loop_ok and !rewound_since_frame) {
                             mdec.rewind();
                             self.wav_frame_cursor = 0;
+                            rewound_since_frame = true;
                             continue;
                         }
                         self.wav_streaming = false;
@@ -312,6 +329,7 @@ pub fn MediaHooks(
                         ring.stopStream();
                         break;
                     }
+                    rewound_since_frame = false;
                     for (frames_buf[0..got]) |fr| {
                         if (!ring.writeStereoFrame(fr.left, fr.right)) break;
                     }
@@ -321,7 +339,6 @@ pub fn MediaHooks(
                 return;
             }
             if (self.aiff_info) |ainfo| {
-                const wav_buf = wavScratchBuf();
                 if (self.wav_loaded_len == 0 or self.wav_loaded_len > wav_buf.len) return;
                 const file_bytes = wav_buf[0..self.wav_loaded_len];
                 const total_frames = ainfo.frameCount();
@@ -329,7 +346,7 @@ pub fn MediaHooks(
                 var sent: usize = 0;
                 while (sent < max_frames and ring.freeWords() >= 2) : (sent += 1) {
                     if (self.wav_frame_cursor >= total_frames) {
-                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
+                        const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat == .one else false;
                         if (loop_ok) {
                             self.wav_frame_cursor = 0;
                         } else {
@@ -349,7 +366,6 @@ pub fn MediaHooks(
                 return;
             }
             const info = self.wav_info orelse return;
-            const wav_buf = wavScratchBuf();
             if (self.wav_loaded_len == 0 or self.wav_loaded_len > wav_buf.len) return;
             const file_bytes = wav_buf[0..self.wav_loaded_len];
             const total_frames = info.frameCount();
@@ -358,7 +374,7 @@ pub fn MediaHooks(
             var sent: usize = 0;
             while (sent < max_frames and ring.freeWords() >= 2) : (sent += 1) {
                 if (self.wav_frame_cursor >= total_frames) {
-                    const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat != .off else false;
+                    const loop_ok = if (self.dap_app_ptr) |dapp| dapp.repeat == .one else false;
                     if (loop_ok) {
                         self.wav_frame_cursor = 0;
                     } else {
@@ -551,6 +567,7 @@ pub fn MediaHooks(
         pub fn dapSeekTrack(raw: ?*anyopaque, track_id: u32, position_ms: u32) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
             if (track_id != self.wav_track_id) return;
+            const is_paused = if (self.dap_app_ptr) |dapp| dapp.playback == .paused else false;
             if (self.flac_dec) |*dec| {
                 const si = dec.info.stream;
                 const target = (@as(u64, position_ms) * @as(u64, si.sample_rate_hz)) / 1000;
@@ -560,7 +577,7 @@ pub fn MediaHooks(
                 if (builtin.os.tag == .freestanding) {
                     const ring = DapMod.PcmStagingRing.hardware();
                     ring.beginTrack(track_id, si.sample_rate_hz, si.bits_per_sample, si.channels);
-                    pumpWavFrames(self, 512);
+                    if (is_paused) ring.stopStream() else pumpWavFrames(self, 512);
                 }
                 return;
             }
@@ -572,7 +589,7 @@ pub fn MediaHooks(
                 if (builtin.os.tag == .freestanding) {
                     const ring = DapMod.PcmStagingRing.hardware();
                     ring.beginTrack(track_id, mdec.info.sampleRateHz(), 16, mdec.info.channels());
-                    pumpWavFrames(self, 512);
+                    if (is_paused) ring.stopStream() else pumpWavFrames(self, 512);
                 }
                 return;
             }
@@ -585,7 +602,7 @@ pub fn MediaHooks(
                 if (builtin.os.tag == .freestanding) {
                     const ring = DapMod.PcmStagingRing.hardware();
                     ring.beginTrack(track_id, ainfo.sample_rate_hz, @intCast(ainfo.sample_size), @intCast(ainfo.channels));
-                    pumpWavFrames(self, 512);
+                    if (is_paused) ring.stopStream() else pumpWavFrames(self, 512);
                 }
                 return;
             }
@@ -598,7 +615,7 @@ pub fn MediaHooks(
             if (builtin.os.tag == .freestanding) {
                 const ring = DapMod.PcmStagingRing.hardware();
                 ring.beginTrack(track_id, info.sample_rate_hz, @intCast(info.bits_per_sample), @intCast(info.channels));
-                pumpWavFrames(self, 512);
+                if (is_paused) ring.stopStream() else pumpWavFrames(self, 512);
             }
         }
 
@@ -831,7 +848,6 @@ pub fn MediaHooks(
                 count += 1;
             }
             self.music_file_count = count;
-            self.shuffle_queue = board.dap_extras.ShuffleQueue.init(@intCast(count), 0x5241_3853, dap_app.shuffle);
             self.sd_music_count = @intCast(dap_app.syncLibraryFromSd(specs[0..count]));
         }
 
@@ -963,4 +979,333 @@ test "finalizeMicWavSlice refuses 0-sample header-only WAV and finalizes real ap
     try std.testing.expectEqualStrings("RIFF", wav[0..4]);
     try std.testing.expectEqualStrings("WAVE", wav[8..12]);
     try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, wav[40..44], .little));
+}
+
+test "pumpWavFramesInto loops only on repeat.one and stops at EOF for repeat.all and repeat.off" {
+    const RepeatMode = enum(u8) { off, all, one };
+    const StubRing = struct {
+        ctrl: *volatile board.ipc_layout.PcmStagingCtrl,
+        words: [*]volatile u32,
+        cap_words: u32,
+
+        fn fromSlice(ctrl: *board.ipc_layout.PcmStagingCtrl, buf: []u32) @This() {
+            return .{ .ctrl = ctrl, .words = buf.ptr, .cap_words = @intCast(buf.len) };
+        }
+        fn stopStream(self: *const @This()) void {
+            self.ctrl.stream_active = 0;
+        }
+        fn availableWords(self: *const @This()) u32 {
+            const used = self.ctrl.head_words -% self.ctrl.tail_words;
+            return if (used > self.cap_words) 0 else used;
+        }
+        fn freeWords(self: *const @This()) u32 {
+            return self.cap_words -| self.availableWords();
+        }
+        fn writeStereoFrame(self: *const @This(), left: i32, right: i32) bool {
+            if (self.freeWords() < 2) return false;
+            const mask = self.cap_words - 1;
+            const h = self.ctrl.head_words;
+            self.words[@intCast(h & mask)] = @bitCast(left);
+            self.words[@intCast((h +% 1) & mask)] = @bitCast(right);
+            self.ctrl.head_words = h +% 2;
+            return true;
+        }
+    };
+    const StubDap = struct {
+        pub const PcmStagingRing = StubRing;
+        pub const TrackLoadError = error{ LoaderUnavailable, SdNotMounted, TrackNotFound, BufferTooSmall, UnsupportedFormat, IoFailed };
+        pub const LoadedTrackInfo = struct {
+            track_id: u32 = 0,
+            codec: ?enum { wav, flac, mp3, aiff } = null,
+            sample_rate_hz: u32 = 0,
+            channels: u8 = 0,
+            bits_per_sample: u8 = 0,
+            duration_ms: u32 = 0,
+            total_bytes: usize = 0,
+            pcm_data_offset: usize = 0,
+            pcm_data_len: usize = 0,
+        };
+        pub const library = struct {
+            pub const Codec = enum { wav, flac, mp3, aiff };
+            pub const TrackMeta = struct { id: u32 = 0 };
+            pub const TrackSpec = struct {
+                id: u32 = 0,
+                title: []const u8 = "",
+                artist: []const u8 = "",
+                album: []const u8 = "",
+                folder: []const u8 = "",
+                codec: Codec = .wav,
+                sample_rate_hz: u32 = 0,
+                bit_depth: u8 = 0,
+                duration_ms: u32 = 0,
+                track_no: u16 = 0,
+            };
+        };
+        pub const DapApp = struct {
+            repeat: RepeatMode = .off,
+            playback: enum(u8) { stopped, playing, paused } = .playing,
+        };
+    };
+    const StubCam = struct {
+        pub const gallery = struct {
+            pub const max_photos: usize = 4;
+            pub const max_path_len: usize = 64;
+            pub const CaptureRequest = struct { path: []const u8 = "", timestamp_s: u32 = 0 };
+            pub const CaptureError = error{ CaptureUnavailable, SdNotMounted, StorageFull };
+        };
+        pub const PhotoEntry = struct {
+            id: u32 = 0,
+            path_buf: [64]u8 = @splat(0),
+            path_len: u8 = 0,
+            size_kb: u32 = 0,
+            width: u16 = 0,
+            height: u16 = 0,
+            thumb_w: u16 = 0,
+            thumb_h: u16 = 0,
+            thumbnail: ?[]const u8 = null,
+        };
+        pub const PhotoPixels = struct { pixels: []const u8, width: u16, height: u16 };
+        pub const CameraApp = struct {};
+    };
+    const StubReader = struct {
+        pub const ReaderApp = struct {};
+    };
+    const StubOwner = struct {
+        wav_streaming: bool = true,
+        wav_loaded_len: usize = 0,
+        wav_frame_cursor: u64 = 0,
+        wav_info: ?board.wav_parser.WavInfo = null,
+        aiff_info: ?board.aiff_cue_parser.AiffInfo = null,
+        flac_dec: ?board.flac_decoder.Decoder = null,
+        mp3_active: bool = false,
+        dap_app_ptr: ?*StubDap.DapApp = null,
+    };
+
+    // Build a valid 4-frame 16-bit stereo 48 kHz WAV in memory (44 + 16 = 60 bytes).
+    var wav_bytes: [60]u8 = @splat(0);
+    @memcpy(wav_bytes[0..4], "RIFF");
+    std.mem.writeInt(u32, wav_bytes[4..8], 52, .little);
+    @memcpy(wav_bytes[8..12], "WAVE");
+    @memcpy(wav_bytes[12..16], "fmt ");
+    std.mem.writeInt(u32, wav_bytes[16..20], 16, .little);
+    std.mem.writeInt(u16, wav_bytes[20..22], 1, .little); // PCM
+    std.mem.writeInt(u16, wav_bytes[22..24], 2, .little); // stereo
+    std.mem.writeInt(u32, wav_bytes[24..28], 48_000, .little);
+    std.mem.writeInt(u32, wav_bytes[28..32], 192_000, .little);
+    std.mem.writeInt(u16, wav_bytes[32..34], 4, .little);
+    std.mem.writeInt(u16, wav_bytes[34..36], 16, .little);
+    @memcpy(wav_bytes[36..40], "data");
+    std.mem.writeInt(u32, wav_bytes[40..44], 16, .little);
+    for (0..4) |i| {
+        const s: i16 = @intCast((i + 1) * 1000);
+        std.mem.writeInt(i16, wav_bytes[44 + i * 4 ..][0..2], s, .little);
+        std.mem.writeInt(i16, wav_bytes[44 + i * 4 + 2 ..][0..2], -s, .little);
+    }
+    const info = try board.wav_parser.parseWavHeader(&wav_bytes);
+    const Hooks = MediaHooks(StubOwner, StubCam, StubDap, StubReader);
+
+    // 1. repeat == .all must stop at track EOF so DapApp advances to the next track.
+    var dapp = StubDap.DapApp{ .repeat = .all };
+    var owner = StubOwner{
+        .wav_streaming = true,
+        .wav_loaded_len = wav_bytes.len,
+        .wav_info = info,
+        .dap_app_ptr = &dapp,
+    };
+    var ctrl = board.ipc_layout.PcmStagingCtrl{ .stream_active = 1 };
+    var ring_words: [32]u32 = @splat(0);
+    const ring = StubRing.fromSlice(&ctrl, &ring_words);
+
+    Hooks.pumpWavFramesInto(&owner, ring, &wav_bytes, 10);
+    try std.testing.expectEqual(@as(u32, 8), ctrl.head_words); // exactly 4 stereo frames
+    try std.testing.expect(!owner.wav_streaming);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
+
+    // 2. repeat == .off also stops cleanly at EOF.
+    dapp.repeat = .off;
+    owner.wav_streaming = true;
+    owner.wav_frame_cursor = 0;
+    ctrl = .{ .stream_active = 1 };
+    Hooks.pumpWavFramesInto(&owner, ring, &wav_bytes, 10);
+    try std.testing.expectEqual(@as(u32, 8), ctrl.head_words);
+    try std.testing.expect(!owner.wav_streaming);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
+
+    // 3. repeat == .one rewinds seamlessly at EOF and keeps streaming.
+    dapp.repeat = .one;
+    owner.wav_streaming = true;
+    owner.wav_frame_cursor = 0;
+    ctrl = .{ .stream_active = 1 };
+    Hooks.pumpWavFramesInto(&owner, ring, &wav_bytes, 6);
+    try std.testing.expectEqual(@as(u32, 12), ctrl.head_words); // 6 stereo frames (4 + 2 looped)
+    try std.testing.expect(owner.wav_streaming);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.stream_active);
+    try std.testing.expectEqual(@as(u64, 2), owner.wav_frame_cursor);
+}
+
+test "pumpWavFramesInto stops cleanly on zero-frame FLAC and MP3 with repeat.one instead of hanging" {
+    const StubRing = struct {
+        ctrl: *board.ipc_layout.PcmStagingCtrl,
+        words: []u32,
+
+        pub fn fromSlice(ctrl: *board.ipc_layout.PcmStagingCtrl, buf: []u32) @This() {
+            return .{ .ctrl = ctrl, .words = buf };
+        }
+        pub fn freeWords(self: @This()) u32 {
+            const cap: u32 = @intCast(self.words.len);
+            return cap -| (self.ctrl.head_words -% self.ctrl.tail_words);
+        }
+        pub fn writeStereoFrame(self: @This(), left: i32, right: i32) bool {
+            if (self.freeWords() < 2) return false;
+            const mask: u32 = @intCast(self.words.len - 1);
+            const h = self.ctrl.head_words;
+            self.words[h & mask] = @bitCast(left);
+            self.words[(h +% 1) & mask] = @bitCast(right);
+            self.ctrl.head_words = h +% 2;
+            return true;
+        }
+        pub fn stopStream(self: @This()) void {
+            self.ctrl.stream_active = 0;
+        }
+    };
+    const StubDap = struct {
+        pub const PcmStagingRing = StubRing;
+        pub const RepeatMode = enum(u8) { off, all, one };
+        pub const TrackLoadResult = struct {
+            total_frames: u64 = 0,
+            sample_rate_hz: u32 = 44_100,
+            bit_depth: u8 = 16,
+            channels: u8 = 2,
+            pcm_data_offset: usize = 0,
+            pcm_data_len: usize = 0,
+        };
+        pub const library = struct {
+            pub const Codec = enum { wav, flac, mp3, aiff };
+            pub const TrackMeta = struct { id: u32 = 0 };
+            pub const TrackSpec = struct {
+                id: u32 = 0,
+                title: []const u8 = "",
+                artist: []const u8 = "",
+                album: []const u8 = "",
+                folder: []const u8 = "",
+                codec: Codec = .wav,
+                sample_rate_hz: u32 = 0,
+                bit_depth: u8 = 0,
+                duration_ms: u32 = 0,
+                track_no: u16 = 0,
+            };
+        };
+        pub const DapApp = struct {
+            repeat: RepeatMode = .one,
+            playback: enum(u8) { stopped, playing, paused } = .playing,
+        };
+    };
+    const StubCam = struct {
+        pub const gallery = struct {
+            pub const max_photos: usize = 4;
+            pub const max_path_len: usize = 64;
+            pub const CaptureRequest = struct { path: []const u8 = "", timestamp_s: u32 = 0 };
+            pub const CaptureError = error{ CaptureUnavailable, SdNotMounted, StorageFull };
+        };
+        pub const PhotoEntry = struct {
+            id: u32 = 0,
+            path_buf: [64]u8 = @splat(0),
+            path_len: u8 = 0,
+            size_kb: u32 = 0,
+            width: u16 = 0,
+            height: u16 = 0,
+            thumb_w: u16 = 0,
+            thumb_h: u16 = 0,
+            thumbnail: ?[]const u8 = null,
+        };
+        pub const PhotoPixels = struct { pixels: []const u8, width: u16, height: u16 };
+        pub const CameraApp = struct {};
+    };
+    const StubReader = struct {
+        pub const ReaderApp = struct {};
+    };
+    const StubOwner = struct {
+        wav_streaming: bool = true,
+        wav_loaded_len: usize = 0,
+        wav_frame_cursor: u64 = 0,
+        wav_info: ?board.wav_parser.WavInfo = null,
+        aiff_info: ?board.aiff_cue_parser.AiffInfo = null,
+        flac_dec: ?board.flac_decoder.Decoder = null,
+        mp3_active: bool = false,
+        dap_app_ptr: ?*StubDap.DapApp = null,
+    };
+
+    const Hooks = MediaHooks(StubOwner, StubCam, StubDap, StubReader);
+
+    // 1. Metadata-only (0-frame) FLAC with repeat == .one must break cleanly after 1 rewind.
+    var flac_bytes: [42]u8 = @splat(0);
+    @memcpy(flac_bytes[0..4], "fLaC");
+    flac_bytes[4] = 0x80; // last metadata block, type 0 = STREAMINFO
+    flac_bytes[7] = 34; // STREAMINFO length = 34 bytes
+    std.mem.writeInt(u16, flac_bytes[8..10], 16, .big); // min_block_size
+    std.mem.writeInt(u16, flac_bytes[10..12], 16, .big); // max_block_size
+    // sample_rate=44100 (20 bits), channels-1=1 (3 bits), bps-1=15 (5 bits), total_samples=0 (36 bits)
+    const sr: u32 = 44_100;
+    flac_bytes[18] = @truncate(sr >> 12);
+    flac_bytes[19] = @truncate(sr >> 4);
+    flac_bytes[20] = @as(u8, @truncate((sr & 0x0F) << 4)) | (@as(u8, 1) << 1) | 0; // bps-1 = 15 = 0b01111 -> top bit 0
+    flac_bytes[21] = 0xF0; // low 4 bits of bps-1 (15) in upper nibble, top 4 bits of total_samples = 0
+
+    var planar: [32]i32 = @splat(0);
+    const flac_dec = try board.flac_decoder.Decoder.init(&flac_bytes, &planar, .{});
+
+    var dapp = StubDap.DapApp{ .repeat = .one };
+    var flac_owner = StubOwner{
+        .wav_streaming = true,
+        .flac_dec = flac_dec,
+        .dap_app_ptr = &dapp,
+    };
+    var ctrl = board.ipc_layout.PcmStagingCtrl{ .stream_active = 1 };
+    var ring_words: [32]u32 = @splat(0);
+    const ring = StubRing.fromSlice(&ctrl, &ring_words);
+
+    Hooks.pumpWavFramesInto(&flac_owner, ring, &.{}, 16);
+    try std.testing.expectEqual(@as(u32, 0), ctrl.head_words);
+    try std.testing.expect(!flac_owner.wav_streaming);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
+
+    // 2. Truncated / 0-frame MP3 with repeat == .one must break cleanly and clear mp3_active.
+    const mdec = try std.testing.allocator.create(board.mp3_decoder.Decoder);
+    defer std.testing.allocator.destroy(mdec);
+    mdec.* = .{};
+    mdec.initInPlace(.{
+        .first_frame = .{
+            .version = .mpeg1,
+            .has_crc = false,
+            .bitrate_kbps = 128,
+            .sample_rate_hz = 44_100,
+            .sr_code = 0,
+            .padding = false,
+            .private_bit = false,
+            .channel_mode = .stereo,
+            .mode_ext = 0,
+            .copyright = false,
+            .original = false,
+            .emphasis = 0,
+            .frame_bytes = 417,
+            .samples_per_frame = 1152,
+            .side_info_bytes = 32,
+        },
+        .audio_offset = 0,
+        .audio_end = 0,
+    }, &.{}, .{});
+    test_mp3_dec_ptr = mdec;
+    defer test_mp3_dec_ptr = null;
+
+    var mp3_owner = StubOwner{
+        .wav_streaming = true,
+        .mp3_active = true,
+        .dap_app_ptr = &dapp,
+    };
+    ctrl = .{ .stream_active = 1 };
+    Hooks.pumpWavFramesInto(&mp3_owner, ring, &.{}, 16);
+    try std.testing.expectEqual(@as(u32, 0), ctrl.head_words);
+    try std.testing.expect(!mp3_owner.wav_streaming);
+    try std.testing.expect(!mp3_owner.mp3_active);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.stream_active);
 }

@@ -10,6 +10,7 @@
 const std = @import("std");
 const hal_mmio = @import("hal_mmio.zig");
 const bsp_bindings = @import("bsp_bindings.zig");
+const ipc_layout = @import("ipc_layout.zig");
 const i2c = @import("i2c.zig");
 const button_ergonomics = @import("button_ergonomics.zig");
 
@@ -120,6 +121,9 @@ pub fn decodeLis2dtw12Burst(xyz: [6]u8, fs: FullScale) AccelSample {
 /// Polls `LIS2DTW12 @ 0x18` on `I2C_SENS` (`RIIC0`), verifying `WHO_AM_I == 0x44`.
 pub fn pollLis2dtw12(mmio: hal_mmio.MmioBus) ?AccelSample {
     var bus = bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return null;
+    const lock = ipc_layout.riic0LockPtr();
+    if (!lock.tryAcquireCpu0(mmio, 32)) return null;
+    defer lock.releaseCpu0(mmio);
     var who: [1]u8 = .{0};
     bus.writeRead(LIS2DTW12_ADDR, &.{LIS2DTW12_REG_WHO_AM_I}, &who) catch return null;
     if (who[0] != LIS2DTW12_WHO_AM_I) return null;
@@ -762,4 +766,38 @@ test "PowerUxManager enforces Smart Cover toggle and Auto-Sleep 1/3/5/10/15/30/N
     ux.setAutoSleepTimeout(.never);
     try std.testing.expectEqual(SleepTransition.none, ux.tick(10_000_000));
     try std.testing.expectEqual(SleepState.awake, ux.state);
+}
+
+test "pollLis2dtw12 yields cleanly when CPU1 holds Riic0BusLock" {
+    const MockI2c = struct {
+        starts: u32 = 0,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, addr: usize) u8 {
+            if ((addr & 0xFF) == hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6) | hal_mmio.riic.icsr2_stop;
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if ((addr & 0xFF) == hal_mmio.riic.off_iccr2 and (val & hal_mmio.riic.iccr2_st) != 0) s.starts += 1;
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: MockI2c = .{};
+    const lock = ipc_layout.riic0LockPtr();
+    try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
+    defer lock.releaseCpu1(hw.bus());
+    try std.testing.expectEqual(@as(?AccelSample, null), pollLis2dtw12(hw.bus()));
+    try std.testing.expectEqual(@as(u32, 0), hw.starts);
 }

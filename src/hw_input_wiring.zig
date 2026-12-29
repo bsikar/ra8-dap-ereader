@@ -28,6 +28,8 @@ pub const riic_icmr3_ackwp: u8 = 1 << 4;
 pub const riic_icmr3_wait: u8 = 1 << 6;
 pub const riic_icsr2_rdrf: u8 = 1 << 5;
 const riic_icsr2_err_stop_mask: u8 = riic.icsr2_stop | riic.icsr2_nackf | riic.icsr2_al;
+/// Realistic 1 GHz Cortex-M85 polling ceiling for 400 kHz RIIC0 bytes + clock stretching.
+pub const riic_poll_limit: u32 = 32_768;
 
 /// Clamp raw touch coordinates to `ED060KHE` `1072x1448` bounds (`0..1071`, `0..1447`).
 pub fn clampTouchCoord(x: u16, y: u16) struct { x: u16, y: u16 } {
@@ -46,8 +48,25 @@ fn riicWaitFlag(mmio: board.hal_mmio.MmioBus, base: usize, mask: u8, poll_limit:
     return false;
 }
 
+fn riicWaitStopAndClear(mmio: board.hal_mmio.MmioBus, base: usize, poll_limit: u32) bool {
+    for (0..poll_limit) |_| {
+        const cr2 = mmio.read8(base + riic.off_iccr2);
+        const sr = mmio.read8(base + riic.off_icsr2);
+        if ((sr & riic.icsr2_stop) != 0) {
+            mmio.write8(base + riic.off_icsr2, sr & ~riic_icsr2_err_stop_mask);
+            return true;
+        }
+        if ((cr2 & (riic.iccr2_bbsy | riic.iccr2_sp)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn riicSetIcmr3(mmio: board.hal_mmio.MmioBus, base: usize, set_mask: u8, clr_mask: u8) void {
-    const next = (mmio.read8(base + riic_off_icmr3) & ~clr_mask) | set_mask;
+    const cur = mmio.read8(base + riic_off_icmr3);
+    const next = (cur & ~clr_mask) | set_mask;
+    mmio.write8(base + riic_off_icmr3, cur | riic_icmr3_ackwp);
     mmio.write8(base + riic_off_icmr3, next | riic_icmr3_ackwp);
     mmio.write8(base + riic_off_icmr3, next & ~riic_icmr3_ackwp);
 }
@@ -56,6 +75,9 @@ fn riicAbortStop(mmio: board.hal_mmio.MmioBus, base: usize) usize {
     riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
     mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
     mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
+    // HUM Ch 39.3.4: dummy ICDRR read releases SCL if receive held it LOW on NACK/abort.
+    _ = mmio.read8(base + riic.off_icdrr);
+    _ = riicWaitStopAndClear(mmio, base, riic_poll_limit);
     return 0;
 }
 
@@ -67,30 +89,40 @@ pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
     const sens_bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return 0;
     sens_bus.checkAccessPolicy(board.i2c.addr.tt21100) catch return 0;
     const base = riic.base(0) orelse return 0;
+    const lock = board.ipc_layout.riic0LockPtr();
+    if (!lock.tryAcquireCpu0(mmio, 32)) return 0;
+    defer lock.releaseCpu0(mmio);
     if ((mmio.read8(base + riic.off_iccr2) & riic.iccr2_bbsy) != 0) return 0;
 
     mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
     mmio.write8(base + riic.off_iccr2, riic.iccr2_st);
-    if (!riicWaitFlag(mmio, base, riic.icsr2_tdre, 256)) return riicAbortStop(mmio, base);
+    if (!riicWaitFlag(mmio, base, riic.icsr2_tdre, riic_poll_limit)) return riicAbortStop(mmio, base);
 
     mmio.write8(base + riic.off_icdrt, (@as(u8, board.i2c.addr.tt21100) << 1) | 1);
-    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, riic_poll_limit)) return riicAbortStop(mmio, base);
     _ = mmio.read8(base + riic.off_icdrr); // HUM Ch 39.3.4 mandatory dummy read
 
-    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, riic_poll_limit)) return riicAbortStop(mmio, base);
     out[0] = mmio.read8(base + riic.off_icdrr);
-    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+    if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, riic_poll_limit)) return riicAbortStop(mmio, base);
     out[1] = mmio.read8(base + riic.off_icdrr);
     const pkt_len: usize = @as(usize, out[0]) | (@as(usize, out[1]) << 8);
     if (pkt_len < 7) {
+        // HUM Ch 39.3.4 clean idle abort: set WAIT|ACKBT, wait trailing byte, issue STOP,
+        // dummy-read ICDRR to release SCL, clear WAIT|ACKBT so deferred STOP fires, then wait STOP.
         riicSetIcmr3(mmio, base, riic_icmr3_wait | riic_icmr3_ackbt, 0);
-        _ = riicAbortStop(mmio, base);
+        _ = riicWaitFlag(mmio, base, riic_icsr2_rdrf, riic_poll_limit);
+        mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
+        mmio.write8(base + riic.off_iccr2, riic.iccr2_sp);
+        _ = mmio.read8(base + riic.off_icdrr);
+        riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
+        _ = riicWaitStopAndClear(mmio, base, riic_poll_limit);
         return 2;
     }
 
     const want: usize = @min(pkt_len, out.len);
     for (2..want) |idx| {
-        if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, 256)) return riicAbortStop(mmio, base);
+        if (!riicWaitFlag(mmio, base, riic_icsr2_rdrf, riic_poll_limit)) return riicAbortStop(mmio, base);
         switch (want - idx) {
             3 => riicSetIcmr3(mmio, base, riic_icmr3_wait, 0),
             2 => riicSetIcmr3(mmio, base, riic_icmr3_ackbt, 0),
@@ -103,6 +135,7 @@ pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
         out[idx] = mmio.read8(base + riic.off_icdrr);
     }
     riicSetIcmr3(mmio, base, 0, riic_icmr3_wait | riic_icmr3_ackbt);
+    _ = riicWaitStopAndClear(mmio, base, riic_poll_limit);
     return want;
 }
 
@@ -588,4 +621,158 @@ test "button ergonomics route volume HUD, chords, shutter, power menu and cover 
     try std.testing.expect(fb[row + hud_rect.x / 2 + 20] != 0xFF);
     w.drawOverlay(fb, 100 + volume_hud_ms + 1);
     try std.testing.expect(!w.hud_on_screen);
+}
+
+test "readTt21100PacketRiic0 handles idle < 7 packet with HUM Ch 39.3.4 dummy ICDRR + STOP wait and realistic poll budget" {
+    const StatefulRiic0 = struct {
+        port_in: [16]u32 = @splat(0),
+        iccr2: u8 = 0,
+        icmr3: u8 = 0,
+        icsr2_sticky: u8 = 0,
+        rx_data: []const u8 = &.{},
+        rx_idx: usize = 0,
+        byte_delay_polls: u32 = 300, // Exceeds legacy 256-poll budget to verify silicon timeout fix
+        cur_byte_wait: u32 = 0,
+        stop_delay_polls: u32 = 6,
+        cur_stop_wait: u32 = 0,
+        stop_pending: bool = false,
+        awaiting_icdrr_release: bool = false,
+        saw_wait_ackbt_at_sp: bool = false,
+        saw_dummy_icdrr_after_sp: bool = false,
+        stops_completed: u32 = 0,
+        stops_cleared: u32 = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn setPin(self: *@This(), p: board.mcu.PortId, high: bool) void {
+            const bit: u32 = @as(u32, 1) << p.pin;
+            if (high) self.port_in[p.bank] |= bit else self.port_in[p.bank] &= ~bit;
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == riic.off_iccr2) return s.iccr2;
+            if (off == riic_off_icmr3) return s.icmr3;
+            if (off == riic.off_icsr2) {
+                if (s.stop_pending and !s.awaiting_icdrr_release and (s.icmr3 & riic_icmr3_wait) == 0) {
+                    if (s.cur_stop_wait > 0) s.cur_stop_wait -= 1;
+                    if (s.cur_stop_wait == 0) {
+                        s.stop_pending = false;
+                        s.iccr2 &= ~(riic.iccr2_bbsy | riic.iccr2_sp);
+                        s.icsr2_sticky |= riic.icsr2_stop;
+                        s.stops_completed += 1;
+                    }
+                }
+                var sr: u8 = riic.icsr2_tdre | s.icsr2_sticky;
+                if (s.cur_byte_wait > 0) {
+                    s.cur_byte_wait -= 1;
+                } else {
+                    sr |= riic_icsr2_rdrf;
+                }
+                return sr;
+            }
+            if (off == riic.off_icdrr) {
+                if (s.stop_pending and s.awaiting_icdrr_release) {
+                    s.awaiting_icdrr_release = false;
+                    s.saw_dummy_icdrr_after_sp = true;
+                }
+                s.cur_byte_wait = s.byte_delay_polls;
+                const idx = s.rx_idx;
+                s.rx_idx += 1;
+                if (idx == 0) return 0x00; // address dummy read
+                const pos = idx - 1;
+                return if (pos < s.rx_data.len) s.rx_data[pos] else 0x00;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == riic_off_icmr3) {
+                // Model RA8P1 ACKWP write-protect for ACKBT.
+                const ackwp_was_set = (s.icmr3 & riic_icmr3_ackwp) != 0;
+                const next_ackbt = if (ackwp_was_set) (val & riic_icmr3_ackbt) else (s.icmr3 & riic_icmr3_ackbt);
+                s.icmr3 = (val & ~riic_icmr3_ackbt) | next_ackbt;
+            } else if (off == riic.off_icsr2) {
+                if ((s.icsr2_sticky & riic.icsr2_stop) != 0 and (val & riic.icsr2_stop) == 0) {
+                    s.stops_cleared += 1;
+                }
+                s.icsr2_sticky &= val;
+            } else if (off == riic.off_iccr2) {
+                if ((val & riic.iccr2_st) != 0) {
+                    s.iccr2 |= riic.iccr2_bbsy;
+                    s.icsr2_sticky &= ~riic.icsr2_stop;
+                    s.rx_idx = 0;
+                    s.stop_pending = false;
+                    s.awaiting_icdrr_release = false;
+                }
+                if ((val & riic.iccr2_sp) != 0) {
+                    if ((s.icmr3 & (riic_icmr3_wait | riic_icmr3_ackbt)) == (riic_icmr3_wait | riic_icmr3_ackbt)) {
+                        s.saw_wait_ackbt_at_sp = true;
+                    }
+                    s.iccr2 |= riic.iccr2_sp;
+                    s.stop_pending = true;
+                    s.awaiting_icdrr_release = true;
+                    s.cur_stop_wait = s.stop_delay_polls;
+                }
+            } else if (off == riic.off_icdrt) {
+                s.cur_byte_wait = s.byte_delay_polls;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                return s.port_in[bank];
+            }
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(_: *anyopaque) void {}
+    };
+
+    try std.testing.expect(riic_poll_limit >= 16_384);
+
+    var hw: StatefulRiic0 = .{ .rx_data = &.{ 0x00, 0x00, 0xFF } };
+    hw.setPin(board.gpio.touch.pwr_en.port, true);
+
+    var pkt: [27]u8 = @splat(0xAA);
+    // 1. Idle < 7 packet (pkt_len == 0) must keep WAIT|ACKBT across SP + dummy ICDRR, wait STOP, and clear flags.
+    try std.testing.expectEqual(@as(usize, 2), readTt21100PacketRiic0(hw.bus(), &pkt));
+    try std.testing.expectEqual(@as(u8, 0), pkt[0]);
+    try std.testing.expectEqual(@as(u8, 0), pkt[1]);
+    try std.testing.expect(hw.saw_wait_ackbt_at_sp);
+    try std.testing.expect(hw.saw_dummy_icdrr_after_sp);
+    try std.testing.expectEqual(@as(u32, 1), hw.stops_completed);
+    try std.testing.expectEqual(@as(u32, 1), hw.stops_cleared);
+    try std.testing.expectEqual(@as(u8, 0), hw.iccr2 & riic.iccr2_bbsy);
+    try std.testing.expectEqual(@as(u8, 0), hw.icmr3 & (riic_icmr3_wait | riic_icmr3_ackbt));
+
+    // 2. Immediate back-to-back active 17-byte packet succeeds with zero BusBusy wedge!
+    const touch_pkt = [_]u8{ 17, 0, 0x01, 0, 0, 1, 1, 0, 0, 0x20, 0x01, 0x40, 0x02, 100, 8, 8, 0 };
+    hw.rx_data = &touch_pkt;
+    hw.saw_wait_ackbt_at_sp = false;
+    hw.saw_dummy_icdrr_after_sp = false;
+    try std.testing.expectEqual(@as(usize, 17), readTt21100PacketRiic0(hw.bus(), &pkt));
+    try std.testing.expect(hw.saw_wait_ackbt_at_sp);
+    try std.testing.expect(hw.saw_dummy_icdrr_after_sp);
+    try std.testing.expectEqual(@as(u32, 2), hw.stops_completed);
+    try std.testing.expectEqual(@as(u32, 2), hw.stops_cleared);
+    try std.testing.expectEqual(@as(u8, 0), hw.iccr2 & riic.iccr2_bbsy);
+    const decoded = decodeTt21100(&pkt, 17) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(decoded.down);
+    try std.testing.expectEqual(@as(u16, 0x0120), decoded.x);
+    try std.testing.expectEqual(@as(u16, 0x0240), decoded.y);
+
+    // 3. When CPU1 holds Riic0BusLock, CPU0 touch polling yields cleanly without touching RIIC0.
+    const lock = board.ipc_layout.riic0LockPtr();
+    try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
+    defer lock.releaseCpu1(hw.bus());
+    try std.testing.expectEqual(@as(usize, 0), readTt21100PacketRiic0(hw.bus(), &pkt));
+    try std.testing.expectEqual(@as(u32, 2), hw.stops_completed);
 }

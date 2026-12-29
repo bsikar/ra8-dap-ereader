@@ -587,3 +587,166 @@ pub fn confirmTextInput(self: *FilesApp) void {
         },
     }
 }
+
+test "bulk selection, empty guards, and isSameOrChildPath invariants" {
+    var app = FilesApp.init();
+    app.entries[0] = hooks.FileEntry.init("BOOKS", 0, true);
+    app.entries[1] = hooks.FileEntry.init("Dune.EPUB", 1024, false);
+    app.entries[2] = hooks.FileEntry.init("Manga.cbz", 2048, false);
+    app.entries[3] = hooks.FileEntry.init("Track.FLAC", 4096, false);
+    app.entry_count = 4;
+
+    // Empty guards keep modal closed and surface toast notices.
+    enterBulkMode(&app);
+    try std.testing.expect(app.bulk_mode);
+    try std.testing.expectEqual(@as(usize, 0), selectedCount(&app));
+    startBulkMove(&app);
+    try std.testing.expectEqual(files_app.ModalState.none, app.modal);
+    try std.testing.expectEqual(ToastNotice.bulk_empty, app.toast);
+    startBulkDelete(&app);
+    try std.testing.expectEqual(files_app.ModalState.none, app.modal);
+    startBulkOptimize(&app);
+    try std.testing.expectEqual(files_app.ModalState.none, app.modal);
+    try std.testing.expectEqual(ToastNotice.optimize_none_selected, app.toast);
+
+    // Selection toggles, OOB ignored, and optimizable count excludes dirs and FLAC.
+    toggleSelectIndex(&app, 99);
+    toggleSelectIndex(&app, 1);
+    toggleSelectIndex(&app, 3);
+    try std.testing.expectEqual(@as(usize, 2), selectedCount(&app));
+    try std.testing.expectEqual(@as(usize, 1), selectedOptimizableCount(&app));
+    selectAll(&app);
+    try std.testing.expectEqual(@as(usize, 4), selectedCount(&app));
+    try std.testing.expectEqual(@as(usize, 2), selectedOptimizableCount(&app));
+    clearSelection(&app);
+    try std.testing.expectEqual(@as(usize, 0), selectedCount(&app));
+
+    // isSameOrChildPath catches root, exact match, child, and avoids prefix collisions.
+    try std.testing.expect(isSameOrChildPath("/BOOKS", "/"));
+    try std.testing.expect(isSameOrChildPath("/BOOKS", "/BOOKS"));
+    try std.testing.expect(isSameOrChildPath("/BOOKS/SCI", "/BOOKS"));
+    try std.testing.expect(!isSameOrChildPath("/BOOKSTORE", "/BOOKS"));
+    try std.testing.expect(!isSameOrChildPath("/MUSIC", "/BOOKS"));
+
+    exitBulkMode(&app);
+    try std.testing.expect(!app.bulk_mode);
+    try std.testing.expect(!app.bulk_move_pending);
+    try std.testing.expect(!app.bulk_delete_pending);
+    try std.testing.expect(!app.optimize_bulk_pending);
+}
+
+test "bulk move target blocking, partial move/delete, and optimize confirmation guard" {
+    const MockOps = struct {
+        moves: usize = 0,
+        deletes: usize = 0,
+        rmdirs: usize = 0,
+        opt_calls: usize = 0,
+        fail_move_name: []const u8 = "",
+        unmount_on_delete: bool = false,
+        opt_err: ?OptimizeError = null,
+
+        fn listDir(_: ?*anyopaque, _: []const u8, out: []hooks.FileEntry) FileError!usize {
+            out[0] = hooks.FileEntry.init("BOOKS", 0, true);
+            out[1] = hooks.FileEntry.init("A.EPUB", 1000, false);
+            out[2] = hooks.FileEntry.init("B.CBZ", 2000, false);
+            return 3;
+        }
+        fn move(raw: ?*anyopaque, _: []const u8, name: []const u8, _: []const u8) FileError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, name, self.fail_move_name)) return error.NameExists;
+            self.moves += 1;
+        }
+        fn del(raw: ?*anyopaque, _: []const u8, _: []const u8, is_dir: bool) FileError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.unmount_on_delete) return error.SdNotMounted;
+            if (is_dir) return error.InvalidName;
+            self.deletes += 1;
+        }
+        fn rmdir(raw: ?*anyopaque, _: []const u8, _: []const u8) FileError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.rmdirs += 1;
+        }
+        fn optimize(raw: ?*anyopaque, _: []const u8) OptimizeError!hooks.OptimizeReport {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.opt_calls += 1;
+            if (self.opt_err) |e| return e;
+            return .{ .original_bytes = 1000, .optimized_bytes = 600, .saved_bytes = 400, .pages = 10 };
+        }
+    };
+
+    var ops = MockOps{};
+    var app = FilesApp.init();
+    app.attachFileOps(.{
+        .ctx = &ops,
+        .list_dir = MockOps.listDir,
+        .move = MockOps.move,
+        .delete_entry = MockOps.del,
+        .rmdir = MockOps.rmdir,
+    });
+    app.setOptimizeHook(.{ .ctx = &ops, .optimize_fn = MockOps.optimize });
+    app.onEnter();
+
+    // Blocking self/child when selected directory BOOKS is in bulk move.
+    enterBulkMode(&app);
+    toggleSelectIndex(&app, 0); // BOOKS dir
+    toggleSelectIndex(&app, 1); // A.EPUB
+    startBulkMove(&app);
+    try std.testing.expectEqual(files_app.ModalState.move_picker, app.modal);
+    for (app.move_targets[0..app.move_target_count]) |*mt| {
+        try std.testing.expect(!std.mem.eql(u8, mt.path(), "/BOOKS"));
+        try std.testing.expect(!std.mem.startsWith(u8, mt.path(), "/BOOKS/"));
+    }
+    try std.testing.expect(!std.mem.eql(u8, app.move_targets[app.move_selected_idx].path(), "/"));
+
+    // Move picks /MUSIC (non-currentPath) and skips conflicting file cleanly.
+    ops.fail_move_name = "A.EPUB";
+    confirmBulkMove(&app);
+    try std.testing.expectEqual(@as(usize, 1), ops.moves);
+    try std.testing.expect(!app.bulk_mode);
+    try std.testing.expectEqualStrings("Moved 1, 1 skipped", app.toastText());
+
+    // Mixed bulk delete routes dir -> rmdir and file -> delete_entry.
+    enterBulkMode(&app);
+    toggleSelectIndex(&app, 0);
+    toggleSelectIndex(&app, 1);
+    startBulkDelete(&app);
+    try std.testing.expectEqual(files_app.ModalState.delete_confirm, app.modal);
+    confirmBulkDelete(&app);
+    try std.testing.expectEqual(@as(usize, 1), ops.rmdirs);
+    try std.testing.expectEqual(@as(usize, 1), ops.deletes);
+    try std.testing.expectEqualStrings("Deleted 2 items", app.toastText());
+
+    // Safety invariant: confirmOptimize is a strict no-op unless optimize_confirm modal is open.
+    confirmOptimize(&app);
+    try std.testing.expectEqual(@as(usize, 0), ops.opt_calls);
+
+    // Bulk optimize succeeds and reports saved percentage.
+    enterBulkMode(&app);
+    toggleSelectIndex(&app, 1);
+    toggleSelectIndex(&app, 2);
+    startBulkOptimize(&app);
+    try std.testing.expectEqual(files_app.ModalState.optimize_confirm, app.modal);
+    confirmOptimize(&app);
+    try std.testing.expectEqual(@as(usize, 2), ops.opt_calls);
+    try std.testing.expectEqualStrings("Optimized: saved 40%", app.toastText());
+
+    // LowSpace error aborts remaining bulk optimize items immediately and keeps original.
+    ops.opt_calls = 0;
+    ops.opt_err = error.LowSpace;
+    enterBulkMode(&app);
+    toggleSelectIndex(&app, 1);
+    toggleSelectIndex(&app, 2);
+    startBulkOptimize(&app);
+    confirmOptimize(&app);
+    try std.testing.expectEqual(@as(usize, 1), ops.opt_calls);
+    try std.testing.expectEqual(ToastNotice.optimize_low_space, app.toast);
+
+    // SdNotMounted during bulk delete exits bulk mode and marks SD unmounted.
+    ops.unmount_on_delete = true;
+    enterBulkMode(&app);
+    toggleSelectIndex(&app, 1);
+    startBulkDelete(&app);
+    confirmBulkDelete(&app);
+    try std.testing.expect(!app.bulk_mode);
+    try std.testing.expectEqual(ToastNotice.sd_not_mounted, app.toast);
+}

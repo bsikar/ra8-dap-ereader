@@ -21,14 +21,7 @@ pub fn Adapter(comptime Os: type) type {
         inner: settings_app.SettingsApp = settings_app.SettingsApp.init(),
 
         pub fn descriptor() Os.AppDescriptor {
-            return .{
-                .id = settings_app.SettingsApp.app_id,
-                .title = settings_app.SettingsApp.app_title,
-                .icon = .settings,
-                .kind = .first_party,
-                .memory_budget_kb = 192,
-                .keep_alive_background = false,
-            };
+            return ui_gfx.surface.firstPartyDescriptor(Os, settings_app.SettingsApp.app_id, settings_app.SettingsApp.app_title, .settings, 192, false);
         }
 
         pub fn asApp(self: *Self) Os.App {
@@ -47,16 +40,15 @@ pub fn Adapter(comptime Os: type) type {
                     switch (btn.button) {
                         .back => {
                             if (self.inner.section == .root_menu) {
-                                ctx.goHome() catch {};
+                                ui_gfx.surface.goHome(ctx);
                             } else {
                                 self.inner.handleAction(.back);
                             }
                             return true;
                         },
                         .home => {
-                            self.inner.reset.cancel();
-                            self.inner.apps.dismissModal();
-                            ctx.goHome() catch {};
+                            self.onSuspend(ctx);
+                            ui_gfx.surface.goHome(ctx);
                             return true;
                         },
                         .page_next => {
@@ -147,9 +139,8 @@ pub fn Adapter(comptime Os: type) type {
                     );
                     if (hit == .none) return false;
                     if (hit == .header_home) {
-                        self.inner.reset.cancel();
-                        self.inner.apps.dismissModal();
-                        ctx.goHome() catch {};
+                        self.onSuspend(ctx);
+                        ui_gfx.surface.goHome(ctx);
                         return true;
                     }
                     if (hit == .display_warm_slider or hit == .display_cool_slider) {
@@ -171,16 +162,7 @@ pub fn Adapter(comptime Os: type) type {
 
         pub fn onFrame(self: *Self, ctx: *Os.AppContext, canvas: *Os.Canvas) Os.RefreshMode {
             _ = ctx;
-            const hint = self.inner.consumeRefreshHint();
-            if (hint == .none) return .none;
-            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            _ = settings_render.draw(&self.inner, .{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light });
-            surf.commitToFwOsCanvas(canvas);
-            return switch (hint) {
-                .none => .none,
-                .fast_du => .du,
-                .quality_gc16 => .gc16,
-            };
+            return ui_gfx.surface.renderAdapterFrame(Os, &self.inner, canvas, settings_render.draw);
         }
 
         pub fn onSuspend(self: *Self, ctx: *Os.AppContext) void {
@@ -195,9 +177,7 @@ pub fn Adapter(comptime Os: type) type {
         }
 
         pub fn deinit(self: *Self, ctx: *Os.AppContext) void {
-            _ = ctx;
-            self.inner.reset.cancel();
-            self.inner.apps.dismissModal();
+            self.onSuspend(ctx);
         }
     };
 }

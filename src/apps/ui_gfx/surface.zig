@@ -535,3 +535,244 @@ pub const Surface = struct {
         return std.hash.Crc32.hash(buf);
     }
 };
+
+/// Shared `fw_os.AppDescriptor` builder for first-party apps.
+pub fn firstPartyDescriptor(
+    comptime Os: type,
+    id: []const u8,
+    title: []const u8,
+    icon: Os.IconId,
+    memory_budget_kb: u32,
+    keep_alive_background: bool,
+) Os.AppDescriptor {
+    return .{
+        .id = id,
+        .title = title,
+        .icon = icon,
+        .kind = .first_party,
+        .memory_budget_kb = memory_budget_kb,
+        .keep_alive_background = keep_alive_background,
+    };
+}
+
+/// Maps any app `RefreshHint` enum (`.none`, `.fast_du`, optional `.ultra_a2`,
+/// `.quality_gc16`) onto the host OS `RefreshMode` enum.
+pub fn mapRefreshHint(comptime RefreshMode: type, hint: anytype) RefreshMode {
+    if (hint == .none) return .none;
+    if (hint == .fast_du) return .du;
+    if (comptime @hasField(@TypeOf(hint), "ultra_a2")) {
+        if (hint == .ultra_a2) {
+            return if (comptime @hasField(RefreshMode, "a2")) .a2 else .du;
+        }
+    }
+    return .gc16;
+}
+
+/// Shared `fw_os.App.onFrame` pipeline: consumes the app refresh hint, wraps
+/// `canvas` in a zero-copy `Surface`, runs `draw_fn(inner, .{ .surf, .theme })`,
+/// commits the coalesced dirty bounding box, and returns the mapped `RefreshMode`.
+pub fn renderAdapterFrame(
+    comptime Os: type,
+    inner: anytype,
+    canvas: *Os.Canvas,
+    comptime draw_fn: anytype,
+) Os.RefreshMode {
+    const hint = inner.consumeRefreshHint();
+    if (hint == .none) return .none;
+    var surf = Surface.fromFwOsCanvas(canvas);
+    const theme: *const @import("theme.zig").Theme = &@import("theme.zig").Theme.epaper_light;
+    _ = draw_fn(inner, .{ .surf = &surf, .theme = theme });
+    surf.commitToFwOsCanvas(canvas);
+    return mapRefreshHint(Os.RefreshMode, hint);
+}
+
+/// Best-effort return to the launcher home screen.
+pub inline fn goHome(ctx: anytype) void {
+    ctx.goHome() catch {};
+}
+
+test "surface Rect combinators handle saturation, clamping, splits, and grid edges" {
+    const full = Rect.init(0, 0, 100, 80);
+    try std.testing.expect(!full.isEmpty());
+    try std.testing.expect((Rect{}).isEmpty());
+    try std.testing.expectEqual(@as(u16, 100), full.right());
+    try std.testing.expectEqual(@as(u16, 80), full.bottom());
+
+    // Saturating right/bottom at u16 max.
+    const huge = Rect.init(65530, 65530, 100, 100);
+    try std.testing.expectEqual(std.math.maxInt(u16), huge.right());
+    try std.testing.expectEqual(std.math.maxInt(u16), huge.bottom());
+
+    // contains rejects negative and exclusive edge coordinates.
+    try std.testing.expect(full.contains(0, 0));
+    try std.testing.expect(full.contains(99, 79));
+    try std.testing.expect(!full.contains(100, 0));
+    try std.testing.expect(!full.contains(0, 80));
+    try std.testing.expect(!full.contains(-1, 0));
+    try std.testing.expect(!(Rect{}).contains(0, 0));
+
+    // Over-inset saturates cleanly to empty dimensions.
+    const over = full.insetXY(60, 50);
+    try std.testing.expect(over.isEmpty());
+    try std.testing.expectEqual(@as(u16, 0), over.w);
+    try std.testing.expectEqual(@as(u16, 0), over.h);
+
+    // Splits clamp when requested size exceeds rect size.
+    const st = full.splitTop(200);
+    try std.testing.expectEqual(@as(u16, 80), st.top.h);
+    try std.testing.expect(st.rest.isEmpty());
+    const sb = full.splitBottom(200);
+    try std.testing.expectEqual(@as(u16, 80), sb.bottom.h);
+    try std.testing.expectEqual(@as(u16, 0), sb.bottom.y);
+    const sl = full.splitLeft(200);
+    try std.testing.expectEqual(@as(u16, 100), sl.left.w);
+    const sr = full.splitRight(200);
+    try std.testing.expectEqual(@as(u16, 100), sr.right.w);
+    try std.testing.expectEqual(@as(u16, 0), sr.right.x);
+
+    // gridCell rejects invalid indices and zero dimensions.
+    try std.testing.expect(full.gridCell(0, 2, 0, 0, 4, 4).isEmpty());
+    try std.testing.expect(full.gridCell(2, 0, 0, 0, 4, 4).isEmpty());
+    try std.testing.expect(full.gridCell(2, 2, 2, 0, 4, 4).isEmpty());
+    try std.testing.expect(full.gridCell(2, 2, 0, 2, 4, 4).isEmpty());
+    const c = full.gridCell(2, 2, 1, 1, 10, 10);
+    try std.testing.expectEqual(Rect.init(55, 45, 45, 35), c);
+
+    // intersect, clamp, and unionWith edge cases.
+    try std.testing.expect(Rect.init(0, 0, 10, 10).intersect(Rect.init(10, 0, 10, 10)).isEmpty());
+    try std.testing.expectEqual(Rect.init(5, 5, 5, 5), Rect.init(0, 0, 10, 10).intersect(Rect.init(5, 5, 20, 20)));
+    try std.testing.expect(Rect.init(100, 0, 10, 10).clamp(100, 80).isEmpty());
+    try std.testing.expectEqual(Rect.init(90, 70, 10, 10), Rect.init(90, 70, 50, 50).clamp(100, 80));
+    try std.testing.expectEqual(c, (Rect{}).unionWith(c));
+    try std.testing.expectEqual(c, c.unionWith(.{}));
+    try std.testing.expectEqual(Rect.init(0, 0, 100, 80), Rect.init(0, 0, 20, 20).unionWith(Rect.init(80, 60, 20, 20)));
+}
+
+test "surface Color blending, Bayer dithering, and gray4/gray8 clipping invariants" {
+    // Luma ordering: green > red > blue.
+    try std.testing.expect(Color.fromRgb(0, 255, 0).toGray8() > Color.fromRgb(255, 0, 0).toGray8());
+    try std.testing.expect(Color.fromRgb(255, 0, 0).toGray8() > Color.fromRgb(0, 0, 255).toGray8());
+    try std.testing.expectEqual(Color.white, Color.blend(Color.black, Color.white, 0));
+    try std.testing.expectEqual(Color.black, Color.blend(Color.black, Color.white, 255));
+    try std.testing.expectEqual(Color.white, Color.blendCov16(Color.black, Color.white, 0));
+    try std.testing.expectEqual(Color.black, Color.blendCov16(Color.black, Color.white, 16));
+    try std.testing.expectEqual(Color.black, Color.blendCov16(Color.black, Color.white, 31));
+    const mid = Color.blend4(Color.white, Color.black, 8);
+    try std.testing.expect(mid.r > 120 and mid.r < 145);
+
+    // Bayer dithering stays in bounds and spreads mid-gray across two adjacent levels.
+    try std.testing.expectEqual(@as(u4, 0), bayerGray4(0, 0, 0));
+    try std.testing.expectEqual(@as(u4, 15), bayerGray4(3, 3, 255));
+    var saw_low = false;
+    var saw_high = false;
+    for (0..4) |y| {
+        for (0..4) |x| {
+            const g = bayerGray4(@intCast(x), @intCast(y), 128);
+            if (g == 7) saw_low = true;
+            if (g == 8) saw_high = true;
+        }
+    }
+    try std.testing.expect(saw_low and saw_high);
+
+    // Odd-width gray4 stride rounds up cleanly; unaligned fillRect isolates packed nibbles.
+    try std.testing.expectEqual(@as(u32, 3), Surface.bytesPerRow(5, .gray4));
+    try std.testing.expectEqual(@as(u32, 5), Surface.bytesPerRow(5, .gray8));
+    var fb4: [3 * 6]u8 = undefined;
+    var s4 = Surface.init(5, 6, &fb4, .gray4);
+    s4.clear(Color.white);
+    const white_crc = s4.crc32();
+    s4.fillRect(Rect.init(1, 1, 3, 2), Color.black);
+    try std.testing.expect(s4.crc32() != white_crc);
+    try std.testing.expectEqual(@as(u4, 15), s4.getPixel(0, 1).toGray4());
+    try std.testing.expectEqual(@as(u4, 0), s4.getPixel(1, 1).toGray4());
+    try std.testing.expectEqual(@as(u4, 0), s4.getPixel(3, 2).toGray4());
+    try std.testing.expectEqual(@as(u4, 15), s4.getPixel(4, 1).toGray4());
+    try std.testing.expectEqual(@as(u4, 15), s4.getPixel(2, 3).toGray4());
+
+    // OOB pixel writes are counted and ignored; subSurface clips without touching neighbors.
+    s4.setPixel(5, 0, Color.black);
+    s4.setPixel(0, 6, Color.black);
+    try std.testing.expectEqual(@as(u32, 2), s4.oob_writes);
+    var sub = s4.subSurface(Rect.init(1, 3, 2, 2));
+    sub.fillRect(Rect.init(0, 0, 10, 10), Color.mid_gray);
+    try std.testing.expectEqual(@as(u4, 8), s4.getPixel(1, 3).toGray4());
+    try std.testing.expectEqual(@as(u4, 15), s4.getPixel(3, 3).toGray4());
+    try std.testing.expectEqual(@as(u32, 0), sub.oob_writes);
+
+    // gray8 blendPixelCov16 and blitGray8Dither stay strictly clipped.
+    var fb8: [16 * 16]u8 = @splat(255);
+    var s8 = Surface.init(16, 16, &fb8, .gray8);
+    s8.blendPixelCov16(2, 2, Color.black, Color.white, 8);
+    try std.testing.expect(s8.getPixel(2, 2).toGray8() > 115 and s8.getPixel(2, 2).toGray8() < 140);
+    s8.strokeRect(Rect.init(4, 4, 6, 5), 1, Color.black);
+    try std.testing.expectEqual(@as(u8, 0), s8.getPixel(4, 4).toGray8());
+    try std.testing.expectEqual(@as(u8, 255), s8.getPixel(6, 6).toGray8());
+    const src8 = [_]u8{ 0, 64, 128, 192, 255 };
+    s8.blitGray8Dither(Rect.init(12, 12, 10, 4), &src8, 5);
+    try std.testing.expectEqual(@as(u8, 0), s8.getPixel(12, 12).toGray8());
+    try std.testing.expectEqual(@as(u8, 192), s8.getPixel(15, 12).toGray8());
+    try std.testing.expectEqual(@as(u32, 0), s8.oob_writes);
+
+    // Headless surface coalesces dirty bounds with zero pixel storage.
+    var hs = Surface.headless(100, 100, .gray4);
+    try std.testing.expect(!hs.has_dirty);
+    try std.testing.expectEqual(@as(u32, 0), hs.crc32());
+    hs.hline(10, 20, 30, Color.black);
+    hs.vline(5, 10, 40, Color.black);
+    try std.testing.expect(hs.has_dirty);
+    try std.testing.expectEqual(Rect.init(5, 10, 35, 40), hs.dirty_bounds);
+}
+
+test "surface adapter helpers map refresh hints, descriptors, and frame rendering" {
+    const MockOs = @import("mock_os.zig").MockOs;
+    const Hint3 = enum(u8) { none, fast_du, quality_gc16 };
+    const Hint4 = enum(u8) { none, fast_du, ultra_a2, quality_gc16 };
+    const ModeNoA2 = enum(u8) { none, du, gc16 };
+
+    try std.testing.expectEqual(MockOs.RefreshMode.none, mapRefreshHint(MockOs.RefreshMode, Hint3.none));
+    try std.testing.expectEqual(MockOs.RefreshMode.du, mapRefreshHint(MockOs.RefreshMode, Hint3.fast_du));
+    try std.testing.expectEqual(MockOs.RefreshMode.gc16, mapRefreshHint(MockOs.RefreshMode, Hint3.quality_gc16));
+    try std.testing.expectEqual(MockOs.RefreshMode.a2, mapRefreshHint(MockOs.RefreshMode, Hint4.ultra_a2));
+    try std.testing.expectEqual(ModeNoA2.du, mapRefreshHint(ModeNoA2, Hint4.ultra_a2));
+
+    const desc = firstPartyDescriptor(MockOs, "demo", "Demo", .settings, 128, true);
+    try std.testing.expectEqualStrings("demo", desc.id);
+    try std.testing.expectEqualStrings("Demo", desc.title);
+    try std.testing.expectEqual(MockOs.IconId.settings, desc.icon);
+    try std.testing.expectEqual(MockOs.AppKind.first_party, desc.kind);
+    try std.testing.expectEqual(@as(u32, 128), desc.memory_budget_kb);
+    try std.testing.expect(desc.keep_alive_background);
+
+    const DummyInner = struct {
+        hint: Hint4 = .none,
+        draws: u32 = 0,
+        fn consumeRefreshHint(self: *@This()) Hint4 {
+            const h = self.hint;
+            self.hint = .none;
+            return h;
+        }
+    };
+    const DummyCtx = struct { surf: *Surface, theme: *const @import("theme.zig").Theme };
+    const drawDummy = struct {
+        fn draw(inner: *DummyInner, rctx: DummyCtx) bool {
+            inner.draws += 1;
+            rctx.surf.fillRect(Rect.init(0, 0, 8, 8), rctx.theme.ink);
+            return true;
+        }
+    }.draw;
+
+    var inner = DummyInner{};
+    var canvas = MockOs.Canvas{};
+    try std.testing.expectEqual(MockOs.RefreshMode.none, renderAdapterFrame(MockOs, &inner, &canvas, drawDummy));
+    try std.testing.expectEqual(@as(u32, 0), inner.draws);
+    try std.testing.expectEqual(@as(u32, 0), canvas.draw_calls);
+
+    inner.hint = .ultra_a2;
+    try std.testing.expectEqual(MockOs.RefreshMode.a2, renderAdapterFrame(MockOs, &inner, &canvas, drawDummy));
+    try std.testing.expectEqual(@as(u32, 1), inner.draws);
+    try std.testing.expectEqual(@as(u32, 1), canvas.draw_calls);
+
+    var ctx = MockOs.AppContext{};
+    goHome(&ctx);
+    try std.testing.expect(ctx.went_home);
+}

@@ -20,14 +20,7 @@ pub fn Adapter(comptime Os: type) type {
         zoom: cam_interaction.PreviewZoom = .{},
 
         pub fn descriptor() Os.AppDescriptor {
-            return .{
-                .id = cam_app.CameraApp.app_id,
-                .title = cam_app.CameraApp.app_title,
-                .icon = .camera,
-                .kind = .first_party,
-                .memory_budget_kb = 512,
-                .keep_alive_background = false,
-            };
+            return ui_gfx.surface.firstPartyDescriptor(Os, cam_app.CameraApp.app_id, cam_app.CameraApp.app_title, .camera, 512, false);
         }
 
         pub fn asApp(self: *Self) Os.App {
@@ -96,13 +89,13 @@ pub fn Adapter(comptime Os: type) type {
                                 }
                             } else {
                                 self.inner.handleAction(.exit_camera);
-                                ctx.goHome() catch {};
+                                ui_gfx.surface.goHome(ctx);
                             }
                             return true;
                         },
                         .home => {
                             self.inner.handleAction(.exit_camera);
-                            ctx.goHome() catch {};
+                            ui_gfx.surface.goHome(ctx);
                             return true;
                         },
                         else => return false,
@@ -131,7 +124,7 @@ pub fn Adapter(comptime Os: type) type {
                         },
                     );
                     if (hit == .hud_home) {
-                        ctx.goHome() catch {};
+                        ui_gfx.surface.goHome(ctx);
                     }
                     return hit != .none;
                 },
@@ -149,21 +142,7 @@ pub fn Adapter(comptime Os: type) type {
 
         pub fn onFrame(self: *Self, ctx: *Os.AppContext, canvas: *Os.Canvas) Os.RefreshMode {
             _ = ctx;
-            const hint = self.inner.consumeRefreshHint();
-            if (hint == .none) return .none;
-            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const theme: *const ui_gfx.Theme = &ui_gfx.Theme.epaper_light;
-            _ = cam_render.Renderer.draw(&self.inner, .{
-                .surf = &surf,
-                .theme = theme,
-            });
-            surf.commitToFwOsCanvas(canvas);
-            return switch (hint) {
-                .none => .none,
-                .fast_du => .du,
-                .ultra_a2 => .a2,
-                .quality_gc16 => .gc16,
-            };
+            return ui_gfx.surface.renderAdapterFrame(Os, &self.inner, canvas, cam_render.Renderer.draw);
         }
 
         pub fn onSuspend(self: *Self, ctx: *Os.AppContext) void {

@@ -517,3 +517,91 @@ noinline fn drawRecorderClipsCard(app: *const dap_app.DapApp, ctx: RenderCtx, ca
         txt(ctx, Rect.init(row_r.x +| 16, row_r.y +| 36, row_r.w -| 32, 20), .caption, sw.written(), .left, th.muted, th.surface);
     }
 }
+
+test "render_panels drawOutputAmp renders analog, lockout, and bluetooth telemetry cleanly across viewports" {
+    const viewports = [_]struct { w: u16, h: u16 }{
+        .{ .w = 1072, .h = 1344 },
+        .{ .w = 480, .h = 760 },
+    };
+    const fb_buf_len = (1072 * 1344) / 2;
+    const fb = try std.testing.allocator.alloc(u8, fb_buf_len);
+    defer std.testing.allocator.free(fb);
+
+    for (viewports) |vp| {
+        const used = (@as(usize, vp.w) * vp.h) / 2;
+        var surf = ui_gfx.Surface.init(vp.w, vp.h, fb[0..used], .gray4);
+        const rctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
+        var app = dap_app.DapApp.init();
+        app.out_ctrl.env.se_jack_inserted = true;
+        app.out_ctrl.env.pd_watts = 45;
+        app.out_ctrl.env.board_temp_dc = 362;
+        app.out_ctrl.signal.rms_dbfs_dc = -185;
+        app.out_ctrl.signal.noise_floor_dbfs_dc = -1095;
+        app.out_ctrl.signal.clock_locked = true;
+
+        surf.clear(rctx.theme.bg);
+        const lo_normal = dap_layout.Layout.compute(vp.w, vp.h, false);
+        drawOutputAmp(&app, rctx, &lo_normal);
+        const crc_se = surf.crc32();
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+        // Lockout banner changes rendered output cleanly without OOB writes.
+        app.out_ctrl.active_lockout = .se_headphone_hv_blocked;
+        surf.clear(rctx.theme.bg);
+        const lo_lock = dap_layout.Layout.compute(vp.w, vp.h, true);
+        drawOutputAmp(&app, rctx, &lo_lock);
+        try std.testing.expect(surf.crc32() != crc_se);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+        // Bluetooth route renders BLE RSSI/SNR/bitrate telemetry path.
+        app.out_ctrl.route = .bluetooth;
+        app.out_ctrl.active_lockout = .none;
+        app.out_ctrl.signal.bt_rssi_dbm = -54;
+        app.out_ctrl.signal.bt_snr_db = 31;
+        app.out_ctrl.signal.bt_bitrate_kbps = 990;
+        surf.clear(rctx.theme.bg);
+        drawOutputAmp(&app, rctx, &lo_normal);
+        try std.testing.expect(surf.crc32() != crc_se);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    }
+}
+
+test "render_panels drawRecorder covers unattached, live history, and saved clips across viewports" {
+    const viewports = [_]struct { w: u16, h: u16 }{
+        .{ .w = 1072, .h = 1344 },
+        .{ .w = 480, .h = 760 },
+    };
+    const fb_buf_len = (1072 * 1344) / 2;
+    const fb = try std.testing.allocator.alloc(u8, fb_buf_len);
+    defer std.testing.allocator.free(fb);
+
+    for (viewports) |vp| {
+        const used = (@as(usize, vp.w) * vp.h) / 2;
+        var surf = ui_gfx.Surface.init(vp.w, vp.h, fb[0..used], .gray4);
+        const rctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+        const lo = dap_layout.Layout.compute(vp.w, vp.h, false);
+
+        var app = dap_app.DapApp.init();
+        surf.clear(rctx.theme.bg);
+        drawRecorder(&app, rctx, &lo);
+        const crc_unattached = surf.crc32();
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+
+        // Live recording state with peak history bars and saved clip entry.
+        app.recorder.attachBackend(true);
+        app.recorder.start();
+        app.recorder.elapsed_ms = 650;
+        app.recorder.peak_dbfs_tenths = -124;
+        app.recorder.peak_history[0] = -420;
+        app.recorder.peak_history[1] = -240;
+        app.recorder.peak_history[2] = -124;
+        app.recorder.peak_history_count = 3;
+        app.recorder.saved_clips = 2;
+        app.recorder.last_clip_ms = 12_345;
+        surf.clear(rctx.theme.bg);
+        drawRecorder(&app, rctx, &lo);
+        try std.testing.expect(surf.crc32() != crc_unattached);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    }
+}

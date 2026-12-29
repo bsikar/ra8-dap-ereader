@@ -48,11 +48,19 @@ pub fn utf8SafeLen(slice: []const u8) usize {
     return if (expected <= slice.len - (end - 1)) slice.len else end - 1;
 }
 
-/// Copies `src` into `dst` truncating cleanly on a UTF-8 codepoint boundary.
-pub fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
+/// Copies `src` into `dst`, truncating cleanly on a UTF-8 codepoint boundary.
+/// Supports arbitrary buffer sizes without `u8` overflow.
+pub fn copyUtf8TruncUsize(dst: []u8, src: []const u8) usize {
     const safe_n = utf8SafeLen(src[0..@min(dst.len, src.len)]);
     @memcpy(dst[0..safe_n], src[0..safe_n]);
-    return @intCast(safe_n);
+    return safe_n;
+}
+
+/// Copies `src` into `dst` (capped at 255 bytes) truncating cleanly on a UTF-8
+/// codepoint boundary so callers with `u8` length fields never trap on overflow.
+pub fn copyUtf8Trunc(dst: []u8, src: []const u8) u8 {
+    const max_len = @min(dst.len, std.math.maxInt(u8));
+    return @intCast(copyUtf8TruncUsize(dst[0..max_len], src));
 }
 
 const Utf8CodepointIter = struct {
@@ -527,4 +535,56 @@ test "font transparently falls back to attached CjkAtlas for >= U+0100 and rever
     detachCjkAtlas();
     try std.testing.expect(attachedCjkAtlas() == null);
     try std.testing.expectEqual(measureText(.serif_24, q3), measureText(.serif_24, jp));
+}
+
+test "copyUtf8Trunc handles >255-byte buffers without u8 overflow and respects UTF-8 boundaries" {
+    var src: [320]u8 = @splat('a');
+    var dst: [320]u8 = @splat(0);
+
+    // Empty inputs and short ASCII copy.
+    try std.testing.expectEqual(@as(u8, 0), copyUtf8Trunc(dst[0..0], src[0..10]));
+    try std.testing.expectEqual(@as(u8, 0), copyUtf8Trunc(&dst, ""));
+    try std.testing.expectEqual(@as(u8, 5), copyUtf8Trunc(dst[0..5], "hello world"));
+    try std.testing.expectEqualStrings("hello", dst[0..5]);
+
+    // >255-byte buffer caps at 255 instead of trapping on @intCast(u8).
+    try std.testing.expectEqual(@as(u8, 255), copyUtf8Trunc(&dst, &src));
+    try std.testing.expectEqualStrings(src[0..255], dst[0..255]);
+
+    // Full-width copyUtf8TruncUsize preserves >255 bytes cleanly.
+    try std.testing.expectEqual(@as(usize, 320), copyUtf8TruncUsize(&dst, &src));
+    try std.testing.expectEqualStrings(&src, &dst);
+
+    // 2-byte UTF-8 sequence (U+00E9) straddling byte 255 truncates to 254.
+    @memset(&src, 'b');
+    src[254] = 0xC3;
+    src[255] = 0xA9;
+    try std.testing.expectEqual(@as(u8, 254), copyUtf8Trunc(&dst, &src));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(dst[0..254]));
+    try std.testing.expectEqual(@as(usize, 320), copyUtf8TruncUsize(&dst, &src));
+
+    // 3-byte UTF-8 sequence (U+20AC) straddling byte 255 truncates to 253.
+    @memset(&src, 'c');
+    src[253] = 0xE2;
+    src[254] = 0x82;
+    src[255] = 0xAC;
+    try std.testing.expectEqual(@as(u8, 253), copyUtf8Trunc(&dst, &src));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(dst[0..253]));
+
+    // 4-byte UTF-8 sequence (U+1F600) straddling byte 255 truncates to 252.
+    @memset(&src, 'd');
+    src[252] = 0xF0;
+    src[253] = 0x9F;
+    src[254] = 0x98;
+    src[255] = 0x80;
+    try std.testing.expectEqual(@as(u8, 252), copyUtf8Trunc(&dst, &src));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(dst[0..252]));
+
+    // Exact multi-byte completion ending at byte 255 keeps all 255 bytes.
+    @memset(&src, 'e');
+    src[252] = 0xE2;
+    src[253] = 0x82;
+    src[254] = 0xAC;
+    try std.testing.expectEqual(@as(u8, 255), copyUtf8Trunc(&dst, &src));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(dst[0..255]));
 }

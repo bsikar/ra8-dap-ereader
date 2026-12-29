@@ -33,6 +33,10 @@ pub fn RadioHooks(
     comptime LauncherMod: type,
 ) type {
     return struct {
+        // Static .bss scan buffers keep ScanEntry/ScanPeer arrays off CPU0's 32 KiB DTCM stack.
+        var wifi_scan_scratch: [SettingsMod.connectivity.max_wifi_aps]board.wifi_c6_driver.ScanEntry = undefined;
+        var bt_scan_scratch: [SettingsMod.connectivity.max_bt_devices]board.bt_fsc_driver.ScanPeer = undefined;
+
         fn mapWifiSec(sec: board.wifi_c6_driver.WifiSecurity) SettingsMod.connectivity.WifiSecurity {
             return switch (sec) {
                 .open => .open,
@@ -151,8 +155,8 @@ pub fn RadioHooks(
         pub fn scanWifi(raw: ?*anyopaque) bool {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
             if (!ensureWifiReady(self)) return false;
-            var entries: [SettingsMod.connectivity.max_wifi_aps]board.wifi_c6_driver.ScanEntry = undefined;
-            const n = self.wifi_drv.scan(&entries) catch return false;
+            const entries = &wifi_scan_scratch;
+            const n = self.wifi_drv.scan(entries) catch return false;
             if (self.settings_app_ptr) |sapp| {
                 sapp.wifi.clearScanResults();
                 for (entries[0..n]) |*ap| {
@@ -235,8 +239,8 @@ pub fn RadioHooks(
         pub fn scanBt(raw: ?*anyopaque) bool {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
             if (!ensureBtReady(self)) return false;
-            var peers: [SettingsMod.connectivity.max_bt_devices]board.bt_fsc_driver.ScanPeer = undefined;
-            const n = self.bt_drv.btScan(&peers) catch return false;
+            const peers = &bt_scan_scratch;
+            const n = self.bt_drv.btScan(peers) catch return false;
             if (self.settings_app_ptr) |sapp| {
                 sapp.bt.clearDevices();
                 for (peers[0..n], 0..) |*peer, idx| {

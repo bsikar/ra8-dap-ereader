@@ -11,6 +11,7 @@
 const std = @import("std");
 const hal_mmio = @import("hal_mmio.zig");
 const bsp_bindings = @import("bsp_bindings.zig");
+const ipc_layout = @import("ipc_layout.zig");
 const i2c = @import("i2c.zig");
 const power = @import("power.zig");
 
@@ -320,6 +321,9 @@ pub fn decodeOpt4001Raw(hi: u16, lo: u16) ?Opt4001Reading {
 /// Polls `OPT4001 @ 0x44` on `I2C_SENS` (`RIIC0`), verifying CRC and returning `Opt4001Reading`.
 pub fn pollOpt4001(mmio: hal_mmio.MmioBus) ?Opt4001Reading {
     var bus = bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return null;
+    const lock = ipc_layout.riic0LockPtr();
+    if (!lock.tryAcquireCpu0(mmio, 32)) return null;
+    defer lock.releaseCpu0(mmio);
     var raw: [4]u8 = undefined;
     bus.writeRead(OPT4001_ADDR, &.{OPT4001_REG_RESULT_H}, &raw) catch return null;
     const hi: u16 = (@as(u16, raw[0]) << 8) | raw[1];
@@ -712,4 +716,38 @@ test "FrontlightController auto-brightness handles dark floor, sunlight boost, E
     const bad_raw = encodeOpt4001Raw(4, 0x5555, 2);
     try std.testing.expectEqual(@as(?PwmOutput, null), ctrl.updateAlsRaw(bad_raw.hi, bad_raw.lo ^ 0x0002));
     try std.testing.expectEqual(@as(u32, 1), ctrl.als_crc_errors);
+}
+
+test "pollOpt4001 yields cleanly when CPU1 holds Riic0BusLock" {
+    const MockI2c = struct {
+        starts: u32 = 0,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, addr: usize) u8 {
+            if ((addr & 0xFF) == hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre | (1 << 5) | (1 << 6) | hal_mmio.riic.icsr2_stop;
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if ((addr & 0xFF) == hal_mmio.riic.off_iccr2 and (val & hal_mmio.riic.iccr2_st) != 0) s.starts += 1;
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: MockI2c = .{};
+    const lock = ipc_layout.riic0LockPtr();
+    try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
+    defer lock.releaseCpu1(hw.bus());
+    try std.testing.expectEqual(@as(?Opt4001Reading, null), pollOpt4001(hw.bus()));
+    try std.testing.expectEqual(@as(u32, 0), hw.starts);
 }

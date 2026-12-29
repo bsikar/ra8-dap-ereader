@@ -89,6 +89,9 @@ pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
     const sens_bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return 0;
     sens_bus.checkAccessPolicy(board.i2c.addr.tt21100) catch return 0;
     const base = riic.base(0) orelse return 0;
+    const lock = board.ipc_layout.riic0LockPtr();
+    if (!lock.tryAcquireCpu0(mmio, 32)) return 0;
+    defer lock.releaseCpu0(mmio);
     if ((mmio.read8(base + riic.off_iccr2) & riic.iccr2_bbsy) != 0) return 0;
 
     mmio.write8(base + riic.off_icsr2, mmio.read8(base + riic.off_icsr2) & ~riic_icsr2_err_stop_mask);
@@ -765,4 +768,11 @@ test "readTt21100PacketRiic0 handles idle < 7 packet with HUM Ch 39.3.4 dummy IC
     try std.testing.expect(decoded.down);
     try std.testing.expectEqual(@as(u16, 0x0120), decoded.x);
     try std.testing.expectEqual(@as(u16, 0x0240), decoded.y);
+
+    // 3. When CPU1 holds Riic0BusLock, CPU0 touch polling yields cleanly without touching RIIC0.
+    const lock = board.ipc_layout.riic0LockPtr();
+    try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
+    defer lock.releaseCpu1(hw.bus());
+    try std.testing.expectEqual(@as(usize, 0), readTt21100PacketRiic0(hw.bus(), &pkt));
+    try std.testing.expectEqual(@as(u32, 2), hw.stops_completed);
 }

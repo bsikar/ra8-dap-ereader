@@ -9,7 +9,9 @@
 //! `.fwapp` sandbox SRAM (`0x2210_0000..0x2218_0000`), and `SRAM_CPU1` (`0x2219_0000`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const memory_map = @import("memory_map.zig");
+const hal_mmio = @import("hal_mmio.zig");
 
 /// Cortex-M85 D-Cache line size and Armv8-M PMSAv8 MPU base/limit granularity.
 pub const cacheline_bytes: u32 = 32;
@@ -312,6 +314,154 @@ comptime {
     if (@offsetOf(PcmStagingCtrl, "tail_words") != 32) {
         @compileError("PcmStagingCtrl consumer cacheline must start at offset 32");
     }
+}
+
+/// Shared-SRAM two-sided Dekker bus-ownership lock + hardware `ICCR2.(BBSY|ST|RS|SP)` guard
+/// protecting `RIIC0` (`.i2c_sens`, shared by CPU0 sensors/ADC and CPU1 ES9039Q2M DAC).
+/// Placed in the final 32-byte cacheline of non-cacheable `IPC_RESERVED_TAIL`
+/// (`0x2218_FFE0`), disjoint from `PcmStagingCtrl` (`0x2218_C400..0x2218_C43F`).
+pub const riic0_lock_magic: u32 = 0x5241_384C;
+pub const riic0_lock_addr: usize = reserved_tail.base + reserved_tail.size - 32;
+
+pub const Riic0BusLock = extern struct {
+    magic: u32 = riic0_lock_magic,
+    cpu0_want: u32 = 0,
+    cpu1_want: u32 = 0,
+    turn: u32 = 0,
+    owner: u32 = 0,
+    contention_count: u32 = 0,
+    _pad: [8]u8 = @splat(0),
+
+    pub const owner_none: u32 = 0;
+    pub const owner_cpu0: u32 = 1;
+    pub const owner_cpu1: u32 = 2;
+
+    const riic0_busy_mask: u8 = hal_mmio.riic.iccr2_bbsy |
+        hal_mmio.riic.iccr2_st |
+        hal_mmio.riic.iccr2_rs |
+        hal_mmio.riic.iccr2_sp;
+
+    fn riic0HardwareBusy(mmio: hal_mmio.MmioBus, iccr2_addr: usize) bool {
+        const sr_a = mmio.read8(iccr2_addr);
+        mmio.barrier();
+        const sr_b = mmio.read8(iccr2_addr);
+        return ((sr_a | sr_b) & riic0_busy_mask) != 0;
+    }
+
+    /// Bounded non-blocking acquire for CPU0: checks cross-core Dekker flags
+    /// (`cpu1_want`/`turn`) and live `RIIC0.ICCR2` bus-busy/start/stop bits.
+    pub fn tryAcquireCpu0(self: *volatile Riic0BusLock, mmio: hal_mmio.MmioBus, max_spins: u32) bool {
+        const riic0_base = hal_mmio.riic.base(0) orelse return false;
+        const iccr2_addr = riic0_base + hal_mmio.riic.off_iccr2;
+
+        if (self.magic == 0) {
+            self.magic = riic0_lock_magic;
+            mmio.barrier();
+        }
+        self.cpu0_want = 1;
+        mmio.barrier();
+
+        const spins = @max(max_spins, 1);
+        for (0..spins) |_| {
+            if (self.cpu1_want == 0) {
+                if (riic0HardwareBusy(mmio, iccr2_addr)) {
+                    self.cpu0_want = 0;
+                    mmio.barrier();
+                    self.contention_count +|= 1;
+                    return false;
+                }
+                self.owner = owner_cpu0;
+                mmio.barrier();
+                return true;
+            }
+            if (self.turn != 0) {
+                self.cpu0_want = 0;
+                mmio.barrier();
+                self.contention_count +|= 1;
+                return false;
+            }
+        }
+        self.cpu0_want = 0;
+        mmio.barrier();
+        self.contention_count +|= 1;
+        return false;
+    }
+
+    pub fn releaseCpu0(self: *volatile Riic0BusLock, mmio: hal_mmio.MmioBus) void {
+        mmio.barrier();
+        self.owner = owner_none;
+        self.turn = 1;
+        self.cpu0_want = 0;
+        mmio.barrier();
+    }
+
+    /// Bounded non-blocking acquire for CPU1: checks both cross-core Dekker flags
+    /// (`cpu0_want`/`turn`) and live `RIIC0.ICCR2` bus-busy/start/stop bits.
+    pub fn tryAcquireCpu1(self: *volatile Riic0BusLock, mmio: hal_mmio.MmioBus, max_spins: u32) bool {
+        const riic0_base = hal_mmio.riic.base(0) orelse return false;
+        const iccr2_addr = riic0_base + hal_mmio.riic.off_iccr2;
+
+        if (self.magic == 0) {
+            self.magic = riic0_lock_magic;
+            mmio.barrier();
+        }
+        self.cpu1_want = 1;
+        mmio.barrier();
+
+        const spins = @max(max_spins, 1);
+        for (0..spins) |_| {
+            if (self.cpu0_want == 0) {
+                if (riic0HardwareBusy(mmio, iccr2_addr)) {
+                    self.cpu1_want = 0;
+                    mmio.barrier();
+                    self.contention_count +|= 1;
+                    return false;
+                }
+                self.owner = owner_cpu1;
+                mmio.barrier();
+                return true;
+            }
+            if (self.turn == 0) {
+                self.cpu1_want = 0;
+                mmio.barrier();
+                self.contention_count +|= 1;
+                return false;
+            }
+        }
+        self.cpu1_want = 0;
+        mmio.barrier();
+        self.contention_count +|= 1;
+        return false;
+    }
+
+    pub fn releaseCpu1(self: *volatile Riic0BusLock, mmio: hal_mmio.MmioBus) void {
+        mmio.barrier();
+        self.owner = owner_none;
+        self.turn = 0;
+        self.cpu1_want = 0;
+        mmio.barrier();
+    }
+};
+
+comptime {
+    if (@sizeOf(Riic0BusLock) != 32) {
+        @compileError("Riic0BusLock must occupy one exact 32-byte cacheline");
+    }
+    if (riic0_lock_addr % 32 != 0) {
+        @compileError("riic0_lock_addr must be 32-byte cacheline aligned");
+    }
+    if (riic0_lock_addr < pcm_staging_ctrl_addr + @sizeOf(PcmStagingCtrl)) {
+        @compileError("Riic0BusLock overlaps PcmStagingCtrl");
+    }
+}
+
+var host_riic0_lock: Riic0BusLock = .{};
+
+pub fn riic0LockPtr() *volatile Riic0BusLock {
+    if (builtin.os.tag == .freestanding) {
+        return @ptrFromInt(riic0_lock_addr);
+    }
+    return &host_riic0_lock;
 }
 
 pub const MailboxHeader = extern struct {
@@ -627,4 +777,97 @@ test "ipc_layout fault injection: zero size, parent mismatch, 4GiB wraparound, a
     };
     try std.testing.expect(!wrap_mpu.isValid());
     try std.testing.expectEqual(@as(u32, 0xFFFF_FFE3), wrap_mpu.rlar());
+}
+
+test "Riic0BusLock enforces two-sided CPU0/CPU1 Dekker mutual exclusion and ICCR2 busy check" {
+    const MockBus = struct {
+        iccr2: u8 = 0,
+        barriers: u32 = 0,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if ((addr & 0xFF) == hal_mmio.riic.off_iccr2) return s.iccr2;
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(ptr: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.barriers +|= 1;
+        }
+    };
+
+    var hw: MockBus = .{};
+    var lock: Riic0BusLock = .{};
+
+    // 1. CPU0 acquires -> CPU1 cannot enter regardless of turn; release hands turn to CPU1.
+    try std.testing.expect(lock.tryAcquireCpu0(hw.bus(), 8));
+    try std.testing.expectEqual(Riic0BusLock.owner_cpu0, lock.owner);
+    try std.testing.expectEqual(@as(u32, 1), lock.cpu0_want);
+
+    lock.turn = 0;
+    try std.testing.expect(!lock.tryAcquireCpu1(hw.bus(), 8));
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu1_want);
+    try std.testing.expectEqual(Riic0BusLock.owner_cpu0, lock.owner);
+
+    lock.turn = 1;
+    try std.testing.expect(!lock.tryAcquireCpu1(hw.bus(), 8));
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu1_want);
+    try std.testing.expectEqual(Riic0BusLock.owner_cpu0, lock.owner);
+
+    lock.releaseCpu0(hw.bus());
+    try std.testing.expectEqual(Riic0BusLock.owner_none, lock.owner);
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu0_want);
+    try std.testing.expectEqual(@as(u32, 1), lock.turn);
+
+    // 2. CPU1 acquires -> CPU0 cannot enter regardless of turn; release hands turn to CPU0.
+    try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
+    try std.testing.expectEqual(Riic0BusLock.owner_cpu1, lock.owner);
+    try std.testing.expectEqual(@as(u32, 1), lock.cpu1_want);
+
+    lock.turn = 1;
+    try std.testing.expect(!lock.tryAcquireCpu0(hw.bus(), 8));
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu0_want);
+    try std.testing.expectEqual(Riic0BusLock.owner_cpu1, lock.owner);
+
+    lock.turn = 0;
+    try std.testing.expect(!lock.tryAcquireCpu0(hw.bus(), 8));
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu0_want);
+    try std.testing.expectEqual(Riic0BusLock.owner_cpu1, lock.owner);
+
+    lock.releaseCpu1(hw.bus());
+    try std.testing.expectEqual(Riic0BusLock.owner_none, lock.owner);
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu1_want);
+    try std.testing.expectEqual(@as(u32, 0), lock.turn);
+
+    // 3. Hardware ICCR2 busy blocks both CPU0 and CPU1 without leaving want asserted.
+    hw.iccr2 = hal_mmio.riic.iccr2_bbsy;
+    try std.testing.expect(!lock.tryAcquireCpu0(hw.bus(), 8));
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu0_want);
+    try std.testing.expect(!lock.tryAcquireCpu1(hw.bus(), 8));
+    try std.testing.expectEqual(@as(u32, 0), lock.cpu1_want);
+
+    hw.iccr2 = 0;
+    try std.testing.expect(lock.tryAcquireCpu0(hw.bus(), 8));
+    lock.releaseCpu0(hw.bus());
+    try std.testing.expect(hw.barriers > 0);
 }

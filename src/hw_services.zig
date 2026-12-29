@@ -319,17 +319,31 @@ pub fn HwServices(
             }
         }
 
-        fn ensureMicAdcAwake(self: *Self) void {
-            if (builtin.os.tag != .freestanding or self.adc_woken) return;
+        pub fn wakeMicAdcHardware(self: *Self) bool {
+            if (self.adc_woken) return true;
             var dig = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.audio.dig_en);
             dig.writeHigh(true);
             self.mmio.barrier();
-            var bus = board.bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_sens) orelse return;
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x02, 0x81 }) catch {};
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x73, 0xC0 }) catch {};
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x74, 0xC0 }) catch {};
-            _ = bus.write(tlv320_i2c_addr, &.{ 0x75, 0xE0 }) catch {};
+            var bus = board.bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_sens) orelse return false;
+            const lock = board.ipc_layout.riic0LockPtr();
+            if (!lock.tryAcquireCpu0(self.mmio, 32)) return false;
+            defer lock.releaseCpu0(self.mmio);
+            const init_regs = [_][2]u8{
+                .{ 0x02, 0x81 },
+                .{ 0x73, 0xC0 },
+                .{ 0x74, 0xC0 },
+                .{ 0x75, 0xE0 },
+            };
+            for (init_regs) |reg_pair| {
+                bus.write(tlv320_i2c_addr, &reg_pair) catch return false;
+            }
             self.adc_woken = true;
+            return true;
+        }
+
+        fn ensureMicAdcAwake(self: *Self) void {
+            if (builtin.os.tag != .freestanding or self.adc_woken) return;
+            _ = self.wakeMicAdcHardware();
         }
 
         pub fn restoreDapStateRecord(dap_app: *DapMod.DapApp, drec: board.sd_storage.DapStateRecord) void {
@@ -1343,4 +1357,122 @@ test "serviceMicRecorder activates live SSIE1 mic capture and rolls back empty c
     try std.testing.expectEqual(@as(u16, 0), dapp.recorder.saved_clips);
     try std.testing.expectEqual(.idle, dapp.recorder.state);
     try std.testing.expectEqual(.backend_unavailable, dapp.recorder.last_error);
+}
+
+test "wakeMicAdcHardware enforces Riic0BusLock and only latches adc_woken when all 4 I2C writes succeed" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+
+    const MicAdcMockBus = struct {
+        port_in: [16]u32 = @splat(0),
+        port_out: [16]u32 = @splat(0),
+        iccr2: u8 = 0,
+        tx_starts: u32 = 0,
+        nack_on_start: u32 = 0,
+        tx_bytes: [16]u8 = @splat(0),
+        tx_len: usize = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_iccr2) return s.iccr2;
+            if (off == board.hal_mmio.riic.off_icsr2) {
+                if (s.nack_on_start != 0 and s.tx_starts == s.nack_on_start) {
+                    return board.hal_mmio.riic.icsr2_nackf | board.hal_mmio.riic.icsr2_stop;
+                }
+                return board.hal_mmio.riic.icsr2_tdre | (1 << 6) | board.hal_mmio.riic.icsr2_stop;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == board.hal_mmio.riic.off_iccr2 and (val & board.hal_mmio.riic.iccr2_st) != 0) {
+                s.tx_starts += 1;
+            } else if (off == board.hal_mmio.riic.off_icdrt and s.tx_len < s.tx_bytes.len) {
+                s.tx_bytes[s.tx_len] = val;
+                s.tx_len += 1;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                return if (off == board.hal_mmio.port_io.off_pcntr2) s.port_in[bank] else s.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    s.port_out[bank] |= (val & 0xFFFF);
+                    s.port_out[bank] &= ~(val >> 16);
+                    s.port_in[bank] = s.port_out[bank];
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: MicAdcMockBus = .{};
+    var svc = Svc{ .mmio = hw.bus() };
+
+    // 1. CPU1 holds Riic0BusLock -> wake backs off without latching adc_woken.
+    const lock = board.ipc_layout.riic0LockPtr();
+    try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
+    try std.testing.expect(!svc.wakeMicAdcHardware());
+    try std.testing.expect(!svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 0), hw.tx_starts);
+    lock.releaseCpu1(hw.bus());
+
+    // 2. Transient hardware BusBusy -> fails cleanly without latching adc_woken.
+    hw.iccr2 = board.hal_mmio.riic.iccr2_bbsy;
+    try std.testing.expect(!svc.wakeMicAdcHardware());
+    try std.testing.expect(!svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 0), hw.tx_starts);
+    hw.iccr2 = 0;
+
+    // 3. Partial failure (NACK on 3rd register write) -> MUST NOT latch adc_woken.
+    hw.nack_on_start = 3;
+    try std.testing.expect(!svc.wakeMicAdcHardware());
+    try std.testing.expect(!svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 3), hw.tx_starts);
+
+    // 4. Retry once bus is healthy -> all 4 writes succeed and adc_woken latches true.
+    hw.nack_on_start = 0;
+    hw.tx_starts = 0;
+    hw.tx_len = 0;
+    try std.testing.expect(svc.wakeMicAdcHardware());
+    try std.testing.expect(svc.adc_woken);
+    try std.testing.expectEqual(@as(u32, 4), hw.tx_starts);
+    try std.testing.expectEqual(@as(usize, 12), hw.tx_len);
+    const addr_wr: u8 = @as(u8, tlv320_i2c_addr) << 1;
+    try std.testing.expectEqualSlices(u8, &.{
+        addr_wr, 0x02, 0x81,
+        addr_wr, 0x73, 0xC0,
+        addr_wr, 0x74, 0xC0,
+        addr_wr, 0x75, 0xE0,
+    }, hw.tx_bytes[0..12]);
+
+    // 5. Subsequent call is an idempotent no-op once woken.
+    try std.testing.expect(svc.wakeMicAdcHardware());
+    try std.testing.expectEqual(@as(u32, 4), hw.tx_starts);
 }

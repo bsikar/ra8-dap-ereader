@@ -385,101 +385,11 @@ pub const MicVuAnalyzer = struct {
     }
 };
 
-/// Shared-SRAM Dekker bus-ownership lock + hardware `ICCR2.(BBSY|ST|RS|SP)` guard
-/// protecting `RIIC0` (`.i2c_sens`, shared by CPU0 sensors and CPU1 ES9039Q2M).
-/// Placed in the final 32-byte cacheline of non-cacheable `IPC_RESERVED_TAIL`
-/// (`0x2218_FFE0`), disjoint from `PcmStagingCtrl` (`0x2218_C400..0x2218_C43F`).
-pub const riic0_lock_magic: u32 = 0x5241_384C;
-pub const riic0_lock_addr: usize = board.ipc_layout.reserved_tail.base + board.ipc_layout.reserved_tail.size - 32;
-
-pub const Riic0BusLock = extern struct {
-    magic: u32 = riic0_lock_magic,
-    cpu0_want: u32 = 0,
-    cpu1_want: u32 = 0,
-    turn: u32 = 0,
-    owner: u32 = 0,
-    contention_count: u32 = 0,
-    _pad: [8]u8 = @splat(0),
-
-    pub const owner_none: u32 = 0;
-    pub const owner_cpu0: u32 = 1;
-    pub const owner_cpu1: u32 = 2;
-
-    /// Bounded non-blocking acquire for CPU1: checks both cross-core Dekker flags
-    /// and live `RIIC0.ICCR2` bus-busy/start/stop bits before claiming ownership.
-    pub fn tryAcquireCpu1(self: *volatile Riic0BusLock, mmio: board.hal_mmio.MmioBus, max_spins: u32) bool {
-        const riic0_base = board.hal_mmio.riic.base(0) orelse return false;
-        const iccr2_addr = riic0_base + board.hal_mmio.riic.off_iccr2;
-        const busy_mask: u8 = board.hal_mmio.riic.iccr2_bbsy |
-            board.hal_mmio.riic.iccr2_st |
-            board.hal_mmio.riic.iccr2_rs |
-            board.hal_mmio.riic.iccr2_sp;
-
-        if (self.magic == 0) {
-            self.magic = riic0_lock_magic;
-            mmio.barrier();
-        }
-        self.cpu1_want = 1;
-        mmio.barrier();
-
-        const spins = @max(max_spins, 1);
-        for (0..spins) |_| {
-            if (self.cpu0_want == 0) {
-                const sr_a = mmio.read8(iccr2_addr);
-                mmio.barrier();
-                const sr_b = mmio.read8(iccr2_addr);
-                if (((sr_a | sr_b) & busy_mask) != 0) {
-                    self.cpu1_want = 0;
-                    mmio.barrier();
-                    self.contention_count +|= 1;
-                    return false;
-                }
-                self.owner = owner_cpu1;
-                mmio.barrier();
-                return true;
-            }
-            if (self.turn == 0) {
-                self.cpu1_want = 0;
-                mmio.barrier();
-                self.contention_count +|= 1;
-                return false;
-            }
-        }
-        self.cpu1_want = 0;
-        mmio.barrier();
-        self.contention_count +|= 1;
-        return false;
-    }
-
-    pub fn releaseCpu1(self: *volatile Riic0BusLock, mmio: board.hal_mmio.MmioBus) void {
-        mmio.barrier();
-        self.owner = owner_none;
-        self.turn = 0;
-        self.cpu1_want = 0;
-        mmio.barrier();
-    }
-};
-
-comptime {
-    if (@sizeOf(Riic0BusLock) != 32) {
-        @compileError("Riic0BusLock must occupy one exact 32-byte cacheline");
-    }
-    if (riic0_lock_addr % 32 != 0) {
-        @compileError("riic0_lock_addr must be 32-byte cacheline aligned");
-    }
-    if (riic0_lock_addr < board.ipc_layout.pcm_staging_ctrl_addr + @sizeOf(board.ipc_layout.PcmStagingCtrl)) {
-        @compileError("Riic0BusLock overlaps PcmStagingCtrl");
-    }
-}
-
-var host_riic0_lock: Riic0BusLock = .{};
-
-pub fn riic0LockPtr() *volatile Riic0BusLock {
-    if (builtin.os.tag == .freestanding) {
-        return @ptrFromInt(riic0_lock_addr);
-    }
-    return &host_riic0_lock;
-}
+/// Re-exported shared-SRAM two-sided Dekker `RIIC0` bus-ownership lock from `board.ipc_layout`.
+pub const riic0_lock_magic = board.ipc_layout.riic0_lock_magic;
+pub const riic0_lock_addr = board.ipc_layout.riic0_lock_addr;
+pub const Riic0BusLock = board.ipc_layout.Riic0BusLock;
+pub const riic0LockPtr = board.ipc_layout.riic0LockPtr;
 
 fn effectiveFullScale(bit_depth: u8, l: i32, r: i32) f64 {
     const max_abs: u32 = @max(@abs(l), @abs(r));

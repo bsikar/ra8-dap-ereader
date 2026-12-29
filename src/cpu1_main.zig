@@ -71,11 +71,17 @@ const FullAudioCore = struct {
     const RpcTransportGlue = struct {
         fn send(ctx: *anyopaque, bytes: []const u8) fw_rpc.Transport.Error!void {
             const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
-            if (!ch.send(bytes)) return error.LinkFull;
+            ch.send(bytes) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
         }
         fn receive(ctx: *anyopaque, into: []u8) fw_rpc.Transport.Error!usize {
             const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
-            return ch.receive(into);
+            return ch.receive(into) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
         }
         fn poll(ctx: *anyopaque) usize {
             const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
@@ -716,10 +722,8 @@ pub fn bootCpu1() callconv(.c) noreturn {
         const shared_snap: *FullAudioCore.fw_os_audio.SharedSnapshot = @ptrFromInt(board.ipc_layout.seqlock_audio_snapshot.base);
         cpu1_core_storage.initInPlace(HardwareAmpGpio.bind(), shared_snap);
 
-        const hw_chan = board.ipc_transport.SharedRpcChannel.cpu1Hardware();
-        if (hw_chan.tx.ctrl.capacity != board.ipc_transport.ring_capacity or
-            hw_chan.rx.ctrl.capacity != board.ipc_transport.ring_capacity)
-        {
+        var hw_chan = board.ipc_transport.SharedRpcChannel.cpu1Hardware();
+        if (!hw_chan.isInitialized()) {
             hw_chan.resetBoth();
         }
         cpu1_core_storage.attachRpc(hw_chan);

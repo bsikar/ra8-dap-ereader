@@ -7,11 +7,17 @@
 //! voltage domain validity, GPIO-to-pinmux consistency, and memory map soundness.
 
 const std = @import("std");
+const ra8_target_model = @import("ra8_target_model");
 const mcu = @import("mcu.zig");
 const dedicated = @import("dedicated.zig");
 const pinmux = @import("pinmux.zig");
 const clocks = @import("clocks.zig");
 const memory_map = @import("memory_map.zig");
+const hal_mmio = @import("hal_mmio.zig");
+const clock_tree_hw = @import("clock_tree_hw.zig");
+const power_modes = @import("power_modes.zig");
+const sdram_ospi_init = @import("sdram_ospi_init.zig");
+const startup = @import("startup.zig");
 const i2c = @import("i2c.zig");
 const gpio = @import("gpio.zig");
 const power = @import("power.zig");
@@ -40,6 +46,7 @@ pub const ValidationError = error{
     MemoryPinMismatch,
     RailEnableSignalMissing,
     EpdPort9AtomicityBroken,
+    TargetModelMismatch,
 };
 
 pub fn validateAll() ValidationError!void {
@@ -189,6 +196,78 @@ pub fn validateAll() ValidationError!void {
     };
     for (epd_p9) |sig| {
         if (sig.port.bank != 0x9) return error.EpdPort9AtomicityBroken;
+    }
+
+    // 8. Reconcile RA8P1 silicon memory map, dual-core profiles, and bus/SYSC bases against ra8_target_model.
+    try validateTargetModelAlignment();
+}
+
+pub fn validateTargetModelAlignment() ValidationError!void {
+    const dev = ra8_target_model.device;
+    const tm_board = ra8_target_model.board.ra8p1;
+    const tm_bus = ra8_target_model.bus;
+    const tm_sysc = ra8_target_model.sysc;
+    const oc = memory_map.on_chip;
+
+    if (dev.DeviceId.ra8p1.coreCount() != 2 or !dev.DeviceId.ra8p1.hasM85() or
+        !dev.DeviceId.ra8p1.hasM33() or !dev.DeviceId.ra8p1.hasNpu())
+    {
+        return error.TargetModelMismatch;
+    }
+    if (oc.itcm.base != tm_board.itcm.base or oc.itcm.size != tm_board.itcm.size or
+        oc.m85_itcm_floor_bytes != dev.mem.itcm_size or
+        oc.m85_itcm_ecc_cap_bytes != dev.capacity.m85_itcm_bytes or
+        oc.dtcm.base != tm_board.dtcm.base or oc.dtcm.size != tm_board.dtcm.size or
+        oc.m85_dtcm_floor_bytes != dev.mem.dtcm_size or
+        oc.m85_dtcm_ecc_cap_bytes != dev.capacity.m85_dtcm_bytes or
+        oc.m85_icache_bytes != dev.capacity.m85_icache_bytes or
+        oc.m85_dcache_bytes != dev.capacity.m85_dcache_bytes or
+        oc.m33_ctcm_bytes != dev.capacity.m33_ctcm_bytes or
+        oc.m33_stcm_bytes != dev.capacity.m33_stcm_bytes or
+        oc.m33_ccache_bytes != dev.capacity.m33_ccache_bytes or
+        oc.m33_scache_bytes != dev.capacity.m33_scache_bytes)
+    {
+        return error.TargetModelMismatch;
+    }
+    if (oc.ofs_cfg.base != tm_board.ofs_cfg.base or oc.ofs_cfg.size != tm_board.ofs_cfg.size or
+        oc.ofs_otp.base != tm_board.ofs_otp.base or oc.ofs_otp.size != tm_board.ofs_otp.size or
+        oc.sram_cpu0.base != tm_board.sram.base or oc.sram_cpu0.size != tm_board.sram.size or
+        oc.noinit_crashlog.base != tm_board.noinit.base or oc.noinit_crashlog.size != tm_board.noinit.size or
+        oc.ns_mram_alias.base != tm_board.ns_mram.base or oc.ns_mram_alias.size != tm_board.ns_mram.size or
+        oc.ns_sram_alias.base != tm_board.ns_sram.base or oc.ns_sram_alias.size != tm_board.ns_sram.size or
+        memory_map.sdram.base != tm_board.sdram.base or memory_map.sdram.size_bytes != tm_board.sdram.size or
+        memory_map.octal_nor.base != dev.mem.ospi_cs1_base)
+    {
+        return error.TargetModelMismatch;
+    }
+
+    const sram_end_excl: u64 = @as(u64, dev.mem.sram_base) + dev.capacity.user_sram_bytes;
+    for ([_]oc.DualCoreProfile{
+        oc.profiles.ra8p1_dap_ereader,
+        oc.profiles.ra8p1_sdk_dualcore,
+    }) |prof| {
+        if (prof.mram_cpu0.base != tm_board.mram.base or
+            prof.mram_cpu0.endExclusive() != @as(u64, prof.mram_cpu1.base) or
+            prof.mram_cpu0.size + prof.mram_cpu1.size != tm_board.mram.size or
+            prof.sram_ipc.base < dev.mem.sram_base or
+            prof.sram_ipc.endExclusive() > sram_end_excl or
+            prof.sram_cpu1.base < dev.mem.sram_base or
+            prof.sram_cpu1.endExclusive() > sram_end_excl)
+        {
+            return error.TargetModelMismatch;
+        }
+    }
+
+    if (clock_tree_hw.system_base != tm_sysc.base or
+        power_modes.sysc_base != tm_sysc.base or
+        hal_mmio.port_io.sysc_prcr_addr != tm_sysc.prcrFor(.ra8p1) or
+        sdram_ospi_init.sdramc.prcr_addr != tm_sysc.prcrFor(.ra8p1) or
+        startup.scb_vtor_addr != tm_bus.core_scb_base + 0x08 or
+        power_modes.scb_scr_addr != tm_bus.core_scb_base + 0x10 or
+        hal_mmio.pmsav8_mpu.base_addr != tm_bus.core_scb_base + 0x90 or
+        hal_mmio.timers.agt_channel_count != 2)
+    {
+        return error.TargetModelMismatch;
     }
 }
 

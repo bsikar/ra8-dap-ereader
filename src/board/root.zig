@@ -5,6 +5,7 @@
 //! (`R7KA8P1KFLCAC#UC0`, BGA289 12x12 mm) ereader & audiophile DAP hardware.
 //! Derived 100% read-only from `bsikar/ra8-hardware` (`specs/*.json`).
 
+pub const ra8_target_model = @import("ra8_target_model");
 pub const mcu = @import("mcu.zig");
 pub const dedicated = @import("dedicated.zig");
 pub const pinmux = @import("pinmux.zig");

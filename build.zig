@@ -27,6 +27,8 @@ pub fn build(b: *std.Build) void {
         null;
     const fw_rpc_dep = b.lazyDependency("fw_rpc", .{}) orelse return;
     const fw_rpc_mod = fw_rpc_dep.module("fw_rpc");
+    const ra8_target_model_dep = b.lazyDependency("ra8_target_model", .{}) orelse return;
+    const ra8_target_model_mod = ra8_target_model_dep.module("ra8_target_model");
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "has_fw_libs", true);
@@ -71,11 +73,17 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/board/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "fw_app", .module = fw_app_mod }},
+        .imports = &.{
+            .{ .name = "fw_app", .module = fw_app_mod },
+            .{ .name = "ra8_target_model", .module = ra8_target_model_mod },
+        },
     });
     const board_fs_mod = b.createModule(.{
         .root_source_file = b.path("src/board/root.zig"),
-        .imports = &.{.{ .name = "fw_app", .module = fw_app_mod }},
+        .imports = &.{
+            .{ .name = "fw_app", .module = fw_app_mod },
+            .{ .name = "ra8_target_model", .module = ra8_target_model_mod },
+        },
     });
 
     // Standalone tests (always available without external checkouts).
@@ -102,6 +110,7 @@ pub fn build(b: *std.Build) void {
         });
         if (std.mem.eql(u8, root_path, "src/board/root.zig")) {
             mod.addImport("fw_app", fw_app_mod);
+            mod.addImport("ra8_target_model", ra8_target_model_mod);
         }
         if (std.mem.startsWith(u8, root_path, "src/apps/")) {
             mod.addImport("ui_gfx", ui_gfx_mod);
@@ -181,7 +190,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/board/root.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "fw_app", .module = fw_app_mod }},
+            .imports = &.{
+                .{ .name = "fw_app", .module = fw_app_mod },
+                .{ .name = "ra8_target_model", .module = ra8_target_model_mod },
+            },
         });
         const launcher_e2e_mod = b.createModule(.{
             .root_source_file = b.path("src/apps/launcher/root.zig"),

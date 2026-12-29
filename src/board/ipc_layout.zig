@@ -114,17 +114,27 @@ pub const subregions: [8]SubRegion = .{
 };
 
 /// Cacheline-separated SPSC ring control block placed in `rpc_cmd_ctrl` / `rpc_evt_ctrl`.
-/// Producer writes only `head` (offset 0); consumer writes only `tail` (offset 32).
+/// Cacheline 0 (offset 0..31): producer-only writes (`head`, `dropped_frames`, `tx_seq_errors`).
+/// Cacheline 1 (offset 32..63): consumer-only writes (`tail`, `seq_errors`).
+/// Cacheline 2 (offset 64..95): boot-immutable configuration (`capacity`).
+/// Cacheline 3 (offset 96..127): reserved expansion line.
 pub const SpscRingCtrl = extern struct {
     head: u32 align(32) = 0,
-    _pad0: [28]u8 = @splat(0),
-    tail: u32 align(32) = 0,
-    _pad1: [28]u8 = @splat(0),
-    capacity: u32 align(32) = 0,
     dropped_frames: u32 = 0,
+    tx_seq_errors: u32 = 0,
+    _pad0: [20]u8 = @splat(0),
+    tail: u32 align(32) = 0,
     seq_errors: u32 = 0,
-    _pad2: [20]u8 = @splat(0),
+    _pad1: [24]u8 = @splat(0),
+    capacity: u32 align(32) = 0,
+    _pad2: [28]u8 = @splat(0),
     _reserved: [32]u8 align(32) = @splat(0),
+
+    /// Combined producer + consumer sequence/index corruption count.
+    pub fn totalSeqErrors(self: *const SpscRingCtrl) u32 {
+        return @atomicLoad(u32, &self.tx_seq_errors, .monotonic) +%
+            @atomicLoad(u32, &self.seq_errors, .monotonic);
+    }
 };
 
 /// Cacheline-separated boot & doorbell mailbox header placed at `mailbox_header.base`.
@@ -662,7 +672,14 @@ pub fn validateAll() LayoutError!void {
     if (@sizeOf(SpscRingCtrl) != rpc_cmd_ctrl.size or @sizeOf(SpscRingCtrl) != rpc_evt_ctrl.size) {
         return error.StructLayoutMismatch;
     }
-    if (@offsetOf(SpscRingCtrl, "head") != 0 or @offsetOf(SpscRingCtrl, "tail") != cacheline_bytes) {
+    if (@offsetOf(SpscRingCtrl, "head") != 0 or
+        @offsetOf(SpscRingCtrl, "dropped_frames") >= cacheline_bytes or
+        @offsetOf(SpscRingCtrl, "tx_seq_errors") >= cacheline_bytes or
+        @offsetOf(SpscRingCtrl, "tail") != cacheline_bytes or
+        @offsetOf(SpscRingCtrl, "seq_errors") < cacheline_bytes or
+        @offsetOf(SpscRingCtrl, "seq_errors") >= 2 * cacheline_bytes or
+        @offsetOf(SpscRingCtrl, "capacity") != 2 * cacheline_bytes)
+    {
         return error.StructLayoutMismatch;
     }
     if (@sizeOf(MailboxHeader) > mailbox_header.size or

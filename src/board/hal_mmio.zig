@@ -537,7 +537,7 @@ pub const timers = struct {
 
     pub const agt_base_addr: usize = 0x4022_1000;
     pub const agt_stride: usize = 0x100;
-    pub const agt_channel_count: u8 = 10;
+    pub const agt_channel_count: u8 = 2;
     pub const off_agt: usize = 0x00;
     pub const off_agtcr: usize = 0x08;
     pub const off_agtmr1: usize = 0x09;
@@ -765,7 +765,10 @@ test "RIIC, SCI5, OSPI0, GPT10 frontlight, AGT0, and PMSAv8 MPU register glue em
     try std.testing.expectEqual(@as(?u8, null), riic.channelForBus(.i2c_pd_local));
     try std.testing.expectEqual(@as(?usize, 0x4035_8500), sci.base(sci.bt_channel));
     try std.testing.expectEqual(@as(?usize, 0x4032_2A00), timers.gptBase(timers.gpt_frontlight_channel));
+    try std.testing.expectEqual(@as(u8, 2), timers.agt_channel_count);
     try std.testing.expectEqual(@as(?usize, 0x4022_1000), timers.agtBase(0));
+    try std.testing.expectEqual(@as(?usize, 0x4022_1100), timers.agtBase(1));
+    try std.testing.expectEqual(@as(?usize, null), timers.agtBase(2));
 
     var mock: MockMmio = .{ .read32_val = sci.csr_tdre };
     try std.testing.expect(riic.configureController(mock.bus(), 2, 1, 0x10, 0x0F, false));
@@ -776,6 +779,8 @@ test "RIIC, SCI5, OSPI0, GPT10 frontlight, AGT0, and PMSAv8 MPU register glue em
     try std.testing.expect(timers.setFrontlightPwm(mock.bus(), 1000, 300, 700));
     try std.testing.expect(!timers.setFrontlightPwm(mock.bus(), 1000, 1001, 0));
     try std.testing.expect(timers.startAgtPeriodic(mock.bus(), 0, 32_767, 0x40, 0x00));
+    try std.testing.expect(timers.startAgtPeriodic(mock.bus(), 1, 32_767, 0x40, 0x00));
+    try std.testing.expect(!timers.startAgtPeriodic(mock.bus(), 2, 32_767, 0x40, 0x00));
 
     // PMSAv8 MPU loader programming non-overlapping 3-way CPU0 IPC split and clearing unused slots.
     var mpu_mock: MockMmio = .{};

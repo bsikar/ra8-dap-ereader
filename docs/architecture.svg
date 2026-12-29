@@ -123,7 +123,7 @@
     <rect x="604" y="284" width="226" height="80" rx="5" fill="#fdfdfb" stroke="#0969da" stroke-width="1.1"/>
     <text x="616" y="303" fill="#0969da" font-size="10" font-weight="bold">64 KiB Shared SRAM IPC</text>
     <text x="616" y="320" fill="#1b1f24" font-size="9">PMSAv8 non-cacheable MPU</text>
-    <text x="616" y="336" fill="#57606a" font-size="8">fw-rpc v0.1.1 SPSC + SeqLock</text>
+    <text x="616" y="336" fill="#57606a" font-size="8">fw-rpc v0.1.2 SPSC + SeqLock</text>
     <text x="616" y="351" fill="#57606a" font-size="8">M85 commands &lt;-&gt; M33 meters</text>
 
     <rect x="604" y="378" width="226" height="88" rx="5" fill="#fdfdfb" stroke="#bc4c00" stroke-width="1.1"/>

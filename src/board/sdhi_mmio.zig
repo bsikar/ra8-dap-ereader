@@ -384,10 +384,8 @@ pub const HardwareSdhiBlockIo = struct {
         if (!self.isCardInserted()) return SdhiError.MediaRemoved;
 
         self.powerUpRails();
-        if (!self.waitSdReady()) {
-            self.powerDownRails();
-            return SdhiError.NotReady;
-        }
+        errdefer self.powerDownRails();
+        if (!self.waitSdReady()) return SdhiError.NotReady;
         if (!initController(self.mmio, self.channel)) return SdhiError.IoError;
 
         // CMD0: GO_IDLE_STATE
@@ -862,5 +860,145 @@ test "HardwareSdhiBlockIo runs full SDHI1 init, rail sequencing, block R/W, and 
 
     mock.card_present = true;
     mock.bad_cmd8_echo = true;
+    const guards_before_bad_cmd8 = sd.power_down_guard_count;
     try std.testing.expectError(SdhiError.IoError, sd.probeAndInitCard());
+    try std.testing.expect(!sd.rails_powered);
+    try std.testing.expect(!sd.card_initialized);
+    try std.testing.expect(!mock.sdIoReq());
+    try std.testing.expect(!mock.sdPwrEn());
+    try std.testing.expect(mock.teardown_seq_ok);
+    try std.testing.expectEqual(guards_before_bad_cmd8 + 1, sd.power_down_guard_count);
+    try std.testing.expect((mock.mstpcrc & regs.mstp_sdhi1_bit) != 0);
+}
+
+test "HardwareSdhiBlockIo powers down rails cleanly on CMD8 and ACMD41 init failure" {
+    const FaultMode = enum { cmd0_timeout, cmd8_timeout, acmd41_timeout };
+    const FaultMockBus = struct {
+        fault: FaultMode,
+        mstpcrc: u32 = 0xFFFF_FFFF,
+        port_out: [14]u16 = @splat(0),
+        teardown_seq_ok: bool = true,
+        soft_rst: u32 = 0,
+        sd_info1: u32 = 0,
+        rsp: [4]u32 = @splat(0),
+        app_pending: bool = false,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{
+                .ptr = @ptrCast(self),
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = noop,
+            };
+        }
+
+        fn sdPwrEn(self: *const @This()) bool {
+            return (self.port_out[1] & (@as(u16, 1) << 6)) != 0;
+        }
+        fn sdIoReq(self: *const @This()) bool {
+            return (self.port_out[4] & (@as(u16, 1) << 14)) != 0;
+        }
+
+        fn noop(_: *anyopaque) void {}
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+
+        fn r32(raw: *anyopaque, addr: usize) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (addr == regs.mstpcrc_addr) return self.mstpcrc;
+            const p4_pcntr2 = hal_mmio.port_io.port0_base + 4 * hal_mmio.port_io.port_stride + hal_mmio.port_io.off_pcntr2;
+            if (addr == p4_pcntr2) {
+                // Card inserted (CD_N=0) and SD_READY=1 whenever rails are up.
+                return if (self.sdPwrEn() and self.sdIoReq()) (@as(u32, 1) << 7) else 0;
+            }
+            if (addr >= regs.sdhi1_base and addr < regs.sdhi1_base + 0x200) {
+                if ((self.mstpcrc & regs.mstp_sdhi1_bit) != 0) return 0;
+                return switch (addr - regs.sdhi1_base) {
+                    regs.off_sd_rsp10 => self.rsp[0],
+                    regs.off_sd_rsp32 => self.rsp[1],
+                    regs.off_sd_rsp54 => self.rsp[2],
+                    regs.off_sd_rsp76 => self.rsp[3],
+                    regs.off_sd_info1 => self.sd_info1,
+                    else => 0,
+                };
+            }
+            return 0;
+        }
+
+        fn w32(raw: *anyopaque, addr: usize, val: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (addr == regs.mstpcrc_addr) {
+                self.mstpcrc = val;
+                return;
+            }
+            for ([_]u4{ 1, 4 }) |port| {
+                if (addr == hal_mmio.port_io.pcntr3Addr(port)) {
+                    const prev_pwr = self.sdPwrEn();
+                    const set_bits: u16 = @truncate(val & 0xFFFF);
+                    const clr_bits: u16 = @truncate((val >> 16) & 0xFFFF);
+                    self.port_out[port] = (self.port_out[port] | set_bits) & ~clr_bits;
+                    if (prev_pwr and !self.sdPwrEn() and self.sdIoReq()) self.teardown_seq_ok = false;
+                    return;
+                }
+            }
+            if (addr >= regs.sdhi1_base and addr < regs.sdhi1_base + 0x200) {
+                if ((self.mstpcrc & regs.mstp_sdhi1_bit) != 0) return;
+                switch (addr - regs.sdhi1_base) {
+                    regs.off_soft_rst => self.soft_rst = val,
+                    regs.off_sd_info1 => self.sd_info1 &= val,
+                    regs.off_sd_cmd => self.issueCmd(val & 0x3F),
+                    else => {},
+                }
+            }
+        }
+
+        fn issueCmd(self: *@This(), cmd: u32) void {
+            if ((self.soft_rst & 1) == 0) return;
+            const was_app = self.app_pending;
+            self.app_pending = (cmd == regs.cmd_app_cmd);
+            if (self.fault == .cmd0_timeout and cmd == regs.cmd_go_idle) return;
+            if (self.fault == .cmd8_timeout and cmd == regs.cmd_send_if_cond) return;
+            if (cmd == regs.cmd_sd_send_op_cond and was_app) {
+                if (self.fault == .acmd41_timeout) {
+                    // Never clear OCR busy bit (bit 31 stays 0).
+                    self.rsp = .{ 0x00FF_8000, 0, 0, 0 };
+                    self.sd_info1 |= regs.info1_rspend;
+                    return;
+                }
+            }
+            self.rsp = switch (cmd) {
+                regs.cmd_send_if_cond => .{ regs.cmd8_arg_vhs_2v7_3v6, 0, 0, 0 },
+                regs.cmd_app_cmd => .{ 0x0000_0920, 0, 0, 0 },
+                else => .{ 0x0000_0900, 0, 0, 0 },
+            };
+            self.sd_info1 |= regs.info1_rspend;
+        }
+    };
+
+    inline for ([_]FaultMode{ .cmd0_timeout, .cmd8_timeout, .acmd41_timeout }) |mode| {
+        var mock = FaultMockBus{ .fault = mode };
+        var sd = HardwareSdhiBlockIo.init(mock.bus());
+        sd.poll_budget = 8;
+        sd.ready_poll_budget = 8;
+        sd.acmd41_max_rounds = 4;
+
+        try std.testing.expectError(SdhiError.Timeout, sd.probeAndInitCard());
+        try std.testing.expect(!sd.rails_powered);
+        try std.testing.expect(!sd.card_initialized);
+        try std.testing.expectEqual(@as(u32, 1), sd.power_down_guard_count);
+        try std.testing.expect(!mock.sdIoReq());
+        try std.testing.expect(!mock.sdPwrEn());
+        try std.testing.expect(mock.teardown_seq_ok);
+        try std.testing.expect((mock.mstpcrc & regs.mstp_sdhi1_bit) != 0);
+    }
 }

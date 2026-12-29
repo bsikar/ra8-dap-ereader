@@ -312,9 +312,46 @@ const GlyphCache = struct {
     }
 };
 
+const ascii_adv_slots: usize = 8;
+const ascii_adv_count: usize = 0x7E - 0x20 + 1;
+
+const AsciiAdvSlot = struct {
+    valid: bool = false,
+    px_h: u8 = 0,
+    bold: bool = false,
+    adv: [ascii_adv_count]u8 = @splat(0),
+};
+
+const AsciiAdvCache = struct {
+    slots: [ascii_adv_slots]AsciiAdvSlot = @splat(.{}),
+    next_evict: u8 = 0,
+
+    fn reset(self: *AsciiAdvCache) void {
+        @memset(&self.slots, .{});
+        self.next_evict = 0;
+    }
+
+    fn slotFor(self: *AsciiAdvCache, px_h: u8, bold: bool) *[ascii_adv_count]u8 {
+        for (&self.slots) |*s| {
+            if (s.valid and s.px_h == px_h and s.bold == bold) return &s.adv;
+        }
+        for (&self.slots) |*s| {
+            if (!s.valid) {
+                s.* = .{ .valid = true, .px_h = px_h, .bold = bold };
+                return &s.adv;
+            }
+        }
+        const idx: usize = self.next_evict % ascii_adv_slots;
+        self.next_evict = @intCast((idx + 1) % ascii_adv_slots);
+        self.slots[idx] = .{ .valid = true, .px_h = px_h, .bold = bold };
+        return &self.slots[idx].adv;
+    }
+};
+
 var primary_font_parsed: ?fw_ttf.Font = null;
 var attached_fallback_font: ?*const ttf_fallback.FallbackFont = null;
 var glyph_cache: GlyphCache = .{};
+var ascii_adv_cache: AsciiAdvCache = .{};
 
 fn getPrimaryFont() *const fw_ttf.Font {
     if (primary_font_parsed == null) {
@@ -361,12 +398,14 @@ pub fn faceMetricsPx(px_height: u8) FaceMetrics {
 pub fn attachFallbackFont(fb: *const ttf_fallback.FallbackFont) void {
     attached_fallback_font = fb;
     glyph_cache.reset();
+    ascii_adv_cache.reset();
 }
 
 /// Detaches any active `FallbackFont` so non-embedded codepoints fall back to `'?'`.
 pub fn detachFallbackFont() void {
     attached_fallback_font = null;
     glyph_cache.reset();
+    ascii_adv_cache.reset();
 }
 
 /// Returns the currently attached `FallbackFont`, if any.
@@ -389,6 +428,7 @@ pub fn glyphCacheStats() CacheStats {
 /// Clears all entries from the static LRU glyph cache.
 pub fn resetGlyphCache() void {
     glyph_cache.reset();
+    ascii_adv_cache.reset();
 }
 
 /// Returns the longest prefix length `<= slice.len` that does not split a UTF-8 codepoint.
@@ -493,6 +533,16 @@ fn glyphAdvancePx(face: *const fw_ttf.Font, gid: u16, scale: f32, bold: bool) u8
 }
 
 fn codepointAdvancePx(px_h: u8, bold: bool, cp: u21) u8 {
+    if (cp >= 0x20 and cp <= 0x7E) {
+        const slot = ascii_adv_cache.slotFor(px_h, bold);
+        const idx: usize = @intCast(cp - 0x20);
+        const cached = slot[idx];
+        if (cached != 0) return cached;
+        const r = resolveCodepoint(px_h, cp);
+        const adv = glyphAdvancePx(r.face, r.gid, r.scale, bold);
+        slot[idx] = adv;
+        return adv;
+    }
     const r = resolveCodepoint(px_h, cp);
     return glyphAdvancePx(r.face, r.gid, r.scale, bold);
 }
@@ -520,11 +570,23 @@ pub fn ascent(font: FontId) u16 {
 /// Measures the exact horizontal advance width in pixels of UTF-8 `text` at `px_height`.
 pub fn measureTextPx(px_height: u8, bold: bool, text: []const u8) u16 {
     const px_h = clampPxHeight(px_height);
+    const ascii_slot = ascii_adv_cache.slotFor(px_h, bold);
     var it = Utf8CodepointIter{ .text = text };
     var total: u32 = 0;
     while (it.next()) |cp| {
         if (cp == '\n') break;
-        total += codepointAdvancePx(px_h, bold, cp);
+        if (cp >= 0x20 and cp <= 0x7E) {
+            const idx: usize = @intCast(cp - 0x20);
+            var adv = ascii_slot[idx];
+            if (adv == 0) {
+                const r = resolveCodepoint(px_h, cp);
+                adv = glyphAdvancePx(r.face, r.gid, r.scale, bold);
+                ascii_slot[idx] = adv;
+            }
+            total += adv;
+        } else {
+            total += codepointAdvancePx(px_h, bold, cp);
+        }
     }
     return @intCast(@min(total, std.math.maxInt(u16)));
 }

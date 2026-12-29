@@ -36,6 +36,8 @@ pub const cbz_pages = @import("cbz_pages.zig");
 pub const sd_dict = @import("sd_dict.zig");
 pub const translate_bridge = @import("translate_bridge.zig");
 pub const vocab_builder = @import("vocab_builder.zig");
+pub const pdf_pages = @import("pdf_pages.zig");
+pub const local_translate_runner = @import("local_translate_runner.zig");
 
 pub const SdDict = sd_dict.SdDict;
 pub const StarDictReader = sd_dict.StarDictReader;
@@ -50,6 +52,11 @@ pub const CbzPageLoaderHook = cbz_decoder.CbzPageLoaderHook;
 pub const CbzRenderBuffers = cbz_pages.CbzRenderBuffers;
 pub const CbzPageRenderer = cbz_pages.CbzPageRenderer;
 pub const ImagePageHook = cbz_pages.ImagePageHook;
+pub const PdfPageRenderer = pdf_pages.PdfPageRenderer;
+pub const PdfRenderBuffers = pdf_pages.PdfRenderBuffers;
+pub const LocalTranslateRunner = local_translate_runner.LocalTranslateRunner;
+pub const TranslateFileHook = local_translate_runner.TranslateFileHook;
+pub const LocalRunnerBuffers = local_translate_runner.LocalRunnerBuffers;
 
 pub const ReaderSettings = settings.ReaderSettings;
 pub const ReadingSettings = settings.ReadingSettings;
@@ -143,5 +150,7 @@ test {
     _ = sd_dict;
     _ = translate_bridge;
     _ = vocab_builder;
+    _ = pdf_pages;
+    _ = local_translate_runner;
     _ = @import("deep_hardening.zig");
 }

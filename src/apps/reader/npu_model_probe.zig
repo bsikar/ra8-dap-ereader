@@ -282,11 +282,11 @@ pub fn validateTmntHeader(head: []const u8, file_size: ?u64) ContainerError!Tmnt
 
     if (nmt_model == 0 or nmt_model > 3) return error.OutOfRange;
     if (num_heads == 0 or num_heads > 16) return error.OutOfRange;
-    if (num_enc == 0 or num_enc > 16) return error.OutOfRange;
-    if (num_dec == 0 or num_dec > 16) return error.OutOfRange;
+    if (num_enc == 0 or num_enc > 32) return error.OutOfRange;
+    if (num_dec == 0 or num_dec > 32) return error.OutOfRange;
     if (d_model == 0 or d_model > 2048 or (d_model % num_heads) != 0) return error.OutOfRange;
     if (d_ff == 0 or d_ff > 8192) return error.OutOfRange;
-    if (max_seq_len == 0 or max_seq_len > 1024) return error.OutOfRange;
+    if (max_seq_len == 0 or max_seq_len > 2048) return error.OutOfRange;
     if (reserved_hdr != 0) return error.InvalidFlags;
     if (vocab_size == 0 or vocab_size > tmnt_max_vocab) return error.OutOfRange;
     if (unk_id >= vocab_size or bos_id >= vocab_size or eos_id >= vocab_size or pad_id >= vocab_size) {
@@ -537,4 +537,42 @@ test "npu_model_probe validates TMNT and TRN1 headers and CRC-32 sidecar" {
 
     trn[0x40] = 1;
     try std.testing.expectError(error.ChecksumMismatch, validateTrn1Sidecar(&trn));
+}
+
+test "npu_model_probe accepts TMNT up to 32 enc/dec layers and max_seq_len 2048 (M5)" {
+    var tmnt: [tmnt_header_bytes]u8 = @splat(0);
+    std.mem.writeInt(u32, tmnt[0x00..0x04], tmnt_magic, .little);
+    std.mem.writeInt(u16, tmnt[0x04..0x06], tmnt_version, .little);
+    std.mem.writeInt(u16, tmnt[0x06..0x08], tmnt_flag_decoder_ssru, .little);
+    // 32 enc + 32 dec SSRU => 8 + 16*32 + 21*32 = 1192 tensors => dir_end = 84 + 28608 = 28692.
+    std.mem.writeInt(u32, tmnt[0x08..0x0C], 30_000, .little);
+    tmnt[0x14] = 2; // ja-en
+    tmnt[0x15] = 8; // num_heads
+    tmnt[0x16] = 32; // num_enc
+    tmnt[0x17] = 32; // num_dec
+    std.mem.writeInt(u16, tmnt[0x18..0x1A], 512, .little); // d_model
+    std.mem.writeInt(u16, tmnt[0x1A..0x1C], 2048, .little); // d_ff
+    std.mem.writeInt(u16, tmnt[0x1C..0x1E], 2048, .little); // max_seq
+    std.mem.writeInt(u32, tmnt[0x20..0x24], 32000, .little);
+    std.mem.writeInt(u32, tmnt[0x24..0x28], 0, .little);
+    std.mem.writeInt(u32, tmnt[0x28..0x2C], 1, .little);
+    std.mem.writeInt(u32, tmnt[0x2C..0x30], 2, .little);
+    std.mem.writeInt(u32, tmnt[0x30..0x34], 3, .little);
+    std.mem.writeInt(u32, tmnt[0x34..0x38], @bitCast(@as(f32, 1e-6)), .little);
+    std.mem.writeInt(u32, tmnt[0x48..0x4C], 1192, .little);
+    std.mem.writeInt(u32, tmnt[0x4C..0x50], 28692, .little);
+    std.mem.writeInt(u32, tmnt[0x50..0x54], 1308, .little);
+
+    const hdr = try validateTmntHeader(&tmnt, 30_000);
+    try std.testing.expectEqual(@as(u8, 32), hdr.num_enc_layers);
+    try std.testing.expectEqual(@as(u8, 32), hdr.num_dec_layers);
+    try std.testing.expectEqual(@as(u16, 2048), hdr.max_seq_len);
+
+    // 33 layers and 2049 max_seq must still be rejected.
+    var bad_layers = tmnt;
+    bad_layers[0x16] = 33;
+    try std.testing.expectError(error.OutOfRange, validateTmntHeader(&bad_layers, 30_000));
+    var bad_seq = tmnt;
+    std.mem.writeInt(u16, bad_seq[0x1C..0x1E], 2049, .little);
+    try std.testing.expectError(error.OutOfRange, validateTmntHeader(&bad_seq, 30_000));
 }

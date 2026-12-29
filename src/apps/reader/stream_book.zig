@@ -441,6 +441,14 @@ pub noinline fn openBookFromLibraryImpl(app: anytype, book_id: u32) bool {
                 if (!app.openCbzFromBytes(book_id, raw_bytes)) return app.failLibraryOpen("Invalid CBZ archive");
                 app.active_archive_len = n;
             },
+            .pdf => {
+                if (!app.openPdfFromBytes(book_id, raw_bytes, saved)) return app.failLibraryOpen("Invalid PDF document");
+                app.active_archive_len = n;
+            },
+            .djvu => {
+                if (!app.openDjvuFromBytes(book_id, raw_bytes, saved)) return app.failLibraryOpen("Invalid DjVu document");
+                app.active_archive_len = n;
+            },
             else => return app.failLibraryOpen("Unsupported book format"),
         }
     } else |err| {

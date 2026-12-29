@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const board = @import("board");
 
 pub inline fn pcmMemoryBarrier() void {
@@ -59,6 +60,182 @@ pub const PcmStagingRing = struct {
     }
 };
 
+/// Default bounded poll iterations waiting for `AUDIO_AUX_PG` (`PC14`) after `AUDIO_AUX_EN=1`.
+pub const default_aux_pg_poll_limit: u32 = 4096;
+
+/// Returns true when hardware `AUDIO_THERM_ALERT_N` or `AUDIO_FLT_N` is asserted LOW.
+pub fn hasAudioHardwareFault(mmio: board.hal_mmio.MmioBus) bool {
+    const therm_alert = !board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.therm_alert_n).readHigh();
+    const amp_fault = !board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.fault_n).readHigh();
+    return therm_alert or amp_fault;
+}
+
+/// Polls `AUDIO_AUX_PG` (`PC14`, active-high) up to `max_polls` iterations.
+pub fn pollAudioAuxPowerGood(mmio: board.hal_mmio.MmioBus, max_polls: u32) bool {
+    const pg = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.aux_pg);
+    var i: u32 = 0;
+    while (i < max_polls) : (i += 1) {
+        if (pg.readHigh()) return true;
+        mmio.barrier();
+    }
+    return pg.readHigh();
+}
+
+/// Enforces Rev 1.1 safe audio HV rail enable sequence before asserting `AUDIO_DESK_EN` (`+/-12V0_HP`):
+/// 1. Drive `AUDIO_MUTE_RELAY_N = 0` (output muted).
+/// 2. Verify `AUDIO_AUX_EN = 1` and poll `AUDIO_AUX_PG` (`PC14`) high.
+/// 3. Verify `AUDIO_THERM_ALERT_N` and `AUDIO_FLT_N` are both unasserted (HIGH).
+/// 4. Assert `AUDIO_DESK_EN = 1` only if all guards pass; otherwise fail closed with `AUDIO_DESK_EN = 0`.
+pub fn tryEnableDesktopHvGuarded(mmio: board.hal_mmio.MmioBus, aux_pg_poll_limit: u32) bool {
+    var mute_n = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.mute_relay_n);
+    var desk = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.desk_en);
+    const aux = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.aux_en);
+
+    mute_n.writeHigh(false);
+    desk.writeHigh(false);
+    mmio.barrier();
+
+    if (!aux.readHigh()) return false;
+    if (!pollAudioAuxPowerGood(mmio, aux_pg_poll_limit)) return false;
+    if (hasAudioHardwareFault(mmio)) return false;
+
+    desk.writeHigh(true);
+    mmio.barrier();
+    return true;
+}
+
+/// Amp rail stage selector mirroring `fw_os_audio.protocol.AmpRailLevel` without importing `fw_os_audio`.
+pub const AmpRailStage = enum(u8) {
+    off = 0,
+    portable_5v = 1,
+    desktop_8v5 = 2,
+    desktop_12v = 3,
+};
+
+/// Hardware-safe Rev 1.1 audio rail sequencer enforcing `AUDIO_MUTE_RELAY_N=0`,
+/// `AUDIO_AUX_EN=1`, `AUDIO_AUX_PG` (`PC14`) polling, and `AUDIO_THERM_ALERT_N` /
+/// `AUDIO_FLT_N` fault checks before enabling `+/-12V0_HP` (`AUDIO_DESK_EN`).
+pub fn applyAmpRailStage(mmio: board.hal_mmio.MmioBus, stage: AmpRailStage, aux_pg_poll_limit: u32) bool {
+    var mute_n = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.mute_relay_n);
+    var aux = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.aux_en);
+    var desk = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.desk_en);
+    var hv = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_rail_sel);
+
+    // Always mute output relay BEFORE changing any supply rail.
+    mute_n.writeHigh(false);
+    mmio.barrier();
+
+    if (stage == .off) {
+        desk.writeHigh(false);
+        hv.writeHigh(false);
+        mmio.barrier();
+        aux.writeHigh(false);
+        mmio.barrier();
+        return true;
+    }
+
+    const want_desktop = (stage == .desktop_8v5 or stage == .desktop_12v);
+    desk.writeHigh(false);
+    if (want_desktop and hasAudioHardwareFault(mmio)) {
+        hv.writeHigh(false);
+        mmio.barrier();
+        return false;
+    }
+
+    aux.writeHigh(true);
+    mmio.barrier();
+    if (!pollAudioAuxPowerGood(mmio, aux_pg_poll_limit)) {
+        hv.writeHigh(false);
+        desk.writeHigh(false);
+        mmio.barrier();
+        return false;
+    }
+
+    if (want_desktop) {
+        if (hasAudioHardwareFault(mmio)) {
+            hv.writeHigh(false);
+            desk.writeHigh(false);
+            mmio.barrier();
+            return false;
+        }
+        hv.writeHigh(stage == .desktop_12v);
+        mmio.barrier();
+        desk.writeHigh(true);
+    } else {
+        hv.writeHigh(false);
+        desk.writeHigh(false);
+    }
+    mmio.barrier();
+    return true;
+}
+
+/// Maps a PCM sample rate in Hz to `Es9039Controller`'s `DacSampleRate`.
+pub fn dacSampleRateFromHz(sample_rate_hz: u32) board.audio_dsp_pro.DacSampleRate {
+    return switch (sample_rate_hz) {
+        44_100 => .pcm_44k1,
+        48_000 => .pcm_48k,
+        88_200 => .pcm_88k2,
+        96_000 => .pcm_96k,
+        176_400 => .pcm_176k4,
+        192_000 => .pcm_192k,
+        352_800 => .pcm_352k8,
+        384_000 => .pcm_384k,
+        705_600 => .pcm_705k6,
+        768_000 => .pcm_768k,
+        else => if (sample_rate_hz != 0 and (sample_rate_hz % 44_100) == 0) .pcm_44k1 else .pcm_48k,
+    };
+}
+
+/// Maps PCM bit depth (`16`/`24`/`32`) to `Es9039Controller`'s `DacBitDepth`.
+pub fn dacBitDepthFromBits(bit_depth: u8) board.audio_dsp_pro.DacBitDepth {
+    return switch (bit_depth) {
+        16 => .bits_16,
+        24 => .bits_24,
+        else => .bits_32,
+    };
+}
+
+/// Selects the dual-oscillator MCLK family (45.1584 MHz vs 49.152 MHz) for `rate`.
+pub fn mclkFamilyFromRate(rate: board.audio_dsp_pro.DacSampleRate) board.clocks.audio_mclk.Family {
+    return if (rate.is44k1Family()) .family_44k1 else .family_48k;
+}
+
+/// Switches `XU_CLK_SEL` (45.1584 MHz vs 49.152 MHz) and ES9039Q2M format/clock gears
+/// under full mute-relay + DAC mute guard so 44.1 <-> 48 kHz transitions never produce
+/// an ~8.8-11.4% pitch error or click/pop.
+pub fn applyGuardedFormatAndMclk(
+    dac: *board.audio_dsp_pro.Es9039Controller,
+    mmio: ?board.hal_mmio.MmioBus,
+    current_family: *?board.clocks.audio_mclk.Family,
+    rate: board.audio_dsp_pro.DacSampleRate,
+    depth: board.audio_dsp_pro.DacBitDepth,
+) board.audio_dsp_pro.DacError!void {
+    const target_family = mclkFamilyFromRate(rate);
+    const family_changed = (current_family.* == null) or (current_family.*.? != target_family);
+    const format_changed = dac.input_mode != .i2s_pcm or dac.sample_rate != rate or dac.bit_depth != depth;
+    if (!family_changed and !format_changed) return;
+
+    const was_muted = dac.muted;
+    if (family_changed) {
+        if (!was_muted) {
+            try dac.setMute(true);
+            dac.guard.delayMs(dac.guard.ctx, dac.mute_settle_ms);
+        } else {
+            dac.guard.setMuteRelay(dac.guard.ctx, true);
+        }
+        if (mmio) |bus| {
+            board.clock_tree_hw.selectAudioMclk(bus, target_family, true) catch return error.I2cBusError;
+        }
+        current_family.* = target_family;
+    }
+
+    try dac.setFormatGuarded(.i2s_pcm, rate, depth);
+
+    if (family_changed and !was_muted) {
+        try dac.setMute(false);
+    }
+}
+
 /// Build an `Es9039Controller` guarded by Rev 1.1 `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424)
 /// and cross-core `Riic0BusLock` ownership + `RIIC0.ICCR2` busy verification.
 pub fn makeEs9039Controller(mmio_ptr: *const board.hal_mmio.MmioBus) board.audio_dsp_pro.Es9039Controller {
@@ -95,7 +272,12 @@ pub fn makeEs9039Controller(mmio_ptr: *const board.hal_mmio.MmioBus) board.audio
             writePin(ctx, board.gpio.audio.mute_relay_n, !muted);
         }
         fn setHv(ctx: ?*anyopaque, en: bool) void {
-            writePin(ctx, board.gpio.audio.desk_en, en);
+            const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
+            if (!en) {
+                writePin(ctx, board.gpio.audio.desk_en, false);
+                return;
+            }
+            _ = tryEnableDesktopHvGuarded(m.*, default_aux_pg_poll_limit);
         }
         fn setRoute(ctx: ?*anyopaque, route: board.audio_dsp_pro.OutputRouteKind) void {
             writePin(ctx, board.gpio.audio.out_sel, route == .bal_4_4mm);
@@ -208,6 +390,7 @@ pub const Ssie1Hw = struct {
 
     pub const ssifsr_rdf: u32 = 1 << 0;
     pub const ssifsr_rdc_mask: u32 = 0x0000_3F00;
+    pub const ssifsr_rdc_shift: u5 = 8;
     pub const ssifsr_tde: u32 = 1 << 16;
     pub const ssifsr_tdc_mask: u32 = 0x3F00_0000;
     pub const ssifsr_tdc_shift: u5 = 24;
@@ -262,16 +445,33 @@ pub const Ssie1Hw = struct {
         return true;
     }
 
+    /// Non-blocking RX FIFO occupancy check via `SSIFSR.RDC[5:0]` (never pops `SSIFRDR`).
+    pub fn rxFifoAvailWords(mmio: board.hal_mmio.MmioBus) u32 {
+        const fsr = mmio.read32(base_addr + off_ssifsr);
+        return (fsr & ssifsr_rdc_mask) >> ssifsr_rdc_shift;
+    }
+
     /// Non-blocking stereo RX read from `SSIFRDR` (`0x4025_D11C`) when `REN == 1`.
-    /// Returns `null` when RX is disabled or ADC is asleep/silent with empty FIFO.
+    /// On silicon (`!build_options.emu_bridges`), strictly checks `SSIFSR.RDC >= 2`
+    /// BEFORE popping `SSIFRDR` so a single-word arrival never splits an L/R stereo pair
+    /// and causes permanent channel desync (Rev 1.1 `TLV320ADC5120 SDOUT` routes to
+    /// `XU316`, not `SSIE1_B`). Under `-Demu-bridges=true` (`-Dwith-emu=true`),
+    /// `ra8-emulator`'s `ssie.zig` serves attached `rx_source` words on `SSIFRDR` reads
+    /// with `RDC == 0`, so `RDC == 0` falls back to non-zero sample reads while `RDC == 1`
+    /// remains strictly blocked.
     pub fn tryReadStereoFrame(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus) ?[2]i32 {
         if (!self.rx_enabled) return null;
-        const fsr = mmio.read32(base_addr + off_ssifsr);
+        const rdc = rxFifoAvailWords(mmio);
+        if (rdc < 2) {
+            if (!build_options.emu_bridges or rdc != 0) return null;
+            const wl = mmio.read32(base_addr + off_ssifrdr);
+            const wr = mmio.read32(base_addr + off_ssifrdr);
+            if (wl == 0 and wr == 0) return null;
+            self.rx_words +|= 2;
+            return .{ @bitCast(wl), @bitCast(wr) };
+        }
         const wl = mmio.read32(base_addr + off_ssifrdr);
         const wr = mmio.read32(base_addr + off_ssifrdr);
-        if ((fsr & (ssifsr_rdf | ssifsr_rdc_mask)) == 0 and wl == 0 and wr == 0) {
-            return null;
-        }
         self.rx_words +|= 2;
         return .{ @bitCast(wl), @bitCast(wr) };
     }
@@ -479,4 +679,301 @@ test "Riic0BusLock detects CPU0 Dekker contention and live RIIC0.ICCR2 bus busy 
     lock.cpu0_want = 0;
     try std.testing.expect(lock.tryAcquireCpu1(hw.bus(), 8));
     lock.releaseCpu1(hw.bus());
+}
+
+test "Ssie1Hw.tryReadStereoFrame checks SSIFSR.RDC >= 2 before popping SSIFRDR (C6)" {
+    const MockRxBus = struct {
+        ssifsr: u32 = 0,
+        fifo: [4]u32 = .{ 0x1111_0001, 0x2222_0002, 0x3333_0003, 0x4444_0004 },
+        fifo_idx: usize = 0,
+        rdr_reads: u32 = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssifsr) return self.ssifsr;
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssifrdr) {
+                self.rdr_reads += 1;
+                const v = self.fifo[self.fifo_idx % self.fifo.len];
+                self.fifo_idx += 1;
+                return v;
+            }
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var mock = MockRxBus{};
+    var ssie = Ssie1Hw{ .initialized = true, .rx_enabled = true };
+
+    // RDC == 0 (idle / Rev 1.1 ADC routed to XU316): must NOT pop SSIFRDR.
+    mock.ssifsr = 0;
+    try std.testing.expectEqual(@as(?[2]i32, null), ssie.tryReadStereoFrame(mock.bus()));
+    try std.testing.expectEqual(@as(u32, 0), mock.rdr_reads);
+
+    // RDC == 1 (only left channel arrived): must NOT pop SSIFRDR (prevents permanent L/R desync).
+    mock.ssifsr = Ssie1Hw.ssifsr_rdf | (@as(u32, 1) << Ssie1Hw.ssifsr_rdc_shift);
+    try std.testing.expectEqual(@as(?[2]i32, null), ssie.tryReadStereoFrame(mock.bus()));
+    try std.testing.expectEqual(@as(u32, 0), mock.rdr_reads);
+
+    // RDC == 2 (complete stereo pair ready): pops exact L/R pair intact.
+    mock.ssifsr = Ssie1Hw.ssifsr_rdf | (@as(u32, 2) << Ssie1Hw.ssifsr_rdc_shift);
+    const fr = ssie.tryReadStereoFrame(mock.bus()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), mock.rdr_reads);
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, 0x1111_0001))), fr[0]);
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, 0x2222_0002))), fr[1]);
+    try std.testing.expectEqual(@as(u32, 2), ssie.rx_words);
+}
+
+test "applyAmpRailStage enforces AUDIO_MUTE_RELAY_N=0, AUDIO_AUX_PG poll, and therm/fault checks before AUDIO_DESK_EN (M2)" {
+    const PinEv = struct { bank: u8, pin: u4, high: bool };
+    const MockRailBus = struct {
+        port_in: [16]u32 = @splat(0),
+        port_out: [16]u32 = @splat(0),
+        pg_ready_after_polls: u32 = 0,
+        pg_polls: u32 = 0,
+        never_pg: bool = false,
+        log: [32]PinEv = undefined,
+        log_len: usize = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+        fn setInput(self: *@This(), sig: board.gpio.Signal, high: bool) void {
+            const bit: u32 = @as(u32, 1) << sig.port.pin;
+            if (high) self.port_in[sig.port.bank] |= bit else self.port_in[sig.port.bank] &= ~bit;
+        }
+        fn outHigh(self: *const @This(), sig: board.gpio.Signal) bool {
+            return (self.port_out[sig.port.bank] & (@as(u32, 1) << sig.port.pin)) != 0;
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr2) {
+                    if (bank == board.gpio.audio.aux_pg.port.bank and !self.never_pg) {
+                        self.pg_polls += 1;
+                        if (self.pg_polls >= self.pg_ready_after_polls and self.outHigh(board.gpio.audio.aux_en)) {
+                            self.setInput(board.gpio.audio.aux_pg, true);
+                        }
+                    }
+                    return self.port_in[bank];
+                }
+                return self.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    const set_bits = val & 0xFFFF;
+                    const clr_bits = val >> 16;
+                    self.port_out[bank] |= set_bits;
+                    self.port_out[bank] &= ~clr_bits;
+                    self.port_in[bank] |= set_bits;
+                    self.port_in[bank] &= ~clr_bits;
+                    if (self.log_len < self.log.len) {
+                        if (set_bits != 0) {
+                            self.log[self.log_len] = .{ .bank = @intCast(bank), .pin = @intCast(@ctz(set_bits)), .high = true };
+                            self.log_len += 1;
+                        } else if (clr_bits != 0) {
+                            self.log[self.log_len] = .{ .bank = @intCast(bank), .pin = @intCast(@ctz(clr_bits)), .high = false };
+                            self.log_len += 1;
+                        }
+                    }
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    // 1. Healthy bringup: AUDIO_MUTE_RELAY_N=0 -> AUDIO_AUX_EN=1 -> poll AUDIO_AUX_PG -> AUDIO_DESK_EN=1.
+    var mock = MockRailBus{ .pg_ready_after_polls = 3 };
+    mock.setInput(board.gpio.audio.therm_alert_n, true);
+    mock.setInput(board.gpio.audio.fault_n, true);
+    mock.setInput(board.gpio.audio.mute_relay_n, true);
+    try std.testing.expect(applyAmpRailStage(mock.bus(), .desktop_12v, 16));
+    try std.testing.expect(!mock.outHigh(board.gpio.audio.mute_relay_n));
+    try std.testing.expect(mock.outHigh(board.gpio.audio.aux_en));
+    try std.testing.expect(mock.outHigh(board.gpio.audio.hp_rail_sel));
+    try std.testing.expect(mock.outHigh(board.gpio.audio.desk_en));
+    try std.testing.expect(mock.pg_polls >= 3);
+    // First write MUST drive AUDIO_MUTE_RELAY_N LOW.
+    try std.testing.expectEqual(board.gpio.audio.mute_relay_n.port.bank, mock.log[0].bank);
+    try std.testing.expectEqual(board.gpio.audio.mute_relay_n.port.pin, mock.log[0].pin);
+    try std.testing.expect(!mock.log[0].high);
+
+    // 2. AUDIO_AUX_PG never rises -> refuses AUDIO_DESK_EN.
+    var no_pg = MockRailBus{ .never_pg = true };
+    no_pg.setInput(board.gpio.audio.therm_alert_n, true);
+    no_pg.setInput(board.gpio.audio.fault_n, true);
+    try std.testing.expect(!applyAmpRailStage(no_pg.bus(), .desktop_12v, 8));
+    try std.testing.expect(!no_pg.outHigh(board.gpio.audio.desk_en));
+    try std.testing.expect(!no_pg.outHigh(board.gpio.audio.mute_relay_n));
+
+    // 3. AUDIO_THERM_ALERT_N asserted LOW -> refuses AUDIO_DESK_EN.
+    var therm = MockRailBus{ .pg_ready_after_polls = 1 };
+    therm.setInput(board.gpio.audio.therm_alert_n, false);
+    therm.setInput(board.gpio.audio.fault_n, true);
+    try std.testing.expect(!applyAmpRailStage(therm.bus(), .desktop_12v, 8));
+    try std.testing.expect(!therm.outHigh(board.gpio.audio.desk_en));
+
+    // 4. AUDIO_FLT_N asserted LOW -> refuses AUDIO_DESK_EN.
+    var flt = MockRailBus{ .pg_ready_after_polls = 1 };
+    flt.setInput(board.gpio.audio.therm_alert_n, true);
+    flt.setInput(board.gpio.audio.fault_n, false);
+    try std.testing.expect(!applyAmpRailStage(flt.bus(), .desktop_8v5, 8));
+    try std.testing.expect(!flt.outHigh(board.gpio.audio.desk_en));
+
+    // 5. Stage .off tears down mute -> desk -> aux cleanly.
+    try std.testing.expect(applyAmpRailStage(mock.bus(), .off, 8));
+    try std.testing.expect(!mock.outHigh(board.gpio.audio.desk_en));
+    try std.testing.expect(!mock.outHigh(board.gpio.audio.aux_en));
+    try std.testing.expect(!mock.outHigh(board.gpio.audio.mute_relay_n));
+}
+
+test "applyGuardedFormatAndMclk switches XU_CLK_SEL while muted across 44.1 <-> 48 kHz families (M1)" {
+    const MockMclkBus = struct {
+        xu_clk_sel_high: bool = true,
+        xu_clk_writes: u32 = 0,
+        mute_relay_high_at_clk_switch: bool = true,
+        port_out: [16]u32 = @splat(0),
+        i2c_regs: [32]u8 = @splat(0),
+        i2c_len: usize = 0,
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{
+                .ptr = self,
+                .read8Fn = r8,
+                .write8Fn = w8,
+                .read16Fn = r16,
+                .write16Fn = w16,
+                .read32Fn = r32,
+                .write32Fn = w32,
+                .barrierFn = bar,
+            };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const p = board.gpio.audio.xu_clk_sel.port;
+            if (addr == board.hal_mmio.port_io.pcntr3Addr(p.bank)) {
+                const bit: u32 = @as(u32, 1) << p.pin;
+                if ((val & bit) != 0) {
+                    self.xu_clk_sel_high = true;
+                    self.xu_clk_writes += 1;
+                    self.mute_relay_high_at_clk_switch = (self.port_out[board.gpio.audio.mute_relay_n.port.bank] & (@as(u32, 1) << board.gpio.audio.mute_relay_n.port.pin)) != 0;
+                } else if ((val & (bit << 16)) != 0) {
+                    self.xu_clk_sel_high = false;
+                    self.xu_clk_writes += 1;
+                    self.mute_relay_high_at_clk_switch = (self.port_out[board.gpio.audio.mute_relay_n.port.bank] & (@as(u32, 1) << board.gpio.audio.mute_relay_n.port.pin)) != 0;
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+        fn railsReady(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn setMute(ctx: ?*anyopaque, muted: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const mp = board.gpio.audio.mute_relay_n.port;
+            const bit: u32 = @as(u32, 1) << mp.pin;
+            if (!muted) self.port_out[mp.bank] |= bit else self.port_out[mp.bank] &= ~bit;
+        }
+        fn setHv(_: ?*anyopaque, _: bool) void {}
+        fn setRoute(_: ?*anyopaque, _: board.audio_dsp_pro.OutputRouteKind) void {}
+        fn delayMs(_: ?*anyopaque, _: u32) void {}
+        fn i2cWrite(ctx: ?*anyopaque, _: u7, reg: u8, _: u8) board.audio_dsp_pro.DacError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.i2c_len < self.i2c_regs.len) {
+                self.i2c_regs[self.i2c_len] = reg;
+                self.i2c_len += 1;
+            }
+        }
+    };
+
+    var hw = MockMclkBus{};
+    var dac = board.audio_dsp_pro.Es9039Controller{
+        .i2c_ctx = &hw,
+        .i2c_write = MockMclkBus.i2cWrite,
+        .guard = .{
+            .ctx = &hw,
+            .isolatorRailsReady = MockMclkBus.railsReady,
+            .setMuteRelay = MockMclkBus.setMute,
+            .setDesktopHvEnable = MockMclkBus.setHv,
+            .setOutputRoutePin = MockMclkBus.setRoute,
+            .delayMs = MockMclkBus.delayMs,
+        },
+    };
+    try dac.initSafeMuted();
+    try dac.setMute(false);
+
+    var cur_fam: ?board.clocks.audio_mclk.Family = .family_48k;
+    // Switch unmuted 48 kHz -> 44.1 kHz: must mute relay before toggling XU_CLK_SEL LOW, then unmute.
+    try applyGuardedFormatAndMclk(&dac, hw.bus(), &cur_fam, dacSampleRateFromHz(44_100), dacBitDepthFromBits(16));
+    try std.testing.expectEqual(board.clocks.audio_mclk.Family.family_44k1, cur_fam.?);
+    try std.testing.expectEqual(board.clocks.audio_mclk.sel_44k1_level, hw.xu_clk_sel_high);
+    try std.testing.expect(!hw.mute_relay_high_at_clk_switch);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.pcm_44k1, dac.sample_rate);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacBitDepth.bits_16, dac.bit_depth);
+    try std.testing.expect(!dac.muted);
+
+    // Switch back 44.1 kHz -> 96 kHz (48 kHz family): XU_CLK_SEL toggles HIGH while muted.
+    try applyGuardedFormatAndMclk(&dac, hw.bus(), &cur_fam, dacSampleRateFromHz(96_000), dacBitDepthFromBits(24));
+    try std.testing.expectEqual(board.clocks.audio_mclk.Family.family_48k, cur_fam.?);
+    try std.testing.expectEqual(board.clocks.audio_mclk.sel_48k_level, hw.xu_clk_sel_high);
+    try std.testing.expect(!hw.mute_relay_high_at_clk_switch);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.pcm_96k, dac.sample_rate);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacBitDepth.bits_24, dac.bit_depth);
 }

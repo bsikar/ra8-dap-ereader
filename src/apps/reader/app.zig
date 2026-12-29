@@ -28,6 +28,7 @@ const export_mod = @import("export_notes.zig");
 const cbz_pages_mod = @import("cbz_pages.zig");
 const stream_zip_mod = @import("stream_zip.zig");
 const stream_book_mod = @import("stream_book.zig");
+const book_loader_mod = @import("book_loader.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const SdBookEntry = library_mod.SdBookEntry;
@@ -196,17 +197,7 @@ pub const ReaderApp = struct {
     }
 
     noinline fn probeLibraryEpubMetadata(self: *ReaderApp) void {
-        if (self.ctrl.engine.book_open) return;
-        const hook = self.book_loader orelse return;
-        if (hook.scratch_buf.len < 2048) return;
-        for (self.ctrl.shelf.books[0..self.ctrl.shelf.book_count]) |*book| {
-            if (book.format != .epub or book.path_len == 0) continue;
-            const n = hook.load_book_fn(hook.ctx, book.path(), hook.scratch_buf) catch continue;
-            if (n == 0 or n >= hook.scratch_buf.len or hook.scratch_buf.len - n < 512) continue;
-            if (catalog_mod.probeEpubOpfMeta(hook.scratch_buf[0..n], hook.scratch_buf[n..])) |sum| {
-                self.ctrl.shelf.updateBookMetadata(book.id, sum.title(), sum.author());
-            }
-        }
+        book_loader_mod.probeLibraryEpubMetadata(self);
     }
 
     /// Returns the SD path of the currently open book, or `null` if none is open.
@@ -241,48 +232,12 @@ pub const ReaderApp = struct {
     }
 
     pub fn loadEpubChapter(self: *ReaderApp, book_id: u32, opf_xml: []const u8, ncx_xml: ?[]const u8, chapter_xhtml: []const u8, spine_index: u16) epub_mod.EpubError!usize {
-        self.epub_pkg = .{};
-        try epub_mod.parseOpfInto(opf_xml, &self.epub_pkg.?);
-        const pkg = &self.epub_pkg.?;
-        const cfg = self.reflowConfig();
-        self.epub_pages = epub_mod.indexChapterPages(chapter_xhtml, spine_index, cfg);
-        const pages_u32: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
-
-        self.ctrl.engine.openBook(.{
-            .book_id = book_id,
-            .format = .epub,
-            .total_pages = pages_u32,
-            .total_chapters = @intCast(@min(pkg.spine_count, std.math.maxInt(u16))),
-            .rtl_override = if (pkg.rtl_progression) true else null,
-        }, self.ctrl.settings);
-        self.ctrl.engine.current_chapter = spine_index;
-        self.active_chapter_xhtml = chapter_xhtml;
-        self.active_chapter_book_id = book_id;
-        self.active_chapter_spine = spine_index;
-        self.loaded_page_index = 0;
-        if (ncx_xml) |ncx| self.applyNcxToc(ncx, spine_index, false);
-        self.populatePageTextFromXhtml(chapter_xhtml, 0, cfg);
-        self.enterReadingView(book_id);
-        return self.epub_pages.page_count;
+        return book_loader_mod.loadEpubChapter(self, book_id, opf_xml, ncx_xml, chapter_xhtml, spine_index);
     }
 
     /// Natural-sorts loaded CBZ pages and opens the reader engine aligned to spread count.
     pub fn openLoadedCbz(self: *ReaderApp, book_id: u32) cbz_mod.CbzError!usize {
-        if (self.cbz.page_count == 0) return error.EmptyArchive;
-        self.cbz.sortNatural();
-        const spreads = @max(self.cbz.spreadCount(), 1);
-        self.active_chapter_xhtml = null;
-        self.active_chapter_book_id = book_id;
-        self.ctrl.clearPageText();
-        self.ctrl.engine.openBook(.{
-            .book_id = book_id,
-            .format = if (self.cbz.rtl) .manga else .cbz,
-            .total_pages = @intCast(spreads),
-            .rtl_override = self.cbz.rtl,
-        }, self.ctrl.settings);
-        self.loaded_page_index = 0;
-        self.enterReadingView(book_id);
-        return spreads;
+        return book_loader_mod.openLoadedCbz(self, book_id);
     }
 
     /// Decodes a remote KOSync JSON payload and reconciles it through `ReaderController`.
@@ -295,90 +250,8 @@ pub const ReaderApp = struct {
         return self.openEpubArchiveInternal(book_id, archive_bytes, scratch_buf, null, true);
     }
 
-    const ExtractedEpub = struct { summary: epub_mod.OpfSummary, chosen_spine: usize, chosen_xhtml: []const u8, ncx_xml: ?[]const u8 };
-
-    noinline fn tryExtractSpine(self: *ReaderApp, archive_bytes: []const u8, opf_path: []const u8, opf_xml: []const u8, spine_idx: usize, work_buf: []u8, cfg: epub_mod.ReflowConfig) ?usize {
-        const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_idx) catch null) orelse return null;
-        if (href.len == 0) return null;
-        var ch_path_buf: [160]u8 = undefined;
-        const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return null;
-        const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, work_buf) catch return null;
-        epub_mod.indexChapterPagesInto(xhtml, @intCast(spine_idx), cfg, &self.epub_pages);
-        return xhtml.len;
-    }
-
-    noinline fn extractEpubEntries(self: *ReaderApp, archive_bytes: []const u8, scratch_buf: []u8, cfg: epub_mod.ReflowConfig, preferred_spine: ?u16) (zip_mod.ZipError || epub_mod.EpubError)!ExtractedEpub {
-        var cont_buf: [1024]u8 = undefined;
-        const cont_xml = try zip_mod.readEntryDirect(archive_bytes, "META-INF/container.xml", &cont_buf);
-        const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return error.InvalidOpf;
-        const opf_n = @min(opf_path.len, self.active_opf_path_buf.len);
-        @memcpy(self.active_opf_path_buf[0..opf_n], opf_path[0..opf_n]);
-        self.active_opf_path_len = @intCast(opf_n);
-
-        const opf_xml = try zip_mod.readEntryDirect(archive_bytes, opf_path, scratch_buf);
-        const summary = try epub_mod.parseOpfMetadata(opf_xml);
-        if (summary.spine_count == 0) return error.InvalidOpf;
-        @import("epub_opf.zig").populateOpfPkgSummary(&self.epub_pkg, summary);
-
-        var ncx_href_buf: [epub_mod.max_href_len]u8 = @splat(0);
-        var ncx_href_len: usize = 0;
-        if (@import("epub_opf.zig").findNcxHrefInOpf(opf_xml)) |nh| {
-            ncx_href_len = @min(nh.len, ncx_href_buf.len);
-            @memcpy(ncx_href_buf[0..ncx_href_len], nh[0..ncx_href_len]);
-        }
-
-        const work_buf = scratch_buf[opf_xml.len..];
-        var chosen_spine: usize = 0;
-        var chosen_len: usize = 0;
-        if (preferred_spine) |pref| {
-            if (pref < summary.spine_count) {
-                if (self.tryExtractSpine(archive_bytes, opf_path, opf_xml, pref, work_buf, cfg)) |len| {
-                    chosen_spine = pref;
-                    chosen_len = len;
-                }
-            }
-        }
-        if (chosen_len == 0) {
-            for (0..@min(summary.spine_count, 32)) |si| {
-                const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, si) catch null) orelse continue;
-                if (href.len == 0 or (summary.spine_count > 1 and @import("epub_opf.zig").isFrontMatterHref(href))) continue;
-                if (self.tryExtractSpine(archive_bytes, opf_path, opf_xml, si, work_buf, cfg)) |len| {
-                    chosen_spine = si;
-                    chosen_len = len;
-                    if (summary.spine_count == 1 or self.epub_pages.total_lines >= 8) break;
-                }
-            }
-        }
-        if (chosen_len == 0) {
-            chosen_len = self.tryExtractSpine(archive_bytes, opf_path, opf_xml, 0, work_buf, cfg) orelse return error.InvalidOpf;
-            chosen_spine = 0;
-        }
-
-        if (opf_xml.len > 0 and chosen_len > 0) std.mem.copyForwards(u8, scratch_buf[0..chosen_len], work_buf[0..chosen_len]);
-        const chosen_xhtml = scratch_buf[0..chosen_len];
-        var ncx_xml: ?[]const u8 = null;
-        if (ncx_href_len > 0 and chosen_len < scratch_buf.len) {
-            var ncx_path_buf: [160]u8 = undefined;
-            if (zip_mod.resolveOpfHref(opf_path, ncx_href_buf[0..ncx_href_len], &ncx_path_buf)) |ncx_path| {
-                ncx_xml = zip_mod.readEntryDirect(archive_bytes, ncx_path, scratch_buf[chosen_len..]) catch null;
-            }
-        }
-        return .{ .summary = summary, .chosen_spine = chosen_spine, .chosen_xhtml = chosen_xhtml, .ncx_xml = ncx_xml };
-    }
-
     pub noinline fn applyNcxToc(self: *ReaderApp, ncx_xml: []const u8, chosen_spine: usize, set_heading: bool) void {
-        var nav_pts: [24]epub_mod.TocNavPoint = undefined;
-        const n = epub_mod.parseNcx(ncx_xml, &nav_pts) catch 0;
-        const pkg_opt = if (self.epub_pkg) |*p| (if (p.manifest_count > 0) p else null) else null;
-        for (0..n) |i| {
-            const pt = nav_pts[i];
-            const ch_idx: u16 = if (pkg_opt) |pkg|
-                (if (pkg.findSpineByHref(pt.src())) |si| @intCast(si) else @intCast(i))
-            else
-                @intCast(i);
-            self.ctrl.engine.addTocEntry(pt.label(), ch_idx, 0, pt.depth) catch break;
-            if (set_heading and ch_idx == chosen_spine) self.ctrl.setChapterHeading(pt.label());
-        }
+        book_loader_mod.applyNcxToc(self, ncx_xml, chosen_spine, set_heading);
     }
 
     pub noinline fn openEpubArchiveInternal(
@@ -389,94 +262,19 @@ pub const ReaderApp = struct {
         resume_pos: ?controller_mod.SavedPosition,
         bind_xhtml: bool,
     ) (zip_mod.ZipError || epub_mod.EpubError)!usize {
-        const cfg = self.reflowConfig();
-        const pref_spine: ?u16 = if (resume_pos) |rp| rp.chapter_index else null;
-        const ext = try self.extractEpubEntries(archive_bytes, scratch_buf, cfg, pref_spine);
-        const sum = ext.summary;
-
-        const ch_pages: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
-        const total_chapters: u16 = @intCast(@min(sum.spine_count, std.math.maxInt(u16)));
-        const resumed_same_ch = if (resume_pos) |rp| (rp.chapter_index == ext.chosen_spine) else false;
-        const start_page: u32 = if (resumed_same_ch) @min(resume_pos.?.page_index, ch_pages - 1) else 0;
-
-        self.active_chapter_xhtml = if (bind_xhtml) ext.chosen_xhtml else null;
-        self.active_chapter_book_id = book_id;
-        self.active_chapter_spine = @intCast(ext.chosen_spine);
-        self.loaded_page_index = start_page;
-
-        if (self.ctrl.shelf.findBookMut(book_id)) |shelf_book| {
-            if (sum.title().len > 0) shelf_book.setTitle(sum.title());
-            if (sum.author().len > 0) shelf_book.setAuthor(sum.author());
-            shelf_book.total_pages = ch_pages;
-        }
-
-        self.ctrl.clearStatusNotice();
-        self.ctrl.engine.openBook(.{
-            .book_id = book_id,
-            .format = .epub,
-            .total_pages = ch_pages,
-            .total_chapters = total_chapters,
-            .rtl_override = if (sum.rtl_progression) true else null,
-            .resume_pos = if (resumed_same_ch) resume_pos else null,
-        }, self.ctrl.settings);
-        self.ctrl.engine.current_chapter = @intCast(ext.chosen_spine);
-        self.ctrl.engine.current_page = start_page;
-
-        if (ext.ncx_xml) |ncx| self.applyNcxToc(ncx, ext.chosen_spine, true);
-        self.populatePageTextFromXhtml(ext.chosen_xhtml, start_page, cfg);
-        self.enterReadingView(book_id);
-        return self.epub_pages.page_count;
+        return book_loader_mod.openEpubArchiveInternal(self, book_id, archive_bytes, scratch_buf, resume_pos, bind_xhtml);
     }
 
     noinline fn extractSpineChapterFromArchive(self: *ReaderApp, archive_bytes: []const u8, extract_buf: []u8, spine_index: u16) bool {
-        if (spine_index >= self.ctrl.engine.total_chapters or self.active_opf_path_len == 0) return false;
-        const opf_path = self.active_opf_path_buf[0..self.active_opf_path_len];
-        const opf_xml = zip_mod.readEntryDirect(archive_bytes, opf_path, extract_buf) catch return false;
-        const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_index) catch null) orelse return false;
-        if (href.len == 0) return false;
-        var ch_path_buf: [160]u8 = undefined;
-        const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return false;
-        const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, extract_buf) catch return false;
-        const cfg = self.reflowConfig();
-        epub_mod.indexChapterPagesInto(xhtml, spine_index, cfg, &self.epub_pages);
-        const ch_pages: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
-        self.ctrl.engine.total_pages = ch_pages;
-        self.ctrl.engine.current_page = @min(self.ctrl.engine.current_page, ch_pages - 1);
-        self.active_chapter_xhtml = xhtml;
-        self.active_chapter_spine = spine_index;
-        self.populatePageTextFromXhtml(xhtml, self.ctrl.engine.current_page, cfg);
-        self.loaded_page_index = self.ctrl.engine.current_page;
-        self.ctrl.needs_redraw = true;
-        return true;
+        return book_loader_mod.extractSpineChapterFromArchive(self, archive_bytes, extract_buf, spine_index);
     }
 
     pub noinline fn openTxtBuffer(self: *ReaderApp, book_id: u32, txt_bytes: []const u8, resume_pos: ?controller_mod.SavedPosition) void {
-        const cfg = self.reflowConfig();
-        self.epub_pkg = null;
-        epub_mod.indexChapterPagesInto(txt_bytes, 0, cfg, &self.epub_pages);
-        const pages_u32: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
-        const start_page: u32 = if (resume_pos) |rp| @min(rp.page_index, pages_u32 - 1) else 0;
-        if (self.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = pages_u32;
-        self.ctrl.clearStatusNotice();
-        self.ctrl.engine.openBook(.{
-            .book_id = book_id,
-            .format = .txt,
-            .total_pages = pages_u32,
-            .total_chapters = 1,
-            .resume_pos = resume_pos,
-        }, self.ctrl.settings);
-        self.ctrl.engine.current_page = start_page;
-        self.bindChapterXhtml(book_id, 0, txt_bytes);
-        self.loaded_page_index = start_page;
-        self.populatePageTextFromXhtml(txt_bytes, start_page, cfg);
-        self.enterReadingView(book_id);
+        book_loader_mod.openTxtBuffer(self, book_id, txt_bytes, resume_pos);
     }
 
     pub noinline fn openCbzFromBytes(self: *ReaderApp, book_id: u32, archive_bytes: []const u8) bool {
-        if (!cbz_pages_mod.indexCbzArchive(&self.cbz, archive_bytes)) return false;
-        const spreads = self.openLoadedCbz(book_id) catch return false;
-        if (self.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = @intCast(@max(spreads, 1));
-        return true;
+        return book_loader_mod.openCbzFromBytes(self, book_id, archive_bytes);
     }
 
     /// Loads a book tapped in Library via `BookLoaderHook`, parses/binds active prose,
@@ -504,23 +302,7 @@ pub const ReaderApp = struct {
     /// Re-indexes and re-extracts the active chapter when typography or layout settings change,
     /// preserving the reader's current byte position across page-count changes.
     pub noinline fn reflowActiveChapter(self: *ReaderApp) void {
-        const xhtml = self.active_chapter_xhtml orelse return;
-        if (!self.ctrl.engine.book_open or self.active_chapter_book_id != self.ctrl.engine.book_id) return;
-        const cur_byte: u32 = if (self.epub_pages.page_count > 0)
-            self.epub_pages.pages[@min(self.ctrl.engine.current_page, self.epub_pages.page_count - 1)].start_byte
-        else
-            0;
-        const cfg = self.reflowConfig();
-        epub_mod.indexChapterPagesInto(xhtml, self.active_chapter_spine, cfg, &self.epub_pages);
-        const ch_pages: u32 = @max(@as(u32, @intCast(self.epub_pages.page_count)), 1);
-        self.ctrl.engine.total_pages = ch_pages;
-        if (self.ctrl.shelf.findBookMut(self.ctrl.engine.book_id)) |b| b.total_pages = ch_pages;
-        const mapped: u32 = @min(self.epub_pages.pageForByteOffset(cur_byte), ch_pages - 1);
-        self.ctrl.engine.current_page = mapped;
-        self.populatePageTextFromXhtml(xhtml, mapped, cfg);
-        self.loaded_page_index = mapped;
-        self.ctrl.needs_redraw = true;
-        self.ctrl.pending_refresh = .gc16_full;
+        book_loader_mod.reflowActiveChapter(self);
     }
 
     /// Re-extracts `ctrl.page_lines` for `ctrl.engine.current_page` from `chapter_xhtml`.
@@ -531,27 +313,7 @@ pub const ReaderApp = struct {
     }
 
     pub noinline fn populatePageTextFromXhtml(self: *ReaderApp, xhtml: []const u8, page_index: u32, cfg: epub_mod.ReflowConfig) void {
-        self.ctrl.clearPageText();
-        if (self.epub_pages.page_count == 0 or page_index >= self.epub_pages.page_count) return;
-        const Sink = struct {
-            ctrl: *controller_mod.ReaderController,
-            idx: usize = 0,
-            fn onLine(ctx: *anyopaque, ln: *const epub_mod.ReflowLine) void {
-                const s: *@This() = @ptrCast(@alignCast(ctx));
-                const idx = s.idx;
-                s.idx += 1;
-                const txt = ln.text();
-                if (txt.len == 0) return;
-                const is_hdr = ln.is_heading or (idx == 0 and ln.is_paragraph_end and txt.len <= 48);
-                if (is_hdr and s.ctrl.chapterHeading().len == 0) {
-                    s.ctrl.setChapterHeading(txt);
-                    return;
-                }
-                s.ctrl.appendPageTextLineIndented(txt, ln.is_paragraph_end, is_hdr, ln.is_indented);
-            }
-        };
-        var sk = Sink{ .ctrl = &self.ctrl };
-        _ = epub_mod.extractPageLinesWithSink(xhtml, &self.epub_pages, page_index, cfg, controller_mod.max_page_text_lines, .{ .ctx = &sk, .emit_fn = Sink.onLine }) catch 0;
+        book_loader_mod.populatePageTextFromXhtml(self, xhtml, page_index, cfg);
     }
 
     pub fn searchActiveChapter(self: *ReaderApp, query: []const u8, options: search_mod.SearchOptions, chapter_bytes: []const u8) usize {
@@ -559,7 +321,11 @@ pub const ReaderApp = struct {
         const found = self.book_search.scanChapter(self.ctrl.engine.book_id, self.ctrl.engine.current_chapter, chapter_bytes, if (self.epub_pages.page_count > 0) &self.epub_pages else null);
         if (found > 0) if (self.book_search.currentHit()) |hit| {
             _ = self.ctrl.engine.jumpToPage(@min(hit.page_index, self.ctrl.engine.total_pages -| 1), true, self.ctrl.settings) catch {};
-            self.ctrl.needs_redraw = true;
+            if (self.epub_pages.page_count > 0) {
+                self.refreshCurrentPageFromXhtml(chapter_bytes);
+            } else {
+                self.ctrl.needs_redraw = true;
+            }
             self.ctrl.pending_refresh = .gc16_full;
         };
         return found;
@@ -814,28 +580,7 @@ pub const ReaderApp = struct {
     }
 
     fn advanceChapterIfResident(self: *ReaderApp, delta: i8) bool {
-        if (self.active_archive_len == 0 or !self.ctrl.engine.book_open) return false;
-        const hook = self.book_loader orelse return false;
-        if (self.active_archive_len >= hook.scratch_buf.len) return false;
-
-        var target: i32 = @as(i32, self.ctrl.engine.current_chapter) + delta;
-        while (target >= 0 and target < @as(i32, self.ctrl.engine.total_chapters)) : (target += delta) {
-            const spine: u16 = @intCast(target);
-            self.ctrl.engine.current_chapter = spine;
-            self.ctrl.engine.current_page = if (delta > 0) 0 else std.math.maxInt(u32);
-            if (self.extractSpineChapterFromArchive(
-                hook.scratch_buf[0..self.active_archive_len],
-                hook.scratch_buf[self.active_archive_len..],
-                spine,
-            )) {
-                self.ctrl.recordSavedPosition(self.ctrl.engine.capturePosition(self.ctrl.now_ts));
-                self.ctrl.engine.markProgressSaved();
-                self.ctrl.pending_refresh = .gc16_full;
-                self.notifyStateChanged();
-                return true;
-            }
-        }
-        return false;
+        return book_loader_mod.advanceChapterIfResident(self, delta);
     }
 
     fn handleButton(self: *ReaderApp, ctx: *os.AppContext, b: os.ButtonEvent) bool {
@@ -1751,4 +1496,45 @@ test "ReaderApp syncLibraryFromSd probes real EPUB dc:title/dc:creator and DictP
     try std.testing.expect(app.handleDictPopupTap(bar.pills[0].x + 10, bar.pills[0].y + 10));
     try std.testing.expect(!app.dict_popup.visible);
     try std.testing.expect(app.ctrl.translate.enabled);
+}
+
+test "ReaderApp searchActiveChapter refreshes page_lines after jumping to later page" {
+    const opf =
+        \\<opf:package xmlns:opf="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        \\  <opf:metadata><dc:title>Search Reflow Test</dc:title><dc:creator>Author</dc:creator></opf:metadata>
+        \\  <opf:manifest><opf:item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></opf:manifest>
+        \\  <opf:spine><opf:itemref idref="c1"/></opf:spine>
+        \\</opf:package>
+    ;
+
+    // Build a multi-page XHTML chapter with a unique sentinel word near the end.
+    var xhtml_buf: [24 * 1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&xhtml_buf);
+    try w.writeAll("<html><body><h1>Chapter One</h1>");
+    for (0..80) |_| {
+        try w.writeAll("<p>Ordinary filler prose paragraph repeated across multiple reflowed e-ink pages to push the target word past page zero.</p>");
+    }
+    try w.writeAll("<p>Near the end stands the rare sentinel word QUASARLIGHT shining brightly.</p></body></html>");
+    const chapter = w.buffered();
+
+    var app = ReaderApp.create();
+    app.ctrl.setViewport(640, 800);
+    const pages = try app.loadEpubChapter(42, opf, null, chapter, 0);
+    try std.testing.expect(pages >= 2);
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+
+    // Search for QUASARLIGHT -> must jump past page 0 AND refresh ctrl.page_lines to the target page.
+    const hits = app.searchActiveChapter("QUASARLIGHT", .{ .whole_word = true }, chapter);
+    try std.testing.expectEqual(@as(usize, 1), hits);
+    try std.testing.expect(app.ctrl.engine.current_page > 0);
+    try std.testing.expectEqual(app.ctrl.engine.current_page, app.loaded_page_index);
+
+    var found_on_rendered_page = false;
+    for (app.ctrl.page_lines[0..app.ctrl.page_line_count]) |*ln| {
+        if (std.mem.indexOf(u8, ln.text(), "QUASARLIGHT") != null) {
+            found_on_rendered_page = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_on_rendered_page);
 }

@@ -240,12 +240,13 @@ pub noinline fn openStreamEpubBook(
     const comp_buf = if (sh.comp_scratch.len >= 4096) sh.comp_scratch else scratch_buf[scratch_buf.len / 2 ..];
     const work_all = if (sh.comp_scratch.len >= 4096) scratch_buf else scratch_buf[0 .. scratch_buf.len / 2];
 
-    var cont_buf: [1024]u8 = undefined;
-    const cont_xml = sh.archive_storage.readEntryByName(read_hook, "META-INF/container.xml", comp_buf, &cont_buf) catch return false;
-    const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse return false;
-    const opf_n = @min(opf_path.len, app.active_opf_path_buf.len);
-    @memcpy(app.active_opf_path_buf[0..opf_n], opf_path[0..opf_n]);
+    // Reuse work_all for META-INF/container.xml to avoid a 1 KiB DTCM stack buffer.
+    const cont_xml = sh.archive_storage.readEntryByName(read_hook, "META-INF/container.xml", comp_buf, work_all) catch return false;
+    const opf_path_raw = zip_mod.extractContainerRootfile(cont_xml) orelse return false;
+    const opf_n = @min(opf_path_raw.len, app.active_opf_path_buf.len);
+    @memcpy(app.active_opf_path_buf[0..opf_n], opf_path_raw[0..opf_n]);
     app.active_opf_path_len = @intCast(opf_n);
+    const opf_path = app.active_opf_path_buf[0..opf_n];
 
     const opf_xml = sh.archive_storage.readEntryByName(read_hook, opf_path, comp_buf, work_all) catch return false;
     const summary = epub_mod.parseOpfMetadata(opf_xml) catch return false;

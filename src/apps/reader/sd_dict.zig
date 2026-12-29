@@ -34,6 +34,7 @@ pub const max_word_len: usize = dict_popup.max_word_len;
 pub const max_def_len: usize = dict_popup.max_def_len;
 pub const max_stardict_key_len: usize = 256;
 pub const stardict_scan_chunk: usize = 512;
+const stardict_linear_window: u64 = 1024;
 
 pub const DictError = error{
     IoError,
@@ -491,24 +492,177 @@ pub const StarDictReader = struct {
         return self.lookup(normalized_word);
     }
 
-    /// Streams `.idx` cleanly in fixed 512-byte chunks so big-endian `u32` zero bytes
-    /// are never confused with key NUL terminators. Stops early on sorted order.
+    const SyncedEntry = struct {
+        rec_start: u64,
+        rec_end: u64,
+        key_len: usize,
+        offset: u32,
+        length: u32,
+    };
+
+    /// O(log N) binary search over sorted StarDict `.idx` entries with boundary
+    /// synchronization onto verified NUL + 8-byte record boundaries and exact
+    /// linear fallback for the final <= 1 KiB window.
     fn scanIdxForWord(self: *StarDictReader, target: []const u8) ?IdxLocation {
         const idx_hook = self.idx_hook orelse return null;
         var win: [stardict_scan_chunk]u8 = undefined;
         var win_file_off: u64 = 0;
         var win_len: usize = 0;
-        var cursor: u64 = 0;
-
         var key_buf: [max_stardict_key_len]u8 = undefined;
 
-        while (cursor < self.idx_size) {
+        var lo: u64 = 0;
+        var hi: u64 = self.idx_size;
+
+        while (hi > lo and hi - lo > stardict_linear_window) {
+            const mid: u64 = lo + (hi - lo) / 2;
+            const synced = self.syncAndParseMidEntry(
+                idx_hook,
+                lo,
+                hi,
+                mid,
+                &win,
+                &win_file_off,
+                &win_len,
+                &key_buf,
+            ) orelse break;
+
+            const ord = starDictCaseOrder(key_buf[0..synced.key_len], target);
+            switch (ord) {
+                .eq => return .{ .offset = synced.offset, .length = synced.length },
+                .lt => {
+                    if (synced.rec_end <= lo or synced.rec_end > hi) break;
+                    lo = synced.rec_end;
+                },
+                .gt => {
+                    if (synced.rec_start >= hi or synced.rec_start <= lo) break;
+                    hi = synced.rec_start;
+                },
+            }
+        }
+
+        return self.scanIdxLinear(idx_hook, target, lo, hi, &win, &win_file_off, &win_len, &key_buf);
+    }
+
+    fn syncAndParseMidEntry(
+        self: *StarDictReader,
+        hook: ReadChunkHook,
+        lo: u64,
+        hi: u64,
+        mid: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+        key_buf: *[max_stardict_key_len]u8,
+    ) ?SyncedEntry {
+        const scan_start: u64 = if (mid > lo + 9) mid - 9 else lo + 1;
+        const scan_limit: u64 = @min(hi, mid + @as(u64, max_stardict_key_len) + 24);
+        var p: u64 = scan_start;
+        var key2_buf: [max_stardict_key_len]u8 = undefined;
+
+        while (p + 9 < scan_limit and p + 9 < hi) : (p += 1) {
+            const cur_b = self.readIdxByte(hook, p, win, win_file_off, win_len) orelse return null;
+            if (cur_b != 0) continue;
+
+            // True key NUL must be preceded by a valid non-NUL headword byte and
+            // followed by an in-bounds 8-byte (offset, length) record.
+            const prev_b = self.readIdxByte(hook, p - 1, win, win_file_off, win_len) orelse continue;
+            if (!isStarDictKeyByte(prev_b)) continue;
+
+            const prev_meta = self.readIdxMeta(hook, p + 1, win, win_file_off, win_len) orelse continue;
+            if (@as(u64, prev_meta.offset) + @as(u64, prev_meta.length) > self.dict_size) continue;
+
+            const rec_start: u64 = p + 9;
+            if (rec_start <= lo or rec_start >= hi) continue;
+
+            const e1 = self.parseVerifiedEntryAt(hook, rec_start, hi, win, win_file_off, win_len, key_buf) orelse continue;
+            // If another entry follows inside [lo, hi), verify it parses cleanly and is sorted.
+            if (e1.rec_end < hi) {
+                const e2 = self.parseVerifiedEntryAt(hook, e1.rec_end, hi, win, win_file_off, win_len, &key2_buf) orelse continue;
+                if (starDictCaseOrder(key_buf[0..e1.key_len], key2_buf[0..e2.key_len]) == .gt) continue;
+            }
+            return e1;
+        }
+        return null;
+    }
+
+    fn parseVerifiedEntryAt(
+        self: *StarDictReader,
+        hook: ReadChunkHook,
+        start_pos: u64,
+        limit: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+        out_key: *[max_stardict_key_len]u8,
+    ) ?SyncedEntry {
+        var cursor: u64 = start_pos;
+        var key_len: usize = 0;
+        var found_nul = false;
+
+        while (cursor < limit) {
+            const byte = self.readIdxByte(hook, cursor, win, win_file_off, win_len) orelse return null;
+            cursor += 1;
+            if (byte == 0) {
+                found_nul = true;
+                break;
+            }
+            if (!isStarDictKeyByte(byte) or key_len >= out_key.len) return null;
+            out_key[key_len] = byte;
+            key_len += 1;
+        }
+        if (!found_nul or key_len == 0 or cursor + 8 > limit) return null;
+        const meta = self.readIdxMeta(hook, cursor, win, win_file_off, win_len) orelse return null;
+        if (@as(u64, meta.offset) + @as(u64, meta.length) > self.dict_size) return null;
+
+        return .{
+            .rec_start = start_pos,
+            .rec_end = cursor + 8,
+            .key_len = key_len,
+            .offset = meta.offset,
+            .length = meta.length,
+        };
+    }
+
+    fn readIdxMeta(
+        self: *StarDictReader,
+        hook: ReadChunkHook,
+        pos: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+    ) ?IdxLocation {
+        if (pos + 8 > self.idx_size) return null;
+        var meta: [8]u8 = undefined;
+        for (0..8) |i| {
+            meta[i] = self.readIdxByte(hook, pos + i, win, win_file_off, win_len) orelse return null;
+        }
+        return .{
+            .offset = std.mem.readInt(u32, meta[0..4], .big),
+            .length = std.mem.readInt(u32, meta[4..8], .big),
+        };
+    }
+
+    fn scanIdxLinear(
+        self: *StarDictReader,
+        idx_hook: ReadChunkHook,
+        target: []const u8,
+        start_pos: u64,
+        end_pos: u64,
+        win: *[stardict_scan_chunk]u8,
+        win_file_off: *u64,
+        win_len: *usize,
+        key_buf: *[max_stardict_key_len]u8,
+    ) ?IdxLocation {
+        var cursor: u64 = start_pos;
+        const limit: u64 = @min(end_pos, self.idx_size);
+
+        while (cursor < limit) {
             var key_len: usize = 0;
             var key_overflow = false;
             var found_nul = false;
 
-            while (cursor < self.idx_size) {
-                const byte = self.readIdxByte(idx_hook, cursor, &win, &win_file_off, &win_len) orelse return null;
+            while (cursor < limit) {
+                const byte = self.readIdxByte(idx_hook, cursor, win, win_file_off, win_len) orelse return null;
                 cursor += 1;
                 if (byte == 0) {
                     found_nul = true;
@@ -524,25 +678,21 @@ pub const StarDictReader = struct {
             if (!found_nul) return null;
             if (cursor + 8 > self.idx_size) return null;
 
-            var meta: [8]u8 = undefined;
-            for (0..8) |i| {
-                meta[i] = self.readIdxByte(idx_hook, cursor + i, &win, &win_file_off, &win_len) orelse return null;
-            }
+            const meta = self.readIdxMeta(idx_hook, cursor, win, win_file_off, win_len) orelse return null;
             cursor += 8;
 
             if (key_overflow) continue;
             const raw_key = key_buf[0..key_len];
             const ord = starDictCaseOrder(raw_key, target);
-            if (ord == .eq) {
-                return .{
-                    .offset = std.mem.readInt(u32, meta[0..4], .big),
-                    .length = std.mem.readInt(u32, meta[4..8], .big),
-                };
-            }
+            if (ord == .eq) return meta;
             // Standard StarDict `.idx` is sorted ascending in ASCII case-insensitive order.
             if (ord == .gt) return null;
         }
         return null;
+    }
+
+    fn isStarDictKeyByte(b: u8) bool {
+        return b >= 0x20 and b != 0x7F;
     }
 
     fn readIdxByte(
@@ -915,6 +1065,52 @@ test "sd_dict StarDict .idx/.dict zero-heap lookup, POS extraction, and DictBack
     var popup = dict_popup.DictPopup.init(reader.asDictBackend());
     try std.testing.expect(popup.openForWord("zenith", 300, 300, 1072, 1448));
     try std.testing.expectEqualStrings("The highest point reached in the heavens.", popup.entry.definition());
+}
+
+test "sd_dict StarDict binary search is O(log N) over 4096-entry idx with zero-byte metadata" {
+    const entry_count: usize = 4096;
+    const items = try std.testing.allocator.alloc(TestPackItem, entry_count);
+    defer std.testing.allocator.free(items);
+    const word_storage = try std.testing.allocator.alloc([12]u8, entry_count);
+    defer std.testing.allocator.free(word_storage);
+    const def_storage = try std.testing.allocator.alloc([24]u8, entry_count);
+    defer std.testing.allocator.free(def_storage);
+
+    for (0..entry_count) |i| {
+        const w = std.fmt.bufPrint(&word_storage[i], "word_{d:0>4}", .{i}) catch unreachable;
+        const d = std.fmt.bufPrint(&def_storage[i], "n. entry #{d:0>4}", .{i}) catch unreachable;
+        items[i] = .{ .word = w, .pos = .noun, .def = d };
+    }
+
+    const sd = try buildTestStarDict(std.testing.allocator, items);
+    defer std.testing.allocator.free(sd.idx);
+    defer std.testing.allocator.free(sd.dict);
+    // Sanity: idx is ~73 KiB (~144 chunks of 512 bytes if linearly scanned).
+    try std.testing.expect(sd.idx.len > 64 * 1024);
+
+    const idx_src = SliceChunkSource{ .data = sd.idx };
+    const dict_src = SliceChunkSource{ .data = sd.dict };
+    var reader = StarDictReader.init();
+    reader.open(idx_src.hook(), sd.idx.len, dict_src.hook(), sd.dict.len);
+
+    // Probe first, early, mid, late, and final entries; verify exact definitions and O(log N) I/O.
+    const probe_indices = [_]usize{ 0, 1, 17, 511, 1024, 2047, 2048, 3333, 4094, 4095 };
+    for (probe_indices) |idx| {
+        reader.cache.reset();
+        const hit = reader.lookupExact(items[idx].word) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(items[idx].word, hit.headword());
+        try std.testing.expectEqualStrings(items[idx].def[3..], hit.definition());
+        // Linear scan to entry 4095 would take >140 reads; binary search must stay <= 24 reads.
+        try std.testing.expect(reader.stats().io_reads <= 24);
+    }
+
+    // Verify misses before start, between keys, and past end all return null in O(log N) reads.
+    const misses = [_][]const u8{ "aaaa", "word_0000a", "word_2047z", "zzzz" };
+    for (misses) |miss| {
+        reader.cache.reset();
+        try std.testing.expectEqual(@as(?dict_popup.DictEntry, null), reader.lookupExact(miss));
+        try std.testing.expect(reader.stats().io_reads <= 24);
+    }
 }
 
 test "sd_dict empty pack and failing I/O hook handled cleanly" {

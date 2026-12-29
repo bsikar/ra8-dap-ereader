@@ -24,10 +24,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 try:
-    from PIL import Image, ImageDraw
+    from PIL import Image
 except ImportError:
     Image = None
-    ImageDraw = None
 
 RBOOK_MAGIC = b"RBOK"
 RBOOK_VERSION = 1
@@ -44,10 +43,25 @@ DEFAULT_PANEL_H = 1448
 FLAG_RTL = 1 << 0
 FLAG_IMAGE_PAGES = 1 << 1
 FLAG_REFLOW_TEXT = 1 << 2
+FLAG_CRC_STORED = 1 << 3
+
+PAGE_FLAG_DOUBLE_SPREAD = 1 << 0
+PAGE_FLAG_BLANK = 1 << 1
+PAGE_FLAG_LONGSTRIP_SLICE = 1 << 2
 
 CODEC_RAW_GRAY4 = 0
 CODEC_RLE_GRAY4 = 1
 CODEC_DEFLATE_GRAY4 = 2
+
+CODEC_MAP = {
+    "raw": CODEC_RAW_GRAY4,
+    "rle": CODEC_RLE_GRAY4,
+    "deflate": CODEC_DEFLATE_GRAY4,
+}
+
+
+class ReflowableEpubError(ValueError):
+    """Raised when an EPUB is reflowable prose rather than fixed-layout/image pages."""
 
 RLE_MAX_LITERAL = 128
 RLE_MAX_RUN = 129
@@ -361,22 +375,78 @@ def fit_gray8_stdlib(src_w: int, src_h: int, gray8: bytes, dst_w: int, dst_h: in
     return bytes(canvas)
 
 
-def decode_image_to_gray4(raw_bytes: bytes, ext: str, dst_w: int, dst_h: int) -> bytes:
+def is_longstrip_image(src_w: int, src_h: int, dst_w: int, dst_h: int) -> bool:
+    """Return True when an image is a vertical webtoon longstrip (> 1.5x panel height)."""
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return False
+    scaled_h = (src_h * dst_w) / src_w
+    return src_h > dst_h * 1.5 and scaled_h > dst_h * 1.5
+
+
+def _slice_gray8_longstrip_stdlib(
+    src_w: int, src_h: int, gray8: bytes, dst_w: int, dst_h: int
+) -> list[tuple[bytes, int]]:
+    scaled_h = max(dst_h, int(round(src_h * (dst_w / src_w))))
+    x_map = [min(src_w - 1, (dx * src_w) // dst_w) for dx in range(dst_w)]
+    slices: list[tuple[bytes, int]] = []
+    for y0 in range(0, scaled_h, dst_h):
+        slice_h = min(dst_h, scaled_h - y0)
+        canvas = bytearray(b"\xff" * (dst_w * dst_h))
+        for dy in range(slice_h):
+            sy = min(src_h - 1, ((y0 + dy) * src_h) // scaled_h)
+            srow = sy * src_w
+            drow = dy * dst_w
+            for dx, sx in enumerate(x_map):
+                canvas[drow + dx] = gray8[srow + sx]
+        slices.append((gray8_to_packed_gray4(bytes(canvas), dst_w, dst_h), PAGE_FLAG_LONGSTRIP_SLICE))
+    return slices
+
+
+def decode_image_to_gray4_pages(
+    raw_bytes: bytes, ext: str, dst_w: int, dst_h: int
+) -> list[tuple[bytes, int]]:
+    """Decodes an image into one or more (gray4, page_flags) panel pages.
+
+    Vertical webtoon longstrips (height > 1.5x panel height) are sliced cleanly
+    into consecutive width-fitted dst_w x dst_h pages tagged PAGE_FLAG_LONGSTRIP_SLICE.
+    """
     if ext.lower() == ".pgm":
         sw, sh, g8 = parse_pgm(raw_bytes)
-        return gray8_to_packed_gray4(fit_gray8_stdlib(sw, sh, g8, dst_w, dst_h), dst_w, dst_h)
+        if is_longstrip_image(sw, sh, dst_w, dst_h):
+            return _slice_gray8_longstrip_stdlib(sw, sh, g8, dst_w, dst_h)
+        return [(gray8_to_packed_gray4(fit_gray8_stdlib(sw, sh, g8, dst_w, dst_h), dst_w, dst_h), 0)]
     if Image is None:
         raise RuntimeError(f"Pillow (PIL) is required to decode {ext!r} images")
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
     with Image.open(io.BytesIO(raw_bytes)) as img:
         gray = img.convert("L")
         sw, sh = gray.size
+        if is_longstrip_image(sw, sh, dst_w, dst_h):
+            scaled_h = max(dst_h, int(round(sh * (dst_w / sw))))
+            slices: list[tuple[bytes, int]] = []
+            for y0 in range(0, scaled_h, dst_h):
+                slice_h = min(dst_h, scaled_h - y0)
+                src_y0 = (y0 * sh) / scaled_h
+                src_y1 = ((y0 + slice_h) * sh) / scaled_h
+                resized = gray.resize((dst_w, slice_h), resample, box=(0.0, src_y0, float(sw), src_y1))
+                if slice_h == dst_h:
+                    buf = resized.tobytes()
+                else:
+                    canvas = Image.new("L", (dst_w, dst_h), 255)
+                    canvas.paste(resized, (0, 0))
+                    buf = canvas.tobytes()
+                slices.append((gray8_to_packed_gray4(buf, dst_w, dst_h), PAGE_FLAG_LONGSTRIP_SLICE))
+            return slices
         scale = min(dst_w / sw, dst_h / sh)
         fit_w = max(1, min(dst_w, int(round(sw * scale))))
         fit_h = max(1, min(dst_h, int(round(sh * scale))))
-        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
         canvas = Image.new("L", (dst_w, dst_h), 255)
         canvas.paste(gray.resize((fit_w, fit_h), resample), ((dst_w - fit_w) // 2, (dst_h - fit_h) // 2))
-        return gray8_to_packed_gray4(canvas.tobytes(), dst_w, dst_h)
+        return [(gray8_to_packed_gray4(canvas.tobytes(), dst_w, dst_h), 0)]
+
+
+def decode_image_to_gray4(raw_bytes: bytes, ext: str, dst_w: int, dst_h: int) -> bytes:
+    return decode_image_to_gray4_pages(raw_bytes, ext, dst_w, dst_h)[0][0]
 
 
 def _natural_sort_key(name: str) -> list[int | str]:
@@ -417,63 +487,25 @@ class _XhtmlExtractor(HTMLParser):
             self.text_chunks.append(data)
 
 
-def _render_text_pages_gray4(text: str, dst_w: int, dst_h: int) -> list[bytes]:
-    lines: list[str] = []
-    cols = max(24, (dst_w - 80) // 10)
-    for para in text.splitlines():
-        words = para.split()
-        if not words:
-            if lines and lines[-1] != "":
-                lines.append("")
-            continue
-        cur = words[0]
-        for w in words[1:]:
-            if len(cur) + 1 + len(w) <= cols:
-                cur = f"{cur} {w}"
-            else:
-                lines.append(cur)
-                cur = w
-        lines.append(cur)
-    if not lines:
-        lines = ["(empty chapter)"]
-
-    rows_per_page = max(10, (dst_h - 100) // 24)
-    pages: list[bytes] = []
-    for start in range(0, len(lines), rows_per_page):
-        chunk = lines[start : start + rows_per_page]
-        if Image is not None and ImageDraw is not None:
-            canvas = Image.new("L", (dst_w, dst_h), 255)
-            draw = ImageDraw.Draw(canvas)
-            for idx, line in enumerate(chunk):
-                draw.text((40, 48 + idx * 22), line, fill=0)
-            pages.append(gray8_to_packed_gray4(canvas.tobytes(), dst_w, dst_h))
-        else:
-            canvas = bytearray(b"\xff" * (dst_w * dst_h))
-            for idx, line in enumerate(chunk):
-                y = 48 + idx * 22
-                bar_w = min(dst_w - 80, len(line) * 8)
-                for dy in range(6):
-                    if y + dy < dst_h - 40:
-                        off = (y + dy) * dst_w + 40
-                        canvas[off : off + bar_w] = b"\x22" * bar_w
-            pages.append(gray8_to_packed_gray4(bytes(canvas), dst_w, dst_h))
-    return pages
-
-
 def extract_cbz_pages(
     cbz_path: Path, dst_w: int, dst_h: int
-) -> tuple[list[bytes], list[TocRecord], str, str, int]:
+) -> tuple[list[bytes], list[int], list[TocRecord], str, str, int]:
     with zipfile.ZipFile(cbz_path, "r") as zf:
         names = sorted((n for n in zf.namelist() if _is_valid_zip_image(n)), key=_natural_sort_key)
         if not names:
             raise ValueError(f"no supported image entries found in {cbz_path}")
-        pages = [decode_image_to_gray4(zf.read(n), Path(n).suffix, dst_w, dst_h) for n in names]
-    return pages, [], cbz_path.stem, "", FLAG_IMAGE_PAGES
+        pages: list[bytes] = []
+        pflags: list[int] = []
+        for n in names:
+            for g4, pf in decode_image_to_gray4_pages(zf.read(n), Path(n).suffix, dst_w, dst_h):
+                pages.append(g4)
+                pflags.append(pf)
+    return pages, pflags, [], cbz_path.stem, "", FLAG_IMAGE_PAGES | FLAG_CRC_STORED
 
 
 def extract_epub_pages(
     epub_path: Path, dst_w: int, dst_h: int
-) -> tuple[list[bytes], list[TocRecord], str, str, int]:
+) -> tuple[list[bytes], list[int], list[TocRecord], str, str, int]:
     with zipfile.ZipFile(epub_path, "r") as zf:
         names_set = set(zf.namelist())
         title, author, opf_path = epub_path.stem, "", ""
@@ -485,6 +517,7 @@ def extract_epub_pages(
 
         manifest: dict[str, tuple[str, str]] = {}
         spine_ids: list[str] = []
+        is_fixed_layout = False
         opf_dir = posixpath.dirname(opf_path)
         if opf_path and opf_path in names_set:
             for elem in ET.fromstring(zf.read(opf_path)).iter():
@@ -493,16 +526,29 @@ def extract_epub_pages(
                     title = elem.text.strip()
                 elif tag == "creator" and elem.text and elem.text.strip() and not author:
                     author = elem.text.strip()
+                elif tag == "meta":
+                    prop = elem.attrib.get("property", "").strip().lower()
+                    name_attr = elem.attrib.get("name", "").strip().lower()
+                    val = (elem.text or "").strip().lower()
+                    content = elem.attrib.get("content", "").strip().lower()
+                    if (prop == "rendition:layout" and val == "pre-paginated") or (
+                        name_attr == "fixed-layout" and content == "true"
+                    ):
+                        is_fixed_layout = True
                 elif tag == "item" and elem.attrib.get("id") and elem.attrib.get("href"):
                     href = posixpath.normpath(posixpath.join(opf_dir, elem.attrib["href"]))
                     manifest[elem.attrib["id"]] = (href, elem.attrib.get("media-type", ""))
                 elif tag == "itemref" and elem.attrib.get("idref"):
                     spine_ids.append(elem.attrib["idref"])
 
-        pages: list[bytes] = []
+        image_refs: list[tuple[str, str]] = []
         toc: list[TocRecord] = []
-        flags = FLAG_IMAGE_PAGES
-        for idx, idref in enumerate(spine_ids):
+        flags = FLAG_IMAGE_PAGES | FLAG_CRC_STORED
+        image_spine_items = 0
+        text_only_spine_items = 0
+        total_text_chars = 0
+
+        for idref in spine_ids:
             if idref not in manifest:
                 continue
             href, mtype = manifest[idref]
@@ -510,7 +556,8 @@ def extract_epub_pages(
                 continue
             ext = Path(href).suffix.lower()
             if ext in IMAGE_EXTS:
-                pages.append(decode_image_to_gray4(zf.read(href), ext, dst_w, dst_h))
+                image_refs.append((href, ext))
+                image_spine_items += 1
             elif "html" in mtype or ext in (".xhtml", ".html", ".htm"):
                 parser = _XhtmlExtractor()
                 parser.feed(zf.read(href).decode("utf-8", errors="replace"))
@@ -519,38 +566,59 @@ def extract_epub_pages(
                 for img_ref in parser.images:
                     resolved = posixpath.normpath(posixpath.join(base_dir, img_ref))
                     if resolved in names_set and Path(resolved).suffix.lower() in IMAGE_EXTS:
-                        pages.append(
-                            decode_image_to_gray4(zf.read(resolved), Path(resolved).suffix, dst_w, dst_h)
-                        )
+                        image_refs.append((resolved, Path(resolved).suffix))
                         img_added = True
-                if not img_added:
-                    text = "".join(parser.text_chunks).strip()
-                    if text:
-                        toc.append(TocRecord(len(pages), 0, f"Chapter {idx + 1}"))
-                        pages.extend(_render_text_pages_gray4(text, dst_w, dst_h))
-                        flags |= FLAG_REFLOW_TEXT
+                text = " ".join("".join(parser.text_chunks).split())
+                total_text_chars += len(text)
+                if img_added:
+                    image_spine_items += 1
+                elif text:
+                    text_only_spine_items += 1
 
-        if not pages:
+        if not is_fixed_layout and (
+            (not image_refs and text_only_spine_items > 0)
+            or text_only_spine_items > image_spine_items
+            or (image_spine_items > 0 and total_text_chars > max(2000, image_spine_items * 400))
+        ):
+            raise ReflowableEpubError(
+                f"{epub_path.name} is a reflowable text EPUB "
+                f"({text_only_spine_items} text-only chapters, {total_text_chars} chars); "
+                "read .EPUB directly on the e-reader instead of baking reflowable text "
+                "into .RBOOK bitmaps (only fixed-layout / image-heavy EPUBs and CBZs are supported)"
+            )
+
+        if not image_refs:
             for name in sorted((n for n in zf.namelist() if _is_valid_zip_image(n)), key=_natural_sort_key):
-                pages.append(decode_image_to_gray4(zf.read(name), Path(name).suffix, dst_w, dst_h))
-        if not pages:
-            raise ValueError(f"no convertible pages found in {epub_path}")
-        return pages, toc, title, author, flags
+                image_refs.append((name, Path(name).suffix))
+        if not image_refs:
+            raise ValueError(f"no convertible image pages found in {epub_path}")
+
+        pages: list[bytes] = []
+        pflags: list[int] = []
+        for href, ext in image_refs:
+            for g4, pf in decode_image_to_gray4_pages(zf.read(href), ext, dst_w, dst_h):
+                pages.append(g4)
+                pflags.append(pf)
+        return pages, pflags, toc, title, author, flags
 
 
 def build_rbook_bytes(
     pages_gray4: list[bytes],
     width: int = DEFAULT_PANEL_W,
     height: int = DEFAULT_PANEL_H,
-    codec: int = CODEC_RLE_GRAY4,
-    flags: int = FLAG_IMAGE_PAGES,
+    codec: int = CODEC_DEFLATE_GRAY4,
+    flags: int = FLAG_IMAGE_PAGES | FLAG_CRC_STORED,
     title: str = "",
     author: str = "",
     toc: list[TocRecord] | None = None,
+    page_flags: list[int] | None = None,
 ) -> bytes:
     """Packs pre-baked gray4 pages into a complete `.RBOOK` v1 byte blob."""
     toc_list = toc or []
     page_count = len(pages_gray4)
+    pflags_list = page_flags if page_flags is not None else [0] * page_count
+    if len(pflags_list) != page_count:
+        raise ValueError(f"page_flags length {len(pflags_list)} != page_count {page_count}")
     expected_raw = gray4_page_byte_len(width, height)
     for entry in toc_list:
         if entry.page_index >= page_count:
@@ -562,9 +630,10 @@ def build_rbook_bytes(
     toc_off = pt_off + pt_bytes if toc_list else 0
     payload_off = pt_off + pt_bytes + toc_bytes
 
+    crc_stored = bool(flags & FLAG_CRC_STORED)
     cursor = payload_off
     page_table, payloads = bytearray(), bytearray()
-    for raw in pages_gray4:
+    for raw, pf in zip(pages_gray4, pflags_list):
         if len(raw) != expected_raw:
             raise ValueError(f"page gray4 length {len(raw)} != expected {expected_raw}")
         if codec == CODEC_RAW_GRAY4:
@@ -576,7 +645,8 @@ def build_rbook_bytes(
             stored = comp.compress(raw) + comp.flush()
         else:
             raise ValueError(f"unsupported codec: {codec}")
-        rec = PageRecord(cursor, len(stored), expected_raw, crc32_ieee(raw), width, height, codec, 0)
+        page_crc = crc32_ieee(stored) if crc_stored else crc32_ieee(raw)
+        rec = PageRecord(cursor, len(stored), expected_raw, page_crc, width, height, codec, pf)
         page_table.extend(encode_page_record(rec))
         payloads.extend(stored)
         cursor += len(stored)
@@ -621,6 +691,7 @@ def verify_rbook_bytes(data: bytes) -> VerifyResult:
     if hdr.payload_offset < min_payload or hdr.payload_offset > hdr.total_size:
         raise ValueError("payload_offset out of bounds")
 
+    crc_stored = bool(hdr.flags & FLAG_CRC_STORED)
     pages: list[PageRecord] = []
     total_raw = total_stored = 0
     for pi in range(hdr.page_count):
@@ -629,6 +700,8 @@ def verify_rbook_bytes(data: bytes) -> VerifyResult:
         if rec.offset < hdr.payload_offset or rec.offset + rec.stored_len > hdr.total_size:
             raise ValueError(f"page {pi} payload out of bounds")
         stored = data[rec.offset : rec.offset + rec.stored_len]
+        if crc_stored and crc32_ieee(stored) != rec.crc32:
+            raise ValueError(f"page {pi} stored CRC-32 mismatch")
         if rec.codec == CODEC_RAW_GRAY4:
             decoded = stored
         elif rec.codec == CODEC_RLE_GRAY4:
@@ -639,7 +712,7 @@ def verify_rbook_bytes(data: bytes) -> VerifyResult:
                 raise ValueError(f"page {pi} inflate size mismatch")
         else:
             raise ValueError(f"unsupported codec {rec.codec}")
-        if crc32_ieee(decoded) != rec.crc32:
+        if not crc_stored and crc32_ieee(decoded) != rec.crc32:
             raise ValueError(f"page {pi} CRC-32 mismatch")
         pages.append(rec)
         total_raw += rec.raw_len
@@ -653,15 +726,17 @@ def convert_file(
     rtl: bool = False,
     width: int = DEFAULT_PANEL_W,
     height: int = DEFAULT_PANEL_H,
-    codec_name: str = "rle",
+    codec_name: str = "deflate",
     title_override: str | None = None,
     author_override: str | None = None,
 ) -> VerifyResult:
+    if codec_name not in CODEC_MAP:
+        raise ValueError(f"unsupported codec: {codec_name!r}")
     ext = input_path.suffix.lower()
     if ext in (".cbz", ".zip"):
-        pages, toc, title, author, flags = extract_cbz_pages(input_path, width, height)
+        pages, pflags, toc, title, author, flags = extract_cbz_pages(input_path, width, height)
     elif ext == ".epub":
-        pages, toc, title, author, flags = extract_epub_pages(input_path, width, height)
+        pages, pflags, toc, title, author, flags = extract_epub_pages(input_path, width, height)
     else:
         raise ValueError(f"unsupported input extension: {ext!r}")
     if rtl:
@@ -670,8 +745,8 @@ def convert_file(
         title = title_override
     if author_override is not None:
         author = author_override
-    codec = CODEC_RLE_GRAY4 if codec_name == "rle" else CODEC_RAW_GRAY4
-    blob = build_rbook_bytes(pages, width, height, codec, flags, title, author, toc)
+    codec = CODEC_MAP[codec_name]
+    blob = build_rbook_bytes(pages, width, height, codec, flags, title, author, toc, page_flags=pflags)
     verified = verify_rbook_bytes(blob)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(blob)
@@ -721,6 +796,23 @@ def run_selftest() -> int:
             zf.writestr("page_02.pgm", pgms[1])
             zf.writestr("page_10.pgm", pgms[2])
 
+        # 1. Default codec is deflate_gray4 + FLAG_CRC_STORED (significantly smaller than RLE on Bayer dither).
+        out_def = tmp / "sample_deflate.rbook"
+        def_res = convert_file(
+            cbz_path, out_def, rtl=True, width=w, height=h,
+            title_override="Selftest Deflate", author_override="RA8 Team",
+        )
+        def_blob = out_def.read_bytes()
+        assert def_res.header.page_count == 3
+        assert (def_res.header.flags & FLAG_RTL) != 0
+        assert (def_res.header.flags & FLAG_CRC_STORED) != 0
+        for idx, rec in enumerate(def_res.pages):
+            assert rec.codec == CODEC_DEFLATE_GRAY4
+            stored = def_blob[rec.offset : rec.offset + rec.stored_len]
+            assert rec.crc32 == crc32_ieee(stored)
+            assert zlib.decompress(stored, wbits=-15) == expected_gray4[idx]
+
+        # 2. RLE and raw codecs still work with FLAG_CRC_STORED.
         out_rle = tmp / "sample_manga.rbook"
         res = convert_file(
             cbz_path, out_rle, rtl=True, width=w, height=h, codec_name="rle",
@@ -728,10 +820,13 @@ def run_selftest() -> int:
         )
         blob = out_rle.read_bytes()
         assert res.header.page_count == 3
-        assert (res.header.flags & FLAG_RTL) != 0
+        assert (res.header.flags & FLAG_CRC_STORED) != 0
         for idx, rec in enumerate(res.pages):
             decoded = decode_rle_gray4(blob[rec.offset : rec.offset + rec.stored_len], expected_len=rec.raw_len)
             assert decoded == expected_gray4[idx], f"page {idx} roundtrip mismatch"
+        assert def_res.total_stored_bytes < res.total_stored_bytes, (
+            f"expected deflate ({def_res.total_stored_bytes}) < rle ({res.total_stored_bytes})"
+        )
 
         manga_ratio = res.pages[0].raw_len / res.pages[0].stored_len
         assert manga_ratio > 10.0, f"expected manga RLE ratio > 10x, got {manga_ratio:.2f}x"
@@ -740,6 +835,15 @@ def run_selftest() -> int:
         raw_res = convert_file(cbz_path, out_raw, width=w, height=h, codec_name="raw")
         assert raw_res.total_stored_bytes == raw_res.total_raw_bytes
 
+        # 3. Legacy v1 (without FLAG_CRC_STORED) backward-compatibility roundtrip & tamper check.
+        legacy_blob = build_rbook_bytes(
+            expected_gray4[:1], w, h, codec=CODEC_DEFLATE_GRAY4, flags=FLAG_IMAGE_PAGES, title="Legacy"
+        )
+        leg_res = verify_rbook_bytes(legacy_blob)
+        assert (leg_res.header.flags & FLAG_CRC_STORED) == 0
+        assert leg_res.pages[0].crc32 == crc32_ieee(expected_gray4[0])
+
+        # 4. Fixed-layout / image EPUB succeeds; reflowable text EPUBs are rejected cleanly.
         epub_path = tmp / "sample_book.epub"
         with zipfile.ZipFile(epub_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(
@@ -759,17 +863,62 @@ def run_selftest() -> int:
             )
             zf.writestr("OEBPS/p1.xhtml", '<html><body><img src="img1.pgm"/></body></html>')
             zf.writestr("OEBPS/img1.pgm", pgms[0])
-        epub_res = convert_file(epub_path, tmp / "sample_epub.rbook", width=w, height=h, codec_name="rle")
+        epub_res = convert_file(epub_path, tmp / "sample_epub.rbook", width=w, height=h)
         assert epub_res.header.page_count == 1 and epub_res.header.title == "EPUB Manga"
 
-        for pos in (60, HEADER_SIZE + 16, res.pages[0].offset + 2):
-            tampered = bytearray(blob)
-            tampered[pos] ^= 0xFF
-            try:
-                verify_rbook_bytes(bytes(tampered))
-                raise AssertionError(f"tampered byte at {pos} was not rejected")
-            except ValueError:
-                pass
+        reflow_epub = tmp / "reflow_novel.epub"
+        with zipfile.ZipFile(reflow_epub, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "META-INF/container.xml",
+                '<?xml version="1.0"?><container version="1.0"><rootfiles>'
+                '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+                "</rootfiles></container>",
+            )
+            zf.writestr(
+                "OEBPS/content.opf",
+                '<?xml version="1.0"?><package version="3.0">'
+                '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                "<dc:title>Reflow Novel</dc:title><dc:creator>Author</dc:creator></metadata>"
+                '<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>'
+                '<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>',
+            )
+            zf.writestr("OEBPS/c1.xhtml", "<html><body><p>Chapter one prose text.</p></body></html>")
+            zf.writestr("OEBPS/c2.xhtml", "<html><body><p>Chapter two prose text.</p></body></html>")
+        try:
+            convert_file(reflow_epub, tmp / "reflow.rbook", width=w, height=h)
+            raise AssertionError("reflowable text EPUB was not rejected")
+        except ReflowableEpubError as exc:
+            assert "read .EPUB directly" in str(exc)
+
+        # 5. Webtoon longstrip slicing (height > 1.5x panel height) + non-longstrip high-DPI preservation.
+        assert not is_longstrip_image(400, 600, w, h)
+        assert is_longstrip_image(200, 960, w, h)
+        strip_pgm = _make_synthetic_pgm(200, 960, "gradient")
+        strip_cbz = tmp / "webtoon.cbz"
+        with zipfile.ZipFile(strip_cbz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("ep01_strip.pgm", strip_pgm)
+        strip_res = convert_file(strip_cbz, tmp / "webtoon.rbook", width=w, height=h)
+        assert strip_res.header.page_count == 4, f"expected 4 slices, got {strip_res.header.page_count}"
+        assert all((r.flags & PAGE_FLAG_LONGSTRIP_SLICE) != 0 for r in strip_res.pages)
+
+        if Image is not None:
+            tall_png = io.BytesIO()
+            Image.new("L", (200, 960), 192).save(tall_png, format="PNG")
+            png_slices = decode_image_to_gray4_pages(tall_png.getvalue(), ".png", w, h)
+            assert len(png_slices) == 4
+            assert all((pf & PAGE_FLAG_LONGSTRIP_SLICE) != 0 for _, pf in png_slices)
+
+        # 6. Tamper rejection across header, page table, and deflate/rle payloads.
+        for sample_blob, sample_res in ((def_blob, def_res), (blob, res)):
+            for pos in (60, HEADER_SIZE + 16, sample_res.pages[0].offset + 2):
+                tampered = bytearray(sample_blob)
+                tampered[pos] ^= 0xFF
+                try:
+                    verify_rbook_bytes(bytes(tampered))
+                    raise AssertionError(f"tampered byte at {pos} was not rejected")
+                except ValueError:
+                    pass
 
         for bad_rle in (b"\x03\xaa\xbb", b"\x85"):
             try:
@@ -778,23 +927,27 @@ def run_selftest() -> int:
             except ValueError:
                 pass
 
+        def_ratio = def_res.total_raw_bytes / def_res.total_stored_bytes
         total_ratio = res.total_raw_bytes / res.total_stored_bytes
         print(
-            f"PASS optimize_rbook selftest: pages={res.header.page_count} "
-            f"manga_rle={manga_ratio:.1f}x total_rle={total_ratio:.1f}x "
-            f"bytes={len(blob)} pil={'yes' if Image is not None else 'no'}"
+            f"PASS optimize_rbook selftest: pages={def_res.header.page_count} "
+            f"deflate={def_ratio:.1f}x rle={total_ratio:.1f}x longstrip={strip_res.header.page_count} "
+            f"bytes={len(def_blob)} pil={'yes' if Image is not None else 'no'}"
         )
     return 0
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Convert CBZ/EPUB books into .RBOOK v1 packs.")
-    ap.add_argument("input", nargs="?", type=Path, help="Input .cbz or .epub file")
+    ap = argparse.ArgumentParser(description="Convert CBZ/fixed-layout EPUB books into .RBOOK v1 packs.")
+    ap.add_argument("input", nargs="?", type=Path, help="Input .cbz or fixed-layout .epub file")
     ap.add_argument("output", nargs="?", type=Path, help="Output .rbook file")
     ap.add_argument("--rtl", action="store_true", help="Set right-to-left manga reading flag")
     ap.add_argument("--width", type=int, default=DEFAULT_PANEL_W, help="Target E-Ink panel width")
     ap.add_argument("--height", type=int, default=DEFAULT_PANEL_H, help="Target E-Ink panel height")
-    ap.add_argument("--codec", choices=("rle", "raw"), default="rle", help="Page codec (default: rle)")
+    ap.add_argument(
+        "--codec", choices=("deflate", "rle", "raw"), default="deflate",
+        help="Page codec (default: deflate)",
+    )
     ap.add_argument("--title", default=None, help="Override book title metadata (max 44 bytes)")
     ap.add_argument("--author", default=None, help="Override author metadata (max 24 bytes)")
     ap.add_argument("--selftest", action="store_true", help="Run built-in format self-test")
@@ -808,10 +961,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.input is None or args.output is None:
         print("error: input and output paths are required unless --selftest is set", file=sys.stderr)
         return 2
-    res = convert_file(
-        args.input, args.output, rtl=args.rtl, width=args.width, height=args.height,
-        codec_name=args.codec, title_override=args.title, author_override=args.author,
-    )
+    try:
+        res = convert_file(
+            args.input, args.output, rtl=args.rtl, width=args.width, height=args.height,
+            codec_name=args.codec, title_override=args.title, author_override=args.author,
+        )
+    except ReflowableEpubError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     ratio = res.total_raw_bytes / max(1, res.total_stored_bytes)
     print(f"wrote {args.output} ({res.header.total_size} bytes, {res.header.page_count} pages, {ratio:.2f}x)")
     return 0

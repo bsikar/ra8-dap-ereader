@@ -109,6 +109,8 @@ pub fn HwServices(
         books_scratch: [board.sd_storage.max_dir_list]ReaderMod.SdBookEntry = undefined,
         tracks_scratch: [board.sd_storage.max_dir_list]DapMod.library.TrackSpec = undefined,
         favs_io_scratch: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined,
+        state_io_scratch: [board.device_state.max_json_bytes]u8 = undefined,
+        device_state: board.device_state.DeviceState = .{},
 
         // DAP /MUSIC WAV/FLAC streaming state (SDRAM_APP_ASSETS_CACHE 0x69E0_0000 -> PcmStagingRing)
         music_files: [board.sd_storage.max_dir_list]media_hooks_mod.MusicFileRef = @splat(.{}),
@@ -385,8 +387,15 @@ pub fn HwServices(
                 return;
             };
 
-            if (self.sd_svc.loadReaderState()) |rrec| {
+            self.device_state = .{};
+            const have_state = if (self.sd_svc.loadDeviceStateInto(&self.device_state, &self.state_io_scratch)) |_|
+                true
+            else |_|
+                false;
+
+            if (have_state and self.device_state.has_reader) {
                 self.sd_state_loaded_mask |= 0x01;
+                const rrec = &self.device_state.reader;
                 if (rrec.book_id_64 != 0) {
                     reader_app.restoreSavedPosition(
                         @truncate(rrec.book_id_64),
@@ -395,22 +404,23 @@ pub fn HwServices(
                         0,
                     );
                 }
-            } else |_| {}
+            }
 
             Media.reloadBooksLibrary(self, reader_app);
             Media.reloadMusicLibrary(self, dap_app);
             Media.reloadCameraGallery(self, camera_app);
 
-            if (self.sd_svc.loadDapState()) |drec| {
+            if (have_state and self.device_state.has_dap) {
                 self.sd_state_loaded_mask |= 0x02;
-                restoreDapStateRecord(dap_app, drec);
-            } else |_| {}
+                restoreDapStateRecord(dap_app, self.device_state.dap);
+            }
             if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &self.favs_io_scratch)) |fn_len| {
                 decodeFavoritesInto(self.favs_io_scratch[0..fn_len], &self.favorites) catch {};
             } else |_| {}
 
-            if (self.sd_svc.loadRecentState()) |rrec| {
+            if (have_state and self.device_state.has_recent) {
                 self.sd_state_loaded_mask |= 0x04;
+                const rrec = &self.device_state.recent;
                 launcher_app.recent_feed.count = 0;
                 var idx: usize = rrec.count;
                 while (idx > 0) {
@@ -425,7 +435,7 @@ pub fn HwServices(
                     launcher_app.recent_feed.record(kind, e.appId(), e.label(), "Restored", e.timestamp_s);
                 }
                 self.last_recent_sig = computeRecentSig(launcher_app);
-            } else |_| {}
+            }
 
             if (self.sd_photos_count > 0) self.sd_state_loaded_mask |= 0x08;
             self.pushStorageToApps(runtime, settings_app, camera_app);
@@ -467,9 +477,16 @@ pub fn HwServices(
             });
         }
 
+        pub fn persistDeviceState(self: *Self) bool {
+            if (!self.sd_svc.isMounted()) return false;
+            self.rebindIoPtrs();
+            self.sd_svc.saveDeviceState(&self.device_state, &self.state_io_scratch) catch return false;
+            self.sd_saves_count +|= 1;
+            return true;
+        }
+
         pub fn persistRecentState(self: *Self, launcher_app: *const LauncherMod.LauncherApp) void {
             if (!self.sd_svc.isMounted()) return;
-            self.rebindIoPtrs();
             var rec = board.sd_storage.RecentStateRecord{
                 .count = @intCast(@min(launcher_app.recent_feed.count, board.sd_storage.max_recent)),
             };
@@ -482,8 +499,9 @@ pub fn HwServices(
                     it.timestamp_s,
                 );
             }
-            self.sd_svc.saveRecentState(&rec) catch return;
-            self.sd_saves_count +|= 1;
+            self.device_state.recent = rec;
+            self.device_state.has_recent = true;
+            if (!self.persistDeviceState()) return;
             self.last_recent_sig = computeRecentSig(launcher_app);
         }
 
@@ -1284,7 +1302,7 @@ test "restoreDapStateRecord restores eq_preset, dac_filter, route, and SE-clampe
         TestStubReader,
     );
 
-    // 3.5mm SE route must clamp restored volume at se_route_cap_step (155) even if DAP.BIN had 0 dB.
+    // 3.5mm SE route must clamp restored volume at se_route_cap_step (155) even if DEVICE.JSN had 0 dB.
     var dapp = TestStubDap.DapApp{};
     Svc.restoreDapStateRecord(&dapp, .{
         .volume_half_db = 0,

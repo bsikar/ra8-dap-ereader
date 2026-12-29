@@ -3,15 +3,15 @@
 //!
 //! Concrete display-agnostic UI graphics engine (`ui_gfx`) for `ra8-dap-ereader`.
 //! Replaces `canvas: anytype` + raw `u4` pixel coupling with `Surface`, `Color`,
-//! `PixelFormat`, `Theme`, `Rect` layout combinators, pre-baked 4-bit AA
-//! Liberation 2 fonts (`fonts_pack.bin`), and paged CJK/multilingual atlas support.
+//! `PixelFormat`, `Theme`, `Rect` layout combinators, `fw_ttf` TrueType outline
+//! rendering (`literata_latin1.ttf`) with a zero-heap LRU glyph cache, and
+//! standard `.TTF`/`.OTF`/`.TTC` multilingual fallback font support.
 
 const std = @import("std");
 
 pub const surface = @import("surface.zig");
 pub const theme = @import("theme.zig");
-pub const font_data = @import("font_data.zig");
-pub const cjk_atlas = @import("cjk_atlas.zig");
+pub const ttf_fallback = @import("ttf_fallback.zig");
 pub const font = @import("font.zig");
 pub const primitives = @import("primitives.zig");
 pub const icons = @import("icons.zig");
@@ -47,13 +47,22 @@ pub const RenderCtx = struct {
 };
 
 pub const FontId = font.FontId;
+pub const FaceSpec = font.FaceSpec;
+pub const FaceMetrics = font.FaceMetrics;
 pub const TextAlign = font.TextAlign;
+pub const GlyphCacheStats = font.CacheStats;
 pub const lineHeight = font.lineHeight;
 pub const ascent = font.ascent;
+pub const lineHeightPx = font.lineHeightPx;
+pub const ascentPx = font.ascentPx;
 pub const measureText = font.measureText;
+pub const measureTextPx = font.measureTextPx;
 pub const drawText = font.drawText;
+pub const drawTextPx = font.drawTextPx;
 pub const drawTextAligned = font.drawTextAligned;
 pub const drawTextWrapped = font.drawTextWrapped;
+pub const glyphCacheStats = font.glyphCacheStats;
+pub const resetGlyphCache = font.resetGlyphCache;
 pub const utf8SafeLen = font.utf8SafeLen;
 pub const copyUtf8Trunc = font.copyUtf8Trunc;
 pub const copyTrunc = fmt.copyTrunc;
@@ -61,14 +70,10 @@ pub const copyTruncZero = fmt.copyTruncZero;
 pub const copyBounded = fmt.copyBounded;
 pub const copyUtf8Bounded = fmt.copyUtf8Bounded;
 
-pub const CjkAtlas = cjk_atlas.CjkAtlas;
-pub const AtlasReadHook = cjk_atlas.AtlasReadHook;
-pub const AtlasHeader = cjk_atlas.AtlasHeader;
-pub const AtlasGlyph = cjk_atlas.AtlasGlyph;
-pub const AtlasSliceReader = cjk_atlas.SliceReader;
-pub const attachCjkAtlas = font.attachCjkAtlas;
-pub const detachCjkAtlas = font.detachCjkAtlas;
-pub const attachedCjkAtlas = font.attachedCjkAtlas;
+pub const FallbackFont = ttf_fallback.FallbackFont;
+pub const attachFallbackFont = font.attachFallbackFont;
+pub const detachFallbackFont = font.detachFallbackFont;
+pub const attachedFallbackFont = font.attachedFallbackFont;
 
 pub const ChevronDir = primitives.ChevronDir;
 pub const fillRectDither = primitives.fillRectDither;
@@ -168,28 +173,39 @@ test "ui_gfx renders across gray4 and gray8 PixelFormats with the epaper_light T
     }
 }
 
-test "ui_gfx baked Liberation 2 AA fonts decode, measure, wrap, and align cleanly" {
-    try std.testing.expectEqualStrings(font_data.MAGIC, font_data.pack_bytes[0..4]);
-    try std.testing.expectEqual(@as(u8, 7), font_data.faceCount());
-    try std.testing.expect(font_data.pack_bytes.len <= 80 * 1024);
+test "ui_gfx fw_ttf Literata AA fonts decode, measure, wrap, and align cleanly" {
+    // Embedded standard TrueType font fits strictly below 40 KiB (half of legacy 75.5 KiB UIGF).
+    try std.testing.expect(font.embedded_ttf_bytes.len > 1024 and font.embedded_ttf_bytes.len <= 40 * 1024);
 
     for (std.enums.values(FontId)) |fid| {
-        const hdr = font_data.faceHeader(fid);
-        try std.testing.expect(hdr.ascent > 0 and hdr.line_height >= hdr.ascent);
-        // True proportional widths: 'i' narrower than 'W'; tabular digits '0'..'9'.
-        const adv_i = font_data.glyphMeta(fid, 'i' - 0x20).advance;
-        const adv_W = font_data.glyphMeta(fid, 'W' - 0x20).advance;
-        try std.testing.expect(adv_i < adv_W);
-        const adv_0 = font_data.glyphMeta(fid, '0' - 0x20).advance;
-        for ("123456789") |d| {
-            try std.testing.expectEqual(adv_0, font_data.glyphMeta(fid, d - 0x20).advance);
-        }
-        // Lowercase 'p' extends below baseline (`y_off + height > ascent`), uppercase 'P' does not.
-        const mp = font_data.glyphMeta(fid, 'p' - 0x20);
-        const mP = font_data.glyphMeta(fid, 'P' - 0x20);
-        try std.testing.expect(@as(i16, mp.y_off) + mp.height > hdr.ascent);
-        try std.testing.expect(@as(i16, mP.y_off) + mP.height <= @as(i16, hdr.ascent) + 1);
+        const lh = lineHeight(fid);
+        const asc = ascent(fid);
+        try std.testing.expect(asc > 0 and lh >= asc);
+        // True proportional widths: 'i' strictly narrower than 'W'.
+        try std.testing.expect(measureText(fid, "i") < measureText(fid, "W"));
     }
+
+    // Lowercase 'p' extends below baseline while uppercase 'P' stays at/above baseline.
+    var fb_p: [(48 * 48) / 2]u8 = undefined;
+    var fb_P: [(48 * 48) / 2]u8 = undefined;
+    var sp = Surface.init(48, 48, &fb_p, .gray4);
+    var sP = Surface.init(48, 48, &fb_P, .gray4);
+    sp.clear(Color.white);
+    sP.clear(Color.white);
+    const top_y: u16 = 4;
+    const base_y: u16 = top_y + ascent(.serif_28);
+    drawText(&sp, .serif_28, 8, top_y, "p", Color.black, Color.white);
+    drawText(&sP, .serif_28, 8, top_y, "P", Color.black, Color.white);
+    var p_below = false;
+    var P_below = false;
+    for (base_y + 2..48) |yy| {
+        for (0..48) |xx| {
+            if (sp.getPixel(@intCast(xx), @intCast(yy)).toGray4() < 15) p_below = true;
+            if (sP.getPixel(@intCast(xx), @intCast(yy)).toGray4() < 15) P_below = true;
+        }
+    }
+    try std.testing.expect(p_below);
+    try std.testing.expect(!P_below);
 
     var fb: [(320 * 180) / 2]u8 = undefined;
     var surf = Surface.init(320, 180, &fb, .gray4);
@@ -266,17 +282,15 @@ test "ui_gfx zero-copy fw_os.Canvas adapter, subSurface, and all 37 icons" {
     try std.testing.expectEqual(@as(u32, 0), sub.oob_writes);
 }
 
-test "ui_gfx sub-modules pass font_data, font, cjk_atlas, fmt, chrome, and keyboard integration checks" {
-    _ = font_data;
-    _ = cjk_atlas;
+test "ui_gfx sub-modules pass ttf_fallback, font, fmt, chrome, and keyboard integration checks" {
+    _ = ttf_fallback;
     _ = font;
     _ = fmt;
     _ = chrome;
     _ = keyboard;
     _ = sleep_screen;
-    try std.testing.expectEqualStrings("/FONTS/CJK_24.UIGC", cjk_atlas.default_sd_path);
-    try std.testing.expect(attachedCjkAtlas() == null);
-    std.testing.refAllDecls(font_data);
-    std.testing.refAllDecls(cjk_atlas);
+    try std.testing.expectEqualStrings("/FONTS/CJK.TTF", ttf_fallback.default_sd_path);
+    try std.testing.expect(attachedFallbackFont() == null);
+    std.testing.refAllDecls(ttf_fallback);
     std.testing.refAllDecls(font);
 }

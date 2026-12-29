@@ -4,9 +4,9 @@
 //! Semantic theme palette for `ra8-dap-ereader` (`epaper_light` E-Paper preset).
 
 const surface = @import("surface.zig");
-const font_data = @import("font_data.zig");
+const font_mod = @import("font.zig");
 const Color = surface.Color;
-pub const FontId = font_data.FontId;
+pub const FontId = font_mod.FontId;
 
 pub const FontRole = enum(u8) {
     caption,
@@ -37,7 +37,7 @@ pub const Theme = struct {
     card_elevation: u8 = 2,
     prefer_borders: bool = true,
 
-    /// Maps semantic typography roles to concrete baked fonts (1-file change for future font swaps).
+    /// Maps semantic typography roles to concrete font faces (1-file change for future font swaps).
     pub fn font(self: *const Theme, role: FontRole) FontId {
         _ = self;
         return switch (role) {

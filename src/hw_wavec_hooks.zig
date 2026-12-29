@@ -5,7 +5,7 @@
 //! - Files Explorer (`SdFileOpsBackend` + `OpenFileHook` routing books/audio/images/.fwapp)
 //! - `.fwapp` v3 Ed25519 App Installer/Manager (`board.app_installer` + `/STATE/APPS.BIN` + Launcher)
 //! - Task Manager & Power Governor (`board.power_governor` + `BQ25798` 8200 mV `I2Cw` + rails + AGT0)
-//! - Reader SD Dictionary (`SdDict`), paged CJK glyph atlas (`ui_gfx.CjkAtlas`), CBZ manga decoder
+//! - Reader SD Dictionary (`SdDict`), standard `.TTF` CJK fallback font (`ui_gfx.FallbackFont`), CBZ manga decoder
 //!   SDRAM scratch (`cbz_decoder`), and `TranslateBridge` (`ModelProbeHook` + `wifi_http_client`)
 //! - Launcher QuickShade long-press `OpenSettingsSectionHook` -> Settings/DAP deep-linking.
 
@@ -35,11 +35,9 @@ pub const sdram_cbz_decode_base: usize = sdram_cbz_gray8_base + sdram_cbz_gray8_
 pub const sdram_cbz_decode_size: usize = 1024 * 1024;
 pub const sdram_dict_pack_base: usize = sdram_cbz_decode_base + sdram_cbz_decode_size;
 pub const sdram_dict_pack_size: usize = 512 * 1024;
-pub const sdram_cjk_pack_base: usize = sdram_dict_pack_base + sdram_dict_pack_size;
-pub const sdram_cjk_pack_size: usize = 512 * 1024;
-pub const sdram_cjk_atlas_base: usize = sdram_cjk_pack_base + sdram_cjk_pack_size;
-pub const sdram_cjk_atlas_size: usize = 64 * 1024;
-pub const sdram_fwapp_scratch_base: usize = sdram_cjk_atlas_base + sdram_cjk_atlas_size;
+pub const sdram_cjk_font_base: usize = sdram_dict_pack_base + sdram_dict_pack_size;
+pub const sdram_cjk_font_size: usize = 8 * 1024 * 1024;
+pub const sdram_fwapp_scratch_base: usize = sdram_cjk_font_base + sdram_cjk_font_size;
 pub const sdram_fwapp_scratch_size: usize = 512 * 1024;
 pub const sdram_vocab_store_base: usize = sdram_fwapp_scratch_base + sdram_fwapp_scratch_size;
 pub const sdram_vocab_store_size: usize = 128 * 1024;
@@ -50,8 +48,6 @@ pub const sdram_wavec_end: usize = sdram_vocab_io_base + sdram_vocab_io_size;
 comptime {
     if (sdram_wavec_end > assets_cache.base + assets_cache.size)
         @compileError("Wave C SDRAM scratch overflows SDRAM_APP_ASSETS_CACHE");
-    if (@sizeOf(ui_gfx.CjkAtlas) > sdram_cjk_atlas_size)
-        @compileError("CjkAtlas exceeds SDRAM_CJK_ATLAS window");
 }
 
 fn sdramSlice(base: usize, size: usize) []u8 {
@@ -127,7 +123,7 @@ pub fn WaveCHooks(
         dict_slice_src: ReaderMod.sd_dict.SliceChunkSource = .{ .data = &.{} },
         dict_mounted: bool = false,
 
-        cjk_slice_src: ui_gfx.AtlasSliceReader = .{ .data = &.{} },
+        fallback_font: ui_gfx.FallbackFont = ui_gfx.FallbackFont.init(),
         cjk_mounted: bool = false,
 
         wifi_adapter: WifiByteAdapter = .{ .inner = .{ .ptr = undefined, .writeFn = dummyWrite, .readFn = dummyRead } },
@@ -273,16 +269,15 @@ pub fn WaveCHooks(
                 } else |_| {}
             } else |_| {}
 
-            // Restore /STATE/POWER.BIN into PowerGovernor.
-            var pwr_raw: [board.power_governor.encoded_state_size]u8 = undefined;
-            if (sys.hw_services.sd_svc.readFile(board.power_governor.state_file_path, &pwr_raw)) |n| {
-                if (board.power_governor.PowerGovernor.decodeState(pwr_raw[0..n])) |st| {
+            // Restore power section from unified /STATE/DEVICE.JSN into PowerGovernor.
+            if (sys.hw_services.device_state.has_power) {
+                if (board.power_governor.PowerGovernor.fromDeviceStateRecord(sys.hw_services.device_state.power)) |st| {
                     self.power_gov.applyPersistedState(st);
                     self.power_state_loaded = true;
                 } else |_| {}
-            } else |_| {}
+            }
 
-            // Optional SD offline dictionary (/DICTS/EN.RDIC) + paged CJK glyph atlas (/FONTS/CJK_24.UIGC).
+            // Optional SD offline dictionary (/DICTS/EN.RDIC) + standard TTF fallback font (/FONTS/CJK.TTF or /FONTS/*.TTF).
             if (builtin.os.tag == .freestanding) {
                 const dict_buf = sdramSlice(sdram_dict_pack_base, sdram_dict_pack_size);
                 if (sys.hw_services.sd_svc.readFile(ReaderMod.sd_dict.default_dict_path, dict_buf)) |dn| {
@@ -294,16 +289,26 @@ pub fn WaveCHooks(
                     } else |_| {}
                 } else |_| {}
 
-                const cjk_buf = sdramSlice(sdram_cjk_pack_base, sdram_cjk_pack_size);
-                if (sys.hw_services.sd_svc.readFile(ui_gfx.cjk_atlas.default_sd_path, cjk_buf)) |cn| {
-                    self.cjk_slice_src = .{ .data = cjk_buf[0..cn] };
-                    const atlas: *ui_gfx.CjkAtlas = @ptrFromInt(sdram_cjk_atlas_base);
-                    in_place_init.initDefaultsInPlace(ui_gfx.CjkAtlas, atlas, &.{});
-                    if (atlas.mount(self.cjk_slice_src.hook())) |_| {
-                        ReaderMod.ReaderApp.attachCjkAtlas(atlas);
+                const cjk_buf = sdramSlice(sdram_cjk_font_base, sdram_cjk_font_size);
+                var font_len: ?usize = sys.hw_services.sd_svc.readFile(ui_gfx.ttf_fallback.default_sd_path, cjk_buf) catch null;
+                if (font_len == null) {
+                    const items = sys.hw_services.sd_svc.listDir(ui_gfx.ttf_fallback.default_sd_dir, &sys.hw_services.dir_entries_scratch) catch &.{};
+                    for (items) |*it| {
+                        if (it.is_dir) continue;
+                        const nm = it.name();
+                        if (!ui_gfx.ttf_fallback.isSupportedFontFilename(nm)) continue;
+                        var pbuf: [64]u8 = undefined;
+                        const full = media.joinDirAndFile(&pbuf, ui_gfx.ttf_fallback.default_sd_dir, nm) orelse continue;
+                        font_len = sys.hw_services.sd_svc.readFile(full, cjk_buf) catch null;
+                        if (font_len != null) break;
+                    }
+                }
+                if (font_len) |cn| {
+                    if (self.fallback_font.mountBytes(cjk_buf[0..cn])) |_| {
+                        ReaderMod.ReaderApp.attachFallbackFont(&self.fallback_font);
                         self.cjk_mounted = true;
                     } else |_| {}
-                } else |_| {}
+                }
             }
         }
 
@@ -315,7 +320,8 @@ pub fn WaveCHooks(
                 self.dict_mounted = false;
             }
             if (self.cjk_mounted) {
-                ui_gfx.detachCjkAtlas();
+                ui_gfx.detachFallbackFont();
+                self.fallback_font.unmount();
                 self.cjk_mounted = false;
             }
         }
@@ -338,10 +344,9 @@ pub fn WaveCHooks(
 
         fn savePowerState(self: *Self, sys: *Sys) void {
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return;
-            sys.hw_services.rebindIoPtrs();
-            var buf: [board.power_governor.encoded_state_size]u8 = undefined;
-            const raw = self.power_gov.encodeState(&buf) catch return;
-            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.power_governor.state_file_name, raw) catch {};
+            sys.hw_services.device_state.power = self.power_gov.toDeviceStateRecord();
+            sys.hw_services.device_state.has_power = true;
+            _ = sys.hw_services.persistDeviceState();
         }
 
         fn onQuickShadeOpenSection(raw: ?*anyopaque, section: LauncherMod.SettingsSection) void {
@@ -706,5 +711,5 @@ test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without alias
     try std.testing.expect(sdram_cbz_io_base >= cam.base + cam.size);
     try std.testing.expect(sdram_cbz_io_base >= assets.base);
     try std.testing.expect(sdram_wavec_end <= assets.base + assets.size);
-    try std.testing.expectEqual(@as(usize, 0), sdram_cjk_atlas_base % 16);
+    try std.testing.expectEqual(@as(usize, 0), sdram_cjk_font_base % 16);
 }

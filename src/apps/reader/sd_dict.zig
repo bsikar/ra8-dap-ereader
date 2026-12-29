@@ -7,8 +7,8 @@
 //! Primary format: `"RDIC"` v1 (`/DICTS/EN.RDIC`) with 64-byte header,
 //! 256-entry prefix bucket table, sorted 16-byte index records with inline
 //! 4-byte headword prefixes and UTF-8 headword/POS/definition offsets,
-//! bounded 16-slot LRU cache, and lowercase normalization + English suffix
-//! stemmer fallback.
+//! bounded 16-slot LRU cache, lowercase + CJK delimiter normalization,
+//! English/Japanese conjugation stemming, and longest-prefix matching.
 //!
 //! Secondary format: uncompressed StarDict `.idx` / `.dict` reader helper
 //! (big-endian `u32` offset + length per NUL-terminated key) so standard
@@ -17,6 +17,11 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const dict_popup = @import("dict_popup.zig");
+const sd_dict_ja = @import("sd_dict_ja.zig");
+const isCjkDelimiter3 = sd_dict_ja.isCjkDelimiter3;
+const hasNonAscii = sd_dict_ja.hasNonAscii;
+const prevUtf8Boundary = sd_dict_ja.prevUtf8Boundary;
+const lookupJapaneseStemmed = sd_dict_ja.lookupJapaneseStemmed;
 
 pub const default_dict_path: []const u8 = "/DICTS/EN.RDIC";
 pub const RDIC_MAGIC: [4]u8 = .{ 'R', 'D', 'I', 'C' };
@@ -258,8 +263,9 @@ pub const SdDict = struct {
         };
     }
 
-    /// Normalizes `raw_word` (trim punctuation + ASCII lowercase), checks the
-    /// 16-slot LRU cache and RDIC index, and falls back to English suffix stemming.
+    /// Normalizes `raw_word` (trim ASCII + CJK delimiters, ASCII lowercase), checks
+    /// the 16-slot LRU cache and RDIC index, and falls back to EN/JA stemming and
+    /// longest-prefix matching for unsegmented CJK/Japanese text.
     pub fn lookup(self: *SdDict, raw_word: []const u8) ?dict_popup.DictEntry {
         if (!self.is_open) return null;
         var norm_buf: [max_word_len]u8 = @splat(0);
@@ -267,7 +273,40 @@ pub const SdDict = struct {
         if (norm.len == 0) return null;
 
         if (self.lookupExact(norm)) |hit| return hit;
+        if (hasNonAscii(norm)) {
+            if (lookupJapaneseStemmed(self, norm, exactAdapter)) |hit| return hit;
+            return self.lookupLongestPrefixNorm(norm);
+        }
         return lookupStemmed(self, norm, exactAdapter);
+    }
+
+    /// Finds the longest matching headword prefix at the start of `raw_text`
+    /// (after trimming leading/trailing ASCII and CJK delimiters), supporting
+    /// unsegmented Japanese tap-to-define spans with conjugation fallback.
+    pub fn lookupLongestPrefix(self: *SdDict, raw_text: []const u8) ?dict_popup.DictEntry {
+        if (!self.is_open) return null;
+        var norm_buf: [max_word_len]u8 = @splat(0);
+        const norm = normalizeWord(raw_text, &norm_buf);
+        if (norm.len == 0) return null;
+        if (self.lookupExact(norm)) |hit| return hit;
+        if (hasNonAscii(norm)) {
+            if (lookupJapaneseStemmed(self, norm, exactAdapter)) |hit| return hit;
+        }
+        return self.lookupLongestPrefixNorm(norm);
+    }
+
+    fn lookupLongestPrefixNorm(self: *SdDict, norm: []const u8) ?dict_popup.DictEntry {
+        var end = prevUtf8Boundary(norm, norm.len);
+        while (end > 0) : (end = prevUtf8Boundary(norm, end)) {
+            if (self.lookupExact(norm[0..end])) |hit| return hit;
+        }
+        if (hasNonAscii(norm)) {
+            end = prevUtf8Boundary(norm, norm.len);
+            while (end >= 6) : (end = prevUtf8Boundary(norm, end)) {
+                if (lookupJapaneseStemmed(self, norm[0..end], exactAdapter)) |hit| return hit;
+            }
+        }
+        return null;
     }
 
     /// Performs an exact normalized-word lookup (LRU cache -> prefix bucket -> binary search).
@@ -762,22 +801,38 @@ pub fn parseHeader(raw: *const [RDIC_HEADER_SIZE]u8) DictError!RdicHeader {
     return hdr;
 }
 
-/// Normalizes a raw word by stripping leading/trailing non-alphabetic ASCII
-/// characters and folding ASCII uppercase to lowercase.
+/// Normalizes a raw word by stripping leading/trailing ASCII punctuation and
+/// CJK delimiters (brackets, quotes, fullwidth punctuation/space) and folding
+/// ASCII uppercase to lowercase.
 pub fn normalizeWord(raw: []const u8, out: []u8) []const u8 {
     var s: usize = 0;
     var e: usize = raw.len;
-    while (s < e and !isWordStartByte(raw[s])) : (s += 1) {}
-    while (e > s and !isWordStartByte(raw[e - 1])) : (e -= 1) {}
-    const n = @min(e - s, out.len);
+    while (s < e) {
+        if (raw[s] < 0x80) {
+            if (std.ascii.isAlphabetic(raw[s])) break;
+            s += 1;
+        } else if (e - s >= 3 and isCjkDelimiter3(raw[s .. s + 3])) {
+            s += 3;
+        } else {
+            break;
+        }
+    }
+    while (e > s) {
+        if (raw[e - 1] < 0x80) {
+            if (std.ascii.isAlphabetic(raw[e - 1])) break;
+            e -= 1;
+        } else if (e - s >= 3 and isCjkDelimiter3(raw[e - 3 .. e])) {
+            e -= 3;
+        } else {
+            break;
+        }
+    }
+    const trimmed = raw[s..e];
+    const n = ui_gfx.utf8SafeLen(trimmed[0..@min(trimmed.len, out.len)]);
     for (0..n) |i| {
-        out[i] = std.ascii.toLower(raw[s + i]);
+        out[i] = std.ascii.toLower(trimmed[i]);
     }
     return out[0..n];
-}
-
-fn isWordStartByte(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or c >= 0x80;
 }
 
 fn decodePos(raw: u8) dict_popup.PartOfSpeech {
@@ -1130,6 +1185,80 @@ test "sd_dict empty pack and failing I/O hook handled cleanly" {
     try std.testing.expectError(error.IoError, dict.open(.{ .read_at = FailIo.read }));
     try std.testing.expect(!dict.is_open);
     try std.testing.expectEqual(@as(?dict_popup.DictEntry, null), dict.lookup("arc"));
+}
+
+test "sd_dict RDIC v1 Japanese tap-to-define 8/8 conjugation, CJK delimiters, and longest-prefix" {
+    // Entries sorted strictly by UTF-8 bytes:
+    //   utsukushii (E7 BE 8E), yomu (E8 AA AD), kaku (E6 9B B8),
+    //   nihongo (E6 97 A5), denshi shoseki (E9 9B BB), taberu (E9 A3 9F).
+    const items = [_]TestPackItem{
+        .{ .word = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", .pos = .noun, .def = "Japanese language." },
+        .{ .word = "\xe6\x9b\xb8\xe3\x81\x8f", .pos = .verb, .def = "To write." },
+        .{ .word = "\xe7\xbe\x8e\xe3\x81\x97\xe3\x81\x84", .pos = .adjective, .def = "Beautiful." },
+        .{ .word = "\xe8\xaa\xad\xe3\x82\x80", .pos = .verb, .def = "To read." },
+        .{ .word = "\xe9\x9b\xbb\xe5\xad\x90\xe6\x9b\xb8\xe7\xb1\x8d", .pos = .noun, .def = "Electronic book (e-book)." },
+        .{ .word = "\xe9\xa3\x9f\xe3\x81\xb9\xe3\x82\x8b", .pos = .verb, .def = "To eat." },
+    };
+
+    const pack = try buildTestRdicPack(std.testing.allocator, &items);
+    defer std.testing.allocator.free(pack);
+
+    const src = SliceChunkSource{ .data = pack };
+    var dict = SdDict.init();
+    try dict.open(src.hook());
+    try dict.verifyIntegrity();
+
+    // 1. Exact kanji headword: nihongo
+    const c1 = dict.lookup("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", c1.headword());
+    try std.testing.expect(!c1.was_stemmed);
+
+    // 2. CJK brackets + unsegmented phrase: [nihongo no hon] -> nihongo
+    const c2 = dict.lookup("\xe3\x80\x8c\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe6\x9c\xac\xe3\x80\x8d") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", c2.headword());
+    try std.testing.expectEqualStrings("Japanese language.", c2.definition());
+
+    // 3. Unsegmented sentence longest-prefix: denshi-shoseki wo yomu -> denshi-shoseki
+    const c3 = dict.lookupLongestPrefix("\xe9\x9b\xbb\xe5\xad\x90\xe6\x9b\xb8\xe7\xb1\x8d\xe3\x82\x92\xe8\xaa\xad\xe3\x82\x80") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe9\x9b\xbb\xe5\xad\x90\xe6\x9b\xb8\xe7\xb1\x8d", c3.headword());
+
+    // 4. Godan polite past (mi -> mu): yomimashita -> yomu
+    const c4 = dict.lookup("\xe8\xaa\xad\xe3\x81\xbf\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe8\xaa\xad\xe3\x82\x80", c4.headword());
+    try std.testing.expect(c4.was_stemmed);
+
+    // 5. Godan polite past + CJK period (ki -> ku): kakimashita. -> kaku
+    const c5 = dict.lookup("\xe6\x9b\xb8\xe3\x81\x8d\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f\xe3\x80\x82") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe6\x9b\xb8\xe3\x81\x8f", c5.headword());
+    try std.testing.expect(c5.was_stemmed);
+
+    // 6. Ichidan polite (masu -> ru): tabemasu -> taberu
+    const c6 = dict.lookup("\xe9\xa3\x9f\xe3\x81\xb9\xe3\x81\xbe\xe3\x81\x99") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe9\xa3\x9f\xe3\x81\xb9\xe3\x82\x8b", c6.headword());
+    try std.testing.expect(c6.was_stemmed);
+
+    // 7. i-adjective adverbial (ku -> i): utsukushiku -> utsukushii
+    const c7 = dict.lookup("\xe7\xbe\x8e\xe3\x81\x97\xe3\x81\x8f") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe7\xbe\x8e\xe3\x81\x97\xe3\x81\x84", c7.headword());
+    try std.testing.expect(c7.was_stemmed);
+
+    // 8. i-adjective past (katta -> i): utsukushikatta -> utsukushii
+    const c8 = dict.lookup("\xe7\xbe\x8e\xe3\x81\x97\xe3\x81\x8b\xe3\x81\xa3\xe3\x81\x9f") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe7\xbe\x8e\xe3\x81\x97\xe3\x81\x84", c8.headword());
+    try std.testing.expect(c8.was_stemmed);
+
+    // Extra forms: polite negative (tabemasen), te-form (tabete), onbin past (yonda), fullwidth parens.
+    const neg = dict.lookup("\xe9\xa3\x9f\xe3\x81\xb9\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe9\xa3\x9f\xe3\x81\xb9\xe3\x82\x8b", neg.headword());
+    const te = dict.lookup("\xe9\xa3\x9f\xe3\x81\xb9\xe3\x81\xa6") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe9\xa3\x9f\xe3\x81\xb9\xe3\x82\x8b", te.headword());
+    const nda = dict.lookup("\xe8\xaa\xad\xe3\x82\x93\xe3\x81\xa0") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe8\xaa\xad\xe3\x82\x80", nda.headword());
+    const par = dict.lookup("\xef\xbc\x88\xe9\x9b\xbb\xe5\xad\x90\xe6\x9b\xb8\xe7\xb1\x8d\xef\xbc\x89") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\xe9\x9b\xbb\xe5\xad\x90\xe6\x9b\xb8\xe7\xb1\x8d", par.headword());
+
+    // Genuine miss still returns null cleanly.
+    try std.testing.expectEqual(@as(?dict_popup.DictEntry, null), dict.lookup("\xe6\x9c\xaa\xe7\x9f\xa5\xe3\x81\xae\xe8\xaa\x9e"));
 }
 
 const TestPackItem = struct {

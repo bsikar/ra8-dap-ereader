@@ -8,21 +8,20 @@
 //! - Automatic unused-rail & `MSTPCR` (`CEU`, `GPT10`, `SCI0`, `SCI5`) clock-gating planner
 //! - Real `BQ25798` `80%` longevity charge-limit helper (`8200 mV` vs `8400 mV`, `I2Cw` reg `0x01`)
 //! - Hall cover (`COVER_INT_N` `P412`) & power-button (`POWER_BUTTON_N` `P303`) sleep/wake FSM
-//! - CRC-32 verified `/STATE/POWER.BIN` binary persistence (`encodeState` / `decodeState`).
+//! - Unified `/STATE/DEVICE.JSN` JSON persistence via `device_state.PowerStateRecord`.
 
 const std = @import("std");
+const device_state = @import("device_state.zig");
 const epd_port9_driver = @import("epd_port9_driver.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const power = @import("power.zig");
 const power_modes = @import("power_modes.zig");
 
-/// Canonical persistence location on microSD FAT32 (`/STATE/POWER.BIN`).
-pub const state_file_path: []const u8 = "/STATE/POWER.BIN";
-pub const state_file_name: []const u8 = "POWER.BIN";
-pub const state_magic: [4]u8 = .{ 'R', 'P', 'W', 'R' };
-pub const state_version: u16 = 1;
-pub const encoded_state_size: usize = 32;
+/// Canonical unified persistence location on microSD FAT32 (`/STATE/DEVICE.JSN`).
+pub const state_file_path: []const u8 = device_state.state_file_path;
+pub const state_file_name: []const u8 = device_state.state_file_name;
+pub const encoded_state_size: usize = 256;
 
 /// BQ25798 I2C address (via TPS25751 Port A `I2Cw` proxy) and `VREG` register base.
 pub const bq25798_addr: u7 = 0x6B;
@@ -335,13 +334,12 @@ pub const WakePinLevels = struct {
 
 pub const PersistError = error{
     BufferTooSmall,
-    InvalidMagic,
+    InvalidJson,
     UnsupportedVersion,
     InvalidProfile,
-    CrcMismatch,
 };
 
-/// Decoded contents of `/STATE/POWER.BIN`.
+/// Decoded power section of `/STATE/DEVICE.JSN`.
 pub const PersistedPowerState = struct {
     profile: PowerProfile = .balanced,
     charge_limit_80_pct: bool = false,
@@ -823,58 +821,64 @@ pub const PowerGovernor = struct {
         return .none;
     }
 
-    /// Encode persistent governor configuration & counters into a 32-byte CRC-32 checked
-    /// `/STATE/POWER.BIN` record.
-    pub fn encodeState(self: *const PowerGovernor, out: []u8) PersistError![]const u8 {
-        if (out.len < encoded_state_size) return error.BufferTooSmall;
-        @memcpy(out[0..4], &state_magic);
-        std.mem.writeInt(u16, out[4..6], state_version, .little);
-        out[6] = @backingInt(self.profile);
-        var flags: u8 = 0;
-        if (self.charge_limit_80_pct) flags |= 0x01;
-        if (self.hall_cover_enabled) flags |= 0x02;
-        out[7] = flags;
-        std.mem.writeInt(u16, out[8..10], self.custom_sleep_timeout_s, .little);
-        std.mem.writeInt(u16, out[10..12], self.custom_deep_standby_s, .little);
-        std.mem.writeInt(u16, out[12..14], self.frontlight_cap_override_permille, .little);
-        std.mem.writeInt(u16, out[14..16], 0, .little);
-        std.mem.writeInt(u64, out[16..24], self.wfi_sleep_ms_total, .little);
-        std.mem.writeInt(u32, out[24..28], self.sleep_entry_count, .little);
-        const crc = std.hash.Crc32.hash(out[0..28]);
-        std.mem.writeInt(u32, out[28..32], crc, .little);
-        return out[0..encoded_state_size];
+    /// Snapshot governor configuration & counters into a `device_state.PowerStateRecord`.
+    pub fn toDeviceStateRecord(self: *const PowerGovernor) device_state.PowerStateRecord {
+        return .{
+            .profile = @backingInt(self.profile),
+            .charge_limit_80_pct = self.charge_limit_80_pct,
+            .hall_cover_enabled = self.hall_cover_enabled,
+            .custom_sleep_timeout_s = self.custom_sleep_timeout_s,
+            .custom_deep_standby_s = self.custom_deep_standby_s,
+            .frontlight_cap_override_permille = self.frontlight_cap_override_permille,
+            .lifetime_wfi_ms = self.wfi_sleep_ms_total,
+            .sleep_entry_count = self.sleep_entry_count,
+        };
     }
 
-    /// Decode and verify a CRC-32 checked `/STATE/POWER.BIN` binary record.
-    pub fn decodeState(data: []const u8) PersistError!PersistedPowerState {
-        if (data.len < encoded_state_size) return error.BufferTooSmall;
-        if (!std.mem.eql(u8, data[0..4], &state_magic)) return error.InvalidMagic;
-        const ver = std.mem.readInt(u16, data[4..6], .little);
-        if (ver != state_version) return error.UnsupportedVersion;
-        const expected_crc = std.mem.readInt(u32, data[28..32], .little);
-        const actual_crc = std.hash.Crc32.hash(data[0..28]);
-        if (expected_crc != actual_crc) return error.CrcMismatch;
-
-        const profile: PowerProfile = switch (data[6]) {
+    /// Convert a `device_state.PowerStateRecord` into a validated `PersistedPowerState`.
+    pub fn fromDeviceStateRecord(rec: device_state.PowerStateRecord) PersistError!PersistedPowerState {
+        const profile: PowerProfile = switch (rec.profile) {
             0 => .performance,
             1 => .balanced,
             2 => .ultra_battery,
             else => return error.InvalidProfile,
         };
-        const flags = data[7];
         return .{
             .profile = profile,
-            .charge_limit_80_pct = (flags & 0x01) != 0,
-            .hall_cover_enabled = (flags & 0x02) != 0,
-            .custom_sleep_timeout_s = std.mem.readInt(u16, data[8..10], .little),
-            .custom_deep_standby_s = std.mem.readInt(u16, data[10..12], .little),
-            .frontlight_cap_override_permille = std.mem.readInt(u16, data[12..14], .little),
-            .lifetime_wfi_ms = std.mem.readInt(u64, data[16..24], .little),
-            .sleep_entry_count = std.mem.readInt(u32, data[24..28], .little),
+            .charge_limit_80_pct = rec.charge_limit_80_pct,
+            .hall_cover_enabled = rec.hall_cover_enabled,
+            .custom_sleep_timeout_s = rec.custom_sleep_timeout_s,
+            .custom_deep_standby_s = rec.custom_deep_standby_s,
+            .frontlight_cap_override_permille = rec.frontlight_cap_override_permille,
+            .lifetime_wfi_ms = rec.lifetime_wfi_ms,
+            .sleep_entry_count = rec.sleep_entry_count,
         };
     }
 
-    /// Apply a decoded `/STATE/POWER.BIN` snapshot onto this governor instance.
+    /// Encode persistent governor configuration & counters via unified `DeviceState` JSON.
+    pub fn encodeState(self: *const PowerGovernor, out: []u8) PersistError![]const u8 {
+        const ds = device_state.DeviceState{
+            .has_power = true,
+            .power = self.toDeviceStateRecord(),
+        };
+        return ds.encode(out) catch |err| switch (err) {
+            error.BufferTooSmall => error.BufferTooSmall,
+            else => error.InvalidJson,
+        };
+    }
+
+    /// Decode power state from unified `/STATE/DEVICE.JSN` JSON.
+    pub fn decodeState(data: []const u8) PersistError!PersistedPowerState {
+        const ds = device_state.DeviceState.decode(data) catch |err| switch (err) {
+            error.UnsupportedVersion => return error.UnsupportedVersion,
+            error.CorruptState => return error.InvalidProfile,
+            else => return error.InvalidJson,
+        };
+        if (!ds.has_power) return error.InvalidJson;
+        return fromDeviceStateRecord(ds.power);
+    }
+
+    /// Apply a decoded `/STATE/DEVICE.JSN` power snapshot onto this governor instance.
     pub fn applyPersistedState(self: *PowerGovernor, st: PersistedPowerState) void {
         self.profile = st.profile;
         self.charge_limit_80_pct = st.charge_limit_80_pct or st.profile.policy().enables_longevity_80_pct;
@@ -1268,7 +1272,7 @@ test "applyRailActionsAt keeps Portable playback unmuted under disable_audio_des
     try std.testing.expect(!pinHigh.check(&hw, gpio.audio.xu_core_en));
 }
 
-test "POWER.BIN encodeState/decodeState verifies CRC-32, rejects corruption, and round-trips cleanly" {
+test "DEVICE.JSN power encodeState/decodeState round-trips cleanly and rejects invalid JSON" {
     var gov = PowerGovernor.init();
     gov.setProfile(.ultra_battery);
     gov.custom_sleep_timeout_s = 90;
@@ -1277,7 +1281,7 @@ test "POWER.BIN encodeState/decodeState verifies CRC-32, rejects corruption, and
 
     var buf: [encoded_state_size]u8 = undefined;
     const enc = try gov.encodeState(&buf);
-    try std.testing.expectEqual(@as(usize, encoded_state_size), enc.len);
+    try std.testing.expectEqual(@as(u8, '{'), enc[0]);
 
     const decoded = try PowerGovernor.decodeState(enc);
     try std.testing.expectEqual(PowerProfile.ultra_battery, decoded.profile);
@@ -1291,16 +1295,10 @@ test "POWER.BIN encodeState/decodeState verifies CRC-32, rejects corruption, and
     try std.testing.expectEqual(PowerProfile.ultra_battery, restored.profile);
     try std.testing.expectEqual(@as(u16, 8200), restored.chargeVoltageMv());
 
-    // Flip a payload bit -> CrcMismatch.
-    var bad_crc = buf;
-    bad_crc[10] ^= 0x01;
-    try std.testing.expectError(error.CrcMismatch, PowerGovernor.decodeState(&bad_crc));
-
-    // Corrupt magic -> InvalidMagic; short buffer -> BufferTooSmall.
-    var bad_magic = buf;
-    bad_magic[0] = 'X';
-    try std.testing.expectError(error.InvalidMagic, PowerGovernor.decodeState(&bad_magic));
-    try std.testing.expectError(error.BufferTooSmall, PowerGovernor.decodeState(buf[0..16]));
+    try std.testing.expectError(error.InvalidJson, PowerGovernor.decodeState(enc[0 .. enc.len - 1]));
+    try std.testing.expectError(error.InvalidJson, PowerGovernor.decodeState("{\"version\":1}"));
+    try std.testing.expectError(error.UnsupportedVersion, PowerGovernor.decodeState("{\"version\":9}"));
+    try std.testing.expectError(error.InvalidProfile, PowerGovernor.decodeState("{\"version\":1,\"power\":{\"profile\":7,\"limit_80\":false,\"hall\":true,\"sleep_s\":0,\"deep_s\":0,\"fl_cap\":0,\"wfi_ms\":0,\"sleeps\":0}}"));
     try std.testing.expectError(error.BufferTooSmall, gov.encodeState(buf[0..16]));
 }
 

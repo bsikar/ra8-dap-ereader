@@ -93,14 +93,26 @@ def utf8_truncate(text: str, max_bytes: int) -> bytes:
     return raw[:end]
 
 
+CJK_DELIMITERS = frozenset(
+    "\u3000\u3001\u3002\u300a\u300b\u300c\u300d\u300e\u300f"
+    "\u3010\u3011\u30fb\uff01\uff08\uff09\uff0c\uff0e\uff1f"
+)
+
+
 def normalize_headword(raw_word: str) -> str:
-    """Strip surrounding ASCII punctuation/whitespace and fold ASCII to lowercase."""
+    """Strip surrounding ASCII/CJK punctuation and fold ASCII to lowercase."""
     s = raw_word.strip()
     start = 0
     end = len(s)
-    while start < end and not (s[start].isalpha() or ord(s[start]) >= 0x80):
+    while start < end and (
+        s[start] in CJK_DELIMITERS
+        or (ord(s[start]) < 0x80 and not s[start].isalpha())
+    ):
         start += 1
-    while end > start and not (s[end - 1].isalpha() or ord(s[end - 1]) >= 0x80):
+    while end > start and (
+        s[end - 1] in CJK_DELIMITERS
+        or (ord(s[end - 1]) < 0x80 and not s[end - 1].isalpha())
+    ):
         end -= 1
     trimmed = s[start:end]
     out_chars = []
@@ -501,7 +513,40 @@ def run_selftest() -> int:
         hit_k = lookup_rdic_bytes(sd_pack, "kindle")
         assert hit_k == ("kindle", 2, "To ignite or arouse an emotion."), f"unexpected {hit_k}"
 
-    print("build_dict_pack.py --selftest: ALL PASS (TSV + StarDict -> RDIC v1 round-trip)")
+        # Japanese UTF-8 TSV -> JA.RDIC round-trip + CJK delimiter trimming.
+        ja_tsv = root / "ja.tsv"
+        ja_tsv.write_text(
+            "\n".join(
+                [
+                    "\u65e5\u672c\u8a9e\tn.\tJapanese language.",
+                    "\u66f8\u304f\tv.\tTo write.",
+                    "\u7f8e\u3057\u3044\tadj.\tBeautiful.",
+                    "\u8aad\u3080\tv.\tTo read.",
+                    "\u96fb\u5b50\u66f8\u7c4d\tn.\tElectronic book.",
+                    "\u98df\u3079\u308b\tv.\tTo eat.",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ja_entries = load_tsv_entries(ja_tsv)
+        ja_pack_a = build_rdic_bytes(ja_entries, lang_code="ja", title="Selftest JA")
+        ja_pack_b = build_rdic_bytes(ja_entries, lang_code="ja", title="Selftest JA")
+        assert ja_pack_a == ja_pack_b, "JA RDIC pack not deterministic"
+        ja_meta = verify_rdic_bytes(ja_pack_a)
+        assert ja_meta["entry_count"] == 6 and ja_meta["lang"] == "ja"
+        assert lookup_rdic_bytes(ja_pack_a, "\u300c\u65e5\u672c\u8a9e\u300d") == (
+            "\u65e5\u672c\u8a9e",
+            1,
+            "Japanese language.",
+        )
+        assert lookup_rdic_bytes(ja_pack_a, "\uff08\u96fb\u5b50\u66f8\u7c4d\uff09") == (
+            "\u96fb\u5b50\u66f8\u7c4d",
+            1,
+            "Electronic book.",
+        )
+
+    print("build_dict_pack.py --selftest: ALL PASS (TSV + StarDict + JA -> RDIC v1 round-trip)")
     return 0
 
 

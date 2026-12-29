@@ -6,7 +6,7 @@
 //! - `DebouncedButton` mechanical switch debouncer
 //! - `TPS61052 @ 0x33` / `FLASH_STROBE` (`P206`) flash/torch controller (`<= 300 mA` cap)
 //! - `capFrontlightPower` (`<= 650 mW` Rev 1.1 dual TPS61165 combined cap)
-//! - `decodeFavoritesInto` in-place `FAV1` decoder (zero DTCM stack copy)
+//! - `decodeFavoritesInto` in-place Extended M3U (`FAVS.M3U`) decoder
 //! - `OPT4001`, `LIS2DTW12`, and physical active-LOW input helpers
 //! - Anti-back-powering audio & EPD rail-drop guards.
 
@@ -32,44 +32,8 @@ pub fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) vo
     mmio.barrier();
 }
 
-/// In-place `FAV1` decoder writing directly into caller-owned `out` (zero 1 KiB
-/// by-value `FavoritesStore` stack copy on CPU0's 32 KiB DTCM stack). Leaves `out`
-/// unmodified on any validation error.
-pub noinline fn decodeFavoritesInto(data: []const u8, out: *board.dap_extras.FavoritesStore) board.dap_extras.FavError!void {
-    const dx = board.dap_extras;
-    if (data.len < dx.favs_header_bytes + dx.favs_crc_bytes) return error.Truncated;
-    if (!std.mem.eql(u8, data[0..4], &dx.favs_magic)) return error.BadMagic;
-    if (std.mem.readInt(u16, data[4..6], .little) != dx.favs_version) return error.UnsupportedVersion;
-    const cnt = std.mem.readInt(u16, data[6..8], .little);
-    if (cnt > dx.max_favorites) return error.TooManyEntries;
-
-    const payload_bytes = @as(usize, cnt) * 8;
-    const expected_len = dx.favs_header_bytes + payload_bytes + dx.favs_crc_bytes;
-    if (data.len < expected_len) return error.Truncated;
-    if (data.len > expected_len) return error.TrailingGarbage;
-
-    const crc_off = dx.favs_header_bytes + payload_bytes;
-    if (std.hash.Crc32.hash(data[0..crc_off]) != std.mem.readInt(u32, data[crc_off..][0..4], .little)) {
-        return error.CrcMismatch;
-    }
-
-    // Validate all IDs before mutating `out` so failures preserve prior state atomically.
-    for (0..cnt) |i| {
-        const id = std.mem.readInt(u64, data[dx.favs_header_bytes + i * 8 ..][0..8], .little);
-        if (id == 0) return error.InvalidId;
-        for (0..i) |j| {
-            const prev = std.mem.readInt(u64, data[dx.favs_header_bytes + j * 8 ..][0..8], .little);
-            if (prev == id) return error.DuplicateEntry;
-        }
-    }
-
-    out.clear();
-    for (0..cnt) |i| {
-        out.ids[i] = std.mem.readInt(u64, data[dx.favs_header_bytes + i * 8 ..][0..8], .little);
-    }
-    out.len = cnt;
-    out.dirty = false;
-}
+/// Single-sourced in-place Extended M3U favorites decoder (delegates to `board.dap_extras`).
+pub const decodeFavoritesInto = board.dap_extras.FavoritesStore.decodeInto;
 
 pub const FrontlightCapped = struct { cool_permille: u16, warm_permille: u16, total_power_mw: u32, capped: bool };
 
@@ -352,26 +316,24 @@ test "OPT4001 CRC decode, physical button polling, and LIS2DTW12 axis decode" {
     try std.testing.expectEqual(@as(i32, -999), board.orientation_mgr.decodeLis2dtw12AxisMg(0xFC, 0xDF, .g4));
 }
 
-test "decodeFavoritesInto decodes FAV1 in-place and preserves prior store on errors" {
+test "decodeFavoritesInto decodes FAVS.M3U in-place and preserves prior store on errors" {
     var src = board.dap_extras.FavoritesStore{};
-    _ = try src.add(0x1111_2222_3333_4444);
-    _ = try src.add(0x5555_6666_7777_8888);
+    _ = try src.add("/MUSIC/01_Bach.FLAC");
+    _ = try src.add("/MUSIC/02_Miles.WAV");
     var enc_buf: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
     const encoded = try src.encode(&enc_buf);
 
     var dst = board.dap_extras.FavoritesStore{};
     try decodeFavoritesInto(encoded, &dst);
     try std.testing.expectEqual(@as(usize, 2), dst.count());
-    try std.testing.expect(dst.contains(0x1111_2222_3333_4444));
-    try std.testing.expect(dst.contains(0x5555_6666_7777_8888));
+    try std.testing.expect(dst.contains("/MUSIC/01_Bach.FLAC"));
+    try std.testing.expect(dst.contains("/MUSIC/02_Miles.WAV"));
     try std.testing.expect(!dst.dirty);
 
-    var bad: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined;
-    @memcpy(bad[0..encoded.len], encoded);
-    bad[encoded.len - 1] ^= 0xFF;
-    try std.testing.expectError(board.dap_extras.FavError.CrcMismatch, decodeFavoritesInto(bad[0..encoded.len], &dst));
+    // Malformed M3U must fail cleanly and leave `dst` intact.
+    try std.testing.expectError(board.dap_extras.FavError.InvalidFormat, decodeFavoritesInto("NOT_M3U\n", &dst));
     try std.testing.expectEqual(@as(usize, 2), dst.count());
-    try std.testing.expect(dst.contains(0x1111_2222_3333_4444));
+    try std.testing.expect(dst.contains("/MUSIC/01_Bach.FLAC"));
 }
 
 const MockBoardControlsBus = struct {

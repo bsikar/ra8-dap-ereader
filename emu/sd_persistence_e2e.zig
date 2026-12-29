@@ -386,13 +386,11 @@ test "Test B: Real FAT32 SD write persists to host .img and reloads across emula
     defer std.testing.allocator.free(jpg_bytes);
     try verifyColorJpegSof0AndChroma(jpg_bytes, 224, 224);
 
-    const recent_bytes = try readFat32FileFromImage(std.testing.allocator, saved_img, "/STATE/RECENT.BIN");
-    defer std.testing.allocator.free(recent_bytes);
-    try std.testing.expect(recent_bytes.len >= 492);
-    try std.testing.expectEqualStrings("R8RC", recent_bytes[0..4]);
-    const stored_crc = std.mem.readInt(u32, recent_bytes[488..492], .little);
-    try std.testing.expectEqual(std.hash.Crc32.hash(recent_bytes[0..488]), stored_crc);
-    try std.testing.expect(std.mem.indexOf(u8, recent_bytes, "IMG_0001.JPG") != null);
+    const state_bytes = try readFat32FileFromImage(std.testing.allocator, saved_img, "/STATE/DEVICE.JSN");
+    defer std.testing.allocator.free(state_bytes);
+    try std.testing.expect(state_bytes.len >= 20 and state_bytes[0] == '{' and state_bytes[state_bytes.len - 1] == '}');
+    try std.testing.expect(std.mem.indexOf(u8, state_bytes, "\"recent\":[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_bytes, "IMG_0001.JPG") != null);
 
     // --- Session 2: Cold-boot a brand new emulator loading saved_img and confirm CPU0 reloads state ---
     {

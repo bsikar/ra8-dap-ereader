@@ -531,11 +531,11 @@ pub fn WaveCHooks(
             return dst[0..n];
         }
 
-        fn reloadTrustedKeystore(self: *Self, sys: *Sys) void {
+        noinline fn reloadTrustedKeystore(self: *Self, sys: *Sys) void {
             self.trusted_keystore.resetToReleaseKey();
             if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return;
             sys.hw_services.rebindIoPtrs();
-            var key_buf: [1024]u8 = undefined;
+            var key_buf: [512]u8 = undefined;
             if (sys.hw_services.sd_svc.readFile(board.app_installer.trusted_keys_path, &key_buf)) |kn| {
                 _ = self.trusted_keystore.loadFromBytes(key_buf[0..kn]);
             } else |_| {}

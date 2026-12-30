@@ -247,11 +247,14 @@ pub const CameraApp = struct {
                 self.sensor_ctrl.finishCaptureToPreview();
                 if (saved) |entry| {
                     if (self.has_preview) {
-                        var filtered_thumb: [preview_w * preview_h]u8 = undefined;
-                        for (self.preview_luma, 0..) |px, idx| {
-                            filtered_thumb[idx] = self.sensor_ctrl.mono_filter.mapLuma(px, self.sensor_ctrl.ev_thirds, false);
-                        }
-                        self.gal.cacheCapturedPreview(entry.id, &filtered_thumb, preview_w, preview_h);
+                        self.gal.cacheCapturedPreviewFiltered(
+                            entry.id,
+                            &self.preview_luma,
+                            preview_w,
+                            preview_h,
+                            self.sensor_ctrl.mono_filter,
+                            self.sensor_ctrl.ev_thirds,
+                        );
                     }
                     self.notice = .saved_ok;
                 } else |err| {

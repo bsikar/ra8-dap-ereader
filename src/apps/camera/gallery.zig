@@ -286,6 +286,32 @@ pub const Gallery = struct {
         self.viewer_load_failed = false;
     }
 
+    pub fn cacheCapturedPreviewFiltered(
+        self: *Gallery,
+        entry_id: u32,
+        pixels: []const u8,
+        w: u16,
+        h: u16,
+        flt: sensor.MonoFilter,
+        ev_thirds: i8,
+    ) void {
+        if (w == 0 or h == 0) return;
+        const need: usize = @as(usize, w) * @as(usize, h);
+        if (pixels.len < need) return;
+        const dst: []u8 = self.viewer_scratch orelse &self.viewer_buf;
+        if (need > dst.len) return;
+        for (0..need) |i| {
+            dst[i] = flt.mapLuma(pixels[i], ev_thirds, false);
+        }
+        self.viewer_entry_id = entry_id;
+        self.viewer_external_pixels = null;
+        self.viewer_pixels_offset = 0;
+        self.viewer_pixels_len = need;
+        self.viewer_w = w;
+        self.viewer_h = h;
+        self.viewer_load_failed = false;
+    }
+
     fn writeUintZeroPad(w: *ui_gfx.fmt.SliceWriter, val: u64, min_width: usize) void {
         var tmp: [20]u8 = undefined;
         var v = val;

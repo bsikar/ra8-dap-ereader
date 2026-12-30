@@ -471,18 +471,7 @@ pub const WebSession = struct {
             try web_sd.upsertFileStreaming(dc.store(), rel_path, content_len, reader_ctx, read_fn, hooks);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.opened) |*op| {
-                const brd = op.board();
-                if (board.EreaderState.fromBoard(brd)) |st| {
-                    // Pulse card presence so firmware invalidates cached FAT/directory sectors.
-                    st.sd.setCardPresent(false);
-                    self.bindDiskSdToBoardLocked();
-                    st.syncInputsToGpio(&brd.pins);
-                    st.sd.setCardPresent(true);
-                    self.bindDiskSdToBoardLocked();
-                    st.syncInputsToGpio(&brd.pins);
-                }
-            }
+            self.pulseSdCardRemountLocked();
             return;
         }
 
@@ -532,17 +521,65 @@ pub const WebSession = struct {
         const brd = op.board();
         const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
 
+        _ = st;
         try web_sd.upsertFileIntoImage(self.allocator, &brd.host_card.img, rel_path, bytes);
-        brd.host_card.state = .idle;
-        brd.host_card.past_end = 0;
-
-        st.sd.setCardPresent(false);
-        st.syncSdhiPresence();
-        st.sd.setCardPresent(true);
-        st.sd.setBackingInfo(self.sd_image_path orelse "", self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
-        st.syncSdhiPresence();
-        st.syncInputsToGpio(&brd.pins);
+        self.pulseSdCardRemountLocked();
         self.syncSdToHostLocked();
+    }
+
+    /// Reads an existing file from the virtual FAT32 microSD volume.
+    pub fn readSdFileAlloc(self: *WebSession, allocator: std.mem.Allocator, rel_path: []const u8, max_bytes: usize) ![]u8 {
+        try validateSdRelPath(rel_path);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+        if (!st.sd.card_present) return error.FileNotFound;
+        const store: web_sd.SectorStore = if (self.disk_sd) |dc| dc.store() else .{ .mem_ro = &brd.host_card.img };
+        return web_sd.readFileFromStore(allocator, store, rel_path, max_bytes);
+    }
+
+    /// Deletes a file from the virtual FAT32 microSD volume and pulses SDHI presence.
+    pub fn deleteSdFile(self: *WebSession, rel_path: []const u8) !void {
+        try validateSdRelPath(rel_path);
+        self.sd_upload_mutex.lockUncancelable(self.io);
+        defer self.sd_upload_mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const op = &(self.opened orelse return error.NoSession);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return error.NoBoardState;
+        if (!st.sd.card_present) return error.FileNotFound;
+        const store: web_sd.SectorStore = if (self.disk_sd) |dc| dc.store() else .{ .mem_rw = &brd.host_card.img };
+        try web_sd.deleteFileFromStore(store, rel_path);
+        self.pulseSdCardRemountLocked();
+        self.syncSdToHostLocked();
+    }
+
+    fn pulseSdCardRemountLocked(self: *WebSession) void {
+        const op = &(self.opened orelse return);
+        const brd = op.board();
+        const st = board.EreaderState.fromBoard(brd) orelse return;
+        if (self.disk_sd) |dc| {
+            dc.resetBusState();
+            st.sd.setCardPresent(false);
+            self.bindDiskSdToBoardLocked();
+            st.syncInputsToGpio(&brd.pins);
+            st.sd.setCardPresent(true);
+            self.bindDiskSdToBoardLocked();
+            st.syncInputsToGpio(&brd.pins);
+        } else {
+            brd.host_card.state = .idle;
+            brd.host_card.past_end = 0;
+            st.sd.setCardPresent(false);
+            st.syncSdhiPresence();
+            st.syncInputsToGpio(&brd.pins);
+            st.sd.setCardPresent(true);
+            st.sd.setBackingInfo(self.sd_image_path orelse "", self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
+            st.syncSdhiPresence();
+            st.syncInputsToGpio(&brd.pins);
+        }
     }
 
     /// Serialize the live virtual microSD file list as JSON to `writer`.

@@ -206,3 +206,9 @@ or `Cookie: ra8_web_token=<token>`.
 
 For the full list of `POST /api/control` hardware knobs and argument formats,
 see [`parts/README.md`](../parts/README.md#runtime-control-knobs-mountedcontrol).
+
+## Additional Endpoints (Auth & SD File Management)
+
+- `POST /api/auth`: Exchanges JSON `{"token":"<secret>"}` for an `HttpOnly; SameSite=Lax` session cookie (`ra8_web_token`). Unauthenticated `GET /` serves an HTML token unlock screen with HTTP `401 Unauthorized`.
+- `GET /api/sd/file?path=<rel_path>`: Downloads a file from the virtual microSD FAT32 volume as `application/octet-stream` (`Content-Disposition: attachment`).
+- `DELETE /api/sd/file?path=<rel_path>`: Deletes a file (including VFAT LFN entries and FAT cluster chain) from the virtual microSD volume and pulses SDHI card-detect presence.

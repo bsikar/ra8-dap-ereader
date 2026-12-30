@@ -46,14 +46,15 @@ pub const FaceMetrics = struct {
 pub const TextAlign = enum(u8) { left, center, right };
 
 pub const min_px_height: u8 = 8;
-pub const max_px_height: u8 = 64;
+pub const max_px_height: u8 = 200;
+pub const default_panel_dpi: u16 = 300;
 
 /// Bounded static LRU cache parameters (zero heap, lives in `.bss`).
 pub const cache_pool_bytes: usize = 24 * 1024;
 pub const cache_max_entries: usize = 192;
 const hash_buckets: usize = 256;
 const empty_bucket: u8 = 0;
-const ttf_scratch_bytes: usize = 16 * 1024;
+const ttf_scratch_bytes: usize = 24 * 1024;
 const raster_max_dim: usize = 64;
 
 pub const CacheStats = struct {
@@ -77,9 +78,9 @@ const CacheEntry = struct {
     flags: u8 = 0,
     width: u8 = 0,
     height: u8 = 0,
-    x_off: i8 = 0,
-    y_off: i8 = 0,
-    advance: u8 = 0,
+    x_off: i16 = 0,
+    y_off: i16 = 0,
+    advance: u16 = 0,
     pool_off: u16 = 0,
     pool_len: u16 = 0,
     last_used: u32 = 0,
@@ -225,16 +226,17 @@ const GlyphCache = struct {
 
         var out_w: u8 = 0;
         var out_h: u8 = 0;
-        var out_x: i8 = 0;
-        var out_y: i8 = 0;
+        var out_x: i16 = 0;
+        var out_y: i16 = 0;
         var need_bytes: usize = 0;
 
         const raw_w = bbox.width();
         const raw_h = bbox.height();
         const bold_extra: u32 = if (bold and raw_w > 0) 1 else 0;
         const final_w = raw_w + bold_extra;
+        if (!bbox.isEmpty() and (final_w > raster_max_dim or raw_h > raster_max_dim)) return null;
 
-        if (!bbox.isEmpty() and final_w <= raster_max_dim and raw_h <= raster_max_dim) {
+        if (!bbox.isEmpty()) {
             const w_usize: usize = @intCast(raw_w);
             const fw_usize: usize = @intCast(final_w);
             const h_usize: usize = @intCast(raw_h);
@@ -258,8 +260,8 @@ const GlyphCache = struct {
                 need_bytes = stride * h_usize;
                 out_w = @intCast(final_w);
                 out_h = @intCast(raw_h);
-                out_x = @intCast(std.math.clamp(bbox.x0, -128, 127));
-                out_y = @intCast(std.math.clamp(bbox.y0, -128, 127));
+                out_x = @intCast(std.math.clamp(bbox.x0, -32768, 32767));
+                out_y = @intCast(std.math.clamp(bbox.y0, -32768, 32767));
             } else |_| {}
         }
 
@@ -319,7 +321,7 @@ const AsciiAdvSlot = struct {
     valid: bool = false,
     px_h: u8 = 0,
     bold: bool = false,
-    adv: [ascii_adv_count]u8 = @splat(0),
+    adv: [ascii_adv_count]u16 = @splat(0),
 };
 
 const AsciiAdvCache = struct {
@@ -331,7 +333,7 @@ const AsciiAdvCache = struct {
         self.next_evict = 0;
     }
 
-    fn slotFor(self: *AsciiAdvCache, px_h: u8, bold: bool) *[ascii_adv_count]u8 {
+    fn slotFor(self: *AsciiAdvCache, px_h: u8, bold: bool) *[ascii_adv_count]u16 {
         for (&self.slots) |*s| {
             if (s.valid and s.px_h == px_h and s.bold == bold) return &s.adv;
         }
@@ -376,6 +378,14 @@ pub fn faceSpec(font: FontId) FaceSpec {
 
 inline fn clampPxHeight(px_height: u8) u8 {
     return std.math.clamp(px_height, min_px_height, max_px_height);
+}
+
+/// Converts typographic points (`pt`) to DPI-accurate pixel em height (`px_height`)
+/// clamped to `[min_px_height, max_px_height]` (default `300 DPI` panel -> `48 pt = 200 px`).
+pub fn ptToPxHeight(pt: u8, dpi: u16) u8 {
+    const eff_dpi: u32 = if (dpi == 0) default_panel_dpi else dpi;
+    const scaled: u32 = (@as(u32, pt) * eff_dpi + 36) / 72;
+    return clampPxHeight(@intCast(@min(scaled, max_px_height)));
 }
 
 /// Computes `(ascent, descent, line_height)` for arbitrary em pixel size `px_height`.
@@ -531,16 +541,16 @@ fn resolveCodepoint(px_h: u8, cp: u21) ResolvedGlyph {
     };
 }
 
-fn glyphAdvancePx(face: *const fw_ttf.Font, gid: u16, scale: f32, bold: bool) u8 {
+fn glyphAdvancePx(face: *const fw_ttf.Font, gid: u16, scale: f32, bold: bool) u16 {
     const hm = face.glyphHMetrics(gid);
     const raw = @as(f32, @floatFromInt(hm.advance_width)) * scale;
     const rounded: i32 = @intFromFloat(@round(raw));
     const extra: i32 = if (bold and hm.advance_width > 0) 1 else 0;
     const min_adv: i32 = if (hm.advance_width > 0) 1 else 0;
-    return @intCast(std.math.clamp(rounded + extra, min_adv, 255));
+    return @intCast(std.math.clamp(rounded + extra, min_adv, 512));
 }
 
-fn codepointAdvancePx(px_h: u8, bold: bool, cp: u21) u8 {
+fn codepointAdvancePx(px_h: u8, bold: bool, cp: u21) u16 {
     if (cp >= 0x20 and cp <= 0x7E) {
         const slot = ascii_adv_cache.slotFor(px_h, bold);
         const idx: usize = @intCast(cp - 0x20);
@@ -656,6 +666,139 @@ fn blitGray4(
     ));
 }
 
+fn blitGray8Band(
+    surf: *Surface,
+    gray: []const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+    gx0: i32,
+    gy0: i32,
+    fg: Color,
+    bg: Color,
+) void {
+    if (width == 0 or height == 0) return;
+    const sw: i32 = surf.width();
+    const sh: i32 = surf.height();
+    const w_i32: i32 = @intCast(width);
+    const h_i32: i32 = @intCast(height);
+    if (gx0 >= sw or gy0 >= sh or gx0 + w_i32 <= 0 or gy0 + h_i32 <= 0) return;
+
+    const rx_start: usize = @intCast(@max(@as(i32, 0), -gx0));
+    const ry_start: usize = @intCast(@max(@as(i32, 0), -gy0));
+    const rx_end: usize = @intCast(@min(w_i32, sw - gx0));
+    const ry_end: usize = @intCast(@min(h_i32, sh - gy0));
+    if (rx_start >= rx_end or ry_start >= ry_end) return;
+
+    var ry: usize = ry_start;
+    while (ry < ry_end) : (ry += 1) {
+        const py: u16 = @intCast(gy0 + @as(i32, @intCast(ry)));
+        const row = gray[ry * stride .. ry * stride + width];
+        var rx: usize = rx_start;
+        while (rx < rx_end) : (rx += 1) {
+            const g8 = row[rx];
+            if (g8 == 0) continue;
+            const a4: u4 = @intCast((@as(u16, g8) * 15 + 128) >> 8);
+            if (a4 == 0) continue;
+            const px: u16 = @intCast(gx0 + @as(i32, @intCast(rx)));
+            if (a4 == 15) {
+                surf.setPixelUncheckedDirty(px, py, fg);
+            } else {
+                const cov: u5 = @intCast(@as(u8, a4) + (if (a4 >= 8) @as(u8, 1) else 0));
+                surf.blendPixelCov16(px, py, fg, bg, cov);
+            }
+        }
+    }
+
+    surf.markDirtyLocal(Rect.init(
+        @intCast(gx0 + @as(i32, @intCast(rx_start))),
+        @intCast(gy0 + @as(i32, @intCast(ry_start))),
+        @intCast(rx_end - rx_start),
+        @intCast(ry_end - ry_start),
+    ));
+}
+
+/// Uncached horizontal band rasterizer for large glyphs (`> 64 px`, up to `200 px` em)
+/// reusing static `.bss` buffers with zero heap allocation.
+fn drawLargeGlyphBanded(
+    surf: *Surface,
+    r: ResolvedGlyph,
+    bold: bool,
+    base_ascent: i32,
+    pen_x: i32,
+    top_y: i32,
+    fg: Color,
+    bg: Color,
+) u16 {
+    const adv = glyphAdvancePx(r.face, r.gid, r.scale, bold);
+    const bbox = r.face.glyphBitmapBox(r.gid, r.scale, r.scale) catch return adv;
+    if (bbox.isEmpty()) return adv;
+    const raw_w = bbox.width();
+    const raw_h = bbox.height();
+    const bold_extra: u32 = if (bold and raw_w > 0) 1 else 0;
+    const final_w = raw_w + bold_extra;
+    const w_usize: usize = @intCast(raw_w);
+    const fw_usize: usize = @intCast(final_w);
+    if (fw_usize == 0 or fw_usize > glyph_cache.gray8_buf.len) return adv;
+
+    var scratch = fw_ttf.Scratch.init(&glyph_cache.ttf_scratch);
+    const verts = r.face.decodeGlyphOutline(r.gid, &scratch) catch return adv;
+    const edges = fw_ttf.flatten.flattenVertices(
+        verts,
+        r.scale,
+        r.scale,
+        0.0,
+        0.0,
+        @floatFromInt(bbox.x0),
+        @floatFromInt(bbox.y0),
+        0.35,
+        &scratch,
+    ) catch return adv;
+
+    const max_band_h: u32 = @max(@as(u32, 1), @as(u32, @intCast(glyph_cache.gray8_buf.len / fw_usize)));
+    var band_y: u32 = 0;
+    while (band_y < raw_h) {
+        const cur_h: u32 = @min(max_band_h, raw_h - band_y);
+        const h_usize: usize = @intCast(cur_h);
+        const gray_slice = glyph_cache.gray8_buf[0 .. fw_usize * h_usize];
+        @memset(gray_slice, 0);
+        const fmark = scratch.saveFront();
+        const bmark = scratch.saveBack();
+        const ok = if (fw_ttf.raster.rasterizeGray8(edges, gray_slice, raw_w, cur_h, fw_usize, &scratch)) |_| true else |_| false;
+        scratch.restoreFront(fmark);
+        scratch.restoreBack(bmark);
+        if (ok) {
+            if (bold and w_usize > 0) {
+                var ry: usize = 0;
+                while (ry < h_usize) : (ry += 1) {
+                    const row = gray_slice[ry * fw_usize .. ry * fw_usize + fw_usize];
+                    row[w_usize] = row[w_usize - 1];
+                    var rx: usize = w_usize - 1;
+                    while (rx > 0) : (rx -= 1) row[rx] = @max(row[rx], row[rx - 1]);
+                }
+            }
+            blitGray8Band(
+                surf,
+                gray_slice,
+                fw_usize,
+                h_usize,
+                fw_usize,
+                pen_x + bbox.x0,
+                top_y + base_ascent + bbox.y0 + @as(i32, @intCast(band_y)),
+                fg,
+                bg,
+            );
+        }
+        const shift_f: f32 = @floatFromInt(cur_h);
+        for (edges) |*e| {
+            e.y0 -= shift_f;
+            e.y1 -= shift_f;
+        }
+        band_y += cur_h;
+    }
+    return adv;
+}
+
 fn drawCodepointPx(
     surf: *Surface,
     px_h: u8,
@@ -666,14 +809,17 @@ fn drawCodepointPx(
     cp: u21,
     fg: Color,
     bg: Color,
-) u8 {
+) u16 {
     const r = resolveCodepoint(px_h, cp);
+    if (px_h > raster_max_dim) {
+        return drawLargeGlyphBanded(surf, r, bold, base_ascent, pen_x, top_y, fg, bg);
+    }
     const flags: u8 = (@as(u8, @intFromBool(bold))) | (@as(u8, @intFromBool(r.is_fallback)) << 1);
     const key = CacheKey{ .cp = r.key_cp, .px_h = px_h, .flags = flags };
 
     const entry = glyph_cache.lookup(key) orelse
         glyph_cache.rasterizeAndInsert(key, r.face, r.gid, r.scale, bold) orelse
-        return glyphAdvancePx(r.face, r.gid, r.scale, bold);
+        return drawLargeGlyphBanded(surf, r, bold, base_ascent, pen_x, top_y, fg, bg);
 
     if (entry.width > 0 and entry.height > 0) {
         const bits = glyph_cache.pool[entry.pool_off .. entry.pool_off + entry.pool_len];
@@ -710,27 +856,27 @@ pub fn drawText(surf: *Surface, font: FontId, x: i32, y: i32, text: []const u8, 
     drawTextPx(surf, spec.px_height, spec.bold, x, y, text, fg, bg);
 }
 
-fn drawTextClipped(surf: *Surface, font: FontId, x: i32, y: i32, max_w: u16, text: []const u8, fg: Color, bg: Color) void {
+fn drawTextClippedPx(surf: *Surface, px_height: u8, bold: bool, x: i32, y: i32, max_w: u16, text: []const u8, fg: Color, bg: Color) void {
     if (max_w == 0 or text.len == 0) return;
-    if (measureText(font, text) <= max_w) {
-        drawText(surf, font, x, y, text, fg, bg);
+    const px_h = clampPxHeight(px_height);
+    if (measureTextPx(px_h, bold, text) <= max_w) {
+        drawTextPx(surf, px_h, bold, x, y, text, fg, bg);
         return;
     }
-    const spec = faceSpec(font);
-    const base_ascent: i32 = @intCast(faceMetricsPx(spec.px_height).ascent);
-    const ell_w = measureText(font, "\xE2\x80\xA6");
+    const base_ascent: i32 = @intCast(faceMetricsPx(px_h).ascent);
+    const ell_w = measureTextPx(px_h, bold, "\xE2\x80\xA6");
     const limit: u16 = if (max_w > ell_w) max_w - ell_w else max_w;
     var it = Utf8CodepointIter{ .text = text };
     var px: i32 = x;
     var used: u16 = 0;
     while (it.next()) |cp| {
         if (cp == '\n') break;
-        const adv: u16 = codepointAdvancePx(spec.px_height, spec.bold, cp);
+        const adv: u16 = codepointAdvancePx(px_h, bold, cp);
         if (used +| adv > limit) break;
-        px += drawCodepointPx(surf, spec.px_height, spec.bold, base_ascent, px, y, cp, fg, bg);
+        px += drawCodepointPx(surf, px_h, bold, base_ascent, px, y, cp, fg, bg);
         used = used +| adv;
     }
-    if (max_w >= ell_w) drawText(surf, font, px, y, "\xE2\x80\xA6", fg, bg);
+    if (max_w >= ell_w) drawTextPx(surf, px_h, bold, px, y, "\xE2\x80\xA6", fg, bg);
 }
 
 inline fn alignX(r: Rect, content_w: u16, align_h: TextAlign) i32 {
@@ -742,11 +888,11 @@ inline fn alignX(r: Rect, content_w: u16, align_h: TextAlign) i32 {
     };
 }
 
-/// Draws single-line AA text aligned inside `rect` (vertically centered with optical
-/// ascent/descent compensation so ALL-CAPS pill labels sit dead-center, elided with ellipsis).
-pub fn drawTextAligned(surf: *Surface, font: FontId, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color) void {
+/// Draws single-line AA text at arbitrary pixel height `px_height` aligned inside `rect`.
+pub fn drawTextAlignedPx(surf: *Surface, px_height: u8, bold: bool, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color) void {
     if (rect.isEmpty() or text.len == 0) return;
-    const m = faceMetricsPx(faceSpec(font).px_height);
+    const px_h = clampPxHeight(px_height);
+    const m = faceMetricsPx(px_h);
     const lh = m.line_height;
     const descent: u16 = m.descent;
     const ty: i32 = if (rect.h > lh) blk: {
@@ -754,13 +900,21 @@ pub fn drawTextAligned(surf: *Surface, font: FontId, rect: Rect, text: []const u
         const opt_shift: u16 = @min((descent +| 2) / 3, (slack +| 1) / 2);
         break :blk @as(i32, rect.y) + @as(i32, slack / 2) + @as(i32, opt_shift);
     } else rect.y;
-    drawTextClipped(surf, font, alignX(rect, measureText(font, text), align_h), ty, rect.w, text, fg, bg);
+    drawTextClippedPx(surf, px_h, bold, alignX(rect, measureTextPx(px_h, bold, text), align_h), ty, rect.w, text, fg, bg);
 }
 
-/// Word-wraps and draws AA text inside `rect`, eliding vertical overflow with ellipsis.
+/// Draws single-line AA text aligned inside `rect` (vertically centered with optical
+/// ascent/descent compensation so ALL-CAPS pill labels sit dead-center, elided with ellipsis).
+pub fn drawTextAligned(surf: *Surface, font: FontId, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color) void {
+    const spec = faceSpec(font);
+    drawTextAlignedPx(surf, spec.px_height, spec.bold, rect, text, align_h, fg, bg);
+}
+
+/// Word-wraps and draws AA text at arbitrary pixel height `px_height` inside `rect`.
 /// Returns the number of lines rendered.
-pub fn drawTextWrapped(surf: *Surface, font: FontId, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color, line_gap: u16) u16 {
-    const lh = lineHeight(font);
+pub fn drawTextWrappedPx(surf: *Surface, px_height: u8, bold: bool, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color, line_gap: u16) u16 {
+    const px_h = clampPxHeight(px_height);
+    const lh = lineHeightPx(px_h);
     const step = lh +| line_gap;
     if (rect.w == 0 or rect.h < lh or text.len == 0) return 0;
 
@@ -782,7 +936,7 @@ pub fn drawTextWrapped(surf: *Surface, font: FontId, rect: Rect, text: []const u
         var fit = start;
         while (scan < text.len and text[scan] != '\n') {
             const nxt = @min(scan + (std.unicode.utf8ByteSequenceLength(text[scan]) catch 1), text.len);
-            if (measureText(font, text[start..nxt]) > rect.w) break;
+            if (measureTextPx(px_h, bold, text[start..nxt]) > rect.w) break;
             fit = nxt;
             if (text[scan] == ' ') last_sp = scan;
             scan = nxt;
@@ -793,16 +947,23 @@ pub fn drawTextWrapped(surf: *Surface, font: FontId, rect: Rect, text: []const u
         var rem = next_pos;
         while (rem < text.len and (text[rem] == ' ' or text[rem] == '\n')) : (rem += 1) {}
         if (cur_y +| step +| lh > rect.y +| rect.h and rem < text.len) {
-            drawTextClipped(surf, font, rect.x, cur_y, rect.w, text[start..text.len], fg, bg);
+            drawTextClippedPx(surf, px_h, bold, rect.x, cur_y, rect.w, text[start..text.len], fg, bg);
             return lines + 1;
         }
         const slice = text[start..end];
-        drawText(surf, font, alignX(rect, measureText(font, slice), align_h), cur_y, slice, fg, bg);
+        drawTextPx(surf, px_h, bold, alignX(rect, measureTextPx(px_h, bold, slice), align_h), cur_y, slice, fg, bg);
         lines += 1;
         cur_y = cur_y +| step;
         pos = next_pos;
     }
     return lines;
+}
+
+/// Word-wraps and draws AA text inside `rect`, eliding vertical overflow with ellipsis.
+/// Returns the number of lines rendered.
+pub fn drawTextWrapped(surf: *Surface, font: FontId, rect: Rect, text: []const u8, align_h: TextAlign, fg: Color, bg: Color, line_gap: u16) u16 {
+    const spec = faceSpec(font);
+    return drawTextWrappedPx(surf, spec.px_height, spec.bold, rect, text, align_h, fg, bg, line_gap);
 }
 
 test "font decodes and renders UTF-8 typographic punctuation across all 4 serif sizes" {
@@ -1033,4 +1194,52 @@ test "copyUtf8Trunc handles >255-byte buffers without u8 overflow and respects U
     src[254] = 0xAC;
     try std.testing.expectEqual(@as(u8, 255), copyUtf8Trunc(&dst, &src));
     try std.testing.expect(std.unicode.utf8ValidateSlice(dst[0..255]));
+}
+
+test "font lifts max_px_height to 200px with banded large-glyph rasterizer and DPI conversion" {
+    resetGlyphCache();
+    try std.testing.expectEqual(@as(u8, 200), max_px_height);
+    try std.testing.expectEqual(@as(u8, 150), ptToPxHeight(36, 300));
+    try std.testing.expectEqual(@as(u8, 200), ptToPxHeight(48, 300));
+    try std.testing.expectEqual(@as(u8, 200), ptToPxHeight(60, 300));
+    try std.testing.expectEqual(@as(u8, 36), ptToPxHeight(36, 72));
+
+    // Monotonic widths and line heights up to 200 px (36-48 pt at 300 PPI).
+    const w30 = measureTextPx(30, false, "Ag");
+    const w100 = measureTextPx(100, false, "Ag");
+    const w150 = measureTextPx(150, false, "Ag");
+    const w200 = measureTextPx(200, false, "Ag");
+    try std.testing.expect(w30 < w100 and w100 < w150 and w150 < w200);
+    try std.testing.expect(lineHeightPx(100) < lineHeightPx(150));
+    try std.testing.expect(lineHeightPx(150) < lineHeightPx(200));
+
+    // Banded rasterizer draws real antialiased pixels at 180 px without OOB or cache bloat.
+    var fb: [(320 * 280) / 2]u8 = undefined;
+    var surf = Surface.init(320, 280, &fb, .gray4);
+    surf.clear(Color.white);
+    const before_entries = glyphCacheStats().entry_count;
+    drawTextPx(&surf, 180, false, 8, 8, "Ag", Color.black, Color.white);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    try std.testing.expectEqual(before_entries, glyphCacheStats().entry_count);
+
+    var dark_px: usize = 0;
+    var aa_px: usize = 0;
+    var min_y: u16 = 280;
+    var max_y: u16 = 0;
+    for (0..280) |yy| {
+        const y: u16 = @intCast(yy);
+        for (0..320) |xx| {
+            const g4 = surf.getPixel(@intCast(xx), y).toGray4();
+            if (g4 < 15) {
+                dark_px += 1;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+                if (g4 > 0) aa_px += 1;
+            }
+        }
+    }
+    try std.testing.expect(dark_px > 500);
+    try std.testing.expect(aa_px > 40);
+    // True glyph vertical span at 180 px must far exceed the legacy 30 px / 64 px ceiling.
+    try std.testing.expect(max_y - min_y > 100);
 }

@@ -33,7 +33,8 @@ fn drawOutlinePill(ctx: RenderCtx, r: Rect, role: FontRole, label: []const u8, f
     const fg_c = if (filled) th.accent_fg else th.ink;
     prim.fillRoundedRect(ctx.surf, r, rad, fill_c);
     if (!filled) prim.strokeRoundedRect(ctx.surf, r, rad, 2, th.border_strong);
-    font.drawTextAligned(ctx.surf, ctx.font(role), r.insetXY(8, 0), label, .center, fg_c, fill_c);
+    const spec = ctx.fontSpec(role);
+    font.drawTextAlignedPx(ctx.surf, spec.px_height, spec.bold, r.insetXY(8, 0), label, .center, fg_c, fill_c);
 }
 
 /// Draws a standardized cross-app Back / Home navigation pill (`h=40`, true semicircular endcaps,
@@ -52,7 +53,8 @@ pub fn drawBackPill(ctx: RenderCtx, rect: Rect, label: []const u8) void {
         icons.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
         const lbl_x = ix +| icon_sz +| 4;
         const lbl_r = Rect.init(lbl_x, br.y, br.right() -| (lbl_x +| 8), br.h);
-        font.drawTextAligned(ctx.surf, ctx.font(.caption), lbl_r, label, .center, th.ink, th.bg);
+        const spec = ctx.fontSpec(.caption);
+        font.drawTextAlignedPx(ctx.surf, spec.px_height, spec.bold, lbl_r, label, .center, th.ink, th.bg);
     } else {
         const ix: u16 = br.x +| (br.w -| icon_sz) / 2;
         icons.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
@@ -99,7 +101,8 @@ pub fn drawTopBar(
         const rr = rr_raw.clamp(w, bar_h);
         if (right_label) |lbl| {
             if (lbl.len > 0 and rr.w >= 24 and rr.h >= 20) {
-                const role: FontRole = if (rr.h >= 40 and font.measureText(ctx.font(.body), lbl) +| 20 <= rr.w) .body else .caption;
+                const body_sp = ctx.fontSpec(.body);
+                const role: FontRole = if (rr.h >= 40 and font.measureTextPx(body_sp.px_height, body_sp.bold, lbl) +| 20 <= rr.w) .body else .caption;
                 drawOutlinePill(ctx, rr, role, lbl, false, th.bg);
                 title_x1 = @min(title_x1, rr.x -| 16);
             }
@@ -108,9 +111,10 @@ pub fn drawTopBar(
 
     if (title.len > 0 and title_x1 > title_x0 + 8) {
         const title_r = Rect.init(title_x0, 4, title_x1 - title_x0, bar_h -| 8);
-        const heading_fits = bar_h >= 56 and font.lineHeight(ctx.font(.heading)) <= title_r.h;
-        const role: FontRole = if (heading_fits) .heading else .body;
-        font.drawTextAligned(ctx.surf, ctx.font(role), title_r, title, .left, th.ink, th.surface);
+        const head_sp = ctx.fontSpec(.heading);
+        const heading_fits = bar_h >= 56 and font.lineHeightPx(head_sp.px_height) <= title_r.h;
+        const title_sp = if (heading_fits) head_sp else ctx.fontSpec(.body);
+        font.drawTextAlignedPx(ctx.surf, title_sp.px_height, title_sp.bold, title_r, title, .left, th.ink, th.surface);
     }
 }
 
@@ -146,18 +150,20 @@ pub fn drawModalFrame(ctx: RenderCtx, rect: Rect, title: []const u8, subtitle: ?
     const inner_w = r.w -| (pad_x * 2);
     const has_sub = if (subtitle) |s| s.len > 0 else false;
     const title_role: FontRole = if (r.h >= 120 and r.w >= 260) .heading else .body;
-    const title_h: u16 = @min(font.lineHeight(ctx.font(title_role)) +| 4, 40);
+    const title_sp = ctx.fontSpec(title_role);
+    const title_h: u16 = @min(font.lineHeightPx(title_sp.px_height) +| 4, @max(@as(u16, 40), ctx.scalePx(40)));
     const title_r = Rect.init(r.x +| pad_x, r.y +| 16, inner_w, title_h);
     if (title.len > 0) {
-        font.drawTextAligned(ctx.surf, ctx.font(title_role), title_r, title, .left, th.ink, th.bg);
+        font.drawTextAlignedPx(ctx.surf, title_sp.px_height, title_sp.bold, title_r, title, .left, th.ink, th.bg);
     }
 
     var rule_y: u16 = r.y +| (if (has_sub) @as(u16, 94) else 66);
     if (subtitle) |sub| {
         if (sub.len > 0) {
             const sub_y = title_r.bottom() +| 4;
-            const sub_r = Rect.init(r.x +| pad_x, sub_y, inner_w, 24);
-            font.drawTextAligned(ctx.surf, ctx.font(.caption), sub_r, sub, .left, th.muted, th.bg);
+            const sub_sp = ctx.fontSpec(.caption);
+            const sub_r = Rect.init(r.x +| pad_x, sub_y, inner_w, @max(@as(u16, 24), font.lineHeightPx(sub_sp.px_height) +| 4));
+            font.drawTextAlignedPx(ctx.surf, sub_sp.px_height, sub_sp.bold, sub_r, sub, .left, th.muted, th.bg);
             rule_y = @max(rule_y, sub_r.bottom() +| 10);
         }
     } else {
@@ -188,9 +194,10 @@ pub fn drawToast(ctx: RenderCtx, rect: Rect, text: []const u8, inverted: bool) v
 
     if (text.len > 0) {
         const text_r = r.insetXY(16, 2);
-        const body_fits = r.h >= 40 and font.measureText(ctx.font(.body), text) <= text_r.w;
-        const role: FontRole = if (body_fits) .body else .caption;
-        font.drawTextAligned(ctx.surf, ctx.font(role), text_r, text, .center, fg_c, fill_c);
+        const body_sp = ctx.fontSpec(.body);
+        const body_fits = r.h >= 40 and font.measureTextPx(body_sp.px_height, body_sp.bold, text) <= text_r.w;
+        const toast_sp = if (body_fits) body_sp else ctx.fontSpec(.caption);
+        font.drawTextAlignedPx(ctx.surf, toast_sp.px_height, toast_sp.bold, text_r, text, .center, fg_c, fill_c);
     }
 }
 
@@ -235,8 +242,10 @@ pub fn drawEmptyState(
     const icon_sz: u16 = if (compact) 28 else 40;
     const title_role: FontRole = if (compact) .body else .heading;
     const sub_role: FontRole = if (compact) .caption else .body;
-    const title_h: u16 = font.lineHeight(ctx.font(title_role)) +| 4;
-    const sub_h: u16 = if (subtitle != null and subtitle.?.len > 0) font.lineHeight(ctx.font(sub_role)) *| 2 +| 12 else 0;
+    const title_sp = ctx.fontSpec(title_role);
+    const sub_sp = ctx.fontSpec(sub_role);
+    const title_h: u16 = font.lineHeightPx(title_sp.px_height) +| 4;
+    const sub_h: u16 = if (subtitle != null and subtitle.?.len > 0) font.lineHeightPx(sub_sp.px_height) *| 2 +| 12 else 0;
     const block_h: u16 = @as(u16, @intCast(badge_r * 2)) +| 18 +| title_h +| (if (sub_h > 0) sub_h +| 10 else 0);
 
     const start_y: u16 = r.y +| (content_h -| block_h) / 2;
@@ -261,21 +270,22 @@ pub fn drawEmptyState(
     const title_y: u16 = start_y +| @as(u16, @intCast(badge_r * 2)) +| 18;
     if (title.len > 0 and title_y < content_bottom) {
         const title_r = Rect.init(text_x, title_y, text_w, @min(title_h, content_bottom - title_y));
-        font.drawTextAligned(ctx.surf, ctx.font(title_role), title_r, title, .center, th.ink, th.bg);
+        font.drawTextAlignedPx(ctx.surf, title_sp.px_height, title_sp.bold, title_r, title, .center, th.ink, th.bg);
     }
 
     if (subtitle) |sub| {
         const sub_y = title_y +| title_h +| 10;
         if (sub.len > 0 and sub_y < content_bottom) {
             const sub_r = Rect.init(text_x, sub_y, text_w, content_bottom - sub_y);
-            _ = font.drawTextWrapped(ctx.surf, ctx.font(sub_role), sub_r, sub, .center, th.muted, th.bg, 6);
+            _ = font.drawTextWrappedPx(ctx.surf, sub_sp.px_height, sub_sp.bold, sub_r, sub, .center, th.muted, th.bg, 6);
         }
     }
 
     if (has_action) {
         const ar = action_rect.?.clamp(ctx.surf.width(), ctx.surf.height());
         const lbl = action_label.?;
-        const btn_role: FontRole = if (ar.h >= 44 and font.measureText(ctx.font(.body), lbl) +| 24 <= ar.w) .body else .caption;
+        const bsp = ctx.fontSpec(.body);
+        const btn_role: FontRole = if (ar.h >= 44 and font.measureTextPx(bsp.px_height, bsp.bold, lbl) +| 24 <= ar.w) .body else .caption;
         drawOutlinePill(ctx, ar, btn_role, lbl, true, th.bg);
     }
 }

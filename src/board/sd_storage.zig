@@ -696,33 +696,31 @@ pub fn SdStorageService(comptime Comms: type) type {
             const target_ent = (try findDirChild(v, dir_clus, fname)) orelse return StorageError.NotFound;
             if (target_ent.is_dir) return StorageError.IsADirectory;
             self.range_cache.invalidate();
-            const FileOps = sd_fileops.SdFileOps(Comms);
-            if (FileOps.deleteFile(v, v.io, dir_path, fname)) |_| {
-                self.cached_free_clusters = self.queryFreeClusters() catch pre_free;
-                _ = self.blk.flushAll() catch |err| return mapSdToStorage(err);
+            var short_name: [11]u8 = undefined;
+            if (Comms.fat32_atomic.encodeShortName83(fname, &short_name)) |_| {
+                const freed = try deleteEntryInDir(v, dir_clus, &short_name);
+                self.cached_free_clusters = @min(self.cached_free_clusters +| freed, v.bpb.total_clusters);
+                try writeFsInfoFreeClusters(v, self.cached_free_clusters);
+                _ = self.blk.flushAll() catch |se| return mapSdToStorage(se);
                 _ = self.refreshStats();
-                return self.cached_free_clusters -| pre_free;
-            } else |err| switch (err) {
-                error.NotFound, error.BadCluster => {
-                    // Fallback for synthetic test mocks whose root dir/FAT is unformatted but dir_clus is populated.
-                    var short_name: [11]u8 = undefined;
-                    Comms.fat32_atomic.encodeShortName83(fname, &short_name) catch return StorageError.NotFound;
-                    const freed = try deleteEntryInDir(v, dir_clus, &short_name);
-                    self.cached_free_clusters = @min(self.cached_free_clusters +| freed, v.bpb.total_clusters);
-                    try writeFsInfoFreeClusters(v, self.cached_free_clusters);
-                    _ = self.blk.flushAll() catch |se| return mapSdToStorage(se);
-                    _ = self.refreshStats();
-                    return freed;
-                },
-                error.WriteProtected => return StorageError.WriteProtected,
-                error.InvalidPath => return StorageError.InvalidPath,
-                error.InvalidFileName => return StorageError.InvalidFileName,
-                error.NotADirectory => return StorageError.NotADirectory,
-                error.IsADirectory => return StorageError.IsADirectory,
-                error.DiskFull => return StorageError.DiskFull,
-                error.DirectoryFull => return StorageError.DirectoryFull,
-                else => return StorageError.IoFailed,
-            }
+                return freed;
+            } else |_| {}
+            const FileOps = sd_fileops.SdFileOps(Comms);
+            FileOps.deleteFile(v, v.io, dir_path, fname) catch |err| return switch (err) {
+                error.NotFound => StorageError.NotFound,
+                error.WriteProtected => StorageError.WriteProtected,
+                error.InvalidPath => StorageError.InvalidPath,
+                error.InvalidFileName => StorageError.InvalidFileName,
+                error.NotADirectory => StorageError.NotADirectory,
+                error.IsADirectory => StorageError.IsADirectory,
+                error.DiskFull => StorageError.DiskFull,
+                error.DirectoryFull => StorageError.DirectoryFull,
+                else => StorageError.IoFailed,
+            };
+            self.cached_free_clusters = self.queryFreeClusters() catch pre_free;
+            _ = self.blk.flushAll() catch |err| return mapSdToStorage(err);
+            _ = self.refreshStats();
+            return self.cached_free_clusters -| pre_free;
         }
         pub fn saveCameraJpg(self: *Self, req_path: []const u8, jpeg_bytes: []const u8) StorageError!u32 {
             if (jpeg_bytes.len < 4 or jpeg_bytes[0] != 0xFF or jpeg_bytes[1] != 0xD8) return StorageError.CorruptState;

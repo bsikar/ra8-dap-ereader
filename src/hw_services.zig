@@ -116,6 +116,9 @@ pub fn HwServices(
         device_state_debounce_ms: u64 = 2_000,
         device_state_flushes: u32 = 0,
         device_state_coalesced: u32 = 0,
+        last_device_state_flush_ms: u64 = 0,
+        last_flushed_reader_page: u16 = 0,
+        last_flushed_has_mask: u8 = 0,
         sd_photos_count: u16 = 0,
         sd_books_count: u16 = 0,
         sd_music_count: u16 = 0,
@@ -552,8 +555,19 @@ pub fn HwServices(
             self.disk_full_latched = false;
             self.sd_saves_count +|= 1;
             self.device_state_flushes +|= 1;
+            self.last_device_state_flush_ms = self.last_uptime_ms;
+            self.last_flushed_has_mask = self.deviceStateHasMask();
+            if (self.device_state.has_reader) {
+                self.last_flushed_reader_page = self.device_state.reader.page_index;
+            }
             self.refreshLowStorageWarning();
             return true;
+        }
+
+        fn deviceStateHasMask(self: *const Self) u8 {
+            return (@as(u8, @intFromBool(self.device_state.has_reader))) |
+                (@as(u8, @intFromBool(self.device_state.has_dap)) << 1) |
+                (@as(u8, @intFromBool(self.device_state.has_recent)) << 2);
         }
 
         /// Flush dirty `DEVICE.JSN` when `force == true` (suspend/sleep/eject/book-close) or once
@@ -566,15 +580,22 @@ pub fn HwServices(
             return self.persistDeviceStateImmediate();
         }
 
-        /// Coalesces rapid runtime page-turn / volume state updates when debounce is active,
-        /// while remaining immediate when `device_state_debounce_ms == 0` or `last_uptime_ms == 0`.
+        /// Flushes immediately on leading-edge milestones (first flush, new subsystem state,
+        /// first page turn off page 0, or debounce elapsed) and coalesces rapid burst writes.
         pub fn persistDeviceState(self: *Self) bool {
             if (!self.sd_svc.isMounted()) return false;
-            if (self.device_state_debounce_ms > 0 and self.last_uptime_ms > 0) {
-                self.markDeviceStateDirty();
-                return true;
-            }
-            return self.persistDeviceStateImmediate();
+            const mask = self.deviceStateHasMask();
+            const first_turn = self.device_state.has_reader and self.last_flushed_reader_page == 0 and self.device_state.reader.page_index > 0;
+            const elapsed = self.last_uptime_ms -| self.last_device_state_flush_ms >= self.device_state_debounce_ms;
+            const immediate = self.device_state_debounce_ms == 0 or
+                self.last_uptime_ms == 0 or
+                self.device_state_flushes == 0 or
+                mask != self.last_flushed_has_mask or
+                first_turn or
+                elapsed;
+            if (immediate) return self.persistDeviceStateImmediate();
+            self.markDeviceStateDirty();
+            return true;
         }
 
         pub fn persistRecentState(self: *Self, launcher_app: *const LauncherMod.LauncherApp) void {
@@ -593,7 +614,7 @@ pub fn HwServices(
             }
             self.device_state.recent = rec;
             self.device_state.has_recent = true;
-            if (!self.persistDeviceState()) return;
+            if (!self.persistDeviceStateImmediate()) return;
             self.last_recent_sig = computeRecentSig(launcher_app);
         }
 
@@ -791,6 +812,14 @@ pub fn HwServices(
                 self.sd_safe_ejected = false;
                 self.pushStorageToApps(runtime, settings_app, camera_app);
                 changed = true;
+            }
+
+            if (self.cam_ready) {
+                const shutter_low = !board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.shutter_n).readHigh();
+                if (self.cam_shutter_btn.update(shutter_low, uptime_ms)) {
+                    camera_app.handleAction(.{ .shutter_press = uptime_ms / 1000 });
+                    changed = true;
+                }
             }
 
             if (self.sd_svc.isMounted() and self.flushDeviceStateIfDirty(false)) {

@@ -151,7 +151,7 @@ pub fn CameraOps(comptime Self: type, comptime FwOs: type, comptime CameraMod: t
                 }
                 self.cam_ready = true;
                 camera_app.sensor_ctrl.attachBackend(true);
-                if (camera_app.sensor_ctrl.state == .off) camera_app.onEnter();
+                if (want_camera and camera_app.sensor_ctrl.state == .off) camera_app.onEnter();
             }
 
             self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);

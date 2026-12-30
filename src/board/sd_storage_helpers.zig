@@ -302,6 +302,13 @@ pub fn FatOps(comptime Comms: type) type {
                             const lo: u32 = std.mem.readInt(u16, ent[26..28], .little);
                             const first_clus = (hi << 16) | lo;
                             ent[0] = 0xE5;
+                            var back = off;
+                            while (back >= 32) {
+                                back -= 32;
+                                const prev = sec[back .. back + 32];
+                                if (prev[0] == 0xE5 or prev[11] != 0x0F) break;
+                                prev[0] = 0xE5;
+                            }
                             v.io.writeSector(v.io.ptr, lba, &sec) catch return StorageError.IoFailed;
                             if (first_clus >= 2) {
                                 return freeChain(v, first_clus);

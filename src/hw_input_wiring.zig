@@ -678,14 +678,20 @@ pub fn InputWiring(comptime FwOs: type) type {
                     .cam_shutter_snap => {
                         const on_camera = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
                         if (on_camera) {
-                            sys.camera_app.inner.handleAction(.{ .shutter_press = now_ms / 1000 });
+                            const hw_handles_shutter = if (comptime @hasField(@TypeOf(sys.*), "hw_services")) sys.hw_services.cam_ready else false;
+                            if (!hw_handles_shutter) {
+                                sys.camera_app.inner.handleAction(.{ .shutter_press = now_ms / 1000 });
+                            }
                         } else if (comptime @hasField(FwOs.Button, "shutter")) {
                             _ = pressRelease(sys, .shutter, false);
                         }
                     },
                     .cam_shutter_long => {
-                        sys.runtime.launchApp("camera") catch {};
-                        self.camera_launches +|= 1;
+                        const on_camera = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
+                        if (!on_camera) {
+                            sys.runtime.launchApp("camera") catch {};
+                            self.camera_launches +|= 1;
+                        }
                     },
                     .power_sleep_wake => {
                         if (self.isDisplaySleeping()) {

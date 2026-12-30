@@ -97,7 +97,7 @@ pub fn buildActivitySnapshot(sys: anytype, uptime_ms: u64) board.power_governor.
         .epd_refresh_active = sys.runtime.compositor.dirty.isDirty(),
         .frontlight_cool_permille = if (fl.enabled) @as(u16, fl.cool) * 10 else 0,
         .frontlight_warm_permille = if (fl.enabled) @as(u16, fl.warm) * 10 else 0,
-        .camera_active = std.mem.eql(u8, active_id, "camera"),
+        .camera_active = std.mem.eql(u8, active_id, "camera") and (!@hasField(@TypeOf(sys.*), "camera_app") or sys.camera_app.inner.screen == .viewfinder),
         .audio_playing = playing,
         .dap_idle = !playing,
         .audio_desktop_hv_requested = desktop_hv,

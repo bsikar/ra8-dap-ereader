@@ -46,13 +46,19 @@ pub const CbzPageEntry = struct {
     compressed_size: u32 = 0,
     width_px: u16 = 0,
     height_px: u16 = 0,
+    height_px_u32: u32 = 0,
 
     pub fn name(self: *const CbzPageEntry) []const u8 {
         return self.name_buf[0..self.name_len];
     }
 
+    pub fn fullHeightPx(self: *const CbzPageEntry) u32 {
+        return if (self.height_px_u32 != 0) self.height_px_u32 else self.height_px;
+    }
+
     pub fn isLandscape(self: *const CbzPageEntry) bool {
-        return self.width_px > self.height_px and self.height_px > 0;
+        const h = self.fullHeightPx();
+        return h > 0 and @as(u32, self.width_px) > h;
     }
 };
 
@@ -108,6 +114,7 @@ pub const CbzAdapter = struct {
     page_count: usize = 0,
     truncated: bool = false,
     total_archive_images: u32 = 0,
+    unsupported_image_count: u32 = 0,
     rtl: bool = true,
     rtl_explicit: ?bool = null,
     comic_is_longstrip: bool = false,
@@ -125,6 +132,7 @@ pub const CbzAdapter = struct {
         self.page_count = 0;
         self.truncated = false;
         self.total_archive_images = 0;
+        self.unsupported_image_count = 0;
         self.rtl_explicit = null;
         self.comic_is_longstrip = false;
         self.current_spread = 0;
@@ -134,6 +142,14 @@ pub const CbzAdapter = struct {
         if (page_idx >= self.page_count) return;
         self.pages[page_idx].width_px = width_px;
         self.pages[page_idx].height_px = height_px;
+        self.pages[page_idx].height_px_u32 = height_px;
+    }
+
+    pub fn setPageDims32(self: *CbzAdapter, page_idx: usize, width_px: u32, height_px: u32) void {
+        if (page_idx >= self.page_count) return;
+        self.pages[page_idx].width_px = @intCast(@min(width_px, std.math.maxInt(u16)));
+        self.pages[page_idx].height_px = @intCast(@min(height_px, std.math.maxInt(u16)));
+        self.pages[page_idx].height_px_u32 = height_px;
     }
 
     pub fn addPage(

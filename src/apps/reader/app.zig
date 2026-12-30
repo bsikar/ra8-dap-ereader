@@ -198,21 +198,27 @@ pub const ReaderApp = struct {
         }
         const is_longstrip = (self.ctrl.engine.mode == .longstrip) or (fmt == .longstrip);
         if (self.cbz.page_count == 0 or !(fmt == .cbz or fmt == .manga or is_longstrip)) return false;
-        if (self.active_stream_kind == .stream_cbz and self.active_stream_zip != null) {
+        const drew = if (self.active_stream_kind == .stream_cbz and self.active_stream_zip != null) blk: {
             const prev_loader = self.cbz_pages.loader;
             self.cbz_pages.loader = .{ .ctx = self, .read_entry = readStreamedCbzPage };
             defer self.cbz_pages.loader = prev_loader;
-            if (is_longstrip) {
-                return self.cbz_pages.renderLongstrip(&self.cbz, self.ctrl.engine.stripGlobalY(), zoom, surf, rect);
-            }
-            return self.cbz_pages.renderSpreadWithViewport(&self.cbz, self.ctrl.engine.current_page, zoom, surf, rect);
+            break :blk if (is_longstrip)
+                self.cbz_pages.renderLongstrip(&self.cbz, self.ctrl.engine.stripGlobalY(), zoom, surf, rect)
+            else
+                self.cbz_pages.renderSpreadWithViewport(&self.cbz, self.ctrl.engine.current_page, zoom, surf, rect);
+        } else blk: {
+            const res: []const u8 = if (self.book_loader) |h| h.scratch_buf[0..@min(self.active_archive_len, h.scratch_buf.len)] else &.{};
+            self.cbz_pages.resident_archive = res;
+            break :blk if (is_longstrip)
+                self.cbz_pages.renderLongstrip(&self.cbz, self.ctrl.engine.stripGlobalY(), zoom, surf, rect)
+            else
+                self.cbz_pages.renderSpreadWithViewport(&self.cbz, self.ctrl.engine.current_page, zoom, surf, rect);
+        };
+        if (!drew and self.cbz_pages.last_error != null) {
+            var ebuf: [96]u8 = undefined;
+            self.ctrl.setStatusNotice(self.cbz_pages.formatErrorMessage(&ebuf));
         }
-        const res: []const u8 = if (self.book_loader) |h| h.scratch_buf[0..@min(self.active_archive_len, h.scratch_buf.len)] else &.{};
-        self.cbz_pages.resident_archive = res;
-        if (is_longstrip) {
-            return self.cbz_pages.renderLongstrip(&self.cbz, self.ctrl.engine.stripGlobalY(), zoom, surf, rect);
-        }
-        return self.cbz_pages.renderSpreadWithViewport(&self.cbz, self.ctrl.engine.current_page, zoom, surf, rect);
+        return drew;
     }
 
     /// Synchronizes RTL across `engine`, `cbz`, spread layout, cache, and shelf metadata.
@@ -1534,11 +1540,11 @@ test "ReaderApp Stage 10: double/triple-tap undo, empty-reading CTA, pagination 
     try std.testing.expectEqual(Screen.reading, app.ctrl.screen);
     try std.testing.expect(!app.ctrl.engine.hud_visible);
 
-    // CBZ extension filter matches cbz_decoder (JPEG/PNG/PGM P5 only).
+    // CBZ extension filter matches cbz_decoder (JPEG/PNG/WebP/PGM P5).
     try std.testing.expect(cbz_pages_mod.isSupportedImageName("001.jpg"));
     try std.testing.expect(cbz_pages_mod.isSupportedImageName("002.PNG"));
     try std.testing.expect(cbz_pages_mod.isSupportedImageName("003.pgm"));
-    try std.testing.expect(!cbz_pages_mod.isSupportedImageName("004.webp"));
+    try std.testing.expect(cbz_pages_mod.isSupportedImageName("004.webp"));
     try std.testing.expect(!cbz_pages_mod.isSupportedImageName("005.bmp"));
 }
 

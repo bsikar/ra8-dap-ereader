@@ -109,7 +109,7 @@ pub fn applyLongstripMode(app: anytype, enable: bool) void {
 
 /// Natural-sorts loaded `app.cbz`, resolves RTL & longstrip & portrait spread defaults,
 /// and opens the reader engine while restoring any saved reading position.
-pub fn openLoadedCbzWithResume(
+pub noinline fn openLoadedCbzWithResume(
     app: anytype,
     book_id: u32,
     format_hint: ?reader_mod.DocumentFormat,
@@ -152,51 +152,30 @@ pub fn openLoadedCbzWithResume(
     app.ctrl.clearPageText();
     app.ctrl.clearStatusNotice();
 
-    if (want_longstrip) {
-        const vw = @max(app.ctrl.engine.viewport_w, 1);
-        const vh = @max(app.ctrl.engine.viewport_h, 1);
-        const total_h = longstrip_mod.VirtualStripLayout.totalHeightPx(&app.cbz, vw, vh);
-        app.ctrl.engine.openBook(.{
-            .book_id = book_id,
-            .format = .longstrip,
-            .total_pages = @intCast(app.cbz.page_count),
-            .page_height_px = vh,
-            .rtl_override = false,
-            .resume_pos = saved,
-        }, app.ctrl.settings);
-        app.ctrl.engine.setLongstripLayout(total_h, @intCast(app.cbz.page_count));
-        if (saved) |pos| {
-            if (pos.book_id == book_id) {
-                app.ctrl.engine.setLongstripGlobalY(pos.scroll_y_px);
-            }
-        }
-        app.loaded_page_index = app.ctrl.engine.current_page;
-        if (app.ctrl.shelf.findBookMut(book_id)) |b| {
-            b.total_pages = @intCast(app.cbz.page_count);
-        }
-        app.cbz_pages.bumpGeneration();
-        app.enterReadingView(book_id);
-        return app.cbz.page_count;
-    }
-
-    const spreads = @max(app.cbz.spreadCount(), 1);
-    const fmt: reader_mod.DocumentFormat = if (eff_rtl) .manga else .cbz;
+    const vh = @max(app.ctrl.engine.viewport_h, 1);
+    const count: usize = if (want_longstrip) app.cbz.page_count else @max(app.cbz.spreadCount(), 1);
+    const fmt: reader_mod.DocumentFormat = if (want_longstrip) .longstrip else if (eff_rtl) .manga else .cbz;
     app.ctrl.engine.openBook(.{
         .book_id = book_id,
         .format = fmt,
-        .total_pages = @intCast(spreads),
-        .rtl_override = eff_rtl,
+        .total_pages = @intCast(count),
+        .page_height_px = if (want_longstrip) vh else 0,
+        .rtl_override = if (want_longstrip) false else eff_rtl,
         .resume_pos = saved,
     }, app.ctrl.settings);
-    const resumed_spread: usize = @intCast(@min(app.ctrl.engine.current_page, spreads - 1));
-    app.cbz.current_spread = resumed_spread;
-    app.loaded_page_index = app.ctrl.engine.current_page;
-    if (app.ctrl.shelf.findBookMut(book_id)) |b| {
-        b.total_pages = @intCast(spreads);
+    if (want_longstrip) {
+        const vw = @max(app.ctrl.engine.viewport_w, 1);
+        const total_h = longstrip_mod.VirtualStripLayout.totalHeightPx(&app.cbz, vw, vh);
+        app.ctrl.engine.setLongstripLayout(total_h, @intCast(count));
+        if (saved) |pos| if (pos.book_id == book_id) app.ctrl.engine.setLongstripGlobalY(pos.scroll_y_px);
+    } else {
+        app.cbz.current_spread = @intCast(@min(app.ctrl.engine.current_page, count - 1));
     }
+    app.loaded_page_index = app.ctrl.engine.current_page;
+    if (app.ctrl.shelf.findBookMut(book_id)) |b| b.total_pages = @intCast(count);
     app.cbz_pages.bumpGeneration();
     app.enterReadingView(book_id);
-    return spreads;
+    return count;
 }
 
 /// Opens a resident CBZ byte buffer with real image dims, ComicInfo.xml, and saved-position resume.
@@ -232,6 +211,9 @@ pub noinline fn openCbzOrLongstripFromLibrary(
         if (n == 0 or n > hook.scratch_buf.len) return app.failLibraryOpen("Book file is empty");
         const raw_bytes = hook.scratch_buf[0..n];
         if (!openCbzFromBytesWithResume(app, book_id, raw_bytes, format, saved)) {
+            if (app.cbz.unsupported_image_count > 0) {
+                return app.failLibraryOpen("Unsupported image format in CBZ");
+            }
             return app.failLibraryOpen("Invalid CBZ archive");
         }
         app.active_archive_len = n;

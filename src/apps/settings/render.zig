@@ -227,8 +227,9 @@ fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section,
         else if (!app.storage.stats_valid)
             "SD mounted"
         else blk: {
-            bf.u32Dec(app.storage.sdFreeMib() / 1024);
-            bf.str(" GiB free");
+            var sbuf: [20]u8 = undefined;
+            bf.str(device.StorageInfo.formatSizeMib(app.storage.sdFreeMib(), &sbuf));
+            bf.str(" free");
             break :blk bf.slice();
         },
         .thermal => blk: {
@@ -272,10 +273,28 @@ noinline fn drawHeader(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo:
         if (!lo.header_back.isEmpty()) {
             ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "Back");
         }
-        txt(ctx, lo.header_sub_title, title_role, app.section.title(), .left, th.ink, th.surface);
+        const show_notice_pill = app.notice.isActive() and lo.header.w >= 460;
+        const sub_r = if (show_notice_pill)
+            Rect.init(lo.header_sub_title.x, lo.header_sub_title.y, lo.header_sub_title.w -| 148, lo.header_sub_title.h)
+        else
+            lo.header_sub_title;
+        txt(ctx, sub_r, title_role, app.section.title(), .left, th.ink, th.surface);
+        if (show_notice_pill) {
+            const badge_lbl = if (app.notice.safe_mode) "SAFE MODE" else "FAULT";
+            drawPillBtn(ctx, Rect.init(lo.header.right() -| (lo.pad +| 132), 16, 132, 36), .caption, badge_lbl, true, th.surface);
+        }
     } else {
         ui_gfx.drawIcon(ctx.surf, .settings, lo.pad, 20, 28, th.ink, th.surface);
-        txt(ctx, lo.header_root_title, title_role, app.section.title(), .left, th.ink, th.surface);
+        const show_notice_pill = app.notice.isActive() and lo.header.w >= 480 and !lo.header_home.isEmpty();
+        const root_r = if (show_notice_pill)
+            Rect.init(lo.header_root_title.x, lo.header_root_title.y, lo.header_root_title.w -| 144, lo.header_root_title.h)
+        else
+            lo.header_root_title;
+        txt(ctx, root_r, title_role, app.section.title(), .left, th.ink, th.surface);
+        if (show_notice_pill) {
+            const badge_lbl = if (app.notice.safe_mode) "SAFE MODE" else "FAULT";
+            drawPillBtn(ctx, Rect.init(lo.header_home.x -| 144, 16, 132, 36), .caption, badge_lbl, true, th.surface);
+        }
         if (!lo.header_home.isEmpty()) {
             ui_gfx.chrome.drawBackPill(ctx, lo.header_home, "Home");
         }
@@ -371,7 +390,33 @@ noinline fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 54, cr.w -| 32, 42), .heading, cell.val, .left, th.ink, th.surface);
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 104, cr.w -| 32, 26), .caption, cell.sub, .left, th.muted, th.surface);
         }
+
+        if (app.notice.isActive() and lo.viewport.h >= sr.bottom() +| 56) {
+            const br = Rect.init(lo.pad, sr.bottom() +| 12, lo.viewport.w -| (lo.pad * 2), 48).clamp(lo.viewport.w, lo.viewport.h);
+            ui_gfx.drawCardElevated(ctx.surf, br, th.radius_card, th.surface, th.border_strong, 2);
+            ui_gfx.strokeRoundedRect(ctx.surf, br, th.radius_card, 2, th.border_strong);
+            var nbf: BufFmt = .{};
+            nbf.str(if (app.notice.safe_mode) "SAFE MODE ACTIVE" else "SYSTEM FAULT NOTICE");
+            if (app.notice.reason().len > 0) {
+                nbf.str(" \xC2\xB7 ");
+                nbf.str(app.notice.reason());
+            }
+            txt(ctx, br.insetXY(16, 4), .caption, nbf.slice(), .left, th.ink, th.surface);
+        }
     }
+}
+
+fn drawVerticalScrollbar(ctx: RenderCtx, track: Rect, offset: usize, visible: usize, total: usize) void {
+    if (track.isEmpty() or track.w < 4 or track.h < 24 or total <= visible or visible == 0) return;
+    const th = ctx.theme;
+    const rad = track.w / 2;
+    ui_gfx.fillRoundedRect(ctx.surf, track, rad, th.track);
+    const thumb_h: u16 = @max(@as(u16, @intCast((@as(u32, track.h) * @as(u32, @intCast(visible))) / @as(u32, @intCast(total)))), 24);
+    const travel: u16 = track.h -| thumb_h;
+    const max_off = total - visible;
+    const clamped_off = @min(offset, max_off);
+    const thumb_y: u16 = track.y +| @as(u16, @intCast((@as(u32, travel) * @as(u32, @intCast(clamped_off))) / @as(u32, @intCast(max_off))));
+    ui_gfx.fillRoundedRect(ctx.surf, Rect.init(track.x, thumb_y, track.w, thumb_h), rad, th.accent);
 }
 
 noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -435,52 +480,108 @@ noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *
                 "No networks found";
             txt(ctx, er.insetXY(20, 0), .body, msg, .center, th.muted, th.bg);
         }
-        return;
+    } else {
+        const vis_rows = lo.wifiVisibleRows();
+        const max_off: usize = if (vis_rows > 0 and app.wifi.ap_count > vis_rows) app.wifi.ap_count - vis_rows else 0;
+        const start: usize = @min(app.wifi.scroll_offset, max_off);
+        var vis: usize = 0;
+        while (vis < vis_rows and start + vis < app.wifi.ap_count) : (vis += 1) {
+            const i = start + vis;
+            const rr = lo.wifiApRow(vis);
+            if (rr.isEmpty()) break;
+            const ap = &app.wifi.aps[i];
+            const is_conn = is_conn_st and std.mem.eql(u8, ap.ssid(), app.wifi.connectedSsid());
+            const sel = (i == app.wifi.selected_index);
+            const row_bg = if (is_conn) th.surface else th.bg;
+            ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, if (is_conn or sel) th.border_strong else th.border, if (is_conn) th.card_elevation else 1);
+
+            // Graphical 4-bar signal strength indicator on left
+            drawSignalBars(ctx, rr.x +| 16, rr.y +| (rr.h -| 21) / 2, ap.signalBars());
+
+            const act_r = interaction.wifiApActionRect(rr);
+            const forget_r = if (ap.saved or is_conn) interaction.wifiApForgetRect(rr) else Rect{};
+            const right_edge: u16 = if (!forget_r.isEmpty())
+                forget_r.x -| 10
+            else if (!act_r.isEmpty())
+                act_r.x -| 10
+            else
+                rr.right() -| 14;
+            const txt_x: u16 = rr.x +| 56;
+            const txt_w: u16 = right_edge -| txt_x;
+            txt(ctx, Rect.init(txt_x, rr.y +| 8, txt_w, 32), .body, ap.ssid(), .left, th.ink, row_bg);
+
+            var rbf: BufFmt = .{};
+            rbf.str(ap.signalQualityLabel());
+            rbf.str(" \xC2\xB7 ");
+            rbf.str(ap.security.label());
+            if (is_conn) {
+                rbf.str(" \xC2\xB7 Connected");
+            } else if (ap.saved) {
+                rbf.str(" \xC2\xB7 Saved");
+            }
+            txt(ctx, Rect.init(txt_x, rr.y +| 40, txt_w, 24), .caption, rbf.slice(), .left, th.muted, row_bg);
+
+            if (!forget_r.isEmpty()) {
+                drawPillBtn(ctx, forget_r, .caption, "Forget", false, row_bg);
+            }
+            if (!act_r.isEmpty()) {
+                const pill_lbl = if (is_conn) "Disconnect" else "Connect";
+                drawPillBtn(ctx, act_r, .caption, pill_lbl, !is_conn, row_bg);
+            }
+        }
+
+        if (vis_rows > 0 and app.wifi.ap_count > vis_rows) {
+            drawVerticalScrollbar(ctx, lo.wifi_scrollbar, start, vis_rows, app.wifi.ap_count);
+            if (!lo.wifi_prev_btn.isEmpty() and !lo.wifi_next_btn.isEmpty()) {
+                const can_prev = start > 0;
+                const can_next = start + vis_rows < app.wifi.ap_count;
+                drawPillBtn(ctx, lo.wifi_prev_btn, .caption, "< Prev", can_prev, th.bg);
+                drawPillBtn(ctx, lo.wifi_next_btn, .caption, "Next >", can_next, th.bg);
+                if (!lo.wifi_page_label.isEmpty()) {
+                    const total_pages = (app.wifi.ap_count + vis_rows - 1) / vis_rows;
+                    const cur_page = @min((start / vis_rows) + 1, total_pages);
+                    var pbf: BufFmt = .{};
+                    pbf.str("Page ");
+                    pbf.u32Dec(@intCast(cur_page));
+                    pbf.str(" / ");
+                    pbf.u32Dec(@intCast(total_pages));
+                    txt(ctx, lo.wifi_page_label, .caption, pbf.slice(), .center, th.muted, th.bg);
+                }
+            }
+        }
     }
 
-    var i: usize = 0;
-    while (i < app.wifi.ap_count) : (i += 1) {
-        const rr = lo.wifiApRow(i);
-        if (rr.isEmpty()) break;
-        const ap = &app.wifi.aps[i];
-        const is_conn = is_conn_st and std.mem.eql(u8, ap.ssid(), app.wifi.connectedSsid());
-        const sel = (i == app.wifi.selected_index);
-        const row_bg = if (is_conn) th.surface else th.bg;
-        ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, if (is_conn or sel) th.border_strong else th.border, if (is_conn) th.card_elevation else 1);
-        const arc_bars: u8 = switch (ap.signalBars()) {
-            4 => 3,
-            3 => 2,
-            1, 2 => 1,
-            else => 0,
-        };
-        ui_gfx.drawWifiIcon(ctx.surf, rr.x +| 16, rr.y +| (rr.h -| 30) / 2, 30, arc_bars, th.ink, row_bg);
-        const pill_w: u16 = if (rr.w > 340) 136 else 0;
-        const chk_w: u16 = if (is_conn and rr.w > 420) 28 else 0;
-        const txt_w = rr.w -| (76 +| pill_w +| chk_w);
-        txt(ctx, Rect.init(rr.x +| 60, rr.y +| 8, txt_w, 32), .body, ap.ssid(), .left, th.ink, row_bg);
-        var rbf: BufFmt = .{};
-        rbf.str("CH ");
-        rbf.u32Dec(ap.channel);
-        rbf.str(" \xC2\xB7 ");
-        rbf.i32Dec(ap.rssi_dbm);
-        rbf.str(" dBm");
-        if (ap.snrDb()) |snr| {
-            rbf.str(" \xC2\xB7 SNR ");
-            rbf.u32Dec(snr);
-            rbf.str(" dB");
+    if (app.wifi_kb_open) {
+        const kb_bounds = interaction.wifiKeyboardBounds(lo);
+        const banner_h: u16 = if (lo.compact) 46 else 56;
+        const banner_y: u16 = kb_bounds.y -| banner_h;
+        if (banner_y > lo.header.bottom()) {
+            ui_gfx.fillRectScrim(ctx.surf, Rect.init(0, lo.header.bottom(), lo.viewport.w, banner_y -| lo.header.bottom()));
         }
-        rbf.str(" \xC2\xB7 ");
-        rbf.str(ap.security.label());
-        if (ap.saved) rbf.str(" \xC2\xB7 Saved");
-        txt(ctx, Rect.init(rr.x +| 60, rr.y +| 40, txt_w, 24), .caption, rbf.slice(), .left, th.muted, row_bg);
-        const act_r = interaction.wifiApActionRect(rr);
-        if (chk_w > 0 and !act_r.isEmpty()) {
-            ui_gfx.drawIcon(ctx.surf, .check, act_r.x -| 32, rr.y +| (rr.h -| 22) / 2, 22, th.accent, row_bg);
+        const banner_r = Rect.init(0, banner_y, lo.viewport.w, banner_h).clamp(lo.viewport.w, lo.viewport.h);
+        if (!banner_r.isEmpty()) {
+            ctx.surf.fillRect(banner_r, th.surface);
+            ui_gfx.drawRule(ctx.surf, 0, banner_r.y, banner_r.w, th.border_strong, false);
+            ui_gfx.drawRule(ctx.surf, 0, banner_r.bottom() -| 1, banner_r.w, th.border_strong, false);
+            var hbf: BufFmt = .{};
+            hbf.str("Connect to ");
+            if (app.wifi.selectedAp()) |sel_ap| {
+                hbf.str(sel_ap.ssid());
+                hbf.str(" (");
+                hbf.str(sel_ap.security.label());
+                hbf.str(")");
+            } else {
+                hbf.str("Wi-Fi");
+            }
+            if (app.wifi_kb_error) |err_msg| {
+                const half = banner_r.w / 2;
+                txt(ctx, Rect.init(lo.pad, banner_r.y, half -| lo.pad, banner_r.h), .caption, hbf.slice(), .left, th.ink, th.surface);
+                txt(ctx, Rect.init(half, banner_r.y, banner_r.w -| (half +| lo.pad), banner_r.h), .caption, err_msg, .right, th.ink, th.surface);
+            } else {
+                txt(ctx, Rect.init(lo.pad, banner_r.y, banner_r.w -| (lo.pad * 2), banner_r.h), if (lo.compact) .caption else .body, hbf.slice(), .left, th.ink, th.surface);
+            }
         }
-        if (!act_r.isEmpty()) {
-            const pill_lbl = if (is_conn) "Disconnect" else "Connect";
-            drawPillBtn(ctx, act_r, .caption, pill_lbl, !is_conn, row_bg);
-        }
+        app.wifi_kb.draw(ctx, kb_bounds);
     }
 }
 
@@ -658,27 +759,28 @@ noinline fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
     const fl = lo.disp_fl_card;
     ui_gfx.drawCardElevated(ctx.surf, fl, th.radius_card, th.surface, th.border, 1);
 
+    // Unified Frontlight Sliders matching QuickShade & Reader Settings: Warm (.warmth) & Bright (.sun)
     const warm = @min(app.display.frontlight_warm_pct, 100);
     var wbf: BufFmt = .{};
     wbf.u32Dec(warm);
     wbf.str("%");
     const ws = lo.disp_warm_slider;
-    ui_gfx.drawIcon(ctx.surf, .sun, ws.x, fl.y +| 12, 28, th.ink, th.surface);
-    txt(ctx, Rect.init(ws.x +| 38, fl.y +| 10, ws.w -| 130, 32), .body, "Warm Frontlight", .left, th.ink, th.surface);
+    ui_gfx.drawIcon(ctx.surf, .warmth, ws.x, fl.y +| 12, 28, th.ink, th.surface);
+    txt(ctx, Rect.init(ws.x +| 38, fl.y +| 10, ws.w -| 130, 32), .body, "Warm", .left, th.ink, th.surface);
     txt(ctx, Rect.init(ws.right() -| 90, fl.y +| 10, 90, 32), .body, wbf.slice(), .right, th.ink, th.surface);
     ui_gfx.drawSlider(ctx.surf, ws, warm, th.accent, th.surface, th.track);
 
     ui_gfx.drawRule(ctx.surf, ws.x, fl.y +| 98, ws.w, th.border, false);
 
-    const cool = @min(app.display.frontlight_cool_pct, 100);
+    const bright = @min(app.display.frontlight_cool_pct, 100);
     var cbf: BufFmt = .{};
-    cbf.u32Dec(cool);
+    cbf.u32Dec(bright);
     cbf.str("%");
     const cs = lo.disp_cool_slider;
-    ui_gfx.drawIcon(ctx.surf, .moon, cs.x, fl.y +| 112, 28, th.ink, th.surface);
-    txt(ctx, Rect.init(cs.x +| 38, fl.y +| 110, cs.w -| 130, 32), .body, "Cool Frontlight", .left, th.ink, th.surface);
+    ui_gfx.drawIcon(ctx.surf, .sun, cs.x, fl.y +| 112, 28, th.ink, th.surface);
+    txt(ctx, Rect.init(cs.x +| 38, fl.y +| 110, cs.w -| 130, 32), .body, "Bright", .left, th.ink, th.surface);
     txt(ctx, Rect.init(cs.right() -| 90, fl.y +| 110, 90, 32), .body, cbf.slice(), .right, th.ink, th.surface);
-    ui_gfx.drawSlider(ctx.surf, cs, cool, th.accent, th.surface, th.track);
+    ui_gfx.drawSlider(ctx.surf, cs, bright, th.accent, th.surface, th.track);
 
     // Refresh Waveform cycle row
     const rr = lo.disp_refresh_row;
@@ -723,7 +825,9 @@ noinline fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
         const inner = sp.insetXY(24, 20);
         const hw = inner.w / 2;
         ui_gfx.drawCardElevated(ctx.surf, sp, th.radius_card, th.surface, th.border, th.card_elevation);
-        txt(ctx, Rect.init(inner.x, inner.y, inner.w, 22), .caption, "REFRESH & SLEEP", .left, th.muted, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y, hw, 22), .caption, "REFRESH & SLEEP", .left, th.muted, th.surface);
+        var clk_buf: [48]u8 = undefined;
+        txt(ctx, Rect.init(inner.x +| hw, inner.y, hw, 22), .caption, app.clock.formatDateTime(&clk_buf), .right, th.muted, th.surface);
         txt(ctx, Rect.init(inner.x, inner.y +| 24, inner.w, 38), .heading, "1072 x 1448 \xC2\xB7 300 PPI", .left, th.ink, th.surface);
         ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 68, inner.w, th.border, false);
 
@@ -1141,5 +1245,62 @@ test "settings epaper_light renders high-contrast light paper and crisp ink acro
         }
         try std.testing.expect(bright_px > dark_px);
         try std.testing.expect(dark_px >= 40);
+    }
+}
+
+test "settings renderer draws Wi-Fi keyboard overlay, pagination, Safe Mode banner, and About Controls Legend with 0 OOB" {
+    var s = settings_app.SettingsApp.init();
+    s.wifi.setEnabled(true);
+    for (0..@import("connectivity.zig").max_wifi_aps) |i| {
+        var nb: [24]u8 = undefined;
+        const ssid = @import("text.zig").print(&nb, "Network-{d}", .{i + 1});
+        try s.wifi.addScanResult(ssid, @as(i8, -48) - @as(i8, @intCast(i * 2)), 6, if (i % 2 == 0) .wpa3 else .open, i == 0);
+    }
+    s.about.uptime_s = 90_061;
+    s.clock = .{ .year = 2026, .month = 12, .day = 30, .hour = 15, .minute = 45, .tz_offset_min = -300, .rtc_synced = true };
+
+    const viewports = [_]struct { w: u16, h: u16 }{
+        .{ .w = 1072, .h = 1408 },
+        .{ .w = 480, .h = 800 },
+    };
+    for (viewports) |vp| {
+        const buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(vp.w, .gray4) * vp.h);
+        defer std.testing.allocator.free(buf);
+        var surf = ui_gfx.Surface.init(vp.w, vp.h, buf, .gray4);
+        const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
+        // Wi-Fi page 1 vs page 2 vs keyboard overlay
+        s.section = .wifi;
+        s.wifi.scroll_offset = 0;
+        s.wifi_kb_open = false;
+        _ = draw(&s, ctx);
+        const crc_p1 = surf.crc32();
+
+        s.wifi.scroll_offset = 5;
+        _ = draw(&s, ctx);
+        const crc_p2 = surf.crc32();
+        try std.testing.expect(crc_p1 != crc_p2);
+
+        s.openWifiPassphraseKeyboard();
+        s.wifi_kb_error = "Passphrase must be 8-63 characters";
+        _ = draw(&s, ctx);
+        const crc_kb = surf.crc32();
+        try std.testing.expect(crc_p2 != crc_kb);
+        s.closeWifiPassphraseKeyboard();
+
+        // Root menu & About with vs without Safe Mode notice
+        s.section = .root_menu;
+        s.clearSystemNotice();
+        _ = draw(&s, ctx);
+        const crc_root_clean = surf.crc32();
+        s.notice.safe_mode = true;
+        s.notice.setReason("Watchdog fault");
+        _ = draw(&s, ctx);
+        const crc_root_notice = surf.crc32();
+        try std.testing.expect(crc_root_clean != crc_root_notice);
+
+        s.section = .about;
+        _ = draw(&s, ctx);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     }
 }

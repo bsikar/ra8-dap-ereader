@@ -280,6 +280,10 @@ pub const ReaderEngine = struct {
         return snap;
     }
 
+    pub fn isFixedLayout(self: *const ReaderEngine) bool {
+        return self.mode != .paged_reflow;
+    }
+
     pub fn setRtl(self: *ReaderEngine, rtl: bool) void {
         self.rtl_active = rtl;
         if (self.format == .cbz or self.format == .cbr or self.format == .manga or self.format == .rbook or self.format == .pdf or self.format == .djvu) {
@@ -437,7 +441,8 @@ pub const ReaderEngine = struct {
         const x_pct: u32 = (@as(u32, x) * 100) / w;
         const zone: enum { left, center, right } = switch (settings.tap_zone_layout) {
             .standard => if (x_pct < 30) .left else if (x_pct >= 70) .right else .center,
-            .left_handed => if (x_pct < 35) .right else if (x_pct >= 70) .left else .center,
+            // One-Hand Left parity with controller.zig: 0..44% = Next, 45..74% = Prev, 75..100% = HUD toggle.
+            .left_handed => if (x_pct < 45) .right else if (x_pct < 75) .left else .center,
             .one_hand_right => if (x_pct < 25) .center else if (x_pct < 55) .left else .right,
             .edges_only => if (x_pct < 20) .left else if (x_pct >= 80) .right else .center,
         };
@@ -752,4 +757,32 @@ test "reader CBR format, alternate tap layouts, bounds, and jump history FIFO" {
     _ = try eng.jumpBack();
     try std.testing.expectEqual(@as(u16, 0), eng.current_chapter);
     try std.testing.expectEqual(@as(u32, 3), eng.current_page);
+}
+
+test "reader one_hand_left tap-zone parity: 0..44% next, 45..74% prev, 75..100% and top 10% HUD" {
+    var settings = ReaderSettings.defaults();
+    settings.tap_zone_layout = .one_hand_left;
+
+    var eng = ReaderEngine.init();
+    eng.viewport_w = 1000;
+    eng.viewport_h = 1000;
+    eng.openBook(.{ .book_id = 12, .format = .epub, .total_pages = 20 }, settings);
+    try std.testing.expect(!eng.isFixedLayout());
+
+    // 0..44% -> Next
+    try std.testing.expectEqual(ReaderAction.page_changed, eng.handleTap(440, 500, settings));
+    try std.testing.expectEqual(@as(u32, 1), eng.current_page);
+    // 45..74% -> Prev
+    try std.testing.expectEqual(ReaderAction.page_changed, eng.handleTap(450, 500, settings));
+    try std.testing.expectEqual(@as(u32, 0), eng.current_page);
+    try std.testing.expectEqual(ReaderAction.page_changed, eng.handleTap(100, 500, settings));
+    try std.testing.expectEqual(@as(u32, 1), eng.current_page);
+    try std.testing.expectEqual(ReaderAction.page_changed, eng.handleTap(740, 500, settings));
+    try std.testing.expectEqual(@as(u32, 0), eng.current_page);
+    // 75..100% -> HUD toggle
+    try std.testing.expectEqual(ReaderAction.hud_toggled, eng.handleTap(750, 500, settings));
+    try std.testing.expect(eng.hud_visible);
+    // Top 10% -> HUD toggle off
+    try std.testing.expectEqual(ReaderAction.hud_toggled, eng.handleTap(100, 50, settings));
+    try std.testing.expect(!eng.hud_visible);
 }

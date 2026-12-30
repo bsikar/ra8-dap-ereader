@@ -8,6 +8,7 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const settings_app = @import("app.zig");
 const device = @import("device.zig");
+const system = @import("system.zig");
 const layout = @import("layout.zig");
 const render = @import("render.zig");
 
@@ -91,9 +92,11 @@ pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx
             const iw: u64 = bar_in.w;
             const segs = [_]struct { mib: u64, dg: ?u8, tint: Color }{
                 .{ .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
-                .{ .mib = app.storage.sd_audio_mib, .dg = 76, .tint = Color.blend4(th.accent, th.track, 11) },
-                .{ .mib = app.storage.sd_photos_mib, .dg = 132, .tint = Color.blend4(th.accent, th.track, 7) },
-                .{ .mib = @as(u64, app.storage.sd_apps_mib) + app.storage.sd_other_mib, .dg = 172, .tint = Color.blend4(th.accent, th.track, 5) },
+                .{ .mib = app.storage.sd_audio_mib, .dg = 64, .tint = Color.blend4(th.accent, th.track, 12) },
+                .{ .mib = app.storage.sd_photos_mib, .dg = 108, .tint = Color.blend4(th.accent, th.track, 9) },
+                .{ .mib = app.storage.sd_apps_mib, .dg = 144, .tint = Color.blend4(th.accent, th.track, 7) },
+                .{ .mib = app.storage.sd_caches_mib, .dg = 176, .tint = Color.blend4(th.accent, th.track, 5) },
+                .{ .mib = app.storage.sd_other_mib, .dg = 204, .tint = Color.blend4(th.accent, th.track, 3) },
             };
             var cur_x: u16 = bar_in.x;
             var rem: u64 = iw;
@@ -111,14 +114,16 @@ pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx
 
     var sdbf: BufFmt = .{};
     if (sd_has_stats) {
-        sdbf.u32Dec(sd_used);
-        sdbf.str(" MiB Used (");
+        var used_b: [20]u8 = undefined;
+        var free_b: [20]u8 = undefined;
+        sdbf.str(device.StorageInfo.formatSizeMib(sd_used, &used_b));
+        sdbf.str(" Used (");
         sdbf.u32Dec(sd_pct / 10);
         sdbf.str(".");
         sdbf.u32Dec(sd_pct % 10);
         sdbf.str("%) \xC2\xB7 ");
-        sdbf.u32Dec(app.storage.sdFreeMib());
-        sdbf.str(" MiB Free");
+        sdbf.str(device.StorageInfo.formatSizeMib(app.storage.sdFreeMib(), &free_b));
+        sdbf.str(" Free");
     } else if (!app.storage.sd_present) {
         sdbf.str("No SD card inserted");
     } else if (!app.storage.sd_mounted) {
@@ -126,38 +131,54 @@ pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx
     } else {
         sdbf.str("Mounted \xC2\xB7 Volume stats pending");
     }
-    render.txt(ctx, Rect.init(sb.x, sb.bottom() +| 12, sb.w, 28), .body, sdbf.slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
+    render.txt(ctx, Rect.init(sb.x, sb.bottom() +| 12, sb.w, 28), if (lo.compact) .caption else .body, sdbf.slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
 
-    if (app.storage.sd_present and sb.w >= 380 and sd.h >= 240) {
+    // 7-category breakdown grid: Books, Audio, Photos, Apps (row 1); Caches, Other, Free (row 2)
+    if (sb.w >= 260 and sd.h >= 280) {
         const items = [_]struct { lbl: []const u8, mib: u32, dg: ?u8, tint: Color }{
             .{ .lbl = "BOOKS", .mib = app.storage.sd_books_mib, .dg = null, .tint = th.accent },
-            .{ .lbl = "AUDIO", .mib = app.storage.sd_audio_mib, .dg = 76, .tint = Color.blend4(th.accent, th.track, 11) },
-            .{ .lbl = "PHOTOS", .mib = app.storage.sd_photos_mib, .dg = 132, .tint = Color.blend4(th.accent, th.track, 7) },
-            .{ .lbl = "OTHER", .mib = app.storage.sd_apps_mib +| app.storage.sd_other_mib, .dg = 172, .tint = Color.blend4(th.accent, th.track, 5) },
+            .{ .lbl = "AUDIO", .mib = app.storage.sd_audio_mib, .dg = 64, .tint = Color.blend4(th.accent, th.track, 12) },
+            .{ .lbl = "PHOTOS", .mib = app.storage.sd_photos_mib, .dg = 108, .tint = Color.blend4(th.accent, th.track, 9) },
+            .{ .lbl = "APPS", .mib = app.storage.sd_apps_mib, .dg = 144, .tint = Color.blend4(th.accent, th.track, 7) },
+            .{ .lbl = "CACHES", .mib = app.storage.sd_caches_mib, .dg = 176, .tint = Color.blend4(th.accent, th.track, 5) },
+            .{ .lbl = "OTHER", .mib = app.storage.sd_other_mib, .dg = 204, .tint = Color.blend4(th.accent, th.track, 3) },
+            .{ .lbl = "FREE", .mib = app.storage.sdFreeMib(), .dg = null, .tint = th.track },
         };
-        var mib_bufs: [4]BufFmt = .{ .{}, .{}, .{}, .{} };
-        var col_w: u16 = 96;
+        const grid_top: u16 = sb.bottom() +| (if (lo.compact) @as(u16, 48) else 56);
+        const grid_h: u16 = sd.bottom() -| (grid_top +| 16);
+        const grid_r = Rect.init(sb.x, grid_top, sb.w, grid_h);
+        const val_role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
         for (items, 0..) |item, idx| {
-            if (sd_has_stats) {
-                mib_bufs[idx].u32Dec(item.mib);
-                mib_bufs[idx].str(" MiB");
-            } else {
-                mib_bufs[idx].str("--");
-            }
-            const lbl_w: u16 = 24 +| ui_gfx.measureText(ctx.font(.caption), item.lbl) +| 4;
-            const val_w: u16 = ui_gfx.measureText(ctx.font(.body), mib_bufs[idx].slice()) +| 4;
-            col_w = @max(col_w, @max(lbl_w, val_w));
-        }
-        col_w = @min(col_w, sb.w / 4);
-        const span_w: u32 = sb.w -| col_w;
-        const leg_y: u16 = sd.y +| 170;
-        for (items, 0..) |item, idx| {
-            const cx: u16 = sb.x +| @as(u16, @intCast((span_w * idx) / 3));
-            const sw_r = Rect.init(cx, leg_y +| 4, 18, 18);
+            const cell = grid_r.gridCell(4, 2, @intCast(idx % 4), @intCast(idx / 4), 10, 10);
+            if (cell.isEmpty() or cell.h < 42) continue;
+            const sw_sz: u16 = if (lo.compact) 14 else 18;
+            const sw_r = Rect.init(cell.x, cell.y +| 4, sw_sz, sw_sz);
             if (item.dg != null) ui_gfx.fillRectDither(ctx.surf, sw_r, item.dg.?) else ctx.surf.fillRect(sw_r, item.tint);
             ui_gfx.strokeRoundedRect(ctx.surf, sw_r, 3, 1, th.border_strong);
-            render.txt(ctx, Rect.init(cx +| 24, leg_y, col_w -| 24, 24), .caption, item.lbl, .left, th.muted, th.surface);
-            render.txt(ctx, Rect.init(cx, leg_y +| 32, col_w, 28), .body, mib_bufs[idx].slice(), .left, if (sd_has_stats) th.ink else th.muted, th.surface);
+            render.txt(ctx, Rect.init(cell.x +| sw_sz +| 6, cell.y, cell.w -| (sw_sz +| 6), 24), .caption, item.lbl, .left, th.muted, th.surface);
+            var vbuf: [20]u8 = undefined;
+            const val_s = if (sd_has_stats) device.StorageInfo.formatSizeMib(item.mib, &vbuf) else "--";
+            render.txt(ctx, Rect.init(cell.x, cell.y +| (if (lo.compact) @as(u16, 26) else 30), cell.w, 28), val_role, val_s, .left, if (sd_has_stats) th.ink else th.muted, th.surface);
+        }
+    }
+
+    if (!lo.storage_clear_caches_btn.isEmpty()) {
+        const cb = lo.storage_clear_caches_btn;
+        const has_caches = app.storage.sd_caches_mib > 0;
+        render.drawPillBtn(ctx, cb, if (lo.compact) .caption else .body, "Clear Caches", has_caches, th.bg);
+        const status = app.storageStatusMessage();
+        const right_x: u16 = cb.right() +| 16;
+        if (lo.viewport.w > right_x +| lo.pad +| 60) {
+            const msg_w: u16 = lo.viewport.w -| (right_x +| lo.pad);
+            if (status.len > 0) {
+                render.txt(ctx, Rect.init(right_x, cb.y, msg_w, cb.h), .caption, status, .left, th.ink, th.bg);
+            } else {
+                var cbuf: [20]u8 = undefined;
+                var hbf: BufFmt = .{};
+                hbf.str("Reclaimable caches: ");
+                hbf.str(device.StorageInfo.formatSizeMib(app.storage.sd_caches_mib, &cbuf));
+                render.txt(ctx, Rect.init(right_x, cb.y, msg_w, cb.h), .caption, hbf.slice(), .left, th.muted, th.bg);
+            }
         }
     }
 
@@ -291,23 +312,84 @@ pub noinline fn drawAbout(app: *const settings_app.SettingsApp, ctx: RenderCtx, 
 
     if (!lo.about_fw_card.isEmpty()) {
         const fc = lo.about_fw_card;
-        const inner = fc.insetXY(24, 20);
+        const inner = fc.insetXY(if (lo.compact) @as(u16, 16) else 24, if (lo.compact) @as(u16, 12) else 18);
         const hw = inner.w / 2;
         ui_gfx.drawCardElevated(ctx.surf, fc, th.radius_card, th.bg, th.border, 1);
-        render.txt(ctx, Rect.init(inner.x, inner.y, inner.w, 24), .caption, "SUBSYSTEM FIRMWARE VERSIONS", .left, th.muted, th.bg);
+        render.txt(ctx, Rect.init(inner.x, inner.y, inner.w, 22), .caption, "SYSTEM & FIRMWARE", .left, th.muted, th.bg);
+        var up_buf: [32]u8 = undefined;
+        var clk_buf: [48]u8 = undefined;
         const rows = [_]struct { lbl: []const u8, ver: []const u8 }{
             .{ .lbl = "Main OS Firmware", .ver = app.about.firmware_ver },
             .{ .lbl = "ESP32-C6 Wi-Fi Link", .ver = app.about.c6_fw_ver orelse "--" },
             .{ .lbl = "FSC-BT1058 Bluetooth", .ver = app.about.bt_fw_ver orelse "--" },
             .{ .lbl = "XMOS XU316 USB Audio", .ver = app.about.xu316_fw_ver orelse "--" },
+            .{ .lbl = "Uptime", .ver = system.AboutInfo.formatUptime(app.about.uptime_s, &up_buf) },
+            .{ .lbl = "RTC Clock", .ver = app.clock.formatDateTime(&clk_buf) },
         };
+        const row_pitch: u16 = if (lo.compact) 30 else 48;
+        const row_role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
+        const row_top_off: u16 = if (lo.compact) 26 else 32;
         for (rows, 0..) |row, idx| {
-            const ry: u16 = inner.y +| 36 +| @as(u16, @intCast(idx)) *| 56;
-            if (ry +| 40 > fc.bottom()) break;
+            const ry: u16 = inner.y +| row_top_off +| @as(u16, @intCast(idx)) *| row_pitch;
+            if (ry +| 24 > fc.bottom()) break;
             ui_gfx.drawRule(ctx.surf, inner.x, ry, inner.w, th.border, false);
-            render.txt(ctx, Rect.init(inner.x, ry +| 12, hw, 32), .body, row.lbl, .left, th.ink, th.bg);
-            render.txt(ctx, Rect.init(inner.x +| hw, ry +| 12, hw, 32), .body, row.ver, .right, th.ink, th.bg);
+            const row_h: u16 = row_pitch -| 6;
+            const lw: u16 = if (lo.compact) (inner.w * 42) / 100 else hw;
+            render.txt(ctx, Rect.init(inner.x, ry +| 4, lw, row_h), row_role, row.lbl, .left, th.ink, th.bg);
+            render.txt(ctx, Rect.init(inner.x +| lw, ry +| 4, inner.w -| lw, row_h), row_role, row.ver, .right, th.ink, th.bg);
         }
+    }
+
+    if (!lo.about_controls_card.isEmpty()) {
+        const cc = lo.about_controls_card;
+        const inner = cc.insetXY(if (lo.compact) @as(u16, 16) else 24, if (lo.compact) @as(u16, 12) else 18);
+        ui_gfx.drawCardElevated(ctx.surf, cc, th.radius_card, th.surface, th.border, 1);
+        const hdr_lbl = if (lo.compact) "CONTROLS & CHORDS" else "CONTROLS & CHORDS (6 RIGHT-EDGE BUTTONS)";
+        render.txt(ctx, Rect.init(inner.x, inner.y, inner.w, 22), .caption, hdr_lbl, .left, th.muted, th.surface);
+
+        const legend_rows = [_]struct { key: []const u8, desc: []const u8 }{
+            .{ .key = "Power", .desc = "Short: Sleep/Wake \xC2\xB7 Hold 1.5s: Quick Controls" },
+            .{ .key = "Vol + / Vol -", .desc = "Adjust Volume" },
+            .{ .key = "Page Prev / Next", .desc = "Short: Turn Page \xC2\xB7 Hold: Chapter / +/-10p" },
+            .{ .key = "Cam Shutter", .desc = "Short: Snap \xC2\xB7 Hold: Camera" },
+            .{ .key = "PAGE_PREV + PAGE_NEXT", .desc = "Clean Refresh (GC16)" },
+            .{ .key = "VOL+ + VOL-", .desc = "Pocket Play / Pause" },
+            .{ .key = "Status Bar", .desc = "Tap / Swipe Down: Quick Controls" },
+        };
+        const row_top: u16 = inner.y +| (if (lo.compact) @as(u16, 26) else 34);
+        const avail_h: u16 = inner.bottom() -| row_top;
+        const pitch: u16 = @max(@as(u16, @intCast(avail_h / legend_rows.len)), 28);
+        const key_w: u16 = if (lo.compact) (inner.w * 40) / 100 else (inner.w * 36) / 100;
+        const key_role: ui_gfx.FontRole = if (lo.compact) .caption else .body;
+        for (legend_rows, 0..) |lr, idx| {
+            const ry: u16 = row_top +| @as(u16, @intCast(idx)) *| pitch;
+            if (ry +| 24 > cc.bottom()) break;
+            ui_gfx.drawRule(ctx.surf, inner.x, ry, inner.w, th.border, false);
+            const rh: u16 = pitch -| 4;
+            render.txt(ctx, Rect.init(inner.x, ry +| 3, key_w, rh), key_role, lr.key, .left, th.ink, th.surface);
+            render.txt(ctx, Rect.init(inner.x +| key_w +| 8, ry +| 3, inner.w -| (key_w +| 8), rh), .caption, lr.desc, .right, th.muted, th.surface);
+        }
+    }
+
+    if (app.notice.isActive() and !lo.about_notice_card.isEmpty()) {
+        const nc = lo.about_notice_card;
+        const inner = nc.insetXY(20, 14);
+        ui_gfx.drawCardElevated(ctx.surf, nc, th.radius_card, th.surface, th.border_strong, 2);
+        ui_gfx.strokeRoundedRect(ctx.surf, nc, th.radius_card, 2, th.border_strong);
+        const title = if (app.notice.safe_mode) "SAFE MODE ACTIVE" else "SYSTEM FAULT NOTICE";
+        render.txt(ctx, Rect.init(inner.x, inner.y, inner.w, 28), .body, title, .left, th.ink, th.surface);
+        var nbf: BufFmt = .{};
+        if (app.notice.reason().len > 0) {
+            nbf.str(app.notice.reason());
+        } else {
+            nbf.str("Recovered from unexpected hardware/system fault");
+        }
+        if (app.notice.fault_count > 0) {
+            nbf.str(" (");
+            nbf.u32Dec(app.notice.fault_count);
+            nbf.str(" faults)");
+        }
+        render.txt(ctx, Rect.init(inner.x, inner.y +| 36, inner.w, 28), .caption, nbf.slice(), .left, th.muted, th.surface);
     }
 }
 
@@ -393,6 +475,7 @@ test "render_details draws Storage, Thermal, OTA, About, and Factory Reset acros
         .sd_audio_mib = 18_432,
         .sd_photos_mib = 512,
         .sd_apps_mib = 128,
+        .sd_caches_mib = 320,
         .sd_other_mib = 256,
         .nor_total_mib = 64,
         .nor_used_mib = 24,
@@ -409,6 +492,11 @@ test "render_details draws Storage, Thermal, OTA, About, and Factory Reset acros
     full_app.about.c6_fw_ver = "1.2.3";
     full_app.about.bt_fw_ver = "2.0.1";
     full_app.about.xu316_fw_ver = "3.4.0";
+    full_app.about.uptime_s = 7_542;
+    full_app.clock = .{ .year = 2026, .month = 12, .day = 30, .hour = 14, .minute = 30, .tz_offset_min = -480, .rtc_synced = true };
+    full_app.notice.safe_mode = true;
+    full_app.notice.fault_count = 1;
+    full_app.notice.setReason("Recovered from brownout");
 
     const ota_states = [_]@FieldType(@TypeOf(full_app.ota), "state"){
         .idle, .checking, .up_to_date, .update_available, .downloading, .verifying_signature, .ready_to_reboot, .rebooting, .failed,

@@ -31,6 +31,10 @@ pub const HitResult = enum(u8) {
     wifi_scan,
     wifi_connect,
     wifi_disconnect,
+    wifi_forget,
+    wifi_keyboard,
+    wifi_page_prev,
+    wifi_page_next,
     wifi_ap_row,
     bt_toggle,
     bt_scan,
@@ -43,6 +47,7 @@ pub const HitResult = enum(u8) {
     display_refresh_swatch,
     power_limit_80_toggle,
     storage_safe_eject,
+    storage_clear_caches,
     apps_action,
     task_manager_action,
     ota_action_button,
@@ -72,6 +77,19 @@ pub fn wifiScanBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
 pub fn wifiApActionRect(rr: ui_gfx.Rect) ui_gfx.Rect {
     if (rr.isEmpty() or rr.w <= 340) return .{};
     return ui_gfx.Rect.init(rr.right() -| 152, rr.y +| (rr.h -| 34) / 2, 136, 34);
+}
+
+pub fn wifiApForgetRect(rr: ui_gfx.Rect) ui_gfx.Rect {
+    const act = wifiApActionRect(rr);
+    if (act.isEmpty() or rr.w <= 420) return .{};
+    const fw: u16 = if (rr.w >= 540) 104 else 80;
+    const gap: u16 = if (rr.w >= 540) 10 else 8;
+    if (act.x <= rr.x +| 160 +| fw +| gap) return .{};
+    return ui_gfx.Rect.init(act.x -| (fw +| gap), act.y, fw, act.h);
+}
+
+pub fn wifiKeyboardBounds(lo: *const layout.Layout) ui_gfx.Rect {
+    return ui_gfx.keyboard.KeyboardState.defaultBoundsFor(lo.viewport.w, lo.viewport.h);
 }
 
 pub fn btScanBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
@@ -199,6 +217,34 @@ pub const TouchController = struct {
 
     fn handleWifi(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
         if (input.kind != .tap) return .none;
+        // Handle on-screen passphrase keyboard before any other Wi-Fi hitboxes.
+        if (app.wifi_kb_open) {
+            const kb_bounds = wifiKeyboardBounds(lo);
+            const res = app.wifi_kb.handleTouchAt(kb_bounds, input.x, input.y);
+            switch (res) {
+                .changed => {
+                    app.wifi_kb_error = null;
+                    app.dirty_refresh = .fast_du;
+                    return .wifi_keyboard;
+                },
+                .done => {
+                    const pass = app.wifi_kb.text();
+                    if (pass.len < 8 or pass.len > 63) {
+                        app.wifi_kb_error = "Passphrase must be 8-63 characters";
+                        app.dirty_refresh = .fast_du;
+                        return .wifi_keyboard;
+                    }
+                    _ = commitWifiPassphrase(app, pass);
+                    app.closeWifiPassphraseKeyboard();
+                    return .wifi_connect;
+                },
+                .cancelled => {
+                    app.closeWifiPassphraseKeyboard();
+                    return .wifi_keyboard;
+                },
+                .none => return .none,
+            }
+        }
         if (lo.wifi_toggle.contains(input.x, input.y)) {
             app.handleAction(.wifi_toggle);
             return .wifi_toggle;
@@ -207,15 +253,59 @@ pub const TouchController = struct {
             app.handleAction(.wifi_scan);
             return .wifi_scan;
         }
-        for (0..app.wifi.ap_count) |idx| {
-            const rr = lo.wifiApRow(idx);
+        const vis_rows = lo.wifiVisibleRows();
+        app.wifi.clampScrollOffset(vis_rows);
+        if (vis_rows > 0 and app.wifi.ap_count > vis_rows) {
+            if (!lo.wifi_prev_btn.isEmpty() and lo.wifi_prev_btn.contains(input.x, input.y)) {
+                if (app.wifi.pagePrev(vis_rows)) {
+                    app.dirty_refresh = .fast_du;
+                    return .wifi_page_prev;
+                }
+                return .none;
+            }
+            if (!lo.wifi_next_btn.isEmpty() and lo.wifi_next_btn.contains(input.x, input.y)) {
+                if (app.wifi.pageNext(vis_rows)) {
+                    app.dirty_refresh = .fast_du;
+                    return .wifi_page_next;
+                }
+                return .none;
+            }
+            if (!lo.wifi_scrollbar.isEmpty() and lo.wifi_scrollbar.contains(input.x, input.y)) {
+                const max_off = app.wifi.ap_count - vis_rows;
+                const rel: u32 = input.y -| lo.wifi_scrollbar.y;
+                const h: u32 = @max(lo.wifi_scrollbar.h, 1);
+                const step: u32 = (rel * @as(u32, @intCast(max_off + 1))) / h;
+                const next_off: usize = @min(@as(usize, step), max_off);
+                const prev_off = app.wifi.scroll_offset;
+                app.wifi.scroll_offset = next_off;
+                if (next_off != prev_off) {
+                    app.dirty_refresh = .fast_du;
+                    return if (next_off > prev_off) .wifi_page_next else .wifi_page_prev;
+                }
+                return .none;
+            }
+        }
+        var vis: usize = 0;
+        while (vis < vis_rows and app.wifi.scroll_offset + vis < app.wifi.ap_count) : (vis += 1) {
+            const idx = app.wifi.scroll_offset + vis;
+            const rr = lo.wifiApRow(vis);
+            if (rr.isEmpty()) break;
             if (rr.contains(input.x, input.y)) {
                 app.handleAction(.{ .wifi_select = idx });
+                const ap = &app.wifi.aps[idx];
+                const is_conn = app.wifi.state == .connected and std.mem.eql(u8, ap.ssid(), app.wifi.connectedSsid());
+                if ((ap.saved or is_conn) and wifiApForgetRect(rr).contains(input.x, input.y)) {
+                    app.handleAction(.wifi_forget_selected);
+                    return .wifi_forget;
+                }
                 if (app.wifi.enabled and wifiApActionRect(rr).contains(input.x, input.y)) {
-                    const ap = &app.wifi.aps[idx];
-                    if (app.wifi.state == .connected and std.mem.eql(u8, ap.ssid(), app.wifi.connectedSsid())) {
+                    if (is_conn) {
                         app.handleAction(.wifi_disconnect);
                         return .wifi_disconnect;
+                    }
+                    if (ap.security != .open and (!ap.saved or app.wifi.state == .auth_failed)) {
+                        app.openWifiPassphraseKeyboard();
+                        return .wifi_keyboard;
                     }
                     app.handleAction(.wifi_connect_selected);
                     return .wifi_connect;
@@ -285,8 +375,12 @@ pub const TouchController = struct {
     }
 
     fn handleStorage(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
-        if (input.kind != .tap or !app.storage.sd_mounted) return .none;
-        if (!lo.storage_eject_pill.isEmpty() and lo.storage_eject_pill.contains(input.x, input.y)) {
+        if (input.kind != .tap) return .none;
+        if (!lo.storage_clear_caches_btn.isEmpty() and lo.storage_clear_caches_btn.contains(input.x, input.y)) {
+            app.handleAction(.storage_clear_caches);
+            return .storage_clear_caches;
+        }
+        if (app.storage.sd_mounted and !lo.storage_eject_pill.isEmpty() and lo.storage_eject_pill.contains(input.x, input.y)) {
             app.handleAction(.storage_safe_eject_sd);
             return .storage_safe_eject;
         }
@@ -607,4 +701,158 @@ test "settings interaction hits Wi-Fi scan/connect/disconnect, BT scan/disconnec
         .y = lo_r.reset_modal_cancel.y + 12,
     }));
     try std.testing.expectEqual(ResetSt.idle, s.reset.stage);
+}
+
+test "settings interaction drives Wi-Fi passphrase keyboard, Forget button, Wi-Fi pagination, and Storage Clear Caches" {
+    const MockWifi = struct {
+        joins: u32 = 0,
+        leaves: u32 = 0,
+        pass_buf: [64]u8 = @splat(0),
+        pass_len: usize = 0,
+        fn join(raw: ?*anyopaque, _: []const u8, pass: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.joins += 1;
+            const n = @min(pass.len, self.pass_buf.len);
+            @memcpy(self.pass_buf[0..n], pass[0..n]);
+            self.pass_len = n;
+            return true;
+        }
+        fn leave(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.leaves += 1;
+            return true;
+        }
+    };
+    var mw = MockWifi{};
+    var s = settings_app.SettingsApp.init();
+    s.attachRadioControlHook(.{ .ctx = &mw, .joinWifi = MockWifi.join, .leaveWifi = MockWifi.leave });
+    s.openSection(.wifi);
+    s.handleAction(.wifi_toggle);
+    try s.wifi.addScanResult("SecuredLab", -52, 6, .wpa3, false);
+    try s.wifi.addScanResult("OpenGuest", -64, 1, .open, false);
+
+    const lo = layout.Layout.compute(1072, 1408);
+    // Tapping Connect on unsaved WPA3 AP opens the masked VirtualKeyboard instead of sending "".
+    const ap0_act = wifiApActionRect(lo.wifiApRow(0));
+    try std.testing.expectEqual(HitResult.wifi_keyboard, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = ap0_act.x + 12,
+        .y = ap0_act.y + 12,
+    }));
+    try std.testing.expect(s.wifi_kb_open);
+    try std.testing.expect(s.wifi_kb.masked);
+    try std.testing.expectEqual(@as(u32, 0), mw.joins);
+
+    // Background taps outside the keyboard tray are blocked while keyboard is open.
+    try std.testing.expectEqual(HitResult.none, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = lo.wifi_toggle.x + 10,
+        .y = lo.wifi_toggle.y + 10,
+    }));
+    try std.testing.expect(s.wifi.enabled);
+
+    // Type an 8-char passphrase via on-screen keyboard and tap DONE.
+    const kb_bounds = wifiKeyboardBounds(&lo);
+    const kb_lo = s.wifi_kb.computeLayoutFor(kb_bounds);
+    const target_pass = "abcdefgh";
+    for (target_pass) |ch| {
+        var key_rect: ui_gfx.Rect = .{};
+        for (kb_lo.keys) |slot| {
+            if (ui_gfx.keyboard.KeyboardState.keyChar(.lower, slot)) |c| {
+                if (c == ch) {
+                    key_rect = slot.rect;
+                    break;
+                }
+            }
+        }
+        try std.testing.expect(!key_rect.isEmpty());
+        try std.testing.expectEqual(HitResult.wifi_keyboard, TouchController.handleTouch(&s, 1072, .{
+            .kind = .tap,
+            .x = key_rect.x + key_rect.w / 2,
+            .y = key_rect.y + key_rect.h / 2,
+        }));
+    }
+    try std.testing.expectEqualStrings(target_pass, s.wifi_kb.text());
+
+    var done_rect: ui_gfx.Rect = .{};
+    for (kb_lo.keys) |slot| {
+        if (slot.kind == .done) done_rect = slot.rect;
+    }
+    try std.testing.expectEqual(HitResult.wifi_connect, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = done_rect.x + done_rect.w / 2,
+        .y = done_rect.y + done_rect.h / 2,
+    }));
+    try std.testing.expect(!s.wifi_kb_open);
+    try std.testing.expectEqual(@as(u32, 1), mw.joins);
+    try std.testing.expectEqualStrings(target_pass, mw.pass_buf[0..mw.pass_len]);
+    s.wifi.onConnected("192.0.2.88");
+    try std.testing.expect(s.wifi.aps[0].saved);
+
+    // Tapping Forget on connected/saved AP disconnects and forgets it.
+    const ap0_forget = wifiApForgetRect(lo.wifiApRow(0));
+    try std.testing.expect(!ap0_forget.isEmpty());
+    try std.testing.expect(ap0_forget.intersect(ap0_act).isEmpty());
+    try std.testing.expectEqual(HitResult.wifi_forget, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = ap0_forget.x + 12,
+        .y = ap0_forget.y + 12,
+    }));
+    try std.testing.expect(!s.wifi.aps[0].saved);
+    try std.testing.expectEqual(connectivity.WifiState.disconnected, s.wifi.state);
+    try std.testing.expectEqual(@as(u32, 1), mw.leaves);
+
+    // Tapping Cancel on the keyboard dismisses cleanly without connecting.
+    try std.testing.expectEqual(HitResult.wifi_keyboard, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = ap0_act.x + 12,
+        .y = ap0_act.y + 12,
+    }));
+    try std.testing.expect(s.wifi_kb_open);
+    var cancel_rect: ui_gfx.Rect = .{};
+    for (kb_lo.keys) |slot| {
+        if (slot.kind == .cancel) cancel_rect = slot.rect;
+    }
+    try std.testing.expectEqual(HitResult.wifi_keyboard, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = cancel_rect.x + cancel_rect.w / 2,
+        .y = cancel_rect.y + cancel_rect.h / 2,
+    }));
+    try std.testing.expect(!s.wifi_kb_open);
+    try std.testing.expectEqual(@as(u32, 1), mw.joins);
+
+    // Wi-Fi pagination reaches APs beyond visible rows on 1072x1408 (16 APs > 13 visible).
+    for (2..connectivity.max_wifi_aps) |_| {
+        try s.wifi.addScanResult("PagedAP", -68, 11, .open, false);
+    }
+    try std.testing.expectEqual(HitResult.wifi_page_next, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = lo.wifi_next_btn.x + 20,
+        .y = lo.wifi_next_btn.y + 16,
+    }));
+    try std.testing.expect(s.wifi.scroll_offset > 0);
+    try std.testing.expectEqual(HitResult.wifi_page_prev, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = lo.wifi_prev_btn.x + 20,
+        .y = lo.wifi_prev_btn.y + 16,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), s.wifi.scroll_offset);
+
+    // Storage Clear Caches 1-tap button updates cache counter and status message.
+    s.openSection(.storage);
+    s.storage = .{
+        .sd_present = true,
+        .sd_mounted = true,
+        .stats_valid = true,
+        .sd_total_mib = 65_536,
+        .sd_books_mib = 2_048,
+        .sd_caches_mib = 512,
+    };
+    try std.testing.expectEqual(HitResult.storage_clear_caches, TouchController.handleTouch(&s, 1072, .{
+        .kind = .tap,
+        .x = lo.storage_clear_caches_btn.x + 20,
+        .y = lo.storage_clear_caches_btn.y + 16,
+    }));
+    try std.testing.expectEqual(@as(u32, 0), s.storage.sd_caches_mib);
+    try std.testing.expectEqualStrings("Cleared 512 MB of caches", s.storageStatusMessage());
 }

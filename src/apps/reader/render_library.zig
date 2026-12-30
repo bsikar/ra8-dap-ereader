@@ -34,45 +34,34 @@ pub noinline fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, 
     ops += 3;
 
     if (!lo.search_box.isEmpty()) {
-        if (search_query.len > 0) {
-            const rad = @min(ctx.theme.radius_card, lo.search_box.h / 2);
-            ui_gfx.fillRoundedRect(ctx.surf, lo.search_box, rad, ctx.theme.bg);
-            ui_gfx.strokeRoundedRect(ctx.surf, lo.search_box, rad, 2, ctx.theme.border_strong);
+        const rad = @min(ctx.theme.radius_card, lo.search_box.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, lo.search_box, rad, ctx.theme.bg);
+        ui_gfx.strokeRoundedRect(ctx.surf, lo.search_box, rad, 2, if (search_query.len > 0) ctx.theme.accent else ctx.theme.border_strong);
 
-            const lx: i32 = @as(i32, lo.search_box.x) + 22;
-            const ly: i32 = @as(i32, lo.search_box.y) + 19;
-            ui_gfx.strokeCircleAA(ctx.surf, lx, ly, 7, 2, ctx.theme.muted, ctx.theme.bg);
-            ui_gfx.drawLineAA(ctx.surf, lx + 5, ly + 5, lx + 10, ly + 10, 2, ctx.theme.muted, ctx.theme.bg);
+        const lx: i32 = @as(i32, lo.search_box.x) + 20;
+        const ly: i32 = @as(i32, lo.search_box.y) + @as(i32, lo.search_box.h / 2) - 2;
+        ui_gfx.strokeCircleAA(ctx.surf, lx, ly, 6, 2, ctx.theme.muted, ctx.theme.bg);
+        ui_gfx.drawLineAA(ctx.surf, lx + 4, ly + 4, lx + 9, ly + 9, 2, ctx.theme.muted, ctx.theme.bg);
 
-            const tx = lo.search_box.x +| 40;
-            if (lo.search_box.right() > tx + 8) {
-                ui_gfx.drawTextAligned(
-                    ctx.surf,
-                    ctx.font(.body),
-                    Rect.init(tx, lo.search_box.y +| 4, lo.search_box.right() -| tx -| 10, lo.search_box.h -| 8),
-                    search_query,
-                    .left,
-                    ctx.theme.ink,
-                    ctx.theme.bg,
-                );
-            }
-            ops += 4;
-        } else {
-            ui_gfx.drawIcon(ctx.surf, .book, lo.search_box.x +| 4, lo.search_box.y +| 8, 26, ctx.theme.ink, ctx.theme.surface);
-            const tx = lo.search_box.x +| 40;
-            if (lo.search_box.right() > tx + 8) {
-                ui_gfx.drawTextAligned(
-                    ctx.surf,
-                    ctx.font(.body),
-                    Rect.init(tx, lo.search_box.y +| 4, lo.search_box.right() -| tx -| 10, lo.search_box.h -| 8),
-                    "Library",
-                    .left,
-                    ctx.theme.ink,
-                    ctx.theme.surface,
-                );
-            }
-            ops += 2;
+        const has_clear = search_query.len > 0 and !lo.search_clear_btn.isEmpty();
+        const tx = lo.search_box.x +| 36;
+        const text_right = if (has_clear) lo.search_clear_btn.x -| 6 else lo.search_box.right() -| 8;
+        if (text_right > tx + 8) {
+            const placeholder = if (text_right -| tx >= 200) "Search title or author..." else "Search...";
+            ui_gfx.drawTextAligned(
+                ctx.surf,
+                ctx.font(.body),
+                Rect.init(tx, lo.search_box.y +| 4, text_right -| tx, lo.search_box.h -| 8),
+                if (search_query.len > 0) search_query else placeholder,
+                .left,
+                if (search_query.len > 0) ctx.theme.ink else ctx.theme.muted,
+                ctx.theme.bg,
+            );
         }
+        if (has_clear) {
+            ui_gfx.drawPill(ctx.surf, lo.search_clear_btn, ctx.font(.caption), "X", false, ctx.theme.border_strong, ctx.theme.surface);
+        }
+        ops += 4;
     }
 
     // Distinct icon-only Grid/List toggle button + `Sort: <Key> v` dropdown pill.
@@ -103,7 +92,23 @@ pub noinline fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, 
             ui_gfx.drawPill(ctx.surf, lo.cbz_tab, ctx.font(.caption), "CBZ", cbz_act, if (cbz_act) ctx.theme.accent else ctx.theme.border_strong, if (cbz_act) ctx.theme.accent_fg else ctx.theme.bg);
             ops += 1;
         }
-        var tab_x: u16 = (if (!lo.cbz_tab.isEmpty()) lo.cbz_tab.right() else lo.all_tab.right()) +| 10;
+        if (!lo.pdf_tab.isEmpty()) {
+            const pdf_act = switch (ctrl.shelf.filter) {
+                .format => |f| f == .pdf,
+                else => false,
+            };
+            ui_gfx.drawPill(ctx.surf, lo.pdf_tab, ctx.font(.caption), "PDF", pdf_act, if (pdf_act) ctx.theme.accent else ctx.theme.border_strong, if (pdf_act) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        if (!lo.rbook_tab.isEmpty()) {
+            const rb_act = switch (ctrl.shelf.filter) {
+                .format => |f| f == .rbook,
+                else => false,
+            };
+            ui_gfx.drawPill(ctx.surf, lo.rbook_tab, ctx.font(.caption), "RBOOK", rb_act, if (rb_act) ctx.theme.accent else ctx.theme.border_strong, if (rb_act) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+        var tab_x: u16 = lo.tabsRightEdge() +| 8;
         for (ctrl.shelf.collections) |col| {
             if (!col.active) continue;
             const tab_r = lo.collectionTabRect(tab_x, col.name_len) orelse break;
@@ -112,7 +117,7 @@ pub noinline fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, 
                 else => false,
             };
             ui_gfx.drawPill(ctx.surf, tab_r, ctx.font(.caption), col.name(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
-            tab_x = tab_r.right() +| 10;
+            tab_x = tab_r.right() +| 8;
             ops += 1;
         }
     }
@@ -148,22 +153,34 @@ pub noinline fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, 
         ops += 2;
     }
 
-    // Footer status strip.
+    // Footer status strip + touch < Prev / Next > pagination + vertical scrollbar.
+    const total_pages: usize = @max((total_visible + per_page - 1) / per_page, 1);
+    const cur_page: usize = @min(ctrl.shelf.page_index, total_pages - 1);
+    ops += render_mod.drawScrollbar(ctx, lo.scrollbar, cur_page, total_pages);
+
+    ctx.surf.fillRect(lo.footer, ctx.theme.surface);
     ctx.surf.hline(0, lo.footer.y, w, ctx.theme.border);
     var left_buf: [32]u8 = undefined;
     var right_buf: [32]u8 = undefined;
-    const total_pages: usize = @max((total_visible + per_page - 1) / per_page, 1);
     var lw = ui_gfx.fmt.SliceWriter.init(&left_buf);
     lw.writeUint(total_visible);
     lw.writeSlice(if (total_visible == 1) " Book" else " Books");
     var rw = ui_gfx.fmt.SliceWriter.init(&right_buf);
     rw.writeSlice("Page ");
-    rw.writeUint(ctrl.shelf.page_index +| 1);
-    rw.writeSlice(" of ");
+    rw.writeUint(cur_page + 1);
+    rw.writeSlice(" / ");
     rw.writeUint(total_pages);
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, lw.written(), .left, ctx.theme.muted, ctx.theme.bg);
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, rw.written(), .right, ctx.theme.muted, ctx.theme.bg);
-    ops += 3;
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_left, lw.written(), .left, ctx.theme.muted, ctx.theme.surface);
+    if (!lo.prev_page_pill.isEmpty()) {
+        const has_prev = cur_page > 0;
+        ui_gfx.drawPill(ctx.surf, lo.prev_page_pill, ctx.font(.caption), "< Prev", false, if (has_prev) ctx.theme.border_strong else ctx.theme.border, ctx.theme.bg);
+    }
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.footer_right, rw.written(), if (lo.prev_page_pill.isEmpty()) .right else .center, ctx.theme.muted, ctx.theme.surface);
+    if (!lo.next_page_pill.isEmpty()) {
+        const has_next = cur_page + 1 < total_pages;
+        ui_gfx.drawPill(ctx.surf, lo.next_page_pill, ctx.font(.caption), "Next >", false, if (has_next) ctx.theme.border_strong else ctx.theme.border, ctx.theme.bg);
+    }
+    ops += 5;
     if (ctrl.book_sheet.visible) {
         ops += sheets_mod.drawBookActionSheetCtx(ctrl, ctx);
     }
@@ -222,11 +239,16 @@ noinline fn renderLibraryGrid(
         }
 
         const meta_y: u16 = cover.bottom() +| 10;
-        const meta_w: u16 = card.w -| 36;
+        const menu_r = layout_mod.LibraryLayout.gridCardMenuRect(card);
+        const meta_w: u16 = if (!menu_r.isEmpty()) (menu_r.x -| (card.x +| 22)) else (card.w -| 36);
         if (@as(u32, meta_y) + 54 <= card.bottom()) {
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(card.x +| 18, meta_y, meta_w, 28), book.title(), .left, ctx.theme.ink, card_bg);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.x +| 18, meta_y +| 30, meta_w, 20), book.author(), .left, ctx.theme.muted, card_bg);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.x +| 18, meta_y +| 30, card.w -| 36, 20), book.author(), .left, ctx.theme.muted, card_bg);
             ops += 2;
+        }
+        if (!menu_r.isEmpty()) {
+            ui_gfx.drawPill(ctx.surf, menu_r, ctx.font(.caption), "...", false, ctx.theme.border_strong, ctx.theme.surface);
+            ops += 1;
         }
         if (card.h >= 120) {
             ui_gfx.drawProgressBar(ctx.surf, Rect.init(card.x +| 18, card.bottom() -| 22, card.w -| 90, 8), book.progress_permille, ctx.theme.accent, prog_track, ctx.theme.border, false);
@@ -262,15 +284,18 @@ noinline fn renderLibraryList(
         ctx.surf.fillRect(Rect.init(thumb.x +| 1, thumb.y +| 1, 7, thumb.h -| 2), ctx.theme.border_strong);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(thumb.x +| 10, thumb.y, thumb.w -| 12, thumb.h), book.format.badge(), .center, ctx.theme.ink, ctx.theme.surface_alt);
 
-        const text_w = row.w -| 286;
+        const menu_r = layout_mod.LibraryLayout.listRowMenuRect(row);
+        const text_w = row.w -| 312;
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(row.x +| 84, row.y +| 14, text_w, 32), book.title(), .left, ctx.theme.ink, ctx.theme.surface);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(row.x +| 84, row.y +| 52, text_w, 24), book.author(), .left, ctx.theme.muted, ctx.theme.surface);
 
-        ui_gfx.drawProgressBar(ctx.surf, Rect.init(row.right() -| 184, row.y +| row.h / 2 -| 4, 102, 8), book.progress_permille, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
+        ui_gfx.drawProgressBar(ctx.surf, Rect.init(row.right() -| 212, row.y +| row.h / 2 -| 4, 100, 8), book.progress_permille, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
         var pct_buf: [12]u8 = undefined;
         const pct_txt = ui_gfx.fmt.fmtPercent(&pct_buf, book.progressPercent());
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(row.right() -| 76, row.y +| row.h / 2 -| 10, 44, 20), pct_txt, .right, ctx.theme.ink, ctx.theme.surface);
-        ui_gfx.drawChevron(ctx.surf, row.right() -| 24, row.y +| row.h / 2 -| 8, 16, .right, ctx.theme.muted, ctx.theme.surface);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(row.right() -| 106, row.y +| row.h / 2 -| 10, 44, 20), pct_txt, .right, ctx.theme.ink, ctx.theme.surface);
+        if (!menu_r.isEmpty()) {
+            ui_gfx.drawPill(ctx.surf, menu_r, ctx.font(.caption), "...", false, ctx.theme.border_strong, ctx.theme.bg);
+        }
         ops += 8;
     }
     return ops;

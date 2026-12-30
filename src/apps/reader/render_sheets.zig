@@ -44,7 +44,7 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     ctx.surf.strokeRect(lo.drawer, 2, ctx.theme.border_strong);
     ops += 2;
 
-    // Editorial header band.
+    // Editorial header band + visible [X] Close button.
     ctx.surf.fillRect(lo.header, ctx.theme.surface);
     ui_gfx.drawIcon(ctx.surf, .toc, lo.drawer.x +| 18, 16, 26, ctx.theme.ink, ctx.theme.surface);
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.header_title, "Contents", .left, ctx.theme.ink, ctx.theme.surface);
@@ -55,8 +55,16 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
         cw.writeSlice(" ch");
         ui_gfx.drawPill(ctx.surf, lo.header_count, ctx.font(.caption), cw.written(), false, ctx.theme.border_strong, ctx.theme.surface);
     }
+    if (!lo.close_btn.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, lo.close_btn, ctx.font(.caption), "X", false, ctx.theme.border_strong, ctx.theme.bg);
+    }
     ctx.surf.hline(lo.header.x, lo.header.bottom(), lo.header.w, ctx.theme.border_strong);
-    ops += 4;
+    ops += 5;
+
+    const per = lo.rowsPerPage();
+    const total_pages: usize = @max((ctrl.engine.toc_count + per - 1) / per, 1);
+    const page: usize = @min(ctrl.toc_page, total_pages - 1);
+    const start: usize = page * per;
 
     if (ctrl.engine.toc_count == 0) {
         ui_gfx.drawTextAligned(
@@ -70,8 +78,10 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
         );
         ops += 1;
     } else {
-        for (ctrl.engine.toc[0..ctrl.engine.toc_count], 0..) |entry, idx| {
-            const row = lo.rowRect(idx) orelse break;
+        var slot: usize = 0;
+        while (slot < per and start + slot < ctrl.engine.toc_count) : (slot += 1) {
+            const entry = ctrl.engine.toc[start + slot];
+            const row = lo.rowRect(slot) orelse break;
             const active = entry.chapter_index == ctrl.engine.current_chapter;
             const row_bg = if (active) ctx.theme.accent else ctx.theme.bg;
             const text_color = if (active) ctx.theme.accent_fg else ctx.theme.ink;
@@ -102,6 +112,8 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
             ops += 3;
         }
     }
+    ops += render_mod.drawScrollbar(ctx, lo.scrollbar, page, total_pages);
+    ops += render_mod.drawPaginationFooter(ctx, lo.footer, lo.prev_pill, lo.page_label, lo.next_pill, page, total_pages);
     return render_mod.finishStats(ctx, ops);
 }
 
@@ -113,105 +125,91 @@ pub fn renderAnnotationsDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx)
     const h = ctx.surf.height();
     if (w < 80 or h < 120) return render_mod.finishStats(ctx, ops);
 
-    const lo = layout_mod.DrawerHeaderLayout.compute(w, h);
-    ctx.surf.fillRect(lo.header, ctx.theme.surface);
-    ctx.surf.hline(0, lo.header.bottom() -| 1, w, ctx.theme.border_strong);
-    render_mod.drawIconPill(ctx, lo.back_pill, .back, "Back", false, ctx.font(.body));
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.title, "Annotations", .left, ctx.theme.ink, ctx.theme.surface);
+    const lo = layout_mod.AnnotationsLayout.compute(w, h);
+    ctx.surf.fillRect(lo.hdr.header, ctx.theme.surface);
+    ctx.surf.hline(0, lo.hdr.header.bottom() -| 1, w, ctx.theme.border_strong);
+    render_mod.drawIconPill(ctx, lo.hdr.back_pill, .back, "Back", false, ctx.font(.body));
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.hdr.title, "Annotations", .left, ctx.theme.ink, ctx.theme.surface);
 
-    if (!lo.badge_pill.isEmpty()) {
+    if (!lo.hdr.badge_pill.isEmpty()) {
         var cnt_buf: [40]u8 = undefined;
         var bw_w = ui_gfx.fmt.SliceWriter.init(&cnt_buf);
         bw_w.writeUint(ctrl.annotations.bookmark_count);
         bw_w.writeSlice(" BM  ");
         bw_w.writeUint(ctrl.annotations.highlight_count);
         bw_w.writeSlice(" HL");
-        ui_gfx.drawPill(ctx.surf, lo.badge_pill, ctx.font(.caption), bw_w.written(), true, ctx.theme.accent, ctx.theme.accent_fg);
+        ui_gfx.drawPill(ctx.surf, lo.hdr.badge_pill, ctx.font(.caption), bw_w.written(), true, ctx.theme.accent, ctx.theme.accent_fg);
     }
     ops += 5;
 
-    const bx = lo.body.x;
-    const bw = lo.body.w;
-    var y: u16 = lo.body.y;
+    const bm_count = ctrl.annotations.bookmark_count;
+    const total = bm_count + ctrl.annotations.highlight_count;
+    const per = lo.rowsPerPage();
+    const total_pages: usize = @max((total + per - 1) / per, 1);
+    const page: usize = @min(ctrl.annotations_page, total_pages - 1);
+    const start: usize = page * per;
 
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(bx, y, bw, 22), "BOOKMARKS", .left, ctx.theme.muted, ctx.theme.bg);
-    y +|= 26;
-    ui_gfx.drawRule(ctx.surf, bx, y, bw, ctx.theme.border, false);
-    y +|= 12;
-    ops += 2;
-
-    if (ctrl.annotations.bookmark_count == 0) {
+    if (total == 0) {
         ui_gfx.drawTextAligned(
             ctx.surf,
-            ctx.font(.caption),
-            Rect.init(bx +| 4, y, bw -| 8, 26),
-            "No bookmarks",
+            ctx.font(.body),
+            Rect.init(lo.list_area.x +| 8, lo.list_area.y +| 24, lo.list_area.w -| 16, 32),
+            "No bookmarks or highlights yet",
             .left,
             ctx.theme.muted,
             ctx.theme.bg,
         );
-        y +|= 32;
         ops += 1;
     } else {
-        for (ctrl.annotations.bookmarks[0..ctrl.annotations.bookmark_count]) |bm| {
-            if (@as(u32, y) + 52 > h / 2) break;
-            const row = Rect.init(bx, y, bw, 46);
-            ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
-            ui_gfx.drawIcon(ctx.surf, .bookmark, row.x +| 12, row.y +| 11, 24, ctx.theme.ink, ctx.theme.surface);
-            var loc_buf: [32]u8 = undefined;
-            var lw = ui_gfx.fmt.SliceWriter.init(&loc_buf);
-            lw.writeSlice("Ch.");
-            lw.writeUint(@as(u32, bm.chapter_index) + 1);
-            lw.writeSlice(" p.");
-            lw.writeUint(@as(u64, bm.page_index) + 1);
-            const loc_w: u16 = @min(132, row.w / 3);
-            ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 42, row.y +| 9, loc_w, 28), ctx.font(.caption), lw.written(), false, ctx.theme.border_strong, ctx.theme.surface);
-            ui_gfx.drawTextAligned(
-                ctx.surf,
-                ctx.font(.body),
-                Rect.init(row.x +| 54 +| loc_w, row.y +| 8, row.w -| (66 +| loc_w), 30),
-                bm.label(),
-                .left,
-                ctx.theme.ink,
-                ctx.theme.surface,
-            );
-            y +|= 54;
-            ops += 4;
-        }
-    }
+        var slot: usize = 0;
+        while (slot < per and start + slot < total) : (slot += 1) {
+            const row = lo.rowRect(slot) orelse break;
+            const del_r = layout_mod.AnnotationsLayout.deletePillRect(row);
+            const content_right = if (!del_r.isEmpty()) del_r.x -| 10 else row.right() -| 12;
+            const item_idx = start + slot;
 
-    y +|= 16;
-    if (@as(u32, y) + 60 < h) {
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(bx, y, bw, 22), "HIGHLIGHTS & NOTES", .left, ctx.theme.muted, ctx.theme.bg);
-        y +|= 26;
-        ui_gfx.drawRule(ctx.surf, bx, y, bw, ctx.theme.border, false);
-        y +|= 12;
-        ops += 2;
-
-        if (ctrl.annotations.highlight_count == 0) {
-            ui_gfx.drawTextAligned(
-                ctx.surf,
-                ctx.font(.caption),
-                Rect.init(bx +| 4, y, bw -| 8, 26),
-                "No highlights",
-                .left,
-                ctx.theme.muted,
-                ctx.theme.bg,
-            );
-            ops += 1;
-        } else {
-            for (ctrl.annotations.highlights[0..ctrl.annotations.highlight_count]) |hl| {
-                const row_h: u16 = if (hl.note_len > 0) 96 else 64;
-                if (@as(u32, y) + row_h > h -| 16) break;
-                const card = Rect.init(bx, y, bw, row_h);
-                ui_gfx.drawCardElevated(ctx.surf, card, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, 1);
-                ctx.surf.fillRect(Rect.init(card.x +| 4, card.y +| 8, 5, card.h -| 16), ctx.theme.accent);
-                const badge_w: u16 = @min(104, card.w / 3);
-                ui_gfx.drawPill(ctx.surf, Rect.init(card.x +| 18, card.y +| 10, badge_w, 26), ctx.font(.caption), hl.color.name(), true, ctx.theme.accent, ctx.theme.accent_fg);
+            if (item_idx < bm_count) {
+                const bm = ctrl.annotations.bookmarks[item_idx];
+                ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
+                ui_gfx.drawIcon(ctx.surf, .bookmark, row.x +| 12, row.y +| 12, 22, ctx.theme.ink, ctx.theme.surface);
+                var loc_buf: [32]u8 = undefined;
+                var lw = ui_gfx.fmt.SliceWriter.init(&loc_buf);
+                lw.writeSlice("Ch.");
+                lw.writeUint(@as(u32, bm.chapter_index) + 1);
+                lw.writeSlice(" p.");
+                lw.writeUint(@as(u64, bm.page_index) + 1);
+                const loc_w: u16 = @min(126, row.w / 3);
+                ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 40, row.y +| 10, loc_w, 26), ctx.font(.caption), lw.written(), false, ctx.theme.border_strong, ctx.theme.bg);
+                const lbl_x = row.x +| 14;
+                ui_gfx.drawTextAligned(
+                    ctx.surf,
+                    ctx.font(.body),
+                    Rect.init(lbl_x, row.y +| 44, content_right -| lbl_x, 28),
+                    if (bm.label().len > 0) bm.label() else "Bookmark",
+                    .left,
+                    ctx.theme.ink,
+                    ctx.theme.surface,
+                );
+            } else {
+                const hl = ctrl.annotations.highlights[item_idx - bm_count];
+                ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, 1);
+                ctx.surf.fillRect(Rect.init(row.x +| 4, row.y +| 8, 5, row.h -| 16), ctx.theme.accent);
+                const badge_w: u16 = @min(88, row.w / 4);
+                ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 16, row.y +| 8, badge_w, 24), ctx.font(.caption), hl.color.name(), true, ctx.theme.accent, ctx.theme.accent_fg);
+                var loc_buf: [32]u8 = undefined;
+                var lw = ui_gfx.fmt.SliceWriter.init(&loc_buf);
+                lw.writeSlice("Ch.");
+                lw.writeUint(@as(u32, hl.locator.chapter_index) + 1);
+                lw.writeSlice(" p.");
+                lw.writeUint(@as(u64, hl.locator.page_index) + 1);
+                const q_x = row.x +| 24 +| badge_w;
+                if (content_right > q_x + 12) {
+                    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(q_x, row.y +| 10, content_right -| q_x, 22), lw.written(), .left, ctx.theme.muted, ctx.theme.surface);
+                }
                 ui_gfx.drawTextAligned(
                     ctx.surf,
                     ctx.font(.book_body),
-                    Rect.init(card.x +| 30 +| badge_w, card.y +| 8, card.w -| (44 +| badge_w), 32),
+                    Rect.init(row.x +| 16, row.y +| 36, content_right -| (row.x +| 16), 24),
                     hl.quote(),
                     .left,
                     ctx.theme.ink,
@@ -222,22 +220,25 @@ pub fn renderAnnotationsDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx)
                     var nw = ui_gfx.fmt.SliceWriter.init(&note_buf);
                     nw.writeSlice("Note: ");
                     nw.writeSlice(hl.note());
-                    const note_line = nw.written();
                     ui_gfx.drawTextAligned(
                         ctx.surf,
-                        ctx.font(.body),
-                        Rect.init(card.x +| 20, card.y +| 52, card.w -| 36, 30),
-                        note_line,
+                        ctx.font(.caption),
+                        Rect.init(row.x +| 16, row.y +| 60, content_right -| (row.x +| 16), 18),
+                        nw.written(),
                         .left,
                         ctx.theme.muted,
                         ctx.theme.surface,
                     );
                 }
-                y +|= row_h +| 12;
-                ops += 4;
             }
+            if (!del_r.isEmpty()) {
+                ui_gfx.drawPill(ctx.surf, del_r, ctx.font(.caption), "Del", false, ctx.theme.border_strong, ctx.theme.bg);
+            }
+            ops += 5;
         }
     }
+    ops += render_mod.drawScrollbar(ctx, lo.scrollbar, page, total_pages);
+    ops += render_mod.drawPaginationFooter(ctx, lo.footer, lo.prev_pill, lo.page_label, lo.next_pill, page, total_pages);
     return render_mod.finishStats(ctx, ops);
 }
 
@@ -509,6 +510,9 @@ fn renderSettingsDisplayTab(
             ui_gfx.drawPill(ctx.surf, r, tz_font, z.label(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
             ops += 1;
         }
+        if (!lo.tap_zone_diagram.isEmpty()) {
+            ops += drawTapZoneDiagram(ctx, lo.tap_zone_diagram, s.tap_zone_layout);
+        }
         ops += 2;
     }
 
@@ -539,6 +543,62 @@ fn renderSettingsDisplayTab(
         ops += 10;
     }
     return ops;
+}
+
+fn drawTapZoneDiagram(ctx: RenderCtx, rect: Rect, layout: settings_mod.TapZoneLayout) u32 {
+    if (rect.w < 120 or rect.h < 36) return 0;
+    const rad: u16 = 6;
+    ui_gfx.fillRoundedRect(ctx.surf, rect, rad, ctx.theme.bg);
+    ui_gfx.strokeRoundedRect(ctx.surf, rect, rad, 1, ctx.theme.border_strong);
+
+    const top_h: u16 = @min(@max(rect.h / 4, 14), 20);
+    const top_bar = Rect.init(rect.x +| 2, rect.y +| 2, rect.w -| 4, top_h);
+    ctx.surf.fillRect(top_bar, ctx.theme.surface);
+    ctx.surf.hline(rect.x +| 1, top_bar.bottom(), rect.w -| 2, ctx.theme.border);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), top_bar, "MENU", .center, ctx.theme.muted, ctx.theme.surface);
+
+    const body_y = top_bar.bottom() +| 1;
+    const body_h = rect.bottom() -| (body_y +| 2);
+    const body_w = rect.w -| 4;
+    if (body_h < 14 or body_w < 90) return 2;
+
+    const ZoneSpec = struct { pct: u16, label: []const u8, filled: bool, shaded: bool };
+    const specs: [3]ZoneSpec = switch (layout) {
+        .standard => .{
+            .{ .pct = 30, .label = "PREV", .filled = false, .shaded = false },
+            .{ .pct = 40, .label = "MENU", .filled = false, .shaded = true },
+            .{ .pct = 30, .label = "NEXT", .filled = true, .shaded = false },
+        },
+        .left_handed => .{
+            .{ .pct = 45, .label = "NEXT", .filled = true, .shaded = false },
+            .{ .pct = 30, .label = "PREV", .filled = false, .shaded = false },
+            .{ .pct = 25, .label = "MENU", .filled = false, .shaded = true },
+        },
+        .one_hand_right => .{
+            .{ .pct = 25, .label = "MENU", .filled = false, .shaded = true },
+            .{ .pct = 30, .label = "PREV", .filled = false, .shaded = false },
+            .{ .pct = 45, .label = "NEXT", .filled = true, .shaded = false },
+        },
+        .edges_only => .{
+            .{ .pct = 20, .label = "PREV", .filled = false, .shaded = false },
+            .{ .pct = 60, .label = "MENU", .filled = false, .shaded = true },
+            .{ .pct = 20, .label = "NEXT", .filled = true, .shaded = false },
+        },
+    };
+
+    var zx: u16 = rect.x +| 2;
+    const right_lim: u16 = rect.x +| 2 +| body_w;
+    for (specs, 0..) |sp, idx| {
+        const zw: u16 = if (idx == 2) right_lim -| zx else @intCast((@as(u32, body_w) * sp.pct) / 100);
+        const zr = Rect.init(zx, body_y, zw, body_h);
+        const bg = if (sp.filled) ctx.theme.accent else if (sp.shaded) ctx.theme.surface else ctx.theme.bg;
+        const fg = if (sp.filled) ctx.theme.accent_fg else if (sp.shaded) ctx.theme.muted else ctx.theme.ink;
+        ctx.surf.fillRect(zr, bg);
+        if (idx > 0) ctx.surf.vline(zx, body_y, body_h, ctx.theme.border_strong);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), zr, sp.label, .center, fg, bg);
+        zx +|= zw;
+    }
+    return 5;
 }
 
 fn fmtPx(buf: []u8, val: u64) []const u8 {
@@ -589,11 +649,12 @@ pub fn renderSyncModalCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     const h = ctx.surf.height();
     if (w < 120 or h < 200) return render_mod.finishStats(ctx, ops);
 
-    const lo = layout_mod.DrawerHeaderLayout.compute(w, h);
-    ctx.surf.fillRect(lo.header, ctx.theme.surface);
-    ctx.surf.hline(0, lo.header.bottom() -| 1, w, ctx.theme.border_strong);
-    render_mod.drawIconPill(ctx, lo.back_pill, .back, "Back", false, ctx.font(.body));
-    const icon_x = lo.back_pill.right() +| 14;
+    const lan_active = ctrl.sync.lan_drop.status != .stopped;
+    const lo = layout_mod.SyncLayout.compute(w, h, lan_active);
+    ctx.surf.fillRect(lo.hdr.header, ctx.theme.surface);
+    ctx.surf.hline(0, lo.hdr.header.bottom() -| 1, w, ctx.theme.border_strong);
+    render_mod.drawIconPill(ctx, lo.hdr.back_pill, .back, "Back", false, ctx.font(.body));
+    const icon_x = lo.hdr.back_pill.right() +| 14;
     ui_gfx.drawIcon(ctx.surf, .wifi, icon_x, 18, 26, ctx.theme.ink, ctx.theme.surface);
     ui_gfx.drawTextAligned(
         ctx.surf,
@@ -606,95 +667,119 @@ pub fn renderSyncModalCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     );
     ops += 5;
 
-    var y: u16 = lo.body.y;
-    const bx = lo.body.x;
-    const card_w = lo.body.w;
     var buf: [96]u8 = undefined;
 
-    // LAN Drop card (honest "Not configured" when stopped; real port/PIN only when active).
-    const lan_active = ctrl.sync.lan_drop.status != .stopped;
-    const lan_h: u16 = if (lan_active) 92 else 64;
-    const lan_box = Rect.init(bx, y, card_w, lan_h);
-    ui_gfx.drawCardElevated(ctx.surf, lan_box, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border_strong, 1);
-    const lan_txt = if (lan_active) blk: {
-        var lw = ui_gfx.fmt.SliceWriter.init(&buf);
-        lw.writeSlice("LAN Drop: ");
-        lw.writeSlice(@tagName(ctrl.sync.lan_drop.status));
-        lw.writeSlice("   Port ");
-        lw.writeUint(ctrl.sync.lan_drop.port);
-        lw.writeSlice("   PIN ");
-        lw.writeUint(ctrl.sync.lan_drop.pin_code);
-        break :blk lw.written();
-    } else "LAN Drop: Not configured";
-    ui_gfx.drawTextAligned(
-        ctx.surf,
-        ctx.font(.body),
-        Rect.init(lan_box.x +| 18, lan_box.y +| (if (lan_active) @as(u16, 12) else @as(u16, 16)), lan_box.w -| 36, 30),
-        lan_txt,
-        .left,
-        if (lan_active) ctx.theme.ink else ctx.theme.muted,
-        ctx.theme.surface,
-    );
-    if (lan_active) {
-        const lan_pct: u16 = @as(u16, ctrl.sync.lan_drop.active_transfer.progressPercent()) * 10;
-        ui_gfx.drawProgressBar(ctx.surf, Rect.init(lan_box.x +| 18, lan_box.y +| 56, lan_box.w -| 36, 14), lan_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
-        ops += 1;
-    }
-    y +|= lan_h +| 16;
-    ops += 2;
-
-    // USB-MSC & KOSync status card (honest disconnected state).
-    const usb_box = Rect.init(bx, y, card_w, 64);
-    ui_gfx.drawCardElevated(ctx.surf, usb_box, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
-    const usb_label = switch (ctrl.sync.usb_msc.state) {
-        .disconnected => "Not connected",
-        .host_mounted_locked => "Mounted by host",
-        .unmounted_needs_rescan => "Rescan pending",
-        .scanning => "Scanning",
-        .ready => "Ready",
-    };
-    var uw = ui_gfx.fmt.SliceWriter.init(&buf);
-    uw.writeSlice("USB: ");
-    uw.writeSlice(usb_label);
-    if (ctrl.sync.kosync.dirty_count > 0) {
-        uw.writeSlice("   Sync Queued: ");
-        uw.writeUint(ctrl.sync.kosync.dirty_count);
-    } else {
-        uw.writeSlice("   Sync: Not configured");
-    }
-    const usb_txt = uw.written();
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(usb_box.x +| 18, usb_box.y +| 16, usb_box.w -| 36, 30), usb_txt, .left, ctx.theme.ink, ctx.theme.surface);
-    y +|= 84;
-    ops += 2;
-
-    // OPDS 1.2 feed entries.
-    const feed_hdr = if (ctrl.sync.opds.feedTitle().len > 0) ctrl.sync.opds.feedTitle() else "CATALOG";
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(bx, y, card_w, 24), feed_hdr, .left, ctx.theme.muted, ctx.theme.bg);
-    y +|= 28;
-    ui_gfx.drawRule(ctx.surf, bx, y, card_w, ctx.theme.border, false);
-    y +|= 12;
-    ops += 2;
-
-    if (ctrl.sync.opds.entry_count == 0) {
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(bx +| 4, y, card_w -| 8, 28), "No catalog entries", .left, ctx.theme.muted, ctx.theme.bg);
-        ops += 1;
-    } else {
-        for (ctrl.sync.opds.entries[0..ctrl.sync.opds.entry_count]) |entry| {
-            if (@as(u32, y) + 68 > h -| 16) break;
-            const row = Rect.init(bx, y, card_w, 60);
-            ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
-            const is_acq = entry.kind == .acquisition;
-            ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 12, row.y +| 14, 76, 32), ctx.font(.caption), if (is_acq) "BOOK" else "DIR", is_acq, if (is_acq) ctx.theme.accent else ctx.theme.border_strong, if (is_acq) ctx.theme.accent_fg else ctx.theme.surface);
-            const prog_reserve: u16 = if (entry.download_state == .downloading) 124 else 16;
-            const text_w = row.w -| (102 +| prog_reserve);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(row.x +| 102, row.y +| 6, text_w, 28), entry.title(), .left, ctx.theme.ink, ctx.theme.surface);
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(row.x +| 102, row.y +| 36, text_w, 20), entry.author(), .left, ctx.theme.muted, ctx.theme.surface);
-            if (entry.download_state == .downloading) {
-                ui_gfx.drawProgressBar(ctx.surf, Rect.init(row.right() -| 112, row.y +| 22, 96, 14), @as(u16, entry.download_pct) * 10, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
-            }
-            y +|= 68;
-            ops += 4;
+    // LAN Drop card + Start/Stop interactive action button.
+    if (!lo.lan_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.lan_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border_strong, 1);
+        const lan_txt = if (lan_active) blk: {
+            var lw = ui_gfx.fmt.SliceWriter.init(&buf);
+            lw.writeSlice("LAN Drop: ");
+            lw.writeSlice(@tagName(ctrl.sync.lan_drop.status));
+            lw.writeSlice("  Port ");
+            lw.writeUint(ctrl.sync.lan_drop.port);
+            lw.writeSlice("  PIN ");
+            lw.writeUint(ctrl.sync.lan_drop.pin_code);
+            break :blk lw.written();
+        } else "LAN Drop: Stopped";
+        const text_right = if (!lo.lan_btn.isEmpty()) lo.lan_btn.x -| 10 else lo.lan_card.right() -| 18;
+        ui_gfx.drawTextAligned(
+            ctx.surf,
+            ctx.font(.body),
+            Rect.init(lo.lan_card.x +| 16, lo.lan_card.y +| 16, text_right -| (lo.lan_card.x +| 16), 30),
+            lan_txt,
+            .left,
+            if (lan_active) ctx.theme.ink else ctx.theme.muted,
+            ctx.theme.surface,
+        );
+        if (!lo.lan_btn.isEmpty()) {
+            const btn_lbl = if (lan_active) (if (lo.lan_btn.w >= 148) "Stop LAN Drop" else "Stop") else (if (lo.lan_btn.w >= 148) "Start LAN Drop" else "Start");
+            ui_gfx.drawPill(ctx.surf, lo.lan_btn, ctx.font(.caption), btn_lbl, lan_active, if (lan_active) ctx.theme.accent else ctx.theme.border_strong, if (lan_active) ctx.theme.accent_fg else ctx.theme.bg);
         }
+        if (lan_active) {
+            const lan_pct: u16 = @as(u16, ctrl.sync.lan_drop.active_transfer.progressPercent()) * 10;
+            ui_gfx.drawProgressBar(ctx.surf, Rect.init(lo.lan_card.x +| 16, lo.lan_card.bottom() -| 28, lo.lan_card.w -| 32, 12), lan_pct, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
+            ops += 1;
+        }
+        ops += 3;
+    }
+
+    // USB-MSC & KOSync status card + Sync Now / Rescan Library buttons.
+    if (!lo.usb_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.usb_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        const usb_label = switch (ctrl.sync.usb_msc.state) {
+            .disconnected => "Not connected",
+            .host_mounted_locked => "Mounted by host",
+            .unmounted_needs_rescan => "Rescan pending",
+            .scanning => "Scanning",
+            .ready => "Ready",
+        };
+        var uw = ui_gfx.fmt.SliceWriter.init(&buf);
+        uw.writeSlice("USB: ");
+        uw.writeSlice(usb_label);
+        if (ctrl.sync.kosync.dirty_count > 0) {
+            uw.writeSlice("   Queued: ");
+            uw.writeUint(ctrl.sync.kosync.dirty_count);
+        } else {
+            uw.writeSlice("   KOSync: Ready");
+        }
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(lo.usb_card.x +| 16, lo.usb_card.y +| 14, lo.usb_card.w -| 32, 30), uw.written(), .left, ctx.theme.ink, ctx.theme.surface);
+        if (!lo.kosync_btn.isEmpty()) {
+            const klbl = if (lo.kosync_btn.w >= 170) "Sync Now (KOSync)" else "Sync Now";
+            ui_gfx.drawPill(ctx.surf, lo.kosync_btn, ctx.font(.caption), klbl, true, ctx.theme.accent, ctx.theme.accent_fg);
+        }
+        if (!lo.rescan_btn.isEmpty()) {
+            const rlbl = if (lo.rescan_btn.w >= 148) "Rescan Library" else "Rescan";
+            ui_gfx.drawPill(ctx.surf, lo.rescan_btn, ctx.font(.caption), rlbl, false, ctx.theme.border_strong, ctx.theme.bg);
+        }
+        ops += 4;
+    }
+
+    // OPDS 1.2 feed header + Refresh OPDS button + entries.
+    if (!lo.opds_header.isEmpty()) {
+        const feed_hdr = if (ctrl.sync.opds.feedTitle().len > 0) ctrl.sync.opds.feedTitle() else "OPDS CATALOG";
+        const hdr_right = if (!lo.opds_refresh_btn.isEmpty()) lo.opds_refresh_btn.x -| 10 else lo.opds_header.right();
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.opds_header.x, lo.opds_header.y +| 8, hdr_right -| lo.opds_header.x, 24), feed_hdr, .left, ctx.theme.muted, ctx.theme.bg);
+        if (!lo.opds_refresh_btn.isEmpty()) {
+            ui_gfx.drawPill(ctx.surf, lo.opds_refresh_btn, ctx.font(.caption), "Refresh OPDS", false, ctx.theme.border_strong, ctx.theme.bg);
+        }
+        ui_gfx.drawRule(ctx.surf, lo.opds_header.x, lo.opds_header.bottom() +| 4, lo.opds_header.w, ctx.theme.border, false);
+        ops += 3;
+    }
+
+    if (!lo.opds_list.isEmpty()) {
+        var y: u16 = lo.opds_list.y;
+        const bx = lo.opds_list.x;
+        const card_w = lo.opds_list.w;
+        const y_lim: u32 = @as(u32, lo.opds_list.y) + lo.opds_list.h;
+        if (ctrl.sync.opds.entry_count == 0) {
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(bx +| 4, y, card_w -| 8, 28), "No catalog entries", .left, ctx.theme.muted, ctx.theme.bg);
+            ops += 1;
+        } else {
+            for (ctrl.sync.opds.entries[0..ctrl.sync.opds.entry_count]) |entry| {
+                if (@as(u32, y) + 64 > y_lim) break;
+                const row = Rect.init(bx, y, card_w, 60);
+                ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
+                const is_acq = entry.kind == .acquisition;
+                ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 12, row.y +| 14, 76, 32), ctx.font(.caption), if (is_acq) "BOOK" else "DIR", is_acq, if (is_acq) ctx.theme.accent else ctx.theme.border_strong, if (is_acq) ctx.theme.accent_fg else ctx.theme.surface);
+                const prog_reserve: u16 = if (entry.download_state == .downloading) 124 else 16;
+                const text_w = row.w -| (102 +| prog_reserve);
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(row.x +| 102, row.y +| 6, text_w, 28), entry.title(), .left, ctx.theme.ink, ctx.theme.surface);
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(row.x +| 102, row.y +| 36, text_w, 20), entry.author(), .left, ctx.theme.muted, ctx.theme.surface);
+                if (entry.download_state == .downloading) {
+                    ui_gfx.drawProgressBar(ctx.surf, Rect.init(row.right() -| 112, row.y +| 22, 96, 14), @as(u16, entry.download_pct) * 10, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
+                }
+                y +|= 68;
+                ops += 4;
+            }
+        }
+    }
+
+    if (ctrl.statusNotice().len > 0 and w > 64 and h > 160) {
+        const toast = Rect.init(24, h -| 60, w -| 48, 44);
+        ui_gfx.drawCardElevated(ctx.surf, toast, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), toast.insetXY(14, 6), ctrl.statusNotice(), .center, ctx.theme.ink, ctx.theme.surface);
+        ops += 2;
     }
     return render_mod.finishStats(ctx, ops);
 }
@@ -742,9 +827,112 @@ pub fn renderKosyncConflictModalCtx(ctrl: *const ReaderController, ctx: RenderCt
         ops += 4;
     }
 
-    ui_gfx.drawPill(ctx.surf, lo.keep_local_pill, ctx.font(.body), "Keep Local", false, ctx.theme.border_strong, ctx.theme.bg);
-    ui_gfx.drawPill(ctx.surf, lo.use_remote_pill, ctx.font(.body), "Use Remote", true, ctx.theme.accent, ctx.theme.accent_fg);
-    ops += 2;
+    const btn_font = if (lo.keep_local_pill.w >= 170) ctx.font(.body) else ctx.font(.caption);
+    var kl_buf: [32]u8 = undefined;
+    var klw = ui_gfx.fmt.SliceWriter.init(&kl_buf);
+    klw.writeSlice(if (lo.keep_local_pill.w >= 180) "Keep Local (p." else "Local p.");
+    klw.writeUint(@as(u64, conf.local.page_index) + 1);
+    if (lo.keep_local_pill.w >= 180) klw.writeByte(')');
+
+    var ur_buf: [32]u8 = undefined;
+    var urw = ui_gfx.fmt.SliceWriter.init(&ur_buf);
+    urw.writeSlice(if (lo.use_remote_pill.w >= 180) "Use Remote (p." else "Remote p.");
+    urw.writeUint(@as(u64, conf.remote.page_index) + 1);
+    if (lo.use_remote_pill.w >= 180) urw.writeByte(')');
+
+    ui_gfx.drawPill(ctx.surf, lo.keep_local_pill, btn_font, klw.written(), false, ctx.theme.border_strong, ctx.theme.bg);
+    ui_gfx.drawPill(ctx.surf, lo.cancel_pill, btn_font, "Cancel", false, ctx.theme.border_strong, ctx.theme.surface);
+    ui_gfx.drawPill(ctx.surf, lo.use_remote_pill, btn_font, urw.written(), true, ctx.theme.accent, ctx.theme.accent_fg);
+    ops += 3;
+    return render_mod.finishStats(ctx, ops);
+}
+
+pub fn renderInBookSearchCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStats {
+    var ops: u32 = 0;
+    ctx.surf.clear(ctx.theme.bg);
+    ops += 1;
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
+    if (w < 80 or h < 120) return render_mod.finishStats(ctx, ops);
+
+    const lo = layout_mod.InBookSearchLayout.compute(w, h, ctrl.isKeyboardOpen());
+    ctx.surf.fillRect(lo.hdr.header, ctx.theme.surface);
+    ctx.surf.hline(0, lo.hdr.header.bottom() -| 1, w, ctx.theme.border_strong);
+    render_mod.drawIconPill(ctx, lo.hdr.back_pill, .back, "Back", false, ctx.font(.body));
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.hdr.title, "Find in Book", .left, ctx.theme.ink, ctx.theme.surface);
+
+    const hit_count: usize = if (ctrl.book_search) |bs| bs.hit_count else 0;
+    if (!lo.hdr.badge_pill.isEmpty()) {
+        var hbuf: [32]u8 = undefined;
+        var hw = ui_gfx.fmt.SliceWriter.init(&hbuf);
+        hw.writeUint(hit_count);
+        hw.writeSlice(if (hit_count == 1) " hit" else " hits");
+        ui_gfx.drawPill(ctx.surf, lo.hdr.badge_pill, ctx.font(.caption), hw.written(), hit_count > 0, if (hit_count > 0) ctx.theme.accent else ctx.theme.border_strong, if (hit_count > 0) ctx.theme.accent_fg else ctx.theme.surface);
+    }
+    ops += 5;
+
+    // Query box + Prev / Next match pills.
+    if (!lo.query_box.isEmpty()) {
+        const rad = @min(ctx.theme.radius_card, lo.query_box.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, lo.query_box, rad, ctx.theme.bg);
+        ui_gfx.strokeRoundedRect(ctx.surf, lo.query_box, rad, 2, ctx.theme.border_strong);
+        const q = ctrl.inBookQuery();
+        ui_gfx.drawTextAligned(
+            ctx.surf,
+            ctx.font(.body),
+            lo.query_box.insetXY(14, 6),
+            if (q.len > 0) q else "Tap to search in chapter...",
+            .left,
+            if (q.len > 0) ctx.theme.ink else ctx.theme.muted,
+            ctx.theme.bg,
+        );
+        ops += 2;
+    }
+    if (!lo.prev_match_pill.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, lo.prev_match_pill, ctx.font(.caption), "< Prev", false, if (hit_count > 0) ctx.theme.border_strong else ctx.theme.border, ctx.theme.bg);
+        ops += 1;
+    }
+    if (!lo.next_match_pill.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, lo.next_match_pill, ctx.font(.caption), "Next >", false, if (hit_count > 0) ctx.theme.border_strong else ctx.theme.border, ctx.theme.bg);
+        ops += 1;
+    }
+
+    const per = lo.rowsPerPage();
+    const total_pages: usize = @max((hit_count + per - 1) / per, 1);
+    const page: usize = @min(ctrl.search_page, total_pages - 1);
+    const start: usize = page * per;
+
+    if (hit_count == 0) {
+        const empty_msg = if (ctrl.inBookQuery().len == 0) "Type a word to search the active chapter" else "No matches found in active chapter";
+        if (lo.list_area.h >= 32) {
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(lo.list_area.x +| 8, lo.list_area.y +| 16, lo.list_area.w -| 16, 32), empty_msg, .left, ctx.theme.muted, ctx.theme.bg);
+            ops += 1;
+        }
+    } else if (ctrl.book_search) |bs| {
+        var slot: usize = 0;
+        while (slot < per and start + slot < bs.hit_count) : (slot += 1) {
+            const row = lo.rowRect(slot) orelse break;
+            const hit = &bs.hits[start + slot];
+            const active = (start + slot == bs.active_hit);
+            ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, if (active) ctx.theme.accent else ctx.theme.border, 1);
+            var pbuf: [24]u8 = undefined;
+            var pw = ui_gfx.fmt.SliceWriter.init(&pbuf);
+            pw.writeSlice("p.");
+            pw.writeUint(@as(u64, hit.page_index) + 1);
+            const pg_w: u16 = @min(72, row.w / 4);
+            ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 10, row.y +| 16, pg_w, 30), ctx.font(.caption), pw.written(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            const sx = row.x +| pg_w +| 20;
+            if (row.right() > sx + 12) {
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(sx, row.y +| 12, row.right() -| (sx +| 10), row.h -| 24), hit.snippet(), .left, ctx.theme.ink, ctx.theme.surface);
+            }
+            ops += 3;
+        }
+    }
+
+    ops += render_mod.drawScrollbar(ctx, lo.scrollbar, page, total_pages);
+    if (!lo.footer.isEmpty()) {
+        ops += render_mod.drawPaginationFooter(ctx, lo.footer, lo.prev_page_pill, lo.page_label, lo.next_page_pill, page, total_pages);
+    }
     return render_mod.finishStats(ctx, ops);
 }
 
@@ -776,7 +964,17 @@ pub fn drawBookActionSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) u32
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.subtitle, sw.written(), .left, ctx.theme.muted, ctx.theme.surface);
     ops += 5;
 
-    if (!ctrl.book_sheet.showing_info) {
+    if (ctrl.book_sheet.confirming_delete) {
+        var msg_buf: [160]u8 = undefined;
+        var mw = ui_gfx.fmt.SliceWriter.init(&msg_buf);
+        mw.writeSlice("Delete '");
+        mw.writeSlice(book.title());
+        mw.writeSlice("'?\nThis removes the book from your library.");
+        _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.body), lo.info_body, mw.written(), .left, ctx.theme.ink, ctx.theme.bg, 6);
+        ui_gfx.drawPill(ctx.surf, lo.confirm_cancel_pill, ctx.font(.body), "Cancel", false, ctx.theme.border_strong, ctx.theme.bg);
+        ui_gfx.drawPill(ctx.surf, lo.confirm_delete_pill, ctx.font(.body), "Confirm Delete", true, ctx.theme.accent, ctx.theme.accent_fg);
+        ops += 3;
+    } else if (!ctrl.book_sheet.showing_info) {
         const is_bm = ctrl.annotations.isPageBookmarked(book.id, book.current_page);
         const labels = [_][]const u8{
             "Open",

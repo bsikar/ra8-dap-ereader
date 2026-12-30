@@ -396,6 +396,7 @@ const ConnCtx = struct {
         while (!self.server.stopping.load(.acquire)) {
             self.server.sleepMs(poll_ms);
             if (self.server.stopping.load(.acquire)) break;
+            if (web_http.isPeerDisconnected(self.stream)) break;
             const cur = self.server.session.eventState();
             if (!cur.eql(last)) {
                 last = cur;
@@ -807,4 +808,113 @@ test "web_server bounds stalled clients with read timeout and unblocks stop prom
     srv2_thread.join();
     const elapsed_ms = t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(elapsed_ms < 2000);
+}
+
+test "web_server releases SSE slots promptly on peer disconnect and maps NoSpaceLeft to HTTP 507" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Stub = struct {
+        fn statusJson(_: *anyopaque, a: std.mem.Allocator) SessionError![]u8 {
+            return a.dupe(u8, "{\"ok\":true}");
+        }
+        fn framePng(_: *anyopaque, _: std.mem.Allocator, _: ?u64) SessionError!FrameResult {
+            return .{};
+        }
+        fn touch(_: *anyopaque, _: TouchRequest) SessionError!void {}
+        fn control(_: *anyopaque, _: []const u8, _: []const u8, _: []u8) SessionError![]const u8 {
+            return "ok";
+        }
+        fn loadElf(_: *anyopaque, _: ElfSlot, _: []const u8, _: []const u8, _: bool) SessionError!void {}
+        fn uploadSd(_: *anyopaque, _: []const u8, _: []const u8) SessionError!void {
+            return error.NoSpaceLeft;
+        }
+        fn listSdJson(_: *anyopaque, a: std.mem.Allocator) SessionError![]u8 {
+            return a.dupe(u8, "{\"files\":[]}");
+        }
+        fn reboot(_: *anyopaque) SessionError!void {}
+        fn setPaused(_: *anyopaque, _: bool) SessionError!void {}
+        fn readAudio(_: *anyopaque, _: u64, _: []i16) SessionError!AudioChunk {
+            return .{};
+        }
+        fn eventState(_: *anyopaque) EventState {
+            return .{};
+        }
+        const vtable: SessionVTable = .{
+            .statusJson = statusJson,
+            .framePng = framePng,
+            .touch = touch,
+            .control = control,
+            .loadElf = loadElf,
+            .uploadSd = uploadSd,
+            .listSdJson = listSdJson,
+            .reboot = reboot,
+            .setPaused = setPaused,
+            .readAudio = readAudio,
+            .eventState = eventState,
+        };
+        fn handle(self: *@This()) SessionHandle {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+    };
+
+    var stub: Stub = .{};
+    var server = try Server.init(gpa, io, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .ui_html = "<html></html>",
+        .sse_poll_ms = 10,
+        .sse_keepalive_ms = 60_000,
+        .max_sse_conns = 2,
+    }, stub.handle());
+    defer server.deinit();
+
+    const RunFn = struct {
+        fn run(s: *Server) void {
+            s.run() catch {};
+        }
+    };
+    const srv_thread = try std.Thread.spawn(.{}, RunFn.run, .{&server});
+    defer {
+        server.stop();
+        srv_thread.join();
+    }
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", server.port());
+
+    // 1. Upload hitting NoSpaceLeft returns HTTP 507 Insufficient Storage (never 500).
+    {
+        const s = try addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = s.writer(io, &wbuf);
+        try sw.interface.writeAll(
+            "POST /api/sd/upload?path=BOOKS/full.epub HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ndata",
+        );
+        try sw.interface.flush();
+        var rbuf: [512]u8 = undefined;
+        var sr = s.reader(io, &rbuf);
+        const chunk = try sr.interface.peekGreedy(1);
+        try std.testing.expect(std.mem.indexOf(u8, chunk, "507 Insufficient Storage") != null);
+    }
+
+    // 2. Simulating 5 rapid browser refreshes with max_sse_conns=2 & 60s keepalive must NOT exhaust slots!
+    const sse_req = "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    for (0..5) |_| {
+        const s = try addr.connect(io, .{ .mode = .stream });
+        var wbuf: [256]u8 = undefined;
+        var sw = s.writer(io, &wbuf);
+        try sw.interface.writeAll(sse_req);
+        try sw.interface.flush();
+        var rbuf: [512]u8 = undefined;
+        var sr = s.reader(io, &rbuf);
+        const chunk = try sr.interface.peekGreedy(1);
+        try std.testing.expect(std.mem.indexOf(u8, chunk, "200 OK") != null);
+        s.close(io);
+        var tries: usize = 0;
+        while (server.active_sse_conns.load(.acquire) > 0 and tries < 80) : (tries += 1) {
+            server.sleepMs(10);
+        }
+        try std.testing.expectEqual(@as(u32, 0), server.active_sse_conns.load(.acquire));
+    }
 }

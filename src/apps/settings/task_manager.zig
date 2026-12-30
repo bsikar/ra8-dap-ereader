@@ -244,6 +244,7 @@ pub const TaskControlHook = struct {
     set_profile: ?*const fn (*anyopaque, profile: PowerProfile) bool = null,
     set_charge_limit: ?*const fn (*anyopaque, limit_80_pct: bool) bool = null,
     sleep_unused_rails: ?*const fn (*anyopaque) bool = null,
+    flush_caches: ?*const fn (*anyopaque) bool = null,
 };
 
 pub const TouchKind = enum(u8) { tap, drag };
@@ -262,10 +263,23 @@ pub const HitResult = enum(u8) {
     task_switch,
     task_suspend,
     task_stop,
+    task_page_prev,
+    task_page_next,
     profile_selected,
     charge_limit_toggle,
     sleep_unused_rails,
+    flush_caches,
 };
+
+/// Single-source visibility and hitbox predicate for the row Suspend button.
+pub fn canSuspendTask(task: *const TaskEntry) bool {
+    return task.state == .paused and !task.isProtectedSystem();
+}
+
+/// Single-source visibility and hitbox predicate for the row Stop button.
+pub fn canStopTask(task: *const TaskEntry) bool {
+    return !task.isProtectedSystem() and task.state != .stopped;
+}
 
 /// Stateful Task Manager & System Monitor controller (zero heap).
 pub const TaskManagerApp = struct {
@@ -366,10 +380,35 @@ pub const TaskManagerApp = struct {
         return true;
     }
 
+    pub fn clampScrollOffset(self: *TaskManagerApp, visible_rows: usize) void {
+        if (visible_rows == 0 or self.task_count <= visible_rows) {
+            self.scroll_offset = 0;
+            return;
+        }
+        const max_off = self.task_count - visible_rows;
+        if (self.scroll_offset > max_off) self.scroll_offset = max_off;
+    }
+
+    pub fn pagePrev(self: *TaskManagerApp, visible_rows: usize) bool {
+        self.clampScrollOffset(visible_rows);
+        if (visible_rows == 0 or self.scroll_offset == 0) return false;
+        self.scroll_offset = self.scroll_offset -| visible_rows;
+        return true;
+    }
+
+    pub fn pageNext(self: *TaskManagerApp, visible_rows: usize) bool {
+        self.clampScrollOffset(visible_rows);
+        if (visible_rows == 0 or self.task_count <= visible_rows) return false;
+        const max_off = self.task_count - visible_rows;
+        if (self.scroll_offset >= max_off) return false;
+        self.scroll_offset = @min(self.scroll_offset + visible_rows, max_off);
+        return true;
+    }
+
     pub fn suspendTask(self: *TaskManagerApp, idx: usize) bool {
         if (idx >= self.task_count) return false;
         const t = &self.tasks[idx];
-        if (t.state == .suspended or t.state == .stopped or (t.state == .active and t.isProtectedSystem())) return false;
+        if (!canSuspendTask(t)) return false;
         const ok = if (self.hook) |h| (if (h.suspend_app) |f| f(h.ctx, t.id()) else true) else true;
         if (!ok) {
             self.setStatus("Suspend rejected");
@@ -425,6 +464,16 @@ pub const TaskManagerApp = struct {
         self.setStatus("Unused rails gated");
         return true;
     }
+
+    pub fn triggerFlushCaches(self: *TaskManagerApp) bool {
+        const ok = if (self.hook) |h| (if (h.flush_caches) |f| f(h.ctx) else true) else true;
+        if (!ok) {
+            self.setStatus("Cache flush failed");
+            return false;
+        }
+        self.setStatus("System caches flushed");
+        return true;
+    }
 };
 
 /// Single-source responsive layout shared by `draw` and `handleTouch` across
@@ -445,6 +494,10 @@ pub const Layout = struct {
     cpu_summary_card: Rect = .{},
     task_rows: [max_visible_rows]Rect = @splat(.{}),
     visible_rows: usize = 0,
+    task_scrollbar: Rect = .{},
+    task_prev_btn: Rect = .{},
+    task_page_label: Rect = .{},
+    task_next_btn: Rect = .{},
 
     // Power & Rails tab
     power_hero_card: Rect = .{},
@@ -458,6 +511,7 @@ pub const Layout = struct {
 
     // Memory tab
     mem_cards: [memory_bar_count]Rect = @splat(.{}),
+    flush_caches_btn: Rect = .{},
 
     pub fn compute(w: u16, h: u16) Layout {
         var lo = Layout{};
@@ -492,17 +546,41 @@ pub const Layout = struct {
         const body_h: u16 = h -| (body_y +| pad);
         const body = Rect.init(pad, body_y, card_w, body_h).clamp(w, h);
 
-        // Tasks tab geometry
+        // Tasks tab geometry (with bottom < Prev / Next > pagination footer and right vertical scrollbar)
         const sum_h: u16 = if (compact) 92 else 128;
         lo.cpu_summary_card = Rect.init(body.x, body.y, body.w, @min(sum_h, body.h)).clamp(w, h);
         const list_y: u16 = lo.cpu_summary_card.bottom() +| (if (compact) @as(u16, 10) else 16);
+        const pager_h: u16 = if (compact) 40 else 48;
+        const pager_gap: u16 = if (compact) 8 else 12;
+        const pager_y: u16 = if (h > pad +| pager_h) h -| (pad +| pager_h) else list_y;
+        const list_bottom_limit: u16 = if (pager_y > list_y +| pager_gap) pager_y -| pager_gap else h -| pad;
+        const sb_w: u16 = if (body.w >= 260) 8 else 0;
+        const sb_gap: u16 = if (sb_w > 0) 8 else 0;
+        const list_w: u16 = body.w -| (sb_w +| sb_gap);
         const row_h: u16 = if (compact) 96 else 144;
         const row_gap: u16 = if (compact) 8 else 14;
         for (0..max_visible_rows) |ri| {
             const ry: u16 = list_y +| @as(u16, @intCast(ri)) *| (row_h +| row_gap);
-            if (ry +| row_h > h -| pad) break;
-            lo.task_rows[ri] = Rect.init(body.x, ry, body.w, row_h).clamp(w, h);
+            if (ry +| row_h > list_bottom_limit) break;
+            lo.task_rows[ri] = Rect.init(body.x, ry, list_w, row_h).clamp(w, h);
             lo.visible_rows = ri + 1;
+        }
+        if (sb_w > 0 and lo.visible_rows > 0) {
+            const sb_h: u16 = lo.task_rows[lo.visible_rows - 1].bottom() -| lo.task_rows[0].y;
+            if (sb_h >= 24) {
+                lo.task_scrollbar = Rect.init(body.right() -| sb_w, lo.task_rows[0].y, sb_w, sb_h).clamp(w, h);
+            }
+        }
+        const pbtn_w: u16 = @min(@max(body.w / 4, 108), 180);
+        if (lo.visible_rows > 0 and pager_y +| pager_h <= h and body.w >= pbtn_w *| 2 +| 56) {
+            lo.task_prev_btn = Rect.init(body.x, pager_y, pbtn_w, pager_h).clamp(w, h);
+            lo.task_next_btn = Rect.init(body.right() -| pbtn_w, pager_y, pbtn_w, pager_h).clamp(w, h);
+            lo.task_page_label = Rect.init(
+                lo.task_prev_btn.right() +| 8,
+                pager_y,
+                lo.task_next_btn.x -| (lo.task_prev_btn.right() +| 16),
+                pager_h,
+            ).clamp(w, h);
         }
 
         // Power & Rails tab geometry
@@ -540,15 +618,23 @@ pub const Layout = struct {
             lo.sleep_rails_btn = Rect.init(body.x, sleep_y, body.w, btn_h).clamp(w, h);
         }
 
-        // Memory tab geometry (6 stacked progress-bar cards)
+        // Memory tab geometry (6 stacked progress-bar cards + bottom Flush Caches button)
         if (!body.isEmpty()) {
-            const m_gap: u16 = if (compact) 8 else 16;
+            const m_gap: u16 = if (compact) 8 else 14;
+            const flush_h: u16 = if (compact) 48 else 64;
+            const flush_reserve: u16 = if (body.h > flush_h +| m_gap +| 280) flush_h +| m_gap else 0;
+            const cards_avail: u16 = body.h -| flush_reserve;
             const total_gap: u16 = m_gap * @as(u16, memory_bar_count - 1);
-            const card_h: u16 = @min((body.h -| total_gap) / memory_bar_count, if (compact) @as(u16, 100) else 156);
-            if (card_h >= 48) {
+            const card_h: u16 = @min((cards_avail -| total_gap) / memory_bar_count, if (compact) @as(u16, 100) else 156);
+            if (card_h >= 44) {
                 for (&lo.mem_cards, 0..) |*mc, idx| {
                     const my: u16 = body.y +| @as(u16, @intCast(idx)) *| (card_h +| m_gap);
                     mc.* = Rect.init(body.x, my, body.w, card_h).clamp(w, h);
+                }
+                const last_bot = lo.mem_cards[memory_bar_count - 1].bottom();
+                const fy: u16 = last_bot +| m_gap;
+                if (flush_reserve > 0 and fy +| flush_h <= h) {
+                    lo.flush_caches_btn = Rect.init(body.x, fy, body.w, flush_h).clamp(w, h);
                 }
             }
         }
@@ -592,19 +678,44 @@ pub fn handleTouch(app: *TaskManagerApp, vw: u16, vh: u16, input: TouchInput) Hi
 
     switch (app.active_tab) {
         .tasks => {
+            app.clampScrollOffset(lo.visible_rows);
+            if (lo.visible_rows > 0 and app.task_count > lo.visible_rows) {
+                if (!lo.task_prev_btn.isEmpty() and lo.task_prev_btn.contains(input.x, input.y)) {
+                    if (app.pagePrev(lo.visible_rows)) return .task_page_prev;
+                    return .none;
+                }
+                if (!lo.task_next_btn.isEmpty() and lo.task_next_btn.contains(input.x, input.y)) {
+                    if (app.pageNext(lo.visible_rows)) return .task_page_next;
+                    return .none;
+                }
+                if (!lo.task_scrollbar.isEmpty() and lo.task_scrollbar.contains(input.x, input.y)) {
+                    const max_off = app.task_count - lo.visible_rows;
+                    const rel: u32 = input.y -| lo.task_scrollbar.y;
+                    const h: u32 = @max(lo.task_scrollbar.h, 1);
+                    const step: u32 = (rel * @as(u32, @intCast(max_off + 1))) / h;
+                    const next_off: usize = @min(@as(usize, step), max_off);
+                    const prev_off = app.scroll_offset;
+                    app.scroll_offset = next_off;
+                    if (next_off != prev_off) {
+                        return if (next_off > prev_off) .task_page_next else .task_page_prev;
+                    }
+                    return .none;
+                }
+            }
             var vis: usize = 0;
             while (vis < lo.visible_rows and app.scroll_offset + vis < app.task_count) : (vis += 1) {
                 const task_idx = app.scroll_offset + vis;
+                const task = &app.tasks[task_idx];
                 const btns = lo.taskRowButtons(vis);
-                if (btns.switch_btn.contains(input.x, input.y)) {
+                if (task.state != .active and btns.switch_btn.contains(input.x, input.y)) {
                     _ = app.switchTask(task_idx);
                     return .task_switch;
                 }
-                if (btns.suspend_btn.contains(input.x, input.y)) {
+                if (canSuspendTask(task) and btns.suspend_btn.contains(input.x, input.y)) {
                     _ = app.suspendTask(task_idx);
                     return .task_suspend;
                 }
-                if (btns.stop_btn.contains(input.x, input.y)) {
+                if (canStopTask(task) and btns.stop_btn.contains(input.x, input.y)) {
                     _ = app.stopTask(task_idx);
                     return .task_stop;
                 }
@@ -631,7 +742,12 @@ pub fn handleTouch(app: *TaskManagerApp, vw: u16, vh: u16, input: TouchInput) Hi
                 return .sleep_unused_rails;
             }
         },
-        .memory => {},
+        .memory => {
+            if (!lo.flush_caches_btn.isEmpty() and lo.flush_caches_btn.contains(input.x, input.y)) {
+                _ = app.triggerFlushCaches();
+                return .flush_caches;
+            }
+        },
     }
     return .none;
 }
@@ -661,9 +777,19 @@ fn drawHeader(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) voi
         ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "Back");
     }
     const role: ui_gfx.FontRole = if (lo.compact) .body else .heading;
-    txt(ctx, lo.header_title, role, TaskManagerApp.app_title, .left, th.ink, th.surface);
-    if (!lo.compact and app.statusMessage().len > 0) {
-        txt(ctx, Rect.init(lo.header.right() -| 340, 12, 316, 44), .caption, app.statusMessage(), .right, th.muted, th.surface);
+    const has_status = app.statusMessage().len > 0;
+    const status_w: u16 = if (lo.compact) 160 else 320;
+    const title_r = if (has_status and lo.header_title.w > status_w +| 80)
+        Rect.init(lo.header_title.x, lo.header_title.y, lo.header_title.w -| (status_w +| 8), lo.header_title.h)
+    else
+        lo.header_title;
+    txt(ctx, title_r, role, TaskManagerApp.app_title, .left, th.ink, th.surface);
+    if (has_status and lo.header.w >= 360) {
+        const sr = Rect.init(lo.header.right() -| (lo.pad +| status_w), 16, status_w, 36);
+        const rad = @min(th.radius_pill, sr.h / 2);
+        ui_gfx.fillRoundedRect(ctx.surf, sr, rad, th.bg);
+        ui_gfx.strokeRoundedRect(ctx.surf, sr, rad, 1, th.border_strong);
+        txt(ctx, sr.insetXY(10, 0), .caption, app.statusMessage(), .center, th.ink, th.bg);
     }
 }
 
@@ -694,8 +820,25 @@ fn drawRowActionBtn(ctx: RenderCtx, r: Rect, label: []const u8, style: BtnStyle,
         .disabled => th.muted,
     };
     ui_gfx.fillRoundedRect(ctx.surf, r, rad, fill_c);
-    if (style != .primary) ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 1, th.border);
+    if (style == .secondary) {
+        ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 2, th.border_strong);
+    } else if (style == .disabled) {
+        ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 1, th.border);
+    }
     txt(ctx, r.insetXY(6, 0), .caption, label, .center, fg_c, fill_c);
+}
+
+fn drawVerticalScrollbar(ctx: RenderCtx, track: Rect, offset: usize, visible: usize, total: usize) void {
+    if (track.isEmpty() or track.w < 4 or track.h < 24 or total <= visible or visible == 0) return;
+    const th = ctx.theme;
+    const rad = track.w / 2;
+    ui_gfx.fillRoundedRect(ctx.surf, track, rad, th.track);
+    const thumb_h: u16 = @max(@as(u16, @intCast((@as(u32, track.h) * @as(u32, @intCast(visible))) / @as(u32, @intCast(total)))), 24);
+    const travel: u16 = track.h -| thumb_h;
+    const max_off = total - visible;
+    const clamped_off = @min(offset, max_off);
+    const thumb_y: u16 = track.y +| @as(u16, @intCast((@as(u32, travel) * @as(u32, @intCast(clamped_off))) / @as(u32, @intCast(max_off))));
+    ui_gfx.fillRoundedRect(ctx.surf, Rect.init(track.x, thumb_y, track.w, thumb_h), rad, th.accent);
 }
 
 fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -733,9 +876,12 @@ fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) v
         return;
     }
 
+    const max_off: usize = if (lo.visible_rows > 0 and app.task_count > lo.visible_rows) app.task_count - lo.visible_rows else 0;
+    const start: usize = @min(app.scroll_offset, max_off);
+
     var vis: usize = 0;
-    while (vis < lo.visible_rows and app.scroll_offset + vis < app.task_count) : (vis += 1) {
-        const idx = app.scroll_offset + vis;
+    while (vis < lo.visible_rows and start + vis < app.task_count) : (vis += 1) {
+        const idx = start + vis;
         const task = &app.tasks[idx];
         const rr = lo.task_rows[vis];
         const is_active = (task.state == .active);
@@ -779,13 +925,28 @@ fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) v
         txt(ctx, Rect.init(info_x, title_r.bottom() +| (if (lo.compact) @as(u16, 4) else 10), info_w, 24), .caption, meta_s, .left, th.muted, row_bg);
 
         const btns = lo.taskRowButtons(vis);
-        const protected = task.isProtectedSystem();
         const sw_lbl: []const u8 = if (is_active) "Current" else if (task.state == .stopped) "Launch" else "Resume";
         const sw_st: BtnStyle = if (is_active) .disabled else .primary;
-        const susp_st: BtnStyle = if (task.state == .suspended or task.state == .stopped or (is_active and protected)) .disabled else .secondary;
         drawRowActionBtn(ctx, btns.switch_btn, sw_lbl, sw_st, row_bg);
-        if (!is_active) drawRowActionBtn(ctx, btns.suspend_btn, "Suspend", susp_st, row_bg);
-        if (!protected) drawRowActionBtn(ctx, btns.stop_btn, "Stop", if (task.state == .stopped) .disabled else .secondary, row_bg);
+        if (canSuspendTask(task)) drawRowActionBtn(ctx, btns.suspend_btn, "Suspend", .secondary, row_bg);
+        if (canStopTask(task)) drawRowActionBtn(ctx, btns.stop_btn, "Stop", .secondary, row_bg);
+    }
+
+    if (lo.visible_rows > 0 and app.task_count > lo.visible_rows) {
+        drawVerticalScrollbar(ctx, lo.task_scrollbar, start, lo.visible_rows, app.task_count);
+        if (!lo.task_prev_btn.isEmpty() and !lo.task_next_btn.isEmpty()) {
+            const can_prev = start > 0;
+            const can_next = start + lo.visible_rows < app.task_count;
+            drawPillBtn(ctx, lo.task_prev_btn, .caption, "< Prev", can_prev, th.bg);
+            drawPillBtn(ctx, lo.task_next_btn, .caption, "Next >", can_next, th.bg);
+            if (!lo.task_page_label.isEmpty()) {
+                const total_pages = (app.task_count + lo.visible_rows - 1) / lo.visible_rows;
+                const cur_page = @min((start / lo.visible_rows) + 1, total_pages);
+                var pb: [24]u8 = undefined;
+                const ps = fmtBuf(&pb, "Page {d} / {d}", .{ cur_page, total_pages });
+                txt(ctx, lo.task_page_label, .caption, ps, .center, th.muted, th.bg);
+            }
+        }
     }
 }
 
@@ -911,6 +1072,10 @@ fn drawMemoryTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) 
         const bar_h: u16 = if (lo.compact) 14 else 20;
         ui_gfx.drawProgressBar(ctx.surf, Rect.init(inner.x, inner.bottom() -| bar_h, inner.w, bar_h), pm, th.accent, th.track, th.border_strong, false);
     }
+
+    if (!lo.flush_caches_btn.isEmpty()) {
+        drawPillBtn(ctx, lo.flush_caches_btn, if (lo.compact) .caption else .body, "Flush Caches", true, th.bg);
+    }
 }
 
 fn txt(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, s: []const u8, al: ui_gfx.TextAlign, fg: Color, bg: Color) void {
@@ -965,9 +1130,21 @@ test "TaskManager Layout is disjoint and in-bounds across 1072x1408 and 480x800 
         try expectInside(bounds, lo.cpu_summary_card);
         try std.testing.expect(lo.visible_rows >= 4);
         try expectDisjoint(lo.task_rows[0..lo.visible_rows]);
+        try expectDisjoint(&.{
+            lo.header,
+            lo.tab_bar,
+            lo.cpu_summary_card,
+            lo.task_scrollbar,
+            lo.task_prev_btn,
+            lo.task_page_label,
+            lo.task_next_btn,
+        });
         for (0..lo.visible_rows) |i| {
             try expectInside(bounds, lo.task_rows[i]);
             try std.testing.expect(lo.cpu_summary_card.intersect(lo.task_rows[i]).isEmpty());
+            try std.testing.expect(lo.task_rows[i].intersect(lo.task_scrollbar).isEmpty());
+            try std.testing.expect(lo.task_rows[i].intersect(lo.task_prev_btn).isEmpty());
+            try std.testing.expect(lo.task_rows[i].intersect(lo.task_next_btn).isEmpty());
             const btns = lo.taskRowButtons(i);
             try expectInside(lo.task_rows[i], btns.switch_btn);
             try expectInside(lo.task_rows[i], btns.suspend_btn);
@@ -995,10 +1172,13 @@ test "TaskManager Layout is disjoint and in-bounds across 1072x1408 and 480x800 
 
         // Memory tab
         try expectDisjoint(&lo.mem_cards);
+        try std.testing.expect(!lo.flush_caches_btn.isEmpty());
+        try expectInside(bounds, lo.flush_caches_btn);
         for (lo.mem_cards) |mc| {
             try std.testing.expect(!mc.isEmpty());
             try expectInside(bounds, mc);
             try std.testing.expect(lo.tab_bar.intersect(mc).isEmpty());
+            try std.testing.expect(lo.flush_caches_btn.intersect(mc).isEmpty());
         }
     }
 }
@@ -1011,6 +1191,7 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
         last_profile: ?PowerProfile = null,
         last_limit_80: ?bool = null,
         slept_rails: u32 = 0,
+        flushed_caches: u32 = 0,
 
         fn hook(self: *@This()) TaskControlHook {
             return .{
@@ -1021,6 +1202,7 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
                 .set_profile = onProfile,
                 .set_charge_limit = onLimit,
                 .sleep_unused_rails = onSleepRails,
+                .flush_caches = onFlushCaches,
             };
         }
 
@@ -1054,6 +1236,11 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
             s.slept_rails += 1;
             return true;
         }
+        fn onFlushCaches(raw: *anyopaque) bool {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.flushed_caches += 1;
+            return true;
+        }
     };
 
     var app = TaskManagerApp.init();
@@ -1073,7 +1260,7 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
 
     const lo = Layout.compute(1072, 1408);
 
-    // Tap SWITCH on row 1 (`Notes.fwapp`), then SUSPEND, then STOP on row 0, and reject STOP on protected row 2.
+    // Tap SWITCH on row 1 (`Notes.fwapp`) -> row 1 becomes active and row 0 becomes paused.
     const r1_btns = lo.taskRowButtons(1);
     try std.testing.expectEqual(HitResult.task_switch, handleTouch(&app, 1072, 1408, .{
         .kind = .tap,
@@ -1084,15 +1271,25 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
     try std.testing.expectEqual(AppState.active, app.tasks[1].state);
     try std.testing.expectEqual(AppState.paused, app.tasks[0].state);
 
-    try std.testing.expectEqual(HitResult.task_suspend, handleTouch(&app, 1072, 1408, .{
+    // Invisible Suspend hitbox on active row 1 must NOT trigger suspend (falls through to row select).
+    try std.testing.expectEqual(HitResult.task_row_selected, handleTouch(&app, 1072, 1408, .{
         .kind = .tap,
         .x = r1_btns.suspend_btn.x + 10,
         .y = r1_btns.suspend_btn.y + 10,
     }));
-    try std.testing.expectEqual(@as(u32, 1), mh.suspended);
-    try std.testing.expectEqual(AppState.suspended, app.tasks[1].state);
+    try std.testing.expectEqual(@as(u32, 0), mh.suspended);
+    try std.testing.expectEqual(AppState.active, app.tasks[1].state);
 
+    // Visible Suspend hitbox on paused row 0 (`reader`) succeeds, then visible Stop stops it.
     const r0_btns = lo.taskRowButtons(0);
+    try std.testing.expectEqual(HitResult.task_suspend, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = r0_btns.suspend_btn.x + 10,
+        .y = r0_btns.suspend_btn.y + 10,
+    }));
+    try std.testing.expectEqual(@as(u32, 1), mh.suspended);
+    try std.testing.expectEqual(AppState.suspended, app.tasks[0].state);
+
     try std.testing.expectEqual(HitResult.task_stop, handleTouch(&app, 1072, 1408, .{
         .kind = .tap,
         .x = r0_btns.stop_btn.x + 10,
@@ -1101,9 +1298,73 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
     try std.testing.expectEqual(@as(u32, 1), mh.stopped);
     try std.testing.expectEqual(AppState.stopped, app.tasks[0].state);
 
-    // Protected task (`can_stop = false`) refuses stop without invoking hook.
+    // Protected task (`launcher`, can_stop = false): invisible Suspend & Stop hitboxes must NOT fire.
+    const r2_btns = lo.taskRowButtons(2);
+    try std.testing.expectEqual(HitResult.task_row_selected, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = r2_btns.suspend_btn.x + 10,
+        .y = r2_btns.suspend_btn.y + 10,
+    }));
+    try std.testing.expectEqual(HitResult.task_row_selected, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = r2_btns.stop_btn.x + 10,
+        .y = r2_btns.stop_btn.y + 10,
+    }));
     try std.testing.expect(!app.stopTask(2));
+    try std.testing.expectEqual(@as(u32, 1), mh.suspended);
     try std.testing.expectEqual(@as(u32, 1), mh.stopped);
+
+    // Switch to Memory tab and tap Flush Caches -> invokes hook and sets status banner.
+    try std.testing.expectEqual(HitResult.tab_selected, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.tab_rects[2].x + 20,
+        .y = lo.tab_rects[2].y + 10,
+    }));
+    try std.testing.expectEqual(Tab.memory, app.active_tab);
+    try std.testing.expectEqual(HitResult.flush_caches, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.flush_caches_btn.x + 20,
+        .y = lo.flush_caches_btn.y + 10,
+    }));
+    try std.testing.expectEqual(@as(u32, 1), mh.flushed_caches);
+    try std.testing.expectEqualStrings("System caches flushed", app.statusMessage());
+
+    // Pagination reaches tasks #7..#12 on touch via Next > / < Prev.
+    app.selectTab(.tasks);
+    for (3..max_tasks) |i| {
+        var idb: [16]u8 = undefined;
+        var tb: [24]u8 = undefined;
+        try std.testing.expect(app.registerTask(TaskEntry.init(
+            fmtBuf(&idb, "task_{d}", .{i}),
+            fmtBuf(&tb, "App #{d}", .{i + 1}),
+            .fwapp,
+            .paused,
+            32,
+            20,
+            true,
+        )));
+    }
+    try std.testing.expectEqual(max_tasks, app.task_count);
+    try std.testing.expectEqual(HitResult.task_page_next, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.task_next_btn.x + 20,
+        .y = lo.task_next_btn.y + 12,
+    }));
+    try std.testing.expectEqual(@as(usize, 6), app.scroll_offset);
+    // Tap Stop on visible row 5 while scrolled to offset 6 -> stops task #12 (index 11)!
+    const r5_btns = lo.taskRowButtons(5);
+    try std.testing.expectEqual(HitResult.task_stop, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = r5_btns.stop_btn.x + 10,
+        .y = r5_btns.stop_btn.y + 10,
+    }));
+    try std.testing.expectEqual(AppState.stopped, app.tasks[11].state);
+    try std.testing.expectEqual(HitResult.task_page_prev, handleTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.task_prev_btn.x + 20,
+        .y = lo.task_prev_btn.y + 12,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), app.scroll_offset);
 
     // Switch to Power & Rails tab -> select Ultra profile -> toggle 80% limit -> tap Sleep Unused Rails.
     try std.testing.expectEqual(HitResult.tab_selected, handleTouch(&app, 1072, 1408, .{
@@ -1205,6 +1466,26 @@ test "TaskManager renders all 3 tabs across epaper_light with verified contrast 
         try std.testing.expect(light_bright_px > 1000);
         _ = crc_light;
     }
+
+    // Verify paginated 12-task view + Flush Caches status banner render with distinct CRCs and 0 OOB.
+    for (3..max_tasks) |i| {
+        var idb: [16]u8 = undefined;
+        var tb: [24]u8 = undefined;
+        _ = app.registerTask(TaskEntry.init(fmtBuf(&idb, "extra_{d}", .{i}), fmtBuf(&tb, "Extra {d}", .{i}), .fwapp, .paused, 32, 10, true));
+    }
+    _ = app.triggerFlushCaches();
+    app.selectTab(.tasks);
+    app.scroll_offset = 0;
+    var surf_p1 = ui_gfx.Surface.init(w, h, &fb, .gray4);
+    draw(&app, .{ .surf = &surf_p1, .theme = &ui_gfx.Theme.epaper_light });
+    const crc_p1 = surf_p1.crc32();
+    try std.testing.expectEqual(@as(u32, 0), surf_p1.oob_writes);
+
+    app.scroll_offset = 4;
+    var surf_p2 = ui_gfx.Surface.init(w, h, &fb, .gray4);
+    draw(&app, .{ .surf = &surf_p2, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), surf_p2.oob_writes);
+    try std.testing.expect(crc_p1 != surf_p2.crc32());
 
     // Verify unpolled / no-SD-card state renders cleanly with zero OOB as well.
     var empty_app = TaskManagerApp.init();

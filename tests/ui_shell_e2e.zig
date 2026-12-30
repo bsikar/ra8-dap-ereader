@@ -761,3 +761,66 @@ test "E2E: fw_os OtaManager A/B trial-boot rollback, downgrade veto, and mid-wri
         good_boot.beginUpdate(downgrade_hdr, healthy_pwr),
     );
 }
+
+test "E2E: QuickShade overlay + frontlight presets + stacked Currently Reading + mini-bar pause hitbox" {
+    var home = launcher.LauncherApp.init();
+    home.handleAction(.{ .register_fwapp = .{
+        .id = "weather.fwapp",
+        .title = "Weather",
+        .version = "1.0.0",
+        .signature_verified = true,
+    } });
+    home.handleAction(.{ .record_activity = .{
+        .kind = .book_read,
+        .app_id = "reader",
+        .label = "Dune",
+        .subtitle = "42%",
+        .timestamp_s = 100,
+    } });
+    home.syncAudioStatus(.{ .playing = true, .title = "Blue in Green", .artist = "Miles Davis" });
+
+    const lo = launcher.Layout.computeDefault(1072, 1408);
+    // 1. Currently Reading remains reachable even when .fwapp user apps are installed.
+    try std.testing.expect(!lo.hero_card_compact.isEmpty());
+    try std.testing.expectEqual(
+        launcher.interaction.HitResult.hero_book_launch,
+        launcher.TouchController.handleTouch(&home, 1072, 1408, .{
+            .kind = .tap,
+            .x = lo.hero_card_compact.x + lo.hero_card_compact.w / 2,
+            .y = lo.hero_card_compact.y + lo.hero_card_compact.h / 2,
+        }),
+    );
+    try std.testing.expectEqualStrings("reader", home.consumeLaunchIntent().?);
+
+    // 2. Mini-bar Pause/Play hitbox pauses playback without launching DAP.
+    try std.testing.expectEqual(
+        launcher.interaction.HitResult.now_playing_play_pause,
+        launcher.TouchController.handleTouch(&home, 1072, 1408, .{
+            .kind = .tap,
+            .x = lo.mini_bar_play_pause.x + lo.mini_bar_play_pause.w / 2,
+            .y = lo.mini_bar_play_pause.y + lo.mini_bar_play_pause.h / 2,
+        }),
+    );
+    try std.testing.expect(!home.live_audio.playing);
+    try std.testing.expect(home.consumeLaunchIntent() == null);
+
+    // 3. System overlay QuickShade opens, applies Daylight preset, and closes cleanly.
+    try std.testing.expectEqual(
+        launcher.interaction.HitResult.shade_opened,
+        launcher.TouchController.handleOverlayTouch(&home, 1072, 1408, .{
+            .kind = .swipe_down,
+            .x = 500,
+            .y = 24,
+        }),
+    );
+    try std.testing.expectEqual(
+        launcher.interaction.HitResult.shade_preset_pill,
+        launcher.TouchController.handleOverlayTouch(&home, 1072, 1408, .{
+            .kind = .tap,
+            .x = lo.shade_presets[3].x + lo.shade_presets[3].w / 2,
+            .y = lo.shade_presets[3].y + lo.shade_presets[3].h / 2,
+        }),
+    );
+    try std.testing.expectEqual(@as(u8, 15), home.shade.frontlight_warm_pct);
+    try std.testing.expectEqual(@as(u8, 75), home.shade.frontlight_cool_pct);
+}

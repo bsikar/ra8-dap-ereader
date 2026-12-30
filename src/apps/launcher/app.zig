@@ -16,6 +16,12 @@ pub const RadioControlHook = quick_shade.RadioControlHook;
 pub const SettingsSection = quick_shade.SettingsSection;
 pub const OpenSettingsSectionHook = quick_shade.OpenSettingsSectionHook;
 pub const CleanRefreshHook = quick_shade.CleanRefreshHook;
+pub const FrontlightPreset = quick_shade.FrontlightPreset;
+
+pub const PlayPauseHook = struct {
+    ctx: ?*anyopaque = null,
+    toggle_play_pause_fn: *const fn (ctx: ?*anyopaque) void,
+};
 
 /// Honest live audio snapshot synced from CPU1 `AudioStatus` (zero-init safe).
 pub const LiveAudioStatus = struct {
@@ -89,6 +95,7 @@ pub const Action = union(enum) {
     shade_toggle_wifi,
     shade_toggle_bt,
     shade_clean_refresh,
+    mini_bar_toggle_play_pause,
     open_settings_section: quick_shade.SettingsSection,
     shade_cycle_audio_route,
     shade_cycle_refresh_mode,
@@ -103,6 +110,7 @@ pub const LauncherApp = struct {
     recent_feed: recent.RecentActivity = recent.RecentActivity.init(),
     shade: quick_shade.QuickShade = quick_shade.QuickShade.init(),
     live_audio: LiveAudioStatus = .{},
+    play_pause_hook: ?PlayPauseHook = null,
     pending_launch: LaunchIntent = .{},
     dirty_refresh: RefreshHint = .quality_gc16,
     now_s: ?u64 = null,
@@ -134,6 +142,14 @@ pub const LauncherApp = struct {
 
     pub fn detachCleanRefreshHook(self: *LauncherApp) void {
         self.shade.detachCleanRefreshHook();
+    }
+
+    pub fn attachAudioPlayPauseHook(self: *LauncherApp, hook: PlayPauseHook) void {
+        self.play_pause_hook = hook;
+    }
+
+    pub fn detachAudioPlayPauseHook(self: *LauncherApp) void {
+        self.play_pause_hook = null;
     }
 
     pub fn consumePendingSettingsSection(self: *LauncherApp) ?SettingsSection {
@@ -264,6 +280,14 @@ pub const LauncherApp = struct {
             .shade_clean_refresh => {
                 self.shade.requestCleanRefresh();
                 self.dirty_refresh = .quality_gc16;
+            },
+
+            .mini_bar_toggle_play_pause => {
+                self.live_audio.playing = !self.live_audio.playing;
+                if (self.play_pause_hook) |hook| {
+                    hook.toggle_play_pause_fn(hook.ctx);
+                }
+                self.dirty_refresh = .fast_du;
             },
             .open_settings_section => |section| {
                 self.shade.requestOpenSettingsSection(section);

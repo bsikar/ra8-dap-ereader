@@ -474,6 +474,10 @@ pub const WebSession = struct {
             if (self.opened) |*op| {
                 const brd = op.board();
                 if (board.EreaderState.fromBoard(brd)) |st| {
+                    // Pulse card presence so firmware invalidates cached FAT/directory sectors.
+                    st.sd.setCardPresent(false);
+                    self.bindDiskSdToBoardLocked();
+                    st.syncInputsToGpio(&brd.pins);
                     st.sd.setCardPresent(true);
                     self.bindDiskSdToBoardLocked();
                     st.syncInputsToGpio(&brd.pins);
@@ -532,6 +536,8 @@ pub const WebSession = struct {
         brd.host_card.state = .idle;
         brd.host_card.past_end = 0;
 
+        st.sd.setCardPresent(false);
+        st.syncSdhiPresence();
         st.sd.setCardPresent(true);
         st.sd.setBackingInfo(self.sd_image_path orelse "", self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
         st.syncSdhiPresence();

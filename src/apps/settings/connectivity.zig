@@ -92,6 +92,15 @@ pub const WifiAp = struct {
         if (self.rssi_dbm >= -88) return 1;
         return 0;
     }
+
+    pub fn signalQualityLabel(self: *const WifiAp) []const u8 {
+        return switch (self.signalBars()) {
+            4 => "Excellent",
+            3 => "Good",
+            2 => "Fair",
+            else => "Weak",
+        };
+    }
 };
 
 pub const WifiSettings = struct {
@@ -101,6 +110,7 @@ pub const WifiSettings = struct {
     aps: [max_wifi_aps]WifiAp = @splat(.{}),
     ap_count: usize = 0,
     selected_index: usize = 0,
+    scroll_offset: usize = 0,
     connected_ssid_buf: [max_ssid_len]u8 = @splat(0),
     connected_ssid_len: u8 = 0,
     ipv4_buf: [max_ip_len]u8 = @splat(0),
@@ -152,6 +162,32 @@ pub const WifiSettings = struct {
     pub fn clearScanResults(self: *WifiSettings) void {
         self.ap_count = 0;
         self.selected_index = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn clampScrollOffset(self: *WifiSettings, visible_rows: usize) void {
+        if (visible_rows == 0 or self.ap_count <= visible_rows) {
+            self.scroll_offset = 0;
+            return;
+        }
+        const max_off = self.ap_count - visible_rows;
+        if (self.scroll_offset > max_off) self.scroll_offset = max_off;
+    }
+
+    pub fn pagePrev(self: *WifiSettings, visible_rows: usize) bool {
+        self.clampScrollOffset(visible_rows);
+        if (visible_rows == 0 or self.scroll_offset == 0) return false;
+        self.scroll_offset = self.scroll_offset -| visible_rows;
+        return true;
+    }
+
+    pub fn pageNext(self: *WifiSettings, visible_rows: usize) bool {
+        self.clampScrollOffset(visible_rows);
+        if (visible_rows == 0 or self.ap_count <= visible_rows) return false;
+        const max_off = self.ap_count - visible_rows;
+        if (self.scroll_offset >= max_off) return false;
+        self.scroll_offset = @min(self.scroll_offset + visible_rows, max_off);
+        return true;
     }
 
     pub fn addScanResult(
@@ -279,6 +315,16 @@ pub const WifiSettings = struct {
         if (rssi >= -67) return 2;
         if (rssi >= -80) return 1;
         return 0;
+    }
+
+    /// Returns human-readable signal quality label for the active Wi-Fi link (`null` when unmeasured/disconnected).
+    pub fn connectedSignalQualityLabel(self: *const WifiSettings) ?[]const u8 {
+        if (!self.enabled or self.state != .connected) return null;
+        const rssi = self.rssi_dbm orelse return null;
+        if (rssi >= -55) return "Excellent";
+        if (rssi >= -67) return "Good";
+        if (rssi >= -78) return "Fair";
+        return "Weak";
     }
 };
 
@@ -795,4 +841,35 @@ test "honest wifi SNR and BLE signal telemetry defaults null and computes live S
     try std.testing.expect(bt.onDisconnected(42));
     try std.testing.expectEqual(@as(?i8, null), bt.rssi_dbm);
     try std.testing.expectEqual(@as(u8, 0), bt.devices[0].signalBars());
+}
+
+test "wifi signal quality labels and pagination scroll clamping" {
+    var wifi = WifiSettings.init();
+    wifi.setEnabled(true);
+    try wifi.addScanResult("StrongAP", -48, 6, .wpa3, true);
+    try wifi.addScanResult("GoodAP", -62, 1, .wpa2, false);
+    try wifi.addScanResult("FairAP", -74, 11, .wpa2, false);
+    try wifi.addScanResult("WeakAP", -85, 6, .open, false);
+
+    try std.testing.expectEqualStrings("Excellent", wifi.aps[0].signalQualityLabel());
+    try std.testing.expectEqualStrings("Good", wifi.aps[1].signalQualityLabel());
+    try std.testing.expectEqualStrings("Fair", wifi.aps[2].signalQualityLabel());
+    try std.testing.expectEqualStrings("Weak", wifi.aps[3].signalQualityLabel());
+
+    for (4..12) |_| {
+        try wifi.addScanResult("ExtraAP", -70, 6, .wpa2, false);
+    }
+    try std.testing.expect(!wifi.pagePrev(5));
+    try std.testing.expect(wifi.pageNext(5));
+    try std.testing.expectEqual(@as(usize, 5), wifi.scroll_offset);
+    try std.testing.expect(wifi.pageNext(5));
+    try std.testing.expectEqual(@as(usize, 7), wifi.scroll_offset);
+    try std.testing.expect(!wifi.pageNext(5));
+    try std.testing.expect(wifi.pagePrev(5));
+    try std.testing.expectEqual(@as(usize, 2), wifi.scroll_offset);
+    try std.testing.expect(wifi.pagePrev(5));
+    try std.testing.expectEqual(@as(usize, 0), wifi.scroll_offset);
+
+    wifi.clearScanResults();
+    try std.testing.expectEqual(@as(usize, 0), wifi.scroll_offset);
 }

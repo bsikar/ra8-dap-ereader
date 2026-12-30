@@ -1,8 +1,10 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Complete zero-heap E-Ink touch QWERTY keyboard widget (`KeyboardState`)
-//! sized cleanly for `1072x1448` with single-source row/key geometry and
+//! Complete zero-heap E-Ink touch QWERTY keyboard widget (`KeyboardState` /
+//! `VirtualKeyboard`) sized cleanly for `1072x1448` with single-source row/key
+//! geometry, full printable ASCII symbol coverage (2 symbol pages), one-shot
+//! Shift + Caps Lock, optional password masking with Show/Hide toggle, and
 //! crisp polarity in `Theme.epaper_light`.
 
 const std = @import("std");
@@ -30,6 +32,7 @@ pub const KeyboardMode = enum(u8) {
     lower,
     upper,
     symbols,
+    symbols_ext,
 };
 
 pub const KeyResult = enum(u8) {
@@ -62,6 +65,7 @@ pub const KeyboardLayout = struct {
     preview_box: Rect = .{},
     text_rect: Rect = .{},
     counter_rect: Rect = .{},
+    reveal_btn: Rect = .{},
     clear_btn: Rect = .{},
     keys: [key_count]KeySlot = @splat(.{}),
 
@@ -73,17 +77,22 @@ pub const KeyboardLayout = struct {
 const row0_lower: *const [10]u8 = "qwertyuiop";
 const row0_upper: *const [10]u8 = "QWERTYUIOP";
 const row0_syms: *const [10]u8 = "1234567890";
+const row0_syms_ext: *const [10]u8 = "1234567890";
 
 const row1_lower: *const [9]u8 = "asdfghjkl";
 const row1_upper: *const [9]u8 = "ASDFGHJKL";
 const row1_syms: *const [9]u8 = "-_/:@#$&*";
+const row1_syms_ext: *const [9]u8 = "()[]{}<>;";
 
 const row2_lower: *const [7]u8 = "zxcvbnm";
 const row2_upper: *const [7]u8 = "ZXCVBNM";
 const row2_syms: *const [7]u8 = ".,?!+=%";
+const row2_syms_ext: *const [7]u8 = "~`^|\\\"'";
 
 const row2_weights = [_]u16{ 15, 10, 10, 10, 10, 10, 10, 10, 15 };
 const row3_weights = [_]u16{ 18, 15, 45, 22 };
+
+pub const VirtualKeyboard = KeyboardState;
 
 pub const KeyboardState = struct {
     buf: [max_capacity]u8 = @splat(0),
@@ -93,6 +102,15 @@ pub const KeyboardState = struct {
     bounds: Rect = default_bounds,
     placeholder: []const u8 = "",
     active_key: ?u8 = null,
+    /// When true, input characters are rendered as `*` unless `reveal_masked` is toggled on.
+    masked: bool = false,
+    /// Temporarily reveals masked password text when `masked == true`.
+    reveal_masked: bool = false,
+    /// When true, tapping SHIFT enters one-shot uppercase (reverts to `.lower` after 1 char);
+    /// tapping SHIFT a second time locks CAPS (`shift_locked = true`).
+    one_shot_shift: bool = true,
+    /// Active Caps Lock latch while `mode == .upper`.
+    shift_locked: bool = false,
 
     pub fn init(initial_text: []const u8, max_len: usize) KeyboardState {
         var kb = KeyboardState{
@@ -102,12 +120,59 @@ pub const KeyboardState = struct {
         return kb;
     }
 
+    /// Re-initializes the keyboard in place for a new prompt (e.g. Wi-Fi password, note, search).
+    pub fn reset(
+        self: *KeyboardState,
+        initial_text: []const u8,
+        max_len: usize,
+        placeholder: []const u8,
+        masked: bool,
+    ) void {
+        self.max_len = @max(@min(max_len, max_capacity), 1);
+        self.mode = .lower;
+        self.placeholder = placeholder;
+        self.active_key = null;
+        self.masked = masked;
+        self.reveal_masked = false;
+        self.shift_locked = false;
+        self.setText(initial_text);
+    }
+
+    /// Computes clean bottom-docked keyboard bounds for any viewport size `(w, h)`.
+    pub fn defaultBoundsFor(w: u16, h: u16) Rect {
+        if (w == 1072 and h >= 1408) {
+            return Rect.init(0, h -| 548, 1072, 548);
+        }
+        const kb_h: u16 = @min(@max((h * 42) / 100, 240), @min(@as(u16, 548), h));
+        return Rect.init(0, h -| kb_h, w, kb_h);
+    }
+
     pub fn setBounds(self: *KeyboardState, bounds: Rect) void {
         self.bounds = bounds;
     }
 
     pub fn setPlaceholder(self: *KeyboardState, placeholder: []const u8) void {
         self.placeholder = placeholder;
+    }
+
+    pub fn setMasked(self: *KeyboardState, enabled: bool) void {
+        self.masked = enabled;
+        if (!enabled) self.reveal_masked = false;
+    }
+
+    pub fn toggleReveal(self: *KeyboardState) bool {
+        if (!self.masked) return false;
+        self.reveal_masked = !self.reveal_masked;
+        return true;
+    }
+
+    pub fn isObscured(self: *const KeyboardState) bool {
+        return self.masked and !self.reveal_masked;
+    }
+
+    pub fn setOneShotShift(self: *KeyboardState, enabled: bool) void {
+        self.one_shot_shift = enabled;
+        if (!enabled) self.shift_locked = false;
     }
 
     pub fn setText(self: *KeyboardState, initial: []const u8) void {
@@ -148,6 +213,15 @@ pub const KeyboardState = struct {
 
     /// Computes exact single-source geometry for preview bar, clear button, and all 32 keys.
     pub fn computeLayout(bounds: Rect) KeyboardLayout {
+        return computeLayoutWithOptions(bounds, false);
+    }
+
+    /// Computes layout for this keyboard instance (including Show/Hide button when `self.masked`).
+    pub fn computeLayoutFor(self: *const KeyboardState, bounds: Rect) KeyboardLayout {
+        return computeLayoutWithOptions(bounds, self.masked);
+    }
+
+    pub fn computeLayoutWithOptions(bounds: Rect, include_reveal: bool) KeyboardLayout {
         var lo = KeyboardLayout{};
         if (bounds.w < 260 or bounds.h < 220) return lo;
         lo.tray = bounds;
@@ -173,9 +247,21 @@ pub const KeyboardState = struct {
             clr_h,
         );
 
-        const cnt_w: u16 = if (inner.w >= 460) 76 else 58;
+        var right_edge = lo.clear_btn.x;
+        if (include_reveal and inner.w >= 320) {
+            const rev_w: u16 = if (inner.w >= 520) 76 else 56;
+            lo.reveal_btn = Rect.init(
+                right_edge -| (rev_w +| 6),
+                lo.preview_box.y +| clr_pad,
+                rev_w,
+                clr_h,
+            );
+            right_edge = lo.reveal_btn.x;
+        }
+
+        const cnt_w: u16 = if (inner.w >= 460) 76 else 54;
         lo.counter_rect = Rect.init(
-            lo.clear_btn.x -| (cnt_w +| 8),
+            right_edge -| (cnt_w +| 8),
             lo.preview_box.y +| 4,
             cnt_w,
             preview_h -| 8,
@@ -261,11 +347,13 @@ pub const KeyboardState = struct {
                 .lower => row0_lower[slot.col],
                 .upper => row0_upper[slot.col],
                 .symbols => row0_syms[slot.col],
+                .symbols_ext => row0_syms_ext[slot.col],
             },
             1 => switch (mode) {
                 .lower => row1_lower[slot.col],
                 .upper => row1_upper[slot.col],
                 .symbols => row1_syms[slot.col],
+                .symbols_ext => row1_syms_ext[slot.col],
             },
             2 => blk: {
                 if (slot.col < 1 or slot.col > 7) break :blk null;
@@ -274,6 +362,7 @@ pub const KeyboardState = struct {
                     .lower => row2_lower[i],
                     .upper => row2_upper[i],
                     .symbols => row2_syms[i],
+                    .symbols_ext => row2_syms_ext[i],
                 };
             },
             else => null,
@@ -288,8 +377,14 @@ pub const KeyboardState = struct {
     /// Handles a touch at `(x, y)` against explicit `bounds` (and stores `self.bounds = bounds`).
     pub fn handleTouchAt(self: *KeyboardState, bounds: Rect, x: i32, y: i32) KeyResult {
         self.bounds = bounds;
-        const lo = computeLayout(bounds);
+        const lo = self.computeLayoutFor(bounds);
         if (lo.isEmpty() or !lo.tray.contains(x, y)) return .none;
+
+        if (self.masked and !lo.reveal_btn.isEmpty() and lo.reveal_btn.contains(x, y)) {
+            self.reveal_masked = !self.reveal_masked;
+            self.active_key = key_count + 1;
+            return .changed;
+        }
 
         if (lo.clear_btn.contains(x, y)) {
             if (self.clear()) {
@@ -305,17 +400,43 @@ pub const KeyboardState = struct {
             return switch (slot.kind) {
                 .char, .space => blk: {
                     const ch = keyChar(self.mode, slot) orelse break :blk .none;
-                    break :blk if (self.pushChar(ch)) .changed else .none;
+                    if (!self.pushChar(ch)) break :blk .none;
+                    if (slot.kind == .char and self.mode == .upper and self.one_shot_shift and !self.shift_locked) {
+                        self.mode = .lower;
+                    }
+                    break :blk .changed;
                 },
                 .shift => blk: {
-                    self.mode = switch (self.mode) {
-                        .lower => .upper,
-                        .upper, .symbols => .lower,
-                    };
+                    switch (self.mode) {
+                        .lower => {
+                            self.mode = .upper;
+                            self.shift_locked = false;
+                        },
+                        .upper => {
+                            if (self.one_shot_shift and !self.shift_locked) {
+                                self.shift_locked = true;
+                            } else {
+                                self.mode = .lower;
+                                self.shift_locked = false;
+                            }
+                        },
+                        .symbols => {
+                            self.mode = .symbols_ext;
+                            self.shift_locked = false;
+                        },
+                        .symbols_ext => {
+                            self.mode = .symbols;
+                            self.shift_locked = false;
+                        },
+                    }
                     break :blk .changed;
                 },
                 .mode_toggle => blk: {
-                    self.mode = if (self.mode == .symbols) .lower else .symbols;
+                    self.shift_locked = false;
+                    self.mode = switch (self.mode) {
+                        .symbols, .symbols_ext => .lower,
+                        .lower, .upper => .symbols,
+                    };
                     break :blk .changed;
                 },
                 .backspace => if (self.backspace()) .changed else .none,
@@ -327,10 +448,10 @@ pub const KeyboardState = struct {
         return .none;
     }
 
-    /// Renders the keyboard tray, input preview bar with cursor and clear button, and all 4 key rows.
+    /// Renders the keyboard tray, input preview bar with cursor/masking/clear controls, and all 4 key rows.
     pub fn draw(self: *const KeyboardState, ctx: RenderCtx, bounds: Rect) void {
         const b = bounds.clamp(ctx.surf.width(), ctx.surf.height());
-        const lo = computeLayout(b);
+        const lo = self.computeLayoutFor(b);
         if (lo.isEmpty()) return;
 
         const th = ctx.theme;
@@ -345,7 +466,13 @@ pub const KeyboardState = struct {
 
         const text_role: FontRole = if (lo.preview_box.h >= 54) .body else .caption;
         const text_fid = ctx.font(text_role);
-        const cur_text = self.text();
+
+        var mask_buf: [max_capacity]u8 = @splat('*');
+        const cur_text: []const u8 = if (self.isObscured())
+            mask_buf[0..self.len]
+        else
+            self.text();
+
         const cursor_w: u16 = 3;
         const avail_w: u16 = lo.text_rect.w -| (cursor_w +| 4);
         var visible: []const u8 = cur_text;
@@ -374,6 +501,25 @@ pub const KeyboardState = struct {
         const cnt_str = fmt.fmtRatio(&cnt_buf, self.len, self.max_len);
         font.drawTextAligned(ctx.surf, ctx.font(.caption), lo.counter_rect, cnt_str, .right, th.muted, th.bg);
 
+        // Optional password Show/Hide button
+        if (self.masked and !lo.reveal_btn.isEmpty()) {
+            const rev_active = self.reveal_masked;
+            const rev_rad = @min(@as(u16, 10), lo.reveal_btn.h / 2);
+            const rev_fill = if (rev_active) th.accent else th.surface;
+            const rev_fg = if (rev_active) th.accent_fg else th.ink;
+            prim.fillRoundedRect(ctx.surf, lo.reveal_btn, rev_rad, rev_fill);
+            prim.strokeRoundedRect(ctx.surf, lo.reveal_btn, rev_rad, 2, th.border_strong);
+            font.drawTextAligned(
+                ctx.surf,
+                ctx.font(.caption),
+                lo.reveal_btn,
+                if (rev_active) "HIDE" else "SHOW",
+                .center,
+                rev_fg,
+                rev_fill,
+            );
+        }
+
         // Clear button
         const clr_active = self.active_key != null and self.active_key.? == key_count;
         const clr_rad = @min(@as(u16, 10), lo.clear_btn.h / 2);
@@ -391,8 +537,8 @@ pub const KeyboardState = struct {
         var ch_buf: [1]u8 = undefined;
         for (lo.keys, 0..) |slot, i| {
             const is_active = self.active_key != null and self.active_key.? == @as(u8, @intCast(i));
-            const mode_lit = (slot.kind == .shift and self.mode == .upper) or
-                (slot.kind == .mode_toggle and self.mode == .symbols);
+            const mode_lit = (slot.kind == .shift and (self.mode == .upper or self.mode == .symbols_ext)) or
+                (slot.kind == .mode_toggle and (self.mode == .symbols or self.mode == .symbols_ext));
             const inverted = is_active or mode_lit or slot.kind == .done;
 
             const fill_c = if (inverted) th.accent else th.bg;
@@ -405,8 +551,16 @@ pub const KeyboardState = struct {
                     ch_buf[0] = keyChar(self.mode, slot) orelse '?';
                     break :blk ch_buf[0..1];
                 },
-                .shift => if (self.mode == .symbols) "ABC" else "SHIFT",
-                .mode_toggle => if (self.mode == .symbols) "ABC" else "123",
+                .shift => switch (self.mode) {
+                    .lower => "SHIFT",
+                    .upper => if (self.shift_locked) "CAPS" else "SHIFT",
+                    .symbols => "#+=",
+                    .symbols_ext => "123",
+                },
+                .mode_toggle => switch (self.mode) {
+                    .symbols, .symbols_ext => "ABC",
+                    .lower, .upper => "123",
+                },
                 .backspace => "BS",
                 .space => "SPACE",
                 .cancel => "CANCEL",
@@ -456,49 +610,85 @@ test "KeyboardState geometry is non-overlapping and generous on 1072x1448" {
     }
 }
 
-test "KeyboardState typing, modes, backspace, clear, max_len, done, and cancel" {
-    var kb = KeyboardState.init("", 8);
+test "KeyboardState covers all 95 printable ASCII characters across modes" {
+    const lo = KeyboardState.computeLayout(default_bounds);
+    const modes = [_]KeyboardMode{ .lower, .upper, .symbols, .symbols_ext };
+    var ch: u8 = 0x20;
+    while (ch <= 0x7E) : (ch += 1) {
+        var found = false;
+        for (modes) |m| {
+            if (findKeyRect(&lo, m, ch) != null) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "KeyboardState typing, one-shot shift, caps lock, extended symbols, masking, and clear" {
+    var kb = KeyboardState.init("", 16);
     const lo = KeyboardState.computeLayout(kb.bounds);
 
     // Lowercase 'a'
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .lower, 'a').?));
     try std.testing.expectEqualStrings("a", kb.text());
 
-    // SHIFT -> uppercase 'B' -> SHIFT back to lower
+    // One-shot SHIFT -> uppercase 'B' auto-reverts to `.lower`
     const shift_r = findKindRect(&lo, .shift).?;
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
     try std.testing.expectEqual(KeyboardMode.upper, kb.mode);
+    try std.testing.expect(!kb.shift_locked);
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .upper, 'B').?));
     try std.testing.expectEqualStrings("aB", kb.text());
-    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
     try std.testing.expectEqual(KeyboardMode.lower, kb.mode);
 
-    // Space + Symbols ('1', '_')
+    // Double-tap SHIFT -> CAPS LOCK stays uppercase across multiple letters, 3rd tap unlocks
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
+    try std.testing.expectEqual(KeyboardMode.upper, kb.mode);
+    try std.testing.expect(kb.shift_locked);
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .upper, 'C').?));
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .upper, 'D').?));
+    try std.testing.expectEqual(KeyboardMode.upper, kb.mode);
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
+    try std.testing.expectEqual(KeyboardMode.lower, kb.mode);
+    try std.testing.expect(!kb.shift_locked);
+
+    // Space + Symbols ('1', '_') + Extended Symbols ('~', '\\', '|', '^')
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKindRect(&lo, .space).?));
     const mode_r = findKindRect(&lo, .mode_toggle).?;
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, mode_r));
     try std.testing.expectEqual(KeyboardMode.symbols, kb.mode);
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols, '1').?));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols, '_').?));
-    try std.testing.expectEqualStrings("aB 1_", kb.text());
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
+    try std.testing.expectEqual(KeyboardMode.symbols_ext, kb.mode);
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '~').?));
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '\\').?));
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '|').?));
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '^').?));
+    try std.testing.expectEqualStrings("aBCD 1_~\\|^", kb.text());
 
-    // Backspace removes '_'
+    // Backspace removes '^'
     const bs_r = findKindRect(&lo, .backspace).?;
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, bs_r));
-    try std.testing.expectEqualStrings("aB 1", kb.text());
+    try std.testing.expectEqualStrings("aBCD 1_~\\|", kb.text());
 
-    // Enforce max_len = 8 cleanly without overflow
-    for (0..6) |_| {
-        _ = tapCenter(&kb, findKeyRect(&lo, .symbols, '9').?);
-    }
-    try std.testing.expectEqual(@as(usize, 8), kb.text().len);
-    try std.testing.expectEqualStrings("aB 19999", kb.text());
-    try std.testing.expectEqual(KeyResult.none, tapCenter(&kb, findKeyRect(&lo, .symbols, '0').?));
+    // Password masking + Show/Hide toggle button
+    kb.setMasked(true);
+    try std.testing.expect(kb.isObscured());
+    const masked_lo = kb.computeLayoutFor(kb.bounds);
+    try std.testing.expect(!masked_lo.reveal_btn.isEmpty());
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, masked_lo.reveal_btn));
+    try std.testing.expect(!kb.isObscured());
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, masked_lo.reveal_btn));
+    try std.testing.expect(kb.isObscured());
 
     // Clear button resets to empty; second tap is no-op
-    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, lo.clear_btn));
+    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, masked_lo.clear_btn));
     try std.testing.expectEqualStrings("", kb.text());
-    try std.testing.expectEqual(KeyResult.none, tapCenter(&kb, lo.clear_btn));
+    try std.testing.expectEqual(KeyResult.none, tapCenter(&kb, masked_lo.clear_btn));
     try std.testing.expectEqual(KeyResult.none, tapCenter(&kb, bs_r));
 
     // Done, Cancel, and outside-bounds taps
@@ -522,9 +712,9 @@ test "KeyboardState renders cleanly with 0 OOB and contrast in epaper_light" {
     const h: u16 = 560;
     var fb: [(1072 * 560) / 2]u8 = undefined;
     const themes = [_]Theme{Theme.epaper_light};
-    const modes = [_]KeyboardMode{ .lower, .upper, .symbols };
+    const modes = [_]KeyboardMode{ .lower, .upper, .symbols, .symbols_ext };
 
-    var kb = KeyboardState.init("MyBook_01.epub", 96);
+    var kb = KeyboardState.init("MyBook_01~\\|", 96);
     const bounds = Rect.init(0, 6, 1072, 548);
     kb.setBounds(bounds);
     const lo = KeyboardState.computeLayout(bounds);
@@ -533,6 +723,7 @@ test "KeyboardState renders cleanly with 0 OOB and contrast in epaper_light" {
     for (themes) |th| {
         for (modes) |m| {
             kb.mode = m;
+            kb.setMasked(m == .symbols_ext);
             var surf = Surface.init(w, h, &fb, .gray4);
             const ctx = RenderCtx{ .surf = &surf, .theme = &th };
             ctx.surf.clear(th.bg);

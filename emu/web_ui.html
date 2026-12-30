@@ -1220,7 +1220,10 @@ progress {
           <input type="checkbox" id="elf-reboot" checked>
           <span>Reboot after upload</span>
         </label>
-        <button type="button" class="btn-primary" id="btn-upload-elf">Upload ELF</button>
+        <div class="row" style="gap:6px;">
+          <button type="button" id="btn-abort-elf" hidden>Abort</button>
+          <button type="button" class="btn-primary" id="btn-upload-elf">Upload ELF</button>
+        </div>
       </div>
       <progress id="elf-progress" max="100" value="0" hidden></progress>
       <p class="status-msg" id="elf-status">Select a compiled cpu0.elf or cpu1.elf binary (magic bytes 7F 45 4C 46).</p>
@@ -1238,6 +1241,7 @@ progress {
             <option value="BOOKS/">BOOKS/</option>
             <option value="MUSIC/">MUSIC/</option>
             <option value="DICTS/">DICTS/</option>
+            <option value="FONTS/">FONTS/</option>
             <option value="APPS/">APPS/</option>
             <option value="CUSTOM">Custom subfolder...</option>
           </select>
@@ -1247,10 +1251,13 @@ progress {
           <input type="text" class="text-input mono" id="sd-custom-folder" placeholder="BOOKS/Manga/">
         </label>
       </div>
-      <input type="file" class="file-input" id="sd-file" accept=".epub,.cbz,.flac,.mp3,.wav,.aiff,.aif,.cue,.rdic,.jpg,.jpeg,.png,.txt" aria-label="Select file for microSD card">
+      <input type="file" class="file-input" id="sd-file" accept=".epub,.cbz,.pdf,.rbook,.djvu,.fwapp,.ttf,.rdic,.flac,.mp3,.wav,.aiff,.aif,.cue,.jpg,.jpeg,.png,.txt" aria-label="Select file for microSD card">
       <div class="row-between">
-        <span class="hint">EPUB, CBZ, FLAC, MP3, WAV, RDIC, assets</span>
-        <button type="button" class="btn-primary" id="btn-upload-sd">Upload to SD</button>
+        <span class="hint">EPUB, CBZ, PDF, RBOOK, DJVU, FWAPP, TTF, FLAC, MP3, WAV, RDIC</span>
+        <div class="row" style="gap:6px;">
+          <button type="button" id="btn-abort-sd" hidden>Abort</button>
+          <button type="button" class="btn-primary" id="btn-upload-sd">Upload to SD</button>
+        </div>
       </div>
       <progress id="sd-progress" max="100" value="0" hidden></progress>
       <p class="status-msg" id="sd-status"></p>
@@ -1457,6 +1464,7 @@ progress {
   var elfFileInput = document.getElementById("elf-file");
   var elfRebootChk = document.getElementById("elf-reboot");
   var btnUploadElf = document.getElementById("btn-upload-elf");
+  var btnAbortElf = document.getElementById("btn-abort-elf");
   var elfProgress = document.getElementById("elf-progress");
   var elfStatus = document.getElementById("elf-status");
 
@@ -1466,6 +1474,7 @@ progress {
   var sdCustomFolder = document.getElementById("sd-custom-folder");
   var sdFileInput = document.getElementById("sd-file");
   var btnUploadSd = document.getElementById("btn-upload-sd");
+  var btnAbortSd = document.getElementById("btn-abort-sd");
   var sdProgress = document.getElementById("sd-progress");
   var sdStatus = document.getElementById("sd-status");
   var sdFileList = document.getElementById("sd-file-list");
@@ -2251,6 +2260,8 @@ progress {
   }
 
   function stopAudio() {
+    audioState.sessionGen = (audioState.sessionGen || 0) + 1;
+    audioState.starting = false;
     audioState.enabled = false;
     setAudioButtonUI(false);
     if (audioState.pollTimer) {
@@ -2275,11 +2286,15 @@ progress {
   }
 
   function startAudio() {
+    if (audioState.starting || audioState.enabled) return;
     var AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) {
       showToast("WebAudio unavailable in this browser");
       return;
     }
+    audioState.starting = true;
+    var gen = (audioState.sessionGen || 0) + 1;
+    audioState.sessionGen = gen;
     if (!audioState.ctx) {
       audioState.ctx = new AudioCtx();
       audioState.gain = audioState.ctx.createGain();
@@ -2287,12 +2302,16 @@ progress {
       audioState.gain.connect(audioState.ctx.destination);
     }
     audioState.ctx.resume().then(function () {
+      if (audioState.sessionGen !== gen) return;
+      audioState.starting = false;
       audioState.enabled = true;
       audioState.nextTime = audioState.ctx.currentTime + 0.06;
       setAudioButtonUI(true);
       showToast("Live audio active");
       pollAudioOnce();
     }).catch(function (err) {
+      if (audioState.sessionGen !== gen) return;
+      audioState.starting = false;
       showToast("Audio unlock failed: " + err.message);
     });
   }
@@ -2341,6 +2360,7 @@ progress {
 
   function pollAudioOnce() {
     if (!audioState.enabled || audioState.polling) return;
+    var gen = audioState.sessionGen || 0;
     audioState.polling = true;
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
     audioState.abortCtrl = ctrl;
@@ -2365,6 +2385,7 @@ progress {
         return { buf: buf, rate: rate };
       });
     }).then(function (res) {
+      if (audioState.sessionGen !== gen) return;
       audioState.polling = false;
       audioState.abortCtrl = null;
       if (!audioState.enabled) return;
@@ -2375,6 +2396,7 @@ progress {
         scheduleNextAudioPoll(60);
       }
     }).catch(function () {
+      if (audioState.sessionGen !== gen) return;
       audioState.polling = false;
       audioState.abortCtrl = null;
       if (audioState.enabled) scheduleNextAudioPoll(250);
@@ -2520,10 +2542,22 @@ progress {
     xhr.onerror = function () {
       onFail("Network error");
     };
+    xhr.onabort = function () {
+      onFail("Upload aborted");
+    };
     xhr.send(file);
+    return xhr;
   }
 
+  btnAbortElf.addEventListener("click", function () {
+    if (state.activeElfXhr) {
+      try { state.activeElfXhr.abort(); } catch (_) {}
+      state.activeElfXhr = null;
+    }
+  });
+
   btnUploadElf.addEventListener("click", function () {
+    if (state.elfUploading) return;
     var file = elfFileInput.files && elfFileInput.files[0];
     if (!file) {
       elfStatus.setAttribute("data-tone", "err");
@@ -2535,9 +2569,13 @@ progress {
       elfStatus.textContent = "ELF exceeds 16 MiB limit (" + formatBytes(file.size) + ").";
       return;
     }
+    state.elfUploading = true;
+    btnUploadElf.disabled = true;
     file.slice(0, 4).arrayBuffer().then(function (hdrBuf) {
       var b = new Uint8Array(hdrBuf);
       if (b.length < 4 || b[0] !== 0x7f || b[1] !== 0x45 || b[2] !== 0x4c || b[3] !== 0x46) {
+        state.elfUploading = false;
+        btnUploadElf.disabled = false;
         elfStatus.setAttribute("data-tone", "err");
         elfStatus.textContent = "Invalid ELF magic: expected 7F 45 4C 46 (\\x7fELF).";
         return;
@@ -2546,22 +2584,32 @@ progress {
       var url = "/api/elf?slot=" + encodeURIComponent(state.elfSlot) +
         "&name=" + encodeURIComponent(file.name) +
         "&reboot=" + rebootFlag;
-      btnUploadElf.disabled = true;
+      btnAbortElf.hidden = false;
       elfStatus.removeAttribute("data-tone");
       elfStatus.textContent = "Uploading " + file.name + " (" + formatBytes(file.size) + ")...";
-      xhrUploadBinary(url, file, elfProgress, function () {
+      state.activeElfXhr = xhrUploadBinary(url, file, elfProgress, function () {
+        state.elfUploading = false;
+        state.activeElfXhr = null;
         btnUploadElf.disabled = false;
+        btnAbortElf.hidden = true;
         elfStatus.setAttribute("data-tone", "ok");
         elfStatus.textContent = "Uploaded " + file.name + " to " + state.elfSlot + ".";
         showToast("ELF flashed to " + state.elfSlot);
         fetchStatus();
         fetchFrame(true);
       }, function (errMsg) {
+        state.elfUploading = false;
+        state.activeElfXhr = null;
         btnUploadElf.disabled = false;
+        btnAbortElf.hidden = true;
         elfStatus.setAttribute("data-tone", "err");
         elfStatus.textContent = "ELF upload failed: " + errMsg;
       });
     }).catch(function () {
+      state.elfUploading = false;
+      state.activeElfXhr = null;
+      btnUploadElf.disabled = false;
+      btnAbortElf.hidden = true;
       elfStatus.setAttribute("data-tone", "err");
       elfStatus.textContent = "Could not read file header.";
     });
@@ -2583,7 +2631,15 @@ progress {
     return rel;
   }
 
+  btnAbortSd.addEventListener("click", function () {
+    if (state.activeSdXhr) {
+      try { state.activeSdXhr.abort(); } catch (_) {}
+      state.activeSdXhr = null;
+    }
+  });
+
   btnUploadSd.addEventListener("click", function () {
+    if (state.sdUploading) return;
     var file = sdFileInput.files && sdFileInput.files[0];
     if (!file) {
       sdStatus.setAttribute("data-tone", "err");
@@ -2602,19 +2658,27 @@ progress {
       sdStatus.textContent = "Invalid SD path (no '..' or leading '/').";
       return;
     }
+    state.sdUploading = true;
     btnUploadSd.disabled = true;
+    btnAbortSd.hidden = false;
     sdStatus.removeAttribute("data-tone");
     sdStatus.textContent = "Uploading " + relPath + " (0%, " + formatBytes(file.size) + ")...";
     var url = "/api/sd/upload?path=" + encodeURIComponent(relPath);
-    xhrUploadBinary(url, file, sdProgress, function () {
+    state.activeSdXhr = xhrUploadBinary(url, file, sdProgress, function () {
+      state.sdUploading = false;
+      state.activeSdXhr = null;
       btnUploadSd.disabled = false;
+      btnAbortSd.hidden = true;
       sdStatus.setAttribute("data-tone", "ok");
       sdStatus.textContent = "Saved " + relPath + " (" + formatBytes(file.size) + ") to microSD.";
       showToast("Saved " + relPath);
       fetchSdList();
       fetchStatus();
     }, function (errMsg) {
+      state.sdUploading = false;
+      state.activeSdXhr = null;
       btnUploadSd.disabled = false;
+      btnAbortSd.hidden = true;
       sdStatus.setAttribute("data-tone", "err");
       sdStatus.textContent = "SD upload failed: " + errMsg;
     }, function (pct, loaded, total, mbPerSec) {
@@ -2622,6 +2686,26 @@ progress {
         formatBytes(loaded) + " / " + formatBytes(total) + ", " + mbPerSec.toFixed(1) + " MB/s)";
     });
   });
+
+  function cleanupBeforeUnload() {
+    if (state.sse) {
+      try { state.sse.close(); } catch (_) {}
+      state.sse = null;
+    }
+    if (state.activeElfXhr) {
+      try { state.activeElfXhr.abort(); } catch (_) {}
+      state.activeElfXhr = null;
+    }
+    if (state.activeSdXhr) {
+      try { state.activeSdXhr.abort(); } catch (_) {}
+      state.activeSdXhr = null;
+    }
+    if (audioState.enabled || audioState.starting) {
+      stopAudio();
+    }
+  }
+  window.addEventListener("pagehide", cleanupBeforeUnload);
+  window.addEventListener("beforeunload", cleanupBeforeUnload);
 
   function renderSdFiles(data) {
     var entries = [];

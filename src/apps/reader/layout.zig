@@ -10,6 +10,7 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const library_mod = @import("library.zig");
 const settings_mod = @import("settings.zig");
+const annotations_mod = @import("annotations.zig");
 
 pub const Rect = ui_gfx.Rect;
 
@@ -18,16 +19,22 @@ pub const LibraryLayout = struct {
     header: Rect,
     home_pill: Rect,
     search_box: Rect,
+    search_clear_btn: Rect,
     view_pill: Rect,
     sort_pill: Rect,
     tabs_bar: Rect,
     all_tab: Rect,
     epub_tab: Rect,
     cbz_tab: Rect,
+    pdf_tab: Rect,
+    rbook_tab: Rect,
     content: Rect,
+    scrollbar: Rect,
     footer: Rect,
     footer_left: Rect,
+    prev_page_pill: Rect,
     footer_right: Rect,
+    next_page_pill: Rect,
 
     pub fn compute(w: u16, h: u16) LibraryLayout {
         return computeForShelf(w, h, true);
@@ -38,12 +45,16 @@ pub const LibraryLayout = struct {
         const top_s = vp.splitTop(64);
         const tabs_bar = if (show_tabs) top_s.rest.splitTop(46).top else Rect{};
         const after_tabs = if (show_tabs) top_s.rest.splitTop(46).rest else top_s.rest;
-        const bot_s = after_tabs.splitBottom(40);
+        const bot_s = after_tabs.splitBottom(48);
 
         const content = if (bot_s.rest.h > 8)
             Rect.init(bot_s.rest.x, bot_s.rest.y + 8, bot_s.rest.w, bot_s.rest.h - 8)
         else
             bot_s.rest;
+        const scrollbar = if (w >= 120 and content.h >= 48)
+            Rect.init(w -| 10, content.y +| 4, 6, content.h -| 8)
+        else
+            Rect{};
 
         const hdr_in = top_s.top.insetXY(16, 11);
         const home_w: u16 = @min(108, hdr_in.w / 3);
@@ -58,36 +69,100 @@ pub const LibraryLayout = struct {
 
         const home_pill = Rect.init(16, 12, home_w, @min(40, top_s.top.h -| 12));
         const search_box = if (r4.rest.w >= 48) r4.rest else Rect{};
+        const search_clear_btn = if (search_box.w >= 110 and search_box.h >= 24)
+            Rect.init(search_box.right() -| 36, search_box.y +| 4, 30, search_box.h -| 8)
+        else
+            Rect{};
         const view_pill = Rect.init(r3.right.x, 12, r3.right.w, @min(40, top_s.top.h -| 12));
         const sort_pill = Rect.init(r1.right.x, 12, r1.right.w, @min(40, top_s.top.h -| 12));
 
+        const compact_tabs = w < 640;
+        const tab_gap: u16 = if (compact_tabs) 6 else 8;
         const tab_h: u16 = if (show_tabs) @min(32, tabs_bar.h -| 14) else 0;
         const tab_y: u16 = if (show_tabs) tabs_bar.y +| 7 else 0;
-        const all_tab = if (show_tabs) Rect.init(16, tab_y, @min(72, w -| 32), tab_h) else Rect{};
-        const epub_x: u16 = all_tab.right() +| 10;
-        const epub_tab = if (show_tabs and epub_x + 84 + 16 <= w) Rect.init(epub_x, tab_y, 84, tab_h) else Rect{};
-        const cbz_x: u16 = epub_tab.right() +| 10;
-        const cbz_tab = if (show_tabs and !epub_tab.isEmpty() and cbz_x + 76 + 16 <= w) Rect.init(cbz_x, tab_y, 76, tab_h) else Rect{};
+        const all_w: u16 = if (compact_tabs) 54 else 64;
+        const epub_w: u16 = if (compact_tabs) 70 else 78;
+        const cbz_w: u16 = if (compact_tabs) 64 else 72;
+        const pdf_w: u16 = if (compact_tabs) 64 else 72;
+        const rbook_w: u16 = if (compact_tabs) 82 else 90;
 
-        const foot_in = bot_s.bottom.insetXY(24, 8);
-        const foot_split = foot_in.splitLeft(foot_in.w / 2);
+        const all_tab = if (show_tabs) Rect.init(16, tab_y, @min(all_w, w -| 32), tab_h) else Rect{};
+        const epub_x: u16 = all_tab.right() +| tab_gap;
+        const epub_tab = if (show_tabs and epub_x + epub_w + 16 <= w) Rect.init(epub_x, tab_y, epub_w, tab_h) else Rect{};
+        const cbz_x: u16 = epub_tab.right() +| tab_gap;
+        const cbz_tab = if (show_tabs and !epub_tab.isEmpty() and cbz_x + cbz_w + 16 <= w) Rect.init(cbz_x, tab_y, cbz_w, tab_h) else Rect{};
+        const pdf_x: u16 = cbz_tab.right() +| tab_gap;
+        const pdf_tab = if (show_tabs and !cbz_tab.isEmpty() and pdf_x + pdf_w + 16 <= w) Rect.init(pdf_x, tab_y, pdf_w, tab_h) else Rect{};
+        const rbook_x: u16 = pdf_tab.right() +| tab_gap;
+        const rbook_tab = if (show_tabs and !pdf_tab.isEmpty() and rbook_x + rbook_w + 16 <= w) Rect.init(rbook_x, tab_y, rbook_w, tab_h) else Rect{};
+
+        const foot_in = bot_s.bottom.insetXY(16, 6);
+        const fgap: u16 = 8;
+        const btn_w: u16 = if (w < 640) 76 else 104;
+        const pg_w: u16 = if (w < 640) 96 else 132;
+        var prev_page_pill = Rect{};
+        var next_page_pill = Rect{};
+        var footer_left = Rect{};
+        var footer_right = Rect{};
+        if (foot_in.w >= btn_w * 2 + pg_w + fgap * 3 + 60) {
+            next_page_pill = Rect.init(foot_in.right() -| btn_w, foot_in.y, btn_w, foot_in.h);
+            footer_right = Rect.init(next_page_pill.x -| (fgap +| pg_w), foot_in.y, pg_w, foot_in.h);
+            prev_page_pill = Rect.init(footer_right.x -| (fgap +| btn_w), foot_in.y, btn_w, foot_in.h);
+            footer_left = Rect.init(foot_in.x, foot_in.y, prev_page_pill.x -| (foot_in.x +| fgap), foot_in.h);
+        } else {
+            const foot_split = foot_in.splitLeft(foot_in.w / 2);
+            footer_left = foot_split.left;
+            footer_right = foot_split.rest;
+        }
 
         return .{
             .viewport = vp,
             .header = top_s.top,
             .home_pill = home_pill,
             .search_box = search_box,
+            .search_clear_btn = search_clear_btn,
             .view_pill = view_pill,
             .sort_pill = sort_pill,
             .tabs_bar = tabs_bar,
             .all_tab = all_tab,
             .epub_tab = epub_tab,
             .cbz_tab = cbz_tab,
+            .pdf_tab = pdf_tab,
+            .rbook_tab = rbook_tab,
             .content = content,
+            .scrollbar = scrollbar,
             .footer = bot_s.bottom,
-            .footer_left = foot_split.left,
-            .footer_right = foot_split.rest,
+            .footer_left = footer_left,
+            .prev_page_pill = prev_page_pill,
+            .footer_right = footer_right,
+            .next_page_pill = next_page_pill,
         };
+    }
+
+    pub fn tabsRightEdge(self: LibraryLayout) u16 {
+        if (!self.rbook_tab.isEmpty()) return self.rbook_tab.right();
+        if (!self.pdf_tab.isEmpty()) return self.pdf_tab.right();
+        if (!self.cbz_tab.isEmpty()) return self.cbz_tab.right();
+        if (!self.epub_tab.isEmpty()) return self.epub_tab.right();
+        return self.all_tab.right();
+    }
+
+    pub fn gridCardMenuRect(card: Rect) Rect {
+        if (card.w < 96 or card.h < 120) return .{};
+        const cover_h: u16 = (card.h * 68) / 100;
+        const cover_bot: u16 = card.y +| 14 +| cover_h;
+        const btn_w: u16 = 38;
+        const btn_h: u16 = 28;
+        const by: u16 = cover_bot +| 8;
+        if (@as(u32, by) + btn_h + 4 > card.bottom()) return .{};
+        return Rect.init(card.right() -| (btn_w +| 12), by, btn_w, btn_h);
+    }
+
+    pub fn listRowMenuRect(row: Rect) Rect {
+        if (row.w < 160 or row.h < 40) return .{};
+        const btn_w: u16 = 42;
+        const btn_h: u16 = @min(32, row.h -| 12);
+        return Rect.init(row.right() -| (btn_w +| 10), row.y +| (row.h -| btn_h) / 2, btn_w, btn_h);
     }
 
     pub fn shelfMetrics(self: LibraryLayout, shelf: *const library_mod.LibraryShelf) library_mod.LayoutMetrics {
@@ -142,7 +217,11 @@ pub const ReadingLayout = struct {
     footer_right: Rect,
     hud_bar: Rect,
     hud_shadow: Rect,
-    hud_slots: [6]Rect,
+    hud_slots: [7]Rect,
+    zoom_bar: Rect,
+    zoom_out_pill: Rect,
+    zoom_reset_pill: Rect,
+    zoom_in_pill: Rect,
 
     pub fn compute(w: u16, h: u16, margins: settings_mod.Margins, rtl: bool) ReadingLayout {
         return computeWithChrome(w, h, margins, rtl, true, .full);
@@ -223,12 +302,34 @@ pub const ReadingLayout = struct {
 
         const hud_bar = vp.splitTop(60).top;
         const hud_shadow = if (h > 66) Rect.init(0, 60, w, 6) else Rect{};
-        var hud_slots: [6]Rect = @splat(.{});
-        const zone_w: u16 = w / 6;
-        for (0..6) |zi| {
+        var hud_slots: [7]Rect = @splat(.{});
+        const zone_w: u16 = w / 7;
+        for (0..7) |zi| {
             const zx: u16 = @intCast(zi * @as(usize, zone_w));
-            const zw: u16 = if (zi == 5) (w -| zx) else zone_w;
+            const zw: u16 = if (zi == 6) (w -| zx) else zone_w;
             hud_slots[zi] = Rect.init(zx, 0, zw, hud_bar.h);
+        }
+
+        // Floating Zoom [-] / 100% / [+] control bar placed opposite the zoom minimap corner.
+        var zoom_bar = Rect{};
+        var zoom_out_pill = Rect{};
+        var zoom_reset_pill = Rect{};
+        var zoom_in_pill = Rect{};
+        if (page_rect.w >= 180 and page_rect.h >= 120) {
+            const zb_w: u16 = @min(224, page_rect.w -| 24);
+            const zb_h: u16 = 42;
+            const zb_x: u16 = if (rtl) (page_rect.right() -| (zb_w +| 12)) else (page_rect.x +| 12);
+            const zb_y: u16 = page_rect.bottom() -| (zb_h +| 12);
+            zoom_bar = Rect.init(zb_x, zb_y, zb_w, zb_h).clamp(w, h);
+            const zin = zoom_bar.insetXY(6, 5);
+            const zbtn_w: u16 = @min(48, zin.w / 4);
+            const zgap: u16 = 6;
+            if (zin.w >= zbtn_w * 2 + zgap * 2 + 40) {
+                zoom_out_pill = Rect.init(zin.x, zin.y, zbtn_w, zin.h);
+                zoom_in_pill = Rect.init(zin.right() -| zbtn_w, zin.y, zbtn_w, zin.h);
+                const rx = zoom_out_pill.right() +| zgap;
+                zoom_reset_pill = Rect.init(rx, zin.y, zoom_in_pill.x -| (rx +| zgap), zin.h);
+            }
         }
 
         return .{
@@ -248,11 +349,15 @@ pub const ReadingLayout = struct {
             .hud_bar = hud_bar,
             .hud_shadow = hud_shadow,
             .hud_slots = hud_slots,
+            .zoom_bar = zoom_bar,
+            .zoom_out_pill = zoom_out_pill,
+            .zoom_reset_pill = zoom_reset_pill,
+            .zoom_in_pill = zoom_in_pill,
         };
     }
 
     pub fn hudPillRect(self: ReadingLayout, idx: usize) Rect {
-        return self.hud_slots[idx].insetXY(8, 10);
+        return self.hud_slots[idx].insetXY(6, 10);
     }
 };
 
@@ -263,7 +368,13 @@ pub const TocLayout = struct {
     header: Rect,
     header_title: Rect,
     header_count: Rect,
+    close_btn: Rect,
     rows_area: Rect,
+    scrollbar: Rect,
+    footer: Rect,
+    prev_pill: Rect,
+    page_label: Rect,
+    next_pill: Rect,
 
     pub const row_top: u16 = 72;
     pub const row_pitch: u16 = 54;
@@ -284,19 +395,50 @@ pub const TocLayout = struct {
             Rect{};
 
         const hdr = Rect.init(drawer.x +| 2, 2, drawer.w -| 4, @min(57, h -| 2));
-        const has_count = drawer.w >= 240;
-        const count_w: u16 = if (has_count) 86 else 0;
-        const header_count = if (has_count)
-            Rect.init(drawer.x +| drawer.w -| 104, 15, count_w, 30)
+        const close_w: u16 = 38;
+        const close_btn = if (drawer.w >= 140)
+            Rect.init(drawer.right() -| (close_w +| 10), 11, close_w, 36)
         else
             Rect{};
+        const has_count = drawer.w >= 260;
+        const count_w: u16 = if (has_count) 74 else 0;
+        const header_count = if (has_count)
+            Rect.init(close_btn.x -| (count_w +| 8), 14, count_w, 30)
+        else
+            Rect{};
+        const title_right: u16 = if (!header_count.isEmpty()) header_count.x -| 8 else if (!close_btn.isEmpty()) close_btn.x -| 8 else drawer.right() -| 12;
         const header_title = Rect.init(
             drawer.x +| 54,
             12,
-            drawer.w -| (if (has_count) @as(u16, 168) else @as(u16, 72)),
+            title_right -| (drawer.x +| 54),
             36,
         );
-        const rows_area = Rect.init(drawer.x +| 14, row_top, drawer.w -| 28, h -| (row_top +| 12));
+
+        const foot_h: u16 = 52;
+        const footer = if (h > row_top + foot_h + 24)
+            Rect.init(drawer.x +| 2, h -| (foot_h +| 2), drawer.w -| 4, foot_h)
+        else
+            Rect{};
+        var prev_pill = Rect{};
+        var page_label = Rect{};
+        var next_pill = Rect{};
+        if (!footer.isEmpty()) {
+            const fin = footer.insetXY(10, 8);
+            const bw: u16 = @min(88, fin.w / 3);
+            const gap: u16 = 6;
+            prev_pill = Rect.init(fin.x, fin.y, bw, fin.h);
+            next_pill = Rect.init(fin.right() -| bw, fin.y, bw, fin.h);
+            const lx = prev_pill.right() +| gap;
+            page_label = Rect.init(lx, fin.y, next_pill.x -| (lx +| gap), fin.h);
+        }
+
+        const rows_bot: u16 = if (!footer.isEmpty()) footer.y -| 6 else h -| 12;
+        const rows_h: u16 = rows_bot -| row_top;
+        const rows_area = Rect.init(drawer.x +| 14, row_top, drawer.w -| 34, rows_h);
+        const scrollbar = if (drawer.w >= 140 and rows_h >= 40)
+            Rect.init(drawer.right() -| 12, row_top, 6, rows_h)
+        else
+            Rect{};
 
         return .{
             .viewport = vp,
@@ -305,13 +447,25 @@ pub const TocLayout = struct {
             .header = hdr,
             .header_title = header_title,
             .header_count = header_count,
+            .close_btn = close_btn,
             .rows_area = rows_area,
+            .scrollbar = scrollbar,
+            .footer = footer,
+            .prev_pill = prev_pill,
+            .page_label = page_label,
+            .next_pill = next_pill,
         };
+    }
+
+    pub fn rowsPerPage(self: TocLayout) usize {
+        if (self.rows_area.h < row_height) return 1;
+        return @max(@as(usize, self.rows_area.h / row_pitch), 1);
     }
 
     pub fn rowRect(self: TocLayout, index: usize) ?Rect {
         const y_u32: u32 = @as(u32, row_top) + @as(u32, @intCast(index)) * row_pitch;
-        if (y_u32 + row_pitch > self.viewport.h -| 12) return null;
+        const limit: u32 = if (!self.footer.isEmpty()) self.footer.y -| 4 else self.viewport.h -| 12;
+        if (y_u32 + row_height > limit) return null;
         return Rect.init(self.rows_area.x, @intCast(y_u32), self.rows_area.w, row_height);
     }
 };
@@ -434,6 +588,7 @@ pub const SettingsLayout = struct {
     status_bar_pills: [2]Rect,
     tap_zone_card: Rect,
     tap_zone_pills: [4]Rect,
+    tap_zone_diagram: Rect,
     rtl_row: Rect,
     rtl_label: Rect,
     rtl_toggle: Rect,
@@ -571,28 +726,34 @@ pub const SettingsLayout = struct {
         }
 
         const tz_y: u16 = sb_y +| 66;
-        const tap_zone_card = if (h >= tz_y + 86) Rect.init(pad_x, tz_y, row_w, 86) else Rect{};
+        const diag_h: u16 = if (h >= 960) 76 else 52;
+        const tz_card_h: u16 = 86 +| diag_h +| 8;
+        const tap_zone_card = if (h >= tz_y + tz_card_h) Rect.init(pad_x, tz_y, row_w, tz_card_h) else Rect{};
         var tap_zone_pills: [4]Rect = @splat(.{});
+        var tap_zone_diagram = Rect{};
         if (!tap_zone_card.isEmpty()) {
             const tz_band = Rect.init(tap_zone_card.x +| 14, tap_zone_card.y +| 36, tap_zone_card.w -| 28, 38);
             for (0..4) |i| {
                 tap_zone_pills[i] = tz_band.gridCell(4, 1, @intCast(i), 0, if (compact) 4 else 10, 0);
             }
+            tap_zone_diagram = Rect.init(tap_zone_card.x +| 14, tap_zone_card.y +| 82, tap_zone_card.w -| 28, diag_h);
         }
 
-        const rtl_y: u16 = tz_y +| 96;
-        const rtl_row = if (h >= rtl_y + 56) Rect.init(pad_x, rtl_y, row_w, 56) else Rect{};
+        const rtl_y: u16 = tz_y +| tz_card_h +| 8;
+        const rtl_h: u16 = if (h >= 960) 56 else 50;
+        const rtl_row = if (h >= rtl_y + rtl_h) Rect.init(pad_x, rtl_y, row_w, rtl_h) else Rect{};
         const rtl_toggle = if (!rtl_row.isEmpty() and rtl_row.w >= 240)
-            Rect.init(rtl_row.right() -| 110, rtl_row.y +| 6, 96, 44)
+            Rect.init(rtl_row.right() -| 110, rtl_row.y +| (rtl_row.h -| 44) / 2, 96, 44)
         else
             Rect{};
         const rtl_label = if (!rtl_row.isEmpty())
-            Rect.init(rtl_row.x +| 14, rtl_row.y +| 8, (if (!rtl_toggle.isEmpty()) rtl_toggle.x else rtl_row.right()) -| (rtl_row.x +| 24), 40)
+            Rect.init(rtl_row.x +| 14, rtl_row.y +| 6, (if (!rtl_toggle.isEmpty()) rtl_toggle.x else rtl_row.right()) -| (rtl_row.x +| 24), rtl_row.h -| 12)
         else
             Rect{};
 
-        const fl_y: u16 = rtl_y +| 66;
-        const frontlight_card = if (h >= fl_y + 124) Rect.init(pad_x, fl_y, row_w, 120) else Rect{};
+        const fl_y: u16 = rtl_y +| rtl_h +| 8;
+        const fl_h: u16 = if (h >= 960) 120 else 114;
+        const frontlight_card = if (h >= fl_y + fl_h) Rect.init(pad_x, fl_y, row_w, fl_h) else Rect{};
         var bright_label = Rect{};
         var bright_slider = Rect{};
         var bright_hit = Rect{};
@@ -652,6 +813,7 @@ pub const SettingsLayout = struct {
             .status_bar_pills = status_bar_pills,
             .tap_zone_card = tap_zone_card,
             .tap_zone_pills = tap_zone_pills,
+            .tap_zone_diagram = tap_zone_diagram,
             .rtl_row = rtl_row,
             .rtl_label = rtl_label,
             .rtl_toggle = rtl_toggle,
@@ -677,6 +839,8 @@ pub const BookActionSheetLayout = struct {
     action_pills: [4]Rect,
     info_body: Rect,
     close_pill: Rect,
+    confirm_cancel_pill: Rect,
+    confirm_delete_pill: Rect,
 
     pub fn compute(w: u16, h: u16, showing_info: bool) BookActionSheetLayout {
         const vp = Rect.init(0, 0, w, h);
@@ -690,6 +854,8 @@ pub const BookActionSheetLayout = struct {
                 .action_pills = @splat(.{}),
                 .info_body = .{},
                 .close_pill = .{},
+                .confirm_cancel_pill = .{},
+                .confirm_delete_pill = .{},
             };
         }
         const sw: u16 = @min(w -| 40, 620);
@@ -707,6 +873,10 @@ pub const BookActionSheetLayout = struct {
         const inner_x = sheet.x +| 18;
         const inner_w = sheet.w -| 36;
         const body_y = header.bottom() +| 14;
+        const btn_h: u16 = 46;
+        const confirm_band = Rect.init(inner_x, sheet.bottom() -| (btn_h +| 16), inner_w, btn_h);
+        const confirm_cancel_pill = confirm_band.gridCell(2, 1, 0, 0, 12, 0);
+        const confirm_delete_pill = confirm_band.gridCell(2, 1, 1, 0, 12, 0);
         if (!showing_info) {
             const avail_h = sheet.bottom() -| (body_y +| 14);
             const row_gap: u16 = 10;
@@ -717,9 +887,9 @@ pub const BookActionSheetLayout = struct {
                     pills[i] = Rect.init(inner_x, py, inner_w, row_h);
                 }
             }
+            info_body = Rect.init(inner_x, body_y, inner_w, confirm_band.y -| (body_y +| 12));
         } else {
-            const btn_h: u16 = 46;
-            close_pill = Rect.init(inner_x, sheet.bottom() -| (btn_h +| 16), inner_w, btn_h);
+            close_pill = confirm_band;
             info_body = Rect.init(inner_x, body_y, inner_w, close_pill.y -| (body_y +| 12));
         }
         return .{
@@ -731,6 +901,8 @@ pub const BookActionSheetLayout = struct {
             .action_pills = pills,
             .info_body = info_body,
             .close_pill = close_pill,
+            .confirm_cancel_pill = confirm_cancel_pill,
+            .confirm_delete_pill = confirm_delete_pill,
         };
     }
 };
@@ -738,20 +910,35 @@ pub const BookActionSheetLayout = struct {
 pub const DictActionBarLayout = struct {
     bar: Rect,
     pills: [3]Rect,
+    color_bar: Rect = .{},
+    color_pills: [4]Rect = @splat(.{}),
+
+    pub const color_choices = [_]annotations_mod.HighlightColor{ .yellow, .blue, .pink, .green };
 
     pub fn compute(popup_bounds: Rect, w: u16, h: u16) DictActionBarLayout {
         if (popup_bounds.w < 120 or popup_bounds.h < 96 or w < 120 or h < 120) {
             return .{ .bar = .{}, .pills = @splat(.{}) };
         }
-        const bar_h: u16 = 52;
+        const bar_h: u16 = 46;
         const bar_y: u16 = popup_bounds.bottom() -| (bar_h +| 2);
         const bar = Rect.init(popup_bounds.x +| 2, bar_y, popup_bounds.w -| 4, bar_h).clamp(w, h);
-        const inner = bar.insetXY(12, 8);
+        const inner = bar.insetXY(12, 6);
         var pills: [3]Rect = @splat(.{});
         for (0..3) |i| {
             pills[i] = inner.gridCell(3, 1, @intCast(i), 0, 10, 0);
         }
-        return .{ .bar = bar, .pills = pills };
+
+        var color_bar = Rect{};
+        var color_pills: [4]Rect = @splat(.{});
+        if (popup_bounds.h >= 144 and bar.y >= popup_bounds.y +| 76) {
+            const cb_h: u16 = 30;
+            color_bar = Rect.init(popup_bounds.x +| 2, bar.y -| cb_h, popup_bounds.w -| 4, cb_h).clamp(w, h);
+            const cin = color_bar.insetXY(12, 4);
+            for (0..4) |ci| {
+                color_pills[ci] = cin.gridCell(4, 1, @intCast(ci), 0, 8, 0);
+            }
+        }
+        return .{ .bar = bar, .pills = pills, .color_bar = color_bar, .color_pills = color_pills };
     }
 };
 
@@ -762,6 +949,7 @@ pub const ConflictLayout = struct {
     local_card: Rect,
     remote_card: Rect,
     keep_local_pill: Rect,
+    cancel_pill: Rect,
     use_remote_pill: Rect,
     left_half: Rect,
     right_half: Rect,
@@ -777,6 +965,7 @@ pub const ConflictLayout = struct {
                 .local_card = .{},
                 .remote_card = .{},
                 .keep_local_pill = .{},
+                .cancel_pill = .{},
                 .use_remote_pill = .{},
                 .left_half = halves.left,
                 .right_half = halves.rest,
@@ -794,8 +983,10 @@ pub const ConflictLayout = struct {
         const remote_card = if (modal.h >= 240) Rect.init(modal.x + 24, modal.y + 154, row_w, 58) else Rect{};
 
         const btn_band = Rect.init(modal.x + 24, modal.y + modal.h -| 76, modal.w -| 48, 52);
-        const keep_local_pill = btn_band.gridCell(2, 1, 0, 0, 24, 0);
-        const use_remote_pill = btn_band.gridCell(2, 1, 1, 0, 24, 0);
+        const gap: u16 = if (mw >= 520) 14 else 8;
+        const keep_local_pill = btn_band.gridCell(3, 1, 0, 0, gap, 0);
+        const cancel_pill = btn_band.gridCell(3, 1, 1, 0, gap, 0);
+        const use_remote_pill = btn_band.gridCell(3, 1, 2, 0, gap, 0);
 
         return .{
             .viewport = vp,
@@ -804,10 +995,228 @@ pub const ConflictLayout = struct {
             .local_card = local_card,
             .remote_card = remote_card,
             .keep_local_pill = keep_local_pill,
+            .cancel_pill = cancel_pill,
             .use_remote_pill = use_remote_pill,
             .left_half = halves.left,
             .right_half = halves.rest,
         };
+    }
+};
+
+pub const AnnotationsLayout = struct {
+    hdr: DrawerHeaderLayout,
+    list_area: Rect,
+    scrollbar: Rect,
+    footer: Rect,
+    prev_pill: Rect,
+    page_label: Rect,
+    next_pill: Rect,
+
+    pub const row_height: u16 = 82;
+    pub const row_pitch: u16 = 90;
+
+    pub fn compute(w: u16, h: u16) AnnotationsLayout {
+        const hdr = DrawerHeaderLayout.compute(w, h);
+        const foot_h: u16 = 52;
+        const footer = if (h > hdr.header.bottom() + foot_h + 40)
+            Rect.init(0, h -| foot_h, w, foot_h)
+        else
+            Rect{};
+        var prev_pill = Rect{};
+        var page_label = Rect{};
+        var next_pill = Rect{};
+        if (!footer.isEmpty()) {
+            const fin = footer.insetXY(16, 8);
+            const bw: u16 = @min(108, fin.w / 3);
+            const gap: u16 = 8;
+            prev_pill = Rect.init(fin.x, fin.y, bw, fin.h);
+            next_pill = Rect.init(fin.right() -| bw, fin.y, bw, fin.h);
+            const lx = prev_pill.right() +| gap;
+            page_label = Rect.init(lx, fin.y, next_pill.x -| (lx +| gap), fin.h);
+        }
+        const list_top = hdr.body.y;
+        const list_bot = if (!footer.isEmpty()) footer.y -| 8 else h -| 12;
+        const list_h = list_bot -| list_top;
+        const list_area = Rect.init(hdr.body.x, list_top, hdr.body.w -| 14, list_h);
+        const scrollbar = if (w >= 120 and list_h >= 40)
+            Rect.init(w -| 14, list_top, 6, list_h)
+        else
+            Rect{};
+        return .{
+            .hdr = hdr,
+            .list_area = list_area,
+            .scrollbar = scrollbar,
+            .footer = footer,
+            .prev_pill = prev_pill,
+            .page_label = page_label,
+            .next_pill = next_pill,
+        };
+    }
+
+    pub fn rowsPerPage(self: AnnotationsLayout) usize {
+        if (self.list_area.h < row_height) return 1;
+        return @max(@as(usize, self.list_area.h / row_pitch), 1);
+    }
+
+    pub fn rowRect(self: AnnotationsLayout, slot: usize) ?Rect {
+        const y_u32: u32 = @as(u32, self.list_area.y) + @as(u32, @intCast(slot)) * row_pitch;
+        if (y_u32 + row_height > @as(u32, self.list_area.y) + self.list_area.h) return null;
+        return Rect.init(self.list_area.x, @intCast(y_u32), self.list_area.w, row_height);
+    }
+
+    pub fn deletePillRect(row: Rect) Rect {
+        if (row.w < 140 or row.h < 40) return .{};
+        const dw: u16 = 66;
+        const dh: u16 = 34;
+        return Rect.init(row.right() -| (dw +| 12), row.y +| (row.h -| dh) / 2, dw, dh);
+    }
+};
+
+pub const SyncLayout = struct {
+    hdr: DrawerHeaderLayout,
+    lan_card: Rect,
+    lan_btn: Rect,
+    usb_card: Rect,
+    kosync_btn: Rect,
+    rescan_btn: Rect,
+    opds_header: Rect,
+    opds_refresh_btn: Rect,
+    opds_list: Rect,
+
+    pub fn compute(w: u16, h: u16, lan_active: bool) SyncLayout {
+        const hdr = DrawerHeaderLayout.compute(w, h);
+        const bx = hdr.body.x;
+        const bw = hdr.body.w;
+        var y = hdr.body.y;
+
+        const lan_h: u16 = if (lan_active) 104 else 72;
+        const lan_card = Rect.init(bx, y, bw, lan_h).clamp(w, h);
+        const lan_btn_w: u16 = @min(176, bw / 2);
+        const lan_btn = if (lan_card.w >= 200)
+            Rect.init(lan_card.right() -| (lan_btn_w +| 12), lan_card.y +| 14, lan_btn_w, 36)
+        else
+            Rect{};
+        y +|= lan_h +| 14;
+
+        const usb_h: u16 = 112;
+        const usb_card = if (h > y + usb_h) Rect.init(bx, y, bw, usb_h) else Rect{};
+        var kosync_btn = Rect{};
+        var rescan_btn = Rect{};
+        if (!usb_card.isEmpty()) {
+            const btn_band = Rect.init(usb_card.x +| 14, usb_card.bottom() -| 48, usb_card.w -| 28, 36);
+            kosync_btn = btn_band.gridCell(2, 1, 0, 0, 12, 0);
+            rescan_btn = btn_band.gridCell(2, 1, 1, 0, 12, 0);
+        }
+        y +|= usb_h +| 16;
+
+        const opds_hdr_h: u16 = 38;
+        const opds_header = if (h > y + opds_hdr_h) Rect.init(bx, y, bw, opds_hdr_h) else Rect{};
+        const ref_w: u16 = @min(156, bw / 2);
+        const opds_refresh_btn = if (!opds_header.isEmpty() and bw >= 200)
+            Rect.init(opds_header.right() -| ref_w, opds_header.y +| 2, ref_w, 34)
+        else
+            Rect{};
+        y +|= opds_hdr_h +| 12;
+
+        const opds_list = if (h > y + 20) Rect.init(bx, y, bw, h -| (y +| 16)) else Rect{};
+        return .{
+            .hdr = hdr,
+            .lan_card = lan_card,
+            .lan_btn = lan_btn,
+            .usb_card = usb_card,
+            .kosync_btn = kosync_btn,
+            .rescan_btn = rescan_btn,
+            .opds_header = opds_header,
+            .opds_refresh_btn = opds_refresh_btn,
+            .opds_list = opds_list,
+        };
+    }
+};
+
+pub const InBookSearchLayout = struct {
+    hdr: DrawerHeaderLayout,
+    query_bar: Rect,
+    query_box: Rect,
+    prev_match_pill: Rect,
+    next_match_pill: Rect,
+    list_area: Rect,
+    scrollbar: Rect,
+    footer: Rect,
+    prev_page_pill: Rect,
+    page_label: Rect,
+    next_page_pill: Rect,
+
+    pub const row_height: u16 = 66;
+    pub const row_pitch: u16 = 72;
+
+    pub fn compute(w: u16, h: u16, keyboard_open: bool) InBookSearchLayout {
+        const hdr = DrawerHeaderLayout.compute(w, h);
+        const bx = hdr.body.x;
+        const bw = hdr.body.w;
+        const qb_h: u16 = 44;
+        const query_bar = Rect.init(bx, hdr.header.bottom() +| 10, bw, qb_h).clamp(w, h);
+        const nav_w: u16 = if (w < 640) 64 else 88;
+        const gap: u16 = 8;
+        var next_match_pill = Rect{};
+        var prev_match_pill = Rect{};
+        var query_box = query_bar;
+        if (query_bar.w >= nav_w * 2 + gap * 2 + 120) {
+            next_match_pill = Rect.init(query_bar.right() -| nav_w, query_bar.y, nav_w, qb_h);
+            prev_match_pill = Rect.init(next_match_pill.x -| (nav_w +| gap), query_bar.y, nav_w, qb_h);
+            query_box = Rect.init(query_bar.x, query_bar.y, prev_match_pill.x -| (query_bar.x +| gap), qb_h);
+        }
+
+        const kb_top: u16 = if (keyboard_open) ui_gfx.keyboard.KeyboardState.defaultBoundsFor(w, h).y else h;
+        const foot_h: u16 = if (keyboard_open) 0 else 52;
+        const footer = if (!keyboard_open and h > query_bar.bottom() + foot_h + 40)
+            Rect.init(0, h -| foot_h, w, foot_h)
+        else
+            Rect{};
+        var prev_page_pill = Rect{};
+        var page_label = Rect{};
+        var next_page_pill = Rect{};
+        if (!footer.isEmpty()) {
+            const fin = footer.insetXY(16, 8);
+            const pbw: u16 = @min(108, fin.w / 3);
+            prev_page_pill = Rect.init(fin.x, fin.y, pbw, fin.h);
+            next_page_pill = Rect.init(fin.right() -| pbw, fin.y, pbw, fin.h);
+            const lx = prev_page_pill.right() +| 8;
+            page_label = Rect.init(lx, fin.y, next_page_pill.x -| (lx +| 8), fin.h);
+        }
+
+        const list_top = query_bar.bottom() +| 10;
+        const list_bot = if (!footer.isEmpty()) footer.y -| 8 else kb_top -| 8;
+        const list_h = list_bot -| list_top;
+        const list_area = Rect.init(bx, list_top, bw -| 14, list_h);
+        const scrollbar = if (w >= 120 and list_h >= 40)
+            Rect.init(w -| 14, list_top, 6, list_h)
+        else
+            Rect{};
+
+        return .{
+            .hdr = hdr,
+            .query_bar = query_bar,
+            .query_box = query_box,
+            .prev_match_pill = prev_match_pill,
+            .next_match_pill = next_match_pill,
+            .list_area = list_area,
+            .scrollbar = scrollbar,
+            .footer = footer,
+            .prev_page_pill = prev_page_pill,
+            .page_label = page_label,
+            .next_page_pill = next_page_pill,
+        };
+    }
+
+    pub fn rowsPerPage(self: InBookSearchLayout) usize {
+        if (self.list_area.h < row_height) return 1;
+        return @max(@as(usize, self.list_area.h / row_pitch), 1);
+    }
+
+    pub fn rowRect(self: InBookSearchLayout, slot: usize) ?Rect {
+        const y_u32: u32 = @as(u32, self.list_area.y) + @as(u32, @intCast(slot)) * row_pitch;
+        if (y_u32 + row_height > @as(u32, self.list_area.y) + self.list_area.h) return null;
+        return Rect.init(self.list_area.x, @intCast(y_u32), self.list_area.w, row_height);
     }
 };
 
@@ -845,14 +1254,16 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         try expectInside(vp, lib.footer);
         try expectDisjointSlice(&.{ lib.header, lib.tabs_bar, lib.content, lib.footer });
         try expectDisjointSlice(&.{ lib.home_pill, lib.search_box, lib.view_pill, lib.sort_pill });
-        try expectDisjointSlice(&.{ lib.all_tab, lib.epub_tab, lib.cbz_tab });
-        try expectDisjointSlice(&.{ lib.footer_left, lib.footer_right });
+        try expectDisjointSlice(&.{ lib.all_tab, lib.epub_tab, lib.cbz_tab, lib.pdf_tab, lib.rbook_tab });
+        try expectDisjointSlice(&.{ lib.footer_left, lib.prev_page_pill, lib.footer_right, lib.next_page_pill });
 
         // 2. Reading layout (LTR + RTL).
         for ([_]bool{ false, true }) |rtl| {
             const rd = ReadingLayout.compute(w, h, margins, rtl);
             try expectInside(vp, rd.page_rect);
             try expectInside(vp, rd.footer_bar);
+            try expectInside(vp, rd.zoom_bar);
+            try expectDisjointSlice(&.{ rd.zoom_out_pill, rd.zoom_reset_pill, rd.zoom_in_pill });
             try expectDisjointSlice(&.{ rd.header_dir_pill, rd.header_title });
             try expectDisjointSlice(&.{ rd.footer_left, rd.footer_center, rd.footer_right });
             try expectDisjointSlice(&rd.hud_slots);
@@ -862,6 +1273,9 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         const toc = TocLayout.compute(w, h, false);
         try expectInside(vp, toc.drawer);
         try expectInside(vp, toc.shadow);
+        try expectInside(toc.drawer, toc.close_btn);
+        try expectDisjointSlice(&.{ toc.header_title, toc.header_count, toc.close_btn });
+        try expectDisjointSlice(&.{ toc.prev_pill, toc.page_label, toc.next_pill });
         try expectDisjointSlice(&.{ toc.drawer, toc.shadow });
         if (toc.rowRect(0)) |r0| {
             if (toc.rowRect(1)) |r1| {
@@ -885,6 +1299,7 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         try expectDisjointSlice(&st.footer_pills);
         try expectDisjointSlice(&st.status_bar_pills);
         try expectDisjointSlice(&st.tap_zone_pills);
+        try expectInside(st.tap_zone_card, st.tap_zone_diagram);
         try expectDisjointSlice(&.{ st.bright_label, st.bright_hit, st.bright_val });
         try expectDisjointSlice(&.{ st.warm_label, st.warm_hit, st.warm_val });
         try expectDisjointSlice(&.{ st.bright_hit, st.warm_hit });
@@ -906,7 +1321,10 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         try expectDisjointSlice(&.{ bas_info.header, bas_info.info_body, bas_info.close_pill });
         const dab = DictActionBarLayout.compute(Rect.init(40, 200, @min(w -| 80, 500), 200), w, h);
         try expectInside(vp, dab.bar);
+        try expectInside(vp, dab.color_bar);
         try expectDisjointSlice(&dab.pills);
+        try expectDisjointSlice(&dab.color_pills);
+        try expectDisjointSlice(&.{ dab.bar, dab.color_bar });
 
         // Verify full-bleed ReadingLayout height grows when footer & status bar are hidden.
         const rd_full = ReadingLayout.computeWithChrome(w, h, margins, false, true, .full);
@@ -929,6 +1347,21 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         const cf = ConflictLayout.compute(w, h);
         try expectInside(vp, cf.modal);
         try expectDisjointSlice(&.{ cf.header, cf.local_card, cf.remote_card, cf.keep_local_pill });
-        try expectDisjointSlice(&.{ cf.keep_local_pill, cf.use_remote_pill });
+        try expectDisjointSlice(&.{ cf.keep_local_pill, cf.cancel_pill, cf.use_remote_pill });
+
+        // 6. Annotations, Sync, and In-Book Search layouts.
+        const ann = AnnotationsLayout.compute(w, h);
+        try expectDisjointSlice(&.{ ann.hdr.header, ann.list_area, ann.footer });
+        try expectDisjointSlice(&.{ ann.prev_pill, ann.page_label, ann.next_pill });
+
+        const sy = SyncLayout.compute(w, h, true);
+        try expectDisjointSlice(&.{ sy.hdr.header, sy.lan_card, sy.usb_card, sy.opds_header, sy.opds_list });
+        try expectDisjointSlice(&.{ sy.kosync_btn, sy.rescan_btn });
+
+        const sb = InBookSearchLayout.compute(w, h, false);
+        try expectDisjointSlice(&.{ sb.hdr.header, sb.query_bar, sb.list_area, sb.footer });
+        try expectDisjointSlice(&.{ sb.query_box, sb.prev_match_pill, sb.next_match_pill });
+        const sb_kb = InBookSearchLayout.compute(w, h, true);
+        try expectInside(vp, sb_kb.list_area);
     }
 }

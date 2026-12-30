@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const device = @import("device.zig");
+const fmt_text = @import("text.zig");
 
 pub const max_ver_len: usize = 32;
 
@@ -19,6 +20,23 @@ pub const AboutInfo = struct {
     sdram_mib: u16 = 64,
     nor_mib: u16 = 64,
     uptime_s: ?u64 = null,
+
+    pub fn formatUptime(uptime_s: ?u64, out: []u8) []const u8 {
+        const s = uptime_s orelse return "--";
+        if (s >= 86_400) {
+            const days = s / 86_400;
+            const hrs = (s % 86_400) / 3600;
+            const mins = (s % 3600) / 60;
+            return fmt_text.print(out, "{d}d {d}h {d}m", .{ days, hrs, mins });
+        }
+        if (s >= 3600) {
+            return fmt_text.print(out, "{d}h {d}m", .{ s / 3600, (s % 3600) / 60 });
+        }
+        if (s >= 60) {
+            return fmt_text.print(out, "{d}m {d}s", .{ s / 60, s % 60 });
+        }
+        return fmt_text.print(out, "{d}s", .{s});
+    }
 };
 
 pub const OtaState = enum(u8) {
@@ -247,6 +265,13 @@ test "about defaults use real 0.1.0 firmware version and null unqueried coproces
     try std.testing.expectEqual(@as(?[]const u8, null), about.bt_fw_ver);
     try std.testing.expectEqual(@as(?[]const u8, null), about.xu316_fw_ver);
     try std.testing.expectEqual(@as(?u64, null), about.uptime_s);
+
+    var ubuf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("--", AboutInfo.formatUptime(null, &ubuf));
+    try std.testing.expectEqualStrings("45s", AboutInfo.formatUptime(45, &ubuf));
+    try std.testing.expectEqualStrings("12m 5s", AboutInfo.formatUptime(725, &ubuf));
+    try std.testing.expectEqualStrings("3h 24m", AboutInfo.formatUptime(3 * 3600 + 24 * 60 + 9, &ubuf));
+    try std.testing.expectEqualStrings("2d 4h 15m", AboutInfo.formatUptime(2 * 86_400 + 4 * 3600 + 15 * 60, &ubuf));
 }
 
 test "ota update flow enforces network, battery guard, and signature verification" {

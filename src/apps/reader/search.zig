@@ -200,6 +200,16 @@ pub const InBookSearch = struct {
         return &self.hits[self.active_hit];
     }
 
+    pub fn selectHit(self: *InBookSearch, idx: usize) ?*const InBookHit {
+        if (idx >= self.hit_count) return null;
+        self.active_hit = idx;
+        return &self.hits[idx];
+    }
+
+    pub fn hasHits(self: *const InBookSearch) bool {
+        return self.hit_count > 0;
+    }
+
     /// Exports current in-book search hits into `library.SearchHit` records.
     pub fn exportToLibraryHits(self: *const InBookSearch, out: []library_mod.SearchHit) usize {
         const count = @min(self.hit_count, out.len);

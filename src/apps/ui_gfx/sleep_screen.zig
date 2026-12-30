@@ -59,7 +59,7 @@ pub const SleepScreenModel = struct {
     battery_charging: bool = false,
     sleep_label: []const u8 = "SLEEPING",
     status_line: []const u8 = "",
-    wake_hint: []const u8 = "Press Power or open cover to wake",
+    wake_hint: []const u8 = "Top-right Power button or open cover to wake",
     cover: ?CoverBitmap = null,
     show_progress: bool = true,
     show_battery: bool = true,
@@ -116,7 +116,7 @@ pub const SleepScreenLayout = struct {
         lo.battery_rect = Rect.init(lo.header_bar.right() -| bat_w, lo.header_bar.y, bat_w, lo.header_bar.h);
 
         // Bottom wake hint + optional custom status line.
-        const footer_h: u16 = if (lo.compact) 28 else 42;
+        const footer_h: u16 = if (lo.compact) 32 else 74;
         const bot_split = top_split.rest.splitBottom(footer_h);
         lo.footer_rect = bot_split.bottom;
 
@@ -240,10 +240,63 @@ pub fn renderWithTheme(surf: *Surface, th: *const Theme, model: *const SleepScre
         const clipped = fmt.truncateEllipsis(&st_buf, model.status_line, 64);
         font.drawTextAligned(surf, th.font(.body), lo.status_rect, clipped, .center, th.ink_soft, th.bg);
     }
+    // Top-right bezel arrow callout pointing directly to physical SW300 Power button.
+    if (!lo.compact and w >= 520 and h >= 640) {
+        const badge_w: u16 = 128;
+        const badge_h: u16 = 28;
+        const bx: u16 = w -| (badge_w +| 16);
+        const by: u16 = lo.header_bar.bottom() +| 10;
+        if (by + badge_h < lo.footer_rect.y) {
+            const badge = Rect.init(bx, by, badge_w, badge_h);
+            prim.fillRoundedRect(surf, badge, 10, th.surface);
+            prim.strokeRoundedRect(surf, badge, 10, 1, th.border_strong);
+            font.drawTextAligned(surf, th.font(.caption), badge.insetXY(4, 2), "POWER ->", .center, th.ink, th.surface);
+            // Pointer tick reaching the right bezel edge.
+            const mid_y: u16 = by +| badge_h / 2;
+            if (w >= 16) {
+                surf.fillRect(Rect.init(w -| 14, mid_y -| 2, 12, 4), th.ink);
+            }
+        }
+    }
+
     if (model.wake_hint.len > 0 and !lo.footer_rect.isEmpty()) {
         prim.drawRule(surf, lo.footer_rect.x, lo.footer_rect.y, lo.footer_rect.w, th.border, false);
-        const hint_r = Rect.init(lo.footer_rect.x, lo.footer_rect.y +| 6, lo.footer_rect.w, lo.footer_rect.h -| 6);
-        font.drawTextAligned(surf, th.font(.caption), hint_r, model.wake_hint, .center, th.muted, th.bg);
+        if (!lo.compact and lo.footer_rect.h >= 60 and lo.footer_rect.w >= 420) {
+            // Compact right-edge physical button diagram beside wake hint.
+            const dev_w: u16 = 34;
+            const dev_h: u16 = 46;
+            const dx: u16 = lo.footer_rect.x +| 8;
+            const dy: u16 = lo.footer_rect.y +| 14;
+            const dev_r = Rect.init(dx, dy, dev_w, dev_h);
+            prim.fillRoundedRect(surf, dev_r, 4, th.surface);
+            prim.strokeRoundedRect(surf, dev_r, 4, 2, th.border_strong);
+            // 6 right-edge physical buttons (top button = Power highlighted solid).
+            var bi: u16 = 0;
+            while (bi < 6) : (bi += 1) {
+                const by_tick: u16 = dy +| 5 +| bi * 6;
+                const bh_tick: u16 = if (bi == 0) 5 else 3;
+                const bw_tick: u16 = if (bi == 0) 6 else 4;
+                const c = if (bi == 0) th.ink else th.muted;
+                surf.fillRect(Rect.init(dev_r.right(), by_tick, bw_tick, bh_tick), c);
+            }
+            const text_x: u16 = dev_r.right() +| 18;
+            const text_w: u16 = lo.footer_rect.right() -| text_x;
+            const top_r = Rect.init(text_x, lo.footer_rect.y +| 10, text_w, 26);
+            const bot_r = Rect.init(text_x, lo.footer_rect.y +| 38, text_w, 26);
+            font.drawTextAligned(surf, th.font(.caption), top_r, model.wake_hint, .left, th.ink_soft, th.bg);
+            font.drawTextAligned(
+                surf,
+                th.font(.caption),
+                bot_r,
+                "RIGHT EDGE (TOP->BOT): POWER | VOL+/- | PAGE < > | CAM",
+                .left,
+                th.muted,
+                th.bg,
+            );
+        } else {
+            const hint_r = Rect.init(lo.footer_rect.x, lo.footer_rect.y +| 6, lo.footer_rect.w, lo.footer_rect.h -| 6);
+            font.drawTextAligned(surf, th.font(.caption), hint_r, model.wake_hint, .center, th.muted, th.bg);
+        }
     }
 
     return lo;

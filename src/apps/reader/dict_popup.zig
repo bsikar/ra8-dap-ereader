@@ -13,6 +13,7 @@ const os = @import("fw_os");
 const layout_mod = @import("layout.zig");
 const controller_mod = @import("controller.zig");
 const epub_mod = @import("epub_adapter.zig");
+const annotations_mod = @import("annotations.zig");
 
 pub const max_word_len: usize = 48;
 pub const max_def_len: usize = 192;
@@ -118,9 +119,14 @@ pub const DictPopup = struct {
     history_lens: [max_history]u8 = @splat(0),
     history_depth: usize = 0,
     backend: ?DictBackend = null,
+    selected_color: annotations_mod.HighlightColor = .yellow,
 
     pub fn init(backend: ?DictBackend) DictPopup {
         return .{ .backend = backend };
+    }
+
+    pub fn setSelectedColor(self: *DictPopup, color: annotations_mod.HighlightColor) void {
+        self.selected_color = color;
     }
 
     pub fn setBackend(self: *DictPopup, backend: ?DictBackend) void {
@@ -271,9 +277,14 @@ pub const DictPopup = struct {
 
         // 4. Shrink-to-fit definition or helpful lexicon-miss hint.
         const action_lo = layout_mod.DictActionBarLayout.compute(r, sw, sh);
-        const body_bottom: u16 = if (!action_lo.bar.isEmpty()) action_lo.bar.y -| 4 else r.bottom() -| 10;
-        const body_y: u16 = r.y +| hdr_h +| 10;
-        if (body_bottom > body_y + 16) {
+        const body_bottom: u16 = if (!action_lo.color_bar.isEmpty())
+            action_lo.color_bar.y -| 4
+        else if (!action_lo.bar.isEmpty())
+            action_lo.bar.y -| 4
+        else
+            r.bottom() -| 10;
+        const body_y: u16 = r.y +| hdr_h +| 8;
+        if (body_bottom > body_y + 14) {
             _ = ui_gfx.drawTextWrapped(
                 ctx.surf,
                 ctx.font(.book_body),
@@ -284,6 +295,28 @@ pub const DictPopup = struct {
                 ctx.theme.bg,
                 4,
             );
+        }
+
+        // 4b. Highlight color selector pills (Yellow / Blue / Pink / Green).
+        if (!action_lo.color_bar.isEmpty()) {
+            ctx.surf.hline(r.x +| 2, action_lo.color_bar.y, r.w -| 4, ctx.theme.border);
+            const color_labels = [_][]const u8{ "Yellow", "Blue", "Pink", "Green" };
+            const short_labels = [_][]const u8{ "Yel", "Blu", "Pnk", "Grn" };
+            const use_short = action_lo.color_pills[0].w < 84;
+            for (layout_mod.DictActionBarLayout.color_choices, action_lo.color_pills, 0..) |col, cp_r, ci| {
+                if (cp_r.isEmpty()) continue;
+                const active = self.selected_color == col;
+                const lbl = if (use_short) short_labels[ci] else color_labels[ci];
+                ui_gfx.drawPill(
+                    ctx.surf,
+                    cp_r,
+                    ctx.font(.caption),
+                    lbl,
+                    active,
+                    if (active) ctx.theme.accent else ctx.theme.border_strong,
+                    if (active) ctx.theme.accent_fg else ctx.theme.bg,
+                );
+            }
         }
 
         // 5. Integrated 1px internal divider + action buttons inside the SAME rounded card.
@@ -448,10 +481,10 @@ fn computeUnifiedPopupRect(word_rect: os.Rect, body_text: []const u8, vp_w: u16,
     const body_font = ui_gfx.Theme.epaper_light.font(.book_body);
     const body_lh: u16 = @max(ui_gfx.lineHeight(body_font), 20);
     const body_lines = estimateWrappedLines(body_font, body_text, pw -| 32);
-    const body_h: u16 = @max(body_lines *| (body_lh +| 4) +| 16, 56);
-    const max_ph: u16 = @min(vp_h -| 48, 268);
-    const min_ph: u16 = @min(@as(u16, 160), max_ph);
-    const ph: u16 = std.math.clamp(44 +| body_h +| 56, min_ph, max_ph);
+    const body_h: u16 = @max(body_lines *| (body_lh +| 2) +| 10, 48);
+    const max_ph: u16 = @min(vp_h -| 48, 292);
+    const min_ph: u16 = @min(@as(u16, 176), max_ph);
+    const ph: u16 = std.math.clamp(44 +| body_h +| 78, min_ph, max_ph);
 
     const clamped_wx: u16 = @min(word_rect.x, vp_w -| 1);
     const clamped_wy: u16 = @min(word_rect.y, vp_h -| 1);
@@ -795,4 +828,17 @@ test "dict_popup unified card shrink-to-fit height, descender clearance, and lex
     try std.testing.expectEqualStrings("book", "book,\xE2\x80\x9D"[tb.start..tb.end]);
     const tb2 = trimWordPunctBounds("\xE2\x80\x9CWhat?!");
     try std.testing.expectEqualStrings("What", "\xE2\x80\x9CWhat?!"[tb2.start..tb2.end]);
+}
+
+test "dict_popup highlight color selection renders cleanly with zero OOB" {
+    var popup = DictPopup.init(null);
+    try std.testing.expectEqual(annotations_mod.HighlightColor.yellow, popup.selected_color);
+    _ = popup.openForWord("solitude", 400, 300, 1072, 1408);
+    popup.setSelectedColor(.blue);
+    try std.testing.expectEqual(annotations_mod.HighlightColor.blue, popup.selected_color);
+
+    var fb: [1072 * 1408 / 2]u8 = @splat(0xFF);
+    var surf = ui_gfx.Surface.init(1072, 1408, &fb, .gray4);
+    try std.testing.expect(popup.renderCtx(.{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light }));
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 }

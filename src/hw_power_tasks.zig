@@ -30,11 +30,15 @@ pub fn unmapGovProfile(p: anytype) board.power_governor.PowerProfile {
 /// Real-time CPU0 main-loop pacer: accumulates hardware elapsed milliseconds across
 /// pre-tick, post-tick, and WFI/Standby sleep intervals without ever fabricating
 /// synthetic `dt_ms = 1` on sub-millisecond idle spins.
+/// Throttles RIIC2 telemetry/service polling to 1 Hz active / 0.5 Hz idle (never 62.5 Hz)
+/// while waking immediately on hardware thermal-alert edge changes.
 pub const Cpu0LoopPacer = struct {
-    pub const telemetry_period_ms: u32 = 16;
+    pub const telemetry_period_ms: u32 = 1000;
+    pub const idle_telemetry_period_ms: u32 = 2000;
 
     pending_dt_ms: u32 = 0,
     telemetry_accum_ms: u32 = 0,
+    first_poll_done: bool = false,
 
     pub fn accumulate(self: *Cpu0LoopPacer, dt_ms: u32) void {
         self.pending_dt_ms +|= dt_ms;
@@ -59,10 +63,13 @@ pub const Cpu0LoopPacer = struct {
         therm_changed: bool,
     ) bool {
         self.telemetry_accum_ms +|= elapsed_ms;
-        const due = therm_changed or
-            self.telemetry_accum_ms >= telemetry_period_ms or
-            (did_tick and (tick_count & 15) == 0);
-        if (due) self.telemetry_accum_ms = 0;
+        const period = if (did_tick) telemetry_period_ms else idle_telemetry_period_ms;
+        const boot_due = !self.first_poll_done and tick_count == 0;
+        const due = therm_changed or boot_due or self.telemetry_accum_ms >= period;
+        if (due) {
+            self.telemetry_accum_ms = 0;
+            self.first_poll_done = true;
+        }
         return due;
     }
 };
@@ -72,6 +79,8 @@ pub const PowerStepResult = struct {
     entered_standby: bool = false,
     entered_wfi: bool = false,
     sleep_action: board.power_governor.SleepAction = .none,
+    rails_gated: bool = false,
+    frontlight_capped: bool = false,
 };
 
 /// Build a live `PowerGovernor.ActivitySnapshot` from CPU0 runtime, DAP output
@@ -93,21 +102,43 @@ pub fn buildActivitySnapshot(sys: anytype, uptime_ms: u64) board.power_governor.
     const bt_on = sys.settings_app.inner.bt.enabled or
         sys.settings_app.inner.bt.discovering or
         sys.hw_services.last_bt.connected;
+    const SysT = @TypeOf(sys.*);
+    var last_user_ms: u64 = sys.touch_last_active_ms;
+    if (@hasField(SysT, "input_wiring")) {
+        const IwT = @TypeOf(sys.input_wiring);
+        if (@hasField(IwT, "last_button_ms")) {
+            last_user_ms = @max(last_user_ms, sys.input_wiring.last_button_ms);
+        } else if (@hasField(IwT, "last_input_ms")) {
+            last_user_ms = @max(last_user_ms, sys.input_wiring.last_input_ms);
+        }
+    }
+    const wifi_idle_s: u32 = if (@hasField(@TypeOf(sys.hw_services), "wifi_drv") and
+        @hasField(@TypeOf(sys.hw_services.wifi_drv), "idleSinceMs"))
+        @truncate(sys.hw_services.wifi_drv.idleSinceMs(uptime_ms) / 1000)
+    else
+        0;
+    const bt_idle_s: u32 = if (@hasField(@TypeOf(sys.hw_services), "bt_drv") and
+        @hasField(@TypeOf(sys.hw_services.bt_drv), "idleSinceMs"))
+        @truncate(sys.hw_services.bt_drv.idleSinceMs(uptime_ms) / 1000)
+    else
+        0;
     return .{
         .epd_refresh_active = sys.runtime.compositor.dirty.isDirty(),
         .frontlight_cool_permille = if (fl.enabled) @as(u16, fl.cool) * 10 else 0,
         .frontlight_warm_permille = if (fl.enabled) @as(u16, fl.warm) * 10 else 0,
-        .camera_active = std.mem.eql(u8, active_id, "camera") and (!@hasField(@TypeOf(sys.*), "camera_app") or sys.camera_app.inner.screen == .viewfinder),
+        .camera_active = std.mem.eql(u8, active_id, "camera") and (!@hasField(SysT, "camera_app") or sys.camera_app.inner.screen == .viewfinder),
         .audio_playing = playing,
         .dap_idle = !playing,
         .audio_desktop_hv_requested = desktop_hv,
         .usb_dac_active = usb_dac,
         .wifi_enabled = wifi_on,
+        .wifi_idle_s = wifi_idle_s,
         .bt_enabled = bt_on,
+        .bt_idle_s = bt_idle_s,
         .sd_present = sys.hw_services.attached and sys.hw_services.sd_hw.isCardInserted(),
         .sd_mounted = sd_mounted,
         .sd_io_active = sys.hw_services.wav_streaming,
-        .user_idle_ms = @truncate(uptime_ms -| sys.touch_last_active_ms),
+        .user_idle_ms = @truncate(uptime_ms -| last_user_ms),
     };
 }
 
@@ -137,34 +168,52 @@ pub fn runPowerGovernorStep(
     else
         0;
 
+    var eff_snap = snap;
+    gov.trackRadioIdle(&eff_snap, dt_ms, had_input or touch_down);
+
     gov.current_rails = board.power_governor.RailMask.readFromHardware(mmio);
     const sleep_act = gov.stepSleepFsm(.{
         .cover_closed = wake.cover_closed,
         .power_button_pressed = wake.power_button_pressed,
         .power_button_hold_ms = hold_ms,
         .user_activity = had_input or touch_down,
-        .audio_playing = snap.audio_playing,
+        .audio_playing = eff_snap.audio_playing,
+        .usb_dac_active = eff_snap.usb_dac_active,
         .dt_ms = dt_ms,
     });
+    var rails_gated = false;
     if (sleep_act == .enter_standby or sleep_act == .enter_deep_standby) {
-        const sleep_actions = gov.sleepUnusedRails(snap);
+        const sleep_actions = gov.sleepUnusedRails(eff_snap);
         gov.applyRailActionsAt(mmio, sleep_actions, uptime_ms);
+        rails_gated = true;
     } else if (sleep_act == .wake) {
         // Re-enable EPD (and active subsystem) rails cleanly on wake so EPD is never dead after sleep.
-        var wake_snap = snap;
+        var wake_snap = eff_snap;
         wake_snap.epd_refresh_active = true;
         const wake_actions = gov.computeDesiredRails(wake_snap);
         gov.applyRailActionsAt(mmio, wake_actions, uptime_ms);
     }
 
-    const desired = gov.computeDesiredRails(snap);
+    const desired = gov.computeDesiredRails(eff_snap);
+    const fl_cap = gov.effectiveFrontlightCapPermille();
+    const fl_capped = if (fl_cap < 1000)
+        board.power_governor.enforceFrontlightCapMmio(mmio, fl_cap)
+    else
+        false;
+    if (!rails_gated and sleep_act != .wake and gov.profile.policy().auto_gate_unused and
+        (desired.rails_to_disable.toU16() != 0 or desired.sleep_wifi_radio or desired.sleep_bt_radio))
+    {
+        gov.applyRailActionsAt(mmio, desired, uptime_ms);
+        rails_gated = true;
+    }
+
     const quiescent = !had_input and
         sleep_act != .wake and
-        !snap.epd_refresh_active and
-        !snap.camera_active and
-        !snap.sd_io_active;
+        !eff_snap.epd_refresh_active and
+        !eff_snap.camera_active and
+        !eff_snap.sd_io_active;
     const is_deep_standby = sleep_act == .enter_deep_standby or gov.sleep_state == .deep_standby;
-    const want_standby = quiescent and !snap.audio_playing and
+    const want_standby = quiescent and !eff_snap.audio_playing and
         (sleep_act == .enter_standby or
             sleep_act == .enter_deep_standby or
             gov.sleep_state == .standby or
@@ -194,6 +243,8 @@ pub fn runPowerGovernorStep(
                 .slept_ms = gov.sampleAgt0(mmio, true),
                 .entered_standby = true,
                 .sleep_action = sleep_act,
+                .rails_gated = rails_gated,
+                .frontlight_capped = fl_capped,
             };
         } else |err| {
             if (err == error.SdramSelfRefreshExitTimeout) {
@@ -201,6 +252,8 @@ pub fn runPowerGovernorStep(
                     .slept_ms = gov.sampleAgt0(mmio, true),
                     .entered_standby = true,
                     .sleep_action = sleep_act,
+                    .rails_gated = rails_gated,
+                    .frontlight_capped = fl_capped,
                 };
             }
             if (err == error.SdramSelfRefreshEnterTimeout) {
@@ -216,6 +269,8 @@ pub fn runPowerGovernorStep(
                 .slept_ms = gov.sampleAgt0(mmio, true),
                 .entered_wfi = true,
                 .sleep_action = sleep_act,
+                .rails_gated = rails_gated,
+                .frontlight_capped = fl_capped,
             };
         }
     }
@@ -231,11 +286,17 @@ pub fn runPowerGovernorStep(
             .slept_ms = gov.sampleAgt0(mmio, true),
             .entered_wfi = true,
             .sleep_action = sleep_act,
+            .rails_gated = rails_gated,
+            .frontlight_capped = fl_capped,
         };
     }
 
     _ = gov.sampleAgt0(mmio, false);
-    return .{ .sleep_action = sleep_act };
+    return .{
+        .sleep_action = sleep_act,
+        .rails_gated = rails_gated,
+        .frontlight_capped = fl_capped,
+    };
 }
 
 /// Project live CPU0 tasks, installed `.fwapp` entries, AGT0 duty counters,
@@ -317,6 +378,29 @@ pub fn syncTaskManager(
         board.power_governor.RailMask{};
     const rails_ui: SettingsMod.TaskRailMask = @bitCast(rails_hw.toU16());
     const hw = sys.last_telemetry;
+    // Sync real MAX17261 TTF (charging ETA), cycle_count, and 3-tier UVLO battery watchdog.
+    if (hw.cycle_count) |cc| {
+        sys.settings_app.inner.power.cycle_count = cc;
+    }
+    if (hw.isCharging() and hw.ttf_min != null) {
+        sys.settings_app.inner.power.time_to_empty_min = hw.ttf_min;
+    }
+    const wd_dec = power_gov.stepBatteryWatchdog(mmio, hw.soc_pct, hw.pack_mv, hw.isCharging());
+    if (wd_dec.checkpoint_state and @hasField(@TypeOf(sys.*), "hw_services")) {
+        if (@hasDecl(@TypeOf(sys.hw_services), "flushDeviceStateIfDirty")) {
+            _ = sys.hw_services.flushDeviceStateIfDirty(true);
+        }
+    }
+    if (wd_dec.force_ultra_battery) {
+        const fl_cap_pct: u8 = @intCast(power_gov.effectiveFrontlightCapPermille() / 10);
+        if (sys.runtime.compositor.frontlight.cool > fl_cap_pct) {
+            sys.runtime.compositor.frontlight.cool = fl_cap_pct;
+        }
+        if (sys.runtime.compositor.frontlight.warm > fl_cap_pct) {
+            sys.runtime.compositor.frontlight.warm = fl_cap_pct;
+        }
+    }
+
     const audio_st: SettingsMod.TaskAudioDaemonState = if (!sys.audio_ipc_attached)
         .offline
     else if (dap_playing)
@@ -340,7 +424,7 @@ pub fn syncTaskManager(
             .soc_pct = hw.soc_pct,
             .pack_mv = hw.pack_mv,
             .current_ma = hw.current_ma,
-            .tte_min = hw.tte_min,
+            .tte_min = hw.effectiveEtaMin(),
             .charging = hw.isCharging(),
             .profile = mapGovProfile(power_gov.profile, SettingsMod.TaskPowerProfile),
             .charge_limit_80_pct = power_gov.charge_limit_80_pct,
@@ -453,11 +537,15 @@ test "Cpu0LoopPacer skips sub-ms idle ticks, accumulates real ms, and serves imm
     try std.testing.expectEqual(@as(?u32, 10), pacer.takeStepDt(false));
     try std.testing.expectEqual(@as(?u32, null), pacer.takeStepDt(false));
 
-    // Telemetry triggers on elapsed period, 16-tick boundary, or thermal change.
-    try std.testing.expect(!pacer.pollTelemetryDue(10, 1, true, false));
-    try std.testing.expect(pacer.pollTelemetryDue(6, 2, true, false));
-    try std.testing.expect(!pacer.pollTelemetryDue(1, 3, true, false));
-    try std.testing.expect(pacer.pollTelemetryDue(0, 3, false, true));
+    // Telemetry triggers immediately on boot (tick 0), then throttles to 1 Hz active / 0.5 Hz idle
+    // (never 62.5 Hz I2C polling), while waking immediately on thermal-alert edge changes.
+    try std.testing.expect(pacer.pollTelemetryDue(0, 0, true, false));
+    try std.testing.expect(!pacer.pollTelemetryDue(16, 16, true, false));
+    try std.testing.expect(!pacer.pollTelemetryDue(900, 32, true, false));
+    try std.testing.expect(pacer.pollTelemetryDue(100, 33, true, false));
+    try std.testing.expect(!pacer.pollTelemetryDue(1000, 33, false, false));
+    try std.testing.expect(pacer.pollTelemetryDue(1000, 33, false, false));
+    try std.testing.expect(pacer.pollTelemetryDue(0, 34, false, true));
 }
 
 test "buildActivitySnapshot populates desktop HV, USB-DAC, thermal foldback, and enabled/scanning Wi-Fi/BT state" {
@@ -900,4 +988,94 @@ test "evaluateMemoryPressure classifies high and critical SDRAM thresholds and d
     try std.testing.expectEqual(@as(?MockOs.MemoryPressure, .critical), evaluateMemoryPressure(MockOs, 56 * 1024, 64 * 1024));
     try std.testing.expect(sampleMramAppAUsedBytes() > 0);
     try std.testing.expect(sampleSramCpu0UsedBytes(128 * 1024) == 128 * 1024);
+}
+
+test "runPowerGovernorStep enforces ultra_battery radio idle sleep and GPT10 frontlight cap" {
+    const CapMock = struct {
+        port_in: [16]u32 = @splat(0xFFFF),
+        port_out: [16]u32 = @splat(0xFFFF),
+        gtpr: u32 = 1000,
+        gtccra: u32 = 850,
+        gtccrb: u32 = 900,
+        mstp: [board.power_modes.mstp_reg_count]u32 = @splat(0),
+
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn waitNoop() void {}
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 32_000;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const gpt = board.hal_mmio.timers.gptBase(board.hal_mmio.timers.gpt_frontlight_channel).?;
+            if (addr == gpt + board.hal_mmio.timers.off_gtpr) return s.gtpr;
+            if (addr == gpt + board.hal_mmio.timers.off_gtccra) return s.gtccra;
+            if (addr == gpt + board.hal_mmio.timers.off_gtccrb) return s.gtccrb;
+            if (addr >= board.power_modes.mstp_base and addr < board.power_modes.mstp_base + board.power_modes.mstp_reg_count * 4) {
+                return s.mstp[(addr - board.power_modes.mstp_base) / 4];
+            }
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                return if (off == board.hal_mmio.port_io.off_pcntr2) s.port_in[bank] else s.port_out[bank];
+            }
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const gpt = board.hal_mmio.timers.gptBase(board.hal_mmio.timers.gpt_frontlight_channel).?;
+            if (addr == gpt + board.hal_mmio.timers.off_gtccra) s.gtccra = val;
+            if (addr == gpt + board.hal_mmio.timers.off_gtccrb) s.gtccrb = val;
+            if (addr >= board.power_modes.mstp_base and addr < board.power_modes.mstp_base + board.power_modes.mstp_reg_count * 4) {
+                s.mstp[(addr - board.power_modes.mstp_base) / 4] = val;
+            }
+            if (addr >= board.hal_mmio.port_io.port0_base and addr < board.hal_mmio.port_io.port0_base + 16 * 0x20) {
+                const bank = (addr - board.hal_mmio.port_io.port0_base) / 0x20;
+                const off = (addr - board.hal_mmio.port_io.port0_base) % 0x20;
+                if (off == board.hal_mmio.port_io.off_pcntr3) {
+                    s.port_out[bank] |= (val & 0xFFFF);
+                    s.port_out[bank] &= ~(val >> 16);
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var hw: CapMock = .{};
+    var gov = board.power_governor.PowerGovernor.init();
+    gov.setProfile(.ultra_battery);
+    var btn_start: u64 = 0;
+    var btn_was: bool = false;
+
+    // 61 seconds idle with Wi-Fi/BT enabled in ultra_battery -> caps GPT10 to 400/1000 and gates radios.
+    const res = runPowerGovernorStep(
+        &gov,
+        hw.bus(),
+        .{
+            .wifi_enabled = true,
+            .bt_enabled = true,
+            .frontlight_cool_permille = 850,
+            .frontlight_warm_permille = 900,
+            .epd_refresh_active = true,
+        },
+        61_000,
+        100_000,
+        false,
+        false,
+        &btn_start,
+        &btn_was,
+        CapMock.waitNoop,
+    );
+    try std.testing.expect(res.frontlight_capped);
+    try std.testing.expect(res.rails_gated);
+    try std.testing.expectEqual(@as(u32, 400), hw.gtccra);
+    try std.testing.expectEqual(@as(u32, 400), hw.gtccrb);
+    try std.testing.expect(!gov.current_rails.wifi_c6);
+    try std.testing.expect(!gov.current_rails.bt_1058);
 }

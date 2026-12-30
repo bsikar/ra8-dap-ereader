@@ -17,6 +17,19 @@ const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const power = @import("power.zig");
 const power_modes = @import("power_modes.zig");
+pub const power_watchdog = @import("power_watchdog.zig");
+pub const mstp_regs = power_watchdog.mstp_regs;
+pub const MstpGateMask = power_watchdog.MstpGateMask;
+pub const BatteryTier = power_watchdog.BatteryTier;
+pub const BatteryWatchdog = power_watchdog.BatteryWatchdog;
+pub const PreShutdownHook = power_watchdog.PreShutdownHook;
+pub const WatchdogDecision = power_watchdog.WatchdogDecision;
+pub const encodeBq25798Vreg = power_watchdog.encodeBq25798Vreg;
+pub const decodeBq25798Vreg = power_watchdog.decodeBq25798Vreg;
+pub const elapsedMsFromAgt0 = power_watchdog.elapsedMsFromAgt0;
+pub const enforceFrontlightCapMmio = power_watchdog.enforceFrontlightCapMmio;
+const readPortPin = power_watchdog.readPortPin;
+const writePortPin = power_watchdog.writePortPin;
 
 /// Canonical unified persistence location on microSD FAT32 (`/STATE/DEVICE.JSN`).
 pub const state_file_path: []const u8 = device_state.state_file_path;
@@ -28,18 +41,6 @@ pub const bq25798_addr: u7 = 0x6B;
 pub const bq25798_reg_vreg: u8 = 0x01;
 pub const vreg_longevity_80_mv: u16 = power.battery.longevity_charge_mv; // 8200 mV
 pub const vreg_full_100_mv: u16 = power.battery.max_charge_mv; // 8400 mV
-
-/// RA8P1 MSTPCR register addresses and peripheral module-stop bits (1 = stopped/gated).
-pub const mstp_regs = struct {
-    pub const mstpcrb_addr: usize = power_modes.mstp_base + 0x04;
-    pub const mstpcrc_addr: usize = power_modes.mstp_base + 0x08;
-    pub const mstpcre_addr: usize = power_modes.mstp_base + 0x10;
-
-    pub const sci0_bit: u32 = @as(u32, 1) << 31; // ESP32-C6 service UART
-    pub const sci5_bit: u32 = @as(u32, 1) << 26; // FSC-BT1058 BT UART
-    pub const ceu_bit: u32 = @as(u32, 1) << 16; // Camera Capture Engine Unit
-    pub const gpt10_bit: u32 = @as(u32, 1) << 21; // Frontlight Cool/Warm PWM
-};
 
 /// Long-press threshold on `POWER_BUTTON_N` (`P303`) to request Deep Software Standby directly.
 pub const power_button_deep_sleep_hold_ms: u32 = 1500;
@@ -60,7 +61,6 @@ pub const PowerProfile = enum(u8) {
             .ultra_battery => "Ultra Battery",
         };
     }
-
     pub fn shortLabel(self: PowerProfile) []const u8 {
         return switch (self) {
             .performance => "Perf",
@@ -68,7 +68,6 @@ pub const PowerProfile = enum(u8) {
             .ultra_battery => "Ultra",
         };
     }
-
     pub fn next(self: PowerProfile) PowerProfile {
         return switch (self) {
             .performance => .balanced,
@@ -196,31 +195,22 @@ pub const RailMask = packed struct(u16) {
         .sd_card = true,
         .xu316 = true,
     };
-
     pub fn toU16(self: RailMask) u16 {
         return @as(u16, @bitCast(self)) & 0x01FF;
     }
-
     pub fn fromU16(bits: u16) RailMask {
         return @bitCast(bits & 0x01FF);
     }
-
     pub fn activeCount(self: RailMask) u8 {
         return @popCount(self.toU16());
     }
-
     pub fn isEnabled(self: RailMask, rail: SwitchableRail) bool {
         return ((self.toU16() >> @backingInt(rail)) & 1) != 0;
     }
-
     pub fn set(self: *RailMask, rail: SwitchableRail, on: bool) void {
         const bit: u16 = @as(u16, 1) << @backingInt(rail);
         var raw = self.toU16();
-        if (on) {
-            raw |= bit;
-        } else {
-            raw &= ~bit;
-        }
+        raw = if (on) (raw | bit) else (raw & ~bit);
         self.* = fromU16(raw);
     }
 
@@ -245,24 +235,6 @@ pub const RailMask = packed struct(u16) {
             .sd_card = readPortPin(mmio, gpio.microsd.pwr_en.port),
             .xu316 = readPortPin(mmio, gpio.audio.xu_core_en.port),
         };
-    }
-};
-
-/// Peripheral clock-gating decisions for RA8P1 `MSTPCRB`, `MSTPCRC`, and `MSTPCRE`.
-/// `true` indicates the peripheral module-stop bit should be asserted (clock gated OFF).
-pub const MstpGateMask = struct {
-    stop_sci0: bool = false,
-    stop_sci5: bool = false,
-    stop_ceu: bool = false,
-    stop_gpt10: bool = false,
-
-    /// Apply peripheral stop/run bits over `hal_mmio.MmioBus` without disturbing `MSTPCRA` SRAM0..3.
-    pub fn applyToMmio(self: MstpGateMask, mmio: hal_mmio.MmioBus) void {
-        updateMstpBit(mmio, mstp_regs.mstpcrb_addr, mstp_regs.sci0_bit, self.stop_sci0);
-        updateMstpBit(mmio, mstp_regs.mstpcrb_addr, mstp_regs.sci5_bit, self.stop_sci5);
-        updateMstpBit(mmio, mstp_regs.mstpcrc_addr, mstp_regs.ceu_bit, self.stop_ceu);
-        updateMstpBit(mmio, mstp_regs.mstpcre_addr, mstp_regs.gpt10_bit, self.stop_gpt10);
-        mmio.barrier();
     }
 };
 
@@ -352,38 +324,6 @@ pub const PersistedPowerState = struct {
     sleep_entry_count: u32 = 0,
 };
 
-/// Encode a 2S target charge voltage (`6000..8400 mV`, 10 mV/LSB) into the 2 big-endian
-/// bytes for BQ25798 `VREG` registers `0x01` (`vreg_hi`) and `0x02` (`vreg_lo`),
-/// matching `parts/bq25798.zig` (`vreg_mv = clamp(raw_vreg_code * 10, 6000, 8400)`).
-pub fn encodeBq25798Vreg(mv: u16) [2]u8 {
-    const clamped: u16 = std.math.clamp(mv, power.battery.min_cutoff_mv, power.battery.max_charge_mv);
-    const code: u16 = clamped / 10;
-    return .{
-        @truncate((code >> 8) & 0x07),
-        @truncate(code & 0xFF),
-    };
-}
-
-/// Decode BQ25798 `VREG` register bytes (`0x01..0x02`) back into millivolts (`6000..8400 mV`).
-pub fn decodeBq25798Vreg(bytes: [2]u8) u16 {
-    const code: u16 = (@as(u16, bytes[0] & 0x07) << 8) | @as(u16, bytes[1]);
-    return std.math.clamp(code * 10, power.battery.min_cutoff_mv, power.battery.max_charge_mv);
-}
-
-/// Compute elapsed milliseconds between two 16-bit `AGT0` (32.768 kHz LOCO) down-counter reads.
-pub fn elapsedMsFromAgt0(prev_cnt: u16, cur_cnt: u16, sub_ticks: *u32) u32 {
-    const delta: u32 = if (prev_cnt >= cur_cnt)
-        @as(u32, prev_cnt - cur_cnt)
-    else
-        (32_768 - @as(u32, cur_cnt)) + @as(u32, prev_cnt);
-    sub_ticks.* +|= delta;
-    const ms: u32 = (sub_ticks.* * 1000) / 32_768;
-    if (ms > 0) {
-        sub_ticks.* -|= (ms * 32_768) / 1000;
-    }
-    return ms;
-}
-
 /// Read live active-low `COVER_INT_N` (`P412`) and `POWER_BUTTON_N` (`P303`) from MMIO.
 pub fn readWakePins(mmio: hal_mmio.MmioBus) WakePinLevels {
     return .{
@@ -394,10 +334,10 @@ pub fn readWakePins(mmio: hal_mmio.MmioBus) WakePinLevels {
 
 /// Map a governor `SleepAction` to the canonical `power_modes.PolicyWakeMask`.
 pub fn wakeMaskForAction(action: SleepAction) power_modes.PolicyWakeMask {
-    return switch (action) {
-        .enter_deep_standby => power_modes.PolicyWakeMask.deep_sleep_default,
-        else => power_modes.PolicyWakeMask.sleep_default,
-    };
+    return if (action == .enter_deep_standby)
+        power_modes.PolicyWakeMask.deep_sleep_default
+    else
+        power_modes.PolicyWakeMask.sleep_default;
 }
 
 /// Zero-heap battery-life power governor coordinating profiles, AGT0 duty metering,
@@ -434,6 +374,10 @@ pub const PowerGovernor = struct {
     prev_cover_closed: bool = false,
     prev_power_pressed: bool = false,
     power_press_consumed: bool = false,
+    // Radio idle tracking (enables ultra_battery 60 s radio sleep) & 3-tier UVLO watchdog
+    wifi_idle_ms: u32 = 0,
+    bt_idle_ms: u32 = 0,
+    battery_watchdog: BatteryWatchdog = .{},
     /// Silicon-safe EPD_PWRGOOD poll budget at 960 MHz (plus optional delay callback).
     epd_pwrgood_poll_limit: u32 = 200_000,
     epd_pwrgood_timeout_ms: u32 = 30,
@@ -449,6 +393,46 @@ pub const PowerGovernor = struct {
 
     pub fn resetInPlace(self: *PowerGovernor) void {
         self.* = .{};
+    }
+
+    /// Accumulate idle milliseconds for Wi-Fi/BT radios so `.ultra_battery` 60 s radio sleep
+    /// triggers even when callers pass `wifi_idle_s == 0` / `bt_idle_s == 0`.
+    pub fn trackRadioIdle(self: *PowerGovernor, snap: *ActivitySnapshot, dt_ms: u32, user_active: bool) void {
+        if (!snap.wifi_enabled or user_active) {
+            self.wifi_idle_ms = 0;
+        } else if (snap.wifi_idle_s > 0) {
+            self.wifi_idle_ms = snap.wifi_idle_s *| 1000;
+        } else {
+            self.wifi_idle_ms +|= dt_ms;
+            snap.wifi_idle_s = self.wifi_idle_ms / 1000;
+        }
+        if (!snap.bt_enabled or snap.audio_playing or user_active) {
+            self.bt_idle_ms = 0;
+        } else if (snap.bt_idle_s > 0) {
+            self.bt_idle_ms = snap.bt_idle_s *| 1000;
+        } else {
+            self.bt_idle_ms +|= dt_ms;
+            snap.bt_idle_s = self.bt_idle_ms / 1000;
+        }
+    }
+
+    /// Evaluate 3-tier low-battery / pre-UVLO watchdog; forces `.ultra_battery` at Tier 2
+    /// and executes ordered pre-shutdown state flush + `POWER_KILL_N` at Tier 3.
+    pub fn stepBatteryWatchdog(
+        self: *PowerGovernor,
+        mmio: hal_mmio.MmioBus,
+        soc_pct: ?u8,
+        pack_mv: ?u16,
+        charging: bool,
+    ) WatchdogDecision {
+        const dec = self.battery_watchdog.evaluate(soc_pct, pack_mv, charging);
+        if (dec.force_ultra_battery and self.profile != .ultra_battery) {
+            self.setProfile(.ultra_battery);
+        }
+        if (dec.assert_power_kill and !self.battery_watchdog.power_kill_asserted) {
+            _ = self.battery_watchdog.executePreShutdown(mmio);
+        }
+        return dec;
     }
 
     pub fn isCameraSettled(self: *const PowerGovernor, now_ms: u64) bool {
@@ -901,14 +885,8 @@ pub const PowerGovernor = struct {
 
     /// Encode persistent governor configuration & counters via unified `DeviceState` JSON.
     pub fn encodeState(self: *const PowerGovernor, out: []u8) PersistError![]const u8 {
-        const ds = device_state.DeviceState{
-            .has_power = true,
-            .power = self.toDeviceStateRecord(),
-        };
-        return ds.encode(out) catch |err| switch (err) {
-            error.BufferTooSmall => error.BufferTooSmall,
-            else => error.InvalidJson,
-        };
+        const ds = device_state.DeviceState{ .has_power = true, .power = self.toDeviceStateRecord() };
+        return ds.encode(out) catch |err| if (err == error.BufferTooSmall) error.BufferTooSmall else error.InvalidJson;
     }
 
     /// Decode power state from unified `/STATE/DEVICE.JSN` JSON.
@@ -935,35 +913,8 @@ pub const PowerGovernor = struct {
     }
 };
 
-fn readPortPin(mmio: hal_mmio.MmioBus, port: gpio.PortId) bool {
-    const addr = hal_mmio.port_io.port0_base +
-        @as(usize, port.bank) * hal_mmio.port_io.port_stride +
-        hal_mmio.port_io.off_pcntr2;
-    return ((mmio.read32(addr) >> port.pin) & 1) != 0;
-}
-
-fn writePortPin(mmio: hal_mmio.MmioBus, port: gpio.PortId, high: bool) void {
-    const bit: u32 = @as(u32, 1) << port.pin;
-    const val: u32 = if (high) bit else (bit << 16);
-    mmio.write32(hal_mmio.port_io.pcntr3Addr(port.bank), val);
-    const pcntr1 = hal_mmio.port_io.port0_base +
-        @as(usize, port.bank) * hal_mmio.port_io.port_stride +
-        hal_mmio.port_io.off_pcntr1;
-    const cur = mmio.read32(pcntr1);
-    if ((cur & bit) == 0) {
-        const podr_bit: u32 = bit << 16;
-        const next = if (high) (cur | bit | podr_bit) else ((cur | bit) & ~podr_bit);
-        mmio.write32(pcntr1, next);
-    }
-}
-
-fn updateMstpBit(mmio: hal_mmio.MmioBus, reg_addr: usize, bit: u32, stop: bool) void {
-    const cur = mmio.read32(reg_addr);
-    const next = if (stop) (cur | bit) else (cur & ~bit);
-    if (next != cur) {
-        mmio.write32(reg_addr, next);
-        _ = mmio.read32(reg_addr);
-    }
+test {
+    _ = power_watchdog;
 }
 
 test "PowerProfile policies enforce timeouts, frontlight cap, radio sleep, and 80% longevity limit" {

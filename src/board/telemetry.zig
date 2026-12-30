@@ -43,6 +43,8 @@ pub const HardwareTelemetry = struct {
     battery_temp_dc: ?i16 = null,
     health_pct: ?u8 = null,
     tte_min: ?u16 = null,
+    ttf_min: ?u16 = null,
+    cycle_count: ?u16 = null,
 
     // TPS25751S @ 0x20 Port A & 0x21 Port B (RIIC2, USB-C PD) + wet-port GPIOs (P006 / PC12)
     pd_polled: bool = false,
@@ -77,6 +79,12 @@ pub const HardwareTelemetry = struct {
     pub fn isCharging(self: *const HardwareTelemetry) bool {
         const ph = self.charge_phase orelse return false;
         return ph == .trickle or ph == .precharge or ph == .fast_charge or ph == .taper or ph == .topoff;
+    }
+
+    /// Return Time-To-Full (`ttf_min`) while actively charging, else Time-To-Empty (`tte_min`).
+    pub fn effectiveEtaMin(self: *const HardwareTelemetry) ?u16 {
+        if (self.isCharging()) return self.ttf_min;
+        return self.tte_min;
     }
 
     pub fn peakTempDc(self: *const HardwareTelemetry) ?i16 {
@@ -172,10 +180,76 @@ pub fn decodeMax17261TempDeciC(raw_le: [2]u8) i16 {
     return @intCast(@divTrunc(@as(i32, raw_i16) * 10, 256));
 }
 
+/// Decode MAX17261 `TTE` (`0x11`) or `TTF` (`0x20`) register (`5.625 s/LSB`, `0xFFFF` = invalid).
+pub fn decodeMax17261TimeMin(raw_le: [2]u8) ?u16 {
+    const raw: u32 = std.mem.readInt(u16, &raw_le, .little);
+    if (raw == 0xFFFF) return null;
+    return @intCast(@min((raw * 5625) / 60_000, std.math.maxInt(u16)));
+}
+
+/// Decode MAX17261 `Cycles` (`0x17`) register (`1%` of full cycle per LSB -> whole cycles).
+pub fn decodeMax17261Cycles(raw_le: [2]u8) u16 {
+    const raw = std.mem.readInt(u16, &raw_le, .little);
+    return raw / 100;
+}
+
+/// Bounded hold filter that preserves the last known-good `soc_pct` and `pack_mv`
+/// across transient RIIC2 I2C NACK glitches so status bars never flash a fake `0%`,
+/// while still reverting honestly to `null` after `max_hold_polls` consecutive failures.
+pub const TelemetryFilter = struct {
+    pub const default_max_hold_polls: u8 = 3;
+
+    last_soc_pct: ?u8 = null,
+    last_pack_mv: ?u16 = null,
+    soc_nack_streak: u8 = 0,
+    pack_nack_streak: u8 = 0,
+    max_hold_polls: u8 = default_max_hold_polls,
+
+    pub fn apply(self: *TelemetryFilter, raw: HardwareTelemetry) HardwareTelemetry {
+        var out = raw;
+        if (raw.soc_pct) |soc| {
+            self.last_soc_pct = soc;
+            self.soc_nack_streak = 0;
+        } else if (self.last_soc_pct) |held| {
+            self.soc_nack_streak +|= 1;
+            if (self.soc_nack_streak <= self.max_hold_polls) {
+                out.soc_pct = held;
+            } else {
+                self.last_soc_pct = null;
+            }
+        }
+        if (raw.pack_mv) |mv| {
+            self.last_pack_mv = mv;
+            self.pack_nack_streak = 0;
+        } else if (self.last_pack_mv) |held_mv| {
+            self.pack_nack_streak +|= 1;
+            if (self.pack_nack_streak <= self.max_hold_polls) {
+                out.pack_mv = held_mv;
+            } else {
+                self.last_pack_mv = null;
+            }
+        }
+        return out;
+    }
+};
+
 fn readLe16(bus: *bsp_bindings.HardwareRiicBus, addr: u7, reg: u8) ?[2]u8 {
     var buf: [2]u8 = @splat(0);
     bus.writeRead(addr, &.{reg}, &buf) catch return null;
     return buf;
+}
+
+fn readLe16Retry(bus: *bsp_bindings.HardwareRiicBus, addr: u7, reg: u8, attempts: u8) ?[2]u8 {
+    var i: u8 = 0;
+    while (i < attempts) : (i += 1) {
+        if (readLe16(bus, addr, reg)) |v| return v;
+    }
+    return null;
+}
+
+/// Poll live board sensors and filter transient SoC/pack NACK glitches through `filter`.
+pub fn pollHardwareFiltered(mmio: hal_mmio.MmioBus, filter: *TelemetryFilter) HardwareTelemetry {
+    return filter.apply(pollHardware(mmio));
 }
 
 /// Poll all available live board sensors (`TMP1075`, `MAX17261`, `TPS25751S`,
@@ -201,8 +275,8 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
             out.amp_temp_dc = decodeTmp1075DeciC(tb);
         }
 
-        // 2. MAX17261 @ 0x36 (2S fuel gauge)
-        if (readLe16(&pwr_bus, i2c.addr.max17261, 0x06)) |sb| {
+        // 2. MAX17261 @ 0x36 (2S fuel gauge): retry RepSOC (0x06) once on transient NACK.
+        if (readLe16Retry(&pwr_bus, i2c.addr.max17261, 0x06, 2)) |sb| {
             const raw = std.mem.readInt(u16, &sb, .little);
             out.soc_pct = @min(@as(u8, @truncate(raw >> 8)), 100);
         }
@@ -226,10 +300,13 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
             }
         }
         if (readLe16(&pwr_bus, i2c.addr.max17261, 0x11)) |tte_b| {
-            const tte_raw: u32 = std.mem.readInt(u16, &tte_b, .little);
-            if (tte_raw != 0xFFFF) {
-                out.tte_min = @intCast(@min((tte_raw * 5625) / 60_000, std.math.maxInt(u16)));
-            }
+            out.tte_min = decodeMax17261TimeMin(tte_b);
+        }
+        if (readLe16(&pwr_bus, i2c.addr.max17261, 0x20)) |ttf_b| {
+            out.ttf_min = decodeMax17261TimeMin(ttf_b);
+        }
+        if (readLe16(&pwr_bus, i2c.addr.max17261, 0x17)) |cyc_b| {
+            out.cycle_count = decodeMax17261Cycles(cyc_b);
         }
 
         // 3. TPS25751S @ 0x20 Port A & @ 0x21 Port B (USB-C PD status & active contract PDO).
@@ -863,4 +940,44 @@ test "BQ25798 boot init and CareController enforce 80% (8000 mV) / 60% NVDC bypa
     try std.testing.expect(care.thermal_paused);
     try std.testing.expect(care.apply(mk.bus(), 60, 420, true, false));
     try std.testing.expect(!care.thermal_paused);
+}
+
+test "MAX17261 TTF (0x20), Cycles (0x17), effectiveEtaMin, and TelemetryFilter prevent fake 0% NACK glitches" {
+    // 640 counts * 5.625 s = 3600 s = 60 min; 0xFFFF = invalid (null).
+    var ttf_le: [2]u8 = undefined;
+    std.mem.writeInt(u16, &ttf_le, 640, .little);
+    try std.testing.expectEqual(@as(?u16, 60), decodeMax17261TimeMin(ttf_le));
+    try std.testing.expectEqual(@as(?u16, null), decodeMax17261TimeMin(.{ 0xFF, 0xFF }));
+
+    // Cycles: 4250 = 42.50 full cycles -> 42.
+    var cyc_le: [2]u8 = undefined;
+    std.mem.writeInt(u16, &cyc_le, 4250, .little);
+    try std.testing.expectEqual(@as(u16, 42), decodeMax17261Cycles(cyc_le));
+
+    // effectiveEtaMin selects ttf_min while charging and tte_min while discharging.
+    var tel: HardwareTelemetry = .{
+        .soc_pct = 62,
+        .pack_mv = 7900,
+        .tte_min = 480,
+        .ttf_min = 45,
+        .charge_phase = .fast_charge,
+    };
+    try std.testing.expectEqual(@as(?u16, 45), tel.effectiveEtaMin());
+    tel.charge_phase = .not_charging;
+    try std.testing.expectEqual(@as(?u16, 480), tel.effectiveEtaMin());
+
+    // TelemetryFilter holds last known-good SoC across transient NACKs (up to 3 polls)
+    // and reverts to honest null on sustained disconnect.
+    var filt: TelemetryFilter = .{};
+    const g1 = filt.apply(tel);
+    try std.testing.expectEqual(@as(?u8, 62), g1.soc_pct);
+    const nack_raw: HardwareTelemetry = .{};
+    for (0..3) |_| {
+        const held = filt.apply(nack_raw);
+        try std.testing.expectEqual(@as(?u8, 62), held.soc_pct);
+        try std.testing.expectEqual(@as(?u16, 7900), held.pack_mv);
+    }
+    const expired = filt.apply(nack_raw);
+    try std.testing.expectEqual(@as(?u8, null), expired.soc_pct);
+    try std.testing.expectEqual(@as(?u16, null), expired.pack_mv);
 }

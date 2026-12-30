@@ -20,6 +20,9 @@ pub const sysc_base: usize = 0x4001_E000;
 pub const icu_base: usize = 0x4000_C000;
 pub const mstp_base: usize = 0x4020_3000;
 pub const scb_scr_addr: usize = 0xE000_ED10;
+pub const systick_csr_addr: usize = 0xE000_E010;
+pub const systick_csr_enable: u32 = 1 << 0;
+pub const systick_csr_tickint: u32 = 1 << 1;
 
 pub const off_sbycr: usize = 0x00C;
 pub const off_prcr: usize = 0x3FA;
@@ -360,6 +363,27 @@ pub fn exitSdramSelfRefresh(mmio: hal_mmio.MmioBus, poll_limit: u32) PowerModeEr
     return error.SdramSelfRefreshExitTimeout;
 }
 
+/// Pause Cortex-M85 SysTick (`ENABLE | TICKINT = 0`) before Standby WFI so 100 Hz ticks
+/// never prematurely abort Software/Deep Standby, returning prior `SYST_CSR`.
+pub fn pauseSysTick(mmio: hal_mmio.MmioBus) u32 {
+    const csr = mmio.read32(systick_csr_addr);
+    const mask = systick_csr_enable | systick_csr_tickint;
+    if ((csr & mask) != 0) {
+        mmio.write32(systick_csr_addr, csr & ~mask);
+        mmio.barrier();
+    }
+    return csr;
+}
+
+/// Restore prior Cortex-M85 `SYST_CSR` after waking from low-power Standby.
+pub fn restoreSysTick(mmio: hal_mmio.MmioBus, prior_csr: u32) void {
+    const mask = systick_csr_enable | systick_csr_tickint;
+    if ((prior_csr & mask) != 0) {
+        mmio.write32(systick_csr_addr, prior_csr);
+        mmio.barrier();
+    }
+}
+
 pub const TransitionOptions = struct {
     poll_limit: u32 = 10_000,
     /// Peripheral bits kept un-stopped in Software Standby (0 = stop all non-SRAM).
@@ -371,6 +395,10 @@ pub const TransitionOptions = struct {
     /// When true (caller confirmed audio is idle), automatically quiesce CPU1 via `CPU1WAITCR`
     /// before entering Software/Deep Standby and resume it on Software Standby wake.
     quiesce_cpu1_if_idle: bool = false,
+    /// Pause SysTick before Standby WFI and restore on wake (prevents 100 Hz standby aborts).
+    pause_systick: bool = true,
+    /// Optional SysTick pause during normal `.sleep` WFI (false by default for tick-driven wake).
+    pause_systick_in_sleep: bool = false,
     /// Injectable WFI hook for deterministic host unit tests.
     wait_fn: WaitFn = defaultWfi,
 };
@@ -392,10 +420,12 @@ pub fn enterLowPower(
 
     switch (mode) {
         .sleep => {
+            const saved_systick = if (opts.pause_systick_in_sleep) pauseSysTick(mmio) else 0;
             const scr = mmio.read32(scb_scr_addr);
             mmio.write32(scb_scr_addr, scr & ~scr_sleepdeep);
             mmio.barrier();
             opts.wait_fn();
+            if (opts.pause_systick_in_sleep) restoreSysTick(mmio, saved_systick);
             return routing;
         },
         .software_standby => {
@@ -421,6 +451,7 @@ pub fn enterLowPower(
             mmio.write8(sysc_base + off_lpscr, lpscr_lpmd_sw_standby);
             mmio.write16(sysc_base + off_prcr, prcr_lock_all);
 
+            const saved_systick = if (opts.pause_systick) pauseSysTick(mmio) else 0;
             const scr = mmio.read32(scb_scr_addr);
             mmio.write32(scb_scr_addr, scr | scr_sleepdeep);
             mmio.barrier();
@@ -433,6 +464,7 @@ pub fn enterLowPower(
             mmio.write16(sysc_base + off_prcr, prcr_lock_all);
             restoreMstp(mmio, saved_mstp);
             restoreDcdcFromLdo(mmio, saved_dcdc);
+            if (opts.pause_systick) restoreSysTick(mmio, saved_systick);
             try exitSdramSelfRefresh(mmio, opts.poll_limit);
             if (halted_cpu1) resumeCpu1FromStandby(mmio);
             return routing;
@@ -467,6 +499,7 @@ pub fn enterLowPower(
             mmio.write8(sysc_base + off_lpscr, @backingInt(opts.deep_standby_tier));
             mmio.write16(sysc_base + off_prcr, prcr_lock_all);
 
+            if (opts.pause_systick) _ = pauseSysTick(mmio);
             const scr = mmio.read32(scb_scr_addr);
             mmio.write32(scb_scr_addr, scr | scr_sleepdeep);
             mmio.barrier();
@@ -879,4 +912,55 @@ test "power_modes switches DCDC->LDO before standby and supports idle CPU1 quies
     try std.testing.expectEqual(@as(u8, 0x13), mock.dcdcctl);
     try std.testing.expectEqual(@as(u8, 0), mock.cpu1_waitcr);
     try std.testing.expectEqual(@as(u32, 1), mock.cpu1_ready);
+}
+
+test "power_modes pauses SysTick before Software Standby WFI and restores exact SYST_CSR on wake" {
+    const SysTickMock = struct {
+        systick_csr: u32 = 0x0000_0007, // CLKSOURCE | TICKINT | ENABLE
+        csr_at_wfi: u32 = 0xFFFF_FFFF,
+        sdsr: u8 = 0,
+        var active: ?*@This() = null;
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn onWfi() void {
+            if (active) |s| s.csr_at_wfi = s.systick_csr;
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == sdram_ospi_init.sdramc.base + sdram_ospi_init.sdramc.off_sdsr) return s.sdsr;
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == sdram_ospi_init.sdramc.base + sdram_ospi_init.sdramc.off_sdself) {
+                s.sdsr = if (val != 0) 0x10 else 0x00;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == systick_csr_addr) return s.systick_csr;
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == systick_csr_addr) s.systick_csr = val;
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var mk: SysTickMock = .{};
+    SysTickMock.active = &mk;
+    defer SysTickMock.active = null;
+
+    _ = try enterLowPower(mk.bus(), .software_standby, PolicyWakeMask.sleep_default, .{
+        .wait_fn = SysTickMock.onWfi,
+    });
+    // At WFI, ENABLE & TICKINT must be cleared; after wake, original 0x7 is restored.
+    try std.testing.expectEqual(@as(u32, 0), mk.csr_at_wfi & (systick_csr_enable | systick_csr_tickint));
+    try std.testing.expectEqual(@as(u32, 0x0000_0007), mk.systick_csr);
 }

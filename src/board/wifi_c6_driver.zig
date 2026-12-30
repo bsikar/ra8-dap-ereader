@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const gpio = @import("gpio.zig");
 const at_util = @import("at_util.zig");
 const hal_mmio = @import("hal_mmio.zig");
+pub const radio_backoff = @import("radio_backoff.zig");
 const copyBounded = at_util.copyBounded;
 const stripAtPrefix = at_util.stripAtPrefix;
 const mcu = @import("mcu.zig");
@@ -680,6 +681,16 @@ pub fn parseJoinLine(line: []const u8, out: *WifiTelemetry) bool {
     return true;
 }
 
+/// Detect asynchronous ESP-AT Wi-Fi disconnect URCs (`WIFI DISCONNECT`, `+STAT=0`, `+STAT=DISCONNECTED`).
+pub fn isDisconnectUrcLine(line: []const u8) bool {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(trimmed, "WIFI DISCONNECT") or
+        std.ascii.eqlIgnoreCase(trimmed, "+STAT=0") or
+        std.ascii.eqlIgnoreCase(trimmed, "+STAT=DISCONNECTED");
+}
+
+pub const max_passphrase_len: usize = 64;
+
 /// Zero-heap freestanding ESP32-C6 AT client driver.
 pub const WifiC6Driver = struct {
     transport: ?ByteTransport = null,
@@ -688,6 +699,14 @@ pub const WifiC6Driver = struct {
     poll_delay_us: u32 = at_util.default_poll_delay_us,
     rx_buf: [max_response_bytes]u8 = @splat(0),
     telemetry: WifiTelemetry = .{},
+    poll_pacer: radio_backoff.PollPacer = .{},
+    reconnect: radio_backoff.ReconnectBackoff = .{},
+    was_connected: bool = false,
+    last_activity_ms: u64 = 0,
+    saved_ssid_buf: [max_ssid_len]u8 = @splat(0),
+    saved_ssid_len: u8 = 0,
+    saved_pass_buf: [max_passphrase_len]u8 = @splat(0),
+    saved_pass_len: u8 = 0,
 
     pub fn init(transport: ?ByteTransport) WifiC6Driver {
         return .{ .transport = transport };
@@ -698,6 +717,72 @@ pub const WifiC6Driver = struct {
         if (transport == null) {
             self.telemetry = .{};
         }
+    }
+
+    pub fn saveCredentials(self: *WifiC6Driver, ssid_str: []const u8, passphrase: []const u8) void {
+        if (@intFromPtr(ssid_str.ptr) != @intFromPtr(&self.saved_ssid_buf[0])) {
+            self.saved_ssid_len = copyBounded(max_ssid_len, &self.saved_ssid_buf, ssid_str);
+        }
+        if (@intFromPtr(passphrase.ptr) != @intFromPtr(&self.saved_pass_buf[0])) {
+            @memset(&self.saved_pass_buf, 0);
+            self.saved_pass_len = copyBounded(max_passphrase_len, &self.saved_pass_buf, passphrase);
+        }
+    }
+
+    pub fn clearSavedCredentials(self: *WifiC6Driver) void {
+        self.saved_ssid_len = 0;
+        @memset(&self.saved_pass_buf, 0);
+        self.saved_pass_len = 0;
+        self.reconnect.reset();
+    }
+
+    pub fn savedSsid(self: *const WifiC6Driver) ?[]const u8 {
+        if (self.saved_ssid_len == 0) return null;
+        return self.saved_ssid_buf[0..self.saved_ssid_len];
+    }
+
+    pub fn idleSinceMs(self: *const WifiC6Driver, now_ms: u64) u64 {
+        if (self.last_activity_ms == 0) return 0;
+        return now_ms -| self.last_activity_ms;
+    }
+
+    /// Bounded background status poll (<= 5 ms slice) so periodic polling never starves audio.
+    pub fn pollTelemetryBounded(self: *WifiC6Driver) WifiTelemetry {
+        const saved_polls = self.read_polls;
+        const saved_timeout = self.timeout_ms;
+        const saved_delay = self.poll_delay_us;
+        self.read_polls = @min(saved_polls, radio_backoff.background_poll_read_polls);
+        self.timeout_ms = @min(saved_timeout, radio_backoff.background_poll_timeout_ms);
+        self.poll_delay_us = @min(saved_delay, radio_backoff.background_poll_delay_us);
+        defer {
+            self.read_polls = saved_polls;
+            self.timeout_ms = saved_timeout;
+            self.poll_delay_us = saved_delay;
+        }
+        return self.pollTelemetry();
+    }
+
+    /// Attempt bounded exponential auto-reconnect to the last saved AP when due.
+    pub fn tryAutoReconnect(self: *WifiC6Driver, now_ms: u64) bool {
+        if (self.telemetry.connected or self.saved_ssid_len == 0) return false;
+        if (!self.reconnect.isDue(now_ms)) return false;
+        var ssid_copy: [max_ssid_len]u8 = @splat(0);
+        var pass_copy: [max_passphrase_len]u8 = @splat(0);
+        defer @memset(&pass_copy, 0);
+        const slen: usize = self.saved_ssid_len;
+        const plen: usize = self.saved_pass_len;
+        @memcpy(ssid_copy[0..slen], self.saved_ssid_buf[0..slen]);
+        if (plen > 0) @memcpy(pass_copy[0..plen], self.saved_pass_buf[0..plen]);
+        const ok = if (self.join(ssid_copy[0..slen], pass_copy[0..plen])) |_| blk: {
+            _ = self.pollTelemetryBounded();
+            break :blk self.telemetry.connected;
+        } else |_| false;
+        self.reconnect.onAttemptResult(now_ms, ok);
+        if (ok) {
+            self.was_connected = true;
+            self.last_activity_ms = now_ms;
+        }
+        return ok;
     }
 
     /// Send an AT command and read reply lines until `OK` or `ERROR`.
@@ -727,6 +812,11 @@ pub const WifiC6Driver = struct {
         var parsed_any = false;
         var lines = std.mem.splitScalar(u8, resp, '\n');
         while (lines.next()) |line| {
+            if (isDisconnectUrcLine(line)) {
+                self.telemetry.clearLinkState();
+                parsed_any = true;
+                continue;
+            }
             if (parseStatLine(line, &self.telemetry)) parsed_any = true;
             if (parseRssiLine(line, &self.telemetry)) parsed_any = true;
         }
@@ -780,10 +870,14 @@ pub const WifiC6Driver = struct {
         while (lines.next()) |line| {
             if (parseJoinLine(line, &self.telemetry)) break;
         }
+        self.saveCredentials(ssid_str, passphrase);
+        self.reconnect.reset();
     }
 
-    /// Issue `AT+LEAVE` and clear cached link state.
+    /// Issue `AT+LEAVE` and clear cached link state (and cancel auto-reconnect).
     pub fn leave(self: *WifiC6Driver) Error!void {
+        self.clearSavedCredentials();
+        self.was_connected = false;
         _ = try self.exchangeCommand("AT+LEAVE");
         self.telemetry.clearLinkState();
     }
@@ -1283,4 +1377,34 @@ test "WifiC6Driver honors clock-based timeout and Sci0Transport clock hooks" {
     const before_ms = hw.now_us / 1000;
     try std.testing.expectError(error.Timeout, drv.queryVersion());
     try std.testing.expectEqual(@as(u64, 30), hw.now_us / 1000 - before_ms);
+}
+
+test {
+    _ = radio_backoff;
+}
+
+test "WifiC6Driver detects WIFI DISCONNECT URC and runs bounded exponential auto-reconnect" {
+    var mock: MockEsp32Uart = .{};
+    var drv = WifiC6Driver.init(mock.transport());
+    try drv.join("RA8-Lab-2G4", "pass,word123");
+    try std.testing.expectEqualStrings("RA8-Lab-2G4", drv.savedSsid().?);
+
+    // Unexpected disconnect URC clears link state cleanly.
+    mock.malformed_reply = "\r\nWIFI DISCONNECT\r\nOK\r\n";
+    const st_drop = try drv.queryStatus();
+    try std.testing.expect(!st_drop.connected);
+
+    // Arm backoff and verify failed attempt doubles delay, then recovers when AP returns.
+    mock.malformed_reply = "\r\nERROR\r\n";
+    drv.reconnect.arm(10_000);
+    try std.testing.expect(!drv.tryAutoReconnect(11_000));
+    try std.testing.expect(!drv.tryAutoReconnect(12_000));
+    try std.testing.expectEqual(@as(u8, 1), drv.reconnect.attempts);
+    try std.testing.expectEqual(@as(u32, 4_000), drv.reconnect.current_delay_ms);
+
+    mock.malformed_reply = null;
+    try std.testing.expect(!drv.tryAutoReconnect(15_999));
+    try std.testing.expect(drv.tryAutoReconnect(16_000));
+    try std.testing.expect(drv.telemetry.connected);
+    try std.testing.expect(!drv.reconnect.armed);
 }

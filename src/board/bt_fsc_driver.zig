@@ -14,15 +14,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const at_util = @import("at_util.zig");
+const bt_parse = @import("bt_fsc_parse.zig");
 const hal_mmio = @import("hal_mmio.zig");
+pub const radio_backoff = @import("radio_backoff.zig");
 const copyBounded = at_util.copyBounded;
 const stripAtPrefix = at_util.stripAtPrefix;
 
 pub const sci_channel: u8 = hal_mmio.sci.bt_channel;
-pub const max_name_len: usize = 40;
-pub const max_addr_len: usize = 17;
-pub const max_codec_len: usize = 20;
-pub const max_fw_ver_len: usize = 48;
+pub const max_name_len: usize = bt_parse.max_name_len;
+pub const max_addr_len: usize = bt_parse.max_addr_len;
+pub const max_codec_len: usize = bt_parse.max_codec_len;
+pub const max_fw_ver_len: usize = bt_parse.max_fw_ver_len;
 pub const max_paired_devices: usize = 16;
 pub const max_scan_peers: usize = 16;
 pub const max_response_bytes: usize = 1024;
@@ -30,6 +32,21 @@ pub const max_cmd_bytes: usize = at_util.max_cmd_bytes;
 pub const Error = at_util.Error;
 /// Freestanding zero-heap byte transport (mockable on host, SCI5 on silicon).
 pub const ByteTransport = at_util.ByteTransport;
+pub const BtCodec = bt_parse.BtCodec;
+pub const PairedDevice = bt_parse.PairedDevice;
+pub const ScanPeer = bt_parse.ScanPeer;
+pub const parsePlistLine = bt_parse.parsePlistLine;
+pub const parseScanLine = bt_parse.parseScanLine;
+const trimQuotesAndSpace = bt_parse.trimQuotesAndSpace;
+const isPlaceholder = bt_parse.isPlaceholder;
+const parseOptI8 = bt_parse.parseOptI8;
+const parseOptU8 = bt_parse.parseOptU8;
+const parseOptPct = bt_parse.parseOptPct;
+const parseOptU16NonZero = bt_parse.parseOptU16NonZero;
+const parseOptU32NonZero = bt_parse.parseOptU32NonZero;
+const parseConnectedToken = bt_parse.parseConnectedToken;
+const normalizeBdAddr = bt_parse.normalizeBdAddr;
+const hasAlpha = bt_parse.hasAlpha;
 
 /// Direct `hal_mmio` RA8P1 `SCI5` UART helper implementing `ByteTransport`.
 pub const Sci5Transport = struct {
@@ -94,77 +111,6 @@ pub const Sci5Transport = struct {
             out[count] = @truncate(self.mmio.read32(base + hal_mmio.sci.off_rdr));
         }
         return count;
-    }
-};
-
-pub const BtCodec = enum(u8) {
-    unknown = 0,
-    sbc = 1,
-    aac = 2,
-    aptx = 3,
-    aptx_hd = 4,
-    aptx_adaptive = 5,
-    aptx_lossless = 6,
-    ldac = 7,
-
-    pub fn parse(raw: []const u8) BtCodec {
-        const tok = trimQuotesAndSpace(raw);
-        if (isPlaceholder(tok)) return .unknown;
-        if (std.ascii.eqlIgnoreCase(tok, "sbc")) return .sbc;
-        if (std.ascii.eqlIgnoreCase(tok, "aac")) return .aac;
-        if (std.ascii.eqlIgnoreCase(tok, "aptx")) return .aptx;
-        if (std.ascii.eqlIgnoreCase(tok, "aptx_hd") or std.ascii.eqlIgnoreCase(tok, "aptx hd")) return .aptx_hd;
-        if (std.ascii.eqlIgnoreCase(tok, "aptx_adaptive") or std.ascii.eqlIgnoreCase(tok, "aptx adaptive")) return .aptx_adaptive;
-        if (std.ascii.eqlIgnoreCase(tok, "aptx_lossless") or std.ascii.eqlIgnoreCase(tok, "aptx lossless")) return .aptx_lossless;
-        if (std.ascii.eqlIgnoreCase(tok, "ldac")) return .ldac;
-        return .unknown;
-    }
-
-    pub fn label(self: BtCodec) ?[]const u8 {
-        return switch (self) {
-            .unknown => null,
-            .sbc => "SBC",
-            .aac => "AAC",
-            .aptx => "aptX",
-            .aptx_hd => "aptX_HD",
-            .aptx_adaptive => "aptX_Adaptive",
-            .aptx_lossless => "aptX_Lossless",
-            .ldac => "LDAC",
-        };
-    }
-};
-
-/// Single paired Bluetooth peer entry parsed from `AT+PLIST`.
-pub const PairedDevice = struct {
-    index: u8 = 0,
-    addr_buf: [max_addr_len]u8 = @splat(0),
-    addr_len: u8 = 0,
-    name_buf: [max_name_len]u8 = @splat(0),
-    name_len: u8 = 0,
-
-    pub fn addr(self: *const PairedDevice) []const u8 {
-        return self.addr_buf[0..self.addr_len];
-    }
-
-    pub fn name(self: *const PairedDevice) []const u8 {
-        return self.name_buf[0..self.name_len];
-    }
-};
-
-/// Single discovered Bluetooth peer entry parsed from `AT+SCAN`.
-pub const ScanPeer = struct {
-    addr_buf: [max_addr_len]u8 = @splat(0),
-    addr_len: u8 = 0,
-    rssi_dbm: ?i8 = null,
-    name_buf: [max_name_len]u8 = @splat(0),
-    name_len: u8 = 0,
-
-    pub fn addr(self: *const ScanPeer) []const u8 {
-        return self.addr_buf[0..self.addr_len];
-    }
-
-    pub fn name(self: *const ScanPeer) []const u8 {
-        return self.name_buf[0..self.name_len];
     }
 };
 
@@ -238,23 +184,16 @@ pub const BtTelemetry = struct {
     fw_version_len: u8 = 0,
 
     pub fn peerAddr(self: *const BtTelemetry) ?[]const u8 {
-        if (self.peer_addr_len == 0) return null;
-        return self.peer_addr_buf[0..self.peer_addr_len];
+        return if (self.peer_addr_len == 0) null else self.peer_addr_buf[0..self.peer_addr_len];
     }
-
     pub fn peerName(self: *const BtTelemetry) ?[]const u8 {
-        if (self.peer_name_len == 0) return null;
-        return self.peer_name_buf[0..self.peer_name_len];
+        return if (self.peer_name_len == 0) null else self.peer_name_buf[0..self.peer_name_len];
     }
-
     pub fn codec(self: *const BtTelemetry) ?[]const u8 {
-        if (self.codec_len == 0) return null;
-        return self.codec_buf[0..self.codec_len];
+        return if (self.codec_len == 0) null else self.codec_buf[0..self.codec_len];
     }
-
     pub fn fwVersion(self: *const BtTelemetry) ?[]const u8 {
-        if (self.fw_version_len == 0) return null;
-        return self.fw_version_buf[0..self.fw_version_len];
+        return if (self.fw_version_len == 0) null else self.fw_version_buf[0..self.fw_version_len];
     }
 
     pub fn view(self: *const BtTelemetry) TelemetryView {
@@ -291,77 +230,6 @@ pub const BtTelemetry = struct {
     }
 };
 
-fn trimQuotesAndSpace(raw: []const u8) []const u8 {
-    var s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
-        s = s[1 .. s.len - 1];
-    }
-    return s;
-}
-
-fn isPlaceholder(tok: []const u8) bool {
-    return tok.len == 0 or
-        std.mem.eql(u8, tok, "-") or
-        std.mem.eql(u8, tok, "--") or
-        std.ascii.eqlIgnoreCase(tok, "none") or
-        std.ascii.eqlIgnoreCase(tok, "null") or
-        std.ascii.eqlIgnoreCase(tok, "na") or
-        std.ascii.eqlIgnoreCase(tok, "n/a");
-}
-
-fn parseOptI8(raw: []const u8) ?i8 {
-    const tok = trimQuotesAndSpace(raw);
-    if (isPlaceholder(tok)) return null;
-    return std.fmt.parseInt(i8, tok, 10) catch null;
-}
-
-fn parseOptU8(raw: []const u8) ?u8 {
-    const tok = trimQuotesAndSpace(raw);
-    if (isPlaceholder(tok)) return null;
-    return std.fmt.parseInt(u8, tok, 10) catch null;
-}
-
-fn parseOptPct(raw: []const u8) ?u8 {
-    const val = parseOptU8(raw) orelse return null;
-    if (val > 100) return null;
-    return val;
-}
-
-fn parseOptU16NonZero(raw: []const u8) ?u16 {
-    const tok = trimQuotesAndSpace(raw);
-    if (isPlaceholder(tok)) return null;
-    const v = std.fmt.parseInt(u16, tok, 10) catch return null;
-    return if (v > 0) v else null;
-}
-
-fn parseOptU32NonZero(raw: []const u8) ?u32 {
-    const tok = trimQuotesAndSpace(raw);
-    if (isPlaceholder(tok)) return null;
-    const v = std.fmt.parseInt(u32, tok, 10) catch return null;
-    return if (v > 0) v else null;
-}
-
-fn parseConnectedToken(raw: []const u8) ?bool {
-    const tok = trimQuotesAndSpace(raw);
-    if (tok.len == 0) return null;
-    if (std.mem.eql(u8, tok, "1") or
-        std.ascii.eqlIgnoreCase(tok, "connected") or
-        std.ascii.eqlIgnoreCase(tok, "streaming") or
-        std.ascii.eqlIgnoreCase(tok, "true"))
-    {
-        return true;
-    }
-    if (std.mem.eql(u8, tok, "0") or
-        std.ascii.eqlIgnoreCase(tok, "disconnected") or
-        std.ascii.eqlIgnoreCase(tok, "idle") or
-        std.ascii.eqlIgnoreCase(tok, "none") or
-        std.ascii.eqlIgnoreCase(tok, "false"))
-    {
-        return false;
-    }
-    return null;
-}
-
 fn setCodecField(out: *BtTelemetry, raw: []const u8) void {
     const tok = trimQuotesAndSpace(raw);
     if (isPlaceholder(tok)) {
@@ -380,49 +248,6 @@ pub fn parseVerLine(line: []const u8, out: *BtTelemetry) bool {
     if (isPlaceholder(clean)) return false;
     out.fw_version_len = copyBounded(max_fw_ver_len, &out.fw_version_buf, clean);
     return true;
-}
-
-/// Parse `+PLIST=<idx>,<addr12hex>,<name>` into a `PairedDevice`.
-pub fn parsePlistLine(line: []const u8) ?PairedDevice {
-    const payload = stripAtPrefix(line, "+PLIST") orelse return null;
-    if (payload.len == 0 or isPlaceholder(payload)) return null;
-
-    var it = std.mem.splitScalar(u8, payload, ',');
-    const idx_str = it.next() orelse return null;
-    const addr_str = trimQuotesAndSpace(it.next() orelse return null);
-    const name_raw = it.rest();
-    const name_str = trimQuotesAndSpace(name_raw);
-
-    const idx = parseOptU8(idx_str) orelse return null;
-    if (isPlaceholder(addr_str)) return null;
-
-    var dev: PairedDevice = .{ .index = idx };
-    dev.addr_len = copyBounded(max_addr_len, &dev.addr_buf, addr_str);
-    if (!isPlaceholder(name_str)) {
-        dev.name_len = copyBounded(max_name_len, &dev.name_buf, name_str);
-    }
-    return dev;
-}
-
-/// Parse `+SCAN=<addr12hex>,<rssi_dbm>,<name>` into a `ScanPeer`.
-pub fn parseScanLine(line: []const u8) ?ScanPeer {
-    const payload = stripAtPrefix(line, "+SCAN") orelse return null;
-    if (payload.len == 0 or isPlaceholder(payload)) return null;
-
-    var it = std.mem.splitScalar(u8, payload, ',');
-    const addr_str = trimQuotesAndSpace(it.next() orelse return null);
-    const rssi_str = it.next() orelse return null;
-    const name_str = trimQuotesAndSpace(it.rest());
-    if (isPlaceholder(addr_str)) return null;
-
-    var peer: ScanPeer = .{
-        .rssi_dbm = parseOptI8(rssi_str),
-    };
-    peer.addr_len = copyBounded(max_addr_len, &peer.addr_buf, addr_str);
-    if (!isPlaceholder(name_str)) {
-        peer.name_len = copyBounded(max_name_len, &peer.name_buf, name_str);
-    }
-    return peer;
 }
 
 /// Parse `+CODEC=<label>,<bitrate_kbps>,<sample_rate_hz>` or `+CODEC=NONE`.
@@ -546,16 +371,69 @@ pub const BtFscDriver = struct {
     i2s_mode: BtI2sMode = .slave_hiz,
     a2dp_resample_48k: bool = false,
     paired_list_synced: bool = false,
+    poll_pacer: radio_backoff.PollPacer = .{},
+    reconnect: radio_backoff.ReconnectBackoff = .{},
+    was_connected: bool = false,
+    last_activity_ms: u64 = 0,
+    last_peer_addr_buf: [max_addr_len]u8 = @splat(0),
+    last_peer_addr_len: u8 = 0,
 
     pub fn init(transport: ?ByteTransport) BtFscDriver {
         return .{ .transport = transport };
     }
-
     pub fn attach(self: *BtFscDriver, transport: ?ByteTransport) void {
         self.transport = transport;
-        if (transport == null) {
-            self.telemetry = .{};
+        if (transport == null) self.telemetry = .{};
+    }
+    pub fn saveLastPeerAddr(self: *BtFscDriver, addr_raw: []const u8) void {
+        if (@intFromPtr(addr_raw.ptr) != @intFromPtr(&self.last_peer_addr_buf[0])) {
+            self.last_peer_addr_len = copyBounded(max_addr_len, &self.last_peer_addr_buf, addr_raw);
         }
+    }
+    pub fn clearLastPeerAddr(self: *BtFscDriver) void {
+        self.last_peer_addr_len = 0;
+        self.reconnect.reset();
+    }
+    pub fn lastPeerAddr(self: *const BtFscDriver) ?[]const u8 {
+        return if (self.last_peer_addr_len == 0) null else self.last_peer_addr_buf[0..self.last_peer_addr_len];
+    }
+    pub fn idleSinceMs(self: *const BtFscDriver, now_ms: u64) u64 {
+        return if (self.last_activity_ms == 0) 0 else now_ms -| self.last_activity_ms;
+    }
+
+    /// Bounded background status poll (<= 5 ms slice) so periodic polling never starves audio.
+    pub fn pollTelemetryBounded(self: *BtFscDriver) BtTelemetry {
+        const sp = self.read_polls;
+        const st = self.timeout_ms;
+        const sd = self.poll_delay_us;
+        self.read_polls = @min(sp, radio_backoff.background_poll_read_polls);
+        self.timeout_ms = @min(st, radio_backoff.background_poll_timeout_ms);
+        self.poll_delay_us = @min(sd, radio_backoff.background_poll_delay_us);
+        defer {
+            self.read_polls = sp;
+            self.timeout_ms = st;
+            self.poll_delay_us = sd;
+        }
+        return self.pollTelemetry();
+    }
+
+    /// Attempt bounded exponential auto-reconnect to the last connected A2DP headset when due.
+    pub fn tryAutoReconnect(self: *BtFscDriver, now_ms: u64) bool {
+        if (self.telemetry.connected or self.last_peer_addr_len == 0) return false;
+        if (!self.reconnect.isDue(now_ms)) return false;
+        var addr_copy: [max_addr_len]u8 = @splat(0);
+        const alen: usize = self.last_peer_addr_len;
+        @memcpy(addr_copy[0..alen], self.last_peer_addr_buf[0..alen]);
+        const ok = if (self.connectA2dp(addr_copy[0..alen])) |_| blk: {
+            _ = self.pollTelemetryBounded();
+            break :blk self.telemetry.connected;
+        } else |_| false;
+        self.reconnect.onAttemptResult(now_ms, ok);
+        if (ok) {
+            self.was_connected = true;
+            self.last_activity_ms = now_ms;
+        }
+        return ok;
     }
 
     /// Send an AT command over SCI5 / `ByteTransport` and read until `OK` or `ERROR`.
@@ -657,10 +535,14 @@ pub const BtFscDriver = struct {
         while (lines.next()) |line| {
             if (parseA2dpConnLine(line, &self.telemetry)) break;
         }
+        self.saveLastPeerAddr(norm[0..12]);
+        self.reconnect.reset();
     }
 
-    /// Disconnect A2DP (`AT+A2DPDISC`) and clear cached link telemetry.
+    /// Disconnect A2DP (`AT+A2DPDISC`) and clear cached link telemetry (and cancel auto-reconnect).
     pub fn disconnectA2dp(self: *BtFscDriver) Error!void {
+        self.clearLastPeerAddr();
+        self.was_connected = false;
         _ = try self.exchangeCommand("AT+A2DPDISC");
         self.telemetry.clearLinkState();
     }
@@ -750,24 +632,6 @@ pub fn parseA2dpConnLine(line: []const u8, out: *BtTelemetry) bool {
         out.peer_name_len = copyBounded(max_name_len, &out.peer_name_buf, name_str);
     }
     return true;
-}
-
-fn normalizeBdAddr(raw: []const u8, dst: *[12]u8) bool {
-    var out_len: usize = 0;
-    for (raw) |ch| {
-        if (ch == ':' or ch == '-') continue;
-        if (!std.ascii.isHex(ch) or out_len >= dst.len) return false;
-        dst[out_len] = std.ascii.toUpper(ch);
-        out_len += 1;
-    }
-    return out_len == 12;
-}
-
-fn hasAlpha(s: []const u8) bool {
-    for (s) |ch| {
-        if (std.ascii.isAlphabetic(ch)) return true;
-    }
-    return false;
 }
 
 const MockBtUart = struct {

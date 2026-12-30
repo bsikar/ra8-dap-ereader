@@ -30,6 +30,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const bsp_bindings = @import("bsp_bindings.zig");
 const dma_channels = @import("dma_channels.zig");
+const epd_dirty_rect = @import("epd_dirty_rect.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const i2c = @import("i2c.zig");
@@ -409,6 +410,12 @@ pub fn preparePowerDown(mmio: hal_mmio.MmioBus) void {
     mmio.barrier();
 }
 
+pub const DirtyRowBounds = epd_dirty_rect.DirtyRowBounds;
+pub const DirtyRect = epd_dirty_rect.DirtyRect;
+pub const computeDirtyRowBounds = epd_dirty_rect.computeDirtyRowBounds;
+pub const computeDirtyRect = epd_dirty_rect.computeDirtyRect;
+pub const syncPrevFramebufferRows = epd_dirty_rect.syncPrevFramebufferRows;
+
 /// Real-silicon 8-bit parallel direct-drive Port 9 EPD controller (`ED060KHE`).
 pub const EpdPort9Driver = struct {
     mmio: hal_mmio.MmioBus,
@@ -418,8 +425,12 @@ pub const EpdPort9Driver = struct {
     vcom_mv: i16 = default_vcom_mv,
     initialized: bool = false,
     frame_active: bool = false,
+    dma_line_in_flight: bool = false,
     lines_clocked: u32 = 0,
     frames_completed: u32 = 0,
+    rows_skipped_unchanged: u32 = 0,
+    blank_gates_clocked: u32 = 0,
+    last_flushed_rows: u32 = 0,
 
     pub fn init(mmio: hal_mmio.MmioBus) EpdPort9Driver {
         return .{ .mmio = mmio };
@@ -590,11 +601,9 @@ pub const EpdPort9Driver = struct {
         self.lines_clocked = 0;
     }
 
-    /// Program `DMAC0 Ch 0` to stream `strobe_words` (`u32` `PORT9.PCNTR3` values)
-    /// into `0x4040_0128`, run `GPT13A` (`EPD_CKH`), wait for DMA completion,
-    /// then execute the exact Rev 1.1 `GPIO_OUT` horizontal/vertical latch sequence:
-    /// `LEH` pulse (`P814`) -> `OEH` (`P514`) + `OEV` (`P715`) -> `CKV` (`P815`) -> clear.
-    pub fn clockScanlineDma(self: *EpdPort9Driver, strobe_words: []const u32, src_dma_addr: u32) Error!void {
+    /// Program `DMAC0 Ch 0` with `DMINT.DTIE` and start `GPT13A` for a single scanline
+    /// without busy-waiting, enabling cooperative/IRQ-driven double-buffered line overlap.
+    pub fn startScanlineDma(self: *EpdPort9Driver, strobe_words: []const u32, src_dma_addr: u32) Error!void {
         if (!self.frame_active) return error.PowerNotGood;
         if (strobe_words.len == 0 or strobe_words.len > strobes_per_line) return error.InvalidStrobeLength;
 
@@ -618,28 +627,55 @@ pub const EpdPort9Driver = struct {
         self.mmio.write8(d.base_addr + d.off_dmcnt, d.dmcnt_dte);
         self.mmio.barrier();
 
-        // 2. Clock source shift register with GPT13A (EPD_CKH) while DMAC0 Ch 0 streams words.
-        //    HUM Ch 16: DMSTS.ACT is 0 before beat 0 and between peripheral triggers, so never
-        //    treat ACT==0 as completion; wait for DMSTS.DTIF or (DMCNT.DTE==0 and DMCRAL==0).
         self.startGpt13Ckh();
+        self.dma_line_in_flight = true;
+    }
+
+    /// Non-blocking check whether an in-flight `DMAC0 Ch 0` scanline transfer completed.
+    /// HUM Ch 16: never treat `DMSTS.ACT==0` as completion; require `DMSTS.DTIF` or
+    /// `(DMCNT.DTE==0 and DMCRAL==0)`.
+    pub fn isScanlineDmaComplete(self: *const EpdPort9Driver) bool {
+        if (!self.dma_line_in_flight) return true;
+        const d = dmac0_ch0;
+        const sts = self.mmio.read8(d.base_addr + d.off_dmsts);
+        const cnt = self.mmio.read8(d.base_addr + d.off_dmcnt);
+        const cra = self.mmio.read32(d.base_addr + d.off_dmcra);
+        return (sts & d.dmsts_dtif) != 0 or ((cnt & d.dmcnt_dte) == 0 and (cra & d.dmcra_low_mask) == 0);
+    }
+
+    /// Complete an in-flight `DMAC0 Ch 0` scanline transfer and latch/advance the gate driver.
+    pub fn finishScanlineDma(self: *EpdPort9Driver) void {
+        const d = dmac0_ch0;
+        self.stopGpt13Ckh();
+        self.mmio.write8(d.base_addr + d.off_dmcnt, 0);
+        self.mmio.write8(d.base_addr + d.off_dmsts, 0);
+        self.dma_line_in_flight = false;
+        self.latchAndAdvanceGate();
+        self.lines_clocked +|= 1;
+    }
+
+    /// Program `DMAC0 Ch 0` to stream `strobe_words` (`u32` `PORT9.PCNTR3` values)
+    /// into `0x4040_0128`, run `GPT13A` (`EPD_CKH`), wait for DMA completion,
+    /// then execute the exact Rev 1.1 `GPIO_OUT` horizontal/vertical latch sequence:
+    /// `LEH` pulse (`P814`) -> `OEH` (`P514`) + `OEV` (`P715`) -> `CKV` (`P815`) -> clear.
+    pub fn clockScanlineDma(self: *EpdPort9Driver, strobe_words: []const u32, src_dma_addr: u32) Error!void {
+        try self.startScanlineDma(strobe_words, src_dma_addr);
+        const d = dmac0_ch0;
         var done = false;
         for (0..self.dma_poll_limit) |_| {
-            const sts = self.mmio.read8(d.base_addr + d.off_dmsts);
-            const cnt = self.mmio.read8(d.base_addr + d.off_dmcnt);
-            const cra = self.mmio.read32(d.base_addr + d.off_dmcra);
-            if ((sts & d.dmsts_dtif) != 0 or ((cnt & d.dmcnt_dte) == 0 and (cra & d.dmcra_low_mask) == 0)) {
+            if (self.isScanlineDmaComplete()) {
                 done = true;
                 break;
             }
         }
-        self.stopGpt13Ckh();
-        self.mmio.write8(d.base_addr + d.off_dmcnt, 0);
-        self.mmio.write8(d.base_addr + d.off_dmsts, 0);
-        if (!done) return error.DmaTimeout;
-
-        // 3. Rev 1.1 GPIO_OUT horizontal latch + gate advance sequence (PMR=0 on P814/P514).
-        self.latchAndAdvanceGate();
-        self.lines_clocked +|= 1;
+        if (!done) {
+            self.stopGpt13Ckh();
+            self.mmio.write8(d.base_addr + d.off_dmcnt, 0);
+            self.mmio.write8(d.base_addr + d.off_dmsts, 0);
+            self.dma_line_in_flight = false;
+            return error.DmaTimeout;
+        }
+        self.finishScanlineDma();
     }
 
     /// Direct CPU-strobed scanline fallback: drives `PORT9.PCNTR3` (`0x4040_0128`) and
@@ -667,8 +703,8 @@ pub const EpdPort9Driver = struct {
     }
 
     /// Advance the ED060KHE vertical gate shift register by one blank (non-driven) row
-    /// when skipping rows outside a partial dirty-rect flush window.
-    fn advanceGateBlank(self: *const EpdPort9Driver) void {
+    /// when skipping rows outside a partial dirty-rect flush window or unchanged rows.
+    fn advanceGateBlank(self: *EpdPort9Driver) void {
         self.setPin(gpio.epd.oeh, false);
         self.setPin(gpio.epd.oev, false);
         self.setPin(gpio.epd.ckv, true);
@@ -676,6 +712,7 @@ pub const EpdPort9Driver = struct {
         self.holdStrobeTiming();
         self.setPin(gpio.epd.ckv, false);
         self.mmio.barrier();
+        self.blank_gates_clocked +|= 1;
     }
 
     fn latchAndAdvanceGate(self: *const EpdPort9Driver) void {
@@ -721,7 +758,9 @@ pub const EpdPort9Driver = struct {
 
     /// Flush rows `[start_row .. start_row + row_count)` of a packed 4-bpp gray4 framebuffer
     /// over `PORT9.PCNTR3` using DC-balanced transition waveforms (`prev_fb` optional).
-    /// Skipped rows before `start_row` advance the vertical gate register blank (`EPD_OEH=0`).
+    /// When `prev_fb != null` in fast/partial modes (`mode <= 2`), narrows `[start_row..end_row)`
+    /// to the tight changed vertical span, returns immediately if zero rows changed, and
+    /// fast-skips identical rows via blank gate clocking (`EPD_OEH=0`) without DMA transfers.
     pub fn flushGray4RowRange(
         self: *EpdPort9Driver,
         fb: []const u8,
@@ -735,31 +774,53 @@ pub const EpdPort9Driver = struct {
         if (row_count == 0 or start_row >= panel_height or row_count > panel_height - start_row) {
             return error.InvalidGeometry;
         }
-        const end_row = start_row + row_count;
-        if (fb.len < end_row * gray4_bytes_per_line) return error.InvalidGeometry;
+        const req_end = start_row + row_count;
+        if (fb.len < req_end * gray4_bytes_per_line) return error.InvalidGeometry;
         if (prev_fb) |pfb| {
-            if (pfb.len < end_row * gray4_bytes_per_line) return error.InvalidGeometry;
+            if (pfb.len < req_end * gray4_bytes_per_line) return error.InvalidGeometry;
         }
         if (!self.initialized) try self.configureHardware();
+
+        const skip_unchanged = (prev_fb != null and mode <= 2);
+        var scan_start = start_row;
+        var scan_end = req_end;
+        if (skip_unchanged) {
+            const bounds = try computeDirtyRowBounds(fb, prev_fb.?, start_row, row_count);
+            if (bounds.row_count == 0) {
+                self.rows_skipped_unchanged +|= @intCast(row_count);
+                self.last_flushed_rows = 0;
+                return;
+            }
+            const skipped_outer = row_count - bounds.row_count;
+            self.rows_skipped_unchanged +|= @intCast(skipped_outer);
+            scan_start = bounds.first_row;
+            scan_end = bounds.first_row + bounds.row_count;
+        }
 
         const phases = waveformPhasesForMode(mode);
         var drive_bytes: [strobes_per_line]u8 = undefined;
         var local_strobes: [strobes_per_line]u32 = undefined;
         const strobes: *[strobes_per_line]u32 = dma_strobe_buf orelse &local_strobes;
+        var flushed_in_pass: u32 = 0;
 
         for (phases) |phase| {
             try self.beginFrame(phase.border_high);
             errdefer self.endFrame();
 
-            for (0..start_row) |_| {
+            for (0..scan_start) |_| {
                 self.advanceGateBlank();
             }
 
-            var row: usize = start_row;
-            while (row < end_row) : (row += 1) {
+            var row: usize = scan_start;
+            while (row < scan_end) : (row += 1) {
                 const row_off = row * gray4_bytes_per_line;
                 const row_slice = fb[row_off .. row_off + gray4_bytes_per_line];
                 const prev_slice: ?[]const u8 = if (prev_fb) |pfb| pfb[row_off .. row_off + gray4_bytes_per_line] else null;
+                if (skip_unchanged and prev_slice != null and std.mem.eql(u8, prev_slice.?, row_slice)) {
+                    self.advanceGateBlank();
+                    self.rows_skipped_unchanged +|= 1;
+                    continue;
+                }
                 _ = try packGray4TransitionRow(prev_slice, row_slice, phase, &drive_bytes);
                 _ = try buildScanlineStrobes(&drive_bytes, strobes);
                 if (dma_strobe_buf != null and dma_strobe_addr != 0) {
@@ -767,9 +828,36 @@ pub const EpdPort9Driver = struct {
                 } else {
                     try self.clockScanlineDirect(strobes);
                 }
+                flushed_in_pass +|= 1;
             }
             self.endFrame();
         }
+        self.last_flushed_rows = flushed_in_pass;
+    }
+
+    /// Diff `fb` against mutable `prev_fb` (`SDRAM_EPD_FB_PREV`/`SDRAM_EPD_FB_BACK`),
+    /// flush only the dirty vertical span, and synchronize the flushed rows into `prev_fb`.
+    pub fn flushGray4DiffRect(
+        self: *EpdPort9Driver,
+        fb: []const u8,
+        prev_fb: []u8,
+        start_row: usize,
+        row_count: usize,
+        mode: u8,
+        dma_strobe_buf: ?*[strobes_per_line]u32,
+        dma_strobe_addr: u32,
+    ) Error!DirtyRowBounds {
+        const bounds = try computeDirtyRowBounds(fb, prev_fb, start_row, row_count);
+        if (bounds.row_count == 0 and mode <= 2) {
+            self.rows_skipped_unchanged +|= @intCast(row_count);
+            self.last_flushed_rows = 0;
+            return bounds;
+        }
+        const f_start = if (bounds.row_count > 0) bounds.first_row else start_row;
+        const f_count = if (bounds.row_count > 0) bounds.row_count else row_count;
+        try self.flushGray4RowRange(fb, prev_fb, f_start, f_count, mode, dma_strobe_buf, dma_strobe_addr);
+        _ = try syncPrevFramebufferRows(prev_fb, fb, f_start, f_count);
+        return bounds;
     }
 
     /// Flush `row_count` packed 4-bpp gray4 scanlines (`gray4_bytes_per_line` bytes each)
@@ -1240,4 +1328,68 @@ test "ED060KHE DC-balanced waveforms, 20 MHz CKH divider, direct CKH toggle, par
     try std.testing.expectError(error.PowerNotGood, drv.ensurePowerUp(4, 0, null, null));
     hw.setInputPin(gpio.epd.pwrgood, true);
     try drv.ensurePowerUp(4, 0, null, null);
+}
+
+test "EPD partial dirty-rect scanning skips identical rows, avoids no-op scans, and syncs FB_PREV" {
+    var hw: MockEpdHw = .{};
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    var drv = EpdPort9Driver.init(hw.bus());
+    try drv.configureHardware();
+
+    var cur_fb: [8 * gray4_bytes_per_line]u8 = @splat(0x77);
+    var prev_fb: [8 * gray4_bytes_per_line]u8 = @splat(0x77);
+
+    // 1. Completely identical frames in fast/partial mode (mode=2) trigger ZERO panel scans.
+    drv.frames_completed = 0;
+    drv.lines_clocked = 0;
+    drv.rows_skipped_unchanged = 0;
+    try drv.flushGray4RowRange(&cur_fb, &prev_fb, 0, 8, 2, null, 0);
+    try std.testing.expectEqual(@as(u32, 0), drv.frames_completed);
+    try std.testing.expectEqual(@as(u32, 0), drv.lines_clocked);
+    try std.testing.expectEqual(@as(u32, 8), drv.rows_skipped_unchanged);
+    try std.testing.expectEqual(@as(?DirtyRect, null), try computeDirtyRect(&cur_fb, &prev_fb, 0, 8));
+
+    // 2. Dirty sub-rect on rows 2 and 5 (row 3..4 unchanged inside span): clocks ONLY rows 2 and 5!
+    cur_fb[2 * gray4_bytes_per_line + 10] = 0x0F;
+    cur_fb[5 * gray4_bytes_per_line + 20] = 0xF0;
+    const rect = (try computeDirtyRect(&cur_fb, &prev_fb, 0, 8)).?;
+    try std.testing.expectEqual(@as(u16, 20), rect.x);
+    try std.testing.expectEqual(@as(u16, 2), rect.y);
+    try std.testing.expectEqual(@as(u16, 22), rect.w);
+    try std.testing.expectEqual(@as(u16, 4), rect.h);
+
+    drv.frames_completed = 0;
+    drv.lines_clocked = 0;
+    drv.rows_skipped_unchanged = 0;
+    const bounds = try drv.flushGray4DiffRect(&cur_fb, &prev_fb, 0, 8, 2, null, 0);
+    try std.testing.expectEqual(@as(usize, 2), bounds.first_row);
+    try std.testing.expectEqual(@as(usize, 4), bounds.row_count);
+    try std.testing.expectEqual(@as(usize, 2), bounds.changed_rows);
+    try std.testing.expectEqual(@as(u32, 1), drv.frames_completed);
+    try std.testing.expectEqual(@as(u32, 2), drv.lines_clocked);
+    try std.testing.expectEqual(@as(u32, 2), drv.last_flushed_rows);
+    try std.testing.expect(drv.rows_skipped_unchanged >= 2);
+    // prev_fb is now synchronized: second diff-flush clocks 0 lines and 0 frames.
+    drv.frames_completed = 0;
+    drv.lines_clocked = 0;
+    const bounds2 = try drv.flushGray4DiffRect(&cur_fb, &prev_fb, 0, 8, 2, null, 0);
+    try std.testing.expectEqual(@as(usize, 0), bounds2.row_count);
+    try std.testing.expectEqual(@as(u32, 0), drv.frames_completed);
+    try std.testing.expectEqual(@as(u32, 0), drv.lines_clocked);
+
+    // 3. Non-blocking startScanlineDma / isScanlineDmaComplete / finishScanlineDma state machine.
+    try drv.beginFrame(false);
+    var drive_bytes: [4]u8 = .{ 0x55, 0xAA, 0x0F, 0xF0 };
+    var strobes: [4]u32 = undefined;
+    _ = try buildScanlineStrobes(&drive_bytes, &strobes);
+    try drv.startScanlineDma(&strobes, 0x2200_3000);
+    try std.testing.expect(drv.dma_line_in_flight);
+    var polls: u32 = 0;
+    while (!drv.isScanlineDmaComplete()) : (polls += 1) {
+        try std.testing.expect(polls < 64);
+    }
+    drv.finishScanlineDma();
+    try std.testing.expect(!drv.dma_line_in_flight);
+    try std.testing.expectEqual(@as(u32, 1), drv.lines_clocked);
+    drv.endFrame();
 }

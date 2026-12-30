@@ -102,7 +102,11 @@ pub noinline fn indexStreamCbz(
             const nm = entry.name();
             if (nm.len == 0 or entry.isDirectory()) return true;
             if (!cbz_pages.isSupportedImageName(nm)) return true;
-            c.cbz.addPage(nm, entry.local_header_offset, entry.compressed_size, 0, 0) catch return false;
+            c.cbz.total_archive_images +|= 1;
+            c.cbz.addPage(nm, entry.local_header_offset, entry.compressed_size, 0, 0) catch {
+                c.cbz.truncated = true;
+                return true;
+            };
             return true;
         }
     };

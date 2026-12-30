@@ -129,6 +129,7 @@ pub const ToastNotice = enum(u8) {
     invalid_name,
     not_found,
     read_only,
+    disk_full,
     io_failed,
     unsupported,
     bulk_empty,
@@ -146,6 +147,7 @@ pub const ToastNotice = enum(u8) {
             error.InvalidName => .invalid_name,
             error.NotFound => .not_found,
             error.ReadOnly => .read_only,
+            error.DiskFull => .disk_full,
             error.IoFailed => .io_failed,
             error.Unsupported => .unsupported,
         };
@@ -166,6 +168,7 @@ pub const ToastNotice = enum(u8) {
             .invalid_name => "INVALID NAME",
             .not_found => "NOT FOUND",
             .read_only => "READ ONLY",
+            .disk_full => "SD CARD FULL",
             .io_failed => "IO FAILED",
             .unsupported => "NOT SUPPORTED",
             .bulk_empty => "No items selected",
@@ -195,6 +198,7 @@ pub const Action = union(enum) {
     open_action_sheet: usize,
     next_page,
     prev_page,
+    jump_pages: i16,
     action_sheet_open,
     action_sheet_optimize,
     action_sheet_rename,
@@ -288,6 +292,7 @@ pub const FilesApp = struct {
     toast_msg_len: u8 = 0,
 
     dirty_refresh: RefreshHint = .quality_gc16,
+    settle_gc16_ms: u32 = 0,
     exit_requested: bool = false,
     active: bool = false,
 
@@ -508,6 +513,8 @@ pub const FilesApp = struct {
         self.handleAction(.text_input_cancel);
     }
 
+    pub const page_settle_delay_ms: u32 = 400;
+
     pub fn tick(self: *FilesApp, dt_ms: u32) void {
         if (self.toast != .none and self.toast_ttl_ms > 0) {
             if (dt_ms >= self.toast_ttl_ms) {
@@ -517,6 +524,14 @@ pub const FilesApp = struct {
                 self.dirty_refresh = .fast_du;
             } else {
                 self.toast_ttl_ms -= dt_ms;
+            }
+        }
+        if (self.settle_gc16_ms > 0) {
+            if (dt_ms >= self.settle_gc16_ms) {
+                self.settle_gc16_ms = 0;
+                self.dirty_refresh = .quality_gc16;
+            } else {
+                self.settle_gc16_ms -= dt_ms;
             }
         }
     }
@@ -562,13 +577,29 @@ pub const FilesApp = struct {
             .next_page => {
                 if (self.page_index + 1 < self.pageCount()) {
                     self.page_index += 1;
-                    self.dirty_refresh = .quality_gc16;
+                    self.dirty_refresh = .fast_du;
+                    self.settle_gc16_ms = page_settle_delay_ms;
                 }
             },
             .prev_page => {
                 if (self.page_index > 0) {
                     self.page_index -= 1;
-                    self.dirty_refresh = .quality_gc16;
+                    self.dirty_refresh = .fast_du;
+                    self.settle_gc16_ms = page_settle_delay_ms;
+                }
+            },
+            .jump_pages => |delta| {
+                const total = self.pageCount();
+                if (total > 0 and delta != 0) {
+                    const next_idx: usize = if (delta > 0)
+                        @min(self.page_index +| @as(usize, @intCast(delta)), total - 1)
+                    else
+                        self.page_index -| @as(usize, @intCast(-@as(i32, delta)));
+                    if (next_idx != self.page_index) {
+                        self.page_index = next_idx;
+                        self.dirty_refresh = .fast_du;
+                        self.settle_gc16_ms = page_settle_delay_ms;
+                    }
                 }
             },
             .action_sheet_open => {
@@ -1449,4 +1480,39 @@ test "files single and bulk optimize enforce confirm-before-execute, error toast
     try std.testing.expect(!app.bulk_mode);
     try std.testing.expectEqual(@as(u32, 2), opt.calls);
     try std.testing.expectEqualStrings("Optimized: saved 60%", app.toastText());
+}
+
+test "files pagination uses fast_du with 400ms GC16 settle, supports +/-5 page jump, 512 entries, and DiskFull toast" {
+    try std.testing.expect(max_dir_entries >= 512);
+    try std.testing.expectEqual(ToastNotice.disk_full, ToastNotice.fromFileError(error.DiskFull));
+    try std.testing.expectEqualStrings("SD CARD FULL", ToastNotice.disk_full.label());
+    try std.testing.expectEqual(EntryKind.book, EntryKind.classify("scan.djvu", false));
+
+    var app = FilesApp.init();
+    app.sd_mounted = true;
+    app.rows_per_page = 10;
+    app.entry_count = 120; // 12 pages
+    for (0..app.entry_count) |i| {
+        app.entries[i] = FileEntry.init("BOOK.EPUB", 1024, false);
+    }
+    app.dirty_refresh = .none;
+
+    app.handleAction(.next_page);
+    try std.testing.expectEqual(@as(usize, 1), app.page_index);
+    try std.testing.expectEqual(RefreshHint.fast_du, app.dirty_refresh);
+    try std.testing.expectEqual(FilesApp.page_settle_delay_ms, app.settle_gc16_ms);
+
+    app.dirty_refresh = .none;
+    app.tick(200);
+    try std.testing.expectEqual(RefreshHint.none, app.dirty_refresh);
+    app.tick(200);
+    try std.testing.expectEqual(RefreshHint.quality_gc16, app.dirty_refresh);
+
+    app.dirty_refresh = .none;
+    app.handleAction(.{ .jump_pages = 5 });
+    try std.testing.expectEqual(@as(usize, 6), app.page_index);
+    try std.testing.expectEqual(RefreshHint.fast_du, app.dirty_refresh);
+
+    app.handleAction(.{ .jump_pages = -5 });
+    try std.testing.expectEqual(@as(usize, 1), app.page_index);
 }

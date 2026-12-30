@@ -12,6 +12,7 @@ const cbz_mod = @import("cbz_adapter.zig");
 const cbz_pages_mod = @import("cbz_pages.zig");
 const zip_mod = @import("zip_reader.zig");
 const catalog_mod = @import("catalog_scanner.zig");
+const stream_zip_mod = @import("stream_zip.zig");
 
 pub const ExtractedEpub = struct {
     summary: epub_mod.OpfSummary,
@@ -22,6 +23,30 @@ pub const ExtractedEpub = struct {
 
 pub noinline fn probeLibraryEpubMetadata(app: anytype) void {
     if (app.ctrl.engine.book_open) return;
+    // Fast path: when StreamBookSourceHook is attached, read ONLY the ZIP central directory,
+    // META-INF/container.xml, and root OPF (~4-16 KiB) instead of slurping up to 2 MiB per EPUB!
+    if (app.stream_book_hook) |shook| {
+        if (app.book_loader) |bh| {
+            const work_buf = bh.scratch_buf;
+            if (work_buf.len >= 4096) {
+                const cont_cap = @min(work_buf.len / 4, 4096);
+                const cont_buf = work_buf[0..cont_cap];
+                const opf_buf = work_buf[cont_cap..];
+                for (app.ctrl.shelf.books[0..app.ctrl.shelf.book_count]) |*book| {
+                    if (book.format != .epub or book.path_len == 0) continue;
+                    const read_hook = shook.open_fn(shook.ctx, book.path()) catch continue;
+                    stream_zip_mod.StreamZipArchive.openInto(read_hook, shook.archive_storage) catch continue;
+                    const cont_xml = shook.archive_storage.readEntryByName(read_hook, "META-INF/container.xml", shook.comp_scratch, cont_buf) catch continue;
+                    const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse continue;
+                    const opf_xml = shook.archive_storage.readEntryByName(read_hook, opf_path, shook.comp_scratch, opf_buf) catch continue;
+                    if (epub_mod.parseOpfMetadata(opf_xml)) |sum| {
+                        app.ctrl.shelf.updateBookMetadata(book.id, sum.title(), sum.author());
+                    } else |_| {}
+                }
+                return;
+            }
+        }
+    }
     const hook = app.book_loader orelse return;
     if (hook.scratch_buf.len < 2048) return;
     for (app.ctrl.shelf.books[0..app.ctrl.shelf.book_count]) |*book| {

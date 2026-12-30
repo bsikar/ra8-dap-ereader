@@ -25,7 +25,20 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
 
         vol: ?VolPtr = null,
         block_io: ?BlockIo = null,
+        on_mutated_ctx: ?*anyopaque = null,
+        on_mutated_fn: ?*const fn (ctx: ?*anyopaque) void = null,
         items: [hooks.max_dir_entries]Item = undefined,
+
+        /// Register an optional callback invoked after every successful write/delete/rename/move/mkdir
+        /// so the host can flush caches and refresh storage stats immediately.
+        pub fn setMutationCallback(self: *Self, ctx: ?*anyopaque, cb: ?*const fn (ctx: ?*anyopaque) void) void {
+            self.on_mutated_ctx = ctx;
+            self.on_mutated_fn = cb;
+        }
+
+        fn notifyMutated(self: *Self) void {
+            if (self.on_mutated_fn) |cb| cb(self.on_mutated_ctx);
+        }
 
         /// Points the bridge at the mounted FAT32 volume and its `BlockIo`.
         pub fn bind(self: *Self, vol: VolPtr, block_io: BlockIo) void {
@@ -78,30 +91,44 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
         }
 
         fn rename(ctx: ?*anyopaque, dir_path: []const u8, old_name: []const u8, new_name: []const u8) FileError!void {
+            const self = try selfOf(ctx);
             const b = try boundOf(ctx);
             Ops.renameEntry(b.vol, b.io, dir_path, old_name, new_name) catch |err| return mapErr(err);
+            self.notifyMutated();
         }
 
         fn move(ctx: ?*anyopaque, src_dir: []const u8, entry_name: []const u8, dst_dir: []const u8) FileError!void {
+            const self = try selfOf(ctx);
             const b = try boundOf(ctx);
             Ops.moveEntry(b.vol, b.io, src_dir, entry_name, dst_dir) catch |err| return mapErr(err);
+            self.notifyMutated();
         }
 
         fn mkdir(ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void {
+            const self = try selfOf(ctx);
             const b = try boundOf(ctx);
             Ops.createDir(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
+            self.notifyMutated();
         }
 
         fn rmdir(ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void {
+            const self = try selfOf(ctx);
             const b = try boundOf(ctx);
-            Ops.removeEmptyDir(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
+            if (comptime @hasDecl(Ops, "removeDirRecursive")) {
+                Ops.removeDirRecursive(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
+            } else {
+                Ops.removeEmptyDir(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
+            }
+            self.notifyMutated();
         }
 
         fn deleteEntry(ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, is_dir: bool) FileError!void {
             if (is_dir) return rmdir(ctx, dir_path, entry_name);
+            const self = try selfOf(ctx);
             const b = try boundOf(ctx);
             if (comptime @hasDecl(Ops, "deleteFile")) {
                 Ops.deleteFile(b.vol, b.io, dir_path, entry_name) catch |err| return mapErr(err);
+                self.notifyMutated();
                 return;
             }
             return error.Unsupported;
@@ -116,6 +143,7 @@ fn mapErr(err: anyerror) FileError {
         error.DirectoryNotEmpty => error.DirNotEmpty,
         error.InvalidFileName, error.InvalidPath, error.InvalidMove => error.InvalidName,
         error.NotFound, error.NotADirectory => error.NotFound,
+        error.DiskFull, error.DirectoryFull => error.DiskFull,
         else => error.IoFailed,
     };
 }
@@ -217,7 +245,7 @@ test "sd_backend bridges SdFileOps-shaped ops onto FileOpsHook with honest error
         .{ .in = error.AlreadyExists, .out = error.NameExists },
         .{ .in = error.DirectoryNotEmpty, .out = error.DirNotEmpty },
         .{ .in = error.InvalidFileName, .out = error.InvalidName },
-        .{ .in = error.DiskFull, .out = error.IoFailed },
+        .{ .in = error.DiskFull, .out = error.DiskFull },
     };
     for (cases) |c| {
         vol.fail_with = c.in;

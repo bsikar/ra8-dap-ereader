@@ -20,7 +20,9 @@ pub const decodeJpegToGray8 = jpeg_mod.decodeJpegToGray8;
 pub const eink_width: u16 = 1072;
 pub const eink_height: u16 = 1448;
 pub const eink_gray4_bytes: usize = (@as(usize, eink_width) * @as(usize, eink_height)) / 2;
-pub const max_image_dim: u16 = 8192;
+pub const max_image_width: u16 = 8192;
+pub const max_image_height: u16 = 65535;
+pub const max_image_dim: u16 = max_image_height;
 
 pub const DecodeError = error{
     UnsupportedFormat,
@@ -255,7 +257,7 @@ fn parsePgmHeader(bytes: []const u8) DecodeError!PgmHeader {
     const h = try parsePgmToken(bytes, &pos);
     const maxv = try parsePgmToken(bytes, &pos);
     if (w == 0 or h == 0 or maxv == 0) return error.InvalidPgm;
-    if (w > max_image_dim or h > max_image_dim) return error.InvalidDimensions;
+    if (w > max_image_width or h > max_image_height) return error.InvalidDimensions;
     if (maxv > 255) return error.UnsupportedBitDepth;
     if (pos >= bytes.len or !isAsciiSpace(bytes[pos])) return error.InvalidPgm;
     return .{ .width = @intCast(w), .height = @intCast(h), .maxval = @intCast(maxv), .data_offset = pos + 1 };
@@ -289,7 +291,7 @@ fn parsePngHeader(bytes: []const u8) DecodeError!PngHeader {
     const w = readU32Be(bytes, 16);
     const h = readU32Be(bytes, 20);
     if (w == 0 or h == 0) return error.InvalidPng;
-    if (w > max_image_dim or h > max_image_dim) return error.InvalidDimensions;
+    if (w > max_image_width or h > max_image_height) return error.InvalidDimensions;
     if (bytes[26] != 0 or bytes[27] != 0) return error.InvalidPng;
     if (bytes[28] == 1) return error.UnsupportedInterlaced;
     if (bytes[28] != 0) return error.InvalidPng;

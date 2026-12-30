@@ -9,6 +9,7 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const fw_pdf = @import("fw_pdf");
+const cbz_pages = @import("cbz_pages.zig");
 
 pub const PdfError = fw_pdf.PdfError;
 
@@ -54,8 +55,16 @@ pub const PdfPageRenderer = struct {
     djvu_doc: ?fw_pdf.DjVuDocument = null,
     page_count: u32 = 0,
     xref_bytes_reserved: usize = 0,
+    page_cache: ?*cbz_pages.Gray4PageCache = null,
+    page_generation: u32 = 1,
+    cache_book_tag: u64 = 0x5044_4630,
     pages_drawn: u32 = 0,
     last_error: ?PdfError = null,
+
+    pub fn bumpGeneration(self: *PdfPageRenderer) void {
+        self.page_generation +%= 1;
+        if (self.page_generation == 0) self.page_generation = 1;
+    }
 
     pub fn close(self: *PdfPageRenderer) void {
         self.kind = .none;
@@ -64,6 +73,7 @@ pub const PdfPageRenderer = struct {
         self.page_count = 0;
         self.xref_bytes_reserved = 0;
         self.last_error = null;
+        self.bumpGeneration();
     }
 
     pub fn isOpen(self: *const PdfPageRenderer) bool {
@@ -115,6 +125,16 @@ pub const PdfPageRenderer = struct {
     ) bool {
         if (self.kind == .none or page_index >= self.page_count) return false;
         if (rect.w == 0 or rect.h == 0) return false;
+        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ self.page_count;
+        if (self.page_cache) |cache| {
+            if (cache.lookup(doc_tag, page_index, self.page_generation, rect.w, rect.h)) |cached_px| {
+                if (cbz_pages.Gray4PageCache.blitToSurface(cached_px, rect.w, rect.h, surf, rect)) {
+                    self.last_error = null;
+                    self.pages_drawn +|= 1;
+                    return true;
+                }
+            }
+        }
         const bufs = self.bufs orelse return false;
         const dst_w: u32 = rect.w;
         const dst_h: u32 = rect.h;
@@ -174,8 +194,34 @@ pub const PdfPageRenderer = struct {
             },
         }
 
+        if (self.page_cache) |cache| {
+            const needed = ui_gfx.Surface.bytesPerRow(rect.w, .gray4) * @as(usize, rect.h);
+            if (cache.allocSlot(doc_tag, page_index, self.page_generation, rect.w, rect.h, needed)) |dst| {
+                _ = cbz_pages.Gray4PageCache.captureFromSurface(surf, rect, dst);
+            }
+        }
         self.last_error = null;
         self.pages_drawn +|= 1;
+        return true;
+    }
+
+    /// Speculatively render page `page_index` (e.g. N+1 or N-1) into the SDRAM `Gray4PageCache`.
+    pub noinline fn prefetchPage(self: *PdfPageRenderer, page_index: u32, width: u16, height: u16) bool {
+        const cache = self.page_cache orelse return false;
+        if (!cache.isAttached() or self.kind == .none or page_index >= self.page_count or width == 0 or height == 0) return false;
+        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ self.page_count;
+        if (cache.lookup(doc_tag, page_index, self.page_generation, width, height) != null) return true;
+        const needed = ui_gfx.Surface.bytesPerRow(width, .gray4) * @as(usize, height);
+        const dst = cache.allocSlot(doc_tag, page_index, self.page_generation, width, height, needed) orelse return false;
+        @memset(dst, 0xFF);
+        var surf = ui_gfx.Surface.init(width, height, dst, .gray4);
+        const saved_cache = self.page_cache;
+        self.page_cache = null;
+        defer self.page_cache = saved_cache;
+        if (!self.renderPage(page_index, &surf, surf.bounds())) {
+            cache.invalidateBook(doc_tag);
+            return false;
+        }
         return true;
     }
 };
@@ -230,6 +276,65 @@ fn splitContentAndWork(explicit_content: []u8, rem_work: []u8) ?SplitWork {
 }
 
 fn blitBandToSurface(canvas: *const fw_pdf.BandCanvas, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) void {
+    if (surf.format == .gray4 and surf.pixels != null) {
+        const fb = surf.pixels.?;
+        const gx0: usize = @as(usize, surf.clip.x) + rect.x;
+        const gy_base: usize = @as(usize, surf.clip.y) + rect.y;
+        const max_w: usize = if (gx0 < surf.fb_w and rect.x < surf.clip.w)
+            @min(@as(usize, canvas.width), @min(surf.fb_w - gx0, @as(usize, surf.clip.w) - rect.x))
+        else
+            0;
+        if (max_w == 0) return;
+
+        var ly: u32 = 0;
+        var drew_h: u16 = 0;
+        while (ly < canvas.band_height) : (ly += 1) {
+            const py = canvas.band_y + ly;
+            if (py >= canvas.page_height) break;
+            const dst_y: u32 = @as(u32, rect.y) + py;
+            if (dst_y >= surf.clip.h) break;
+            const gy: usize = gy_base + py;
+            if (gy >= surf.fb_h) break;
+
+            const src_row = canvas.pixels[@as(usize, ly) * @as(usize, canvas.width) ..][0..max_w];
+            const dst_row = fb[gy * surf.stride_bytes ..];
+            var lx: usize = 0;
+
+            if ((gx0 & 1) == 0) {
+                var bi: usize = gx0 >> 1;
+                while (lx + 1 < max_w) : (lx += 2) {
+                    dst_row[bi] = (src_row[lx] & 0xF0) | (src_row[lx + 1] >> 4);
+                    bi += 1;
+                }
+                if (lx < max_w) {
+                    dst_row[bi] = (dst_row[bi] & 0x0F) | (src_row[lx] & 0xF0);
+                }
+            } else {
+                const g0: u8 = src_row[0] >> 4;
+                dst_row[gx0 >> 1] = (dst_row[gx0 >> 1] & 0xF0) | g0;
+                lx = 1;
+                var bi: usize = (gx0 + 1) >> 1;
+                while (lx + 1 < max_w) : (lx += 2) {
+                    dst_row[bi] = (src_row[lx] & 0xF0) | (src_row[lx + 1] >> 4);
+                    bi += 1;
+                }
+                if (lx < max_w) {
+                    dst_row[bi] = (dst_row[bi] & 0x0F) | (src_row[lx] & 0xF0);
+                }
+            }
+            drew_h += 1;
+        }
+        if (drew_h > 0) {
+            surf.markDirtyLocal(.{
+                .x = rect.x,
+                .y = rect.y + @as(u16, @intCast(canvas.band_y)),
+                .w = @intCast(max_w),
+                .h = drew_h,
+            });
+        }
+        return;
+    }
+
     var ly: u32 = 0;
     while (ly < canvas.band_height) : (ly += 1) {
         const py = canvas.band_y + ly;

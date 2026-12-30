@@ -72,7 +72,11 @@ pub fn Adapter(comptime Os: type) type {
                             if (self.inner.modal == .move_picker) {
                                 self.inner.handleAction(.move_next_page);
                             } else if (self.inner.modal == .none) {
-                                self.inner.handleAction(.next_page);
+                                if (btn.long_press) {
+                                    self.inner.handleAction(.{ .jump_pages = 5 });
+                                } else {
+                                    self.inner.handleAction(.next_page);
+                                }
                             }
                             return true;
                         },
@@ -80,7 +84,11 @@ pub fn Adapter(comptime Os: type) type {
                             if (self.inner.modal == .move_picker) {
                                 self.inner.handleAction(.move_prev_page);
                             } else if (self.inner.modal == .none) {
-                                self.inner.handleAction(.prev_page);
+                                if (btn.long_press) {
+                                    self.inner.handleAction(.{ .jump_pages = -5 });
+                                } else {
+                                    self.inner.handleAction(.prev_page);
+                                }
                             }
                             return true;
                         },

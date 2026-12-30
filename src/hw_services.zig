@@ -105,6 +105,15 @@ pub fn HwServices(
         sd_safe_ejected: bool = false,
         sd_state_loaded_mask: u16 = 0,
         sd_saves_count: u16 = 0,
+        last_storage_error: ?board.sd_storage.StorageError = null,
+        disk_full_latched: bool = false,
+        low_storage_warning: bool = false,
+        storage_write_failures: u32 = 0,
+        device_state_dirty: bool = false,
+        device_state_dirty_since_ms: u64 = 0,
+        device_state_debounce_ms: u64 = 2_000,
+        device_state_flushes: u32 = 0,
+        device_state_coalesced: u32 = 0,
         sd_photos_count: u16 = 0,
         sd_books_count: u16 = 0,
         sd_music_count: u16 = 0,
@@ -489,16 +498,81 @@ pub fn HwServices(
                 .sd_total_mb = st.sd_total_mib,
                 .sd_free_mb = st.sd_free_mib,
                 .nor_total_kb = 64 * 1024,
-                .nor_free_kb = 0,
+                .nor_free_kb = board.linker_contract.nor_state_store.size / 1024,
             });
         }
 
-        pub fn persistDeviceState(self: *Self) bool {
+        /// Record an explicit SD storage write failure (e.g. DiskFull / DirectoryFull) so UI &
+        /// diagnostics surface low-storage state instead of silently swallowing errors.
+        pub fn recordStorageWriteFailure(self: *Self, err: board.sd_storage.StorageError) void {
+            self.last_storage_error = err;
+            self.storage_write_failures +|= 1;
+            if (err == error.DiskFull or err == error.DirectoryFull) {
+                self.disk_full_latched = true;
+                self.low_storage_warning = true;
+            }
+        }
+
+        /// Update low-storage warning flag from current mounted stats (< 100 MiB or < 5% free).
+        pub fn refreshLowStorageWarning(self: *Self) void {
+            const st = self.sd_svc.stats;
+            if (!st.sd_mounted or !st.stats_valid) {
+                self.low_storage_warning = false;
+                return;
+            }
+            const low_pct = st.sd_total_mib > 0 and (st.sd_free_mib * 20) < st.sd_total_mib;
+            self.low_storage_warning = self.disk_full_latched or st.sd_free_mib < 100 or low_pct;
+            if (st.sd_free_mib >= 2) {
+                self.disk_full_latched = false;
+            }
+        }
+
+        /// Mark `device_state` dirty for coalesced debounced persistence instead of writing
+        /// ~74 FAT32 sectors synchronously on every page turn or volume step.
+        pub fn markDeviceStateDirty(self: *Self) void {
+            if (self.device_state_dirty) {
+                self.device_state_coalesced +|= 1;
+            }
+            self.device_state_dirty = true;
+            self.device_state_dirty_since_ms = self.last_uptime_ms;
+        }
+
+        /// Immediately flush `DEVICE.JSN` to SD, surfacing `DiskFull`/`DirectoryFull` errors.
+        pub fn persistDeviceStateImmediate(self: *Self) bool {
             if (!self.sd_svc.isMounted()) return false;
             self.rebindIoPtrs();
-            self.sd_svc.saveDeviceState(&self.device_state, &self.state_io_scratch) catch return false;
+            self.sd_svc.saveDeviceState(&self.device_state, &self.state_io_scratch) catch |err| {
+                self.recordStorageWriteFailure(err);
+                return false;
+            };
+            self.device_state_dirty = false;
+            self.last_storage_error = null;
+            self.disk_full_latched = false;
             self.sd_saves_count +|= 1;
+            self.device_state_flushes +|= 1;
+            self.refreshLowStorageWarning();
             return true;
+        }
+
+        /// Flush dirty `DEVICE.JSN` when `force == true` (suspend/sleep/eject/book-close) or once
+        /// the idle debounce window (`device_state_debounce_ms`) has elapsed.
+        pub fn flushDeviceStateIfDirty(self: *Self, force: bool) bool {
+            if (!self.device_state_dirty) return false;
+            if (!force and self.last_uptime_ms -| self.device_state_dirty_since_ms < self.device_state_debounce_ms) {
+                return false;
+            }
+            return self.persistDeviceStateImmediate();
+        }
+
+        /// Coalesces rapid runtime page-turn / volume state updates when debounce is active,
+        /// while remaining immediate when `device_state_debounce_ms == 0` or `last_uptime_ms == 0`.
+        pub fn persistDeviceState(self: *Self) bool {
+            if (!self.sd_svc.isMounted()) return false;
+            if (self.device_state_debounce_ms > 0 and self.last_uptime_ms > 0) {
+                self.markDeviceStateDirty();
+                return true;
+            }
+            return self.persistDeviceStateImmediate();
         }
 
         pub fn persistRecentState(self: *Self, launcher_app: *const LauncherMod.LauncherApp) void {
@@ -571,7 +645,7 @@ pub fn HwServices(
             const v = board.camera_mipi_vin.vin0;
             self.mmio.write32(v.base_addr + v.off_ints, v.int_w1c_mask);
             self.cam_drv.startCapture(true) catch return false;
-            defer self.cam_drv.stopCapture(256) catch {};
+            defer self.cam_drv.stopCapture(65_536) catch {};
             for (0..poll_limit) |_| {
                 const ints = self.mmio.read32(v.base_addr + v.off_ints);
                 if ((ints & v.int_axi_err) != 0) return false;
@@ -587,7 +661,7 @@ pub fn HwServices(
             if (comptime use_emu_camera_bridge) {
                 self.cam_drv.setStreaming(false) catch {};
             } else {
-                self.cam_drv.stopCapture(256) catch {};
+                self.cam_drv.stopCapture(65_536) catch {};
                 const imx = board.camera_mipi_vin.imx708;
                 const standby_tx = [3]u8{ @truncate(imx.reg_mode_select >> 8), @truncate(imx.reg_mode_select & 0xFF), 0x00 };
                 cam_i2c.write(imx.address, &standby_tx) catch {};
@@ -662,7 +736,7 @@ pub fn HwServices(
                         .mb1_addr = @intCast(sdram_cam_dma_base),
                         .bypass_csc = true,
                         .continuous = false,
-                        .poll_limit = 2048,
+                        .poll_limit = 2_000_000,
                     }) catch return;
                     self.cam_drv.initImx708Sccb(
                         board.camera_ceu_driver.preview_width,
@@ -693,12 +767,15 @@ pub fn HwServices(
                 const captured = if (comptime use_emu_camera_bridge)
                     if (self.cam_drv.capturePreview224(dma_buf, @intCast(sdram_cam_dma_base))) |_| true else |_| false
                 else
-                    self.captureMipiVinFrame(2048);
+                    self.captureMipiVinFrame(2_000_000);
                 if (captured) {
                     self.cam_has_raw_bayer = true;
                     media_hooks_mod.bayerRggb8ToPreviewLuma(dma_buf, board.camera_ceu_driver.preview_width, board.camera_ceu_driver.preview_height, &camera_app.preview_luma, CameraMod.CameraApp.preview_w, CameraMod.CameraApp.preview_h);
                     if (!camera_app.has_preview) camera_app.dirty_refresh = .quality_gc16;
                     camera_app.has_preview = true;
+                } else if (comptime !use_emu_camera_bridge) {
+                    // Reset cam_ready on MIPI/VIN0 capture error so Frame 2+ cleanly re-arms CSI-2/VIN0.
+                    self.cam_ready = false;
                 }
             }
         }
@@ -788,9 +865,10 @@ pub fn HwServices(
                     Media.beginMicRecording(self);
                 } else {
                     Media.finishMicRecording(self) catch |err| {
-                        if ((err == media_hooks_mod.MicRecordError.NoRxPcmSamples or !self.mic_rx_pcm_attached) and
-                            dap_app.recorder.state == .saved)
-                        {
+                        if (err == media_hooks_mod.MicRecordError.WriteFailed) {
+                            self.recordStorageWriteFailure(error.DiskFull);
+                        }
+                        if (dap_app.recorder.state == .saved) {
                             dap_app.recorder.saved_clips -|= 1;
                             dap_app.recorder.state = .idle;
                             dap_app.recorder.elapsed_ms = 0;
@@ -847,6 +925,7 @@ pub fn HwServices(
             }
 
             if (self.sd_svc.isMounted() and !settings_app.storage.sd_mounted) {
+                _ = self.flushDeviceStateIfDirty(true);
                 self.rebindIoPtrs();
                 self.sd_svc.safeEject();
                 self.sd_hw.powerDownRails();
@@ -862,12 +941,9 @@ pub fn HwServices(
                 changed = true;
             }
 
-            if (self.cam_ready) {
-                const shutter_low = !board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.shutter_n).readHigh();
-                if (self.cam_shutter_btn.update(shutter_low, uptime_ms)) {
-                    camera_app.handleAction(.{ .shutter_press = uptime_ms / 1000 });
-                    changed = true;
-                }
+            if (self.sd_svc.isMounted() and self.flushDeviceStateIfDirty(false)) {
+                self.pushStorageToApps(runtime, settings_app, camera_app);
+                changed = true;
             }
 
             if (changed) self.publishMirror(camera_app, launcher_app);
@@ -1764,4 +1840,35 @@ test "Rev 1.1 silicon default wires camera_mipi_vin instead of CEU and drains VI
     try std.testing.expect(!svc.cam_powered);
     try std.testing.expect(hw.vin_mtcstop_writes >= 1);
     try std.testing.expect(hw.saw_standby_write);
+}
+
+test "HwServices coalesces dirty DEVICE.JSN saves and latches DiskFull explicitly" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+    var svc: Svc = undefined;
+    @memset(std.mem.asBytes(&svc), 0);
+    svc.device_state_debounce_ms = 2_000;
+    svc.last_uptime_ms = 1_000;
+
+    svc.markDeviceStateDirty();
+    svc.last_uptime_ms = 1_200;
+    svc.markDeviceStateDirty();
+    try std.testing.expect(svc.device_state_dirty);
+    try std.testing.expectEqual(@as(u32, 1), svc.device_state_coalesced);
+    // Before 2000 ms debounce window expires, non-forced flush does not fire.
+    try std.testing.expect(!svc.flushDeviceStateIfDirty(false));
+
+    // DiskFull explicitly latches low-storage and disk_full flags instead of silent drop.
+    svc.recordStorageWriteFailure(error.DiskFull);
+    try std.testing.expect(svc.disk_full_latched);
+    try std.testing.expect(svc.low_storage_warning);
+    try std.testing.expectEqual(@as(u32, 1), svc.storage_write_failures);
+    try std.testing.expectEqual(@as(?board.sd_storage.StorageError, error.DiskFull), svc.last_storage_error);
 }

@@ -14,20 +14,65 @@ pub const NameError = error{
     InvalidFileName,
 };
 
-/// Strictly validate a single FAT32 directory/file name (8.3 or LFN, 7-bit ASCII).
+/// Count UTF-16LE code units required to encode a valid UTF-8 filename (including surrogate pairs).
+pub fn utf16UnitCount(utf8: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < utf8.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(utf8[i]) catch {
+            count += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > utf8.len) break;
+        const cp = std.unicode.utf8Decode(utf8[i .. i + seq_len]) catch {
+            count += 1;
+            i += seq_len;
+            continue;
+        };
+        count += if (cp > 0xFFFF) 2 else 1;
+        i += seq_len;
+    }
+    return count;
+}
+
+/// Number of 13-unit VFAT LFN directory entries required for `entry_name`.
+pub fn lfnSlotCount(entry_name: []const u8) u8 {
+    const units = utf16UnitCount(entry_name);
+    if (units == 0) return 0;
+    return @intCast(@min(max_lfn_slots, (units + 12) / 13));
+}
+
+/// Strictly validate a single FAT32 directory/file name (8.3 or valid UTF-8 LFN).
 pub fn validateEntryName(entry_name: []const u8) NameError!void {
     if (entry_name.len == 0 or entry_name.len > max_name_len) return NameError.InvalidFileName;
     if (std.mem.eql(u8, entry_name, ".") or std.mem.eql(u8, entry_name, "..")) return NameError.InvalidFileName;
     if (entry_name[0] == ' ' or entry_name[entry_name.len - 1] == ' ' or entry_name[entry_name.len - 1] == '.') {
         return NameError.InvalidFileName;
     }
-    for (entry_name) |ch| {
-        if (ch < 0x20 or ch >= 0x7F) return NameError.InvalidFileName;
-        switch (ch) {
-            '/', '\\', ':', '*', '?', '"', '<', '>', '|' => return NameError.InvalidFileName,
-            else => {},
+    if (!std.unicode.utf8ValidateSlice(entry_name)) return NameError.InvalidFileName;
+    var units: usize = 0;
+    var i: usize = 0;
+    while (i < entry_name.len) {
+        const b = entry_name[i];
+        if (b < 0x80) {
+            if (b < 0x20 or b == 0x7F) return NameError.InvalidFileName;
+            switch (b) {
+                '/', '\\', ':', '*', '?', '"', '<', '>', '|' => return NameError.InvalidFileName,
+                else => {},
+            }
+            units += 1;
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch return NameError.InvalidFileName;
+            if (i + seq_len > entry_name.len) return NameError.InvalidFileName;
+            const cp = std.unicode.utf8Decode(entry_name[i .. i + seq_len]) catch return NameError.InvalidFileName;
+            if (cp == 0 or cp == 0xFFFF or cp == 0xFFFE) return NameError.InvalidFileName;
+            units += if (cp > 0xFFFF) 2 else 1;
+            i += seq_len;
         }
     }
+    if (units == 0 or units > max_name_len or units > max_lfn_slots * 13) return NameError.InvalidFileName;
 }
 
 /// Stateful FAT32 VFAT Long File Name sequence accumulator.
@@ -68,10 +113,24 @@ pub const LfnReader = struct {
     pub fn finalize(self: *const LfnReader, expected_csum: u8, out: *[max_name_len]u8) ?u8 {
         if (!self.active or self.expected_seq != 0 or self.checksum != expected_csum or self.max_len == 0) return null;
         var dst: usize = 0;
-        for (self.ucs2[0..self.max_len]) |cu| {
+        var idx: usize = 0;
+        while (idx < self.max_len) : (idx += 1) {
+            const cu = self.ucs2[idx];
             if (cu == 0) break;
+            var cp: u21 = '?';
+            if (cu >= 0xD800 and cu <= 0xDBFF) {
+                if (idx + 1 < self.max_len) {
+                    const lo = self.ucs2[idx + 1];
+                    if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                        cp = 0x10000 + ((@as(u21, cu - 0xD800) << 10) | @as(u21, lo - 0xDC00));
+                        idx += 1;
+                    }
+                }
+            } else if (cu < 0xD800 or cu > 0xDFFF) {
+                cp = @as(u21, cu);
+            }
             var enc: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(if (cu < 0xD800 or cu > 0xDFFF) @as(u21, cu) else '?', &enc) catch 1;
+            const n = std.unicode.utf8Encode(cp, &enc) catch continue;
             if (dst + n > out.len) break;
             @memcpy(out[dst .. dst + n], enc[0..n]);
             dst += n;
@@ -85,10 +144,40 @@ pub fn buildLfnEntry(name: []const u8, seq: u8, is_last: bool, csum: u8, out: *[
     out[0] = if (is_last) (0x40 | seq) else seq;
     out[11] = 0x0F;
     out[13] = csum;
+    var units: [max_name_len]u16 = undefined;
+    var ulen: usize = 0;
+    var i: usize = 0;
+    while (i < name.len and ulen < units.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(name[i]) catch {
+            units[ulen] = name[i];
+            ulen += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > name.len) break;
+        const cp = std.unicode.utf8Decode(name[i .. i + seq_len]) catch {
+            units[ulen] = '?';
+            ulen += 1;
+            i += seq_len;
+            continue;
+        };
+        if (cp <= 0xFFFF) {
+            units[ulen] = @intCast(cp);
+            ulen += 1;
+        } else if (ulen + 2 <= units.len) {
+            const v: u21 = cp - 0x10000;
+            units[ulen] = @intCast(0xD800 + (v >> 10));
+            units[ulen + 1] = @intCast(0xDC00 + (v & 0x3FF));
+            ulen += 2;
+        } else {
+            break;
+        }
+        i += seq_len;
+    }
     const base_idx: usize = @as(usize, seq - 1) * 13;
     for (lfn_char_offsets, 0..) |off, k| {
         const idx = base_idx + k;
-        const code: u16 = if (idx < name.len) @as(u16, name[idx]) else if (idx == name.len) 0x0000 else 0xFFFF;
+        const code: u16 = if (idx < ulen) units[idx] else if (idx == ulen) 0x0000 else 0xFFFF;
         std.mem.writeInt(u16, out[off..][0..2], code, .little);
     }
 }
@@ -219,4 +308,33 @@ test "fat32_names 8.3 short-name codec, sanitizeFat83, and orderName" {
     try std.testing.expectEqual(std.math.Order.lt, orderName("alpha.txt", "Beta.txt"));
     try std.testing.expectEqual(std.math.Order.lt, orderName("A.txt", "a.txt"));
     try std.testing.expectEqual(std.math.Order.eq, orderName("SAME", "SAME"));
+}
+
+test "fat32_names accepts valid UTF-8 CJK, Latin, and surrogate-pair names without corruption" {
+    const names = [_][]const u8{
+        "\xe3\x83\xaf\xe3\x83\xb3\xe3\x83\x94\xe3\x83\xbc\xe3\x82\xb9.cbz",
+        "Caf\xc3\xa9_2026.epub",
+        "\xf0\x9f\x93\x9aManga_01.rbook",
+    };
+    const short_11 = "UTF8FN~1CBZ";
+    const csum = lfnChecksum(short_11);
+    for (names) |nm| {
+        try validateEntryName(nm);
+        const lfn_cnt = lfnSlotCount(nm);
+        try std.testing.expect(lfn_cnt >= 1);
+        var reader = LfnReader{};
+        var idx: u8 = 0;
+        while (idx < lfn_cnt) : (idx += 1) {
+            var raw: [32]u8 = undefined;
+            buildLfnEntry(nm, lfn_cnt - idx, idx == 0, csum, &raw);
+            reader.feed(&raw);
+        }
+        var out: [max_name_len]u8 = @splat(0);
+        const dec_len = reader.finalize(csum, &out) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(nm, out[0..dec_len]);
+    }
+    // Reject invalid UTF-8 and control/DEL bytes.
+    try std.testing.expectError(NameError.InvalidFileName, validateEntryName(&.{ 0xFF, 0xFE, 'a' }));
+    try std.testing.expectError(NameError.InvalidFileName, validateEntryName(&.{ 'a', 0x7F, 'b' }));
+    try std.testing.expectError(NameError.InvalidFileName, validateEntryName(&.{ 0xE3, 0x83 }));
 }

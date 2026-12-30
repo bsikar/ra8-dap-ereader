@@ -9,7 +9,7 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const reader_mod = @import("reader.zig");
 
-pub const max_cbz_pages: usize = 512;
+pub const max_cbz_pages: usize = 1024;
 pub const max_page_name_len: usize = 96;
 pub const max_preload_window: usize = 6;
 pub const max_gutter_crop_pct: u8 = 20;
@@ -93,6 +93,8 @@ pub const PreloadWindow = struct {
 pub const CbzAdapter = struct {
     pages: [max_cbz_pages]CbzPageEntry = @splat(.{}),
     page_count: usize = 0,
+    truncated: bool = false,
+    total_archive_images: u32 = 0,
     rtl: bool = true,
     spread_mode: SpreadMode = .dual_auto,
     cover_single: bool = true,
@@ -105,6 +107,8 @@ pub const CbzAdapter = struct {
 
     pub fn reset(self: *CbzAdapter) void {
         self.page_count = 0;
+        self.truncated = false;
+        self.total_archive_images = 0;
         self.current_spread = 0;
     }
 

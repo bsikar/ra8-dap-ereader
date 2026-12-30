@@ -437,7 +437,7 @@ pub const HardwareSdhiBlockIo = struct {
     ready: bsp_bindings.HardwareGpioPin,
     poll_budget: u32 = 65_536,
     /// Bounded poll iterations waiting for `SD_READY` (`P407`, U103 12-28 ms delay) before `CMD0`.
-    ready_poll_budget: u32 = 250_000,
+    ready_poll_budget: u32 = 4_000_000,
     acmd41_max_rounds: u16 = 1000,
     /// Optional microsecond delay hook; defaults to >= 1 us MMIO-readback guard loop on teardown.
     delay_us_fn: ?DelayUsFn = null,
@@ -1245,4 +1245,35 @@ test "HardwareSdhiBlockIo powers down rails cleanly on CMD8 and ACMD41 init fail
         try std.testing.expect(mock.teardown_seq_ok);
         try std.testing.expect((mock.mstpcrc & regs.mstp_sdhi1_bit) != 0);
     }
+}
+
+test "HardwareSdhiBlockIo default ready_poll_budget covers 960 MHz U103 20-30 ms SD_READY ramp" {
+    const Dummy = struct {
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        fn bar(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const bus = hal_mmio.MmioBus{
+        .ptr = &dummy,
+        .read8Fn = Dummy.r8,
+        .write8Fn = Dummy.w8,
+        .read16Fn = Dummy.r16,
+        .write16Fn = Dummy.w16,
+        .read32Fn = Dummy.r32,
+        .write32Fn = Dummy.w32,
+        .barrierFn = Dummy.bar,
+    };
+    const sd = HardwareSdhiBlockIo.init(bus);
+    try std.testing.expect(sd.ready_poll_budget >= 2_000_000);
 }

@@ -2,16 +2,25 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap streaming EPUB OPF/NCX/XHTML-to-lines reflow adapter.
-//! Extracts spine & TOC metadata, decodes XML/HTML entities, performs
-//! streaming word-wrap across configurable typography settings without
-//! buffering the entire book in RAM, and builds chapter-local page indices
-//! with deterministic byte-offset bookmark mapping.
+//! Extracts spine & TOC metadata, decodes XML/HTML entities, preserves `<ruby>`
+//! furigana annotations cleanly without mashing `<rt>`/`<rp>` into prose, performs
+//! streaming word-wrap with JIS X 4051 CJK Kinsoku Shori & U+3000 indent handling,
+//! supports Japanese vertical-rl (tategaki) column layout, and builds chapter-local
+//! page indices with deterministic byte-offset bookmark mapping.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const settings_mod = @import("settings.zig");
-const layout_mod = @import("layout.zig");
 const opf_mod = @import("epub_opf.zig");
+pub const cjk_wrap = @import("cjk_wrap.zig");
+pub const ruby_spans = @import("ruby_spans.zig");
+pub const vertical_text = @import("vertical_text.zig");
+
+comptime {
+    _ = cjk_wrap;
+    _ = ruby_spans;
+    _ = vertical_text;
+}
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 
@@ -19,7 +28,7 @@ pub const max_manifest_items = opf_mod.max_manifest_items;
 pub const max_spine_items = opf_mod.max_spine_items;
 pub const max_toc_points = opf_mod.max_toc_points;
 pub const max_chapter_pages: usize = 256;
-pub const max_line_bytes: usize = 128;
+pub const max_line_bytes = cjk_wrap.max_line_bytes;
 pub const max_id_len = opf_mod.max_id_len;
 pub const max_href_len = opf_mod.max_href_len;
 pub const max_meta_len = opf_mod.max_meta_len;
@@ -50,186 +59,45 @@ pub const parseOpf = opf_mod.parseOpf;
 pub const parseNcx = opf_mod.parseNcx;
 pub const parseNcxWithSink = opf_mod.parseNcxWithSink;
 
+pub const RubyRun = ruby_spans.RubyRun;
+pub const RubySink = ruby_spans.RubySink;
+pub const RubyOrientation = ruby_spans.RubyOrientation;
+pub const RubyLayoutRect = ruby_spans.RubyLayoutRect;
+pub const stripRubyToPlainText = ruby_spans.stripRubyToPlainText;
+pub const extractRubyRunsFromXhtml = ruby_spans.extractRubyRunsFromXhtml;
+pub const computeRubyRect = ruby_spans.computeRubyRect;
+
+pub const JustifyMode = cjk_wrap.JustifyMode;
+pub const JustifiedGlyphSlot = cjk_wrap.JustifiedGlyphSlot;
+pub const chooseJustifyMode = cjk_wrap.chooseJustifyMode;
+pub const computeCjkJustifiedPositions = cjk_wrap.computeCjkJustifiedPositions;
+
+pub const WritingMode = vertical_text.WritingMode;
+pub const WritingModeOverride = vertical_text.WritingModeOverride;
+pub const VerticalGlyphAction = vertical_text.VerticalGlyphAction;
+pub const VerticalCell = vertical_text.VerticalCell;
+pub const VerticalColumn = vertical_text.VerticalColumn;
+pub const VerticalReflowConfig = vertical_text.VerticalReflowConfig;
+pub const VerticalColumnSink = vertical_text.VerticalColumnSink;
+pub const VerticalPageIndex = vertical_text.VerticalPageIndex;
+pub const detectWritingMode = vertical_text.detectWritingMode;
+pub const verticalPunctuationForm = vertical_text.verticalPunctuationForm;
+pub const streamVerticalReflowXhtml = vertical_text.streamVerticalReflowXhtml;
+pub const indexVerticalChapterPages = vertical_text.indexVerticalChapterPages;
+pub const extractVerticalPageColumns = vertical_text.extractVerticalPageColumns;
+
 const isSelfClosingTag = opf_mod.isSelfClosingTag;
-const isTagDelimiter = opf_mod.isTagDelimiter;
 const isAsciiSpace = opf_mod.isAsciiSpace;
 
-pub const ProseMetrics = struct {
-    pad_x: u16,
-    text_w: u16,
-    indent_px: u16,
-    line_height: u16,
-    line_step: u16,
-    line_gap: u16,
-    para_gap: u16,
-};
+pub const ProseMetrics = cjk_wrap.ProseMetrics;
+pub const bodyFontForFamily = cjk_wrap.bodyFontForFamily;
+pub const bodyFontForSettings = cjk_wrap.bodyFontForSettings;
+pub const monoCellWidth = cjk_wrap.monoCellWidth;
+pub const measureProseText = cjk_wrap.measureProseText;
+pub const proseMetrics = cjk_wrap.proseMetrics;
+pub const proseMetricsEx = cjk_wrap.proseMetricsEx;
 
-pub fn bodyFontForFamily(family: settings_mod.FontFamily) ui_gfx.FontId {
-    return switch (family) {
-        .sans_serif, .monospace => .sans_24,
-        .serif, .dyslexic, .cjk_mincho => .serif_24,
-    };
-}
-
-pub fn bodyFontForSettings(family: settings_mod.FontFamily, font_size_pt: u8, font_bold: bool) ui_gfx.FontId {
-    _ = font_bold;
-    return switch (family) {
-        .sans_serif, .monospace => if (font_size_pt <= 14) .sans_18 else if (font_size_pt >= 25) .sans_34_bold else .sans_24,
-        .serif, .dyslexic, .cjk_mincho => if (font_size_pt <= 14) .serif_20 else if (font_size_pt <= 18) .serif_24 else if (font_size_pt <= 24) .serif_28 else .serif_34,
-    };
-}
-
-pub fn monoCellWidth(font: ui_gfx.FontId) u16 {
-    return ui_gfx.measureText(font, "0") +| 2;
-}
-
-pub fn measureProseText(font: ui_gfx.FontId, text: []const u8, monospace: bool, bold: bool) u16 {
-    if (monospace) {
-        const cell: u32 = monoCellWidth(font) + @intFromBool(bold);
-        var count: u32 = 0;
-        var i: usize = 0;
-        while (i < text.len and text[i] != '\n') {
-            i += @min(std.unicode.utf8ByteSequenceLength(text[i]) catch 1, text.len - i);
-            count += 1;
-        }
-        return @intCast(@min(count * cell, std.math.maxInt(u16)));
-    }
-    const w = ui_gfx.measureText(font, text);
-    return if (bold and w > 0) w +| 1 else w;
-}
-
-pub fn proseMetrics(
-    page_w: u16,
-    font: ui_gfx.FontId,
-    font_size_pt: u8,
-    line_spacing_pct: u16,
-) ProseMetrics {
-    return proseMetricsEx(page_w, font, font_size_pt, line_spacing_pct, settings_mod.default_para_spacing_px);
-}
-
-pub fn proseMetricsEx(
-    page_w: u16,
-    font: ui_gfx.FontId,
-    font_size_pt: u8,
-    line_spacing_pct: u16,
-    para_spacing_px: u8,
-) ProseMetrics {
-    const pad_x: u16 = if (page_w >= 640) 32 else @min(20, page_w / 10);
-    const text_w: u16 = @max(page_w -| (pad_x * 2), 16);
-    const indent_px: u16 = if (text_w >= 480) 36 else if (text_w >= 240) 20 else 0;
-    const base_lh: u16 = @max(ui_gfx.lineHeight(font), 12);
-    const pt_delta: i16 = @as(i16, font_size_pt) - 16;
-    const extra_pt_gap: u16 = if (pt_delta > 0) @intCast(@divTrunc(pt_delta * 3, 2)) else 0;
-    const pct: u32 = std.math.clamp(
-        line_spacing_pct,
-        settings_mod.min_line_spacing_pct,
-        settings_mod.max_line_spacing_pct,
-    );
-    const raw_step: u16 = @intCast((@as(u32, base_lh) * pct) / 100);
-    const line_step: u16 = @max(raw_step +| extra_pt_gap, base_lh +| 4);
-    const line_gap: u16 = line_step -| base_lh;
-    const raw_pg: u16 = std.math.clamp(para_spacing_px, settings_mod.min_para_spacing_px, settings_mod.max_para_spacing_px);
-    const para_gap: u16 = if (indent_px > 0) (if (raw_pg == 0) 0 else std.math.clamp(raw_pg / 2, 4, 12)) else raw_pg;
-    return .{
-        .pad_x = pad_x,
-        .text_w = text_w,
-        .indent_px = indent_px,
-        .line_height = base_lh,
-        .line_step = line_step,
-        .line_gap = line_gap,
-        .para_gap = para_gap,
-    };
-}
-
-pub const ReflowConfig = struct {
-    viewport_w: u16 = settings_mod.display_width_px,
-    viewport_h: u16 = settings_mod.display_height_px,
-    margins: settings_mod.Margins = .{},
-    font_size_pt: u8 = settings_mod.default_font_size_pt,
-    line_spacing_pct: u16 = settings_mod.default_line_spacing_pct,
-    para_spacing_px: u8 = settings_mod.default_para_spacing_px,
-    font: ?ui_gfx.FontId = null,
-    monospace: bool = false,
-    font_bold: bool = false,
-    show_status_bar: bool = true,
-    footer_style: settings_mod.FooterStyle = .full,
-    max_line_bytes: u8 = max_line_bytes,
-    first_line_indent_px: u16 = 0,
-    heading_reserve_px: u16 = 0,
-    initial_indent: bool = false,
-    initial_after_heading: bool = true,
-
-    pub fn fromSettings(s: ReaderSettings, viewport_w: u16, viewport_h: u16) ReflowConfig {
-        const vw = @max(viewport_w, 64);
-        const vh = @max(viewport_h, 64);
-        const m = s.margins.clamped();
-        const pt = std.math.clamp(s.font_size_pt, settings_mod.min_font_size_pt, settings_mod.max_font_size_pt);
-        const fid = bodyFontForSettings(s.font_family, pt, s.font_bold);
-        const lsp = std.math.clamp(s.line_spacing_pct, settings_mod.min_line_spacing_pct, settings_mod.max_line_spacing_pct);
-        const psp = std.math.clamp(s.para_spacing_px, settings_mod.min_para_spacing_px, settings_mod.max_para_spacing_px);
-        const pm = proseMetricsEx(m.contentWidth(vw), fid, pt, lsp, psp);
-        return .{
-            .viewport_w = vw,
-            .viewport_h = vh,
-            .margins = m,
-            .font_size_pt = pt,
-            .line_spacing_pct = lsp,
-            .para_spacing_px = psp,
-            .font = fid,
-            .monospace = s.font_family == .monospace,
-            .font_bold = s.font_bold,
-            .show_status_bar = s.show_status_bar,
-            .footer_style = s.effectiveFooterStyle(),
-            .max_line_bytes = max_line_bytes,
-            .first_line_indent_px = pm.indent_px,
-            .heading_reserve_px = 80,
-            .initial_indent = false,
-            .initial_after_heading = true,
-        };
-    }
-
-    pub fn effectiveContentHeight(self: ReflowConfig) u16 {
-        return layout_mod.ReadingLayout.computeWithChrome(
-            self.viewport_w,
-            self.viewport_h,
-            self.margins,
-            false,
-            self.show_status_bar,
-            self.footer_style,
-        ).page_rect.h;
-    }
-
-    pub fn contentTextWidth(self: ReflowConfig) u16 {
-        const cw = self.margins.contentWidth(self.viewport_w);
-        if (self.font) |fid| {
-            return proseMetricsEx(cw, fid, self.font_size_pt, self.line_spacing_pct, self.para_spacing_px).text_w;
-        }
-        return cw;
-    }
-
-    pub fn charsPerLine(self: ReflowConfig) usize {
-        const cw: u32 = self.margins.contentWidth(self.viewport_w);
-        const char_px: u32 = @max((@as(u32, self.font_size_pt) * 5) / 4, 8);
-        return std.math.clamp(@as(usize, @intCast(cw / char_px)), 12, max_line_bytes);
-    }
-
-    pub fn linesPerPage(self: ReflowConfig) usize {
-        const ch: u32 = self.effectiveContentHeight();
-        if (self.font) |fid| {
-            const pm = proseMetricsEx(
-                self.margins.contentWidth(self.viewport_w),
-                fid,
-                self.font_size_pt,
-                self.line_spacing_pct,
-                self.para_spacing_px,
-            );
-            const usable_h: u32 = ch -| 48;
-            return @max(@as(usize, @intCast(usable_h / @max(@as(u32, pm.line_step), 14))), 1);
-        }
-        const line_px: u32 = @max((@as(u32, self.font_size_pt) * 2 * @as(u32, self.line_spacing_pct)) / 100, 14);
-        return @max(@as(usize, @intCast(ch / line_px)), 1);
-    }
-};
+pub const ReflowConfig = cjk_wrap.ReflowConfig;
 
 pub const ReflowLine = struct {
     buf: [max_line_bytes]u8 = @splat(0),
@@ -274,7 +142,6 @@ pub const ChapterPageIndex = struct {
     total_lines: u32 = 0,
     truncated: bool = false,
 
-    /// Deterministically maps a bookmark byte offset to its reflowed page index.
     pub fn pageForByteOffset(self: *const ChapterPageIndex, byte_offset: u32) u32 {
         if (self.page_count == 0) return 0;
         for (0..self.page_count) |i| {
@@ -314,6 +181,8 @@ const WrapState = struct {
     word_src_end: [max_line_bytes]u32 = @splat(0),
     word_len: usize = 0,
     word_start_byte: u32 = 0,
+    word_last_cp: u21 = 0,
+    pending_space: bool = false,
     emitted: u32 = 0,
     max_cols: usize,
     max_bytes: usize,
@@ -329,8 +198,12 @@ const WrapState = struct {
     in_heading: bool = false,
     para_line_count: u16 = 0,
     sink: LineSink,
+    ruby_sink: ?RubySink = null,
+    pending_ruby: RubyRun = .{},
+    has_pending_ruby: bool = false,
+    ruby_base_word_off: u8 = 0,
 
-    fn init(cfg: ReflowConfig, sink: LineSink) WrapState {
+    fn init(cfg: ReflowConfig, sink: LineSink, ruby_sink: ?RubySink) WrapState {
         const fid = cfg.font;
         const tw: u16 = if (fid != null) cfg.contentTextWidth() else 0;
         const ind: u16 = if (fid != null) @min(cfg.first_line_indent_px, tw / 3) else 0;
@@ -347,7 +220,17 @@ const WrapState = struct {
             .next_line_indented = (fid != null and ind > 0 and cfg.initial_indent),
             .after_heading = cfg.initial_after_heading,
             .sink = sink,
+            .ruby_sink = ruby_sink,
         };
+    }
+
+    fn willIndentFirstToken(self: *const WrapState, token_text: []const u8) bool {
+        if (self.line.len > 0) return self.line.is_indented;
+        if (self.font == null or !self.next_line_indented or self.in_heading) return false;
+        if (cjk_wrap.decodeFirstCodepoint(token_text)) |first_cp| {
+            if (cjk_wrap.isNoWesternIndentLead(first_cp)) return false;
+        }
+        return true;
     }
 
     fn beginLine(
@@ -357,16 +240,18 @@ const WrapState = struct {
         split_line_offset: u16,
         split_root_indented: bool,
         split_root_after_heading: bool,
+        line_indented: bool,
     ) void {
         self.line.start_byte = start_byte;
         self.line.split_root_byte = split_root_byte;
         self.line.split_line_offset = split_line_offset;
-        self.line.is_indented = (self.font != null and self.next_line_indented and !self.in_heading);
+        self.line.is_indented = line_indented;
         self.line.is_heading = self.in_heading;
         self.line.after_heading_before = self.after_heading;
         self.line.split_root_indented = if (split_line_offset > 0) split_root_indented else self.line.is_indented;
         self.line.split_root_after_heading = if (split_line_offset > 0) split_root_after_heading else self.after_heading;
         self.line_px = 0;
+        self.pending_space = false;
     }
 
     fn emitMidLine(self: *WrapState) void {
@@ -376,6 +261,7 @@ const WrapState = struct {
         self.line = .{};
         self.line_px = 0;
         self.next_line_indented = false;
+        self.pending_space = false;
     }
 
     fn emitBlockEnd(self: *WrapState, end_byte: u32) void {
@@ -392,9 +278,25 @@ const WrapState = struct {
         self.para_line_count = 0;
         self.after_heading = was_heading_or_title;
         self.next_line_indented = (self.font != null and self.indent_px > 0 and !was_heading_or_title);
+        self.pending_space = false;
     }
 
-    fn appendWordBytes(self: *WrapState, bytes: []const u8, src_start: u32, src_end: u32) void {
+    fn emitAttachedRuby(self: *WrapState, placed_at_line_byte: u8) void {
+        if (!self.has_pending_ruby) return;
+        if (self.ruby_sink) |rs| {
+            if (self.pending_ruby.rt_len > 0 and self.pending_ruby.base_len > 0) {
+                self.pending_ruby.line_index = @intCast(self.emitted);
+                self.pending_ruby.line_byte_start = placed_at_line_byte +| self.ruby_base_word_off;
+                self.pending_ruby.line_byte_len = self.pending_ruby.base_len;
+                rs.emit(&self.pending_ruby);
+            }
+        }
+        self.has_pending_ruby = false;
+        self.pending_ruby = .{};
+        self.ruby_base_word_off = 0;
+    }
+
+    fn appendWordBytes(self: *WrapState, bytes: []const u8, src_start: u32, src_end: u32, cp: u21) void {
         if (bytes.len > max_line_bytes -| self.word_len) {
             self.flushWord(src_start);
             self.word_start_byte = src_start;
@@ -406,15 +308,15 @@ const WrapState = struct {
             self.word_src_end[self.word_len + k] = src_end;
         }
         self.word_len += n;
+        self.word_last_cp = cp;
     }
 
     fn flushWord(self: *WrapState, word_end_byte: u32) void {
         if (self.word_len == 0) return;
         const orig_len = self.word_len;
         self.word_len = 0;
+        self.word_last_cp = 0;
 
-        // Slice self.word_* directly in-place (nothing mutates word_* during flushWord),
-        // cutting ~2.3 KiB of scratch arrays off the DTCM stack frame.
         var rem: []const u8 = self.word_buf[0..orig_len];
         var rem_start_slice: []const u32 = self.word_src_start[0..orig_len];
         var rem_end_slice: []const u32 = self.word_src_end[0..orig_len];
@@ -431,19 +333,17 @@ const WrapState = struct {
             const clean_len = stripSoftHyphens(rem, &clean_buf);
             if (clean_len == 0) break;
 
-            const sep: usize = if (self.line.len > 0) 1 else 0;
+            const add_space = (self.line.len > 0 and self.pending_space);
+            const sep: usize = if (add_space) 1 else 0;
             const limit_bytes: usize = if (self.font != null) self.max_bytes else self.max_cols;
             const avail_bytes: usize = limit_bytes -| (self.line.len + sep);
 
-            const line_will_indent = if (self.line.len > 0)
-                self.line.is_indented
-            else
-                (self.font != null and self.next_line_indented and !self.in_heading);
+            const line_will_indent = self.willIndentFirstToken(clean_buf[0..clean_len]);
             const eff_max_px: u16 = if (self.font != null)
                 @max(self.text_w_px -| (if (line_will_indent) self.indent_px else 0), 16)
             else
                 0;
-            const sep_px: u16 = if (self.line.len > 0) self.space_px else 0;
+            const sep_px: u16 = if (add_space) self.space_px else 0;
             const avail_px: u16 = if (self.font != null) eff_max_px -| (self.line_px +| sep_px) else 0;
             const word_px: u16 = if (self.font) |fid| measureProseText(fid, clean_buf[0..clean_len], self.monospace, self.font_bold) else 0;
 
@@ -454,17 +354,20 @@ const WrapState = struct {
 
             if (fits) {
                 if (self.line.len == 0) {
-                    self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading);
-                } else {
+                    self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading, line_will_indent);
+                } else if (add_space) {
                     self.line.buf[self.line.len] = ' ';
                     self.line.len += 1;
                     self.line_px +|= self.space_px;
                 }
+                const placed_at: u8 = self.line.len;
                 @memcpy(self.line.buf[self.line.len .. self.line.len + clean_len], clean_buf[0..clean_len]);
                 self.line.len += @intCast(clean_len);
                 self.line_px +|= word_px;
                 self.line.end_byte = word_end_byte;
                 self.line.word_end_byte = word_end_byte;
+                self.pending_space = false;
+                self.emitAttachedRuby(placed_at);
                 break;
             }
 
@@ -479,15 +382,14 @@ const WrapState = struct {
                         split_root_indented = if (self.line.len > 0) self.line.is_indented else line_will_indent;
                         split_root_after_heading = if (self.line.len > 0) self.line.after_heading_before else self.after_heading;
                     }
-                    // Reuse clean_buf for the hyphenated prefix before looping.
                     var plen = stripSoftHyphens(rem[0..brk.prefix_end], &clean_buf);
                     if (brk.append_hyphen and plen < clean_buf.len) {
                         clean_buf[plen] = '-';
                         plen += 1;
                     }
                     if (self.line.len == 0) {
-                        self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading);
-                    } else {
+                        self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading, line_will_indent);
+                    } else if (add_space) {
                         self.line.buf[self.line.len] = ' ';
                         self.line.len += 1;
                     }
@@ -525,10 +427,11 @@ const WrapState = struct {
                 split_root_indented = line_will_indent;
                 split_root_after_heading = self.after_heading;
             }
-            self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading);
+            self.beginLine(cur_word_start, split_root_byte, split_line_offset, split_root_indented, split_root_after_heading, line_will_indent);
             @memcpy(self.line.buf[0..cut], clean_buf[0..cut]);
             self.line.len = @intCast(cut);
             self.line_px = if (self.font) |fid| measureProseText(fid, clean_buf[0..cut], self.monospace, self.font_bold) else 0;
+            self.emitAttachedRuby(0);
             if (cut < clean_len) {
                 const raw_cut = mapCleanCutToRaw(rem, cut);
                 self.line.end_byte = rem_end_slice[raw_cut.last_kept_raw];
@@ -550,8 +453,24 @@ const WrapState = struct {
 
 /// Streams XHTML into word-wrapped lines without allocating or buffering full chapters.
 pub noinline fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: LineSink) u32 {
-    var ws = WrapState.init(cfg, sink);
+    return streamReflowXhtmlWithRuby(xhtml, cfg, sink, null);
+}
+
+/// Streams XHTML into word-wrapped lines with CJK Kinsoku Shori, U+3000 indent
+/// preservation, and structured `<ruby>`/`<rt>` annotation emission via `ruby_sink`
+/// (discarding `<rp>` and keeping `<rt>` out of body prose).
+pub noinline fn streamReflowXhtmlWithRuby(
+    xhtml: []const u8,
+    cfg: ReflowConfig,
+    sink: LineSink,
+    ruby_sink: ?RubySink,
+) u32 {
+    var ws = WrapState.init(cfg, sink, ruby_sink);
     var skip_depth: usize = 0;
+    var in_ruby = false;
+    var in_rt = false;
+    var in_rp = false;
+    var ruby_open_byte: ?u32 = null;
 
     var i: usize = 0;
     while (i < xhtml.len) {
@@ -575,7 +494,43 @@ pub noinline fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: Li
             } else if (isSkippedContainerClose(tag)) {
                 if (skip_depth > 0) skip_depth -= 1;
             } else if (skip_depth == 0) {
-                if (isHeadingOpenTag(tag) and !isSelfClosingTag(tag)) {
+                if (ruby_spans.isRubyOpen(tag) and !isSelfClosingTag(tag)) {
+                    if (ws.word_len > 0 and cjk_wrap.isCjkBreakable(ws.word_last_cp)) {
+                        ws.flushWord(@intCast(i));
+                    }
+                    in_ruby = true;
+                    in_rt = false;
+                    in_rp = false;
+                    ruby_open_byte = @intCast(i);
+                    ws.pending_ruby = .{ .src_start_byte = tag_end };
+                    ws.has_pending_ruby = false;
+                    ws.ruby_base_word_off = @intCast(@min(ws.word_len, max_line_bytes - 1));
+                } else if (ruby_spans.isRubyClose(tag)) {
+                    if (ws.has_pending_ruby) {
+                        ws.pending_ruby.src_end_byte = tag_end;
+                        ws.flushWord(tag_end);
+                    }
+                    in_ruby = false;
+                    in_rt = false;
+                    in_rp = false;
+                    ruby_open_byte = null;
+                } else if (ruby_spans.isRpOpen(tag) and !isSelfClosingTag(tag)) {
+                    in_rp = true;
+                } else if (ruby_spans.isRpClose(tag)) {
+                    in_rp = false;
+                } else if (ruby_spans.isRtOpen(tag) and !isSelfClosingTag(tag)) {
+                    in_rt = true;
+                    ws.pending_ruby.rt_len = 0;
+                } else if (ruby_spans.isRtClose(tag)) {
+                    in_rt = false;
+                    if (ws.has_pending_ruby) {
+                        ws.pending_ruby.src_end_byte = tag_end;
+                        ws.flushWord(tag_end);
+                    }
+                    ws.pending_ruby = .{ .src_start_byte = tag_end };
+                    ws.has_pending_ruby = false;
+                    ws.ruby_base_word_off = @intCast(@min(ws.word_len, max_line_bytes - 1));
+                } else if (isHeadingOpenTag(tag) and !isSelfClosingTag(tag)) {
                     ws.flushWord(@intCast(i));
                     ws.emitBlockEnd(tag_end);
                     ws.in_heading = true;
@@ -584,57 +539,122 @@ pub noinline fn streamReflowXhtml(xhtml: []const u8, cfg: ReflowConfig, sink: Li
                     ws.emitBlockEnd(tag_end);
                     if (isHeadingCloseTag(tag)) ws.in_heading = false;
                 } else if (opf_mod.isInlineQuoteTag(tag)) |q_utf8| {
-                    if (ws.word_len == 0) ws.word_start_byte = @intCast(i);
-                    ws.appendWordBytes(q_utf8, @intCast(i), tag_end);
+                    if (ws.word_len == 0) {
+                        ws.word_start_byte = ruby_open_byte orelse @intCast(i);
+                        ruby_open_byte = null;
+                    }
+                    const q_cp = cjk_wrap.decodeFirstCodepoint(q_utf8) orelse '"';
+                    ws.appendWordBytes(q_utf8, @intCast(i), tag_end, q_cp);
                 }
             }
             i = tag_end;
             continue;
         }
-        if (skip_depth > 0) {
+        if (skip_depth > 0 or in_rp) {
             i += 1;
+            continue;
+        }
+        if (in_rt) {
+            var dec_buf: [8]u8 = undefined;
+            if (b == '&') {
+                if (std.mem.indexOfScalar(u8, xhtml[i .. i + @min(@as(usize, 12), xhtml.len - i)], ';')) |semi_rel| {
+                    const dlen = decodeEntity(xhtml[i + 1 .. i + semi_rel], &dec_buf);
+                    if (dlen > 0) {
+                        appendRubyBytes(&ws.pending_ruby.rt_buf, &ws.pending_ruby.rt_len, dec_buf[0..dlen]);
+                        i += semi_rel + 1;
+                        continue;
+                    }
+                }
+            }
+            const seq_rt = @min(std.unicode.utf8ByteSequenceLength(b) catch 1, xhtml.len - i);
+            appendRubyBytes(&ws.pending_ruby.rt_buf, &ws.pending_ruby.rt_len, xhtml[i .. i + seq_rt]);
+            i += seq_rt;
             continue;
         }
         if (isAsciiSpace(b)) {
-            ws.flushWord(@intCast(i));
+            if (ws.word_len > 0) ws.flushWord(@intCast(i));
+            if (ws.line.len > 0) ws.pending_space = true;
             i += 1;
             continue;
         }
-        if (b == 0xE3 and xhtml.len - i > 2 and xhtml[i + 1] == 0x80 and xhtml[i + 2] == 0x80) {
-            ws.flushWord(@intCast(i));
-            i += 3;
-            continue;
-        }
-        if (ws.word_len == 0) ws.word_start_byte = @intCast(i);
+
+        // Decode entity or UTF-8 codepoint into chunk + codepoint.
+        var dec_buf: [8]u8 = undefined;
+        var chunk: []const u8 = undefined;
+        var cp: u21 = '?';
+        var next_i: usize = i + 1;
 
         if (b == '&') {
             if (std.mem.indexOfScalar(u8, xhtml[i .. i + @min(@as(usize, 12), xhtml.len - i)], ';')) |semi_rel| {
-                var dec_buf: [8]u8 = undefined;
                 const dlen = decodeEntity(xhtml[i + 1 .. i + semi_rel], &dec_buf);
                 if (dlen > 0) {
-                    ws.appendWordBytes(dec_buf[0..dlen], @intCast(i), @intCast(i + semi_rel + 1));
-                    i += semi_rel + 1;
-                    continue;
+                    chunk = dec_buf[0..dlen];
+                    cp = cjk_wrap.decodeFirstCodepoint(chunk) orelse '?';
+                    next_i = i + semi_rel + 1;
+                } else {
+                    chunk = xhtml[i .. i + 1];
+                    cp = b;
                 }
+            } else {
+                chunk = xhtml[i .. i + 1];
+                cp = b;
+            }
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (seq_len == 1) {
+                chunk = xhtml[i .. i + 1];
+                cp = b;
+                next_i = i + 1;
+            } else if (seq_len > 1 and seq_len <= xhtml.len - i) {
+                if (std.unicode.utf8Decode(xhtml[i .. i + seq_len])) |decoded_cp| {
+                    chunk = xhtml[i .. i + seq_len];
+                    cp = decoded_cp;
+                    next_i = i + seq_len;
+                } else |_| {
+                    chunk = "?";
+                    cp = '?';
+                    next_i = i + 1;
+                }
+            } else {
+                chunk = "?";
+                cp = '?';
+                next_i = i + 1;
             }
         }
 
-        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
-        if (seq_len == 1) {
-            ws.appendWordBytes(xhtml[i .. i + 1], @intCast(i), @intCast(i + 1));
-            i += 1;
-        } else if (seq_len > 1 and seq_len <= xhtml.len - i and (std.unicode.utf8Decode(xhtml[i .. i + seq_len]) catch null) != null) {
-            ws.appendWordBytes(xhtml[i .. i + seq_len], @intCast(i), @intCast(i + seq_len));
-            i += seq_len;
-        } else {
-            ws.appendWordBytes("?", @intCast(i), @intCast(i + 1));
-            i += 1;
+        // Preserve U+3000 ideographic space indent and flush CJK at Kinsoku-safe boundaries
+        // without setting `pending_space` (zero spurious ASCII spaces injected!).
+        const protect_ruby_base = (in_ruby and ws.word_len < 18);
+        if (ws.word_len > 0 and !protect_ruby_base and cjk_wrap.canBreakBetween(ws.word_last_cp, cp)) {
+            ws.flushWord(@intCast(i));
         }
+
+        if (ws.word_len == 0) {
+            ws.word_start_byte = ruby_open_byte orelse @intCast(i);
+            ruby_open_byte = null;
+        }
+        if (in_ruby) {
+            if (!ws.has_pending_ruby) {
+                ws.has_pending_ruby = true;
+                ws.pending_ruby.src_start_byte = @intCast(i);
+                ws.ruby_base_word_off = @intCast(@min(ws.word_len, max_line_bytes - 1));
+            }
+            appendRubyBytes(&ws.pending_ruby.base_buf, &ws.pending_ruby.base_len, chunk);
+        }
+        ws.appendWordBytes(chunk, @intCast(i), @intCast(next_i), cp);
+        i = next_i;
     }
 
     ws.flushWord(@intCast(xhtml.len));
     ws.emitBlockEnd(@intCast(xhtml.len));
     return ws.emitted;
+}
+
+fn appendRubyBytes(buf: []u8, len: *u8, chunk: []const u8) void {
+    const cur: usize = len.*;
+    if (cur + chunk.len > buf.len) return;
+    @memcpy(buf[cur .. cur + chunk.len], chunk);
+    len.* = @intCast(cur + chunk.len);
 }
 
 /// Builds a compact chapter-local page index (`PageSpan` table) directly into `out` (zero stack copy).
@@ -751,6 +771,18 @@ pub fn indexChapterPages(xhtml: []const u8, spine_index: u16, cfg: ReflowConfig)
 
 /// Streams a single reflowed page (`page_index`) directly into `sink` (zero caller line buffer).
 pub noinline fn extractPageLinesWithSink(xhtml: []const u8, page_index_table: *const ChapterPageIndex, page_index: u32, cfg: ReflowConfig, max_lines: usize, sink: LineSink) EpubError!usize {
+    return extractPageWithSinks(xhtml, page_index_table, page_index, cfg, max_lines, sink, null);
+}
+
+fn extractPageWithSinks(
+    xhtml: []const u8,
+    page_index_table: *const ChapterPageIndex,
+    page_index: u32,
+    cfg: ReflowConfig,
+    max_lines: usize,
+    sink: LineSink,
+    ruby_sink: ?RubySink,
+) EpubError!usize {
     if (page_index >= page_index_table.page_count) return error.PageOutOfRange;
     const span = page_index_table.pages[page_index];
     if (span.start_byte >= span.end_byte) return 0;
@@ -760,14 +792,17 @@ pub noinline fn extractPageLinesWithSink(xhtml: []const u8, page_index_table: *c
     const max_take: usize = if (span.line_count > 0) @min(max_lines, span.line_count) else max_lines;
     const Forwarder = struct {
         sink: LineSink,
+        ruby_sink: ?RubySink,
         max_take: usize,
         skip_rem: u16,
+        skipped: u16 = 0,
         count: usize = 0,
         base_offset: u32,
         fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.skip_rem > 0) {
                 self.skip_rem -= 1;
+                self.skipped += 1;
                 return;
             }
             if (self.count >= self.max_take) return;
@@ -779,12 +814,25 @@ pub noinline fn extractPageLinesWithSink(xhtml: []const u8, page_index_table: *c
             self.sink.emit(&copy);
             self.count += 1;
         }
+        fn onRuby(ctx: *anyopaque, run: *const RubyRun) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const rs = self.ruby_sink orelse return;
+            if (run.line_index < self.skipped) return;
+            const rel_line = run.line_index - self.skipped;
+            if (rel_line >= self.max_take) return;
+            var copy = run.*;
+            copy.line_index = rel_line;
+            copy.src_start_byte +|= self.base_offset;
+            copy.src_end_byte +|= self.base_offset;
+            rs.emit(&copy);
+        }
     };
-    var fwd = Forwarder{ .sink = sink, .max_take = max_take, .skip_rem = span.skip_lines, .base_offset = @intCast(s_start) };
+    var fwd = Forwarder{ .sink = sink, .ruby_sink = ruby_sink, .max_take = max_take, .skip_rem = span.skip_lines, .base_offset = @intCast(s_start) };
     var page_cfg = cfg;
     page_cfg.initial_indent = span.indent_first_line;
     page_cfg.initial_after_heading = span.after_heading;
-    _ = streamReflowXhtml(xhtml[s_start..s_end], page_cfg, .{ .ctx = &fwd, .emit_fn = Forwarder.onLine });
+    const r_opt: ?RubySink = if (ruby_sink != null) .{ .ctx = &fwd, .emit_fn = Forwarder.onRuby } else null;
+    _ = streamReflowXhtmlWithRuby(xhtml[s_start..s_end], page_cfg, .{ .ctx = &fwd, .emit_fn = Forwarder.onLine }, r_opt);
     return fwd.count;
 }
 
@@ -805,142 +853,50 @@ pub fn extractPageLines(xhtml: []const u8, page_index_table: *const ChapterPageI
     return extractPageLinesWithSink(xhtml, page_index_table, page_index, cfg, out_lines.len, .{ .ctx = &col, .emit_fn = Col.onLine });
 }
 
-const HyphenBreak = struct {
-    prefix_end: usize,
-    next_start: usize,
-    append_hyphen: bool,
-};
-
-fn stripSoftHyphens(src: []const u8, dst: []u8) usize {
-    var out_i: usize = 0;
-    var i: usize = 0;
-    while (i < src.len and out_i < dst.len) {
-        if (src[i] == 0xC2 and src.len - i > 1 and src[i + 1] == 0xAD) {
-            i += 2;
-            continue;
-        }
-        dst[out_i] = src[i];
-        out_i += 1;
-        i += 1;
-    }
-    return out_i;
-}
-
-const RawCut = struct {
-    last_kept_raw: usize,
-    next_raw: usize,
-};
-
-/// Maps a byte offset `cut` in the soft-hyphen-stripped buffer back into `rem`
-/// without allocating 1 KiB of parallel offset arrays on the stack.
-fn mapCleanCutToRaw(rem: []const u8, cut: usize) RawCut {
-    var kept: usize = 0;
-    var i: usize = 0;
-    var last_kept: usize = 0;
-    while (i < rem.len and kept < cut) {
-        if (rem[i] == 0xC2 and rem.len - i > 1 and rem[i + 1] == 0xAD) {
-            i += 2;
-            continue;
-        }
-        last_kept = i;
-        kept += 1;
-        i += 1;
-    }
-    while (i + 1 < rem.len and rem[i] == 0xC2 and rem[i + 1] == 0xAD) : (i += 2) {}
-    return .{ .last_kept_raw = last_kept, .next_raw = i };
-}
-
-fn findHyphenBreak(word: []const u8, avail: usize) ?HyphenBreak {
-    var best: ?HyphenBreak = null;
-    var vis: usize = 0;
-    var i: usize = 0;
-    while (i < word.len) {
-        if (word[i] == 0xC2 and word.len - i > 1 and word[i + 1] == 0xAD) {
-            if (vis > 0 and vis + 1 <= avail) {
-                best = .{ .prefix_end = i, .next_start = i + 2, .append_hyphen = true };
+/// Extracts all structured `<ruby>` furigana spans for `page_index` aligned to reflowed line indices.
+pub fn extractPageRubyRuns(
+    xhtml: []const u8,
+    page_index_table: *const ChapterPageIndex,
+    page_index: u32,
+    cfg: ReflowConfig,
+    out_runs: []RubyRun,
+) EpubError!usize {
+    const Col = struct {
+        out: []RubyRun,
+        n: usize = 0,
+        fn noopLine(_: *anyopaque, _: *const ReflowLine) void {}
+        fn onRuby(ctx: *anyopaque, run: *const RubyRun) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.n < self.out.len) {
+                self.out[self.n] = run.*;
+                self.n += 1;
             }
-            i += 2;
-            continue;
         }
-        vis += 1;
-        if (word[i] == '-' and vis > 1 and word.len - i > 1 and vis <= avail) {
-            best = .{ .prefix_end = i + 1, .next_start = i + 1, .append_hyphen = false };
-        }
-        i += 1;
-    }
-    return best;
+    };
+    var col = Col{ .out = out_runs };
+    _ = try extractPageWithSinks(
+        xhtml,
+        page_index_table,
+        page_index,
+        cfg,
+        64,
+        .{ .ctx = &col, .emit_fn = Col.noopLine },
+        .{ .ctx = &col, .emit_fn = Col.onRuby },
+    );
+    return col.n;
 }
 
-fn findHyphenBreakPx(word: []const u8, avail_bytes: usize, avail_px: u16, font: ui_gfx.FontId, hyphen_px: u16, monospace: bool, font_bold: bool) ?HyphenBreak {
-    var best: ?HyphenBreak = null;
-    var vis_bytes: usize = 0;
-    var vis_px: u32 = 0;
-    var i: usize = 0;
-    while (i < word.len) {
-        if (word[i] == 0xC2 and word.len - i > 1 and word[i + 1] == 0xAD) {
-            if (vis_bytes > 0 and vis_bytes + 1 <= avail_bytes and vis_px + hyphen_px <= avail_px) best = .{ .prefix_end = i, .next_start = i + 2, .append_hyphen = true };
-            i += 2;
-            continue;
-        }
-        const seq = @min(std.unicode.utf8ByteSequenceLength(word[i]) catch 1, word.len - i);
-        vis_bytes += seq;
-        vis_px += measureProseText(font, word[i .. i + seq], monospace, font_bold);
-        if (vis_bytes > avail_bytes or vis_px > avail_px) break;
-        if (word[i] == '-' and vis_bytes > 1 and word.len - i > 1) best = .{ .prefix_end = i + 1, .next_start = i + 1, .append_hyphen = false };
-        i += seq;
-    }
-    return best;
-}
-
-fn fitPrefixPx(clean: []const u8, max_bytes: usize, max_px: u16, font: ui_gfx.FontId, monospace: bool, font_bold: bool) usize {
-    const byte_cap = @min(clean.len, max_bytes);
-    var cut: usize = 0;
-    var px: u32 = 0;
-    while (cut < byte_cap) {
-        const seq = @min(std.unicode.utf8ByteSequenceLength(clean[cut]) catch 1, clean.len - cut);
-        if (cut + seq > byte_cap) break;
-        const ch_px: u32 = measureProseText(font, clean[cut .. cut + seq], monospace, font_bold);
-        if (cut > 0 and px + ch_px > max_px) break;
-        px += ch_px;
-        cut += seq;
-    }
-    if (cut == 0 and clean.len > 0) {
-        const seq = std.unicode.utf8ByteSequenceLength(clean[0]) catch 1;
-        return @min(seq, clean.len);
-    }
-    return cut;
-}
-
-fn isSkippedContainerOpen(tag: []const u8) bool {
-    return startsWithTag(tag, "<head") or startsWithTag(tag, "<style") or startsWithTag(tag, "<script");
-}
-
-fn isSkippedContainerClose(tag: []const u8) bool {
-    return startsWithTag(tag, "</head") or startsWithTag(tag, "</style") or startsWithTag(tag, "</script");
-}
-
-fn isHeadingOpenTag(tag: []const u8) bool {
-    return startsWithTag(tag, "<h1") or startsWithTag(tag, "<h2") or startsWithTag(tag, "<h3");
-}
-
-fn isHeadingCloseTag(tag: []const u8) bool {
-    return startsWithTag(tag, "</h1") or startsWithTag(tag, "</h2") or startsWithTag(tag, "</h3");
-}
-
-fn isBlockBreakTag(tag: []const u8) bool {
-    return startsWithTag(tag, "</p") or startsWithTag(tag, "<p") or
-        startsWithTag(tag, "<br") or startsWithTag(tag, "</div") or
-        startsWithTag(tag, "</h1") or startsWithTag(tag, "</h2") or
-        startsWithTag(tag, "</h3") or startsWithTag(tag, "</li");
-}
-
-fn startsWithTag(tag: []const u8, comptime prefix: []const u8) bool {
-    if (tag.len < prefix.len) return false;
-    for (prefix, 0..) |ch, idx| {
-        if (std.ascii.toLower(tag[idx]) != ch) return false;
-    }
-    return tag.len == prefix.len or isTagDelimiter(tag[prefix.len]);
-}
+const HyphenBreak = cjk_wrap.HyphenBreak;
+const stripSoftHyphens = cjk_wrap.stripSoftHyphens;
+const mapCleanCutToRaw = cjk_wrap.mapCleanCutToRaw;
+const findHyphenBreak = cjk_wrap.findHyphenBreak;
+const findHyphenBreakPx = cjk_wrap.findHyphenBreakPx;
+const fitPrefixPx = cjk_wrap.fitPrefixPx;
+const isSkippedContainerOpen = cjk_wrap.isSkippedContainerOpen;
+const isSkippedContainerClose = cjk_wrap.isSkippedContainerClose;
+const isHeadingOpenTag = cjk_wrap.isHeadingOpenTag;
+const isHeadingCloseTag = cjk_wrap.isHeadingCloseTag;
+const isBlockBreakTag = cjk_wrap.isBlockBreakTag;
 
 test "OPF and NCX extraction with entities and RTL spine progression" {
     const opf =
@@ -1000,7 +956,6 @@ test "streaming XHTML reflow, entity decode, pagination, and deterministic bookm
         \\</body></html>
     ;
 
-    // Compact viewport forces multiple pages for deterministic bookmark mapping check.
     const cfg_small = ReflowConfig{
         .viewport_w = 400,
         .viewport_h = 200,
@@ -1012,13 +967,11 @@ test "streaming XHTML reflow, entity decode, pagination, and deterministic bookm
     try std.testing.expect(idx_small.page_count >= 2);
     try std.testing.expect(idx_small.total_lines >= 4);
 
-    // Extract page 0 lines and verify <head>/<style> were skipped and &amp; decoded.
     var lines: [16]ReflowLine = undefined;
     const lcount = try extractPageLines(xhtml, &idx_small, 0, cfg_small, &lines);
     try std.testing.expect(lcount >= 1);
     try std.testing.expectEqualStrings("Chapter One", lines[0].text());
 
-    // Bookmark at page 1 start maps deterministically even after font size change!
     const loc = try idx_small.locationForPage(1);
     try std.testing.expectEqual(@as(u32, 1), idx_small.pageForByteOffset(loc.byte_offset));
 
@@ -1051,18 +1004,15 @@ test "EPUB parser rejects malformed and truncated adversarial XML safely" {
 }
 
 test "epub_adapter subtraction-safe EOF bounds for OPF tags, UTF-8, soft hyphens, and CJK spaces" {
-    // Truncated <item and <itemref right at EOF must not read past xml.len.
     try std.testing.expectError(error.InvalidOpf, parseOpfMetadata("<package><item"));
     try std.testing.expectError(error.InvalidOpf, parseOpfMetadata("<package><itemref"));
     try std.testing.expectError(error.MalformedTag, parseOpf("<package><manifest><item"));
     try std.testing.expectError(error.MalformedTag, parseOpf("<package><spine><itemref"));
 
-    // Truncated ideographic space (E3 80) and truncated 3-byte UTF-8 at EOF reflow safely.
     const trunc_xhtml = "<p>hello\xE3\x80</p><p>tail\xE2\x82";
     const idx = indexChapterPages(trunc_xhtml, 0, .{});
     try std.testing.expect(idx.page_count >= 1);
 
-    // Trailing 0xC2 byte (half soft-hyphen) and trailing '-' do not read past slice end.
     var clean_buf: [16]u8 = undefined;
     const stripped = stripSoftHyphens("ab\xC2\xADcd\xC2", &clean_buf);
     try std.testing.expectEqualStrings("abcd\xC2", clean_buf[0..stripped]);
@@ -1070,7 +1020,6 @@ test "epub_adapter subtraction-safe EOF bounds for OPF tags, UTF-8, soft hyphens
     try std.testing.expect(findHyphenBreak("ab\xC2", 4) == null);
     try std.testing.expect(findHyphenBreak("ab\xC2\xADcd", 3) != null);
 
-    // utf8SafeLen handles truncated multi-byte sequences cleanly.
     try std.testing.expectEqual(@as(usize, 2), ui_gfx.utf8SafeLen("hi\xE2\x82"));
     try std.testing.expectEqual(@as(usize, 5), ui_gfx.utf8SafeLen("hi\xE2\x82\xAC"));
 }
@@ -1109,17 +1058,14 @@ test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and open
         try std.testing.expectEqual(@as(usize, pkg.total_spine_count), pkg.spine_count);
         try std.testing.expect(pkg.spine_count >= tc.min_spine);
 
-        // Zero empty hrefs across every spine entry.
         for (0..pkg.spine_count) |si| {
             try std.testing.expect(pkg.spine[si].href().len > 0);
         }
 
-        // O(1)-RAM on-demand resolver agrees with last spine entry.
         const last_idx = pkg.spine_count - 1;
         const on_demand = (try resolveSpineHrefInOpf(opf_xml, last_idx)) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(pkg.spine[last_idx].href(), on_demand);
 
-        // Open and reflow the very last spine chapter from the ZIP archive.
         var ch_path_buf: [192]u8 = undefined;
         const last_ch_path = zip_mod.resolveOpfHref(opf_path, pkg.spine[last_idx].href(), &ch_path_buf) orelse return error.TestUnexpectedResult;
         const last_xhtml = try archive.readEntryByName(raw, last_ch_path, scratch);
@@ -1128,7 +1074,6 @@ test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and open
         try std.testing.expect(page_idx.total_lines >= 1);
     }
 
-    // Sweep all 4 fixture EPUBs: 0 truncated spines, 0 dropped items, 0 empty hrefs.
     var lib_dir = try std.Io.Dir.cwd().openDir(std.testing.io, "content/library", .{ .iterate = true });
     defer lib_dir.close(std.testing.io);
     var it = lib_dir.iterate();
@@ -1154,7 +1099,6 @@ test "Audit #3: parseOpf resolves all spine chapters with 0 empty hrefs and open
 }
 
 test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries never duplicate" {
-    // 1 line per page forces every line wrap onto a fresh page boundary!
     const cfg = ReflowConfig{
         .viewport_w = 290,
         .viewport_h = 80,
@@ -1164,7 +1108,6 @@ test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries 
     };
     try std.testing.expectEqual(@as(usize, 1), cfg.linesPerPage());
 
-    // Case 1: Explicit ASCII hyphenated word straddling Page 0 -> Page 1.
     const ascii_xhtml = "<p>alpha beta gamma-delta epsilon</p>";
     const idx1 = indexChapterPages(ascii_xhtml, 0, cfg);
     try std.testing.expect(idx1.page_count >= 2);
@@ -1179,7 +1122,6 @@ test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries 
     try std.testing.expect(std.mem.indexOf(u8, p0_lines[0].text(), "delta") == null);
     try std.testing.expect(std.mem.indexOf(u8, p1_lines[0].text(), "gamma") == null);
 
-    // Case 2: Soft-hyphen (&shy;) word straddling Page 0 -> Page 1.
     const shy_xhtml = "<p>alpha beta gamma&shy;delta epsilon</p>";
     const idx2 = indexChapterPages(shy_xhtml, 0, cfg);
     try std.testing.expect(idx2.page_count >= 2);
@@ -1192,7 +1134,6 @@ test "Audit #6: hyphenated and soft-hyphenated words straddling page boundaries 
     try std.testing.expect(std.mem.indexOf(u8, p0_lines[0].text(), "delta") == null);
     try std.testing.expect(std.mem.indexOf(u8, p1_lines[0].text(), "gamma") == null);
 
-    // Case 3: Unbreakable word longer than max_cols straddling Page 0 -> Page 1.
     const long_xhtml = "<p>abcdefghijklmnopqrstuvwxyz012345</p>";
     const idx3 = indexChapterPages(long_xhtml, 0, cfg);
     try std.testing.expect(idx3.page_count >= 2);
@@ -1260,7 +1201,6 @@ test "Stage 6 proportional serif_24 reflow: Alice Ch1 column fill, zero clipping
     const avg_fill_pm = fill_sum / body_non_last;
     try std.testing.expect(avg_fill_pm >= 920);
 
-    // Compact 480x800 reflow stays strictly in-bounds with valid UTF-8.
     const cfg_cmp = ReflowConfig.fromSettings(ReaderSettings.defaults(), 480, 800);
     const idx_cmp = indexChapterPages(ch1, 0, cfg_cmp);
     try std.testing.expect(idx_cmp.page_count >= 10);
@@ -1276,7 +1216,6 @@ test "Stage 6 proportional serif_24 reflow: Alice Ch1 column fill, zero clipping
 }
 
 test "Audit #6 (Stage 6 proportional serif_24): hyphen, soft-hyphen, and overlong splits never duplicate" {
-    // 1 line per page with serif_24 proportional measurement (~232px column).
     const cfg = ReflowConfig{
         .viewport_w = 272,
         .viewport_h = 100,
@@ -1291,7 +1230,6 @@ test "Audit #6 (Stage 6 proportional serif_24): hyphen, soft-hyphen, and overlon
     var p0: [4]ReflowLine = undefined;
     var p1: [4]ReflowLine = undefined;
 
-    // 1. ASCII hyphenated word straddling Page 0 -> Page 1.
     const ascii_xhtml = "<p>alpha beta gamma-delta epsilon</p>";
     const idx1 = indexChapterPages(ascii_xhtml, 0, cfg);
     try std.testing.expect(idx1.page_count >= 2);
@@ -1304,7 +1242,6 @@ test "Audit #6 (Stage 6 proportional serif_24): hyphen, soft-hyphen, and overlon
     try std.testing.expect(std.mem.indexOf(u8, p0[0].text(), "delta") == null);
     try std.testing.expect(std.mem.indexOf(u8, p1[0].text(), "gamma") == null);
 
-    // 2. Soft-hyphen (&shy;) word straddling Page 0 -> Page 1.
     const shy_xhtml = "<p>alpha beta gamma&shy;delta epsilon</p>";
     const idx2 = indexChapterPages(shy_xhtml, 0, cfg);
     try std.testing.expect(idx2.page_count >= 2);
@@ -1317,7 +1254,6 @@ test "Audit #6 (Stage 6 proportional serif_24): hyphen, soft-hyphen, and overlon
     try std.testing.expect(std.mem.indexOf(u8, p0[0].text(), "delta") == null);
     try std.testing.expect(std.mem.indexOf(u8, p1[0].text(), "gamma") == null);
 
-    // 3. Unbreakable long word straddling multiple pages reassembles losslessly.
     const long_xhtml = "<p>abcdefghijklmnopqrstuvwxyz0123456789</p>";
     const idx3 = indexChapterPages(long_xhtml, 0, cfg);
     try std.testing.expect(idx3.page_count >= 2);
@@ -1356,7 +1292,6 @@ test "KOReader live reflow matrix: margins, line spacing, para gap, font size, f
     const base_cfg = ReflowConfig.fromSettings(base_s, 1072, 1448);
     const base_idx = indexChapterPages(xhtml, 0, base_cfg);
 
-    // 1. Wider H-Margin narrows wrap width and increases total lines & page count.
     var wide_h = base_s;
     wide_h.margins.left = 112;
     wide_h.margins.right = 112;
@@ -1366,7 +1301,6 @@ test "KOReader live reflow matrix: margins, line spacing, para gap, font size, f
     try std.testing.expect(wide_h_idx.total_lines > base_idx.total_lines);
     try std.testing.expect(wide_h_idx.page_count > base_idx.page_count);
 
-    // 2. Larger V-Margin shrinks effective height and increases page count.
     var tall_v = base_s;
     tall_v.margins.top = 112;
     tall_v.margins.bottom = 112;
@@ -1375,13 +1309,11 @@ test "KOReader live reflow matrix: margins, line spacing, para gap, font size, f
     try std.testing.expect(tall_v_cfg.effectiveContentHeight() < base_cfg.effectiveContentHeight());
     try std.testing.expect(tall_v_idx.page_count > base_idx.page_count);
 
-    // 3. Larger Line Spacing increases page count.
     var loose_ls = base_s;
     loose_ls.line_spacing_pct = 200;
     const loose_ls_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(loose_ls, 1072, 1448));
     try std.testing.expect(loose_ls_idx.page_count > base_idx.page_count);
 
-    // 4. Larger Paragraph Spacing (24 vs 0) increases page count.
     var tight_p = base_s;
     tight_p.para_spacing_px = 0;
     var wide_p = base_s;
@@ -1390,7 +1322,6 @@ test "KOReader live reflow matrix: margins, line spacing, para gap, font size, f
     const wide_p_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(wide_p, 1072, 1448));
     try std.testing.expect(wide_p_idx.page_count > tight_p_idx.page_count);
 
-    // 5. Font Size tiers (12 pt vs 16 pt vs 28 pt) change wrap line counts and page counts monotonically.
     var small_pt = base_s;
     small_pt.font_size_pt = 12;
     var big_pt = base_s;
@@ -1402,13 +1333,11 @@ test "KOReader live reflow matrix: margins, line spacing, para gap, font size, f
     try std.testing.expect(small_idx.page_count < base_idx.page_count);
     try std.testing.expect(big_idx.page_count > base_idx.page_count);
 
-    // 6. Monospace font changes total line count vs Serif.
     var mono_s = base_s;
     mono_s.font_family = .monospace;
     const mono_idx = indexChapterPages(xhtml, 0, ReflowConfig.fromSettings(mono_s, 1072, 1448));
     try std.testing.expect(mono_idx.total_lines != base_idx.total_lines);
 
-    // 7. Full-bleed hidden chrome expands effective reading height over full chrome.
     var full_bleed = base_s;
     full_bleed.setFooterStyle(.hidden);
     full_bleed.show_status_bar = false;
@@ -1424,7 +1353,6 @@ test "4-tier real serif mapping across 12..36 pt and typographic entity decoding
     try std.testing.expectEqual(ui_gfx.FontId.serif_28, bodyFontForSettings(.serif, 24, true));
     try std.testing.expectEqual(ui_gfx.FontId.serif_34, bodyFontForSettings(.serif, 26, false));
     try std.testing.expectEqual(ui_gfx.FontId.serif_34, bodyFontForSettings(.serif, 36, true));
-    // Sans stays sans across all sizes.
     try std.testing.expectEqual(ui_gfx.FontId.sans_18, bodyFontForSettings(.sans_serif, 12, false));
     try std.testing.expectEqual(ui_gfx.FontId.sans_24, bodyFontForSettings(.sans_serif, 18, false));
     try std.testing.expectEqual(ui_gfx.FontId.sans_34_bold, bodyFontForSettings(.sans_serif, 28, false));
@@ -1465,4 +1393,85 @@ test "epub_adapter preserves dialogue quotation marks (curly, entities, numeric,
     try std.testing.expect(std.mem.indexOf(u8, all, "\xE2\x80\x9CHello\xE2\x80\x9D") != null);
     try std.testing.expect(std.mem.indexOf(u8, all, "\"Straight\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, all, "\xE2\x80\x9CQuoted\xE2\x80\x9D") != null);
+}
+
+test "RA8FW-2431 epub_adapter strips <rp>/<rt> from body prose and emits aligned RubyRun annotations" {
+    const xhtml =
+        "<p><ruby>\xe6\x8a\x9c<rp>(</rp><rt>\xe3\x81\xac</rt><rp>)</rp></ruby>\xe3\x81\x84\xe3\x81\x9f" ++
+        "<ruby>\xe4\xbb\x8a\xe6\x97\xa5<rt>\xe3\x81\x8d\xe3\x82\x87\xe3\x81\x86</rt></ruby></p>";
+    const cfg = ReflowConfig{ .viewport_w = 800, .viewport_h = 600, .font = .serif_24 };
+    const idx = indexChapterPages(xhtml, 0, cfg);
+    try std.testing.expectEqual(@as(usize, 1), idx.page_count);
+
+    var lines: [8]ReflowLine = undefined;
+    const nl = try extractPageLines(xhtml, &idx, 0, cfg, &lines);
+    try std.testing.expectEqual(@as(usize, 1), nl);
+    // Body prose is clean base kanji+okurigana with zero mashed furigana or <rp> parens!
+    try std.testing.expectEqualStrings("\xe6\x8a\x9c\xe3\x81\x84\xe3\x81\x9f\xe4\xbb\x8a\xe6\x97\xa5", lines[0].text());
+
+    var rubies: [8]RubyRun = undefined;
+    const nr = try extractPageRubyRuns(xhtml, &idx, 0, cfg, &rubies);
+    try std.testing.expectEqual(@as(usize, 2), nr);
+    try std.testing.expectEqual(@as(u16, 0), rubies[0].line_index);
+    try std.testing.expectEqualStrings("\xe6\x8a\x9c", rubies[0].baseText());
+    try std.testing.expectEqualStrings("\xe3\x81\xac", rubies[0].rubyText());
+    try std.testing.expectEqualStrings(
+        rubies[0].baseText(),
+        lines[0].text()[rubies[0].line_byte_start .. rubies[0].line_byte_start + rubies[0].line_byte_len],
+    );
+    try std.testing.expectEqualStrings("\xe4\xbb\x8a\xe6\x97\xa5", rubies[1].baseText());
+    try std.testing.expectEqualStrings("\xe3\x81\x8d\xe3\x82\x87\xe3\x81\x86", rubies[1].rubyText());
+    try std.testing.expectEqualStrings(
+        rubies[1].baseText(),
+        lines[0].text()[rubies[1].line_byte_start .. rubies[1].line_byte_start + rubies[1].line_byte_len],
+    );
+}
+
+test "RA8FW-2432 epub_adapter CJK reflow: zero spurious ASCII spaces, U+3000 indent preserved, Kinsoku Shori enforced" {
+    // Long continuous Japanese prose (>60 chars, >180 bytes) with U+3000 indent,
+    // dialogue opening bracket, and Kinsoku punctuation (maru, toten, close kagi, small tsu).
+    const sentence = "\xe5\x90\xbe\xe8\xbc\xa9\xe3\x81\xaf\xe7\x8c\xab\xe3\x81\xa7\xe3\x81\x82\xe3\x82\x8b\xe3\x80\x82\xe5\x90\x8d\xe5\x89\x8d\xe3\x81\xaf\xe3\x81\xbe\xe3\x81\xa0\xe7\x84\xa1\xe3\x81\x84\xe3\x80\x82";
+    const xhtml =
+        "<p>\xe3\x80\x80" ++ sentence ++ sentence ++ sentence ++ sentence ++ "</p>" ++
+        "<p>\xe3\x80\x8c\xe3\x81\xa3\xe3\x81\xa6\xe8\xa8\x80\xe3\x81\xa3\xe3\x81\x9f\xe3\x80\x8d</p>";
+
+    const cfg = ReflowConfig{
+        .viewport_w = 340,
+        .viewport_h = 800,
+        .margins = .{ .top = 16, .bottom = 16, .left = 16, .right = 16 },
+        .font = .serif_24,
+        .first_line_indent_px = 36,
+        .initial_indent = true,
+    };
+
+    const idx = indexChapterPages(xhtml, 0, cfg);
+    try std.testing.expect(idx.page_count >= 1);
+    var lines: [32]ReflowLine = undefined;
+    const n = try extractPageLines(xhtml, &idx, 0, cfg, &lines);
+    try std.testing.expect(n >= 4);
+
+    // 1. Leading U+3000 ideographic space preserved AND Western first-line indent disabled!
+    try std.testing.expect(std.mem.startsWith(u8, lines[0].text(), "\xe3\x80\x80"));
+    try std.testing.expect(!lines[0].is_indented);
+
+    // 2. Dialogue paragraph starting with open kagi disables Western first-line indent!
+    try std.testing.expect(std.mem.startsWith(u8, lines[n - 1].text(), "\xe3\x80\x8c"));
+    try std.testing.expect(!lines[n - 1].is_indented);
+
+    // 3. ZERO spurious ASCII spaces injected anywhere in continuous CJK prose!
+    // 4. ZERO Kinsoku violations: no line starts with gyoto-forbidden punct/small-kana,
+    //    and no non-final line ends with gyomatsu-forbidden opening bracket!
+    for (lines[0..n]) |*ln| {
+        const txt = ln.text();
+        try std.testing.expect(std.unicode.utf8ValidateSlice(txt));
+        try std.testing.expect(std.mem.indexOfScalar(u8, txt, ' ') == null);
+        if (cjk_wrap.decodeFirstCodepoint(txt)) |first_cp| {
+            try std.testing.expect(!cjk_wrap.isGyotoKinsoku(first_cp));
+        }
+        if (!ln.is_paragraph_end) {
+            if (cjk_wrap.decodeLastCodepoint(txt)) |last_cp| {
+                try std.testing.expect(!cjk_wrap.isGyomatsuKinsoku(last_cp));
+            }
+        }
+    }
 }

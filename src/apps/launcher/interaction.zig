@@ -26,6 +26,7 @@ pub const HitResult = enum(u8) {
     shade_toggle_tile,
     shade_preset_pill,
     shade_clean_refresh_tile,
+    shade_mic_mute_tile,
     shade_tile_open_settings,
     core_card_launch,
     fwapp_tile_launch,
@@ -58,6 +59,19 @@ pub fn cleanRefreshTileRect(lo: *const layout.Layout) layout.Rect {
     if (avail_w < 64) return .{};
     const tile_w: u16 = @min(avail_w, if (lo.compact) @as(u16, 136) else 212);
     return layout.Rect.init(right_edge -| tile_w, slot.y, tile_w, slot.h);
+}
+
+/// Single-source-of-truth rect for the 1-tap QuickShade `MIC MUTE` tile sitting
+/// directly to the left of `cleanRefreshTileRect(lo)` inside `lo.shade_header_band`.
+pub fn micMuteTileRect(lo: *const layout.Layout) layout.Rect {
+    const cr = cleanRefreshTileRect(lo);
+    if (cr.isEmpty() or lo.shade_title.isEmpty()) return .{};
+    const gap: u16 = if (lo.compact) 6 else 10;
+    const tile_w: u16 = if (lo.compact) 96 else 152;
+    const min_title_w: u16 = if (lo.compact) 128 else 220;
+    const left_bound = lo.shade_title.x +| min_title_w;
+    if (cr.x <= left_bound +| gap +| tile_w) return .{};
+    return layout.Rect.init(cr.x -| gap -| tile_w, cr.y, tile_w, cr.h);
 }
 
 /// Pixel-accurate touch controller driven by single-source-of-truth `layout.zig`.
@@ -125,6 +139,10 @@ pub const TouchController = struct {
             if (cleanRefreshTileRect(&lo).contains(px, py)) {
                 app.handleAction(.shade_clean_refresh);
                 return .shade_clean_refresh_tile;
+            }
+            if (micMuteTileRect(&lo).contains(px, py)) {
+                app.handleAction(.shade_toggle_mic_mute);
+                return .shade_mic_mute_tile;
             }
             for (lo.shade_toggles, 0..) |tile_r, slot| {
                 if (tile_r.contains(px, py)) {
@@ -583,4 +601,22 @@ test "launcher interaction supports frontlight presets, stacked Currently Readin
     }));
     try std.testing.expectEqual(@as(u8, 0), home.shade.frontlight_warm_pct);
     try std.testing.expectEqual(@as(u8, 0), home.shade.frontlight_cool_pct);
+}
+
+test "QuickShade 1-tap MIC MUTE tile toggles shade.mic_muted cleanly without overlapping frozen tiles" {
+    var app = launcher_app.LauncherApp.init();
+    app.handleAction(.shade_open);
+    const lo = layout.Layout.computeDefault(1072, 1408);
+    const mr = micMuteTileRect(&lo);
+    try std.testing.expect(!mr.isEmpty());
+    try std.testing.expect(mr.intersect(cleanRefreshTileRect(&lo)).isEmpty());
+    try std.testing.expect(mr.intersect(shadeClosePillRect(&lo)).isEmpty());
+
+    const hit = TouchController.handleOverlayTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = mr.x + mr.w / 2,
+        .y = mr.y + mr.h / 2,
+    });
+    try std.testing.expectEqual(HitResult.shade_mic_mute_tile, hit);
+    try std.testing.expect(app.shade.mic_muted);
 }

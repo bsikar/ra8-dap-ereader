@@ -101,6 +101,12 @@ pub const CleanRefreshHook = struct {
     request_clean_refresh_fn: *const fn (ctx: ?*anyopaque) void,
 };
 
+/// Zero-heap callback invoked when the user taps the QuickShade MIC MUTE tile.
+pub const MicMuteHook = struct {
+    ctx: ?*anyopaque = null,
+    set_mic_mute_fn: *const fn (ctx: ?*anyopaque, muted: bool) void,
+};
+
 pub const QuickShade = struct {
     open: bool = false,
     frontlight_warm_pct: u8 = 30,
@@ -111,12 +117,15 @@ pub const QuickShade = struct {
     audio_route: AudioRoute = .se_3_5mm,
     audio_route_attached: bool = false,
     desktop_amp_active: bool = false,
+    mic_active: bool = false,
+    mic_muted: bool = false,
     refresh_mode: RefreshMode = .gc16,
     manual_gc16_requested: bool = false,
     pending_settings_section: ?SettingsSection = null,
     radio_hook: ?RadioControlHook = null,
     open_settings_hook: ?OpenSettingsSectionHook = null,
     clean_refresh_hook: ?CleanRefreshHook = null,
+    mic_mute_hook: ?MicMuteHook = null,
 
     pub fn init() QuickShade {
         return .{};
@@ -149,6 +158,32 @@ pub const QuickShade = struct {
 
     pub fn detachCleanRefreshHook(self: *QuickShade) void {
         self.clean_refresh_hook = null;
+    }
+
+    pub fn attachMicMuteHook(self: *QuickShade, hook: MicMuteHook) void {
+        self.mic_mute_hook = hook;
+    }
+
+    pub fn detachMicMuteHook(self: *QuickShade) void {
+        self.mic_mute_hook = null;
+    }
+
+    pub fn syncMicStatus(self: *QuickShade, active: bool, muted: bool) bool {
+        const changed = (self.mic_active != active) or (self.mic_muted != muted);
+        self.mic_active = active;
+        self.mic_muted = muted;
+        return changed;
+    }
+
+    pub fn setMicMuted(self: *QuickShade, muted: bool) void {
+        self.mic_muted = muted;
+        if (self.mic_mute_hook) |hook| {
+            hook.set_mic_mute_fn(hook.ctx, muted);
+        }
+    }
+
+    pub fn toggleMicMute(self: *QuickShade) void {
+        self.setMicMuted(!self.mic_muted);
     }
 
     pub fn requestOpenSettingsSection(self: *QuickShade, section: SettingsSection) void {
@@ -501,4 +536,28 @@ test "quick_shade RadioControlHook, OpenSettingsSectionHook, and CleanRefreshHoo
     shade.detachOpenSettingsSectionHook();
     shade.detachCleanRefreshHook();
     try std.testing.expect(!shade.radios_attached);
+}
+
+test "quick_shade MicMuteHook toggles mic mute state and notifies callback" {
+    const Rec = struct {
+        calls: u32 = 0,
+        last_muted: bool = false,
+        fn onMute(ctx: ?*anyopaque, m: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.last_muted = m;
+        }
+    };
+    var rec = Rec{};
+    var shade = QuickShade.init();
+    shade.attachMicMuteHook(.{ .ctx = &rec, .set_mic_mute_fn = Rec.onMute });
+    try std.testing.expect(shade.syncMicStatus(true, false));
+    shade.toggleMicMute();
+    try std.testing.expect(shade.mic_muted);
+    try std.testing.expectEqual(@as(u32, 1), rec.calls);
+    try std.testing.expect(rec.last_muted);
+    shade.toggleMicMute();
+    try std.testing.expect(!shade.mic_muted);
+    try std.testing.expectEqual(@as(u32, 2), rec.calls);
+    try std.testing.expect(!rec.last_muted);
 }

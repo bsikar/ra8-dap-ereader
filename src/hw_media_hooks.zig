@@ -112,8 +112,10 @@ pub fn MediaHooks(
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
             if (!self.sd_svc.isMounted()) return;
             const book_id = app.ctrl.engine.book_id;
+            const same_book = self.device_state.has_reader and self.device_state.reader.book_id_64 == book_id;
+            const prev_page: u16 = if (same_book) self.device_state.reader.page_index else 0;
             // Preserve existing bookmarks for the active book instead of zeroing ReaderStateRecord.
-            var rec = if (self.device_state.has_reader and self.device_state.reader.book_id_64 == book_id)
+            var rec = if (same_book)
                 self.device_state.reader
             else
                 board.sd_storage.ReaderStateRecord{};
@@ -124,9 +126,10 @@ pub fn MediaHooks(
             self.device_state.reader = rec;
             self.device_state.has_reader = true;
             const book_changed = state_coalescer.last_book_id != book_id;
+            const first_turn_from_zero = !book_changed and prev_page == 0 and rec.page_index > 0;
             const is_suspended = if (@hasField(ReaderMod.ReaderApp, "suspended")) app.suspended else false;
             state_coalescer.last_book_id = book_id;
-            if (!state_coalescer.shouldFlush(ownerNowMs(self), book_changed or is_suspended)) return;
+            if (!state_coalescer.shouldFlush(ownerNowMs(self), book_changed or first_turn_from_zero or is_suspended)) return;
             if (!self.persistDeviceState()) return;
             if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
         }

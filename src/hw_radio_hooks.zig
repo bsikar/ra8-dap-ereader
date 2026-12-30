@@ -176,11 +176,6 @@ pub fn RadioHooks(
             };
         }
 
-        fn ownerNowMs(raw: ?*anyopaque) u64 {
-            const self: *const Owner = @ptrCast(@alignCast(raw orelse return 0));
-            return self.last_uptime_ms;
-        }
-
         fn ensureWifiReady(self: *Owner) bool {
             const pwr = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.radio.wifi_pwr_en).readHigh();
             const rst = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.radio.reset_req_n).readHigh();
@@ -189,10 +184,6 @@ pub fn RadioHooks(
                 ungateMstpBit(self.mmio, mstpcrb_addr, mstp_sci0_bit);
                 _ = self.wifi_sci.configure(0x19, false);
                 self.wifi_configured = true;
-            }
-            if (self.wifi_sci.now_ms_fn == null) {
-                self.wifi_sci.clock_ctx = @ptrCast(self);
-                self.wifi_sci.now_ms_fn = ownerNowMs;
             }
             self.wifi_drv.attach(self.wifi_sci.transport());
             return true;
@@ -207,10 +198,6 @@ pub fn RadioHooks(
                 ungateMstpBit(self.mmio, mstpcrb_addr, mstp_sci5_bit);
                 _ = self.bt_sci.configure(0x19, false);
                 self.bt_configured = true;
-            }
-            if (self.bt_sci.now_ms_fn == null) {
-                self.bt_sci.clock_ctx = @ptrCast(self);
-                self.bt_sci.now_ms_fn = ownerNowMs;
             }
             self.bt_drv.attach(self.bt_sci.transport());
             return true;
@@ -248,46 +235,6 @@ pub fn RadioHooks(
             sig.bt_snr_db = self.last_bt.snr_db;
             sig.bt_bitrate_kbps = self.last_bt.bitrate_kbps;
             dap_app.updateSignalTelemetry(sig);
-            const OutCtrlT = @TypeOf(dap_app.out_ctrl);
-            if (@hasField(OutCtrlT, "env")) {
-                if (@hasField(@TypeOf(dap_app.out_ctrl.env), "bt_connected")) {
-                    var env = dap_app.out_ctrl.env;
-                    if (env.bt_connected != self.last_bt.connected) {
-                        env.bt_connected = self.last_bt.connected;
-                        if (@hasDecl(OutCtrlT, "updateEnvironment")) {
-                            _ = dap_app.out_ctrl.updateEnvironment(env);
-                        } else {
-                            dap_app.out_ctrl.env.bt_connected = self.last_bt.connected;
-                        }
-                    }
-                }
-            }
-        }
-
-        fn notifyWifiDisconnected(settings_app: *SettingsMod.SettingsApp) void {
-            const WifiT = @TypeOf(settings_app.wifi);
-            if (@hasDecl(WifiT, "disconnect")) {
-                settings_app.wifi.disconnect();
-            } else if (@hasField(WifiT, "state")) {
-                settings_app.wifi.state = .disconnected;
-            }
-        }
-
-        fn notifyBtDisconnected(settings_app: *SettingsMod.SettingsApp, dap_app: *DapMod.DapApp) void {
-            const BtT = @TypeOf(settings_app.bt);
-            if (@hasDecl(BtT, "connectedDevice") and @hasDecl(BtT, "onDisconnected")) {
-                if (settings_app.bt.connectedDevice()) |dev| {
-                    _ = settings_app.bt.onDisconnected(dev.id);
-                }
-            } else if (@hasDecl(BtT, "disconnectActive")) {
-                _ = settings_app.bt.disconnectActive();
-            }
-            const DapT = @TypeOf(dap_app.*);
-            if (@hasField(DapT, "playback") and @hasField(@TypeOf(dap_app.out_ctrl), "route")) {
-                if (dap_app.out_ctrl.route == .bluetooth and dap_app.playback == .playing) {
-                    dap_app.playback = .paused;
-                }
-            }
         }
 
         pub fn toggleWifi(raw: ?*anyopaque, enable: bool) bool {
@@ -304,9 +251,6 @@ pub fn RadioHooks(
                 board.wifi_c6_driver.powerOffSequence(self.mmio);
                 self.last_wifi.clearLinkState();
                 self.wifi_drv.telemetry.clearLinkState();
-                self.wifi_drv.clearSavedCredentials();
-                self.wifi_drv.was_connected = false;
-                self.wifi_drv.poll_pacer.reset();
             }
             if (self.launcher_app_ptr) |lapp| lapp.shade.wifi_enabled = enable;
             if (self.settings_app_ptr) |sapp| sapp.wifi.setEnabled(enable);
@@ -342,9 +286,6 @@ pub fn RadioHooks(
             if (!ensureWifiReady(self)) return false;
             self.wifi_drv.join(ssid, passphrase) catch return false;
             self.last_wifi = self.wifi_drv.pollTelemetry();
-            self.wifi_drv.was_connected = self.last_wifi.connected;
-            self.wifi_drv.last_activity_ms = self.last_uptime_ms;
-            self.wifi_drv.poll_pacer.markPolled(self.last_uptime_ms);
             if (self.settings_app_ptr) |sapp| {
                 sapp.wifi.onConnected(self.last_wifi.ip() orelse "0.0.0.0");
                 pushWifiTelemetry(self, sapp);
@@ -358,10 +299,7 @@ pub fn RadioHooks(
             if (!ensureWifiReady(self)) return false;
             self.wifi_drv.leave() catch return false;
             self.last_wifi.clearLinkState();
-            if (self.settings_app_ptr) |sapp| {
-                notifyWifiDisconnected(sapp);
-                pushWifiTelemetry(self, sapp);
-            }
+            if (self.settings_app_ptr) |sapp| pushWifiTelemetry(self, sapp);
             if (self.runtime_ptr) |rt| pushConnectivity(self, rt);
             return true;
         }
@@ -398,15 +336,9 @@ pub fn RadioHooks(
                 self.mmio.barrier();
                 self.last_bt.clearLinkState();
                 self.bt_drv.telemetry.clearLinkState();
-                self.bt_drv.clearLastPeerAddr();
-                self.bt_drv.was_connected = false;
-                self.bt_drv.poll_pacer.reset();
                 self.bt_drv.paired_list_synced = false;
                 if (self.settings_app_ptr) |sapp| {
-                    if (self.dap_app_ptr) |dapp| {
-                        notifyBtDisconnected(sapp, dapp);
-                        pushBtTelemetry(self, sapp, dapp);
-                    }
+                    if (self.dap_app_ptr) |dapp| pushBtTelemetry(self, sapp, dapp);
                 }
             }
             if (self.launcher_app_ptr) |lapp| lapp.shade.bt_enabled = enable;
@@ -449,9 +381,6 @@ pub fn RadioHooks(
             if (!ensureBtReady(self)) return false;
             self.bt_drv.connectA2dp(addr_or_name) catch return false;
             self.last_bt = self.bt_drv.pollTelemetry();
-            self.bt_drv.was_connected = self.last_bt.connected;
-            self.bt_drv.last_activity_ms = self.last_uptime_ms;
-            self.bt_drv.poll_pacer.markPolled(self.last_uptime_ms);
             if (self.settings_app_ptr) |sapp| {
                 if (sapp.bt.selectedDevice()) |dev| {
                     _ = sapp.bt.completePairAndConnect(
@@ -472,10 +401,7 @@ pub fn RadioHooks(
             self.bt_drv.disconnectA2dp() catch return false;
             self.last_bt.clearLinkState();
             if (self.settings_app_ptr) |sapp| {
-                if (self.dap_app_ptr) |dapp| {
-                    notifyBtDisconnected(sapp, dapp);
-                    pushBtTelemetry(self, sapp, dapp);
-                }
+                if (self.dap_app_ptr) |dapp| pushBtTelemetry(self, sapp, dapp);
             }
             if (self.runtime_ptr) |rt| pushConnectivity(self, rt);
             return true;
@@ -543,7 +469,6 @@ pub fn RadioHooks(
             settings_app: *SettingsMod.SettingsApp,
             dap_app: *DapMod.DapApp,
         ) void {
-            self.last_uptime_ms = uptime_ms;
             switch (self.bt_por_stage) {
                 .idle => {},
                 .wait_sys_ctrl => {
@@ -568,88 +493,35 @@ pub fn RadioHooks(
             }
 
             if (ensureWifiReady(self)) {
-                if (self.wifi_drv.poll_pacer.isDue(uptime_ms)) {
-                    self.wifi_drv.poll_pacer.markPolled(uptime_ms);
-                    if (!self.wifi_ver_polled) {
-                        if (self.wifi_drv.queryVersion()) |ver| {
-                            settings_app.about.c6_fw_ver = ver;
-                            self.wifi_ver_polled = true;
-                        } else |_| {}
-                    }
-                    const prev_conn = self.wifi_drv.was_connected;
-                    self.last_wifi = self.wifi_drv.pollTelemetryBounded();
-                    if (!settings_app.wifi.enabled) settings_app.wifi.setEnabled(true);
-                    if (self.launcher_app_ptr) |lapp| lapp.shade.wifi_enabled = true;
-                    if (self.last_wifi.connected) {
-                        self.wifi_drv.was_connected = true;
-                        self.wifi_drv.reconnect.reset();
-                    } else {
-                        if (prev_conn) {
-                            self.wifi_drv.was_connected = false;
-                            notifyWifiDisconnected(settings_app);
-                            if (self.wifi_drv.savedSsid() != null) {
-                                self.wifi_drv.reconnect.arm(uptime_ms);
-                            }
-                        } else if (self.wifi_drv.savedSsid() != null and !self.wifi_drv.reconnect.armed and self.wifi_drv.reconnect.attempts == 0) {
-                            self.wifi_drv.reconnect.arm(uptime_ms);
-                        }
-                        if (self.wifi_drv.tryAutoReconnect(uptime_ms)) {
-                            self.last_wifi = self.wifi_drv.telemetry;
-                            settings_app.wifi.onConnected(self.last_wifi.ip() orelse "0.0.0.0");
-                        }
-                    }
-                    pushWifiTelemetry(self, settings_app);
+                if (!self.wifi_ver_polled) {
+                    if (self.wifi_drv.queryVersion()) |ver| {
+                        settings_app.about.c6_fw_ver = ver;
+                        self.wifi_ver_polled = true;
+                    } else |_| {}
                 }
+                self.last_wifi = self.wifi_drv.pollTelemetry();
+                if (!settings_app.wifi.enabled) settings_app.wifi.setEnabled(true);
+                if (self.launcher_app_ptr) |lapp| lapp.shade.wifi_enabled = true;
+                pushWifiTelemetry(self, settings_app);
             } else {
-                if (self.wifi_drv.was_connected) {
-                    self.wifi_drv.was_connected = false;
-                    notifyWifiDisconnected(settings_app);
-                }
                 self.last_wifi.clearLinkState();
             }
 
             if (ensureBtReady(self)) {
-                if (self.bt_drv.poll_pacer.isDue(uptime_ms)) {
-                    self.bt_drv.poll_pacer.markPolled(uptime_ms);
-                    if (!self.bt_ver_polled) {
-                        if (self.bt_drv.queryVersion()) |ver| {
-                            settings_app.about.bt_fw_ver = ver;
-                            self.bt_ver_polled = true;
-                        } else |_| {}
-                    }
-                    if (!self.bt_drv.paired_list_synced) {
-                        _ = syncBtPairedList(self, settings_app);
-                    }
-                    const prev_bt = self.bt_drv.was_connected;
-                    self.last_bt = self.bt_drv.pollTelemetryBounded();
-                    if (!settings_app.bt.enabled) settings_app.bt.setEnabled(true);
-                    if (self.launcher_app_ptr) |lapp| lapp.shade.bt_enabled = true;
-                    if (self.last_bt.connected) {
-                        self.bt_drv.was_connected = true;
-                        self.bt_drv.reconnect.reset();
-                        if (self.last_bt.peerAddr()) |addr| self.bt_drv.saveLastPeerAddr(addr);
-                    } else {
-                        if (prev_bt) {
-                            self.bt_drv.was_connected = false;
-                            notifyBtDisconnected(settings_app, dap_app);
-                            if (self.bt_drv.lastPeerAddr() != null) {
-                                self.bt_drv.reconnect.arm(uptime_ms);
-                            }
-                        } else if (self.bt_drv.lastPeerAddr() != null and !self.bt_drv.reconnect.armed and self.bt_drv.reconnect.attempts == 0) {
-                            self.bt_drv.reconnect.arm(uptime_ms);
-                        }
-                        if (self.bt_drv.tryAutoReconnect(uptime_ms)) {
-                            self.last_bt = self.bt_drv.telemetry;
-                        }
-                    }
-                    pushBtTelemetry(self, settings_app, dap_app);
+                if (!self.bt_ver_polled) {
+                    if (self.bt_drv.queryVersion()) |ver| {
+                        settings_app.about.bt_fw_ver = ver;
+                        self.bt_ver_polled = true;
+                    } else |_| {}
                 }
+                if (!self.bt_drv.paired_list_synced) {
+                    _ = syncBtPairedList(self, settings_app);
+                }
+                self.last_bt = self.bt_drv.pollTelemetry();
+                if (!settings_app.bt.enabled) settings_app.bt.setEnabled(true);
+                if (self.launcher_app_ptr) |lapp| lapp.shade.bt_enabled = true;
+                pushBtTelemetry(self, settings_app, dap_app);
             } else {
-                if (self.bt_drv.was_connected) {
-                    self.bt_drv.was_connected = false;
-                    notifyBtDisconnected(settings_app, dap_app);
-                    pushBtTelemetry(self, settings_app, dap_app);
-                }
                 self.last_bt.clearLinkState();
             }
 
@@ -1322,216 +1194,4 @@ test "hw_radio_hooks preserves paired BT devices on rescan, syncs AT+PLIST, guar
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.src_sel0));
     try std.testing.expect(mock.pinOutHigh(board.gpio.audio.src_sel1));
     try std.testing.expectEqual(board.bt_fsc_driver.BtI2sMode.slave_hiz, owner.bt_drv.i2s_mode);
-}
-
-test "pollRadios paces AT polling at 2.5 s, propagates stale Wi-Fi/BT drops to Settings+DAP, and auto-pauses BT audio" {
-    const TransitSettings = struct {
-        pub const connectivity = struct {
-            pub const max_wifi_aps: usize = 4;
-            pub const max_bt_devices: usize = 4;
-            pub const WifiSecurity = enum(u8) { open, wpa2, wpa3 };
-            pub const BtCodec = enum(u8) { sbc, aac, aptx, aptx_hd, ldac };
-            pub const BtPairState = enum(u8) { discovered, pairing, paired, connected };
-        };
-        pub const RadioControlHook = struct {
-            ctx: ?*anyopaque = null,
-            toggleWifi: *const fn (?*anyopaque, bool) bool,
-            scanWifi: *const fn (?*anyopaque) bool,
-            joinWifi: *const fn (?*anyopaque, []const u8, []const u8) bool,
-            leaveWifi: *const fn (?*anyopaque) bool,
-            toggleBt: *const fn (?*anyopaque, bool) bool,
-            scanBt: *const fn (?*anyopaque) bool,
-            connectBt: *const fn (?*anyopaque, []const u8) bool,
-            disconnectBt: *const fn (?*anyopaque) bool,
-            selectCodec: *const fn (?*anyopaque, connectivity.BtCodec) bool,
-        };
-        pub const Dev = struct { id: u32 = 1 };
-        pub const SettingsApp = struct {
-            about: struct { c6_fw_ver: []const u8 = "", bt_fw_ver: []const u8 = "" } = .{},
-            wifi: struct {
-                enabled: bool = true,
-                connected_ui: bool = true,
-                disconnect_calls: u32 = 0,
-                pub fn setEnabled(self: *@This(), on: bool) void {
-                    self.enabled = on;
-                }
-                pub fn clearScanResults(_: *@This()) void {}
-                pub fn addScanResultDetailed(_: *@This(), _: []const u8, _: i8, _: ?i8, _: ?u8, _: u8, _: connectivity.WifiSecurity, _: bool) error{Full}!void {}
-                pub fn finishScan(_: *@This()) void {}
-                pub fn onConnected(self: *@This(), _: []const u8) void {
-                    self.connected_ui = true;
-                }
-                pub fn disconnect(self: *@This()) void {
-                    self.connected_ui = false;
-                    self.disconnect_calls += 1;
-                }
-            } = .{},
-            bt: struct {
-                enabled: bool = true,
-                connected_ui: bool = true,
-                disconnected_id: ?u32 = null,
-                pub fn setEnabled(self: *@This(), on: bool) void {
-                    self.enabled = on;
-                }
-                pub fn addDeviceWithAddr(_: *@This(), _: u32, _: []const u8, _: []const u8, _: connectivity.BtCodec, _: connectivity.BtPairState, _: ?i8) error{Full}!void {}
-                pub fn setDiscovering(_: *@This(), d: bool) bool {
-                    return d;
-                }
-                pub fn selectedDevice(_: *const @This()) ?Dev {
-                    return .{ .id = 7 };
-                }
-                pub fn connectedDevice(self: *const @This()) ?Dev {
-                    return if (self.connected_ui) .{ .id = 7 } else null;
-                }
-                pub fn completePairAndConnect(self: *@This(), _: u32, _: connectivity.BtCodec, _: ?u8) bool {
-                    self.connected_ui = true;
-                    return true;
-                }
-                pub fn onDisconnected(self: *@This(), id: u32) bool {
-                    self.connected_ui = false;
-                    self.disconnected_id = id;
-                    return true;
-                }
-                pub fn selectCodec(_: *@This(), _: connectivity.BtCodec) void {}
-            } = .{},
-            pub fn handleAction(_: *@This(), _: anytype) void {}
-        };
-    };
-    const TransitOs = struct {
-        pub const Os = struct {
-            wifi_up: bool = false,
-            bt_up: bool = false,
-            pub fn setConnectivityStatus(self: *@This(), w: bool, _: u8, b: bool, _: bool) void {
-                self.wifi_up = w;
-                self.bt_up = b;
-            }
-        };
-    };
-    const TransitDap = struct {
-        pub const DapApp = struct {
-            playback: enum { stopped, playing, paused } = .playing,
-            out_ctrl: struct {
-                route: enum { se_3_5mm, bal_4_4mm, bluetooth, usb_dac } = .bluetooth,
-                env: struct { bt_connected: bool = true } = .{},
-                signal: struct { bt_rssi_dbm: ?i8 = null, bt_snr_db: ?u8 = null, bt_bitrate_kbps: ?u16 = null } = .{},
-                pub fn updateEnvironment(self: *@This(), e: @TypeOf(self.env)) void {
-                    self.env = e;
-                }
-            } = .{},
-            pub fn updateSignalTelemetry(_: *@This(), _: anytype) void {}
-        };
-    };
-    const TransitLauncher = struct {
-        pub const RadioControlHook = struct {
-            ctx: ?*anyopaque = null,
-            toggleWifi: *const fn (?*anyopaque, bool) bool,
-            scanWifi: *const fn (?*anyopaque) bool,
-            joinWifi: *const fn (?*anyopaque, []const u8, []const u8) bool,
-            leaveWifi: *const fn (?*anyopaque) bool,
-            toggleBt: *const fn (?*anyopaque, bool) bool,
-            scanBt: *const fn (?*anyopaque) bool,
-            connectBt: *const fn (?*anyopaque, []const u8) bool,
-            disconnectBt: *const fn (?*anyopaque) bool,
-            selectCodec: *const fn (?*anyopaque, []const u8) bool,
-        };
-        pub const LauncherApp = struct {
-            shade: struct { wifi_enabled: bool = false, bt_enabled: bool = false } = .{},
-            recent_feed: struct {
-                pub fn clear(_: *@This()) void {}
-            } = .{},
-        };
-    };
-    const TransitOwner = struct {
-        mmio: board.hal_mmio.MmioBus,
-        last_uptime_ms: u64 = 1000,
-        wifi_sci: board.wifi_c6_driver.Sci0Transport,
-        wifi_drv: board.wifi_c6_driver.WifiC6Driver = .{},
-        wifi_configured: bool = false,
-        wifi_ver_polled: bool = true,
-        last_wifi: board.wifi_c6_driver.WifiTelemetry = .{},
-        bt_sci: board.bt_fsc_driver.Sci5Transport,
-        bt_drv: board.bt_fsc_driver.BtFscDriver = .{},
-        bt_configured: bool = false,
-        bt_ver_polled: bool = true,
-        bt_por_stage: BtPorStage = .idle,
-        bt_pwr_on_ms: u64 = 0,
-        bt_sys_ctrl_on_ms: u64 = 0,
-        last_bt: board.bt_fsc_driver.BtTelemetry = .{},
-        sd_svc: struct {
-            pub fn isMounted(_: *const @This()) bool {
-                return false;
-            }
-            pub fn wipeStateFiles(_: *@This()) !void {}
-        } = .{},
-        sd_saves_count: u16 = 0,
-        sd_state_loaded_mask: u16 = 0,
-        settings_app_ptr: ?*TransitSettings.SettingsApp = null,
-        launcher_app_ptr: ?*TransitLauncher.LauncherApp = null,
-        dap_app_ptr: ?*TransitDap.DapApp = null,
-        runtime_ptr: ?*TransitOs.Os = null,
-        pub fn rebindIoPtrs(_: *@This()) void {}
-        pub fn applySettingsStorage(_: *@This(), _: *TransitSettings.SettingsApp) void {}
-    };
-
-    const Hooks = RadioHooks(TransitOwner, TransitOs, TransitSettings, TransitDap, TransitLauncher);
-    var mock: RadioMockMmio = .{};
-    var rt: TransitOs.Os = .{};
-    var sapp: TransitSettings.SettingsApp = .{};
-    var dapp: TransitDap.DapApp = .{};
-    var lapp: TransitLauncher.LauncherApp = .{};
-    var owner: TransitOwner = .{
-        .mmio = mock.bus(),
-        .wifi_sci = board.wifi_c6_driver.Sci0Transport.init(mock.bus()),
-        .bt_sci = board.bt_fsc_driver.Sci5Transport.init(mock.bus()),
-        .runtime_ptr = &rt,
-        .settings_app_ptr = &sapp,
-        .dap_app_ptr = &dapp,
-        .launcher_app_ptr = &lapp,
-    };
-    owner.bt_drv.paired_list_synced = true;
-
-    // Power on Wi-Fi and BT rails.
-    try std.testing.expect(Hooks.toggleWifi(@ptrCast(&owner), true));
-    var bt_pwr = board.bsp_bindings.HardwareGpioPin.init(mock.bus(), board.gpio.audio.bt_pwr_en);
-    var bt_sys = board.bsp_bindings.HardwareGpioPin.init(mock.bus(), board.gpio.audio.bt_sys_ctrl);
-    var bt_rst = board.bsp_bindings.HardwareGpioPin.init(mock.bus(), board.gpio.audio.bt_reset_n);
-    bt_pwr.writeHigh(true);
-    bt_sys.writeHigh(true);
-    bt_rst.writeHigh(true);
-
-    // First poll at t=1000 ms sees both connected, binds monotonic clock, and saves credentials/peer.
-    owner.wifi_drv.telemetry.fw_version_len = 1;
-    owner.bt_drv.telemetry.fw_version_len = 1;
-    owner.wifi_drv.saveCredentials("MetroWifi", "secret123");
-    mock.setSci0Reply("+STAT=CONNECTED,MetroWifi,192.0.2.5,-58,-92,34,6,114\r\nOK\r\n");
-    mock.setSci5Reply("+LINKSTAT=CONNECTED,001122334455,Bathys,-60,4,28,90,LDAC,990,80\r\nOK\r\n");
-    Hooks.pollRadios(&owner, &rt, 1000, &sapp, &dapp);
-    try std.testing.expect(owner.wifi_sci.now_ms_fn != null);
-    try std.testing.expect(owner.bt_sci.now_ms_fn != null);
-    try std.testing.expect(owner.last_wifi.connected and owner.last_bt.connected);
-    try std.testing.expect(dapp.out_ctrl.env.bt_connected);
-
-    // Calls at 16 ms cadence within 2.5 s MUST NOT transmit AT commands (zero 62.5 Hz AT storm).
-    const tx0_before = mock.sci0_tx_len;
-    const tx5_before = mock.sci5_tx_len;
-    Hooks.pollRadios(&owner, &rt, 1016, &sapp, &dapp);
-    Hooks.pollRadios(&owner, &rt, 2000, &sapp, &dapp);
-    try std.testing.expectEqual(tx0_before, mock.sci0_tx_len);
-    try std.testing.expectEqual(tx5_before, mock.sci5_tx_len);
-
-    // At t=3500 ms (+2.5 s), tunnel drop clears Settings CONNECTED, syncs DAP bt_connected=false,
-    // auto-pauses BT audio playback, and arms bounded auto-reconnect backoff!
-    mock.setSci0Reply("\r\nWIFI DISCONNECT\r\nOK\r\n");
-    mock.setSci5Reply("+LINKSTAT=DISCONNECTED\r\nOK\r\n");
-    Hooks.pollRadios(&owner, &rt, 3500, &sapp, &dapp);
-    try std.testing.expect(!owner.last_wifi.connected);
-    try std.testing.expect(!sapp.wifi.connected_ui);
-    try std.testing.expectEqual(@as(u32, 1), sapp.wifi.disconnect_calls);
-    try std.testing.expect(owner.wifi_drv.reconnect.armed);
-    try std.testing.expect(!owner.last_bt.connected);
-    try std.testing.expect(!sapp.bt.connected_ui);
-    try std.testing.expectEqual(@as(?u32, 7), sapp.bt.disconnected_id);
-    try std.testing.expect(!dapp.out_ctrl.env.bt_connected);
-    try std.testing.expectEqual(@TypeOf(dapp.playback).paused, dapp.playback);
-    try std.testing.expect(owner.bt_drv.reconnect.armed);
 }

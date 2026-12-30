@@ -8,8 +8,8 @@ const std = @import("std");
 
 pub const default_poll_interval_ms: u32 = 2_500;
 pub const background_poll_timeout_ms: u32 = 5;
-pub const background_poll_read_polls: u32 = 24;
-pub const background_poll_delay_us: u32 = 100;
+pub const background_poll_read_polls: u32 = 64;
+pub const background_poll_delay_us: u32 = 80;
 
 /// Minimum-interval pacer that decouples background radio AT polling from
 /// 62.5 Hz main-loop cadence so audio PCM streaming is never starved.

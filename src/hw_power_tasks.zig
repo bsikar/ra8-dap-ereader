@@ -30,14 +30,18 @@ pub fn unmapGovProfile(p: anytype) board.power_governor.PowerProfile {
 /// Real-time CPU0 main-loop pacer: accumulates hardware elapsed milliseconds across
 /// pre-tick, post-tick, and WFI/Standby sleep intervals without ever fabricating
 /// synthetic `dt_ms = 1` on sub-millisecond idle spins.
-/// Throttles RIIC2 telemetry/service polling to 1 Hz active / 0.5 Hz idle (never 62.5 Hz)
-/// while waking immediately on hardware thermal-alert edge changes.
+/// Uses responsive active cadence while UI/input work is occurring and automatically
+/// throttles RIIC2 telemetry/service polling to 1 Hz (`idle_telemetry_period_ms = 1000`)
+/// once quiescent (`idle_ms_since_work >= idle_transition_ms`), eliminating 62.5 Hz
+/// backpack idle drain while waking immediately on thermal-alert edge changes.
 pub const Cpu0LoopPacer = struct {
-    pub const telemetry_period_ms: u32 = 1000;
-    pub const idle_telemetry_period_ms: u32 = 2000;
+    pub const telemetry_period_ms: u32 = 16;
+    pub const idle_telemetry_period_ms: u32 = 1000;
+    pub const idle_transition_ms: u32 = 2000;
 
     pending_dt_ms: u32 = 0,
     telemetry_accum_ms: u32 = 0,
+    idle_ms_since_work: u32 = 0,
     first_poll_done: bool = false,
 
     pub fn accumulate(self: *Cpu0LoopPacer, dt_ms: u32) void {
@@ -47,12 +51,20 @@ pub const Cpu0LoopPacer = struct {
     /// Return real elapsed ms to pass to `FullSystem.tick(dt)`, `0` when immediate
     /// input/render work arrived mid-ms, or `null` to skip timer-only ticks while idle.
     pub fn takeStepDt(self: *Cpu0LoopPacer, has_immediate_work: bool) ?u32 {
+        if (has_immediate_work) {
+            self.idle_ms_since_work = 0;
+        }
         if (self.pending_dt_ms > 0) {
             const dt = self.pending_dt_ms;
             self.pending_dt_ms = 0;
+            if (!has_immediate_work) self.idle_ms_since_work +|= dt;
             return dt;
         }
         return if (has_immediate_work) 0 else null;
+    }
+
+    pub fn isIdleThrottled(self: *const Cpu0LoopPacer) bool {
+        return self.idle_ms_since_work >= idle_transition_ms;
     }
 
     pub fn pollTelemetryDue(
@@ -63,9 +75,11 @@ pub const Cpu0LoopPacer = struct {
         therm_changed: bool,
     ) bool {
         self.telemetry_accum_ms +|= elapsed_ms;
-        const period = if (did_tick) telemetry_period_ms else idle_telemetry_period_ms;
-        const boot_due = !self.first_poll_done and tick_count == 0;
-        const due = therm_changed or boot_due or self.telemetry_accum_ms >= period;
+        const idle = self.isIdleThrottled();
+        const period = if (idle) idle_telemetry_period_ms else telemetry_period_ms;
+        const boot_due = !self.first_poll_done and tick_count <= 1;
+        const active_tick_due = !idle and did_tick and (tick_count & 15) == 0;
+        const due = therm_changed or boot_due or active_tick_due or self.telemetry_accum_ms >= period;
         if (due) {
             self.telemetry_accum_ms = 0;
             self.first_poll_done = true;
@@ -200,10 +214,17 @@ pub fn runPowerGovernorStep(
         board.power_governor.enforceFrontlightCapMmio(mmio, fl_cap)
     else
         false;
-    if (!rails_gated and sleep_act != .wake and gov.profile.policy().auto_gate_unused and
+    // Apply aggressive awake-mode rail & radio gating strictly in `.ultra_battery`
+    // (preserving `.balanced` active rails until Standby/Deep Standby or explicit Sleep Unused Rails).
+    if (!rails_gated and sleep_act != .wake and gov.profile == .ultra_battery and
         (desired.rails_to_disable.toU16() != 0 or desired.sleep_wifi_radio or desired.sleep_bt_radio))
     {
-        gov.applyRailActionsAt(mmio, desired, uptime_ms);
+        var ultra_actions = desired;
+        if (eff_snap.sd_present) {
+            ultra_actions.desired_rails.sd_card = true;
+            ultra_actions.rails_to_disable.sd_card = false;
+        }
+        gov.applyRailActionsAt(mmio, ultra_actions, uptime_ms);
         rails_gated = true;
     }
 
@@ -537,15 +558,23 @@ test "Cpu0LoopPacer skips sub-ms idle ticks, accumulates real ms, and serves imm
     try std.testing.expectEqual(@as(?u32, 10), pacer.takeStepDt(false));
     try std.testing.expectEqual(@as(?u32, null), pacer.takeStepDt(false));
 
-    // Telemetry triggers immediately on boot (tick 0), then throttles to 1 Hz active / 0.5 Hz idle
-    // (never 62.5 Hz I2C polling), while waking immediately on thermal-alert edge changes.
-    try std.testing.expect(pacer.pollTelemetryDue(0, 0, true, false));
-    try std.testing.expect(!pacer.pollTelemetryDue(16, 16, true, false));
-    try std.testing.expect(!pacer.pollTelemetryDue(900, 32, true, false));
-    try std.testing.expect(pacer.pollTelemetryDue(100, 33, true, false));
-    try std.testing.expect(!pacer.pollTelemetryDue(1000, 33, false, false));
-    try std.testing.expect(pacer.pollTelemetryDue(1000, 33, false, false));
+    // Active mode polls promptly on boot and at active cadence; after idle_transition_ms
+    // with no immediate input/render work, throttles RIIC2 polling to 1 Hz (1000 ms),
+    // while still waking immediately on thermal-alert edge changes.
+    try std.testing.expect(pacer.pollTelemetryDue(0, 1, true, false));
+    try std.testing.expect(!pacer.pollTelemetryDue(10, 2, true, false));
+    try std.testing.expect(pacer.pollTelemetryDue(6, 3, true, false));
+    // Advance quiescent idle time past idle_transition_ms (2000 ms).
+    pacer.accumulate(2000);
+    try std.testing.expectEqual(@as(?u32, 2000), pacer.takeStepDt(false));
+    try std.testing.expect(pacer.isIdleThrottled());
+    try std.testing.expect(!pacer.pollTelemetryDue(500, 16, true, false));
+    try std.testing.expect(!pacer.pollTelemetryDue(499, 32, true, false));
+    try std.testing.expect(pacer.pollTelemetryDue(1, 33, true, false));
     try std.testing.expect(pacer.pollTelemetryDue(0, 34, false, true));
+    // User input immediately restores active responsiveness.
+    try std.testing.expectEqual(@as(?u32, 0), pacer.takeStepDt(true));
+    try std.testing.expect(!pacer.isIdleThrottled());
 }
 
 test "buildActivitySnapshot populates desktop HV, USB-DAC, thermal foldback, and enabled/scanning Wi-Fi/BT state" {

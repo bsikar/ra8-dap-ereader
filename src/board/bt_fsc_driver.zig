@@ -442,6 +442,7 @@ pub const BtFscDriver = struct {
             .read_polls = self.read_polls,
             .timeout_ms = self.timeout_ms,
             .poll_delay_us = self.poll_delay_us,
+            .stuck_clock_polls = @max(self.read_polls, 16),
         });
     }
 

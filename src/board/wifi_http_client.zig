@@ -11,25 +11,41 @@
 //! logged and the request head buffer is wiped after every request.
 
 const std = @import("std");
+const parse = @import("wifi_http_parse.zig");
 
-pub const max_url_len: usize = 256;
-pub const max_host_len: usize = 253;
-pub const max_header_name_len: usize = 64;
-pub const max_header_value_len: usize = 256;
+pub const max_url_len: usize = parse.max_url_len;
+pub const max_host_len: usize = parse.max_host_len;
+pub const max_header_name_len: usize = parse.max_header_name_len;
+pub const max_header_value_len: usize = parse.max_header_value_len;
 pub const max_request_head_bytes: usize = 1024;
 pub const max_request_body_bytes: usize = 64 * 1024;
 pub const max_response_line_bytes: usize = 512;
 pub const max_response_head_bytes: usize = 4096;
 pub const max_content_type_len: usize = 64;
 pub const max_cipsend_bytes: usize = 2048;
-pub const max_ipd_bytes: usize = 8192;
+pub const max_ipd_bytes: usize = parse.max_ipd_bytes;
 pub const max_write_stalls: u32 = 1024;
 pub const default_user_agent: []const u8 = "ra8-dap-ereader/0.1";
 
-pub const LinkError = error{ NotAttached, Offline, IoFailed, Timeout, InvalidUrl, InvalidHeader, InvalidArgument, CrlfInjection };
-pub const SocketError = error{ RequestTooLarge, CommandRejected, ConnectFailed, SendFailed, ConnectionClosed };
-pub const ResponseError = error{ MalformedResponse, ResponseTooLarge, BufferTooSmall, UnsupportedTransferEncoding };
-pub const Error = LinkError || SocketError || ResponseError;
+pub const LinkError = parse.LinkError;
+pub const SocketError = parse.SocketError;
+pub const ResponseError = parse.ResponseError;
+pub const Error = parse.Error;
+pub const Scheme = parse.Scheme;
+pub const Url = parse.Url;
+pub const Header = parse.Header;
+pub const isValidHost = parse.isValidHost;
+pub const parseUrl = parse.parseUrl;
+pub const validateHeaderValue = parse.validateHeaderValue;
+pub const validateHeader = parse.validateHeader;
+pub const resolveHref = parse.resolveHref;
+const BufWriter = parse.BufWriter;
+const parseDecimalU64 = parse.parseDecimalU64;
+const hexValue = parse.hexValue;
+const isTokenChar = parse.isTokenChar;
+const parseIpdLen = parse.parseIpdLen;
+const joinParts = parse.joinParts;
+const trimTrailingSlash = parse.trimTrailingSlash;
 
 /// Freestanding zero-heap byte transport to the ESP32-C6 AT UART.
 pub const AtTransport = struct {
@@ -133,29 +149,6 @@ pub const Method = enum {
     }
 };
 
-pub const Scheme = enum {
-    http,
-    https,
-
-    pub fn defaultPort(self: Scheme) u16 {
-        return if (self == .https) 443 else 80;
-    }
-
-    /// ESP-AT `AT+CIPSTART` socket type (`"SSL"` terminates TLS on the ESP32-C6).
-    pub fn socketType(self: Scheme) []const u8 {
-        return if (self == .https) "SSL" else "TCP";
-    }
-
-    pub fn prefix(self: Scheme) []const u8 {
-        return if (self == .https) "https://" else "http://";
-    }
-};
-
-/// Borrowed view into a validated absolute `http(s)://host[:port]/path` URL.
-pub const Url = struct { scheme: Scheme, host: []const u8, port: u16, path: []const u8 };
-
-pub const Header = struct { name: []const u8, value: []const u8 };
-
 pub const Request = struct {
     method: Method = .get,
     url: []const u8,
@@ -183,142 +176,6 @@ pub const Response = struct {
     }
 };
 
-fn checkNoCrlf(s: []const u8) Error!void {
-    for (s) |c| if (c == '\r' or c == '\n') return error.CrlfInjection;
-}
-
-fn parseDecimalU64(s: []const u8) ?u64 {
-    if (s.len == 0 or s.len > 19) return null;
-    var v: u64 = 0;
-    for (s) |c| {
-        if (c < '0' or c > '9') return null;
-        v = v * 10 + (c - '0');
-    }
-    return v;
-}
-
-fn hexValue(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
-
-fn parsePort(s: []const u8) ?u16 {
-    if (s.len == 0 or s.len > 5) return null;
-    const v = parseDecimalU64(s) orelse return null;
-    if (v == 0 or v > 65535) return null;
-    return @intCast(v);
-}
-
-fn isTokenChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
-}
-
-/// RFC 1123 hostname / dotted IPv4 check (labels `[A-Za-z0-9-]{1,63}`).
-pub fn isValidHost(host: []const u8) bool {
-    if (host.len == 0 or host.len > max_host_len) return false;
-    var label_len: usize = 0;
-    var prev: u8 = '.';
-    for (host) |c| {
-        if (c == '.') {
-            if (label_len == 0 or prev == '-') return false;
-            label_len = 0;
-        } else if (std.ascii.isAlphanumeric(c) or c == '-') {
-            if (label_len == 0 and c == '-') return false;
-            label_len += 1;
-            if (label_len > 63) return false;
-        } else return false;
-        prev = c;
-    }
-    return label_len != 0 and prev != '-';
-}
-
-/// Strictly parses `http(s)://host[:port][/path[?query]]`; rejects userinfo,
-/// fragments, whitespace, non-ASCII, and CR/LF (`error.CrlfInjection`).
-pub fn parseUrl(url: []const u8) Error!Url {
-    try checkNoCrlf(url);
-    if (url.len == 0 or url.len > max_url_len) return error.InvalidUrl;
-    for (url) |c| if (c <= 0x20 or c >= 0x7F) return error.InvalidUrl;
-    const scheme: Scheme = if (std.mem.startsWith(u8, url, "https://"))
-        .https
-    else if (std.mem.startsWith(u8, url, "http://"))
-        .http
-    else
-        return error.InvalidUrl;
-    const rest = url[scheme.prefix().len..];
-
-    const auth_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
-    const authority = rest[0..auth_end];
-    const path: []const u8 = if (auth_end == rest.len) "/" else rest[auth_end..];
-    if (path[0] != '/') return error.InvalidUrl;
-    if (std.mem.indexOfScalar(u8, path, '#') != null) return error.InvalidUrl;
-    if (std.mem.indexOfScalar(u8, authority, '@') != null) return error.InvalidUrl;
-
-    var host = authority;
-    var port = scheme.defaultPort();
-    if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| {
-        host = authority[0..colon];
-        port = parsePort(authority[colon + 1 ..]) orelse return error.InvalidUrl;
-    }
-    if (!isValidHost(host)) return error.InvalidUrl;
-    return .{ .scheme = scheme, .host = host, .port = port, .path = path };
-}
-
-pub fn validateHeaderValue(value: []const u8) Error!void {
-    try checkNoCrlf(value);
-    if (value.len > max_header_value_len) return error.InvalidHeader;
-    for (value) |c| if ((c < 0x20 and c != '\t') or c >= 0x7F) return error.InvalidHeader;
-}
-
-/// Headers the client always emits itself (smuggling / duplication guard).
-const reserved_headers = [_][]const u8{
-    "host",         "content-length", "transfer-encoding", "connection",
-    "content-type", "accept",         "user-agent",        "accept-encoding",
-};
-
-pub fn validateHeader(h: Header) Error!void {
-    try checkNoCrlf(h.name);
-    if (h.name.len == 0 or h.name.len > max_header_name_len) return error.InvalidHeader;
-    for (h.name) |c| if (!isTokenChar(c)) return error.InvalidHeader;
-    for (reserved_headers) |r| if (std.ascii.eqlIgnoreCase(h.name, r)) return error.InvalidHeader;
-    try validateHeaderValue(h.value);
-}
-
-const BufWriter = struct {
-    buf: []u8,
-    len: usize = 0,
-
-    fn put(self: *BufWriter, s: []const u8) error{Overflow}!void {
-        if (s.len > self.buf.len - self.len) return error.Overflow;
-        @memcpy(self.buf[self.len..][0..s.len], s);
-        self.len += s.len;
-    }
-
-    fn putDec(self: *BufWriter, value: u64) error{Overflow}!void {
-        var tmp: [20]u8 = undefined;
-        var i: usize = tmp.len;
-        var v = value;
-        while (true) {
-            i -= 1;
-            tmp[i] = '0' + @as(u8, @intCast(v % 10));
-            v /= 10;
-            if (v == 0) break;
-        }
-        try self.put(tmp[i..]);
-    }
-
-    fn putAll(self: *BufWriter, parts: []const []const u8) error{Overflow}!void {
-        for (parts) |p| try self.put(p);
-    }
-
-    fn slice(self: *const BufWriter) []const u8 {
-        return self.buf[0..self.len];
-    }
-};
-
 const ParseState = enum { status_line, headers, body_length, body_close, chunk_size, chunk_data, chunk_cr, chunk_lf, trailers, done };
 
 /// Incremental byte-fed HTTP/1.x response decoder writing into a caller buffer.
@@ -330,6 +187,7 @@ const HttpParser = struct {
     line_len: usize = 0,
     head_bytes: usize = 0,
     status_code: u16 = 0,
+    is_http_10: bool = false,
     content_length: ?u64 = null,
     chunked: bool = false,
     remaining: u64 = 0,
@@ -395,9 +253,12 @@ const HttpParser = struct {
 
     fn onStatusLine(self: *HttpParser, text: []const u8) Error!void {
         if (text.len < 12) return error.MalformedResponse;
-        if (!std.mem.startsWith(u8, text, "HTTP/1.1 ") and !std.mem.startsWith(u8, text, "HTTP/1.0 ")) {
+        const is_11 = std.mem.startsWith(u8, text, "HTTP/1.1 ");
+        const is_10 = std.mem.startsWith(u8, text, "HTTP/1.0 ");
+        if (!is_11 and !is_10) {
             return error.MalformedResponse;
         }
+        self.is_http_10 = is_10;
         if (text.len > 12 and text[12] != ' ') return error.MalformedResponse;
         var code: u16 = 0;
         for (text[9..12]) |c| {
@@ -472,11 +333,29 @@ const HttpParser = struct {
         self.state = .chunk_data;
     }
 
-    fn finishOnClose(self: *HttpParser) Error!void {
+    fn finishOnClose(self: *HttpParser, wifi_disconnected: bool, ipd_truncated: bool) Error!void {
         switch (self.state) {
-            .done => {},
-            .body_close => self.state = .done,
-            else => return error.ConnectionClosed,
+            .done => {
+                if (self.content_length) |cl| {
+                    if (self.body_len != cl) return error.TruncatedResponse;
+                }
+            },
+            .body_close => {
+                // Reject unframed HTTP/1.1 close-delimited responses and any link/IPD drop
+                // so a mid-tunnel Wi-Fi drop can NEVER return a corrupt HTTP 200 OK.
+                if (wifi_disconnected or ipd_truncated or !self.is_http_10) {
+                    return error.TruncatedResponse;
+                }
+                self.state = .done;
+            },
+            .body_length, .chunk_size, .chunk_data, .chunk_cr, .chunk_lf, .trailers => {
+                if (wifi_disconnected or ipd_truncated) return error.TruncatedResponse;
+                return error.ConnectionClosed;
+            },
+            .status_line, .headers => {
+                if (wifi_disconnected) return error.Offline;
+                return error.ConnectionClosed;
+            },
         }
     }
 
@@ -493,15 +372,7 @@ const HttpParser = struct {
     }
 };
 
-fn parseIpdLen(fields: []const u8) Error!usize {
-    if (std.mem.indexOfScalar(u8, fields, '"') != null) return error.MalformedResponse;
-    const start = if (std.mem.lastIndexOfScalar(u8, fields, ',')) |i| i + 1 else 0;
-    const n = parseDecimalU64(fields[start..]) orelse return error.MalformedResponse;
-    if (n == 0 or n > max_ipd_bytes) return error.MalformedResponse;
-    return @intCast(n);
-}
-
-/// ESP-AT receive framing: status lines, `>` prompt, and `+IPD,<len>:` payloads.
+/// ESP-AT receive framing: status lines, `>` prompt, `WIFI DISCONNECT` URC, and `+IPD,<len>:` payloads.
 const RxPump = struct {
     line: [48]u8 = undefined,
     line_len: usize = 0,
@@ -513,10 +384,18 @@ const RxPump = struct {
     send_ok: bool = false,
     send_fail: bool = false,
     closed: bool = false,
+    wifi_disconnected: bool = false,
 
     fn clearFlags(self: *RxPump) void {
         const closed = self.closed;
-        self.* = .{ .line = self.line, .line_len = self.line_len, .ipd_remaining = self.ipd_remaining, .closed = closed };
+        const wifi_disc = self.wifi_disconnected;
+        self.* = .{
+            .line = self.line,
+            .line_len = self.line_len,
+            .ipd_remaining = self.ipd_remaining,
+            .closed = closed,
+            .wifi_disconnected = wifi_disc,
+        };
     }
 
     fn feed(self: *RxPump, b: u8, parser: ?*HttpParser) Error!void {
@@ -555,6 +434,12 @@ const RxPump = struct {
             self.send_fail = true;
         } else if (std.mem.eql(u8, text, "ALREADY CONNECTED")) {
             self.already = true;
+        } else if (std.mem.eql(u8, text, "WIFI DISCONNECT") or
+            std.mem.eql(u8, text, "+STAT=0") or
+            std.mem.eql(u8, text, "+STAT=DISCONNECTED"))
+        {
+            self.wifi_disconnected = true;
+            self.closed = true;
         } else if (std.mem.eql(u8, text, "CLOSED") or std.mem.endsWith(u8, text, ",CLOSED")) {
             self.closed = true;
         }
@@ -710,7 +595,12 @@ pub const HttpClient = struct {
             if (!parser.isDone()) return err;
         };
         try self.waitFor(.http_done, self.config.io_timeout_ms, parser);
-        if (!parser.isDone()) try parser.finishOnClose();
+        if (!parser.isDone() or self.pump.wifi_disconnected or self.pump.ipd_remaining != 0) {
+            try parser.finishOnClose(self.pump.wifi_disconnected, self.pump.ipd_remaining != 0);
+        }
+        if (parser.content_length) |cl| {
+            if (parser.body_len != cl) return error.TruncatedResponse;
+        }
     }
 
     fn sendAll(self: *HttpClient, head: []const u8, body: []const u8, parser: *HttpParser) Error!void {
@@ -760,6 +650,7 @@ pub const HttpClient = struct {
 
     fn satisfied(self: *const HttpClient, want: Want, parser: ?*const HttpParser) bool {
         const p = &self.pump;
+        if (p.wifi_disconnected) return true;
         return switch (want) {
             .ok_or_err => p.ok or p.err,
             .prompt => p.prompt or p.err or p.closed,
@@ -774,6 +665,11 @@ pub const HttpClient = struct {
         var last_ms: ?u64 = xport.nowMs();
         var tmp: [64]u8 = undefined;
         while (!self.satisfied(want, parser)) {
+            if (!xport.online()) {
+                self.pump.wifi_disconnected = true;
+                self.pump.closed = true;
+                break;
+            }
             const n = try xport.read(&tmp);
             var first_err: ?Error = null; // keep framing in sync after a decode error
             for (tmp[0..n]) |b| self.pump.feed(b, if (first_err == null) parser else null) catch |e| {
@@ -797,20 +693,9 @@ pub const HttpClient = struct {
                 }
             }
         }
+        if (self.pump.wifi_disconnected and want != .http_done) return error.Offline;
     }
 };
-
-fn joinParts(out: []u8, parts: []const []const u8) Error![]const u8 {
-    var w: BufWriter = .{ .buf = out };
-    for (parts) |p| w.put(p) catch return error.InvalidUrl;
-    return w.slice();
-}
-
-fn trimTrailingSlash(s: []const u8) []const u8 {
-    var end = s.len;
-    while (end > 0 and s[end - 1] == '/') end -= 1;
-    return s[0..end];
-}
 
 /// KOSync (`koreader-sync-server`) vendor media type.
 pub const kosync_accept: []const u8 = "application/vnd.koreader.v1+json";
@@ -877,33 +762,6 @@ pub fn fetchOpdsFeed(client: *HttpClient, url: []const u8, authorization: ?[]con
         n = 1;
     }
     return client.request(.{ .method = .get, .url = url, .headers = hdr[0..n], .accept = opds_accept }, resp_buf);
-}
-
-/// Resolves an OPDS `href` (absolute, `//host`, `/path`, or relative) against the
-/// feed URL into `out`, returning a validated absolute URL.
-pub fn resolveHref(base_url: []const u8, href: []const u8, out: []u8) Error![]const u8 {
-    const base = try parseUrl(base_url);
-    try checkNoCrlf(href);
-    if (href.len == 0) return error.InvalidUrl;
-    var w: BufWriter = .{ .buf = out };
-    writeResolved(&w, base, href) catch return error.InvalidUrl;
-    _ = try parseUrl(w.slice());
-    return w.slice();
-}
-
-fn writeResolved(w: *BufWriter, base: Url, href: []const u8) error{Overflow}!void {
-    if (std.mem.startsWith(u8, href, "http://") or std.mem.startsWith(u8, href, "https://")) return w.put(href);
-    if (std.mem.startsWith(u8, href, "//")) return w.putAll(&.{ base.scheme.prefix()[0 .. base.scheme.prefix().len - 2], href });
-    try w.putAll(&.{ base.scheme.prefix(), base.host });
-    if (base.port != base.scheme.defaultPort()) {
-        try w.put(":");
-        try w.putDec(base.port);
-    }
-    if (href[0] != '/') {
-        const path_only = base.path[0 .. std.mem.indexOfScalar(u8, base.path, '?') orelse base.path.len];
-        try w.put(path_only[0 .. (std.mem.lastIndexOfScalar(u8, path_only, '/') orelse 0) + 1]);
-    }
-    try w.put(href);
 }
 
 /// `POST` JSON with an optional `Authorization: Bearer <api_key>` header.
@@ -1498,4 +1356,39 @@ test "HttpClient.waitFor terminates via hard poll caps even when nowMs returns a
     try std.testing.expectError(error.Timeout, client.get("http://example.com/", &.{}, &resp_buf));
     try std.testing.expect(st.reads <= 64);
     try std.testing.expect(client.polls_used >= 16);
+}
+
+test "WIFI DISCONNECT URC and unframed HTTP/1.1 close reject truncated bodies immediately (never 200 OK)" {
+    var buf: [128]u8 = undefined;
+
+    // 1. HTTP/1.1 body_close (no Content-Length / no chunked) MUST reject as TruncatedResponse.
+    var unframed: MockEsp = .{ .http_response = "HTTP/1.1 200 OK\r\n\r\nhalf-payload" };
+    var c1 = HttpClient.init(unframed.transport(), .{});
+    try std.testing.expectError(error.TruncatedResponse, c1.get("http://example.invalid/", &.{}, &buf));
+
+    // 2. WIFI DISCONNECT URC mid-Content-Length body aborts immediately as TruncatedResponse (no 60 s hang).
+    var wifi_drop: MockEsp = .{
+        .raw_rx_after_send = "+IPD,40:HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npart\r\nWIFI DISCONNECT\r\n",
+        .close_after = false,
+    };
+    var c2 = HttpClient.init(wifi_drop.transport(), .{ .idle_poll_limit = 50_000 });
+    try std.testing.expectError(error.TruncatedResponse, c2.get("http://example.invalid/", &.{}, &buf));
+    try std.testing.expect(c2.polls_used < 100);
+
+    // 3. WIFI DISCONNECT URC during HTTP/1.0 close-delimited body also rejects as TruncatedResponse.
+    var drop_10: MockEsp = .{
+        .raw_rx_after_send = "+IPD,23:HTTP/1.0 200 OK\r\n\r\nhalf\r\nWIFI DISCONNECT\r\n",
+        .close_after = false,
+    };
+    var c3 = HttpClient.init(drop_10.transport(), .{ .idle_poll_limit = 50_000 });
+    try std.testing.expectError(error.TruncatedResponse, c3.get("http://example.invalid/", &.{}, &buf));
+
+    // 4. WIFI DISCONNECT before any status line arrives aborts immediately as Offline.
+    var drop_early: MockEsp = .{
+        .raw_rx_after_send = "\r\nWIFI DISCONNECT\r\n",
+        .close_after = false,
+    };
+    var c4 = HttpClient.init(drop_early.transport(), .{ .idle_poll_limit = 50_000 });
+    try std.testing.expectError(error.Offline, c4.get("http://example.invalid/", &.{}, &buf));
+    try std.testing.expect(c4.polls_used < 100);
 }

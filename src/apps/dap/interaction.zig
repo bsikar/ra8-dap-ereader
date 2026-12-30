@@ -413,18 +413,28 @@ pub const TouchController = struct {
             switch (app.browse_tab) {
                 .artists => {
                     var names: [dap_lib.max_tracks][]const u8 = undefined;
+                    var ids: [dap_lib.max_tracks]u32 = undefined;
                     const n = app.lib.collectUniqueArtists(&names);
                     if (row < n) {
                         app.selected_index = row;
+                        if (app.lib.collectTracksByArtist(names[row], &ids) <= 1) {
+                            app.handleAction(.{ .play_artist = names[row] });
+                            return .library_track;
+                        }
                         app.handleAction(.{ .drill_artist = names[row] });
                         return .library_drill_open;
                     }
                 },
                 .albums => {
                     var names: [dap_lib.max_tracks][]const u8 = undefined;
+                    var ids: [dap_lib.max_tracks]u32 = undefined;
                     const n = app.lib.collectUniqueAlbums(null, &names);
                     if (row < n) {
                         app.selected_index = row;
+                        if (app.lib.collectTracksByAlbum(names[row], &ids) <= 1) {
+                            app.handleAction(.{ .play_album = names[row] });
+                            return .library_track;
+                        }
                         app.handleAction(.{ .drill_album = .{ .name = names[row], .from_artist = false } });
                         return .library_drill_open;
                     }
@@ -440,9 +450,14 @@ pub const TouchController = struct {
                 },
                 .folders => {
                     var names: [dap_lib.max_tracks][]const u8 = undefined;
+                    var ids: [dap_lib.max_tracks]u32 = undefined;
                     const n = app.lib.collectUniqueFolders(&names);
                     if (row < n) {
                         app.selected_index = row;
+                        if (app.lib.collectTracksByFolder(names[row], &ids) <= 1) {
+                            app.handleAction(.{ .play_folder = names[row] });
+                            return .library_track;
+                        }
                         app.handleAction(.{ .drill_folder = names[row] });
                         return .library_drill_open;
                     }

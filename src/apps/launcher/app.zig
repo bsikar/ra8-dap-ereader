@@ -184,7 +184,7 @@ pub const LauncherApp = struct {
         if (self.live_audio.volume_half_db != volume_half_db or self.live_audio.volume_muted != muted) {
             self.live_audio.volume_half_db = volume_half_db;
             self.live_audio.volume_muted = muted;
-            if (self.dirty_refresh == .none) self.dirty_refresh = .fast_du;
+            if (self.shade.open and self.dirty_refresh == .none) self.dirty_refresh = .fast_du;
         }
     }
 

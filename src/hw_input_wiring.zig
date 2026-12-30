@@ -14,6 +14,8 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const board = @import("board");
+const launcher_layout = @import("apps/launcher/layout.zig");
+const launcher_shade_render = @import("apps/launcher/shade_render.zig");
 
 const tg = board.touch_gestures;
 const be = board.button_ergonomics;
@@ -250,7 +252,7 @@ pub fn InputWiring(comptime FwOs: type) type {
     return struct {
         const Self = @This();
 
-        pub const move_throttle_ms: u64 = 40;
+        pub const move_throttle_ms: u64 = 50;
         pub const move_min_delta_px: u16 = 12;
         pub const burst_settle_ms: u64 = 400;
 
@@ -259,11 +261,17 @@ pub fn InputWiring(comptime FwOs: type) type {
         input_queue: InputQueue = .{},
         button_remap: board.orientation_mgr.ButtonRemapConfig = .{},
         power_ux: board.orientation_mgr.PowerUxManager = board.orientation_mgr.PowerUxManager.init(0),
-        pocket_hold: board.dap_extras.PocketHoldLock = .{},
+        pocket_hold: board.dap_extras.PocketHoldLock = .{ .allow_volume_when_locked = true },
         cover_sleeping: bool = false,
         sleep_screen_rendered: bool = false,
         open_shade_direct: bool = false,
         hud_on_screen: bool = false,
+        overlay_shade_open: bool = false,
+        overlay_playing: bool = false,
+        overlay_vol_half_db: i16 = -40,
+        overlay_vol_muted: bool = false,
+        overlay_title_buf: [64]u8 = @splat(0),
+        overlay_title_len: u8 = 0,
         last_move_ms: u64 = 0,
         last_move_x: u16 = 0,
         last_move_y: u16 = 0,
@@ -293,6 +301,7 @@ pub fn InputWiring(comptime FwOs: type) type {
         /// Feed one decoded TT21100 sample (or `null` for an idle tick) and route gestures.
         /// Enforces screen-off touch lockout, PocketHoldLock, palm rejection, and 2-finger pinch.
         pub fn feedTouch(self: *Self, sys: anytype, sample: ?TouchSample, now_ms: u64) bool {
+            self.syncShadeMediator(sys, now_ms);
             if (self.isDisplaySleeping()) {
                 if (self.gestures.isDown()) _ = self.gestures.release(now_ms);
                 return false;
@@ -347,11 +356,14 @@ pub fn InputWiring(comptime FwOs: type) type {
                 switch (ev.kind) {
                     .move => {
                         if (comptime !@hasField(FwOs.TouchAction, "move")) continue;
-                        const dt_ok = ev.timestamp_ms == 0 or (ev.timestamp_ms -| self.last_move_ms) >= move_throttle_ms;
                         const dist_x: u16 = if (ev.x >= self.last_move_x) ev.x - self.last_move_x else self.last_move_x - ev.x;
                         const dist_y: u16 = if (ev.y >= self.last_move_y) ev.y - self.last_move_y else self.last_move_y - ev.y;
-                        if (!dt_ok and dist_x < move_min_delta_px and dist_y < move_min_delta_px) continue;
-                        self.last_move_ms = ev.timestamp_ms;
+                        const first_move = (self.last_move_ms == 0);
+                        if (!first_move) {
+                            if (ev.timestamp_ms > 0 and (ev.timestamp_ms -| self.last_move_ms) < move_throttle_ms) continue;
+                            if (dist_x < move_min_delta_px and dist_y < move_min_delta_px) continue;
+                        }
+                        self.last_move_ms = if (ev.timestamp_ms > 0) ev.timestamp_ms else 1;
                         self.last_move_x = ev.x;
                         self.last_move_y = ev.y;
                         self.gestures_routed +|= 1;
@@ -427,7 +439,16 @@ pub fn InputWiring(comptime FwOs: type) type {
                         if (pushTouchEvent(sys, .swipe_right, ev.start_x, ev.start_y, ev.dx, ev.dy, 1000)) consumed = true;
                         continue;
                     },
-                    .down, .up, .cancel => continue,
+                    .down => {
+                        self.last_move_ms = 0;
+                        self.last_move_x = ev.x;
+                        self.last_move_y = ev.y;
+                        continue;
+                    },
+                    .up, .cancel => {
+                        self.last_move_ms = 0;
+                        continue;
+                    },
                 }
             }
             return consumed;
@@ -470,13 +491,107 @@ pub fn InputWiring(comptime FwOs: type) type {
             };
         }
 
-        /// Toggle audio play/pause keeping `DapApp.playback` synchronized with `services.audio`
-        /// so `servicePlaybackStream` never self-unpauses on the next tick.
+        fn isAudioActive(sys: anytype) bool {
+            if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                return sys.dap_app.inner.playback == .playing or sys.dap_app.inner.playback == .paused;
+            }
+            return false;
+        }
+
+        /// Toggle audio play/pause keeping `DapApp.playback`, `hw_services.wav_streaming`,
+        /// and `services.audio` atomically synchronized so SD streaming never fights pause.
         fn togglePocketPlayPause(sys: anytype) void {
             if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
                 sys.dap_app.inner.handleAction(.toggle_play_pause);
+                const now_playing = (sys.dap_app.inner.playback == .playing);
+                if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
+                    if (!now_playing) {
+                        sys.hw_services.wav_streaming = false;
+                    } else if (sys.dap_app.inner.loaded_track != null) {
+                        sys.hw_services.wav_streaming = true;
+                    }
+                }
+                if (now_playing) {
+                    if (@hasDecl(@TypeOf(sys.runtime.services.audio), "play")) {
+                        sys.runtime.services.audio.play() catch {};
+                    } else {
+                        sys.runtime.services.audio.togglePlayPause() catch {};
+                    }
+                } else {
+                    if (@hasDecl(@TypeOf(sys.runtime.services.audio), "pause")) {
+                        sys.runtime.services.audio.pause() catch {};
+                    } else {
+                        sys.runtime.services.audio.togglePlayPause() catch {};
+                    }
+                }
+                return;
             }
             sys.runtime.services.audio.togglePlayPause() catch {};
+        }
+
+        fn stepGlobalAudioVolume(self: *Self, sys: anytype, delta_up: bool, steps: u8, now_ms: u64) void {
+            if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                if (delta_up) {
+                    sys.dap_app.inner.handleAction(.{ .volume_up = steps });
+                } else {
+                    sys.dap_app.inner.handleAction(.{ .volume_down = steps });
+                }
+                const half_db: i16 = -@as(i16, sys.dap_app.inner.dsp_state.volume.attenuationHalfDb());
+                if (@hasDecl(@TypeOf(sys.runtime.services.audio), "setVolumeHalfDb")) {
+                    sys.runtime.services.audio.setVolumeHalfDb(half_db) catch {};
+                }
+                if (!self.isDisplaySleeping()) {
+                    const label: []const u8 = switch (sys.dap_app.inner.out_ctrl.route) {
+                        .se_3_5mm => "3.5mm SE",
+                        .bal_4_4mm => "4.4mm BAL",
+                        .bluetooth => "Bluetooth",
+                        .usb_dac => "USB DAC",
+                    };
+                    self.buttons.volume_hud.showFor(now_ms, volume_hud_ms, half_db, sys.dap_app.inner.dsp_state.volume.muted, label);
+                    sys.runtime.compositor.markDirty(.{ .x = hud_rect.x, .y = hud_rect.y, .w = hud_rect.w, .h = hud_rect.h }, .du);
+                }
+                return;
+            }
+            const btn: FwOs.Button = if (delta_up) .volume_up else .volume_down;
+            _ = pressRelease(sys, btn, false);
+            if (!self.isDisplaySleeping()) self.showVolumeHud(sys, now_ms);
+        }
+
+        /// Synchronizes QuickShade inline audio/hold-lock controls bidirectionally with
+        /// `PocketHoldLock`, `DapApp`, `hw_services`, and `services.audio`.
+        pub fn syncShadeMediator(self: *Self, sys: anytype, now_ms: u64) void {
+            if (comptime !@hasField(@TypeOf(sys.*), "launcher_app")) return;
+            const sh = &sys.launcher_app.inner.shade;
+            if (sh.consumePendingPocketHold()) |want_lock| {
+                if (want_lock) self.pocket_hold.lock(true) else self.pocket_hold.unlock();
+                self.pocket_hold_toggles +|= 1;
+            }
+            _ = sh.syncPocketHold(self.pocket_hold.isLocked());
+            switch (sh.consumePendingAudioCmd()) {
+                .none => {},
+                .prev_track => if (comptime @hasField(@TypeOf(sys.*), "dap_app")) sys.dap_app.inner.handleAction(.prev_track),
+                .toggle_play_pause => togglePocketPlayPause(sys),
+                .next_track => if (comptime @hasField(@TypeOf(sys.*), "dap_app")) sys.dap_app.inner.handleAction(.next_track),
+                .volume_down => self.stepGlobalAudioVolume(sys, false, 2, now_ms),
+                .volume_up => self.stepGlobalAudioVolume(sys, true, 2, now_ms),
+                .toggle_mute => if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                    sys.dap_app.inner.handleAction(.toggle_mute);
+                },
+            }
+            if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                const vol = &sys.dap_app.inner.dsp_state.volume;
+                const hdb: i16 = -@as(i16, vol.attenuationHalfDb());
+                sys.launcher_app.inner.syncAudioVolume(hdb, vol.muted);
+                self.overlay_vol_half_db = hdb;
+                self.overlay_vol_muted = vol.muted;
+                self.overlay_playing = (sys.dap_app.inner.playback == .playing);
+                const t = if (sys.dap_app.inner.currentTrack()) |tr| tr.title() else "";
+                const tn = @min(t.len, self.overlay_title_buf.len);
+                @memcpy(self.overlay_title_buf[0..tn], t[0..tn]);
+                self.overlay_title_len = @intCast(tn);
+            }
+            const on_launcher = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+            self.overlay_shade_open = (!on_launcher and sh.open);
         }
 
         /// Auto-pause wired DAP playback when headphones are unplugged (3.5 mm / 4.4 mm).
@@ -505,18 +620,20 @@ pub fn InputWiring(comptime FwOs: type) type {
         }
 
         fn dispatchVolumeKey(self: *Self, sys: anytype, btn: FwOs.Button, now_ms: u64) void {
+            if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                self.stepGlobalAudioVolume(sys, btn == .volume_up, 2, now_ms);
+                return;
+            }
             const pre = sys.runtime.services.audio.status();
             const active_id = if (sys.runtime.apps.activeApp()) |a| a.id else "";
             const handled = pressRelease(sys, btn, false);
             const post = sys.runtime.services.audio.status();
             const audio_changed = post.volume_half_db != pre.volume_half_db or post.muted != pre.muted;
-            // Suppress stale Volume HUD when a non-audio app (e.g. Reader zoom, Camera EV, Settings)
-            // consumed the volume key without changing audio volume or mute.
             const non_audio_consumer = handled and !audio_changed and
                 (std.mem.eql(u8, active_id, "reader") or
                     std.mem.eql(u8, active_id, "camera") or
                     std.mem.eql(u8, active_id, "settings"));
-            if (!non_audio_consumer) {
+            if (!non_audio_consumer and !self.isDisplaySleeping()) {
                 self.showVolumeHud(sys, now_ms);
             }
         }
@@ -548,15 +665,7 @@ pub fn InputWiring(comptime FwOs: type) type {
                     sys.runtime.quick_shade_requested = true;
                     self.open_shade_direct = true;
                 },
-                .sleep_now => {
-                    if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
-                        _ = sys.hw_services.flushDeviceStateIfDirty(true);
-                    }
-                    _ = self.power_ux.requestManualSleep(now_ms);
-                    sys.runtime.services.power.requestSleep() catch {};
-                    self.sleep_requests +|= 1;
-                    self.renderSleepScreen(sys);
-                },
+                .sleep_now => self.enterManualSleep(sys, now_ms),
                 .toggle_frontlight => {
                     if (comptime @hasField(@TypeOf(sys.runtime.compositor), "frontlight")) {
                         sys.runtime.compositor.frontlight.enabled = !sys.runtime.compositor.frontlight.enabled;
@@ -643,6 +752,7 @@ pub fn InputWiring(comptime FwOs: type) type {
                 if (ev.kind == .chord_pocket_hold) {
                     _ = self.pocket_hold.filterEvent(.hold_switch_toggle, now_ms);
                     self.pocket_hold_toggles +|= 1;
+                    if (comptime @hasField(@TypeOf(sys.*), "launcher_app")) _ = sys.launcher_app.inner.shade.syncPocketHold(self.pocket_hold.isLocked());
                     self.buttons_routed +|= 1;
                     consumed = true;
                     continue;
@@ -653,6 +763,20 @@ pub fn InputWiring(comptime FwOs: type) type {
                     // Screen-off lockout: when sleeping, only wake & pocket audio keys are allowed
                     // (blocks accidental pocket Camera shutter backdoor and page-turn wakeups).
                     if (self.isDisplaySleeping()) {
+                        if ((ev.kind == .page_next_short or ev.kind == .page_prev_short or ev.kind == .page_next_long or ev.kind == .page_prev_long) and isAudioActive(sys)) {
+                            if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                                switch (ev.kind) {
+                                    .page_next_short => sys.dap_app.inner.handleAction(.next_track),
+                                    .page_prev_short => sys.dap_app.inner.handleAction(.prev_track),
+                                    .page_next_long => sys.dap_app.inner.seekByMs(15_000),
+                                    .page_prev_long => sys.dap_app.inner.seekByMs(-15_000),
+                                    else => {},
+                                }
+                                self.buttons_routed +|= steps;
+                                consumed = true;
+                            }
+                            continue;
+                        }
                         const allowed_asleep = switch (ev.kind) {
                             .power_sleep_wake, .vol_up_step, .vol_up_repeat, .vol_down_step, .vol_down_repeat, .chord_play_pause => true,
                             else => false,
@@ -698,13 +822,7 @@ pub fn InputWiring(comptime FwOs: type) type {
                             _ = self.power_ux.wake(now_ms);
                             self.wake(sys);
                         } else {
-                            if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
-                                _ = sys.hw_services.flushDeviceStateIfDirty(true);
-                            }
-                            _ = self.power_ux.requestManualSleep(now_ms);
-                            sys.runtime.services.power.requestSleep() catch {};
-                            self.sleep_requests +|= 1;
-                            self.renderSleepScreen(sys);
+                            self.enterManualSleep(sys, now_ms);
                         }
                     },
                     .power_long_menu => {
@@ -714,14 +832,9 @@ pub fn InputWiring(comptime FwOs: type) type {
                     },
                     .cover_closed => {
                         // Auto-sleep the display/UI but never pause DAP playback (pocket listening).
-                        if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
-                            _ = sys.hw_services.flushDeviceStateIfDirty(true);
-                        }
                         _ = self.power_ux.onCoverChanged(true, now_ms);
                         self.cover_sleeping = true;
-                        sys.runtime.services.power.requestSleep() catch {};
-                        self.sleep_requests +|= 1;
-                        self.renderSleepScreen(sys);
+                        self.commitSleepTransition(sys);
                     },
                     .cover_opened => {
                         _ = self.power_ux.onCoverChanged(false, now_ms);
@@ -730,6 +843,18 @@ pub fn InputWiring(comptime FwOs: type) type {
                 }
             }
             return consumed;
+        }
+
+        fn commitSleepTransition(self: *Self, sys: anytype) void {
+            if (comptime @hasField(@TypeOf(sys.*), "hw_services")) _ = sys.hw_services.flushDeviceStateIfDirty(true);
+            sys.runtime.services.power.requestSleep() catch {};
+            self.sleep_requests +|= 1;
+            self.renderSleepScreen(sys);
+        }
+
+        fn enterManualSleep(self: *Self, sys: anytype, now_ms: u64) void {
+            _ = self.power_ux.requestManualSleep(now_ms);
+            self.commitSleepTransition(sys);
         }
 
         fn wake(self: *Self, sys: anytype) void {
@@ -749,6 +874,7 @@ pub fn InputWiring(comptime FwOs: type) type {
         /// Sample the 6 buttons + Hall cover over MMIO, check wired headphone unplug auto-pause,
         /// service the post-burst GC16 settle timer, and route queued events.
         pub fn pollButtons(self: *Self, sys: anytype, mmio: board.hal_mmio.MmioBus, now_ms: u64) bool {
+            self.syncShadeMediator(sys, now_ms);
             const batch = self.buttons.pollMmio(mmio, now_ms);
             var consumed = self.routeButtons(sys, batch, now_ms);
             const jack_35_in = !board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_jack_det_35_n).readHigh();
@@ -758,14 +884,7 @@ pub fn InputWiring(comptime FwOs: type) type {
                 self.burst_settle_due_ms = 0;
                 sys.runtime.compositor.dirty.markAll(.gc16);
             }
-            if (self.power_ux.tick(now_ms) == .enter_sleep_idle) {
-                if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
-                    _ = sys.hw_services.flushDeviceStateIfDirty(true);
-                }
-                sys.runtime.services.power.requestSleep() catch {};
-                self.sleep_requests +|= 1;
-                self.renderSleepScreen(sys);
-            }
+            if (self.power_ux.tick(now_ms) == .enter_sleep_idle) self.commitSleepTransition(sys);
             if (self.hud_on_screen and !self.buttons.volume_hud.isVisible(now_ms)) {
                 sys.runtime.compositor.dirty.markAll(.du); // erase the pill on the next frame
             }
@@ -774,14 +893,29 @@ pub fn InputWiring(comptime FwOs: type) type {
 
         /// Composite the Volume HUD pill into the gray4 framebuffer right before EPD flush.
         pub fn drawOverlay(self: *Self, fb: []u8, now_ms: u64) void {
-            const hud = &self.buttons.volume_hud;
-            self.hud_on_screen = hud.isVisible(now_ms);
-            if (!self.hud_on_screen) return;
             const w = board.epd_port9_driver.panel_width;
             const h = board.epd_port9_driver.panel_height;
             if (fb.len < ui_gfx.Surface.bytesPerRow(w, .gray4) * h) return;
-            var surf = ui_gfx.Surface.init(w, h, fb, .gray4);
             const th = &ui_gfx.Theme.epaper_light;
+            if (self.overlay_shade_open and h > 40) {
+                var root_s = ui_gfx.Surface.init(w, h, fb, .gray4);
+                var sub_s = root_s.subSurface(ui_gfx.Rect.init(0, 40, w, h -| 40));
+                const sctx = ui_gfx.RenderCtx{ .surf = &sub_s, .theme = th };
+                const slo = launcher_layout.Layout.compute(sub_s.width(), sub_s.height(), th.pad_screen);
+                launcher_shade_render.drawHoldLockPill(sctx, &slo, self.pocket_hold.isLocked());
+                launcher_shade_render.drawMediaVolumeStrip(
+                    sctx,
+                    &slo,
+                    self.overlay_playing,
+                    self.overlay_title_buf[0..self.overlay_title_len],
+                    self.overlay_vol_half_db,
+                    self.overlay_vol_muted,
+                );
+            }
+            const hud = &self.buttons.volume_hud;
+            self.hud_on_screen = hud.isVisible(now_ms);
+            if (!self.hud_on_screen) return;
+            var surf = ui_gfx.Surface.init(w, h, fb, .gray4);
             ui_gfx.fillRoundedRect(&surf, hud_rect, 44, th.ink);
             var db_buf: [24]u8 = undefined;
             const db = if (hud.muted) "Muted" else hud.formatDb(&db_buf);
@@ -800,97 +934,6 @@ fn joinHud(out: []u8, a: []const u8, b: []const u8) []const u8 {
     @memcpy(out[a.len + sep.len ..][0..b.len], b);
     return out[0 .. a.len + sep.len + b.len];
 }
-
-const FakeOs = struct {
-    pub const TouchAction = enum { down, move, up, cancel, tap, long_press, swipe_left, swipe_right, swipe_up, swipe_down, pinch_in, pinch_out };
-    pub const Button = enum { page_next, page_prev, volume_up, volume_down, home, back, shutter };
-    pub const TouchEvent = struct { action: TouchAction, x: u16, y: u16, dx: i16 = 0, dy: i16 = 0, scale_permille: u16 = 1000 };
-    pub const ButtonEvent = struct { button: Button, pressed: bool, long_press: bool = false };
-};
-
-const FakeSys = struct {
-    const Route = enum { se_3_5mm, bal_4_4mm, bluetooth, usb_dac };
-    const AudioSt = struct { volume_half_db: i16 = -40, muted: bool = false, route: Route = .bal_4_4mm };
-    runtime: struct {
-        quick_shade_requested: bool = false,
-        touches: [24]FakeOs.TouchEvent = undefined,
-        touch_len: usize = 0,
-        presses: u32 = 0,
-        long_presses: u32 = 0,
-        launched_camera: bool = false,
-        went_home: bool = false,
-        shutter_presses: u32 = 0,
-        active_id: []const u8 = "reader",
-        apps: struct {
-            id: []const u8 = "reader",
-            fn activeApp(a: *@This()) ?*@This() {
-                return a;
-            }
-        } = .{},
-        services: struct {
-            audio: struct {
-                st: AudioSt = .{},
-                toggles: u32 = 0,
-                fn status(a: *const @This()) AudioSt {
-                    return a.st;
-                }
-                fn togglePlayPause(a: *@This()) error{X}!void {
-                    a.toggles += 1;
-                }
-            } = .{},
-            power: struct {
-                sleep_requested: bool = false,
-                fn requestSleep(p: *@This()) error{X}!void {
-                    p.sleep_requested = true;
-                }
-            } = .{},
-        } = .{},
-        compositor: struct {
-            full: u32 = 0,
-            dirty_rects: u32 = 0,
-            dirty: struct {
-                marks: u32 = 0,
-                fn markAll(d: *@This(), _: anytype) void {
-                    d.marks += 1;
-                }
-            } = .{},
-            fn forceFullRefresh(c: *@This()) void {
-                c.full += 1;
-            }
-            fn markDirty(c: *@This(), _: ui_gfx.Rect, _: anytype) void {
-                c.dirty_rects += 1;
-            }
-        } = .{},
-        fn pushTouch(r: *@This(), ev: FakeOs.TouchEvent) bool {
-            r.touches[r.touch_len] = ev;
-            r.touch_len += 1;
-            return true;
-        }
-        fn pushButton(r: *@This(), ev: FakeOs.ButtonEvent) bool {
-            if (ev.pressed) r.presses += 1;
-            if (ev.pressed and ev.long_press) r.long_presses += 1;
-            if (ev.pressed and ev.button == .shutter) r.shutter_presses += 1;
-            if (ev.pressed and (ev.button == .volume_up or ev.button == .volume_down)) {
-                r.services.audio.st.volume_half_db += if (ev.button == .volume_up) 2 else -2;
-            }
-            return true;
-        }
-        pub fn goHome(r: *@This()) error{X}!void {
-            r.went_home = true;
-        }
-        fn launchApp(r: *@This(), id: []const u8) error{X}!void {
-            r.launched_camera = std.mem.eql(u8, id, "camera");
-        }
-    } = .{},
-    camera_app: struct {
-        inner: struct {
-            shots: u32 = 0,
-            fn handleAction(c: *@This(), _: anytype) void {
-                c.shots += 1;
-            }
-        } = .{},
-    } = .{},
-};
 
 test "TT21100 packet decode, top-edge QuickShade pull, swipes and taps route through fw_os" {
     // Lift / empty / malformed / active packets.
@@ -1226,4 +1269,171 @@ test "InputWiring routes 2-finger pinch, palm rejection, drag move, bottom-edge 
     const popped = q.popCoalesced().?;
     try std.testing.expectEqual(@as(u16, 3), popped.repeat_steps);
     try std.testing.expectEqual(@as(u32, 2), q.coalesced_page_steps);
+}
+
+const FakeOs = struct {
+    pub const TouchAction = enum { down, move, up, cancel, tap, long_press, swipe_left, swipe_right, swipe_up, swipe_down, pinch_in, pinch_out };
+    pub const Button = enum { page_next, page_prev, volume_up, volume_down, home, back, shutter };
+    pub const TouchEvent = struct { action: TouchAction, x: u16, y: u16, dx: i16 = 0, dy: i16 = 0, scale_permille: u16 = 1000 };
+    pub const ButtonEvent = struct { button: Button, pressed: bool, long_press: bool = false };
+};
+
+const FakeSys = struct {
+    const Route = enum { se_3_5mm, bal_4_4mm, bluetooth, usb_dac };
+    const AudioSt = struct { volume_half_db: i16 = -40, muted: bool = false, route: Route = .bal_4_4mm };
+    runtime: struct {
+        quick_shade_requested: bool = false,
+        touches: [24]FakeOs.TouchEvent = undefined,
+        touch_len: usize = 0,
+        presses: u32 = 0,
+        long_presses: u32 = 0,
+        launched_camera: bool = false,
+        went_home: bool = false,
+        shutter_presses: u32 = 0,
+        active_id: []const u8 = "reader",
+        apps: struct {
+            id: []const u8 = "reader",
+            fn activeApp(a: *@This()) ?*@This() {
+                return a;
+            }
+        } = .{},
+        services: struct {
+            audio: struct {
+                st: AudioSt = .{},
+                toggles: u32 = 0,
+                fn status(a: *const @This()) AudioSt {
+                    return a.st;
+                }
+                fn togglePlayPause(a: *@This()) error{X}!void {
+                    a.toggles += 1;
+                }
+            } = .{},
+            power: struct {
+                sleep_requested: bool = false,
+                fn requestSleep(p: *@This()) error{X}!void {
+                    p.sleep_requested = true;
+                }
+            } = .{},
+        } = .{},
+        compositor: struct {
+            full: u32 = 0,
+            dirty_rects: u32 = 0,
+            dirty: struct {
+                marks: u32 = 0,
+                fn markAll(d: *@This(), _: anytype) void {
+                    d.marks += 1;
+                }
+            } = .{},
+            fn forceFullRefresh(c: *@This()) void {
+                c.full += 1;
+            }
+            fn markDirty(c: *@This(), _: ui_gfx.Rect, _: anytype) void {
+                c.dirty_rects += 1;
+            }
+        } = .{},
+        fn pushTouch(r: *@This(), ev: FakeOs.TouchEvent) bool {
+            r.touches[r.touch_len] = ev;
+            r.touch_len += 1;
+            return true;
+        }
+        fn pushButton(r: *@This(), ev: FakeOs.ButtonEvent) bool {
+            if (ev.pressed) r.presses += 1;
+            if (ev.pressed and ev.long_press) r.long_presses += 1;
+            if (ev.pressed and ev.button == .shutter) r.shutter_presses += 1;
+            if (ev.pressed and (ev.button == .volume_up or ev.button == .volume_down)) {
+                r.services.audio.st.volume_half_db += if (ev.button == .volume_up) 2 else -2;
+            }
+            return true;
+        }
+        pub fn goHome(r: *@This()) error{X}!void {
+            r.went_home = true;
+        }
+        fn launchApp(r: *@This(), id: []const u8) error{X}!void {
+            r.launched_camera = std.mem.eql(u8, id, "camera");
+        }
+    } = .{},
+    camera_app: struct {
+        inner: struct {
+            shots: u32 = 0,
+            fn handleAction(c: *@This(), _: anytype) void {
+                c.shots += 1;
+            }
+        } = .{},
+    } = .{},
+};
+
+test "RA8FW-2359 and RA8FW-2360: global Vol+/- never hijacked by Reader, pocket sleep tracks work silently, and QuickShade Hold/Audio mediator syncs" {
+    const dap_mod = @import("apps/dap/root.zig");
+    const launcher_mod = @import("apps/launcher/root.zig");
+    const HybridSys = struct {
+        runtime: @TypeOf((FakeSys{}).runtime) = .{},
+        camera_app: @TypeOf((FakeSys{}).camera_app) = .{},
+        dap_app: struct { inner: dap_mod.DapApp = dap_mod.DapApp.init() } = .{},
+        launcher_app: struct { inner: launcher_mod.LauncherApp = launcher_mod.LauncherApp.init() } = .{},
+        hw_services: struct {
+            wav_streaming: bool = true,
+            cam_ready: bool = false,
+            orient_mgr: struct {
+                config: struct { locked: bool = false } = .{},
+                fn buttonsFlipped(_: *const @This()) bool {
+                    return false;
+                }
+                fn setLocked(o: *@This(), v: bool) void {
+                    o.config.locked = v;
+                }
+            } = .{},
+            fn flushDeviceStateIfDirty(_: *@This(), _: bool) bool {
+                return true;
+            }
+        } = .{},
+    };
+    var sys: HybridSys = .{};
+    try sys.dap_app.inner.lib.addTrack(.{ .id = 1, .title = "Time", .artist = "PF", .album = "DSOTM", .duration_ms = 200_000 });
+    try sys.dap_app.inner.lib.addTrack(.{ .id = 2, .title = "Money", .artist = "PF", .album = "DSOTM", .duration_ms = 200_000 });
+    sys.dap_app.inner.handleAction(.{ .play_album = "DSOTM" });
+    try std.testing.expectEqual(dap_mod.app.PlaybackState.playing, sys.dap_app.inner.playback);
+
+    var w: InputWiring(FakeOs) = .{};
+    // 1. Reader is foreground: hardware VOL_UP adjusts DAP volume globally, NEVER forwarded to Reader!
+    const vol0 = sys.dap_app.inner.dsp_state.volume.step;
+    var vb: be.EventBatch = .{};
+    vb.push(.{ .kind = .vol_up_step, .timestamp_ms = 100 });
+    _ = w.routeButtons(&sys, vb, 100);
+    try std.testing.expectEqual(vol0 + 2, sys.dap_app.inner.dsp_state.volume.step);
+    try std.testing.expectEqual(@as(u32, 0), sys.runtime.presses);
+    try std.testing.expect(w.buttons.volume_hud.isVisible(150));
+
+    // 2. QuickShade Hold Lock toggle engages PocketHoldLock with volume allow-list!
+    sys.launcher_app.inner.handleAction(.shade_toggle_pocket_hold);
+    w.syncShadeMediator(&sys, 200);
+    try std.testing.expect(w.pocket_hold.isLocked());
+    try std.testing.expect(!w.feedTouch(&sys, .{ .down = true, .x = 500, .y = 500 }, 220));
+    var vb2: be.EventBatch = .{};
+    vb2.push(.{ .kind = .vol_down_step, .timestamp_ms = 240 });
+    _ = w.routeButtons(&sys, vb2, 240);
+    try std.testing.expectEqual(vol0, sys.dap_app.inner.dsp_state.volume.step);
+
+    // Unlock hold via QuickShade
+    sys.launcher_app.inner.handleAction(.shade_toggle_pocket_hold);
+    w.syncShadeMediator(&sys, 260);
+    try std.testing.expect(!w.pocket_hold.isLocked());
+
+    // 3. Cover sleep: page_next skips track silently without waking E-Ink or turning Reader pages!
+    var cb: be.EventBatch = .{};
+    cb.push(.{ .kind = .cover_closed, .timestamp_ms = 300 });
+    _ = w.routeButtons(&sys, cb, 300);
+    try std.testing.expect(w.isDisplaySleeping());
+    var pb: be.EventBatch = .{};
+    pb.push(.{ .kind = .page_next_short, .timestamp_ms = 400 });
+    _ = w.routeButtons(&sys, pb, 400);
+    try std.testing.expectEqual(@as(u32, 2), sys.dap_app.inner.currentTrack().?.id);
+    try std.testing.expectEqual(@as(u32, 0), sys.runtime.presses);
+    try std.testing.expect(w.isDisplaySleeping());
+
+    // 4. Chord play/pause while sleeping pauses BOTH dap_app and hw_services.wav_streaming atomically!
+    var cp: be.EventBatch = .{};
+    cp.push(.{ .kind = .chord_play_pause, .timestamp_ms = 500 });
+    _ = w.routeButtons(&sys, cp, 500);
+    try std.testing.expectEqual(dap_mod.app.PlaybackState.paused, sys.dap_app.inner.playback);
+    try std.testing.expect(!sys.hw_services.wav_streaming);
 }

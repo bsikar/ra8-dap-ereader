@@ -58,6 +58,8 @@ pub fn Adapter(comptime Os: type) type {
                                 self.inner.handleAction(.next_track);
                             } else if (self.inner.screen == .eq_editor) {
                                 self.inner.handleAction(.eq_select_next_band);
+                            } else if (self.inner.currentLibraryItemCount() > 12) {
+                                self.inner.handleAction(.lib_page_next);
                             } else {
                                 self.inner.handleAction(.next_browse_tab);
                             }
@@ -70,6 +72,8 @@ pub fn Adapter(comptime Os: type) type {
                                 self.inner.handleAction(.prev_track);
                             } else if (self.inner.screen == .eq_editor) {
                                 self.inner.handleAction(.eq_select_prev_band);
+                            } else if (self.inner.currentLibraryItemCount() > 12) {
+                                self.inner.handleAction(.lib_page_prev);
                             } else {
                                 self.inner.handleAction(.prev_browse_tab);
                             }
@@ -78,6 +82,8 @@ pub fn Adapter(comptime Os: type) type {
                         .back => {
                             if (self.inner.track_modal != .none) {
                                 self.inner.handleAction(.dismiss_track_modal);
+                            } else if (self.inner.screen == .library and self.inner.lib_nav.isDrilled()) {
+                                self.inner.handleAction(.drill_back);
                             } else if (self.inner.screen == .library) {
                                 ui_gfx.surface.goHome(ctx);
                             } else {
@@ -99,6 +105,8 @@ pub fn Adapter(comptime Os: type) type {
                         .long_press => .long_press,
                         .swipe_left => .swipe_left,
                         .swipe_right => .swipe_right,
+                        .swipe_up => .swipe_up,
+                        .swipe_down => .swipe_down,
                         else => return false,
                     };
                     const was_library = (self.inner.screen == .library);

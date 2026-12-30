@@ -10,6 +10,7 @@ pub const app = @import("app.zig");
 pub const os_adapter = @import("os_adapter.zig");
 pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
+pub const shade_render = @import("shade_render.zig");
 pub const ui_wiring = @import("ui_wiring.zig");
 pub const status_bar = @import("status_bar.zig");
 pub const interaction = @import("interaction.zig");

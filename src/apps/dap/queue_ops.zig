@@ -83,3 +83,72 @@ pub fn restoreNaturalOrder(queue: []u32, natural_queue: []const u32, queue_len: 
         }
     }
 }
+
+pub fn pruneAfterRescan(
+    lib: anytype,
+    queue: []u32,
+    natural_queue: []u32,
+    queue_len: *usize,
+    queue_index: *usize,
+) bool {
+    if (queue_len.* == 0) return false;
+    const active_tid: ?u32 = if (queue_index.* < queue_len.*) queue[queue_index.*] else null;
+    const old_len = queue_len.*;
+    var kept: usize = 0;
+    var new_index: usize = 0;
+    var active_survived = false;
+    for (queue[0..old_len]) |qid| {
+        if (lib.findTrack(qid) != null) {
+            if (active_tid != null and qid == active_tid.?) {
+                new_index = kept;
+                active_survived = true;
+            }
+            queue[kept] = qid;
+            kept += 1;
+        }
+    }
+    var nat_kept: usize = 0;
+    for (natural_queue[0..old_len]) |qid| {
+        if (lib.findTrack(qid) != null and nat_kept < kept) {
+            natural_queue[nat_kept] = qid;
+            nat_kept += 1;
+        }
+    }
+    if (nat_kept != kept) @memcpy(natural_queue[0..kept], queue[0..kept]);
+    queue_len.* = kept;
+    if (kept == 0 or !active_survived) {
+        queue_len.* = 0;
+        queue_index.* = 0;
+        return false;
+    }
+    queue_index.* = new_index;
+    return true;
+}
+
+pub fn enqueueManyPlayNext(
+    queue: []u32,
+    natural_queue: []u32,
+    queue_len: *usize,
+    queue_index: *usize,
+    ids: []const u32,
+) void {
+    var i: usize = ids.len;
+    while (i > 0) {
+        i -= 1;
+        enqueuePlayNext(queue, natural_queue, queue_len, queue_index, ids[i]);
+    }
+}
+
+pub fn appendManyToQueue(
+    queue: []u32,
+    natural_queue: []u32,
+    queue_len: *usize,
+    ids: []const u32,
+) void {
+    for (ids) |tid| {
+        if (queue_len.* >= queue.len) break;
+        queue[queue_len.*] = tid;
+        natural_queue[queue_len.*] = tid;
+        queue_len.* += 1;
+    }
+}

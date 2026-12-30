@@ -11,6 +11,9 @@ const library = @import("library.zig");
 const dsp = @import("dsp.zig");
 const output = @import("output.zig");
 const queue_ops = @import("queue_ops.zig");
+const gapless_mod = @import("gapless.zig");
+const lib_nav_mod = @import("library_nav.zig");
+const app_helpers = @import("app_helpers.zig");
 pub const max_queue_len: usize = 1024;
 pub const Screen = enum(u8) {
     library,
@@ -93,6 +96,7 @@ pub const TrackLoaderHook = struct {
     load_track_fn: *const fn (ctx: ?*anyopaque, track: *const library.TrackMeta, start_ms: u32) TrackLoadError!LoadedTrackInfo,
     stream_chunk_fn: ?*const fn (ctx: ?*anyopaque, track_id: u32, byte_offset: usize, dst: []u8) TrackLoadError!usize = null,
     on_seek_fn: ?*const fn (ctx: ?*anyopaque, track_id: u32, position_ms: u32) void = null,
+    preload_next_fn: ?*const fn (ctx: ?*anyopaque, track: *const library.TrackMeta) TrackLoadError!LoadedTrackInfo = null,
 };
 pub const Action = union(enum) {
     open_screen: Screen,
@@ -156,6 +160,15 @@ pub const Action = union(enum) {
     cancel_safety_modal,
     lib_page_prev,
     lib_page_next,
+    lib_jump_letter: u8,
+    drill_artist: []const u8,
+    drill_album: struct { name: []const u8, from_artist: bool },
+    drill_folder: []const u8,
+    drill_back,
+    play_drilled_all,
+    open_group_action_sheet: struct { kind: lib_nav_mod.GroupTargetKind, name: []const u8, id: u16, fallback_track_id: u32 },
+    dismiss_track_error,
+    skip_failed_track,
 };
 pub const DapApp = struct {
     pub const app_id: []const u8 = "dap";
@@ -194,6 +207,10 @@ pub const DapApp = struct {
     track_loader: ?TrackLoaderHook = null,
     loaded_track: ?LoadedTrackInfo = null,
     track_load_error: ?TrackLoadError = null,
+    track_load_error_title_buf: [64]u8 = @splat(0),
+    track_load_error_title_len: u8 = 0,
+    gapless: gapless_mod.GaplessController = .{},
+    lib_nav: lib_nav_mod.LibraryViewStack = .{},
     state_changed_ctx: ?*anyopaque = null,
     on_state_changed_fn: ?*const fn (ctx: ?*anyopaque, app: *const DapApp) void = null,
     pub fn init() DapApp {
@@ -217,10 +234,6 @@ pub const DapApp = struct {
     /// Replaces the music library index from SD `/MUSIC` scan entries without heap allocation.
     /// Preserves playback if the active track ID remains present; otherwise stops cleanly.
     pub fn syncLibraryFromSd(self: *DapApp, tracks: []const library.TrackSpec) usize {
-        const active_tid: ?u32 = if (self.queue_len > 0 and self.queue_index < self.queue_len)
-            self.queue[self.queue_index]
-        else
-            null;
         self.lib.clearTracks();
         const cap = self.lib.capacity();
         var loaded: usize = 0;
@@ -230,45 +243,18 @@ pub const DapApp = struct {
             loaded += 1;
         }
         if (self.queue_len > 0) {
-            const old_len = self.queue_len;
-            var kept: usize = 0;
-            var new_index: usize = 0;
-            var active_survived = false;
-            for (self.queue[0..old_len]) |qid| {
-                if (self.lib.findTrack(qid) != null) {
-                    if (active_tid != null and qid == active_tid.?) {
-                        new_index = kept;
-                        active_survived = true;
-                    }
-                    self.queue[kept] = qid;
-                    kept += 1;
-                }
-            }
-            var nat_kept: usize = 0;
-            for (self.natural_queue[0..old_len]) |qid| {
-                if (self.lib.findTrack(qid) != null and nat_kept < kept) {
-                    self.natural_queue[nat_kept] = qid;
-                    nat_kept += 1;
-                }
-            }
-            if (nat_kept != kept) {
-                @memcpy(self.natural_queue[0..kept], self.queue[0..kept]);
-            }
-            self.queue_len = kept;
-            if (kept == 0 or !active_survived) {
-                self.queue_len = 0;
-                self.queue_index = 0;
+            if (queue_ops.pruneAfterRescan(&self.lib, &self.queue, &self.natural_queue, &self.queue_len, &self.queue_index)) {
+                self.refreshGaplessState();
+            } else {
                 self.playback = .stopped;
                 self.position_ms = 0;
                 self.duration_ms = 0;
                 self.loaded_track = null;
                 self.gapless_status = if (self.gapless_enabled) .idle else .disabled;
-            } else {
-                self.queue_index = new_index;
-                self.refreshGaplessState();
             }
         }
         self.selected_index = 0;
+        self.lib_nav.resetAll();
         self.lib_page_offset = 0;
         self.dirty_refresh = .quality_gc16;
         return loaded;
@@ -300,6 +286,22 @@ pub const DapApp = struct {
         if (self.queue_index + 1 < self.queue_len) return self.queue[self.queue_index + 1];
         if (self.repeat == .all) return self.queue[0];
         return null;
+    }
+    pub fn trackLoadErrorTitle(self: *const DapApp) []const u8 {
+        return self.track_load_error_title_buf[0..self.track_load_error_title_len];
+    }
+    pub fn currentLibOffset(self: *const DapApp) usize {
+        return self.lib_nav.currentOffset(self.browse_tab);
+    }
+    pub fn currentLibraryItemCount(self: *const DapApp) usize {
+        return self.lib_nav.itemCount(&self.lib, self.browse_tab);
+    }
+    pub fn syncCpu1PlayedFrames(self: *DapApp, total_tx_frames: u32) void {
+        const ev = self.gapless.advanceCpu1Frames(total_tx_frames, self.playback == .playing and self.queue_len > 0);
+        if (self.playback == .playing and self.queue_len > 0 and self.gapless.sample_clock_active) {
+            self.position_ms = @min(self.gapless.positionMs(), if (self.duration_ms > 0) self.duration_ms else std.math.maxInt(u32));
+        }
+        self.handleGaplessSeamEvent(ev);
     }
     pub fn formatCurrentBadge(self: *const DapApp, out: []u8) []const u8 {
         const track = self.currentTrack() orelse {
@@ -357,86 +359,38 @@ pub const DapApp = struct {
                     self.dirty_refresh = .quality_gc16;
                 }
             },
-            .select_browse_tab => |tab| {
-                self.track_modal = .none;
-                self.browse_tab = tab;
-                self.selected_index = 0;
-                self.lib_page_offset = 0;
-                self.dirty_refresh = .fast_du;
-            },
-            .next_browse_tab => {
-                self.track_modal = .none;
-                self.browse_tab = self.browse_tab.next();
-                self.selected_index = 0;
-                self.lib_page_offset = 0;
-                self.dirty_refresh = .fast_du;
-            },
-            .prev_browse_tab => {
-                self.track_modal = .none;
-                self.browse_tab = self.browse_tab.prev();
-                self.selected_index = 0;
-                self.lib_page_offset = 0;
-                self.dirty_refresh = .fast_du;
-            },
+            .select_browse_tab => |tab| self.switchBrowseTab(tab),
+            .next_browse_tab => self.switchBrowseTab(self.browse_tab.next()),
+            .prev_browse_tab => self.switchBrowseTab(self.browse_tab.prev()),
             .play_track_id => |tid| self.loadSingleAndPlay(tid),
-            .play_artist => |art| {
-                var ids: [max_queue_len]u32 = undefined;
-                const n = self.lib.collectTracksByArtist(art, &ids);
-                if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
-            },
-            .play_album => |alb| {
-                var ids: [max_queue_len]u32 = undefined;
-                const n = self.lib.collectTracksByAlbum(alb, &ids);
-                if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
-            },
-            .play_folder => |fld| {
-                var ids: [max_queue_len]u32 = undefined;
-                const n = self.lib.collectTracksByFolder(fld, &ids);
-                if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
-            },
-            .play_cue_sheet => |cue_id| {
-                for (self.lib.cue_sheets[0..self.lib.cue_count]) |*c| {
-                    if (c.id == cue_id and c.track_count > 0) {
-                        self.loadQueueAndPlay(c.tracks(), 0);
-                        break;
-                    }
-                }
-            },
-            .play_playlist => |pl_id| {
-                if (self.lib.findPlaylist(pl_id)) |pl| {
-                    if (pl.track_count > 0) self.loadQueueAndPlay(pl.tracks(), 0);
-                }
-            },
+            .play_artist => |art| self.playGroup(.artist, art, 0),
+            .play_album => |alb| self.playGroup(.album, alb, 0),
+            .play_folder => |fld| self.playGroup(.folder, fld, 0),
+            .play_cue_sheet => |cue_id| self.playGroup(.cue_sheet, "", cue_id),
+            .play_playlist => |pl_id| self.playGroup(.playlist, "", pl_id),
             .open_track_action_sheet => |tid| {
                 if (self.lib.findTrack(tid) == null) return;
+                self.lib_nav.clearModalGroup();
                 self.modal_track_id = tid;
+                self.track_modal = .action_sheet;
+                self.dirty_refresh = .fast_du;
+            },
+            .open_group_action_sheet => |g| {
+                self.lib_nav.setModalGroup(g.kind, g.name, g.id);
+                self.modal_track_id = g.fallback_track_id;
                 self.track_modal = .action_sheet;
                 self.dirty_refresh = .fast_du;
             },
             .dismiss_track_modal => {
                 if (self.track_modal != .none) {
                     self.track_modal = .none;
+                    self.lib_nav.clearModalGroup();
                     self.dirty_refresh = .fast_du;
                 }
             },
-            .track_action_play_now => {
-                if (self.track_modal != .action_sheet) return;
-                const tid = self.modal_track_id;
-                self.track_modal = .none;
-                self.loadSingleAndPlay(tid);
-            },
-            .track_action_play_next => {
-                if (self.track_modal != .action_sheet) return;
-                const tid = self.modal_track_id;
-                self.track_modal = .none;
-                self.enqueuePlayNext(tid);
-            },
-            .track_action_add_to_queue => {
-                if (self.track_modal != .action_sheet) return;
-                const tid = self.modal_track_id;
-                self.track_modal = .none;
-                self.appendToQueue(tid);
-            },
+            .track_action_play_now => self.applyTrackModalQueueOp(.play_now),
+            .track_action_play_next => self.applyTrackModalQueueOp(.play_next),
+            .track_action_add_to_queue => self.applyTrackModalQueueOp(.append),
             .track_action_info => {
                 if (self.track_modal != .action_sheet) return;
                 if (self.lib.findTrack(self.modal_track_id) == null) {
@@ -515,74 +469,7 @@ pub const DapApp = struct {
                 self.dirty_refresh = .fast_du;
                 self.notifyStateChanged();
             },
-            .eq_select_next_band => {
-                self.dsp_state.selectNextBand();
-                self.dirty_refresh = .fast_du;
-            },
-            .eq_select_prev_band => {
-                self.dsp_state.selectPrevBand();
-                self.dirty_refresh = .fast_du;
-            },
-            .eq_adjust_band => |delta| {
-                self.dsp_state.adjustSelectedBand(delta);
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .toggle_eq => {
-                self.dsp_state.toggleEq();
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .cycle_crossfeed => {
-                self.dsp_state.cycleCrossfeed();
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .cycle_loudness => {
-                self.dsp_state.cycleLoudness();
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .cycle_dac_filter => {
-                self.dsp_state.cycleDacFilter();
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .select_dac_filter => |preset| {
-                self.dsp_state.setDacFilter(preset);
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .toggle_thd_comp => {
-                self.dsp_state.toggleThdComp();
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .adjust_thd_c2 => |d| {
-                self.dsp_state.adjustThdC2(d);
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .adjust_thd_c3 => |d| {
-                self.dsp_state.adjustThdC3(d);
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
-            .adjust_rg_preamp => |d| {
-                self.dsp_state.adjustReplayGainPreamp(d);
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-                self.notifyStateChanged();
-            },
+            .eq_select_next_band, .eq_select_prev_band, .eq_adjust_band, .toggle_eq, .cycle_crossfeed, .cycle_loudness, .cycle_dac_filter, .select_dac_filter, .toggle_thd_comp, .adjust_thd_c2, .adjust_thd_c3, .adjust_rg_preamp => _ = app_helpers.handleDspOrRecorderAction(self, action),
             .select_output_route => |route| {
                 const res = self.out_ctrl.setRoute(route);
                 if (res.accepted) {
@@ -628,83 +515,57 @@ pub const DapApp = struct {
                 self.out_ctrl.signal = sig;
                 if (self.screen == .output_amp) self.dirty_refresh = .fast_du;
             },
-            .recorder_start => {
-                self.recorder.start();
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_pause => {
-                self.recorder.pause();
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_stop_save => {
-                _ = self.recorder.stopAndSave();
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_select_source => |src| {
-                self.recorder.selectSource(src) catch {};
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_gain_delta => |delta| {
-                self.recorder.adjustGainDb(delta);
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_toggle_hpf => {
-                self.recorder.toggleHpf();
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_toggle_mute, .mic_mute_chord => {
-                self.recorder.toggleMute();
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_set_mute => |m| {
-                self.recorder.setMuted(m);
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-            },
-            .recorder_ptt_set => |held| {
-                self.recorder.setPttHeld(held);
-                self.emit(.{ .kind = .sync_dsp });
-                self.dirty_refresh = .fast_du;
-            },
-            .request_desktop_hv_confirm => {
-                if (self.out_ctrl.canEnableDesktop() == .none) {
-                    self.safety_modal = .confirm_desktop_hv;
-                } else {
-                    _ = self.out_ctrl.setAmpMode(.desktop);
-                }
-                self.dirty_refresh = .fast_du;
-            },
-            .request_fixed_line_out_confirm => {
-                if (self.out_ctrl.fixed_line_out) {
-                    _ = self.out_ctrl.setFixedLineOut(false, true);
-                    self.dsp_state.volume.syncRouteCap(self.out_ctrl.effectiveAnalogRoute() == .se_3_5mm, self.out_ctrl.hearing_cap_enabled, false);
-                } else if (self.out_ctrl.effectiveAnalogRoute() != .bt_tx) {
-                    self.safety_modal = .confirm_fixed_line_out;
-                }
-                self.dirty_refresh = .fast_du;
-            },
-            .confirm_safety_modal => {
-                const m = self.safety_modal;
-                self.safety_modal = .none;
-                if (m == .confirm_desktop_hv) self.handleAction(.{ .select_amp_mode = .desktop }) else if (m == .confirm_fixed_line_out and self.out_ctrl.setFixedLineOut(true, true)) {
-                    self.dsp_state.volume.setLimit(dsp.VolumeControl.max_step);
-                    self.dsp_state.volume.setStep(dsp.VolumeControl.max_step);
-                    self.emit(.{ .kind = .set_volume_half_db, .volume_step = self.dsp_state.volume.step });
-                }
-                self.dirty_refresh = .fast_du;
-            },
-            .cancel_safety_modal => {
-                self.safety_modal = .none;
-                self.dirty_refresh = .fast_du;
-            },
+            .recorder_start, .recorder_pause, .recorder_stop_save, .recorder_select_source, .recorder_gain_delta, .recorder_toggle_hpf, .recorder_toggle_mute, .mic_mute_chord, .recorder_set_mute, .recorder_ptt_set, .request_desktop_hv_confirm, .request_fixed_line_out_confirm, .confirm_safety_modal, .cancel_safety_modal => _ = app_helpers.handleDspOrRecorderAction(self, action),
             .lib_page_prev => {
-                self.lib_page_offset -|= 12;
+                self.lib_page_offset = self.lib_nav.pagePrev(self.browse_tab, 12);
                 self.dirty_refresh = .fast_du;
             },
             .lib_page_next => {
-                self.lib_page_offset +|= 12;
+                const t = self.currentLibraryItemCount();
+                self.lib_page_offset = self.lib_nav.pageNext(self.browse_tab, 12, if (t > 0) t else 1024);
                 self.dirty_refresh = .fast_du;
+            },
+            .lib_jump_letter => |ch| {
+                self.jumpLibraryToLetter(ch);
+                self.dirty_refresh = .fast_du;
+            },
+            .drill_artist => |art| {
+                self.lib_nav.pushArtist(art);
+                self.lib_page_offset = 0;
+                self.selected_index = 0;
+                self.dirty_refresh = .fast_du;
+            },
+            .drill_album => |d| {
+                self.lib_nav.pushAlbum(d.name, d.from_artist);
+                self.lib_page_offset = 0;
+                self.selected_index = 0;
+                self.dirty_refresh = .fast_du;
+            },
+            .drill_folder => |fld| {
+                self.lib_nav.pushFolder(fld);
+                self.lib_page_offset = 0;
+                self.selected_index = 0;
+                self.dirty_refresh = .fast_du;
+            },
+            .drill_back => if (self.lib_nav.pop()) {
+                self.lib_page_offset = self.lib_nav.currentOffset(self.browse_tab);
+                self.selected_index = self.lib_page_offset;
+                self.dirty_refresh = .fast_du;
+            },
+            .play_drilled_all => {
+                var ids: [max_queue_len]u32 = undefined;
+                const n = self.lib_nav.collectDrilledTrackIds(&self.lib, &ids);
+                if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
+            },
+            .dismiss_track_error => {
+                self.track_load_error = null;
+                self.track_load_error_title_len = 0;
+                self.dirty_refresh = .fast_du;
+            },
+            .skip_failed_track => {
+                self.track_load_error = null;
+                self.track_load_error_title_len = 0;
+                self.advanceTrack(false);
             },
         }
     }
@@ -713,16 +574,20 @@ pub const DapApp = struct {
             self.recorder.tick(dt_ms, null);
         }
         if (self.playback != .playing or self.queue_len == 0) return;
+        if (self.gapless.sample_clock_active) return;
         const next_pos: u64 = @as(u64, self.position_ms) + dt_ms;
-        if (self.duration_ms > 0 and next_pos >= self.duration_ms) {
-            self.advanceTrack(true);
+        const ev = self.gapless.advanceFallbackMs(dt_ms);
+        if (ev == .seam_crossed or (self.duration_ms > 0 and next_pos >= self.duration_ms)) {
+            if (ev == .seam_crossed) self.handleGaplessSeamEvent(ev) else self.advanceTrack(true);
             return;
         }
         self.position_ms = @intCast(@min(next_pos, std.math.maxInt(u32)));
+        if (ev == .prebuffer_trigger) self.handleGaplessSeamEvent(ev);
         if (self.gapless_enabled and self.duration_ms > 5_000 and
             self.duration_ms - self.position_ms <= 5_000 and
             self.nextQueuedTrackId() != null)
         {
+            self.prestageNextTrack();
             self.gapless_status = .armed;
         }
     }
@@ -750,24 +615,6 @@ pub const DapApp = struct {
         if (self.lib.findTrack(track_id) == null) return;
         const single = [_]u32{track_id};
         self.loadQueueAndPlay(&single, 0);
-    }
-    fn enqueuePlayNext(self: *DapApp, track_id: u32) void {
-        if (self.lib.findTrack(track_id) == null) return;
-        queue_ops.enqueuePlayNext(&self.queue, &self.natural_queue, &self.queue_len, &self.queue_index, track_id);
-        self.refreshGaplessState();
-        self.dirty_refresh = .fast_du;
-    }
-    fn appendToQueue(self: *DapApp, track_id: u32) void {
-        if (self.lib.findTrack(track_id) == null) return;
-        if (self.queue_len >= max_queue_len) {
-            self.dirty_refresh = .fast_du;
-            return;
-        }
-        self.queue[self.queue_len] = track_id;
-        self.natural_queue[self.queue_len] = track_id;
-        self.queue_len += 1;
-        self.refreshGaplessState();
-        self.dirty_refresh = .fast_du;
     }
     fn loadQueueAndPlay(self: *DapApp, track_ids: []const u32, start_index: usize) void {
         const count = @min(track_ids.len, max_queue_len);
@@ -800,22 +647,26 @@ pub const DapApp = struct {
         self.position_ms = start_pos;
         self.track_load_error = null;
         if (self.track_loader) |hook| {
-            const info = hook.load_track_fn(hook.ctx, track, start_pos) catch |err| {
+            const pre_opt = if (seamless_gapless) self.gapless.consumePrestaged(tid) else null;
+            const info: LoadedTrackInfo = if (pre_opt) |ps| .{
+                .track_id = ps.track_id,
+                .sample_rate_hz = ps.sample_rate_hz,
+                .channels = ps.channels,
+                .bits_per_sample = ps.bit_depth,
+                .duration_ms = ps.duration_ms,
+                .pcm_data_len = ps.pcm_data_len,
+            } else hook.load_track_fn(hook.ctx, track, start_pos) catch |err| {
                 self.track_load_error = err;
+                const tn = @min(track.title().len, self.track_load_error_title_buf.len);
+                @memcpy(self.track_load_error_title_buf[0..tn], track.title()[0..tn]);
+                self.track_load_error_title_len = @intCast(tn);
                 self.loaded_track = null;
                 self.playback = .stopped;
                 self.dirty_refresh = .fast_du;
                 self.notifyStateChanged();
                 return;
             };
-            var resolved_dur_ms = info.duration_ms;
-            if (resolved_dur_ms == 0 and info.pcm_data_len > 0 and info.sample_rate_hz > 0 and info.channels > 0 and info.bits_per_sample >= 8) {
-                const bpf: u64 = @as(u64, info.channels) * (@as(u64, info.bits_per_sample) / 8);
-                if (bpf > 0) {
-                    const total_frames: u64 = @as(u64, info.pcm_data_len) / bpf;
-                    resolved_dur_ms = @intCast(@min((total_frames * 1000) / info.sample_rate_hz, std.math.maxInt(u32)));
-                }
-            }
+            const resolved_dur_ms = gapless_mod.resolveDurationMs(info.duration_ms, info.pcm_data_len, info.sample_rate_hz, info.channels, info.bits_per_sample);
             self.loaded_track = info;
             if (resolved_dur_ms > 0) self.duration_ms = resolved_dur_ms;
             if (self.lib.findTrackMut(tid)) |mut_tr| {
@@ -836,6 +687,16 @@ pub const DapApp = struct {
             .requested = refreshed.has_cover_art,
             .decoded_generation = self.cover_art.decoded_generation +% 1,
         };
+        const lt = self.loaded_track;
+        const cur_h = gapless_mod.GaplessController.buildHandoff(
+            refreshed,
+            if (lt) |x| x.sample_rate_hz else 0,
+            if (lt) |x| x.bits_per_sample else 0,
+            if (lt) |x| x.channels else 0,
+            self.duration_ms,
+            if (lt) |x| x.pcm_data_len else 0,
+        );
+        self.gapless.startTrack(cur_h, self.buildNextHandoff(), self.position_ms);
         self.gapless_status = if (!self.gapless_enabled)
             .disabled
         else if (seamless_gapless)
@@ -844,11 +705,9 @@ pub const DapApp = struct {
             .preloading_next
         else
             .idle;
-        self.emit(.{
-            .kind = .play_track,
-            .track_id = refreshed.id,
-            .position_ms = self.position_ms,
-        });
+        if (!seamless_gapless) {
+            self.emit(.{ .kind = .play_track, .track_id = refreshed.id, .position_ms = self.position_ms });
+        }
         self.notifyStateChanged();
     }
     fn advanceTrack(self: *DapApp, from_eof: bool) void {
@@ -896,6 +755,7 @@ pub const DapApp = struct {
     fn seekTo(self: *DapApp, target_ms: u32) void {
         if (self.queue_len == 0) return;
         self.position_ms = @min(target_ms, self.duration_ms);
+        self.gapless.seekMs(self.position_ms);
         const tid = self.queue[self.queue_index];
         if (self.track_loader) |hook| {
             if (hook.on_seek_fn) |seek_fn| {
@@ -910,7 +770,35 @@ pub const DapApp = struct {
         self.dirty_refresh = .fast_du;
         self.notifyStateChanged();
     }
+    fn buildNextHandoff(self: *const DapApp) ?gapless_mod.TrackHandoff {
+        if (!self.gapless_enabled) return null;
+        const nid = self.nextQueuedTrackId() orelse return null;
+        const nt = self.lib.findTrack(nid) orelse return null;
+        return gapless_mod.GaplessController.buildHandoff(nt, 0, 0, 0, 0, 0);
+    }
+    fn prestageNextTrack(self: *DapApp) void {
+        if (!self.gapless_enabled) return;
+        const nid = self.nextQueuedTrackId() orelse return;
+        const nt = self.lib.findTrack(nid) orelse return;
+        if (self.gapless.prestageFromHook(nt, self.track_loader)) {
+            self.gapless_status = .armed;
+        }
+    }
+    fn handleGaplessSeamEvent(self: *DapApp, ev: gapless_mod.SeamEvent) void {
+        switch (ev) {
+            .none => {},
+            .prebuffer_trigger => self.prestageNextTrack(),
+            .seam_crossed, .queue_ended => self.advanceTrack(true),
+        }
+    }
+    fn jumpLibraryToLetter(self: *DapApp, letter: u8) void {
+        if (self.lib_nav.jumpToLetter(&self.lib, self.browse_tab, letter)) |idx| {
+            self.lib_page_offset = idx;
+            self.selected_index = idx;
+        }
+    }
     fn refreshGaplessState(self: *DapApp) void {
+        self.gapless.updateNext(self.buildNextHandoff());
         if (!self.gapless_enabled) {
             self.gapless_status = .disabled;
         } else if (self.nextQueuedTrackId() != null) {
@@ -924,11 +812,50 @@ pub const DapApp = struct {
         if (!track.is_audiobook) return;
         self.lib.saveAudiobookBookmark(track.id, self.position_ms, track.chapter_index) catch {};
     }
-    fn emit(self: *DapApp, cmd: DaemonCommand) void {
+    fn switchBrowseTab(self: *DapApp, tab: library.BrowseTab) void {
+        self.track_modal = .none;
+        self.lib_nav.clearDrill();
+        self.browse_tab = tab;
+        self.lib_page_offset = self.lib_nav.currentOffset(tab);
+        self.selected_index = self.lib_page_offset;
+        self.dirty_refresh = .fast_du;
+    }
+    pub fn syncDspDirty(self: *DapApp) void {
+        self.emit(.{ .kind = .sync_dsp });
+        self.dirty_refresh = .fast_du;
+        self.notifyStateChanged();
+    }
+    fn playGroup(self: *DapApp, kind: lib_nav_mod.GroupTargetKind, name: []const u8, id: u16) void {
+        var ids: [max_queue_len]u32 = undefined;
+        const n = lib_nav_mod.collectGroupTrackIds(&self.lib, kind, name, id, &ids);
+        if (n > 0) self.loadQueueAndPlay(ids[0..n], 0);
+    }
+    fn applyTrackModalQueueOp(self: *DapApp, op: enum { play_now, play_next, append }) void {
+        if (self.track_modal != .action_sheet) return;
+        var ids: [max_queue_len]u32 = undefined;
+        const n = self.lib_nav.collectModalTrackIds(&self.lib, self.modal_track_id, &ids);
+        self.track_modal = .none;
+        self.lib_nav.clearModalGroup();
+        if (n == 0) return;
+        switch (op) {
+            .play_now => self.loadQueueAndPlay(ids[0..n], 0),
+            .play_next => {
+                queue_ops.enqueueManyPlayNext(&self.queue, &self.natural_queue, &self.queue_len, &self.queue_index, ids[0..n]);
+                self.refreshGaplessState();
+                self.dirty_refresh = .fast_du;
+            },
+            .append => {
+                queue_ops.appendManyToQueue(&self.queue, &self.natural_queue, &self.queue_len, ids[0..n]);
+                self.refreshGaplessState();
+                self.dirty_refresh = .fast_du;
+            },
+        }
+    }
+    pub fn emit(self: *DapApp, cmd: DaemonCommand) void {
         self.last_command = cmd;
         self.command_seq +%= 1;
     }
-    fn notifyStateChanged(self: *DapApp) void {
+    pub fn notifyStateChanged(self: *DapApp) void {
         if (self.on_state_changed_fn) |cb| {
             cb(self.state_changed_ctx, self);
         }

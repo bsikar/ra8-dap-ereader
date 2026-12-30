@@ -13,8 +13,9 @@ const dap_lib = @import("library.zig");
 const dap_out = @import("output.zig");
 const dap_layout = @import("layout.zig");
 const render_panels = @import("render_panels.zig");
+const lib_nav_mod = @import("library_nav.zig");
 
-pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_left, swipe_right };
+pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_left, swipe_right, swipe_up, swipe_down };
 
 pub const TouchInput = struct {
     kind: TouchKind,
@@ -87,6 +88,12 @@ pub const HitResult = enum(u8) {
     track_sheet_dismiss,
     safety_modal_action,
     library_pager,
+    library_drill_open,
+    library_drill_back,
+    library_play_all,
+    library_az_jump,
+    error_banner_skip,
+    error_banner_dismiss,
 };
 
 /// Pixel-accurate touch controller strictly backed by `src/apps/dap/layout.zig`.
@@ -108,11 +115,34 @@ pub const TouchController = struct {
         if (app.track_modal != .none) {
             return handleTrackModalTouch(app, &lo, input);
         }
+        if (app.track_load_error != null and input.kind == .tap) {
+            const epx: i32 = input.x;
+            const epy: i32 = input.y;
+            if (app.nextQueuedTrackId() != null and lo.err_skip_btn.contains(epx, epy)) {
+                app.handleAction(.skip_failed_track);
+                return .error_banner_skip;
+            }
+            if (lo.err_dismiss_btn.contains(epx, epy)) {
+                app.handleAction(.dismiss_track_error);
+                return .error_banner_dismiss;
+            }
+        }
 
+        if (input.kind == .swipe_up and app.screen == .library) {
+            app.handleAction(.lib_page_next);
+            return .library_pager;
+        }
+        if (input.kind == .swipe_down and app.screen == .library) {
+            app.handleAction(.lib_page_prev);
+            return .library_pager;
+        }
         if (input.kind == .swipe_left) {
             if (app.screen == .now_playing) {
+                if (lo.np_scrubber_hit.contains(input.x, input.y)) return .scrubber_seek;
                 app.handleAction(.next_track);
                 return .swipe_action;
+            } else if (app.screen == .eq_editor and lo.eq_chart.contains(input.x, input.y)) {
+                return .eq_band_drag;
             } else if (app.screen == .library) {
                 app.handleAction(.next_browse_tab);
                 return .swipe_action;
@@ -121,8 +151,11 @@ pub const TouchController = struct {
         }
         if (input.kind == .swipe_right) {
             if (app.screen == .now_playing) {
+                if (lo.np_scrubber_hit.contains(input.x, input.y)) return .scrubber_seek;
                 app.handleAction(.prev_track);
                 return .swipe_action;
+            } else if (app.screen == .eq_editor and lo.eq_chart.contains(input.x, input.y)) {
+                return .eq_band_drag;
             } else if (app.screen == .library) {
                 app.handleAction(.prev_browse_tab);
                 return .swipe_action;
@@ -134,6 +167,10 @@ pub const TouchController = struct {
         const py: i32 = input.y;
 
         if (input.kind == .tap and !lo.header_back_pill.isEmpty() and lo.header_back_pill.contains(px, py)) {
+            if (app.screen == .library and app.lib_nav.isDrilled()) {
+                app.handleAction(.drill_back);
+                return .library_drill_back;
+            }
             if (app.screen != .library) {
                 app.handleAction(.back);
             }
@@ -237,20 +274,83 @@ pub const TouchController = struct {
         };
     }
 
+    fn openLongPressModalForRow(app: *dap_app.DapApp, row: usize) bool {
+        var ids: [dap_lib.max_tracks]u32 = undefined;
+        var names: [dap_lib.max_tracks][]const u8 = undefined;
+        if (app.lib_nav.isDrilled()) {
+            if (app.lib_nav.drill_level == .artist_albums) {
+                const n = app.lib.collectUniqueAlbums(app.lib_nav.drillArtist(), &names);
+                if (row >= n) return false;
+                const cnt = app.lib.collectTracksByAlbum(names[row], &ids);
+                if (cnt == 0) return false;
+                app.handleAction(.{ .open_group_action_sheet = .{ .kind = .album, .name = names[row], .id = 0, .fallback_track_id = ids[0] } });
+                return true;
+            }
+            const n = app.lib_nav.collectDrilledTrackIds(&app.lib, &ids);
+            if (row >= n) return false;
+            app.handleAction(.{ .open_track_action_sheet = ids[row] });
+            return true;
+        }
+        switch (app.browse_tab) {
+            .tracks, .audiobooks => {
+                const tid = resolveTrackIdForRow(app, row) orelse return false;
+                app.handleAction(.{ .open_track_action_sheet = tid });
+                return true;
+            },
+            .artists => {
+                const n = app.lib.collectUniqueArtists(&names);
+                if (row >= n) return false;
+                const cnt = app.lib.collectTracksByArtist(names[row], &ids);
+                if (cnt == 0) return false;
+                app.handleAction(.{ .open_group_action_sheet = .{ .kind = .artist, .name = names[row], .id = 0, .fallback_track_id = ids[0] } });
+                return true;
+            },
+            .albums => {
+                const n = app.lib.collectUniqueAlbums(null, &names);
+                if (row >= n) return false;
+                const cnt = app.lib.collectTracksByAlbum(names[row], &ids);
+                if (cnt == 0) return false;
+                app.handleAction(.{ .open_group_action_sheet = .{ .kind = .album, .name = names[row], .id = 0, .fallback_track_id = ids[0] } });
+                return true;
+            },
+            .folders => {
+                const n = app.lib.collectUniqueFolders(&names);
+                if (row >= n) return false;
+                const cnt = app.lib.collectTracksByFolder(names[row], &ids);
+                if (cnt == 0) return false;
+                app.handleAction(.{ .open_group_action_sheet = .{ .kind = .folder, .name = names[row], .id = 0, .fallback_track_id = ids[0] } });
+                return true;
+            },
+            .cue_sheets => {
+                if (row >= app.lib.cue_count or app.lib.cue_sheets[row].track_count == 0) return false;
+                const c = &app.lib.cue_sheets[row];
+                app.handleAction(.{ .open_group_action_sheet = .{ .kind = .cue_sheet, .name = c.title(), .id = c.id, .fallback_track_id = c.tracks()[0] } });
+                return true;
+            },
+            .playlists => {
+                if (row >= app.lib.playlist_count or app.lib.playlists[row].track_count == 0) return false;
+                const pl = &app.lib.playlists[row];
+                app.handleAction(.{ .open_group_action_sheet = .{ .kind = .playlist, .name = pl.name(), .id = pl.id, .fallback_track_id = pl.tracks()[0] } });
+                return true;
+            },
+        }
+    }
+
     fn handleLibraryTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
         if (input.kind != .tap and input.kind != .long_press) return .none;
         const px: i32 = input.x;
         const py: i32 = input.y;
+        const drilled = app.lib_nav.isDrilled();
+        const list_r = lo.libraryListFor(drilled);
+        const off = app.currentLibOffset();
 
         if (input.kind == .long_press) {
-            if (lo.lib_list.contains(px, py) and lo.lib_row_h > 0) {
-                const row = (input.y - lo.lib_list.y) / lo.lib_row_h;
-                if (!lo.libraryRowHit(row).contains(px, py)) return .none;
-                if (resolveTrackIdForRow(app, row)) |tid| {
-                    app.selected_index = row;
-                    app.handleAction(.{ .open_track_action_sheet = tid });
-                    return .track_action_sheet_open;
-                }
+            if (list_r.contains(px, py) and lo.lib_row_h > 0) {
+                const vis_row = (input.y - list_r.y) / lo.lib_row_h;
+                if (!lo.libraryRowHitFor(vis_row, drilled).contains(px, py)) return .none;
+                const row = off + vis_row;
+                app.selected_index = row;
+                if (openLongPressModalForRow(app, row)) return .track_action_sheet_open;
             }
             return .none;
         }
@@ -261,6 +361,23 @@ pub const TouchController = struct {
                 return .browse_tab;
             }
         }
+        if (drilled) {
+            if (lo.lib_drill_back.contains(px, py)) {
+                app.handleAction(.drill_back);
+                return .library_drill_back;
+            }
+            if (lo.lib_drill_play_all.contains(px, py)) {
+                app.handleAction(.play_drilled_all);
+                return .library_play_all;
+            }
+        }
+        if (!lo.lib_az_rail.isEmpty() and lo.lib_az_rail.contains(px, py)) {
+            const letters = lib_nav_mod.az_letters;
+            const rel_y: usize = input.y -| lo.lib_az_rail.y;
+            const idx: usize = @min((rel_y * letters.len) / @max(@as(usize, lo.lib_az_rail.h), 1), letters.len - 1);
+            app.handleAction(.{ .lib_jump_letter = letters[idx] });
+            return .library_az_jump;
+        }
         if (lo.lib_pager_prev.contains(px, py)) {
             app.handleAction(.lib_page_prev);
             return .library_pager;
@@ -269,18 +386,38 @@ pub const TouchController = struct {
             app.handleAction(.lib_page_next);
             return .library_pager;
         }
-        if (lo.lib_list.contains(px, py) and lo.lib_row_h > 0) {
-            const vis_row = (input.y - lo.lib_list.y) / lo.lib_row_h;
-            if (!lo.libraryRowHit(vis_row).contains(px, py)) return .none;
-            const row = app.lib_page_offset + vis_row;
+        if (list_r.contains(px, py) and lo.lib_row_h > 0) {
+            const vis_row = (input.y - list_r.y) / lo.lib_row_h;
+            if (!lo.libraryRowHitFor(vis_row, drilled).contains(px, py)) return .none;
+            const row = off + vis_row;
+            if (drilled) {
+                if (app.lib_nav.drill_level == .artist_albums) {
+                    var names: [dap_lib.max_tracks][]const u8 = undefined;
+                    const n = app.lib.collectUniqueAlbums(app.lib_nav.drillArtist(), &names);
+                    if (row < n) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .drill_album = .{ .name = names[row], .from_artist = true } });
+                        return .library_drill_open;
+                    }
+                } else {
+                    var ids: [dap_lib.max_tracks]u32 = undefined;
+                    const n = app.lib_nav.collectDrilledTrackIds(&app.lib, &ids);
+                    if (row < n) {
+                        app.selected_index = row;
+                        app.handleAction(.{ .play_track_id = ids[row] });
+                        return .library_track;
+                    }
+                }
+                return .none;
+            }
             switch (app.browse_tab) {
                 .artists => {
                     var names: [dap_lib.max_tracks][]const u8 = undefined;
                     const n = app.lib.collectUniqueArtists(&names);
                     if (row < n) {
                         app.selected_index = row;
-                        app.handleAction(.{ .play_artist = names[row] });
-                        return .library_track;
+                        app.handleAction(.{ .drill_artist = names[row] });
+                        return .library_drill_open;
                     }
                 },
                 .albums => {
@@ -288,8 +425,8 @@ pub const TouchController = struct {
                     const n = app.lib.collectUniqueAlbums(null, &names);
                     if (row < n) {
                         app.selected_index = row;
-                        app.handleAction(.{ .play_album = names[row] });
-                        return .library_track;
+                        app.handleAction(.{ .drill_album = .{ .name = names[row], .from_artist = false } });
+                        return .library_drill_open;
                     }
                 },
                 .tracks => {
@@ -306,8 +443,8 @@ pub const TouchController = struct {
                     const n = app.lib.collectUniqueFolders(&names);
                     if (row < n) {
                         app.selected_index = row;
-                        app.handleAction(.{ .play_folder = names[row] });
-                        return .library_track;
+                        app.handleAction(.{ .drill_folder = names[row] });
+                        return .library_drill_open;
                     }
                 },
                 .cue_sheets => {
@@ -871,4 +1008,63 @@ test "dap interaction supports library pagination, 0.5 dB fine volume buttons, a
         .y = lo.safety_modal_confirm.y + lo.safety_modal_confirm.h / 2,
     }));
     try std.testing.expectEqual(dap_out.AmpMode.desktop, dap.out_ctrl.amp_mode);
+}
+
+test "dap interaction drill-down, A-Z jump, whole-group long press, post-scrub swipe guard, and error banner" {
+    var dap = dap_app.DapApp.init();
+    try dap.lib.addTrack(.{ .id = 10, .title = "Alpha", .artist = "Miles Davis", .album = "Kind of Blue", .folder = "/MUSIC/JAZZ", .duration_ms = 120_000 });
+    try dap.lib.addTrack(.{ .id = 11, .title = "Beta", .artist = "Miles Davis", .album = "Kind of Blue", .folder = "/MUSIC/JAZZ", .duration_ms = 120_000 });
+    try dap.lib.addTrack(.{ .id = 12, .title = "Zeta", .artist = "Pink Floyd", .album = "DSOTM", .folder = "/MUSIC/ROCK", .duration_ms = 120_000 });
+    const lo = dap_layout.Layout.compute(1072, 1344, false);
+
+    // 1. Tap Artist row 0 -> drills into artist_albums (does NOT rip to Now Playing).
+    dap.screen = .library;
+    dap.browse_tab = .artists;
+    const r0 = lo.libraryRowHit(0);
+    try std.testing.expectEqual(HitResult.library_drill_open, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = r0.x + 80, .y = r0.y + 30 }));
+    try std.testing.expectEqual(dap_app.Screen.library, dap.screen);
+    try std.testing.expect(dap.lib_nav.isDrilled());
+
+    // Tap Play All in breadcrumb -> plays all 2 Miles Davis tracks.
+    try std.testing.expectEqual(HitResult.library_play_all, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.lib_drill_play_all.x + 20,
+        .y = lo.lib_drill_play_all.y + 10,
+    }));
+    try std.testing.expectEqual(dap_app.Screen.now_playing, dap.screen);
+    try std.testing.expectEqual(@as(usize, 2), dap.queue_len);
+
+    // 2. Post-scrub swipe_left on Now Playing scrubber does NOT skip track!
+    const cur_tid = dap.currentTrack().?.id;
+    try std.testing.expectEqual(HitResult.scrubber_seek, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .swipe_left,
+        .x = lo.np_scrubber_hit.x + 100,
+        .y = lo.np_scrubber_hit.y + lo.np_scrubber_hit.h / 2,
+    }));
+    try std.testing.expectEqual(cur_tid, dap.currentTrack().?.id);
+
+    // 3. Long-press Album row -> Add to Queue appends ALL tracks in the album.
+    dap.handleAction(.{ .open_screen = .library });
+    dap.handleAction(.{ .select_browse_tab = .albums });
+    const q_before = dap.queue_len;
+    try std.testing.expectEqual(HitResult.track_action_sheet_open, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .long_press,
+        .x = r0.x + 80,
+        .y = r0.y + 30,
+    }));
+    try std.testing.expectEqual(HitResult.track_sheet_add_queue, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.track_sheet_btns[2].x + 20,
+        .y = lo.track_sheet_btns[2].y + 10,
+    }));
+    try std.testing.expectEqual(q_before + 2, dap.queue_len);
+
+    // 4. Error banner Skip Next advances track and clears error.
+    dap.track_load_error = error.UnsupportedFormat;
+    try std.testing.expectEqual(HitResult.error_banner_skip, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.err_skip_btn.x + 10,
+        .y = lo.err_skip_btn.y + 10,
+    }));
+    try std.testing.expectEqual(@as(?dap_app.TrackLoadError, null), dap.track_load_error);
 }

@@ -27,6 +27,13 @@ pub const HitResult = enum(u8) {
     shade_preset_pill,
     shade_clean_refresh_tile,
     shade_mic_mute_tile,
+    shade_hold_lock_tile,
+    shade_audio_prev,
+    shade_audio_play_pause,
+    shade_audio_next,
+    shade_volume_down,
+    shade_volume_up,
+    shade_volume_mute,
     shade_tile_open_settings,
     core_card_launch,
     fwapp_tile_launch,
@@ -72,6 +79,20 @@ pub fn micMuteTileRect(lo: *const layout.Layout) layout.Rect {
     const left_bound = lo.shade_title.x +| min_title_w;
     if (cr.x <= left_bound +| gap +| tile_w) return .{};
     return layout.Rect.init(cr.x -| gap -| tile_w, cr.y, tile_w, cr.h);
+}
+
+/// Single-source-of-truth rect for the 1-tap QuickShade `HOLD LOCK` tile sitting
+/// directly to the left of `micMuteTileRect(lo)` inside `lo.shade_header_band`.
+pub fn holdLockTileRect(lo: *const layout.Layout) layout.Rect {
+    const mm = micMuteTileRect(lo);
+    const anchor = if (!mm.isEmpty()) mm else cleanRefreshTileRect(lo);
+    if (anchor.isEmpty() or lo.shade_title.isEmpty()) return .{};
+    const gap: u16 = if (lo.compact) 6 else 10;
+    const tile_w: u16 = if (lo.compact) 74 else 148;
+    const min_title_w: u16 = if (lo.compact) 104 else 210;
+    const left_bound = lo.shade_title.x +| min_title_w;
+    if (anchor.x <= left_bound +| gap +| tile_w) return .{};
+    return layout.Rect.init(anchor.x -| gap -| tile_w, anchor.y, tile_w, anchor.h);
 }
 
 /// Pixel-accurate touch controller driven by single-source-of-truth `layout.zig`.
@@ -143,6 +164,34 @@ pub const TouchController = struct {
             if (micMuteTileRect(&lo).contains(px, py)) {
                 app.handleAction(.shade_toggle_mic_mute);
                 return .shade_mic_mute_tile;
+            }
+            if (holdLockTileRect(&lo).contains(px, py)) {
+                app.handleAction(.shade_toggle_pocket_hold);
+                return .shade_hold_lock_tile;
+            }
+            if (lo.shade_media_prev.contains(px, py)) {
+                app.handleAction(.shade_audio_prev);
+                return .shade_audio_prev;
+            }
+            if (lo.shade_media_play.contains(px, py)) {
+                app.handleAction(.shade_audio_play_pause);
+                return .shade_audio_play_pause;
+            }
+            if (lo.shade_media_next.contains(px, py)) {
+                app.handleAction(.shade_audio_next);
+                return .shade_audio_next;
+            }
+            if (lo.shade_vol_down.contains(px, py)) {
+                app.handleAction(.shade_volume_down);
+                return .shade_volume_down;
+            }
+            if (lo.shade_vol_up.contains(px, py)) {
+                app.handleAction(.shade_volume_up);
+                return .shade_volume_up;
+            }
+            if (lo.shade_vol_mute.contains(px, py)) {
+                app.handleAction(.shade_toggle_mute);
+                return .shade_volume_mute;
             }
             for (lo.shade_toggles, 0..) |tile_r, slot| {
                 if (tile_r.contains(px, py)) {
@@ -619,4 +668,36 @@ test "QuickShade 1-tap MIC MUTE tile toggles shade.mic_muted cleanly without ove
     });
     try std.testing.expectEqual(HitResult.shade_mic_mute_tile, hit);
     try std.testing.expect(app.shade.mic_muted);
+}
+
+test "QuickShade overlay touch triggers Hold Lock and inline media/volume controls without closing app" {
+    var app = launcher_app.LauncherApp.init();
+    app.handleAction(.shade_open);
+    const lo = layout.Layout.computeDefault(1072, 1408);
+    const hr = holdLockTileRect(&lo);
+    try std.testing.expect(!hr.isEmpty());
+    try std.testing.expectEqual(HitResult.shade_hold_lock_tile, TouchController.handleOverlayTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = hr.x + hr.w / 2,
+        .y = hr.y + hr.h / 2,
+    }));
+    try std.testing.expect(app.shade.pocket_hold_enabled);
+    try std.testing.expectEqual(@as(?bool, true), app.shade.consumePendingPocketHold());
+
+    try std.testing.expectEqual(HitResult.shade_audio_play_pause, TouchController.handleOverlayTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.shade_media_play.x + lo.shade_media_play.w / 2,
+        .y = lo.shade_media_play.y + lo.shade_media_play.h / 2,
+    }));
+    try std.testing.expect(app.live_audio.playing);
+    try std.testing.expectEqual(launcher_app.ShadeAudioCmd.toggle_play_pause, app.shade.consumePendingAudioCmd());
+
+    const vol0 = app.live_audio.volume_half_db;
+    try std.testing.expectEqual(HitResult.shade_volume_up, TouchController.handleOverlayTouch(&app, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.shade_vol_up.x + lo.shade_vol_up.w / 2,
+        .y = lo.shade_vol_up.y + lo.shade_vol_up.h / 2,
+    }));
+    try std.testing.expectEqual(vol0 + 2, app.live_audio.volume_half_db);
+    try std.testing.expectEqual(launcher_app.ShadeAudioCmd.volume_up, app.shade.consumePendingAudioCmd());
 }

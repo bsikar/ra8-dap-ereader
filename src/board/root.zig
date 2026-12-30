@@ -59,6 +59,7 @@ pub const mp3_synth = @import("mp3_synth.zig");
 pub const mp3_decoder = @import("mp3_decoder.zig");
 pub const rbook_format = @import("rbook_format.zig");
 pub const sd_stream_io = @import("sd_stream_io.zig");
+pub const xu316_driver = @import("xu316_driver.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.
@@ -125,4 +126,5 @@ test {
     _ = mp3_decoder;
     _ = rbook_format;
     _ = sd_stream_io;
+    _ = xu316_driver;
 }

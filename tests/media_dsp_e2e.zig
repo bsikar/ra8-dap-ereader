@@ -545,3 +545,33 @@ test "media DSP fault injection: invalid EQ rate/band, full-scale saturation lim
     try std.testing.expectEqual(@as(u32, 0), fsm.reconfig_while_nonzero_violations);
     try std.testing.expectEqual(transition_ramp.TransitionPhase.idle, fsm.phase);
 }
+
+test "e2e_dap_safety_transition: ES9039Q2M mute-before-DSD256 transition and zero-click rate switch" {
+    var mock = audio_mock.MockI2cBus{};
+    var clk = audio_mock.MockClock{};
+    const dev = mock.addDevice(es9039q2m.default_i2c_addr) orelse return error.TestUnexpectedResult;
+    dev.regs[es9039q2m.reg.chip_id_read] = es9039q2m.expected_chip_id;
+    dev.regs[es9039q2m.reg.status_read] = es9039q2m.reg.status_locked_bit | es9039q2m.reg.status_dsd_bit;
+    dev.on_write = autoClearResetOnWrite;
+    var dac = try es9039q2m.Es9039q2m.init(mock.i2cBus(), clk.clock(), .{});
+
+    var fsm = transition_ramp.RateTransitionFsm.init(.{
+        .fade_out_samples = 16,
+        .post_switch_dwell_samples = 8,
+        .fade_in_samples = 16,
+        .curve = .linear,
+    }, 0);
+    fsm.requestSwitch(.{
+        .mode = .dsd_native,
+        .rate = .dsd256,
+        .depth = .bits_32,
+        .filter = .minimum_phase_slow,
+        .target_atten_half_db = 24,
+    });
+
+    var frames: [64]biquad_eq.StereoFrame = @splat(.{ .left = 100_000, .right = -100_000 });
+    try fsm.processBlock(&frames, &dac);
+    try std.testing.expectEqual(@as(u32, 1), fsm.switches_completed);
+    try std.testing.expectEqual(@as(u32, 0), fsm.reconfig_while_nonzero_violations);
+    try std.testing.expectEqual(transition_ramp.TransitionPhase.idle, fsm.phase);
+}

@@ -110,7 +110,9 @@ pub const VolumeControl = struct {
     pub const min_step: u8 = 0;
     pub const max_step: u8 = 199;
     pub const default_safe_step: u8 = 120;
-    pub const se_route_cap_step: u8 = 155;
+    pub const safe_floor_step: u8 = 139; // -30.0 dB IEM hot-swap floor
+    pub const se_route_cap_step: u8 = 155; // -22.0 dB SE safe cap
+    pub const bal_route_cap_step: u8 = 175; // -12.0 dB BAL hearing-protection cap
 
     step: u8 = default_safe_step,
     muted: bool = false,
@@ -143,6 +145,20 @@ pub const VolumeControl = struct {
         if (self.step > self.limit_step) {
             self.step = self.limit_step;
         }
+    }
+
+    pub fn dropToSafeFloor(self: *VolumeControl) void {
+        if (self.step > safe_floor_step) self.step = safe_floor_step;
+    }
+
+    pub fn syncRouteCap(self: *VolumeControl, is_se: bool, hearing_cap: bool, fixed_line_out: bool) void {
+        const cap: u8 = if (fixed_line_out or !hearing_cap)
+            max_step
+        else if (is_se)
+            se_route_cap_step
+        else
+            bal_route_cap_step;
+        self.setLimit(cap);
     }
 
     pub fn toggleMute(self: *VolumeControl) void {

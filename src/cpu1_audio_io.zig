@@ -62,6 +62,210 @@ pub const PcmStagingRing = struct {
 
 /// Default bounded poll iterations waiting for `AUDIO_AUX_PG` (`PC14`) after `AUDIO_AUX_EN=1`.
 pub const default_aux_pg_poll_limit: u32 = 4096;
+pub const relay_release_settle_ms: u32 = 10;
+pub const ndk_osc_settle_ms: u32 = 5;
+
+/// Shared-SRAM lock-free CPU1->CPU0 stereo RX mic frame ring in `IPC_RESERVED_TAIL`
+/// (`0x2218_C500`, 64 B header + 1024 words = 512 stereo frames, zero overlap with
+/// `pcm_staging_ctrl_addr` at +0x00 or `riic0_lock_addr` at +0x3BE0).
+pub const mic_rx_ring_magic: u32 = 0x5241_4D52;
+pub const mic_rx_ring_words: u32 = 1024;
+pub const mic_rx_ctrl_addr: usize = board.ipc_layout.reserved_tail.base + 0x100;
+pub const mic_rx_data_addr: usize = mic_rx_ctrl_addr + 64;
+
+pub const MicRxRingCtrl = extern struct {
+    magic: u32 = mic_rx_ring_magic,
+    head_words: u32 = 0,
+    tail_words: u32 = 0,
+    dropped_frames: u32 = 0,
+    _reserved: [12]u32 = @splat(0),
+};
+
+pub const MicRxRing = struct {
+    ctrl: *volatile MicRxRingCtrl,
+    words: [*]volatile u32,
+    cap_words: u32 = mic_rx_ring_words,
+
+    pub fn hardware() MicRxRing {
+        return .{
+            .ctrl = @ptrFromInt(mic_rx_ctrl_addr),
+            .words = @ptrFromInt(mic_rx_data_addr),
+            .cap_words = mic_rx_ring_words,
+        };
+    }
+
+    pub fn fromSlice(ctrl: *MicRxRingCtrl, buf: []u32) MicRxRing {
+        return .{ .ctrl = ctrl, .words = buf.ptr, .cap_words = @intCast(buf.len) };
+    }
+
+    pub fn reset(self: *const MicRxRing) void {
+        self.ctrl.head_words = 0;
+        self.ctrl.tail_words = 0;
+        self.ctrl.dropped_frames = 0;
+        self.ctrl.magic = mic_rx_ring_magic;
+        pcmMemoryBarrier();
+    }
+
+    pub fn availableWords(self: *const MicRxRing) u32 {
+        if (self.ctrl.magic != mic_rx_ring_magic) return 0;
+        const used = self.ctrl.head_words -% self.ctrl.tail_words;
+        return if (used > self.cap_words) 0 else used;
+    }
+
+    pub fn writeStereoFrame(self: *const MicRxRing, left: i32, right: i32) bool {
+        if (self.cap_words < 2) return false;
+        if (self.ctrl.magic != mic_rx_ring_magic) {
+            self.reset();
+        }
+        const used = self.ctrl.head_words -% self.ctrl.tail_words;
+        if (used + 2 > self.cap_words) {
+            self.ctrl.dropped_frames +|= 1;
+            return false;
+        }
+        const mask = self.cap_words - 1;
+        const h = self.ctrl.head_words;
+        self.words[@intCast(h & mask)] = @bitCast(left);
+        self.words[@intCast((h +% 1) & mask)] = @bitCast(right);
+        pcmMemoryBarrier();
+        self.ctrl.head_words = h +% 2;
+        pcmMemoryBarrier();
+        return true;
+    }
+
+    pub fn readStereoFrame(self: *const MicRxRing) ?[2]i32 {
+        if (self.availableWords() < 2 or self.cap_words < 2) return null;
+        pcmMemoryBarrier();
+        const mask = self.cap_words - 1;
+        const t = self.ctrl.tail_words;
+        const l: i32 = @bitCast(self.words[@intCast(t & mask)]);
+        const r: i32 = @bitCast(self.words[@intCast((t +% 1) & mask)]);
+        pcmMemoryBarrier();
+        self.ctrl.tail_words = t +% 2;
+        pcmMemoryBarrier();
+        return .{ l, r };
+    }
+};
+
+/// Bounded cycle-accurate millisecond settle delay using `DWT_CYCCNT` (240 MHz CPU1)
+/// on freestanding Thumb, with a bounded fallback if DWT is stationary.
+pub fn busyWaitMs(mmio: board.hal_mmio.MmioBus, ms: u32) void {
+    if (ms == 0) return;
+    if (builtin.os.tag == .freestanding and builtin.cpu.arch == .thumb) {
+        const clamped_ms: u32 = @min(ms, 1_000);
+        const start = mmio.read32(Cpu1Clock.dwt_cyccnt_addr);
+        const target_cyc: u64 = @as(u64, clamped_ms) * Cpu1Clock.cycles_per_ms;
+        var elapsed: u64 = 0;
+        var prev = start;
+        var stagnant: u32 = 0;
+        const max_stagnant: u32 = clamped_ms * 4_000;
+        while (elapsed < target_cyc) {
+            const cur = mmio.read32(Cpu1Clock.dwt_cyccnt_addr);
+            const delta = cur -% prev;
+            if (delta != 0) {
+                elapsed += delta;
+                prev = cur;
+                stagnant = 0;
+            } else {
+                stagnant += 1;
+                if (stagnant >= max_stagnant) break;
+                asm volatile ("nop");
+            }
+        }
+    }
+    mmio.barrier();
+}
+
+/// Thermal tier matching `fw_os_audio.protocol.ThermalTier` with Schmitt hysteresis
+/// (`45/42 C` warm throttle, `50/47 C` desktop-HV foldback, `60/55 C` latched critical)
+/// to prevent Omron relay chatter around 50 C.
+pub const ThermalTierLocal = enum(u8) {
+    normal = 0,
+    warm_throttle = 1,
+    hot_disable_desktop_amp = 2,
+    critical_shutdown = 3,
+};
+
+pub const ThermalHysteresisState = struct {
+    pub const warm_enter_dc: i16 = 450;
+    pub const warm_exit_dc: i16 = 420;
+    pub const hot_enter_dc: i16 = 500;
+    pub const hot_exit_dc: i16 = 470;
+    pub const crit_enter_dc: i16 = 600;
+    pub const crit_exit_dc: i16 = 550;
+
+    tier: ThermalTierLocal = .normal,
+
+    pub fn update(self: *ThermalHysteresisState, temp_dc: i16, hw_therm_alert: bool) ThermalTierLocal {
+        if (temp_dc >= crit_enter_dc) {
+            self.tier = .critical_shutdown;
+            return self.tier;
+        }
+        if (self.tier == .critical_shutdown) {
+            if (temp_dc <= crit_exit_dc and !hw_therm_alert) {
+                self.tier = if (temp_dc >= hot_enter_dc) .hot_disable_desktop_amp else if (temp_dc >= warm_enter_dc) .warm_throttle else .normal;
+            }
+            return self.tier;
+        }
+        if (hw_therm_alert or temp_dc >= hot_enter_dc) {
+            self.tier = .hot_disable_desktop_amp;
+            return self.tier;
+        }
+        if (self.tier == .hot_disable_desktop_amp) {
+            if (temp_dc <= hot_exit_dc) {
+                self.tier = if (temp_dc >= warm_enter_dc) .warm_throttle else .normal;
+            }
+            return self.tier;
+        }
+        if (temp_dc >= warm_enter_dc) {
+            self.tier = .warm_throttle;
+            return self.tier;
+        }
+        if (self.tier == .warm_throttle and temp_dc <= warm_exit_dc) {
+            self.tier = .normal;
+        }
+        return self.tier;
+    }
+};
+
+pub fn peakBoardTempDc(amp_dc: i16, bat_dc: i16, epd_dc: i16) i16 {
+    const unk = board.telemetry.unknown_temp_dc;
+    var best: ?i16 = null;
+    for ([_]i16{ amp_dc, bat_dc, epd_dc }) |t| {
+        if (t != unk) best = if (best) |b| @max(b, t) else t;
+    }
+    return best orelse board.power.thermal.critical_shutdown_board_dc;
+}
+
+pub const BatterySagTier = enum(u8) {
+    normal = 0,
+    warn_step_down = 1,
+    foldback_portable = 2,
+    pre_uvlo_cutoff = 3,
+};
+
+pub const BatterySagEval = struct {
+    tier: BatterySagTier = .normal,
+    discharge_ok: bool = true,
+    allow_desktop_on_battery: bool = true,
+};
+
+/// Evaluates 2S LiPo voltage-sag (`TPS3700` UVLO = 6470 mV) and `J201` 3.0 A
+/// continuous discharge limit (`board.power.battery.max_continuous_discharge_ma`).
+pub fn evaluateBatterySag(soc_pct: u8, pack_mv: u16, current_ma: i16) BatterySagEval {
+    const discharge_ma: u16 = if (current_ma < 0) @intCast(@min(-@as(i32, current_ma), std.math.maxInt(u16))) else 0;
+    const j201_limit = board.power.battery.max_continuous_discharge_ma; // 3000 mA
+    const has_mv = pack_mv > 0;
+    if (soc_pct <= 5 or (has_mv and pack_mv < 6650) or discharge_ma >= j201_limit) {
+        return .{ .tier = .pre_uvlo_cutoff, .discharge_ok = false, .allow_desktop_on_battery = false };
+    }
+    if (soc_pct <= 12 or (has_mv and pack_mv < 6800) or discharge_ma >= 2800) {
+        return .{ .tier = .foldback_portable, .discharge_ok = true, .allow_desktop_on_battery = false };
+    }
+    if (soc_pct <= 20 or (has_mv and pack_mv < 7000) or discharge_ma >= 2400) {
+        return .{ .tier = .warn_step_down, .discharge_ok = true, .allow_desktop_on_battery = true };
+    }
+    return .{ .tier = .normal, .discharge_ok = true, .allow_desktop_on_battery = true };
+}
 
 /// Returns true when hardware `AUDIO_THERM_ALERT_N` or `AUDIO_FLT_N` is asserted LOW.
 pub fn hasAudioHardwareFault(mmio: board.hal_mmio.MmioBus) bool {
@@ -121,21 +325,31 @@ pub fn applyAmpRailStage(mmio: board.hal_mmio.MmioBus, stage: AmpRailStage, aux_
     var desk = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.desk_en);
     var hv = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_rail_sel);
 
-    // Always mute output relay BEFORE changing any supply rail.
+    // Always mute output relay BEFORE changing any supply rail, and wait for Omron G6K release
+    // (`>= 10 ms`) before collapsing active HV or AUX rails.
+    const dropping_rails = (stage == .off) or desk.readHigh();
     mute_n.writeHigh(false);
     mmio.barrier();
+    if (dropping_rails) {
+        busyWaitMs(mmio, relay_release_settle_ms);
+    }
 
     if (stage == .off) {
         desk.writeHigh(false);
         hv.writeHigh(false);
         mmio.barrier();
+        busyWaitMs(mmio, relay_release_settle_ms);
         aux.writeHigh(false);
         mmio.barrier();
         return true;
     }
 
     const want_desktop = (stage == .desktop_8v5 or stage == .desktop_12v);
+    const stepping_down_hv = hv.readHigh() and stage == .desktop_8v5;
     desk.writeHigh(false);
+    if (stepping_down_hv) {
+        busyWaitMs(mmio, relay_release_settle_ms);
+    }
     if (want_desktop and hasAudioHardwareFault(mmio)) {
         hv.writeHigh(false);
         mmio.barrier();
@@ -203,16 +417,30 @@ pub fn mclkFamilyFromRate(rate: board.audio_dsp_pro.DacSampleRate) board.clocks.
 /// Switches `XU_CLK_SEL` (45.1584 MHz vs 49.152 MHz) and ES9039Q2M format/clock gears
 /// under full mute-relay + DAC mute guard so 44.1 <-> 48 kHz transitions never produce
 /// an ~8.8-11.4% pitch error or click/pop.
-pub fn applyGuardedFormatAndMclk(
+/// Guarded `AUDIO_GAIN_SEL` (`P606`) portable gain switch (Low +6 dB vs High +9.54 dB).
+pub fn setAudioGainGuarded(mmio: board.hal_mmio.MmioBus, high_gain: bool) void {
+    var mute_n = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.mute_relay_n);
+    var gain = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.gain_sel);
+    mute_n.writeHigh(false);
+    mmio.barrier();
+    busyWaitMs(mmio, relay_release_settle_ms);
+    gain.writeHigh(high_gain);
+    mmio.barrier();
+}
+
+/// Switches `XU_CLK_SEL` (45.1584 MHz vs 49.152 MHz) with NDK oscillator settle delay
+/// and ES9039Q2M format/clock gears (supporting `.i2s_pcm`, `.dop`, and `.dsd_native`).
+pub fn applyGuardedInputFormatAndMclk(
     dac: *board.audio_dsp_pro.Es9039Controller,
     mmio: ?board.hal_mmio.MmioBus,
     current_family: *?board.clocks.audio_mclk.Family,
+    mode: board.audio_dsp_pro.DacInputMode,
     rate: board.audio_dsp_pro.DacSampleRate,
     depth: board.audio_dsp_pro.DacBitDepth,
 ) board.audio_dsp_pro.DacError!void {
     const target_family = mclkFamilyFromRate(rate);
     const family_changed = (current_family.* == null) or (current_family.*.? != target_family);
-    const format_changed = dac.input_mode != .i2s_pcm or dac.sample_rate != rate or dac.bit_depth != depth;
+    const format_changed = dac.input_mode != mode or dac.sample_rate != rate or dac.bit_depth != depth;
     if (!family_changed and !format_changed) return;
 
     const was_muted = dac.muted;
@@ -226,14 +454,26 @@ pub fn applyGuardedFormatAndMclk(
         if (mmio) |bus| {
             board.clock_tree_hw.selectAudioMclk(bus, target_family, true) catch return error.I2cBusError;
         }
+        // NDK NZ2520SDA oscillator startup/settle dwell (>= 4 ms max datasheet spec).
+        dac.guard.delayMs(dac.guard.ctx, ndk_osc_settle_ms);
         current_family.* = target_family;
     }
 
-    try dac.setFormatGuarded(.i2s_pcm, rate, depth);
+    try dac.setFormatGuarded(mode, rate, depth);
 
     if (family_changed and !was_muted) {
         try dac.setMute(false);
     }
+}
+
+pub fn applyGuardedFormatAndMclk(
+    dac: *board.audio_dsp_pro.Es9039Controller,
+    mmio: ?board.hal_mmio.MmioBus,
+    current_family: *?board.clocks.audio_mclk.Family,
+    rate: board.audio_dsp_pro.DacSampleRate,
+    depth: board.audio_dsp_pro.DacBitDepth,
+) board.audio_dsp_pro.DacError!void {
+    return applyGuardedInputFormatAndMclk(dac, mmio, current_family, .i2s_pcm, rate, depth);
 }
 
 /// Build an `Es9039Controller` guarded by Rev 1.1 `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424)
@@ -271,24 +511,29 @@ pub fn makeEs9039Controller(mmio_ptr: *const board.hal_mmio.MmioBus) board.audio
         fn setMute(ctx: ?*anyopaque, muted: bool) void {
             writePin(ctx, board.gpio.audio.mute_relay_n, !muted);
         }
-        fn setHv(ctx: ?*anyopaque, en: bool) void {
-            const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return));
+        fn setHv(ctx: ?*anyopaque, en: bool) bool {
+            const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(ctx orelse return false));
             if (!en) {
                 writePin(ctx, board.gpio.audio.desk_en, false);
-                return;
+                return true;
             }
-            _ = tryEnableDesktopHvGuarded(m.*, default_aux_pg_poll_limit);
+            return tryEnableDesktopHvGuarded(m.*, default_aux_pg_poll_limit);
         }
         fn setRoute(ctx: ?*anyopaque, route: board.audio_dsp_pro.OutputRouteKind) void {
             writePin(ctx, board.gpio.audio.out_sel, route == .bal_4_4mm);
         }
+        fn setGain(ctx: ?*anyopaque, high_gain: bool) void {
+            writePin(ctx, board.gpio.audio.gain_sel, high_gain);
+        }
+        fn setHpRail(ctx: ?*anyopaque, hi_z_12v: bool) void {
+            writePin(ctx, board.gpio.audio.hp_rail_sel, hi_z_12v);
+        }
         fn delayMs(ctx: ?*anyopaque, ms: u32) void {
             if (ms == 0) return;
-            if (builtin.os.tag == .freestanding and builtin.cpu.arch == .thumb) {
-                var i: u32 = @as(u32, @min(ms, 1_000)) * 84_000;
-                while (i > 0) : (i -= 1) asm volatile ("nop");
+            if (ctx) |c| {
+                const m: *const board.hal_mmio.MmioBus = @ptrCast(@alignCast(c));
+                busyWaitMs(m.*, ms);
             }
-            if (ctx) |c| @as(*const board.hal_mmio.MmioBus, @ptrCast(@alignCast(c))).barrier();
         }
     };
     const ctx: *anyopaque = @ptrCast(@constCast(mmio_ptr));
@@ -296,7 +541,16 @@ pub fn makeEs9039Controller(mmio_ptr: *const board.hal_mmio.MmioBus) board.audio
         .i2c_ctx = ctx,
         .i2c_write = H.i2cWrite,
         .i2c_read = H.i2cRead,
-        .guard = .{ .ctx = ctx, .isolatorRailsReady = H.railsReady, .setMuteRelay = H.setMute, .setDesktopHvEnable = H.setHv, .setOutputRoutePin = H.setRoute, .delayMs = H.delayMs },
+        .guard = .{
+            .ctx = ctx,
+            .isolatorRailsReady = H.railsReady,
+            .setMuteRelay = H.setMute,
+            .setDesktopHvEnable = H.setHv,
+            .setOutputRoutePin = H.setRoute,
+            .delayMs = H.delayMs,
+            .setGainSelect = H.setGain,
+            .setHpRailSelect = H.setHpRail,
+        },
     };
 }
 
@@ -384,7 +638,13 @@ pub const Ssie1Hw = struct {
 
     pub const ssicr_ren: u32 = 1 << 0;
     pub const ssicr_ten: u32 = 1 << 1;
-    pub const ssicr_mode_i2s32: u32 = (1 << 14) | (0b011 << 16) | (0b100 << 19);
+    pub const ssicr_ckdv_shift: u5 = 4;
+    pub const ssicr_mst_bit: u32 = 1 << 14;
+    pub const ssicr_swl_32: u32 = 0b011 << 16;
+    pub const ssicr_dwl_16: u32 = 0b001 << 19;
+    pub const ssicr_dwl_24: u32 = 0b100 << 19;
+    pub const ssicr_dwl_32: u32 = 0b101 << 19;
+    pub const ssicr_mode_i2s32: u32 = ssicr_mst_bit | ssicr_swl_32 | ssicr_dwl_24;
     pub const ssifcr_rfrst_tfrst: u32 = 0x0000_0003;
     pub const ssifcr_aucke: u32 = 0x8000_0000;
 
@@ -399,15 +659,40 @@ pub const Ssie1Hw = struct {
     initialized: bool = false,
     tx_enabled: bool = false,
     rx_enabled: bool = false,
+    current_mode_bits: u32 = ssicr_mode_i2s32,
+    sample_rate_hz: u32 = 48_000,
+    bit_depth: u8 = 24,
     tx_words: u32 = 0,
     rx_words: u32 = 0,
+
+    /// Computes dynamic RA8P1 `SSIE1.SSICR` `CKDV[3:0]` (from 45.1584/49.152 MHz MCLK
+    /// to 64*Fs BCLK across 44.1k-768k) and `DWL[2:0]` (16/24/32-bit).
+    pub fn computeSsicrMode(sample_rate_hz: u32, bit_depth: u8) u32 {
+        const ckdv: u32 = if (sample_rate_hz >= 705_600)
+            0b0000 // /1
+        else if (sample_rate_hz >= 352_800)
+            0b0001 // /2
+        else if (sample_rate_hz >= 176_400)
+            0b0010 // /4
+        else if (sample_rate_hz >= 88_200)
+            0b0011 // /8
+        else
+            0b0100; // /16 (44.1k / 48k)
+        const dwl: u32 = switch (bit_depth) {
+            16 => ssicr_dwl_16,
+            32 => ssicr_dwl_32,
+            else => ssicr_dwl_24,
+        };
+        return ssicr_mst_bit | ssicr_swl_32 | dwl | (ckdv << ssicr_ckdv_shift);
+    }
 
     pub fn init(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus) void {
         mmio.write32(mstpcrc_addr, mmio.read32(mstpcrc_addr) & ~mstp_ssie1_bit);
         _ = mmio.read32(mstpcrc_addr);
         mmio.barrier();
 
-        mmio.write32(base_addr + off_ssicr, ssicr_mode_i2s32);
+        self.current_mode_bits = computeSsicrMode(self.sample_rate_hz, self.bit_depth);
+        mmio.write32(base_addr + off_ssicr, self.current_mode_bits);
         mmio.write32(base_addr + off_ssifcr, ssifcr_rfrst_tfrst | ssifcr_aucke);
         mmio.write32(base_addr + off_ssifcr, ssifcr_aucke);
         mmio.barrier();
@@ -417,10 +702,30 @@ pub const Ssie1Hw = struct {
         self.rx_enabled = false;
     }
 
+    pub fn configureFormat(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus, sample_rate_hz: u32, bit_depth: u8) void {
+        if (!self.initialized) self.init(mmio);
+        const sr = if (sample_rate_hz >= 8_000 and sample_rate_hz <= 768_000) sample_rate_hz else 48_000;
+        const bd: u8 = if (bit_depth == 16 or bit_depth == 24 or bit_depth == 32) bit_depth else 24;
+        const next_mode = computeSsicrMode(sr, bd);
+        self.sample_rate_hz = sr;
+        self.bit_depth = bd;
+        if (next_mode == self.current_mode_bits) return;
+        const was_tx = self.tx_enabled;
+        const was_rx = self.rx_enabled;
+        // Stop TX/RX cleanly before changing CKDV/DWL, then restore active directions.
+        mmio.write32(base_addr + off_ssicr, next_mode);
+        self.current_mode_bits = next_mode;
+        var cr = next_mode;
+        if (was_tx) cr |= ssicr_ten;
+        if (was_rx) cr |= ssicr_ren;
+        if (was_tx or was_rx) mmio.write32(base_addr + off_ssicr, cr);
+        mmio.barrier();
+    }
+
     pub fn setDirections(self: *Ssie1Hw, mmio: board.hal_mmio.MmioBus, tx_en: bool, rx_en: bool) void {
         if (!self.initialized) self.init(mmio);
         if (tx_en == self.tx_enabled and rx_en == self.rx_enabled) return;
-        var cr: u32 = ssicr_mode_i2s32;
+        var cr: u32 = self.current_mode_bits;
         if (tx_en) cr |= ssicr_ten;
         if (rx_en) cr |= ssicr_ren;
         mmio.write32(base_addr + off_ssicr, cr);
@@ -931,7 +1236,9 @@ test "applyGuardedFormatAndMclk switches XU_CLK_SEL while muted across 44.1 <-> 
             const bit: u32 = @as(u32, 1) << mp.pin;
             if (!muted) self.port_out[mp.bank] |= bit else self.port_out[mp.bank] &= ~bit;
         }
-        fn setHv(_: ?*anyopaque, _: bool) void {}
+        fn setHv(_: ?*anyopaque, _: bool) bool {
+            return true;
+        }
         fn setRoute(_: ?*anyopaque, _: board.audio_dsp_pro.OutputRouteKind) void {}
         fn delayMs(_: ?*anyopaque, _: u32) void {}
         fn i2cWrite(ctx: ?*anyopaque, _: u7, reg: u8, _: u8) board.audio_dsp_pro.DacError!void {
@@ -976,4 +1283,75 @@ test "applyGuardedFormatAndMclk switches XU_CLK_SEL while muted across 44.1 <-> 
     try std.testing.expect(!hw.mute_relay_high_at_clk_switch);
     try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.pcm_96k, dac.sample_rate);
     try std.testing.expectEqual(board.audio_dsp_pro.DacBitDepth.bits_24, dac.bit_depth);
+}
+
+test "Ssie1Hw computes dynamic CKDV and DWL across 44.1k-768k and 16/24/32-bit" {
+    const m48_24 = Ssie1Hw.computeSsicrMode(48_000, 24);
+    try std.testing.expectEqual(@as(u32, 0b0100), (m48_24 >> Ssie1Hw.ssicr_ckdv_shift) & 0xF);
+    try std.testing.expectEqual(Ssie1Hw.ssicr_dwl_24, m48_24 & (0b111 << 19));
+
+    const m96_16 = Ssie1Hw.computeSsicrMode(96_000, 16);
+    try std.testing.expectEqual(@as(u32, 0b0011), (m96_16 >> Ssie1Hw.ssicr_ckdv_shift) & 0xF);
+    try std.testing.expectEqual(Ssie1Hw.ssicr_dwl_16, m96_16 & (0b111 << 19));
+
+    const m192_32 = Ssie1Hw.computeSsicrMode(192_000, 32);
+    try std.testing.expectEqual(@as(u32, 0b0010), (m192_32 >> Ssie1Hw.ssicr_ckdv_shift) & 0xF);
+    try std.testing.expectEqual(Ssie1Hw.ssicr_dwl_32, m192_32 & (0b111 << 19));
+
+    const m384_24 = Ssie1Hw.computeSsicrMode(384_000, 24);
+    try std.testing.expectEqual(@as(u32, 0b0001), (m384_24 >> Ssie1Hw.ssicr_ckdv_shift) & 0xF);
+
+    const m768_32 = Ssie1Hw.computeSsicrMode(768_000, 32);
+    try std.testing.expectEqual(@as(u32, 0b0000), (m768_32 >> Ssie1Hw.ssicr_ckdv_shift) & 0xF);
+    try std.testing.expectEqual(Ssie1Hw.ssicr_dwl_32, m768_32 & (0b111 << 19));
+}
+
+test "ThermalHysteresisState prevents relay chatter at 50 C and BatterySagEval enforces pack_mv + J201 3A limit" {
+    var tfsm: ThermalHysteresisState = .{};
+    try std.testing.expectEqual(ThermalTierLocal.normal, tfsm.update(440, false));
+    try std.testing.expectEqual(ThermalTierLocal.warm_throttle, tfsm.update(450, false));
+    // 43.0 C stays warm_throttle until <= 42.0 C.
+    try std.testing.expectEqual(ThermalTierLocal.warm_throttle, tfsm.update(430, false));
+    try std.testing.expectEqual(ThermalTierLocal.normal, tfsm.update(420, false));
+
+    // Enter hot_disable_desktop_amp at 50.0 C; 49.0 C and 48.0 C MUST NOT chatter back!
+    try std.testing.expectEqual(ThermalTierLocal.hot_disable_desktop_amp, tfsm.update(500, false));
+    try std.testing.expectEqual(ThermalTierLocal.hot_disable_desktop_amp, tfsm.update(490, false));
+    try std.testing.expectEqual(ThermalTierLocal.hot_disable_desktop_amp, tfsm.update(471, false));
+    try std.testing.expectEqual(ThermalTierLocal.warm_throttle, tfsm.update(470, false));
+
+    // Critical shutdown at 60.0 C latches until <= 55.0 C.
+    try std.testing.expectEqual(ThermalTierLocal.critical_shutdown, tfsm.update(600, false));
+    try std.testing.expectEqual(ThermalTierLocal.critical_shutdown, tfsm.update(560, false));
+    try std.testing.expectEqual(ThermalTierLocal.hot_disable_desktop_amp, tfsm.update(550, false));
+
+    // Battery sag + J201 3.0 A discharge cap.
+    const ok = evaluateBatterySag(80, 7800, -500);
+    try std.testing.expectEqual(BatterySagTier.normal, ok.tier);
+    try std.testing.expect(ok.discharge_ok and ok.allow_desktop_on_battery);
+
+    const warn = evaluateBatterySag(25, 6950, -1200);
+    try std.testing.expectEqual(BatterySagTier.warn_step_down, warn.tier);
+    try std.testing.expect(warn.discharge_ok);
+
+    const fold = evaluateBatterySag(25, 6750, -1500);
+    try std.testing.expectEqual(BatterySagTier.foldback_portable, fold.tier);
+    try std.testing.expect(!fold.allow_desktop_on_battery);
+
+    const uvlo = evaluateBatterySag(15, 6600, -2000);
+    try std.testing.expectEqual(BatterySagTier.pre_uvlo_cutoff, uvlo.tier);
+    try std.testing.expect(!uvlo.discharge_ok);
+
+    const j201 = evaluateBatterySag(80, 7800, -3000);
+    try std.testing.expectEqual(BatterySagTier.pre_uvlo_cutoff, j201.tier);
+    try std.testing.expect(!j201.discharge_ok);
+
+    // MicRxRing forwards stereo frames cleanly.
+    var mctrl: MicRxRingCtrl = .{};
+    var mbuf: [8]u32 = @splat(0);
+    const mring = MicRxRing.fromSlice(&mctrl, &mbuf);
+    try std.testing.expect(mring.writeStereoFrame(12345, -67890));
+    const got = mring.readStereoFrame() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual([2]i32{ 12345, -67890 }, got);
+    try std.testing.expectEqual(@as(?[2]i32, null), mring.readStereoFrame());
 }

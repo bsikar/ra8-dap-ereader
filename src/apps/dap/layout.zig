@@ -34,6 +34,10 @@ pub const Layout = struct {
     lib_row_h: u16 = 88,
     lib_row_gap: u16 = 10,
     lib_empty_card: Rect = .{},
+    lib_pager_prev: Rect = .{},
+    lib_pager_label: Rect = .{},
+    lib_pager_next: Rect = .{},
+    lib_scrollbar: Rect = .{},
 
     // Screen 2: Now Playing
     np_art: Rect = .{},
@@ -54,6 +58,7 @@ pub const Layout = struct {
     np_vol_dial: Rect = .{},
     np_vol_bar: Rect = .{},
     np_vol_btns: [3]Rect = @splat(.{}),
+    np_vol_fine_btns: [2]Rect = @splat(.{}),
     np_vol_path: Rect = .{},
 
     // Screen 3: 10-Band Parametric EQ
@@ -70,6 +75,7 @@ pub const Layout = struct {
     amp_route_hdr: Rect = .{},
     amp_routes: [4]Rect = @splat(.{}),
     amp_mode_hdr: Rect = .{},
+    amp_lineout_pill: Rect = .{},
     amp_modes: [2]Rect = @splat(.{}),
     amp_lockout: Rect = .{},
     amp_dac_card: Rect = .{},
@@ -99,6 +105,9 @@ pub const Layout = struct {
     track_info_title: Rect = .{},
     track_info_rows: [5]Rect = @splat(.{}),
     track_info_close: Rect = .{},
+    safety_modal_card: Rect = .{},
+    safety_modal_cancel: Rect = .{},
+    safety_modal_confirm: Rect = .{},
 
     pub fn compute(w: u16, h: u16, has_lockout: bool) Layout {
         var lo: Layout = .{
@@ -144,6 +153,11 @@ pub const Layout = struct {
         const ry_u32: u32 = @as(u32, self.lib_list.y) + @as(u32, @intCast(row_idx)) * self.lib_row_h;
         if (ry_u32 + self.lib_row_h > self.lib_list.bottom()) return .{};
         return Rect.init(self.lib_list.x, @intCast(ry_u32), self.lib_list.w, self.lib_row_h);
+    }
+
+    pub fn libraryRowsPerPage(self: *const Layout) usize {
+        if (self.lib_list.isEmpty() or self.lib_row_h == 0) return 1;
+        return @max(@as(usize, 1), @as(usize, self.lib_list.h / self.lib_row_h));
     }
 
     fn computeHeader(lo: *Layout) void {
@@ -194,12 +208,22 @@ pub const Layout = struct {
             }
             lo.browse_rule_y = 116;
             const list_top: u16 = 128;
+            const pager_h: u16 = 48;
             const list_bottom: u16 = h -| 96;
-            if (list_bottom > list_top and w > 40) {
-                lo.lib_list = Rect.init(20, list_top, w -| 40, list_bottom -| list_top);
-            }
             lo.lib_row_h = 88;
             lo.lib_row_gap = 10;
+            if (list_bottom > list_top + pager_h + 88 and w > 40) {
+                const list_h = list_bottom -| list_top -| (pager_h + 8);
+                lo.lib_list = Rect.init(20, list_top, w -| 40, list_h);
+                const py = lo.lib_list.bottom() +| 8;
+                const pw: u16 = 180;
+                lo.lib_pager_prev = Rect.init(20, py, pw, pager_h);
+                lo.lib_pager_next = Rect.init(w -| 20 -| pw, py, pw, pager_h);
+                lo.lib_pager_label = Rect.init(20 +| pw +| 12, py, w -| 40 -| (pw * 2 +| 24), pager_h);
+                lo.lib_scrollbar = Rect.init(w -| 12, list_top, 6, list_h);
+            } else if (list_bottom > list_top and w > 40) {
+                lo.lib_list = Rect.init(20, list_top, w -| 40, list_bottom -| list_top);
+            }
             if (w > 120 and !lo.lib_list.isEmpty() and lo.lib_list.h >= 220) {
                 const cw = @min(w -| 64, 540);
                 const ch: u16 = 180;
@@ -215,7 +239,15 @@ pub const Layout = struct {
             lo.browse_tabs[i] = tab_band.gridCell(7, 1, @intCast(i), 0, 0, 0);
         }
         lo.browse_rule_y = sp_tabs.top.bottom() +| 3;
-        const list_area = sp_tabs.rest.insetXY(12, 8);
+        const full_list = sp_tabs.rest.insetXY(12, 8);
+        const list_area = if (full_list.h >= 160) blk: {
+            const sp_pg = full_list.splitBottom(38);
+            const pw: u16 = @min(110, sp_pg.bottom.w / 3);
+            lo.lib_pager_prev = Rect.init(sp_pg.bottom.x, sp_pg.bottom.y, pw, sp_pg.bottom.h);
+            lo.lib_pager_next = Rect.init(sp_pg.bottom.right() -| pw, sp_pg.bottom.y, pw, sp_pg.bottom.h);
+            lo.lib_pager_label = Rect.init(sp_pg.bottom.x +| pw +| 6, sp_pg.bottom.y, sp_pg.bottom.w -| (pw * 2 +| 12), sp_pg.bottom.h);
+            break :blk sp_pg.rest.splitBottom(6).rest;
+        } else full_list;
         lo.lib_list = list_area;
         lo.lib_row_h = 68;
         lo.lib_row_gap = 8;
@@ -282,7 +314,12 @@ pub const Layout = struct {
                 for (0..3) |bi| {
                     lo.np_vol_btns[bi] = btn_row.gridCell(3, 1, @intCast(bi), 0, 16, 0);
                 }
-                if (vh_c >= 248) {
+                if (vh_c >= 286) {
+                    const fine_row = Rect.init(r_pane.x, lo.np_vol_card.y +| 172, r_pane.w, 34);
+                    lo.np_vol_fine_btns[0] = fine_row.gridCell(2, 1, 0, 0, 16, 0);
+                    lo.np_vol_fine_btns[1] = fine_row.gridCell(2, 1, 1, 0, 16, 0);
+                    lo.np_vol_path = Rect.init(r_pane.x, lo.np_vol_card.y +| 214, r_pane.w, vh_c -| 222);
+                } else if (vh_c >= 248) {
                     lo.np_vol_path = Rect.init(r_pane.x, lo.np_vol_card.y +| 184, r_pane.w, vh_c -| 196);
                 }
             }
@@ -446,7 +483,12 @@ pub const Layout = struct {
                 const cy = 120 +| @as(u16, @intCast(idx / 2)) *| 124;
                 lo.amp_routes[idx] = Rect.init(cx, cy, card_w, 100);
             }
-            lo.amp_mode_hdr = Rect.init(32, 382, w -| 64, 24);
+            if (w >= 640) {
+                lo.amp_mode_hdr = Rect.init(32, 382, w -| 312, 24);
+                lo.amp_lineout_pill = Rect.init(w -| 264, 376, 232, 34);
+            } else {
+                lo.amp_mode_hdr = Rect.init(32, 382, w -| 64, 24);
+            }
             for (0..2) |idx| {
                 const cx = 32 +| @as(u16, @intCast(idx)) *| (card_w +| 36);
                 lo.amp_modes[idx] = Rect.init(cx, 418, card_w, 108);
@@ -617,6 +659,17 @@ pub const Layout = struct {
                 lo.track_info_rows[i] = Rect.init(rows_area.x, ry, rows_area.w, rh);
             }
         }
+
+        // Safety Confirmation Modal (Desktop-HV / Fixed Line-Out)
+        const sw: u16 = @min(@as(u16, 600), w -| 40);
+        const sh: u16 = @min(if (lo.compact) @as(u16, 250) else 290, h -| 40);
+        const sx: u16 = (w -| sw) / 2;
+        const sy: u16 = (h -| sh) / 2;
+        lo.safety_modal_card = Rect.init(sx, sy, sw, sh);
+        const sin = lo.safety_modal_card.insetXY(pad_x, 20);
+        const btn_band = sin.splitBottom(if (lo.compact) 46 else 54).bottom;
+        lo.safety_modal_cancel = btn_band.gridCell(2, 1, 0, 0, 14, 0);
+        lo.safety_modal_confirm = btn_band.gridCell(2, 1, 1, 0, 14, 0);
     }
 };
 

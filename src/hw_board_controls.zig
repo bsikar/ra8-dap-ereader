@@ -11,6 +11,7 @@
 //! - Anti-back-powering audio & EPD rail-drop guards.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const board = @import("board");
 
 pub const button_debounce_ms: u64 = 25;
@@ -223,6 +224,279 @@ pub fn prepareEpdRailDrop(mmio: board.hal_mmio.MmioBus) void {
 pub fn safePowerDownEpdRails(mmio: board.hal_mmio.MmioBus, drop_periph_5v: bool) void {
     prepareEpdRailDrop(mmio);
     if (drop_periph_5v) driveSignalsLow(mmio, &.{board.gpio.power.periph_5v_en});
+}
+
+pub const bq25798_reg = board.telemetry.bq25798_reg;
+pub const ChargeCareMode = board.telemetry.ChargeCareMode;
+pub const Bq25798BootConfig = board.telemetry.Bq25798BootConfig;
+pub const initBq25798 = board.telemetry.initBq25798;
+pub const Bq25798CareController = board.telemetry.Bq25798CareController;
+
+/// Sliding-window metadata for chunked SD audio streaming (eliminates the 2 MiB whole-file ceiling).
+pub const AudioStreamWin = struct {
+    pub const flac_refill_low_water: usize = 128 * 1024;
+    pub const mp3_refill_low_water: usize = 64 * 1024;
+
+    active: bool = false,
+    track_id: u32 = 0,
+    file_size: u64 = 0,
+    win_file_off: u64 = 0,
+    win_len: usize = 0,
+    path_buf: [96]u8 = @splat(0),
+    path_len: u8 = 0,
+
+    pub fn reset(self: *AudioStreamWin) void {
+        self.active = false;
+        self.track_id = 0;
+        self.file_size = 0;
+        self.win_file_off = 0;
+        self.win_len = 0;
+        self.path_len = 0;
+    }
+
+    pub fn setPath(self: *AudioStreamWin, p: []const u8) void {
+        const n = @min(p.len, self.path_buf.len);
+        @memcpy(self.path_buf[0..n], p[0..n]);
+        self.path_len = @intCast(n);
+    }
+
+    pub fn path(self: *const AudioStreamWin) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+};
+
+/// Debounces/coalesces synchronous `/STATE/DEVICE.JSN` SD writes across rapid page
+/// turns and 150 ms volume repeats while flushing immediately on book/track change or suspend.
+pub const PersistCoalescer = struct {
+    pub const default_debounce_ms: u64 = 2_000;
+
+    dirty: bool = false,
+    flushed_once: bool = false,
+    last_flush_ms: u64 = 0,
+    last_book_id: u64 = 0,
+    last_track_id: u32 = 0,
+    debounce_ms: u64 = default_debounce_ms,
+
+    pub fn reset(self: *PersistCoalescer) void {
+        self.* = .{};
+    }
+
+    pub fn shouldFlush(self: *PersistCoalescer, now_ms: u64, force: bool) bool {
+        if (!self.flushed_once or force or (now_ms -| self.last_flush_ms >= self.debounce_ms)) {
+            self.dirty = false;
+            self.flushed_once = true;
+            self.last_flush_ms = now_ms;
+            return true;
+        }
+        self.dirty = true;
+        return false;
+    }
+};
+
+pub const mic_flush_chunk_bytes: usize = 64 * 1024;
+pub const mic_stream_max_pcm_bytes: u32 = 256 * 1024 * 1024;
+
+/// Powers BOTH `AUDIO_DIG_EN` (IOVDD/MEMS) and `AUDIO_AUX_EN` (TLV320ADC5120 AVDD),
+/// polls `AUDIO_AUX_PG`, and initializes TLV320ADC5120 (0x4E) bias, gain, HPF, and channels.
+pub fn powerAndInitMicAdc(mmio: board.hal_mmio.MmioBus, gain_db: u8, hpf_enabled: bool) bool {
+    var dig = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.dig_en);
+    var aux = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.aux_en);
+    dig.writeHigh(true);
+    aux.writeHigh(true);
+    mmio.barrier();
+    const pg = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.aux_pg);
+    var tries: u32 = 0;
+    while (tries < 4096 and !pg.readHigh()) : (tries += 1) mmio.barrier();
+    if (!pg.readHigh()) return false;
+    var bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return false;
+    const lock = board.ipc_layout.riic0LockPtr();
+    if (!lock.tryAcquireCpu0(mmio, 32)) return false;
+    defer lock.releaseCpu0(mmio);
+    const gain_reg: u8 = @as(u8, @min(gain_db, 42)) << 2;
+    const hpf_reg: u8 = if (hpf_enabled) 0x01 else 0x00;
+    const regs = [_][2]u8{
+        .{ 0x02, 0x81 }, .{ 0x3B, 0x70 },     .{ 0x3C, 0x20 },    .{ 0x3D, gain_reg },
+        .{ 0x41, 0x00 }, .{ 0x42, gain_reg }, .{ 0x6B, hpf_reg }, .{ 0x73, 0xC0 },
+        .{ 0x74, 0xC0 }, .{ 0x75, 0xE0 },
+    };
+    for (regs) |pair| bus.write(0x4E, &pair) catch return false;
+    return true;
+}
+
+pub const MicRecordError = error{
+    NotRecording,
+    NoRxPcmSamples,
+    BufferTooSmall,
+    SdNotMounted,
+    WriteFailed,
+};
+
+/// Finalizes a `WavClipWriter` into `buf` only when live RX PCM frames were appended.
+/// Refuses to emit a header-only 44-byte `0`-sample WAV (`error.NoRxPcmSamples`).
+pub fn finalizeMicWavSlice(
+    writer: *board.dap_extras.WavClipWriter,
+    buf: []u8,
+    written_bytes: usize,
+) MicRecordError![]const u8 {
+    if (writer.data_bytes_written == 0) return error.NoRxPcmSamples;
+    if (buf.len <= board.dap_extras.wav_header_size) return error.BufferTooSmall;
+    var sink = board.dap_extras.SliceSink{
+        .buf = buf,
+        .high_water = @min(written_bytes, buf.len),
+    };
+    const stats = writer.finalize(sink.sink()) catch return error.WriteFailed;
+    if (stats.data_bytes == 0 or stats.frames_written == 0) return error.NoRxPcmSamples;
+    return sink.written();
+}
+
+/// Convert an RGGB Bayer RAW8 sensor frame (or grayscale host PGM) into a
+/// smooth BT.601 grayscale E-Ink viewfinder preview without Bayer mosaic aliasing.
+pub fn bayerRggb8ToPreviewLuma(
+    raw: []const u8,
+    src_w: u16,
+    src_h: u16,
+    dst: []u8,
+    dst_w: u16,
+    dst_h: u16,
+) void {
+    const sw: usize = src_w;
+    const sh: usize = src_h;
+    const dw: usize = dst_w;
+    const dh: usize = dst_h;
+    if (sw < 2 or sh < 2 or dw == 0 or dh == 0) return;
+    if (raw.len < sw * sh or dst.len < dw * dh) return;
+    const qw: usize = sw / 2;
+    const qh: usize = sh / 2;
+    for (0..dh) |dy| {
+        const sy0: usize = ((dy * qh) / dh) * 2;
+        const row0 = sy0 * sw;
+        const row1 = (sy0 + 1) * sw;
+        const dst_row = dy * dw;
+        for (0..dw) |dx| {
+            const sx0: usize = ((dx * qw) / dw) * 2;
+            const r: u32 = raw[row0 + sx0];
+            const gr: u32 = raw[row0 + sx0 + 1];
+            const gb: u32 = raw[row1 + sx0];
+            const b: u32 = raw[row1 + sx0 + 1];
+            const g: u32 = (gr + gb + 1) >> 1;
+            dst[dst_row + dx] = @intCast((77 * r + 150 * g + 29 * b) >> 8);
+        }
+    }
+}
+
+pub fn deterministicTrackId(name: []const u8) u32 {
+    var h: u32 = 0x811c_9dc5;
+    for (name) |b| {
+        h ^= std.ascii.toLower(b);
+        h *%= 0x0100_0193;
+    }
+    return if (h == 0) 1 else h;
+}
+
+pub fn endsWithIgnoreCase(hay: []const u8, suffix: []const u8) bool {
+    if (hay.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(hay[hay.len - suffix.len ..], suffix);
+}
+
+pub fn parseImgId(name: []const u8) ?u32 {
+    if (name.len < 8) return null;
+    if (!std.ascii.eqlIgnoreCase(name[0..4], "IMG_")) return null;
+    var val: u32 = 0;
+    var digits: usize = 0;
+    for (name[4..]) |ch| {
+        if (ch < '0' or ch > '9') break;
+        const prod = std.math.mul(u32, val, 10) catch return null;
+        val = std.math.add(u32, prod, ch - '0') catch return null;
+        digits += 1;
+    }
+    return if (digits > 0) val else null;
+}
+
+/// Overflow-safe byte-to-KiB ceiling conversion (`>= 1 KiB`, safe up to `maxInt(u32)`).
+pub fn bytesToKbCeil(bytes: u32) u32 {
+    const kb: u32 = @intCast((@as(u64, bytes) + 1023) / 1024);
+    return @max(@as(u32, 1), kb);
+}
+
+/// Direct buffer path join (`"<dir>/<file>"`) avoiding `std.fmt.bufPrint` MRAM bloat.
+pub fn joinDirAndFile(out: []u8, dir: []const u8, file: []const u8) ?[]const u8 {
+    const total = std.math.add(usize, dir.len, 1 + file.len) catch return null;
+    if (total > out.len) return null;
+    @memcpy(out[0..dir.len], dir);
+    out[dir.len] = '/';
+    @memcpy(out[dir.len + 1 .. total], file);
+    return out[0..total];
+}
+
+const assets_cache = board.linker_contract.sdram_app_assets_cache;
+pub const sdram_epub_scratch_base: usize = assets_cache.base;
+pub const sdram_epub_scratch_size: usize = 2 * 1024 * 1024;
+pub const sdram_wav_scratch_base: usize = sdram_epub_scratch_base + sdram_epub_scratch_size;
+pub const sdram_wav_scratch_size: usize = 2 * 1024 * 1024;
+pub const sdram_cam_viewer_scratch_base: usize = sdram_wav_scratch_base + sdram_wav_scratch_size;
+pub const sdram_cam_viewer_scratch_size: usize = 256 * 1024;
+pub const sdram_flac_planar_base: usize = sdram_cam_viewer_scratch_base + sdram_cam_viewer_scratch_size;
+pub const sdram_flac_planar_size: usize = 512 * 1024;
+pub const cam_thumb_slot_bytes: usize = 64 * 1024;
+pub const max_reload_thumbs: usize = 8;
+pub const sdram_cam_thumb_base: usize = sdram_flac_planar_base + sdram_flac_planar_size;
+pub const sdram_cam_thumb_size: usize = max_reload_thumbs * cam_thumb_slot_bytes;
+pub const sdram_mp3_dec_base: usize = sdram_cam_thumb_base + sdram_cam_thumb_size;
+pub const sdram_mp3_dec_size: usize = 64 * 1024;
+pub const sdram_cue_sheet_base: usize = sdram_mp3_dec_base + sdram_mp3_dec_size;
+pub const sdram_cue_sheet_size: usize = 32 * 1024;
+pub const sdram_rec_wav_base: usize = sdram_cue_sheet_base + sdram_cue_sheet_size;
+pub const sdram_rec_wav_size: usize = 256 * 1024;
+pub const sdram_cam_jpeg_scratch_base: usize = sdram_rec_wav_base + sdram_rec_wav_size;
+pub const sdram_cam_jpeg_scratch_size: usize = 128 * 1024;
+pub const sdram_media_scratch_end: usize = sdram_cam_jpeg_scratch_base + sdram_cam_jpeg_scratch_size;
+
+comptime {
+    const cam = board.linker_contract.sdram_camera_capture;
+    if (sdram_media_scratch_end > assets_cache.base + assets_cache.size)
+        @compileError("media scratch overflows SDRAM_APP_ASSETS_CACHE");
+    if (sdram_epub_scratch_base < cam.base + cam.size or sdram_cam_thumb_base < cam.base + cam.size)
+        @compileError("media scratch must not alias SDRAM_CAMERA_CAPTURE");
+    if (@sizeOf(board.mp3_decoder.Decoder) > sdram_mp3_dec_size)
+        @compileError("mp3_decoder.Decoder exceeds SDRAM window");
+    if (@sizeOf(board.aiff_cue_parser.CueSheet) > sdram_cue_sheet_size)
+        @compileError("aiff_cue_parser.CueSheet exceeds SDRAM window");
+}
+
+pub const MusicFileRef = struct {
+    track_id: u32 = 0,
+    name_buf: [64]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    pub fn name(self: *const MusicFileRef) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+fn sdramSlice(comptime base: usize, comptime size: usize) []u8 {
+    return if (builtin.os.tag == .freestanding) @as([*]u8, @ptrFromInt(base))[0..size] else &.{};
+}
+
+pub fn epubScratchBuf() []u8 {
+    return sdramSlice(sdram_epub_scratch_base, sdram_epub_scratch_size);
+}
+pub fn wavScratchBuf() []u8 {
+    return sdramSlice(sdram_wav_scratch_base, sdram_wav_scratch_size);
+}
+pub fn camViewerScratchBuf() ?[]u8 {
+    return if (builtin.os.tag == .freestanding) sdramSlice(sdram_cam_viewer_scratch_base, sdram_cam_viewer_scratch_size) else null;
+}
+pub fn flacPlanarBuf() []i32 {
+    return if (builtin.os.tag == .freestanding) @as([*]i32, @ptrFromInt(sdram_flac_planar_base))[0 .. sdram_flac_planar_size / @sizeOf(i32)] else &.{};
+}
+pub fn cueSheetPtr() ?*board.aiff_cue_parser.CueSheet {
+    return if (builtin.os.tag == .freestanding) @ptrFromInt(sdram_cue_sheet_base) else null;
+}
+pub fn recWavBuf() []u8 {
+    return sdramSlice(sdram_rec_wav_base, sdram_rec_wav_size);
+}
+pub fn camJpegScratchBuf() []u8 {
+    return sdramSlice(sdram_cam_jpeg_scratch_base, sdram_cam_jpeg_scratch_size);
 }
 
 test "hw_board_controls enforces 650 mW frontlight cap, 300 mA flash cap, debounce, relays, and anti-back-powering" {

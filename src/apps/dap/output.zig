@@ -45,6 +45,64 @@ pub const AmpMode = enum(u8) {
     }
 };
 
+pub const AudioInputSource = enum(u8) {
+    local_sd,
+    usb_dac,
+    bt_sink,
+
+    pub fn label(self: AudioInputSource) []const u8 {
+        return switch (self) {
+            .local_sd => "Local SD",
+            .usb_dac => "USB-DAC",
+            .bt_sink => "BT Receiver",
+        };
+    }
+};
+
+pub const AnalogOutputRoute = enum(u8) {
+    se_3_5mm,
+    bal_4_4mm,
+    bt_tx,
+
+    pub fn label(self: AnalogOutputRoute) []const u8 {
+        return switch (self) {
+            .se_3_5mm => "3.5mm SE",
+            .bal_4_4mm => "4.4mm BAL",
+            .bt_tx => "BT Audio",
+        };
+    }
+};
+
+pub const DesktopRailTier = enum(u8) {
+    low_z_8v5,
+    hi_z_12v,
+
+    pub fn label(self: DesktopRailTier) []const u8 {
+        return switch (self) {
+            .low_z_8v5 => "Desktop Low-Z (+/-8.5V)",
+            .hi_z_12v => "Desktop Hi-Z (+/-12.0V)",
+        };
+    }
+};
+
+pub const PortableGain = enum(u8) {
+    low_6db,
+    high_9p5db,
+
+    pub fn label(self: PortableGain) []const u8 {
+        return switch (self) {
+            .low_6db => "Low Gain (+6 dB)",
+            .high_9p5db => "High Gain (+9.5 dB)",
+        };
+    }
+};
+
+pub const SafetyConfirmModal = enum(u8) {
+    none,
+    confirm_desktop_hv,
+    confirm_fixed_line_out,
+};
+
 pub const ThermalTier = enum(u8) {
     normal,
     warm_throttle,
@@ -85,6 +143,10 @@ pub const EnvironmentTelemetry = struct {
     usb_host_attached: bool = false,
     se_jack_inserted: bool = false,
     bal_jack_inserted: bool = false,
+    soc_pct: ?u8 = null,
+    pack_mv: ?u16 = null,
+    avg_current_ma: ?i16 = null,
+    tte_min: ?u16 = null,
 };
 
 pub const SwitchResult = struct {
@@ -92,6 +154,8 @@ pub const SwitchResult = struct {
     lockout: LockoutReason,
     requires_mute_transition: bool,
     demoted_to_portable: bool = false,
+    jack_unplugged: bool = false,
+    jack_replugged: bool = false,
 };
 
 pub const AudioSignalTelemetry = struct {
@@ -128,6 +192,14 @@ pub const OutputController = struct {
     emergency_muted: bool = false,
     wet_jack_muted: bool = false,
     thermal_muted: bool = false,
+    input_source: AudioInputSource = .local_sd,
+    analog_output: AnalogOutputRoute = .se_3_5mm,
+    desktop_rail_tier: DesktopRailTier = .hi_z_12v,
+    portable_gain: PortableGain = .low_6db,
+    fixed_line_out: bool = false,
+    hearing_cap_enabled: bool = true,
+    prev_se_jack: ?bool = null,
+    prev_bal_jack: ?bool = null,
 
     pub fn init() OutputController {
         return .{};
@@ -141,10 +213,63 @@ pub const OutputController = struct {
     pub fn canEnableDesktop(self: *const OutputController) LockoutReason {
         if (self.env.thermal_tier == .critical_shutdown) return .thermal_critical_mute;
         if (!self.env.thermal_tier.allowsDesktopAmp()) return .thermal_hot_lockout;
-        if (!self.route.isAnalog()) return .route_not_analog;
-        if (self.route == .se_3_5mm) return .se_headphone_hv_blocked;
+        const usb_on_bal = (self.route == .usb_dac and self.analog_output == .bal_4_4mm);
+        if (!self.route.isAnalog() and !usb_on_bal) return .route_not_analog;
+        if (self.route == .se_3_5mm or (self.route == .usb_dac and self.analog_output == .se_3_5mm)) return .se_headphone_hv_blocked;
         if (!self.env.pd_desktop_capable) return .pd_contract_required;
         return .none;
+    }
+
+    pub fn effectiveAnalogRoute(self: *const OutputController) AnalogOutputRoute {
+        return switch (self.route) {
+            .se_3_5mm => .se_3_5mm,
+            .bal_4_4mm => .bal_4_4mm,
+            .bluetooth => .bt_tx,
+            .usb_dac => self.analog_output,
+        };
+    }
+
+    pub fn setInputSource(self: *OutputController, src: AudioInputSource) void {
+        self.input_source = src;
+        if (src == .usb_dac) {
+            self.route = .usb_dac;
+        } else if (self.route == .usb_dac) {
+            self.route = switch (self.analog_output) {
+                .se_3_5mm => .se_3_5mm,
+                .bal_4_4mm => .bal_4_4mm,
+                .bt_tx => .bluetooth,
+            };
+        }
+    }
+
+    pub fn setAnalogOutput(self: *OutputController, out: AnalogOutputRoute) SwitchResult {
+        self.analog_output = out;
+        if (out != .bal_4_4mm and self.amp_mode == .desktop) {
+            self.amp_mode = .portable;
+            self.mute_transitions +|= 1;
+        }
+        if (self.input_source != .usb_dac) {
+            return self.setRoute(switch (out) {
+                .se_3_5mm => .se_3_5mm,
+                .bal_4_4mm => .bal_4_4mm,
+                .bt_tx => .bluetooth,
+            });
+        }
+        self.switch_count +|= 1;
+        self.mute_transitions +|= 1;
+        return .{ .accepted = true, .lockout = .none, .requires_mute_transition = true };
+    }
+
+    /// Enables or disables 0 dBFS Fixed Line-Out mode. Fails closed unless explicitly confirmed.
+    pub fn setFixedLineOut(self: *OutputController, enable: bool, confirmed: bool) bool {
+        if (!enable) {
+            self.fixed_line_out = false;
+            return true;
+        }
+        if (!confirmed or self.emergency_muted) return false;
+        if (self.effectiveAnalogRoute() == .bt_tx) return false;
+        self.fixed_line_out = true;
+        return true;
     }
 
     pub fn setRoute(self: *OutputController, next_route: OutputRoute) SwitchResult {
@@ -168,13 +293,32 @@ pub const OutputController = struct {
 
         var demoted = false;
         var lockout: LockoutReason = .none;
-        if (self.amp_mode == .desktop and next_route != .bal_4_4mm) {
+        const preserve_bal_desktop = (next_route == .usb_dac and self.analog_output == .bal_4_4mm);
+        if (self.amp_mode == .desktop and next_route != .bal_4_4mm and !preserve_bal_desktop) {
             self.amp_mode = .portable;
             demoted = true;
             lockout = if (next_route == .se_3_5mm) .se_headphone_hv_blocked else .route_not_analog;
         }
 
         self.route = next_route;
+        switch (next_route) {
+            .se_3_5mm => {
+                self.input_source = .local_sd;
+                self.analog_output = .se_3_5mm;
+            },
+            .bal_4_4mm => {
+                self.input_source = .local_sd;
+                self.analog_output = .bal_4_4mm;
+            },
+            .bluetooth => {
+                self.input_source = .local_sd;
+                self.analog_output = .bt_tx;
+                self.fixed_line_out = false;
+            },
+            .usb_dac => {
+                self.input_source = .usb_dac;
+            },
+        }
         self.switch_count +|= 1;
         self.mute_transitions +|= 1;
         self.active_lockout = lockout;
@@ -237,9 +381,38 @@ pub const OutputController = struct {
         };
     }
 
-    /// Updates PD/thermal/jack telemetry and enforces automatic safe demotion.
+    /// Updates PD/thermal/jack telemetry and enforces automatic safe demotion and
+    /// IEM ear-safety hot-swap protection on active analog jack unplug/replug.
     pub fn updateEnvironment(self: *OutputController, env: EnvironmentTelemetry) SwitchResult {
+        const eff = self.effectiveAnalogRoute();
+        const active_unplugged =
+            (eff == .se_3_5mm and (self.prev_se_jack orelse false) and !env.se_jack_inserted) or
+            (eff == .bal_4_4mm and (self.prev_bal_jack orelse false) and !env.bal_jack_inserted);
+        const any_replugged =
+            (self.prev_se_jack != null and !self.prev_se_jack.? and env.se_jack_inserted) or
+            (self.prev_bal_jack != null and !self.prev_bal_jack.? and env.bal_jack_inserted);
+        self.prev_se_jack = env.se_jack_inserted;
+        self.prev_bal_jack = env.bal_jack_inserted;
         self.env = env;
+
+        if (active_unplugged or any_replugged) {
+            const was_desktop = self.amp_mode == .desktop;
+            if (was_desktop) self.amp_mode = .portable;
+            self.fixed_line_out = false;
+            self.mute_transitions +|= 1;
+            if (env.thermal_tier != .critical_shutdown) {
+                self.thermal_muted = false;
+                self.emergency_muted = self.wet_jack_muted;
+                return .{
+                    .accepted = true,
+                    .lockout = self.active_lockout,
+                    .requires_mute_transition = true,
+                    .demoted_to_portable = was_desktop,
+                    .jack_unplugged = active_unplugged,
+                    .jack_replugged = any_replugged,
+                };
+            }
+        }
 
         if (env.thermal_tier == .critical_shutdown) {
             const was_desktop = self.amp_mode == .desktop;
@@ -591,4 +764,33 @@ test "dap output fault injection: critical thermal mute from portable, counter s
     rec.saved_clips = std.math.maxInt(u32);
     try std.testing.expect(rec.stopAndSave());
     try std.testing.expectEqual(std.math.maxInt(u32), rec.saved_clips);
+}
+
+test "output controller preserves 4.4mm BAL Desktop-HV in USB-DAC mode and protects ears on jack hot-swap" {
+    var out = OutputController.init();
+    _ = out.setRoute(.bal_4_4mm);
+    _ = out.updateEnvironment(.{ .pd_desktop_capable = true, .bal_jack_inserted = true, .thermal_tier = .normal });
+    try std.testing.expect(out.setAmpMode(.desktop).accepted);
+    // Switching to USB-DAC while on 4.4mm BAL must preserve Desktop-HV!
+    const usb_res = out.setRoute(.usb_dac);
+    try std.testing.expect(usb_res.accepted);
+    try std.testing.expectEqual(AmpMode.desktop, out.amp_mode);
+    try std.testing.expectEqual(AudioInputSource.usb_dac, out.input_source);
+    try std.testing.expectEqual(AnalogOutputRoute.bal_4_4mm, out.analog_output);
+
+    // Fixed Line-Out fails closed without explicit confirmation.
+    try std.testing.expect(!out.setFixedLineOut(true, false));
+    try std.testing.expect(out.setFixedLineOut(true, true));
+    try std.testing.expect(out.fixed_line_out);
+
+    // Unplugging 4.4mm jack exits Fixed Line-Out, demotes Desktop-HV, and flags jack_unplugged.
+    const unp = out.updateEnvironment(.{ .pd_desktop_capable = true, .bal_jack_inserted = false, .thermal_tier = .normal });
+    try std.testing.expect(unp.jack_unplugged);
+    try std.testing.expect(unp.demoted_to_portable);
+    try std.testing.expectEqual(AmpMode.portable, out.amp_mode);
+    try std.testing.expect(!out.fixed_line_out);
+
+    // Replugging SE IEM flags jack_replugged so UI drops volume to safe floor.
+    const rep = out.updateEnvironment(.{ .pd_desktop_capable = true, .se_jack_inserted = true, .thermal_tier = .normal });
+    try std.testing.expect(rep.jack_replugged);
 }

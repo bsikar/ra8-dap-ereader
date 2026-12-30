@@ -63,6 +63,10 @@ pub noinline fn drawOutputAmp(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *c
     }
 
     txt(ctx, lo.amp_mode_hdr, .caption, "AMPLIFIER GAIN", .left, th.muted, th.bg);
+    if (!lo.amp_lineout_pill.isEmpty()) {
+        const lo_on = app.out_ctrl.fixed_line_out;
+        pill(ctx, lo.amp_lineout_pill, .caption, if (lo_on) "LINE OUT: 0 dB ON" else "FIXED LINE OUT", lo_on, if (lo_on) th.danger else th.border_strong, if (lo_on) th.accent_fg else th.bg);
+    }
     const modes = [_]dap_out.AmpMode{ .portable, .desktop };
     const mode_subs = [_][]const u8{ "Portable \xC2\xB7 Low/Mid Gain", "Desktop \xC2\xB7 High Gain" };
     const desktop_locked = (app.out_ctrl.canEnableDesktop() != .none);
@@ -219,7 +223,7 @@ noinline fn drawOutputTelemetryCard(app: *const dap_app.DapApp, ctx: RenderCtx, 
     clkw.writeSlice(" DC");
 
     var bt_b: [56]u8 = undefined;
-    const route_k: []const u8 = if (app.out_ctrl.route == .bluetooth) "BLE Signal" else "Power Rail";
+    const route_k: []const u8 = if (app.out_ctrl.route == .bluetooth) "BT Audio Link" else "Power Rail";
     const route_v: []const u8 = if (app.out_ctrl.route == .bluetooth) blk: {
         var bw = ui_gfx.fmt.SliceWriter.init(&bt_b);
         if (sig.bt_rssi_dbm) |r| {
@@ -246,7 +250,23 @@ noinline fn drawOutputTelemetryCard(app: *const dap_app.DapApp, ctx: RenderCtx, 
         if (watts > 0) {
             ptw.writeUint(watts);
             ptw.writeSlice("W PD");
+        } else if (app.out_ctrl.env.soc_pct) |soc| {
+            ptw.writeUint(soc);
+            ptw.writeByte('%');
+            if (app.out_ctrl.env.avg_current_ma) |ma| {
+                ptw.writeByte(' ');
+                ptw.writeInt(ma);
+                ptw.writeSlice("mA");
+            }
         } else ptw.writeSlice("Battery");
+    } else if (app.out_ctrl.env.soc_pct) |soc| {
+        ptw.writeUint(soc);
+        ptw.writeByte('%');
+        if (app.out_ctrl.env.pack_mv) |mv| {
+            ptw.writeByte(' ');
+            ptw.writeDeciUnsigned(mv / 100);
+            ptw.writeByte('V');
+        }
     } else ptw.writeSlice("--");
     ptw.writeSlice("  \xC2\xB7  ");
     ptw.writeSlice(formatDeciSigned(app.out_ctrl.env.board_temp_dc, "C", "--.- C", &tb));
@@ -516,6 +536,66 @@ noinline fn drawRecorderClipsCard(app: *const dap_app.DapApp, ctx: RenderCtx, ca
     if (!compact) {
         txt(ctx, Rect.init(row_r.x +| 16, row_r.y +| 36, row_r.w -| 32, 20), .caption, sw.written(), .left, th.muted, th.surface);
     }
+}
+
+pub noinline fn drawLibraryPager(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout, total_items: usize) void {
+    const per_page = lo.libraryRowsPerPage();
+    if (total_items <= per_page) return;
+    const th = ctx.theme;
+    const cur_page: usize = (app.lib_page_offset / per_page) + 1;
+    const total_pages: usize = (total_items + per_page - 1) / per_page;
+    const has_prev = app.lib_page_offset > 0;
+    const has_next = app.lib_page_offset + per_page < total_items;
+
+    if (!lo.lib_pager_prev.isEmpty()) {
+        pill(ctx, lo.lib_pager_prev, .caption, "< PREV", false, if (has_prev) th.ink else th.border, th.bg);
+    }
+    if (!lo.lib_pager_label.isEmpty()) {
+        var buf: [32]u8 = undefined;
+        var w = ui_gfx.fmt.SliceWriter.init(&buf);
+        w.writeSlice("PAGE ");
+        w.writeUint(cur_page);
+        w.writeSlice(" / ");
+        w.writeUint(total_pages);
+        txt(ctx, lo.lib_pager_label, .caption, w.written(), .center, th.muted, th.bg);
+    }
+    if (!lo.lib_pager_next.isEmpty()) {
+        pill(ctx, lo.lib_pager_next, .caption, "NEXT >", false, if (has_next) th.ink else th.border, th.bg);
+    }
+    if (!lo.lib_scrollbar.isEmpty() and total_items > 0) {
+        const sb = lo.lib_scrollbar;
+        ctx.surf.fillRect(sb, th.track);
+        const thumb_h: u16 = @max(@as(u16, 28), @as(u16, @intCast((@as(u32, sb.h) * per_page) / total_items)));
+        const max_off = total_items -| per_page;
+        const thumb_y: u16 = if (max_off > 0)
+            sb.y +| @as(u16, @intCast((@as(u32, sb.h -| thumb_h) * @min(app.lib_page_offset, max_off)) / max_off))
+        else
+            sb.y;
+        ctx.surf.fillRect(Rect.init(sb.x, thumb_y, sb.w, @min(thumb_h, sb.bottom() -| thumb_y)), th.accent);
+    }
+}
+
+pub noinline fn drawSafetyConfirmModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
+    const card = lo.safety_modal_card;
+    if (card.isEmpty()) return;
+    const th = ctx.theme;
+    ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, th.bg, th.danger, th.card_elevation);
+    const is_hv = (app.safety_modal == .confirm_desktop_hv);
+    const title = if (is_hv) "ENABLE DESKTOP +/-12V?" else "ENABLE FIXED LINE OUT?";
+    const body1 = if (is_hv)
+        "High-voltage balanced stage for hard-to-drive headphones."
+    else
+        "Locks DAC output to 0.0 dBFS full-scale line level.";
+    const body2 = if (is_hv)
+        "Disconnect sensitive IEMs before confirming."
+    else
+        "Disconnect ALL headphones/IEMs before confirming!";
+    const pad: u16 = if (lo.compact) 16 else 24;
+    txt(ctx, Rect.init(card.x +| pad, card.y +| 20, card.w -| pad * 2, 34), .body, title, .center, th.danger, th.bg);
+    txt(ctx, Rect.init(card.x +| pad, card.y +| 70, card.w -| pad * 2, 28), .caption, body1, .center, th.ink, th.bg);
+    txt(ctx, Rect.init(card.x +| pad, card.y +| 104, card.w -| pad * 2, 28), .caption, body2, .center, th.muted, th.bg);
+    pill(ctx, lo.safety_modal_cancel, .body, "CANCEL", false, th.border_strong, th.bg);
+    pill(ctx, lo.safety_modal_confirm, .body, "CONFIRM", true, th.danger, th.accent_fg);
 }
 
 test "render_panels drawOutputAmp renders analog, lockout, and bluetooth telemetry cleanly across viewports" {

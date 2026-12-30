@@ -12,13 +12,6 @@ Pure-Zig dual-core **Renesas RA8P1** product firmware, board BSP, first-party `f
 
 <img src="docs/architecture.svg" alt="Dual-core RA8P1 architecture: Cortex-M85 running fw_os apps and hardware drivers, Cortex-M33 running the always-on fw_os_audio DSP daemon over lock-free IPC, and the emu/ virtual board plugin wired into ra8-emulator and ra8-dap-ereader-mcp" width="100%">
 
-| Path | Role |
-| :--- | :--- |
-| `src/main.zig`, `src/cpu1_main.zig` | Cortex-M85 (`cpu0`) app entry point and Cortex-M33 (`cpu1`) zero-heap `fw_os_audio` DSP daemon |
-| [`src/board/`](src/board/README.md) | RA8P1 BGA289 BSP (clocks, pinmux, linker scripts, MMIO, power/DMA) plus FAT32 state, `.RBOOK`, and `.fwapp` v3 services |
-| `src/apps/` | First-party `fw_os` apps (`launcher`, [`reader`](src/apps/reader/README.md), `dap`, `camera`, `settings`, `files`) and `ui_gfx` TrueType renderer |
-| [`parts/`](parts/README.md), [`emu/`](emu/README.md) | 25-IC Rev 1.1 virtual board (`parts/manifest.toml`), dual-core E2E/fault-soak suites, [Web UI (`--web`)](emu/WEB_HANDHELD.md), and `ra8-dap-ereader-mcp` |
-| [`examples/hello_fwapp/`](examples/hello_fwapp/README.md), `tools/`, `verify.zon` | Third-party `.fwapp` v3 starter app, hygiene/parity/asset tools (`tools/`), test EPUBs (`content/library/`), and EIL contract |
 
 On-device storage uses standard formats on microSD: JSON (`/STATE/DEVICE.JSN`, reader settings/notes), Extended M3U (`/STATE/FAVS.M3U`), drop-in TrueType (`/FONTS/*.TTF`), streaming EPUB/CBZ and pre-baked `.RBOOK` (`/BOOKS/`), StarDict / `.RDIC` dictionaries (`/DICTS/`), signed `.fwapp` v3 apps (`/APPS/`), and Ethos-U55 offline translation models ([`bsikar/fw-translate`](https://github.com/bsikar/fw-translate)).
 
@@ -54,6 +47,8 @@ python3 tools/check_ereader_hygiene.py --root .
 python3 tools/gen_release_sbom.py --root . --selftest
 python3 tools/verify_library_manifest.py --root . --expected-count 4
 ```
+
+Part of the [RA8 ecosystem](https://github.com/search?q=user%3Absikar+topic%3Ara8&type=repositories).
 
 ## License
 

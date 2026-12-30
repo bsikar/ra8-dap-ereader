@@ -11,6 +11,10 @@ const ui_gfx = @import("ui_gfx");
 const cbz_mod = @import("cbz_adapter.zig");
 const decoder = @import("cbz_decoder.zig");
 const zip_mod = @import("zip_reader.zig");
+const reader_mod = @import("reader.zig");
+const comic_info_mod = @import("comic_info.zig");
+const longstrip_mod = @import("longstrip.zig");
+const zoom_blit_mod = @import("zoom_blit.zig");
 
 pub const CbzPageLoaderHook = decoder.CbzPageLoaderHook;
 pub const DecodeError = decoder.DecodeError;
@@ -288,21 +292,42 @@ pub const CbzPageRenderer = struct {
         return .{ .ctx = self, .read_entry = readResident };
     }
 
-    fn cbzBookTag(self: *const CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter) u64 {
+    fn cbzBookTag(self: *const CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, zoom: reader_mod.ZoomState) u64 {
         const tag_rtl: u64 = if (cbz.rtl) 1 else 0;
         const tag_mode: u64 = @as(u64, @backingInt(cbz.spread_mode)) << 1;
+        const tag_wide: u64 = @as(u64, @backingInt(cbz.wide_spread_mode)) << 3;
+        const tag_cov: u64 = if (cbz.cover_single) @as(u64, 1) << 5 else 0;
         const tag_cnt: u64 = @as(u64, @intCast(cbz.page_count)) << 8;
         const p0_off: u64 = if (cbz.page_count > 0) cbz.pages[0].archive_offset else 0;
-        return self.cache_book_tag ^ tag_rtl ^ tag_mode ^ tag_cnt ^ (p0_off << 24);
+        return self.cache_book_tag ^ tag_rtl ^ tag_mode ^ tag_wide ^ tag_cov ^ tag_cnt ^ (p0_off << 24) ^ zoom_blit_mod.zoomCacheTag(zoom);
     }
 
-    /// Decodes spread `spread_idx` of `cbz` (RTL/LTR + gutter crop) into `rect` on `surf`.
-    /// Checks the SDRAM `Gray4PageCache` first for `< 3 ms` cache-hit turns.
+    fn mapHalfCrop(hc: cbz_mod.HalfSplit) decoder.HalfCrop {
+        return switch (hc) {
+            .none => .none,
+            .left_half => .left_half,
+            .right_half => .right_half,
+        };
+    }
+
+    /// Decodes spread `spread_idx` of `cbz` at 100% zoom into `rect` on `surf`.
     pub noinline fn renderSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
+        return self.renderSpreadWithViewport(cbz, spread_idx, .{}, surf, rect);
+    }
+
+    /// Decodes spread `spread_idx` of `cbz` with real zoom, pan, half-split, and wide-rotate support.
+    pub noinline fn renderSpreadWithViewport(
+        self: *CbzPageRenderer,
+        cbz: *const cbz_mod.CbzAdapter,
+        spread_idx: usize,
+        zoom: reader_mod.ZoomState,
+        surf: *ui_gfx.Surface,
+        rect: ui_gfx.Rect,
+    ) bool {
         const bufs = self.bufs orelse return false;
         const hook = self.effectiveLoader() orelse return false;
         const slot = cbz.spreadAt(spread_idx) orelse return false;
-        const book_tag = self.cbzBookTag(cbz);
+        const book_tag = self.cbzBookTag(cbz, zoom);
         const page_u32: u32 = @intCast(spread_idx);
 
         if (self.page_cache) |cache| {
@@ -320,16 +345,27 @@ pub const CbzPageRenderer = struct {
             .{ .entry_offset = cbz.pages[si].archive_offset, .compressed_size = cbz.pages[si].compressed_size }
         else
             null;
+        const rot90 = (cbz.wide_spread_mode == .rotate_90) and slot.is_landscape_solo and slot.secondary_page == null;
         decoder.loadAndCompositeSpread(
             hook,
-            .{ .entry_offset = p0.archive_offset, .compressed_size = p0.compressed_size },
+            .{
+                .entry_offset = p0.archive_offset,
+                .compressed_size = p0.compressed_size,
+                .half_crop = mapHalfCrop(slot.half_split),
+            },
             secondary,
             surf,
             rect,
             bufs.io_scratch,
             bufs.gray8_scratch,
             bufs.decode_scratch,
-            .{ .rtl = cbz.rtl, .gutter_crop_pct = slot.gutter_crop_pct, .dither = bufs.dither },
+            .{
+                .rtl = cbz.rtl,
+                .gutter_crop_pct = slot.gutter_crop_pct,
+                .dither = bufs.dither,
+                .zoom = .{ .scale_pct = zoom.scale_pct, .pan_x = zoom.pan_x, .pan_y = zoom.pan_y },
+                .rotate_90 = rot90,
+            },
         ) catch |err| {
             self.last_error = err;
             return false;
@@ -347,6 +383,36 @@ pub const CbzPageRenderer = struct {
         return true;
     }
 
+    /// Renders a seamless vertical long-strip viewport starting at `global_y`.
+    pub noinline fn renderLongstrip(
+        self: *CbzPageRenderer,
+        cbz: *cbz_mod.CbzAdapter,
+        global_y: u64,
+        zoom: reader_mod.ZoomState,
+        surf: *ui_gfx.Surface,
+        rect: ui_gfx.Rect,
+    ) bool {
+        const bufs = self.bufs orelse return false;
+        const hook = self.effectiveLoader() orelse return false;
+        const ok = longstrip_mod.compositeLongstripViewport(
+            cbz,
+            hook,
+            global_y,
+            zoom,
+            surf,
+            rect,
+            bufs.io_scratch,
+            bufs.gray8_scratch,
+            bufs.decode_scratch,
+            bufs.dither,
+        );
+        if (ok) {
+            self.last_error = null;
+            self.pages_drawn +|= 1;
+        }
+        return ok;
+    }
+
     /// Speculatively decode spread `spread_idx` (e.g. N+1 or N-1) directly into the SDRAM page cache.
     pub noinline fn prefetchSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, width: u16, height: u16) bool {
         const cache = self.page_cache orelse return false;
@@ -354,7 +420,7 @@ pub const CbzPageRenderer = struct {
         const bufs = self.bufs orelse return false;
         const hook = self.effectiveLoader() orelse return false;
         const slot = cbz.spreadAt(spread_idx) orelse return false;
-        const book_tag = self.cbzBookTag(cbz);
+        const book_tag = self.cbzBookTag(cbz, .{});
         const page_u32: u32 = @intCast(spread_idx);
         if (cache.lookup(book_tag, page_u32, self.page_generation, width, height) != null) return true;
         const needed = ui_gfx.Surface.bytesPerRow(width, .gray4) * @as(usize, height);
@@ -417,10 +483,14 @@ pub noinline fn readLocalEntry(archive: []const u8, entry_offset: u64, compresse
     }
 }
 
-/// Populates `cbz` with all supported image entries from a resident CBZ ZIP archive.
-pub noinline fn indexCbzArchive(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const u8) bool {
-    const cd = zip_mod.inspectCentralDir(archive_bytes) catch return false;
+/// Populates `cbz` with supported images (probing real width/height) and parses `ComicInfo.xml`.
+pub noinline fn indexCbzArchiveWithMeta(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const u8) ?comic_info_mod.ComicInfo {
+    const cd = zip_mod.inspectCentralDir(archive_bytes) catch return null;
     cbz.reset();
+    var parsed = comic_info_mod.ComicInfo{};
+    var comic_off: ?u64 = null;
+    var comic_comp_sz: u32 = 0;
+
     var cur: u64 = cd.central_dir_offset;
     const cd_end: u64 = @as(u64, cd.central_dir_offset) + @as(u64, cd.central_dir_size);
     var seen: u32 = 0;
@@ -436,14 +506,36 @@ pub noinline fn indexCbzArchive(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const
         if (rec_end > cd_end) break;
         const name = archive_bytes[idx + 46 .. idx + 46 + @as(usize, @intCast(name_len))];
         cur = rec_end;
-        if (name.len > 0 and name[name.len - 1] != '/' and isSupportedImageName(name)) {
+        if (name.len == 0 or name[name.len - 1] == '/') continue;
+        if (comic_info_mod.isComicInfoName(name)) {
+            comic_off = lfh_off;
+            comic_comp_sz = comp_sz;
+            continue;
+        }
+        if (isSupportedImageName(name)) {
             cbz.total_archive_images +|= 1;
-            cbz.addPage(name, lfh_off, comp_sz, 0, 0) catch {
+            const dims = comic_info_mod.probeResidentZipImageDims(archive_bytes, lfh_off, comp_sz);
+            cbz.addPage(name, lfh_off, comp_sz, dims.width, dims.height) catch {
                 cbz.truncated = true;
             };
         }
     }
-    return true;
+
+    if (comic_off) |off| {
+        var xml_buf: [4096]u8 = undefined;
+        if (readLocalEntry(archive_bytes, off, comic_comp_sz, &xml_buf)) |xml_bytes| {
+            parsed = comic_info_mod.parseComicInfoXml(xml_bytes);
+            cbz.rtl_explicit = parsed.rtl;
+            cbz.comic_is_longstrip = parsed.is_longstrip;
+            if (parsed.rtl) |r| cbz.rtl = r;
+        } else |_| {}
+    }
+    return parsed;
+}
+
+/// Populates `cbz` with all supported image entries from a resident CBZ ZIP archive.
+pub noinline fn indexCbzArchive(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const u8) bool {
+    return indexCbzArchiveWithMeta(cbz, archive_bytes) != null;
 }
 
 /// Returns true only for image extensions decoded by `cbz_decoder.zig` (JPEG, PNG, PGM P5).
@@ -499,6 +591,7 @@ test "cbz_pages renderer: mock SD loader spread, resident archive fallback, and 
         }
     };
     var cbz = cbz_mod.CbzAdapter.init(true);
+    cbz.setSpreadMode(.dual_auto);
     try cbz.addPage("p0.pgm", 0, test_pgm.len, 0, 0);
     try cbz.addPage("p1.pgm", 0, test_pgm.len, 0, 0);
     try cbz.addPage("p2.pgm", 0, test_pgm.len, 0, 0);
@@ -577,4 +670,68 @@ test "Gray4PageCache caches decoded CBZ spreads, supports N+1 prefetch, LRU evic
     r.bumpGeneration();
     try std.testing.expect(r.renderSpread(&cbz, 0, &surf, surf.bounds()));
     try std.testing.expectEqual(calls_after_prefetch + 1, sd.calls);
+}
+
+test "RA8FW-2427 & RA8FW-2428: indexCbzArchiveWithMeta probes real image dims and parses ComicInfo.xml" {
+    const img_data = "P5\n1200 1800\n255\n";
+    const xml_data = "<ComicInfo><Series>Saga</Series><Manga>No</Manga></ComicInfo>";
+    var zip_buf: [512]u8 = @splat(0);
+    var pos: usize = 0;
+
+    // LFH 0: p01.pgm (stored)
+    const lfh0 = pos;
+    const nm0 = "p01.pgm";
+    std.mem.writeInt(u32, zip_buf[pos..][0..4], 0x0403_4b50, .little);
+    std.mem.writeInt(u32, zip_buf[pos + 18 ..][0..4], img_data.len, .little);
+    std.mem.writeInt(u32, zip_buf[pos + 22 ..][0..4], img_data.len, .little);
+    std.mem.writeInt(u16, zip_buf[pos + 26 ..][0..2], nm0.len, .little);
+    pos += 30;
+    @memcpy(zip_buf[pos..][0..nm0.len], nm0);
+    pos += nm0.len;
+    @memcpy(zip_buf[pos..][0..img_data.len], img_data);
+    pos += img_data.len;
+
+    // LFH 1: ComicInfo.xml (stored)
+    const lfh1 = pos;
+    const nm1 = "ComicInfo.xml";
+    std.mem.writeInt(u32, zip_buf[pos..][0..4], 0x0403_4b50, .little);
+    std.mem.writeInt(u32, zip_buf[pos + 18 ..][0..4], xml_data.len, .little);
+    std.mem.writeInt(u32, zip_buf[pos + 22 ..][0..4], xml_data.len, .little);
+    std.mem.writeInt(u16, zip_buf[pos + 26 ..][0..2], nm1.len, .little);
+    pos += 30;
+    @memcpy(zip_buf[pos..][0..nm1.len], nm1);
+    pos += nm1.len;
+    @memcpy(zip_buf[pos..][0..xml_data.len], xml_data);
+    pos += xml_data.len;
+
+    // Central directory
+    const cd_start = pos;
+    inline for (.{ .{ nm0, img_data.len, lfh0 }, .{ nm1, xml_data.len, lfh1 } }) |item| {
+        std.mem.writeInt(u32, zip_buf[pos..][0..4], 0x0201_4b50, .little);
+        std.mem.writeInt(u32, zip_buf[pos + 20 ..][0..4], item[1], .little);
+        std.mem.writeInt(u32, zip_buf[pos + 24 ..][0..4], item[1], .little);
+        std.mem.writeInt(u16, zip_buf[pos + 28 ..][0..2], item[0].len, .little);
+        std.mem.writeInt(u32, zip_buf[pos + 42 ..][0..4], @intCast(item[2]), .little);
+        pos += 46;
+        @memcpy(zip_buf[pos..][0..item[0].len], item[0]);
+        pos += item[0].len;
+    }
+    const cd_size = pos - cd_start;
+
+    // EOCD
+    std.mem.writeInt(u32, zip_buf[pos..][0..4], 0x0605_4b50, .little);
+    std.mem.writeInt(u16, zip_buf[pos + 8 ..][0..2], 2, .little);
+    std.mem.writeInt(u16, zip_buf[pos + 10 ..][0..2], 2, .little);
+    std.mem.writeInt(u32, zip_buf[pos + 12 ..][0..4], @intCast(cd_size), .little);
+    std.mem.writeInt(u32, zip_buf[pos + 16 ..][0..4], @intCast(cd_start), .little);
+    pos += 22;
+
+    var cbz = cbz_mod.CbzAdapter.init(true);
+    const meta = indexCbzArchiveWithMeta(&cbz, zip_buf[0..pos]) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), cbz.page_count);
+    try std.testing.expectEqual(@as(u16, 1200), cbz.pages[0].width_px);
+    try std.testing.expectEqual(@as(u16, 1800), cbz.pages[0].height_px);
+    try std.testing.expectEqual(@as(?bool, false), meta.rtl);
+    try std.testing.expect(!cbz.rtl);
+    try std.testing.expectEqualStrings("Saga", meta.series());
 }

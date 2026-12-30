@@ -26,6 +26,8 @@ pub const ReaderStateRecord = struct {
     book_id_64: u64 = 0,
     chapter_index: u16 = 0,
     page_index: u16 = 0,
+    scroll_y_px: u32 = 0,
+    auto_open_last_book: bool = false,
     bookmark_count: u8 = 0,
     bookmarks: [max_bookmarks]u16 = @splat(0),
     active_path_buf: [64]u8 = @splat(0),
@@ -98,6 +100,14 @@ pub const PowerStateRecord = struct {
 };
 
 /// Single unified device state container persisted atomically at `/STATE/DEVICE.JSN`.
+pub const FrontlightStateRecord = struct {
+    cool_pct: u8 = 40,
+    warm_pct: u8 = 35,
+    enabled: bool = true,
+    auto_enabled: bool = false,
+};
+
+/// Single unified device state container persisted atomically at `/STATE/DEVICE.JSN`.
 pub const DeviceState = struct {
     has_reader: bool = false,
     reader: ReaderStateRecord = .{},
@@ -107,48 +117,42 @@ pub const DeviceState = struct {
     recent: RecentStateRecord = .{},
     has_power: bool = false,
     power: PowerStateRecord = .{},
+    has_frontlight: bool = false,
+    frontlight: FrontlightStateRecord = .{},
 
     /// Encodes all populated subsystems into compact RFC 8259 JSON (zero heap).
-    pub fn encode(self: *const DeviceState, out: []u8) StateError![]const u8 {
+    pub noinline fn encode(self: *const DeviceState, out: []u8) StateError![]const u8 {
         var pos: usize = 0;
         pos = try appendStr(out, pos, "{\"version\":");
         pos = try appendU64(out, pos, json_version);
 
         if (self.has_reader) {
             const r = &self.reader;
-            pos = try appendStr(out, pos, ",\"reader\":{\"book_id\":");
-            pos = try appendU64(out, pos, r.book_id_64);
-            pos = try appendStr(out, pos, ",\"ch\":");
-            pos = try appendU64(out, pos, r.chapter_index);
-            pos = try appendStr(out, pos, ",\"page\":");
-            pos = try appendU64(out, pos, r.page_index);
+            pos = try appendKvU64(out, pos, ",\"reader\":{\"book_id\":", r.book_id_64);
+            pos = try appendKvU64(out, pos, ",\"ch\":", r.chapter_index);
+            pos = try appendKvU64(out, pos, ",\"page\":", r.page_index);
             pos = try appendStr(out, pos, ",\"bookmarks\":[");
             const bcnt = @min(r.bookmark_count, max_bookmarks);
             for (r.bookmarks[0..bcnt], 0..) |bm, idx| {
                 if (idx > 0) pos = try appendStr(out, pos, ",");
                 pos = try appendU64(out, pos, bm);
             }
-            pos = try appendStr(out, pos, "],\"path\":\"");
-            pos = try appendJsonEscaped(out, pos, r.activePath());
-            pos = try appendStr(out, pos, "\"}");
+            pos = try appendKvStr(out, pos, "],\"path\":\"", r.activePath());
+            if (r.scroll_y_px > 0) pos = try appendKvU64(out, pos, ",\"sy\":", r.scroll_y_px);
+            if (r.auto_open_last_book) pos = try appendStr(out, pos, ",\"auto_open\":true");
+            pos = try appendStr(out, pos, "}");
         }
 
         if (self.has_dap) {
             const d = &self.dap;
             pos = try appendStr(out, pos, ",\"dap\":{\"vol_half_db\":");
             pos = try appendI64(out, pos, d.volume_half_db);
-            pos = try appendStr(out, pos, ",\"route\":");
-            pos = try appendU64(out, pos, d.route);
-            pos = try appendStr(out, pos, ",\"amp\":");
-            pos = try appendU64(out, pos, d.amp_mode);
-            pos = try appendStr(out, pos, ",\"eq\":");
-            pos = try appendU64(out, pos, d.eq_preset);
-            pos = try appendStr(out, pos, ",\"filter\":");
-            pos = try appendU64(out, pos, d.dac_filter);
-            pos = try appendStr(out, pos, ",\"track_id\":");
-            pos = try appendU64(out, pos, d.last_track_id);
-            pos = try appendStr(out, pos, ",\"pos_ms\":");
-            pos = try appendU64(out, pos, d.resume_pos_ms);
+            pos = try appendKvU64(out, pos, ",\"route\":", d.route);
+            pos = try appendKvU64(out, pos, ",\"amp\":", d.amp_mode);
+            pos = try appendKvU64(out, pos, ",\"eq\":", d.eq_preset);
+            pos = try appendKvU64(out, pos, ",\"filter\":", d.dac_filter);
+            pos = try appendKvU64(out, pos, ",\"track_id\":", d.last_track_id);
+            pos = try appendKvU64(out, pos, ",\"pos_ms\":", d.resume_pos_ms);
             pos = try appendStr(out, pos, "}");
         }
 
@@ -158,14 +162,10 @@ pub const DeviceState = struct {
             const rcnt = @min(rc.count, max_recent);
             for (rc.entries[0..rcnt], 0..) |*e, idx| {
                 if (idx > 0) pos = try appendStr(out, pos, ",");
-                pos = try appendStr(out, pos, "{\"kind\":");
-                pos = try appendU64(out, pos, e.kind);
-                pos = try appendStr(out, pos, ",\"app\":\"");
-                pos = try appendJsonEscaped(out, pos, e.appId());
-                pos = try appendStr(out, pos, "\",\"label\":\"");
-                pos = try appendJsonEscaped(out, pos, e.label());
-                pos = try appendStr(out, pos, "\",\"ts\":");
-                pos = try appendU64(out, pos, e.timestamp_s);
+                pos = try appendKvU64(out, pos, "{\"kind\":", e.kind);
+                pos = try appendKvStr(out, pos, ",\"app\":\"", e.appId());
+                pos = try appendKvStr(out, pos, ",\"label\":\"", e.label());
+                pos = try appendKvU64(out, pos, ",\"ts\":", e.timestamp_s);
                 pos = try appendStr(out, pos, "}");
             }
             pos = try appendStr(out, pos, "]");
@@ -173,22 +173,23 @@ pub const DeviceState = struct {
 
         if (self.has_power) {
             const p = &self.power;
-            pos = try appendStr(out, pos, ",\"power\":{\"profile\":");
-            pos = try appendU64(out, pos, p.profile);
-            pos = try appendStr(out, pos, ",\"limit_80\":");
-            pos = try appendStr(out, pos, if (p.charge_limit_80_pct) "true" else "false");
-            pos = try appendStr(out, pos, ",\"hall\":");
-            pos = try appendStr(out, pos, if (p.hall_cover_enabled) "true" else "false");
-            pos = try appendStr(out, pos, ",\"sleep_s\":");
-            pos = try appendU64(out, pos, p.custom_sleep_timeout_s);
-            pos = try appendStr(out, pos, ",\"deep_s\":");
-            pos = try appendU64(out, pos, p.custom_deep_standby_s);
-            pos = try appendStr(out, pos, ",\"fl_cap\":");
-            pos = try appendU64(out, pos, p.frontlight_cap_override_permille);
-            pos = try appendStr(out, pos, ",\"wfi_ms\":");
-            pos = try appendU64(out, pos, p.lifetime_wfi_ms);
-            pos = try appendStr(out, pos, ",\"sleeps\":");
-            pos = try appendU64(out, pos, p.sleep_entry_count);
+            pos = try appendKvU64(out, pos, ",\"power\":{\"profile\":", p.profile);
+            pos = try appendKvBool(out, pos, ",\"limit_80\":", p.charge_limit_80_pct);
+            pos = try appendKvBool(out, pos, ",\"hall\":", p.hall_cover_enabled);
+            pos = try appendKvU64(out, pos, ",\"sleep_s\":", p.custom_sleep_timeout_s);
+            pos = try appendKvU64(out, pos, ",\"deep_s\":", p.custom_deep_standby_s);
+            pos = try appendKvU64(out, pos, ",\"fl_cap\":", p.frontlight_cap_override_permille);
+            pos = try appendKvU64(out, pos, ",\"wfi_ms\":", p.lifetime_wfi_ms);
+            pos = try appendKvU64(out, pos, ",\"sleeps\":", p.sleep_entry_count);
+            pos = try appendStr(out, pos, "}");
+        }
+
+        if (self.has_frontlight) {
+            const fl = &self.frontlight;
+            pos = try appendKvU64(out, pos, ",\"fl\":{\"cool\":", @min(fl.cool_pct, 100));
+            pos = try appendKvU64(out, pos, ",\"warm\":", @min(fl.warm_pct, 100));
+            pos = try appendKvBool(out, pos, ",\"en\":", fl.enabled);
+            pos = try appendKvBool(out, pos, ",\"auto\":", fl.auto_enabled);
             pos = try appendStr(out, pos, "}");
         }
 
@@ -225,6 +226,8 @@ pub const DeviceState = struct {
             const raw_path = extractJsonStringRaw(robj, "path") orelse return error.InvalidJson;
             const path = try unescapeJsonString(raw_path, &r.active_path_buf);
             r.active_path_len = @intCast(path.len);
+            if (parseJsonU32(robj, "sy")) |sy| r.scroll_y_px = sy;
+            if (parseJsonBool(robj, "auto_open")) |ao| r.auto_open_last_book = ao;
             parsed.has_reader = true;
             parsed.reader = r;
         }
@@ -279,6 +282,19 @@ pub const DeviceState = struct {
             parsed.has_power = true;
         }
 
+        if (try extractJsonObject(trimmed, "fl")) |flobj| {
+            const cool = parseJsonU8(flobj, "cool") orelse return error.InvalidJson;
+            const warm = parseJsonU8(flobj, "warm") orelse return error.InvalidJson;
+            if (cool > 100 or warm > 100) return error.CorruptState;
+            parsed.frontlight = .{
+                .cool_pct = cool,
+                .warm_pct = warm,
+                .enabled = parseJsonBool(flobj, "en") orelse return error.InvalidJson,
+                .auto_enabled = parseJsonBool(flobj, "auto") orelse false,
+            };
+            parsed.has_frontlight = true;
+        }
+
         out.* = parsed;
     }
 
@@ -289,25 +305,51 @@ pub const DeviceState = struct {
     }
 };
 
-fn appendStr(out: []u8, pos: usize, s: []const u8) StateError!usize {
+pub noinline fn appendKvU64(out: []u8, pos: usize, prefix: []const u8, val: u64) StateError!usize {
+    const p1 = try appendStr(out, pos, prefix);
+    return appendU64(out, p1, val);
+}
+
+pub noinline fn appendKvBool(out: []u8, pos: usize, prefix: []const u8, val: bool) StateError!usize {
+    const p1 = try appendStr(out, pos, prefix);
+    return appendStr(out, p1, if (val) "true" else "false");
+}
+
+pub noinline fn appendKvStr(out: []u8, pos: usize, prefix: []const u8, val: []const u8) StateError!usize {
+    const p1 = try appendStr(out, pos, prefix);
+    const p2 = try appendJsonEscaped(out, p1, val);
+    return appendStr(out, p2, "\"");
+}
+
+pub noinline fn appendStr(out: []u8, pos: usize, s: []const u8) StateError!usize {
     if (pos > out.len or s.len > out.len - pos) return error.BufferTooSmall;
     @memcpy(out[pos .. pos + s.len], s);
     return pos + s.len;
 }
 
-fn appendU64(out: []u8, pos: usize, val: u64) StateError!usize {
+pub noinline fn appendU64(out: []u8, pos: usize, val: u64) StateError!usize {
     var tmp: [20]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, "{d}", .{val}) catch return error.BufferTooSmall;
-    return appendStr(out, pos, s);
+    var v = val;
+    var i: usize = tmp.len;
+    while (true) {
+        i -= 1;
+        tmp[i] = '0' + @as(u8, @intCast(v % 10));
+        v /= 10;
+        if (v == 0) break;
+    }
+    return appendStr(out, pos, tmp[i..]);
 }
 
-fn appendI64(out: []u8, pos: usize, val: i64) StateError!usize {
-    var tmp: [24]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, "{d}", .{val}) catch return error.BufferTooSmall;
-    return appendStr(out, pos, s);
+pub noinline fn appendI64(out: []u8, pos: usize, val: i64) StateError!usize {
+    var p = pos;
+    if (val < 0) {
+        p = try appendStr(out, p, "-");
+        return appendU64(out, p, @intCast(-@as(i128, val)));
+    }
+    return appendU64(out, p, @intCast(val));
 }
 
-fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) StateError!usize {
+pub noinline fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) StateError!usize {
     var pos = start_pos;
     const hex = "0123456789abcdef";
     for (s) |ch| {
@@ -365,14 +407,14 @@ fn isWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
-fn isOnlyWsAndCommas(s: []const u8) bool {
+pub fn isOnlyWsAndCommas(s: []const u8) bool {
     for (s) |c| {
         if (!isWs(c) and c != ',') return false;
     }
     return true;
 }
 
-fn findKeyVal(obj: []const u8, key: []const u8) ?usize {
+pub fn findKeyVal(obj: []const u8, key: []const u8) ?usize {
     var i: usize = 0;
     var depth: usize = 0;
     while (i < obj.len) {
@@ -408,7 +450,7 @@ fn findKeyVal(obj: []const u8, key: []const u8) ?usize {
     return null;
 }
 
-fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
+pub noinline fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
     var i = findKeyVal(obj, key) orelse return null;
     if (i >= obj.len or !std.ascii.isDigit(obj[i])) return null;
     var acc: u64 = 0;
@@ -422,19 +464,19 @@ fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
     return acc;
 }
 
-fn parseJsonU32(obj: []const u8, key: []const u8) ?u32 {
+pub noinline fn parseJsonU32(obj: []const u8, key: []const u8) ?u32 {
     return std.math.cast(u32, parseJsonU64(obj, key) orelse return null);
 }
 
-fn parseJsonU16(obj: []const u8, key: []const u8) ?u16 {
+noinline fn parseJsonU16(obj: []const u8, key: []const u8) ?u16 {
     return std.math.cast(u16, parseJsonU64(obj, key) orelse return null);
 }
 
-fn parseJsonU8(obj: []const u8, key: []const u8) ?u8 {
+noinline fn parseJsonU8(obj: []const u8, key: []const u8) ?u8 {
     return std.math.cast(u8, parseJsonU64(obj, key) orelse return null);
 }
 
-fn parseJsonI16(obj: []const u8, key: []const u8) ?i16 {
+noinline fn parseJsonI16(obj: []const u8, key: []const u8) ?i16 {
     var i = findKeyVal(obj, key) orelse return null;
     if (i >= obj.len) return null;
     var neg = false;
@@ -452,14 +494,14 @@ fn parseJsonI16(obj: []const u8, key: []const u8) ?i16 {
     return std.math.cast(i16, signed);
 }
 
-fn parseJsonBool(obj: []const u8, key: []const u8) ?bool {
+noinline fn parseJsonBool(obj: []const u8, key: []const u8) ?bool {
     const i = findKeyVal(obj, key) orelse return null;
     if (std.mem.startsWith(u8, obj[i..], "true")) return true;
     if (std.mem.startsWith(u8, obj[i..], "false")) return false;
     return null;
 }
 
-fn extractJsonStringRaw(obj: []const u8, key: []const u8) ?[]const u8 {
+pub noinline fn extractJsonStringRaw(obj: []const u8, key: []const u8) ?[]const u8 {
     var i = findKeyVal(obj, key) orelse return null;
     if (i >= obj.len or obj[i] != '"') return null;
     i += 1;
@@ -501,16 +543,16 @@ fn extractJsonDelimited(obj: []const u8, key: []const u8, open: u8, close: u8) S
     return error.InvalidJson;
 }
 
-fn extractJsonObject(obj: []const u8, key: []const u8) StateError!?[]const u8 {
+noinline fn extractJsonObject(obj: []const u8, key: []const u8) StateError!?[]const u8 {
     return extractJsonDelimited(obj, key, '{', '}');
 }
 
-fn extractJsonArray(obj: []const u8, key: []const u8) StateError!?[]const u8 {
+pub noinline fn extractJsonArray(obj: []const u8, key: []const u8) StateError!?[]const u8 {
     const wrapped = (try extractJsonDelimited(obj, key, '[', ']')) orelse return null;
     return wrapped[1 .. wrapped.len - 1];
 }
 
-fn nextJsonObject(arr: []const u8, cursor: *usize) ?[]const u8 {
+pub noinline fn nextJsonObject(arr: []const u8, cursor: *usize) ?[]const u8 {
     var i = cursor.*;
     while (i < arr.len and (isWs(arr[i]) or arr[i] == ',')) : (i += 1) {}
     if (i >= arr.len or arr[i] != '{') return null;
@@ -553,7 +595,7 @@ fn nextJsonU16(arr: []const u8, cursor: *usize) ?u16 {
     return @intCast(acc);
 }
 
-fn unescapeJsonString(raw: []const u8, out: []u8) StateError![]const u8 {
+pub noinline fn unescapeJsonString(raw: []const u8, out: []u8) StateError![]const u8 {
     var out_i: usize = 0;
     var i: usize = 0;
     while (i < raw.len) {
@@ -681,4 +723,51 @@ test "DeviceState unified JSON roundtrips reader, dap, recent, and power and rej
     try std.testing.expectError(error.UnsupportedVersion, DeviceState.decodeInto("{\"version\":9}", &preserved));
     try std.testing.expectError(error.CorruptState, DeviceState.decodeInto("{\"version\":1,\"power\":{\"profile\":9,\"limit_80\":false,\"hall\":true,\"sleep_s\":0,\"deep_s\":0,\"fl_cap\":0,\"wfi_ms\":0,\"sleeps\":0}}", &preserved));
     try std.testing.expectEqual(st.reader.book_id_64, preserved.reader.book_id_64);
+}
+
+test "DeviceState roundtrips frontlight, scroll_y_px, and auto_open_last_book with v1 compatibility" {
+    var st = DeviceState{
+        .has_reader = true,
+        .reader = .{
+            .book_id_64 = 0x1234,
+            .chapter_index = 2,
+            .page_index = 17,
+            .scroll_y_px = 420,
+            .auto_open_last_book = true,
+            .bookmark_count = 1,
+        },
+        .has_frontlight = true,
+        .frontlight = .{
+            .cool_pct = 62,
+            .warm_pct = 48,
+            .enabled = true,
+            .auto_enabled = true,
+        },
+    };
+    st.reader.bookmarks[0] = 17;
+    st.reader.setActivePath("/BOOKS/SciFi/Dune.epub");
+
+    var buf: [max_json_bytes]u8 = undefined;
+    const enc = try st.encode(&buf);
+    const dec = try DeviceState.decode(enc);
+    try std.testing.expect(dec.has_reader and dec.has_frontlight);
+    try std.testing.expectEqual(@as(u32, 420), dec.reader.scroll_y_px);
+    try std.testing.expect(dec.reader.auto_open_last_book);
+    try std.testing.expectEqual(@as(u8, 62), dec.frontlight.cool_pct);
+    try std.testing.expectEqual(@as(u8, 48), dec.frontlight.warm_pct);
+    try std.testing.expect(dec.frontlight.enabled);
+    try std.testing.expect(dec.frontlight.auto_enabled);
+
+    // Reject out-of-range frontlight percentages.
+    try std.testing.expectError(
+        error.CorruptState,
+        DeviceState.decode("{\"version\":1,\"fl\":{\"cool\":101,\"warm\":50,\"en\":true,\"auto\":false}}"),
+    );
+
+    // Backwards-compatible decode of legacy v1 JSON without fl/sy/auto_open.
+    const legacy = try DeviceState.decode("{\"version\":1,\"reader\":{\"book_id\":9,\"ch\":1,\"page\":3,\"bookmarks\":[3],\"path\":\"/BOOKS/alice.epub\"}}");
+    try std.testing.expect(legacy.has_reader);
+    try std.testing.expect(!legacy.has_frontlight);
+    try std.testing.expectEqual(@as(u32, 0), legacy.reader.scroll_y_px);
+    try std.testing.expect(!legacy.reader.auto_open_last_book);
 }

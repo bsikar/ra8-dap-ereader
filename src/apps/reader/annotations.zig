@@ -295,83 +295,65 @@ pub const AnnotationManager = struct {
     }
 
     /// Serializes all bookmarks and highlights into deterministic RFC 8259 JSON (zero heap).
-    pub fn serialize(self: *const AnnotationManager, out: []u8) AnnotationError!usize {
+    pub noinline fn serialize(self: *const AnnotationManager, out: []u8) AnnotationError!usize {
         if (self.bookmark_count > max_bookmarks or self.highlight_count > max_highlights) return error.StoreFull;
         var pos: usize = 0;
-        pos = try appendStr(out, pos, "{\"version\":");
-        pos = try appendUint(out, pos, JSON_VERSION);
-        pos = try appendStr(out, pos, ",\"next_id\":");
-        pos = try appendUint(out, pos, self.next_id);
+        pos = try appendKvUint(out, pos, "{\"version\":", JSON_VERSION);
+        pos = try appendKvUint(out, pos, ",\"next_id\":", self.next_id);
         pos = try appendStr(out, pos, ",\"bookmarks\":[");
 
         for (self.bookmarks[0..self.bookmark_count], 0..) |bm, idx| {
             if (idx > 0) pos = try appendStr(out, pos, ",");
-            pos = try appendStr(out, pos, "{\"id\":");
-            pos = try appendUint(out, pos, bm.id);
-            pos = try appendStr(out, pos, ",\"book_id\":");
-            pos = try appendUint(out, pos, bm.book_id);
-            pos = try appendStr(out, pos, ",\"ch\":");
-            pos = try appendUint(out, pos, bm.chapter_index);
-            pos = try appendStr(out, pos, ",\"page\":");
-            pos = try appendUint(out, pos, bm.page_index);
-            pos = try appendStr(out, pos, ",\"ts\":");
-            pos = try appendUint(out, pos, bm.created_ts);
-            pos = try appendStr(out, pos, ",\"label\":\"");
-            pos = try appendJsonEscaped(out, pos, bm.label());
-            pos = try appendStr(out, pos, "\"}");
+            pos = try appendKvUint(out, pos, "{\"id\":", bm.id);
+            pos = try appendKvUint(out, pos, ",\"book_id\":", bm.book_id);
+            pos = try appendKvUint(out, pos, ",\"ch\":", bm.chapter_index);
+            pos = try appendKvUint(out, pos, ",\"page\":", bm.page_index);
+            pos = try appendKvUint(out, pos, ",\"ts\":", bm.created_ts);
+            pos = try appendKvStr(out, pos, ",\"label\":\"", bm.label());
+            pos = try appendStr(out, pos, "}");
         }
 
         pos = try appendStr(out, pos, "],\"highlights\":[");
         for (self.highlights[0..self.highlight_count], 0..) |hl, idx| {
             if (idx > 0) pos = try appendStr(out, pos, ",");
-            pos = try appendStr(out, pos, "{\"id\":");
-            pos = try appendUint(out, pos, hl.id);
-            pos = try appendStr(out, pos, ",\"book_id\":");
-            pos = try appendUint(out, pos, hl.locator.book_id);
-            pos = try appendStr(out, pos, ",\"ch\":");
-            pos = try appendUint(out, pos, hl.locator.chapter_index);
-            pos = try appendStr(out, pos, ",\"page\":");
-            pos = try appendUint(out, pos, hl.locator.page_index);
-            pos = try appendStr(out, pos, ",\"start\":");
-            pos = try appendUint(out, pos, hl.locator.start_offset);
-            pos = try appendStr(out, pos, ",\"end\":");
-            pos = try appendUint(out, pos, hl.locator.end_offset);
-            pos = try appendStr(out, pos, ",\"color\":\"");
-            pos = try appendStr(out, pos, hl.color.name());
-            pos = try appendStr(out, pos, "\",\"ts\":");
-            pos = try appendUint(out, pos, hl.created_ts);
-            pos = try appendStr(out, pos, ",\"updated_ts\":");
-            pos = try appendUint(out, pos, hl.updated_ts);
-            pos = try appendStr(out, pos, ",\"quote\":\"");
-            pos = try appendJsonEscaped(out, pos, hl.quote());
-            pos = try appendStr(out, pos, "\",\"note\":\"");
-            pos = try appendJsonEscaped(out, pos, hl.note());
-            pos = try appendStr(out, pos, "\"}");
+            pos = try appendKvUint(out, pos, "{\"id\":", hl.id);
+            pos = try appendKvUint(out, pos, ",\"book_id\":", hl.locator.book_id);
+            pos = try appendKvUint(out, pos, ",\"ch\":", hl.locator.chapter_index);
+            pos = try appendKvUint(out, pos, ",\"page\":", hl.locator.page_index);
+            pos = try appendKvUint(out, pos, ",\"start\":", hl.locator.start_offset);
+            pos = try appendKvUint(out, pos, ",\"end\":", hl.locator.end_offset);
+            pos = try appendKvStr(out, pos, ",\"color\":\"", hl.color.name());
+            pos = try appendKvUint(out, pos, ",\"ts\":", hl.created_ts);
+            pos = try appendKvUint(out, pos, ",\"updated_ts\":", hl.updated_ts);
+            pos = try appendKvStr(out, pos, ",\"quote\":\"", hl.quote());
+            pos = try appendKvStr(out, pos, ",\"note\":\"", hl.note());
+            pos = try appendStr(out, pos, "}");
         }
         pos = try appendStr(out, pos, "]}");
         return pos;
     }
 
-    /// Parses strict zero-heap RFC 8259 JSON produced by `serialize` back into `AnnotationManager`.
-    pub fn deserialize(data: []const u8) AnnotationError!AnnotationManager {
+    /// Parses strict zero-heap RFC 8259 JSON in-place into `out` (zero 77 KiB stack copy or `.rodata` template).
+    pub noinline fn deserializeInto(data: []const u8, out: *AnnotationManager) AnnotationError!void {
         const trimmed = std.mem.trim(u8, data, " \t\r\n");
         if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
             return error.InvalidJson;
         }
         const ver = parseJsonU32(trimmed, "version") orelse return error.InvalidJson;
         if (ver != JSON_VERSION) return error.UnsupportedVersion;
-
-        var mgr = AnnotationManager.init();
-        mgr.next_id = @max(parseJsonU32(trimmed, "next_id") orelse return error.InvalidJson, 1);
-
+        var next_id = @max(parseJsonU32(trimmed, "next_id") orelse return error.InvalidJson, 1);
         const bm_arr = (try extractJsonArray(trimmed, "bookmarks")) orelse return error.InvalidJson;
+        const hl_arr = (try extractJsonArray(trimmed, "highlights")) orelse return error.InvalidJson;
+
+        var bm_cnt: usize = 0;
         var bm_cur: usize = 0;
         while (nextJsonObject(bm_arr, &bm_cur)) |obj| {
-            if (mgr.bookmark_count >= max_bookmarks) return error.StoreFull;
+            if (bm_cnt >= max_bookmarks) return error.StoreFull;
             const ch_u32 = parseJsonU32(obj, "ch") orelse return error.InvalidJson;
             if (ch_u32 > std.math.maxInt(u16)) return error.CorruptPayload;
             const raw_lbl = extractJsonStringRaw(obj, "label") orelse return error.InvalidJson;
-            var bm = Bookmark{
+            const bm = &out.bookmarks[bm_cnt];
+            bm.* = .{
                 .id = parseJsonU32(obj, "id") orelse return error.InvalidJson,
                 .book_id = parseJsonU32(obj, "book_id") orelse return error.InvalidJson,
                 .chapter_index = @intCast(ch_u32),
@@ -380,25 +362,23 @@ pub const AnnotationManager = struct {
             };
             const lbl = try unescapeJsonString(raw_lbl, &bm.label_buf);
             bm.label_len = @intCast(ui_gfx.utf8SafeLen(lbl));
-            mgr.bookmarks[mgr.bookmark_count] = bm;
-            mgr.bookmark_count += 1;
-            if (bm.id >= mgr.next_id) {
-                mgr.next_id = if (bm.id == std.math.maxInt(u32)) 1 else bm.id + 1;
-            }
+            bm_cnt += 1;
+            if (bm.id >= next_id) next_id = if (bm.id == std.math.maxInt(u32)) 1 else bm.id + 1;
         }
         if (!isOnlyWsAndCommas(bm_arr[bm_cur..])) return error.InvalidJson;
 
-        const hl_arr = (try extractJsonArray(trimmed, "highlights")) orelse return error.InvalidJson;
+        var hl_cnt: usize = 0;
         var hl_cur: usize = 0;
         while (nextJsonObject(hl_arr, &hl_cur)) |obj| {
-            if (mgr.highlight_count >= max_highlights) return error.StoreFull;
+            if (hl_cnt >= max_highlights) return error.StoreFull;
             const ch_u32 = parseJsonU32(obj, "ch") orelse return error.InvalidJson;
             if (ch_u32 > std.math.maxInt(u16)) return error.CorruptPayload;
             const color_raw = extractJsonStringRaw(obj, "color") orelse return error.InvalidJson;
             const color = HighlightColor.fromName(color_raw) orelse return error.CorruptPayload;
             const raw_q = extractJsonStringRaw(obj, "quote") orelse return error.InvalidJson;
             const raw_n = extractJsonStringRaw(obj, "note") orelse return error.InvalidJson;
-            var hl = Highlight{
+            const hl = &out.highlights[hl_cnt];
+            hl.* = .{
                 .id = parseJsonU32(obj, "id") orelse return error.InvalidJson,
                 .locator = .{
                     .book_id = parseJsonU32(obj, "book_id") orelse return error.InvalidJson,
@@ -415,15 +395,23 @@ pub const AnnotationManager = struct {
             hl.quote_len = @intCast(ui_gfx.utf8SafeLen(q));
             const n = try unescapeJsonString(raw_n, &hl.note_buf);
             hl.note_len = @intCast(ui_gfx.utf8SafeLen(n));
-            mgr.highlights[mgr.highlight_count] = hl;
-            mgr.highlight_count += 1;
-            if (hl.id >= mgr.next_id) {
-                mgr.next_id = if (hl.id == std.math.maxInt(u32)) 1 else hl.id + 1;
-            }
+            hl_cnt += 1;
+            if (hl.id >= next_id) next_id = if (hl.id == std.math.maxInt(u32)) 1 else hl.id + 1;
         }
         if (!isOnlyWsAndCommas(hl_arr[hl_cur..])) return error.InvalidJson;
 
-        mgr.dirty = false;
+        out.bookmark_count = bm_cnt;
+        out.highlight_count = hl_cnt;
+        out.next_id = next_id;
+        out.dirty = false;
+    }
+
+    /// Parses strict zero-heap RFC 8259 JSON produced by `serialize` back into `AnnotationManager`.
+    pub fn deserialize(data: []const u8) AnnotationError!AnnotationManager {
+        var mgr: AnnotationManager = undefined;
+        @memset(std.mem.asBytes(&mgr), 0);
+        mgr.next_id = 1;
+        try deserializeInto(data, &mgr);
         return mgr;
     }
 
@@ -559,20 +547,31 @@ fn copyTruncU16(dst: []u8, src: []const u8) u16 {
     return @intCast(n);
 }
 
-fn appendStr(out: []u8, pos: usize, s: []const u8) AnnotationError!usize {
+noinline fn appendKvUint(out: []u8, pos: usize, prefix: []const u8, val: u64) AnnotationError!usize {
+    const p1 = try appendStr(out, pos, prefix);
+    return appendUint(out, p1, val);
+}
+
+noinline fn appendKvStr(out: []u8, pos: usize, prefix: []const u8, val: []const u8) AnnotationError!usize {
+    const p1 = try appendStr(out, pos, prefix);
+    const p2 = try appendJsonEscaped(out, p1, val);
+    return appendStr(out, p2, "\"");
+}
+
+noinline fn appendStr(out: []u8, pos: usize, s: []const u8) AnnotationError!usize {
     try ensureRoom(out, pos, s.len);
     @memcpy(out[pos .. pos + s.len], s);
     return pos + s.len;
 }
 
-fn appendUint(out: []u8, pos: usize, val: u64) AnnotationError!usize {
+noinline fn appendUint(out: []u8, pos: usize, val: u64) AnnotationError!usize {
     var tmp: [20]u8 = undefined;
     return appendStr(out, pos, ui_gfx.fmt.fmtUint(&tmp, val));
 }
 
 const appendHexEscape = ui_gfx.fmt.appendHexEscape;
 
-fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) AnnotationError!usize {
+noinline fn appendJsonEscaped(out: []u8, start_pos: usize, s: []const u8) AnnotationError!usize {
     var pos = start_pos;
     for (s) |ch| {
         switch (ch) {
@@ -630,7 +629,7 @@ fn findJsonValueStart(obj: []const u8, key: []const u8) ?usize {
     return null;
 }
 
-fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
+noinline fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
     var i = findJsonValueStart(obj, key) orelse return null;
     if (i >= obj.len or !std.ascii.isDigit(obj[i])) return null;
     var acc: u64 = 0;
@@ -644,12 +643,12 @@ fn parseJsonU64(obj: []const u8, key: []const u8) ?u64 {
     return acc;
 }
 
-fn parseJsonU32(obj: []const u8, key: []const u8) ?u32 {
+noinline fn parseJsonU32(obj: []const u8, key: []const u8) ?u32 {
     const v = parseJsonU64(obj, key) orelse return null;
     return std.math.cast(u32, v);
 }
 
-fn extractJsonStringRaw(obj: []const u8, key: []const u8) ?[]const u8 {
+noinline fn extractJsonStringRaw(obj: []const u8, key: []const u8) ?[]const u8 {
     var i = findJsonValueStart(obj, key) orelse return null;
     if (i >= obj.len or obj[i] != '"') return null;
     i += 1;
@@ -665,7 +664,7 @@ fn extractJsonStringRaw(obj: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-fn extractJsonArray(obj: []const u8, key: []const u8) AnnotationError!?[]const u8 {
+noinline fn extractJsonArray(obj: []const u8, key: []const u8) AnnotationError!?[]const u8 {
     var i = findJsonValueStart(obj, key) orelse return null;
     if (i >= obj.len or obj[i] != '[') return error.InvalidJson;
     const start = i + 1;
@@ -691,7 +690,7 @@ fn extractJsonArray(obj: []const u8, key: []const u8) AnnotationError!?[]const u
     return error.InvalidJson;
 }
 
-fn nextJsonObject(arr: []const u8, cursor: *usize) ?[]const u8 {
+noinline fn nextJsonObject(arr: []const u8, cursor: *usize) ?[]const u8 {
     var i = cursor.*;
     while (i < arr.len and (isWs(arr[i]) or arr[i] == ',')) : (i += 1) {}
     if (i >= arr.len or arr[i] != '{') return null;
@@ -721,7 +720,7 @@ fn nextJsonObject(arr: []const u8, cursor: *usize) ?[]const u8 {
     return null;
 }
 
-fn unescapeJsonString(raw: []const u8, out: []u8) AnnotationError![]const u8 {
+noinline fn unescapeJsonString(raw: []const u8, out: []u8) AnnotationError![]const u8 {
     var out_i: usize = 0;
     var i: usize = 0;
     while (i < raw.len) {

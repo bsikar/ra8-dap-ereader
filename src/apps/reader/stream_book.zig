@@ -341,8 +341,13 @@ pub noinline fn openStreamEpubBook(
     return true;
 }
 
+fn stripHrefFragment(href: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, href, '#')) |hash| href[0..hash] else href;
+}
+
 /// On-demand chapter extraction for an already-opened streamed `.EPUB`.
 pub noinline fn extractStreamSpineChapter(app: anytype, scratch_buf: []u8, spine_index: u16) bool {
+    if (app.active_stream_kind != .stream_epub) return false;
     const sh = app.stream_book_hook orelse return false;
     const read_hook = app.active_stream_zip orelse return false;
     if (spine_index >= app.ctrl.engine.total_chapters or app.active_opf_path_len == 0) return false;
@@ -353,7 +358,8 @@ pub noinline fn extractStreamSpineChapter(app: anytype, scratch_buf: []u8, spine
 
     const opf_path = app.active_opf_path_buf[0..app.active_opf_path_len];
     const opf_xml = sh.archive_storage.readEntryByName(read_hook, opf_path, comp_buf, work_all) catch return false;
-    const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_index) catch null) orelse return false;
+    const href_raw = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_index) catch null) orelse return false;
+    const href = stripHrefFragment(href_raw);
     if (href.len == 0) return false;
     var ch_path_buf: [160]u8 = undefined;
     const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return false;
@@ -364,12 +370,41 @@ pub noinline fn extractStreamSpineChapter(app: anytype, scratch_buf: []u8, spine
     const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
     app.ctrl.engine.total_pages = ch_pages;
     app.ctrl.engine.current_page = @min(app.ctrl.engine.current_page, ch_pages - 1);
+    if (app.ctrl.shelf.findBookMut(app.ctrl.engine.book_id)) |b| b.total_pages = ch_pages;
     app.active_chapter_xhtml = xhtml;
     app.active_chapter_spine = spine_index;
+    app.ctrl.setChapterHeading("");
     app.populatePageTextFromXhtml(xhtml, app.ctrl.engine.current_page, cfg);
     app.loaded_page_index = app.ctrl.engine.current_page;
     app.ctrl.needs_redraw = true;
     return true;
+}
+
+/// Seamless forward/backward spine navigation for streamed (>2 MiB) `.EPUB` books.
+/// Preserves current chapter/page intact when already at start or end of book.
+pub noinline fn advanceStreamChapter(app: anytype, delta: i8) bool {
+    if (!app.ctrl.engine.book_open or app.active_stream_kind != .stream_epub or delta == 0) return false;
+    const hook = app.book_loader orelse return false;
+    if (hook.scratch_buf.len < 4096) return false;
+
+    const prev_chapter = app.ctrl.engine.current_chapter;
+    const prev_page = app.ctrl.engine.current_page;
+    var target: i32 = @as(i32, prev_chapter) + delta;
+    while (target >= 0 and target < @as(i32, app.ctrl.engine.total_chapters)) : (target += delta) {
+        const spine: u16 = @intCast(target);
+        app.ctrl.engine.current_chapter = spine;
+        app.ctrl.engine.current_page = if (delta > 0) 0 else std.math.maxInt(u32);
+        if (extractStreamSpineChapter(app, hook.scratch_buf, spine)) {
+            app.ctrl.recordSavedPosition(app.ctrl.engine.capturePosition(app.ctrl.now_ts));
+            app.ctrl.engine.markProgressSaved();
+            app.ctrl.pending_refresh = .gc16_full;
+            app.notifyStateChanged();
+            return true;
+        }
+    }
+    app.ctrl.engine.current_chapter = prev_chapter;
+    app.ctrl.engine.current_page = prev_page;
+    return false;
 }
 
 fn tryExtractStreamSpine(
@@ -383,7 +418,8 @@ fn tryExtractStreamSpine(
     comp_buf: []u8,
     cfg: epub_mod.ReflowConfig,
 ) ?usize {
-    const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_idx) catch null) orelse return null;
+    const href_raw = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_idx) catch null) orelse return null;
+    const href = stripHrefFragment(href_raw);
     if (href.len == 0) return null;
     var ch_path_buf: [160]u8 = undefined;
     const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return null;
@@ -635,4 +671,147 @@ test "ReaderApp streams >scratch CBZ via StreamBookSourceHook and renders native
     try std.testing.expectEqual(ActiveStreamKind.rbook, app.active_stream_kind);
     try std.testing.expectEqual(@as(u32, 5), app.ctrl.engine.total_pages);
     try std.testing.expectEqualStrings("Baked Manga", app.ctrl.shelf.findBook(rb_id).?.title());
+}
+
+fn buildStoredZipArchive(entries: []const struct { name: []const u8, data: []const u8 }, out: []u8) usize {
+    var pos: usize = 0;
+    var offsets: [16]u32 = @splat(0);
+    for (entries, 0..) |e, i| {
+        offsets[i] = @intCast(pos);
+        const crc = std.hash.Crc32.hash(e.data);
+        std.mem.writeInt(u32, out[pos..][0..4], 0x0403_4b50, .little);
+        std.mem.writeInt(u16, out[pos + 4 ..][0..2], 20, .little);
+        std.mem.writeInt(u16, out[pos + 8 ..][0..2], 0, .little);
+        std.mem.writeInt(u32, out[pos + 14 ..][0..4], crc, .little);
+        std.mem.writeInt(u32, out[pos + 18 ..][0..4], @intCast(e.data.len), .little);
+        std.mem.writeInt(u32, out[pos + 22 ..][0..4], @intCast(e.data.len), .little);
+        std.mem.writeInt(u16, out[pos + 26 ..][0..2], @intCast(e.name.len), .little);
+        pos += 30;
+        @memcpy(out[pos .. pos + e.name.len], e.name);
+        pos += e.name.len;
+        @memcpy(out[pos .. pos + e.data.len], e.data);
+        pos += e.data.len;
+    }
+    const cd_off: u32 = @intCast(pos);
+    for (entries, 0..) |e, i| {
+        const crc = std.hash.Crc32.hash(e.data);
+        std.mem.writeInt(u32, out[pos..][0..4], 0x0201_4b50, .little);
+        std.mem.writeInt(u16, out[pos + 4 ..][0..2], 20, .little);
+        std.mem.writeInt(u16, out[pos + 6 ..][0..2], 20, .little);
+        std.mem.writeInt(u16, out[pos + 10 ..][0..2], 0, .little);
+        std.mem.writeInt(u32, out[pos + 16 ..][0..4], crc, .little);
+        std.mem.writeInt(u32, out[pos + 20 ..][0..4], @intCast(e.data.len), .little);
+        std.mem.writeInt(u32, out[pos + 24 ..][0..4], @intCast(e.data.len), .little);
+        std.mem.writeInt(u16, out[pos + 28 ..][0..2], @intCast(e.name.len), .little);
+        std.mem.writeInt(u32, out[pos + 42 ..][0..4], offsets[i], .little);
+        pos += 46;
+        @memcpy(out[pos .. pos + e.name.len], e.name);
+        pos += e.name.len;
+    }
+    const cd_sz: u32 = @as(u32, @intCast(pos)) - cd_off;
+    std.mem.writeInt(u32, out[pos..][0..4], 0x0605_4b50, .little);
+    std.mem.writeInt(u16, out[pos + 8 ..][0..2], @intCast(entries.len), .little);
+    std.mem.writeInt(u16, out[pos + 10 ..][0..2], @intCast(entries.len), .little);
+    std.mem.writeInt(u32, out[pos + 12 ..][0..4], cd_sz, .little);
+    std.mem.writeInt(u32, out[pos + 16 ..][0..4], cd_off, .little);
+    pos += 22;
+    return pos;
+}
+
+test "streamed >2 MiB EPUB advances seamlessly across chapters and preserves state at boundaries" {
+    const app_mod = @import("app.zig");
+    const book_loader_mod = @import("book_loader.zig");
+    const container_xml =
+        \\<?xml version="1.0"?>
+        \\<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+        \\  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+        \\</container>
+    ;
+    const opf_xml =
+        \\<?xml version="1.0"?>
+        \\<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+        \\  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        \\    <dc:title>Streamed Odyssey</dc:title>
+        \\    <dc:creator>Homer</dc:creator>
+        \\  </metadata>
+        \\  <manifest>
+        \\    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+        \\    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+        \\    <item id="c3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+        \\  </manifest>
+        \\  <spine>
+        \\    <itemref idref="c1"/>
+        \\    <itemref idref="c2"/>
+        \\    <itemref idref="c3"/>
+        \\  </spine>
+        \\</package>
+    ;
+    const ch1 = "<html><body><h1>Chapter One</h1><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p><p>First chapter prose line for streaming chapter turn verification.</p></body></html>";
+    const ch2 = "<html><body><h1>Chapter Two</h1><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p><p>Second chapter prose line proving user is never trapped on chapter one.</p></body></html>";
+    const ch3 = "<html><body><h1>Chapter Three</h1><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p><p>Final chapter prose line proving end-of-book rollback safety.</p></body></html>";
+
+    var zip_buf: [8192]u8 = @splat(0);
+    const zlen = buildStoredZipArchive(&.{
+        .{ .name = "META-INF/container.xml", .data = container_xml },
+        .{ .name = "OEBPS/content.opf", .data = opf_xml },
+        .{ .name = "OEBPS/ch1.xhtml", .data = ch1 },
+        .{ .name = "OEBPS/ch2.xhtml", .data = ch2 },
+        .{ .name = "OEBPS/ch3.xhtml", .data = ch3 },
+    }, &zip_buf);
+
+    const TooBigLoader = struct {
+        fn load(_: ?*anyopaque, _: []const u8, _: []u8) anyerror!usize {
+            return error.BufferTooSmall;
+        }
+    };
+    const StreamHost = struct {
+        src: stream_zip.SliceSource,
+        fn open(raw: ?*anyopaque, _: []const u8) anyerror!stream_zip.ReadAtHook {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.src.hook();
+        }
+    };
+    var shost = StreamHost{ .src = stream_zip.SliceSource.init(zip_buf[0..zlen]) };
+    var arch: stream_zip.StreamZipArchive = .{};
+    var scratch: [16 * 1024]u8 = @splat(0);
+
+    var app = app_mod.ReaderApp.create();
+    app.attachBookLoader(.{ .ctx = null, .load_book_fn = TooBigLoader.load, .scratch_buf = &scratch });
+    app.attachStreamBookHook(.{ .ctx = &shost, .open_fn = StreamHost.open, .archive_storage = &arch, .comp_scratch = &.{} });
+
+    const n_books = app.syncLibraryFromSd(&.{.{ .name = "odyssey.epub", .file_size_bytes = 4 * 1024 * 1024 }});
+    try std.testing.expectEqual(@as(usize, 1), n_books);
+    // Streaming ZIP central directory metadata probe populated title/author without whole-EPUB slurp!
+    try std.testing.expectEqualStrings("Streamed Odyssey", app.ctrl.shelf.books[0].title());
+    try std.testing.expectEqualStrings("Homer", app.ctrl.shelf.books[0].author());
+
+    const bid = app.ctrl.shelf.books[0].id;
+    try std.testing.expect(app.openBookFromLibrary(bid));
+    try std.testing.expectEqual(ActiveStreamKind.stream_epub, app.active_stream_kind);
+    try std.testing.expectEqual(@as(usize, 0), app.active_archive_len);
+    try std.testing.expectEqual(@as(u16, 0), app.ctrl.engine.current_chapter);
+    try std.testing.expectEqual(@as(u16, 3), app.ctrl.engine.total_chapters);
+
+    // Advance from Chapter 1 -> Chapter 2 -> Chapter 3 via unified advanceChapterIfResident.
+    try std.testing.expect(book_loader_mod.advanceChapterIfResident(&app, 1));
+    try std.testing.expectEqual(@as(u16, 1), app.ctrl.engine.current_chapter);
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+    try std.testing.expectEqualStrings("Chapter Two", app.ctrl.chapterHeading());
+
+    try std.testing.expect(book_loader_mod.advanceChapterIfResident(&app, 1));
+    try std.testing.expectEqual(@as(u16, 2), app.ctrl.engine.current_chapter);
+    try std.testing.expectEqualStrings("Chapter Three", app.ctrl.chapterHeading());
+
+    // Advancing past final chapter returns false and does NOT corrupt chapter or page!
+    try std.testing.expect(!book_loader_mod.advanceChapterIfResident(&app, 1));
+    try std.testing.expectEqual(@as(u16, 2), app.ctrl.engine.current_chapter);
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+
+    // Turning backward returns to Chapter 2 and then Chapter 1 cleanly.
+    try std.testing.expect(book_loader_mod.advanceChapterIfResident(&app, -1));
+    try std.testing.expectEqual(@as(u16, 1), app.ctrl.engine.current_chapter);
+    try std.testing.expect(book_loader_mod.advanceChapterIfResident(&app, -1));
+    try std.testing.expectEqual(@as(u16, 0), app.ctrl.engine.current_chapter);
+    try std.testing.expect(!book_loader_mod.advanceChapterIfResident(&app, -1));
+    try std.testing.expectEqual(@as(u16, 0), app.ctrl.engine.current_chapter);
 }

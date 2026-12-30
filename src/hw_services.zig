@@ -26,6 +26,8 @@ const board_controls_mod = @import("hw_board_controls.zig");
 const media_hooks_mod = @import("hw_media_hooks.zig");
 const radio_hooks_mod = @import("hw_radio_hooks.zig");
 const services_helpers = @import("hw_services_helpers.zig");
+const reader_persist_mod = @import("hw_reader_persist.zig");
+const book_indexer_mod = @import("hw_book_indexer.zig");
 
 pub const sdram_epub_scratch_base = media_hooks_mod.sdram_epub_scratch_base;
 pub const sdram_epub_scratch_size = media_hooks_mod.sdram_epub_scratch_size;
@@ -95,6 +97,7 @@ pub fn HwServices(
         const Media = media_hooks_mod.MediaHooks(Self, CameraMod, DapMod, ReaderMod);
         const Radios = radio_hooks_mod.RadioHooks(Self, FwOs, SettingsMod, DapMod, LauncherMod);
         const Camera = services_helpers.CameraOps(Self, FwOs, CameraMod);
+        const ReaderPersist = reader_persist_mod.ReaderPersistOps(Self, ReaderMod);
 
         attached: bool = false,
         mmio: board.hal_mmio.MmioBus = board.hal_mmio.HardwareMmio.bus(),
@@ -131,6 +134,7 @@ pub fn HwServices(
         favs_io_scratch: [board.dap_extras.max_favs_serialized_bytes]u8 = undefined,
         state_io_scratch: [board.device_state.max_json_bytes]u8 = undefined,
         device_state: board.device_state.DeviceState = .{},
+        reader_persist: reader_persist_mod.PersistTracker = .{},
 
         // DAP /MUSIC WAV/FLAC streaming state (SDRAM_APP_ASSETS_CACHE 0x69E0_0000 -> PcmStagingRing)
         music_files: [board.sd_storage.max_dir_list]media_hooks_mod.MusicFileRef = @splat(.{}),
@@ -328,6 +332,9 @@ pub fn HwServices(
 
         pub fn setFrontlightAuto(self: *Self, enabled: bool) void {
             self.fl_ctrl.setAutoEnabled(enabled);
+            self.device_state.frontlight.auto_enabled = enabled;
+            self.device_state.has_frontlight = true;
+            self.markDeviceStateDirty();
         }
 
         pub fn feedMicRxFramesI32(self: *Self, frames: []const [2]i32) media_hooks_mod.MicRecordError!usize {
@@ -423,20 +430,12 @@ pub fn HwServices(
             else |_|
                 false;
 
-            if (have_state and self.device_state.has_reader) {
-                self.sd_state_loaded_mask |= 0x01;
-                const rrec = &self.device_state.reader;
-                if (rrec.book_id_64 != 0) {
-                    reader_app.restoreSavedPosition(
-                        @truncate(rrec.book_id_64),
-                        rrec.chapter_index,
-                        rrec.page_index,
-                        0,
-                    );
-                }
+            if (have_state and self.device_state.has_frontlight) {
+                ReaderPersist.restoreFrontlight(self, runtime, launcher_app);
             }
 
             Media.reloadBooksLibrary(self, reader_app);
+            ReaderPersist.restoreAllReaderState(self, reader_app, have_state);
             Media.reloadMusicLibrary(self, dap_app);
             Media.reloadCameraGallery(self, camera_app);
 
@@ -567,17 +566,26 @@ pub fn HwServices(
         fn deviceStateHasMask(self: *const Self) u8 {
             return (@as(u8, @intFromBool(self.device_state.has_reader))) |
                 (@as(u8, @intFromBool(self.device_state.has_dap)) << 1) |
-                (@as(u8, @intFromBool(self.device_state.has_recent)) << 2);
+                (@as(u8, @intFromBool(self.device_state.has_recent)) << 2) |
+                (@as(u8, @intFromBool(self.device_state.has_frontlight)) << 3);
         }
 
         /// Flush dirty `DEVICE.JSN` when `force == true` (suspend/sleep/eject/book-close) or once
         /// the idle debounce window (`device_state_debounce_ms`) has elapsed.
         pub fn flushDeviceStateIfDirty(self: *Self, force: bool) bool {
-            if (!self.device_state_dirty) return false;
+            const any_sidecar = self.reader_persist.anyDirty();
+            if (!self.device_state_dirty and !any_sidecar) return false;
             if (!force and self.last_uptime_ms -| self.device_state_dirty_since_ms < self.device_state_debounce_ms) {
                 return false;
             }
-            return self.persistDeviceStateImmediate();
+            var ok = false;
+            if (self.device_state_dirty) ok = self.persistDeviceStateImmediate();
+            if (any_sidecar) {
+                if (self.reader_app_ptr) |rapp| {
+                    if (ReaderPersist.flushDirtySidecars(self, rapp)) ok = true;
+                }
+            }
+            return ok;
         }
 
         /// Flushes immediately on leading-edge milestones (first flush, new subsystem state,
@@ -635,6 +643,16 @@ pub fn HwServices(
                 if (sum > 0) {
                     self.fl_ctrl.setWarmth(@intCast((@as(u32, warm_c) * 100) / sum));
                 }
+            }
+            if (!is_initial) {
+                self.device_state.frontlight = .{
+                    .cool_pct = @min(fl.cool, 100),
+                    .warm_pct = @min(fl.warm, 100),
+                    .enabled = fl.enabled,
+                    .auto_enabled = self.fl_ctrl.auto_cfg.enabled,
+                };
+                self.device_state.has_frontlight = true;
+                self.markDeviceStateDirty();
             }
             ungateMstpBit(self.mmio, mstpcre_addr, mstp_gpt10_bit);
             const pwm = if (fl.enabled)
@@ -891,6 +909,8 @@ test {
     _ = board_controls_mod;
     _ = media_hooks_mod;
     _ = radio_hooks_mod;
+    _ = reader_persist_mod;
+    _ = book_indexer_mod;
 }
 
 const TestMockMmio = struct {

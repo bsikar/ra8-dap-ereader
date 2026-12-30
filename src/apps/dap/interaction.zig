@@ -12,6 +12,7 @@ const dap_dsp = @import("dsp.zig");
 const dap_lib = @import("library.zig");
 const dap_out = @import("output.zig");
 const dap_layout = @import("layout.zig");
+const render_panels = @import("render_panels.zig");
 
 pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_left, swipe_right };
 
@@ -481,6 +482,18 @@ pub const TouchController = struct {
             }
         }
         if (lo.amp_dac_card.contains(px, py)) {
+            if (render_panels.dacThdPillRect(lo.amp_dac_card, lo.compact).contains(px, py)) {
+                app.handleAction(.toggle_thd_comp);
+                return .dac_filter_card;
+            }
+            if (!lo.compact) {
+                for (0..8) |fi| {
+                    if (render_panels.dacFilterPresetPillRect(lo.amp_dac_card, fi).contains(px, py)) {
+                        app.handleAction(.{ .select_dac_filter = @fromBackingInt(@as(u3, @intCast(fi))) });
+                        return .dac_filter_card;
+                    }
+                }
+            }
             app.handleAction(.cycle_dac_filter);
             return .dac_filter_card;
         }
@@ -492,6 +505,10 @@ pub const TouchController = struct {
         const px: i32 = input.x;
         const py: i32 = input.y;
 
+        if (render_panels.recorderMutePillRect(lo.rec_status_card, lo.compact).contains(px, py)) {
+            app.handleAction(.recorder_toggle_mute);
+            return .recorder_control;
+        }
         if (lo.rec_btns[0].contains(px, py)) {
             if (app.recorder.state == .recording) {
                 app.handleAction(.recorder_pause);

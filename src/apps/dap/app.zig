@@ -11,9 +11,7 @@ const library = @import("library.zig");
 const dsp = @import("dsp.zig");
 const output = @import("output.zig");
 const queue_ops = @import("queue_ops.zig");
-
-pub const max_queue_len: usize = 64;
-
+pub const max_queue_len: usize = 1024;
 pub const Screen = enum(u8) {
     library,
     now_playing,
@@ -21,29 +19,23 @@ pub const Screen = enum(u8) {
     output_amp,
     recorder,
 };
-
 pub const TrackModal = enum(u8) { none, action_sheet, track_info };
 pub const SafetyConfirmModal = output.SafetyConfirmModal;
-
 pub const PlaybackState = enum(u8) { stopped, playing, paused };
-
 pub const RepeatMode = enum(u8) {
     off,
     all,
     one,
-
     pub fn next(self: RepeatMode) RepeatMode {
         return @fromBackingInt(@intCast((@backingInt(self) + 1) % 3));
     }
 };
-
 pub const GaplessStatus = enum(u8) {
     disabled,
     idle,
     preloading_next,
     armed,
     transitioned,
-
     pub fn label(self: GaplessStatus) []const u8 {
         return switch (self) {
             .disabled => "Gapless Off",
@@ -54,9 +46,7 @@ pub const GaplessStatus = enum(u8) {
         };
     }
 };
-
 pub const RefreshHint = enum(u8) { none, fast_du, quality_gc16 };
-
 pub const CoverArtHook = struct {
     track_id: u32 = 0,
     available: bool = false,
@@ -65,7 +55,6 @@ pub const CoverArtHook = struct {
     width_px: u16 = 420,
     height_px: u16 = 420,
 };
-
 pub const DaemonCommandKind = enum(u8) {
     none,
     play_track,
@@ -77,7 +66,6 @@ pub const DaemonCommandKind = enum(u8) {
     set_amp_mode,
     sync_dsp,
 };
-
 pub const DaemonCommand = struct {
     kind: DaemonCommandKind = .none,
     track_id: u32 = 0,
@@ -86,9 +74,7 @@ pub const DaemonCommand = struct {
     route: output.OutputRoute = .se_3_5mm,
     amp_mode: output.AmpMode = .portable,
 };
-
 pub const TrackLoadError = error{ LoaderUnavailable, SdNotMounted, TrackNotFound, UnsupportedFormat, BufferTooSmall, IoFailed };
-
 /// Metadata & PCM bounds returned by `TrackLoaderHook.load_track_fn` for `/MUSIC/*.WAV`.
 pub const LoadedTrackInfo = struct {
     track_id: u32 = 0,
@@ -101,7 +87,6 @@ pub const LoadedTrackInfo = struct {
     pcm_data_offset: usize = 0,
     pcm_data_len: usize = 0,
 };
-
 /// Zero-heap SD track loader / chunk streamer hook bound by `hw_services.zig`.
 pub const TrackLoaderHook = struct {
     ctx: ?*anyopaque = null,
@@ -109,7 +94,6 @@ pub const TrackLoaderHook = struct {
     stream_chunk_fn: ?*const fn (ctx: ?*anyopaque, track_id: u32, byte_offset: usize, dst: []u8) TrackLoadError!usize = null,
     on_seek_fn: ?*const fn (ctx: ?*anyopaque, track_id: u32, position_ms: u32) void = null,
 };
-
 pub const Action = union(enum) {
     open_screen: Screen,
     back,
@@ -147,6 +131,11 @@ pub const Action = union(enum) {
     cycle_crossfeed,
     cycle_loudness,
     cycle_dac_filter,
+    select_dac_filter: dsp.DacFilterPreset,
+    toggle_thd_comp,
+    adjust_thd_c2: i16,
+    adjust_thd_c3: i16,
+    adjust_rg_preamp: i8,
     select_output_route: output.OutputRoute,
     select_amp_mode: output.AmpMode,
     update_environment: output.EnvironmentTelemetry,
@@ -157,6 +146,10 @@ pub const Action = union(enum) {
     recorder_select_source: output.MicSource,
     recorder_gain_delta: i8,
     recorder_toggle_hpf,
+    recorder_toggle_mute,
+    recorder_set_mute: bool,
+    recorder_ptt_set: bool,
+    mic_mute_chord,
     request_desktop_hv_confirm,
     request_fixed_line_out_confirm,
     confirm_safety_modal,
@@ -164,11 +157,9 @@ pub const Action = union(enum) {
     lib_page_prev,
     lib_page_next,
 };
-
 pub const DapApp = struct {
     pub const app_id: []const u8 = "dap";
     pub const app_title: []const u8 = "Music";
-
     screen: Screen = .library,
     prev_screen: Screen = .library,
     nav_stack: [8]Screen = @splat(.library),
@@ -179,17 +170,14 @@ pub const DapApp = struct {
     safety_modal: SafetyConfirmModal = .none,
     modal_track_id: u32 = 0,
     lib_page_offset: usize = 0,
-
     lib: library.MusicLibrary = library.MusicLibrary.init(),
     dsp_state: dsp.DspState = dsp.DspState.init(),
     out_ctrl: output.OutputController = output.OutputController.init(),
     recorder: output.MicRecorderStub = output.MicRecorderStub.init(),
-
     queue: [max_queue_len]u32 = @splat(0),
     natural_queue: [max_queue_len]u32 = @splat(0),
     queue_len: usize = 0,
     queue_index: usize = 0,
-
     playback: PlaybackState = .stopped,
     position_ms: u32 = 0,
     duration_ms: u32 = 0,
@@ -199,7 +187,6 @@ pub const DapApp = struct {
     shuffle: bool = false,
     shuffle_seed: u32 = 0x5241_3853,
     cover_art: CoverArtHook = .{},
-
     suspended: bool = false,
     dirty_refresh: RefreshHint = .quality_gc16,
     last_command: DaemonCommand = .{},
@@ -209,11 +196,9 @@ pub const DapApp = struct {
     track_load_error: ?TrackLoadError = null,
     state_changed_ctx: ?*anyopaque = null,
     on_state_changed_fn: ?*const fn (ctx: ?*anyopaque, app: *const DapApp) void = null,
-
     pub fn init() DapApp {
         return .{};
     }
-
     pub fn attachTrackLoader(self: *DapApp, hook: ?TrackLoaderHook) void {
         self.track_loader = hook;
         if (hook == null) {
@@ -221,7 +206,6 @@ pub const DapApp = struct {
             self.track_load_error = null;
         }
     }
-
     pub fn setOnStateChanged(
         self: *DapApp,
         ctx: ?*anyopaque,
@@ -230,7 +214,6 @@ pub const DapApp = struct {
         self.state_changed_ctx = ctx;
         self.on_state_changed_fn = cb;
     }
-
     /// Replaces the music library index from SD `/MUSIC` scan entries without heap allocation.
     /// Preserves playback if the active track ID remains present; otherwise stops cleanly.
     pub fn syncLibraryFromSd(self: *DapApp, tracks: []const library.TrackSpec) usize {
@@ -238,15 +221,14 @@ pub const DapApp = struct {
             self.queue[self.queue_index]
         else
             null;
-
-        self.lib.track_count = 0;
+        self.lib.clearTracks();
+        const cap = self.lib.capacity();
         var loaded: usize = 0;
         for (tracks) |spec| {
-            if (loaded >= library.max_tracks) break;
+            if (loaded >= cap) break;
             self.lib.addTrack(spec) catch continue;
             loaded += 1;
         }
-
         if (self.queue_len > 0) {
             const old_len = self.queue_len;
             var kept: usize = 0;
@@ -286,13 +268,11 @@ pub const DapApp = struct {
                 self.refreshGaplessState();
             }
         }
-
         self.selected_index = 0;
         self.lib_page_offset = 0;
         self.dirty_refresh = .quality_gc16;
         return loaded;
     }
-
     /// Streams up to `dst.len` bytes from the currently selected track via `TrackLoaderHook`.
     pub fn streamTrackChunk(self: *DapApp, byte_offset: usize, dst: []u8) TrackLoadError!usize {
         const hook = self.track_loader orelse return error.LoaderUnavailable;
@@ -300,24 +280,20 @@ pub const DapApp = struct {
         const tr = self.currentTrack() orelse return error.TrackNotFound;
         return stream_fn(hook.ctx, tr.id, byte_offset, dst);
     }
-
     pub fn currentTrack(self: *const DapApp) ?*const library.TrackMeta {
         if (self.queue_len == 0 or self.queue_index >= self.queue_len) return null;
         return self.lib.findTrack(self.queue[self.queue_index]);
     }
-
     pub fn modalTrack(self: *const DapApp) ?*const library.TrackMeta {
         if (self.track_modal == .none) return null;
         return self.lib.findTrack(self.modal_track_id);
     }
-
     pub fn seekByMs(self: *DapApp, delta_ms: i32) void {
         if (self.queue_len == 0) return;
         const cur: i64 = @intCast(self.position_ms);
         const target = std.math.clamp(cur + @as(i64, delta_ms), 0, @as(i64, @intCast(self.duration_ms)));
         self.seekTo(@intCast(target));
     }
-
     pub fn nextQueuedTrackId(self: *const DapApp) ?u32 {
         if (self.queue_len == 0) return null;
         if (self.repeat == .one) return self.queue[self.queue_index];
@@ -325,7 +301,6 @@ pub const DapApp = struct {
         if (self.repeat == .all) return self.queue[0];
         return null;
     }
-
     pub fn formatCurrentBadge(self: *const DapApp, out: []u8) []const u8 {
         const track = self.currentTrack() orelse {
             if (out.len < 4) return out[0..0];
@@ -334,7 +309,6 @@ pub const DapApp = struct {
         };
         return track.formatBadge(out);
     }
-
     pub fn onSuspend(self: *DapApp) void {
         self.suspended = true;
         self.track_modal = .none;
@@ -342,12 +316,10 @@ pub const DapApp = struct {
         self.persistCurrentAudiobookBookmark();
         self.notifyStateChanged();
     }
-
     pub fn onResume(self: *DapApp) void {
         self.suspended = false;
         self.dirty_refresh = .quality_gc16;
     }
-
     fn pushScreen(self: *DapApp, next_screen: Screen) void {
         if (next_screen == self.screen) return;
         if (self.nav_stack_len < self.nav_stack.len) {
@@ -361,7 +333,6 @@ pub const DapApp = struct {
         self.screen = next_screen;
         self.dirty_refresh = .quality_gc16;
     }
-
     pub fn handleAction(self: *DapApp, action: Action) void {
         switch (action) {
             .open_screen => |scr| {
@@ -582,6 +553,36 @@ pub const DapApp = struct {
                 self.dirty_refresh = .fast_du;
                 self.notifyStateChanged();
             },
+            .select_dac_filter => |preset| {
+                self.dsp_state.setDacFilter(preset);
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
+            },
+            .toggle_thd_comp => {
+                self.dsp_state.toggleThdComp();
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
+            },
+            .adjust_thd_c2 => |d| {
+                self.dsp_state.adjustThdC2(d);
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
+            },
+            .adjust_thd_c3 => |d| {
+                self.dsp_state.adjustThdC3(d);
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
+            },
+            .adjust_rg_preamp => |d| {
+                self.dsp_state.adjustReplayGainPreamp(d);
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+                self.notifyStateChanged();
+            },
             .select_output_route => |route| {
                 const res = self.out_ctrl.setRoute(route);
                 if (res.accepted) {
@@ -651,6 +652,21 @@ pub const DapApp = struct {
                 self.recorder.toggleHpf();
                 self.dirty_refresh = .fast_du;
             },
+            .recorder_toggle_mute, .mic_mute_chord => {
+                self.recorder.toggleMute();
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+            },
+            .recorder_set_mute => |m| {
+                self.recorder.setMuted(m);
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+            },
+            .recorder_ptt_set => |held| {
+                self.recorder.setPttHeld(held);
+                self.emit(.{ .kind = .sync_dsp });
+                self.dirty_refresh = .fast_du;
+            },
             .request_desktop_hv_confirm => {
                 if (self.out_ctrl.canEnableDesktop() == .none) {
                     self.safety_modal = .confirm_desktop_hv;
@@ -692,20 +708,17 @@ pub const DapApp = struct {
             },
         }
     }
-
     pub fn tick(self: *DapApp, dt_ms: u32) void {
         if (self.recorder.backend_attached and self.recorder.state == .recording) {
             self.recorder.tick(dt_ms, null);
         }
         if (self.playback != .playing or self.queue_len == 0) return;
-
         const next_pos: u64 = @as(u64, self.position_ms) + dt_ms;
         if (self.duration_ms > 0 and next_pos >= self.duration_ms) {
             self.advanceTrack(true);
             return;
         }
         self.position_ms = @intCast(@min(next_pos, std.math.maxInt(u32)));
-
         if (self.gapless_enabled and self.duration_ms > 5_000 and
             self.duration_ms - self.position_ms <= 5_000 and
             self.nextQueuedTrackId() != null)
@@ -713,17 +726,14 @@ pub const DapApp = struct {
             self.gapless_status = .armed;
         }
     }
-
     pub fn updateSignalTelemetry(self: *DapApp, sig: output.AudioSignalTelemetry) void {
         self.handleAction(.{ .update_signal = sig });
     }
-
     pub fn feedRecorderPeak(self: *DapApp, dt_ms: u32, measured_peak_tenths: i16) void {
         if (!self.recorder.backend_attached or self.recorder.state != .recording) return;
         self.recorder.tick(dt_ms, measured_peak_tenths);
         self.dirty_refresh = .fast_du;
     }
-
     pub fn setEqBand(self: *DapApp, band: usize, half_db: i8) error{InvalidBand}!void {
         try self.dsp_state.setBandHalfDb(band, half_db);
         self.dsp_state.selected_band = @intCast(band);
@@ -731,26 +741,22 @@ pub const DapApp = struct {
         self.dirty_refresh = .fast_du;
         self.notifyStateChanged();
     }
-
     pub fn consumeRefreshHint(self: *DapApp) RefreshHint {
         const hint = self.dirty_refresh;
         self.dirty_refresh = .none;
         return hint;
     }
-
     fn loadSingleAndPlay(self: *DapApp, track_id: u32) void {
         if (self.lib.findTrack(track_id) == null) return;
         const single = [_]u32{track_id};
         self.loadQueueAndPlay(&single, 0);
     }
-
     fn enqueuePlayNext(self: *DapApp, track_id: u32) void {
         if (self.lib.findTrack(track_id) == null) return;
         queue_ops.enqueuePlayNext(&self.queue, &self.natural_queue, &self.queue_len, &self.queue_index, track_id);
         self.refreshGaplessState();
         self.dirty_refresh = .fast_du;
     }
-
     fn appendToQueue(self: *DapApp, track_id: u32) void {
         if (self.lib.findTrack(track_id) == null) return;
         if (self.queue_len >= max_queue_len) {
@@ -763,7 +769,6 @@ pub const DapApp = struct {
         self.refreshGaplessState();
         self.dirty_refresh = .fast_du;
     }
-
     fn loadQueueAndPlay(self: *DapApp, track_ids: []const u32, start_index: usize) void {
         const count = @min(track_ids.len, max_queue_len);
         if (count == 0) return;
@@ -777,15 +782,12 @@ pub const DapApp = struct {
         self.pushScreen(.now_playing);
         self.dirty_refresh = .quality_gc16;
     }
-
     fn applyShuffleOrder(self: *DapApp) void {
         queue_ops.applyShuffleOrder(&self.queue, self.queue_len, &self.queue_index, &self.shuffle_seed);
     }
-
     fn restoreNaturalOrder(self: *DapApp) void {
         queue_ops.restoreNaturalOrder(&self.queue, &self.natural_queue, self.queue_len, &self.queue_index);
     }
-
     fn startCurrentTrack(self: *DapApp, seamless_gapless: bool) void {
         const track = self.currentTrack() orelse {
             self.playback = .stopped;
@@ -797,7 +799,6 @@ pub const DapApp = struct {
         self.duration_ms = track.duration_ms;
         self.position_ms = start_pos;
         self.track_load_error = null;
-
         if (self.track_loader) |hook| {
             const info = hook.load_track_fn(hook.ctx, track, start_pos) catch |err| {
                 self.track_load_error = err;
@@ -826,8 +827,8 @@ pub const DapApp = struct {
         } else {
             self.loaded_track = null;
         }
-
         const refreshed = self.currentTrack() orelse return;
+        self.dsp_state.active_replay_gain = refreshed.replay_gain;
         self.playback = if (self.out_ctrl.emergency_muted) .paused else .playing;
         self.cover_art = .{
             .track_id = refreshed.id,
@@ -850,11 +851,9 @@ pub const DapApp = struct {
         });
         self.notifyStateChanged();
     }
-
     fn advanceTrack(self: *DapApp, from_eof: bool) void {
         if (self.queue_len == 0) return;
         self.persistCurrentAudiobookBookmark();
-
         if (self.repeat == .one and from_eof) {
             self.startCurrentTrack(self.gapless_enabled);
             return;
@@ -876,7 +875,6 @@ pub const DapApp = struct {
         self.gapless_status = if (self.gapless_enabled) .idle else .disabled;
         self.dirty_refresh = .fast_du;
     }
-
     fn retreatTrack(self: *DapApp) void {
         if (self.queue_len == 0) return;
         if (self.position_ms > 3_000) {
@@ -895,7 +893,6 @@ pub const DapApp = struct {
             self.seekTo(0);
         }
     }
-
     fn seekTo(self: *DapApp, target_ms: u32) void {
         if (self.queue_len == 0) return;
         self.position_ms = @min(target_ms, self.duration_ms);
@@ -913,7 +910,6 @@ pub const DapApp = struct {
         self.dirty_refresh = .fast_du;
         self.notifyStateChanged();
     }
-
     fn refreshGaplessState(self: *DapApp) void {
         if (!self.gapless_enabled) {
             self.gapless_status = .disabled;
@@ -923,25 +919,21 @@ pub const DapApp = struct {
             self.gapless_status = .idle;
         }
     }
-
     fn persistCurrentAudiobookBookmark(self: *DapApp) void {
         const track = self.currentTrack() orelse return;
         if (!track.is_audiobook) return;
         self.lib.saveAudiobookBookmark(track.id, self.position_ms, track.chapter_index) catch {};
     }
-
     fn emit(self: *DapApp, cmd: DaemonCommand) void {
         self.last_command = cmd;
         self.command_seq +%= 1;
     }
-
     fn notifyStateChanged(self: *DapApp) void {
         if (self.on_state_changed_fn) |cb| {
             cb(self.state_changed_ctx, self);
         }
     }
 };
-
 test "dap end-to-end playback, gapless transition, eq, lockouts, and audiobook resume" {
     var dap = DapApp.init();
     try dap.lib.addTrack(.{

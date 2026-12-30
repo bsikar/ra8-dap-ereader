@@ -302,6 +302,13 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
         } else {
             ops += drawEmptyPageNotice(ctx, lo.page_rect, true, false, ctrl.statusNotice());
         }
+    } else if (ctrl.engine.mode == .longstrip) {
+        // Full-bleed vertical webtoon canvas: 0 px horizontal margins and zero frame border.
+        const top_y: u16 = if (ctrl.settings.show_status_bar) lo.page_rect.y else 0;
+        const bot_y: u16 = if (ctrl.settings.effectiveFooterStyle() == .hidden) h else lo.page_rect.bottom();
+        const strip_rect = Rect.init(0, top_y, w, bot_y -| top_y).clamp(w, h);
+        const drew_image = if (ctrl.image_page) |hk| hk.draw(ctx.surf, strip_rect) else false;
+        ops += if (drew_image) 1 else drawEmptyPageNotice(ctx, lo.page_rect, true, true, ctrl.statusNotice());
     } else {
         ctx.surf.strokeRect(lo.page_rect, 2, ctx.theme.border);
         const drew_image = if (ctrl.image_page) |hk| hk.draw(ctx.surf, lo.page_rect.insetXY(2, 2)) else false;

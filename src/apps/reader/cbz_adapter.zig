@@ -27,6 +27,18 @@ pub const SpreadMode = enum(u8) {
     dual_forced = 2,
 };
 
+pub const WideSpreadMode = enum(u8) {
+    fit_letterbox = 0,
+    split_rtl_half = 1,
+    rotate_90 = 2,
+};
+
+pub const HalfSplit = enum(u8) {
+    none = 0,
+    left_half = 1,
+    right_half = 2,
+};
+
 pub const CbzPageEntry = struct {
     name_buf: [max_page_name_len]u8 = @splat(0),
     name_len: u8 = 0,
@@ -54,6 +66,7 @@ pub const SpreadSlot = struct {
     /// Visual right page index.
     right_page: ?usize = null,
     is_landscape_solo: bool = false,
+    half_split: HalfSplit = .none,
     gutter_crop_pct: u8 = 0,
 };
 
@@ -96,7 +109,10 @@ pub const CbzAdapter = struct {
     truncated: bool = false,
     total_archive_images: u32 = 0,
     rtl: bool = true,
-    spread_mode: SpreadMode = .dual_auto,
+    rtl_explicit: ?bool = null,
+    comic_is_longstrip: bool = false,
+    spread_mode: SpreadMode = .single,
+    wide_spread_mode: WideSpreadMode = .fit_letterbox,
     cover_single: bool = true,
     gutter_crop_pct: u8 = 0,
     current_spread: usize = 0,
@@ -109,7 +125,15 @@ pub const CbzAdapter = struct {
         self.page_count = 0;
         self.truncated = false;
         self.total_archive_images = 0;
+        self.rtl_explicit = null;
+        self.comic_is_longstrip = false;
         self.current_spread = 0;
+    }
+
+    pub fn setPageDims(self: *CbzAdapter, page_idx: usize, width_px: u16, height_px: u16) void {
+        if (page_idx >= self.page_count) return;
+        self.pages[page_idx].width_px = width_px;
+        self.pages[page_idx].height_px = height_px;
     }
 
     pub fn addPage(
@@ -153,6 +177,19 @@ pub const CbzAdapter = struct {
         self.current_spread = self.spreadIndexForPage(anchor_page);
     }
 
+    pub fn setWideSpreadMode(self: *CbzAdapter, mode: WideSpreadMode) void {
+        const anchor_page = if (self.spreadAt(self.current_spread)) |sp| sp.primary_page else 0;
+        self.wide_spread_mode = mode;
+        self.current_spread = self.spreadIndexForPage(anchor_page);
+    }
+
+    pub fn toggleCoverSingle(self: *CbzAdapter) bool {
+        const anchor_page = if (self.spreadAt(self.current_spread)) |sp| sp.primary_page else 0;
+        self.cover_single = !self.cover_single;
+        self.current_spread = self.spreadIndexForPage(anchor_page);
+        return self.cover_single;
+    }
+
     pub fn toggleDualSpread(self: *CbzAdapter) SpreadMode {
         const next: SpreadMode = switch (self.spread_mode) {
             .single => .dual_auto,
@@ -166,15 +203,21 @@ pub const CbzAdapter = struct {
         self.gutter_crop_pct = @min(pct, max_gutter_crop_pct);
     }
 
+    fn slotsForStep(self: *const CbzAdapter, idx: usize, step: usize) usize {
+        if (step == 1 and self.spread_mode == .single and self.wide_spread_mode == .split_rtl_half and self.pages[idx].isLandscape()) {
+            return 2;
+        }
+        return 1;
+    }
+
     pub fn spreadCount(self: *const CbzAdapter) usize {
         if (self.page_count == 0) return 0;
-        if (self.spread_mode == .single) return self.page_count;
-
         var count: usize = 0;
         var idx: usize = 0;
         while (idx < self.page_count) {
-            idx += self.stepForPage(idx);
-            count += 1;
+            const step = self.stepForPage(idx);
+            count += self.slotsForStep(idx, step);
+            idx += step;
         }
         return count;
     }
@@ -185,13 +228,22 @@ pub const CbzAdapter = struct {
         var idx: usize = 0;
         while (idx < self.page_count) {
             const step = self.stepForPage(idx);
-            if (cur_spread == spread_idx) {
+            const sub_slots = self.slotsForStep(idx, step);
+            if (spread_idx >= cur_spread and spread_idx < cur_spread + sub_slots) {
                 const p0 = idx;
                 const p1: ?usize = if (step == 2 and self.page_count - idx > 1) idx + 1 else null;
+                const sub_idx = spread_idx - cur_spread;
+                const half: HalfSplit = if (sub_slots == 2) blk: {
+                    if (self.rtl) {
+                        break :blk if (sub_idx == 0) .right_half else .left_half;
+                    }
+                    break :blk if (sub_idx == 0) .left_half else .right_half;
+                } else .none;
                 var slot = SpreadSlot{
                     .primary_page = p0,
                     .secondary_page = p1,
                     .is_landscape_solo = p1 == null and self.pages[p0].isLandscape(),
+                    .half_split = half,
                     .gutter_crop_pct = self.gutter_crop_pct,
                 };
                 if (p1) |second| {
@@ -209,7 +261,7 @@ pub const CbzAdapter = struct {
                 return slot;
             }
             idx += step;
-            cur_spread += 1;
+            cur_spread += sub_slots;
         }
         return null;
     }
@@ -222,8 +274,8 @@ pub const CbzAdapter = struct {
         while (idx < self.page_count) {
             const step = self.stepForPage(idx);
             if (target >= idx and target < idx + step) return cur_spread;
+            cur_spread += self.slotsForStep(idx, step);
             idx += step;
-            cur_spread += 1;
         }
         return if (cur_spread > 0) cur_spread - 1 else 0;
     }
@@ -363,7 +415,21 @@ test "CBZ natural sorting, RTL dual-page spread pairing, and landscape solo hand
     try std.testing.expectEqualStrings("ch01_p3.jpg", cbz.pages[3].name());
     try std.testing.expectEqualStrings("ch01_p10.jpg", cbz.pages[4].name());
 
+    // Portrait default is .single (5 individual pages).
+    try std.testing.expectEqual(SpreadMode.single, cbz.spread_mode);
+    try std.testing.expectEqual(@as(usize, 5), cbz.spreadCount());
+
+    // Split-spread mode splits landscape page 3 into Right then Left half in RTL (6 slots).
+    cbz.setWideSpreadMode(.split_rtl_half);
+    try std.testing.expectEqual(@as(usize, 6), cbz.spreadCount());
+    const sp_r = cbz.spreadAt(3) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(HalfSplit.right_half, sp_r.half_split);
+    const sp_l = cbz.spreadAt(4) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(HalfSplit.left_half, sp_l.half_split);
+    cbz.setWideSpreadMode(.fit_letterbox);
+
     // Spreads in dual_auto: [0 (cover)], [1, 2], [3 (landscape solo)], [4].
+    cbz.setSpreadMode(.dual_auto);
     try std.testing.expectEqual(@as(usize, 4), cbz.spreadCount());
 
     // Spread 1 pairs pages 1 & 2; in RTL, primary page 1 is on the RIGHT, page 2 on LEFT!
@@ -412,7 +478,8 @@ test "CBZ gutter crop rect, zoom minimap normalized math, and preload window" {
     try std.testing.expect(nv.y_pm + nv.h_pm <= 1000);
     try std.testing.expect(nv.x_pm >= 595);
 
-    // Preload window around spread 1 ([1,2]) includes current [1,2], next [3,4], prev [0].
+    // Preload window in dual_auto around spread 1 ([1,2]) includes current [1,2], next [3,4], prev [0].
+    cbz.setSpreadMode(.dual_auto);
     cbz.current_spread = 1;
     const win = cbz.computePreloadWindow();
     try std.testing.expectEqual(@as(usize, 5), win.count);

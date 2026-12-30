@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Freestanding live hardware telemetry poller over RA8P1 `RIIC2` (`I2C_PWR`)
-//! and GPIO fault pins (`P108` `AUDIO_THERM_ALERT_N`, `P006` `WET_PORT_FAULT_N`,
+//! and GPIO fault pins (`P805` `AUDIO_THERM_ALERT_N`, `P006` `WET_PORT_FAULT_N`,
 //! `PC12` `WET_PORT_B_FAULT_N`).
 //!
 //! Never fabricates default sensor values: every reading is optional (`?T = null`)
@@ -31,7 +31,7 @@ pub const ChargePhase = enum(u8) {
 };
 
 pub const HardwareTelemetry = struct {
-    // TMP1075 @ 0x49 (RIIC2) + P108 AUDIO_THERM_ALERT_N
+    // TMP1075 @ 0x49 (RIIC2) + P805 AUDIO_THERM_ALERT_N
     amp_temp_dc: ?i16 = null,
     therm_alert_active: bool = false,
 
@@ -39,6 +39,7 @@ pub const HardwareTelemetry = struct {
     soc_pct: ?u8 = null,
     pack_mv: ?u16 = null,
     current_ma: ?i16 = null,
+    avg_current_ma: ?i16 = null,
     battery_temp_dc: ?i16 = null,
     health_pct: ?u8 = null,
     tte_min: ?u16 = null,
@@ -182,7 +183,7 @@ fn readLe16(bus: *bsp_bindings.HardwareRiicBus, addr: u7, reg: u8) ?[2]u8 {
 pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
     var out: HardwareTelemetry = .{};
 
-    // Hardware comparator pins: active-low AUDIO_THERM_ALERT_N (P108),
+    // Hardware comparator pins: active-low AUDIO_THERM_ALERT_N (P805),
     // WET_PORT_FAULT_N (P006), and WET_PORT_B_FAULT_N (PC12).
     const therm_pin = bsp_bindings.HardwareGpioPin.init(mmio, gpio.audio.therm_alert_n);
     out.therm_alert_active = !therm_pin.readHigh();
@@ -210,6 +211,9 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
         }
         if (readLe16(&pwr_bus, i2c.addr.max17261, 0x0A)) |cb| {
             out.current_ma = decodeMax17261CurrentMa(cb);
+        }
+        if (readLe16(&pwr_bus, i2c.addr.max17261, 0x0B)) |acb| {
+            out.avg_current_ma = decodeMax17261CurrentMa(acb);
         }
         if (readLe16(&pwr_bus, i2c.addr.max17261, 0x08)) |tb| {
             out.battery_temp_dc = decodeMax17261TempDeciC(tb);
@@ -323,6 +327,168 @@ pub fn pollHardware(mmio: hal_mmio.MmioBus) HardwareTelemetry {
 
     return out;
 }
+
+/// BQ25798 (0x6B via TPS25751S 0x20 I2Cw/I2Cr proxy) register addresses.
+pub const bq25798_reg = struct {
+    pub const vsysmin: u8 = 0x00;
+    pub const vreg_hi: u8 = 0x01;
+    pub const vreg_lo: u8 = 0x02;
+    pub const ichg_hi: u8 = 0x03;
+    pub const ichg_lo: u8 = 0x04;
+    pub const iindpm_hi: u8 = 0x06;
+    pub const iindpm_lo: u8 = 0x07;
+    pub const charger_ctrl0: u8 = 0x0F;
+    pub const charger_ctrl1: u8 = 0x10;
+    pub const ctrl0_en_chg_bit: u8 = 1 << 5;
+    pub const ctrl1_wdt_mask: u8 = 0x07;
+    pub const ctrl1_wdt_disable_val: u8 = 0x80; // WATCHDOG=000 (disabled)
+};
+
+pub const ChargeCareMode = enum(u8) {
+    full_100 = 0, // 8400 mV (4.20 V/cell)
+    longevity_80 = 1, // 8000 mV (4.00 V/cell), stop >=80%, resume <=75%
+    desk_bypass_60 = 2, // 7800 mV (3.90 V/cell), NVDC bypass >=60%, resume <=50%
+
+    pub fn targetVregMv(self: ChargeCareMode) u16 {
+        return switch (self) {
+            .full_100 => 8400,
+            .longevity_80 => 8000,
+            .desk_bypass_60 => 7800,
+        };
+    }
+
+    pub fn stopSocPct(self: ChargeCareMode) u8 {
+        return switch (self) {
+            .full_100 => 100,
+            .longevity_80 => 80,
+            .desk_bypass_60 => 60,
+        };
+    }
+
+    pub fn resumeSocPct(self: ChargeCareMode) u8 {
+        return switch (self) {
+            .full_100 => 100,
+            .longevity_80 => 75,
+            .desk_bypass_60 => 50,
+        };
+    }
+};
+
+pub const Bq25798BootConfig = struct {
+    vsysmin_mv: u16 = 7000, // 2S LiPo minimum VSYS
+    vreg_mv: u16 = 8400,
+    ichg_ma: u16 = 1500,
+    iindpm_ma: u16 = 3000,
+    charge_enabled: bool = true,
+};
+
+fn encodeVsysMinReg(mv: u16) u8 {
+    const clamped = std.math.clamp(mv, 2500, 16000);
+    return @intCast((clamped - 2500) / 250);
+}
+
+/// Programs BQ25798 boot defaults (`VSYSMIN` for 2S, `VREG`, `ICHG`, `IINDPM`,
+/// `WATCHDOG=000`, and `EN_CHG`) via TPS25751S 0x20 I2Cw proxy, plus hardware
+/// `CHG_CE_N` (`P308`, active-LOW).
+pub fn initBq25798(mmio: hal_mmio.MmioBus, cfg: Bq25798BootConfig) bool {
+    var ce_n = bsp_bindings.HardwareGpioPin.init(mmio, gpio.power.chg_ce_n);
+    // Active-low CHG_CE_N: HIGH disables charging (pure NVDC bypass), LOW enables charging.
+    ce_n.writeHigh(!cfg.charge_enabled);
+    mmio.barrier();
+
+    var pwr_bus = bsp_bindings.HardwareRiicBus.init(mmio, .i2c_pwr) orelse return false;
+    var proxy = bsp_bindings.Tps25751ProxyI2cBus.init(&pwr_bus);
+
+    const vreg_code: u16 = std.math.clamp(cfg.vreg_mv, 6000, 8400) / 10;
+    const ichg_code: u16 = std.math.clamp(cfg.ichg_ma, 50, 2000) / 10;
+    const iindpm_code: u16 = std.math.clamp(cfg.iindpm_ma, 100, 3300) / 10;
+    const ctrl0_val: u8 = if (cfg.charge_enabled) (0x82 | bq25798_reg.ctrl0_en_chg_bit) else 0x82;
+
+    proxy.write(i2c.addr.bq25798, &.{ bq25798_reg.charger_ctrl1, bq25798_reg.ctrl1_wdt_disable_val }) catch return false;
+    proxy.write(i2c.addr.bq25798, &.{ bq25798_reg.vsysmin, encodeVsysMinReg(cfg.vsysmin_mv) }) catch return false;
+    proxy.write(i2c.addr.bq25798, &.{ bq25798_reg.vreg_hi, @truncate(vreg_code >> 8), @truncate(vreg_code) }) catch return false;
+    proxy.write(i2c.addr.bq25798, &.{ bq25798_reg.ichg_hi, @truncate(ichg_code >> 8), @truncate(ichg_code) }) catch return false;
+    proxy.write(i2c.addr.bq25798, &.{ bq25798_reg.iindpm_hi, @truncate(iindpm_code >> 8), @truncate(iindpm_code) }) catch return false;
+    proxy.write(i2c.addr.bq25798, &.{ bq25798_reg.charger_ctrl0, ctrl0_val }) catch return false;
+    return true;
+}
+
+/// Stateful BQ25798 charge-care & NVDC desktop bypass controller with SoC & thermal
+/// hysteresis so 80% longevity / 60% desk bypass persist across reboots and VBUS re-plugs.
+pub const Bq25798CareController = struct {
+    mode: ChargeCareMode = .full_100,
+    bypass_active: bool = false,
+    thermal_paused: bool = false,
+    last_vreg_mv: u16 = 0,
+    last_ichg_ma: u16 = 0,
+    last_charge_en: ?bool = null,
+
+    pub fn setMode(self: *Bq25798CareController, next: ChargeCareMode) void {
+        if (self.mode != next) {
+            self.mode = next;
+            if (next == .full_100) self.bypass_active = false;
+            self.last_charge_en = null; // force resync
+        }
+    }
+
+    pub fn computePolicy(
+        self: *Bq25798CareController,
+        soc_pct: ?u8,
+        board_temp_dc: ?i16,
+        desktop_hv_active: bool,
+    ) Bq25798BootConfig {
+        if (board_temp_dc) |tdc| {
+            if (tdc >= 450) {
+                self.thermal_paused = true;
+            } else if (tdc <= 420) {
+                self.thermal_paused = false;
+            }
+        }
+        if (self.mode != .full_100) {
+            if (soc_pct) |soc| {
+                if (soc >= self.mode.stopSocPct()) {
+                    self.bypass_active = true;
+                } else if (soc <= self.mode.resumeSocPct()) {
+                    self.bypass_active = false;
+                }
+            }
+        } else {
+            self.bypass_active = false;
+        }
+        const charge_en = !self.bypass_active and !self.thermal_paused;
+        const ichg: u16 = if (!charge_en) 0 else if (desktop_hv_active) 500 else if (self.mode == .desk_bypass_60) 500 else 1500;
+        return .{
+            .vsysmin_mv = 7000,
+            .vreg_mv = self.mode.targetVregMv(),
+            .ichg_ma = if (ichg == 0) 50 else ichg,
+            .iindpm_ma = 3000,
+            .charge_enabled = charge_en,
+        };
+    }
+
+    pub fn apply(
+        self: *Bq25798CareController,
+        mmio: hal_mmio.MmioBus,
+        soc_pct: ?u8,
+        board_temp_dc: ?i16,
+        desktop_hv_active: bool,
+        force: bool,
+    ) bool {
+        const cfg = self.computePolicy(soc_pct, board_temp_dc, desktop_hv_active);
+        if (!force and self.last_charge_en != null and
+            self.last_charge_en.? == cfg.charge_enabled and
+            self.last_vreg_mv == cfg.vreg_mv and
+            self.last_ichg_ma == cfg.ichg_ma)
+        {
+            return true;
+        }
+        if (!initBq25798(mmio, cfg)) return false;
+        self.last_vreg_mv = cfg.vreg_mv;
+        self.last_ichg_ma = cfg.ichg_ma;
+        self.last_charge_en = cfg.charge_enabled;
+        return true;
+    }
+};
 
 test "TMP1075 and MAX17261 register decoders match exact silicon math" {
     // TMP1075: 34.0 C = 544 counts -> 544 << 4 = 0x2200 -> 340 deci-C
@@ -575,4 +741,126 @@ test "writeToIpcBridge publishes even/odd seqlock with barriers bracketing paylo
     try std.testing.expectEqual(@as(u8, 1), snap.pd_desktop_capable);
     try std.testing.expectEqual(@as(i16, 365), snap.amp_temp_dc);
     try std.testing.expectEqual(@as(u16, 45), snap.pd_watts);
+}
+
+test "BQ25798 boot init and CareController enforce 80% (8000 mV) / 60% NVDC bypass with hysteresis and CHG_CE_N" {
+    const BqMock = struct {
+        port_out: [16]u32 = @splat(0),
+        writes: u32 = 0,
+        last_vreg_hi: u8 = 0,
+        last_vreg_lo: u8 = 0,
+        last_ctrl0: u8 = 0,
+        last_ctrl1: u8 = 0,
+        tx_buf: [16]u8 = @splat(0),
+        tx_len: usize = 0,
+        rx_stage: [8]u8 = @splat(0),
+        rx_pos: usize = 0,
+        rx_primed: bool = false,
+
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn pinOutHigh(self: *const @This(), sig: gpio.Signal) bool {
+            return ((self.port_out[sig.port.bank] >> sig.port.pin) & 1) != 0;
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == hal_mmio.riic.off_iccr2) return 0;
+            if (off == hal_mmio.riic.off_icsr2) return hal_mmio.riic.icsr2_tdre | (1 << 6) | (1 << 5) | hal_mmio.riic.icsr2_stop;
+            if (off == hal_mmio.riic.off_icdrr) {
+                if (!s.rx_primed) {
+                    s.rx_primed = true;
+                    return 0;
+                }
+                const b = if (s.rx_pos < s.rx_stage.len) s.rx_stage[s.rx_pos] else 0;
+                s.rx_pos += 1;
+                return b;
+            }
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = addr & 0xFF;
+            if (off == hal_mmio.riic.off_iccr2 and (val & (hal_mmio.riic.iccr2_st | hal_mmio.riic.iccr2_rs)) != 0) {
+                s.tx_len = 0;
+                s.rx_pos = 0;
+                s.rx_primed = false;
+                return;
+            }
+            if (off == hal_mmio.riic.off_icdrt) {
+                if (s.tx_len < s.tx_buf.len) {
+                    s.tx_buf[s.tx_len] = val;
+                    s.tx_len += 1;
+                }
+                // TPS25751 I2Cw DATA1 (0x09): [addr_w, 0x09, smb_len, 0x6B, write_len, reg, d0, d1...]
+                if (s.tx_len >= 7 and s.tx_buf[1] == 0x09 and s.tx_buf[3] == i2c.addr.bq25798) {
+                    const bq_reg = s.tx_buf[5];
+                    if (bq_reg == bq25798_reg.charger_ctrl0) s.last_ctrl0 = s.tx_buf[6];
+                    if (bq_reg == bq25798_reg.charger_ctrl1) s.last_ctrl1 = s.tx_buf[6];
+                    if (bq_reg == bq25798_reg.vreg_hi and s.tx_len >= 8) {
+                        s.last_vreg_hi = s.tx_buf[6];
+                        s.last_vreg_lo = s.tx_buf[7];
+                    }
+                    s.writes += 1;
+                }
+                // Prepare clean completion read for CMD1 (0x08 -> all zero) & DATA1 (0x09 -> status 0).
+                s.rx_stage = @splat(0);
+                s.rx_stage[0] = 4;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, _: usize) u32 {
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr >= hal_mmio.port_io.port0_base and addr < hal_mmio.port_io.port0_base + 16 * hal_mmio.port_io.port_stride) {
+                const bank = (addr - hal_mmio.port_io.port0_base) / hal_mmio.port_io.port_stride;
+                const off = (addr - hal_mmio.port_io.port0_base) % hal_mmio.port_io.port_stride;
+                if (off == hal_mmio.port_io.off_pcntr3) {
+                    s.port_out[bank] |= (val & 0xFFFF);
+                    s.port_out[bank] &= ~(val >> 16);
+                }
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var mk = BqMock{};
+    var care = Bq25798CareController{};
+    care.setMode(.longevity_80);
+
+    // At 78% SoC: charging enabled, VREG = 8000 mV (code 800 = 0x0320), CHG_CE_N = LOW, WDT disabled.
+    try std.testing.expect(care.apply(mk.bus(), 78, 320, false, true));
+    try std.testing.expect(!care.bypass_active);
+    try std.testing.expect(!mk.pinOutHigh(gpio.power.chg_ce_n));
+    try std.testing.expectEqual(@as(u16, 800), (@as(u16, mk.last_vreg_hi) << 8) | mk.last_vreg_lo);
+    try std.testing.expectEqual(@as(u8, 0), mk.last_ctrl1 & bq25798_reg.ctrl1_wdt_mask);
+    try std.testing.expect((mk.last_ctrl0 & bq25798_reg.ctrl0_en_chg_bit) != 0);
+
+    // Hit 80% SoC -> engages NVDC bypass (CHG_CE_N = HIGH, EN_CHG = 0).
+    try std.testing.expect(care.apply(mk.bus(), 80, 320, false, false));
+    try std.testing.expect(care.bypass_active);
+    try std.testing.expect(mk.pinOutHigh(gpio.power.chg_ce_n));
+    try std.testing.expectEqual(@as(u8, 0), mk.last_ctrl0 & bq25798_reg.ctrl0_en_chg_bit);
+
+    // Hysteresis: 77% stays in bypass until <= 75%.
+    try std.testing.expect(care.apply(mk.bus(), 77, 320, false, false));
+    try std.testing.expect(care.bypass_active);
+    try std.testing.expect(care.apply(mk.bus(), 75, 320, false, false));
+    try std.testing.expect(!care.bypass_active);
+    try std.testing.expect(!mk.pinOutHigh(gpio.power.chg_ce_n));
+
+    // Thermal >= 45 C pauses charging cleanly via CHG_CE_N=HIGH until <= 42 C.
+    try std.testing.expect(care.apply(mk.bus(), 60, 450, true, false));
+    try std.testing.expect(care.thermal_paused);
+    try std.testing.expect(mk.pinOutHigh(gpio.power.chg_ce_n));
+    try std.testing.expect(care.apply(mk.bus(), 60, 430, true, false));
+    try std.testing.expect(care.thermal_paused);
+    try std.testing.expect(care.apply(mk.bus(), 60, 420, true, false));
+    try std.testing.expect(!care.thermal_paused);
 }

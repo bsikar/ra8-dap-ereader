@@ -10,6 +10,7 @@ const std = @import("std");
 const library = @import("library.zig");
 const dsp = @import("dsp.zig");
 const output = @import("output.zig");
+const queue_ops = @import("queue_ops.zig");
 
 pub const max_queue_len: usize = 64;
 
@@ -21,17 +22,10 @@ pub const Screen = enum(u8) {
     recorder,
 };
 
-pub const TrackModal = enum(u8) {
-    none,
-    action_sheet,
-    track_info,
-};
+pub const TrackModal = enum(u8) { none, action_sheet, track_info };
+pub const SafetyConfirmModal = output.SafetyConfirmModal;
 
-pub const PlaybackState = enum(u8) {
-    stopped,
-    playing,
-    paused,
-};
+pub const PlaybackState = enum(u8) { stopped, playing, paused };
 
 pub const RepeatMode = enum(u8) {
     off,
@@ -61,11 +55,7 @@ pub const GaplessStatus = enum(u8) {
     }
 };
 
-pub const RefreshHint = enum(u8) {
-    none,
-    fast_du,
-    quality_gc16,
-};
+pub const RefreshHint = enum(u8) { none, fast_du, quality_gc16 };
 
 pub const CoverArtHook = struct {
     track_id: u32 = 0,
@@ -97,14 +87,7 @@ pub const DaemonCommand = struct {
     amp_mode: output.AmpMode = .portable,
 };
 
-pub const TrackLoadError = error{
-    LoaderUnavailable,
-    SdNotMounted,
-    TrackNotFound,
-    UnsupportedFormat,
-    BufferTooSmall,
-    IoFailed,
-};
+pub const TrackLoadError = error{ LoaderUnavailable, SdNotMounted, TrackNotFound, UnsupportedFormat, BufferTooSmall, IoFailed };
 
 /// Metadata & PCM bounds returned by `TrackLoaderHook.load_track_fn` for `/MUSIC/*.WAV`.
 pub const LoadedTrackInfo = struct {
@@ -174,6 +157,12 @@ pub const Action = union(enum) {
     recorder_select_source: output.MicSource,
     recorder_gain_delta: i8,
     recorder_toggle_hpf,
+    request_desktop_hv_confirm,
+    request_fixed_line_out_confirm,
+    confirm_safety_modal,
+    cancel_safety_modal,
+    lib_page_prev,
+    lib_page_next,
 };
 
 pub const DapApp = struct {
@@ -187,7 +176,9 @@ pub const DapApp = struct {
     browse_tab: library.BrowseTab = .artists,
     selected_index: usize = 0,
     track_modal: TrackModal = .none,
+    safety_modal: SafetyConfirmModal = .none,
     modal_track_id: u32 = 0,
+    lib_page_offset: usize = 0,
 
     lib: library.MusicLibrary = library.MusicLibrary.init(),
     dsp_state: dsp.DspState = dsp.DspState.init(),
@@ -297,6 +288,7 @@ pub const DapApp = struct {
         }
 
         self.selected_index = 0;
+        self.lib_page_offset = 0;
         self.dirty_refresh = .quality_gc16;
         return loaded;
     }
@@ -398,18 +390,21 @@ pub const DapApp = struct {
                 self.track_modal = .none;
                 self.browse_tab = tab;
                 self.selected_index = 0;
+                self.lib_page_offset = 0;
                 self.dirty_refresh = .fast_du;
             },
             .next_browse_tab => {
                 self.track_modal = .none;
                 self.browse_tab = self.browse_tab.next();
                 self.selected_index = 0;
+                self.lib_page_offset = 0;
                 self.dirty_refresh = .fast_du;
             },
             .prev_browse_tab => {
                 self.track_modal = .none;
                 self.browse_tab = self.browse_tab.prev();
                 self.selected_index = 0;
+                self.lib_page_offset = 0;
                 self.dirty_refresh = .fast_du;
             },
             .play_track_id => |tid| self.loadSingleAndPlay(tid),
@@ -590,16 +585,9 @@ pub const DapApp = struct {
             .select_output_route => |route| {
                 const res = self.out_ctrl.setRoute(route);
                 if (res.accepted) {
-                    if (route == .se_3_5mm) {
-                        self.dsp_state.volume.setLimit(dsp.VolumeControl.se_route_cap_step);
-                    } else {
-                        self.dsp_state.volume.setLimit(dsp.VolumeControl.max_step);
-                    }
-                    self.emit(.{
-                        .kind = .set_output_route,
-                        .route = route,
-                        .amp_mode = self.out_ctrl.amp_mode,
-                    });
+                    const is_se = (self.out_ctrl.effectiveAnalogRoute() == .se_3_5mm);
+                    self.dsp_state.volume.syncRouteCap(is_se, self.out_ctrl.hearing_cap_enabled, self.out_ctrl.fixed_line_out);
+                    self.emit(.{ .kind = .set_output_route, .route = route, .amp_mode = self.out_ctrl.amp_mode });
                     self.notifyStateChanged();
                 }
                 self.dirty_refresh = .fast_du;
@@ -618,21 +606,26 @@ pub const DapApp = struct {
             },
             .update_environment => |env| {
                 const res = self.out_ctrl.updateEnvironment(env);
-                if (res.lockout == .thermal_critical_mute and self.playback == .playing) {
+                if (res.jack_unplugged or res.jack_replugged) {
+                    self.dsp_state.volume.dropToSafeFloor();
+                    self.dsp_state.volume.muted = true;
+                    if (self.playback == .playing) {
+                        self.playback = .paused;
+                        self.emit(.{ .kind = .pause });
+                    }
+                    if (res.demoted_to_portable) self.emit(.{ .kind = .set_amp_mode, .route = self.out_ctrl.route, .amp_mode = .portable });
+                    self.emit(.{ .kind = .set_volume_half_db, .volume_step = 0 });
+                } else if (res.lockout == .thermal_critical_mute and self.playback == .playing) {
                     self.playback = .paused;
                     self.emit(.{ .kind = .pause });
                 } else if (res.demoted_to_portable) {
-                    self.emit(.{
-                        .kind = .set_amp_mode,
-                        .route = self.out_ctrl.route,
-                        .amp_mode = .portable,
-                    });
+                    self.emit(.{ .kind = .set_amp_mode, .route = self.out_ctrl.route, .amp_mode = .portable });
                 }
-                self.dirty_refresh = .fast_du;
+                if (self.screen == .output_amp or res.demoted_to_portable or res.jack_unplugged or res.jack_replugged or res.lockout != .none) self.dirty_refresh = .fast_du;
             },
             .update_signal => |sig| {
                 self.out_ctrl.signal = sig;
-                self.dirty_refresh = .fast_du;
+                if (self.screen == .output_amp) self.dirty_refresh = .fast_du;
             },
             .recorder_start => {
                 self.recorder.start();
@@ -656,6 +649,45 @@ pub const DapApp = struct {
             },
             .recorder_toggle_hpf => {
                 self.recorder.toggleHpf();
+                self.dirty_refresh = .fast_du;
+            },
+            .request_desktop_hv_confirm => {
+                if (self.out_ctrl.canEnableDesktop() == .none) {
+                    self.safety_modal = .confirm_desktop_hv;
+                } else {
+                    _ = self.out_ctrl.setAmpMode(.desktop);
+                }
+                self.dirty_refresh = .fast_du;
+            },
+            .request_fixed_line_out_confirm => {
+                if (self.out_ctrl.fixed_line_out) {
+                    _ = self.out_ctrl.setFixedLineOut(false, true);
+                    self.dsp_state.volume.syncRouteCap(self.out_ctrl.effectiveAnalogRoute() == .se_3_5mm, self.out_ctrl.hearing_cap_enabled, false);
+                } else if (self.out_ctrl.effectiveAnalogRoute() != .bt_tx) {
+                    self.safety_modal = .confirm_fixed_line_out;
+                }
+                self.dirty_refresh = .fast_du;
+            },
+            .confirm_safety_modal => {
+                const m = self.safety_modal;
+                self.safety_modal = .none;
+                if (m == .confirm_desktop_hv) self.handleAction(.{ .select_amp_mode = .desktop }) else if (m == .confirm_fixed_line_out and self.out_ctrl.setFixedLineOut(true, true)) {
+                    self.dsp_state.volume.setLimit(dsp.VolumeControl.max_step);
+                    self.dsp_state.volume.setStep(dsp.VolumeControl.max_step);
+                    self.emit(.{ .kind = .set_volume_half_db, .volume_step = self.dsp_state.volume.step });
+                }
+                self.dirty_refresh = .fast_du;
+            },
+            .cancel_safety_modal => {
+                self.safety_modal = .none;
+                self.dirty_refresh = .fast_du;
+            },
+            .lib_page_prev => {
+                self.lib_page_offset -|= 12;
+                self.dirty_refresh = .fast_du;
+            },
+            .lib_page_next => {
+                self.lib_page_offset +|= 12;
                 self.dirty_refresh = .fast_du;
             },
         }
@@ -714,39 +746,7 @@ pub const DapApp = struct {
 
     fn enqueuePlayNext(self: *DapApp, track_id: u32) void {
         if (self.lib.findTrack(track_id) == null) return;
-        if (self.queue_len == 0) {
-            self.queue[0] = track_id;
-            self.natural_queue[0] = track_id;
-            self.queue_len = 1;
-            self.queue_index = 0;
-        } else {
-            const insert_at = self.queue_index + 1;
-            if (insert_at >= max_queue_len) {
-                self.dirty_refresh = .fast_du;
-                return;
-            }
-            const cur_tid = self.queue[self.queue_index];
-            const new_len = @min(self.queue_len + 1, max_queue_len);
-            var i: usize = new_len - 1;
-            while (i > insert_at) : (i -= 1) {
-                self.queue[i] = self.queue[i - 1];
-            }
-            self.queue[insert_at] = track_id;
-            var nat_insert: usize = self.queue_len;
-            for (self.natural_queue[0..self.queue_len], 0..) |tid, idx| {
-                if (tid == cur_tid) {
-                    nat_insert = idx + 1;
-                    break;
-                }
-            }
-            nat_insert = @min(nat_insert, new_len - 1);
-            var ni: usize = new_len - 1;
-            while (ni > nat_insert) : (ni -= 1) {
-                self.natural_queue[ni] = self.natural_queue[ni - 1];
-            }
-            self.natural_queue[nat_insert] = track_id;
-            self.queue_len = new_len;
-        }
+        queue_ops.enqueuePlayNext(&self.queue, &self.natural_queue, &self.queue_len, &self.queue_index, track_id);
         self.refreshGaplessState();
         self.dirty_refresh = .fast_du;
     }
@@ -778,47 +778,12 @@ pub const DapApp = struct {
         self.dirty_refresh = .quality_gc16;
     }
 
-    fn xorshift32(state: *u32) u32 {
-        var x = state.*;
-        if (x == 0) x = 0x9E37_79B9;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        state.* = x;
-        return x;
-    }
-
     fn applyShuffleOrder(self: *DapApp) void {
-        if (self.queue_len <= 1) return;
-        const cur_idx = @min(self.queue_index, self.queue_len - 1);
-        if (cur_idx != 0) {
-            const tmp = self.queue[0];
-            self.queue[0] = self.queue[cur_idx];
-            self.queue[cur_idx] = tmp;
-        }
-        self.queue_index = 0;
-        if (self.queue_len <= 2) return;
-        var i: usize = self.queue_len - 1;
-        while (i > 1) : (i -= 1) {
-            const span: u32 = @intCast(i);
-            const j: usize = 1 + @as(usize, xorshift32(&self.shuffle_seed) % span);
-            const tmp = self.queue[i];
-            self.queue[i] = self.queue[j];
-            self.queue[j] = tmp;
-        }
+        queue_ops.applyShuffleOrder(&self.queue, self.queue_len, &self.queue_index, &self.shuffle_seed);
     }
 
     fn restoreNaturalOrder(self: *DapApp) void {
-        if (self.queue_len == 0) return;
-        const cur_tid = self.queue[@min(self.queue_index, self.queue_len - 1)];
-        @memcpy(self.queue[0..self.queue_len], self.natural_queue[0..self.queue_len]);
-        self.queue_index = 0;
-        for (self.queue[0..self.queue_len], 0..) |tid, idx| {
-            if (tid == cur_tid) {
-                self.queue_index = idx;
-                break;
-            }
-        }
+        queue_ops.restoreNaturalOrder(&self.queue, &self.natural_queue, self.queue_len, &self.queue_index);
     }
 
     fn startCurrentTrack(self: *DapApp, seamless_gapless: bool) void {
@@ -897,13 +862,13 @@ pub const DapApp = struct {
         if (self.queue_index + 1 < self.queue_len) {
             self.queue_index += 1;
             self.startCurrentTrack(from_eof and self.gapless_enabled);
-            self.dirty_refresh = .quality_gc16;
+            self.dirty_refresh = .fast_du;
             return;
         }
         if (self.repeat == .all) {
             self.queue_index = 0;
             self.startCurrentTrack(from_eof and self.gapless_enabled);
-            self.dirty_refresh = .quality_gc16;
+            self.dirty_refresh = .fast_du;
             return;
         }
         self.playback = .stopped;
@@ -921,11 +886,11 @@ pub const DapApp = struct {
         if (self.queue_index > 0) {
             self.queue_index -= 1;
             self.startCurrentTrack(false);
-            self.dirty_refresh = .quality_gc16;
+            self.dirty_refresh = .fast_du;
         } else if (self.repeat == .all) {
             self.queue_index = self.queue_len - 1;
             self.startCurrentTrack(false);
-            self.dirty_refresh = .quality_gc16;
+            self.dirty_refresh = .fast_du;
         } else {
             self.seekTo(0);
         }
@@ -1405,4 +1370,43 @@ test "dap toggle_shuffle permutes queue, pins active track, fires notifyStateCha
         if (qid != idx + 1) album_differs = true;
     }
     try std.testing.expect(album_differs);
+}
+
+test "dap app enforces IEM hot-swap mute/pause/safe-floor, safety modals, fast_du skip, and signal refresh gating" {
+    var dap = DapApp.init();
+    try dap.lib.addTrack(.{ .id = 1, .title = "T1", .artist = "A", .album = "B", .duration_ms = 200_000 });
+    try dap.lib.addTrack(.{ .id = 2, .title = "T2", .artist = "A", .album = "B", .duration_ms = 200_000 });
+    dap.handleAction(.{ .play_artist = "A" });
+    dap.handleAction(.{ .select_output_route = .bal_4_4mm });
+    // Honest BAL cap matches hardware -12.0 dB default (step 175).
+    try std.testing.expectEqual(dsp.VolumeControl.bal_route_cap_step, dap.dsp_state.volume.limit_step);
+    dap.handleAction(.{ .volume_up = 80 });
+    try std.testing.expectEqual(dsp.VolumeControl.bal_route_cap_step, dap.dsp_state.volume.step);
+
+    // Signal telemetry while on Now Playing must NOT thrash E-Ink with dirty_refresh.
+    _ = dap.consumeRefreshHint();
+    dap.handleAction(.{ .update_signal = .{ .rms_dbfs_dc = -180 } });
+    try std.testing.expectEqual(RefreshHint.none, dap.consumeRefreshHint());
+
+    // Rapid track skip uses fast_du instead of full-flash quality_gc16.
+    dap.handleAction(.next_track);
+    try std.testing.expectEqual(RefreshHint.fast_du, dap.consumeRefreshHint());
+    dap.handleAction(.prev_track);
+    try std.testing.expectEqual(RefreshHint.fast_du, dap.consumeRefreshHint());
+
+    // Desktop-HV confirmation modal gates desktop enable cleanly.
+    dap.handleAction(.{ .update_environment = .{ .pd_desktop_capable = true, .bal_jack_inserted = true } });
+    dap.handleAction(.request_desktop_hv_confirm);
+    try std.testing.expectEqual(SafetyConfirmModal.confirm_desktop_hv, dap.safety_modal);
+    try std.testing.expectEqual(output.AmpMode.portable, dap.out_ctrl.amp_mode);
+    dap.handleAction(.confirm_safety_modal);
+    try std.testing.expectEqual(SafetyConfirmModal.none, dap.safety_modal);
+    try std.testing.expectEqual(output.AmpMode.desktop, dap.out_ctrl.amp_mode);
+
+    // Unplugging 4.4mm jack auto-pauses, auto-mutes, demotes Desktop-HV, and drops volume to safe floor (-30 dB).
+    dap.handleAction(.{ .update_environment = .{ .pd_desktop_capable = true, .bal_jack_inserted = false } });
+    try std.testing.expectEqual(PlaybackState.paused, dap.playback);
+    try std.testing.expect(dap.dsp_state.volume.muted);
+    try std.testing.expectEqual(output.AmpMode.portable, dap.out_ctrl.amp_mode);
+    try std.testing.expect(dap.dsp_state.volume.step <= dsp.VolumeControl.safe_floor_step);
 }

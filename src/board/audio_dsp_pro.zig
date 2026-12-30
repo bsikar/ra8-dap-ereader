@@ -658,6 +658,7 @@ pub const DspProChain = struct {
     replay_gain: ReplayGainProcessor = .{},
     fade_gain_q30: i32 = q30_one_i32,
     bypass_all: bool = false,
+    mono_downmix: bool = false,
     frames_processed: u64 = 0,
     saturation_count: u32 = 0,
 
@@ -679,6 +680,10 @@ pub const DspProChain = struct {
         self.frames_processed +|= 1;
         if (self.bypass_all) return in_frame;
         var f = self.eq.processFrame(in_frame);
+        if (self.mono_downmix) {
+            const m: i32 = @intCast(@divTrunc(@as(i64, f.left) + @as(i64, f.right), 2));
+            f = .{ .left = m, .right = m };
+        }
         f = self.crossfeed.processFrame(f, &self.saturation_count);
         f = self.balance.processFrame(f, &self.saturation_count);
         f = self.replay_gain.processFrame(f);

@@ -2,8 +2,8 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Live `ES9039Q2M @ 0x48` DAC controller, hearing-protection volume cap,
-//! THD compensation configuration, and `U404`/`U424` isolator + mute-relay
-//! break-before-make guard for `bsikar/ra8-dap-ereader`.
+//! Fixed Line-Out mode, THD compensation configuration, and `U404`/`U424`
+//! isolator + mute-relay break-before-make guard for `bsikar/ra8-dap-ereader`.
 //!
 //! Re-exported from `src/board/audio_dsp_pro.zig` to keep `src/board/root.zig`
 //! stable while staying well below the 1,000-line production hygiene cap.
@@ -15,9 +15,12 @@ pub const CapResult = struct { effective_step: u8, atten_half_db: u8, was_capped
 
 pub const HearingProtectionCap = struct {
     pub const max_step: u8 = 199;
-    pub const default_se_safe_cap: u8 = 155;
-    pub const default_bal_safe_cap: u8 = 175;
+    pub const default_se_safe_cap: u8 = 155; // -22.0 dB
+    pub const default_bal_safe_cap: u8 = 175; // -12.0 dB
+    pub const safe_floor_step: u8 = 139; // -30.0 dB IEM hot-swap floor
+
     safe_cap_enabled: bool = true,
+    fixed_line_out: bool = false,
     se_max_step: u8 = default_se_safe_cap,
     bal_max_step: u8 = default_bal_safe_cap,
     user_max_step: u8 = max_step,
@@ -31,7 +34,12 @@ pub const HearingProtectionCap = struct {
         self.bal_max_step = @min(bal_step, max_step);
     }
 
+    pub fn setSafeCapEnabled(self: *HearingProtectionCap, enabled: bool) void {
+        self.safe_cap_enabled = enabled;
+    }
+
     pub fn activeLimit(self: *const HearingProtectionCap, route: OutputRouteKind) u8 {
+        if (self.fixed_line_out) return max_step;
         var lim = @min(self.user_max_step, max_step);
         if (self.safe_cap_enabled) lim = @min(lim, if (route == .se_3_5mm) self.se_max_step else self.bal_max_step);
         return lim;
@@ -129,19 +137,34 @@ pub const ThdCompConfig = struct {
     enabled: bool = false,
 };
 
-pub const DacError = error{ I2cNack, I2cBusError, IsolatorRailsOff, InvalidFormat, HighVoltageLockoutOnSe, ThdCoeffOutOfRange, UnexpectedChipId, ReadUnavailable };
+pub const DacError = error{
+    I2cNack,
+    I2cBusError,
+    IsolatorRailsOff,
+    InvalidFormat,
+    HighVoltageLockoutOnSe,
+    DesktopHvEnableFailed,
+    LineOutConfirmationRequired,
+    ThdCoeffOutOfRange,
+    UnexpectedChipId,
+    ReadUnavailable,
+};
 pub const I2cWriteFn = *const fn (ctx: ?*anyopaque, addr: u7, reg: u8, value: u8) DacError!void;
 pub const I2cReadFn = *const fn (ctx: ?*anyopaque, addr: u7, reg: u8) DacError!u8;
 
 /// Guard callbacks for `U404` (`AUDIO_DIG_EN`) + `U424` (`AUDIO_AUX_EN`) PCA9306
-/// isolators and `AUDIO_MUTE_RELAY_N` / `AUDIO_DESK_EN` / `AUDIO_OUT_SEL` relays.
+/// isolators and `AUDIO_MUTE_RELAY_N` / `AUDIO_DESK_EN` / `AUDIO_OUT_SEL` /
+/// `AUDIO_GAIN_SEL` / `AUDIO_HP_RAIL_SEL` relays.
 pub const RelayGuardOps = struct {
     ctx: ?*anyopaque = null,
     isolatorRailsReady: *const fn (ctx: ?*anyopaque) bool,
     setMuteRelay: *const fn (ctx: ?*anyopaque, muted: bool) void,
-    setDesktopHvEnable: *const fn (ctx: ?*anyopaque, enabled: bool) void,
+    /// Checked HV enable callback: returns `true` only if hardware confirmed safe HV enable.
+    setDesktopHvEnable: *const fn (ctx: ?*anyopaque, enabled: bool) bool,
     setOutputRoutePin: *const fn (ctx: ?*anyopaque, route: OutputRouteKind) void,
     delayMs: *const fn (ctx: ?*anyopaque, ms: u32) void,
+    setGainSelect: ?*const fn (ctx: ?*anyopaque, high_gain: bool) void = null,
+    setHpRailSelect: ?*const fn (ctx: ?*anyopaque, hi_z_12v: bool) void = null,
 };
 
 pub const Es9039Controller = struct {
@@ -156,6 +179,9 @@ pub const Es9039Controller = struct {
     muted: bool = true,
     route: OutputRouteKind = .se_3_5mm,
     desktop_hv_enabled: bool = false,
+    desktop_hi_z_12v: bool = true,
+    high_gain_enabled: bool = false,
+    fixed_line_out: bool = false,
     vol_left_step: u8 = 120,
     vol_right_step: u8 = 120,
     filter: DacFilterPreset = .linear_phase_fast_apodizing,
@@ -198,6 +224,14 @@ pub const Es9039Controller = struct {
         }
     }
 
+    pub fn effectiveVolumeLimit(self: *const Es9039Controller) u8 {
+        return self.hearing_cap.activeLimit(self.route);
+    }
+
+    pub fn setHearingCapEnabled(self: *Es9039Controller, enabled: bool) void {
+        self.hearing_cap.setSafeCapEnabled(enabled);
+    }
+
     pub fn verifyChipId(self: *const Es9039Controller) DacError!u8 {
         try self.ensureIsolatorsReady();
         const read_fn = self.i2c_read orelse return error.ReadUnavailable;
@@ -207,8 +241,10 @@ pub const Es9039Controller = struct {
 
     pub fn initSafeMuted(self: *Es9039Controller) DacError!void {
         self.guard.setMuteRelay(self.guard.ctx, true);
-        self.guard.setDesktopHvEnable(self.guard.ctx, false);
+        _ = self.guard.setDesktopHvEnable(self.guard.ctx, false);
         self.desktop_hv_enabled = false;
+        self.fixed_line_out = false;
+        self.hearing_cap.fixed_line_out = false;
         try self.ensureIsolatorsReady();
         try self.writeReg(es9039_reg.dac_mute, es9039_reg.mute_both_mask);
         self.muted = true;
@@ -227,6 +263,57 @@ pub const Es9039Controller = struct {
         self.vol_left_step = cl.effective_step;
         self.vol_right_step = cr.effective_step;
         return .{ .left = cl, .right = cr };
+    }
+
+    /// Enables or disables Fixed Line-Out mode (0.0 dB full-scale output).
+    /// Requires explicit user confirmation (`confirmed == true`) when enabling.
+    pub fn setFixedLineOut(self: *Es9039Controller, enable: bool, confirmed: bool) DacError!void {
+        if (enable and !confirmed) return error.LineOutConfirmationRequired;
+        try self.ensureIsolatorsReady();
+        const was_muted = try self.beginGuardedSwitch();
+        self.fixed_line_out = enable;
+        self.hearing_cap.fixed_line_out = enable;
+        if (enable) {
+            _ = try self.setVolumeLR(HearingProtectionCap.max_step, HearingProtectionCap.max_step);
+        } else {
+            const safe = @min(self.vol_left_step, HearingProtectionCap.safe_floor_step);
+            _ = try self.setVolumeLR(safe, safe);
+        }
+        try self.endGuardedSwitch(was_muted);
+    }
+
+    /// Hot-swap IEM ear-safety guard: mutes immediately, exits Fixed Line-Out,
+    /// disengages Desktop-HV after relay settle, resets portable gain to Low,
+    /// and clamps volume down to `<= safe_step` (never raises quieter levels).
+    pub fn onJackSwapSafeFloor(self: *Es9039Controller, safe_step: u8) DacError!void {
+        self.guard.setMuteRelay(self.guard.ctx, true);
+        if (self.guard.isolatorRailsReady(self.guard.ctx)) {
+            try self.writeReg(es9039_reg.dac_mute, es9039_reg.mute_both_mask);
+        }
+        self.muted = true;
+        self.guard.delayMs(self.guard.ctx, self.mute_settle_ms);
+        _ = self.guard.setDesktopHvEnable(self.guard.ctx, false);
+        self.desktop_hv_enabled = false;
+        self.fixed_line_out = false;
+        self.hearing_cap.fixed_line_out = false;
+        if (self.guard.setGainSelect) |set_g| set_g(self.guard.ctx, false);
+        self.high_gain_enabled = false;
+        const floor = @min(safe_step, HearingProtectionCap.safe_floor_step);
+        const next_l = @min(self.vol_left_step, floor);
+        const next_r = @min(self.vol_right_step, floor);
+        if (self.guard.isolatorRailsReady(self.guard.ctx)) {
+            _ = try self.setVolumeLR(next_l, next_r);
+        } else {
+            self.vol_left_step = next_l;
+            self.vol_right_step = next_r;
+        }
+    }
+
+    pub fn setGainGuarded(self: *Es9039Controller, high_gain: bool) DacError!void {
+        const was_muted = try self.beginGuardedSwitch();
+        if (self.guard.setGainSelect) |set_g| set_g(self.guard.ctx, high_gain);
+        self.high_gain_enabled = high_gain;
+        try self.endGuardedSwitch(was_muted);
     }
 
     pub fn setMute(self: *Es9039Controller, mute: bool) DacError!void {
@@ -297,27 +384,34 @@ pub const Es9039Controller = struct {
         if (target_route == .se_3_5mm and want_desktop_hv) return error.HighVoltageLockoutOnSe;
         try self.ensureIsolatorsReady();
         const was_muted = self.muted;
+        // 1. Mute relay & DAC soft-mute and wait for Omron G6K release BEFORE dropping HV rails.
         self.guard.setMuteRelay(self.guard.ctx, true);
         try self.writeReg(es9039_reg.dac_mute, es9039_reg.mute_both_mask);
-        self.guard.setDesktopHvEnable(self.guard.ctx, false);
-        self.desktop_hv_enabled = false;
         self.guard.delayMs(self.guard.ctx, self.mute_settle_ms);
+        _ = self.guard.setDesktopHvEnable(self.guard.ctx, false);
+        self.desktop_hv_enabled = false;
         self.guard.setOutputRoutePin(self.guard.ctx, target_route);
         self.route = target_route;
         _ = try self.setVolumeLR(self.vol_left_step, self.vol_right_step);
         if (want_desktop_hv) {
-            self.guard.setDesktopHvEnable(self.guard.ctx, true);
+            if (self.guard.setHpRailSelect) |set_rail| set_rail(self.guard.ctx, self.desktop_hi_z_12v);
+            if (!self.guard.setDesktopHvEnable(self.guard.ctx, true)) {
+                self.desktop_hv_enabled = false;
+                self.muted = true;
+                return error.DesktopHvEnableFailed;
+            }
             self.desktop_hv_enabled = true;
         }
         try self.endGuardedSwitch(was_muted);
     }
 };
 
-test "ES9039Q2M controller enforces U404/U424 rail guard, hearing cap, and mute-first relay sequence" {
-    const EventKind = enum { mute_relay, desk_hv, out_route, delay, i2c_write };
+test "ES9039Q2M controller enforces U404/U424 rail guard, checked setHv, fixed line-out, and mute-before-drop" {
+    const EventKind = enum { mute_relay, desk_hv, out_route, delay, i2c_write, gain_sel, hp_rail };
     const LogEntry = struct { kind: EventKind, a: u32 = 0, b: u32 = 0 };
     const MockHw = struct {
         rails_ready: bool = false,
+        allow_hv: bool = true,
         log: [64]LogEntry = undefined,
         len: usize = 0,
 
@@ -333,11 +427,19 @@ test "ES9039Q2M controller enforces U404/U424 rail guard, hearing cap, and mute-
         fn setMuteRelay(ctx: ?*anyopaque, m: bool) void {
             @as(*@This(), @ptrCast(@alignCast(ctx.?))).push(.{ .kind = .mute_relay, .a = @intFromBool(m) });
         }
-        fn setDesktopHv(ctx: ?*anyopaque, en: bool) void {
-            @as(*@This(), @ptrCast(@alignCast(ctx.?))).push(.{ .kind = .desk_hv, .a = @intFromBool(en) });
+        fn setDesktopHv(ctx: ?*anyopaque, en: bool) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.push(.{ .kind = .desk_hv, .a = @intFromBool(en) });
+            return if (!en) true else s.allow_hv;
         }
         fn setRoute(ctx: ?*anyopaque, r: OutputRouteKind) void {
             @as(*@This(), @ptrCast(@alignCast(ctx.?))).push(.{ .kind = .out_route, .a = @backingInt(r) });
+        }
+        fn setGain(ctx: ?*anyopaque, hi: bool) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx.?))).push(.{ .kind = .gain_sel, .a = @intFromBool(hi) });
+        }
+        fn setHpRail(ctx: ?*anyopaque, hi_z: bool) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx.?))).push(.{ .kind = .hp_rail, .a = @intFromBool(hi_z) });
         }
         fn delayMs(ctx: ?*anyopaque, ms: u32) void {
             @as(*@This(), @ptrCast(@alignCast(ctx.?))).push(.{ .kind = .delay, .a = ms });
@@ -364,6 +466,8 @@ test "ES9039Q2M controller enforces U404/U424 rail guard, hearing cap, and mute-
             .setDesktopHvEnable = MockHw.setDesktopHv,
             .setOutputRoutePin = MockHw.setRoute,
             .delayMs = MockHw.delayMs,
+            .setGainSelect = MockHw.setGain,
+            .setHpRailSelect = MockHw.setHpRail,
         },
     };
 
@@ -397,14 +501,39 @@ test "ES9039Q2M controller enforces U404/U424 rail guard, hearing cap, and mute-
 
     try std.testing.expectError(DacError.HighVoltageLockoutOnSe, dac.switchOutputRouteGuarded(.se_3_5mm, true));
 
+    // When HV enable fails in hardware, switchOutputRouteGuarded MUST fail closed (desktop_hv_enabled=false, muted=true).
+    hw.allow_hv = false;
+    try std.testing.expectError(DacError.DesktopHvEnableFailed, dac.switchOutputRouteGuarded(.bal_4_4mm, true));
+    try std.testing.expect(!dac.desktop_hv_enabled);
+    try std.testing.expect(dac.muted);
+
+    // When HV enable succeeds: mute_relay -> dac_mute -> delay(15) -> desk_hv(0) -> out_route(1) -> hp_rail -> desk_hv(1).
+    hw.allow_hv = true;
+    try dac.setMute(false);
     hw.len = 0;
     try dac.switchOutputRouteGuarded(.bal_4_4mm, true);
     try std.testing.expectEqual(LogEntry{ .kind = .mute_relay, .a = 1 }, hw.log[0]);
     try std.testing.expectEqual(LogEntry{ .kind = .i2c_write, .a = es9039_reg.dac_mute, .b = 0x03 }, hw.log[1]);
-    try std.testing.expectEqual(LogEntry{ .kind = .desk_hv, .a = 0 }, hw.log[2]);
-    try std.testing.expectEqual(LogEntry{ .kind = .delay, .a = 15 }, hw.log[3]);
+    try std.testing.expectEqual(LogEntry{ .kind = .delay, .a = 15 }, hw.log[2]);
+    try std.testing.expectEqual(LogEntry{ .kind = .desk_hv, .a = 0 }, hw.log[3]);
     try std.testing.expectEqual(LogEntry{ .kind = .out_route, .a = 1 }, hw.log[4]);
     try std.testing.expect(dac.desktop_hv_enabled);
+
+    // Fixed Line-Out requires confirmation; unlocks 0.0 dB (step 199); jack swap drops safely to <= -30 dB and clears HV.
+    try std.testing.expectError(DacError.LineOutConfirmationRequired, dac.setFixedLineOut(true, false));
+    try dac.setFixedLineOut(true, true);
+    try std.testing.expect(dac.fixed_line_out);
+    try std.testing.expectEqual(HearingProtectionCap.max_step, dac.vol_left_step);
+    try std.testing.expectEqual(HearingProtectionCap.max_step, dac.effectiveVolumeLimit());
+
+    try dac.setGainGuarded(true);
+    try std.testing.expect(dac.high_gain_enabled);
+    try dac.onJackSwapSafeFloor(HearingProtectionCap.safe_floor_step);
+    try std.testing.expect(dac.muted);
+    try std.testing.expect(!dac.desktop_hv_enabled);
+    try std.testing.expect(!dac.fixed_line_out);
+    try std.testing.expect(!dac.high_gain_enabled);
+    try std.testing.expect(dac.vol_left_step <= HearingProtectionCap.safe_floor_step);
 
     try std.testing.expectError(DacError.InvalidFormat, dac.setFormatGuarded(.i2s_pcm, .dsd64, .bits_24));
     try std.testing.expectError(DacError.InvalidFormat, dac.setFormatGuarded(.dop, .dsd128, .bits_16));

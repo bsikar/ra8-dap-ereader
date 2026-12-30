@@ -84,6 +84,8 @@ pub const HitResult = enum(u8) {
     track_sheet_add_queue,
     track_sheet_info,
     track_sheet_dismiss,
+    safety_modal_action,
+    library_pager,
 };
 
 /// Pixel-accurate touch controller strictly backed by `src/apps/dap/layout.zig`.
@@ -91,6 +93,17 @@ pub const TouchController = struct {
     pub fn handleTouch(app: *dap_app.DapApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         if (vw == 0 or vh == 0) return .none;
         const lo = dap_layout.Layout.compute(vw, vh, app.out_ctrl.active_lockout != .none);
+        if (app.safety_modal != .none) {
+            if (input.kind != .tap) return .none;
+            const px: i32 = input.x;
+            const py: i32 = input.y;
+            if (lo.safety_modal_confirm.contains(px, py)) {
+                app.handleAction(.confirm_safety_modal);
+            } else {
+                app.handleAction(.cancel_safety_modal);
+            }
+            return .safety_modal_action;
+        }
         if (app.track_modal != .none) {
             return handleTrackModalTouch(app, &lo, input);
         }
@@ -247,9 +260,18 @@ pub const TouchController = struct {
                 return .browse_tab;
             }
         }
+        if (lo.lib_pager_prev.contains(px, py)) {
+            app.handleAction(.lib_page_prev);
+            return .library_pager;
+        }
+        if (lo.lib_pager_next.contains(px, py)) {
+            app.handleAction(.lib_page_next);
+            return .library_pager;
+        }
         if (lo.lib_list.contains(px, py) and lo.lib_row_h > 0) {
-            const row = (input.y - lo.lib_list.y) / lo.lib_row_h;
-            if (!lo.libraryRowHit(row).contains(px, py)) return .none;
+            const vis_row = (input.y - lo.lib_list.y) / lo.lib_row_h;
+            if (!lo.libraryRowHit(vis_row).contains(px, py)) return .none;
+            const row = app.lib_page_offset + vis_row;
             switch (app.browse_tab) {
                 .artists => {
                     var names: [dap_lib.max_tracks][]const u8 = undefined;
@@ -359,6 +381,14 @@ pub const TouchController = struct {
             app.handleAction(.{ .volume_up = 4 });
             return .volume_control;
         }
+        if (lo.np_vol_fine_btns[0].contains(px, py)) {
+            app.handleAction(.{ .volume_down = 1 });
+            return .volume_control;
+        }
+        if (lo.np_vol_fine_btns[1].contains(px, py)) {
+            app.handleAction(.{ .volume_up = 1 });
+            return .volume_control;
+        }
         return .none;
     }
 
@@ -435,10 +465,18 @@ pub const TouchController = struct {
                 return .output_route_card;
             }
         }
+        if (lo.amp_lineout_pill.contains(px, py)) {
+            app.handleAction(.request_fixed_line_out_confirm);
+            return .amp_mode_card;
+        }
         const modes = [_]dap_out.AmpMode{ .portable, .desktop };
         for (modes, 0..) |m, idx| {
             if (lo.amp_modes[idx].contains(px, py)) {
-                app.handleAction(.{ .select_amp_mode = m });
+                if (m == .desktop and app.out_ctrl.amp_mode != .desktop) {
+                    app.handleAction(.request_desktop_hv_confirm);
+                } else {
+                    app.handleAction(.{ .select_amp_mode = m });
+                }
                 return .amp_mode_card;
             }
         }
@@ -772,4 +810,48 @@ test "dap interaction long-press track opens Track Action Sheet with Play Now/Ne
         .y = 10,
     }));
     try std.testing.expectEqual(dap_app.TrackModal.none, dap.track_modal);
+}
+
+test "dap interaction supports library pagination, 0.5 dB fine volume buttons, and Desktop-HV confirmation modal" {
+    var dap = dap_app.DapApp.init();
+    var i: u32 = 1;
+    while (i <= 15) : (i += 1) {
+        try dap.lib.addTrack(.{ .id = i, .title = "Track", .artist = "Artist", .album = "Album", .duration_ms = 60_000 });
+    }
+    dap.screen = .library;
+    dap.browse_tab = .tracks;
+    const lo = dap_layout.Layout.compute(1072, 1344, false);
+    try std.testing.expectEqual(HitResult.library_pager, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.lib_pager_next.x + lo.lib_pager_next.w / 2,
+        .y = lo.lib_pager_next.y + lo.lib_pager_next.h / 2,
+    }));
+    try std.testing.expectEqual(@as(usize, 12), dap.lib_page_offset);
+
+    // Fine +0.5 dB button adjusts volume by 1 step.
+    dap.screen = .now_playing;
+    const step0 = dap.dsp_state.volume.step;
+    try std.testing.expectEqual(HitResult.volume_control, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.np_vol_fine_btns[1].x + lo.np_vol_fine_btns[1].w / 2,
+        .y = lo.np_vol_fine_btns[1].y + lo.np_vol_fine_btns[1].h / 2,
+    }));
+    try std.testing.expectEqual(step0 + 1, dap.dsp_state.volume.step);
+
+    // Tapping Desktop-HV card opens confirmation modal; tapping Confirm engages Desktop-HV.
+    dap.handleAction(.{ .select_output_route = .bal_4_4mm });
+    dap.handleAction(.{ .update_environment = .{ .pd_desktop_capable = true, .bal_jack_inserted = true } });
+    dap.screen = .output_amp;
+    try std.testing.expectEqual(HitResult.amp_mode_card, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.amp_modes[1].x + lo.amp_modes[1].w / 2,
+        .y = lo.amp_modes[1].y + lo.amp_modes[1].h / 2,
+    }));
+    try std.testing.expectEqual(dap_app.SafetyConfirmModal.confirm_desktop_hv, dap.safety_modal);
+    try std.testing.expectEqual(HitResult.safety_modal_action, TouchController.handleTouch(&dap, 1072, 1344, .{
+        .kind = .tap,
+        .x = lo.safety_modal_confirm.x + lo.safety_modal_confirm.w / 2,
+        .y = lo.safety_modal_confirm.y + lo.safety_modal_confirm.h / 2,
+    }));
+    try std.testing.expectEqual(dap_out.AmpMode.desktop, dap.out_ctrl.amp_mode);
 }

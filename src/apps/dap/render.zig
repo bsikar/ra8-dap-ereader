@@ -43,6 +43,7 @@ pub noinline fn draw(app: *const dap_app.DapApp, ctx: RenderCtx) RenderStats {
     }
     drawBottomNav(app, ctx, &lo);
     if (app.track_modal != .none) drawTrackModal(app, ctx, &lo);
+    if (app.safety_modal != .none) render_panels.drawSafetyConfirmModal(app, ctx, &lo);
     return .{ .screen = app.screen, .primitives = 1 };
 }
 
@@ -304,8 +305,9 @@ noinline fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row
 }
 
 noinline fn drawTrackListByIds(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout, ids: []const u32) usize {
+    const start = @min(app.lib_page_offset, ids.len);
     var shown: usize = 0;
-    for (ids, 0..) |tid, row_idx| {
+    for (ids[start..], 0..) |tid, row_idx| {
         const tr = app.lib.findTrack(tid) orelse continue;
         var sub_buf: [112]u8 = undefined;
         const sub_str = formatTrackSubtitle(tr, &sub_buf);
@@ -317,7 +319,7 @@ noinline fn drawTrackListByIds(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *
             formatDurationOrDash(tr.duration_ms, &dbuf)
         else
             null;
-        if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, tr.title(), sub_str, formatHiResBadge(tr, &bbuf), rsub)) break;
+        if (!drawLibraryRowCard(ctx, lo, row_idx, start + row_idx == app.selected_index, tr.title(), sub_str, formatHiResBadge(tr, &bbuf), rsub)) break;
         shown += 1;
     }
     return shown;
@@ -407,6 +409,7 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
         },
     }
 
+    render_panels.drawLibraryPager(app, ctx, lo, item_count);
     if (item_count == 0 and !lo.lib_empty_card.isEmpty()) {
         const ec = lo.lib_empty_card;
         const empty_msg = switch (app.browse_tab) {
@@ -640,8 +643,11 @@ noinline fn drawVolumeConsole(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *c
             txt(ctx, Rect.init(@intCast(@max(gcx - 68, 0)), @intCast(@max(gcy - 40, 0)), 136, 20), .caption, "VOLUME", .center, th.muted, th.bg);
             var vbuf: [16]u8 = undefined;
             txt(ctx, Rect.init(@intCast(@max(gcx - 76, 0)), @intCast(@max(gcy - 10, 0)), 152, 34), .body, vol.formatDb(&vbuf), .center, th.ink, th.bg);
-            if (vol.limit_step < dap_dsp.VolumeControl.max_step) {
-                txt(ctx, Rect.init(@intCast(@max(gcx - 68, 0)), @intCast(@max(gcy + 28, 0)), 136, 20), .caption, "SE LIMIT", .center, th.muted, th.bg);
+            if (app.out_ctrl.fixed_line_out) {
+                txt(ctx, Rect.init(@intCast(@max(gcx - 68, 0)), @intCast(@max(gcy + 28, 0)), 136, 20), .caption, "LINE OUT", .center, th.danger, th.bg);
+            } else if (vol.limit_step < dap_dsp.VolumeControl.max_step) {
+                const cap_lbl = if (vol.limit_step <= dap_dsp.VolumeControl.se_route_cap_step) "CAP -22 dB" else "CAP -12 dB";
+                txt(ctx, Rect.init(@intCast(@max(gcx - 68, 0)), @intCast(@max(gcy + 28, 0)), 136, 20), .caption, cap_lbl, .center, th.muted, th.bg);
             }
             txt(ctx, Rect.init(@intCast(@max(gcx - r_out - 8, 0)), @intCast(@max(gcy + r_out - 20, 0)), 64, 20), .caption, "-99.5", .center, th.muted, th.surface);
             txt(ctx, Rect.init(@intCast(@max(gcx + r_out - 52, 0)), @intCast(@max(gcy + r_out - 20, 0)), 64, 20), .caption, "0.0", .center, th.muted, th.surface);
@@ -651,7 +657,7 @@ noinline fn drawVolumeConsole(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *c
         const vb = lo.np_vol_bar;
         if (!lo.compact) {
             txt(ctx, Rect.init(vb.x, card.y +| 20, vb.w / 2, 24), .caption, "VOLUME", .left, th.muted, th.surface);
-            const right_cap = if (vol.limit_step < dap_dsp.VolumeControl.max_step) "SE SAFE CAP" else "0.5 dB STEPS";
+            const right_cap = if (app.out_ctrl.fixed_line_out) "FIXED LINE OUT 0 dB" else if (vol.limit_step <= dap_dsp.VolumeControl.se_route_cap_step) "SE CAP -22 dB" else if (vol.limit_step < dap_dsp.VolumeControl.max_step) "SAFE CAP -12 dB" else "0.5 dB STEPS";
             txt(ctx, Rect.init(vb.x +| vb.w / 2, card.y +| 20, vb.w -| vb.w / 2, 24), .caption, right_cap, .right, th.ink_soft, th.surface);
         }
         ui_gfx.drawProgressBar(ctx.surf, vb, pm, th.accent, th.bg, th.border_strong, false);
@@ -674,6 +680,10 @@ noinline fn drawVolumeConsole(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *c
     pill(ctx, lo.np_vol_btns[0], btn_role, "- 2 dB", false, th.border_strong, th.bg);
     pill(ctx, lo.np_vol_btns[1], btn_role, if (vol.muted) "UNMUTE" else "MUTE", vol.muted, th.accent, if (vol.muted) th.accent_fg else th.bg);
     pill(ctx, lo.np_vol_btns[2], btn_role, "+ 2 dB", false, th.border_strong, th.bg);
+    if (!lo.np_vol_fine_btns[0].isEmpty()) {
+        pill(ctx, lo.np_vol_fine_btns[0], .caption, "- 0.5 dB", false, th.muted, th.bg);
+        pill(ctx, lo.np_vol_fine_btns[1], .caption, "+ 0.5 dB", false, th.muted, th.bg);
+    }
     if (!lo.np_vol_path.isEmpty()) {
         const vp = lo.np_vol_path;
         ui_gfx.drawRule(ctx.surf, vp.x, vp.y, vp.w, th.border, false);

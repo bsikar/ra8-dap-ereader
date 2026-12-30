@@ -187,6 +187,37 @@ pub const TelemetryView = struct {
 
 /// Owned zero-heap FSC-BT1058 telemetry snapshot.
 /// Every optional field defaults to `null` until parsed from live AT replies.
+pub const BtAudioRole = enum(u8) {
+    tx_source = 0,
+    rx_sink = 1,
+
+    pub fn atProfileMask(self: BtAudioRole) []const u8 {
+        return switch (self) {
+            .tx_source => "1195", // A2DP Source + AVRCP + HFP-AG
+            .rx_sink => "1199", // A2DP Sink + AVRCP + HFP-HF
+        };
+    }
+};
+
+pub const BtI2sMode = enum(u8) {
+    slave_hiz = 0,
+    master_rx = 1,
+
+    pub fn atCfgValue(self: BtI2sMode) []const u8 {
+        return switch (self) {
+            .slave_hiz => "0", // Slave / Hi-Z BCLK+LRCK so RA8P1 SSIE1 owns bus
+            .master_rx => "1", // Master only when AUDIO_SRC_SEL=01 (BT RX sink)
+        };
+    }
+};
+
+pub const LdacQuality = enum(u8) {
+    adaptive = 0,
+    mobile_330 = 1,
+    standard_660 = 2,
+    high_990 = 3,
+};
+
 pub const BtTelemetry = struct {
     connected: bool = false,
     peer_addr_buf: [max_addr_len]u8 = @splat(0),
@@ -511,6 +542,10 @@ pub const BtFscDriver = struct {
     poll_delay_us: u32 = at_util.default_poll_delay_us,
     rx_buf: [max_response_bytes]u8 = @splat(0),
     telemetry: BtTelemetry = .{},
+    audio_role: BtAudioRole = .tx_source,
+    i2s_mode: BtI2sMode = .slave_hiz,
+    a2dp_resample_48k: bool = false,
+    paired_list_synced: bool = false,
 
     pub fn init(transport: ?ByteTransport) BtFscDriver {
         return .{ .transport = transport };
@@ -641,6 +676,41 @@ pub const BtFscDriver = struct {
             setCodecField(&self.telemetry, lbl);
             self.telemetry.bitrate_kbps = null;
         }
+    }
+
+    /// Deletes a paired peer from FSC-BT1058 NVRAM (`AT+PLIST=0,<addr12hex>`).
+    pub fn deletePaired(self: *BtFscDriver, addr_raw: []const u8) Error!void {
+        var norm: [12]u8 = undefined;
+        if (!normalizeBdAddr(addr_raw, &norm)) return error.InvalidArgument;
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+PLIST=0,{s}", .{norm[0..]}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+    }
+
+    /// Configures FSC-BT1058 internal 48 kHz A2DP resampler (`AT+A2DPRES=0` disables
+    /// forced 48 kHz resampling so 44.1/88.2/96 kHz LDAC stays bit-transparent).
+    pub fn setA2dpResample48k(self: *BtFscDriver, enable: bool) Error!void {
+        _ = try self.exchangeCommand(if (enable) "AT+A2DPRES=1" else "AT+A2DPRES=0");
+        self.a2dp_resample_48k = enable;
+    }
+
+    /// Configures U405 I2S clock ownership (`slave_hiz` prevents bus contention with SSIE1/XU316).
+    pub fn setI2sMode(self: *BtFscDriver, mode: BtI2sMode) Error!void {
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+I2SCFG={s}", .{mode.atCfgValue()}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+        self.i2s_mode = mode;
+    }
+
+    /// Switches FSC-BT1058 A2DP role (`tx_source` vs `rx_sink`), always forcing slave/Hi-Z before role change.
+    pub fn setAudioRole(self: *BtFscDriver, role: BtAudioRole) Error!void {
+        if (role == .tx_source and self.i2s_mode != .slave_hiz) {
+            try self.setI2sMode(.slave_hiz);
+        }
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+PROFILE={s}", .{role.atProfileMask()}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+        self.audio_role = role;
     }
 
     /// Non-throwing poller for UI/runtime loops.
@@ -860,6 +930,14 @@ const MockBtUart = struct {
             ) catch "\r\nERROR\r\n";
             self.reply_len = formatted.len;
             self.reply_pos = 0;
+            return;
+        }
+        if (std.mem.startsWith(u8, cmd, "AT+PLIST=0,") or
+            std.mem.startsWith(u8, cmd, "AT+A2DPRES=") or
+            std.mem.startsWith(u8, cmd, "AT+I2SCFG=") or
+            std.mem.startsWith(u8, cmd, "AT+PROFILE="))
+        {
+            self.setReply("\r\nOK\r\n");
             return;
         }
         if (std.mem.eql(u8, cmd, "AT+A2DPDISC")) {
@@ -1107,4 +1185,25 @@ test "BtFscDriver honors clock-based timeout and inter-poll pacing on slow UART"
     const before_ms = slow.now_us / 1000;
     try std.testing.expectError(error.Timeout, drv.queryVersion());
     try std.testing.expectEqual(@as(u64, 30), slow.now_us / 1000 - before_ms);
+}
+
+test "FSC-BT1058 supports PLIST delete, 48 kHz resampler disable, I2S slave/Hi-Z guard, and role switch" {
+    var mock: MockBtUart = .{};
+    var drv = BtFscDriver.init(mock.transport());
+
+    try drv.setA2dpResample48k(false);
+    try std.testing.expect(!drv.a2dp_resample_48k);
+    try drv.setI2sMode(.slave_hiz);
+    try std.testing.expectEqual(BtI2sMode.slave_hiz, drv.i2s_mode);
+    try drv.setAudioRole(.rx_sink);
+    try std.testing.expectEqual(BtAudioRole.rx_sink, drv.audio_role);
+    try drv.setI2sMode(.master_rx);
+    try std.testing.expectEqual(BtI2sMode.master_rx, drv.i2s_mode);
+    // Switching back to TX source forces U405 I2S back to slave/Hi-Z first.
+    try drv.setAudioRole(.tx_source);
+    try std.testing.expectEqual(BtAudioRole.tx_source, drv.audio_role);
+    try std.testing.expectEqual(BtI2sMode.slave_hiz, drv.i2s_mode);
+
+    try drv.deletePaired("00:11:22:33:44:55");
+    try std.testing.expectError(error.InvalidArgument, drv.deletePaired("bad-addr"));
 }

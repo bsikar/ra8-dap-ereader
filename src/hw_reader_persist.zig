@@ -257,7 +257,7 @@ pub fn ReaderPersistOps(comptime Owner: type, comptime ReaderMod: type) type {
                 h = fnvMix(fnvInt(fnvInt(fnvInt(h, bm.id), bm.book_id), bm.page_index), bm.label());
             }
             for (am.highlights[0..am.highlight_count]) |hl| {
-                h = fnvMix(fnvMix(fnvInt(fnvInt(h, hl.id), @intFromEnum(hl.color)), hl.quote()), hl.note());
+                h = fnvMix(fnvMix(fnvInt(fnvInt(h, hl.id), @backingInt(hl.color)), hl.quote()), hl.note());
             }
             return h;
         }
@@ -833,4 +833,3 @@ test "ReaderPersistOps survives full cold reboot for settings, bookmarks, highli
     try std.testing.expectEqual(@as(u16, 225), app2.ctrl.findSavedPosition(id_b).?.progress_permille);
     try std.testing.expectEqual(@as(u16, 225), app2.ctrl.shelf.findBook(id_b).?.progress_permille);
 }
-

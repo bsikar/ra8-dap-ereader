@@ -96,11 +96,16 @@ pub fn MediaHooks(
         }
         pub fn flushPendingDeviceState(self: *Owner, force: bool) bool {
             if ((!state_coalescer.dirty and !force) or !@hasDecl(Owner, "persistDeviceState") or !state_coalescer.shouldFlush(ownerNowMs(self), force)) return false;
-            if (!self.persistDeviceState()) { state_coalescer.dirty = true; return false; }
+            if (!self.persistDeviceState()) {
+                state_coalescer.dirty = true;
+                return false;
+            }
             if (@hasField(Owner, "settings_app_ptr")) if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
             return true;
         }
-        pub fn resetCoalescerForTest() void { state_coalescer.reset(); }
+        pub fn resetCoalescerForTest() void {
+            state_coalescer.reset();
+        }
 
         pub noinline fn readerStateChanged(raw: ?*anyopaque, app: *const ReaderMod.ReaderApp) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));

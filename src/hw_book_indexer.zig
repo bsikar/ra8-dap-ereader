@@ -337,7 +337,9 @@ pub fn BookIndexerOps(comptime Owner: type, comptime ReaderMod: type) type {
                     return c.owner.sd_svc.readFileRange(c.path, offset, dst) catch 0;
                 }
             };
-            const S = struct { var arch: StreamZip.StreamZipArchive = undefined; };
+            const S = struct {
+                var arch: StreamZip.StreamZipArchive = undefined;
+            };
             @memset(std.mem.asBytes(&S.arch), 0);
             var probed: usize = 0;
 
@@ -579,4 +581,3 @@ test "BookIndexerOps recursively indexes >32 books across Author/Course/Series s
     Indexer.reloadBooksRecursive(&owner, &app);
     try std.testing.expectEqual(prev_reads, owner.sd_svc.range_bytes_read);
 }
-

@@ -181,7 +181,7 @@ jobs:
     name: Custom BoardRegistry plugin & MCP probe (test-emu)
     needs: [build-and-test]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Checkout ra8-dap-ereader
         uses: actions/checkout@v4

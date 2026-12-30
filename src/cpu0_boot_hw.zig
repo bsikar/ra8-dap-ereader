@@ -295,6 +295,12 @@ pub fn initCpu0RuntimeMemory() void {
     const bss_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_bss_end);
     const data_len = @intFromPtr(data_end) - @intFromPtr(data_start);
     const bss_len = @intFromPtr(bss_end) - @intFromPtr(bss_start);
+    if (builtin.os.tag == .freestanding) {
+        // Ensure SDRAMC EXENB (0x4000_3C00 bit 0) is active before early boot
+        // reads MCUboot/ELF-staged `.rodata` from SDRAM_RODATA (`0x6BF0_0000`).
+        const sdccr: *volatile u8 = @ptrFromInt(0x4000_3C00);
+        sdccr.* = sdccr.* | 0x01;
+    }
     board.startup.initDataAndBss(
         data_start[0..data_len],
         data_load[0..data_len],

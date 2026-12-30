@@ -82,7 +82,7 @@ pub const DirItem = struct {
 /// Classify a directory entry by directory flag or case-insensitive extension.
 pub fn classifyKind(item_name: []const u8, is_dir: bool) DirItemKind {
     if (is_dir) return .dir;
-    if (hasAnyExtIgnoreCase(item_name, &.{ ".EPUB", ".CBZ", ".RBOOK", ".TXT", ".PDF", ".MOBI", ".FB2" })) return .book;
+    if (hasAnyExtIgnoreCase(item_name, &.{ ".EPUB", ".CBZ", ".RBOOK", ".TXT", ".PDF", ".DJVU", ".MOBI", ".FB2" })) return .book;
     if (hasAnyExtIgnoreCase(item_name, &.{ ".WAV", ".FLAC", ".MP3", ".OGG", ".OPUS", ".AAC", ".M4A", ".ALAC", ".DSF" })) return .audio;
     if (hasAnyExtIgnoreCase(item_name, &.{ ".PGM", ".PPM", ".BMP", ".PNG", ".JPG", ".JPEG", ".GIF", ".WEBP", ".SVG" })) return .image;
     if (hasAnyExtIgnoreCase(item_name, &.{ ".FWAPP", ".FWA" })) return .app_pkg;
@@ -310,6 +310,55 @@ pub fn SdFileOps(comptime Comms: type) type {
 
             const freed = if (found.first_cluster >= 2) try freeChain(vol, block_io, found.first_cluster) else 0;
             if (freed > 0) try adjustFsInfoFreeCount(vol, block_io, @as(i64, freed), found.first_cluster);
+            try syncDevice(block_io);
+        }
+
+        /// Recursively remove a directory and all nested files/subdirectories (bounded depth,
+        /// zero heap, zero recursion stack growth), freeing all FAT chains and updating FSInfo.
+        pub noinline fn removeDirRecursive(vol: *FatVol, block_io: BlockIo, parent_dir: []const u8, name: []const u8) FileOpsError!void {
+            try bindIo(vol, block_io, true);
+            try validateEntryName(name);
+            const parent_clus = try resolveDirPath(vol, block_io, parent_dir, null);
+            const target = (try findInDir(vol, block_io, parent_clus, .{ .by_name = name })) orelse return FileOpsError.NotFound;
+            if (!target.is_dir) return FileOpsError.NotADirectory;
+            if (target.first_cluster == vol.bpb.root_cluster) return FileOpsError.InvalidPath;
+
+            var total_freed: u32 = 0;
+            var stack: [max_dir_depth]u32 = @splat(0);
+            var depth: usize = 0;
+            if (target.first_cluster >= 2) {
+                stack[0] = target.first_cluster;
+                depth = 1;
+            }
+            var guard: u32 = 0;
+            while (depth > 0) {
+                guard += 1;
+                if (guard > 16_384) return FileOpsError.IoFailed;
+                const cur_clus = stack[depth - 1];
+                if (try findInDir(vol, block_io, cur_clus, .any_live)) |child| {
+                    if (child.is_dir and child.first_cluster >= 2) {
+                        if (try findInDir(vol, block_io, child.first_cluster, .any_live)) |_| {
+                            if (depth >= max_dir_depth) return FileOpsError.DirectoryNotEmpty;
+                            stack[depth] = child.first_cluster;
+                            depth += 1;
+                            continue;
+                        }
+                    }
+                    try deleteFoundSlots(block_io, &child);
+                    if (child.first_cluster >= 2) {
+                        total_freed +|= try freeChain(vol, block_io, child.first_cluster);
+                    }
+                } else {
+                    depth -= 1;
+                }
+            }
+
+            try deleteFoundSlots(block_io, &target);
+            try syncDevice(block_io);
+            if (target.first_cluster >= 2) {
+                total_freed +|= try freeChain(vol, block_io, target.first_cluster);
+            }
+            if (total_freed > 0) try adjustFsInfoFreeCount(vol, block_io, @as(i64, total_freed), target.first_cluster);
             try syncDevice(block_io);
         }
 
@@ -635,7 +684,7 @@ pub fn SdFileOps(comptime Comms: type) type {
         }
 
         fn writeNamedEntry(vol: *const FatVol, block_io: BlockIo, dir_clus: u32, entry_name: []const u8, short_11: *const [11]u8, raw_short: *const [32]u8, need_lfn: bool) FileOpsError!u32 {
-            const lfn_cnt: u8 = if (need_lfn) @intCast((entry_name.len + 12) / 13) else 0;
+            const lfn_cnt: u8 = if (need_lfn) fat32_names.lfnSlotCount(entry_name) else 0;
             const run = try allocateContiguousDirSlots(vol, block_io, dir_clus, lfn_cnt + 1);
             if (run.mark_next_eod) |eod_slot| {
                 const zero_ent: [32]u8 = @splat(0);
@@ -1696,4 +1745,35 @@ test "SdFileOps multi-cluster directory growth keeps FAT0 and FSInfo free counts
     try Ops.removeEmptyDir(&vol, io, "/", "MANY");
     try std.testing.expectEqual(@as(u32, 119), disk.countFat0Free());
     try std.testing.expectEqual(@as(u32, 119), disk.fsInfoFreeCount());
+}
+
+test "SdFileOps removeDirRecursive deletes nested non-empty directories and UTF-8 LFN files" {
+    const Ops = SdFileOps(TestComms);
+    var disk = TestRamDisk{};
+    disk.formatFat32();
+    const io = disk.io();
+    var vol = try TestComms.Fat32Volume.mount(io, .{ .enforce_min_fat32_clusters = false });
+
+    try Ops.createDir(&vol, io, "/", "ALBUMS");
+    try Ops.createDir(&vol, io, "/ALBUMS", "NestedDir");
+    // Write a UTF-8 CJK filename inside the nested directory.
+    const utf8_name = "\xe3\x83\xaf\xe3\x83\xb3\xe3\x83\x94\xe3\x83\xbc\xe3\x82\xb9.cbz";
+    var aw = try TestComms.AtomicFileWriter.begin(&vol, "/ALBUMS/NestedDir", "TEMP.BIN", 1);
+    try aw.write("chapter data payload");
+    _ = try aw.commit(.{ .verify_readback = true });
+    try Ops.renameEntry(&vol, io, "/ALBUMS/NestedDir", "TEMP.BIN", utf8_name);
+
+    var items: [8]DirItem = undefined;
+    const listed = try Ops.listDirEntries(&vol, io, "/ALBUMS/NestedDir", &items, .name);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings(utf8_name, listed[0].name());
+
+    // removeEmptyDir refuses non-empty folder; removeDirRecursive cleans the entire tree.
+    try std.testing.expectError(FileOpsError.DirectoryNotEmpty, Ops.removeEmptyDir(&vol, io, "/", "ALBUMS"));
+    try Ops.removeDirRecursive(&vol, io, "/", "ALBUMS");
+
+    const root_items = try Ops.listDirEntries(&vol, io, "/", &items, .name);
+    for (root_items) |it| {
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(it.name(), "ALBUMS"));
+    }
 }

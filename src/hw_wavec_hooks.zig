@@ -147,6 +147,10 @@ pub fn WaveCHooks(
         power_btn_was_pressed: bool = false,
         standby_entries: u32 = 0,
         wfi_entries: u32 = 0,
+        wifi_monotonic_ms: u64 = 0,
+        last_pressure_dispatch_ms: u64 = 0,
+        pressure_dispatches: u32 = 0,
+        files_mutations: u32 = 0,
 
         fn dummyWrite(_: *anyopaque, _: []const u8) board.wifi_c6_driver.Error!usize {
             return error.NotAttached;
@@ -260,9 +264,23 @@ pub fn WaveCHooks(
             self.sd_was_mounted = mounted;
         }
 
+        fn onFilesMutated(raw: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return));
+            const sys = self.sys_ptr orelse return;
+            if (!sys.hw_services.attached) return;
+            sys.hw_services.rebindIoPtrs();
+            sys.hw_services.sd_svc.onExternalMutation();
+            sys.hw_services.refreshLowStorageWarning();
+            sys.hw_services.pushStorageToApps(&sys.runtime, &sys.settings_app.inner, &sys.camera_app.inner);
+            self.files_mutations +|= 1;
+        }
+
         fn onSdMounted(self: *Self, sys: *Sys) void {
             sys.hw_services.rebindIoPtrs();
-            self.files_backend.bind(&sys.hw_services.sd_svc.vol, sys.hw_services.sd_hw.bind(FwDrvComms.BlockIo));
+            // CRITICAL (SF-01): bind Files Explorer through SdStorageService's write-back cache,
+            // NEVER raw `sd_hw`, and refresh stats/free-space caches on every Files mutation.
+            self.files_backend.bind(&sys.hw_services.sd_svc.vol, sys.hw_services.sd_svc.cachedBlockIo());
+            self.files_backend.setMutationCallback(@ptrCast(self), onFilesMutated);
             sys.files_app.inner.attachFsBackend(self.files_backend.hook());
 
             if (vocabStorePtr()) |vs| {
@@ -327,7 +345,9 @@ pub fn WaveCHooks(
         }
 
         fn onSdUnmounted(self: *Self, sys: *Sys) void {
+            self.files_backend.setMutationCallback(null, null);
             self.files_backend.unbind();
+            self.rbook_host.invalidatePageCache();
             if (self.dict_mounted) {
                 self.dict.close();
                 sys.reader_app.attachDictBackend(null);
@@ -349,11 +369,16 @@ pub fn WaveCHooks(
             } });
         }
 
-        fn saveAppsState(self: *Self, sys: *Sys) void {
-            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return;
+        fn saveAppsState(self: *Self, sys: *Sys) bool {
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return false;
             sys.hw_services.rebindIoPtrs();
             self.app_registry.encodeState(&self.apps_state_buf);
-            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "APPS.BIN", &self.apps_state_buf) catch {};
+            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "APPS.BIN", &self.apps_state_buf) catch |err| {
+                sys.hw_services.recordStorageWriteFailure(err);
+                return false;
+            };
+            sys.hw_services.refreshLowStorageWarning();
+            return true;
         }
 
         fn savePowerState(self: *Self, sys: *Sys) void {
@@ -532,8 +557,11 @@ pub fn WaveCHooks(
             const bytes = try readPackageBytes(sys, path, &host_buf);
             const inst = self.app_registry.installPackageFromPath(bytes, .{ .allow_dev_packages = allow_dev }, path) catch |err|
                 return mapInstallErr(err, AppErr);
+            if (!self.saveAppsState(sys)) {
+                self.app_registry.uninstallById(inst.appId()) catch {};
+                return AppErr.InstallFailed;
+            }
             registerInLauncher(sys, inst);
-            self.saveAppsState(sys);
             out.* = SettingsMod.InstalledUserApp.init(
                 inst.appId(),
                 inst.name(),
@@ -548,9 +576,28 @@ pub fn WaveCHooks(
         fn appUninstallApp(raw: ?*anyopaque, app_id: []const u8) AppErr!void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.UninstallFailed));
             const sys = self.sys_ptr orelse return AppErr.UninstallFailed;
+            // Capture package path before removing from registry so we also reclaim SD bytes.
+            var pkg_path_buf: [128]u8 = @splat(0);
+            var pkg_path_len: usize = 0;
+            for (self.app_registry.installedSlice()) |*inst| {
+                if (std.mem.eql(u8, inst.appId(), app_id)) {
+                    const pth = inst.sourcePath();
+                    const n = @min(pth.len, pkg_path_buf.len);
+                    @memcpy(pkg_path_buf[0..n], pth[0..n]);
+                    pkg_path_len = n;
+                    break;
+                }
+            }
             self.app_registry.uninstallById(app_id) catch |err| return mapInstallErr(err, AppErr);
+            if (pkg_path_len > 0 and sys.hw_services.attached and sys.hw_services.sd_svc.isMounted()) {
+                sys.hw_services.rebindIoPtrs();
+                _ = sys.hw_services.sd_svc.deleteFile(pkg_path_buf[0..pkg_path_len]) catch {};
+            }
             sys.launcher_app.inner.handleAction(.{ .unregister_fwapp = app_id });
-            self.saveAppsState(sys);
+            if (!self.saveAppsState(sys)) {
+                return AppErr.UninstallFailed;
+            }
+            sys.hw_services.pushStorageToApps(&sys.runtime, &sys.settings_app.inner, &sys.camera_app.inner);
         }
 
         fn appLaunchApp(raw: ?*anyopaque, app_id: []const u8) AppErr!void {
@@ -566,23 +613,83 @@ pub fn WaveCHooks(
             return true;
         }
 
-        fn taskSuspendApp(raw: *anyopaque, _: []const u8) bool {
+        fn taskSuspendApp(raw: *anyopaque, app_id: []const u8) bool {
             const self: *Self = @ptrCast(@alignCast(raw));
             const sys = self.sys_ptr orelse return false;
-            sys.runtime.goHome() catch return false;
+            if (std.mem.eql(u8, app_id, "reader")) {
+                _ = sys.hw_services.flushDeviceStateIfDirty(true);
+                self.rbook_host.invalidatePageCache();
+            }
+            const was_active = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, app_id) else false;
+            var ctx = sys.runtime.makeContext();
+            sys.runtime.apps.suspendApp(app_id, &ctx, &sys.runtime.bus) catch {
+                if (was_active) {
+                    sys.runtime.goHome() catch return false;
+                    return true;
+                }
+                return false;
+            };
+            if (was_active) {
+                sys.runtime.goHome() catch {};
+            }
             return true;
         }
 
         fn taskStopApp(raw: *anyopaque, app_id: []const u8) bool {
             const self: *Self = @ptrCast(@alignCast(raw));
             const sys = self.sys_ptr orelse return false;
+            const was_active = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, app_id) else false;
             if (std.mem.eql(u8, app_id, "dap")) {
+                if (sys.dap_app.inner.playback == .playing) sys.dap_app.inner.handleAction(.toggle_play_pause);
+                sys.dap_app.inner.playback = .stopped;
                 sys.runtime.services.audio.stop() catch {};
+                var ctx = sys.runtime.makeContext();
+                sys.runtime.apps.suspendApp("dap", &ctx, &sys.runtime.bus) catch {};
+                if (was_active) sys.runtime.goHome() catch {};
                 return true;
             }
             if (std.mem.eql(u8, app_id, "camera")) {
                 sys.camera_app.inner.handleAction(.exit_camera);
+                var ctx = sys.runtime.makeContext();
+                sys.runtime.apps.suspendApp("camera", &ctx, &sys.runtime.bus) catch {};
+                if (was_active) sys.runtime.goHome() catch {};
                 return true;
+            }
+            if (std.mem.eql(u8, app_id, "reader")) {
+                _ = sys.hw_services.flushDeviceStateIfDirty(true);
+                sys.reader_app.pdf_pages.close();
+                sys.reader_app.cbz_pages.bumpGeneration();
+                self.rbook_host.invalidatePageCache();
+                if (self.cjk_mounted) {
+                    ui_gfx.detachFallbackFont();
+                    self.fallback_font.unmount();
+                    self.cjk_mounted = false;
+                }
+                if (self.dict_mounted) {
+                    self.dict.close();
+                    sys.reader_app.attachDictBackend(null);
+                    self.dict_mounted = false;
+                }
+                var ctx = sys.runtime.makeContext();
+                sys.runtime.apps.suspendApp("reader", &ctx, &sys.runtime.bus) catch {};
+                if (was_active) sys.runtime.goHome() catch {};
+                return true;
+            }
+            if (std.mem.eql(u8, app_id, "files")) {
+                sys.files_app.inner.exitBulkMode();
+                sys.files_app.inner.modal = .none;
+                var ctx = sys.runtime.makeContext();
+                sys.runtime.apps.suspendApp("files", &ctx, &sys.runtime.bus) catch {};
+                if (was_active) sys.runtime.goHome() catch {};
+                return true;
+            }
+            // Third-party .fwapp sandbox stop
+            for (self.app_registry.installedSlice()) |*inst| {
+                if (std.mem.eql(u8, inst.appId(), app_id)) {
+                    sys.runtime.unmountFwapp();
+                    if (was_active) sys.runtime.goHome() catch {};
+                    return true;
+                }
             }
             return false;
         }
@@ -622,6 +729,9 @@ pub fn WaveCHooks(
             had_input: bool,
         ) u32 {
             const snap = power_tasks.buildActivitySnapshot(sys, uptime_ms);
+            if (self.power_gov.sleep_state == .standby or self.power_gov.sleep_state == .deep_standby) {
+                _ = sys.hw_services.flushDeviceStateIfDirty(true);
+            }
             const res = power_tasks.runPowerGovernorStep(
                 &self.power_gov,
                 mmio,
@@ -680,7 +790,11 @@ pub fn WaveCHooks(
             if (vbuf.len == 0) return;
             const txt = vs.formatAll(.tab, true, vbuf) catch return;
             sys.hw_services.rebindIoPtrs();
-            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "VOCAB.TXT", txt) catch return;
+            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "VOCAB.TXT", txt) catch |err| {
+                sys.hw_services.recordStorageWriteFailure(err);
+                return;
+            };
+            sys.hw_services.refreshLowStorageWarning();
             vs.dirty = false;
         }
 
@@ -690,10 +804,20 @@ pub fn WaveCHooks(
             return sys.hw_services.last_wifi.connected;
         }
 
+        /// Monotonic clock for blocking Wi-Fi HTTP/AT loops (RA8FW-2154):
+        /// samples live hardware AGT0 when available and strictly advances so blocking HTTP
+        /// deadlines NEVER freeze on a stale cached `last_uptime_ms`.
         fn wifiNowMs(raw: ?*anyopaque) u64 {
             const self: *Self = @ptrCast(@alignCast(raw orelse return 0));
             const sys = self.sys_ptr orelse return 0;
-            return sys.hw_services.last_uptime_ms;
+            const base = @max(self.wifi_monotonic_ms, sys.hw_services.last_uptime_ms);
+            if (sys.board_handles) |h| {
+                const delta = self.power_gov.sampleAgt0(h.mmio, false);
+                self.wifi_monotonic_ms = if (delta > 0) base + delta else base + 1;
+            } else {
+                self.wifi_monotonic_ms = base + 1;
+            }
+            return self.wifi_monotonic_ms;
         }
 
         fn probeVelaModelOnSd(raw: ?*anyopaque, path: []const u8) ReaderMod.translate_bridge.ModelFileStatus {
@@ -716,7 +840,20 @@ pub fn WaveCHooks(
 
         fn syncTaskManager(self: *Self, sys: *Sys, uptime_ms: u64) void {
             power_tasks.syncTaskManager(SettingsMod, &self.power_gov, &self.app_registry, sys, uptime_ms);
-            _ = FwOs;
+            const mem = sys.settings_app.inner.tasks.memory;
+            if (mem.sdram_used_kib) |used_kib| {
+                if (power_tasks.evaluateMemoryPressure(FwOs, used_kib, mem.sdram_total_kib)) |level| {
+                    if (uptime_ms == 0 or uptime_ms -| self.last_pressure_dispatch_ms >= 2_000) {
+                        self.last_pressure_dispatch_ms = uptime_ms;
+                        self.pressure_dispatches +|= 1;
+                        if (level == .critical) {
+                            self.rbook_host.invalidatePageCache();
+                        }
+                        var ctx = sys.runtime.makeContext();
+                        _ = sys.runtime.apps.handleMemoryPressure(level, &ctx, &sys.runtime.bus);
+                    }
+                }
+            }
         }
     };
 }

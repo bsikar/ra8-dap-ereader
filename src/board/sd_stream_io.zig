@@ -258,6 +258,9 @@ pub fn StreamIo(comptime Comms: type) type {
                                 self.first_cluster = batch_first;
                                 self.cached_idx = 0;
                                 self.cached_cluster = batch_first;
+                                // Persist first_cluster to the ~OPTxxxx.TMP directory entry immediately
+                                // so power loss or hot-pull mid-write lets cleanupOrphanTemps free the chain.
+                                try self.syncDirEntry();
                             } else {
                                 try writeFatAll(v, prev_last, batch_first);
                             }
@@ -391,8 +394,10 @@ pub fn StreamIo(comptime Comms: type) type {
             }
         };
 
-        /// Atomically promotes verified `temp_name` (`~OPTxxxx.TMP`) to `target_name`
-        /// (`<base>.RBOOK`) and removes `orig_name` ONLY after the rename succeeds.
+        /// Non-destructively promotes verified `temp_name` (`~OPTxxxx.TMP`) to `target_name`
+        /// (`<base>.RBOOK`) using a staging backup rename (`~OLD0000.TMP`) so `DiskFull`
+        /// during `renameEntry` NEVER destroys an existing `.rbook`; removes `orig_name`
+        /// and any staged backup ONLY after the promotion succeeds and syncs.
         pub noinline fn commitTempSwap(
             v: *FatVol,
             dir_path: []const u8,
@@ -401,17 +406,45 @@ pub fn StreamIo(comptime Comms: type) type {
             orig_name: []const u8,
         ) StorageError!void {
             if (v.io.isWriteProtected(v.io.ptr)) return StorageError.WriteProtected;
-            if (!std.ascii.eqlIgnoreCase(target_name, orig_name)) {
-                FileOps.deleteFile(v, v.io, dir_path, target_name) catch |err| switch (err) {
+            const backup_name = "~OLD0000.TMP";
+            const same_target_orig = std.ascii.eqlIgnoreCase(target_name, orig_name);
+            var backed_up_target = false;
+
+            // Remove any stale backup from a prior interrupted swap (best effort).
+            FileOps.deleteFile(v, v.io, dir_path, backup_name) catch {};
+
+            // Stage existing `target_name` into short 8.3 `backup_name` BEFORE promoting `temp_name`.
+            // If this fails (e.g. DiskFull), existing `target_name` remains untouched!
+            if (!same_target_orig) {
+                if (FileOps.renameEntry(v, v.io, dir_path, target_name, backup_name)) |_| {
+                    backed_up_target = true;
+                } else |err| switch (err) {
                     error.NotFound => {},
                     else => return mapFileOps(err),
-                };
+                }
+            } else {
+                if (FileOps.renameEntry(v, v.io, dir_path, orig_name, backup_name)) |_| {
+                    backed_up_target = true;
+                } else |err| switch (err) {
+                    error.NotFound => {},
+                    else => return mapFileOps(err),
+                }
             }
-            FileOps.renameEntry(v, v.io, dir_path, temp_name, target_name) catch |err|
+
+            FileOps.renameEntry(v, v.io, dir_path, temp_name, target_name) catch |err| {
+                // Roll back staged backup so an existing .rbook is NEVER lost on DiskFull!
+                if (backed_up_target) {
+                    FileOps.renameEntry(v, v.io, dir_path, backup_name, target_name) catch {};
+                    if (v.io.syncHardware) |sf| sf(v.io.ptr) catch {};
+                }
                 return mapFileOps(err);
+            };
             if (v.io.syncHardware) |sf| sf(v.io.ptr) catch return StorageError.IoFailed;
 
-            if (!std.ascii.eqlIgnoreCase(target_name, orig_name)) {
+            if (backed_up_target) {
+                FileOps.deleteFile(v, v.io, dir_path, backup_name) catch {};
+            }
+            if (!same_target_orig) {
                 FileOps.deleteFile(v, v.io, dir_path, orig_name) catch |err| switch (err) {
                     error.NotFound => {},
                     else => return mapFileOps(err),

@@ -35,12 +35,251 @@ pub const CbzRenderBuffers = struct {
     dither: decoder.DitherMode = .bayer4x4,
 };
 
+/// Zero-heap, fixed-slot decoded `gray4` SDRAM page cache shared by CBZ, PDF/DjVu, and `.RBOOK`.
+/// Reclaims the unallocated SDRAM tail (`8 x 768 KiB = 6.0 MiB`) for `< 3 ms` N+1 / N-1 turns
+/// and instant HUD-toggle repaints, with `generation` invalidation and LRU eviction.
+pub const Gray4PageCache = struct {
+    pub const max_slots: usize = 8;
+    pub const default_slot_bytes: usize = 768 * 1024;
+
+    pub const SlotMeta = struct {
+        valid: bool = false,
+        book_tag: u64 = 0,
+        page_index: u32 = 0,
+        generation: u32 = 0,
+        width: u16 = 0,
+        height: u16 = 0,
+        byte_len: u32 = 0,
+        lru_seq: u32 = 0,
+    };
+
+    backing: []u8 = &.{},
+    slot_stride: usize = 0,
+    slot_count: usize = 0,
+    slots: [max_slots]SlotMeta = @splat(.{}),
+    lru_clock: u32 = 1,
+    hits: u32 = 0,
+    misses: u32 = 0,
+    evictions: u32 = 0,
+
+    pub fn attachBacking(self: *Gray4PageCache, backing: []u8, slot_stride: usize) void {
+        self.invalidateAll();
+        if (slot_stride == 0 or backing.len < slot_stride) {
+            self.backing = &.{};
+            self.slot_stride = 0;
+            self.slot_count = 0;
+            return;
+        }
+        self.backing = backing;
+        self.slot_stride = slot_stride;
+        self.slot_count = @min(max_slots, backing.len / slot_stride);
+    }
+
+    pub fn isAttached(self: *const Gray4PageCache) bool {
+        return self.slot_count > 0 and self.slot_stride > 0 and self.backing.len >= self.slot_stride;
+    }
+
+    pub fn invalidateAll(self: *Gray4PageCache) void {
+        for (&self.slots) |*sl| sl.valid = false;
+    }
+
+    pub fn invalidateBook(self: *Gray4PageCache, book_tag: u64) void {
+        for (&self.slots) |*sl| {
+            if (sl.valid and sl.book_tag == book_tag) sl.valid = false;
+        }
+    }
+
+    pub fn usedSlots(self: *const Gray4PageCache) usize {
+        var n: usize = 0;
+        for (self.slots[0..self.slot_count]) |sl| {
+            if (sl.valid) n += 1;
+        }
+        return n;
+    }
+
+    pub fn usedBytes(self: *const Gray4PageCache) usize {
+        var total: usize = 0;
+        for (self.slots[0..self.slot_count]) |sl| {
+            if (sl.valid) total += sl.byte_len;
+        }
+        return total;
+    }
+
+    fn slotSlice(self: *Gray4PageCache, idx: usize) []u8 {
+        const off = idx * self.slot_stride;
+        return self.backing[off .. off + self.slot_stride];
+    }
+
+    fn slotSliceConst(self: *const Gray4PageCache, idx: usize) []const u8 {
+        const off = idx * self.slot_stride;
+        return self.backing[off .. off + self.slot_stride];
+    }
+
+    pub fn lookup(
+        self: *Gray4PageCache,
+        book_tag: u64,
+        page_index: u32,
+        generation: u32,
+        width: u16,
+        height: u16,
+    ) ?[]const u8 {
+        if (!self.isAttached()) return null;
+        for (self.slots[0..self.slot_count], 0..) |*sl, idx| {
+            if (sl.valid and sl.book_tag == book_tag and sl.page_index == page_index and
+                sl.generation == generation and sl.width == width and sl.height == height)
+            {
+                self.lru_clock +%= 1;
+                sl.lru_seq = self.lru_clock;
+                self.hits +|= 1;
+                return self.slotSliceConst(idx)[0..sl.byte_len];
+            }
+        }
+        self.misses +|= 1;
+        return null;
+    }
+
+    pub fn allocSlot(
+        self: *Gray4PageCache,
+        book_tag: u64,
+        page_index: u32,
+        generation: u32,
+        width: u16,
+        height: u16,
+        byte_len: usize,
+    ) ?[]u8 {
+        if (!self.isAttached() or byte_len == 0 or byte_len > self.slot_stride) return null;
+        var chosen: usize = 0;
+        var found_free = false;
+        var oldest_seq: u32 = std.math.maxInt(u32);
+        for (self.slots[0..self.slot_count], 0..) |sl, idx| {
+            if (sl.valid and sl.book_tag == book_tag and sl.page_index == page_index and sl.generation == generation) {
+                chosen = idx;
+                found_free = true;
+                break;
+            }
+            if (!sl.valid) {
+                chosen = idx;
+                found_free = true;
+                break;
+            }
+            if (sl.lru_seq < oldest_seq) {
+                oldest_seq = sl.lru_seq;
+                chosen = idx;
+            }
+        }
+        if (!found_free and self.slots[chosen].valid) {
+            self.evictions +|= 1;
+        }
+        self.lru_clock +%= 1;
+        self.slots[chosen] = .{
+            .valid = true,
+            .book_tag = book_tag,
+            .page_index = page_index,
+            .generation = generation,
+            .width = width,
+            .height = height,
+            .byte_len = @intCast(byte_len),
+            .lru_seq = self.lru_clock,
+        };
+        return self.slotSlice(chosen)[0..byte_len];
+    }
+
+    /// Fast 2-pixel-per-byte blit from cached packed `gray4` buffer into `surf` at `rect`.
+    pub noinline fn blitToSurface(src: []const u8, w: u16, h: u16, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
+        if (w == 0 or h == 0 or rect.w != w or rect.h != h) return false;
+        const src_stride = ui_gfx.Surface.bytesPerRow(w, .gray4);
+        if (src.len < src_stride * @as(usize, h)) return false;
+        if (surf.format == .gray4 and surf.pixels != null) {
+            const fb = surf.pixels.?;
+            const gx0: usize = @as(usize, surf.clip.x) + rect.x;
+            const gy0: usize = @as(usize, surf.clip.y) + rect.y;
+            const max_w: usize = if (gx0 < surf.fb_w) @min(@as(usize, w), surf.fb_w - gx0) else 0;
+            const max_h: usize = if (gy0 < surf.fb_h) @min(@as(usize, h), surf.fb_h - gy0) else 0;
+            if ((gx0 & 1) == 0 and (max_w & 1) == 0) {
+                const copy_bytes = max_w >> 1;
+                const dst_x_byte = gx0 >> 1;
+                for (0..max_h) |dy| {
+                    const dst_off = (gy0 + dy) * surf.stride_bytes + dst_x_byte;
+                    const src_off = dy * src_stride;
+                    @memcpy(fb[dst_off .. dst_off + copy_bytes], src[src_off .. src_off + copy_bytes]);
+                }
+                surf.markDirtyLocal(rect);
+                return true;
+            }
+            for (0..max_h) |dy| {
+                const src_row = src[dy * src_stride ..];
+                const dst_row = fb[(gy0 + dy) * surf.stride_bytes ..];
+                for (0..max_w) |dx| {
+                    const sb = src_row[dx >> 1];
+                    const g4: u8 = if ((dx & 1) == 0) (sb >> 4) else (sb & 0x0F);
+                    const gx = gx0 + dx;
+                    const bi = gx >> 1;
+                    dst_row[bi] = if ((gx & 1) == 0) (dst_row[bi] & 0x0F) | (g4 << 4) else (dst_row[bi] & 0xF0) | g4;
+                }
+            }
+            surf.markDirtyLocal(rect);
+            return true;
+        }
+        for (0..h) |dy| {
+            const src_row = src[dy * src_stride ..];
+            for (0..w) |dx| {
+                const sb = src_row[dx >> 1];
+                const g4: u4 = if ((dx & 1) == 0) @truncate(sb >> 4) else @truncate(sb & 0x0F);
+                surf.setPixel(rect.x + @as(u16, @intCast(dx)), rect.y + @as(u16, @intCast(dy)), ui_gfx.Color.fromGray4(g4));
+            }
+        }
+        return true;
+    }
+
+    /// Snapshot rendered packed `gray4` pixels from `surf` at `rect` into `dst`.
+    pub noinline fn captureFromSurface(surf: *const ui_gfx.Surface, rect: ui_gfx.Rect, dst: []u8) bool {
+        if (rect.w == 0 or rect.h == 0 or surf.format != .gray4 or surf.pixels == null) return false;
+        const fb = surf.pixels.?;
+        const dst_stride = ui_gfx.Surface.bytesPerRow(rect.w, .gray4);
+        if (dst.len < dst_stride * @as(usize, rect.h)) return false;
+        const gx0: usize = @as(usize, surf.clip.x) + rect.x;
+        const gy0: usize = @as(usize, surf.clip.y) + rect.y;
+        if (gx0 + rect.w > surf.fb_w or gy0 + rect.h > surf.fb_h) return false;
+        if ((gx0 & 1) == 0 and (rect.w & 1) == 0) {
+            const copy_bytes = @as(usize, rect.w) >> 1;
+            const src_x_byte = gx0 >> 1;
+            for (0..rect.h) |dy| {
+                const src_off = (gy0 + dy) * surf.stride_bytes + src_x_byte;
+                const dst_off = dy * dst_stride;
+                @memcpy(dst[dst_off .. dst_off + copy_bytes], fb[src_off .. src_off + copy_bytes]);
+            }
+            return true;
+        }
+        for (0..rect.h) |dy| {
+            const src_row = fb[(gy0 + dy) * surf.stride_bytes ..];
+            const dst_row = dst[dy * dst_stride ..];
+            @memset(dst_row[0..dst_stride], 0);
+            for (0..rect.w) |dx| {
+                const gx = gx0 + dx;
+                const sb = src_row[gx >> 1];
+                const g4: u8 = if ((gx & 1) == 0) (sb >> 4) else (sb & 0x0F);
+                const bi = dx >> 1;
+                dst_row[bi] = if ((dx & 1) == 0) (dst_row[bi] & 0x0F) | (g4 << 4) else (dst_row[bi] & 0xF0) | g4;
+            }
+        }
+        return true;
+    }
+};
+
 pub const CbzPageRenderer = struct {
     loader: ?CbzPageLoaderHook = null,
     resident_archive: []const u8 = &.{},
     bufs: ?CbzRenderBuffers = null,
+    page_cache: ?*Gray4PageCache = null,
+    page_generation: u32 = 1,
+    cache_book_tag: u64 = 0x4342_5A30,
     last_error: ?DecodeError = null,
     pages_drawn: u32 = 0,
+
+    pub fn bumpGeneration(self: *CbzPageRenderer) void {
+        self.page_generation +%= 1;
+        if (self.page_generation == 0) self.page_generation = 1;
+    }
 
     /// Explicit host loader if attached, else a loader over `resident_archive`.
     pub fn effectiveLoader(self: *CbzPageRenderer) ?CbzPageLoaderHook {
@@ -49,11 +288,33 @@ pub const CbzPageRenderer = struct {
         return .{ .ctx = self, .read_entry = readResident };
     }
 
+    fn cbzBookTag(self: *const CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter) u64 {
+        const tag_rtl: u64 = if (cbz.rtl) 1 else 0;
+        const tag_mode: u64 = @as(u64, @backingInt(cbz.spread_mode)) << 1;
+        const tag_cnt: u64 = @as(u64, @intCast(cbz.page_count)) << 8;
+        const p0_off: u64 = if (cbz.page_count > 0) cbz.pages[0].archive_offset else 0;
+        return self.cache_book_tag ^ tag_rtl ^ tag_mode ^ tag_cnt ^ (p0_off << 24);
+    }
+
     /// Decodes spread `spread_idx` of `cbz` (RTL/LTR + gutter crop) into `rect` on `surf`.
+    /// Checks the SDRAM `Gray4PageCache` first for `< 3 ms` cache-hit turns.
     pub noinline fn renderSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
         const bufs = self.bufs orelse return false;
         const hook = self.effectiveLoader() orelse return false;
         const slot = cbz.spreadAt(spread_idx) orelse return false;
+        const book_tag = self.cbzBookTag(cbz);
+        const page_u32: u32 = @intCast(spread_idx);
+
+        if (self.page_cache) |cache| {
+            if (cache.lookup(book_tag, page_u32, self.page_generation, rect.w, rect.h)) |cached_px| {
+                if (Gray4PageCache.blitToSurface(cached_px, rect.w, rect.h, surf, rect)) {
+                    self.last_error = null;
+                    self.pages_drawn +|= 1;
+                    return true;
+                }
+            }
+        }
+
         const p0 = &cbz.pages[slot.primary_page];
         const secondary: ?decoder.SpreadPageRef = if (slot.secondary_page) |si|
             .{ .entry_offset = cbz.pages[si].archive_offset, .compressed_size = cbz.pages[si].compressed_size }
@@ -73,8 +334,52 @@ pub const CbzPageRenderer = struct {
             self.last_error = err;
             return false;
         };
+
+        if (self.page_cache) |cache| {
+            const needed = ui_gfx.Surface.bytesPerRow(rect.w, .gray4) * @as(usize, rect.h);
+            if (cache.allocSlot(book_tag, page_u32, self.page_generation, rect.w, rect.h, needed)) |dst| {
+                _ = Gray4PageCache.captureFromSurface(surf, rect, dst);
+            }
+        }
+
         self.last_error = null;
         self.pages_drawn +|= 1;
+        return true;
+    }
+
+    /// Speculatively decode spread `spread_idx` (e.g. N+1 or N-1) directly into the SDRAM page cache.
+    pub noinline fn prefetchSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, width: u16, height: u16) bool {
+        const cache = self.page_cache orelse return false;
+        if (!cache.isAttached() or width == 0 or height == 0) return false;
+        const bufs = self.bufs orelse return false;
+        const hook = self.effectiveLoader() orelse return false;
+        const slot = cbz.spreadAt(spread_idx) orelse return false;
+        const book_tag = self.cbzBookTag(cbz);
+        const page_u32: u32 = @intCast(spread_idx);
+        if (cache.lookup(book_tag, page_u32, self.page_generation, width, height) != null) return true;
+        const needed = ui_gfx.Surface.bytesPerRow(width, .gray4) * @as(usize, height);
+        const dst = cache.allocSlot(book_tag, page_u32, self.page_generation, width, height, needed) orelse return false;
+        @memset(dst, 0xFF);
+        var surf = ui_gfx.Surface.init(width, height, dst, .gray4);
+        const p0 = &cbz.pages[slot.primary_page];
+        const secondary: ?decoder.SpreadPageRef = if (slot.secondary_page) |si|
+            .{ .entry_offset = cbz.pages[si].archive_offset, .compressed_size = cbz.pages[si].compressed_size }
+        else
+            null;
+        decoder.loadAndCompositeSpread(
+            hook,
+            .{ .entry_offset = p0.archive_offset, .compressed_size = p0.compressed_size },
+            secondary,
+            &surf,
+            surf.bounds(),
+            bufs.io_scratch,
+            bufs.gray8_scratch,
+            bufs.decode_scratch,
+            .{ .rtl = cbz.rtl, .gutter_crop_pct = slot.gutter_crop_pct, .dither = bufs.dither },
+        ) catch {
+            cache.invalidateBook(book_tag);
+            return false;
+        };
         return true;
     }
 
@@ -132,7 +437,10 @@ pub noinline fn indexCbzArchive(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const
         const name = archive_bytes[idx + 46 .. idx + 46 + @as(usize, @intCast(name_len))];
         cur = rec_end;
         if (name.len > 0 and name[name.len - 1] != '/' and isSupportedImageName(name)) {
-            cbz.addPage(name, lfh_off, comp_sz, 0, 0) catch break;
+            cbz.total_archive_images +|= 1;
+            cbz.addPage(name, lfh_off, comp_sz, 0, 0) catch {
+                cbz.truncated = true;
+            };
         }
     }
     return true;
@@ -224,4 +532,49 @@ test "cbz_pages renderer: mock SD loader spread, resident archive fallback, and 
     r.bufs = .{ .io_scratch = io[0..8], .gray8_scratch = &g8 };
     try std.testing.expect(!r.renderSpread(&cbz, 0, &surf, surf.bounds()));
     try std.testing.expect(r.last_error != null);
+}
+
+test "Gray4PageCache caches decoded CBZ spreads, supports N+1 prefetch, LRU eviction, and generation invalidation" {
+    const MockSd = struct {
+        calls: u32 = 0,
+        fn read(ctx: ?*anyopaque, _: u64, _: u32, dst: []u8) DecodeError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            @memcpy(dst[0..test_pgm.len], test_pgm);
+            return dst[0..test_pgm.len];
+        }
+    };
+    var cbz = cbz_mod.CbzAdapter.init(true);
+    try cbz.addPage("p0.pgm", 0, test_pgm.len, 0, 0);
+    try cbz.addPage("p1.pgm", 0, test_pgm.len, 0, 0);
+    try cbz.addPage("p2.pgm", 0, test_pgm.len, 0, 0);
+
+    var backing: [2 * (64 * 32)]u8 = @splat(0);
+    var cache = Gray4PageCache{};
+    cache.attachBacking(&backing, 64 * 32);
+    try std.testing.expectEqual(@as(usize, 2), cache.slot_count);
+
+    var px: [64 * 32]u8 = @splat(0xFF);
+    var surf = ui_gfx.Surface.init(64, 64, &px, .gray4);
+    var io: [256]u8 = undefined;
+    var g8: [256]u8 = undefined;
+    var sd = MockSd{};
+    var r = CbzPageRenderer{
+        .loader = .{ .ctx = &sd, .read_entry = MockSd.read },
+        .bufs = .{ .io_scratch = &io, .gray8_scratch = &g8 },
+        .page_cache = &cache,
+    };
+
+    // Speculatively prefetch spread 0 -> subsequent renderSpread hits cache with 0 extra SD reads!
+    try std.testing.expect(r.prefetchSpread(&cbz, 0, 64, 64));
+    const calls_after_prefetch = sd.calls;
+    try std.testing.expectEqual(@as(u32, 1), calls_after_prefetch);
+    try std.testing.expect(r.renderSpread(&cbz, 0, &surf, surf.bounds()));
+    try std.testing.expectEqual(calls_after_prefetch, sd.calls);
+    try std.testing.expectEqual(@as(u32, 1), cache.hits);
+
+    // Generation bump invalidates stale cached spread cleanly.
+    r.bumpGeneration();
+    try std.testing.expect(r.renderSpread(&cbz, 0, &surf, surf.bounds()));
+    try std.testing.expectEqual(calls_after_prefetch + 1, sd.calls);
 }

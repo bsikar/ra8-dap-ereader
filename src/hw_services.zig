@@ -25,6 +25,7 @@ pub const use_emu_camera_bridge: bool = build_options.emu_bridges;
 const board_controls_mod = @import("hw_board_controls.zig");
 const media_hooks_mod = @import("hw_media_hooks.zig");
 const radio_hooks_mod = @import("hw_radio_hooks.zig");
+const services_helpers = @import("hw_services_helpers.zig");
 
 pub const sdram_epub_scratch_base = media_hooks_mod.sdram_epub_scratch_base;
 pub const sdram_epub_scratch_size = media_hooks_mod.sdram_epub_scratch_size;
@@ -33,10 +34,10 @@ pub const sdram_wav_scratch_size = media_hooks_mod.sdram_wav_scratch_size;
 pub const sdram_cam_viewer_scratch_base = media_hooks_mod.sdram_cam_viewer_scratch_base;
 pub const sdram_cam_viewer_scratch_size = media_hooks_mod.sdram_cam_viewer_scratch_size;
 
-pub const cam_pwup_settle_ms: u64 = 215; // R374=220k / C367=1uF (119-163 ms) + 50 ms SCCB settle
-pub const cam_max_burst_ms: u64 = 30_000; // U317 CAM_3V3 SOT-23-5 thermal burst cap (<= 30 s)
-pub const cam_c367_discharge_off_ms: u64 = 500; // >= 500 ms off-time for C367 discharge
-pub const cam_shutter_debounce_ms: u64 = 50;
+pub const cam_pwup_settle_ms = services_helpers.cam_pwup_settle_ms;
+pub const cam_max_burst_ms = services_helpers.cam_max_burst_ms;
+pub const cam_c367_discharge_off_ms = services_helpers.cam_c367_discharge_off_ms;
+pub const cam_shutter_debounce_ms = services_helpers.cam_shutter_debounce_ms;
 
 // Re-export board control primitives split into `src/hw_board_controls.zig`.
 pub const button_debounce_ms = board_controls_mod.button_debounce_ms;
@@ -69,13 +70,13 @@ pub const safePowerDownAudioRails = board_controls_mod.safePowerDownAudioRails;
 pub const prepareEpdRailDrop = board_controls_mod.prepareEpdRailDrop;
 pub const safePowerDownEpdRails = board_controls_mod.safePowerDownEpdRails;
 
-const mstpcrc_addr: usize = 0x4020_3008;
+const mstpcrc_addr = services_helpers.mstpcrc_addr;
 const mstpcre_addr: usize = 0x4020_3010;
-const mstp_ceu_bit: u32 = @as(u32, 1) << 16;
+const mstp_ceu_bit = services_helpers.mstp_ceu_bit;
 const mstp_gpt10_bit: u32 = @as(u32, 1) << 21;
 
 const fl_pwm_period: u32 = 5000; // 125 MHz / 5000 = 25 kHz (TPS61165 optimal band)
-const sdram_cam_dma_base: usize = board.linker_contract.sdram_camera_capture.base;
+const sdram_cam_dma_base = services_helpers.sdram_cam_dma_base;
 const tlv320_i2c_addr: u7 = 0x4E;
 const ungateMstpBit = board_controls_mod.ungateMstpBit;
 
@@ -93,6 +94,7 @@ pub fn HwServices(
         const SdSvc = board.sd_storage.SdStorageService(FwDrvComms);
         const Media = media_hooks_mod.MediaHooks(Self, CameraMod, DapMod, ReaderMod);
         const Radios = radio_hooks_mod.RadioHooks(Self, FwOs, SettingsMod, DapMod, LauncherMod);
+        const Camera = services_helpers.CameraOps(Self, FwOs, CameraMod);
 
         attached: bool = false,
         mmio: board.hal_mmio.MmioBus = board.hal_mmio.HardwareMmio.bus(),
@@ -105,6 +107,18 @@ pub fn HwServices(
         sd_safe_ejected: bool = false,
         sd_state_loaded_mask: u16 = 0,
         sd_saves_count: u16 = 0,
+        last_storage_error: ?board.sd_storage.StorageError = null,
+        disk_full_latched: bool = false,
+        low_storage_warning: bool = false,
+        storage_write_failures: u32 = 0,
+        device_state_dirty: bool = false,
+        device_state_dirty_since_ms: u64 = 0,
+        device_state_debounce_ms: u64 = 2_000,
+        device_state_flushes: u32 = 0,
+        device_state_coalesced: u32 = 0,
+        last_device_state_flush_ms: u64 = 0,
+        last_flushed_reader_page: u16 = 0,
+        last_flushed_has_mask: u8 = 0,
         sd_photos_count: u16 = 0,
         sd_books_count: u16 = 0,
         sd_music_count: u16 = 0,
@@ -489,15 +503,98 @@ pub fn HwServices(
                 .sd_total_mb = st.sd_total_mib,
                 .sd_free_mb = st.sd_free_mib,
                 .nor_total_kb = 64 * 1024,
-                .nor_free_kb = 0,
+                .nor_free_kb = board.linker_contract.nor_state_store.size / 1024,
             });
         }
 
-        pub fn persistDeviceState(self: *Self) bool {
+        /// Record an explicit SD storage write failure (e.g. DiskFull / DirectoryFull) so UI &
+        /// diagnostics surface low-storage state instead of silently swallowing errors.
+        pub fn recordStorageWriteFailure(self: *Self, err: board.sd_storage.StorageError) void {
+            self.last_storage_error = err;
+            self.storage_write_failures +|= 1;
+            if (err == error.DiskFull or err == error.DirectoryFull) {
+                self.disk_full_latched = true;
+                self.low_storage_warning = true;
+            }
+        }
+
+        /// Update low-storage warning flag from current mounted stats (< 100 MiB or < 5% free).
+        pub fn refreshLowStorageWarning(self: *Self) void {
+            const st = self.sd_svc.stats;
+            if (!st.sd_mounted or !st.stats_valid) {
+                self.low_storage_warning = false;
+                return;
+            }
+            const low_pct = st.sd_total_mib > 0 and (st.sd_free_mib * 20) < st.sd_total_mib;
+            self.low_storage_warning = self.disk_full_latched or st.sd_free_mib < 100 or low_pct;
+            if (st.sd_free_mib >= 2) {
+                self.disk_full_latched = false;
+            }
+        }
+
+        /// Mark `device_state` dirty for coalesced debounced persistence instead of writing
+        /// ~74 FAT32 sectors synchronously on every page turn or volume step.
+        pub fn markDeviceStateDirty(self: *Self) void {
+            if (self.device_state_dirty) {
+                self.device_state_coalesced +|= 1;
+            }
+            self.device_state_dirty = true;
+            self.device_state_dirty_since_ms = self.last_uptime_ms;
+        }
+
+        /// Immediately flush `DEVICE.JSN` to SD, surfacing `DiskFull`/`DirectoryFull` errors.
+        pub fn persistDeviceStateImmediate(self: *Self) bool {
             if (!self.sd_svc.isMounted()) return false;
             self.rebindIoPtrs();
-            self.sd_svc.saveDeviceState(&self.device_state, &self.state_io_scratch) catch return false;
+            self.sd_svc.saveDeviceState(&self.device_state, &self.state_io_scratch) catch |err| {
+                self.recordStorageWriteFailure(err);
+                return false;
+            };
+            self.device_state_dirty = false;
+            self.last_storage_error = null;
+            self.disk_full_latched = false;
             self.sd_saves_count +|= 1;
+            self.device_state_flushes +|= 1;
+            self.last_device_state_flush_ms = self.last_uptime_ms;
+            self.last_flushed_has_mask = self.deviceStateHasMask();
+            if (self.device_state.has_reader) {
+                self.last_flushed_reader_page = self.device_state.reader.page_index;
+            }
+            self.refreshLowStorageWarning();
+            return true;
+        }
+
+        fn deviceStateHasMask(self: *const Self) u8 {
+            return (@as(u8, @intFromBool(self.device_state.has_reader))) |
+                (@as(u8, @intFromBool(self.device_state.has_dap)) << 1) |
+                (@as(u8, @intFromBool(self.device_state.has_recent)) << 2);
+        }
+
+        /// Flush dirty `DEVICE.JSN` when `force == true` (suspend/sleep/eject/book-close) or once
+        /// the idle debounce window (`device_state_debounce_ms`) has elapsed.
+        pub fn flushDeviceStateIfDirty(self: *Self, force: bool) bool {
+            if (!self.device_state_dirty) return false;
+            if (!force and self.last_uptime_ms -| self.device_state_dirty_since_ms < self.device_state_debounce_ms) {
+                return false;
+            }
+            return self.persistDeviceStateImmediate();
+        }
+
+        /// Flushes immediately on leading-edge milestones (first flush, new subsystem state,
+        /// first page turn off page 0, or debounce elapsed) and coalesces rapid burst writes.
+        pub fn persistDeviceState(self: *Self) bool {
+            if (!self.sd_svc.isMounted()) return false;
+            const mask = self.deviceStateHasMask();
+            const first_turn = self.device_state.has_reader and self.last_flushed_reader_page == 0 and self.device_state.reader.page_index > 0;
+            const elapsed = self.last_uptime_ms -| self.last_device_state_flush_ms >= self.device_state_debounce_ms;
+            const immediate = self.device_state_debounce_ms == 0 or
+                self.last_uptime_ms == 0 or
+                self.device_state_flushes == 0 or
+                mask != self.last_flushed_has_mask or
+                first_turn or
+                elapsed;
+            if (immediate) return self.persistDeviceStateImmediate();
+            self.markDeviceStateDirty();
             return true;
         }
 
@@ -517,7 +614,7 @@ pub fn HwServices(
             }
             self.device_state.recent = rec;
             self.device_state.has_recent = true;
-            if (!self.persistDeviceState()) return;
+            if (!self.persistDeviceStateImmediate()) return;
             self.last_recent_sig = computeRecentSig(launcher_app);
         }
 
@@ -548,159 +645,12 @@ pub fn HwServices(
             _ = board.frontlight_auto.applyToGpt10(self.mmio, pwm);
         }
 
-        fn pollMipiImx708Ae(self: *const Self) board.camera_ceu_driver.AeTelemetry {
-            if (!self.cam_drv.isCameraPowered()) return .{};
-            const bus = self.cam_drv.i2c_bus orelse return .{};
-            const imx = board.camera_mipi_vin.imx708;
-            const exp_tx = [2]u8{ @truncate(imx.reg_coarse_exp_hi >> 8), @truncate(imx.reg_coarse_exp_hi & 0xFF) };
-            var exp_rx: [2]u8 = .{ 0, 0 };
-            bus.writeRead(imx.address, &exp_tx, &exp_rx) catch return .{};
-            const gain_tx = [2]u8{ @truncate(imx.reg_ana_gain_hi >> 8), @truncate(imx.reg_ana_gain_hi & 0xFF) };
-            var gain_rx: [2]u8 = .{ 0, 0 };
-            bus.writeRead(imx.address, &gain_tx, &gain_rx) catch return .{};
-            const coarse: u16 = (@as(u16, exp_rx[0]) << 8) | exp_rx[1];
-            const gain_code: u16 = ((@as(u16, gain_rx[0]) << 8) | gain_rx[1]) & 0x03FF;
-            return .{
-                .exposure_us = board.camera_ceu_driver.exposureUsFromCoarseLines(coarse, board.camera_ceu_driver.default_line_time_ns),
-                .iso = board.camera_ceu_driver.isoFromAnalogGainCode(gain_code),
-                .aperture_tenths = board.camera_ceu_driver.rpi_cam3_aperture_tenths,
-            };
-        }
-
         fn captureMipiVinFrame(self: *Self, poll_limit: u32) bool {
-            const v = board.camera_mipi_vin.vin0;
-            self.mmio.write32(v.base_addr + v.off_ints, v.int_w1c_mask);
-            self.cam_drv.startCapture(true) catch return false;
-            defer self.cam_drv.stopCapture(256) catch {};
-            for (0..poll_limit) |_| {
-                const ints = self.mmio.read32(v.base_addr + v.off_ints);
-                if ((ints & v.int_axi_err) != 0) return false;
-                if ((ints & (v.int_fme | v.int_eof)) != 0) return true;
-            }
-            return false;
-        }
-
-        fn stopCameraRails(self: *Self, uptime_ms: u64) void {
-            _ = setCameraFlash(self.mmio, .shutdown, 0, false);
-            const cam_i2c = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
-            self.cam_drv.i2c_bus = cam_i2c;
-            if (comptime use_emu_camera_bridge) {
-                self.cam_drv.setStreaming(false) catch {};
-            } else {
-                self.cam_drv.stopCapture(256) catch {};
-                const imx = board.camera_mipi_vin.imx708;
-                const standby_tx = [3]u8{ @truncate(imx.reg_mode_select >> 8), @truncate(imx.reg_mode_select & 0xFF), 0x00 };
-                cam_i2c.write(imx.address, &standby_tx) catch {};
-            }
-            var cam_pwr_pin = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.pwr_en);
-            cam_pwr_pin.writeHigh(false);
-            self.mmio.barrier();
-            self.cam_powered = false;
-            self.cam_self_powered = false;
-            self.cam_ready = false;
-            self.cam_has_raw_bayer = false;
-            self.cam_has_powered_off = true;
-            self.cam_last_pwr_off_ms = uptime_ms;
+            return Camera.captureMipiVinFrame(self, poll_limit);
         }
 
         fn pollCamera(self: *Self, runtime: *const FwOs.Os, uptime_ms: u64, camera_app: *CameraMod.CameraApp) void {
-            const on_camera = if (runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
-            const want_camera = on_camera and camera_app.screen == .viewfinder;
-            var cam_pwr_pin = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.camera.pwr_en);
-            const ext_powered = cam_pwr_pin.readHigh() and !self.cam_self_powered;
-
-            if (!want_camera and !ext_powered) {
-                self.cam_thermal_throttled = false;
-                if (self.cam_powered) self.stopCameraRails(uptime_ms);
-                return;
-            }
-            if (self.cam_thermal_throttled) return;
-
-            if (!self.cam_powered) {
-                if (!ext_powered) {
-                    // Enforce >= 500 ms off-time for C367 discharge before re-enabling CAM_PWR_EN.
-                    if (self.cam_has_powered_off and uptime_ms -| self.cam_last_pwr_off_ms < cam_c367_discharge_off_ms) {
-                        return;
-                    }
-                    // Assert PERIPH_5V_EN (P501) BEFORE CAM_PWR_EN (P415) so U317 input rail is live.
-                    var periph_5v = board.bsp_bindings.HardwareGpioPin.init(self.mmio, board.gpio.power.periph_5v_en);
-                    periph_5v.writeHigh(true);
-                    self.mmio.barrier();
-                    cam_pwr_pin.writeHigh(true);
-                    self.mmio.barrier();
-                    self.cam_self_powered = true;
-                }
-                self.cam_powered = true;
-                self.cam_pwr_on_ms = uptime_ms;
-                self.cam_ready = false;
-                self.cam_has_raw_bayer = false;
-                if (!ext_powered) return;
-            }
-
-            // Enforce <= 30 s U317 CAM_3V3 thermal burst cap unconditionally (even if externally powered).
-            if (uptime_ms -| self.cam_pwr_on_ms >= cam_max_burst_ms) {
-                self.stopCameraRails(uptime_ms);
-                self.cam_thermal_throttled = true;
-                return;
-            }
-
-            if (!self.cam_ready) {
-                // Wait >= 215 ms for CAM_PWUP (R374=220k/C367=1uF + 50 ms SCCB settle).
-                if (!ext_powered and uptime_ms -| self.cam_pwr_on_ms < cam_pwup_settle_ms) return;
-                self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
-                if (comptime use_emu_camera_bridge) {
-                    ungateMstpBit(self.mmio, mstpcrc_addr, mstp_ceu_bit);
-                    self.cam_drv.probeImx708() catch return;
-                    self.cam_drv.setStreaming(true) catch return;
-                } else {
-                    self.cam_drv.configurePipeline(.{
-                        .lanes = 2,
-                        .csi_data_type = board.camera_mipi_vin.vin0.csi_dt_raw8,
-                        .width = board.camera_ceu_driver.preview_width,
-                        .height = board.camera_ceu_driver.preview_height,
-                        .stride_px = board.camera_ceu_driver.preview_width,
-                        .mb1_addr = @intCast(sdram_cam_dma_base),
-                        .bypass_csc = true,
-                        .continuous = false,
-                        .poll_limit = 2048,
-                    }) catch return;
-                    self.cam_drv.initImx708Sccb(
-                        board.camera_ceu_driver.preview_width,
-                        board.camera_ceu_driver.preview_height,
-                        true,
-                    ) catch return;
-                }
-                self.cam_ready = true;
-                camera_app.sensor_ctrl.attachBackend(true);
-                if (camera_app.sensor_ctrl.state == .off) camera_app.onEnter();
-            }
-
-            self.cam_drv.i2c_bus = board.camera_ceu_driver.I2cTransport.fromHardwareRiic(&self.cam_riic);
-            const next_ae = if (comptime use_emu_camera_bridge) self.cam_drv.pollAeTelemetry() else self.pollMipiImx708Ae();
-            if (next_ae.exposure_us != self.last_ae.exposure_us or
-                next_ae.iso != self.last_ae.iso or
-                next_ae.aperture_tenths != self.last_ae.aperture_tenths)
-            {
-                self.last_ae = next_ae;
-                camera_app.handleAction(.{ .update_ae = .{
-                    .exposure_us = next_ae.exposure_us,
-                    .iso = next_ae.iso,
-                    .aperture_tenths = next_ae.aperture_tenths,
-                } });
-            }
-            if (builtin.os.tag == .freestanding) {
-                const dma_buf: *[board.camera_ceu_driver.preview_bytes]u8 = @ptrFromInt(sdram_cam_dma_base);
-                const captured = if (comptime use_emu_camera_bridge)
-                    if (self.cam_drv.capturePreview224(dma_buf, @intCast(sdram_cam_dma_base))) |_| true else |_| false
-                else
-                    self.captureMipiVinFrame(2048);
-                if (captured) {
-                    self.cam_has_raw_bayer = true;
-                    media_hooks_mod.bayerRggb8ToPreviewLuma(dma_buf, board.camera_ceu_driver.preview_width, board.camera_ceu_driver.preview_height, &camera_app.preview_luma, CameraMod.CameraApp.preview_w, CameraMod.CameraApp.preview_h);
-                    if (!camera_app.has_preview) camera_app.dirty_refresh = .quality_gc16;
-                    camera_app.has_preview = true;
-                }
-            }
+            Camera.pollCamera(self, runtime, uptime_ms, camera_app);
         }
 
         pub fn reloadBooksLibrary(self: *Self, reader_app: *ReaderMod.ReaderApp) void {
@@ -788,9 +738,10 @@ pub fn HwServices(
                     Media.beginMicRecording(self);
                 } else {
                     Media.finishMicRecording(self) catch |err| {
-                        if ((err == media_hooks_mod.MicRecordError.NoRxPcmSamples or !self.mic_rx_pcm_attached) and
-                            dap_app.recorder.state == .saved)
-                        {
+                        if (err == media_hooks_mod.MicRecordError.WriteFailed) {
+                            self.recordStorageWriteFailure(error.DiskFull);
+                        }
+                        if (dap_app.recorder.state == .saved) {
                             dap_app.recorder.saved_clips -|= 1;
                             dap_app.recorder.state = .idle;
                             dap_app.recorder.elapsed_ms = 0;
@@ -847,6 +798,7 @@ pub fn HwServices(
             }
 
             if (self.sd_svc.isMounted() and !settings_app.storage.sd_mounted) {
+                _ = self.flushDeviceStateIfDirty(true);
                 self.rebindIoPtrs();
                 self.sd_svc.safeEject();
                 self.sd_hw.powerDownRails();
@@ -868,6 +820,11 @@ pub fn HwServices(
                     camera_app.handleAction(.{ .shutter_press = uptime_ms / 1000 });
                     changed = true;
                 }
+            }
+
+            if (self.sd_svc.isMounted() and self.flushDeviceStateIfDirty(false)) {
+                self.pushStorageToApps(runtime, settings_app, camera_app);
+                changed = true;
             }
 
             if (changed) self.publishMirror(camera_app, launcher_app);
@@ -921,64 +878,11 @@ pub fn HwServices(
             camera_app: *const CameraMod.CameraApp,
             launcher_app: *const LauncherMod.LauncherApp,
         ) void {
-            if (builtin.os.tag != .freestanding) return;
-            self.mirror_seq +%= 1;
-            const st = self.sd_svc.stats;
-            const mirror: board.ipc_layout.HwServicesIpcMirror = .{
-                .magic = board.ipc_layout.hw_services_mirror_magic,
-                .seq = self.mirror_seq,
-                .sd_present = @intFromBool(st.sd_present),
-                .sd_mounted = @intFromBool(st.sd_mounted),
-                .sd_stats_valid = @intFromBool(st.stats_valid),
-                .sd_safe_ejected = @intFromBool(self.sd_safe_ejected),
-                .sd_total_mib = st.sd_total_mib,
-                .sd_free_mib = st.sd_free_mib,
-                .sd_free_kb = st.sd_free_kb,
-                .sd_photos_count = self.sd_photos_count,
-                .sd_books_count = self.sd_books_count,
-                .sd_music_count = self.sd_music_count,
-                .sd_state_loaded_mask = self.sd_state_loaded_mask,
-                .wifi_connected = @intFromBool(self.last_wifi.connected),
-                .wifi_rssi_dbm = self.last_wifi.rssi_dbm orelse 0,
-                .wifi_noise_dbm = self.last_wifi.noise_floor_dbm orelse 0,
-                .wifi_snr_db = self.last_wifi.computedSnrDb() orelse 0,
-                .wifi_channel = self.last_wifi.channel orelse 0,
-                .wifi_valid = @intFromBool(self.last_wifi.rssi_dbm != null),
-                .wifi_rate_mbps = self.last_wifi.link_rate_mbps orelse 0,
-                .bt_connected = @intFromBool(self.last_bt.connected),
-                .bt_rssi_dbm = self.last_bt.rssi_dbm orelse 0,
-                .bt_tx_power_dbm = self.last_bt.tx_power_dbm orelse 0,
-                .bt_snr_db = self.last_bt.snr_db orelse 0,
-                .bt_lq_pct = self.last_bt.link_quality_pct orelse 0,
-                .bt_peer_batt_pct = self.last_bt.peer_battery_pct orelse 0xFF,
-                .bt_bitrate_kbps = self.last_bt.bitrate_kbps orelse 0,
-                .bt_valid = @intFromBool(self.last_bt.rssi_dbm != null),
-                .cam_backend_ready = @intFromBool(self.cam_ready),
-                .cam_has_preview = @intFromBool(camera_app.has_preview),
-                .cam_captures_saved = self.cam_captures_saved,
-                .cam_exposure_us = self.last_ae.exposure_us orelse 0,
-                .cam_iso = self.last_ae.iso orelse 0,
-                .fl_cool_lvl = if (self.last_fl_cool == 0xFF) 0 else self.last_fl_cool,
-                .fl_warm_lvl = if (self.last_fl_warm == 0xFF) 0 else self.last_fl_warm,
-                .recent_count = @intCast(@min(launcher_app.recent_feed.count, 255)),
-                .cam_aperture_tenths = self.last_ae.aperture_tenths orelse 0,
-                .sd_saves_count = self.sd_saves_count,
-            };
-            const base: usize = board.ipc_layout.mailbox_header.base + board.ipc_layout.hw_services_mirror_offset;
-            const words: *const [16]u32 = @ptrCast(@alignCast(&mirror));
-            for (words, 0..) |w, i| self.mmio.write32(base + i * 4, w);
-            self.mmio.barrier();
+            services_helpers.publishMirror(self, camera_app, launcher_app);
         }
 
         fn computeRecentSig(launcher_app: *const LauncherMod.LauncherApp) u64 {
-            var h = std.hash.Wyhash.init(0x5241_3852);
-            h.update(&.{@intCast(@min(launcher_app.recent_feed.count, 255))});
-            for (launcher_app.recent_feed.items[0..launcher_app.recent_feed.count]) |it| {
-                h.update(&.{@backingInt(it.kind)});
-                h.update(it.appId());
-                h.update(it.label());
-            }
-            return h.final();
+            return services_helpers.computeRecentSig(launcher_app);
         }
     };
 }
@@ -1764,4 +1668,35 @@ test "Rev 1.1 silicon default wires camera_mipi_vin instead of CEU and drains VI
     try std.testing.expect(!svc.cam_powered);
     try std.testing.expect(hw.vin_mtcstop_writes >= 1);
     try std.testing.expect(hw.saw_standby_write);
+}
+
+test "HwServices coalesces dirty DEVICE.JSN saves and latches DiskFull explicitly" {
+    const Svc = HwServices(
+        TestStubOs,
+        TestStubComms,
+        TestStubSettings,
+        TestStubCamera,
+        TestStubDap,
+        TestStubLauncher,
+        TestStubReader,
+    );
+    var svc: Svc = undefined;
+    @memset(std.mem.asBytes(&svc), 0);
+    svc.device_state_debounce_ms = 2_000;
+    svc.last_uptime_ms = 1_000;
+
+    svc.markDeviceStateDirty();
+    svc.last_uptime_ms = 1_200;
+    svc.markDeviceStateDirty();
+    try std.testing.expect(svc.device_state_dirty);
+    try std.testing.expectEqual(@as(u32, 1), svc.device_state_coalesced);
+    // Before 2000 ms debounce window expires, non-forced flush does not fire.
+    try std.testing.expect(!svc.flushDeviceStateIfDirty(false));
+
+    // DiskFull explicitly latches low-storage and disk_full flags instead of silent drop.
+    svc.recordStorageWriteFailure(error.DiskFull);
+    try std.testing.expect(svc.disk_full_latched);
+    try std.testing.expect(svc.low_storage_warning);
+    try std.testing.expectEqual(@as(u32, 1), svc.storage_write_failures);
+    try std.testing.expectEqual(@as(?board.sd_storage.StorageError, error.DiskFull), svc.last_storage_error);
 }

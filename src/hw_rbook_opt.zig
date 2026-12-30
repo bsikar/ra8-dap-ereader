@@ -19,17 +19,26 @@ const rbook = board.rbook_format;
 const assets_cache = board.linker_contract.sdram_app_assets_cache;
 
 /// Non-aliasing SDRAM scratch windows in `SDRAM_APP_ASSETS_CACHE` after Wave C scratch.
+/// Eliminates the `sdram_rbook_io` aliasing hazard by giving streaming EPUB/CBZ its own
+/// dedicated `sdram_stream_zip_io` window, and reclaims 6.0 MiB of the previously stranded
+/// 8.53 MiB SDRAM tail for an 8-slot decoded `gray4` page cache (`N+1`/`N-1` instant flips).
 pub const sdram_rbook_page_base: usize = wavec.sdram_wavec_end;
 pub const sdram_rbook_page_size: usize = 1024 * 1024;
 pub const sdram_rbook_scratch_base: usize = sdram_rbook_page_base + sdram_rbook_page_size;
 pub const sdram_rbook_scratch_size: usize = 1024 * 1024;
 pub const sdram_rbook_io_base: usize = sdram_rbook_scratch_base + sdram_rbook_scratch_size;
 pub const sdram_rbook_io_size: usize = 1024 * 1024;
-pub const sdram_rbook_meta_base: usize = sdram_rbook_io_base + sdram_rbook_io_size;
-pub const sdram_rbook_meta_size: usize = 64 * 1024;
-pub const sdram_rbook_end: usize = sdram_rbook_meta_base + sdram_rbook_meta_size;
+pub const sdram_stream_zip_io_base: usize = sdram_rbook_io_base + sdram_rbook_io_size;
+pub const sdram_stream_zip_io_size: usize = 1024 * 1024;
+pub const sdram_rbook_meta_base: usize = sdram_stream_zip_io_base + sdram_stream_zip_io_size;
+pub const sdram_rbook_meta_size: usize = 256 * 1024;
+pub const sdram_page_cache_slot_bytes: usize = 768 * 1024;
+pub const sdram_page_cache_slots: usize = 8;
+pub const sdram_page_cache_base: usize = sdram_rbook_meta_base + sdram_rbook_meta_size;
+pub const sdram_page_cache_size: usize = sdram_page_cache_slots * sdram_page_cache_slot_bytes;
+pub const sdram_rbook_end: usize = sdram_page_cache_base + sdram_page_cache_size;
 
-pub const max_opt_pages: usize = 256;
+pub const max_opt_pages: usize = 1024;
 pub const max_opt_path_len: usize = 256;
 
 /// Compute `.RBOOK` header flags from source archive type and parsed OPF RTL progression.
@@ -248,6 +257,18 @@ pub fn RbookAndStreamHost(
         rbook_size: u64 = 0,
         rbook_reader: rbook.RbookReader = .{ .header = .{} },
         rbook_open: bool = false,
+        rbook_generation: u32 = 1,
+        page_cache: ReaderMod.cbz_pages.Gray4PageCache = .{},
+
+        pub fn invalidatePageCache(self: *Self) void {
+            self.page_cache.invalidateAll();
+            self.rbook_generation +%= 1;
+            if (self.rbook_generation == 0) self.rbook_generation = 1;
+        }
+
+        pub fn pageCacheUsedKib(self: *const Self) u32 {
+            return @intCast((self.page_cache.usedBytes() + 1023) / 1024);
+        }
 
         fn metaArena() ?*MetaArena {
             if (builtin.os.tag == .freestanding) {
@@ -260,12 +281,20 @@ pub fn RbookAndStreamHost(
             self.sys_ptr = sys;
             self.rbook_open = false;
 
+            if (builtin.os.tag == .freestanding) {
+                self.page_cache.attachBacking(
+                    sdramSlice(sdram_page_cache_base, sdram_page_cache_size),
+                    sdram_page_cache_slot_bytes,
+                );
+                sys.reader_app.cbz_pages.page_cache = &self.page_cache;
+                sys.reader_app.pdf_pages.page_cache = &self.page_cache;
+            }
             if (metaArena()) |arena| {
                 sys.reader_app.attachStreamBookHook(.{
                     .ctx = @ptrCast(self),
                     .open_fn = openStreamZip,
                     .archive_storage = &arena.zip_arch,
-                    .comp_scratch = sdramSlice(sdram_rbook_io_base, sdram_rbook_io_size),
+                    .comp_scratch = sdramSlice(sdram_stream_zip_io_base, sdram_stream_zip_io_size),
                 });
             }
             sys.reader_app.attachRbookHook(.{
@@ -350,6 +379,8 @@ pub fn RbookAndStreamHost(
 
             self.rbook_reader = try rbook.RbookReader.open(self.rbookReadHook());
             self.rbook_open = true;
+            self.rbook_generation +%= 1;
+            if (self.rbook_generation == 0) self.rbook_generation = 1;
 
             const h = &self.rbook_reader.header;
             var info = ReaderMod.RbookOpenInfo{
@@ -379,6 +410,12 @@ pub fn RbookAndStreamHost(
         noinline fn renderRbookPage(raw: ?*anyopaque, page_idx: u32, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
             const self: *Self = @ptrCast(@alignCast(raw orelse return false));
             if (!self.rbook_open) return false;
+            const book_tag: u64 = 0x5242_4F4B ^ self.rbook_size ^ (@as(u64, self.rbook_path_len) << 32);
+            if (self.page_cache.lookup(book_tag, page_idx, self.rbook_generation, rect.w, rect.h)) |cached_px| {
+                if (ReaderMod.cbz_pages.Gray4PageCache.blitToSurface(cached_px, rect.w, rect.h, surf, rect)) {
+                    return true;
+                }
+            }
             const page_buf = sdramSlice(sdram_rbook_page_base, sdram_rbook_page_size);
             const scratch = sdramSlice(sdram_rbook_scratch_base, sdram_rbook_scratch_size);
             if (page_buf.len < rbook.default_panel_gray4_bytes or scratch.len == 0) return false;
@@ -387,12 +424,20 @@ pub fn RbookAndStreamHost(
             const rec = self.rbook_reader.readPageRecord(hook, page_idx) catch return false;
             const inflate_fn = rbook.adaptInflate(ReaderMod.zip_reader.inflateRaw);
             const decoded_len = self.rbook_reader.loadPageRecordGray4(hook, rec, scratch, page_buf, inflate_fn) catch return false;
-            return blitGray4PageToSurface(page_buf[0..decoded_len], rec.width, rec.height, surf, rect);
+            const ok = blitGray4PageToSurface(page_buf[0..decoded_len], rec.width, rec.height, surf, rect);
+            if (ok) {
+                const needed = ui_gfx.Surface.bytesPerRow(rect.w, .gray4) * @as(usize, rect.h);
+                if (self.page_cache.allocSlot(book_tag, page_idx, self.rbook_generation, rect.w, rect.h, needed)) |dst| {
+                    _ = ReaderMod.cbz_pages.Gray4PageCache.captureFromSurface(surf, rect, dst);
+                }
+            }
+            return ok;
         }
 
         fn closeRbookFile(raw: ?*anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return));
             self.rbook_open = false;
+            self.invalidatePageCache();
         }
 
         // --- 3. On-Device .CBZ / Image .EPUB -> Verified .RBOOK Optimizer ---
@@ -801,4 +846,13 @@ test "hw_rbook_opt propagates OPF RTL flag and supports 256B nested temp paths" 
     const joined = media.joinDirAndFile(&temp_path_buf, deep_dir, "~OPT0001.TMP") orelse return error.TestUnexpectedResult;
     try std.testing.expect(joined.len > 128);
     try std.testing.expect(std.mem.endsWith(u8, joined, "/~OPT0001.TMP"));
+}
+
+test "hw_rbook_opt SDRAM layout separates stream_zip_io from rbook_io and reclaims 6 MiB page cache" {
+    try std.testing.expect(sdram_stream_zip_io_base >= sdram_rbook_io_base + sdram_rbook_io_size);
+    try std.testing.expect(sdram_page_cache_base >= sdram_rbook_meta_base + sdram_rbook_meta_size);
+    try std.testing.expectEqual(@as(usize, 8), sdram_page_cache_slots);
+    try std.testing.expectEqual(@as(usize, 6 * 1024 * 1024), sdram_page_cache_size);
+    try std.testing.expect(sdram_rbook_end <= assets_cache.base + assets_cache.size);
+    try std.testing.expectEqual(@as(usize, 1024), max_opt_pages);
 }

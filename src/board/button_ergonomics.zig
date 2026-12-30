@@ -56,14 +56,34 @@ pub const ButtonId = enum(u8) {
 
 pub const button_count: usize = 6;
 
+pub const default_fast_press_debounce_ms: u64 = 10;
+pub const default_fast_release_debounce_ms: u64 = 20;
+
 pub const Config = struct {
     debounce_ms: u64 = default_debounce_ms,
+    /// Optional asymmetric fast leading-edge press debounce (overrides `debounce_ms` on press).
+    press_debounce_ms: ?u64 = null,
+    /// Optional asymmetric release debounce (overrides `debounce_ms` on release).
+    release_debounce_ms: ?u64 = null,
     page_long_press_ms: u64 = default_page_long_press_ms,
     vol_repeat_delay_ms: u64 = default_vol_repeat_delay_ms,
     vol_repeat_interval_ms: u64 = default_vol_repeat_interval_ms,
     shutter_long_press_ms: u64 = default_shutter_long_press_ms,
     power_long_press_ms: u64 = default_power_long_press_ms,
     chord_window_ms: u64 = default_chord_window_ms,
+
+    pub const fast_responsive: Config = .{
+        .debounce_ms = default_debounce_ms,
+        .press_debounce_ms = default_fast_press_debounce_ms,
+        .release_debounce_ms = default_fast_release_debounce_ms,
+    };
+
+    pub fn effectiveDebounce(self: Config, next_level: bool) u64 {
+        return if (next_level)
+            (self.press_debounce_ms orelse self.debounce_ms)
+        else
+            (self.release_debounce_ms orelse self.debounce_ms);
+    }
 };
 
 pub const RawInputs = struct {
@@ -124,6 +144,7 @@ pub const EventKind = enum(u8) {
     power_long_menu,
     chord_clean_refresh,
     chord_play_pause,
+    chord_pocket_hold,
     cover_closed,
     cover_opened,
 };
@@ -156,7 +177,7 @@ pub const ButtonEvent = struct {
     }
 
     pub fn isChord(self: ButtonEvent) bool {
-        return self.kind == .chord_clean_refresh or self.kind == .chord_play_pause;
+        return self.kind == .chord_clean_refresh or self.kind == .chord_play_pause or self.kind == .chord_pocket_hold;
     }
 
     pub fn isCoverEvent(self: ButtonEvent) bool {
@@ -346,7 +367,8 @@ pub const ButtonErgonomics = struct {
         inline for (0..button_count) |idx| {
             const id: ButtonId = @fromBackingInt(@intCast(idx));
             const st = &self.buttons[idx];
-            if (st.debounced.update(raw.buttonPressed(id), now_ms, self.config.debounce_ms)) {
+            const raw_lvl = raw.buttonPressed(id);
+            if (st.debounced.update(raw_lvl, now_ms, self.config.effectiveDebounce(raw_lvl))) {
                 if (st.debounced.stable) {
                     st.pressed_ms = now_ms;
                     st.long_fired = false;
@@ -362,6 +384,7 @@ pub const ButtonErgonomics = struct {
         // Check two-key chords before single-button release or long-press handling.
         self.checkChord(.page_prev, .page_next, .chord_clean_refresh, now_ms, &batch);
         self.checkChord(.vol_up, .vol_down, .chord_play_pause, now_ms, &batch);
+        self.checkChord(.power, .vol_down, .chord_pocket_hold, now_ms, &batch);
 
         // Emit short-press release events for buttons not consumed by a chord or long press.
         inline for (0..button_count) |idx| {

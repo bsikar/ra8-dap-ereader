@@ -140,20 +140,108 @@ pub fn readTt21100PacketRiic0(mmio: board.hal_mmio.MmioBus, out: []u8) usize {
 }
 
 /// Decoded TT21100 sample: `null` = no new report, `.down == false` = lift (`count == 0`).
-pub const TouchSample = struct { down: bool, x: u16 = 0, y: u16 = 0 };
+/// Supports 2 simultaneous contacts (`pkt[7..16]` and `pkt[17..26]`) plus TT21100 contact
+/// ellipse (`major`/`minor`/`pressure`) for palm rejection and pinch-to-zoom.
+pub const TouchSample = struct {
+    down: bool,
+    x: u16 = 0,
+    y: u16 = 0,
+    pressure: u8 = 0,
+    major: u8 = 0,
+    minor: u8 = 0,
+    has_second: bool = false,
+    x2: u16 = 0,
+    y2: u16 = 0,
+    major2: u8 = 0,
+    minor2: u8 = 0,
+    palm_rejected: bool = false,
+};
 
-/// Decode one TT21100 packet (`n` bytes read) into a touch sample.
+/// Decode one TT21100 packet (`n` bytes read) into a touch sample with 2nd finger & palm check.
 pub fn decodeTt21100(pkt: []const u8, n: usize) ?TouchSample {
     if (n == 2 and pkt[0] == 0 and pkt[1] == 0) return .{ .down = false };
     if (n < 7 or pkt[2] != 0x01) return null;
-    if (pkt[6] == 0) return .{ .down = false };
+    const touch_count = pkt[6] & 0x1F;
+    if (touch_count == 0) return .{ .down = false };
     if (n < 17) return null;
     const pt = clampTouchCoord(
         @as(u16, pkt[9]) | (@as(u16, pkt[10]) << 8),
         @as(u16, pkt[11]) | (@as(u16, pkt[12]) << 8),
     );
-    return .{ .down = true, .x = pt.x, .y = pt.y };
+    const pressure = pkt[13];
+    const major = pkt[14];
+    const minor = pkt[15];
+    const palm = tg.isPalmContact(major, minor, pt.x, pt.y);
+
+    var sample = TouchSample{
+        .down = true,
+        .x = pt.x,
+        .y = pt.y,
+        .pressure = pressure,
+        .major = major,
+        .minor = minor,
+        .palm_rejected = palm,
+    };
+    if (touch_count >= 2 and n >= 27) {
+        const pt2 = clampTouchCoord(
+            @as(u16, pkt[19]) | (@as(u16, pkt[20]) << 8),
+            @as(u16, pkt[21]) | (@as(u16, pkt[22]) << 8),
+        );
+        sample.has_second = true;
+        sample.x2 = pt2.x;
+        sample.y2 = pt2.y;
+        sample.major2 = pkt[24];
+        sample.minor2 = pkt[25];
+    }
+    return sample;
 }
+
+/// Bounded zero-heap input event queue with rapid page-next/page-prev `+N` coalescing
+/// and DU-burst -> GC16 settle timer tracking.
+pub const InputQueue = struct {
+    pub const capacity: usize = 32;
+
+    items: [capacity]be.ButtonEvent = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    dropped: u32 = 0,
+    coalesced_page_steps: u32 = 0,
+
+    pub fn push(self: *InputQueue, ev: be.ButtonEvent) bool {
+        if (self.count >= capacity) {
+            self.dropped +|= 1;
+            return false;
+        }
+        self.items[self.tail] = ev;
+        self.tail = (self.tail + 1) % capacity;
+        self.count += 1;
+        return true;
+    }
+
+    pub fn pop(self: *InputQueue) ?be.ButtonEvent {
+        if (self.count == 0) return null;
+        const ev = self.items[self.head];
+        self.head = (self.head + 1) % capacity;
+        self.count -= 1;
+        return ev;
+    }
+
+    /// Pop next event, coalescing consecutive identical short page turns into a signed delta.
+    pub fn popCoalesced(self: *InputQueue) ?struct { ev: be.ButtonEvent, repeat_steps: u16 } {
+        const first = self.pop() orelse return null;
+        if (first.kind != .page_next_short and first.kind != .page_prev_short) {
+            return .{ .ev = first, .repeat_steps = 1 };
+        }
+        var steps: u16 = 1;
+        while (self.count > 0 and self.items[self.head].kind == first.kind) {
+            _ = self.pop();
+            steps +|= 1;
+            self.coalesced_page_steps +|= 1;
+        }
+        return .{ .ev = first, .repeat_steps = steps };
+    }
+};
 
 /// Global gesture + button router, generic over the `fw_os` module (real or test fake).
 /// System callbacks take `sys: anytype` exposing `runtime` (`fw_os.Os`), `camera_app.inner`,
@@ -162,8 +250,13 @@ pub fn InputWiring(comptime FwOs: type) type {
     return struct {
         const Self = @This();
 
+        pub const move_throttle_ms: u64 = 40;
+        pub const move_min_delta_px: u16 = 12;
+        pub const burst_settle_ms: u64 = 400;
+
         gestures: tg.TouchGestureRecognizer = tg.TouchGestureRecognizer.init(.{}),
-        buttons: be.ButtonErgonomics = be.ButtonErgonomics.init(.{}),
+        buttons: be.ButtonErgonomics = be.ButtonErgonomics.init(be.Config.fast_responsive),
+        input_queue: InputQueue = .{},
         button_remap: board.orientation_mgr.ButtonRemapConfig = .{},
         power_ux: board.orientation_mgr.PowerUxManager = board.orientation_mgr.PowerUxManager.init(0),
         pocket_hold: board.dap_extras.PocketHoldLock = .{},
@@ -171,7 +264,21 @@ pub fn InputWiring(comptime FwOs: type) type {
         sleep_screen_rendered: bool = false,
         open_shade_direct: bool = false,
         hud_on_screen: bool = false,
+        last_move_ms: u64 = 0,
+        last_move_x: u16 = 0,
+        last_move_y: u16 = 0,
+        last_double_tap_ms: u64 = 0,
+        burst_settle_due_ms: u64 = 0,
+        last_wired_jack_plugged: bool = false,
+        wired_jack_seeded: bool = false,
         gestures_routed: u32 = 0,
+        moves_routed: u32 = 0,
+        pinches_routed: u32 = 0,
+        bottom_home_swipes: u32 = 0,
+        double_taps_seen: u32 = 0,
+        palms_rejected: u32 = 0,
+        pocket_hold_toggles: u32 = 0,
+        unplug_auto_pauses: u32 = 0,
         buttons_routed: u32 = 0,
         quick_shade_pulls: u32 = 0,
         clean_refreshes: u32 = 0,
@@ -179,48 +286,149 @@ pub fn InputWiring(comptime FwOs: type) type {
         sleep_requests: u32 = 0,
         camera_launches: u32 = 0,
 
+        pub fn isDisplaySleeping(self: *const Self) bool {
+            return self.cover_sleeping or self.power_ux.isSleeping();
+        }
+
         /// Feed one decoded TT21100 sample (or `null` for an idle tick) and route gestures.
+        /// Enforces screen-off touch lockout, PocketHoldLock, palm rejection, and 2-finger pinch.
         pub fn feedTouch(self: *Self, sys: anytype, sample: ?TouchSample, now_ms: u64) bool {
+            if (self.isDisplaySleeping()) {
+                if (self.gestures.isDown()) _ = self.gestures.release(now_ms);
+                return false;
+            }
             if (sample) |s| {
                 if (s.down) {
+                    if (s.palm_rejected) {
+                        self.palms_rejected +|= 1;
+                        return false;
+                    }
                     if (!self.pocket_hold.filterEvent(.touch, now_ms).allowed) return false;
                     _ = self.power_ux.noteActivity(now_ms);
                 }
             }
-            const batch = if (sample) |s|
-                (if (s.down) self.gestures.feed(true, s.x, s.y, now_ms) else self.gestures.release(now_ms))
-            else
-                self.gestures.tick(now_ms);
+            const batch = if (sample) |s| blk: {
+                if (!s.down) break :blk self.gestures.feedMulti(null, null, now_ms);
+                const c0 = tg.ContactPoint{
+                    .x = s.x,
+                    .y = s.y,
+                    .major = s.major,
+                    .minor = s.minor,
+                    .pressure = s.pressure,
+                };
+                const c1: ?tg.ContactPoint = if (s.has_second) .{
+                    .x = s.x2,
+                    .y = s.y2,
+                    .major = s.major2,
+                    .minor = s.minor2,
+                } else null;
+                break :blk self.gestures.feedMulti(c0, c1, now_ms);
+            } else self.gestures.tick(now_ms);
             return self.routeGestures(sys, batch);
+        }
+
+        fn pushTouchEvent(sys: anytype, action: FwOs.TouchAction, x: u16, y: u16, dx: i16, dy: i16, scale_permille: u16) bool {
+            if (comptime @hasField(FwOs.TouchEvent, "scale_permille")) {
+                return sys.runtime.pushTouch(.{
+                    .action = action,
+                    .x = x,
+                    .y = y,
+                    .dx = dx,
+                    .dy = dy,
+                    .scale_permille = scale_permille,
+                });
+            }
+            return sys.runtime.pushTouch(.{ .action = action, .x = x, .y = y, .dx = dx, .dy = dy });
         }
 
         pub fn routeGestures(self: *Self, sys: anytype, batch: tg.EventBatch) bool {
             var consumed = false;
             for (batch.slice()) |ev| {
-                const action: FwOs.TouchAction = switch (ev.kind) {
-                    .tap => .tap,
-                    .long_press => .long_press,
-                    .swipe_left => .swipe_left,
-                    .swipe_right => .swipe_right,
-                    .swipe_up => .swipe_up,
-                    .swipe_down => blk: {
+                switch (ev.kind) {
+                    .move => {
+                        if (comptime !@hasField(FwOs.TouchAction, "move")) continue;
+                        const dt_ok = ev.timestamp_ms == 0 or (ev.timestamp_ms -| self.last_move_ms) >= move_throttle_ms;
+                        const dist_x: u16 = if (ev.x >= self.last_move_x) ev.x - self.last_move_x else self.last_move_x - ev.x;
+                        const dist_y: u16 = if (ev.y >= self.last_move_y) ev.y - self.last_move_y else self.last_move_y - ev.y;
+                        if (!dt_ok and dist_x < move_min_delta_px and dist_y < move_min_delta_px) continue;
+                        self.last_move_ms = ev.timestamp_ms;
+                        self.last_move_x = ev.x;
+                        self.last_move_y = ev.y;
+                        self.gestures_routed +|= 1;
+                        self.moves_routed +|= 1;
+                        if (pushTouchEvent(sys, .move, ev.x, ev.y, ev.dx, ev.dy, 1000)) consumed = true;
+                        continue;
+                    },
+                    .pinch_in => {
+                        if (comptime !@hasField(FwOs.TouchAction, "pinch_in")) continue;
+                        self.gestures_routed +|= 1;
+                        self.pinches_routed +|= 1;
+                        if (pushTouchEvent(sys, .pinch_in, ev.x, ev.y, ev.dx, ev.dy, ev.scale_permille)) consumed = true;
+                        continue;
+                    },
+                    .pinch_out => {
+                        if (comptime !@hasField(FwOs.TouchAction, "pinch_out")) continue;
+                        self.gestures_routed +|= 1;
+                        self.pinches_routed +|= 1;
+                        if (pushTouchEvent(sys, .pinch_out, ev.x, ev.y, ev.dx, ev.dy, ev.scale_permille)) consumed = true;
+                        continue;
+                    },
+                    .swipe_up => {
+                        if (ev.from_bottom_edge) {
+                            self.bottom_home_swipes +|= 1;
+                            if (ev.duration_ms >= 350 and @hasDecl(@TypeOf(sys.runtime.apps), "openSwitcher")) {
+                                sys.runtime.apps.openSwitcher();
+                                sys.runtime.compositor.dirty.markAll(.du);
+                            } else if (@hasDecl(@TypeOf(sys.runtime), "goHome")) {
+                                sys.runtime.goHome() catch {};
+                            } else if (comptime @hasField(FwOs.Button, "home")) {
+                                _ = pressRelease(sys, .home, ev.duration_ms >= 350);
+                            }
+                            consumed = true;
+                            continue;
+                        }
+                        self.gestures_routed +|= 1;
+                        if (pushTouchEvent(sys, .swipe_up, ev.start_x, ev.start_y, ev.dx, ev.dy, 1000)) consumed = true;
+                        continue;
+                    },
+                    .swipe_down => {
                         if (ev.from_top_edge) {
-                            // Global QuickShade pull-down from any app (handled in FullSystem.tick).
                             sys.runtime.quick_shade_requested = true;
                             self.open_shade_direct = true;
                             self.quick_shade_pulls +|= 1;
                             consumed = true;
                             continue;
                         }
-                        break :blk .swipe_down;
+                        self.gestures_routed +|= 1;
+                        if (pushTouchEvent(sys, .swipe_down, ev.start_x, ev.start_y, ev.dx, ev.dy, 1000)) consumed = true;
+                        continue;
                     },
-                    .down, .move, .up, .cancel => continue,
-                };
-                const is_swipe = action != .tap and action != .long_press;
-                const x = if (is_swipe) ev.start_x else ev.x;
-                const y = if (is_swipe) ev.start_y else ev.y;
-                self.gestures_routed +|= 1;
-                if (sys.runtime.pushTouch(.{ .action = action, .x = x, .y = y, .dx = ev.dx, .dy = ev.dy })) consumed = true;
+                    .tap => {
+                        if (ev.is_double_tap) {
+                            self.double_taps_seen +|= 1;
+                            self.last_double_tap_ms = ev.timestamp_ms;
+                        }
+                        self.gestures_routed +|= 1;
+                        if (pushTouchEvent(sys, .tap, ev.x, ev.y, ev.dx, ev.dy, 1000)) consumed = true;
+                        continue;
+                    },
+                    .long_press => {
+                        self.gestures_routed +|= 1;
+                        if (pushTouchEvent(sys, .long_press, ev.x, ev.y, ev.dx, ev.dy, 1000)) consumed = true;
+                        continue;
+                    },
+                    .swipe_left => {
+                        self.gestures_routed +|= 1;
+                        if (pushTouchEvent(sys, .swipe_left, ev.start_x, ev.start_y, ev.dx, ev.dy, 1000)) consumed = true;
+                        continue;
+                    },
+                    .swipe_right => {
+                        self.gestures_routed +|= 1;
+                        if (pushTouchEvent(sys, .swipe_right, ev.start_x, ev.start_y, ev.dx, ev.dy, 1000)) consumed = true;
+                        continue;
+                    },
+                    .down, .up, .cancel => continue,
+                }
             }
             return consumed;
         }
@@ -257,38 +465,118 @@ pub fn InputWiring(comptime FwOs: type) type {
                 .power_sleep_wake => .power_short,
                 .power_long_menu => .power_long,
                 .chord_play_pause => .vol_chord,
+                .chord_pocket_hold => .hold_switch_toggle,
                 else => .cam_shutter,
             };
+        }
+
+        /// Toggle audio play/pause keeping `DapApp.playback` synchronized with `services.audio`
+        /// so `servicePlaybackStream` never self-unpauses on the next tick.
+        fn togglePocketPlayPause(sys: anytype) void {
+            if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                sys.dap_app.inner.handleAction(.toggle_play_pause);
+            }
+            sys.runtime.services.audio.togglePlayPause() catch {};
+        }
+
+        /// Auto-pause wired DAP playback when headphones are unplugged (3.5 mm / 4.4 mm).
+        pub fn onJackStateChanged(self: *Self, sys: anytype, plugged: bool) bool {
+            const was_plugged = self.wired_jack_seeded and self.last_wired_jack_plugged;
+            self.wired_jack_seeded = true;
+            self.last_wired_jack_plugged = plugged;
+            if (!was_plugged or plugged) return false;
+            const st = sys.runtime.services.audio.status();
+            const is_wired = st.route == .se_3_5mm or st.route == .bal_4_4mm;
+            if (!is_wired) return false;
+            if (comptime @hasField(@TypeOf(sys.*), "dap_app")) {
+                if (sys.dap_app.inner.playback == .playing) {
+                    sys.dap_app.inner.handleAction(.toggle_play_pause);
+                    if (@hasDecl(@TypeOf(sys.runtime.services.audio), "pause")) {
+                        sys.runtime.services.audio.pause() catch {};
+                    }
+                    self.unplug_auto_pauses +|= 1;
+                    return true;
+                }
+                return false;
+            }
+            sys.runtime.services.audio.togglePlayPause() catch {};
+            self.unplug_auto_pauses +|= 1;
+            return true;
+        }
+
+        fn dispatchVolumeKey(self: *Self, sys: anytype, btn: FwOs.Button, now_ms: u64) void {
+            const pre = sys.runtime.services.audio.status();
+            const active_id = if (sys.runtime.apps.activeApp()) |a| a.id else "";
+            const handled = pressRelease(sys, btn, false);
+            const post = sys.runtime.services.audio.status();
+            const audio_changed = post.volume_half_db != pre.volume_half_db or post.muted != pre.muted;
+            // Suppress stale Volume HUD when a non-audio app (e.g. Reader zoom, Camera EV, Settings)
+            // consumed the volume key without changing audio volume or mute.
+            const non_audio_consumer = handled and !audio_changed and
+                (std.mem.eql(u8, active_id, "reader") or
+                    std.mem.eql(u8, active_id, "camera") or
+                    std.mem.eql(u8, active_id, "settings"));
+            if (!non_audio_consumer) {
+                self.showVolumeHud(sys, now_ms);
+            }
         }
 
         fn dispatchRemappedAction(self: *Self, sys: anytype, action: board.orientation_mgr.ButtonAction, now_ms: u64) void {
             switch (action) {
                 .none => {},
-                .page_prev => _ = pressRelease(sys, .page_prev, false),
-                .page_next => _ = pressRelease(sys, .page_next, false),
-                .chapter_prev => _ = pressRelease(sys, .page_prev, true),
-                .chapter_next => _ = pressRelease(sys, .page_next, true),
-                .vol_up => {
-                    _ = pressRelease(sys, .volume_up, false);
-                    self.showVolumeHud(sys, now_ms);
+                .page_prev => {
+                    _ = pressRelease(sys, .page_prev, false);
+                    self.burst_settle_due_ms = now_ms + burst_settle_ms;
                 },
-                .vol_down => {
-                    _ = pressRelease(sys, .volume_down, false);
-                    self.showVolumeHud(sys, now_ms);
+                .page_next => {
+                    _ = pressRelease(sys, .page_next, false);
+                    self.burst_settle_due_ms = now_ms + burst_settle_ms;
                 },
-                .play_pause => sys.runtime.services.audio.togglePlayPause() catch {},
+                .chapter_prev => {
+                    _ = pressRelease(sys, .page_prev, true);
+                    self.burst_settle_due_ms = now_ms + burst_settle_ms;
+                },
+                .chapter_next => {
+                    _ = pressRelease(sys, .page_next, true);
+                    self.burst_settle_due_ms = now_ms + burst_settle_ms;
+                },
+                .vol_up => self.dispatchVolumeKey(sys, .volume_up, now_ms),
+                .vol_down => self.dispatchVolumeKey(sys, .volume_down, now_ms),
+                .play_pause => togglePocketPlayPause(sys),
                 .refresh_gc16 => self.requestCleanRefresh(sys),
                 .open_menu => {
                     sys.runtime.quick_shade_requested = true;
                     self.open_shade_direct = true;
                 },
                 .sleep_now => {
+                    if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
+                        _ = sys.hw_services.flushDeviceStateIfDirty(true);
+                    }
                     _ = self.power_ux.requestManualSleep(now_ms);
                     sys.runtime.services.power.requestSleep() catch {};
                     self.sleep_requests +|= 1;
                     self.renderSleepScreen(sys);
                 },
-                .toggle_frontlight, .toggle_orientation_lock, .bookmark_toggle => {},
+                .toggle_frontlight => {
+                    if (comptime @hasField(@TypeOf(sys.runtime.compositor), "frontlight")) {
+                        sys.runtime.compositor.frontlight.enabled = !sys.runtime.compositor.frontlight.enabled;
+                        sys.runtime.compositor.dirty.markAll(.du);
+                    }
+                },
+                .toggle_orientation_lock => {
+                    if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
+                        const locked = sys.hw_services.orient_mgr.config.locked;
+                        sys.hw_services.orient_mgr.setLocked(!locked);
+                    }
+                },
+                .bookmark_toggle => {
+                    if (comptime @hasField(@TypeOf(sys.*), "reader_app")) {
+                        if (sys.reader_app.ctrl.engine.book_open) {
+                            _ = sys.reader_app.ctrl.toggleCurrentPageBookmark("Bookmark") catch {};
+                            sys.runtime.compositor.dirty.markAll(.du);
+                        }
+                    }
+                },
             }
         }
 
@@ -335,42 +623,84 @@ pub fn InputWiring(comptime FwOs: type) type {
             self.requestCleanRefresh(sys);
         }
 
-        /// Route one debounced button/Hall batch into `fw_os` + first-party apps.
+        /// Enqueue a button event batch into the bounded `InputQueue` and drain with `+N` coalescing.
         pub fn routeButtons(self: *Self, sys: anytype, batch: be.EventBatch, now_ms: u64) bool {
+            for (batch.slice()) |ev| {
+                _ = self.input_queue.push(ev);
+            }
+            return self.drainButtonQueue(sys, now_ms);
+        }
+
+        pub fn drainButtonQueue(self: *Self, sys: anytype, now_ms: u64) bool {
             const flip_180 = if (@hasField(@TypeOf(sys.*), "hw_services"))
                 sys.hw_services.orient_mgr.buttonsFlipped()
             else
                 false;
             var consumed = false;
-            for (batch.slice()) |ev| {
-                if (ev.kind != .cover_closed and ev.kind != .cover_opened) {
-                    if (!self.pocket_hold.filterEvent(holdKindFor(ev.kind), now_ms).allowed) continue;
-                    _ = self.power_ux.noteActivity(now_ms);
+            while (self.input_queue.popCoalesced()) |item| {
+                const ev = item.ev;
+                const steps = item.repeat_steps;
+                if (ev.kind == .chord_pocket_hold) {
+                    _ = self.pocket_hold.filterEvent(.hold_switch_toggle, now_ms);
+                    self.pocket_hold_toggles +|= 1;
+                    self.buttons_routed +|= 1;
+                    consumed = true;
+                    continue;
                 }
-                self.buttons_routed +|= 1;
+                if (ev.kind != .cover_closed and ev.kind != .cover_opened) {
+                    const filt = self.pocket_hold.filterEvent(holdKindFor(ev.kind), now_ms);
+                    if (!filt.allowed) continue;
+                    // Screen-off lockout: when sleeping, only wake & pocket audio keys are allowed
+                    // (blocks accidental pocket Camera shutter backdoor and page-turn wakeups).
+                    if (self.isDisplaySleeping()) {
+                        const allowed_asleep = switch (ev.kind) {
+                            .power_sleep_wake, .vol_up_step, .vol_up_repeat, .vol_down_step, .vol_down_repeat, .chord_play_pause => true,
+                            else => false,
+                        };
+                        if (!allowed_asleep) continue;
+                    } else {
+                        _ = self.power_ux.noteActivity(now_ms);
+                    }
+                }
+                self.buttons_routed +|= steps;
                 consumed = true;
                 if (self.button_remap.resolveEvent(ev.kind, flip_180)) |action| {
-                    self.dispatchRemappedAction(sys, action, now_ms);
+                    var step_i: u16 = 0;
+                    while (step_i < steps) : (step_i += 1) {
+                        self.dispatchRemappedAction(sys, action, now_ms);
+                    }
                     continue;
                 }
                 switch (ev.kind) {
-                    .page_prev_short, .page_next_short, .page_prev_long, .page_next_long, .vol_up_step, .vol_up_repeat, .vol_down_step, .vol_down_repeat => {},
-                    .chord_play_pause => sys.runtime.services.audio.togglePlayPause() catch {},
+                    .page_prev_short, .page_next_short, .page_prev_long, .page_next_long, .vol_up_step, .vol_up_repeat, .vol_down_step, .vol_down_repeat, .chord_pocket_hold => {},
+                    .chord_play_pause => togglePocketPlayPause(sys),
                     .chord_clean_refresh => self.requestCleanRefresh(sys),
                     .cam_shutter_snap => {
-                        const hw_handles_shutter = if (@hasField(@TypeOf(sys.*), "hw_services")) sys.hw_services.attached else false;
                         const on_camera = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
-                        if (on_camera and !hw_handles_shutter) sys.camera_app.inner.handleAction(.{ .shutter_press = now_ms / 1000 });
+                        if (on_camera) {
+                            const hw_handles_shutter = if (comptime @hasField(@TypeOf(sys.*), "hw_services")) sys.hw_services.cam_ready else false;
+                            if (!hw_handles_shutter) {
+                                sys.camera_app.inner.handleAction(.{ .shutter_press = now_ms / 1000 });
+                            }
+                        } else if (comptime @hasField(FwOs.Button, "shutter")) {
+                            _ = pressRelease(sys, .shutter, false);
+                        }
                     },
                     .cam_shutter_long => {
-                        sys.runtime.launchApp("camera") catch {};
-                        self.camera_launches +|= 1;
+                        const on_camera = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "camera") else false;
+                        if (!on_camera) {
+                            sys.runtime.launchApp("camera") catch {};
+                            self.camera_launches +|= 1;
+                        }
                     },
                     .power_sleep_wake => {
-                        if (self.cover_sleeping or self.power_ux.isSleeping()) {
+                        if (self.isDisplaySleeping()) {
                             _ = self.power_ux.wake(now_ms);
                             self.wake(sys);
                         } else {
+                            if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
+                                _ = sys.hw_services.flushDeviceStateIfDirty(true);
+                            }
                             _ = self.power_ux.requestManualSleep(now_ms);
                             sys.runtime.services.power.requestSleep() catch {};
                             self.sleep_requests +|= 1;
@@ -384,6 +714,9 @@ pub fn InputWiring(comptime FwOs: type) type {
                     },
                     .cover_closed => {
                         // Auto-sleep the display/UI but never pause DAP playback (pocket listening).
+                        if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
+                            _ = sys.hw_services.flushDeviceStateIfDirty(true);
+                        }
                         _ = self.power_ux.onCoverChanged(true, now_ms);
                         self.cover_sleeping = true;
                         sys.runtime.services.power.requestSleep() catch {};
@@ -413,11 +746,22 @@ pub fn InputWiring(comptime FwOs: type) type {
             self.clean_refreshes +|= 1;
         }
 
-        /// Sample the 6 buttons + Hall cover over MMIO and route the resulting events.
+        /// Sample the 6 buttons + Hall cover over MMIO, check wired headphone unplug auto-pause,
+        /// service the post-burst GC16 settle timer, and route queued events.
         pub fn pollButtons(self: *Self, sys: anytype, mmio: board.hal_mmio.MmioBus, now_ms: u64) bool {
             const batch = self.buttons.pollMmio(mmio, now_ms);
-            const consumed = self.routeButtons(sys, batch, now_ms);
+            var consumed = self.routeButtons(sys, batch, now_ms);
+            const jack_35_in = !board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_jack_det_35_n).readHigh();
+            const jack_44_in = !board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_jack_det_44_n).readHigh();
+            if (self.onJackStateChanged(sys, jack_35_in or jack_44_in)) consumed = true;
+            if (self.burst_settle_due_ms != 0 and now_ms >= self.burst_settle_due_ms and !self.isDisplaySleeping()) {
+                self.burst_settle_due_ms = 0;
+                sys.runtime.compositor.dirty.markAll(.gc16);
+            }
             if (self.power_ux.tick(now_ms) == .enter_sleep_idle) {
+                if (comptime @hasField(@TypeOf(sys.*), "hw_services")) {
+                    _ = sys.hw_services.flushDeviceStateIfDirty(true);
+                }
                 sys.runtime.services.power.requestSleep() catch {};
                 self.sleep_requests +|= 1;
                 self.renderSleepScreen(sys);
@@ -458,9 +802,9 @@ fn joinHud(out: []u8, a: []const u8, b: []const u8) []const u8 {
 }
 
 const FakeOs = struct {
-    pub const TouchAction = enum { tap, long_press, swipe_left, swipe_right, swipe_up, swipe_down };
-    pub const Button = enum { page_next, page_prev, volume_up, volume_down };
-    pub const TouchEvent = struct { action: TouchAction, x: u16, y: u16, dx: i16 = 0, dy: i16 = 0 };
+    pub const TouchAction = enum { down, move, up, cancel, tap, long_press, swipe_left, swipe_right, swipe_up, swipe_down, pinch_in, pinch_out };
+    pub const Button = enum { page_next, page_prev, volume_up, volume_down, home, back, shutter };
+    pub const TouchEvent = struct { action: TouchAction, x: u16, y: u16, dx: i16 = 0, dy: i16 = 0, scale_permille: u16 = 1000 };
     pub const ButtonEvent = struct { button: Button, pressed: bool, long_press: bool = false };
 };
 
@@ -469,11 +813,13 @@ const FakeSys = struct {
     const AudioSt = struct { volume_half_db: i16 = -40, muted: bool = false, route: Route = .bal_4_4mm };
     runtime: struct {
         quick_shade_requested: bool = false,
-        touches: [8]FakeOs.TouchEvent = undefined,
+        touches: [24]FakeOs.TouchEvent = undefined,
         touch_len: usize = 0,
         presses: u32 = 0,
         long_presses: u32 = 0,
         launched_camera: bool = false,
+        went_home: bool = false,
+        shutter_presses: u32 = 0,
         active_id: []const u8 = "reader",
         apps: struct {
             id: []const u8 = "reader",
@@ -523,7 +869,14 @@ const FakeSys = struct {
         fn pushButton(r: *@This(), ev: FakeOs.ButtonEvent) bool {
             if (ev.pressed) r.presses += 1;
             if (ev.pressed and ev.long_press) r.long_presses += 1;
+            if (ev.pressed and ev.button == .shutter) r.shutter_presses += 1;
+            if (ev.pressed and (ev.button == .volume_up or ev.button == .volume_down)) {
+                r.services.audio.st.volume_half_db += if (ev.button == .volume_up) 2 else -2;
+            }
             return true;
+        }
+        pub fn goHome(r: *@This()) error{X}!void {
+            r.went_home = true;
         }
         fn launchApp(r: *@This(), id: []const u8) error{X}!void {
             r.launched_camera = std.mem.eql(u8, id, "camera");
@@ -775,4 +1128,102 @@ test "readTt21100PacketRiic0 handles idle < 7 packet with HUM Ch 39.3.4 dummy IC
     defer lock.releaseCpu1(hw.bus());
     try std.testing.expectEqual(@as(usize, 0), readTt21100PacketRiic0(hw.bus(), &pkt));
     try std.testing.expectEqual(@as(u32, 2), hw.stops_completed);
+}
+
+test "InputWiring routes 2-finger pinch, palm rejection, drag move, bottom-edge Home, PocketHold, screen-off lockout, unplug auto-pause, and +N coalescing" {
+    // 1. TT21100 2-finger packet decode + palm rejection.
+    var pkt2: [27]u8 = @splat(0);
+    pkt2[2] = 0x01;
+    pkt2[6] = 2; // 2 contacts
+    pkt2[9] = 0x90;
+    pkt2[10] = 0x01; // x1 = 400
+    pkt2[11] = 0xF4;
+    pkt2[12] = 0x01; // y1 = 500
+    pkt2[14] = 8;
+    pkt2[15] = 8; // normal finger major/minor
+    pkt2[19] = 0x58;
+    pkt2[20] = 0x02; // x2 = 600
+    pkt2[21] = 0xF4;
+    pkt2[22] = 0x01; // y2 = 500
+    pkt2[24] = 8;
+    pkt2[25] = 8;
+    const s2 = decodeTt21100(&pkt2, 27).?;
+    try std.testing.expect(s2.down and s2.has_second and !s2.palm_rejected);
+    try std.testing.expectEqual(@as(u16, 400), s2.x);
+    try std.testing.expectEqual(@as(u16, 600), s2.x2);
+
+    // Palm contact (major=40 > 28) is rejected.
+    pkt2[14] = 40;
+    const spalm = decodeTt21100(&pkt2, 27).?;
+    try std.testing.expect(spalm.palm_rejected);
+
+    var sys: FakeSys = .{};
+    var w: InputWiring(FakeOs) = .{};
+
+    // Palm sample does not route to fw_os.
+    try std.testing.expect(!w.feedTouch(&sys, spalm, 100));
+    try std.testing.expectEqual(@as(u32, 1), w.palms_rejected);
+    try std.testing.expectEqual(@as(usize, 0), sys.runtime.touch_len);
+
+    // 2. Pinch-out gesture emits .pinch_out with scale_permille > 1000.
+    _ = w.feedTouch(&sys, .{ .down = true, .x = 400, .y = 500, .has_second = true, .x2 = 600, .y2 = 500 }, 200);
+    _ = w.feedTouch(&sys, .{ .down = true, .x = 300, .y = 500, .has_second = true, .x2 = 700, .y2 = 500 }, 240);
+    _ = w.feedTouch(&sys, .{ .down = false }, 280);
+    try std.testing.expectEqual(@as(u32, 1), w.pinches_routed);
+    try std.testing.expectEqual(FakeOs.TouchAction.pinch_out, sys.runtime.touches[0].action);
+    try std.testing.expect(sys.runtime.touches[0].scale_permille > 1500);
+
+    // 3. Continuous drag emits throttled .move events.
+    _ = w.feedTouch(&sys, .{ .down = true, .x = 200, .y = 600 }, 400);
+    _ = w.feedTouch(&sys, .{ .down = true, .x = 240, .y = 600 }, 450);
+    _ = w.feedTouch(&sys, .{ .down = false }, 500);
+    try std.testing.expect(w.moves_routed >= 1);
+
+    // 4. Bottom-edge swipe-up triggers goHome().
+    _ = w.feedTouch(&sys, .{ .down = true, .x = 540, .y = 1430 }, 700);
+    _ = w.feedTouch(&sys, .{ .down = true, .x = 540, .y = 1200 }, 760);
+    _ = w.feedTouch(&sys, .{ .down = false }, 800);
+    try std.testing.expect(sys.runtime.went_home);
+    try std.testing.expectEqual(@as(u32, 1), w.bottom_home_swipes);
+
+    // 5. Shutter outside Camera forwards .shutter to fw_os.
+    var sb: be.EventBatch = .{};
+    sb.push(.{ .kind = .cam_shutter_snap, .timestamp_ms = 900 });
+    _ = w.routeButtons(&sys, sb, 900);
+    try std.testing.expectEqual(@as(u32, 1), sys.runtime.shutter_presses);
+
+    // 6. PocketHoldLock chord toggles lock & blocks touch/page presses; screen-off blocks Camera shutter.
+    var pb: be.EventBatch = .{};
+    pb.push(.{ .kind = .chord_pocket_hold, .timestamp_ms = 1000 });
+    _ = w.routeButtons(&sys, pb, 1000);
+    try std.testing.expect(w.pocket_hold.isLocked());
+    try std.testing.expect(!w.feedTouch(&sys, .{ .down = true, .x = 500, .y = 500 }, 1050));
+    _ = w.routeButtons(&sys, pb, 1100);
+    try std.testing.expect(!w.pocket_hold.isLocked());
+
+    // Sleep via cover_closed -> blocks touch and Camera shutter long-press!
+    var cb: be.EventBatch = .{};
+    cb.push(.{ .kind = .cover_closed, .timestamp_ms = 1200 });
+    _ = w.routeButtons(&sys, cb, 1200);
+    try std.testing.expect(w.isDisplaySleeping());
+    try std.testing.expect(!w.feedTouch(&sys, .{ .down = true, .x = 500, .y = 500 }, 1250));
+    sys.runtime.launched_camera = false;
+    var cam_b: be.EventBatch = .{};
+    cam_b.push(.{ .kind = .cam_shutter_long, .timestamp_ms = 1300 });
+    _ = w.routeButtons(&sys, cam_b, 1300);
+    try std.testing.expect(!sys.runtime.launched_camera);
+
+    // 7. Headphone unplug auto-pause on wired route.
+    try std.testing.expect(!w.onJackStateChanged(&sys, true));
+    try std.testing.expect(w.onJackStateChanged(&sys, false));
+    try std.testing.expectEqual(@as(u32, 1), w.unplug_auto_pauses);
+
+    // 8. InputQueue coalesces rapid page_next_short presses into +N steps.
+    var q: InputQueue = .{};
+    try std.testing.expect(q.push(.{ .kind = .page_next_short, .timestamp_ms = 10 }));
+    try std.testing.expect(q.push(.{ .kind = .page_next_short, .timestamp_ms = 20 }));
+    try std.testing.expect(q.push(.{ .kind = .page_next_short, .timestamp_ms = 30 }));
+    const popped = q.popCoalesced().?;
+    try std.testing.expectEqual(@as(u16, 3), popped.repeat_steps);
+    try std.testing.expectEqual(@as(u32, 2), q.coalesced_page_steps);
 }

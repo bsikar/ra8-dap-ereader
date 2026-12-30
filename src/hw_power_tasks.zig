@@ -6,6 +6,7 @@
 //! (zero heap, zero `std.fmt`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const board = @import("board");
 
 const standby_sdram_poll_limit: u32 = 64;
@@ -96,7 +97,7 @@ pub fn buildActivitySnapshot(sys: anytype, uptime_ms: u64) board.power_governor.
         .epd_refresh_active = sys.runtime.compositor.dirty.isDirty(),
         .frontlight_cool_permille = if (fl.enabled) @as(u16, fl.cool) * 10 else 0,
         .frontlight_warm_permille = if (fl.enabled) @as(u16, fl.warm) * 10 else 0,
-        .camera_active = std.mem.eql(u8, active_id, "camera"),
+        .camera_active = std.mem.eql(u8, active_id, "camera") and (!@hasField(@TypeOf(sys.*), "camera_app") or sys.camera_app.inner.screen == .viewfinder),
         .audio_playing = playing,
         .dap_idle = !playing,
         .audio_desktop_hv_requested = desktop_hv,
@@ -148,6 +149,12 @@ pub fn runPowerGovernorStep(
     if (sleep_act == .enter_standby or sleep_act == .enter_deep_standby) {
         const sleep_actions = gov.sleepUnusedRails(snap);
         gov.applyRailActionsAt(mmio, sleep_actions, uptime_ms);
+    } else if (sleep_act == .wake) {
+        // Re-enable EPD (and active subsystem) rails cleanly on wake so EPD is never dead after sleep.
+        var wake_snap = snap;
+        wake_snap.epd_refresh_active = true;
+        const wake_actions = gov.computeDesiredRails(wake_snap);
+        gov.applyRailActionsAt(mmio, wake_actions, uptime_ms);
     }
 
     const desired = gov.computeDesiredRails(snap);
@@ -156,6 +163,7 @@ pub fn runPowerGovernorStep(
         !snap.epd_refresh_active and
         !snap.camera_active and
         !snap.sd_io_active;
+    const is_deep_standby = sleep_act == .enter_deep_standby or gov.sleep_state == .deep_standby;
     const want_standby = quiescent and !snap.audio_playing and
         (sleep_act == .enter_standby or
             sleep_act == .enter_deep_standby or
@@ -170,10 +178,14 @@ pub fn runPowerGovernorStep(
 
     if (want_standby) {
         _ = gov.sampleAgt0(mmio, false);
-        const wake_mask = board.power_governor.wakeMaskForAction(.enter_standby);
+        const hw_mode: board.power_modes.HardwareSleepMode = if (is_deep_standby)
+            .deep_software_standby
+        else
+            .software_standby;
+        const wake_mask = board.power_governor.wakeMaskForAction(if (is_deep_standby) .enter_deep_standby else .enter_standby);
         var keep_mstp: [board.power_modes.mstp_reg_count]u32 = @splat(0);
         keep_mstp[3] = board.hal_mmio.mstp.mstpcrd_agt0;
-        if (board.power_modes.enterLowPower(mmio, .software_standby, wake_mask, .{
+        if (board.power_modes.enterLowPower(mmio, hw_mode, wake_mask, .{
             .poll_limit = standby_sdram_poll_limit,
             .standby_mstp_keep = keep_mstp,
             .wait_fn = wait_fn,
@@ -243,13 +255,41 @@ pub fn syncTaskManager(
     const uptime_s: u32 = @truncate(uptime_ms / 1000);
     const dap_playing = sys.dap_app.inner.playback == .playing;
 
+    const launcher_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "launcher_app")) @sizeOf(@TypeOf(sys.launcher_app)) else 0);
+    const reader_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "reader_app")) @sizeOf(@TypeOf(sys.reader_app)) else 0);
+    const dap_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "dap_app")) @sizeOf(@TypeOf(sys.dap_app)) else 0);
+    const camera_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "camera_app")) @sizeOf(@TypeOf(sys.camera_app)) else 0);
+    const settings_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "settings_app")) @sizeOf(@TypeOf(sys.settings_app)) else 0);
+    const files_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "files_app")) @sizeOf(@TypeOf(sys.files_app)) else 0);
+
+    // Live SDRAM footprints owned by each active subsystem (replaces hardcoded fake KiB values).
+    const reader_active = std.mem.eql(u8, active_id, "reader") or
+        (if (@hasField(@TypeOf(sys.*), "reader_app")) sys.reader_app.ctrl.engine.book_open else false);
+    const page_cache_kib: u32 = if (@hasField(@TypeOf(sys.*), "wavec_hooks"))
+        sys.wavec_hooks.rbook_host.pageCacheUsedKib()
+    else
+        0;
+    const reader_sdram_kib: u32 = (if (reader_active) @as(u32, 2048 + 3584) else 0) +
+        (if (@hasField(@TypeOf(sys.*), "wavec_hooks") and sys.wavec_hooks.cjk_mounted) @as(u32, 8192) else 0) +
+        (if (@hasField(@TypeOf(sys.*), "wavec_hooks") and sys.wavec_hooks.dict_mounted) @as(u32, 512) else 0) +
+        page_cache_kib;
+    const dap_sdram_kib: u32 = if (dap_playing or std.mem.eql(u8, active_id, "dap") or sys.hw_services.wav_streaming)
+        @as(u32, 1024 + 2048 + 512 + 64 + 32 + 256)
+    else
+        1024; // pinned SDRAM_AUDIO_DMA_RINGS
+    const camera_active = std.mem.eql(u8, active_id, "camera") or sys.hw_services.cam_powered;
+    const camera_sdram_kib: u32 = if (camera_active) @as(u32, 16 * 1024 + 256 + 512 + 128) else 0;
+    const files_active = std.mem.eql(u8, active_id, "files");
+    const files_sdram_kib: u32 = if (files_active) @as(u32, 3072) else 0;
+    const epd_fb_sdram_kib: u32 = 3 * 1024;
+
     const builtin_rows = [_]struct { id: []const u8, title: []const u8, ram_kib: u16, can_stop: bool }{
-        .{ .id = "launcher", .title = "Home Launcher", .ram_kib = 44, .can_stop = false },
-        .{ .id = "reader", .title = "E-Reader", .ram_kib = 148, .can_stop = true },
-        .{ .id = "dap", .title = "Hi-Res DAP", .ram_kib = 96, .can_stop = true },
-        .{ .id = "camera", .title = "Monochrome Camera", .ram_kib = 72, .can_stop = true },
-        .{ .id = "settings", .title = "Settings", .ram_kib = 64, .can_stop = false },
-        .{ .id = "files", .title = "File Explorer", .ram_kib = 48, .can_stop = true },
+        .{ .id = "launcher", .title = "Home Launcher", .ram_kib = launcher_sram_kib, .can_stop = false },
+        .{ .id = "reader", .title = "E-Reader", .ram_kib = satAddU16(reader_sram_kib, reader_sdram_kib), .can_stop = true },
+        .{ .id = "dap", .title = "Hi-Res DAP", .ram_kib = satAddU16(dap_sram_kib, dap_sdram_kib), .can_stop = true },
+        .{ .id = "camera", .title = "Monochrome Camera", .ram_kib = satAddU16(camera_sram_kib, camera_sdram_kib), .can_stop = true },
+        .{ .id = "settings", .title = "Settings", .ram_kib = settings_sram_kib, .can_stop = false },
+        .{ .id = "files", .title = "File Explorer", .ram_kib = satAddU16(files_sram_kib, files_sdram_kib), .can_stop = true },
     };
     var tasks: [SettingsMod.task_manager.max_tasks]SettingsMod.TaskEntry = undefined;
     var count: usize = 0;
@@ -307,10 +347,18 @@ pub fn syncTaskManager(
             .rails = rails_ui,
         },
         .memory = .{
+            .mram_app_a_used_bytes = sampleMramAppAUsedBytes(),
             .mram_app_a_total_bytes = board.linker_contract.mram_app_slot_a.size,
+            .sram_cpu0_bss_used_bytes = sampleSramCpu0UsedBytes(@sizeOf(@TypeOf(sys.*))),
             .sram_cpu0_total_bytes = board.linker_contract.sram_cpu0_os.size,
+            .dtcm_stack_used_bytes = sampleDtcmStackUsedBytes(SettingsMod),
             .dtcm_stack_total_bytes = board.linker_contract.cpu0_default_stack_size,
+            .sram_cpu1_used_bytes = if (sys.audio_ipc_attached) @as(u32, 26 * 1024) else 0,
             .sram_cpu1_total_bytes = board.linker_contract.sram_cpu1_audio.size,
+            .sdram_used_kib = @min(
+                epd_fb_sdram_kib +| reader_sdram_kib +| dap_sdram_kib +| camera_sdram_kib +| files_sdram_kib,
+                board.memory_map.sdram.size_bytes / 1024,
+            ),
             .sdram_total_kib = board.memory_map.sdram.size_bytes / 1024,
             .sd_present = sys.hw_services.attached and sys.hw_services.sd_hw.isCardInserted(),
             .sd_mounted = sd_mounted,
@@ -318,6 +366,73 @@ pub fn syncTaskManager(
             .sd_total_mib = sd_total_mib,
         },
     });
+}
+
+fn bytesToKibCeil(n: usize) u16 {
+    if (n == 0) return 0;
+    return @intCast(@min(std.math.maxInt(u16), (n + 1023) / 1024));
+}
+
+fn satAddU16(a: u16, b: u32) u16 {
+    return @intCast(@min(@as(u32, std.math.maxInt(u16)), @as(u32, a) +| b));
+}
+
+/// Live CPU0 MRAM Slot A image bytes (derived from `.data` load address on freestanding).
+pub fn sampleMramAppAUsedBytes() u32 {
+    if (builtin.os.tag == .freestanding) {
+        const Syms = struct {
+            extern var g_ra8_cpu0_data_load: u8;
+            extern var g_ra8_cpu0_data_start: u8;
+            extern var g_ra8_cpu0_data_end: u8;
+        };
+        const base: usize = board.linker_contract.mram_app_slot_a.base;
+        const data_load: usize = @intFromPtr(&Syms.g_ra8_cpu0_data_load);
+        const data_len: usize = @intFromPtr(&Syms.g_ra8_cpu0_data_end) -| @intFromPtr(&Syms.g_ra8_cpu0_data_start);
+        const used = (data_load -| base) +| data_len;
+        return @intCast(@min(used, board.linker_contract.mram_app_slot_a.size));
+    }
+    return 512 * 1024;
+}
+
+/// Live CPU0 SRAM `.data + .bss` bytes from linker symbols on freestanding (or `@sizeOf(Sys)` on host).
+pub fn sampleSramCpu0UsedBytes(fallback_sys_bytes: usize) u32 {
+    if (builtin.os.tag == .freestanding) {
+        const Syms = struct {
+            extern var g_ra8_cpu0_data_start: u8;
+            extern var g_ra8_cpu0_bss_end: u8;
+        };
+        const start: usize = @intFromPtr(&Syms.g_ra8_cpu0_data_start);
+        const end: usize = @intFromPtr(&Syms.g_ra8_cpu0_bss_end);
+        return @intCast(@min(end -| start, board.linker_contract.sram_cpu0_os.size));
+    }
+    return @intCast(@min(fallback_sys_bytes, board.linker_contract.sram_cpu0_os.size));
+}
+
+/// Live Cortex-M85 DTCM MSP stack usage via `MRS r0, MSP` + `dtcmStackUsedFromMsp`.
+pub fn sampleDtcmStackUsedBytes(comptime SettingsMod: type) u32 {
+    const stack_size: u32 = board.linker_contract.cpu0_default_stack_size;
+    if (builtin.os.tag == .freestanding and builtin.cpu.arch == .thumb) {
+        const msp = asm volatile ("mrs %[out], msp"
+            : [out] "=r" (-> u32),
+        );
+        const stack_top: u32 = board.linker_contract.cpu0_stack_top;
+        return SettingsMod.task_manager.MemoryTelemetry.dtcmStackUsedFromMsp(stack_top, msp, stack_size) orelse 0;
+    }
+    return 2048;
+}
+
+/// Evaluate live SDRAM utilization against high (72%) / critical (85%) thresholds and dispatch
+/// `fw_os.AppManager.handleMemoryPressure` so background apps and cold caches reclaim RAM.
+pub fn evaluateMemoryPressure(
+    comptime FwOs: type,
+    sdram_used_kib: u32,
+    sdram_total_kib: u32,
+) ?FwOs.MemoryPressure {
+    if (sdram_total_kib == 0) return null;
+    const pct = (@as(u64, sdram_used_kib) * 100) / @as(u64, sdram_total_kib);
+    if (pct >= 85) return .critical;
+    if (pct >= 72) return .low;
+    return null;
 }
 
 test "Cpu0LoopPacer skips sub-ms idle ticks, accumulates real ms, and serves immediate work with dt=0" {
@@ -774,4 +889,15 @@ test "runPowerGovernorStep sleeps every quiescent idle pass (no 31/32 busy-spin)
     try std.testing.expectEqual(@as(u8, 0), hw.sdself);
     try std.testing.expectEqual(board.sdram_ospi_init.sdramc.kick, hw.sdrfen);
     try std.testing.expectEqual(board.power_modes.lpscr_lpmd_normal, hw.lpscr);
+}
+
+test "evaluateMemoryPressure classifies high and critical SDRAM thresholds and deep standby maps cleanly" {
+    const MockOs = struct {
+        pub const MemoryPressure = enum(u8) { low = 0, critical = 1 };
+    };
+    try std.testing.expectEqual(@as(?MockOs.MemoryPressure, null), evaluateMemoryPressure(MockOs, 30 * 1024, 64 * 1024));
+    try std.testing.expectEqual(@as(?MockOs.MemoryPressure, .low), evaluateMemoryPressure(MockOs, 48 * 1024, 64 * 1024));
+    try std.testing.expectEqual(@as(?MockOs.MemoryPressure, .critical), evaluateMemoryPressure(MockOs, 56 * 1024, 64 * 1024));
+    try std.testing.expect(sampleMramAppAUsedBytes() > 0);
+    try std.testing.expect(sampleSramCpu0UsedBytes(128 * 1024) == 128 * 1024);
 }

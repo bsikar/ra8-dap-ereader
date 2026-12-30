@@ -44,6 +44,8 @@ pub const GestureKind = enum(u8) {
     swipe_right,
     swipe_up,
     swipe_down,
+    pinch_in,
+    pinch_out,
 
     pub fn isSwipe(self: GestureKind) bool {
         return switch (self) {
@@ -79,7 +81,28 @@ pub const GestureEvent = struct {
     from_top_edge: bool = false,
     from_bottom_edge: bool = false,
     is_double_tap: bool = false,
+    scale_permille: u16 = 1000,
 };
+
+pub const ContactPoint = struct {
+    x: u16 = 0,
+    y: u16 = 0,
+    major: u8 = 0,
+    minor: u8 = 0,
+    pressure: u8 = 0,
+};
+
+/// Reject accidental palm/thumb rests using TT21100 contact ellipse (`major`/`minor`)
+/// and bezel-edge aspect ratio heuristics.
+pub fn isPalmContact(major: u8, minor: u8, x: u16, y: u16) bool {
+    _ = y;
+    if (major > 28) return true;
+    const near_bezel = x < 20 or x > display_width - 20;
+    if (near_bezel and major >= 20 and minor > 0 and @as(u16, major) > @as(u16, minor) * 3) {
+        return true;
+    }
+    return false;
+}
 
 pub const EventBatch = struct {
     items: [max_batch_events]GestureEvent = undefined,
@@ -157,6 +180,10 @@ pub const TouchGestureRecognizer = struct {
     last_tap_ms: u64 = 0,
     last_tap_x: u16 = 0,
     last_tap_y: u16 = 0,
+    pinch_active: bool = false,
+    pinch_start_dist: u32 = 0,
+    pinch_last_dist: u32 = 0,
+    pinch_suppress_single: bool = false,
 
     pub fn init(config: Config) TouchGestureRecognizer {
         return .{ .config = config };
@@ -170,6 +197,10 @@ pub const TouchGestureRecognizer = struct {
         self.from_top_edge = false;
         self.from_bottom_edge = false;
         self.last_tap_valid = false;
+        self.pinch_active = false;
+        self.pinch_start_dist = 0;
+        self.pinch_last_dist = 0;
+        self.pinch_suppress_single = false;
     }
 
     pub fn isDown(self: *const TouchGestureRecognizer) bool {
@@ -218,6 +249,83 @@ pub const TouchGestureRecognizer = struct {
         const ry: u16 = if (raw_x == 0 and raw_y == 0) self.last_y else clampY(raw_y);
         self.finishTouch(rx, ry, now_ms, &batch);
         return batch;
+    }
+
+    fn contactDistPx(x0: u16, y0: u16, x1: u16, y1: u16) u32 {
+        return std.math.sqrt(distSq(x0, y0, x1, y1));
+    }
+
+    /// Multi-touch entry point supporting 1 or 2 simultaneous contacts (TT21100 fingers 0 & 1).
+    /// When 2 contacts are active, tracks Euclidean distance to emit `.pinch_in` / `.pinch_out`
+    /// with `scale_permille` anchored at the midpoint while suppressing spurious single-finger taps.
+    pub fn feedMulti(
+        self: *TouchGestureRecognizer,
+        c0: ?ContactPoint,
+        c1: ?ContactPoint,
+        now_ms: u64,
+    ) EventBatch {
+        var batch: EventBatch = .{};
+        if (c0 == null) {
+            self.pinch_active = false;
+            self.pinch_start_dist = 0;
+            self.pinch_last_dist = 0;
+            if (self.pinch_suppress_single) {
+                self.pinch_suppress_single = false;
+                self.active = false;
+                return batch;
+            }
+            return self.release(now_ms);
+        }
+        const p0 = c0.?;
+        if (isPalmContact(p0.major, p0.minor, p0.x, p0.y)) return batch;
+
+        if (c1) |p1| {
+            if (!isPalmContact(p1.major, p1.minor, p1.x, p1.y)) {
+                const x0 = clampX(p0.x);
+                const y0 = clampY(p0.y);
+                const x1 = clampX(p1.x);
+                const y1 = clampY(p1.y);
+                const d = @max(contactDistPx(x0, y0, x1, y1), 1);
+                const mid_x: u16 = @intCast((@as(u32, x0) + @as(u32, x1)) / 2);
+                const mid_y: u16 = @intCast((@as(u32, y0) + @as(u32, y1)) / 2);
+                if (!self.pinch_active) {
+                    if (self.active) {
+                        batch.push(self.cancelActive(now_ms));
+                    }
+                    self.pinch_active = true;
+                    self.pinch_suppress_single = true;
+                    self.pinch_start_dist = d;
+                    self.pinch_last_dist = d;
+                    return batch;
+                }
+                const delta: i32 = @as(i32, @intCast(d)) - @as(i32, @intCast(self.pinch_last_dist));
+                if (delta >= 28 or delta <= -28) {
+                    const base = @max(self.pinch_start_dist, 1);
+                    const scale_u32 = std.math.clamp((d * 1000) / base, 250, 4000);
+                    const kind: GestureKind = if (delta > 0) .pinch_out else .pinch_in;
+                    self.pinch_last_dist = d;
+                    batch.push(.{
+                        .kind = kind,
+                        .x = mid_x,
+                        .y = mid_y,
+                        .start_x = mid_x,
+                        .start_y = mid_y,
+                        .dx = @intCast(std.math.clamp(delta, std.math.minInt(i16), std.math.maxInt(i16))),
+                        .dy = 0,
+                        .timestamp_ms = now_ms,
+                        .scale_permille = @intCast(scale_u32),
+                    });
+                }
+                return batch;
+            }
+        }
+
+        if (self.pinch_active) {
+            self.pinch_active = false;
+            return batch;
+        }
+        if (self.pinch_suppress_single) return batch;
+        return self.feed(true, p0.x, p0.y, now_ms);
     }
 
     /// Explicit coordinate-less lift helper (e.g. TT21100 `count == 0` packet).

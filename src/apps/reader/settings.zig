@@ -361,9 +361,22 @@ pub const ReaderSettings = struct {
     auto_crop_margins: bool = false,
     fast_du_turns: bool = true,
     a2_for_scroll: bool = true,
+    dirty: bool = false,
 
     pub fn defaults() ReaderSettings {
         return .{};
+    }
+
+    pub fn markDirty(self: *ReaderSettings) void {
+        self.dirty = true;
+    }
+
+    pub fn clearDirty(self: *ReaderSettings) void {
+        self.dirty = false;
+    }
+
+    pub fn isDirty(self: *const ReaderSettings) bool {
+        return self.dirty;
     }
 
     pub fn normalize(self: *ReaderSettings) void {
@@ -383,6 +396,7 @@ pub const ReaderSettings = struct {
     pub fn setTextAlign(self: *ReaderSettings, align_mode: TextAlignment) void {
         self.text_align = align_mode;
         self.justify_text = (align_mode == .justified);
+        self.dirty = true;
     }
 
     pub fn effectiveFooterStyle(self: ReaderSettings) FooterStyle {
@@ -392,15 +406,18 @@ pub const ReaderSettings = struct {
     pub fn setFooterStyle(self: *ReaderSettings, style: FooterStyle) void {
         self.footer_style = style;
         self.show_progress_bar = (style != .hidden);
+        self.dirty = true;
     }
 
     pub fn cycleFooterInfoMode(self: *ReaderSettings) FooterInfoMode {
         self.footer_info_mode = self.footer_info_mode.next();
+        self.dirty = true;
         return self.footer_info_mode;
     }
 
     pub fn applyMarginPreset(self: *ReaderSettings, preset: MarginPreset) void {
         self.margins = preset.margins();
+        self.dirty = true;
     }
 
     pub fn matchingMarginPreset(self: ReaderSettings) ?MarginPreset {
@@ -418,6 +435,7 @@ pub const ReaderSettings = struct {
     pub fn stepFontSize(self: *ReaderSettings, delta_pt: i8) void {
         const next: i16 = @as(i16, self.font_size_pt) + @as(i16, delta_pt);
         self.font_size_pt = @intCast(std.math.clamp(next, min_font_size_pt, max_font_size_pt));
+        self.dirty = true;
     }
 
     pub fn stepFontSizePreset(self: *ReaderSettings, dir: i8) void {
@@ -425,6 +443,7 @@ pub const ReaderSettings = struct {
         const delta: i16 = if (dir > 0) step_font_size_pt else -@as(i16, step_font_size_pt);
         const next: i16 = @as(i16, self.font_size_pt) + delta;
         self.font_size_pt = @intCast(std.math.clamp(next, step_font_size_min_pt, step_font_size_max_pt));
+        self.dirty = true;
     }
 
     pub fn stepMarginH(self: *ReaderSettings, dir: i8) void {
@@ -433,6 +452,7 @@ pub const ReaderSettings = struct {
         const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.left) + delta, step_margin_h_min_px, step_margin_h_max_px));
         self.margins.left = next;
         self.margins.right = next;
+        self.dirty = true;
     }
 
     pub fn stepMarginV(self: *ReaderSettings, dir: i8) void {
@@ -441,11 +461,13 @@ pub const ReaderSettings = struct {
         const next: u16 = @intCast(std.math.clamp(@as(i32, self.margins.top) + delta, step_margin_v_min_px, step_margin_v_max_px));
         self.margins.top = next;
         self.margins.bottom = next;
+        self.dirty = true;
     }
 
     pub fn stepLineSpacing(self: *ReaderSettings, delta_pct: i16) void {
         const next: i32 = @as(i32, self.line_spacing_pct) + @as(i32, delta_pct);
         self.line_spacing_pct = @intCast(std.math.clamp(next, min_line_spacing_pct, max_line_spacing_pct));
+        self.dirty = true;
     }
 
     pub fn stepLineSpacingPreset(self: *ReaderSettings, dir: i8) void {
@@ -453,6 +475,7 @@ pub const ReaderSettings = struct {
         const delta: i32 = if (dir > 0) step_line_spacing_pct else -@as(i32, step_line_spacing_pct);
         const next: i32 = @as(i32, self.line_spacing_pct) + delta;
         self.line_spacing_pct = @intCast(std.math.clamp(next, step_line_spacing_min_pct, step_line_spacing_max_pct));
+        self.dirty = true;
     }
 
     pub fn stepParaSpacing(self: *ReaderSettings, dir: i8) void {
@@ -460,21 +483,25 @@ pub const ReaderSettings = struct {
         const delta: i16 = if (dir > 0) step_para_spacing_px else -@as(i16, step_para_spacing_px);
         const next: i16 = @as(i16, self.para_spacing_px) + delta;
         self.para_spacing_px = @intCast(std.math.clamp(next, min_para_spacing_px, max_para_spacing_px));
+        self.dirty = true;
     }
 
     pub fn setUniformMargins(self: *ReaderSettings, px: u16) void {
         const clamped = std.math.clamp(px, min_margin_px, max_margin_px);
         self.margins = .{ .top = clamped, .bottom = clamped, .left = clamped, .right = clamped };
+        self.dirty = true;
     }
 
     pub fn setGc16Cadence(self: *ReaderSettings, cadence: u8) void {
         self.gc16_cadence = @min(cadence, max_gc16_cadence);
+        self.dirty = true;
     }
 
     pub fn setGc16CadencePreset(self: *ReaderSettings, idx: usize) void {
         const cad = gc16_cadence_presets[@min(idx, gc16_cadence_presets.len - 1)];
         self.gc16_cadence = cad;
         self.fast_du_turns = (cad != 0);
+        self.dirty = true;
     }
 
     pub fn gc16PresetIndex(self: ReaderSettings) usize {
@@ -611,7 +638,18 @@ pub const ReaderSettings = struct {
             .a2_for_scroll = parseJsonBool(trimmed, "a2") orelse return error.InvalidJson,
         };
         s.normalize();
+        s.dirty = false;
         return s;
+    }
+
+    /// Alias for `encode` so persistence callers can use a uniform `serialize`/`deserialize` contract.
+    pub fn serialize(self: ReaderSettings, out: []u8) SettingsError!usize {
+        return self.encode(out);
+    }
+
+    /// Alias for `decode` so persistence callers can use a uniform `serialize`/`deserialize` contract.
+    pub fn deserialize(data: []const u8) SettingsError!ReaderSettings {
+        return decode(data);
     }
 };
 
@@ -842,6 +880,9 @@ test "settings v1 backward-compatible JSON decode, v2 fields roundtrip, and KORe
     var v2_buf: [ENCODED_LEN]u8 = undefined;
     const v2_len = try v2.encode(&v2_buf);
     const dec_v2 = try ReaderSettings.decode(v2_buf[0..v2_len]);
+    try std.testing.expect(v2.isDirty());
+    try std.testing.expect(!dec_v2.isDirty());
+    v2.clearDirty();
     try std.testing.expectEqual(v2, dec_v2);
     try std.testing.expectEqual(FooterStyle.compact, dec_v2.effectiveFooterStyle());
 
@@ -922,4 +963,24 @@ test "margin presets, footer info cycle persistence, and one-handed tap-zone pre
     try std.testing.expectEqual(@as(?MarginPreset, .wide), dec.matchingMarginPreset());
 
     try std.testing.expectEqual(FooterInfoMode.page_count, s.cycleFooterInfoMode());
+}
+
+test "ReaderSettings dirty tracking hooks and serialize/deserialize aliases" {
+    var s = ReaderSettings.defaults();
+    try std.testing.expect(!s.isDirty());
+
+    s.stepFontSizePreset(1);
+    try std.testing.expect(s.isDirty());
+    s.clearDirty();
+    try std.testing.expect(!s.isDirty());
+
+    s.markDirty();
+    try std.testing.expect(s.isDirty());
+
+    var buf: [ENCODED_LEN]u8 = undefined;
+    const n = try s.serialize(&buf);
+    const dec = try ReaderSettings.deserialize(buf[0..n]);
+    try std.testing.expect(!dec.isDirty());
+    s.clearDirty();
+    try std.testing.expectEqual(s, dec);
 }

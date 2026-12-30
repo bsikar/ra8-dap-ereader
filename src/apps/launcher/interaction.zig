@@ -24,6 +24,7 @@ pub const HitResult = enum(u8) {
     shade_warm_slider,
     shade_cool_slider,
     shade_toggle_tile,
+    shade_preset_pill,
     shade_clean_refresh_tile,
     shade_tile_open_settings,
     core_card_launch,
@@ -31,6 +32,7 @@ pub const HitResult = enum(u8) {
     recent_item_launch,
     hero_book_launch,
     now_playing_launch,
+    now_playing_play_pause,
 };
 
 /// Single-source-of-truth rect for the compact `x` dismiss pill in the QuickShade header.
@@ -60,83 +62,118 @@ pub fn cleanRefreshTileRect(lo: *const layout.Layout) layout.Rect {
 
 /// Pixel-accurate touch controller driven by single-source-of-truth `layout.zig`.
 pub const TouchController = struct {
+    /// Routes QuickShade overlay touch events without leaving the active app.
+    /// Returns `.none` when QuickShade is closed and the touch is not a top-edge pull-down.
+    pub fn handleOverlayTouch(app: *launcher_app.LauncherApp, vw: u16, vh: u16, input: TouchInput) HitResult {
+        if (vw == 0 or vh == 0) return .none;
+        const lo = layout.Layout.computeDefault(vw, vh);
+        const px: i32 = input.x;
+        const py: i32 = input.y;
+
+        if (!app.shade.open) {
+            if (input.kind == .swipe_down and input.y < 140) {
+                app.handleAction(.shade_open);
+                return .shade_opened;
+            }
+            return .none;
+        }
+
+        if (input.kind == .swipe_up or (input.kind == .tap and input.y >= lo.shade_panel.bottom())) {
+            app.handleAction(.shade_close);
+            return .shade_closed;
+        }
+        if (input.kind == .long_press) {
+            if (lo.shade_warm_row.contains(px, py) or lo.shade_warm_hit.contains(px, py) or
+                lo.shade_cool_row.contains(px, py) or lo.shade_cool_hit.contains(px, py) or
+                lo.shade_eyebrow_left.contains(px, py))
+            {
+                app.handleAction(.{ .open_settings_section = .frontlight });
+                return .shade_tile_open_settings;
+            }
+            for (lo.shade_toggles, 0..) |tile_r, slot| {
+                if (tile_r.contains(px, py)) {
+                    const sec: launcher_app.SettingsSection = switch (slot) {
+                        0 => .wifi,
+                        1 => .bluetooth,
+                        2 => .audio_route,
+                        else => .frontlight,
+                    };
+                    app.handleAction(.{ .open_settings_section = sec });
+                    return .shade_tile_open_settings;
+                }
+            }
+            return .none;
+        }
+        const slider_px: i32 = @min(px, @as(i32, vw) - 1);
+        if (lo.shade_warm_hit.contains(slider_px, py) and lo.shade_warm_slider.w > 0) {
+            const dx: u32 = @min(@as(u32, input.x -| lo.shade_warm_slider.x), @as(u32, lo.shade_warm_slider.w));
+            const pct: u8 = @intCast(@min((dx * 100) / lo.shade_warm_slider.w, 100));
+            app.handleAction(.{ .shade_set_warm = pct });
+            return .shade_warm_slider;
+        }
+        if (lo.shade_cool_hit.contains(slider_px, py) and lo.shade_cool_slider.w > 0) {
+            const dx: u32 = @min(@as(u32, input.x -| lo.shade_cool_slider.x), @as(u32, lo.shade_cool_slider.w));
+            const pct: u8 = @intCast(@min((dx * 100) / lo.shade_cool_slider.w, 100));
+            app.handleAction(.{ .shade_set_cool = pct });
+            return .shade_cool_slider;
+        }
+        if (input.kind == .tap) {
+            if (shadeClosePillRect(&lo).contains(px, py)) {
+                app.handleAction(.shade_close);
+                return .shade_closed;
+            }
+            if (cleanRefreshTileRect(&lo).contains(px, py)) {
+                app.handleAction(.shade_clean_refresh);
+                return .shade_clean_refresh_tile;
+            }
+            for (lo.shade_toggles, 0..) |tile_r, slot| {
+                if (tile_r.contains(px, py)) {
+                    switch (slot) {
+                        0 => app.handleAction(.shade_toggle_wifi),
+                        1 => app.handleAction(.shade_toggle_bt),
+                        2 => app.handleAction(.shade_cycle_audio_route),
+                        else => app.handleAction(.shade_cycle_refresh_mode),
+                    }
+                    return .shade_toggle_tile;
+                }
+            }
+            const presets = [_]launcher_app.FrontlightPreset{
+                .off,
+                .night_warm,
+                .reading_balanced,
+                .daylight_cool,
+            };
+            for (lo.shade_presets, 0..) |pill_r, slot| {
+                if (!pill_r.isEmpty() and pill_r.contains(px, py)) {
+                    app.handleAction(.{ .shade_frontlight_preset = presets[slot] });
+                    return .shade_preset_pill;
+                }
+            }
+        }
+        return .none;
+    }
+
     pub fn handleTouch(app: *launcher_app.LauncherApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         if (vw == 0 or vh == 0) return .none;
         const lo = layout.Layout.computeDefault(vw, vh);
         const px: i32 = input.x;
         const py: i32 = input.y;
 
-        // Top-edge swipe down opens QuickShade
-        if (!app.shade.open and input.kind == .swipe_down and input.y < 140) {
-            app.handleAction(.shade_open);
-            return .shade_opened;
-        }
-
-        if (app.shade.open) {
-            if (input.kind == .swipe_up or (input.kind == .tap and input.y >= lo.shade_panel.bottom())) {
-                app.handleAction(.shade_close);
-                return .shade_closed;
-            }
-            if (input.kind == .long_press) {
-                if (lo.shade_warm_row.contains(px, py) or lo.shade_warm_hit.contains(px, py) or
-                    lo.shade_cool_row.contains(px, py) or lo.shade_cool_hit.contains(px, py) or
-                    lo.shade_eyebrow_left.contains(px, py))
-                {
-                    app.handleAction(.{ .open_settings_section = .frontlight });
-                    return .shade_tile_open_settings;
-                }
-                for (lo.shade_toggles, 0..) |tile_r, slot| {
-                    if (tile_r.contains(px, py)) {
-                        const sec: launcher_app.SettingsSection = switch (slot) {
-                            0 => .wifi,
-                            1 => .bluetooth,
-                            2 => .audio_route,
-                            else => .frontlight,
-                        };
-                        app.handleAction(.{ .open_settings_section = sec });
-                        return .shade_tile_open_settings;
-                    }
-                }
-                return .none;
-            }
-            const slider_px: i32 = @min(px, @as(i32, vw) - 1);
-            if (lo.shade_warm_hit.contains(slider_px, py) and lo.shade_warm_slider.w > 0) {
-                const dx: u32 = @min(@as(u32, input.x -| lo.shade_warm_slider.x), @as(u32, lo.shade_warm_slider.w));
-                const pct: u8 = @intCast(@min((dx * 100) / lo.shade_warm_slider.w, 100));
-                app.handleAction(.{ .shade_set_warm = pct });
-                return .shade_warm_slider;
-            }
-            if (lo.shade_cool_hit.contains(slider_px, py) and lo.shade_cool_slider.w > 0) {
-                const dx: u32 = @min(@as(u32, input.x -| lo.shade_cool_slider.x), @as(u32, lo.shade_cool_slider.w));
-                const pct: u8 = @intCast(@min((dx * 100) / lo.shade_cool_slider.w, 100));
-                app.handleAction(.{ .shade_set_cool = pct });
-                return .shade_cool_slider;
-            }
-            if (input.kind == .tap) {
-                if (shadeClosePillRect(&lo).contains(px, py)) {
-                    app.handleAction(.shade_close);
-                    return .shade_closed;
-                }
-                if (cleanRefreshTileRect(&lo).contains(px, py)) {
-                    app.handleAction(.shade_clean_refresh);
-                    return .shade_clean_refresh_tile;
-                }
-                for (lo.shade_toggles, 0..) |tile_r, slot| {
-                    if (tile_r.contains(px, py)) {
-                        switch (slot) {
-                            0 => app.handleAction(.shade_toggle_wifi),
-                            1 => app.handleAction(.shade_toggle_bt),
-                            2 => app.handleAction(.shade_cycle_audio_route),
-                            else => app.handleAction(.shade_cycle_refresh_mode),
-                        }
-                        return .shade_toggle_tile;
-                    }
-                }
-            }
-            return .none;
+        if (app.shade.open or (input.kind == .swipe_down and input.y < 140)) {
+            return handleOverlayTouch(app, vw, vh, input);
         }
 
         if (input.kind != .tap) return .none;
+
+        // Subtle top pull-down handle tap opens QuickShade
+        if (!lo.home_pull_handle.isEmpty() and
+            px >= @as(i32, lo.home_pull_handle.x) - 36 and
+            px <= @as(i32, lo.home_pull_handle.right()) + 36 and
+            py <= @as(i32, lo.home_pull_handle.bottom()) + 12)
+        {
+            app.handleAction(.shade_open);
+            return .shade_opened;
+        }
 
         // 2x2 Featured Core Cards (exact layout.zig rects incl. emu/e2e_boot.zig DAP tap)
         for (lo.core_cards, 0..) |card_r, i| {
@@ -148,7 +185,7 @@ pub const TouchController = struct {
             }
         }
 
-        // Third-party .fwapp 3-column strip (when registered) OR "Currently Reading" hero card
+        // Third-party .fwapp 3-column strip AND "Currently Reading" hero card (always visible!)
         if (app.reg.thirdPartyCount() > 0) {
             var slot_idx: usize = 0;
             for (app.reg.entries[0..app.reg.count], 0..) |*entry, idx| {
@@ -160,6 +197,10 @@ pub const TouchController = struct {
                     return .fwapp_tile_launch;
                 }
                 slot_idx += 1;
+            }
+            if (!lo.hero_card_compact.isEmpty() and lo.hero_card_compact.contains(px, py)) {
+                app.handleAction(.{ .launch_app_id = "reader" });
+                return .hero_book_launch;
             }
         } else if (lo.hero_card.contains(px, py)) {
             app.handleAction(.{ .launch_app_id = "reader" });
@@ -175,8 +216,13 @@ pub const TouchController = struct {
             }
         }
 
-        // Bottom "Now Playing" mini-bar (launches DAP)
+        // Bottom "Now Playing" mini-bar: dedicated Pause/Play hitbox on right, body launches DAP
         if (lo.mini_bar.contains(px, py)) {
+            const has_track = app.live_audio.playing or app.live_audio.title().len > 0;
+            if (has_track and !lo.mini_bar_play_pause.isEmpty() and lo.mini_bar_play_pause.contains(px, py)) {
+                app.handleAction(.mini_bar_toggle_play_pause);
+                return .now_playing_play_pause;
+            }
             app.handleAction(.{ .launch_app_id = "dap" });
             return .now_playing_launch;
         }
@@ -456,4 +502,85 @@ test "launcher touch preserves e2e_boot DAP center, launches hero book card, and
         try std.testing.expect(!home.shade.open);
         try std.testing.expectEqual(@as(?launcher_app.SettingsSection, tc.expected), home.consumePendingSettingsSection());
     }
+}
+
+test "launcher interaction supports frontlight presets, stacked Currently Reading with fwapps, mini-bar pause hitbox, and system overlay" {
+    var home = launcher_app.LauncherApp.init();
+    home.handleAction(.{ .register_fwapp = .{
+        .id = "chess.fwapp",
+        .title = "Chess",
+        .version = "1.0.0",
+        .signature_verified = true,
+    } });
+
+    // Even with a .fwapp installed, Currently Reading compact hero card remains tappable.
+    const lo = layout.Layout.computeDefault(1072, 1408);
+    try std.testing.expect(!lo.hero_card_compact.isEmpty());
+    try std.testing.expectEqual(HitResult.hero_book_launch, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.hero_card_compact.x + lo.hero_card_compact.w / 2,
+        .y = lo.hero_card_compact.y + lo.hero_card_compact.h / 2,
+    }));
+    try std.testing.expectEqualStrings("reader", home.consumeLaunchIntent().?);
+
+    // Mini-bar Pause/Play hitbox toggles playback without launching DAP!
+    const HookCtx = struct { toggles: u32 = 0 };
+    var hctx = HookCtx{};
+    home.attachAudioPlayPauseHook(.{
+        .ctx = &hctx,
+        .toggle_play_pause_fn = struct {
+            fn f(raw: ?*anyopaque) void {
+                const c: *HookCtx = @ptrCast(@alignCast(raw.?));
+                c.toggles += 1;
+            }
+        }.f,
+    });
+    home.syncAudioStatus(.{ .playing = true, .title = "Kind of Blue", .artist = "Miles Davis" });
+    try std.testing.expectEqual(HitResult.now_playing_play_pause, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.mini_bar_play_pause.x + lo.mini_bar_play_pause.w / 2,
+        .y = lo.mini_bar_play_pause.y + lo.mini_bar_play_pause.h / 2,
+    }));
+    try std.testing.expect(!home.live_audio.playing);
+    try std.testing.expectEqual(@as(u32, 1), hctx.toggles);
+    try std.testing.expect(home.consumeLaunchIntent() == null);
+
+    // Tapping again resumes playback from paused state.
+    try std.testing.expectEqual(HitResult.now_playing_play_pause, TouchController.handleTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.mini_bar_play_pause.x + lo.mini_bar_play_pause.w / 2,
+        .y = lo.mini_bar_play_pause.y + lo.mini_bar_play_pause.h / 2,
+    }));
+    try std.testing.expect(home.live_audio.playing);
+
+    // QuickShade overlay routing + 4 frontlight preset pills (Off, Night, Reading, Daylight).
+    try std.testing.expectEqual(HitResult.none, TouchController.handleOverlayTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = 500,
+        .y = 500,
+    }));
+    try std.testing.expectEqual(HitResult.shade_opened, TouchController.handleOverlayTouch(&home, 1072, 1408, .{
+        .kind = .swipe_down,
+        .x = 500,
+        .y = 30,
+    }));
+    try std.testing.expect(home.shade.open);
+    // Tap "Night" preset (index 1 -> warm 45, cool 5)
+    const night_r = lo.shade_presets[1];
+    try std.testing.expectEqual(HitResult.shade_preset_pill, TouchController.handleOverlayTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = night_r.x + night_r.w / 2,
+        .y = night_r.y + night_r.h / 2,
+    }));
+    try std.testing.expectEqual(@as(u8, 45), home.shade.frontlight_warm_pct);
+    try std.testing.expectEqual(@as(u8, 5), home.shade.frontlight_cool_pct);
+    // Tap "Off" preset (index 0 -> 0, 0)
+    const off_r = lo.shade_presets[0];
+    try std.testing.expectEqual(HitResult.shade_preset_pill, TouchController.handleOverlayTouch(&home, 1072, 1408, .{
+        .kind = .tap,
+        .x = off_r.x + off_r.w / 2,
+        .y = off_r.y + off_r.h / 2,
+    }));
+    try std.testing.expectEqual(@as(u8, 0), home.shade.frontlight_warm_pct);
+    try std.testing.expectEqual(@as(u8, 0), home.shade.frontlight_cool_pct);
 }

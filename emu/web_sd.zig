@@ -361,8 +361,9 @@ pub fn formatStoreFat32(store: SectorStore, label: []const u8) !void {
 pub fn validateSdRelPath(rel_path: []const u8) error{InvalidSdPath}!void {
     if (rel_path.len == 0 or rel_path.len > max_sd_path_len) return error.InvalidSdPath;
     if (rel_path[0] == '/' or rel_path[rel_path.len - 1] == '/') return error.InvalidSdPath;
+    if (!std.unicode.utf8ValidateSlice(rel_path)) return error.InvalidSdPath;
     for (rel_path) |c| {
-        if (c == 0 or c == '\\' or c < 0x20 or c >= 0x7F) return error.InvalidSdPath;
+        if (c == 0 or c == '\\' or c < 0x20 or c == 0x7F) return error.InvalidSdPath;
         switch (c) {
             ':', '*', '?', '"', '<', '>', '|' => return error.InvalidSdPath,
             else => {},
@@ -461,7 +462,9 @@ pub fn upsertFileStreaming(
     var prev_tail: u32 = 0;
     errdefer if (first_clus >= 2) {
         setLock(locks, &locked, true);
-        fat.invalidate();
+        // Flush any newly linked FAT entries before walking & freeing the chain so
+        // clusters allocated across a FAT sector boundary are never leaked.
+        fat.flush() catch {};
         fat.freeChain(first_clus) catch {};
         fat.flush() catch {};
         fat.updateFsInfo();
@@ -867,4 +870,11 @@ test "web_sd formats 4 GiB sparse FAT32 image with zero RAM spike" {
     const sum = summarizeStore(gpa, dc.store());
     try std.testing.expectEqual(@as(usize, 1), sum.file_count);
     try std.testing.expectEqual(@as(u64, ss.data.len), sum.total_bytes);
+}
+
+test "web_sd validates valid UTF-8 filenames and rejects malformed UTF-8 or control chars" {
+    try validateSdRelPath("BOOKS/caf\xC3\xA9.epub");
+    try validateSdRelPath("BOOKS/\xE3\x83\xAF\xE3\x83\xB3\xE3\x83\x94\xE3\x83\xBC\xE3\x82\xB9.cbz");
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/bad\xFFname.epub"));
+    try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/del\x7Fname.epub"));
 }

@@ -9,6 +9,7 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const settings_app = @import("app.zig");
 const settings_interaction = @import("interaction.zig");
+const settings_layout = @import("layout.zig");
 const settings_render = @import("render.zig");
 const task_manager = @import("task_manager.zig");
 
@@ -57,6 +58,14 @@ pub fn Adapter(comptime Os: type) type {
                                 self.inner.dirty_refresh = .fast_du;
                                 return true;
                             }
+                            if (self.inner.section == .wifi and !self.inner.wifi_kb_open) {
+                                const lo = settings_layout.Layout.compute(ctx.viewport.w, ctx.viewport.h);
+                                if (self.inner.wifi.pageNext(lo.wifiVisibleRows())) {
+                                    self.inner.dirty_refresh = .fast_du;
+                                    return true;
+                                }
+                                return false;
+                            }
                             if (self.inner.section == .apps and self.inner.apps.modal == .none) {
                                 self.inner.apps.selectTab(if (self.inner.apps.tab == .installed) .install_from_sd else .installed);
                                 self.inner.dirty_refresh = .quality_gc16;
@@ -79,6 +88,14 @@ pub fn Adapter(comptime Os: type) type {
                                 self.inner.menu_index = (self.inner.menu_index + menu_sections.len - 1) % menu_sections.len;
                                 self.inner.dirty_refresh = .fast_du;
                                 return true;
+                            }
+                            if (self.inner.section == .wifi and !self.inner.wifi_kb_open) {
+                                const lo = settings_layout.Layout.compute(ctx.viewport.w, ctx.viewport.h);
+                                if (self.inner.wifi.pagePrev(lo.wifiVisibleRows())) {
+                                    self.inner.dirty_refresh = .fast_du;
+                                    return true;
+                                }
+                                return false;
                             }
                             if (self.inner.section == .apps and self.inner.apps.modal == .none) {
                                 self.inner.apps.selectTab(if (self.inner.apps.tab == .installed) .install_from_sd else .installed);
@@ -149,6 +166,7 @@ pub fn Adapter(comptime Os: type) type {
                     return true;
                 },
                 .focus_lost => {
+                    self.inner.closeWifiPassphraseKeyboard();
                     self.inner.reset.cancel();
                     return false;
                 },
@@ -167,6 +185,7 @@ pub fn Adapter(comptime Os: type) type {
 
         pub fn onSuspend(self: *Self, ctx: *Os.AppContext) void {
             _ = ctx;
+            self.inner.closeWifiPassphraseKeyboard();
             self.inner.reset.cancel();
             self.inner.apps.dismissModal();
         }

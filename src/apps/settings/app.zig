@@ -6,11 +6,13 @@
 //! Apps (.fwapp), Thermal, About/Versions, fw_ota Update, and Factory Reset screens.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const connectivity = @import("connectivity.zig");
 const device = @import("device.zig");
 const system = @import("system.zig");
 const apps_manager = @import("apps_manager.zig");
 const task_manager = @import("task_manager.zig");
+const fmt_text = @import("text.zig");
 
 pub const Section = enum(u8) {
     root_menu,
@@ -60,6 +62,9 @@ pub const menu_sections = [_]Section{
 pub const RadioControlHook = connectivity.RadioControlHook;
 pub const AppInstallerHook = apps_manager.AppInstallerHook;
 pub const TaskControlHook = task_manager.TaskControlHook;
+pub const ClearCachesHook = device.ClearCachesHook;
+pub const ClockInfo = device.ClockInfo;
+pub const SystemNotice = device.SystemNotice;
 
 /// Live Task Manager feed pushed by the platform (`main.zig`). `null` fields
 /// leave the previous sample untouched; `tasks` replaces the whole task table.
@@ -97,6 +102,7 @@ pub const Action = union(enum) {
     display_set_gc16_cadence: u8,
     power_toggle_charge_limit_80,
     storage_safe_eject_sd,
+    storage_clear_caches,
     ota_check,
     ota_apply,
     ota_commit_reboot,
@@ -108,6 +114,8 @@ pub const Action = union(enum) {
     update_power: device.PowerStatus,
     update_thermal: device.ThermalTelemetry,
     update_storage: device.StorageInfo,
+    update_clock: device.ClockInfo,
+    update_notice: device.SystemNotice,
     update_wifi_radio: connectivity.WifiRadioTelemetry,
     update_bt_radio: struct {
         device_id: ?u32 = null,
@@ -128,11 +136,19 @@ pub const SettingsApp = struct {
     storage: device.StorageInfo = .{},
     thermal: device.ThermalTelemetry = .{},
     about: system.AboutInfo = .{},
+    clock: device.ClockInfo = .{},
+    notice: device.SystemNotice = .{},
     ota: system.OtaController = system.OtaController.init(),
     reset: system.FactoryResetController = system.FactoryResetController.init(),
     apps: apps_manager.AppsManager = .{},
     tasks: task_manager.TaskManagerApp = .{},
+    wifi_kb_open: bool = false,
+    wifi_kb: ui_gfx.keyboard.KeyboardState = .{},
+    wifi_kb_error: ?[]const u8 = null,
     radio_hook: ?RadioControlHook = null,
+    clear_caches_hook: ?ClearCachesHook = null,
+    storage_status_buf: [64]u8 = @splat(0),
+    storage_status_len: u8 = 0,
     dirty_refresh: RefreshHint = .quality_gc16,
 
     pub fn init() SettingsApp {
@@ -172,14 +188,61 @@ pub const SettingsApp = struct {
         self.tasks.hook = null;
     }
 
+    pub fn attachClearCachesHook(self: *SettingsApp, hook: ClearCachesHook) void {
+        self.clear_caches_hook = hook;
+    }
+
+    pub fn detachClearCachesHook(self: *SettingsApp) void {
+        self.clear_caches_hook = null;
+    }
+
+    pub fn storageStatusMessage(self: *const SettingsApp) []const u8 {
+        return self.storage_status_buf[0..self.storage_status_len];
+    }
+
+    fn setStorageStatus(self: *SettingsApp, msg: []const u8) void {
+        self.storage_status_len = ui_gfx.copyBounded(self.storage_status_buf.len, &self.storage_status_buf, msg);
+    }
+
+    pub fn openWifiPassphraseKeyboard(self: *SettingsApp) void {
+        self.wifi_kb.reset("", 63, "Enter Wi-Fi passphrase", true);
+        self.wifi_kb_open = true;
+        self.wifi_kb_error = null;
+        self.dirty_refresh = .quality_gc16;
+    }
+
+    pub fn closeWifiPassphraseKeyboard(self: *SettingsApp) void {
+        if (!self.wifi_kb_open and self.wifi_kb_error == null) return;
+        self.wifi_kb_open = false;
+        self.wifi_kb_error = null;
+        self.dirty_refresh = .quality_gc16;
+    }
+
+    pub fn setClock(self: *SettingsApp, clock: device.ClockInfo) void {
+        self.clock = clock;
+        if (self.section == .about or self.section == .display) self.dirty_refresh = .fast_du;
+    }
+
+    pub fn setSystemNotice(self: *SettingsApp, notice: device.SystemNotice) void {
+        self.notice = notice;
+        self.dirty_refresh = .fast_du;
+    }
+
+    pub fn clearSystemNotice(self: *SettingsApp) void {
+        self.notice.clear();
+        self.dirty_refresh = .fast_du;
+    }
+
     /// Pushes live task, CPU, power-rail, and memory telemetry into the Task Manager section.
     pub fn updateTaskData(self: *SettingsApp, feed: TaskDataFeed) void {
         const tm = &self.tasks;
         if (feed.tasks) |list| {
             const sel = tm.selected_task;
+            const prev_scroll = tm.scroll_offset;
             tm.clearTasks();
             for (list) |entry| _ = tm.registerTask(entry);
             tm.selected_task = if (tm.task_count == 0) 0 else @min(sel, tm.task_count - 1);
+            tm.scroll_offset = if (tm.task_count == 0) 0 else @min(prev_scroll, tm.task_count - 1);
         }
         if (feed.cpu0_active_pct != null or feed.cpu0_wfi_pct != null) {
             tm.updateCpuTelemetry(feed.cpu0_active_pct orelse tm.cpu0_active_pct, feed.cpu0_wfi_pct, feed.audio_state orelse tm.audio_daemon_state);
@@ -214,6 +277,7 @@ pub const SettingsApp = struct {
         switch (action) {
             .open_section => |sec| {
                 self.section = sec;
+                if (sec != .wifi) self.closeWifiPassphraseKeyboard();
                 if (sec != .factory_reset) {
                     self.reset.cancel();
                 }
@@ -221,6 +285,10 @@ pub const SettingsApp = struct {
                 self.dirty_refresh = .quality_gc16;
             },
             .back => {
+                if (self.section == .wifi and self.wifi_kb_open) {
+                    self.closeWifiPassphraseKeyboard();
+                    return;
+                }
                 if (self.section == .apps and self.apps.modal != .none) {
                     self.apps.dismissModal();
                     self.dirty_refresh = .quality_gc16;
@@ -242,6 +310,7 @@ pub const SettingsApp = struct {
                         }
                     }
                 }
+                if (!next) self.closeWifiPassphraseKeyboard();
                 self.wifi.setEnabled(next);
                 self.dirty_refresh = .fast_du;
             },
@@ -415,6 +484,27 @@ pub const SettingsApp = struct {
                 _ = self.storage.safeEjectSd();
                 self.dirty_refresh = .fast_du;
             },
+            .storage_clear_caches => {
+                if (self.clear_caches_hook) |hook| {
+                    if (hook.clearCaches) |clear_fn| {
+                        if (!clear_fn(hook.ctx)) {
+                            self.setStorageStatus("Cache clear failed");
+                            self.dirty_refresh = .fast_du;
+                            return;
+                        }
+                    }
+                }
+                const freed = self.storage.clearCaches();
+                var sbuf: [24]u8 = undefined;
+                var msg_buf: [64]u8 = undefined;
+                const sz = device.StorageInfo.formatSizeMib(freed, &sbuf);
+                const msg = if (freed > 0)
+                    fmt_text.print(&msg_buf, "Cleared {s} of caches", .{sz})
+                else
+                    "Caches cleared (0 MB freed)";
+                self.setStorageStatus(msg);
+                self.dirty_refresh = .fast_du;
+            },
             .ota_check => {
                 _ = self.ota.checkForUpdate(self.wifi.state == .connected);
                 self.dirty_refresh = .fast_du;
@@ -457,6 +547,14 @@ pub const SettingsApp = struct {
             },
             .update_storage => |st| {
                 self.storage = st;
+                self.dirty_refresh = .fast_du;
+            },
+            .update_clock => |clk| {
+                self.clock = clk;
+                self.dirty_refresh = .fast_du;
+            },
+            .update_notice => |nt| {
+                self.notice = nt;
                 self.dirty_refresh = .fast_du;
             },
             .update_wifi_radio => |wt| {
@@ -805,4 +903,71 @@ test "settings RadioControlHook executes all 9 callbacks with honest failure han
 
     s.detachRadioControlHook();
     try std.testing.expect(!s.wifi.radio_attached and !s.bt.radio_attached);
+}
+
+test "settings storage clear caches hook, wifi keyboard lifecycle, clock/notice, and task scroll preservation" {
+    const MockCache = struct {
+        calls: u32 = 0,
+        allow: bool = true,
+        fn clear(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            return self.allow;
+        }
+    };
+    var mc = MockCache{};
+    var s = SettingsApp.init();
+    s.storage = .{
+        .sd_present = true,
+        .sd_mounted = true,
+        .stats_valid = true,
+        .sd_total_mib = 65_536,
+        .sd_books_mib = 1_024,
+        .sd_caches_mib = 256,
+    };
+    s.attachClearCachesHook(.{ .ctx = &mc, .clearCaches = MockCache.clear });
+    s.handleAction(.storage_clear_caches);
+    try std.testing.expectEqual(@as(u32, 1), mc.calls);
+    try std.testing.expectEqual(@as(u32, 0), s.storage.sd_caches_mib);
+    try std.testing.expectEqualStrings("Cleared 256 MB of caches", s.storageStatusMessage());
+
+    // Failure leaves caches untouched and reports failure.
+    s.storage.sd_caches_mib = 128;
+    mc.allow = false;
+    s.handleAction(.storage_clear_caches);
+    try std.testing.expectEqual(@as(u32, 128), s.storage.sd_caches_mib);
+    try std.testing.expectEqualStrings("Cache clear failed", s.storageStatusMessage());
+    s.detachClearCachesHook();
+
+    // Wi-Fi keyboard opens cleanly and closes on Back before leaving Wi-Fi section.
+    s.openSection(.wifi);
+    s.openWifiPassphraseKeyboard();
+    try std.testing.expect(s.wifi_kb_open);
+    try std.testing.expect(s.wifi_kb.masked);
+    s.handleAction(.back);
+    try std.testing.expect(!s.wifi_kb_open);
+    try std.testing.expectEqual(Section.wifi, s.section);
+    s.handleAction(.back);
+    try std.testing.expectEqual(Section.root_menu, s.section);
+
+    // Clock & Safe Mode notice actions.
+    s.handleAction(.{ .update_clock = .{ .year = 2026, .month = 12, .day = 30, .hour = 14, .minute = 22, .tz_offset_min = 0, .rtc_synced = true } });
+    try std.testing.expectEqual(@as(?u16, 2026), s.clock.year);
+    var n = device.SystemNotice{ .safe_mode = true };
+    n.setReason("Safe mode active");
+    s.handleAction(.{ .update_notice = n });
+    try std.testing.expect(s.notice.isActive());
+    s.clearSystemNotice();
+    try std.testing.expect(!s.notice.isActive());
+
+    // updateTaskData preserves scroll_offset when task table refreshes.
+    var list: [8]task_manager.TaskEntry = undefined;
+    for (&list, 0..) |*t, i| {
+        var idb: [12]u8 = undefined;
+        t.* = task_manager.TaskEntry.init(fmt_text.print(&idb, "app{d}", .{i}), "App", .fwapp, .paused, 32, 10, true);
+    }
+    s.updateTaskData(.{ .tasks = &list });
+    s.tasks.scroll_offset = 4;
+    s.updateTaskData(.{ .tasks = &list });
+    try std.testing.expectEqual(@as(usize, 4), s.tasks.scroll_offset);
 }

@@ -18,6 +18,7 @@ fn handleFrontlightSliders(ctrl: anytype, lo: layout_mod.SettingsLayout, x: u16,
     if (lo.bright_hit.contains(x, y) and lo.bright_hit.w > 0) {
         const pct: u8 = @intCast(@min((@as(u32, x - lo.bright_hit.x) * 100) / lo.bright_hit.w, 100));
         ctrl.settings.frontlight.setCustom(pct, ctrl.settings.frontlight.warmth_pct);
+        ctrl.settings.markDirty();
         ctrl.frontlight_dirty = true;
         ctrl.settings_dirty = true;
         ctrl.markDirty(.du_fast);
@@ -26,6 +27,7 @@ fn handleFrontlightSliders(ctrl: anytype, lo: layout_mod.SettingsLayout, x: u16,
     if (lo.warm_hit.contains(x, y) and lo.warm_hit.w > 0) {
         const pct: u8 = @intCast(@min((@as(u32, x - lo.warm_hit.x) * 100) / lo.warm_hit.w, 100));
         ctrl.settings.frontlight.setCustom(ctrl.settings.frontlight.brightness_pct, pct);
+        ctrl.settings.markDirty();
         ctrl.frontlight_dirty = true;
         ctrl.settings_dirty = true;
         ctrl.markDirty(.du_fast);
@@ -35,6 +37,7 @@ fn handleFrontlightSliders(ctrl: anytype, lo: layout_mod.SettingsLayout, x: u16,
 }
 
 fn markFormattingChanged(ctrl: anytype) void {
+    ctrl.settings.markDirty();
     ctrl.reflow_dirty = true;
     ctrl.settings_dirty = true;
     ctrl.markDirty(.gc16_full);
@@ -130,6 +133,7 @@ pub fn handleSettingsTap(ctrl: anytype, x: u16, y: u16) bool {
             const zones = [_]settings_mod.TapZoneLayout{ .standard, .one_hand_left, .one_hand_right, .edges_only };
             if (hitPill(&lo.tap_zone_pills, x, y)) |idx| {
                 ctrl.settings.tap_zone_layout = zones[idx];
+                ctrl.settings.markDirty();
                 ctrl.settings_dirty = true;
                 ctrl.markDirty(.gc16_full);
                 return true;
@@ -139,6 +143,7 @@ pub fn handleSettingsTap(ctrl: anytype, x: u16, y: u16) bool {
                 if (ctrl.engine.book_open and ctrl.engine.mode != .longstrip) {
                     ctrl.engine.setRtl(ctrl.settings.rtl_default);
                 }
+                ctrl.settings.markDirty();
                 ctrl.settings_dirty = true;
                 ctrl.markDirty(.gc16_full);
                 return true;

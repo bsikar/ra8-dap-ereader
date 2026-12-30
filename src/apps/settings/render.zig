@@ -13,6 +13,7 @@ const device = @import("device.zig");
 const interaction = @import("interaction.zig");
 const layout = @import("layout.zig");
 const details = @import("render_details.zig");
+const wifi_bt = @import("render_wifi.zig");
 const apps_manager = @import("apps_manager.zig");
 const task_manager = @import("task_manager.zig");
 
@@ -89,8 +90,8 @@ fn renderDraw(app: *const settings_app.SettingsApp, ctx: RenderCtx) RenderStats 
     drawHeader(app, ctx, &lo);
     switch (app.section) {
         .root_menu => drawRootMenu(app, ctx, &lo),
-        .wifi => drawWifi(app, ctx, &lo),
-        .bluetooth => drawBluetooth(app, ctx, &lo),
+        .wifi => wifi_bt.drawWifi(app, ctx, &lo),
+        .bluetooth => wifi_bt.drawBluetooth(app, ctx, &lo),
         .display => drawDisplay(app, ctx, &lo),
         .power => drawPower(app, ctx, &lo),
         .storage => details.drawStorage(app, ctx, &lo),
@@ -227,8 +228,9 @@ fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section,
         else if (!app.storage.stats_valid)
             "SD mounted"
         else blk: {
-            bf.u32Dec(app.storage.sdFreeMib() / 1024);
-            bf.str(" GiB free");
+            var sbuf: [20]u8 = undefined;
+            bf.str(device.StorageInfo.formatSizeMib(app.storage.sdFreeMib(), &sbuf));
+            bf.str(" free");
             break :blk bf.slice();
         },
         .thermal => blk: {
@@ -272,10 +274,28 @@ noinline fn drawHeader(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo:
         if (!lo.header_back.isEmpty()) {
             ui_gfx.chrome.drawBackPill(ctx, lo.header_back, "Back");
         }
-        txt(ctx, lo.header_sub_title, title_role, app.section.title(), .left, th.ink, th.surface);
+        const show_notice_pill = app.notice.isActive() and lo.header.w >= 460;
+        const sub_r = if (show_notice_pill)
+            Rect.init(lo.header_sub_title.x, lo.header_sub_title.y, lo.header_sub_title.w -| 148, lo.header_sub_title.h)
+        else
+            lo.header_sub_title;
+        txt(ctx, sub_r, title_role, app.section.title(), .left, th.ink, th.surface);
+        if (show_notice_pill) {
+            const badge_lbl = if (app.notice.safe_mode) "SAFE MODE" else "FAULT";
+            drawPillBtn(ctx, Rect.init(lo.header.right() -| (lo.pad +| 132), 16, 132, 36), .caption, badge_lbl, true, th.surface);
+        }
     } else {
         ui_gfx.drawIcon(ctx.surf, .settings, lo.pad, 20, 28, th.ink, th.surface);
-        txt(ctx, lo.header_root_title, title_role, app.section.title(), .left, th.ink, th.surface);
+        const show_notice_pill = app.notice.isActive() and lo.header.w >= 480 and !lo.header_home.isEmpty();
+        const root_r = if (show_notice_pill)
+            Rect.init(lo.header_root_title.x, lo.header_root_title.y, lo.header_root_title.w -| 144, lo.header_root_title.h)
+        else
+            lo.header_root_title;
+        txt(ctx, root_r, title_role, app.section.title(), .left, th.ink, th.surface);
+        if (show_notice_pill) {
+            const badge_lbl = if (app.notice.safe_mode) "SAFE MODE" else "FAULT";
+            drawPillBtn(ctx, Rect.init(lo.header_home.x -| 144, 16, 132, 36), .caption, badge_lbl, true, th.surface);
+        }
         if (!lo.header_home.isEmpty()) {
             ui_gfx.chrome.drawBackPill(ctx, lo.header_home, "Home");
         }
@@ -371,234 +391,18 @@ noinline fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 54, cr.w -| 32, 42), .heading, cell.val, .left, th.ink, th.surface);
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 104, cr.w -| 32, 26), .caption, cell.sub, .left, th.muted, th.surface);
         }
-    }
-}
 
-noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
-    const th = ctx.theme;
-    const tc = lo.wifi_toggle_card;
-    const scan_r = interaction.wifiScanBtnRect(lo);
-    ui_gfx.drawCardElevated(ctx.surf, tc, th.radius_card, th.surface, th.border, 1);
-    ui_gfx.drawWifiIcon(ctx.surf, tc.x +| 16, tc.y +| 18, 32, app.wifi.connectedSignalBars(), th.ink, th.surface);
-    const wifi_title_end: u16 = if (app.wifi.enabled and !scan_r.isEmpty()) scan_r.x -| 8 else lo.wifi_toggle.x -| 12;
-    txt(ctx, Rect.init(tc.x +| 60, tc.y, wifi_title_end -| (tc.x +| 60), tc.h), .body, "Wi-Fi", .left, th.ink, th.surface);
-    if (app.wifi.enabled and !scan_r.isEmpty()) {
-        drawPillBtn(ctx, scan_r, .caption, if (app.wifi.state == .scanning) "Scanning" else "Scan", app.wifi.state == .scanning, th.surface);
-    }
-    if (!lo.wifi_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.wifi_toggle.x, lo.wifi_toggle.y, app.wifi.enabled, th.accent, th.surface);
-
-    const sc = lo.wifi_status_card;
-    ui_gfx.drawCardElevated(ctx.surf, sc, th.radius_card, th.bg, th.border, 0);
-    const st_lbl = switch (app.wifi.state) {
-        .off => "RADIO OFF",
-        .disconnected => "DISCONNECTED",
-        .scanning => "SCANNING...",
-        .connecting => "CONNECTING...",
-        .connected => "CONNECTED",
-        .auth_failed => "AUTH FAILED",
-    };
-    const is_conn_st = app.wifi.state == .connected;
-    const badge_w: u16 = @min(ui_gfx.measureText(ctx.font(.caption), st_lbl) +| (if (is_conn_st) @as(u16, 44) else 28), sc.w -| 28);
-    drawStatusBadge(ctx, Rect.init(sc.x +| 14, sc.y +| 12, badge_w, 32), st_lbl, is_conn_st);
-    if (sc.w > badge_w + 140) {
-        var ibf: BufFmt = .{};
-        if (is_conn_st) {
-            if (app.wifi.connectedSsid().len > 0) ibf.str(app.wifi.connectedSsid());
-            if (app.wifi.link_rate_mbps) |mbps| {
-                if (ibf.len > 0) ibf.str(" \xC2\xB7 ");
-                ibf.u32Dec(mbps);
-                ibf.str(" Mbps");
-            } else if (app.wifi.ipv4().len > 0) {
-                if (ibf.len > 0) ibf.str(" \xC2\xB7 ");
-                ibf.str(app.wifi.ipv4());
+        if (app.notice.isActive() and lo.viewport.h >= sr.bottom() +| 56) {
+            const br = Rect.init(lo.pad, sr.bottom() +| 12, lo.viewport.w -| (lo.pad * 2), 48).clamp(lo.viewport.w, lo.viewport.h);
+            ui_gfx.drawCardElevated(ctx.surf, br, th.radius_card, th.surface, th.border_strong, 2);
+            ui_gfx.strokeRoundedRect(ctx.surf, br, th.radius_card, 2, th.border_strong);
+            var nbf: BufFmt = .{};
+            nbf.str(if (app.notice.safe_mode) "SAFE MODE ACTIVE" else "SYSTEM FAULT NOTICE");
+            if (app.notice.reason().len > 0) {
+                nbf.str(" \xC2\xB7 ");
+                nbf.str(app.notice.reason());
             }
-        } else {
-            ibf.str("Not connected");
-        }
-        const rx = sc.x +| 24 +| badge_w;
-        txt(ctx, Rect.init(rx, sc.y, sc.right() -| (rx +| 16), sc.h), if (lo.compact) .caption else .body, ibf.slice(), .right, th.muted, th.bg);
-    }
-
-    if (!lo.wifi_section_label.isEmpty()) {
-        txt(ctx, lo.wifi_section_label, .caption, "AVAILABLE NETWORKS", .left, th.muted, th.bg);
-    }
-
-    if (app.wifi.ap_count == 0) {
-        const er = lo.wifiApRow(0);
-        if (!er.isEmpty()) {
-            ui_gfx.drawCardElevated(ctx.surf, er, th.radius_card, th.bg, th.border, 0);
-            const msg = if (!app.wifi.enabled)
-                "Wi-Fi is off"
-            else if (app.wifi.state == .scanning)
-                "Scanning for networks..."
-            else
-                "No networks found";
-            txt(ctx, er.insetXY(20, 0), .body, msg, .center, th.muted, th.bg);
-        }
-        return;
-    }
-
-    var i: usize = 0;
-    while (i < app.wifi.ap_count) : (i += 1) {
-        const rr = lo.wifiApRow(i);
-        if (rr.isEmpty()) break;
-        const ap = &app.wifi.aps[i];
-        const is_conn = is_conn_st and std.mem.eql(u8, ap.ssid(), app.wifi.connectedSsid());
-        const sel = (i == app.wifi.selected_index);
-        const row_bg = if (is_conn) th.surface else th.bg;
-        ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, if (is_conn or sel) th.border_strong else th.border, if (is_conn) th.card_elevation else 1);
-        const arc_bars: u8 = switch (ap.signalBars()) {
-            4 => 3,
-            3 => 2,
-            1, 2 => 1,
-            else => 0,
-        };
-        ui_gfx.drawWifiIcon(ctx.surf, rr.x +| 16, rr.y +| (rr.h -| 30) / 2, 30, arc_bars, th.ink, row_bg);
-        const pill_w: u16 = if (rr.w > 340) 136 else 0;
-        const chk_w: u16 = if (is_conn and rr.w > 420) 28 else 0;
-        const txt_w = rr.w -| (76 +| pill_w +| chk_w);
-        txt(ctx, Rect.init(rr.x +| 60, rr.y +| 8, txt_w, 32), .body, ap.ssid(), .left, th.ink, row_bg);
-        var rbf: BufFmt = .{};
-        rbf.str("CH ");
-        rbf.u32Dec(ap.channel);
-        rbf.str(" \xC2\xB7 ");
-        rbf.i32Dec(ap.rssi_dbm);
-        rbf.str(" dBm");
-        if (ap.snrDb()) |snr| {
-            rbf.str(" \xC2\xB7 SNR ");
-            rbf.u32Dec(snr);
-            rbf.str(" dB");
-        }
-        rbf.str(" \xC2\xB7 ");
-        rbf.str(ap.security.label());
-        if (ap.saved) rbf.str(" \xC2\xB7 Saved");
-        txt(ctx, Rect.init(rr.x +| 60, rr.y +| 40, txt_w, 24), .caption, rbf.slice(), .left, th.muted, row_bg);
-        const act_r = interaction.wifiApActionRect(rr);
-        if (chk_w > 0 and !act_r.isEmpty()) {
-            ui_gfx.drawIcon(ctx.surf, .check, act_r.x -| 32, rr.y +| (rr.h -| 22) / 2, 22, th.accent, row_bg);
-        }
-        if (!act_r.isEmpty()) {
-            const pill_lbl = if (is_conn) "Disconnect" else "Connect";
-            drawPillBtn(ctx, act_r, .caption, pill_lbl, !is_conn, row_bg);
-        }
-    }
-}
-
-fn drawSignalBars(ctx: RenderCtx, x: u16, y: u16, bars: u8) void {
-    const th = ctx.theme;
-    for (0..4) |b_idx| {
-        const b: u8 = @intCast(b_idx);
-        const bh: u16 = 6 + @as(u16, b) * 5;
-        const bx: u16 = x +| @as(u16, b) * 7;
-        const by: u16 = y +| (21 -| bh);
-        const c = if (b < bars) th.ink else th.track;
-        ui_gfx.fillRoundedRect(ctx.surf, Rect.init(bx, by, 5, bh), 1, c);
-    }
-}
-
-noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: *const Layout) void {
-    const th = ctx.theme;
-    const tc = lo.bt_toggle_card;
-    const scan_r = interaction.btScanBtnRect(lo);
-    const codec_card = interaction.btCodecCardRect(lo, app.bt.device_count);
-    ui_gfx.drawCardElevated(ctx.surf, tc, th.radius_card, th.surface, th.border, 1);
-    ui_gfx.drawIcon(ctx.surf, .bluetooth, tc.x +| 16, tc.y +| 18, 32, th.ink, th.surface);
-    const bt_title_end: u16 = if (app.bt.enabled and !scan_r.isEmpty()) scan_r.x -| 8 else lo.bt_toggle.x -| 12;
-    txt(ctx, Rect.init(tc.x +| 60, tc.y, bt_title_end -| (tc.x +| 60), tc.h), .body, if (lo.compact) "Bluetooth" else "Bluetooth Audio", .left, th.ink, th.surface);
-    if (app.bt.enabled and !scan_r.isEmpty()) {
-        drawPillBtn(ctx, scan_r, .caption, if (app.bt.discovering) "Scanning" else "Scan", app.bt.discovering, th.surface);
-    }
-    if (!lo.bt_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.bt_toggle.x, lo.bt_toggle.y, app.bt.enabled, th.accent, th.surface);
-
-    if (!lo.bt_section_label.isEmpty()) {
-        txt(ctx, lo.bt_section_label, .caption, "DEVICES", .left, th.muted, th.bg);
-    }
-
-    if (app.bt.device_count == 0) {
-        const er = lo.btDeviceRow(0);
-        if (!er.isEmpty() and (codec_card.isEmpty() or er.bottom() +| 12 <= codec_card.y)) {
-            ui_gfx.drawCardElevated(ctx.surf, er, th.radius_card, th.bg, th.border, 0);
-            const msg = if (!app.bt.enabled)
-                "Bluetooth is off"
-            else if (app.bt.discovering)
-                "Searching for devices..."
-            else
-                "No paired devices";
-            txt(ctx, er.insetXY(20, 0), .body, msg, .center, th.muted, th.bg);
-        }
-    } else {
-        for (0..app.bt.device_count) |i| {
-            const rr = lo.btDeviceRow(i);
-            if (rr.isEmpty()) break;
-            if (!codec_card.isEmpty() and rr.bottom() +| 12 > codec_card.y) break;
-            const dev = &app.bt.devices[i];
-            const conn = (dev.state == .connected);
-            const row_bg = if (conn) th.surface else th.bg;
-            ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, if (conn) th.border_strong else th.border, if (conn) th.card_elevation else 1);
-            ui_gfx.drawIcon(ctx.surf, .bluetooth, rr.x +| 16, rr.y +| (rr.h -| 30) / 2, 30, th.ink, row_bg);
-            const pill_w: u16 = if (rr.w > 340) 156 else 0;
-            const show_bars = (rr.w > 420) and (conn or dev.rssi_dbm != null);
-            const bars_w: u16 = if (show_bars) 36 else 0;
-            const txt_w = rr.w -| (76 +| pill_w +| bars_w);
-            txt(ctx, Rect.init(rr.x +| 60, rr.y +| 8, txt_w, 32), .body, dev.name(), .left, th.ink, row_bg);
-            var cbf: BufFmt = .{};
-            if (conn) {
-                cbf.str(dev.preferred_codec.label());
-                if (dev.bitrate_kbps) |kbps| {
-                    cbf.str(" ");
-                    cbf.u32Dec(kbps);
-                    cbf.str("k");
-                }
-            }
-            if (dev.rssi_dbm) |r| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.i32Dec(r);
-                cbf.str(" dBm");
-            } else if (!conn) {
-                cbf.str(if (dev.state == .paired) "Paired" else "Available");
-            }
-            if (dev.snr_db) |snr| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.str("SNR ");
-                cbf.u32Dec(snr);
-                cbf.str(" dB");
-            }
-            if (dev.link_quality_pct) |lq| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.str("LQ ");
-                cbf.u32Dec(lq);
-                cbf.str("%");
-            }
-            if (dev.battery_pct) |bp| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.str("Bat ");
-                cbf.u32Dec(@min(bp, 100));
-                cbf.str("%");
-            }
-            txt(ctx, Rect.init(rr.x +| 60, rr.y +| 40, txt_w, 24), .caption, cbf.slice(), .left, th.muted, row_bg);
-            if (show_bars) {
-                drawSignalBars(ctx, rr.right() -| (pill_w +| bars_w +| 16), rr.y +| (rr.h -| 21) / 2, dev.signalBars());
-            }
-            if (pill_w > 0) {
-                const st_lbl = switch (dev.state) {
-                    .connected => "Disconnect",
-                    .pairing => "Pairing...",
-                    .paired => "Connect",
-                    .discovered => "Connect",
-                };
-                drawPillBtn(ctx, Rect.init(rr.right() -| (pill_w +| 16), rr.y +| (rr.h -| 34) / 2, pill_w, 34), .caption, st_lbl, !conn, row_bg);
-            }
-        }
-    }
-
-    if (!codec_card.isEmpty()) {
-        ui_gfx.drawCardElevated(ctx.surf, codec_card, th.radius_card, th.surface, th.border, 1);
-        const pad_x: u16 = if (lo.compact) 12 else 16;
-        txt(ctx, Rect.init(codec_card.x +| pad_x, codec_card.y +| 10, codec_card.w / 2, 24), .caption, "AUDIO CODEC", .left, th.muted, th.surface);
-        txt(ctx, Rect.init(codec_card.x +| codec_card.w / 2, codec_card.y +| 10, codec_card.w / 2 -| pad_x, 24), .caption, app.bt.active_codec.label(), .right, th.ink, th.surface);
-        for (interaction.bt_codecs, 0..) |codec, c_idx| {
-            const pr = interaction.btCodecPillRect(lo, app.bt.device_count, c_idx);
-            drawPillBtn(ctx, pr, .caption, codec.label(), app.bt.active_codec == codec, th.surface);
+            txt(ctx, br.insetXY(16, 4), .caption, nbf.slice(), .left, th.ink, th.surface);
         }
     }
 }
@@ -658,27 +462,28 @@ noinline fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
     const fl = lo.disp_fl_card;
     ui_gfx.drawCardElevated(ctx.surf, fl, th.radius_card, th.surface, th.border, 1);
 
+    // Unified Frontlight Sliders matching QuickShade & Reader Settings: Warm (.warmth) & Bright (.sun)
     const warm = @min(app.display.frontlight_warm_pct, 100);
     var wbf: BufFmt = .{};
     wbf.u32Dec(warm);
     wbf.str("%");
     const ws = lo.disp_warm_slider;
-    ui_gfx.drawIcon(ctx.surf, .sun, ws.x, fl.y +| 12, 28, th.ink, th.surface);
-    txt(ctx, Rect.init(ws.x +| 38, fl.y +| 10, ws.w -| 130, 32), .body, "Warm Frontlight", .left, th.ink, th.surface);
+    ui_gfx.drawIcon(ctx.surf, .warmth, ws.x, fl.y +| 12, 28, th.ink, th.surface);
+    txt(ctx, Rect.init(ws.x +| 38, fl.y +| 10, ws.w -| 130, 32), .body, "Warm", .left, th.ink, th.surface);
     txt(ctx, Rect.init(ws.right() -| 90, fl.y +| 10, 90, 32), .body, wbf.slice(), .right, th.ink, th.surface);
     ui_gfx.drawSlider(ctx.surf, ws, warm, th.accent, th.surface, th.track);
 
     ui_gfx.drawRule(ctx.surf, ws.x, fl.y +| 98, ws.w, th.border, false);
 
-    const cool = @min(app.display.frontlight_cool_pct, 100);
+    const bright = @min(app.display.frontlight_cool_pct, 100);
     var cbf: BufFmt = .{};
-    cbf.u32Dec(cool);
+    cbf.u32Dec(bright);
     cbf.str("%");
     const cs = lo.disp_cool_slider;
-    ui_gfx.drawIcon(ctx.surf, .moon, cs.x, fl.y +| 112, 28, th.ink, th.surface);
-    txt(ctx, Rect.init(cs.x +| 38, fl.y +| 110, cs.w -| 130, 32), .body, "Cool Frontlight", .left, th.ink, th.surface);
+    ui_gfx.drawIcon(ctx.surf, .sun, cs.x, fl.y +| 112, 28, th.ink, th.surface);
+    txt(ctx, Rect.init(cs.x +| 38, fl.y +| 110, cs.w -| 130, 32), .body, "Bright", .left, th.ink, th.surface);
     txt(ctx, Rect.init(cs.right() -| 90, fl.y +| 110, 90, 32), .body, cbf.slice(), .right, th.ink, th.surface);
-    ui_gfx.drawSlider(ctx.surf, cs, cool, th.accent, th.surface, th.track);
+    ui_gfx.drawSlider(ctx.surf, cs, bright, th.accent, th.surface, th.track);
 
     // Refresh Waveform cycle row
     const rr = lo.disp_refresh_row;
@@ -723,7 +528,9 @@ noinline fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
         const inner = sp.insetXY(24, 20);
         const hw = inner.w / 2;
         ui_gfx.drawCardElevated(ctx.surf, sp, th.radius_card, th.surface, th.border, th.card_elevation);
-        txt(ctx, Rect.init(inner.x, inner.y, inner.w, 22), .caption, "REFRESH & SLEEP", .left, th.muted, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y, hw, 22), .caption, "REFRESH & SLEEP", .left, th.muted, th.surface);
+        var clk_buf: [48]u8 = undefined;
+        txt(ctx, Rect.init(inner.x +| hw, inner.y, hw, 22), .caption, app.clock.formatDateTime(&clk_buf), .right, th.muted, th.surface);
         txt(ctx, Rect.init(inner.x, inner.y +| 24, inner.w, 38), .heading, "1072 x 1448 \xC2\xB7 300 PPI", .left, th.ink, th.surface);
         ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 68, inner.w, th.border, false);
 
@@ -1141,5 +948,62 @@ test "settings epaper_light renders high-contrast light paper and crisp ink acro
         }
         try std.testing.expect(bright_px > dark_px);
         try std.testing.expect(dark_px >= 40);
+    }
+}
+
+test "settings renderer draws Wi-Fi keyboard overlay, pagination, Safe Mode banner, and About Controls Legend with 0 OOB" {
+    var s = settings_app.SettingsApp.init();
+    s.wifi.setEnabled(true);
+    for (0..@import("connectivity.zig").max_wifi_aps) |i| {
+        var nb: [24]u8 = undefined;
+        const ssid = @import("text.zig").print(&nb, "Network-{d}", .{i + 1});
+        try s.wifi.addScanResult(ssid, @as(i8, -48) - @as(i8, @intCast(i * 2)), 6, if (i % 2 == 0) .wpa3 else .open, i == 0);
+    }
+    s.about.uptime_s = 90_061;
+    s.clock = .{ .year = 2026, .month = 12, .day = 30, .hour = 15, .minute = 45, .tz_offset_min = -300, .rtc_synced = true };
+
+    const viewports = [_]struct { w: u16, h: u16 }{
+        .{ .w = 1072, .h = 1408 },
+        .{ .w = 480, .h = 800 },
+    };
+    for (viewports) |vp| {
+        const buf = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(vp.w, .gray4) * vp.h);
+        defer std.testing.allocator.free(buf);
+        var surf = ui_gfx.Surface.init(vp.w, vp.h, buf, .gray4);
+        const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
+        // Wi-Fi page 1 vs page 2 vs keyboard overlay
+        s.section = .wifi;
+        s.wifi.scroll_offset = 0;
+        s.wifi_kb_open = false;
+        _ = draw(&s, ctx);
+        const crc_p1 = surf.crc32();
+
+        s.wifi.scroll_offset = 5;
+        _ = draw(&s, ctx);
+        const crc_p2 = surf.crc32();
+        try std.testing.expect(crc_p1 != crc_p2);
+
+        s.openWifiPassphraseKeyboard();
+        s.wifi_kb_error = "Passphrase must be 8-63 characters";
+        _ = draw(&s, ctx);
+        const crc_kb = surf.crc32();
+        try std.testing.expect(crc_p2 != crc_kb);
+        s.closeWifiPassphraseKeyboard();
+
+        // Root menu & About with vs without Safe Mode notice
+        s.section = .root_menu;
+        s.clearSystemNotice();
+        _ = draw(&s, ctx);
+        const crc_root_clean = surf.crc32();
+        s.notice.safe_mode = true;
+        s.notice.setReason("Watchdog fault");
+        _ = draw(&s, ctx);
+        const crc_root_notice = surf.crc32();
+        try std.testing.expect(crc_root_clean != crc_root_notice);
+
+        s.section = .about;
+        _ = draw(&s, ctx);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     }
 }

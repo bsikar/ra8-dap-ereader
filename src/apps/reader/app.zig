@@ -30,6 +30,7 @@ const pdf_pages_mod = @import("pdf_pages.zig");
 const stream_zip_mod = @import("stream_zip.zig");
 const stream_book_mod = @import("stream_book.zig");
 const book_loader_mod = @import("book_loader.zig");
+const app_input_mod = @import("app_input.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const SdBookEntry = library_mod.SdBookEntry;
@@ -107,6 +108,10 @@ pub const ReaderApp = struct {
     last_tap_prev_chapter: u16 = 0,
     last_tap_prev_hud: bool = false,
     last_tap_mutated_reading: bool = false,
+    pending_note_word_buf: [dict_mod.max_word_len]u8 = @splat(0),
+    pending_note_word_len: u8 = 0,
+    pending_note_color: @import("annotations.zig").HighlightColor = .yellow,
+    pending_note_active: bool = false,
 
     pub fn create() ReaderApp {
         return .{};
@@ -396,6 +401,7 @@ pub const ReaderApp = struct {
     pub fn searchActiveChapter(self: *ReaderApp, query: []const u8, options: search_mod.SearchOptions, chapter_bytes: []const u8) usize {
         self.book_search.startQuery(query, options);
         const found = self.book_search.scanChapter(self.ctrl.engine.book_id, self.ctrl.engine.current_chapter, chapter_bytes, if (self.epub_pages.page_count > 0) &self.epub_pages else null);
+        self.ctrl.book_search = &self.book_search;
         if (found > 0) if (self.book_search.currentHit()) |hit| {
             _ = self.ctrl.engine.jumpToPage(@min(hit.page_index, self.ctrl.engine.total_pages -| 1), true, self.ctrl.settings) catch {};
             if (self.epub_pages.page_count > 0) {
@@ -406,6 +412,46 @@ pub const ReaderApp = struct {
             self.ctrl.pending_refresh = .gc16_full;
         };
         return found;
+    }
+
+    fn runInBookSearchQuery(self: *ReaderApp, query: []const u8) void {
+        self.ctrl.book_search = &self.book_search;
+        const trimmed = std.mem.trim(u8, query, " \t\r\n");
+        if (trimmed.len == 0) {
+            self.book_search.clear();
+            return;
+        }
+        if (self.active_chapter_xhtml) |xhtml| {
+            self.book_search.startQuery(trimmed, .{ .case_sensitive = false, .whole_word = false, .strip_html = true });
+            _ = self.book_search.scanChapter(
+                self.ctrl.engine.book_id,
+                self.ctrl.engine.current_chapter,
+                xhtml,
+                if (self.epub_pages.page_count > 0) &self.epub_pages else null,
+            );
+            return;
+        }
+        // Fallback: scan rendered page lines when no raw XHTML slice is attached.
+        var plain_buf: [2048]u8 = undefined;
+        var pos: usize = 0;
+        for (self.ctrl.page_lines[0..self.ctrl.page_line_count]) |*ln| {
+            const txt = ln.text();
+            if (txt.len == 0) continue;
+            if (pos > 0 and pos < plain_buf.len) {
+                plain_buf[pos] = ' ';
+                pos += 1;
+            }
+            const copy_n = @min(txt.len, plain_buf.len - pos);
+            @memcpy(plain_buf[pos .. pos + copy_n], txt[0..copy_n]);
+            pos += copy_n;
+        }
+        self.book_search.startQuery(trimmed, .{ .case_sensitive = false, .whole_word = false, .strip_html = false });
+        if (pos > 0) {
+            _ = self.book_search.scanChapter(self.ctrl.engine.book_id, self.ctrl.engine.current_chapter, plain_buf[0..pos], null);
+            for (0..self.book_search.hit_count) |hi| {
+                self.book_search.hits[hi].page_index = self.ctrl.engine.current_page;
+            }
+        }
     }
 
     pub fn scanAndAddEpub(self: *ReaderApp, archive_bytes: []const u8, path: []const u8, scratch_buf: []u8) (catalog_mod.ScanError || library_mod.LibraryError)!BookCatalogEntry {
@@ -434,6 +480,7 @@ pub const ReaderApp = struct {
     pub fn init(self: *ReaderApp, ctx: *os.AppContext) anyerror!void {
         self.ctrl.setViewport(ctx.viewport.w, ctx.viewport.h);
         self.ctrl.setClockSec(ctx.uptime_ms / 1000);
+        self.ctrl.book_search = &self.book_search;
         self.syncHardwareSettings(ctx);
         self.initialized = true;
     }
@@ -441,6 +488,7 @@ pub const ReaderApp = struct {
     pub fn onEvent(self: *ReaderApp, ctx: *os.AppContext, ev: os.Event) bool {
         self.ctrl.setViewport(ctx.viewport.w, ctx.viewport.h);
         self.ctrl.setClockSec(ctx.uptime_ms / 1000);
+        self.ctrl.book_search = &self.book_search;
 
         const prev_open = self.ctrl.engine.book_open;
         const prev_book = self.ctrl.engine.book_id;
@@ -471,14 +519,66 @@ pub const ReaderApp = struct {
             .service => false,
         };
 
+        // Process VirtualKeyboard callbacks (dict note save/cancel, live in-book search, hit jump).
+        if (self.ctrl.dict_note_submitted) {
+            self.ctrl.dict_note_submitted = false;
+            if (self.pending_note_active and self.ctrl.engine.book_open and self.pending_note_word_len > 0) {
+                const quote = self.pending_note_word_buf[0..self.pending_note_word_len];
+                const note_txt = self.ctrl.kb.text();
+                _ = self.ctrl.annotations.addHighlight(
+                    .{
+                        .book_id = self.ctrl.engine.book_id,
+                        .chapter_index = self.ctrl.engine.current_chapter,
+                        .page_index = self.ctrl.engine.current_page,
+                    },
+                    self.pending_note_color,
+                    quote,
+                    note_txt,
+                    self.ctrl.now_ts,
+                ) catch {};
+                if (self.on_vocab_save) |cb| cb(
+                    self.vocab_ctx,
+                    &self.dict_popup,
+                    if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "",
+                    self.ctrl.now_ts,
+                );
+                self.ctrl.setStatusNotice("Note saved");
+                self.ctrl.settings_dirty = true;
+            }
+            self.pending_note_active = false;
+            self.pending_note_word_len = 0;
+        }
+        if (self.ctrl.dict_note_cancelled) {
+            self.ctrl.dict_note_cancelled = false;
+            self.pending_note_active = false;
+            self.pending_note_word_len = 0;
+        }
+        if (self.ctrl.search_query_dirty) {
+            self.ctrl.search_query_dirty = false;
+            self.runInBookSearchQuery(self.ctrl.inBookQuery());
+        }
+        if (self.ctrl.search_jump_hit) |hit_idx| {
+            self.ctrl.search_jump_hit = null;
+            _ = self.book_search.selectHit(hit_idx);
+            if (self.active_chapter_xhtml) |xhtml| {
+                if (self.active_chapter_book_id == self.ctrl.engine.book_id and
+                    self.active_chapter_spine == self.ctrl.engine.current_chapter)
+                {
+                    self.refreshCurrentPageFromXhtml(xhtml);
+                }
+            }
+        }
+
         self.syncPageAndStats(prev_open, prev_book, prev_page, prev_chapter, prev_bm_count);
-        const settings_changed = self.ctrl.settings_dirty;
+        const settings_changed = self.ctrl.settings_dirty or self.ctrl.settings.isDirty() or self.ctrl.annotations.isDirty();
         if (self.ctrl.reflow_dirty) {
             self.ctrl.reflow_dirty = false;
             self.reflowActiveChapter();
         }
         if (settings_changed) {
             self.ctrl.settings_dirty = false;
+            self.ctrl.settings.clearDirty();
+            self.ctrl.annotations.clearDirty();
             self.notifyStateChanged();
         }
         self.syncHardwareSettings(ctx);
@@ -487,6 +587,7 @@ pub const ReaderApp = struct {
 
     pub fn onFrame(self: *ReaderApp, ctx: *os.AppContext, canvas: *os.Canvas) os.RefreshMode {
         self.ctrl.setViewport(canvas.width(), canvas.height());
+        self.ctrl.book_search = &self.book_search;
         if (self.ctrl.reflow_dirty) {
             self.ctrl.reflow_dirty = false;
             self.reflowActiveChapter();
@@ -501,7 +602,7 @@ pub const ReaderApp = struct {
         var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
         const rctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
         self.last_render_stats = render_mod.renderScreenCtx(&self.ctrl, rctx);
-        if (self.dict_popup.visible) {
+        if (self.dict_popup.visible and !self.ctrl.isKeyboardOpen()) {
             _ = self.dict_popup.renderCtx(rctx);
         }
         surf.commitToFwOsCanvas(canvas);
@@ -531,180 +632,15 @@ pub const ReaderApp = struct {
     }
 
     fn handleDictPopupTap(self: *ReaderApp, x: u16, y: u16) bool {
-        const pb = self.dict_popup.bounds;
-        const bar = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h);
-        for (bar.pills, 0..) |r, idx| {
-            if (!r.contains(x, y)) continue;
-            if (!self.dict_popup.entry.found and idx == 0) {
-                self.dict_popup.close();
-                _ = self.ctrl.toggleTranslateOverlay();
-                self.ctrl.pending_refresh = .gc16_full;
-                return true;
-            }
-            const do_hl = if (self.dict_popup.entry.found) (idx == 0 or idx == 1) else (idx == 1);
-            if (do_hl and self.ctrl.engine.book_open and self.dict_popup.queryWord().len > 0) {
-                const note_txt = if (self.dict_popup.entry.found and idx == 1) "Quick note" else "";
-                _ = self.ctrl.annotations.addHighlight(.{ .book_id = self.ctrl.engine.book_id, .chapter_index = self.ctrl.engine.current_chapter, .page_index = self.ctrl.engine.current_page }, .yellow, self.dict_popup.queryWord(), note_txt, self.ctrl.now_ts) catch {};
-                if (self.on_vocab_save) |cb| cb(self.vocab_ctx, &self.dict_popup, if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "", self.ctrl.now_ts);
-                self.ctrl.settings_dirty = true;
-            }
-            self.dict_popup.close();
-            self.ctrl.needs_redraw = true;
-            self.ctrl.pending_refresh = .gc16_full;
-            return true;
-        }
-        _ = self.dict_popup.handleTap(x, y);
-        self.ctrl.needs_redraw = true;
-        self.ctrl.pending_refresh = .du_fast;
-        return true;
+        return app_input_mod.handleDictPopupTap(self, x, y);
     }
 
-    noinline fn handleTouch(self: *ReaderApp, ctx: *os.AppContext, t: os.TouchEvent) bool {
-        return switch (t.action) {
-            .tap => blk: {
-                if (self.dict_popup.visible) {
-                    self.last_tap_ms = 0;
-                    self.last_tap_mutated_reading = false;
-                    break :blk self.handleDictPopupTap(t.x, t.y);
-                }
-                const is_double = self.ctrl.screen == .reading and self.last_tap_screen == .reading and self.isDoubleTap(ctx.uptime_ms, t.x, t.y);
-                if (is_double) {
-                    self.last_tap_ms = 0;
-                    if (self.last_tap_mutated_reading and self.ctrl.engine.book_open) {
-                        self.ctrl.engine.current_page = @min(self.last_tap_prev_page, self.ctrl.engine.total_pages -| 1);
-                        self.ctrl.engine.current_chapter = self.last_tap_prev_chapter;
-                        self.ctrl.engine.hud_visible = self.last_tap_prev_hud;
-                    }
-                    self.last_tap_mutated_reading = false;
-                    break :blk self.ctrl.handleDoubleTap(t.x, t.y);
-                }
-                const prev_screen = self.ctrl.screen;
-                const prev_page = self.ctrl.engine.current_page;
-                const prev_ch = self.ctrl.engine.current_chapter;
-                const prev_hud = self.ctrl.engine.hud_visible;
-                if (self.ctrl.screen == .library) {
-                    if (self.ctrl.book_sheet.visible) {
-                        const slo = layout_mod.BookActionSheetLayout.compute(self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h, self.ctrl.book_sheet.showing_info);
-                        if (!self.ctrl.book_sheet.showing_info and slo.action_pills[0].contains(t.x, t.y)) {
-                            const bid = self.ctrl.book_sheet.book_id;
-                            self.ctrl.closeBookActionSheet();
-                            self.last_tap_ms = 0;
-                            self.last_tap_mutated_reading = false;
-                            break :blk self.openBookFromLibrary(bid);
-                        }
-                        break :blk self.ctrl.handleTap(t.x, t.y);
-                    }
-                    if (self.ctrl.hitTestLibraryBook(t.x, t.y)) |book_id| {
-                        self.last_tap_ms = 0;
-                        self.last_tap_mutated_reading = false;
-                        break :blk self.openBookFromLibrary(book_id);
-                    }
-                }
-                const ok = self.ctrl.handleTap(t.x, t.y);
-                if (self.ctrl.home_requested) {
-                    self.ctrl.home_requested = false;
-                    self.last_tap_ms = 0;
-                    self.last_tap_mutated_reading = false;
-                    _ = self.stats.endSession(ctx.uptime_ms / 1000);
-                    self.ctrl.onSuspend();
-                    ctx.goHome() catch {};
-                    break :blk true;
-                }
-                if (prev_screen == .reading and self.ctrl.screen == .reading and self.ctrl.engine.book_open) {
-                    self.last_tap_ms = ctx.uptime_ms;
-                    self.last_tap_x = t.x;
-                    self.last_tap_y = t.y;
-                    self.last_tap_screen = .reading;
-                    self.last_tap_prev_page = prev_page;
-                    self.last_tap_prev_chapter = prev_ch;
-                    self.last_tap_prev_hud = prev_hud;
-                    self.last_tap_mutated_reading = (self.ctrl.engine.current_page != prev_page or
-                        self.ctrl.engine.current_chapter != prev_ch or
-                        self.ctrl.engine.hud_visible != prev_hud);
-                } else {
-                    self.last_tap_ms = 0;
-                    self.last_tap_mutated_reading = false;
-                }
-                break :blk ok;
-            },
-            .long_press => if (self.ctrl.screen == .reading) blk: {
-                var word_buf: [48]u8 = undefined;
-                if (render_mod.hitTestProseWordRect(&self.ctrl, t.x, t.y, &word_buf)) |hit| {
-                    _ = self.dict_popup.openForWordAtRect(
-                        hit.word,
-                        os.Rect.init(hit.rect.x, hit.rect.y, hit.rect.w, hit.rect.h),
-                        self.ctrl.engine.viewport_w,
-                        self.ctrl.engine.viewport_h,
-                    );
-                    self.ctrl.needs_redraw = true;
-                    self.ctrl.pending_refresh = .du_fast;
-                    break :blk true;
-                }
-                if (self.ctrl.page_line_count == 0) {
-                    _ = self.ctrl.toggleCurrentPageBookmark("Quick Bookmark") catch false;
-                    break :blk true;
-                }
-                break :blk false;
-            } else if (self.ctrl.screen == .library) self.ctrl.handleLibraryLongPress(t.x, t.y) else false,
-            .swipe_left => self.ctrl.handleSwipe(.left),
-            .swipe_right => self.ctrl.handleSwipe(.right),
-            .swipe_up => self.ctrl.handleSwipe(.up),
-            .swipe_down => self.ctrl.handleSwipe(.down),
-            .pinch_in, .pinch_out => self.ctrl.handlePinch(t.scale_permille),
-            .move => self.ctrl.handleSettingsSliderDrag(t.x, t.y),
-            .down, .up, .cancel => false,
-        };
-    }
-
-    fn advanceChapterIfResident(self: *ReaderApp, delta: i8) bool {
-        return book_loader_mod.advanceChapterIfResident(self, delta);
+    fn handleTouch(self: *ReaderApp, ctx: *os.AppContext, t: os.TouchEvent) bool {
+        return app_input_mod.handleTouch(self, ctx, t);
     }
 
     fn handleButton(self: *ReaderApp, ctx: *os.AppContext, b: os.ButtonEvent) bool {
-        if (!b.pressed) return false;
-        return switch (b.button) {
-            .page_next => if (self.ctrl.screen == .reading and self.ctrl.engine.book_open and
-                self.ctrl.engine.current_page + 1 >= self.ctrl.engine.total_pages and
-                self.advanceChapterIfResident(1)) true else self.ctrl.handleButton(.page_next),
-            .page_prev => if (self.ctrl.screen == .reading and self.ctrl.engine.book_open and
-                self.ctrl.engine.current_page == 0 and
-                self.advanceChapterIfResident(-1)) true else self.ctrl.handleButton(.page_prev),
-            .back => blk: {
-                if (self.dict_popup.visible) {
-                    self.dict_popup.close();
-                    self.ctrl.needs_redraw = true;
-                    self.ctrl.pending_refresh = .gc16_full;
-                    break :blk true;
-                }
-                if (self.ctrl.screen == .library) {
-                    if (self.ctrl.book_sheet.visible) {
-                        self.ctrl.closeBookActionSheet();
-                        break :blk true;
-                    }
-                    ctx.goHome() catch {};
-                    break :blk true;
-                }
-                break :blk self.ctrl.handleButton(.back);
-            },
-            .home => blk: {
-                _ = self.stats.endSession(ctx.uptime_ms / 1000);
-                self.ctrl.onSuspend();
-                ctx.goHome() catch {};
-                break :blk true;
-            },
-            .volume_up => self.ctrl.handleButton(.zoom_in),
-            .volume_down => self.ctrl.handleButton(.zoom_out),
-            .shutter => self.ctrl.handleButton(.translate_toggle),
-            .power, .play_pause => false,
-        };
-    }
-
-    fn isDoubleTap(self: *const ReaderApp, now_ms: u64, x: u16, y: u16) bool {
-        if (self.last_tap_ms == 0 or now_ms < self.last_tap_ms) return false;
-        if (now_ms - self.last_tap_ms > 380) return false;
-        const dx = if (x >= self.last_tap_x) x - self.last_tap_x else self.last_tap_x - x;
-        const dy = if (y >= self.last_tap_y) y - self.last_tap_y else self.last_tap_y - y;
-        return dx <= 48 and dy <= 48;
+        return app_input_mod.handleButton(self, ctx, b);
     }
 
     fn syncPageAndStats(self: *ReaderApp, prev_open: bool, prev_book: u32, prev_page: u32, prev_chapter: u16, prev_bm_count: usize) void {
@@ -1505,9 +1441,20 @@ test "ReaderApp Stage 10: double/triple-tap undo, empty-reading CTA, pagination 
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = rd_lo.empty_open_lib_pill.x + 20, .y = rd_lo.empty_open_lib_pill.y + 12 + os.STATUS_BAR_HEIGHT }));
     try std.testing.expectEqual(Screen.library, app.ctrl.screen);
 
-    // Double-tap zooms without leaving accidental tap #1 page-turn; rapid 3rd tap does not re-trigger zoom.
+    // Rapid right-taps in EPUB (>2.6 Hz, 120ms apart) advance pages cleanly with NO false double-tap zoom rollback!
     try app.ctrl.openBookById(7);
     try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+    _ = runtime.runTick(100);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 950, .y = 700 }));
+    try std.testing.expectEqual(@as(u32, 1), app.ctrl.engine.current_page);
+    _ = runtime.runTick(120);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 950, .y = 700 }));
+    try std.testing.expect(!app.ctrl.engine.zoom.isZoomed());
+    try std.testing.expectEqual(@as(u32, 2), app.ctrl.engine.current_page);
+
+    // Fixed/image layout (CBZ) still supports double-tap zoom with tap #1 rollback and no rapid 3rd-tap re-trigger.
+    _ = try app.ctrl.shelf.addBook(.{ .id = 8, .title = "Comic", .author = "Artist", .format = .cbz, .total_pages = 10 });
+    try app.ctrl.openBookById(8);
     _ = runtime.runTick(100);
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 950, .y = 700 }));
     try std.testing.expectEqual(@as(u32, 1), app.ctrl.engine.current_page);
@@ -1616,4 +1563,166 @@ test "ReaderApp searchActiveChapter refreshes page_lines after jumping to later 
         }
     }
     try std.testing.expect(found_on_rendered_page);
+}
+
+test "ReaderApp UX Goldfish: VirtualKeyboard dict note + color + guards, long-press +/-10, and HUD In-Book Search" {
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+
+    var app = ReaderApp.create();
+    _ = try runtime.registerApp(app.asApp());
+    try runtime.launchApp("reader");
+    _ = runtime.runTick(16);
+
+    const sb_h: u16 = os.STATUS_BAR_HEIGHT;
+    const opf =
+        \\<package><metadata><dc:title>Goldfish Book</dc:title><dc:creator>Author</dc:creator></metadata>
+        \\<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+        \\<spine><itemref idref="c1"/></spine></package>
+    ;
+    var xhtml_buf: [24 * 1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&xhtml_buf);
+    try w.writeAll("<html><body><h1>Chapter One</h1><p>Solitude surrounded the glacier beneath the tempest.</p>");
+    for (0..80) |_| {
+        try w.writeAll("<p>Calm pages flow across the crisp e-paper viewport without unexpected rollback or jitter.</p>");
+    }
+    try w.writeAll("<p>The final page reveals the hidden GOLDFISH beacon at the summit.</p></body></html>");
+    const chapter = w.buffered();
+
+    const pages = try app.loadEpubChapter(88, opf, null, chapter, 0);
+    try std.testing.expect(pages >= 2);
+    _ = runtime.runTick(16);
+
+    // 1. Long-press page_next / page_prev jumps +10 / -10 pages (clamped cleanly).
+    app.ctrl.engine.total_pages = 30;
+    try std.testing.expect(runtime.pushButton(.{ .button = .page_next, .pressed = true, .long_press = true }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@as(u32, 10), app.ctrl.engine.current_page);
+    try std.testing.expect(runtime.pushButton(.{ .button = .page_prev, .pressed = true, .long_press = true }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+    app.ctrl.engine.total_pages = @intCast(pages);
+
+    // 2. DictPopup: color selector + swipe/button guard + [Note] VirtualKeyboard (no hardcoded "Quick note"!).
+    try std.testing.expect(app.lookupWord("solitude", 200, 300));
+    try std.testing.expect(app.dict_popup.visible);
+
+    // Swipes & hardware page_next/volume_up MUST NOT turn pages or zoom while dict_popup is visible!
+    try std.testing.expect(runtime.pushTouch(.{ .action = .swipe_left, .x = 500, .y = 700 }));
+    try std.testing.expect(runtime.pushButton(.{ .button = .page_next, .pressed = true }));
+    try std.testing.expect(runtime.pushButton(.{ .button = .volume_up, .pressed = true }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+    try std.testing.expect(!app.ctrl.engine.zoom.isZoomed());
+
+    // Select Blue color pill (index 1), then tap [Note] (index 1) -> opens VirtualKeyboard!
+    const pb = app.dict_popup.bounds;
+    const dbar = layout_mod.DictActionBarLayout.compute(
+        ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h),
+        app.ctrl.engine.viewport_w,
+        app.ctrl.engine.viewport_h,
+    );
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = dbar.color_pills[1].x + 10, .y = dbar.color_pills[1].y + 8 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@import("annotations.zig").HighlightColor.blue, app.dict_popup.selected_color);
+
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = dbar.pills[1].x + 10, .y = dbar.pills[1].y + 10 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(!app.dict_popup.visible);
+    try std.testing.expect(app.ctrl.isKeyboardOpen());
+    try std.testing.expectEqual(controller_mod.KeyboardTarget.dict_note, app.ctrl.kb_target);
+
+    // Hardware page_next while keyboard is open must NOT turn page underneath.
+    try std.testing.expect(runtime.pushButton(.{ .button = .page_next, .pressed = true }));
+    try std.testing.expectEqual(@as(u32, 0), app.ctrl.engine.current_page);
+
+    // Type "hi" + DONE on VirtualKeyboard -> saves Blue highlight with custom note "hi"!
+    const kb_bounds = ui_gfx.keyboard.KeyboardState.defaultBoundsFor(app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h);
+    const kblo = ui_gfx.keyboard.KeyboardState.computeLayout(kb_bounds);
+    const h_key = kblo.keys[15].rect; // row 1 col 5 = 'h'
+    const i_key = kblo.keys[7].rect; // row 0 col 7 = 'i'
+    const done_key = kblo.keys[31].rect;
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = h_key.x + h_key.w / 2, .y = h_key.y + h_key.h / 2 + sb_h }));
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = i_key.x + i_key.w / 2, .y = i_key.y + i_key.h / 2 + sb_h }));
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = done_key.x + done_key.w / 2, .y = done_key.y + done_key.h / 2 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(!app.ctrl.isKeyboardOpen());
+    try std.testing.expectEqual(@as(usize, 1), app.ctrl.annotations.highlight_count);
+    try std.testing.expectEqual(@import("annotations.zig").HighlightColor.blue, app.ctrl.annotations.highlights[0].color);
+    try std.testing.expectEqualStrings("hi", app.ctrl.annotations.highlights[0].note());
+
+    // 3. Top HUD "Find" slot (slot 2) opens In-Book Search + VirtualKeyboard -> finds "goldfish" -> tap hit jumps!
+    app.ctrl.engine.hud_visible = true;
+    const rd_lo = layout_mod.ReadingLayout.computeForSettings(app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h, app.ctrl.settings, false);
+    const find_slot = rd_lo.hud_slots[2];
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = find_slot.x + find_slot.w / 2, .y = find_slot.y + find_slot.h / 2 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(Screen.search, app.ctrl.screen);
+    try std.testing.expect(app.ctrl.isKeyboardOpen());
+    try std.testing.expectEqual(controller_mod.KeyboardTarget.in_book_search, app.ctrl.kb_target);
+
+    // Type "go" -> matches "GOLDFISH" on later page, tap DONE to dismiss keyboard, then tap hit row 0!
+    const g_key = kblo.keys[14].rect; // row 1 col 4 = 'g'
+    const o_key = kblo.keys[8].rect; // row 0 col 8 = 'o'
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = g_key.x + g_key.w / 2, .y = g_key.y + g_key.h / 2 + sb_h }));
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = o_key.x + o_key.w / 2, .y = o_key.y + o_key.h / 2 + sb_h }));
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = done_key.x + done_key.w / 2, .y = done_key.y + done_key.h / 2 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(app.book_search.hit_count >= 1);
+    try std.testing.expectEqual(@as(u32, 0), app.last_render_stats.oob_draws);
+
+    const srch_lo = layout_mod.InBookSearchLayout.compute(app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h, false);
+    const hit_row0 = srch_lo.rowRect(0).?;
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = hit_row0.x + 20, .y = hit_row0.y + 20 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(Screen.reading, app.ctrl.screen);
+    try std.testing.expect(app.ctrl.engine.current_page > 0);
+}
+
+test "ReaderApp seamless EPUB chapter boundary advance on touch taps and swipes" {
+    const epub_raw = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "content/library/stress_many_chapters.epub",
+        std.testing.allocator,
+        .limited(128 * 1024),
+    );
+    defer std.testing.allocator.free(epub_raw);
+
+    const Loader = struct {
+        data: []const u8,
+        fn load(ctx: ?*anyopaque, _: []const u8, dst: []u8) anyerror!usize {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            if (self.data.len > dst.len) return error.BufferTooSmall;
+            @memcpy(dst[0..self.data.len], self.data);
+            return self.data.len;
+        }
+    };
+    const ldr = Loader{ .data = epub_raw };
+    const scratch = try std.testing.allocator.alloc(u8, epub_raw.len + 64 * 1024);
+    defer std.testing.allocator.free(scratch);
+
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+
+    var app = ReaderApp.create();
+    app.attachBookLoader(.{ .ctx = @ptrCast(@constCast(&ldr)), .load_book_fn = Loader.load, .scratch_buf = scratch });
+    _ = try runtime.registerApp(app.asApp());
+    try runtime.launchApp("reader");
+    _ = app.syncLibraryFromSd(&.{.{ .name = "chapters.epub", .file_size_bytes = epub_raw.len }});
+    try std.testing.expect(app.openBookFromLibrary(app.ctrl.shelf.books[0].id));
+    _ = runtime.runTick(16);
+
+    const start_ch = app.ctrl.engine.current_chapter;
+    // Jump to last page of current chapter, then tap right edge -> seamlessly advances to next chapter!
+    app.ctrl.engine.current_page = app.ctrl.engine.total_pages -| 1;
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 950, .y = 700 }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(app.ctrl.engine.current_chapter > start_ch);
+
+    // On page 0 of next chapter, swipe right -> seamlessly steps back to previous chapter!
+    const next_ch = app.ctrl.engine.current_chapter;
+    app.ctrl.engine.current_page = 0;
+    try std.testing.expect(runtime.pushTouch(.{ .action = .swipe_right, .x = 500, .y = 700 }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(app.ctrl.engine.current_chapter < next_ch);
 }

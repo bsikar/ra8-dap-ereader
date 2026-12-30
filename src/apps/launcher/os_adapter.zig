@@ -92,7 +92,7 @@ pub fn Adapter(comptime Os: type) type {
                         .{ .kind = kind, .x = t.x, .y = t.y },
                     );
                     if (hit == .none) return false;
-                    if (hit == .shade_warm_slider or hit == .shade_cool_slider) {
+                    if (hit == .shade_warm_slider or hit == .shade_cool_slider or hit == .shade_preset_pill) {
                         ctx.setFrontlight(self.inner.shade.frontlight_warm_pct, self.inner.shade.frontlight_cool_pct);
                     }
                     if (hit == .shade_clean_refresh_tile and @hasDecl(Os.AppContext, "requestRefresh")) {
@@ -119,6 +119,58 @@ pub fn Adapter(comptime Os: type) type {
                 },
                 else => return false,
             }
+        }
+
+        /// Routes system QuickShade overlay touch/button events without leaving the active app.
+        pub fn handleOverlayEvent(self: *Self, ctx: *Os.AppContext, ev: Os.Event) bool {
+            switch (ev) {
+                .button => |btn| {
+                    if (!btn.pressed or !self.inner.shade.open) return false;
+                    if (btn.button == .back or btn.button == .home) {
+                        self.inner.handleAction(.shade_close);
+                        return true;
+                    }
+                    return false;
+                },
+                .touch => |t| {
+                    const kind: launcher_interaction.TouchKind = switch (t.action) {
+                        .tap => .tap,
+                        .move => .drag,
+                        .long_press => .long_press,
+                        .swipe_down => .swipe_down,
+                        .swipe_up => .swipe_up,
+                        else => return false,
+                    };
+                    const hit = launcher_interaction.TouchController.handleOverlayTouch(
+                        &self.inner,
+                        ctx.viewport.w,
+                        ctx.viewport.h,
+                        .{ .kind = kind, .x = t.x, .y = t.y },
+                    );
+                    if (hit == .none) return false;
+                    if (hit == .shade_warm_slider or hit == .shade_cool_slider or hit == .shade_preset_pill) {
+                        ctx.setFrontlight(self.inner.shade.frontlight_warm_pct, self.inner.shade.frontlight_cool_pct);
+                    }
+                    if (hit == .shade_clean_refresh_tile and @hasDecl(Os.AppContext, "requestRefresh")) {
+                        ctx.requestRefresh(.gc16);
+                    }
+                    return true;
+                },
+                else => return false,
+            }
+        }
+
+        /// Renders QuickShade cleanly over an active app's canvas when open.
+        pub fn drawQuickShadeOverlay(self: *const Self, canvas: *Os.Canvas) bool {
+            if (!self.inner.shade.open) return false;
+            const w = canvas.width();
+            const h = canvas.height();
+            if (w == 0 or h == 0) return false;
+            var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
+            const ctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+            const drawn = launcher_render.drawQuickShadeOverlay(&self.inner, ctx);
+            if (drawn) surf.commitToFwOsCanvas(canvas);
+            return drawn;
         }
 
         pub fn onFrame(self: *Self, ctx: *Os.AppContext, canvas: *Os.Canvas) Os.RefreshMode {

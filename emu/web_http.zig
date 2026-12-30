@@ -37,7 +37,7 @@ pub const EventState = struct {
     }
 };
 
-pub const SessionError = error{ InvalidArgument, InvalidElf, InvalidPath, TooLarge, NotReady, OutOfMemory, InternalError };
+pub const SessionError = error{ InvalidArgument, InvalidElf, InvalidPath, TooLarge, NoSpaceLeft, NotReady, OutOfMemory, InternalError };
 
 /// Constant-time comparison for authentication tokens of arbitrary length.
 pub fn constantTimeEql(candidate: []const u8, secret: []const u8) bool {
@@ -218,6 +218,28 @@ pub fn waitReadable(g: ReadGuard) error{ ReadTimeout, ReadFailed }!void {
         const ready = std.posix.poll(&pfds, slice_ms) catch return error.ReadFailed;
         if (ready > 0) return;
     }
+}
+
+/// Non-blocking check for whether an idle SSE peer closed its TCP connection.
+/// Returns `true` immediately when the browser closes or refreshes the tab so
+/// SSE worker slots are reclaimed promptly without waiting for keepalive.
+pub fn isPeerDisconnected(stream: std.Io.net.Stream) bool {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return false;
+    var events: i16 = std.posix.POLL.IN;
+    if (comptime @hasDecl(std.posix.POLL, "RDHUP")) {
+        events |= std.posix.POLL.RDHUP;
+    }
+    var pfds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = events, .revents = 0 }};
+    const ready = std.posix.poll(&pfds, 0) catch return true;
+    if (ready <= 0) return false;
+    const rev = pfds[0].revents;
+    // On an open SSE stream the client sends no further bytes after the HTTP request head,
+    // so POLL.IN (TCP FIN / EOF) or POLL.HUP/ERR/RDHUP immediately signals peer disconnect.
+    if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return true;
+    if (comptime @hasDecl(std.posix.POLL, "RDHUP")) {
+        if ((rev & std.posix.POLL.RDHUP) != 0) return true;
+    }
+    return false;
 }
 
 pub fn readHeaderBlock(
@@ -476,6 +498,7 @@ pub fn sendSessionError(io: std.Io, stream: std.Io.net.Stream, err: SessionError
         error.InvalidElf => .{ 400, "Bad Request", "invalid elf" },
         error.InvalidPath => .{ 400, "Bad Request", "invalid path" },
         error.TooLarge => .{ 413, "Payload Too Large", "payload too large" },
+        error.NoSpaceLeft => .{ 507, "Insufficient Storage", "insufficient storage" },
         error.NotReady => .{ 503, "Service Unavailable", "session not ready" },
         error.OutOfMemory => .{ 500, "Internal Server Error", "out of memory" },
         error.InternalError => .{ 500, "Internal Server Error", "internal error" },

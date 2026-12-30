@@ -17,6 +17,8 @@ const sync_mod = @import("sync.zig");
 const cbz_pages_mod = @import("cbz_pages.zig");
 const position_sync_mod = @import("position_sync.zig");
 const settings_input_mod = @import("settings_input.zig");
+const controller_sheets_mod = @import("controller_sheets.zig");
+const search_mod = @import("search.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 pub const LibraryShelf = library_mod.LibraryShelf;
@@ -61,6 +63,14 @@ pub const Screen = enum(u8) {
     sync = 4,
     settings = 5,
     kosync_conflict = 6,
+    search = 7,
+};
+
+pub const KeyboardTarget = enum(u8) {
+    none = 0,
+    library_search = 1,
+    dict_note = 2,
+    in_book_search = 3,
 };
 
 pub const BookAction = enum(u8) {
@@ -83,6 +93,7 @@ pub const BookActionSheetState = struct {
     visible: bool = false,
     book_id: u32 = 0,
     showing_info: bool = false,
+    confirming_delete: bool = false,
 };
 
 pub const ControllerError = error{
@@ -125,9 +136,121 @@ pub const ReaderController = struct {
     now_ts: u64 = 0,
     /// Fixed-layout (CBZ/manga) page image drawer, bound per-frame by `ReaderApp`.
     image_page: ?cbz_pages_mod.ImagePageHook = null,
+    /// Shared VirtualKeyboard state and active input target.
+    kb: ui_gfx.keyboard.KeyboardState = .{},
+    kb_target: KeyboardTarget = .none,
+    search_query_buf: [ui_gfx.keyboard.max_capacity]u8 = @splat(0),
+    search_query_len: u8 = 0,
+    in_book_query_buf: [search_mod.max_query_len]u8 = @splat(0),
+    in_book_query_len: u8 = 0,
+    book_search: ?*const search_mod.InBookSearch = null,
+    toc_page: usize = 0,
+    annotations_page: usize = 0,
+    search_page: usize = 0,
+    last_reader_action: ReaderAction = .none,
+    kosync_sync_requested: bool = false,
+    opds_refresh_requested: bool = false,
+    library_rescan_requested: bool = false,
+    search_query_dirty: bool = false,
+    search_jump_hit: ?usize = null,
+    dict_note_submitted: bool = false,
+    dict_note_cancelled: bool = false,
 
     pub fn init() ReaderController {
         return .{};
+    }
+
+    pub fn isKeyboardOpen(self: *const ReaderController) bool {
+        return self.kb_target != .none;
+    }
+
+    pub fn openKeyboard(
+        self: *ReaderController,
+        target: KeyboardTarget,
+        initial: []const u8,
+        max_len: usize,
+        placeholder: []const u8,
+    ) void {
+        self.kb.reset(initial, max_len, placeholder, false);
+        self.kb.setBounds(ui_gfx.keyboard.KeyboardState.defaultBoundsFor(
+            @max(self.engine.viewport_w, 1),
+            @max(self.engine.viewport_h, 1),
+        ));
+        self.kb_target = target;
+        self.markDirty(.du_fast);
+    }
+
+    pub fn closeKeyboard(self: *ReaderController) void {
+        self.kb_target = .none;
+        self.kb.clearActiveKey();
+    }
+
+    pub fn searchQuery(self: *const ReaderController) []const u8 {
+        return self.search_query_buf[0..self.search_query_len];
+    }
+
+    pub fn setSearchQuery(self: *ReaderController, q: []const u8) void {
+        const n = ui_gfx.utf8SafeLen(q[0..@min(q.len, self.search_query_buf.len)]);
+        if (n > 0) @memcpy(self.search_query_buf[0..n], q[0..n]);
+        self.search_query_len = @intCast(n);
+        self.shelf.page_index = 0;
+    }
+
+    pub fn clearSearchQuery(self: *ReaderController) void {
+        self.search_query_len = 0;
+        self.shelf.page_index = 0;
+    }
+
+    pub fn inBookQuery(self: *const ReaderController) []const u8 {
+        return self.in_book_query_buf[0..self.in_book_query_len];
+    }
+
+    pub fn setInBookQuery(self: *ReaderController, q: []const u8) void {
+        const n = ui_gfx.utf8SafeLen(q[0..@min(q.len, self.in_book_query_buf.len)]);
+        if (n > 0) @memcpy(self.in_book_query_buf[0..n], q[0..n]);
+        self.in_book_query_len = @intCast(n);
+        self.search_page = 0;
+    }
+
+    pub fn showZoomControls(self: *const ReaderController) bool {
+        return self.engine.book_open and (self.engine.zoom.isZoomed() or (self.engine.hud_visible and self.engine.mode != .paged_reflow));
+    }
+
+    pub fn libraryTotalPages(self: *const ReaderController) usize {
+        const lo = layout_mod.LibraryLayout.computeForShelf(
+            @max(self.engine.viewport_w, 1),
+            @max(self.engine.viewport_h, 1),
+            self.shelf.shouldShowFilterBar(),
+        );
+        var idxs: [library_mod.max_books]usize = undefined;
+        const visible = self.shelf.queryShelf(self.searchQuery(), &idxs);
+        const per_page: usize = @max(lo.shelfMetrics(&self.shelf).items_per_page, 1);
+        return @max((visible + per_page - 1) / per_page, 1);
+    }
+
+    pub fn nextLibraryPage(self: *ReaderController) bool {
+        const total_pages = self.libraryTotalPages();
+        if (self.shelf.page_index + 1 < total_pages) {
+            self.shelf.page_index += 1;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn prevLibraryPage(self: *ReaderController) bool {
+        if (self.shelf.page_index > 0) {
+            self.shelf.page_index -= 1;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn cancelKosyncConflict(self: *ReaderController) void {
+        self.sync.kosync.pending_conflict.active = false;
+        self.screen = if (self.engine.book_open) .reading else .library;
+        self.markDirty(.gc16_full);
     }
 
     pub fn setClockSec(self: *ReaderController, ts_sec: u64) void {
@@ -234,8 +357,34 @@ pub const ReaderController = struct {
     }
 
     pub fn handleTap(self: *ReaderController, x: u16, y: u16) bool {
+        self.last_reader_action = .none;
         const w = @max(self.engine.viewport_w, 1);
         const h = @max(self.engine.viewport_h, 1);
+
+        // Route touches to active VirtualKeyboard first.
+        if (self.isKeyboardOpen()) {
+            const kb_bounds = ui_gfx.keyboard.KeyboardState.defaultBoundsFor(w, h);
+            if (kb_bounds.contains(x, y)) {
+                return self.handleKeyboardTouch(kb_bounds, x, y);
+            }
+            if (self.kb_target == .library_search and self.screen == .library) {
+                const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
+                if (self.searchQuery().len > 0 and !lo.search_clear_btn.isEmpty() and lo.search_clear_btn.contains(x, y)) {
+                    self.clearSearchQuery();
+                    self.closeKeyboard();
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+                self.closeKeyboard();
+                self.markDirty(.gc16_full);
+                return true;
+            }
+            if (self.kb_target == .dict_note) {
+                return true;
+            }
+            // For `.in_book_search`, allow tapping results / back / prev / next above keyboard.
+        }
+
         switch (self.screen) {
             .reading => {
                 const lo = layout_mod.ReadingLayout.computeForSettings(w, h, self.settings, self.engine.rtl_active);
@@ -246,7 +395,27 @@ pub const ReaderController = struct {
                     }
                     return false;
                 }
-                // Top HUD toolbar hit-tested strictly via ReadingLayout.hud_slots.
+                // Floating Zoom [-] / 100% / [+] control bar hit-tested strictly via ReadingLayout.
+                if (self.showZoomControls() and !lo.zoom_bar.isEmpty() and lo.zoom_bar.contains(x, y)) {
+                    if (lo.zoom_out_pill.contains(x, y)) {
+                        const act = self.engine.handleHardwareButton(.zoom_out, self.settings);
+                        self.afterReaderAction(act);
+                        return true;
+                    }
+                    if (lo.zoom_reset_pill.contains(x, y)) {
+                        self.engine.zoom.reset();
+                        self.engine.last_refresh_hint = .gc16_full;
+                        self.afterReaderAction(.zoom_changed);
+                        return true;
+                    }
+                    if (lo.zoom_in_pill.contains(x, y)) {
+                        const act = self.engine.handleHardwareButton(.zoom_in, self.settings);
+                        self.afterReaderAction(act);
+                        return true;
+                    }
+                    return true;
+                }
+                // Top 7-slot HUD toolbar hit-tested strictly via ReadingLayout.hud_slots.
                 if (self.engine.hud_visible) {
                     if (lo.hud_bar.contains(x, y)) {
                         for (lo.hud_slots, 0..) |slot_r, slot| {
@@ -255,16 +424,24 @@ pub const ReaderController = struct {
                                 0 => self.closeCurrentBook(),
                                 1 => {
                                     self.engine.hud_visible = false;
+                                    self.toc_page = 0;
                                     self.navigate(.toc);
                                 },
                                 2 => {
                                     self.engine.hud_visible = false;
-                                    self.navigate(.annotations);
+                                    self.search_page = 0;
+                                    self.navigate(.search);
+                                    self.openKeyboard(.in_book_search, self.inBookQuery(), search_mod.max_query_len, "Search in book...");
                                 },
                                 3 => {
-                                    _ = self.toggleTranslateOverlay();
+                                    self.engine.hud_visible = false;
+                                    self.annotations_page = 0;
+                                    self.navigate(.annotations);
                                 },
                                 4 => {
+                                    _ = self.toggleTranslateOverlay();
+                                },
+                                5 => {
                                     self.engine.hud_visible = false;
                                     self.navigate(.sync);
                                 },
@@ -291,45 +468,22 @@ pub const ReaderController = struct {
                     self.markDirty(.du_fast);
                     return true;
                 }
-                if (self.engine.book_open and self.settings.tap_zone_layout == settings_mod.TapZoneLayout.one_hand_left) {
-                    return self.handleOneHandLeftTap(x, y);
-                }
                 const action = self.engine.handleTap(x, y, self.settings);
                 self.afterReaderAction(action);
                 return action != .none;
             },
             .library => return self.handleLibraryTap(x, y),
-            .toc => {
-                const lo = layout_mod.TocLayout.compute(w, h, self.engine.rtl_active);
-                if (!lo.drawer.contains(x, y)) {
-                    self.screen = if (self.engine.book_open) .reading else .library;
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-                if (lo.header.contains(x, y) or y < layout_mod.TocLayout.row_top) return true;
-                for (0..self.engine.toc_count) |row| {
-                    const row_r = lo.rowRect(row) orelse break;
-                    if (row_r.contains(x, y)) {
-                        _ = self.engine.jumpToToc(row) catch return false;
-                        self.screen = .reading;
-                        self.afterReaderAction(.page_changed);
-                        return true;
-                    }
-                }
-                return false;
-            },
+            .toc => return self.handleTocTap(w, h, x, y),
             .settings => return self.handleSettingsTap(x, y),
-            .annotations, .sync => {
-                const lo = layout_mod.DrawerHeaderLayout.compute(w, h);
-                if (lo.back_pill.contains(x, y)) {
-                    self.screen = if (self.engine.book_open) .reading else .library;
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-                return false;
-            },
+            .annotations => return self.handleAnnotationsTap(w, h, x, y),
+            .sync => return self.handleSyncTap(w, h, x, y),
+            .search => return self.handleSearchTap(w, h, x, y),
             .kosync_conflict => {
                 const lo = layout_mod.ConflictLayout.compute(w, h);
+                if (lo.cancel_pill.contains(x, y)) {
+                    self.cancelKosyncConflict();
+                    return true;
+                }
                 const choice: UserConflictChoice = if (lo.keep_local_pill.contains(x, y))
                     .keep_local
                 else if (lo.use_remote_pill.contains(x, y))
@@ -343,21 +497,47 @@ pub const ReaderController = struct {
     }
 
     pub fn handleDoubleTap(self: *ReaderController, x: u16, y: u16) bool {
-        if (self.screen != .reading) return false;
+        if (self.screen != .reading or self.isKeyboardOpen()) return false;
         const action = self.engine.handleDoubleTap(x, y);
         self.afterReaderAction(action);
         return action != .none;
     }
 
     pub fn handleSwipe(self: *ReaderController, dir: SwipeDirection) bool {
-        if (self.screen != .reading) return false;
-        const action = self.engine.handleSwipe(dir, self.settings);
-        self.afterReaderAction(action);
-        return action != .none;
+        self.last_reader_action = .none;
+        if (self.isKeyboardOpen()) return true;
+        return switch (self.screen) {
+            .reading => blk: {
+                const action = self.engine.handleSwipe(dir, self.settings);
+                self.afterReaderAction(action);
+                break :blk action != .none;
+            },
+            .library => blk: {
+                if (self.book_sheet.visible) break :blk true;
+                break :blk switch (dir) {
+                    .left => self.nextLibraryPage(),
+                    .right => self.prevLibraryPage(),
+                    else => false,
+                };
+            },
+            .toc => switch (dir) {
+                .left, .up => self.stepTocPage(1),
+                .right, .down => self.stepTocPage(-1),
+            },
+            .annotations => switch (dir) {
+                .left, .up => self.stepAnnotationsPage(1),
+                .right, .down => self.stepAnnotationsPage(-1),
+            },
+            .search => switch (dir) {
+                .left, .up => self.stepSearchPage(1),
+                .right, .down => self.stepSearchPage(-1),
+            },
+            else => false,
+        };
     }
 
     pub fn handlePinch(self: *ReaderController, scale_permille: u16) bool {
-        if (self.screen != .reading or !self.engine.book_open) return false;
+        if (self.screen != .reading or !self.engine.book_open or self.isKeyboardOpen()) return false;
         const target_pct: u16 = @intCast(std.math.clamp(
             (@as(u32, self.engine.zoom.scale_pct) * @as(u32, @max(scale_permille, 100))) / 1000,
             reader_mod.min_zoom_pct,
@@ -369,6 +549,15 @@ pub const ReaderController = struct {
     }
 
     pub fn handleButton(self: *ReaderController, btn: HardwareButton) bool {
+        if (self.isKeyboardOpen()) {
+            if (btn == .back) {
+                if (self.kb_target == .dict_note) self.dict_note_cancelled = true;
+                self.closeKeyboard();
+                self.markDirty(.gc16_full);
+                return true;
+            }
+            return true;
+        }
         switch (self.screen) {
             .reading => {
                 const action = self.engine.handleHardwareButton(btn, self.settings);
@@ -384,7 +573,38 @@ pub const ReaderController = struct {
                 self.afterReaderAction(action);
                 return action != .none;
             },
-            .toc, .annotations, .sync, .settings => {
+            .toc => {
+                if (btn == .back) {
+                    self.screen = if (self.engine.book_open) .reading else .library;
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+                if (btn == .page_next) return self.stepTocPage(1);
+                if (btn == .page_prev) return self.stepTocPage(-1);
+                return false;
+            },
+            .annotations => {
+                if (btn == .back) {
+                    self.screen = if (self.engine.book_open) .reading else .library;
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+                if (btn == .page_next) return self.stepAnnotationsPage(1);
+                if (btn == .page_prev) return self.stepAnnotationsPage(-1);
+                return false;
+            },
+            .search => {
+                if (btn == .back) {
+                    self.closeKeyboard();
+                    self.screen = if (self.engine.book_open) .reading else .library;
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+                if (btn == .page_next) return self.stepSearchPage(1);
+                if (btn == .page_prev) return self.stepSearchPage(-1);
+                return false;
+            },
+            .sync, .settings => {
                 if (btn == .back) {
                     self.screen = if (self.engine.book_open) .reading else .library;
                     self.markDirty(.gc16_full);
@@ -394,34 +614,23 @@ pub const ReaderController = struct {
             },
             .kosync_conflict => {
                 if (btn == .back) {
-                    _ = self.resolveKosyncConflict(.keep_local) catch {};
+                    self.cancelKosyncConflict();
                     return true;
                 }
                 return false;
             },
             .library => {
                 if (btn == .back and self.book_sheet.visible) {
-                    self.closeBookActionSheet();
-                    return true;
-                }
-                if (btn == .page_next) {
-                    const lo = layout_mod.LibraryLayout.computeForShelf(@max(self.engine.viewport_w, 1), @max(self.engine.viewport_h, 1), self.shelf.shouldShowFilterBar());
-                    var idxs: [library_mod.max_books]usize = undefined;
-                    const visible = self.shelf.queryShelf("", &idxs);
-                    const per_page: usize = @max(lo.shelfMetrics(&self.shelf).items_per_page, 1);
-                    const total_pages: usize = @max((visible + per_page - 1) / per_page, 1);
-                    if (self.shelf.page_index + 1 < total_pages) {
-                        self.shelf.page_index += 1;
+                    if (self.book_sheet.confirming_delete) {
+                        self.book_sheet.confirming_delete = false;
                         self.markDirty(.du_fast);
                         return true;
                     }
-                    return false;
-                }
-                if (btn == .page_prev and self.shelf.page_index > 0) {
-                    self.shelf.page_index -= 1;
-                    self.markDirty(.du_fast);
+                    self.closeBookActionSheet();
                     return true;
                 }
+                if (btn == .page_next) return self.nextLibraryPage();
+                if (btn == .page_prev) return self.prevLibraryPage();
                 return false;
             },
         }
@@ -526,7 +735,7 @@ pub const ReaderController = struct {
         const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
         if (!lo.content.contains(x, y) or self.shelf.book_count == 0) return null;
         var indices: [library_mod.max_books]usize = undefined;
-        const visible = self.shelf.queryShelf("", &indices);
+        const visible = self.shelf.queryShelf(self.searchQuery(), &indices);
         if (visible == 0) return null;
 
         const metrics = lo.shelfMetrics(&self.shelf);
@@ -542,7 +751,35 @@ pub const ReaderController = struct {
         return self.shelf.books[indices[slot]].id;
     }
 
-    fn afterReaderAction(self: *ReaderController, action: ReaderAction) void {
+    /// Hit-tests the visible `...` action menu pill on each library grid card or list row.
+    pub fn hitTestLibraryBookMenu(self: *const ReaderController, x: u16, y: u16) ?u32 {
+        const w = @max(self.engine.viewport_w, 1);
+        const h = @max(self.engine.viewport_h, 1);
+        const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
+        if (!lo.content.contains(x, y) or self.shelf.book_count == 0) return null;
+        var indices: [library_mod.max_books]usize = undefined;
+        const visible = self.shelf.queryShelf(self.searchQuery(), &indices);
+        if (visible == 0) return null;
+
+        const metrics = lo.shelfMetrics(&self.shelf);
+        const per_page: usize = @max(metrics.items_per_page, 1);
+        const start = std.math.mul(usize, self.shelf.page_index, per_page) catch return null;
+        const cols: usize = @max(metrics.columns, 1);
+        var slot: usize = 0;
+        while (slot < per_page and start + slot < visible) : (slot += 1) {
+            const menu_r = if (self.shelf.view_mode == .grid)
+                layout_mod.LibraryLayout.gridCardMenuRect(lo.gridCardRect(slot % cols, slot / cols, metrics))
+            else
+                layout_mod.LibraryLayout.listRowMenuRect(lo.listRowRect(slot, metrics));
+            if (!menu_r.isEmpty() and menu_r.contains(x, y)) {
+                return self.shelf.books[indices[start + slot]].id;
+            }
+        }
+        return null;
+    }
+
+    pub fn afterReaderAction(self: *ReaderController, action: ReaderAction) void {
+        self.last_reader_action = action;
         if (action == .none) return;
         if (self.engine.progress_dirty) {
             const pos = self.engine.capturePosition(self.now_ts);
@@ -557,7 +794,7 @@ pub const ReaderController = struct {
 
     pub fn openBookActionSheet(self: *ReaderController, book_id: u32) bool {
         if (self.shelf.findBook(book_id) == null) return false;
-        self.book_sheet = .{ .visible = true, .book_id = book_id, .showing_info = false };
+        self.book_sheet = .{ .visible = true, .book_id = book_id, .showing_info = false, .confirming_delete = false };
         self.markDirty(.du_fast);
         return true;
     }
@@ -574,142 +811,40 @@ pub const ReaderController = struct {
         return self.openBookActionSheet(book_id);
     }
 
-    fn deleteBookFromLibrary(self: *ReaderController, book_id: u32) void {
-        if (self.engine.book_open and self.engine.book_id == book_id) _ = self.engine.closeBook(self.now_ts);
-        self.shelf.removeBook(book_id) catch return;
-        position_sync_mod.removeSavedPosition(&self.saved_positions, &self.saved_position_count, book_id);
-        self.setStatusNotice("Book removed from library");
-        self.settings_dirty = true;
-        self.markDirty(.gc16_full);
+    fn handleKeyboardTouch(self: *ReaderController, kb_bounds: ui_gfx.Rect, x: u16, y: u16) bool {
+        return controller_sheets_mod.handleKeyboardTouch(self, kb_bounds, x, y);
     }
 
-    fn handleOneHandLeftTap(self: *ReaderController, x: u16, y: u16) bool {
-        const w: u32 = @max(self.engine.viewport_w, 1);
-        const h: u32 = @max(self.engine.viewport_h, 1);
-        const x_pct: u32 = (@as(u32, x) * 100) / w;
-        if (@as(u32, y) * 10 < h or x_pct >= 75) {
-            self.engine.hud_visible = !self.engine.hud_visible;
-            self.engine.last_refresh_hint = if (self.engine.hud_visible) .du_fast else .gc16_full;
-            self.afterReaderAction(.hud_toggled);
-            return true;
-        }
-        if (self.engine.hud_visible) self.engine.hud_visible = false;
-        const thumb_next = (x_pct < 45);
-        const go_next = if (self.engine.rtl_active) !thumb_next else thumb_next;
-        const step: i32 = @intCast(@max((h * 3) / 4, 1));
-        const action: ReaderAction = if (self.engine.mode == .longstrip)
-            self.engine.scrollVertical(if (thumb_next) step else -step, self.settings)
-        else if (go_next) self.engine.nextPage(self.settings) else self.engine.prevPage(self.settings);
-        self.afterReaderAction(action);
-        return action != .none;
+    fn stepTocPage(self: *ReaderController, delta: i8) bool {
+        return controller_sheets_mod.stepTocPage(self, delta);
     }
 
-    fn handleBookSheetTap(self: *ReaderController, w: u16, h: u16, x: u16, y: u16) bool {
-        const slo = layout_mod.BookActionSheetLayout.compute(w, h, self.book_sheet.showing_info);
-        if (!slo.sheet.contains(x, y)) {
-            self.closeBookActionSheet();
-            return true;
-        }
-        if (self.book_sheet.showing_info) {
-            if (slo.close_pill.contains(x, y)) self.closeBookActionSheet();
-            return true;
-        }
-        const bid = self.book_sheet.book_id;
-        for (slo.action_pills, 0..) |r, idx| {
-            if (!r.contains(x, y)) continue;
-            switch (idx) {
-                0 => {
-                    self.closeBookActionSheet();
-                    self.openBookById(bid) catch return false;
-                },
-                1 => {
-                    if (self.shelf.findBook(bid)) |b| {
-                        const added = self.annotations.toggleBookmark(b.id, 0, b.current_page, b.title(), self.now_ts) catch false;
-                        self.setStatusNotice(if (added) "Bookmarked" else "Bookmark removed");
-                        self.settings_dirty = true;
-                    }
-                    self.closeBookActionSheet();
-                },
-                2 => {
-                    self.book_sheet.showing_info = true;
-                    self.markDirty(.du_fast);
-                },
-                else => {
-                    self.deleteBookFromLibrary(bid);
-                    self.closeBookActionSheet();
-                },
-            }
-            return true;
-        }
-        return true;
+    fn handleTocTap(self: *ReaderController, w: u16, h: u16, x: u16, y: u16) bool {
+        return controller_sheets_mod.handleTocTap(self, w, h, x, y);
+    }
+
+    fn stepAnnotationsPage(self: *ReaderController, delta: i8) bool {
+        return controller_sheets_mod.stepAnnotationsPage(self, delta);
+    }
+
+    fn handleAnnotationsTap(self: *ReaderController, w: u16, h: u16, x: u16, y: u16) bool {
+        return controller_sheets_mod.handleAnnotationsTap(self, w, h, x, y);
+    }
+
+    fn handleSyncTap(self: *ReaderController, w: u16, h: u16, x: u16, y: u16) bool {
+        return controller_sheets_mod.handleSyncTap(self, w, h, x, y);
+    }
+
+    fn stepSearchPage(self: *ReaderController, delta: i8) bool {
+        return controller_sheets_mod.stepSearchPage(self, delta);
+    }
+
+    fn handleSearchTap(self: *ReaderController, w: u16, h: u16, x: u16, y: u16) bool {
+        return controller_sheets_mod.handleSearchTap(self, w, h, x, y);
     }
 
     fn handleLibraryTap(self: *ReaderController, x: u16, y: u16) bool {
-        const w = @max(self.engine.viewport_w, 1);
-        const h = @max(self.engine.viewport_h, 1);
-        if (self.book_sheet.visible) return self.handleBookSheetTap(w, h, x, y);
-        const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
-
-        // Header controls hit-tested via LibraryLayout.
-        if (lo.header.contains(x, y)) {
-            if (lo.home_pill.contains(x, y)) {
-                self.home_requested = true;
-                return true;
-            }
-            if (lo.view_pill.contains(x, y)) {
-                self.shelf.setViewMode(if (self.shelf.view_mode == .grid) .list else .grid);
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            if (lo.sort_pill.contains(x, y)) {
-                const next_sort: library_mod.SortKey = switch (self.shelf.sort_key) {
-                    .recent => .title_asc,
-                    .title_asc => .author_asc,
-                    .author_asc => .progress_desc,
-                    else => .recent,
-                };
-                self.shelf.setSortKey(next_sort);
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            return false;
-        }
-
-        // Format & collection tabs strip hit-tested via LibraryLayout.
-        if (!lo.tabs_bar.isEmpty() and lo.tabs_bar.contains(x, y)) {
-            if (lo.all_tab.contains(x, y)) {
-                self.shelf.setFilter(.all);
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            if (!lo.epub_tab.isEmpty() and lo.epub_tab.contains(x, y)) {
-                self.shelf.setFilter(.{ .format = .epub });
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            if (!lo.cbz_tab.isEmpty() and lo.cbz_tab.contains(x, y)) {
-                self.shelf.setFilter(.{ .format = .cbz });
-                self.markDirty(.gc16_full);
-                return true;
-            }
-            var tab_x: u16 = (if (!lo.cbz_tab.isEmpty()) lo.cbz_tab.right() else lo.all_tab.right()) +| 10;
-            for (self.shelf.collections) |col| {
-                if (!col.active) continue;
-                const tab_r = lo.collectionTabRect(tab_x, col.name_len) orelse break;
-                if (tab_r.contains(x, y)) {
-                    self.shelf.setFilter(.{ .collection = col.id });
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-                tab_x = tab_r.right() +| 10;
-            }
-            return false;
-        }
-
-        // Book shelf cards hit-tested via LibraryLayout.
-        const book_id = self.hitTestLibraryBook(x, y) orelse return false;
-        self.openBookById(book_id) catch return false;
-        return true;
+        return controller_sheets_mod.handleLibraryTap(self, x, y);
     }
 
     pub fn handleSettingsSliderDrag(self: *ReaderController, x: u16, y: u16) bool {
@@ -1086,10 +1221,165 @@ test "controller library long-press Book Action Sheet (Open / Bookmark / Info / 
     try std.testing.expect(ctrl.handleTap(ilo.close_pill.x + 20, ilo.close_pill.y + 10));
     try std.testing.expect(!ctrl.book_sheet.visible);
 
-    // 3. Re-open -> tap Delete -> removes book from shelf.
+    // 3. Re-open -> tap Delete -> opens confirmation dialog -> Cancel aborts -> Confirm Delete removes book.
     try std.testing.expect(ctrl.handleLibraryLongPress(120, 220));
     try std.testing.expect(ctrl.handleTap(slo.action_pills[3].x + 20, slo.action_pills[3].y + 10));
+    try std.testing.expect(ctrl.book_sheet.visible and ctrl.book_sheet.confirming_delete);
+    try std.testing.expectEqual(@as(usize, 2), ctrl.shelf.book_count);
+
+    // Cancel returns to action menu without deleting.
+    try std.testing.expect(ctrl.handleTap(slo.confirm_cancel_pill.x + 12, slo.confirm_cancel_pill.y + 12));
+    try std.testing.expect(ctrl.book_sheet.visible and !ctrl.book_sheet.confirming_delete);
+    try std.testing.expectEqual(@as(usize, 2), ctrl.shelf.book_count);
+
+    // Confirm Delete removes the book cleanly.
+    try std.testing.expect(ctrl.handleTap(slo.action_pills[3].x + 20, slo.action_pills[3].y + 10));
+    try std.testing.expect(ctrl.book_sheet.confirming_delete);
+    try std.testing.expect(ctrl.handleTap(slo.confirm_delete_pill.x + 12, slo.confirm_delete_pill.y + 12));
     try std.testing.expect(!ctrl.book_sheet.visible);
     try std.testing.expectEqual(@as(usize, 1), ctrl.shelf.book_count);
     try std.testing.expect(ctrl.shelf.findBook(target_id) == null);
+}
+
+test "controller library search keyboard, format pills, pagination, menu pill, TOC/Annotations/Sync/Conflict/Zoom" {
+    var ctrl = ReaderController.init();
+    ctrl.setViewport(1072, 1408);
+    ctrl.setClockSec(1000);
+
+    // Populate 14 books across EPUB, CBZ, PDF, RBOOK to span multiple library pages.
+    const fmts = [_]BookFormat{ .epub, .cbz, .pdf, .rbook };
+    for (0..14) |i| {
+        var tbuf: [32]u8 = undefined;
+        const title = std.fmt.bufPrint(&tbuf, "Volume {d}", .{i + 1}) catch "Vol";
+        _ = try ctrl.shelf.addBook(.{
+            .id = @intCast(500 + i),
+            .title = title,
+            .author = if (i == 0) "Frank Herbert" else "Author",
+            .format = fmts[i % fmts.len],
+            .total_pages = 100,
+        });
+    }
+
+    const lib_lo = layout_mod.LibraryLayout.computeForShelf(1072, 1408, ctrl.shelf.shouldShowFilterBar());
+
+    // 1. Library swipe & touch pagination.
+    try std.testing.expect(ctrl.libraryTotalPages() >= 2);
+    try std.testing.expect(ctrl.handleTap(lib_lo.next_page_pill.x + 10, lib_lo.next_page_pill.y + 10));
+    try std.testing.expectEqual(@as(usize, 1), ctrl.shelf.page_index);
+    try std.testing.expect(ctrl.handleSwipe(.right));
+    try std.testing.expectEqual(@as(usize, 0), ctrl.shelf.page_index);
+    try std.testing.expect(ctrl.handleSwipe(.left));
+    try std.testing.expectEqual(@as(usize, 1), ctrl.shelf.page_index);
+    try std.testing.expect(ctrl.handleTap(lib_lo.prev_page_pill.x + 10, lib_lo.prev_page_pill.y + 10));
+    try std.testing.expectEqual(@as(usize, 0), ctrl.shelf.page_index);
+
+    // 2. Format filter pills: PDF and RBOOK.
+    try std.testing.expect(ctrl.handleTap(lib_lo.pdf_tab.x + 10, lib_lo.pdf_tab.y + 10));
+    try std.testing.expectEqual(library_mod.FilterMode{ .format = .pdf }, ctrl.shelf.filter);
+    try std.testing.expect(ctrl.handleTap(lib_lo.rbook_tab.x + 10, lib_lo.rbook_tab.y + 10));
+    try std.testing.expectEqual(library_mod.FilterMode{ .format = .rbook }, ctrl.shelf.filter);
+    try std.testing.expect(ctrl.handleTap(lib_lo.all_tab.x + 10, lib_lo.all_tab.y + 10));
+    try std.testing.expectEqual(library_mod.FilterMode.all, ctrl.shelf.filter);
+
+    // 3. Visible `...` menu button opens BookActionSheet on single tap.
+    const metrics = lib_lo.shelfMetrics(&ctrl.shelf);
+    const card0 = lib_lo.gridCardRect(0, 0, metrics);
+    const menu0 = layout_mod.LibraryLayout.gridCardMenuRect(card0);
+    try std.testing.expect(!menu0.isEmpty());
+    try std.testing.expect(ctrl.handleTap(menu0.x + 8, menu0.y + 8));
+    try std.testing.expect(ctrl.book_sheet.visible);
+    ctrl.closeBookActionSheet();
+
+    // 4. Library search box opens VirtualKeyboard, live-filters, and `[X]` clears.
+    try std.testing.expect(ctrl.handleTap(lib_lo.search_box.x + 20, lib_lo.search_box.y + 12));
+    try std.testing.expect(ctrl.isKeyboardOpen());
+    try std.testing.expectEqual(KeyboardTarget.library_search, ctrl.kb_target);
+    const kb_bounds = ui_gfx.keyboard.KeyboardState.defaultBoundsFor(1072, 1408);
+    const kblo = ui_gfx.keyboard.KeyboardState.computeLayout(kb_bounds);
+    // Tap 'f' (row 1, col 3 -> key index 13) then DONE (key index 31).
+    const f_key = kblo.keys[13].rect;
+    const done_key = kblo.keys[31].rect;
+    try std.testing.expect(ctrl.handleTap(f_key.x + f_key.w / 2, f_key.y + f_key.h / 2));
+    try std.testing.expectEqualStrings("f", ctrl.searchQuery());
+    try std.testing.expect(ctrl.handleTap(done_key.x + done_key.w / 2, done_key.y + done_key.h / 2));
+    try std.testing.expect(!ctrl.isKeyboardOpen());
+    try std.testing.expectEqualStrings("f", ctrl.searchQuery());
+    // Clear via [X] button.
+    try std.testing.expect(ctrl.handleTap(lib_lo.search_clear_btn.x + 8, lib_lo.search_clear_btn.y + 8));
+    try std.testing.expectEqualStrings("", ctrl.searchQuery());
+
+    // 5. Open book -> TOC pagination (>25 entries) + Close button.
+    try ctrl.openBookById(500);
+    for (0..32) |ti| {
+        var cbuf: [24]u8 = undefined;
+        const ctitle = std.fmt.bufPrint(&cbuf, "Chapter {d}", .{ti + 1}) catch "Ch";
+        try ctrl.engine.addTocEntry(ctitle, @intCast(ti), @intCast(ti * 3), 0);
+    }
+    ctrl.navigate(.toc);
+    const toc_lo = layout_mod.TocLayout.compute(1072, 1408, false);
+    try std.testing.expect(ctrl.handleTap(toc_lo.next_pill.x + 10, toc_lo.next_pill.y + 10));
+    try std.testing.expectEqual(@as(usize, 1), ctrl.toc_page);
+    // Tap row 0 on page 1 -> jumps to entry at index `rowsPerPage()`.
+    const expected_idx = toc_lo.rowsPerPage();
+    const row0 = toc_lo.rowRect(0).?;
+    try std.testing.expect(ctrl.handleTap(row0.x + 20, row0.y + 12));
+    try std.testing.expectEqual(Screen.reading, ctrl.screen);
+    try std.testing.expectEqual(@as(u16, @intCast(expected_idx)), ctrl.engine.current_chapter);
+    // Re-open TOC and tap [X] Close button.
+    ctrl.navigate(.toc);
+    try std.testing.expect(ctrl.handleTap(toc_lo.close_btn.x + 10, toc_lo.close_btn.y + 10));
+    try std.testing.expectEqual(Screen.reading, ctrl.screen);
+
+    // 6. Annotations jump, delete, and pagination.
+    for (0..18) |ai| {
+        _ = try ctrl.annotations.addBookmark(500, 0, @intCast(ai * 2 + 1), "BM", 1000 + ai);
+    }
+    ctrl.navigate(.annotations);
+    const ann_lo = layout_mod.AnnotationsLayout.compute(1072, 1408);
+    try std.testing.expect(ctrl.handleTap(ann_lo.next_pill.x + 10, ann_lo.next_pill.y + 10));
+    try std.testing.expectEqual(@as(usize, 1), ctrl.annotations_page);
+    // Tap [Del] on first item of page 1.
+    const ann_row0 = ann_lo.rowRect(0).?;
+    const del0 = layout_mod.AnnotationsLayout.deletePillRect(ann_row0);
+    try std.testing.expect(ctrl.handleTap(del0.x + 10, del0.y + 10));
+    try std.testing.expectEqual(@as(usize, 17), ctrl.annotations.bookmark_count);
+    // Tap card body on page 0 -> jumps to bookmark's page (p.1).
+    try std.testing.expect(ctrl.handleTap(ann_lo.prev_pill.x + 10, ann_lo.prev_pill.y + 10));
+    try std.testing.expect(ctrl.handleTap(ann_row0.x + 20, ann_row0.y + 20));
+    try std.testing.expectEqual(Screen.reading, ctrl.screen);
+    try std.testing.expectEqual(@as(u32, 1), ctrl.engine.current_page);
+
+    // 7. Sync screen interactive buttons.
+    ctrl.navigate(.sync);
+    const sync_lo = layout_mod.SyncLayout.compute(1072, 1408, false);
+    try std.testing.expect(ctrl.handleTap(sync_lo.lan_btn.x + 12, sync_lo.lan_btn.y + 12));
+    try std.testing.expect(ctrl.sync.lan_drop.status == .listening);
+    const sync_lo_on = layout_mod.SyncLayout.compute(1072, 1408, true);
+    try std.testing.expect(ctrl.handleTap(sync_lo_on.kosync_btn.x + 12, sync_lo_on.kosync_btn.y + 12));
+    try std.testing.expect(ctrl.kosync_sync_requested);
+    try std.testing.expect(ctrl.handleTap(sync_lo_on.rescan_btn.x + 12, sync_lo_on.rescan_btn.y + 12));
+    try std.testing.expect(ctrl.library_rescan_requested);
+    try std.testing.expect(ctrl.handleTap(sync_lo_on.opds_refresh_btn.x + 12, sync_lo_on.opds_refresh_btn.y + 12));
+    try std.testing.expect(ctrl.opds_refresh_requested);
+
+    // 8. KOSync Conflict Cancel button & hardware Back do NOT overwrite local page.
+    ctrl.sync.kosync.policy = .ask_user;
+    _ = ctrl.applyRemoteKosync(ProgressSnapshot.make(500, "hash500", 88, 880, 5000, "phone"));
+    try std.testing.expectEqual(Screen.kosync_conflict, ctrl.screen);
+    const cf = layout_mod.ConflictLayout.compute(1072, 1408);
+    try std.testing.expect(ctrl.handleTap(cf.cancel_pill.x + 12, cf.cancel_pill.y + 12));
+    try std.testing.expectEqual(Screen.reading, ctrl.screen);
+    try std.testing.expect(!ctrl.sync.kosync.pending_conflict.active);
+    try std.testing.expectEqual(@as(u32, 1), ctrl.engine.current_page);
+
+    // 9. Visible Zoom [-] / 100% / [+] control bar in Reading screen.
+    ctrl.engine.zoom.setScale(150, 1072, 1408);
+    try std.testing.expect(ctrl.showZoomControls());
+    const rd_lo = layout_mod.ReadingLayout.computeForSettings(1072, 1408, ctrl.settings, false);
+    try std.testing.expect(ctrl.handleTap(rd_lo.zoom_in_pill.x + 10, rd_lo.zoom_in_pill.y + 10));
+    try std.testing.expectEqual(@as(u16, 175), ctrl.engine.zoom.scale_pct);
+    try std.testing.expect(ctrl.handleTap(rd_lo.zoom_out_pill.x + 10, rd_lo.zoom_out_pill.y + 10));
+    try std.testing.expectEqual(@as(u16, 150), ctrl.engine.zoom.scale_pct);
+    try std.testing.expect(ctrl.handleTap(rd_lo.zoom_reset_pill.x + 10, rd_lo.zoom_reset_pill.y + 10));
+    try std.testing.expectEqual(@as(u16, 100), ctrl.engine.zoom.scale_pct);
 }

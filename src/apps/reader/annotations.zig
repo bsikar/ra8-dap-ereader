@@ -108,6 +108,28 @@ pub const AnnotationManager = struct {
         return .{};
     }
 
+    pub fn markDirty(self: *AnnotationManager) void {
+        self.dirty = true;
+    }
+
+    pub fn clearDirty(self: *AnnotationManager) void {
+        self.dirty = false;
+    }
+
+    pub fn isDirty(self: *const AnnotationManager) bool {
+        return self.dirty;
+    }
+
+    /// Alias for `serialize` matching `ReaderSettings.encode`.
+    pub fn encode(self: *const AnnotationManager, out: []u8) AnnotationError!usize {
+        return self.serialize(out);
+    }
+
+    /// Alias for `deserialize` matching `ReaderSettings.decode`.
+    pub fn decode(data: []const u8) AnnotationError!AnnotationManager {
+        return deserialize(data);
+    }
+
     pub fn addBookmark(
         self: *AnnotationManager,
         book_id: u32,
@@ -900,4 +922,24 @@ test "annotations ensureRoom overflow safety and malformed JSON rejection" {
 
     try std.testing.expectError(error.InvalidJson, AnnotationManager.deserialize("{\"version\":1,\"next_id\":1,\"bookmarks\":[{\"id\":1}],\"highlights\":[]}"));
     try std.testing.expectError(error.InvalidJson, AnnotationManager.deserialize("{\"version\":1,\"next_id\":1,\"bookmarks\":[],\"highlights\":[{\"id\":1}]}"));
+}
+
+test "AnnotationManager dirty tracking hooks and encode/decode aliases" {
+    var mgr = AnnotationManager.init();
+    try std.testing.expect(!mgr.isDirty());
+
+    _ = try mgr.addBookmark(42, 1, 5, "Ch 2 start", 100);
+    try std.testing.expect(mgr.isDirty());
+    mgr.clearDirty();
+    try std.testing.expect(!mgr.isDirty());
+
+    mgr.markDirty();
+    try std.testing.expect(mgr.isDirty());
+
+    var buf: [2048]u8 = undefined;
+    const len = try mgr.encode(&buf);
+    const dec = try AnnotationManager.decode(buf[0..len]);
+    try std.testing.expect(!dec.isDirty());
+    try std.testing.expectEqual(@as(usize, 1), dec.bookmark_count);
+    try std.testing.expectEqualStrings("Ch 2 start", dec.bookmarks[0].label());
 }

@@ -38,6 +38,10 @@ pub const Layout = struct {
     wifi_status_card: Rect = .{},
     wifi_section_label: Rect = .{},
     wifi_ap_list: Rect = .{},
+    wifi_scrollbar: Rect = .{},
+    wifi_prev_btn: Rect = .{},
+    wifi_page_label: Rect = .{},
+    wifi_next_btn: Rect = .{},
 
     // Bluetooth
     bt_toggle_card: Rect = .{},
@@ -69,6 +73,7 @@ pub const Layout = struct {
     storage_sd_card: Rect = .{},
     storage_eject_pill: Rect = .{},
     storage_sd_bar: Rect = .{},
+    storage_clear_caches_btn: Rect = .{},
     storage_nor_card: Rect = .{},
 
     // Thermal
@@ -83,6 +88,8 @@ pub const Layout = struct {
     // About
     about_plate_card: Rect = .{},
     about_fw_card: Rect = .{},
+    about_controls_card: Rect = .{},
+    about_notice_card: Rect = .{},
 
     // Factory Reset
     reset_desc: Rect = .{},
@@ -151,7 +158,30 @@ pub const Layout = struct {
         if (w >= 200 and h >= 140) lo.wifi_toggle = Rect.init(toggle_x, 94, toggle_w, toggle_h).clamp(w, h);
         lo.wifi_status_card = Rect.init(pad, 166, card_w, 56).clamp(w, h);
         if (h > 260) lo.wifi_section_label = Rect.init(pad, 238, card_w, 22).clamp(w, h);
-        if (h > 290) lo.wifi_ap_list = Rect.init(pad, 266, card_w, h -| 282).clamp(w, h);
+        if (h > 360) {
+            const pager_h: u16 = if (compact) 44 else 48;
+            const pager_y: u16 = h -| (pager_h +| 16);
+            const list_h: u16 = pager_y -| 278;
+            const sb_w: u16 = if (card_w >= 260) 8 else 0;
+            const sb_gap: u16 = if (sb_w > 0) 8 else 0;
+            lo.wifi_ap_list = Rect.init(pad, 266, card_w -| (sb_w +| sb_gap), list_h).clamp(w, h);
+            if (sb_w > 0 and list_h >= 72) {
+                lo.wifi_scrollbar = Rect.init(pad +| card_w -| sb_w, 266, sb_w, list_h).clamp(w, h);
+            }
+            const btn_w: u16 = @min(@max(card_w / 4, 110), 180);
+            if (card_w >= btn_w *| 2 +| 60) {
+                lo.wifi_prev_btn = Rect.init(pad, pager_y, btn_w, pager_h).clamp(w, h);
+                lo.wifi_next_btn = Rect.init(pad +| card_w -| btn_w, pager_y, btn_w, pager_h).clamp(w, h);
+                lo.wifi_page_label = Rect.init(
+                    lo.wifi_prev_btn.right() +| 8,
+                    pager_y,
+                    lo.wifi_next_btn.x -| (lo.wifi_prev_btn.right() +| 16),
+                    pager_h,
+                ).clamp(w, h);
+            }
+        } else if (h > 290) {
+            lo.wifi_ap_list = Rect.init(pad, 266, card_w, h -| 282).clamp(w, h);
+        }
 
         // Bluetooth
         lo.bt_toggle_card = Rect.init(pad, 82, card_w, 68).clamp(w, h);
@@ -207,14 +237,22 @@ pub const Layout = struct {
             }
         }
 
-        // Storage (unified 26px capsule bar height + single-source eject pill rect)
-        lo.storage_sd_card = Rect.init(pad, 84, card_w, @min(286, h -| 100)).clamp(w, h);
+        // Storage (unified 26px capsule bar height + 7-category breakdown + Clear Caches button)
+        const sd_target_h: u16 = if (compact) 384 else 432;
+        lo.storage_sd_card = Rect.init(pad, 84, card_w, @min(sd_target_h, h -| 100)).clamp(w, h);
         if (lo.storage_sd_card.w > 320) {
             lo.storage_eject_pill = Rect.init(lo.storage_sd_card.right() -| 168, lo.storage_sd_card.y +| 18, 148, 32).clamp(w, h);
         }
         lo.storage_sd_bar = Rect.init(pad +| 20, 158, w -| ((pad +| 20) * 2), 26).clamp(w, h);
-        if (h > 410) {
-            lo.storage_nor_card = Rect.init(pad, 394, card_w, @min(172, h -| 410)).clamp(w, h);
+        const clear_h: u16 = if (compact) 46 else 52;
+        const clear_y: u16 = lo.storage_sd_card.bottom() +| (if (compact) @as(u16, 14) else 16);
+        if (card_w >= 140 and clear_y +| clear_h <= h) {
+            const clear_w: u16 = if (compact) @min(@as(u16, 220), card_w) else @min(@as(u16, 280), card_w);
+            lo.storage_clear_caches_btn = Rect.init(pad, clear_y, clear_w, clear_h).clamp(w, h);
+        }
+        const nor_y: u16 = (if (!lo.storage_clear_caches_btn.isEmpty()) lo.storage_clear_caches_btn.bottom() else lo.storage_sd_card.bottom()) +| 16;
+        if (h > nor_y +| 64) {
+            lo.storage_nor_card = Rect.init(pad, nor_y, card_w, @min(172, h -| (nor_y +| 16))).clamp(w, h);
         }
 
         // Thermal
@@ -239,10 +277,30 @@ pub const Layout = struct {
             lo.ota_safety_card = Rect.init(pad, 320, card_w, @min(212, h -| 336)).clamp(w, h);
         }
 
-        // About
-        lo.about_plate_card = Rect.init(pad, 84, card_w, 152).clamp(w, h);
-        if (w > 240 and h > 280) {
-            lo.about_fw_card = Rect.init(pad, 260, card_w, @min(296, h -| 276)).clamp(w, h);
+        // About (Hardware plate + Firmware/Uptime/RTC card + Controls & Chords Legend + optional Safe Mode notice)
+        if (compact) {
+            lo.about_plate_card = Rect.init(pad, 80, card_w, @min(122, h -| 96)).clamp(w, h);
+            if (w > 240 and h > 260) {
+                const fw_y: u16 = lo.about_plate_card.bottom() +| 12;
+                lo.about_fw_card = Rect.init(pad, fw_y, card_w, @min(224, h -| (fw_y +| 16))).clamp(w, h);
+                const ctrl_y: u16 = lo.about_fw_card.bottom() +| 12;
+                if (h > ctrl_y +| 80) {
+                    lo.about_controls_card = Rect.init(pad, ctrl_y, card_w, @min(334, h -| (ctrl_y +| 14))).clamp(w, h);
+                }
+            }
+        } else {
+            lo.about_plate_card = Rect.init(pad, 84, card_w, 152).clamp(w, h);
+            if (w > 240 and h > 280) {
+                lo.about_fw_card = Rect.init(pad, 252, card_w, @min(344, h -| 268)).clamp(w, h);
+                const ctrl_y: u16 = lo.about_fw_card.bottom() +| 16;
+                if (h > ctrl_y +| 120) {
+                    lo.about_controls_card = Rect.init(pad, ctrl_y, card_w, @min(540, h -| (ctrl_y +| 16))).clamp(w, h);
+                }
+                const notice_y: u16 = lo.about_controls_card.bottom() +| 16;
+                if (!lo.about_controls_card.isEmpty() and h >= notice_y +| 96) {
+                    lo.about_notice_card = Rect.init(pad, notice_y, card_w, @min(128, h -| (notice_y +| 16))).clamp(w, h);
+                }
+            }
         }
 
         // Factory Reset (preserves exact `hitToggle(140)` + touch action & modal buttons)
@@ -271,10 +329,15 @@ pub const Layout = struct {
         return lo;
     }
 
+    pub fn wifiVisibleRows(self: *const Layout) usize {
+        if (self.wifi_ap_list.isEmpty() or self.wifi_ap_list.h < 72) return 0;
+        return @as(usize, (self.wifi_ap_list.h - 72) / 82) + 1;
+    }
+
     pub fn wifiApRow(self: *const Layout, idx: usize) Rect {
         if (self.wifi_ap_list.isEmpty()) return .{};
         const y: u16 = self.wifi_ap_list.y +| @as(u16, @intCast(@min(idx, 64))) *| 82;
-        if (y +| 72 > self.viewport.h) return .{};
+        if (y +| 72 > self.wifi_ap_list.bottom()) return .{};
         return Rect.init(self.wifi_ap_list.x, y, self.wifi_ap_list.w, 72);
     }
 
@@ -355,11 +418,24 @@ test "settings Layout.compute(1072, 1408) and (480, 800) have zero sibling overl
         try expectDisjointSlice(&pwr_siblings);
         try expectInside(lo.power_limit_card, lo.power_limit_toggle);
 
+        // Wi-Fi pagination & scrollbar siblings
+        try std.testing.expect(lo.wifiVisibleRows() >= 5);
+        try expectDisjointSlice(&.{
+            lo.header,
+            lo.wifi_toggle_card,
+            lo.wifi_status_card,
+            lo.wifi_ap_list,
+            lo.wifi_scrollbar,
+            lo.wifi_prev_btn,
+            lo.wifi_page_label,
+            lo.wifi_next_btn,
+        });
+
         // Storage, Thermal, OTA, About, Factory Reset siblings
-        try expectDisjointSlice(&.{ lo.header, lo.storage_sd_card, lo.storage_nor_card });
+        try expectDisjointSlice(&.{ lo.header, lo.storage_sd_card, lo.storage_clear_caches_btn, lo.storage_nor_card });
         try expectDisjointSlice(&lo.thermal_cards);
         try expectDisjointSlice(&.{ lo.header, lo.ota_status_card, lo.ota_action_btn, lo.ota_safety_card });
-        try expectDisjointSlice(&.{ lo.header, lo.about_plate_card, lo.about_fw_card });
+        try expectDisjointSlice(&.{ lo.header, lo.about_plate_card, lo.about_fw_card, lo.about_controls_card, lo.about_notice_card });
         try expectDisjointSlice(&.{ lo.header, lo.reset_desc, lo.reset_keep_sd_card, lo.reset_modal });
     }
 }

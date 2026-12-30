@@ -20,12 +20,16 @@ pub const Layout = struct {
     core_grid: Rect,
     core_cards: [4]Rect,
 
-    // Middle Editorial Section: `.fwapp` 3-column strip OR "Currently Reading" hero card
+    // Subtle top-center QuickShade pull-down handle on Home
+    home_pull_handle: Rect,
+
+    // Middle Editorial Section: `.fwapp` 3-column strip + "Currently Reading" hero card
     mid_rule_y: u16,
     mid_header: Rect,
     mid_header_left: Rect,
     mid_header_right: Rect,
     fwapp_tiles: [3]Rect,
+    hero_card_compact: Rect,
 
     hero_card: Rect,
     hero_cover: Rect,
@@ -51,8 +55,9 @@ pub const Layout = struct {
     recent_rows: [4]Rect,
     recent_empty: Rect,
 
-    // Bottom "Now Playing" Mini-Bar
+    // Bottom "Now Playing" Mini-Bar + dedicated Pause/Play hitbox
     mini_bar: Rect,
+    mini_bar_play_pause: Rect,
 
     // Pull-down Quick Controls Shade
     shade_panel: Rect,
@@ -81,6 +86,8 @@ pub const Layout = struct {
 
     shade_toggle_band: Rect,
     shade_toggles: [4]Rect,
+    shade_preset_band: Rect,
+    shade_presets: [4]Rect,
 
     /// Computes layout using the default E-Paper screen padding (`Theme.epaper_light.pad_screen`).
     pub fn computeDefault(w: u16, h: u16) Layout {
@@ -103,7 +110,14 @@ pub const Layout = struct {
             bot_split.bottom.splitTop(mini_h).top.insetXY(margin_x, 0)
         else
             .{};
+        const pp_w: u16 = if (compact) 44 else 56;
+        const mini_bar_play_pause: Rect = if (!mini_bar.isEmpty() and mini_bar.w >= pp_w +| 64)
+            Rect.init(mini_bar.right() -| (pp_w +| 8), mini_bar.y +| 2, pp_w, mini_bar.h -| 4)
+        else
+            .{};
         const body = bot_split.rest;
+        const hp_w: u16 = @min(if (compact) @as(u16, 56) else 72, w);
+        const home_pull_handle: Rect = if (h > 40) Rect.init((w -| hp_w) / 2, if (compact) 4 else 10, hp_w, 5) else .{};
 
         // 2. 2x2 Core Featured App Cards (exact 1072x1408: y=32..500, card_w=494, card_h=220, gap=28)
         const top_pad: u16 = if (compact) 12 else 32;
@@ -132,19 +146,25 @@ pub const Layout = struct {
         const mid_header_left = mid_hdr_lr.rest;
         const mid_header_right = mid_hdr_lr.right;
 
-        // 3a. Third-party `.fwapp` 3-column strip
+        // 3a. Third-party `.fwapp` 3-column strip (compact height so Currently Reading fits underneath!)
         const fwapp_top_off: u16 = if (compact) 0 else 2;
-        const fwapp_h: u16 = if (compact) 110 else 148;
+        const fwapp_h: u16 = if (compact) 78 else 118;
         const fwapp_band = s_mhdr.rest.splitTop(fwapp_top_off).rest.splitTop(fwapp_h).top.insetXY(margin_x, 0);
         var fwapp_tiles: [3]Rect = .{ .{}, .{}, .{} };
         for (0..3) |slot| {
             fwapp_tiles[slot] = fwapp_band.gridCell(3, 1, @intCast(slot), 0, gap, 0);
         }
 
-        // 3b. Editorial "Currently Reading" Hero Card
+        // 3b. Editorial "Currently Reading" Hero Card (full when no .fwapp; compact below .fwapp strip when present)
         const hero_h: u16 = if (compact) 180 else 286;
         const s_hero = s_mhdr.rest.splitTop(hero_h);
         const hero_card = s_hero.top.insetXY(margin_x, 0);
+        const hc_gap: u16 = if (compact) 6 else 12;
+        const hc_y: u16 = fwapp_band.bottom() +| hc_gap;
+        const hero_card_compact: Rect = if (hero_card.bottom() > hc_y +| 40)
+            Rect.init(hero_card.x, hc_y, hero_card.w, hero_card.bottom() -| hc_y)
+        else
+            .{};
         const hero_pad_x: u16 = if (compact) 12 else 26;
         const hero_pad_y: u16 = if (compact) 12 else 24;
         const hero_inner = hero_card.insetXY(hero_pad_x, hero_pad_y);
@@ -241,7 +261,7 @@ pub const Layout = struct {
             .{};
 
         // 5. Pull-down Quick Controls Shade (clears core_cards[2..3].bottom() = 500; sliders x=148 y=148/220)
-        const shade_max_h: u16 = if (compact) 368 else 508;
+        const shade_max_h: u16 = if (compact) 404 else 544;
         const shade_h: u16 = @min(h, shade_max_h);
         const sh_split = root.splitTop(shade_h);
         const shade_panel = sh_split.top;
@@ -280,6 +300,14 @@ pub const Layout = struct {
             shade_toggles[i] = shade_toggle_band.gridCell(4, 1, @intCast(i), 0, tile_gap, 0);
         }
 
+        const preset_y: u16 = shade_toggle_band.bottom() +| (if (compact) @as(u16, 10) else 16);
+        const preset_h: u16 = if (compact) 32 else 44;
+        const shade_preset_band = Rect.init(tile_margin, preset_y, w -| (tile_margin *| 2), preset_h).clamp(w, shade_h);
+        var shade_presets: [4]Rect = .{ .{}, .{}, .{}, .{} };
+        for (0..4) |i| {
+            shade_presets[i] = shade_preset_band.gridCell(4, 1, @intCast(i), 0, tile_gap, 0);
+        }
+
         const handle_want: u16 = if (compact) 72 else 88;
         const handle_w: u16 = @min(handle_want, w);
         const handle_h: u16 = 6;
@@ -293,6 +321,7 @@ pub const Layout = struct {
             .compact = compact,
             .margin_x = margin_x,
             .gap = gap,
+            .home_pull_handle = home_pull_handle,
             .core_grid = core_grid,
             .core_cards = core_cards,
             .mid_rule_y = mid_rule_y,
@@ -300,6 +329,7 @@ pub const Layout = struct {
             .mid_header_left = mid_header_left,
             .mid_header_right = mid_header_right,
             .fwapp_tiles = fwapp_tiles,
+            .hero_card_compact = hero_card_compact,
             .hero_card = hero_card,
             .hero_cover = hero_cover,
             .hero_body = hero_body,
@@ -320,6 +350,7 @@ pub const Layout = struct {
             .recent_rows = recent_rows,
             .recent_empty = recent_empty,
             .mini_bar = mini_bar,
+            .mini_bar_play_pause = mini_bar_play_pause,
             .shade_panel = shade_panel,
             .shade_shadow = shade_shadow,
             .shade_header_band = shade_header_band,
@@ -343,6 +374,8 @@ pub const Layout = struct {
             .shade_cool_hit = cool_parts.hit,
             .shade_toggle_band = shade_toggle_band,
             .shade_toggles = shade_toggles,
+            .shade_preset_band = shade_preset_band,
+            .shade_presets = shade_presets,
         };
     }
 };

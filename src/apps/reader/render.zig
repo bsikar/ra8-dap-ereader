@@ -51,17 +51,77 @@ pub fn finishStats(ctx: RenderCtx, draw_ops: u32) RenderStats {
     };
 }
 
-/// Concrete `ui_gfx.RenderCtx` dispatcher across all 7 E-Reader screens.
+/// Concrete `ui_gfx.RenderCtx` dispatcher across all E-Reader screens (plus active VirtualKeyboard).
 pub fn renderScreenCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStats {
-    return switch (ctrl.screen) {
-        .library => renderLibraryCtx(ctrl, ctx, ""),
+    var st = switch (ctrl.screen) {
+        .library => renderLibraryCtx(ctrl, ctx, ctrl.searchQuery()),
         .reading => renderReadingCtx(ctrl, ctx),
         .toc => sheets_mod.renderTocDrawerCtx(ctrl, ctx),
         .annotations => sheets_mod.renderAnnotationsDrawerCtx(ctrl, ctx),
         .sync => sheets_mod.renderSyncModalCtx(ctrl, ctx),
         .settings => sheets_mod.renderSettingsSheetCtx(ctrl, ctx),
         .kosync_conflict => sheets_mod.renderKosyncConflictModalCtx(ctrl, ctx),
+        .search => sheets_mod.renderInBookSearchCtx(ctrl, ctx),
     };
+    if (ctrl.isKeyboardOpen()) {
+        const kb_bounds = ui_gfx.keyboard.KeyboardState.defaultBoundsFor(ctx.surf.width(), ctx.surf.height());
+        ctrl.kb.draw(ctx, kb_bounds);
+        st.draw_ops +|= 1;
+        st.oob_draws = ctx.surf.oob_writes;
+    }
+    return st;
+}
+
+/// Crisp E-Ink vertical scrollbar indicator (`total_pages <= 1` draws nothing).
+pub fn drawScrollbar(ctx: RenderCtx, track: Rect, page_index: usize, total_pages: usize) u32 {
+    if (total_pages <= 1 or track.w < 3 or track.h < 20) return 0;
+    const cl = track.clamp(ctx.surf.width(), ctx.surf.height());
+    if (cl.w < 3 or cl.h < 20) return 0;
+    const rad = @min(@as(u16, 3), cl.w / 2);
+    ui_gfx.fillRoundedRect(ctx.surf, cl, rad, ctx.theme.surface);
+    ui_gfx.strokeRoundedRect(ctx.surf, cl, rad, 1, ctx.theme.border);
+    const clamped_page = @min(page_index, total_pages - 1);
+    const thumb_h: u16 = @min(cl.h, @max(@as(u16, @intCast(@as(u32, cl.h) / @as(u32, @intCast(total_pages)))), 22));
+    const travel: u32 = cl.h -| thumb_h;
+    const off: u16 = if (total_pages > 1) @intCast((travel * @as(u32, @intCast(clamped_page))) / @as(u32, @intCast(total_pages - 1))) else 0;
+    const thumb = Rect.init(cl.x, cl.y +| off, cl.w, thumb_h);
+    ui_gfx.fillRoundedRect(ctx.surf, thumb, rad, ctx.theme.accent);
+    return 2;
+}
+
+/// Shared `< Prev` / `Page X / Y` / `Next >` pagination footer strip.
+pub fn drawPaginationFooter(
+    ctx: RenderCtx,
+    footer: Rect,
+    prev_r: Rect,
+    label_r: Rect,
+    next_r: Rect,
+    page_index: usize,
+    total_pages: usize,
+) u32 {
+    if (footer.isEmpty()) return 0;
+    ctx.surf.fillRect(footer, ctx.theme.surface);
+    ctx.surf.hline(footer.x, footer.y, footer.w, ctx.theme.border_strong);
+    const clamped_pages: usize = @max(total_pages, 1);
+    const cur_page: usize = @min(page_index, clamped_pages - 1);
+    const has_prev = cur_page > 0;
+    const has_next = cur_page + 1 < clamped_pages;
+    if (!prev_r.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, prev_r, ctx.font(.caption), "< Prev", false, if (has_prev) ctx.theme.border_strong else ctx.theme.border, ctx.theme.bg);
+    }
+    if (!next_r.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, next_r, ctx.font(.caption), "Next >", false, if (has_next) ctx.theme.border_strong else ctx.theme.border, ctx.theme.bg);
+    }
+    if (!label_r.isEmpty()) {
+        var pg_buf: [28]u8 = undefined;
+        var pw = ui_gfx.fmt.SliceWriter.init(&pg_buf);
+        pw.writeSlice("Page ");
+        pw.writeUint(cur_page + 1);
+        pw.writeSlice(" / ");
+        pw.writeUint(clamped_pages);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), label_r, pw.written(), .center, ctx.theme.muted, ctx.theme.surface);
+    }
+    return 4;
 }
 
 /// Backwards-compatible `fw_os.Canvas` adapter entrypoints.
@@ -253,6 +313,11 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
         ops += drawZoomMinimap(ctx, ctrl, lo.page_rect, rtl);
     }
 
+    // Floating Zoom [-] / 100% / [+] control bar when zoomed or HUD open on fixed/image pages.
+    if (ctrl.showZoomControls() and !lo.zoom_bar.isEmpty()) {
+        ops += drawZoomControlBar(ctx, ctrl, lo);
+    }
+
     // Offline Ethos-U55 manga translation bubble overlay + peek popup.
     ops += drawTranslateOverlay(ctx, ctrl);
 
@@ -282,23 +347,70 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
         ops += 3;
     }
 
-    // Floating top Reading HUD toolbar (exact 6 slots from layout.zig).
+    // Floating top Reading HUD toolbar (exact 7 slots from layout.zig).
     if (ctrl.engine.hud_visible) {
         ctx.surf.fillRect(lo.hud_bar, ctx.theme.surface);
         ctx.surf.hline(0, lo.hud_bar.bottom() -| 1, w, ctx.theme.border_strong);
         if (!lo.hud_shadow.isEmpty()) {
             ui_gfx.drawGradientBand(ctx.surf, lo.hud_shadow, 184, 255, true);
         }
-        const labels = [_][]const u8{ "Back", "TOC", "Notes", "Trans", "Sync", "Aa" };
-        const icons = [_]ui_gfx.IconKind{ .back, .toc, .bookmark, .display, .wifi, .sliders };
+        const labels = [_][]const u8{ "Back", "TOC", "Find", "Notes", "Trans", "Sync", "Aa" };
+        const icons = [_]ui_gfx.IconKind{ .back, .toc, .info, .bookmark, .display, .wifi, .sliders };
         const hud_font = if (lo.hud_slots[0].w >= 130) ctx.font(.body) else ctx.font(.caption);
         for (labels, icons, 0..) |lbl, icon, zi| {
-            const filled = (zi == 5) or (zi == 3 and ctrl.translate.enabled);
-            drawIconPill(ctx, lo.hudPillRect(zi), icon, lbl, filled, hud_font);
+            const pill_r = lo.hudPillRect(zi);
+            if (zi == 2) {
+                drawSearchHudPill(ctx, pill_r, lbl, hud_font);
+            } else {
+                const filled = (zi == 6) or (zi == 4 and ctrl.translate.enabled);
+                drawIconPill(ctx, pill_r, icon, lbl, filled, hud_font);
+            }
         }
-        ops += 9;
+        ops += 10;
     }
     return ops;
+}
+
+fn drawSearchHudPill(ctx: RenderCtx, rect: Rect, label: []const u8, font_id: ui_gfx.FontId) void {
+    const cl = rect.clamp(ctx.surf.width(), ctx.surf.height());
+    if (cl.w < 16 or cl.h < 16) return;
+    const rad = @min(ctx.theme.radius_pill, cl.h / 2);
+    ui_gfx.fillRoundedRect(ctx.surf, cl, rad, ctx.theme.bg);
+    ui_gfx.strokeRoundedRect(ctx.surf, cl, rad, 2, ctx.theme.border_strong);
+    const tw = ui_gfx.measureText(font_id, label);
+    if (cl.w >= tw +| 30) {
+        const total_w: u16 = 16 +| 6 +| tw;
+        const sx: u16 = cl.x +| (cl.w -| total_w) / 2;
+        const cy: i32 = @as(i32, cl.y) + @as(i32, cl.h / 2) - 1;
+        const cx: i32 = @as(i32, sx) + 6;
+        ui_gfx.strokeCircleAA(ctx.surf, cx, cy, 5, 2, ctx.theme.border_strong, ctx.theme.bg);
+        ui_gfx.drawLineAA(ctx.surf, cx + 4, cy + 4, cx + 8, cy + 8, 2, ctx.theme.border_strong, ctx.theme.bg);
+        const tx = sx +| 20;
+        ui_gfx.drawTextAligned(ctx.surf, font_id, Rect.init(tx, cl.y, cl.right() -| tx -| 4, cl.h), label, .left, ctx.theme.border_strong, ctx.theme.bg);
+    } else {
+        ui_gfx.drawTextAligned(ctx.surf, font_id, cl.insetXY(4, 0), label, .center, ctx.theme.border_strong, ctx.theme.bg);
+    }
+}
+
+fn drawZoomControlBar(ctx: RenderCtx, ctrl: *const ReaderController, lo: layout_mod.ReadingLayout) u32 {
+    if (lo.zoom_bar.isEmpty()) return 0;
+    const rad = @min(ctx.theme.radius_pill, lo.zoom_bar.h / 2);
+    ui_gfx.drawCardElevated(ctx.surf, lo.zoom_bar, rad, ctx.theme.bg, ctx.theme.border_strong, 2);
+    const at_min = ctrl.engine.zoom.scale_pct <= reader_mod.min_zoom_pct;
+    const at_max = ctrl.engine.zoom.scale_pct >= reader_mod.max_zoom_pct;
+    if (!lo.zoom_out_pill.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, lo.zoom_out_pill, ctx.font(.body), "-", false, if (at_min) ctx.theme.border else ctx.theme.border_strong, ctx.theme.bg);
+    }
+    if (!lo.zoom_reset_pill.isEmpty()) {
+        var zbuf: [16]u8 = undefined;
+        const ztxt = ui_gfx.fmt.fmtPercent(&zbuf, ctrl.engine.zoom.scale_pct);
+        const zoomed = ctrl.engine.zoom.isZoomed();
+        ui_gfx.drawPill(ctx.surf, lo.zoom_reset_pill, ctx.font(.caption), ztxt, zoomed, if (zoomed) ctx.theme.accent else ctx.theme.border_strong, if (zoomed) ctx.theme.accent_fg else ctx.theme.bg);
+    }
+    if (!lo.zoom_in_pill.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, lo.zoom_in_pill, ctx.font(.body), "+", false, if (at_max) ctx.theme.border else ctx.theme.border_strong, ctx.theme.bg);
+    }
+    return 4;
 }
 
 pub fn drawProseRun(
@@ -742,7 +854,7 @@ test "render all 1072x1448 views with zero OOB draws, non-empty pixels, and dete
         sync_mod.ProgressSnapshot.make(1, "h1", 180, 720, 1050, "tablet"),
     );
 
-    const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict };
+    const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict, .search };
     for (screens) |scr| {
         ctrl.screen = scr;
         var d1 = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
@@ -898,7 +1010,7 @@ test "Stage 5B rendering: gray4 epaper_light across full and compact 480x800 vie
     try ctrl.engine.addTocEntry("Act I", 0, 0, 0);
     ctrl.engine.hud_visible = true;
 
-    const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict };
+    const screens = [_]Screen{ .library, .reading, .toc, .annotations, .settings, .sync, .kosync_conflict, .search };
     const g4_bytes = try std.testing.allocator.alloc(u8, ui_gfx.Surface.bytesPerRow(480, .gray4) * 800);
     defer std.testing.allocator.free(g4_bytes);
     for (screens) |scr| {
@@ -1055,4 +1167,29 @@ test "3-tab Reading Settings light contrast, footer tap cycle modes, Book Action
     const d_ops = sheets_mod.drawDictActionBarCtx(Rect.init(32, 180, 400, 180), .{ .surf = &s_info, .theme = &ui_gfx.Theme.epaper_light });
     try std.testing.expect(d_ops >= 4);
     try std.testing.expectEqual(@as(u32, 0), s_info.oob_writes);
+
+    // Verify Book Delete confirmation, VirtualKeyboard overlay, Zoom control bar, and Search screen render with 0 OOB.
+    ctrl.book_sheet.showing_info = false;
+    ctrl.book_sheet.confirming_delete = true;
+    var s_del = ui_gfx.Surface.init(w, h, fb_l, .gray4);
+    _ = renderScreenCtx(&ctrl, .{ .surf = &s_del, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), s_del.oob_writes);
+    ctrl.closeBookActionSheet();
+
+    ctrl.openKeyboard(.library_search, "Dune", 64, "Search title or author...");
+    var s_kb = ui_gfx.Surface.init(w, h, fb_l, .gray4);
+    _ = renderScreenCtx(&ctrl, .{ .surf = &s_kb, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), s_kb.oob_writes);
+    ctrl.closeKeyboard();
+
+    ctrl.screen = .reading;
+    ctrl.engine.zoom.setScale(200, w, h);
+    var s_zm = ui_gfx.Surface.init(w, h, fb_l, .gray4);
+    _ = renderScreenCtx(&ctrl, .{ .surf = &s_zm, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), s_zm.oob_writes);
+
+    ctrl.screen = .search;
+    var s_srch = ui_gfx.Surface.init(w, h, fb_l, .gray4);
+    _ = renderScreenCtx(&ctrl, .{ .surf = &s_srch, .theme = &ui_gfx.Theme.epaper_light });
+    try std.testing.expectEqual(@as(u32, 0), s_srch.oob_writes);
 }

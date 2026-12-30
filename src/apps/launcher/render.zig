@@ -38,6 +38,11 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
     const latest_book = findLatestActivity(app, .book_read);
     const latest_photo = findLatestActivity(app, .photo_capture);
 
+    // 0. Subtle top pull-down handle cue for Quick Controls
+    if (!lo.home_pull_handle.isEmpty()) {
+        ui_gfx.fillRoundedRect(ctx.surf, lo.home_pull_handle, 3, ctx.theme.border_strong);
+    }
+
     // 1. 2x2 Tactile Core App Cards
     var core_drawn: usize = 0;
     for (app.reg.entries[0..@min(app.reg.count, 4)], 0..) |*entry, i| {
@@ -54,6 +59,9 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
     var fwapp_drawn: usize = 0;
     if (fwapp_total > 0) {
         fwapp_drawn = drawFwappSection(app, ctx, &lo, fwapp_total);
+        if (!lo.hero_card_compact.isEmpty()) {
+            drawCurrentlyReadingCompact(ctx, lo.hero_card_compact, lo.compact, latest_book);
+        }
     } else {
         drawCurrentlyReadingHero(ctx, &lo, latest_book);
     }
@@ -72,7 +80,7 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
 
     // 4. Bottom Audio Status / Now Playing Mini-Bar (driven strictly by live_audio)
     if (!lo.mini_bar.isEmpty()) {
-        drawNowPlayingMiniBar(app, ctx, lo.mini_bar, lo.compact);
+        drawNowPlayingMiniBar(app, ctx, lo.mini_bar, lo.mini_bar_play_pause, lo.compact);
     }
 
     // 5. Pull-down Quick Controls Shade
@@ -90,6 +98,73 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
         .core_cards_drawn = core_drawn,
         .fwapp_tiles_drawn = fwapp_drawn,
     };
+}
+
+/// Renders ONLY the QuickShade system overlay over an already-rendered active app surface
+/// without clearing the underlying app content. Returns true when the shade was open and drawn.
+pub fn drawQuickShadeOverlay(app: *const launcher_app.LauncherApp, ctx: RenderCtx) bool {
+    if (!app.shade.open) return false;
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
+    if (w == 0 or h == 0) return false;
+    const lo = layout.Layout.compute(w, h, ctx.theme.pad_screen);
+    drawQuickShade(app, ctx, &lo);
+    return true;
+}
+
+noinline fn drawCurrentlyReadingCompact(
+    ctx: RenderCtx,
+    card: Rect,
+    compact: bool,
+    latest_book: ?*const recent.RecentItem,
+) void {
+    const th = ctx.theme;
+    const has_book = latest_book != null;
+    ui_gfx.drawCardElevated(
+        ctx.surf,
+        card,
+        th.radius_card,
+        th.bg,
+        if (has_book) th.border_strong else th.border,
+        if (has_book) th.card_elevation else 1,
+    );
+    const inner = card.insetXY(if (compact) 12 else 20, if (compact) 8 else 14);
+    if (inner.isEmpty()) return;
+
+    var cur = inner;
+    const badge_sz: u16 = @min(if (compact) @as(u16, 40) else 56, inner.h);
+    if (cur.w > badge_sz + 32) {
+        const bs = cur.splitLeft(badge_sz);
+        const badge = Rect.init(bs.left.x, bs.left.y +| (bs.left.h -| badge_sz) / 2, badge_sz, badge_sz);
+        fillSoftBadge(ctx, badge, @min(th.radius_card, badge_sz / 4));
+        const isz: u16 = @min(if (compact) @as(u16, 22) else 30, badge_sz -| 10);
+        ui_gfx.drawIcon(ctx.surf, .book, badge.x +| (badge.w -| isz) / 2, badge.y +| (badge.h -| isz) / 2, isz, th.ink, th.surface_alt);
+        cur = bs.rest.splitLeft(if (compact) 10 else 16).rest;
+    }
+
+    const pill_w: u16 = @min(if (compact) @as(u16, 108) else 156, cur.w / 3);
+    if (cur.w > pill_w + 64) {
+        const ps = cur.splitRight(pill_w);
+        const pill_h: u16 = @min(if (compact) @as(u16, 30) else 40, ps.right.h);
+        const pill = Rect.init(ps.right.x, ps.right.y +| (ps.right.h -| pill_h) / 2, ps.right.w, pill_h);
+        drawThemedPill(ctx, pill, ctx.font(.caption), if (has_book) "Resume" else "E-Reader", has_book, th.bg);
+        cur = ps.rest.splitRight(10).rest;
+    }
+
+    const s1 = cur.splitTop(if (compact) 18 else 22);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), s1.top, "CURRENTLY READING", .left, th.muted, th.bg);
+    const s2 = s1.rest.splitTop(if (compact) 24 else 36);
+    if (latest_book) |book| {
+        ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.body) else ctx.font(.heading), s2.top, book.label(), .left, th.ink, th.bg);
+        if (!s2.rest.isEmpty() and book.subtitle().len > 0) {
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), s2.rest, book.subtitle(), .left, th.muted, th.bg);
+        }
+    } else {
+        ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.body) else ctx.font(.heading), s2.top, "No active book", .left, th.ink, th.bg);
+        if (!s2.rest.isEmpty()) {
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), s2.rest, "Tap to browse library", .left, th.muted, th.bg);
+        }
+    }
 }
 
 noinline fn drawCoreAppCard(
@@ -509,13 +584,15 @@ noinline fn drawNowPlayingMiniBar(
     app: *const launcher_app.LauncherApp,
     ctx: RenderCtx,
     bar: Rect,
+    pp_btn: Rect,
     compact: bool,
 ) void {
     const th = ctx.theme;
     const live = &app.live_audio;
     const route_lbl = live.route.label();
+    const has_track = live.playing or live.title().len > 0;
 
-    if (live.playing) {
+    if (has_track) {
         const bar_rad = @min(th.radius_pill, bar.h / 2);
         ui_gfx.drawCardElevated(ctx.surf, bar, bar_rad, th.surface, th.border_strong, th.card_elevation);
         const inner = bar.insetXY(14, 6);
@@ -533,36 +610,46 @@ noinline fn drawNowPlayingMiniBar(
             cur = ds.rest;
         }
 
-        // AA circular pause button on right
-        if (cur.w > @as(u16, @intCast(disc_r * 2 + 16))) {
-            const bs = cur.splitRight(@intCast(disc_r * 2 + 8));
-            const bx: i32 = @as(i32, bs.right.right()) - disc_r;
-            ui_gfx.fillCircleAA(ctx.surf, bx, cy, disc_r, th.accent, th.surface);
+        // Dedicated interactive Pause / Play circular button on right (`pp_btn` single-source hitbox)
+        if (!pp_btn.isEmpty() and cur.right() > pp_btn.x) {
+            const bx: i32 = @as(i32, pp_btn.x) + @as(i32, pp_btn.w / 2);
+            const btn_r: i32 = @min(@as(i32, @min(pp_btn.w, pp_btn.h) / 2) - 2, disc_r);
+            const btn_fill = if (live.playing) th.accent else th.bg;
+            const btn_fg = if (live.playing) th.accent_fg else th.ink;
+            ui_gfx.fillCircleAA(ctx.surf, bx, cy, btn_r, btn_fill, th.surface);
+            if (!live.playing) {
+                ui_gfx.strokeCircleAA(ctx.surf, bx, cy, btn_r, 2, th.border_strong, th.surface);
+            }
             const isz: u16 = if (compact) 16 else 22;
-            ui_gfx.drawIcon(ctx.surf, .pause, @intCast(@max(bx - @as(i32, isz / 2), 0)), @intCast(@max(cy - @as(i32, isz / 2), 0)), isz, th.accent_fg, th.accent);
-            cur = bs.rest;
+            const icon: ui_gfx.IconKind = if (live.playing) .pause else .play;
+            ui_gfx.drawIcon(ctx.surf, icon, @intCast(@max(bx - @as(i32, isz / 2), 0)), @intCast(@max(cy - @as(i32, isz / 2), 0)), isz, btn_fg, btn_fill);
+            cur.w = pp_btn.x -| cur.x -| 8;
         }
 
         const track_title = if (live.title().len > 0) live.title() else "Audio playing";
         var sbuf: [96]u8 = undefined;
         var sw = ui_gfx.fmt.SliceWriter.init(&sbuf);
-        const sub = if (live.artist().len > 0) blk: {
+        if (!live.playing) {
+            sw.writeSlice("Paused");
+            sw.writeDotSep();
+        }
+        if (live.artist().len > 0) {
             sw.writeSlice(live.artist());
             sw.writeDotSep();
             sw.writeSlice(route_lbl);
-            break :blk sw.written();
-        } else if (live.desktop_amp_active) blk: {
+        } else if (live.desktop_amp_active) {
             sw.writeSlice("High Gain");
             sw.writeDotSep();
             sw.writeSlice(route_lbl);
-            break :blk sw.written();
-        } else route_lbl;
+        } else {
+            sw.writeSlice(route_lbl);
+        }
 
         const ts = cur.splitTop(cur.h * 55 / 100);
         ui_gfx.drawTextAligned(ctx.surf, if (compact) ctx.font(.caption) else ctx.font(.body), ts.top, track_title, .left, th.ink, th.surface);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), ts.rest, sub, .left, th.muted, th.surface);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), ts.rest, sw.written(), .left, th.muted, th.surface);
     } else {
-        // Honest idle audio dock with smooth AA concentric disc icon
+        // Honest idle audio dock with clear "Open Music" cue (no ambiguous duplicate arrows)
         const dock = bar.insetXY(0, if (compact) 2 else 6);
         const dock_rad = @min(th.radius_pill, dock.h / 2);
         ui_gfx.fillRoundedRect(ctx.surf, dock, dock_rad, th.surface);
@@ -580,9 +667,10 @@ noinline fn drawNowPlayingMiniBar(
             ui_gfx.fillCircleAA(ctx.surf, cx, cy, 2, th.muted, th.surface);
             cur = is.rest;
         }
-        if (cur.w > 24) {
-            const cs = cur.splitRight(20);
-            ui_gfx.drawChevron(ctx.surf, cs.right.x +| 4, cs.right.y +| (cs.right.h -| 14) / 2, 14, .right, th.muted, th.surface);
+        const cue_w: u16 = if (compact) 68 else 108;
+        if (cur.w > cue_w + 32) {
+            const cs = cur.splitRight(cue_w);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), cs.right, "Open Music", .right, th.muted, th.surface);
             cur = cs.rest;
         }
         var sbuf: [64]u8 = undefined;
@@ -637,6 +725,20 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
     }
 
     // Centered drag handle pill at bottom of shade
+    // 4 Tappable Frontlight Presets (Off / Night / Reading / Daylight)
+    const preset_specs = [_]struct { label: []const u8, w: u8, c: u8 }{
+        .{ .label = "Off", .w = 0, .c = 0 },
+        .{ .label = "Night", .w = 45, .c = 5 },
+        .{ .label = "Reading", .w = 40, .c = 40 },
+        .{ .label = "Daylight", .w = 15, .c = 75 },
+    };
+    for (lo.shade_presets, 0..) |pill_r, i| {
+        if (pill_r.isEmpty()) continue;
+        const ps = preset_specs[i];
+        const is_sel = (app.shade.frontlight_warm_pct == ps.w and app.shade.frontlight_cool_pct == ps.c);
+        drawThemedPill(ctx, pill_r, ctx.font(.caption), ps.label, is_sel, th.bg);
+    }
+
     if (!lo.shade_handle.isEmpty()) {
         ui_gfx.fillRoundedRect(ctx.surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
     }
@@ -670,12 +772,15 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
         ui_gfx.drawIcon(ctx.surf, .close, close_r.x +| (close_r.w -| c_sz) / 2, close_r.y +| (close_r.h -| c_sz) / 2, c_sz, th.ink, th.bg);
     }
 
-    // Frontlight section eyebrow
+    // Frontlight section eyebrow + discoverable long-press hint
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_eyebrow_left, "FRONTLIGHT", .left, th.muted, th.bg);
+    if (!lo.shade_eyebrow_right.isEmpty()) {
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_eyebrow_right, "Hold tile: Settings", .right, th.muted, th.bg);
+    }
 
-    // Smooth Warm & Cool Frontlight Sliders
-    drawShadeSliderRow(ctx, lo.shade_warm_icon, lo.shade_warm_label, lo.shade_warm_slider, lo.shade_warm_pct, lo.compact, .sun, "Warm", app.shade.frontlight_warm_pct);
-    drawShadeSliderRow(ctx, lo.shade_cool_icon, lo.shade_cool_label, lo.shade_cool_slider, lo.shade_cool_pct, lo.compact, .moon, "Cool", app.shade.frontlight_cool_pct);
+    // Unified Frontlight Sliders: Warm (.warmth) & Bright (.sun)
+    drawShadeSliderRow(ctx, lo.shade_warm_icon, lo.shade_warm_label, lo.shade_warm_slider, lo.shade_warm_pct, lo.compact, .warmth, "Warm", app.shade.frontlight_warm_pct);
+    drawShadeSliderRow(ctx, lo.shade_cool_icon, lo.shade_cool_label, lo.shade_cool_slider, lo.shade_cool_pct, lo.compact, .sun, "Bright", app.shade.frontlight_cool_pct);
 
     ui_gfx.drawRule(ctx.surf, lo.margin_x, lo.shade_divider_y, panel.w -| (lo.margin_x *| 2), th.border, false);
 
@@ -696,7 +801,7 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
         .{
             .title = "Wi-Fi",
             .sub = if (app.shade.wifi_enabled)
-                (if (app.shade.radios_attached) "ON" else "PREF ON")
+                "ON"
             else
                 "OFF",
             .icon = .wifi,
@@ -706,7 +811,7 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
         .{
             .title = "Bluetooth",
             .sub = if (app.shade.bt_enabled)
-                (if (app.shade.radios_attached) "ON" else "PREF ON")
+                "ON"
             else
                 "OFF",
             .icon = .bluetooth,

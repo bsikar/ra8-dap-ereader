@@ -209,7 +209,7 @@ pub const DirEntryView = struct {
 };
 
 pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, comptime visit: fn (@TypeOf(ctx), DirEntryView) anyerror!bool) anyerror!void {
-    var lfn_slots: [20][13]u8 = undefined;
+    var lfn_slots: [20][13]u16 = undefined;
     var lfn_valid: [20]bool = @splat(false);
     var lfn_max: usize = 0;
 
@@ -240,7 +240,7 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
                         const offs = [_]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
                         for (offs, 0..) |uoff, ci| {
                             const u = std.mem.readInt(u16, e[uoff..][0..2], .little);
-                            lfn_slots[seq - 1][ci] = if (u == 0 or u == 0xFFFF) 0 else if (u < 0x80) @intCast(u) else '_';
+                            lfn_slots[seq - 1][ci] = if (u == 0 or u == 0xFFFF) 0 else u;
                         }
                         lfn_valid[seq - 1] = true;
                     }
@@ -257,11 +257,14 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
                             ok = false;
                             break;
                         }
-                        for (lfn_slots[si]) |ch| {
-                            if (ch == 0) break;
-                            if (ln < lfn_buf.len) {
-                                lfn_buf[ln] = ch;
-                                ln += 1;
+                        for (lfn_slots[si]) |cu| {
+                            if (cu == 0) break;
+                            const cp: u21 = if (cu >= 0xD800 and cu <= 0xDFFF) '?' else @intCast(cu);
+                            var enc: [4]u8 = undefined;
+                            const n = std.unicode.utf8Encode(cp, &enc) catch 0;
+                            if (n > 0 and ln + n <= lfn_buf.len) {
+                                @memcpy(lfn_buf[ln .. ln + n], enc[0..n]);
+                                ln += n;
                             }
                         }
                     }
@@ -378,6 +381,11 @@ pub fn ensureDirCluster(store: SectorStore, bpb: Fat32Bpb, fat: *FatCache, paren
         return found.first_cluster;
     }
     const new_clus = try fat.allocCluster();
+    errdefer {
+        fat.flush() catch {};
+        fat.freeChain(new_clus) catch {};
+        fat.flush() catch {};
+    }
     const new_lba = bpb.clusterLba(new_clus) orelse return error.InvalidFat32Image;
     var blk: sd_image.Block = @splat(0);
     for (1..bpb.spc) |s| if (!store.writeBlock(new_lba + @as(u32, @intCast(s)), &blk)) return error.SdIoError;

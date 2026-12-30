@@ -2,9 +2,10 @@
 """SPDX-License-Identifier: MIT
 Copyright (c) 2026 Brighton Sikarskie
 
-Zero-dependency `.fwapp` v3 package builder & inspector for `bsikar/ra8-dap-ereader`.
-Matches the unified 224-byte `"FWAP"` v3 wire header shared with `ra8-firmware`
-(`libs/os/fw_app` `HeaderV3` and `tools/fwapp_pack.zig`) and `src/board/app_installer.zig`.
+Zero-dependency `.fwapp` v3 package builder, Ed25519 signer, and inspector for
+`bsikar/ra8-dap-ereader`. Matches the unified 224-byte `"FWAP"` v3 wire header
+shared with `ra8-firmware` (`libs/os/fw_app` `HeaderV3`) and
+`src/board/app_installer.zig` (`<= 256 KiB` RAM, `<= 512 KiB` flash).
 """
 
 from __future__ import annotations
@@ -26,15 +27,21 @@ ICON_SIZE = 64
 APP_ID_WIDTH = 32
 DISPLAY_NAME_WIDTH = 32
 MIN_STACK_SIZE = 1024
-MAX_RAM_BYTES = 512 * 1024
+MAX_RAM_BYTES = 256 * 1024
 MAX_STACK_BYTES = 64 * 1024
-MAX_FLASH_BYTES = 1024 * 1024
+MAX_FLASH_BYTES = 512 * 1024
 
 FLAG_NONE = 0x0000
 FLAG_PIC_CODE = 1 << 0
 FLAG_XIP_CAPABLE = 1 << 1
 FLAG_DEBUG_BUILD = 1 << 2
 KNOWN_FLAGS = FLAG_PIC_CODE | FLAG_XIP_CAPABLE | FLAG_DEBUG_BUILD
+FLAG_NAMES = {
+    "none": FLAG_NONE,
+    "pic": FLAG_PIC_CODE,
+    "xip": FLAG_XIP_CAPABLE,
+    "debug": FLAG_DEBUG_BUILD,
+}
 
 # Canonical 64-bit capability bitmask matching `ra8-firmware` `fw_app` `CapMask`.
 CAPABILITIES = {
@@ -44,6 +51,7 @@ CAPABILITIES = {
     "net": 1 << 2,
     "network": 1 << 2,
     "led": 1 << 3,
+    "frontlight": 1 << 3,
     "audio": 1 << 4,
     "camera": 1 << 5,
     "ipc": 1 << 6,
@@ -62,17 +70,147 @@ KNOWN_CAP_MASK = 0x0000_0000_0000_FFFF
 # Minimal Thumb-2 stub: `movs r0, #0; bx lr` (4 bytes)
 DEFAULT_DEMO_CODE = bytes([0x00, 0x20, 0x70, 0x47])
 
-# Little-endian 224-byte HeaderV3 layout:
-# 0x00: magic[4], format_version u32
-# 0x08: abi_major u16, abi_minor u16, app_ver_maj u16, app_ver_min u16, app_ver_patch u16, flags u16
-# 0x14: entry_offset u32, code_size u32, data_size u32, bss_size u32, stack_size u32, ram_cap u32, flash_cap u32
-# 0x30: capability_mask u64
-# 0x38: app_id[32], display_name[32]
-# 0x78: icon_offset u32, icon_length u32
-# 0x80: payload_sha256[32]
-# 0xA0: signature[64]
 HEADER_STRUCT = struct.Struct("<4sIHHHHHHIIIIIIIQ32s32sII32s64s")
 assert HEADER_STRUCT.size == HEADER_SIZE
+
+
+# ---------------------------------------------------------------------------
+# Minimal pure-Python RFC 8032 Ed25519 (zero external dependencies)
+# ---------------------------------------------------------------------------
+_ED_P = 2**255 - 19
+_ED_L = 2**252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED_P:
+        return None
+    x2 = ((y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P)) % _ED_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+def _ed_point_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * t1 * t2 * _ED_D) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_scalarmult(pt: tuple[int, int, int, int], n: int) -> tuple[int, int, int, int]:
+    acc = (0, 1, 1, 0)
+    cur = pt
+    while n > 0:
+        if n & 1:
+            acc = _ed_point_add(acc, cur)
+        cur = _ed_point_add(cur, cur)
+        n >>= 1
+    return acc
+
+
+def _ed_encode_point(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    zi = pow(z, _ED_P - 2, _ED_P)
+    ax = (x * zi) % _ED_P
+    ay = (y * zi) % _ED_P
+    return (ay | ((ax & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_decode_point(raw: bytes) -> tuple[int, int, int, int] | None:
+    if len(raw) != 32:
+        return None
+    v = int.from_bytes(raw, "little")
+    y = v & ((1 << 255) - 1)
+    sign = (v >> 255) & 1
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+_ED_GY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_GX = _ed_recover_x(_ED_GY, 0)
+assert _ED_GX is not None
+_ED_BASE = (_ED_GX, _ED_GY, 1, (_ED_GX * _ED_GY) % _ED_P)
+
+
+def ed25519_pubkey_from_seed(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError(f"Ed25519 seed must be 32 bytes, got {len(seed)}")
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_encode_point(_ed_scalarmult(_ED_BASE, a))
+
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError(f"Ed25519 seed must be 32 bytes, got {len(seed)}")
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pub = _ed_encode_point(_ed_scalarmult(_ED_BASE, a))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED_L
+    r_enc = _ed_encode_point(_ed_scalarmult(_ED_BASE, r))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + msg).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def ed25519_verify(pubkey: bytes, msg: bytes, sig: bytes) -> bool:
+    if len(pubkey) != 32 or len(sig) != 64:
+        return False
+    a_pt = _ed_decode_point(pubkey)
+    r_pt = _ed_decode_point(sig[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _ED_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pubkey + msg).digest(), "little") % _ED_L
+    lhs = _ed_scalarmult(_ED_BASE, s)
+    rhs = _ed_point_add(r_pt, _ed_scalarmult(a_pt, k))
+    return _ed_encode_point(lhs) == _ed_encode_point(rhs)
+
+
+def load_key32(path: Path) -> bytes:
+    raw = path.read_bytes()
+    if len(raw) == 32:
+        try:
+            text = raw.decode("ascii").strip()
+            if len(text) == 64:
+                return bytes.fromhex(text)
+        except UnicodeDecodeError:
+            pass
+        return raw
+    text = raw.decode("ascii").strip()
+    for line in text.splitlines():
+        tok = line.strip().split("#", 1)[0].strip()
+        if not tok:
+            continue
+        tok = tok.split()[0]
+        if len(tok) == 64:
+            return bytes.fromhex(tok)
+    raise ValueError(f"{path}: expected 32-byte raw key or 64-char hex key")
 
 
 def _encode_nul_terminated_ascii(value: str, width: int, field_name: str, allow_empty: bool = False) -> bytes:
@@ -121,6 +259,29 @@ def parse_capabilities(spec: str) -> int:
     return mask
 
 
+def parse_flags(spec: str) -> int:
+    s = spec.strip()
+    if not s or s.lower() == "none":
+        return FLAG_NONE
+    try:
+        val = int(s, 0)
+        if val < 0 or (val & ~KNOWN_FLAGS) != 0:
+            raise ValueError(f"flags 0x{val:x} has unknown bits (known=0x{KNOWN_FLAGS:04x})")
+        return val
+    except ValueError:
+        pass
+
+    flags = 0
+    for token in (part.strip().lower() for part in s.split(",")):
+        if not token:
+            continue
+        if token not in FLAG_NAMES:
+            valid = ", ".join(sorted(FLAG_NAMES))
+            raise ValueError(f"unknown flag {token!r}; valid: {valid}")
+        flags |= FLAG_NAMES[token]
+    return flags
+
+
 def pack_fwapp(
     *,
     app_id: str,
@@ -139,6 +300,7 @@ def pack_fwapp(
     abi_minor: int = ABI_MINOR,
     entry_offset: int = 0,
     sig_ed25519: bytes = b"\x00" * SIG_SIZE,
+    sign_seed: bytes | None = None,
 ) -> bytes:
     """Build a `.fwapp` v3 binary image matching `fw_app` `HeaderV3` (224 bytes)."""
     if len(code) == 0:
@@ -176,7 +338,7 @@ def pack_fwapp(
     if flash_cap < len(payload) or flash_cap > MAX_FLASH_BYTES:
         raise ValueError(f"flash_cap_bytes {flash_cap} out of valid range [{len(payload)}, {MAX_FLASH_BYTES}]")
 
-    header = HEADER_STRUCT.pack(
+    header_unsigned = HEADER_STRUCT.pack(
         MAGIC,
         FORMAT_VERSION,
         abi_major,
@@ -200,11 +362,16 @@ def pack_fwapp(
         payload_sha256,
         sig_ed25519,
     )
-    assert len(header) == HEADER_SIZE
+    assert len(header_unsigned) == HEADER_SIZE
+    if sign_seed is not None:
+        sig = ed25519_sign(sign_seed, header_unsigned[:SIG_OFFSET] + payload)
+        header = header_unsigned[:SIG_OFFSET] + sig
+    else:
+        header = header_unsigned
     return header + payload
 
 
-def inspect_fwapp(raw: bytes) -> dict[str, object]:
+def inspect_fwapp(raw: bytes, verify_pubkey: bytes | None = None) -> dict[str, object]:
     """Decode and validate a `.fwapp` v3 224-byte `HeaderV3` binary image."""
     if len(raw) < HEADER_SIZE:
         raise ValueError(f"truncated header ({len(raw)} < {HEADER_SIZE} bytes)")
@@ -241,6 +408,10 @@ def inspect_fwapp(raw: bytes) -> dict[str, object]:
         raise ValueError(f"unknown flags 0x{flags:04x}")
     if cap_mask & ~KNOWN_CAP_MASK:
         raise ValueError(f"unknown capability bits 0x{cap_mask:016x}")
+    if ram_cap > MAX_RAM_BYTES:
+        raise ValueError(f"ram_cap_bytes {ram_cap} exceeds board limit {MAX_RAM_BYTES}")
+    if flash_cap > MAX_FLASH_BYTES:
+        raise ValueError(f"flash_cap_bytes {flash_cap} exceeds board limit {MAX_FLASH_BYTES}")
     if icon_len not in (0, ICON_SIZE):
         raise ValueError(f"invalid icon_length {icon_len}")
 
@@ -271,7 +442,16 @@ def inspect_fwapp(raw: bytes) -> dict[str, object]:
         ("notifications", 1 << 15),
     ]
     active_caps = [k for k, bit in canonical_caps if cap_mask & bit]
-    sig_kind = "DEV UNSIGNED" if sig_b == b"\x00" * SIG_SIZE else "SIGNED (Ed25519)"
+    if sig_b == b"\x00" * SIG_SIZE:
+        sig_kind = "DEV UNSIGNED"
+    elif verify_pubkey is not None:
+        ok = ed25519_verify(verify_pubkey, raw[:SIG_OFFSET] + payload, sig_b)
+        if not ok:
+            raise ValueError("Ed25519 signature verification FAILED")
+        sig_kind = "VERIFIED (Ed25519)"
+    else:
+        sig_kind = "SIGNED (Ed25519)"
+
     return {
         "format_version": fmt_ver,
         "abi": f"{abi_maj}.{abi_min}",
@@ -297,23 +477,61 @@ def inspect_fwapp(raw: bytes) -> dict[str, object]:
 
 def run_selftest() -> int:
     icon = bytes(range(ICON_SIZE))
+    # 1. Unsigned dev package with aligned RAM/flash caps.
     pkg = pack_fwapp(
         app_id="hello.fwapp",
         name="Hello E-Reader",
         version="1.2.3",
-        capability_mask=parse_capabilities("display,storage,audio"),
+        capability_mask=parse_capabilities("display,led,storage"),
         icon=icon,
+        ram_cap_bytes=64 * 1024,
+        flash_cap_bytes=128 * 1024,
+        flags=parse_flags("pic,debug"),
     )
     assert len(pkg) == HEADER_SIZE + len(DEFAULT_DEMO_CODE) + ICON_SIZE
     assert pkg[:4] == b"FWAP"
     info = inspect_fwapp(pkg)
     assert info["app_id"] == "hello.fwapp"
     assert info["version"] == "1.2.3"
-    assert info["capabilities"] == ["display", "storage", "audio"]
-    assert info["icon_bytes"] == ICON_SIZE
+    assert info["capabilities"] == ["display", "storage", "led"]
+    assert info["ram_cap_bytes"] == 64 * 1024
+    assert info["flash_cap_bytes"] == 128 * 1024
+    assert info["flags"] == "0x0005"
     assert info["signature"] == "DEV UNSIGNED"
 
-    # Tampered payload byte must fail SHA-256 check.
+    # 2. Enforce app_installer.zig 256 KiB RAM / 512 KiB flash limits.
+    for bad_kw in ({"ram_cap_bytes": 512 * 1024}, {"flash_cap_bytes": 1024 * 1024}):
+        try:
+            pack_fwapp(app_id="big.fwapp", name="Too Big", **bad_kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected cap overflow rejection for {bad_kw}")
+
+    # 3. Real RFC 8032 Ed25519 sign + verify + tamper detection.
+    seed = hashlib.sha256(b"ra8-dap-ereader-selftest-seed").digest()
+    pubkey = ed25519_pubkey_from_seed(seed)
+    signed_pkg = pack_fwapp(
+        app_id="signed.fwapp",
+        name="Signed Demo",
+        version="1.0.0",
+        capability_mask=parse_capabilities("display,led"),
+        sign_seed=seed,
+    )
+    sinfo = inspect_fwapp(signed_pkg, verify_pubkey=pubkey)
+    assert sinfo["signature"] == "VERIFIED (Ed25519)"
+
+    # Tampered signature fails verification.
+    bad_sig = bytearray(signed_pkg)
+    bad_sig[SIG_OFFSET] ^= 0x01
+    try:
+        inspect_fwapp(bytes(bad_sig), verify_pubkey=pubkey)
+    except ValueError as exc:
+        assert "Ed25519" in str(exc)
+    else:
+        raise AssertionError("expected Ed25519 signature failure")
+
+    # Tampered payload fails SHA-256 check.
     bad = bytearray(pkg)
     bad[HEADER_SIZE] ^= 0xFF
     try:
@@ -322,29 +540,36 @@ def run_selftest() -> int:
         assert "SHA-256" in str(exc)
     else:
         raise AssertionError("expected SHA-256 mismatch")
+
     print("pack_fwapp.py --selftest: ALL PASS")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Pack or inspect a unified v3 (224 B HeaderV3) .fwapp package."
+        description="Pack, Ed25519-sign, or inspect a unified v3 (224 B HeaderV3) .fwapp package."
     )
     parser.add_argument("--selftest", action="store_true", help="Run built-in self-tests")
     parser.add_argument("--inspect", type=Path, help="Inspect an existing .fwapp file")
+    parser.add_argument("--verify-key", type=Path, help="Optional 32-byte/64-hex Ed25519 public key for --inspect")
     parser.add_argument("--app-id", default="hello.fwapp", help="App ID (< 32 ASCII chars)")
     parser.add_argument("--name", default="Hello E-Reader", help="Display name (< 32 ASCII chars)")
     parser.add_argument("--version", default="0.1.0", help="Semantic version MAJOR.MINOR.PATCH")
     parser.add_argument(
         "--capabilities",
-        default="display,storage",
+        default="display,led",
         help="Comma-separated capabilities (display,storage,network,led,audio,camera,ipc,crypto,sensors,bluetooth,usb,timer_hr,rtc,power,clipboard,notifications) or integer mask",
     )
     parser.add_argument("--abi-major", type=int, default=ABI_MAJOR, help="Host ABI major version (default 3)")
     parser.add_argument("--abi-minor", type=int, default=ABI_MINOR, help="Host ABI minor version (default 0)")
     parser.add_argument("--entry-offset", type=int, default=0, help="Entry offset inside code segment")
-    parser.add_argument("--stack-size", type=int, default=4096, help="Stack size in bytes (>= 1024)")
+    parser.add_argument("--stack-size", type=int, default=4096, help="Stack size in bytes (>= 1024, <= 65536)")
     parser.add_argument("--bss-size", type=int, default=0, help="Zero-initialized BSS size in bytes")
+    parser.add_argument("--ram-cap", type=int, default=None, help="RAM cap in bytes (<= 262144)")
+    parser.add_argument("--flash-cap", type=int, default=None, help="Flash cap in bytes (<= 524288)")
+    parser.add_argument("--flags", default="pic", help="Flags bitmask or comma-separated (pic,xip,debug)")
+    parser.add_argument("--sign-key", type=Path, default=None, help="Optional 32-byte/64-hex Ed25519 signing seed")
+    parser.add_argument("--pubkey-out", type=Path, default=None, help="Write derived 64-hex public key for /STATE/TRUSTED.PUB")
     parser.add_argument("--code", type=Path, help="Path to compiled flat code binary (omit for built-in Thumb stub)")
     parser.add_argument("--data", type=Path, help="Optional path to initialized data binary")
     parser.add_argument("--icon", type=Path, help="Optional path to 64-byte 16x16 2bpp icon")
@@ -355,7 +580,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_selftest()
 
     if args.inspect is not None:
-        info = inspect_fwapp(args.inspect.read_bytes())
+        vkey = load_key32(args.verify_key) if args.verify_key is not None else None
+        info = inspect_fwapp(args.inspect.read_bytes(), verify_pubkey=vkey)
         for key, val in info.items():
             print(f"{key}: {val}")
         return 0
@@ -364,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
     data_bytes = args.data.read_bytes() if args.data is not None else b""
     icon_bytes = args.icon.read_bytes() if args.icon is not None else None
     cap_mask = parse_capabilities(args.capabilities)
+    flags_val = parse_flags(args.flags)
+    sign_seed = load_key32(args.sign_key) if args.sign_key is not None else None
 
     pkg = pack_fwapp(
         app_id=args.app_id,
@@ -375,15 +603,26 @@ def main(argv: list[str] | None = None) -> int:
         icon=icon_bytes,
         bss_size=args.bss_size,
         stack_size=args.stack_size,
+        ram_cap_bytes=args.ram_cap,
+        flash_cap_bytes=args.flash_cap,
+        flags=flags_val,
         abi_major=args.abi_major,
         abi_minor=args.abi_minor,
         entry_offset=args.entry_offset,
+        sign_seed=sign_seed,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(pkg)
+    if args.pubkey_out is not None:
+        if sign_seed is None:
+            raise SystemExit("--pubkey-out requires --sign-key")
+        pub = ed25519_pubkey_from_seed(sign_seed)
+        args.pubkey_out.parent.mkdir(parents=True, exist_ok=True)
+        args.pubkey_out.write_text(pub.hex() + "\n", encoding="ascii")
+    sig_lbl = "SIGNED (Ed25519)" if sign_seed is not None else "DEV UNSIGNED"
     print(
         f"Wrote {args.out} ({len(pkg)} bytes, app_id={args.app_id!r}, "
-        f"capabilities=0x{cap_mask:04x}, status=DEV UNSIGNED; sign with ra8-firmware fwapp_pack for release)"
+        f"capabilities=0x{cap_mask:04x}, flags=0x{flags_val:04x}, status={sig_lbl})"
     )
     return 0
 

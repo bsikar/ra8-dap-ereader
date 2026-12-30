@@ -237,7 +237,7 @@ const FullSystem = struct {
     launcher_app: launcher_mod.os_adapter.Adapter(fw_os) = .{},
     reader_app: reader_mod.ReaderApp = reader_mod.ReaderApp.create(),
     dap_app: dap_mod.os_adapter.Adapter(fw_os) = .{},
-    camera_app: camera_mod.os_adapter.Adapter(fw_os) = .{},
+    camera_app: FullSystem.camera_mod.os_adapter.Adapter(fw_os) = .{},
     settings_app: settings_mod.os_adapter.Adapter(fw_os) = .{},
     files_app: files_mod.os_adapter.Adapter(fw_os) = .{},
     wavec_hooks: hw_wavec_hooks.WaveCHooks(
@@ -823,6 +823,7 @@ const FullSystem = struct {
     }
 
     pub fn launchApp(self: *FullSystem, id: []const u8) !void {
+        _ = self.wavec_hooks.prepareFwappLaunch(self, id);
         try self.runtime.launchApp(id);
     }
 };
@@ -1585,4 +1586,61 @@ test "QuickShade acts as true system overlay without calling goHome, and clock a
     const tz_hm = sys.computeClockHm(15 * 60_000); // +15 min -> 17:45
     try std.testing.expectEqual(@as(u8, 17), tz_hm.hour);
     try std.testing.expectEqual(@as(u8, 45), tz_hm.minute);
+}
+
+test "RA8FW-2554 + RA8FW-2441: FullSystem mounts/launches signed .fwapp without NotFound and camera AF/Flash settle cleanly" {
+    var sys: FullSystem = undefined;
+    try sys.init();
+    defer sys.deinit();
+
+    // 1. Sideloaded Ed25519-signed .fwapp verifies with release publisher key, mounts into fw_os, and launches!
+    const Ed25519 = std.crypto.sign.Ed25519;
+    var rel_seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("ra8-dap-ereader-release-publisher-v1", &rel_seed, .{});
+    const rel_kp = try Ed25519.KeyPair.generateDeterministic(rel_seed);
+
+    var pkg_buf: [1024]u8 = undefined;
+    const code = [_]u8{ 0x00, 0x20, 0x70, 0x47 };
+    const pkg = try board.app_installer.packTestPackage(&pkg_buf, .{
+        .app_id = "hello.fwapp",
+        .name = "Hello E-Reader",
+        .app_version_major = 0,
+        .app_version_minor = 1,
+        .app_version_patch = 0,
+        .permissions_mask = board.app_installer.CapMask.display | board.app_installer.CapMask.led,
+        .code = &code,
+        .signing_keypair = rel_kp,
+    });
+
+    const trust = board.app_installer.TrustMode{
+        .allow_dev_packages = false,
+        .trusted_pubkey = sys.wavec_hooks.trusted_keystore.primaryKey(),
+        .extra_pubkeys = sys.wavec_hooks.trusted_keystore.keysSlice(),
+    };
+    const inst = try sys.wavec_hooks.app_registry.installPackageFromPath(pkg, trust, "/APPS/HELLO.FWAPP");
+    try std.testing.expectEqual(board.app_installer.SignatureStatus.verified, inst.signature_status);
+    try sys.launchApp("hello.fwapp");
+    const fw_tick = sys.tick(16);
+    try std.testing.expectEqualStrings("hello.fwapp", fw_tick.active_app_id);
+    try std.testing.expect(sys.wavec_hooks.fwapp_slot.runtime.executed);
+    try std.testing.expectEqual(@as(i32, 0), sys.wavec_hooks.fwapp_slot.runtime.last_rc);
+
+    // 2. Camera tap-to-focus completes bounded DW9807 sweep cleanly (never permanently frozen in focusing).
+    try sys.launchApp("camera");
+    sys.camera_app.inner.sensor_ctrl.attachBackend(true);
+    sys.camera_app.inner.onEnter();
+    var preview: [FullSystem.camera_mod.CameraApp.preview_w * FullSystem.camera_mod.CameraApp.preview_h]u8 = @splat(96);
+    for (0..FullSystem.camera_mod.CameraApp.preview_h) |y| {
+        for (0..FullSystem.camera_mod.CameraApp.preview_w) |x| {
+            preview[y * FullSystem.camera_mod.CameraApp.preview_w + x] = if (((x / 2) + (y / 2)) % 2 == 0) 220 else 30;
+        }
+    }
+    sys.camera_app.inner.setPreviewFrame(&preview);
+    sys.camera_app.inner.handleAction(.{ .tap_focus = .{ .x_pct = 50, .y_pct = 50 } });
+    try std.testing.expectEqual(FullSystem.camera_mod.SensorState.focusing, sys.camera_app.inner.sensor_ctrl.state);
+    for (0..12) |_| {
+        _ = sys.tick(120);
+    }
+    try std.testing.expectEqual(FullSystem.camera_mod.SensorState.previewing, sys.camera_app.inner.sensor_ctrl.state);
+    try std.testing.expectEqual(FullSystem.camera_mod.AfState.locked, sys.camera_app.inner.sensor_ctrl.af_state);
 }

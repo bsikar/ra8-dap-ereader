@@ -17,6 +17,7 @@ const in_place_init = @import("in_place_init.zig");
 const media = @import("hw_media_hooks.zig");
 const power_tasks = @import("hw_power_tasks.zig");
 const rbook_opt = @import("hw_rbook_opt.zig");
+const camera_hw_capture = @import("apps/camera/hw_capture.zig");
 
 pub const Cpu0LoopPacer = power_tasks.Cpu0LoopPacer;
 pub const PowerStepResult = power_tasks.PowerStepResult;
@@ -121,6 +122,8 @@ pub fn WaveCHooks(
         files_backend: FilesBackend = .{},
         rbook_host: rbook_opt.RbookAndStreamHost(Sys, FilesMod, ReaderMod) = .{},
         app_registry: board.app_installer.InstalledAppRegistry = board.app_installer.InstalledAppRegistry.init(),
+        trusted_keystore: board.app_installer.TrustedKeystore = board.app_installer.TrustedKeystore.initWithReleaseKey(),
+        fwapp_slot: board.app_installer.runner.Adapter(FwOs) = .{},
         power_gov: board.power_governor.PowerGovernor = board.power_governor.PowerGovernor.init(),
 
         dict: ReaderMod.SdDict = ReaderMod.SdDict.init(),
@@ -175,6 +178,8 @@ pub fn WaveCHooks(
         pub fn attachAll(self: *Self, sys: *Sys) void {
             self.sys_ptr = sys;
             self.app_registry.resetInPlace();
+            self.trusted_keystore.resetToReleaseKey();
+            self.fwapp_slot.runtime.reset();
             self.power_gov.resetInPlace();
             self.sd_was_mounted = false;
 
@@ -244,6 +249,7 @@ pub fn WaveCHooks(
             sys.reader_app.vocab_ctx = @ptrCast(self);
             sys.reader_app.on_vocab_save = onReaderVocabSave;
 
+            camera_hw_capture.CameraHwBridge(Sys).attach(sys);
             self.syncSdState(sys);
             self.syncTaskManager(sys, sys.hw_services.last_uptime_ms);
         }
@@ -291,12 +297,16 @@ pub fn WaveCHooks(
                     } else |_| {}
                 }
             }
+            self.reloadTrustedKeystore(sys);
             // Restore /STATE/APPS.BIN in-place (zero multi-KiB stack copy) and register tiles into Launcher.
             if (sys.hw_services.sd_svc.readFile(board.app_installer.state_file_path, &self.apps_state_buf)) |n| {
                 if (self.app_registry.decodeStateInto(self.apps_state_buf[0..n])) |_| {
                     self.apps_state_loaded = true;
                     for (self.app_registry.installedSlice()) |*inst| {
                         registerInLauncher(sys, inst);
+                    }
+                    if (self.app_registry.installedSlice().len > 0) {
+                        _ = self.mountFwappInOs(sys, &self.app_registry.installedSlice()[0], null);
                     }
                 } else |_| {}
             } else |_| {}
@@ -521,6 +531,49 @@ pub fn WaveCHooks(
             return dst[0..n];
         }
 
+        noinline fn reloadTrustedKeystore(self: *Self, sys: *Sys) void {
+            self.trusted_keystore.resetToReleaseKey();
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return;
+            sys.hw_services.rebindIoPtrs();
+            var key_buf: [512]u8 = undefined;
+            if (sys.hw_services.sd_svc.readFile(board.app_installer.trusted_keys_path, &key_buf)) |kn| {
+                _ = self.trusted_keystore.loadFromBytes(key_buf[0..kn]);
+            } else |_| {}
+        }
+
+        fn currentTrustMode(self: *const Self, allow_dev: bool) board.app_installer.TrustMode {
+            return .{
+                .allow_dev_packages = allow_dev,
+                .trusted_pubkey = self.trusted_keystore.primaryKey(),
+                .extra_pubkeys = self.trusted_keystore.keysSlice(),
+            };
+        }
+
+        fn mountFwappInOs(self: *Self, sys: *Sys, inst: *const board.app_installer.InstalledApp, pkg_bytes_opt: ?[]const u8) bool {
+            const mmio_opt: ?board.hal_mmio.MmioBus = if (sys.hw_services.attached) sys.hw_services.mmio else null;
+            if (pkg_bytes_opt) |bytes| {
+                const tm = self.currentTrustMode(inst.signature_status == .dev_unsigned or self.app_registry.allow_dev_packages);
+                self.fwapp_slot.runtime.loadVerifiedPackage(inst, bytes, tm, mmio_opt) catch return false;
+            } else {
+                self.fwapp_slot.runtime.stageFromInstalled(inst) catch return false;
+            }
+            sys.runtime.unmountFwapp();
+            _ = sys.runtime.mountFwapp(self.fwapp_slot.asApp(), self.fwapp_slot.slotInfo()) catch return false;
+            return true;
+        }
+
+        /// Prepare an installed `.fwapp` for execution before `sys.runtime.launchApp(app_id)`.
+        pub fn prepareFwappLaunch(self: *Self, sys: *Sys, app_id: []const u8) bool {
+            const inst = self.app_registry.findById(app_id) orelse return false;
+            var host_buf: [if (builtin.os.tag == .freestanding) 0 else 4096]u8 = undefined;
+            const src_path = inst.sourcePath();
+            const pkg_bytes: ?[]const u8 = if (src_path.len > 0)
+                (readPackageBytes(sys, src_path, &host_buf) catch null)
+            else
+                null;
+            return self.mountFwappInOs(sys, inst, pkg_bytes);
+        }
+
         fn appInspectPackage(
             raw: ?*anyopaque,
             path: []const u8,
@@ -529,9 +582,10 @@ pub fn WaveCHooks(
         ) AppErr!void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.NoSdCard));
             const sys = self.sys_ptr orelse return AppErr.NoSdCard;
+            self.reloadTrustedKeystore(sys);
             var host_buf: [if (builtin.os.tag == .freestanding) 0 else 4096]u8 = undefined;
             const bytes = try readPackageBytes(sys, path, &host_buf);
-            const info = board.app_installer.parseAndValidate(bytes, .{ .allow_dev_packages = allow_dev }) catch |err|
+            const info = board.app_installer.parseAndValidate(bytes, self.currentTrustMode(allow_dev)) catch |err|
                 return mapInstallErr(err, AppErr);
             out.* = SettingsMod.PackageReview.init(
                 path,
@@ -553,15 +607,17 @@ pub fn WaveCHooks(
         ) AppErr!void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.NoSdCard));
             const sys = self.sys_ptr orelse return AppErr.NoSdCard;
+            self.reloadTrustedKeystore(sys);
             var host_buf: [if (builtin.os.tag == .freestanding) 0 else 4096]u8 = undefined;
             const bytes = try readPackageBytes(sys, path, &host_buf);
-            const inst = self.app_registry.installPackageFromPath(bytes, .{ .allow_dev_packages = allow_dev }, path) catch |err|
+            const inst = self.app_registry.installPackageFromPath(bytes, self.currentTrustMode(allow_dev), path) catch |err|
                 return mapInstallErr(err, AppErr);
             if (!self.saveAppsState(sys)) {
                 self.app_registry.uninstallById(inst.appId()) catch {};
                 return AppErr.InstallFailed;
             }
             registerInLauncher(sys, inst);
+            _ = self.mountFwappInOs(sys, inst, bytes);
             out.* = SettingsMod.InstalledUserApp.init(
                 inst.appId(),
                 inst.name(),
@@ -576,7 +632,6 @@ pub fn WaveCHooks(
         fn appUninstallApp(raw: ?*anyopaque, app_id: []const u8) AppErr!void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.UninstallFailed));
             const sys = self.sys_ptr orelse return AppErr.UninstallFailed;
-            // Capture package path before removing from registry so we also reclaim SD bytes.
             var pkg_path_buf: [128]u8 = @splat(0);
             var pkg_path_len: usize = 0;
             for (self.app_registry.installedSlice()) |*inst| {
@@ -589,6 +644,10 @@ pub fn WaveCHooks(
                 }
             }
             self.app_registry.uninstallById(app_id) catch |err| return mapInstallErr(err, AppErr);
+            if (std.mem.eql(u8, self.fwapp_slot.runtime.appId(), app_id)) {
+                sys.runtime.unmountFwapp();
+                self.fwapp_slot.runtime.reset();
+            }
             if (pkg_path_len > 0 and sys.hw_services.attached and sys.hw_services.sd_svc.isMounted()) {
                 sys.hw_services.rebindIoPtrs();
                 _ = sys.hw_services.sd_svc.deleteFile(pkg_path_buf[0..pkg_path_len]) catch {};
@@ -603,6 +662,9 @@ pub fn WaveCHooks(
         fn appLaunchApp(raw: ?*anyopaque, app_id: []const u8) AppErr!void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.NotFound));
             const sys = self.sys_ptr orelse return AppErr.NotFound;
+            if (self.app_registry.findById(app_id) != null) {
+                if (!self.prepareFwappLaunch(sys, app_id)) return AppErr.LaunchFailed;
+            }
             sys.runtime.launchApp(app_id) catch return AppErr.NotFound;
         }
 
@@ -861,6 +923,7 @@ pub fn WaveCHooks(
 test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without aliasing camera capture" {
     _ = power_tasks;
     _ = rbook_opt;
+    _ = camera_hw_capture;
     const cam = board.linker_contract.sdram_camera_capture;
     const assets = board.linker_contract.sdram_app_assets_cache;
     try std.testing.expect(sdram_cbz_io_base >= cam.base + cam.size);

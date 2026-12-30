@@ -8,6 +8,11 @@
 
 const std = @import("std");
 pub const fw_app = @import("fw_app");
+pub const sdk = @import("fwapp_sdk.zig");
+pub const runner = @import("fwapp_runner.zig");
+pub const TrustedKeystore = sdk.TrustedKeystore;
+pub const HostAbiV3 = sdk.HostAbiV3;
+pub const trusted_keys_path = sdk.trusted_keys_path;
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -112,8 +117,19 @@ pub const SignatureStatus = enum(u8) {
 pub const TrustMode = struct {
     allow_dev_packages: bool = false,
     trusted_pubkey: ?[Ed25519.PublicKey.encoded_length]u8 = null,
+    extra_pubkeys: []const [Ed25519.PublicKey.encoded_length]u8 = &.{},
     limits: PlatformLimits = default_platform_limits,
     granted_caps: u64 = CapMask.known,
+
+    pub fn hasAnyTrustedKey(self: TrustMode) bool {
+        if (self.trusted_pubkey) |pk| {
+            if (!isAllZero(&pk)) return true;
+        }
+        for (self.extra_pubkeys) |pk| {
+            if (!isAllZero(&pk)) return true;
+        }
+        return false;
+    }
 };
 
 /// Canonical 64-bit capability flags aligned 1:1 with `ra8-firmware` `fw_app.CapMask`.
@@ -501,14 +517,28 @@ pub fn parseAndValidate(bytes: []const u8, trust_mode: TrustMode) InstallError!P
 
     const sig_status: SignatureStatus = blk: {
         if (isAllZero(&manifest.signature)) break :blk .dev_unsigned;
-        const pk = trust_mode.trusted_pubkey orelse break :blk .invalid;
-        if (isAllZero(&pk)) break :blk .invalid;
-        _ = fw_app.verify(.{
-            .public_key = &pk,
-            .granted_caps = trust_mode.granted_caps,
-            .limits = trust_mode.limits,
-        }, bytes) catch break :blk .invalid;
-        break :blk .verified;
+        if (trust_mode.trusted_pubkey) |pk| {
+            if (!isAllZero(&pk)) {
+                if (fw_app.verify(.{
+                    .public_key = &pk,
+                    .granted_caps = trust_mode.granted_caps,
+                    .limits = trust_mode.limits,
+                }, bytes)) |_| {
+                    break :blk .verified;
+                } else |_| {}
+            }
+        }
+        for (trust_mode.extra_pubkeys) |*pk| {
+            if (isAllZero(pk)) continue;
+            if (fw_app.verify(.{
+                .public_key = pk,
+                .granted_caps = trust_mode.granted_caps,
+                .limits = trust_mode.limits,
+            }, bytes)) |_| {
+                break :blk .verified;
+            } else |_| {}
+        }
+        break :blk .invalid;
     };
 
     var info = PackageInfo{
@@ -611,9 +641,8 @@ pub const InstalledAppRegistry = struct {
         const info = try parseAndValidate(bytes, trust_mode);
         switch (info.signature_status) {
             .verified => {
-                // Defense-in-depth: verified must only come from a non-null pinned key.
-                const pk = trust_mode.trusted_pubkey orelse return error.SignatureRequired;
-                if (isAllZero(&pk)) return error.SignatureRequired;
+                // Defense-in-depth: verified must only come from a non-zero pinned or keystore key.
+                if (!trust_mode.hasAnyTrustedKey()) return error.SignatureRequired;
             },
             .dev_unsigned => {
                 if (!trust_mode.allow_dev_packages) return error.SignatureRequired;
@@ -1063,4 +1092,39 @@ test "BUILTIN_APP_IDS reserves files and decodeStateInto restores cleanly withou
     try restored.decodeStateInto(&wire);
     try std.testing.expectEqual(@as(usize, 1), restored.count);
     try std.testing.expectEqualStrings("notes", restored.installedSlice()[0].appId());
+}
+
+test "RA8FW-2554: TrustedKeystore extra_pubkeys verifies Ed25519 signed packages without Dev Mode" {
+    _ = sdk;
+    _ = runner;
+    const seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x7A);
+    const dev_kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    var pkg_buf: [1024]u8 = undefined;
+    const code = [_]u8{ 0x00, 0x20, 0x70, 0x47 };
+    const pkg = try packTestPackage(&pkg_buf, .{
+        .app_id = "signed.fwapp",
+        .name = "Signed User App",
+        .app_version_major = 2,
+        .app_version_minor = 1,
+        .app_version_patch = 0,
+        .permissions_mask = CapMask.display | CapMask.led,
+        .code = &code,
+        .signing_keypair = dev_kp,
+    });
+
+    var ks = TrustedKeystore.initWithReleaseKey();
+    try std.testing.expect(ks.addKey(dev_kp.public_key.bytes));
+
+    const trust = TrustMode{
+        .allow_dev_packages = false,
+        .trusted_pubkey = ks.primaryKey(),
+        .extra_pubkeys = ks.keysSlice(),
+    };
+    const info = try parseAndValidate(pkg, trust);
+    try std.testing.expectEqual(SignatureStatus.verified, info.signature_status);
+
+    var reg = InstalledAppRegistry.init();
+    const inst = try reg.installPackageFromPath(pkg, trust, "/APPS/SIGNED.FWAPP");
+    try std.testing.expectEqual(SignatureStatus.verified, inst.signature_status);
+    try std.testing.expectEqualStrings("signed.fwapp", inst.appId());
 }

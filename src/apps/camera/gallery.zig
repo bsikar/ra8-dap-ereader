@@ -33,6 +33,7 @@ pub const PhotoEntry = struct {
     height: u16 = 0,
     size_kb: u32 = 0,
     ev_thirds: i8 = 0,
+    mono_filter: sensor.MonoFilter = .standard,
     flash_fired: bool = false,
     timestamp_s: u64 = 0,
     thumbnail: ?[]const u8 = null,
@@ -76,6 +77,10 @@ pub const CaptureRequest = struct {
     ev_thirds: i8,
     flash_fired: bool,
     timestamp_s: u64,
+    mono_filter: sensor.MonoFilter = .standard,
+    /// Optional out-pointers filled by the capture sink with the TRUE encoded JPEG dimensions.
+    out_actual_width: ?*u16 = null,
+    out_actual_height: ?*u16 = null,
 };
 
 pub const LoadError = error{
@@ -281,6 +286,32 @@ pub const Gallery = struct {
         self.viewer_load_failed = false;
     }
 
+    pub fn cacheCapturedPreviewFiltered(
+        self: *Gallery,
+        entry_id: u32,
+        pixels: []const u8,
+        w: u16,
+        h: u16,
+        flt: sensor.MonoFilter,
+        ev_thirds: i8,
+    ) void {
+        if (w == 0 or h == 0) return;
+        const need: usize = @as(usize, w) * @as(usize, h);
+        if (pixels.len < need) return;
+        const dst: []u8 = self.viewer_scratch orelse &self.viewer_buf;
+        if (need > dst.len) return;
+        for (0..need) |i| {
+            dst[i] = flt.mapLuma(pixels[i], ev_thirds, false);
+        }
+        self.viewer_entry_id = entry_id;
+        self.viewer_external_pixels = null;
+        self.viewer_pixels_offset = 0;
+        self.viewer_pixels_len = need;
+        self.viewer_w = w;
+        self.viewer_h = h;
+        self.viewer_load_failed = false;
+    }
+
     fn writeUintZeroPad(w: *ui_gfx.fmt.SliceWriter, val: u64, min_width: usize) void {
         var tmp: [20]u8 = undefined;
         var v = val;
@@ -322,6 +353,17 @@ pub const Gallery = struct {
         flash_fired: bool,
         timestamp_s: u64,
     ) CaptureError!*const PhotoEntry {
+        return self.saveCaptureWithFilter(res, ev_thirds, .standard, flash_fired, timestamp_s);
+    }
+
+    pub fn saveCaptureWithFilter(
+        self: *Gallery,
+        res: sensor.CaptureResolution,
+        ev_thirds: i8,
+        mono_filter: sensor.MonoFilter,
+        flash_fired: bool,
+        timestamp_s: u64,
+    ) CaptureError!*const PhotoEntry {
         if (!self.storage.sd_mounted) return error.SdNotMounted;
         const sink = self.capture_sink orelse return error.CaptureUnavailable;
         const est_kb = res.estimatedJpegKb();
@@ -331,12 +373,15 @@ pub const Gallery = struct {
         if (self.count >= max_photos) return error.GalleryFull;
 
         const id = self.next_photo_id;
+        var actual_w: u16 = res.width();
+        var actual_h: u16 = res.height();
         var entry: PhotoEntry = .{
             .id = id,
-            .width = res.width(),
-            .height = res.height(),
+            .width = actual_w,
+            .height = actual_h,
             .size_kb = 0,
             .ev_thirds = ev_thirds,
+            .mono_filter = mono_filter,
             .flash_fired = flash_fired,
             .timestamp_s = timestamp_s,
         };
@@ -349,6 +394,9 @@ pub const Gallery = struct {
             .ev_thirds = ev_thirds,
             .flash_fired = flash_fired,
             .timestamp_s = timestamp_s,
+            .mono_filter = mono_filter,
+            .out_actual_width = &actual_w,
+            .out_actual_height = &actual_h,
         });
         if (written_kb > self.storage.free_kb) {
             // Best-effort cleanup of orphan file on SD if sink exceeded reported free space.
@@ -358,6 +406,10 @@ pub const Gallery = struct {
             return error.StorageFull;
         }
 
+        if (actual_w > 0 and actual_h > 0) {
+            entry.width = actual_w;
+            entry.height = actual_h;
+        }
         entry.size_kb = written_kb;
         self.next_photo_id = if (id == std.math.maxInt(u32)) 1 else id + 1;
         self.entries[self.count] = entry;
@@ -632,4 +684,31 @@ test "camera gallery fault injection: unmounted SD, storage full, gallery full, 
         _ = try gal.saveCapture(.binned_1536x864, 0, false, @intCast(i));
     }
     try std.testing.expectError(error.GalleryFull, gal.saveCapture(.binned_1536x864, 0, false, 999));
+}
+
+test "RA8FW-2442: gallery records true encoded JPEG dimensions and mono filter returned by capture sink" {
+    const Sink = struct {
+        seen_filter: sensor.MonoFilter = .standard,
+        seen_ev: i8 = 0,
+
+        fn write(raw: ?*anyopaque, req: CaptureRequest) CaptureError!u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return error.CaptureUnavailable));
+            self.seen_filter = req.mono_filter;
+            self.seen_ev = req.ev_thirds;
+            if (req.out_actual_width) |w| w.* = 224;
+            if (req.out_actual_height) |h| h.* = 224;
+            return 18;
+        }
+    };
+    var sink = Sink{};
+    var gal = Gallery.init();
+    gal.storage = .{ .sd_mounted = true, .free_kb = 64_000 };
+    gal.attachCaptureSink(.{ .ctx = @ptrCast(&sink), .write_fn = Sink.write });
+
+    const entry = try gal.saveCaptureWithFilter(.full_4608x2592, 3, .red, true, 1234);
+    try std.testing.expectEqual(@as(u16, 224), entry.width);
+    try std.testing.expectEqual(@as(u16, 224), entry.height);
+    try std.testing.expectEqual(sensor.MonoFilter.red, entry.mono_filter);
+    try std.testing.expectEqual(sensor.MonoFilter.red, sink.seen_filter);
+    try std.testing.expectEqual(@as(i8, 3), sink.seen_ev);
 }

@@ -9,6 +9,7 @@
 const std = @import("std");
 const sensor = @import("sensor.zig");
 const gallery = @import("gallery.zig");
+const filter_isp = @import("filter_isp.zig");
 
 pub const Screen = enum(u8) {
     viewfinder,
@@ -97,6 +98,28 @@ pub const CameraApp = struct {
         self.gal.attachViewerScratch(scratch);
     }
 
+    pub fn attachFlashHook(self: *CameraApp, hook: ?sensor.FlashHardwareHook) void {
+        self.sensor_ctrl.attachFlashHook(hook);
+    }
+
+    pub fn attachVcmHook(self: *CameraApp, hook: ?sensor.VcmHardwareHook) void {
+        self.sensor_ctrl.attachVcmHook(hook);
+    }
+
+    pub fn attachAeHook(self: *CameraApp, hook: ?sensor.AeHardwareHook) void {
+        self.sensor_ctrl.attachAeHook(hook);
+    }
+
+    pub fn previewMeanLuma(self: *const CameraApp) u8 {
+        if (!self.has_preview) return 128;
+        return filter_isp.computeMeanLuma(&self.preview_luma);
+    }
+
+    pub fn previewRoiContrast(self: *const CameraApp) u16 {
+        if (!self.has_preview) return 0;
+        return filter_isp.computeRoiContrastScore(&self.preview_luma, preview_w, preview_h, self.sensor_ctrl.af_roi);
+    }
+
     fn loadSelectedGalleryPhoto(self: *CameraApp, report_errors: bool) void {
         if (self.gal.count == 0) {
             self.gal.clearViewer();
@@ -133,6 +156,12 @@ pub const CameraApp = struct {
         const n = @min(src.len, self.preview_luma.len);
         @memcpy(self.preview_luma[0..n], src[0..n]);
         self.has_preview = (n == self.preview_luma.len);
+        if (self.has_preview) {
+            self.sensor_ctrl.low_light_detected = (self.previewMeanLuma() < 56);
+            if (self.sensor_ctrl.state == .focusing) {
+                self.sensor_ctrl.reportAfContrastSample(self.previewRoiContrast());
+            }
+        }
         self.dirty_refresh = .fast_du;
     }
 
@@ -203,17 +232,26 @@ pub const CameraApp = struct {
                     self.dirty_refresh = .fast_du;
                     return;
                 }
+                if (self.has_preview) {
+                    self.sensor_ctrl.low_light_detected = (self.previewMeanLuma() < 56);
+                }
+                self.sensor_ctrl.applyEvToHardware(self.previewMeanLuma());
                 const flash_used = self.sensor_ctrl.flash.strobe_active or self.sensor_ctrl.flash.torch_active;
-                const saved = self.gal.saveCapture(
+                const saved = self.gal.saveCaptureWithFilter(
                     self.sensor_ctrl.resolution,
                     self.sensor_ctrl.ev_thirds,
+                    self.sensor_ctrl.mono_filter,
                     flash_used,
                     timestamp_s,
                 );
                 self.sensor_ctrl.finishCaptureToPreview();
                 if (saved) |entry| {
                     if (self.has_preview) {
-                        self.gal.cacheCapturedPreview(entry.id, &self.preview_luma, preview_w, preview_h);
+                        var filtered_thumb: [preview_w * preview_h]u8 = undefined;
+                        for (self.preview_luma, 0..) |px, idx| {
+                            filtered_thumb[idx] = self.sensor_ctrl.mono_filter.mapLuma(px, self.sensor_ctrl.ev_thirds, false);
+                        }
+                        self.gal.cacheCapturedPreview(entry.id, &filtered_thumb, preview_w, preview_h);
                     }
                     self.notice = .saved_ok;
                 } else |err| {
@@ -239,18 +277,22 @@ pub const CameraApp = struct {
             },
             .ev_up => {
                 self.sensor_ctrl.adjustEvThirds(1);
+                self.sensor_ctrl.applyEvToHardware(self.previewMeanLuma());
                 self.dirty_refresh = .fast_du;
             },
             .ev_down => {
                 self.sensor_ctrl.adjustEvThirds(-1);
+                self.sensor_ctrl.applyEvToHardware(self.previewMeanLuma());
                 self.dirty_refresh = .fast_du;
             },
             .ev_cycle => {
                 self.sensor_ctrl.cycleEvThirds();
+                self.sensor_ctrl.applyEvToHardware(self.previewMeanLuma());
                 self.dirty_refresh = .fast_du;
             },
             .ev_set => |val| {
                 self.sensor_ctrl.setEvThirds(val);
+                self.sensor_ctrl.applyEvToHardware(self.previewMeanLuma());
                 self.dirty_refresh = .fast_du;
             },
             .cycle_flash_mode => {
@@ -366,6 +408,12 @@ pub const CameraApp = struct {
 
     pub fn tick(self: *CameraApp, dt_ms: u32) void {
         if (!self.active or self.screen != .viewfinder) return;
+        if (self.has_preview) {
+            self.sensor_ctrl.low_light_detected = (self.previewMeanLuma() < 56);
+            if (self.sensor_ctrl.state == .focusing) {
+                self.sensor_ctrl.reportAfContrastSample(self.previewRoiContrast());
+            }
+        }
         if (self.sensor_ctrl.tick(dt_ms)) {
             self.dirty_refresh = switch (self.sensor_ctrl.preview_mode) {
                 .a2_8hz_fast => .ultra_a2,

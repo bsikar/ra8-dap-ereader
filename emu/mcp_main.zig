@@ -300,6 +300,7 @@ const WebSessionAdapter = struct {
             error.TooManySegments,
             => error.InvalidElf,
             error.InvalidSdPath => error.InvalidPath,
+            error.FileNotFound => error.NotFound,
             error.NoSession, error.NoBoardState, error.TouchInjectFailed => error.NotReady,
             error.InvalidTouchCoords,
             error.InvalidArg,
@@ -370,6 +371,14 @@ const WebSessionAdapter = struct {
         const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
         return s.listSdFilesJsonAlloc(gpa) catch |e| mapErr(e);
     }
+    fn downloadSd(ctx: *anyopaque, gpa: std.mem.Allocator, rel_path: []const u8) web_server.SessionError![]u8 {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        return s.readSdFileAlloc(gpa, rel_path, web_server.max_sd_bytes) catch |e| mapErr(e);
+    }
+    fn deleteSd(ctx: *anyopaque, rel_path: []const u8) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        s.deleteSdFile(rel_path) catch |e| return mapErr(e);
+    }
     fn reboot(ctx: *anyopaque) web_server.SessionError!void {
         const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
         s.reboot() catch |e| return mapErr(e);
@@ -409,6 +418,8 @@ const WebSessionAdapter = struct {
         .uploadSdStream = uploadSdStream,
         .maxSdBytes = maxSdBytes,
         .listSdJson = listSdJson,
+        .downloadSd = downloadSd,
+        .deleteSd = deleteSd,
         .reboot = reboot,
         .setPaused = setPaused,
         .readAudio = readAudio,

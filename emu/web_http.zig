@@ -37,7 +37,7 @@ pub const EventState = struct {
     }
 };
 
-pub const SessionError = error{ InvalidArgument, InvalidElf, InvalidPath, TooLarge, NoSpaceLeft, NotReady, OutOfMemory, InternalError };
+pub const SessionError = error{ InvalidArgument, InvalidElf, InvalidPath, NotFound, TooLarge, NoSpaceLeft, NotReady, OutOfMemory, InternalError };
 
 /// Constant-time comparison for authentication tokens of arbitrary length.
 pub fn constantTimeEql(candidate: []const u8, secret: []const u8) bool {
@@ -105,28 +105,40 @@ pub fn validateSdRelPath(path: []const u8) bool {
     return true;
 }
 
-pub const Route = enum { index, status, frame, events, touch, control, elf, sd_upload, sd_list, reboot, pause, @"resume", audio };
+pub const Route = enum { index, auth, status, frame, events, touch, control, elf, sd_upload, sd_list, sd_file, reboot, pause, @"resume", audio };
 
-pub const RouteMatch = struct { route: Route, method: []const u8 };
+pub const RouteMatch = struct {
+    route: Route,
+    method: []const u8,
+    alt_method: ?[]const u8 = null,
+
+    pub fn allowsMethod(self: RouteMatch, req_method: []const u8) bool {
+        if (std.mem.eql(u8, req_method, self.method)) return true;
+        if (self.alt_method) |alt| return std.mem.eql(u8, req_method, alt);
+        return false;
+    }
+};
 
 pub fn matchRoute(path: []const u8) ?RouteMatch {
     const map = .{
-        .{ "/", Route.index, "GET" },
-        .{ "/api/status", Route.status, "GET" },
-        .{ "/api/frame", Route.frame, "GET" },
-        .{ "/api/events", Route.events, "GET" },
-        .{ "/api/touch", Route.touch, "POST" },
-        .{ "/api/control", Route.control, "POST" },
-        .{ "/api/elf", Route.elf, "POST" },
-        .{ "/api/sd/upload", Route.sd_upload, "POST" },
-        .{ "/api/sd/list", Route.sd_list, "GET" },
-        .{ "/api/reboot", Route.reboot, "POST" },
-        .{ "/api/pause", Route.pause, "POST" },
-        .{ "/api/resume", Route.@"resume", "POST" },
-        .{ "/api/audio", Route.audio, "GET" },
+        .{ "/", Route.index, "GET", null },
+        .{ "/api/auth", Route.auth, "POST", null },
+        .{ "/api/status", Route.status, "GET", null },
+        .{ "/api/frame", Route.frame, "GET", null },
+        .{ "/api/events", Route.events, "GET", null },
+        .{ "/api/touch", Route.touch, "POST", null },
+        .{ "/api/control", Route.control, "POST", null },
+        .{ "/api/elf", Route.elf, "POST", null },
+        .{ "/api/sd/upload", Route.sd_upload, "POST", null },
+        .{ "/api/sd/list", Route.sd_list, "GET", null },
+        .{ "/api/sd/file", Route.sd_file, "GET", "DELETE" },
+        .{ "/api/reboot", Route.reboot, "POST", null },
+        .{ "/api/pause", Route.pause, "POST", null },
+        .{ "/api/resume", Route.@"resume", "POST", null },
+        .{ "/api/audio", Route.audio, "GET", null },
     };
     inline for (map) |e| {
-        if (std.mem.eql(u8, path, e[0])) return .{ .route = e[1], .method = e[2] };
+        if (std.mem.eql(u8, path, e[0])) return .{ .route = e[1], .method = e[2], .alt_method = e[3] };
     }
     return null;
 }
@@ -492,11 +504,47 @@ pub fn sendUnauthorized(io: std.Io, stream: std.Io.net.Stream) void {
     sendJson(io, stream, 401, "Unauthorized", "WWW-Authenticate: Bearer realm=\"ra8-handheld\"\r\n", "{\"error\":\"unauthorized\"}");
 }
 
+pub fn sendLoginHtml(io: std.Io, stream: std.Io.net.Stream, csp: []const u8, invalid_token: bool) void {
+    const err_html: []const u8 = if (invalid_token)
+        "<p class=\"err\">Invalid access token. Check the token printed by the emulator and try again.</p>"
+    else
+        "";
+    const body_prefix =
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
+        "<title>RA8 Virtual Handheld - Unlock</title>" ++
+        "<style>:root{color-scheme:dark light}body{margin:0;min-height:100dvh;display:grid;place-items:center;" ++
+        "font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;background:#141413;color:#f3f1ea;padding:20px}" ++
+        ".card{width:100%;max-width:380px;background:#1e1d1b;border:1px solid #35322d;border-radius:16px;padding:24px;box-sizing:border-box}" ++
+        "h1{margin:0 0 6px;font-size:18px}p{margin:0 0 16px;font-size:13px;color:#b8b2a6;line-height:1.45}" ++
+        ".err{color:#ff8a80;background:#3a1d1c;border:1px solid #6b2c2a;border-radius:8px;padding:8px 10px}" ++
+        "input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #44403a;background:#121110;color:#f3f1ea;font-size:14px;margin-bottom:12px}" ++
+        "button{width:100%;padding:10px 14px;border-radius:10px;border:0;background:#3d8b6e;color:#fff;font-size:14px;font-weight:600;cursor:pointer}" ++
+        ".hint{margin-top:12px;font-size:12px;color:#8e887d}code{background:#2a2825;padding:1px 5px;border-radius:4px}</style>" ++
+        "</head><body><main class=\"card\"><h1>RA8 Virtual Handheld</h1>" ++
+        "<p>This emulator session is protected by an access token.</p>";
+    const body_suffix =
+        "<form method=\"GET\" action=\"/\">" ++
+        "<input type=\"password\" name=\"token\" placeholder=\"Enter access token\" autocomplete=\"off\" autofocus required>" ++
+        "<button type=\"submit\">Unlock Session</button></form>" ++
+        "<p class=\"hint\">Or open <code>/?token=&lt;secret&gt;</code> directly.</p></main></body></html>";
+    var body_buf: [2048]u8 = undefined;
+    const body = std.fmt.bufPrint(&body_buf, "{s}{s}{s}", .{ body_prefix, err_html, body_suffix }) catch body_prefix;
+    var hbuf: [640]u8 = undefined;
+    const extra = std.fmt.bufPrint(
+        &hbuf,
+        "WWW-Authenticate: Bearer realm=\"ra8-handheld\"\r\nContent-Security-Policy: {s}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
+        .{csp},
+    ) catch "WWW-Authenticate: Bearer realm=\"ra8-handheld\"\r\nX-Content-Type-Options: nosniff\r\n";
+    sendRaw(io, stream, 401, "Unauthorized", extra, "text/html; charset=utf-8", body);
+}
+
 pub fn sendSessionError(io: std.Io, stream: std.Io.net.Stream, err: SessionError) void {
     const st: struct { u16, []const u8, []const u8 } = switch (err) {
         error.InvalidArgument => .{ 400, "Bad Request", "invalid argument" },
         error.InvalidElf => .{ 400, "Bad Request", "invalid elf" },
         error.InvalidPath => .{ 400, "Bad Request", "invalid path" },
+        error.NotFound => .{ 404, "Not Found", "not found" },
         error.TooLarge => .{ 413, "Payload Too Large", "payload too large" },
         error.NoSpaceLeft => .{ 507, "Insufficient Storage", "insufficient storage" },
         error.NotReady => .{ 503, "Service Unavailable", "session not ready" },

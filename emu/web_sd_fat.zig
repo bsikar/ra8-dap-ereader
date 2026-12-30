@@ -198,6 +198,8 @@ pub const FatCache = struct {
     }
 };
 
+pub const SlotPos = struct { lba: u32, off: usize };
+
 pub const DirEntryView = struct {
     short_lba: u32,
     short_off: usize,
@@ -206,12 +208,16 @@ pub const DirEntryView = struct {
     is_dir: bool,
     raw_short: [11]u8,
     name: []const u8,
+    lfn_pos: [20]SlotPos = undefined,
+    lfn_count: usize = 0,
 };
 
 pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, comptime visit: fn (@TypeOf(ctx), DirEntryView) anyerror!bool) anyerror!void {
     var lfn_slots: [20][13]u16 = undefined;
     var lfn_valid: [20]bool = @splat(false);
     var lfn_max: usize = 0;
+    var lfn_pos_buf: [20]SlotPos = undefined;
+    var lfn_pos_len: usize = 0;
 
     var cur_opt: ?u32 = dir_clus;
     var guard: usize = 0;
@@ -220,7 +226,8 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
         const base_lba = bpb.clusterLba(clus) orelse return error.InvalidFat32Image;
         for (0..bpb.spc) |s| {
             var blk: sd_image.Block = undefined;
-            if (!store.readBlock(base_lba + @as(u32, @intCast(s)), &blk)) return;
+            const cur_lba = base_lba + @as(u32, @intCast(s));
+            if (!store.readBlock(cur_lba, &blk)) return;
             var off: usize = 0;
             while (off + 32 <= 512) : (off += 32) {
                 const e = blk[off .. off + 32];
@@ -228,6 +235,7 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
                 if (e[0] == 0xE5 or (e[11] != 0x0F and (e[11] & 0x08) != 0)) {
                     lfn_max = 0;
                     lfn_valid = @splat(false);
+                    lfn_pos_len = 0;
                     continue;
                 }
                 if (e[11] == 0x0F) {
@@ -236,6 +244,11 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
                         if ((e[0] & 0x40) != 0) {
                             lfn_valid = @splat(false);
                             lfn_max = seq;
+                            lfn_pos_len = 0;
+                        }
+                        if (lfn_pos_len < lfn_pos_buf.len) {
+                            lfn_pos_buf[lfn_pos_len] = .{ .lba = cur_lba, .off = off };
+                            lfn_pos_len += 1;
                         }
                         const offs = [_]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
                         for (offs, 0..) |uoff, ci| {
@@ -249,6 +262,7 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
                 var lfn_buf: [260]u8 = undefined;
                 var short_buf: [13]u8 = undefined;
                 var name = decodeShortName(e[0..11], &short_buf);
+                var matched_lfn_len: usize = 0;
                 if (lfn_max > 0) {
                     var ok = true;
                     var ln: usize = 0;
@@ -268,20 +282,27 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
                             }
                         }
                     }
-                    if (ok and ln > 0) name = lfn_buf[0..ln];
+                    if (ok and ln > 0) {
+                        name = lfn_buf[0..ln];
+                        matched_lfn_len = lfn_pos_len;
+                    }
                 }
+                const saved_pos = lfn_pos_buf;
                 lfn_max = 0;
                 lfn_valid = @splat(false);
+                lfn_pos_len = 0;
                 const hi: u32 = std.mem.readInt(u16, e[20..22], .little);
                 const lo: u32 = std.mem.readInt(u16, e[26..28], .little);
                 if (!try visit(ctx, .{
-                    .short_lba = base_lba + @as(u32, @intCast(s)),
+                    .short_lba = cur_lba,
                     .short_off = off,
                     .first_cluster = (hi << 16) | lo,
                     .file_size = std.mem.readInt(u32, e[28..32], .little),
                     .is_dir = (e[11] & 0x10) != 0,
                     .raw_short = e[0..11].*,
                     .name = name,
+                    .lfn_pos = saved_pos,
+                    .lfn_count = matched_lfn_len,
                 })) return;
             }
         }
@@ -289,7 +310,15 @@ pub fn scanDir(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, ctx: anytype, c
     }
 }
 
-pub const FoundDirEntry = struct { short_lba: u32, short_off: usize, first_cluster: u32, is_dir: bool };
+pub const FoundDirEntry = struct {
+    short_lba: u32,
+    short_off: usize,
+    first_cluster: u32,
+    file_size: u32 = 0,
+    is_dir: bool,
+    lfn_pos: [20]SlotPos = undefined,
+    lfn_count: usize = 0,
+};
 
 pub fn findDirMatch(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, target_name: ?[]const u8, target_short: ?*const [11]u8) !?FoundDirEntry {
     const Ctx = struct { name: ?[]const u8, short: ?*const [11]u8, found: ?FoundDirEntry = null };
@@ -298,11 +327,91 @@ pub fn findDirMatch(store: SectorStore, bpb: Fat32Bpb, dir_clus: u32, target_nam
         fn visit(c: *Ctx, v: DirEntryView) !bool {
             const matched = if (c.name) |n| std.ascii.eqlIgnoreCase(v.name, n) else std.mem.eql(u8, &v.raw_short, c.short.?);
             if (!matched) return true;
-            c.found = .{ .short_lba = v.short_lba, .short_off = v.short_off, .first_cluster = v.first_cluster, .is_dir = v.is_dir };
+            c.found = .{
+                .short_lba = v.short_lba,
+                .short_off = v.short_off,
+                .first_cluster = v.first_cluster,
+                .file_size = v.file_size,
+                .is_dir = v.is_dir,
+                .lfn_pos = v.lfn_pos,
+                .lfn_count = v.lfn_count,
+            };
             return false;
         }
     }.visit);
     return ctx.found;
+}
+
+pub fn resolveFileEntry(store: SectorStore, bpb: Fat32Bpb, rel_path: []const u8) !FoundDirEntry {
+    var cur_dir = bpb.root_clus;
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    var prev_seg = it.next() orelse return error.InvalidSdPath;
+    while (it.next()) |next_seg| {
+        const dir_ent = (try findDirMatch(store, bpb, cur_dir, prev_seg, null)) orelse return error.FileNotFound;
+        if (!dir_ent.is_dir or dir_ent.first_cluster < 2) return error.FileNotFound;
+        cur_dir = dir_ent.first_cluster;
+        prev_seg = next_seg;
+    }
+    const found = (try findDirMatch(store, bpb, cur_dir, prev_seg, null)) orelse return error.FileNotFound;
+    if (found.is_dir) return error.InvalidSdPath;
+    return found;
+}
+
+pub fn readFileFromStore(allocator: std.mem.Allocator, store: SectorStore, rel_path: []const u8, max_bytes: usize) ![]u8 {
+    const bpb = (try Fat32Bpb.parseStore(store)) orelse return error.FileNotFound;
+    const found = try resolveFileEntry(store, bpb, rel_path);
+    if (found.file_size > max_bytes) return error.SdFileTooLarge;
+    const out = try allocator.alloc(u8, found.file_size);
+    errdefer allocator.free(out);
+    if (found.file_size == 0) return out;
+    if (found.first_cluster < 2) return error.InvalidFat32Image;
+
+    var remaining: usize = found.file_size;
+    var dst_off: usize = 0;
+    var cur_opt: ?u32 = found.first_cluster;
+    var guard: usize = 0;
+    while (remaining > 0) : (guard += 1) {
+        if (guard >= 1_048_576) return error.InvalidFat32Image;
+        const clus = cur_opt orelse return error.InvalidFat32Image;
+        const base_lba = bpb.clusterLba(clus) orelse return error.InvalidFat32Image;
+        for (0..bpb.spc) |s| {
+            if (remaining == 0) break;
+            var blk: sd_image.Block = undefined;
+            if (!store.readBlock(base_lba + @as(u32, @intCast(s)), &blk)) return error.SdIoError;
+            const take = @min(remaining, 512);
+            @memcpy(out[dst_off .. dst_off + take], blk[0..take]);
+            dst_off += take;
+            remaining -= take;
+        }
+        if (remaining > 0) cur_opt = bpb.nextClusterStore(store, clus);
+    }
+    return out;
+}
+
+pub fn deleteFileFromStore(store: SectorStore, rel_path: []const u8) !void {
+    const bpb = (try Fat32Bpb.parseStore(store)) orelse return error.FileNotFound;
+    const found = try resolveFileEntry(store, bpb, rel_path);
+
+    // Mark VFAT LFN slots and the 8.3 short entry as deleted (0xE5).
+    for (found.lfn_pos[0..found.lfn_count]) |pos| {
+        var blk: sd_image.Block = undefined;
+        if (!store.readBlock(pos.lba, &blk)) return error.SdIoError;
+        blk[pos.off] = 0xE5;
+        if (!store.writeBlock(pos.lba, &blk)) return error.SdIoError;
+    }
+    {
+        var blk: sd_image.Block = undefined;
+        if (!store.readBlock(found.short_lba, &blk)) return error.SdIoError;
+        blk[found.short_off] = 0xE5;
+        if (!store.writeBlock(found.short_lba, &blk)) return error.SdIoError;
+    }
+
+    var fat: FatCache = .{ .store = store, .bpb = bpb };
+    fat.loadFsInfoHint();
+    if (found.first_cluster >= 2) try fat.freeChain(found.first_cluster);
+    try fat.flush();
+    fat.updateFsInfo();
+    store.sync();
 }
 
 pub fn insertDirEntry(store: SectorStore, bpb: Fat32Bpb, fat: *FatCache, dir_clus: u32, name: []const u8, attr: u8, first_cluster: u32, size: u32) !void {
@@ -319,7 +428,6 @@ pub fn insertDirEntry(store: SectorStore, bpb: Fat32Bpb, fat: *FatCache, dir_clu
     var entries: [21]sd_dirent.Entry = undefined;
     const count = sd_dirent.put(&entries, name, tail_idx, attr, first_cluster, size) catch return error.InvalidSdPath;
 
-    const SlotPos = struct { lba: u32, off: usize };
     var run: [21]SlotPos = undefined;
     var run_len: usize = 0;
     var cur_opt: ?u32 = dir_clus;

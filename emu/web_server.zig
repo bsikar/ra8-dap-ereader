@@ -64,6 +64,8 @@ pub const SessionVTable = struct {
     uploadSdStream: ?*const fn (ctx: *anyopaque, rel_path: []const u8, content_len: u64, reader_ctx: *anyopaque, read_fn: StreamReadFn) SessionError!void = null,
     maxSdBytes: ?*const fn (ctx: *anyopaque) u64 = null,
     listSdJson: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) SessionError![]u8,
+    downloadSd: ?*const fn (ctx: *anyopaque, gpa: std.mem.Allocator, rel_path: []const u8) SessionError![]u8 = null,
+    deleteSd: ?*const fn (ctx: *anyopaque, rel_path: []const u8) SessionError!void = null,
     reboot: *const fn (ctx: *anyopaque) SessionError!void,
     setPaused: *const fn (ctx: *anyopaque, paused: bool) SessionError!void,
     readAudio: *const fn (ctx: *anyopaque, since_seq: u64, out_pcm: []i16) SessionError!AudioChunk,
@@ -307,31 +309,46 @@ const ConnCtx = struct {
     }
 
     fn dispatch(self: *ConnCtx) void {
+        if (std.mem.eql(u8, self.req.path, "/api/auth")) {
+            if (!std.mem.eql(u8, self.req.method, "POST")) {
+                return web_http.sendJson(self.io(), self.stream, 405, "Method Not Allowed", "Allow: POST\r\n", "{\"error\":\"method not allowed\"}");
+            }
+            return self.serveAuth();
+        }
         if (self.server.config.auth_token) |expected| {
-            if (std.mem.eql(u8, self.req.method, "GET") and std.mem.eql(u8, self.req.path, "/")) {
+            const is_index = std.mem.eql(u8, self.req.method, "GET") and std.mem.eql(u8, self.req.path, "/");
+            if (is_index) {
                 const qtok = parseQueryParam(self.gpa(), self.req.query, "token") catch return self.fail400("invalid query encoding");
                 if (qtok) |tok| {
                     defer self.gpa().free(tok);
-                    if (!constantTimeEql(tok, expected)) return web_http.sendUnauthorized(self.io(), self.stream);
+                    if (!constantTimeEql(tok, expected)) return web_http.sendLoginHtml(self.io(), self.stream, csp_header_value, true);
                     var hbuf: [768]u8 = undefined;
                     const extra = std.fmt.bufPrint(&hbuf, "Location: /\r\nSet-Cookie: {s}={s}; HttpOnly; SameSite=Lax; Path=/\r\n", .{ auth_cookie_name, expected }) catch return;
                     return web_http.sendRaw(self.io(), self.stream, 302, "Found", extra, null, "");
                 }
             }
-            if (!web_http.isRequestAuthorized(self.req, expected)) return web_http.sendUnauthorized(self.io(), self.stream);
+            if (!web_http.isRequestAuthorized(self.req, expected)) {
+                if (is_index) return web_http.sendLoginHtml(self.io(), self.stream, csp_header_value, false);
+                return web_http.sendUnauthorized(self.io(), self.stream);
+            }
         }
 
         const matched = web_http.matchRoute(self.req.path) orelse return self.fail(404, "Not Found", "not found");
-        if (!std.mem.eql(u8, self.req.method, matched.method)) {
-            var abuf: [32]u8 = undefined;
-            const allow_hdr = std.fmt.bufPrint(&abuf, "Allow: {s}\r\n", .{matched.method}) catch "";
+        if (!matched.allowsMethod(self.req.method)) {
+            var abuf: [48]u8 = undefined;
+            const allow_hdr = if (matched.alt_method) |alt|
+                std.fmt.bufPrint(&abuf, "Allow: {s}, {s}\r\n", .{ matched.method, alt }) catch ""
+            else
+                std.fmt.bufPrint(&abuf, "Allow: {s}\r\n", .{matched.method}) catch "";
             return web_http.sendJson(self.io(), self.stream, 405, "Method Not Allowed", allow_hdr, "{\"error\":\"method not allowed\"}");
         }
 
         switch (matched.route) {
             .index => self.serveIndex(),
+            .auth => self.serveAuth(),
             .status => self.serveJsonGetter(false),
             .sd_list => self.serveJsonGetter(true),
+            .sd_file => if (std.mem.eql(u8, self.req.method, "DELETE")) self.serveSdDelete() else self.serveSdDownload(),
             .frame => self.serveFrame(),
             .events => self.serveEvents(),
             .touch => self.serveTouch(),
@@ -343,6 +360,24 @@ const ConnCtx = struct {
             .@"resume" => self.serveSimpleAction(.@"resume"),
             .audio => self.serveAudio(),
         }
+    }
+
+    fn serveAuth(self: *ConnCtx) void {
+        if (!web_http.checkJsonContentType(self.req)) return self.fail(415, "Unsupported Media Type", "expected application/json");
+        const body = self.readBodyOrReply(max_json_body_bytes, false) orelse return;
+        defer self.gpa().free(body);
+        const expected = self.server.config.auth_token orelse {
+            return web_http.sendJson(self.io(), self.stream, 200, "OK", "", "{\"ok\":true,\"auth_required\":false}");
+        };
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa(), body, .{}) catch return self.fail400("invalid json");
+        defer parsed.deinit();
+        if (parsed.value != .object) return self.fail400("invalid auth payload");
+        const tok_val = parsed.value.object.get("token") orelse return self.fail400("missing token");
+        if (tok_val != .string) return self.fail400("invalid token");
+        if (!constantTimeEql(tok_val.string, expected)) return web_http.sendUnauthorized(self.io(), self.stream);
+        var hbuf: [768]u8 = undefined;
+        const extra = std.fmt.bufPrint(&hbuf, "Set-Cookie: {s}={s}; HttpOnly; SameSite=Lax; Path=/\r\n", .{ auth_cookie_name, expected }) catch return;
+        web_http.sendJson(self.io(), self.stream, 200, "OK", extra, "{\"ok\":true}");
     }
 
     fn serveIndex(self: *const ConnCtx) void {
@@ -530,6 +565,41 @@ const ConnCtx = struct {
         defer self.gpa().free(body);
         self.server.session.uploadSd(rel_path, body) catch |err| return self.failSession(err);
         web_http.sendJsonResultString(self.gpa(), self.io(), self.stream, "path", rel_path, body.len);
+    }
+
+    fn serveSdDownload(self: *const ConnCtx) void {
+        const dl_fn = self.server.session.vtable.downloadSd orelse return self.fail(501, "Not Implemented", "sd download unavailable");
+        const rel_path = (parseQueryParam(self.gpa(), self.req.query, "path") catch return self.fail400("invalid path encoding")) orelse return self.fail400("missing path parameter");
+        defer self.gpa().free(rel_path);
+        if (!validateSdRelPath(rel_path)) return self.fail400("invalid sd path");
+        const bytes = dl_fn(self.server.session.ctx, self.gpa(), rel_path) catch |err| return self.failSession(err);
+        defer self.gpa().free(bytes);
+
+        const base_idx = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |i| i + 1 else 0;
+        var safe_name: [128]u8 = undefined;
+        var sn_len: usize = 0;
+        for (rel_path[base_idx..]) |c| {
+            if (sn_len >= safe_name.len) break;
+            if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '-' or c == '_') {
+                safe_name[sn_len] = c;
+            } else {
+                safe_name[sn_len] = '_';
+            }
+            sn_len += 1;
+        }
+        const fname = if (sn_len > 0) safe_name[0..sn_len] else "download.bin";
+        var hbuf: [320]u8 = undefined;
+        const extra = std.fmt.bufPrint(&hbuf, "X-Content-Type-Options: nosniff\r\nContent-Disposition: attachment; filename=\"{s}\"\r\n", .{fname}) catch "X-Content-Type-Options: nosniff\r\n";
+        web_http.sendRaw(self.io(), self.stream, 200, "OK", extra, "application/octet-stream", bytes);
+    }
+
+    fn serveSdDelete(self: *const ConnCtx) void {
+        const del_fn = self.server.session.vtable.deleteSd orelse return self.fail(501, "Not Implemented", "sd delete unavailable");
+        const rel_path = (parseQueryParam(self.gpa(), self.req.query, "path") catch return self.fail400("invalid path encoding")) orelse return self.fail400("missing path parameter");
+        defer self.gpa().free(rel_path);
+        if (!validateSdRelPath(rel_path)) return self.fail400("invalid sd path");
+        del_fn(self.server.session.ctx, rel_path) catch |err| return self.failSession(err);
+        web_http.sendJsonResultString(self.gpa(), self.io(), self.stream, "deleted", rel_path, null);
     }
 
     const SimpleAction = enum { reboot, pause, @"resume" };

@@ -47,10 +47,16 @@ const HttpResponse = struct {
 const SdEntry = struct {
     path_buf: [128]u8 = undefined,
     path_len: usize = 0,
+    data_buf: [256]u8 = undefined,
+    data_len: usize = 0,
     size: usize = 0,
 
     fn path(self: *const SdEntry) []const u8 {
         return self.path_buf[0..self.path_len];
+    }
+
+    fn data(self: *const SdEntry) []const u8 {
+        return self.data_buf[0..self.data_len];
     }
 };
 
@@ -108,6 +114,8 @@ const MockSession = struct {
         .loadElf = loadElfImpl,
         .uploadSd = uploadSdImpl,
         .listSdJson = listSdJsonImpl,
+        .downloadSd = downloadSdImpl,
+        .deleteSd = deleteSdImpl,
         .reboot = rebootImpl,
         .setPaused = setPausedImpl,
         .readAudio = readAudioImpl,
@@ -222,9 +230,40 @@ const MockSession = struct {
         var entry: SdEntry = .{};
         entry.path_len = @min(rel_path.len, entry.path_buf.len);
         @memcpy(entry.path_buf[0..entry.path_len], rel_path[0..entry.path_len]);
+        entry.data_len = @min(bytes.len, entry.data_buf.len);
+        @memcpy(entry.data_buf[0..entry.data_len], bytes[0..entry.data_len]);
         entry.size = bytes.len;
         self.sd_entries[self.sd_count] = entry;
         self.sd_count += 1;
+    }
+
+    fn downloadSdImpl(ctx: *anyopaque, gpa: std.mem.Allocator, rel_path: []const u8) web_server.SessionError![]u8 {
+        const self = fromCtx(ctx);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.sd_entries[0..self.sd_count]) |*entry| {
+            if (std.mem.eql(u8, entry.path(), rel_path)) {
+                return gpa.dupe(u8, entry.data()) catch return error.OutOfMemory;
+            }
+        }
+        return error.NotFound;
+    }
+
+    fn deleteSdImpl(ctx: *anyopaque, rel_path: []const u8) web_server.SessionError!void {
+        const self = fromCtx(ctx);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (0..self.sd_count) |idx| {
+            if (std.mem.eql(u8, self.sd_entries[idx].path(), rel_path)) {
+                var j = idx;
+                while (j + 1 < self.sd_count) : (j += 1) {
+                    self.sd_entries[j] = self.sd_entries[j + 1];
+                }
+                self.sd_count -= 1;
+                return;
+            }
+        }
+        return error.NotFound;
     }
 
     fn listSdJsonImpl(ctx: *anyopaque, gpa: std.mem.Allocator) web_server.SessionError![]u8 {
@@ -394,13 +433,42 @@ test "web_server loopback E2E: auth, CSP, status, frame, touch, control, elf, sd
         thread.join();
     }
 
-    // 1. Unauthenticated GET / and /api/status -> 401
+    // 1. Unauthenticated GET / returns 401 HTML token unlock screen; /api/status returns 401 JSON
     {
         const req = try std.fmt.allocPrint(gpa, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
         defer gpa.free(req);
         var resp = try rawHttpRequest(gpa, io, port, req);
         defer resp.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 401), resp.status);
+        const ct = resp.headerValue("Content-Type") orelse "";
+        try std.testing.expect(std.mem.indexOf(u8, ct, "text/html") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "name=\"token\"") != null);
+    }
+    // 1b. POST /api/auth validates JSON token and sets HttpOnly cookie
+    {
+        const bad_body = "{\"token\":\"wrong\"}";
+        const bad_req = try std.fmt.allocPrint(
+            gpa,
+            "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, bad_body.len, bad_body },
+        );
+        defer gpa.free(bad_req);
+        var bad_resp = try rawHttpRequest(gpa, io, port, bad_req);
+        defer bad_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), bad_resp.status);
+
+        const ok_body = "{\"token\":\"" ++ test_token ++ "\"}";
+        const ok_req = try std.fmt.allocPrint(
+            gpa,
+            "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, ok_body.len, ok_body },
+        );
+        defer gpa.free(ok_req);
+        var ok_resp = try rawHttpRequest(gpa, io, port, ok_req);
+        defer ok_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), ok_resp.status);
+        const cookie = ok_resp.headerValue("Set-Cookie") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, cookie, "ra8_web_token=" ++ test_token) != null);
     }
     {
         const req = try std.fmt.allocPrint(
@@ -621,6 +689,30 @@ test "web_server loopback E2E: auth, CSP, status, frame, touch, control, elf, sd
         defer list.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), list.status);
         try std.testing.expect(std.mem.indexOf(u8, list.body, "BOOKS/demo.epub") != null);
+
+        // GET /api/sd/file downloads uploaded bytes with Content-Disposition
+        var dl = try sendAuthedGet(gpa, io, port, "/api/sd/file?path=BOOKS%2Fdemo.epub");
+        defer dl.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), dl.status);
+        try std.testing.expectEqualStrings("EPUB-SAMPLE-BYTES", dl.body);
+        const cd = dl.headerValue("Content-Disposition") orelse "";
+        try std.testing.expect(std.mem.indexOf(u8, cd, "demo.epub") != null);
+
+        // DELETE /api/sd/file removes the file and subsequent GET returns 404
+        const del_req = try std.fmt.allocPrint(
+            gpa,
+            "DELETE /api/sd/file?path=BOOKS%2Fdemo.epub HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
+            .{ port, test_token },
+        );
+        defer gpa.free(del_req);
+        var del_resp = try rawHttpRequest(gpa, io, port, del_req);
+        defer del_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), del_resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, del_resp.body, "BOOKS/demo.epub") != null);
+
+        var dl_gone = try sendAuthedGet(gpa, io, port, "/api/sd/file?path=BOOKS%2Fdemo.epub");
+        defer dl_gone.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 404), dl_gone.status);
     }
 
     // 10. POST /api/pause, /api/resume, /api/reboot

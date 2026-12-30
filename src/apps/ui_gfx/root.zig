@@ -30,15 +30,27 @@ pub const bayerGray4 = surface.bayerGray4;
 
 pub const Theme = theme.Theme;
 pub const FontRole = theme.FontRole;
+pub const ui_scale_default_pct = theme.ui_scale_default_pct;
+pub const ui_scale_min_pct = theme.ui_scale_min_pct;
+pub const ui_scale_max_pct = theme.ui_scale_max_pct;
+pub const ui_scale_presets = theme.ui_scale_presets;
 
-/// Lightweight per-frame render context passed to app renderers (future global UI
-/// parameters like font-scale multiplier or high-contrast flags are a 1-field edit).
+/// Lightweight per-frame render context passed to app renderers carrying theme
+/// palette and global UI text scale multiplier (`theme.ui_scale_pct`).
 pub const RenderCtx = struct {
     surf: *Surface,
     theme: *const Theme,
 
     pub inline fn font(self: RenderCtx, role: FontRole) FontId {
         return self.theme.font(role);
+    }
+
+    pub inline fn fontSpec(self: RenderCtx, role: FontRole) FaceSpec {
+        return self.theme.fontSpec(role);
+    }
+
+    pub inline fn scalePx(self: RenderCtx, base_px: u16) u16 {
+        return self.theme.scalePx(base_px);
     }
 
     pub inline fn bounds(self: RenderCtx) Rect {
@@ -57,10 +69,16 @@ pub const lineHeightPx = font.lineHeightPx;
 pub const ascentPx = font.ascentPx;
 pub const measureText = font.measureText;
 pub const measureTextPx = font.measureTextPx;
+pub const min_px_height = font.min_px_height;
+pub const max_px_height = font.max_px_height;
+pub const default_panel_dpi = font.default_panel_dpi;
+pub const ptToPxHeight = font.ptToPxHeight;
 pub const drawText = font.drawText;
 pub const drawTextPx = font.drawTextPx;
 pub const drawTextAligned = font.drawTextAligned;
+pub const drawTextAlignedPx = font.drawTextAlignedPx;
 pub const drawTextWrapped = font.drawTextWrapped;
+pub const drawTextWrappedPx = font.drawTextWrappedPx;
 pub const glyphCacheStats = font.glyphCacheStats;
 pub const resetGlyphCache = font.resetGlyphCache;
 pub const utf8SafeLen = font.utf8SafeLen;
@@ -293,4 +311,36 @@ test "ui_gfx sub-modules pass ttf_fallback, font, fmt, chrome, and keyboard inte
     try std.testing.expect(attachedFallbackFont() == null);
     std.testing.refAllDecls(ttf_fallback);
     std.testing.refAllDecls(font);
+}
+
+test "ui_gfx Theme ui_scale_pct scales chrome and role FaceSpecs from 100% to 200%" {
+    const t100 = Theme.epaper_light;
+    const t150 = Theme.epaper_light.withUiScale(150);
+    const t200 = Theme.epaper_light.withUiScale(200);
+    try std.testing.expectEqual(@as(u16, 100), t100.ui_scale_pct);
+    try std.testing.expectEqual(@as(u16, 150), t150.ui_scale_pct);
+    try std.testing.expectEqual(@as(u16, 200), t200.ui_scale_pct);
+    try std.testing.expectEqual(@as(u16, 125), Theme.nextUiScale(100));
+    try std.testing.expectEqual(@as(u16, 150), Theme.nextUiScale(125));
+    try std.testing.expectEqual(@as(u16, 200), Theme.nextUiScale(150));
+    try std.testing.expectEqual(@as(u16, 100), Theme.nextUiScale(200));
+
+    try std.testing.expectEqual(@as(u8, 16), t100.fontSpec(.caption).px_height);
+    try std.testing.expectEqual(@as(u8, 24), t150.fontSpec(.caption).px_height);
+    try std.testing.expectEqual(@as(u8, 32), t200.fontSpec(.caption).px_height);
+    try std.testing.expectEqual(@as(u8, 21), t100.fontSpec(.body).px_height);
+    try std.testing.expectEqual(@as(u8, 42), t200.fontSpec(.body).px_height);
+    try std.testing.expectEqual(@as(u8, 60), t200.fontSpec(.heading).px_height);
+    try std.testing.expectEqual(@as(u16, 42), t150.scalePx(28));
+
+    var fb1: [(360 * 120) / 2]u8 = undefined;
+    var fb2: [(360 * 120) / 2]u8 = undefined;
+    var s1 = Surface.init(360, 120, &fb1, .gray4);
+    var s2 = Surface.init(360, 120, &fb2, .gray4);
+    s1.clear(Color.white);
+    s2.clear(Color.white);
+    chrome.drawTopBar(.{ .surf = &s1, .theme = &t100 }, "Settings", Rect.init(12, 12, 92, 44), "Done", Rect.init(276, 12, 72, 44));
+    chrome.drawTopBar(.{ .surf = &s2, .theme = &t200 }, "Settings", Rect.init(12, 12, 92, 44), "Done", Rect.init(276, 12, 72, 44));
+    try std.testing.expect(s1.crc32() != s2.crc32());
+    try std.testing.expectEqual(@as(u32, 0), s2.oob_writes);
 }

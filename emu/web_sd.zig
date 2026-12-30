@@ -535,6 +535,16 @@ pub fn upsertFileStreaming(
     setLock(locks, &locked, false);
 }
 
+pub fn readFileFromStore(allocator: std.mem.Allocator, store: SectorStore, rel_path: []const u8, max_bytes: usize) ![]u8 {
+    try validateSdRelPath(rel_path);
+    return web_sd_fat.readFileFromStore(allocator, store, rel_path, max_bytes);
+}
+
+pub fn deleteFileFromStore(store: SectorStore, rel_path: []const u8) !void {
+    try validateSdRelPath(rel_path);
+    return web_sd_fat.deleteFileFromStore(store, rel_path);
+}
+
 pub fn summarizeStore(allocator: std.mem.Allocator, store: SectorStore) SdSummary {
     var out: SdSummary = .{};
     const bpb = (Fat32Bpb.parseStore(store) catch return out) orelse return out;
@@ -877,4 +887,23 @@ test "web_sd validates valid UTF-8 filenames and rejects malformed UTF-8 or cont
     try validateSdRelPath("BOOKS/\xE3\x83\xAF\xE3\x83\xB3\xE3\x83\x94\xE3\x83\xBC\xE3\x82\xB9.cbz");
     try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/bad\xFFname.epub"));
     try std.testing.expectError(error.InvalidSdPath, validateSdRelPath("BOOKS/del\x7Fname.epub"));
+}
+
+test "web_sd readFileFromStore and deleteFileFromStore handle LFN files and free clusters cleanly" {
+    const alloc = std.testing.allocator;
+    var img = sd_image.Image.init(alloc);
+    defer img.deinit();
+    try std.testing.expect(img.resize(16_384));
+
+    const payload = "PDF-1.7 test book payload with long filename";
+    try upsertFileIntoImage(alloc, &img, "BOOKS/My Long Novel Title.pdf", payload);
+
+    const store: SectorStore = .{ .mem_rw = &img };
+    const got = try readFileFromStore(alloc, store, "BOOKS/My Long Novel Title.pdf", max_sd_file_bytes);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(payload, got);
+
+    try deleteFileFromStore(store, "BOOKS/My Long Novel Title.pdf");
+    try std.testing.expectError(error.FileNotFound, readFileFromStore(alloc, store, "BOOKS/My Long Novel Title.pdf", max_sd_file_bytes));
+    try std.testing.expectEqual(@as(usize, 0), summarizeStore(alloc, store).file_count);
 }

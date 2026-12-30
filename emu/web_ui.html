@@ -320,6 +320,107 @@ button[aria-pressed="true"] {
   display: none;
 }
 
+.pill-btn {
+  cursor: pointer;
+  font-family: inherit;
+  min-height: 28px;
+}
+
+.pill-btn:hover {
+  filter: brightness(0.95);
+}
+
+.screen-overlay {
+  position: absolute;
+  inset: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  background: rgba(244, 242, 236, 0.9);
+  border: 1px solid rgba(43, 41, 38, 0.2);
+  border-radius: 10px;
+  padding: 18px;
+  color: #2b2926;
+  z-index: 6;
+  pointer-events: auto;
+}
+
+.screen-overlay[hidden] {
+  display: none;
+}
+
+.screen-overlay.banner {
+  inset: auto 12px 12px 12px;
+  flex-direction: row;
+  justify-content: space-between;
+  padding: 8px 12px;
+  font-size: 12px;
+  background: rgba(24, 24, 22, 0.88);
+  color: #f4f2ec;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.screen-overlay-title {
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.screen-overlay-sub {
+  font-size: 13px;
+  opacity: 0.85;
+}
+
+.sd-dropzone {
+  border: 1.5px dashed var(--border-strong, #888);
+  border-radius: 10px;
+  padding: 12px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.sd-dropzone.drag-over {
+  border-color: var(--accent, #2e7d63);
+  background: var(--accent-bg, rgba(46, 125, 99, 0.1));
+}
+
+.file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  flex-shrink: 0;
+}
+
+.file-act-btn {
+  padding: 2px 7px;
+  min-height: 24px;
+  font-size: 11px;
+  border-radius: 6px;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.audio-meter-wrap {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border, #ccc);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.audio-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent, #2e7d63);
+  transition: width 80ms linear;
+}
+
 @media (max-width: 420px) {
   .brand-title {
     font-size: 13px;
@@ -1118,11 +1219,12 @@ progress {
     </div>
     <div class="top-badges">
       <button type="button" class="pill-fault-btn" id="hdr-fault-pill" hidden aria-label="View active hardware faults">0 Faults</button>
+      <span class="pill mono" id="audio-rate-badge" hidden title="Active audio sample rate and volume">48 kHz</span>
       <span class="pill" id="refresh-badge" title="EPD refresh count">Refreshes 0</span>
-      <span class="pill" id="conn-pill" data-state="reconnecting">
+      <button type="button" class="pill pill-btn" id="conn-pill" data-state="reconnecting" title="Click to reconnect or unlock">
         <span class="pill-dot" aria-hidden="true"></span>
         <span id="conn-label">Connecting</span>
-      </span>
+      </button>
     </div>
   </header>
 
@@ -1134,6 +1236,13 @@ progress {
         <div class="fl-layer fl-cool" id="fl-cool" aria-hidden="true"></div>
         <div class="screen-glare" aria-hidden="true"></div>
         <div class="touch-dot" id="touch-dot" aria-hidden="true"></div>
+        <div class="screen-overlay" id="screen-overlay" hidden>
+          <div>
+            <div class="screen-overlay-title" id="screen-overlay-title">Connecting</div>
+            <div class="screen-overlay-sub" id="screen-overlay-sub">Waiting for emulator...</div>
+          </div>
+          <button type="button" class="btn-primary" id="screen-overlay-btn" hidden>Reconnect</button>
+        </div>
       </div>
     </div>
   </main>
@@ -1208,7 +1317,7 @@ progress {
     <section class="card">
       <div class="card-head">
         <h3 class="section-title">Upload Firmware ELF</h3>
-        <span class="hint mono">\x7fELF max 16 MiB</span>
+        <span class="hint mono">ELF binary (max 16 MiB)</span>
       </div>
       <div class="seg-group" id="elf-slot-group">
         <button type="button" class="seg-btn" data-slot="cpu0" aria-pressed="true">CPU0 (Main)</button>
@@ -1238,11 +1347,14 @@ progress {
         <label class="field-label" style="flex: 1 1 160px;">
           <span>SD Folder</span>
           <select class="select-input" id="sd-folder">
+            <option value="AUTO" selected>Auto-route by extension</option>
             <option value="BOOKS/">BOOKS/</option>
             <option value="MUSIC/">MUSIC/</option>
             <option value="DICTS/">DICTS/</option>
             <option value="FONTS/">FONTS/</option>
             <option value="APPS/">APPS/</option>
+            <option value="MODELS/">MODELS/</option>
+            <option value="PHOTOS/">PHOTOS/</option>
             <option value="CUSTOM">Custom subfolder...</option>
           </select>
         </label>
@@ -1251,10 +1363,17 @@ progress {
           <input type="text" class="text-input mono" id="sd-custom-folder" placeholder="BOOKS/Manga/">
         </label>
       </div>
-      <input type="file" class="file-input" id="sd-file" accept=".epub,.cbz,.pdf,.rbook,.djvu,.fwapp,.ttf,.rdic,.flac,.mp3,.wav,.aiff,.aif,.cue,.jpg,.jpeg,.png,.txt" aria-label="Select file for microSD card">
+      <div class="sd-dropzone" id="sd-dropzone">
+        <input type="file" class="file-input" id="sd-file" multiple aria-label="Select one or more files for microSD card">
+        <p class="hint" id="sd-drop-hint" style="margin:6px 0 0;">Drag and drop files here or pick multiple files (EPUB, CBZ, PDF, DJVU, RBOOK, FWAPP, TTF/OTF/TTC, FLAC, MP3, WAV, RDIC, PHOTOS, MODELS)</p>
+      </div>
       <div class="row-between">
-        <span class="hint">EPUB, CBZ, PDF, RBOOK, DJVU, FWAPP, TTF, FLAC, MP3, WAV, RDIC</span>
+        <label class="check-row">
+          <input type="checkbox" id="sd-remount" checked>
+          <span>Remount SD after upload</span>
+        </label>
         <div class="row" style="gap:6px;">
+          <button type="button" id="btn-sd-remount" title="Pulse SD card-detect so running firmware rescans FAT32">Remount SD</button>
           <button type="button" id="btn-abort-sd" hidden>Abort</button>
           <button type="button" class="btn-primary" id="btn-upload-sd">Upload to SD</button>
         </div>
@@ -1313,6 +1432,27 @@ progress {
             <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="80">Power Short (80ms)</button>
             <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="1500">Power Long (1500ms)</button>
             <button type="button" class="btn-danger" data-ctrl-cmd="power.cycle" data-ctrl-arg="">Power Cycle</button>
+          </div>
+        </section>
+
+        <section class="card" id="audio-card">
+          <div class="card-head">
+            <h3 class="section-title">Live WebAudio</h3>
+            <span class="pill mono" id="audio-card-badge">Idle</span>
+          </div>
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-browser-vol">Browser Volume</label>
+              <span class="slider-val mono" id="val-browser-vol">90%</span>
+            </div>
+            <input type="range" id="rng-browser-vol" min="0" max="100" step="1" value="90">
+          </div>
+          <div class="row-between" style="margin-top:6px;">
+            <span class="hint mono" id="audio-dev-meta">Device: 0.0 dB</span>
+            <span class="hint mono" id="audio-rate-meta">-- Hz</span>
+          </div>
+          <div class="audio-meter-wrap" aria-hidden="true">
+            <div class="audio-meter-fill" id="audio-level-fill"></div>
           </div>
         </section>
 
@@ -1422,6 +1562,29 @@ progress {
   </div>
 </dialog>
 
+<!-- Blocking Access Token Unlock Modal (401) -->
+<dialog id="auth-dialog" class="modal-dialog" aria-labelledby="auth-title">
+  <div class="modal-header">
+    <h2 id="auth-title" class="modal-title">Enter Access Token</h2>
+  </div>
+  <div class="modal-body">
+    <section class="card">
+      <p class="hint" style="margin:0 0 10px;">Your session requires authentication. Enter the emulator access token to unlock live display and controls.</p>
+      <form id="auth-form">
+        <label class="field-label">
+          <span>Access Token</span>
+          <input type="password" class="text-input mono" id="auth-token-input" placeholder="Paste access token" autocomplete="off" required>
+        </label>
+        <p class="status-msg" id="auth-status"></p>
+        <div class="row-between" style="margin-top:10px;">
+          <span class="hint">Or reload with ?token=&lt;secret&gt;</span>
+          <button type="submit" class="btn-primary" id="btn-auth-submit">Unlock</button>
+        </div>
+      </form>
+    </section>
+  </div>
+</dialog>
+
 <script>
 (function () {
   "use strict";
@@ -1440,6 +1603,26 @@ progress {
 
   var connPill = document.getElementById("conn-pill");
   var connLabel = document.getElementById("conn-label");
+  var audioRateBadge = document.getElementById("audio-rate-badge");
+  var screenOverlay = document.getElementById("screen-overlay");
+  var screenOverlayTitle = document.getElementById("screen-overlay-title");
+  var screenOverlaySub = document.getElementById("screen-overlay-sub");
+  var screenOverlayBtn = document.getElementById("screen-overlay-btn");
+  var authDialog = document.getElementById("auth-dialog");
+  var authForm = document.getElementById("auth-form");
+  var authTokenInput = document.getElementById("auth-token-input");
+  var authStatus = document.getElementById("auth-status");
+  var btnAuthSubmit = document.getElementById("btn-auth-submit");
+  var sdDropzone = document.getElementById("sd-dropzone");
+  var sdDropHint = document.getElementById("sd-drop-hint");
+  var sdRemountChk = document.getElementById("sd-remount");
+  var btnSdRemount = document.getElementById("btn-sd-remount");
+  var rngBrowserVol = document.getElementById("rng-browser-vol");
+  var valBrowserVol = document.getElementById("val-browser-vol");
+  var audioCardBadge = document.getElementById("audio-card-badge");
+  var audioDevMeta = document.getElementById("audio-dev-meta");
+  var audioRateMeta = document.getElementById("audio-rate-meta");
+  var audioLevelFill = document.getElementById("audio-level-fill");
   var refreshBadge = document.getElementById("refresh-badge");
   var hdrFaultPill = document.getElementById("hdr-fault-pill");
   var tbFaultBadge = document.getElementById("tb-fault-badge");
@@ -1508,6 +1691,10 @@ progress {
     connected: false,
     paused: false,
     authFailed: false,
+    hasFrame: false,
+    cpu0Fallback: false,
+    sdPendingFiles: null,
+    sdAbortRequested: false,
     refreshGen: -1,
     latestServerGen: -1,
     audioSeq: 0,
@@ -1536,7 +1723,12 @@ progress {
     nextTime: 0,
     polling: false,
     pollTimer: null,
-    abortCtrl: null
+    abortCtrl: null,
+    browserVolume: 0.9,
+    deviceMuted: false,
+    deviceVolumeHalfDb: 0,
+    sampleRateHz: 48000,
+    peakLevel: 0
   };
 
   var touchState = {
@@ -1594,24 +1786,74 @@ progress {
     }, 2400);
   }
 
+  function updateCanvasOverlay() {
+    if (state.authFailed) {
+      if (!state.hasFrame) drawPlaceholder("Authentication Required", "Enter access token to unlock session");
+      screenOverlay.classList.remove("banner");
+      screenOverlayTitle.textContent = "Authentication Required";
+      screenOverlaySub.textContent = "Enter the emulator access token to continue.";
+      screenOverlayBtn.textContent = "Enter Token";
+      screenOverlayBtn.hidden = false;
+      screenOverlay.hidden = false;
+      return;
+    }
+    if (!state.connected) {
+      if (!state.hasFrame) drawPlaceholder("Disconnected", "Reconnecting to emulator...");
+      if (state.hasFrame) {
+        screenOverlay.classList.add("banner");
+        screenOverlayTitle.textContent = "Disconnected";
+        screenOverlaySub.textContent = "Reconnecting...";
+      } else {
+        screenOverlay.classList.remove("banner");
+        screenOverlayTitle.textContent = "Emulator Disconnected";
+        screenOverlaySub.textContent = "Waiting for server or click Reconnect.";
+      }
+      screenOverlayBtn.textContent = "Reconnect";
+      screenOverlayBtn.hidden = false;
+      screenOverlay.hidden = false;
+      return;
+    }
+    if (state.cpu0Fallback) {
+      if (!state.hasFrame) drawPlaceholder("Fallback Stub Active", "Upload cpu0.elf to boot firmware");
+      screenOverlay.classList.add("banner");
+      screenOverlayTitle.textContent = "No Firmware ELF";
+      screenOverlaySub.textContent = "Running fallback stub";
+      screenOverlayBtn.textContent = "Upload ELF";
+      screenOverlayBtn.hidden = false;
+      screenOverlay.hidden = false;
+      return;
+    }
+    screenOverlay.hidden = true;
+  }
+
   function setConnectionUI() {
     if (state.authFailed) {
       connPill.setAttribute("data-state", "error");
       connLabel.textContent = "Auth required";
+      connPill.title = "Click to enter access token";
+      updateCanvasOverlay();
       return;
     }
     if (!state.connected) {
       connPill.setAttribute("data-state", "reconnecting");
       connLabel.textContent = "Reconnecting";
+      connPill.title = "Click to reconnect now";
+      pauseAudioPolling();
+      updateCanvasOverlay();
       return;
     }
     if (state.paused) {
       connPill.setAttribute("data-state", "paused");
       connLabel.textContent = "Paused";
+      connPill.title = "Simulation paused (click to refresh)";
+      pauseAudioPolling();
     } else {
       connPill.setAttribute("data-state", "live");
       connLabel.textContent = "Live";
+      connPill.title = "Connected (click to refresh)";
+      if (audioState.enabled && !audioState.polling) pollAudioOnce();
     }
+    updateCanvasOverlay();
   }
 
   function setPausedUI(paused) {
@@ -1656,12 +1898,40 @@ progress {
     }
   }
 
+  function haltPollingForAuth() {
+    stopFallbackPolling();
+    if (state.sse) {
+      try { state.sse.close(); } catch (_) {}
+      state.sse = null;
+    }
+    if (state.sseRetryTimer) {
+      clearTimeout(state.sseRetryTimer);
+      state.sseRetryTimer = null;
+    }
+    if (audioState.enabled || audioState.starting) stopAudio(true);
+  }
+
+  function openAuthDialog() {
+    if (!authDialog) return;
+    authStatus.textContent = "";
+    authStatus.removeAttribute("data-tone");
+    if (!authDialog.open) {
+      try { authDialog.showModal(); } catch (_) {}
+    }
+    setTimeout(function () {
+      if (authTokenInput) authTokenInput.focus();
+    }, 30);
+  }
+
   function handleAuthStatus(resp) {
     if (resp && resp.status === 401) {
+      var firstTime = !state.authFailed;
       state.authFailed = true;
       state.connected = false;
+      haltPollingForAuth();
       setConnectionUI();
-      showToast("Unauthorized: open with ?token=<secret>");
+      openAuthDialog();
+      if (firstTime) showToast("Authentication required");
       return true;
     }
     return false;
@@ -1720,6 +1990,8 @@ progress {
       return createImageBitmap(blob).then(function (bmp) {
         try {
           ctx.drawImage(bmp, 0, 0, EPD_W, EPD_H);
+          state.hasFrame = true;
+          updateCanvasOverlay();
         } finally {
           if (typeof bmp.close === "function") bmp.close();
         }
@@ -1737,6 +2009,8 @@ progress {
       img.onload = function () {
         try {
           ctx.drawImage(img, 0, 0, EPD_W, EPD_H);
+        state.hasFrame = true;
+        updateCanvasOverlay();
           resolve();
         } finally {
           URL.revokeObjectURL(url);
@@ -1858,6 +2132,39 @@ progress {
   canvas.addEventListener("pointercancel", finishTouch);
 
   /* ---- Hardware Control Commands ---- */
+  function formatControlToast(cmd, arg) {
+    var c = String(cmd || "");
+    var a = String(arg || "");
+    if (c === "button.press") {
+      var key = a.split(",")[0];
+      if (key === "page_prev") return "Previous page";
+      if (key === "page_next") return "Next page";
+      if (key === "vol_up") return "Volume up";
+      if (key === "vol_down") return "Volume down";
+      if (key === "cam_shutter") return "Camera shutter";
+      return "Button pressed";
+    }
+    if (c === "power.button_ms") return (parseInt(a, 10) >= 1000) ? "Power button (long press)" : "Power button";
+    if (c === "power.cycle") return "Power cycle triggered";
+    if (c === "cover.set") return a === "closed" ? "Magnetic cover closed" : "Magnetic cover opened";
+    if (c === "sd.present") return a === "1" ? "microSD card inserted" : "microSD card removed";
+    if (c === "amp.jack") {
+      var parts = a.split(",");
+      var j35 = parts[0] === "1";
+      var j44 = parts[1] === "1";
+      if (j35 && j44) return "Headphones: 3.5mm + 4.4mm";
+      if (j35) return "Headphones: 3.5mm SE";
+      if (j44) return "Headphones: 4.4mm Balanced";
+      return "Headphones disconnected";
+    }
+    if (c === "als.lux") return "Ambient light: " + a + " lux";
+    if (c === "accel.orientation") return "Orientation: " + a;
+    if (c === "battery.set") return "Battery set to " + (a.split(",")[0] || a) + "%";
+    if (c === "pd.contract") return a === "0,0" ? "USB-PD unplugged" : "USB-PD contract updated";
+    if (c === "thermal.temp_mc") return "Audio temp: " + Math.round(Number(a) / 1000) + " C";
+    if (c === "faults.clear") return "Hardware faults cleared";
+    return "Control updated";
+  }
   function sendControl(cmd, arg, silent) {
     return fetch("/api/control", {
       method: "POST",
@@ -1867,7 +2174,7 @@ progress {
       if (handleAuthStatus(resp)) throw new Error("Unauthorized");
       return resp.text().then(function (txt) {
         if (!resp.ok) throw new Error(txt || ("HTTP " + resp.status));
-        if (!silent) showToast(cmd + (arg ? ": " + arg : ""));
+        if (!silent) showToast(formatControlToast(cmd, arg));
         scheduleStatusSync();
         return txt;
       });
@@ -2102,8 +2409,19 @@ progress {
       }
     }
 
+    if (data.audio && typeof data.audio === "object") {
+      if (typeof data.audio.muted === "boolean") audioState.deviceMuted = data.audio.muted;
+      if (typeof data.audio.volume_half_db === "number" && isFinite(data.audio.volume_half_db)) {
+        audioState.deviceVolumeHalfDb = clamp(data.audio.volume_half_db, 0, 255);
+      }
+      if (typeof data.audio.sample_rate_hz === "number" && isFinite(data.audio.sample_rate_hz) && data.audio.sample_rate_hz > 0) {
+        audioState.sampleRateHz = data.audio.sample_rate_hz;
+      }
+      updateAudioGainAndBadges();
+    }
+
     if (typeof data.audio_seq === "number" && isFinite(data.audio_seq)) {
-      if (audioState.enabled && data.audio_seq > state.audioSeq && !audioState.polling) {
+      if (canPollAudio() && data.audio_seq > state.audioSeq && !audioState.polling) {
         pollAudioOnce();
       }
     }
@@ -2120,6 +2438,10 @@ progress {
     if (elfRoot && (elfRoot.cpu0 !== undefined || elfRoot.cpu1 !== undefined)) {
       slotCpu0Info.textContent = formatSlotInfo(elfRoot.cpu0);
       slotCpu1Info.textContent = formatSlotInfo(elfRoot.cpu1);
+      if (elfRoot.cpu0 && typeof elfRoot.cpu0.fallback === "boolean") {
+        state.cpu0Fallback = elfRoot.cpu0.fallback;
+        updateCanvasOverlay();
+      }
     }
 
     if (data.faults !== undefined) {
@@ -2171,14 +2493,15 @@ progress {
 
   /* ---- SSE Live Stream + Clean Polling Fallback ---- */
   function startFallbackPolling() {
+    if (state.authFailed) return;
     if (!state.pollFrameTimer) {
       state.pollFrameTimer = setInterval(function () {
-        if (!document.hidden) fetchFrame(false);
+        if (!document.hidden && !state.authFailed) fetchFrame(false);
       }, 750);
     }
     if (!state.statusPollTimer) {
       state.statusPollTimer = setInterval(function () {
-        if (!document.hidden) fetchStatus();
+        if (!document.hidden && !state.authFailed) fetchStatus();
       }, 2500);
     }
   }
@@ -2205,6 +2528,7 @@ progress {
   }
 
   function connectSse() {
+    if (state.authFailed) return;
     if (state.sse) {
       try { state.sse.close(); } catch (_) {}
       state.sse = null;
@@ -2237,16 +2561,27 @@ progress {
     es.onerror = function () {
       state.connected = false;
       setConnectionUI();
-      startFallbackPolling();
+      if (state.authFailed) {
+        haltPollingForAuth();
+        return;
+      }
+      // Probe /api/status once to detect 401 expiration before starting retries.
+      fetch("/api/status", { cache: "no-store" }).then(function (resp) {
+        if (handleAuthStatus(resp)) return;
+        if (state.authFailed) return;
+        startFallbackPolling();
+      }).catch(function () {
+        if (!state.authFailed) startFallbackPolling();
+      });
       if (es.readyState === EventSource.CLOSED) {
         try { es.close(); } catch (_) {}
         state.sse = null;
-        if (!state.sseRetryTimer) {
+        if (!state.sseRetryTimer && !state.authFailed) {
           var delay = state.sseBackoffMs;
           state.sseBackoffMs = Math.min(10000, Math.round(state.sseBackoffMs * 1.6));
           state.sseRetryTimer = setTimeout(function () {
             state.sseRetryTimer = null;
-            connectSse();
+            if (!state.authFailed) connectSse();
           }, delay);
         }
       }
@@ -2254,16 +2589,31 @@ progress {
   }
 
   /* ---- Live WebAudio Stereo i16 PCM Player ---- */
-  function setAudioButtonUI(on) {
-    tbAudio.setAttribute("aria-pressed", on ? "true" : "false");
-    tbAudioLabel.textContent = on ? "Audio On" : "Audio";
+  function dbToGain(db) {
+    if (db <= -120) return 0;
+    return Math.pow(10, db / 20);
   }
 
-  function stopAudio() {
-    audioState.sessionGen = (audioState.sessionGen || 0) + 1;
-    audioState.starting = false;
-    audioState.enabled = false;
-    setAudioButtonUI(false);
+  function effectiveAudioGain() {
+    if (audioState.deviceMuted) return 0;
+    var db = -audioState.deviceVolumeHalfDb * 0.5;
+    return clamp(dbToGain(db) * audioState.browserVolume, 0, 1);
+  }
+
+  function formatSampleRate(hz) {
+    if (!hz || !isFinite(hz)) return "-- Hz";
+    if (hz >= 1000) {
+      var khz = hz / 1000;
+      return (Math.abs(khz - Math.round(khz)) < 0.05 ? String(Math.round(khz)) : khz.toFixed(1)) + " kHz";
+    }
+    return Math.round(hz) + " Hz";
+  }
+
+  function canPollAudio() {
+    return audioState.enabled && state.connected && !state.paused && !state.authFailed;
+  }
+
+  function pauseAudioPolling() {
     if (audioState.pollTimer) {
       clearTimeout(audioState.pollTimer);
       audioState.pollTimer = null;
@@ -2273,6 +2623,53 @@ progress {
       audioState.abortCtrl = null;
     }
     audioState.polling = false;
+    if (audioLevelFill) audioLevelFill.style.width = "0%";
+  }
+
+  function updateAudioGainAndBadges() {
+    var g = effectiveAudioGain();
+    if (audioState.gain && audioState.ctx) {
+      try {
+        audioState.gain.gain.setTargetAtTime(g, audioState.ctx.currentTime, 0.015);
+      } catch (_) {
+        audioState.gain.gain.value = g;
+      }
+    }
+    var rateStr = formatSampleRate(audioState.sampleRateHz);
+    var dbStr = (-audioState.deviceVolumeHalfDb * 0.5).toFixed(1) + " dB";
+    if (audioRateMeta) audioRateMeta.textContent = rateStr;
+    if (audioDevMeta) audioDevMeta.textContent = audioState.deviceMuted ? "Device: Muted" : ("Device: " + dbStr);
+    if (audioCardBadge) {
+      if (!audioState.enabled) {
+        audioCardBadge.textContent = "Off";
+      } else if (state.paused || !state.connected) {
+        audioCardBadge.textContent = "Paused";
+      } else if (audioState.deviceMuted || audioState.browserVolume <= 0) {
+        audioCardBadge.textContent = "Muted · " + rateStr;
+      } else {
+        audioCardBadge.textContent = rateStr;
+      }
+    }
+    if (audioRateBadge) {
+      audioRateBadge.hidden = !audioState.enabled;
+      audioRateBadge.textContent = (audioState.deviceMuted ? "Muted" : rateStr);
+      audioRateBadge.title = "Audio " + rateStr + " | Device " + (audioState.deviceMuted ? "Muted" : dbStr) + " | Browser " + Math.round(audioState.browserVolume * 100) + "%";
+    }
+    if (tbAudioLabel) {
+      tbAudioLabel.textContent = audioState.enabled ? (audioState.deviceMuted ? "Muted" : rateStr) : "Audio";
+    }
+  }
+
+  function setAudioButtonUI(on) {
+    tbAudio.setAttribute("aria-pressed", on ? "true" : "false");
+    updateAudioGainAndBadges();
+  }
+
+  function stopAudio(silent) {
+    audioState.sessionGen = (audioState.sessionGen || 0) + 1;
+    audioState.starting = false;
+    audioState.enabled = false;
+    pauseAudioPolling();
     audioState.nextTime = 0;
     for (var i = 0; i < audioState.activeSources.length; i++) {
       try { audioState.activeSources[i].stop(); } catch (_) {}
@@ -2282,7 +2679,8 @@ progress {
     if (audioState.ctx && audioState.ctx.state === "running") {
       audioState.ctx.suspend().catch(function () {});
     }
-    showToast("Audio muted");
+    setAudioButtonUI(false);
+    if (!silent) showToast("Audio muted");
   }
 
   function startAudio() {
@@ -2298,7 +2696,7 @@ progress {
     if (!audioState.ctx) {
       audioState.ctx = new AudioCtx();
       audioState.gain = audioState.ctx.createGain();
-      audioState.gain.gain.value = 0.9;
+      audioState.gain.gain.value = effectiveAudioGain();
       audioState.gain.connect(audioState.ctx.destination);
     }
     audioState.ctx.resume().then(function () {
@@ -2307,8 +2705,9 @@ progress {
       audioState.enabled = true;
       audioState.nextTime = audioState.ctx.currentTime + 0.06;
       setAudioButtonUI(true);
+      updateAudioGainAndBadges();
       showToast("Live audio active");
-      pollAudioOnce();
+      if (canPollAudio()) pollAudioOnce();
     }).catch(function (err) {
       if (audioState.sessionGen !== gen) return;
       audioState.starting = false;
@@ -2321,15 +2720,28 @@ progress {
     var frames = Math.floor(arrayBuf.byteLength / 4);
     if (frames <= 0) return;
     var rate = clamp(sampleRate || 48000, 8000, 192000);
+    if (rate !== audioState.sampleRateHz) {
+      audioState.sampleRateHz = rate;
+      updateAudioGainAndBadges();
+    }
     var audioBuf = audioState.ctx.createBuffer(2, frames, rate);
     var chL = audioBuf.getChannelData(0);
     var chR = audioBuf.getChannelData(1);
     var view = new DataView(arrayBuf);
+    var peak = 0;
     for (var i = 0; i < frames; i++) {
       var off = i * 4;
-      chL[i] = view.getInt16(off, true) / 32768.0;
-      chR[i] = view.getInt16(off + 2, true) / 32768.0;
+      var l = view.getInt16(off, true) / 32768.0;
+      var r = view.getInt16(off + 2, true) / 32768.0;
+      chL[i] = l;
+      chR[i] = r;
+      var al = l < 0 ? -l : l;
+      var ar = r < 0 ? -r : r;
+      if (al > peak) peak = al;
+      if (ar > peak) peak = ar;
     }
+    audioState.peakLevel = peak * effectiveAudioGain();
+    if (audioLevelFill) audioLevelFill.style.width = Math.round(clamp(audioState.peakLevel * 100, 0, 100)) + "%";
 
     var now = audioState.ctx.currentTime;
     if (audioState.nextTime < now + 0.015 || audioState.nextTime > now + 0.65) {
@@ -2350,7 +2762,7 @@ progress {
   }
 
   function scheduleNextAudioPoll(delayMs) {
-    if (!audioState.enabled) return;
+    if (!canPollAudio()) return;
     if (audioState.pollTimer) clearTimeout(audioState.pollTimer);
     audioState.pollTimer = setTimeout(function () {
       audioState.pollTimer = null;
@@ -2359,7 +2771,7 @@ progress {
   }
 
   function pollAudioOnce() {
-    if (!audioState.enabled || audioState.polling) return;
+    if (!canPollAudio() || audioState.polling) return;
     var gen = audioState.sessionGen || 0;
     audioState.polling = true;
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
@@ -2370,7 +2782,7 @@ progress {
       signal: ctrl ? ctrl.signal : undefined
     }).then(function (resp) {
       if (handleAuthStatus(resp)) {
-        stopAudio();
+        stopAudio(true);
         return null;
       }
       var seqHdr = resp.headers.get("X-Audio-Seq");
@@ -2379,7 +2791,11 @@ progress {
         if (isFinite(nextSeq) && nextSeq >= 0) state.audioSeq = nextSeq;
       }
       var rateHdr = resp.headers.get("X-Audio-Rate");
-      var rate = rateHdr ? parseInt(rateHdr, 10) : 48000;
+      var rate = rateHdr ? parseInt(rateHdr, 10) : audioState.sampleRateHz;
+      if (isFinite(rate) && rate > 0 && rate !== audioState.sampleRateHz) {
+        audioState.sampleRateHz = rate;
+        updateAudioGainAndBadges();
+      }
       if (resp.status === 204 || !resp.ok) return { buf: null, rate: rate };
       return resp.arrayBuffer().then(function (buf) {
         return { buf: buf, rate: rate };
@@ -2388,18 +2804,28 @@ progress {
       if (audioState.sessionGen !== gen) return;
       audioState.polling = false;
       audioState.abortCtrl = null;
-      if (!audioState.enabled) return;
+      if (!canPollAudio()) return;
       if (res && res.buf && res.buf.byteLength >= 4) {
         schedulePcmBuffer(res.buf, res.rate);
         scheduleNextAudioPoll(20);
       } else {
+        if (audioLevelFill) audioLevelFill.style.width = "0%";
         scheduleNextAudioPoll(60);
       }
     }).catch(function () {
       if (audioState.sessionGen !== gen) return;
       audioState.polling = false;
       audioState.abortCtrl = null;
-      if (audioState.enabled) scheduleNextAudioPoll(250);
+      if (canPollAudio()) scheduleNextAudioPoll(250);
+    });
+  }
+
+  if (rngBrowserVol) {
+    rngBrowserVol.addEventListener("input", function () {
+      var pct = clamp(parseInt(rngBrowserVol.value, 10) || 0, 0, 100);
+      audioState.browserVolume = pct / 100;
+      if (valBrowserVol) valBrowserVol.textContent = pct + "%";
+      updateAudioGainAndBadges();
     });
   }
 
@@ -2577,7 +3003,7 @@ progress {
         state.elfUploading = false;
         btnUploadElf.disabled = false;
         elfStatus.setAttribute("data-tone", "err");
-        elfStatus.textContent = "Invalid ELF magic: expected 7F 45 4C 46 (\\x7fELF).";
+        elfStatus.textContent = "Invalid ELF header: expected ELF magic bytes (7F 45 4C 46).";
         return;
       }
       var rebootFlag = elfRebootChk.checked ? "1" : "0";
@@ -2619,8 +3045,23 @@ progress {
     sdCustomWrap.hidden = sdFolderSelect.value !== "CUSTOM";
   });
 
+  function autoFolderForFile(fileName) {
+    var lower = String(fileName || "").toLowerCase();
+    var dot = lower.lastIndexOf(".");
+    var ext = dot >= 0 ? lower.slice(dot) : "";
+    if ([".epub", ".cbz", ".cbr", ".pdf", ".djvu", ".rbook", ".txt", ".md", ".trn1"].indexOf(ext) !== -1) return "BOOKS/";
+    if ([".flac", ".mp3", ".wav", ".aiff", ".aif", ".ogg", ".opus", ".m4a", ".cue", ".m3u", ".m3u8"].indexOf(ext) !== -1) return "MUSIC/";
+    if ([".rdic", ".dict", ".ifo", ".idx"].indexOf(ext) !== -1) return "DICTS/";
+    if ([".ttf", ".otf", ".ttc", ".woff", ".woff2"].indexOf(ext) !== -1) return "FONTS/";
+    if (ext === ".fwapp") return "APPS/";
+    if ([".tflite", ".vela", ".tmnt", ".npub", ".onnx"].indexOf(ext) !== -1) return "MODELS/";
+    if ([".jpg", ".jpeg", ".png", ".pgm", ".bmp", ".webp"].indexOf(ext) !== -1) return "PHOTOS/";
+    return "BOOKS/";
+  }
+
   function buildSafeSdPath(fileName) {
-    var folder = sdFolderSelect.value === "CUSTOM" ? sdCustomFolder.value.trim() : sdFolderSelect.value;
+    var sel = sdFolderSelect.value;
+    var folder = sel === "AUTO" ? autoFolderForFile(fileName) : (sel === "CUSTOM" ? sdCustomFolder.value.trim() : sel);
     folder = folder.replace(/^\/+/, "").replace(/\\+/g, "/");
     if (folder && folder.charAt(folder.length - 1) !== "/") folder += "/";
     var cleanName = String(fileName).replace(/^.*[\\/]/, "");
@@ -2631,60 +3072,154 @@ progress {
     return rel;
   }
 
+  function pulseSdRemount() {
+    return sendControl("sd.present", "0", true).then(function () {
+      return new Promise(function (resolve) { setTimeout(resolve, 150); });
+    }).then(function () {
+      return sendControl("sd.present", "1", true);
+    }).then(function () {
+      fetchSdList();
+      fetchStatus();
+    });
+  }
+
+  if (btnSdRemount) {
+    btnSdRemount.addEventListener("click", function () {
+      btnSdRemount.disabled = true;
+      pulseSdRemount().then(function () {
+        showToast("microSD remounted");
+      }).finally(function () {
+        btnSdRemount.disabled = false;
+      });
+    });
+  }
+
+  function setSelectedSdFiles(fileList) {
+    var arr = [];
+    if (fileList) {
+      for (var i = 0; i < fileList.length; i++) arr.push(fileList[i]);
+    }
+    state.sdPendingFiles = arr.length > 0 ? arr : null;
+    if (sdDropHint) {
+      if (arr.length === 0) {
+        sdDropHint.textContent = "Drag and drop files here or pick multiple files (EPUB, CBZ, PDF, DJVU, RBOOK, FWAPP, TTF/OTF/TTC, FLAC, MP3, WAV, RDIC, PHOTOS, MODELS)";
+      } else if (arr.length === 1) {
+        sdDropHint.textContent = "Selected: " + arr[0].name + " (" + formatBytes(arr[0].size) + ") -> " + (buildSafeSdPath(arr[0].name) || arr[0].name);
+      } else {
+        var totalSz = 0;
+        for (var j = 0; j < arr.length; j++) totalSz += arr[j].size;
+        sdDropHint.textContent = "Selected " + arr.length + " files (" + formatBytes(totalSz) + ") ready to upload.";
+      }
+    }
+  }
+
+  sdFileInput.addEventListener("change", function () {
+    setSelectedSdFiles(sdFileInput.files);
+  });
+
+  if (sdDropzone) {
+    sdDropzone.addEventListener("dragover", function (ev) {
+      ev.preventDefault();
+      sdDropzone.classList.add("drag-over");
+    });
+    sdDropzone.addEventListener("dragleave", function () {
+      sdDropzone.classList.remove("drag-over");
+    });
+    sdDropzone.addEventListener("drop", function (ev) {
+      ev.preventDefault();
+      sdDropzone.classList.remove("drag-over");
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0) {
+        setSelectedSdFiles(ev.dataTransfer.files);
+      }
+    });
+  }
+
   btnAbortSd.addEventListener("click", function () {
+    state.sdAbortRequested = true;
     if (state.activeSdXhr) {
       try { state.activeSdXhr.abort(); } catch (_) {}
       state.activeSdXhr = null;
     }
   });
 
-  btnUploadSd.addEventListener("click", function () {
-    if (state.sdUploading) return;
-    var file = sdFileInput.files && sdFileInput.files[0];
-    if (!file) {
-      sdStatus.setAttribute("data-tone", "err");
-      sdStatus.textContent = "Choose a file to upload to SD.";
-      return;
+  function uploadSdQueue(files) {
+    if (state.sdUploading || !files || files.length === 0) return;
+    for (var i = 0; i < files.length; i++) {
+      if (files[i].size > state.sdMaxUploadBytes) {
+        sdStatus.setAttribute("data-tone", "err");
+        sdStatus.textContent = files[i].name + " exceeds " + formatLimitBytes(state.sdMaxUploadBytes) +
+          " limit (" + formatBytes(files[i].size) + ").";
+        return;
+      }
+      if (!buildSafeSdPath(files[i].name)) {
+        sdStatus.setAttribute("data-tone", "err");
+        sdStatus.textContent = "Invalid SD path for " + files[i].name + ".";
+        return;
+      }
     }
-    if (file.size > state.sdMaxUploadBytes) {
-      sdStatus.setAttribute("data-tone", "err");
-      sdStatus.textContent = "File exceeds " + formatLimitBytes(state.sdMaxUploadBytes) +
-        " limit (" + formatBytes(file.size) + ").";
-      return;
-    }
-    var relPath = buildSafeSdPath(file.name);
-    if (!relPath) {
-      sdStatus.setAttribute("data-tone", "err");
-      sdStatus.textContent = "Invalid SD path (no '..' or leading '/').";
-      return;
-    }
+
     state.sdUploading = true;
+    state.sdAbortRequested = false;
     btnUploadSd.disabled = true;
     btnAbortSd.hidden = false;
     sdStatus.removeAttribute("data-tone");
-    sdStatus.textContent = "Uploading " + relPath + " (0%, " + formatBytes(file.size) + ")...";
-    var url = "/api/sd/upload?path=" + encodeURIComponent(relPath);
-    state.activeSdXhr = xhrUploadBinary(url, file, sdProgress, function () {
+
+    var idx = 0;
+    var savedCount = 0;
+    function finishBatch(errMsg) {
       state.sdUploading = false;
       state.activeSdXhr = null;
       btnUploadSd.disabled = false;
       btnAbortSd.hidden = true;
-      sdStatus.setAttribute("data-tone", "ok");
-      sdStatus.textContent = "Saved " + relPath + " (" + formatBytes(file.size) + ") to microSD.";
-      showToast("Saved " + relPath);
-      fetchSdList();
-      fetchStatus();
-    }, function (errMsg) {
-      state.sdUploading = false;
-      state.activeSdXhr = null;
-      btnUploadSd.disabled = false;
-      btnAbortSd.hidden = true;
+      if (errMsg) {
+        sdStatus.setAttribute("data-tone", "err");
+        sdStatus.textContent = "SD upload failed: " + errMsg;
+      } else {
+        sdStatus.setAttribute("data-tone", "ok");
+        sdStatus.textContent = "Saved " + savedCount + (savedCount === 1 ? " file" : " files") + " to microSD.";
+        showToast("Saved " + savedCount + (savedCount === 1 ? " file" : " files") + " to SD");
+        state.sdPendingFiles = null;
+        sdFileInput.value = "";
+        setSelectedSdFiles(null);
+      }
+      if (savedCount > 0 && sdRemountChk && sdRemountChk.checked && !state.paused && state.connected) {
+        pulseSdRemount();
+      } else {
+        fetchSdList();
+        fetchStatus();
+      }
+    }
+
+    function nextFile() {
+      if (state.sdAbortRequested) return finishBatch("Upload aborted");
+      if (idx >= files.length) return finishBatch(null);
+      var file = files[idx];
+      var relPath = buildSafeSdPath(file.name);
+      var prefix = files.length > 1 ? ("[" + (idx + 1) + "/" + files.length + "] ") : "";
+      sdStatus.textContent = "Uploading " + prefix + relPath + " (0%, " + formatBytes(file.size) + ")...";
+      var url = "/api/sd/upload?path=" + encodeURIComponent(relPath);
+      state.activeSdXhr = xhrUploadBinary(url, file, sdProgress, function () {
+        savedCount += 1;
+        idx += 1;
+        nextFile();
+      }, function (errMsg) {
+        finishBatch(errMsg);
+      }, function (pct, loaded, total, mbPerSec) {
+        sdStatus.textContent = "Uploading " + prefix + relPath + " - " + pct + "% (" +
+          formatBytes(loaded) + " / " + formatBytes(total) + ", " + mbPerSec.toFixed(1) + " MB/s)";
+      });
+    }
+    nextFile();
+  }
+
+  btnUploadSd.addEventListener("click", function () {
+    var list = state.sdPendingFiles && state.sdPendingFiles.length > 0 ? state.sdPendingFiles : (sdFileInput.files ? Array.prototype.slice.call(sdFileInput.files) : []);
+    if (!list || list.length === 0) {
       sdStatus.setAttribute("data-tone", "err");
-      sdStatus.textContent = "SD upload failed: " + errMsg;
-    }, function (pct, loaded, total, mbPerSec) {
-      sdStatus.textContent = "Uploading " + relPath + " - " + pct + "% (" +
-        formatBytes(loaded) + " / " + formatBytes(total) + ", " + mbPerSec.toFixed(1) + " MB/s)";
-    });
+      sdStatus.textContent = "Choose or drop one or more files to upload to SD.";
+      return;
+    }
+    uploadSdQueue(list);
   });
 
   function cleanupBeforeUnload() {
@@ -2752,6 +3287,44 @@ progress {
       }
       li.appendChild(pathSpan);
       li.appendChild(sizeSpan);
+      var itemPath = typeof item === "string" ? item : (item && (item.path || item.name));
+      var itemIsDir = Boolean(item && typeof item === "object" && item.is_dir);
+      if (itemPath && !itemIsDir) {
+        var acts = document.createElement("span");
+        acts.className = "file-actions";
+        var dl = document.createElement("a");
+        dl.className = "file-act-btn";
+        dl.href = "/api/sd/file?path=" + encodeURIComponent(String(itemPath));
+        dl.setAttribute("download", String(itemPath).replace(/^.*\//, ""));
+        dl.textContent = "Get";
+        dl.title = "Download " + String(itemPath);
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "file-act-btn btn-danger";
+        delBtn.textContent = "Del";
+        delBtn.title = "Delete " + String(itemPath);
+        (function (delPath) {
+          delBtn.addEventListener("click", function () {
+            if (!window.confirm("Delete " + delPath + " from virtual microSD?")) return;
+            delBtn.disabled = true;
+            fetch("/api/sd/file?path=" + encodeURIComponent(delPath), { method: "DELETE" })
+              .then(function (resp) {
+                if (handleAuthStatus(resp)) return null;
+                if (!resp.ok) throw new Error("HTTP " + resp.status);
+                showToast("Deleted " + delPath);
+                fetchSdList();
+                fetchStatus();
+              })
+              .catch(function (err) {
+                delBtn.disabled = false;
+                showToast("Delete failed: " + err.message);
+              });
+          });
+        })(String(itemPath));
+        acts.appendChild(dl);
+        acts.appendChild(delBtn);
+        li.appendChild(acts);
+      }
       sdFileList.appendChild(li);
     }
   }
@@ -3080,8 +3653,68 @@ progress {
     }
   });
 
+  function triggerManualReconnect() {
+    if (state.authFailed) {
+      openAuthDialog();
+      return;
+    }
+    if (state.sseRetryTimer) {
+      clearTimeout(state.sseRetryTimer);
+      state.sseRetryTimer = null;
+    }
+    state.sseBackoffMs = 1000;
+    showToast(state.connected ? "Refreshing emulator state..." : "Reconnecting to emulator...");
+    connectSse();
+    fetchStatus();
+    fetchFrame(true);
+  }
+
+  connPill.addEventListener("click", triggerManualReconnect);
+  screenOverlayBtn.addEventListener("click", function () {
+    if (state.authFailed) {
+      openAuthDialog();
+    } else if (!state.connected) {
+      triggerManualReconnect();
+    } else if (state.cpu0Fallback) {
+      uploadDialog.showModal();
+    }
+  });
+
+  if (authForm) {
+    authForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var tok = authTokenInput ? authTokenInput.value.trim() : "";
+      if (!tok) return;
+      btnAuthSubmit.disabled = true;
+      authStatus.removeAttribute("data-tone");
+      authStatus.textContent = "Verifying token...";
+      fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: tok })
+      }).then(function (resp) {
+        if (!resp.ok) throw new Error(resp.status === 401 ? "Invalid access token" : ("HTTP " + resp.status));
+        return resp.json();
+      }).then(function () {
+        state.authFailed = false;
+        authTokenInput.value = "";
+        if (authDialog.open) authDialog.close("unlocked");
+        showToast("Session unlocked");
+        state.sseBackoffMs = 1000;
+        connectSse();
+        fetchStatus();
+        fetchFrame(true);
+      }).catch(function (err) {
+        authStatus.setAttribute("data-tone", "err");
+        authStatus.textContent = err.message || "Authentication failed";
+      }).finally(function () {
+        btnAuthSubmit.disabled = false;
+      });
+    });
+  }
+
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) {
+    if (!document.hidden && !state.authFailed) {
       fetchStatus();
       fetchFrame(false);
     }
@@ -3090,6 +3723,7 @@ progress {
   /* ---- Boot ---- */
   drawPlaceholder("RA8 Virtual Handheld", "Connecting to emulator...");
   setConnectionUI();
+  updateAudioGainAndBadges();
   fetchStatus();
   fetchFrame(true);
   connectSse();

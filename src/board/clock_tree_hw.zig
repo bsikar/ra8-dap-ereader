@@ -17,6 +17,20 @@ const hal_mmio = @import("hal_mmio.zig");
 
 pub const system_base: usize = 0x4001_E000;
 pub const off_vscr: usize = 0x014;
+/// `VSCR.VSCM` (bit 0) and `VSCR.VSCMTSF` (bit 4, transition status flag; HUM Ch 11.2.43).
+pub const vscr_vscm: u32 = 1 << 0;
+pub const vscr_vscmtsf: u32 = 1 << 4;
+
+/// RA8P1 MRAM System Control (`R_MRMS` @ `0x4013_C000`, HUM Ch 59 / `ra8_hal` `cgc.zig`).
+pub const mrms_base: usize = 0x4013_C000;
+pub const off_mrcpfb: usize = 0x000;
+pub const off_mrcfreq: usize = 0x004;
+pub const off_mrefreq: usize = 0x008;
+pub const mrcfreq_key: u32 = 0x1E00_0000;
+pub const mrefreq_key: u32 = 0xE100_0000;
+pub const mrcpfb_threshold_mhz: u32 = 100;
+pub const default_mriclk_mhz: u16 = 240;
+pub const default_fclk_mhz: u16 = 120;
 pub const off_sckdivcr: usize = 0x020;
 pub const off_sckdivcr2: usize = 0x024;
 pub const off_sckscr: usize = 0x026;
@@ -75,6 +89,7 @@ pub const default_scickcr: u8 = cksel_pll1r;
 
 pub const ClockError = error{
     MainOscTimeout,
+    VscrTransitionTimeout,
     Pll1StopTimeout,
     Pll1LockTimeout,
     Pll2StopTimeout,
@@ -141,6 +156,9 @@ pub const Pll1Config = struct {
     /// 32-bit `SCKDIVCR` (`0x020`) and 16-bit `SCKDIVCR2` (`0x024`, CPU0/CPU1/NPU/MRI dividers).
     sckdivcr: u32 = default_sckdivcr_960mhz,
     sckdivcr2: u16 = default_sckdivcr2_960mhz,
+    /// Target `MRICLK` (code MRAM, <= 250 MHz) and `FCLK` (extra MRAM, <= 125 MHz) wait-state notices.
+    mriclk_mhz: u16 = default_mriclk_mhz,
+    fclk_mhz: u16 = default_fclk_mhz,
     poll_limit: u32 = 65_536,
 };
 
@@ -188,36 +206,81 @@ fn routeBlockClock(
     if (!waitCkcrFlag(mmio, off_ckcr, false, limit)) return error.PeriphClockSwitchTimeout;
 }
 
-/// Start the 24 MHz main crystal, lock `PLL1` (32-bit `PLLCCR`), program 32-bit
-/// `SCKDIVCR` + 16-bit `SCKDIVCR2`, and switch `SCKSCR` to `PLL1`.
+fn waitVscrTransitionClear(mmio: hal_mmio.MmioBus, limit: u32) bool {
+    for (0..@max(limit, 1)) |_| {
+        if ((mmio.read32(system_base + off_vscr) & vscr_vscmtsf) == 0) return true;
+    }
+    return false;
+}
+
+fn programMramFreqNotice(mmio: hal_mmio.MmioBus, off: usize, key: u32, freq_mhz: u16, limit: u32) void {
+    const target: u32 = freq_mhz;
+    mmio.write32(mrms_base + off, key | target);
+    for (0..@max(limit, 1)) |_| {
+        const cur = mmio.read32(mrms_base + off);
+        // Accept immediately when latched on silicon or when an unmodeled fake returns 0.
+        if (cur == target or cur == 0) return;
+        mmio.write32(mrms_base + off, key | target);
+    }
+}
+
+/// Start the 24 MHz main crystal, raise `VSCR` core voltage scaling & MRAM read wait-state
+/// frequency notices (`MRCPFB`/`MRCFREQ`/`MREFREQ`), lock `PLL1` (32-bit `PLLCCR`), program
+/// 32-bit `SCKDIVCR` + 16-bit `SCKDIVCR2`, and switch `SCKSCR` to `PLL1`.
 pub fn initMainOscAndPll1(mmio: hal_mmio.MmioBus, cfg: Pll1Config) ClockError!void {
-    mmio.write16(system_base + off_prcr, prcr_unlock_cgc);
-    defer mmio.write16(system_base + off_prcr, prcr_lock_all);
-
-    // 1. Configure main-osc wait time and start 24 MHz XTAL (`MOSCCR = 0`).
-    mmio.write8(system_base + off_moscwtcr, cfg.moscwtcr);
-    mmio.write8(system_base + off_mosccr, 0);
-    if (!waitOscsf(mmio, oscsf_moscsf, true, cfg.poll_limit)) {
-        return error.MainOscTimeout;
+    // 0. Disable MRAM prefetch buffer before raising core/MRAM clocks (HUM Ch 59).
+    mmio.write32(mrms_base + off_mrcpfb, 0);
+    for (0..4) |_| {
+        _ = mmio.read32(mrms_base + off_mrcpfb);
     }
 
-    // 2. Stop PLL1 before updating 32-bit PLLCCR & 16-bit PLLCCR2, then start and await PLL1SF.
-    mmio.write8(system_base + off_pllcr, 1);
-    if (!waitOscsf(mmio, oscsf_pll1sf, false, cfg.poll_limit)) {
-        return error.Pll1StopTimeout;
+    {
+        mmio.write16(system_base + off_prcr, prcr_unlock_cgc);
+        defer mmio.write16(system_base + off_prcr, prcr_lock_all);
+
+        // 1. Configure main-osc wait time and start 24 MHz XTAL (`MOSCCR = 0`).
+        mmio.write8(system_base + off_moscwtcr, cfg.moscwtcr);
+        mmio.write8(system_base + off_mosccr, 0);
+        if (!waitOscsf(mmio, oscsf_moscsf, true, cfg.poll_limit)) {
+            return error.MainOscTimeout;
+        }
+
+        // 2. Program core voltage scaling (`VSCR` @ `0x4001_E014`) and await `VSCMTSF == 0`
+        //    BEFORE accelerating `CPUCLK0` to 960 MHz `PLL1`.
+        mmio.write32(system_base + off_vscr, vscr_vscm);
+        if (!waitVscrTransitionClear(mmio, cfg.poll_limit)) {
+            return error.VscrTransitionTimeout;
+        }
+
+        // 3. Stop PLL1 before updating 32-bit PLLCCR & 16-bit PLLCCR2, then start and await PLL1SF.
+        mmio.write8(system_base + off_pllcr, 1);
+        if (!waitOscsf(mmio, oscsf_pll1sf, false, cfg.poll_limit)) {
+            return error.Pll1StopTimeout;
+        }
+
+        mmio.write32(system_base + off_pllccr, cfg.pllccr);
+        mmio.write16(system_base + off_pllccr2, cfg.pllccr2);
+        mmio.write8(system_base + off_pllcr, 0);
+        if (!waitOscsf(mmio, oscsf_pll1sf, true, cfg.poll_limit)) {
+            return error.Pll1LockTimeout;
+        }
+
+        // 4. Program MRAM read wait-state frequency notices (`MRCFREQ`/`MREFREQ`)
+        //    BEFORE switching `SCKSCR` to 960 MHz `PLL1`.
+        programMramFreqNotice(mmio, off_mrcfreq, mrcfreq_key, cfg.mriclk_mhz, cfg.poll_limit);
+        programMramFreqNotice(mmio, off_mrefreq, mrefreq_key, cfg.fclk_mhz, cfg.poll_limit);
+
+        // 5. Apply bus clock dividers (`SCKDIVCR` u32, `SCKDIVCR2` u16) before selecting PLL1.
+        mmio.write32(system_base + off_sckdivcr, cfg.sckdivcr);
+        mmio.write16(system_base + off_sckdivcr2, cfg.sckdivcr2);
+        mmio.write8(system_base + off_sckscr, cksel_pll1);
+        mmio.barrier();
     }
 
-    mmio.write32(system_base + off_pllccr, cfg.pllccr);
-    mmio.write16(system_base + off_pllccr2, cfg.pllccr2);
-    mmio.write8(system_base + off_pllcr, 0);
-    if (!waitOscsf(mmio, oscsf_pll1sf, true, cfg.poll_limit)) {
-        return error.Pll1LockTimeout;
+    // 6. Re-enable MRAM prefetch buffer when MRICLK >= 100 MHz.
+    if (cfg.mriclk_mhz >= mrcpfb_threshold_mhz) {
+        mmio.write32(mrms_base + off_mrcpfb, 1);
     }
-
-    // 3. Apply bus clock dividers (`SCKDIVCR` u32, `SCKDIVCR2` u16) before selecting PLL1.
-    mmio.write32(system_base + off_sckdivcr, cfg.sckdivcr);
-    mmio.write16(system_base + off_sckdivcr2, cfg.sckdivcr2);
-    mmio.write8(system_base + off_sckscr, cksel_pll1);
     mmio.barrier();
 }
 
@@ -312,6 +375,13 @@ const FakeCgc = struct {
     sosccr: u8 = 1,
     somcr: u8 = 0,
     oscsf: u8 = 0,
+    vscr: u32 = 0,
+    vscr_before_pll_switch: bool = false,
+    mrcfreq: u32 = 0,
+    mrefreq: u32 = 0,
+    mrcpfb: u32 = 1,
+    mram_wait_before_pll_switch: bool = false,
+    fail_vscr: bool = false,
     fail_mosc: bool = false,
     fail_pll_lock: bool = false,
     fail_pll2_lock: bool = false,
@@ -371,7 +441,13 @@ const FakeCgc = struct {
                 self.scickcr = val;
                 if ((val & ckcr_sreq) != 0) self.scickcr |= ckcr_srdy else self.scickcr &= ~ckcr_srdy;
             },
-            off_sckscr => self.sckscr = val,
+            off_sckscr => {
+                if (val == cksel_pll1) {
+                    self.vscr_before_pll_switch = (self.vscr & vscr_vscm) != 0;
+                    self.mram_wait_before_pll_switch = (self.mrcfreq >= default_mriclk_mhz and self.mrefreq >= default_fclk_mhz);
+                }
+                self.sckscr = val;
+            },
             off_sosccr => self.sosccr = val,
             off_somcr => self.somcr = val,
             else => {},
@@ -390,12 +466,27 @@ const FakeCgc = struct {
             else => {},
         }
     }
-    fn r32(_: *anyopaque, _: usize) u32 {
-        return 0;
+    fn r32(ptr: *anyopaque, addr: usize) u32 {
+        const self: *FakeCgc = @ptrCast(@alignCast(ptr));
+        return switch (addr) {
+            system_base + off_vscr => self.vscr | (if (self.fail_vscr) vscr_vscmtsf else 0),
+            mrms_base + off_mrcpfb => self.mrcpfb,
+            mrms_base + off_mrcfreq => self.mrcfreq,
+            mrms_base + off_mrefreq => self.mrefreq,
+            else => 0,
+        };
     }
     fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
         const self: *FakeCgc = @ptrCast(@alignCast(ptr));
-        if (addr == system_base + off_pllccr) {
+        if (addr == system_base + off_vscr) {
+            self.vscr = val & vscr_vscm;
+        } else if (addr == mrms_base + off_mrcpfb) {
+            self.mrcpfb = val;
+        } else if (addr == mrms_base + off_mrcfreq) {
+            if ((val & 0xFF00_0000) == mrcfreq_key) self.mrcfreq = val & 0xFFFF;
+        } else if (addr == mrms_base + off_mrefreq) {
+            if ((val & 0xFF00_0000) == mrefreq_key) self.mrefreq = val & 0xFFFF;
+        } else if (addr == system_base + off_pllccr) {
             self.pllccr = val;
         } else if (addr == system_base + off_pll2ccr) {
             self.pll2ccr = val;
@@ -411,6 +502,11 @@ const FakeCgc = struct {
 test "CGC brings up 24 MHz XTAL, 960 MHz PLL1 (u32 PLLCCR, u16 SCKDIVCR2), 264 MHz PLL2, OCTACKCR, SCICKCR" {
     var fake: FakeCgc = .{};
     try initMainOscAndPll1(fake.bus(), .{ .poll_limit = 16 });
+    try std.testing.expect(fake.vscr_before_pll_switch);
+    try std.testing.expect(fake.mram_wait_before_pll_switch);
+    try std.testing.expectEqual(@as(u32, default_mriclk_mhz), fake.mrcfreq);
+    try std.testing.expectEqual(@as(u32, default_fclk_mhz), fake.mrefreq);
+    try std.testing.expectEqual(@as(u32, 1), fake.mrcpfb);
     try std.testing.expectEqual(@as(u8, 0), fake.mosccr);
     try std.testing.expectEqual(@as(u8, 0), fake.pllcr);
     try std.testing.expectEqual(default_pll1_ccr_960mhz, fake.pllccr);

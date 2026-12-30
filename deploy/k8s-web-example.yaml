@@ -76,8 +76,6 @@ spec:
             - "/app/firmware/cpu0.elf"
             - "--cpu1"
             - "/app/firmware/cpu1.elf"
-            - "--token"
-            - "$(RA8_WEB_TOKEN)"
           ports:
             - name: http
               containerPort: 8080
@@ -143,8 +141,9 @@ metadata:
   labels:
     app.kubernetes.io/name: ra8-dap-ereader-web
   annotations:
-    # Allow 32 MiB virtual SD uploads plus HTTP framing overhead.
-    nginx.ingress.kubernetes.io/proxy-body-size: "34m"
+    # Allow up to 256 MiB virtual SD / firmware uploads without buffering to disk.
+    nginx.ingress.kubernetes.io/proxy-body-size: "256m"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
     # Disable proxy buffering and keep long-lived SSE (/api/events) open.
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"

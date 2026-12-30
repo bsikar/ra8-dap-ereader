@@ -781,17 +781,20 @@ pub const HttpClient = struct {
             };
             if (first_err) |e| return e;
 
+            // Always enforce hard monotonic poll caps even when `nowMs()` returns a
+            // non-null stagnant cached timestamp so a stalled ESP32-C6 response can
+            // never deadlock CPU0.
+            self.polls_used +|= 1;
+            if (self.polls_used >= self.config.total_poll_limit) return error.Timeout;
+            idle = if (n != 0) 0 else idle + 1;
+            if (idle >= self.config.idle_poll_limit) return error.Timeout;
+
             if (xport.nowMs()) |now| {
                 if (n != 0 or last_ms == null) last_ms = now;
                 if (now -% last_ms.? >= timeout_ms) return error.Timeout;
                 if (self.request_start_ms) |start| {
                     if (now -% start >= self.config.request_timeout_ms) return error.Timeout;
                 }
-            } else {
-                self.polls_used +|= 1;
-                if (self.polls_used >= self.config.total_poll_limit) return error.Timeout;
-                idle = if (n != 0) 0 else idle + 1;
-                if (idle >= self.config.idle_poll_limit) return error.Timeout;
             }
         }
     }
@@ -1464,4 +1467,35 @@ test "ByteTransportAdapter binds wifi_c6_driver.ByteTransport and prepareLink se
     var dead: ByteTransportAdapter(wifi_c6.ByteTransport) = .{ .inner = .{ .ptr = &mock, .writeFn = Shim.failW, .readFn = Shim.r } };
     client.attach(dead.transport());
     try std.testing.expectError(error.Timeout, client.get("http://example.invalid/", &.{}, &buf));
+}
+
+test "HttpClient.waitFor terminates via hard poll caps even when nowMs returns a stagnant timestamp" {
+    const StagnantTransport = struct {
+        reads: u32 = 0,
+        fn write(_: *anyopaque, data: []const u8) Error!usize {
+            return data.len;
+        }
+        fn read(ctx: *anyopaque, _: []u8) Error!usize {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.reads += 1;
+            return 0;
+        }
+        fn nowMs(_: *anyopaque) u64 {
+            return 42_000; // stagnant cached uptime_ms (never advances)
+        }
+    };
+    var st: StagnantTransport = .{};
+    var client = HttpClient.init(.{
+        .ptr = @ptrCast(&st),
+        .writeFn = StagnantTransport.write,
+        .readFn = StagnantTransport.read,
+        .nowMsFn = StagnantTransport.nowMs,
+    }, .{
+        .idle_poll_limit = 16,
+        .total_poll_limit = 64,
+    });
+    var resp_buf: [64]u8 = undefined;
+    try std.testing.expectError(error.Timeout, client.get("http://example.com/", &.{}, &resp_buf));
+    try std.testing.expect(st.reads <= 64);
+    try std.testing.expect(client.polls_used >= 16);
 }

@@ -260,6 +260,16 @@ pub fn readCrashRecord(mmio: hal_mmio.MmioBus) ?CrashRecord {
     return if (rec.isValid()) rec else null;
 }
 
+/// Clear and invalidate `NOINIT_CRASHLOG` (`0x220F_FF00`) after consuming a crash record
+/// so subsequent clean warm resets never re-read stale faults and latch safe mode.
+pub fn clearCrashRecord(mmio: hal_mmio.MmioBus) void {
+    const word_count = @sizeOf(CrashRecord) / @sizeOf(u32);
+    for (0..word_count) |i| {
+        mmio.write32(crashlog_base_addr + i * 4, 0);
+    }
+    mmio.barrier();
+}
+
 /// Build a canonical 16-entry `VectorTable` for either CPU0 (M85) or CPU1 (M33).
 pub fn makeVectorTable(
     initial_sp: u32,
@@ -420,6 +430,12 @@ test "fault handler populates CRC-32 NOINIT_CRASHLOG and rejects corrupt records
 
     // Flip 1 bit in NOINIT SRAM -> CRC check must reject cleanly.
     fake.noinit_words[3] ^= 1;
+    try std.testing.expectEqual(@as(?CrashRecord, null), readCrashRecord(fake.bus()));
+
+    // Re-write and clearCrashRecord -> invalidates NOINIT_CRASHLOG cleanly.
+    writeCrashRecord(fake.bus(), &written);
+    try std.testing.expect(readCrashRecord(fake.bus()) != null);
+    clearCrashRecord(fake.bus());
     try std.testing.expectEqual(@as(?CrashRecord, null), readCrashRecord(fake.bus()));
 
     // Vector table size must be exactly 16 * 4 = 64 bytes on 32-bit targets (and compile cleanly on host).

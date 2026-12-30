@@ -146,6 +146,9 @@ pub const Es9039q2m = struct {
     words_rx: u64 = 0,
     frames_rx: u64 = 0,
     clock_locked: bool = false,
+    /// Optional live external MCLK status register + bit mask (e.g. XU316 clock-locked status).
+    ext_clock_status_ptr: ?*const u8 = null,
+    ext_clock_status_mask: u8 = 0,
     underrun_count: u32 = 0,
     dc_fault_count: u32 = 0,
     dc_fault_active: bool = false,
@@ -462,7 +465,9 @@ pub const Es9039q2m = struct {
 
     fn statusByte(self: *const Es9039q2m) u8 {
         if (self.isIsolated() or (self.reg_sys_config & 0x02) == 0) return 0x00;
-        var st: u8 = 0x01; // status_locked_bit
+        var st: u8 = 0x00;
+        const ext_locked = if (self.ext_clock_status_ptr) |p| (p.* & self.ext_clock_status_mask) != 0 else false;
+        if (self.clock_locked or ext_locked) st |= 0x01; // status_locked_bit (live SSIE1/XU316 clock)
         if ((self.reg_sys_mode & 0x02) != 0) st |= 0x08; // status_dsd_bit
         if ((self.reg_sys_mode & 0x04) != 0) st |= 0x10; // status_dop_bit
         return st;
@@ -629,6 +634,11 @@ test "ES9039Q2M burst soft-reset preserves pointer/rails, partial rail isolation
     try std.testing.expectEqual(@as(u8, 0x02), dac.reg_sys_mode);
 
     try dac.i2cWrite(&.{ reg.sys_config, 0x02 });
+    try dac.i2cWrite(&.{reg.status_read});
+    _ = try dac.i2cRead(&st);
+    // Before SSIE1 clock activity, status_locked_bit (0x01) stays clear; DSD mode bit (0x08) is set.
+    try std.testing.expectEqual(@as(u8, 0x08), st[0]);
+    dac.feedPcmStereo(0, 0);
     try dac.i2cWrite(&.{reg.status_read});
     _ = try dac.i2cRead(&st);
     try std.testing.expectEqual(@as(u8, 0x09), st[0]);

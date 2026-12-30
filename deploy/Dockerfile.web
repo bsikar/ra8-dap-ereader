@@ -28,8 +28,12 @@ ARG ZIG_VERSION=0.17.0
 # use the pinned archive hashes in build.zig.zon verbatim.
 ARG RA8_EMU_REF=""
 ARG RA8_FW_REF=""
-# Optional custom Zig tarball mirror (defaults to official ziglang.org builds).
+# Pinned official SHA-256 digests for Zig 0.17.0 Linux tarballs (x86_64 & aarch64).
+ARG ZIG_SHA256_X86_64="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+ARG ZIG_SHA256_AARCH64="9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8"
+# Optional custom Zig tarball mirror + matching SHA-256 override.
 ARG ZIG_TARBALL_URL=""
+ARG ZIG_TARBALL_SHA256=""
 ARG TARGETARCH
 
 RUN apt-get update \
@@ -42,13 +46,20 @@ RUN apt-get update \
 
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
-        amd64) ZIG_ARCH="x86_64" ;; \
-        arm64) ZIG_ARCH="aarch64" ;; \
+        amd64) ZIG_ARCH="x86_64"; EXPECTED_SHA="${ZIG_TARBALL_SHA256:-${ZIG_SHA256_X86_64}}" ;; \
+        arm64) ZIG_ARCH="aarch64"; EXPECTED_SHA="${ZIG_TARBALL_SHA256:-${ZIG_SHA256_AARCH64}}" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
+    if [ -n "${ZIG_TARBALL_URL}" ] && [ -z "${ZIG_TARBALL_SHA256}" ]; then \
+        echo "ZIG_TARBALL_SHA256 is required when ZIG_TARBALL_URL is overridden" >&2; exit 1; \
+    fi; \
     URL="${ZIG_TARBALL_URL:-https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz}"; \
+    TMP_TAR="/tmp/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz"; \
+    curl --proto '=https' --tlsv1.2 -fsSL "${URL}" -o "${TMP_TAR}"; \
+    printf '%s  %s\n' "${EXPECTED_SHA}" "${TMP_TAR}" | sha256sum -c -; \
     mkdir -p /opt/zig; \
-    curl -fsSL "${URL}" | tar -xJ --strip-components=1 -C /opt/zig; \
+    tar -xJf "${TMP_TAR}" --strip-components=1 -C /opt/zig; \
+    rm -f "${TMP_TAR}"; \
     ln -s /opt/zig/zig /usr/local/bin/zig; \
     zig version
 
@@ -76,7 +87,7 @@ RUN set -eu; \
     if [ -d /opt/ra8-firmware ]; then \
         FW_ARGS="-Dfw-root=/opt/ra8-firmware"; \
     fi; \
-    zig build freestanding ${FW_ARGS} -Doptimize=ReleaseSmall; \
+    zig build freestanding ${FW_ARGS} -Demu-bridges=true -Doptimize=ReleaseSmall; \
     zig build ${FW_ARGS} -Dwith-emu=true -Doptimize=ReleaseFast
 
 # -----------------------------------------------------------------------------
@@ -105,4 +116,4 @@ EXPOSE 8080
 USER 10001:10001
 
 ENTRYPOINT ["/app/ra8-dap-ereader-mcp"]
-CMD ["--web", "--bind", "0.0.0.0", "--port", "8080", "--parts-dir", "/app/parts", "--sd-image", "/data/sdcard.img", "--sd-writable", "--cpu0", "/app/firmware/cpu0.elf", "--cpu1", "/app/firmware/cpu1.elf"]
+CMD ["--web", "--bind", "127.0.0.1", "--port", "8080", "--parts-dir", "/app/parts", "--sd-image", "/data/sdcard.img", "--sd-writable", "--cpu0", "/app/firmware/cpu0.elf", "--cpu1", "/app/firmware/cpu1.elf"]

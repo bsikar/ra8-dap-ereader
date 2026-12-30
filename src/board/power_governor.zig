@@ -324,6 +324,7 @@ pub const WakeEvent = struct {
     power_button_hold_ms: u32 = 0,
     user_activity: bool = false,
     audio_playing: bool = false,
+    usb_dac_active: bool = false,
     dt_ms: u32 = 0,
 };
 
@@ -432,6 +433,12 @@ pub const PowerGovernor = struct {
     sleep_entry_count: u32 = 0,
     prev_cover_closed: bool = false,
     prev_power_pressed: bool = false,
+    power_press_consumed: bool = false,
+    /// Silicon-safe EPD_PWRGOOD poll budget at 960 MHz (plus optional delay callback).
+    epd_pwrgood_poll_limit: u32 = 200_000,
+    epd_pwrgood_timeout_ms: u32 = 30,
+    delay_ctx: ?*anyopaque = null,
+    delay_ms_fn: ?*const fn (ptr: *anyopaque, ms: u32) void = null,
 
     pub const cam_c367_discharge_off_ms: u64 = 500;
     pub const cam_pwup_settle_ms: u64 = 215;
@@ -704,23 +711,40 @@ pub const PowerGovernor = struct {
         if (actions.rails_to_enable.epd_hv) {
             writePortPin(mmio, gpio.power.periph_5v_en.port, true);
             mmio.barrier();
+            if (self.delay_ms_fn) |df| {
+                if (self.delay_ctx) |ctx| df(ctx, 1);
+            }
             writePortPin(mmio, gpio.epd.wakeup.port, true);
             mmio.barrier();
             writePortPin(mmio, gpio.epd.pwrup.port, true);
             mmio.barrier();
             var pg_ok = false;
-            for (0..64) |_| {
+            for (0..@max(self.epd_pwrgood_poll_limit, 1)) |_| {
                 if (readPortPin(mmio, gpio.epd.pwrgood.port)) {
                     pg_ok = true;
                     break;
+                }
+            }
+            if (!pg_ok) {
+                if (self.delay_ms_fn) |df| {
+                    if (self.delay_ctx) |ctx| {
+                        for (0..self.epd_pwrgood_timeout_ms) |_| {
+                            df(ctx, 1);
+                            if (readPortPin(mmio, gpio.epd.pwrgood.port)) {
+                                pg_ok = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if (pg_ok) {
                 writePortPin(mmio, gpio.epd.vcom_ctrl.port, true);
                 mmio.barrier();
             } else {
-                writePortPin(mmio, gpio.epd.vcom_ctrl.port, false);
-                mmio.barrier();
+                // Cleanly drop PWRUP/WAKEUP/VCOM_CTRL on PWRGOOD timeout instead of leaving HV half-enabled.
+                epd_port9_driver.preparePowerDown(mmio);
+                applied_rails.epd_hv = false;
             }
         }
         if (actions.rails_to_enable.camera) {
@@ -752,8 +776,11 @@ pub const PowerGovernor = struct {
         const cover_closed_edge = self.hall_cover_enabled and ev.cover_closed and !self.prev_cover_closed;
         const cover_opened_edge = self.hall_cover_enabled and !ev.cover_closed and self.prev_cover_closed;
         const pwr_press_edge = ev.power_button_pressed and !self.prev_power_pressed;
+        const pwr_release_edge = !ev.power_button_pressed and self.prev_power_pressed;
         self.prev_cover_closed = ev.cover_closed;
         self.prev_power_pressed = ev.power_button_pressed;
+
+        const block_deep_sleep = ev.audio_playing or ev.usb_dac_active;
 
         // 1. Explicit wake events (Hall cover opened or power button pressed while sleeping).
         if (self.sleep_state == .standby or self.sleep_state == .deep_standby) {
@@ -761,12 +788,16 @@ pub const PowerGovernor = struct {
                 self.sleep_state = .awake;
                 self.idle_ms = 0;
                 self.standby_elapsed_ms = 0;
+                if (pwr_press_edge) self.power_press_consumed = true;
                 return .wake;
+            }
+            if (pwr_release_edge) {
+                self.power_press_consumed = false;
             }
             if (self.sleep_state == .standby) {
                 self.standby_elapsed_ms +|= ev.dt_ms;
                 const deep_ms: u32 = @as(u32, self.effectiveDeepStandbyTimeoutS()) *| 1000;
-                if (!ev.audio_playing and self.standby_elapsed_ms >= deep_ms) {
+                if (!block_deep_sleep and self.standby_elapsed_ms >= deep_ms) {
                     self.sleep_state = .deep_standby;
                     self.sleep_entry_count +|= 1;
                     return .enter_deep_standby;
@@ -775,8 +806,17 @@ pub const PowerGovernor = struct {
             return .none;
         }
 
-        // 2. Long-press power button while awake -> Deep Software Standby (unless audio playing).
-        if (ev.power_button_pressed and ev.power_button_hold_ms >= power_button_deep_sleep_hold_ms and !ev.audio_playing) {
+        // Fresh power-button press while awake: arm release/long-press discrimination.
+        if (pwr_press_edge) {
+            self.power_press_consumed = false;
+        }
+
+        // 2. Long-press power button (>= 1500 ms) while awake -> Deep Software Standby
+        //    (unless audio playback or USB-DAC mode is active).
+        if (ev.power_button_pressed and !self.power_press_consumed and
+            ev.power_button_hold_ms >= power_button_deep_sleep_hold_ms and !block_deep_sleep)
+        {
+            self.power_press_consumed = true;
             self.sleep_state = .deep_standby;
             self.idle_ms = 0;
             self.standby_elapsed_ms = 0;
@@ -784,9 +824,13 @@ pub const PowerGovernor = struct {
             return .enter_deep_standby;
         }
 
-        // 3. Hall cover close edge or short power-button press while awake/WFI -> Standby (or WFI if audio active).
-        if (cover_closed_edge or pwr_press_edge) {
-            if (ev.audio_playing) {
+        // 3. Hall cover close edge OR short power-button release while awake/WFI -> Standby
+        //    (or WFI if audio playback or USB-DAC is active). Waiting until release for short
+        //    power presses ensures holding >= 1500 ms reliably reaches Deep Software Standby.
+        const short_pwr_release = pwr_release_edge and !self.power_press_consumed;
+        if (pwr_release_edge) self.power_press_consumed = false;
+        if (cover_closed_edge or short_pwr_release) {
+            if (block_deep_sleep) {
                 self.sleep_state = .wfi_idle;
                 return .enter_wfi;
             }
@@ -808,7 +852,7 @@ pub const PowerGovernor = struct {
         self.idle_ms +|= ev.dt_ms;
         const pol = self.profile.policy();
         const sleep_ms: u32 = @as(u32, self.effectiveSleepTimeoutS()) *| 1000;
-        if (!ev.audio_playing and self.idle_ms >= sleep_ms) {
+        if (!block_deep_sleep and self.idle_ms >= sleep_ms) {
             self.sleep_state = .standby;
             self.standby_elapsed_ms = 0;
             self.sleep_entry_count +|= 1;
@@ -900,13 +944,17 @@ fn readPortPin(mmio: hal_mmio.MmioBus, port: gpio.PortId) bool {
 
 fn writePortPin(mmio: hal_mmio.MmioBus, port: gpio.PortId, high: bool) void {
     const bit: u32 = @as(u32, 1) << port.pin;
+    const val: u32 = if (high) bit else (bit << 16);
+    mmio.write32(hal_mmio.port_io.pcntr3Addr(port.bank), val);
     const pcntr1 = hal_mmio.port_io.port0_base +
         @as(usize, port.bank) * hal_mmio.port_io.port_stride +
         hal_mmio.port_io.off_pcntr1;
     const cur = mmio.read32(pcntr1);
-    if ((cur & bit) == 0) mmio.write32(pcntr1, cur | bit);
-    const val: u32 = if (high) bit else (bit << 16);
-    mmio.write32(hal_mmio.port_io.pcntr3Addr(port.bank), val);
+    if ((cur & bit) == 0) {
+        const podr_bit: u32 = bit << 16;
+        const next = if (high) (cur | bit | podr_bit) else ((cur | bit) & ~podr_bit);
+        mmio.write32(pcntr1, next);
+    }
 }
 
 fn updateMstpBit(mmio: hal_mmio.MmioBus, reg_addr: usize, bit: u32, stop: bool) void {
@@ -1387,3 +1435,33 @@ const FakeGovernorMmio = struct {
         }
     }
 };
+
+test "power button multi-tick 1500ms long-press reaches Deep Standby, short release enters Standby, and USB-DAC blocks sleep" {
+    var gov = PowerGovernor.init();
+
+    // Multi-tick hold: press at hold_ms=0 must NOT immediately enter standby.
+    try std.testing.expectEqual(SleepAction.none, gov.stepSleepFsm(.{ .power_button_pressed = true, .power_button_hold_ms = 0 }));
+    try std.testing.expectEqual(SleepState.awake, gov.sleep_state);
+    try std.testing.expectEqual(SleepAction.none, gov.stepSleepFsm(.{ .power_button_pressed = true, .power_button_hold_ms = 800 }));
+    try std.testing.expectEqual(SleepAction.enter_deep_standby, gov.stepSleepFsm(.{ .power_button_pressed = true, .power_button_hold_ms = 1500 }));
+    try std.testing.expectEqual(SleepState.deep_standby, gov.sleep_state);
+
+    // Releasing after deep standby entry does not wake; next press wakes; releasing after wake does not re-sleep.
+    try std.testing.expectEqual(SleepAction.none, gov.stepSleepFsm(.{ .power_button_pressed = false }));
+    try std.testing.expectEqual(SleepAction.wake, gov.stepSleepFsm(.{ .power_button_pressed = true, .power_button_hold_ms = 0 }));
+    try std.testing.expectEqual(SleepState.awake, gov.sleep_state);
+    try std.testing.expectEqual(SleepAction.none, gov.stepSleepFsm(.{ .power_button_pressed = false }));
+    try std.testing.expectEqual(SleepState.awake, gov.sleep_state);
+
+    // Short press -> release while awake enters Software Standby.
+    try std.testing.expectEqual(SleepAction.none, gov.stepSleepFsm(.{ .power_button_pressed = true, .power_button_hold_ms = 0 }));
+    try std.testing.expectEqual(SleepAction.enter_standby, gov.stepSleepFsm(.{ .power_button_pressed = false }));
+    try std.testing.expectEqual(SleepState.standby, gov.sleep_state);
+    try std.testing.expectEqual(SleepAction.wake, gov.stepSleepFsm(.{ .power_button_pressed = true }));
+    _ = gov.stepSleepFsm(.{ .power_button_pressed = false });
+
+    // USB-DAC active prevents standby & deep standby (falls back to WFI on cover close / short press).
+    try std.testing.expectEqual(SleepAction.none, gov.stepSleepFsm(.{ .power_button_pressed = true, .power_button_hold_ms = 1600, .usb_dac_active = true }));
+    try std.testing.expectEqual(SleepAction.enter_wfi, gov.stepSleepFsm(.{ .power_button_pressed = false, .usb_dac_active = true }));
+    try std.testing.expectEqual(SleepState.wfi_idle, gov.sleep_state);
+}

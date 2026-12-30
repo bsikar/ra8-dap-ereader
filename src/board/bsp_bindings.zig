@@ -43,15 +43,22 @@ fn readPortPinHigh(mmio: hal_mmio.MmioBus, p: mcu.PortId) bool {
 
 fn writePortPinHigh(mmio: hal_mmio.MmioBus, p: mcu.PortId, high: bool) void {
     const bit: u32 = @as(u32, 1) << p.pin;
+    // 1. Always program desired output latch via atomic PCNTR3 (POSR/PORR) FIRST so
+    //    active-low pins never glitch LOW when switching from input to output, and
+    //    steady-state cross-core toggles never perform a 32-bit PCNTR1 RMW.
+    const val: u32 = if (high) bit else (bit << 16);
+    mmio.write32(hal_mmio.port_io.pcntr3Addr(p.bank), val);
+
+    // 2. Enable output direction (PDR) only if not already configured as output.
     const pcntr1_addr = hal_mmio.port_io.port0_base +
         @as(usize, p.bank) * hal_mmio.port_io.port_stride +
         hal_mmio.port_io.off_pcntr1;
     const cur = mmio.read32(pcntr1_addr);
     if ((cur & bit) == 0) {
-        mmio.write32(pcntr1_addr, cur | bit);
+        const podr_bit: u32 = bit << 16;
+        const next = if (high) (cur | bit | podr_bit) else ((cur | bit) & ~podr_bit);
+        mmio.write32(pcntr1_addr, next);
     }
-    const val: u32 = if (high) bit else (bit << 16);
-    mmio.write32(hal_mmio.port_io.pcntr3Addr(p.bank), val);
 }
 
 /// Freestanding RA8P1 GPIO pin backed by `hal_mmio.MmioBus` (`PCNTR2`/`PCNTR3`).

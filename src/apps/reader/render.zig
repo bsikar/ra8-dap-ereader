@@ -19,6 +19,8 @@ const sync_mod = @import("sync.zig");
 const layout_mod = @import("layout.zig");
 const sheets_mod = @import("render_sheets.zig");
 const render_library_mod = @import("render_library.zig");
+const hl_render = @import("highlight_render.zig");
+const annotations_mod = @import("annotations.zig");
 
 pub const renderLibraryCtx = render_library_mod.renderLibraryCtx;
 
@@ -29,12 +31,16 @@ pub const Rect = ui_gfx.Rect;
 
 pub const ThemeMode = enum(u8) {
     light = 0,
+    dark = 1,
 };
 
 pub const Palette = ui_gfx.Theme;
 
-pub fn themeForMode(_: ThemeMode) *const ui_gfx.Theme {
-    return &ui_gfx.Theme.epaper_light;
+pub fn themeForMode(mode: ThemeMode) *const ui_gfx.Theme {
+    return switch (mode) {
+        .light => &ui_gfx.Theme.epaper_light,
+        .dark => &ui_gfx.Theme.epaper_dark,
+    };
 }
 
 pub const RenderStats = struct {
@@ -47,7 +53,7 @@ pub fn finishStats(ctx: RenderCtx, draw_ops: u32) RenderStats {
     return .{
         .draw_ops = draw_ops,
         .oob_draws = ctx.surf.oob_writes,
-        .theme = .light,
+        .theme = if (ctx.theme.isDark()) .dark else .light,
     };
 }
 
@@ -273,8 +279,8 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
             }
         }
 
-        // True folded dog-ear corner aligned flush with header rule when bookmarked.
-        if (ctrl.annotations.isPageBookmarked(ctrl.engine.book_id, ctrl.engine.current_page)) {
+        // True folded dog-ear corner aligned flush with header rule when bookmarked on (chapter, page).
+        if (ctrl.annotations.isChapterPageBookmarked(ctrl.engine.book_id, ctrl.engine.current_chapter, ctrl.engine.current_page)) {
             ops += drawDogEarCorner(ctx, w, h, lo.page_rect.y);
         }
     }
@@ -313,6 +319,9 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
         ctx.surf.strokeRect(lo.page_rect, 2, ctx.theme.border);
         const drew_image = if (ctrl.image_page) |hk| hk.draw(ctx.surf, lo.page_rect.insetXY(2, 2)) else false;
         ops += 1 + if (drew_image) 1 else drawEmptyPageNotice(ctx, lo.page_rect, true, true, ctrl.statusNotice());
+        if (drew_image and ctrl.engine.format == .pdf) {
+            ops += hl_render.drawPdfPageHighlights(ctx, ctrl, lo.page_rect.insetXY(2, 2));
+        }
     }
 
     // Zoom minimap when zoomed in.
@@ -359,7 +368,9 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
         ctx.surf.fillRect(lo.hud_bar, ctx.theme.surface);
         ctx.surf.hline(0, lo.hud_bar.bottom() -| 1, w, ctx.theme.border_strong);
         if (!lo.hud_shadow.isEmpty()) {
-            ui_gfx.drawGradientBand(ctx.surf, lo.hud_shadow, 184, 255, true);
+            const sh0: u8 = if (ctx.theme.isDark()) 64 else 184;
+            const sh1: u8 = if (ctx.theme.isDark()) 0 else 255;
+            ui_gfx.drawGradientBand(ctx.surf, lo.hud_shadow, sh0, sh1, true);
         }
         const labels = [_][]const u8{ "Back", "TOC", "Find", "Notes", "Trans", "Sync", "Aa" };
         const icons = [_]ui_gfx.IconKind{ .back, .toc, .info, .bookmark, .display, .wifi, .sliders };
@@ -374,6 +385,9 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
             }
         }
         ops += 10;
+    }
+    if (ctrl.engine.book_open and ctrl.statusNotice().len > 0) {
+        ops += hl_render.drawStatusToast(ctx, ctrl.statusNotice());
     }
     return ops;
 }
@@ -551,10 +565,23 @@ noinline fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, pa
         y +|= 26;
     }
 
-    // Real 4-bit AA book prose with live font, bold contrast, monospace, justification, and paragraph gap.
+    // Query chapter/page highlights once so visible highlight bands & note badges draw cleanly under prose.
+    var hl_idxs: [annotations_mod.max_highlights]usize = undefined;
+    const hl_count = ctrl.annotations.highlightsOnChapterPage(
+        ctrl.engine.book_id,
+        ctrl.engine.current_chapter,
+        ctrl.engine.current_page,
+        &hl_idxs,
+    );
+    const hl_slice = hl_idxs[0..hl_count];
+
+    // Real 4-bit AA book prose with live highlight bands, bold contrast, monospace, justification, and paragraph gap.
     var drawn_idx: usize = 0;
+    var acc_off: u32 = 0;
     for (ctrl.page_lines[0..ctrl.page_line_count], 0..) |*ln, li| {
         const txt = ln.text();
+        const line_base = acc_off;
+        acc_off +|= @as(u32, ln.len) + 1;
         if (txt.len == 0) continue;
         // Skip duplicate chapter subtitle at line 0 when already displayed in chapterHeading.
         if (li == 0 and ln.is_paragraph_end and ctrl.chapterHeading().len > 0 and std.mem.endsWith(u8, ctrl.chapterHeading(), txt)) {
@@ -572,6 +599,24 @@ noinline fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, pa
         const avail_w: u16 = @max(text_w -| line_indent, 16);
         const line_mono = is_mono and !ln.is_heading;
         const line_bold = if (ln.is_heading) serif_head else is_bold;
+
+        if (hl_count > 0 or ctrl.text_sel.active) {
+            ops += hl_render.drawLineHighlights(
+                ctx,
+                ctrl,
+                hl_slice,
+                li,
+                line_base,
+                txt,
+                lx,
+                y,
+                lh_eff,
+                page.right(),
+                f_eff,
+                line_mono,
+                line_bold,
+            );
+        }
 
         if (epub_mod.measureProseText(f_eff, txt, line_mono, line_bold) <= avail_w) {
             if (is_justified and !ln.is_paragraph_end and !ln.is_heading) {
@@ -600,6 +645,9 @@ noinline fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, pa
         drawn_idx += 1;
         if (ln.is_heading) y +|= 10;
         if (ln.is_paragraph_end) y +|= pm.para_gap;
+    }
+    if (ctrl.text_sel.matchesPage(ctrl.engine.book_id, ctrl.engine.current_chapter, ctrl.engine.current_page)) {
+        ops += hl_render.drawSelectionHandles(ctx, &ctrl.text_sel);
     }
     return ops;
 }
@@ -725,7 +773,10 @@ fn drawDogEarCorner(ctx: RenderCtx, w: u16, h: u16, rule_y: u16) u32 {
         }
         const rem = sz -| row;
         if (rem > 0) {
-            const shade: u8 = @intCast(84 + (@as(u32, row) * 44) / sz);
+            const shade: u8 = if (ctx.theme.isDark())
+                @intCast(170 -| (@as(u32, row) * 44) / sz)
+            else
+                @intCast(84 + (@as(u32, row) * 44) / sz);
             ctx.surf.hline(x0 +| row, row, rem, ui_gfx.Color.fromGray8(shade));
         }
     }

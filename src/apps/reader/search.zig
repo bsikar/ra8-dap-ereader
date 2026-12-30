@@ -36,6 +36,11 @@ pub const InBookHit = struct {
     }
 };
 
+pub const SearchUiState = struct {
+    window_offset: usize = 0,
+    window_dirty: bool = false,
+};
+
 pub const InBookSearch = struct {
     query_buf: [max_query_len]u8 = @splat(0),
     query_len: u8 = 0,
@@ -44,6 +49,11 @@ pub const InBookSearch = struct {
     hit_count: usize = 0,
     active_hit: usize = 0,
     truncated: bool = false,
+    window_offset: usize = 0,
+    total_matches: usize = 0,
+    chapters_scanned: u16 = 0,
+    total_chapters: u16 = 0,
+    scan_complete: bool = false,
 
     pub fn init() InBookSearch {
         return .{};
@@ -54,6 +64,11 @@ pub const InBookSearch = struct {
         self.hit_count = 0;
         self.active_hit = 0;
         self.truncated = false;
+        self.window_offset = 0;
+        self.total_matches = 0;
+        self.chapters_scanned = 0;
+        self.total_chapters = 0;
+        self.scan_complete = false;
     }
 
     pub fn queryText(self: *const InBookSearch) []const u8 {
@@ -61,12 +76,48 @@ pub const InBookSearch = struct {
     }
 
     pub fn startQuery(self: *InBookSearch, query: []const u8, options: SearchOptions) void {
+        self.startQueryWindow(query, options, 0);
+    }
+
+    /// Starts a windowed query skipping the first `window_offset` matches and
+    /// capturing the next `max_hits` matches while counting exact `total_matches`.
+    pub fn startQueryWindow(self: *InBookSearch, query: []const u8, options: SearchOptions, window_offset: usize) void {
         self.clear();
         const trimmed = std.mem.trim(u8, query, " \t\r\n");
         const n = ui_gfx.utf8SafeLen(trimmed[0..@min(trimmed.len, max_query_len)]);
         @memcpy(self.query_buf[0..n], trimmed[0..n]);
         self.query_len = @intCast(n);
         self.options = options;
+        self.window_offset = window_offset;
+    }
+
+    pub fn hasPrevWindow(self: *const InBookSearch) bool {
+        return self.window_offset > 0;
+    }
+
+    pub fn hasNextWindow(self: *const InBookSearch) bool {
+        return self.window_offset + self.hit_count < self.total_matches;
+    }
+
+    pub fn nextWindowOffset(self: *const InBookSearch) usize {
+        return self.window_offset + max_hits;
+    }
+
+    pub fn prevWindowOffset(self: *const InBookSearch) usize {
+        return self.window_offset -| max_hits;
+    }
+
+    /// Scans a plain-text PDF or DjVu page (`page_index`) and appends hits.
+    pub fn scanPlainPage(self: *InBookSearch, book_id: u32, page_index: u32, page_text: []const u8) usize {
+        const saved_strip = self.options.strip_html;
+        self.options.strip_html = false;
+        defer self.options.strip_html = saved_strip;
+        const before = self.hit_count;
+        const added = self.scanChapter(book_id, 0, page_text, null);
+        for (before..self.hit_count) |idx| {
+            self.hits[idx].page_index = page_index;
+        }
+        return added;
     }
 
     /// Scans `chapter_bytes` (XHTML or plain text) and appends matching hits into `self.hits`.
@@ -155,23 +206,27 @@ pub const InBookSearch = struct {
                         };
 
                         if (left_ok and right_ok) {
-                            if (self.hit_count >= max_hits) {
-                                self.truncated = true;
-                                return added;
+                            const global_idx = self.total_matches;
+                            self.total_matches += 1;
+                            if (global_idx >= self.window_offset) {
+                                if (self.hit_count < max_hits) {
+                                    const match_off = ring_offsets[cand_start];
+                                    const pg: u32 = if (page_index_opt) |pidx| pidx.pageForByteOffset(match_off) else 0;
+                                    var hit = InBookHit{
+                                        .book_id = book_id,
+                                        .spine_index = spine_index,
+                                        .page_index = pg,
+                                        .byte_offset = match_off,
+                                        .match_len = @intCast(needle.len),
+                                    };
+                                    buildSnippet(chapter_bytes, match_off, needle.len, self.options.strip_html, &hit);
+                                    self.hits[self.hit_count] = hit;
+                                    self.hit_count += 1;
+                                    added += 1;
+                                } else {
+                                    self.truncated = true;
+                                }
                             }
-                            const match_off = ring_offsets[cand_start];
-                            const pg: u32 = if (page_index_opt) |pidx| pidx.pageForByteOffset(match_off) else 0;
-                            var hit = InBookHit{
-                                .book_id = book_id,
-                                .spine_index = spine_index,
-                                .page_index = pg,
-                                .byte_offset = match_off,
-                                .match_len = @intCast(needle.len),
-                            };
-                            buildSnippet(chapter_bytes, match_off, needle.len, self.options.strip_html, &hit);
-                            self.hits[self.hit_count] = hit;
-                            self.hit_count += 1;
-                            added += 1;
                         }
                     }
                 }
@@ -447,4 +502,39 @@ test "in-book search runs directly over real inflated Importance of Being Earnes
     }
     try std.testing.expect(total_hits >= 1);
     try std.testing.expect(search.currentHit() != null);
+}
+
+test "RA8FW-2409: windowed in-book search lifts 64-hit cap and scans multi-page PDF text" {
+    var search = InBookSearch.init();
+    // Create 90 occurrences across 3 pages -> window 0 gets 64, window 1 gets remaining 26, total = 90.
+    var page_buf: [600]u8 = undefined;
+    var pos: usize = 0;
+    for (0..30) |_| {
+        const tok = "lemma theorem ";
+        @memcpy(page_buf[pos .. pos + tok.len], tok);
+        pos += tok.len;
+    }
+    const page_txt = page_buf[0..pos];
+
+    search.startQueryWindow("lemma", .{ .whole_word = true }, 0);
+    _ = search.scanPlainPage(9, 0, page_txt);
+    _ = search.scanPlainPage(9, 1, page_txt);
+    _ = search.scanPlainPage(9, 2, page_txt);
+    try std.testing.expectEqual(@as(usize, 90), search.total_matches);
+    try std.testing.expectEqual(@as(usize, max_hits), search.hit_count);
+    try std.testing.expect(search.truncated);
+    try std.testing.expect(search.hasNextWindow());
+    try std.testing.expect(!search.hasPrevWindow());
+
+    // Second window starts at offset 64 -> captures hits 65..90 (26 hits, all on page 2!).
+    const next_off = search.nextWindowOffset();
+    search.startQueryWindow("lemma", .{ .whole_word = true }, next_off);
+    _ = search.scanPlainPage(9, 0, page_txt);
+    _ = search.scanPlainPage(9, 1, page_txt);
+    _ = search.scanPlainPage(9, 2, page_txt);
+    try std.testing.expectEqual(@as(usize, 90), search.total_matches);
+    try std.testing.expectEqual(@as(usize, 26), search.hit_count);
+    try std.testing.expectEqual(@as(u32, 2), search.hits[0].page_index);
+    try std.testing.expect(search.hasPrevWindow());
+    try std.testing.expect(!search.hasNextWindow());
 }

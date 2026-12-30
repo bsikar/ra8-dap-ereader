@@ -351,6 +351,7 @@ pub const ReaderSettings = struct {
     footer_info_mode: FooterInfoMode = .page_count,
     show_status_bar: bool = true,
     font_bold: bool = false,
+    dark_mode: bool = false,
     frontlight: FrontlightState = .{},
     gc16_cadence: u8 = default_gc16_cadence,
     rtl_default: bool = false,
@@ -492,6 +493,19 @@ pub const ReaderSettings = struct {
         self.dirty = true;
     }
 
+    pub fn setDarkMode(self: *ReaderSettings, enabled: bool) void {
+        if (self.dark_mode != enabled) {
+            self.dark_mode = enabled;
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggleDarkMode(self: *ReaderSettings) bool {
+        self.dark_mode = !self.dark_mode;
+        self.dirty = true;
+        return self.dark_mode;
+    }
+
     pub fn setGc16Cadence(self: *ReaderSettings, cadence: u8) void {
         self.gc16_cadence = @min(cadence, max_gc16_cadence);
         self.dirty = true;
@@ -538,7 +552,7 @@ pub const ReaderSettings = struct {
             out,
             "{{\"v\":{d},\"font\":\"{s}\",\"size\":{d},\"mt\":{d},\"mb\":{d},\"ml\":{d},\"mr\":{d}," ++
                 "\"ls\":{d},\"ps\":{d},\"align\":\"{s}\",\"footer\":\"{s}\",\"finfo\":\"{s}\"," ++
-                "\"sb\":{s},\"bold\":{s},\"fl_p\":\"{s}\",\"fl_b\":{d},\"fl_w\":{d},\"gc16\":{d}," ++
+                "\"sb\":{s},\"bold\":{s},\"dark\":{s},\"fl_p\":\"{s}\",\"fl_b\":{d},\"fl_w\":{d},\"gc16\":{d}," ++
                 "\"rtl\":{s},\"tap\":\"{s}\",\"just\":{s},\"prog\":{s},\"clk\":{s},\"crop\":{s}," ++
                 "\"du\":{s},\"a2\":{s}}}",
             .{
@@ -556,6 +570,7 @@ pub const ReaderSettings = struct {
                 norm.footer_info_mode.name(),
                 boolStr(norm.show_status_bar),
                 boolStr(norm.font_bold),
+                boolStr(norm.dark_mode),
                 norm.frontlight.preset.name(),
                 norm.frontlight.brightness_pct,
                 norm.frontlight.warmth_pct,
@@ -622,6 +637,7 @@ pub const ReaderSettings = struct {
                 (parseJsonBool(trimmed, "bold") orelse return error.InvalidJson)
             else
                 false,
+            .dark_mode = parseJsonBool(trimmed, "dark") orelse false,
             .frontlight = .{
                 .preset = try FrontlightPreset.fromName(fl_str),
                 .brightness_pct = parseJsonU8(trimmed, "fl_b") orelse return error.InvalidJson,
@@ -796,6 +812,17 @@ test "gc16 cadence trigger policy" {
     try std.testing.expect(s.shouldTriggerGc16(5));
     s.setGc16Cadence(0);
     try std.testing.expect(s.shouldTriggerGc16(0));
+}
+
+test "dark_mode toggle and JSON persistence round-trip" {
+    var s = ReaderSettings.defaults();
+    try std.testing.expect(!s.dark_mode);
+    try std.testing.expect(s.toggleDarkMode());
+    try std.testing.expect(s.dark_mode and s.isDirty());
+    var buf: [ENCODED_LEN]u8 = undefined;
+    const len = try s.encode(&buf);
+    const dec = try ReaderSettings.decode(buf[0..len]);
+    try std.testing.expect(dec.dark_mode);
 }
 
 test "settings zero-heap JSON encode/decode round-trip and validation" {

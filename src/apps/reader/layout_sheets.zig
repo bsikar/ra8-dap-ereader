@@ -123,11 +123,12 @@ pub const BookActionSheetLayout = struct {
 
 pub const DictActionBarLayout = struct {
     bar: Rect,
-    pills: [3]Rect,
+    pills: [4]Rect,
     color_bar: Rect = .{},
-    color_pills: [4]Rect = @splat(.{}),
+    color_pills: [6]Rect = @splat(.{}),
 
-    pub const color_choices = [_]annotations_mod.HighlightColor{ .yellow, .blue, .pink, .green };
+    /// All 6 `HighlightColor` options (preserving index 1 = `.blue` for existing callers).
+    pub const color_choices = [_]annotations_mod.HighlightColor{ .yellow, .blue, .pink, .green, .orange, .underline };
 
     pub fn compute(popup_bounds: Rect, w: u16, h: u16) DictActionBarLayout {
         if (popup_bounds.w < 120 or popup_bounds.h < 96 or w < 120 or h < 120) {
@@ -136,20 +137,20 @@ pub const DictActionBarLayout = struct {
         const bar_h: u16 = 46;
         const bar_y: u16 = popup_bounds.bottom() -| (bar_h +| 2);
         const bar = Rect.init(popup_bounds.x +| 2, bar_y, popup_bounds.w -| 4, bar_h).clamp(w, h);
-        const inner = bar.insetXY(12, 6);
-        var pills: [3]Rect = @splat(.{});
-        for (0..3) |i| {
-            pills[i] = inner.gridCell(3, 1, @intCast(i), 0, 10, 0);
+        const inner = bar.insetXY(10, 6);
+        var pills: [4]Rect = @splat(.{});
+        for (0..4) |i| {
+            pills[i] = inner.gridCell(4, 1, @intCast(i), 0, 6, 0);
         }
 
         var color_bar = Rect{};
-        var color_pills: [4]Rect = @splat(.{});
+        var color_pills: [6]Rect = @splat(.{});
         if (popup_bounds.h >= 144 and bar.y >= popup_bounds.y +| 76) {
             const cb_h: u16 = 30;
             color_bar = Rect.init(popup_bounds.x +| 2, bar.y -| cb_h, popup_bounds.w -| 4, cb_h).clamp(w, h);
-            const cin = color_bar.insetXY(12, 4);
-            for (0..4) |ci| {
-                color_pills[ci] = cin.gridCell(4, 1, @intCast(ci), 0, 8, 0);
+            const cin = color_bar.insetXY(10, 4);
+            for (0..6) |ci| {
+                color_pills[ci] = cin.gridCell(6, 1, @intCast(ci), 0, 4, 0);
             }
         }
         return .{ .bar = bar, .pills = pills, .color_bar = color_bar, .color_pills = color_pills };
@@ -219,6 +220,12 @@ pub const ConflictLayout = struct {
 
 pub const AnnotationsLayout = struct {
     hdr: DrawerHeaderLayout,
+    filter_bar: Rect,
+    scope_pill: Rect,
+    kind_pills: [4]Rect,
+    color_pill: Rect,
+    export_bar: Rect,
+    export_pills: [3]Rect,
     list_area: Rect,
     scrollbar: Rect,
     footer: Rect,
@@ -231,8 +238,54 @@ pub const AnnotationsLayout = struct {
 
     pub fn compute(w: u16, h: u16) AnnotationsLayout {
         const hdr = DrawerHeaderLayout.compute(w, h);
+        const bx = hdr.body.x;
+        const bw = hdr.body.w;
+
+        // Row 1: Filter chips ([This Book/All Books] [All] [BM] [HL] [Notes] [Color]).
+        const fb_h: u16 = 34;
+        const filter_bar = if (h >= hdr.header.bottom() + fb_h + 100)
+            Rect.init(bx, hdr.header.bottom() +| 8, bw, fb_h).clamp(w, h)
+        else
+            Rect{};
+        var scope_pill = Rect{};
+        var kind_pills: [4]Rect = @splat(.{});
+        var color_pill = Rect{};
+        if (!filter_bar.isEmpty()) {
+            const gap: u16 = if (w < 640) 4 else 8;
+            const scope_w: u16 = @min(@max(bw / 5, 92), 132);
+            const col_w: u16 = if (w >= 540) @min(82, bw / 7) else 0;
+            scope_pill = Rect.init(filter_bar.x, filter_bar.y, scope_w, fb_h);
+            const kind_x = scope_pill.right() +| gap;
+            const kind_right = if (col_w > 0) filter_bar.right() -| (col_w +| gap) else filter_bar.right();
+            if (col_w > 0) {
+                color_pill = Rect.init(filter_bar.right() -| col_w, filter_bar.y, col_w, fb_h);
+            }
+            if (kind_right > kind_x + 40) {
+                const kind_band = Rect.init(kind_x, filter_bar.y, kind_right -| kind_x, fb_h);
+                for (0..4) |i| {
+                    kind_pills[i] = kind_band.gridCell(4, 1, @intCast(i), 0, gap, 0);
+                }
+            }
+        }
+
+        // Row 2: Export action toolbar ([Export MD] [Export JSON] [Export All]).
+        const eb_h: u16 = 32;
+        const eb_y = if (!filter_bar.isEmpty()) filter_bar.bottom() +| 6 else hdr.header.bottom() +| 8;
+        const export_bar = if (h >= eb_y + eb_h + 90)
+            Rect.init(bx, eb_y, bw, eb_h).clamp(w, h)
+        else
+            Rect{};
+        var export_pills: [3]Rect = @splat(.{});
+        if (!export_bar.isEmpty()) {
+            const egap: u16 = if (w < 640) 6 else 10;
+            for (0..3) |i| {
+                export_pills[i] = export_bar.gridCell(3, 1, @intCast(i), 0, egap, 0);
+            }
+        }
+
         const foot_h: u16 = 52;
-        const footer = if (h > hdr.header.bottom() + foot_h + 40)
+        const list_top = if (!export_bar.isEmpty()) export_bar.bottom() +| 10 else if (!filter_bar.isEmpty()) filter_bar.bottom() +| 10 else hdr.body.y;
+        const footer = if (h > list_top + foot_h + 40)
             Rect.init(0, h -| foot_h, w, foot_h)
         else
             Rect{};
@@ -241,23 +294,28 @@ pub const AnnotationsLayout = struct {
         var next_pill = Rect{};
         if (!footer.isEmpty()) {
             const fin = footer.insetXY(16, 8);
-            const bw: u16 = @min(108, fin.w / 3);
+            const bw_p: u16 = @min(108, fin.w / 3);
             const gap: u16 = 8;
-            prev_pill = Rect.init(fin.x, fin.y, bw, fin.h);
-            next_pill = Rect.init(fin.right() -| bw, fin.y, bw, fin.h);
+            prev_pill = Rect.init(fin.x, fin.y, bw_p, fin.h);
+            next_pill = Rect.init(fin.right() -| bw_p, fin.y, bw_p, fin.h);
             const lx = prev_pill.right() +| gap;
             page_label = Rect.init(lx, fin.y, next_pill.x -| (lx +| gap), fin.h);
         }
-        const list_top = hdr.body.y;
         const list_bot = if (!footer.isEmpty()) footer.y -| 8 else h -| 12;
         const list_h = list_bot -| list_top;
-        const list_area = Rect.init(hdr.body.x, list_top, hdr.body.w -| 14, list_h);
+        const list_area = Rect.init(bx, list_top, bw -| 14, list_h);
         const scrollbar = if (w >= 120 and list_h >= 40)
             Rect.init(w -| 14, list_top, 6, list_h)
         else
             Rect{};
         return .{
             .hdr = hdr,
+            .filter_bar = filter_bar,
+            .scope_pill = scope_pill,
+            .kind_pills = kind_pills,
+            .color_pill = color_pill,
+            .export_bar = export_bar,
+            .export_pills = export_pills,
             .list_area = list_area,
             .scrollbar = scrollbar,
             .footer = footer,
@@ -280,9 +338,17 @@ pub const AnnotationsLayout = struct {
 
     pub fn deletePillRect(row: Rect) Rect {
         if (row.w < 140 or row.h < 40) return .{};
-        const dw: u16 = 66;
+        const dw: u16 = 62;
         const dh: u16 = 34;
-        return Rect.init(row.right() -| (dw +| 12), row.y +| (row.h -| dh) / 2, dw, dh);
+        return Rect.init(row.right() -| (dw +| 10), row.y +| (row.h -| dh) / 2, dw, dh);
+    }
+
+    pub fn editPillRect(row: Rect) Rect {
+        const del = deletePillRect(row);
+        if (del.isEmpty() or row.w < 230) return .{};
+        const ew: u16 = 62;
+        const eh: u16 = 34;
+        return Rect.init(del.x -| (ew +| 6), row.y +| (row.h -| eh) / 2, ew, eh);
     }
 };
 

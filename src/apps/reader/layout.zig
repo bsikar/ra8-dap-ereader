@@ -551,6 +551,9 @@ pub const SettingsLayout = struct {
     status_bar_row: Rect,
     status_bar_label: Rect,
     status_bar_pills: [2]Rect,
+    dark_mode_row: Rect,
+    dark_mode_label: Rect,
+    dark_mode_toggle: Rect,
     tap_zone_card: Rect,
     tap_zone_pills: [4]Rect,
     tap_zone_diagram: Rect,
@@ -666,55 +669,72 @@ pub const SettingsLayout = struct {
         const info_y: u16 = align_y +| 100;
         const layout_info_card = if (h >= info_y + 62) Rect.init(pad_x, info_y, row_w, 60) else Rect{};
 
-        // Tab 2: Display (GC16 Refresh, Footer, Status Bar, Tap Zones, RTL, Frontlight).
-        const gc16_card = if (h >= body_y + 86) Rect.init(pad_x, body_y, row_w, 86) else Rect{};
+        // Tab 2: Display (GC16 Refresh, Footer, Status Bar, Dark Mode, Tap Zones, RTL, Frontlight).
+        const tall = h >= 960;
+        const gc16_h: u16 = if (tall) 86 else 82;
+        const gc16_card = if (h >= body_y + gc16_h) Rect.init(pad_x, body_y, row_w, gc16_h) else Rect{};
         var gc16_pills: [5]Rect = @splat(.{});
         if (!gc16_card.isEmpty()) {
-            const g_band = Rect.init(gc16_card.x +| 14, gc16_card.y +| 36, gc16_card.w -| 28, 38);
+            const g_band = Rect.init(gc16_card.x +| 14, gc16_card.y +| 34, gc16_card.w -| 28, 38);
             for (0..5) |i| {
                 gc16_pills[i] = g_band.gridCell(5, 1, @intCast(i), 0, if (compact) 6 else 10, 0);
             }
         }
 
-        const foot_y: u16 = body_y +| 96;
-        const footer_card = if (h >= foot_y + 86) Rect.init(pad_x, foot_y, row_w, 86) else Rect{};
+        const foot_y: u16 = body_y +| gc16_h +| 8;
+        const foot_h: u16 = if (tall) 86 else 82;
+        const footer_card = if (h >= foot_y + foot_h) Rect.init(pad_x, foot_y, row_w, foot_h) else Rect{};
         var footer_pills: [3]Rect = @splat(.{});
         if (!footer_card.isEmpty()) {
-            const f_band = Rect.init(footer_card.x +| 14, footer_card.y +| 36, footer_card.w -| 28, 38);
+            const f_band = Rect.init(footer_card.x +| 14, footer_card.y +| 34, footer_card.w -| 28, 38);
             for (0..3) |i| {
                 footer_pills[i] = f_band.gridCell(3, 1, @intCast(i), 0, if (compact) 6 else 12, 0);
             }
         }
 
-        const sb_y: u16 = foot_y +| 96;
-        const status_bar_row = if (h >= sb_y + 56) Rect.init(pad_x, sb_y, row_w, 56) else Rect{};
+        const sb_y: u16 = foot_y +| foot_h +| 8;
+        const sb_h: u16 = if (tall) 56 else 50;
+        const status_bar_row = if (h >= sb_y + sb_h) Rect.init(pad_x, sb_y, row_w, sb_h) else Rect{};
         var status_bar_pills: [2]Rect = @splat(.{});
         var status_bar_label = Rect{};
         if (!status_bar_row.isEmpty()) {
             const pills_w: u16 = if (compact) 184 else 240;
-            const s_band = Rect.init(status_bar_row.right() -| (pills_w +| 14), status_bar_row.y +| 9, pills_w, 38);
+            const ph_sb: u16 = @min(38, status_bar_row.h -| 12);
+            const s_band = Rect.init(status_bar_row.right() -| (pills_w +| 14), status_bar_row.y +| (status_bar_row.h -| ph_sb) / 2, pills_w, ph_sb);
             for (0..2) |i| {
                 status_bar_pills[i] = s_band.gridCell(2, 1, @intCast(i), 0, 8, 0);
             }
-            status_bar_label = Rect.init(status_bar_row.x +| 14, status_bar_row.y +| 8, s_band.x -| (status_bar_row.x +| 24), 40);
+            status_bar_label = Rect.init(status_bar_row.x +| 14, status_bar_row.y +| 6, s_band.x -| (status_bar_row.x +| 24), status_bar_row.h -| 12);
         }
 
-        const tz_y: u16 = sb_y +| 66;
-        const diag_h: u16 = if (h >= 960) 76 else 52;
-        const tz_card_h: u16 = 86 +| diag_h +| 8;
+        const dm_y: u16 = sb_y +| sb_h +| 8;
+        const dm_h: u16 = if (tall) 56 else 50;
+        const dark_mode_row = if (h >= dm_y + dm_h) Rect.init(pad_x, dm_y, row_w, dm_h) else Rect{};
+        const dark_mode_toggle = if (!dark_mode_row.isEmpty() and dark_mode_row.w >= 240)
+            Rect.init(dark_mode_row.right() -| 110, dark_mode_row.y +| (dark_mode_row.h -| 44) / 2, 96, 44)
+        else
+            Rect{};
+        const dark_mode_label = if (!dark_mode_row.isEmpty())
+            Rect.init(dark_mode_row.x +| 14, dark_mode_row.y +| 6, (if (!dark_mode_toggle.isEmpty()) dark_mode_toggle.x else dark_mode_row.right()) -| (dark_mode_row.x +| 24), dark_mode_row.h -| 12)
+        else
+            Rect{};
+
+        const tz_y: u16 = dm_y +| dm_h +| 8;
+        const diag_h: u16 = if (tall) 76 else 48;
+        const tz_card_h: u16 = 82 +| diag_h +| 8;
         const tap_zone_card = if (h >= tz_y + tz_card_h) Rect.init(pad_x, tz_y, row_w, tz_card_h) else Rect{};
         var tap_zone_pills: [4]Rect = @splat(.{});
         var tap_zone_diagram = Rect{};
         if (!tap_zone_card.isEmpty()) {
-            const tz_band = Rect.init(tap_zone_card.x +| 14, tap_zone_card.y +| 36, tap_zone_card.w -| 28, 38);
+            const tz_band = Rect.init(tap_zone_card.x +| 14, tap_zone_card.y +| 34, tap_zone_card.w -| 28, 38);
             for (0..4) |i| {
                 tap_zone_pills[i] = tz_band.gridCell(4, 1, @intCast(i), 0, if (compact) 4 else 10, 0);
             }
-            tap_zone_diagram = Rect.init(tap_zone_card.x +| 14, tap_zone_card.y +| 82, tap_zone_card.w -| 28, diag_h);
+            tap_zone_diagram = Rect.init(tap_zone_card.x +| 14, tap_zone_card.y +| 78, tap_zone_card.w -| 28, diag_h);
         }
 
         const rtl_y: u16 = tz_y +| tz_card_h +| 8;
-        const rtl_h: u16 = if (h >= 960) 56 else 50;
+        const rtl_h: u16 = if (tall) 56 else 50;
         const rtl_row = if (h >= rtl_y + rtl_h) Rect.init(pad_x, rtl_y, row_w, rtl_h) else Rect{};
         const rtl_toggle = if (!rtl_row.isEmpty() and rtl_row.w >= 240)
             Rect.init(rtl_row.right() -| 110, rtl_row.y +| (rtl_row.h -| 44) / 2, 96, 44)
@@ -814,6 +834,9 @@ pub const SettingsLayout = struct {
             .status_bar_row = status_bar_row,
             .status_bar_label = status_bar_label,
             .status_bar_pills = status_bar_pills,
+            .dark_mode_row = dark_mode_row,
+            .dark_mode_label = dark_mode_label,
+            .dark_mode_toggle = dark_mode_toggle,
             .tap_zone_card = tap_zone_card,
             .tap_zone_pills = tap_zone_pills,
             .tap_zone_diagram = tap_zone_diagram,
@@ -913,7 +936,7 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
             }
         }
 
-        // 4. Settings sheet layout (all 3 KOReader tabs, no dark mode row).
+        // 4. Settings sheet layout (all 3 KOReader tabs including Dark Mode toggle).
         const st = SettingsLayout.compute(w, h);
         try expectDisjointSlice(&.{ st.back_pill, st.header_title });
         try expectDisjointSlice(&st.tab_pills);
@@ -924,7 +947,8 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
         try expectDisjointSlice(&.{ st.header, st.tab_bar, st.margin_preset_card, st.margin_h_row.card, st.margin_v_row.card, st.line_space_row.card, st.para_gap_row.card, st.align_card, st.layout_info_card });
         try expectDisjointSlice(&st.margin_preset_pills);
         try expectDisjointSlice(&st.align_pills);
-        try expectDisjointSlice(&.{ st.header, st.tab_bar, st.gc16_card, st.footer_card, st.status_bar_row, st.tap_zone_card, st.rtl_row, st.frontlight_card });
+        try expectDisjointSlice(&.{ st.header, st.tab_bar, st.gc16_card, st.footer_card, st.status_bar_row, st.dark_mode_row, st.tap_zone_card, st.rtl_row, st.frontlight_card });
+        try expectDisjointSlice(&.{ st.dark_mode_label, st.dark_mode_toggle });
         try expectDisjointSlice(&st.gc16_pills);
         try expectDisjointSlice(&st.footer_pills);
         try expectDisjointSlice(&st.status_bar_pills);
@@ -981,8 +1005,9 @@ test "layout.zig computes non-overlapping in-bounds rects at 1072x1408 and 480x8
 
         // 6. Annotations, Sync, and In-Book Search layouts.
         const ann = AnnotationsLayout.compute(w, h);
-        try expectDisjointSlice(&.{ ann.hdr.header, ann.list_area, ann.footer });
+        try expectDisjointSlice(&.{ ann.hdr.header, ann.filter_bar, ann.export_bar, ann.list_area, ann.footer });
         try expectDisjointSlice(&.{ ann.prev_pill, ann.page_label, ann.next_pill });
+        try expectDisjointSlice(&ann.export_pills);
 
         const sy = SyncLayout.compute(w, h, true);
         try expectDisjointSlice(&.{ sy.hdr.header, sy.lan_card, sy.usb_card, sy.opds_header, sy.opds_list });

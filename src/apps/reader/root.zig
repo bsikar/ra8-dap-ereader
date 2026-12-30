@@ -38,6 +38,11 @@ pub const translate_bridge = @import("translate_bridge.zig");
 pub const vocab_builder = @import("vocab_builder.zig");
 pub const pdf_pages = @import("pdf_pages.zig");
 pub const local_translate_runner = @import("local_translate_runner.zig");
+pub const annotations_ui = @import("annotations_ui.zig");
+pub const render_annotations = @import("render_annotations.zig");
+pub const text_selection = @import("text_selection.zig");
+pub const highlight_render = @import("highlight_render.zig");
+pub const book_search_runner = @import("book_search_runner.zig");
 
 pub const SdDict = sd_dict.SdDict;
 pub const StarDictReader = sd_dict.StarDictReader;
@@ -106,6 +111,10 @@ pub const DictEntry = dict_popup.DictEntry;
 pub const BookCatalogEntry = catalog_scanner.BookCatalogEntry;
 pub const ReadingStats = stats.ReadingStats;
 pub const ImportReport = export_notes.ImportReport;
+pub const NoteExportHook = export_notes.NoteExportHook;
+pub const ExportFormat = export_notes.ExportFormat;
+pub const AnnotationsUiState = annotations_ui.AnnotationsUiState;
+pub const TextSelection = text_selection.TextSelection;
 pub const ReaderApp = app.ReaderApp;
 pub const BookLoaderHook = app.BookLoaderHook;
 pub const StreamBookSourceHook = stream_book.StreamBookSourceHook;
@@ -152,5 +161,10 @@ test {
     _ = vocab_builder;
     _ = pdf_pages;
     _ = local_translate_runner;
+    _ = annotations_ui;
+    _ = render_annotations;
+    _ = text_selection;
+    _ = highlight_render;
+    _ = book_search_runner;
     _ = @import("deep_hardening.zig");
 }

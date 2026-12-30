@@ -12,12 +12,14 @@ const layout_mod = @import("layout.zig");
 const render_mod = @import("render.zig");
 const book_loader_mod = @import("book_loader.zig");
 const stream_book_mod = @import("stream_book.zig");
+const annotations_mod = @import("annotations.zig");
+const text_sel_mod = @import("text_selection.zig");
 
 pub fn handleDictPopupTap(self: anytype, x: u16, y: u16) bool {
     const pb = self.dict_popup.bounds;
     const bar = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h);
 
-    // Highlight color selector pills (Yellow / Blue / Pink / Green).
+    // Highlight color selector pills (all 6 HighlightColor options).
     for (layout_mod.DictActionBarLayout.color_choices, bar.color_pills) |col, cr| {
         if (!cr.isEmpty() and cr.contains(x, y)) {
             self.dict_popup.setSelectedColor(col);
@@ -28,20 +30,43 @@ pub fn handleDictPopupTap(self: anytype, x: u16, y: u16) bool {
     }
 
     for (bar.pills, 0..) |r, idx| {
-        if (!r.contains(x, y)) continue;
+        if (r.isEmpty() or !r.contains(x, y)) continue;
+        // Lexicon miss button 0 = Translate.
         if (!self.dict_popup.entry.found and idx == 0) {
             self.dict_popup.close();
+            self.ctrl.text_sel.clear();
             _ = self.ctrl.toggleTranslateOverlay();
             self.ctrl.pending_refresh = .gc16_full;
             return true;
         }
-        // [Note] opens VirtualKeyboard so user types a real custom note (no hardcoded "Quick note"!).
-        if (self.dict_popup.entry.found and idx == 1) {
-            const qword = self.dict_popup.queryWord();
-            if (self.ctrl.engine.book_open and qword.len > 0) {
-                const n = @min(qword.len, self.pending_note_word_buf.len);
-                @memcpy(self.pending_note_word_buf[0..n], qword[0..n]);
+        // Lexicon hit button 2 = +Span (expand multi-word range selection by 1 word).
+        if (self.dict_popup.entry.found and idx == 2) {
+            if (self.ctrl.text_sel.expandNextWord(&self.ctrl)) {
+                self.dict_popup.setSelectionQuote(self.ctrl.text_sel.quote());
+                self.ctrl.needs_redraw = true;
+                self.ctrl.pending_refresh = .du_fast;
+            }
+            return true;
+        }
+        // [Note] is ALWAYS available: idx==1 on hit, idx==2 on miss -> opens VirtualKeyboard!
+        const is_note = if (self.dict_popup.entry.found) (idx == 1) else (idx == 2);
+        if (is_note) {
+            const qtext = if (self.ctrl.text_sel.isMultiWord())
+                self.ctrl.text_sel.quote()
+            else
+                self.dict_popup.activeQuote();
+            if (self.ctrl.engine.book_open and qtext.len > 0) {
+                const n = ui_gfx.utf8SafeLen(qtext[0..@min(qtext.len, self.pending_note_word_buf.len)]);
+                @memcpy(self.pending_note_word_buf[0..n], qtext[0..n]);
                 self.pending_note_word_len = @intCast(n);
+                self.pending_note_locator = if (self.ctrl.text_sel.active)
+                    self.ctrl.text_sel.toLocator()
+                else
+                    annotations_mod.Locator{
+                        .book_id = self.ctrl.engine.book_id,
+                        .chapter_index = self.ctrl.engine.current_chapter,
+                        .page_index = self.ctrl.engine.current_page,
+                    };
                 self.pending_note_color = self.dict_popup.selected_color;
                 self.pending_note_active = true;
                 self.dict_popup.close();
@@ -52,32 +77,48 @@ pub fn handleDictPopupTap(self: anytype, x: u16, y: u16) bool {
             }
         }
         const do_hl = if (self.dict_popup.entry.found) (idx == 0) else (idx == 1);
-        if (do_hl and self.ctrl.engine.book_open and self.dict_popup.queryWord().len > 0) {
-            _ = self.ctrl.annotations.addHighlight(
-                .{
-                    .book_id = self.ctrl.engine.book_id,
-                    .chapter_index = self.ctrl.engine.current_chapter,
-                    .page_index = self.ctrl.engine.current_page,
-                },
-                self.dict_popup.selected_color,
-                self.dict_popup.queryWord(),
-                "",
-                self.ctrl.now_ts,
-            ) catch {};
-            if (self.on_vocab_save) |cb| cb(
-                self.vocab_ctx,
-                &self.dict_popup,
-                if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "",
-                self.ctrl.now_ts,
-            );
-            self.ctrl.settings_dirty = true;
+        if (do_hl and self.ctrl.engine.book_open) {
+            const qtext = if (self.ctrl.text_sel.isMultiWord())
+                self.ctrl.text_sel.quote()
+            else
+                self.dict_popup.activeQuote();
+            if (qtext.len > 0) {
+                const loc = if (self.ctrl.text_sel.active)
+                    self.ctrl.text_sel.toLocator()
+                else
+                    annotations_mod.Locator{
+                        .book_id = self.ctrl.engine.book_id,
+                        .chapter_index = self.ctrl.engine.current_chapter,
+                        .page_index = self.ctrl.engine.current_page,
+                    };
+                if (self.ctrl.annotations.addHighlight(loc, self.dict_popup.selected_color, qtext, "", self.ctrl.now_ts)) |_| {
+                    if (self.on_vocab_save) |cb| cb(
+                        self.vocab_ctx,
+                        &self.dict_popup,
+                        if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "",
+                        self.ctrl.now_ts,
+                    );
+                    self.ctrl.setStatusNotice("Highlight saved");
+                    self.ctrl.settings_dirty = true;
+                } else |err| {
+                    self.ctrl.setStatusNotice(if (err == error.StoreFull) "Annotations full (128 max) - delete or export" else "Highlight failed");
+                }
+            }
         }
         self.dict_popup.close();
+        self.ctrl.text_sel.clear();
         self.ctrl.needs_redraw = true;
         self.ctrl.pending_refresh = .gc16_full;
         return true;
     }
+    // Check if user tapped a selection handle to begin dragging or tapped another word to extend selection.
+    const handle = self.ctrl.text_sel.hitTestHandle(x, y);
+    if (handle != .none) {
+        self.ctrl.text_sel.dragging = handle;
+        return true;
+    }
     _ = self.dict_popup.handleTap(x, y);
+    if (!self.dict_popup.visible) self.ctrl.text_sel.clear();
     self.ctrl.needs_redraw = true;
     self.ctrl.pending_refresh = .du_fast;
     return true;
@@ -99,8 +140,27 @@ pub noinline fn handleTouch(self: anytype, ctx: *os.AppContext, t: os.TouchEvent
         self.last_tap_mutated_reading = false;
         return switch (t.action) {
             .tap => handleDictPopupTap(self, t.x, t.y),
-            .swipe_left, .swipe_right, .swipe_up, .swipe_down, .pinch_in, .pinch_out, .long_press, .move => true,
-            .down, .up, .cancel => false,
+            .move => blk: {
+                if (self.ctrl.text_sel.active) {
+                    if (text_sel_mod.hitTestProseWordPos(&self.ctrl, t.x, t.y)) |pos| {
+                        self.ctrl.text_sel.extendToHit(&self.ctrl, pos, self.ctrl.text_sel.dragging == .start);
+                        self.dict_popup.setSelectionQuote(self.ctrl.text_sel.quote());
+                        self.ctrl.needs_redraw = true;
+                        self.ctrl.pending_refresh = .du_fast;
+                    }
+                }
+                break :blk true;
+            },
+            .swipe_left, .swipe_right, .swipe_up, .swipe_down, .pinch_in, .pinch_out, .long_press => true,
+            .down => blk: {
+                const h = self.ctrl.text_sel.hitTestHandle(t.x, t.y);
+                if (h != .none) self.ctrl.text_sel.dragging = h;
+                break :blk false;
+            },
+            .up, .cancel => blk: {
+                self.ctrl.text_sel.dragging = .none;
+                break :blk false;
+            },
         };
     }
     return switch (t.action) {
@@ -185,6 +245,9 @@ pub noinline fn handleTouch(self: anytype, ctx: *os.AppContext, t: os.TouchEvent
         },
         .long_press => if (self.ctrl.screen == .reading) blk: {
             var word_buf: [48]u8 = undefined;
+            if (text_sel_mod.hitTestProseWordPos(&self.ctrl, t.x, t.y)) |pos| {
+                self.ctrl.text_sel.beginFromHit(&self.ctrl, pos);
+            }
             if (render_mod.hitTestProseWordRect(&self.ctrl, t.x, t.y, &word_buf)) |hit| {
                 _ = self.dict_popup.openForWordAtRect(
                     hit.word,
@@ -192,6 +255,9 @@ pub noinline fn handleTouch(self: anytype, ctx: *os.AppContext, t: os.TouchEvent
                     self.ctrl.engine.viewport_w,
                     self.ctrl.engine.viewport_h,
                 );
+                if (self.ctrl.text_sel.isMultiWord()) {
+                    self.dict_popup.setSelectionQuote(self.ctrl.text_sel.quote());
+                }
                 self.ctrl.needs_redraw = true;
                 self.ctrl.pending_refresh = .du_fast;
                 break :blk true;
@@ -266,12 +332,14 @@ pub fn handleButton(self: anytype, ctx: *os.AppContext, b: os.ButtonEvent) bool 
         return switch (b.button) {
             .back => blk: {
                 self.dict_popup.close();
+                self.ctrl.text_sel.clear();
                 self.ctrl.needs_redraw = true;
                 self.ctrl.pending_refresh = .gc16_full;
                 break :blk true;
             },
             .home => blk: {
                 self.dict_popup.close();
+                self.ctrl.text_sel.clear();
                 _ = self.stats.endSession(ctx.uptime_ms / 1000);
                 self.ctrl.onSuspend();
                 ctx.goHome() catch {};

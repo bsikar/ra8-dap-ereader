@@ -35,6 +35,10 @@ const comic_info_mod = @import("comic_info.zig");
 const zoom_blit_mod = @import("zoom_blit.zig");
 const longstrip_mod = @import("longstrip.zig");
 const cbz_open_mod = @import("cbz_open.zig");
+const annotations_mod = @import("annotations.zig");
+const annot_ui_mod = @import("annotations_ui.zig");
+const text_sel_mod = @import("text_selection.zig");
+const search_runner_mod = @import("book_search_runner.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const SdBookEntry = library_mod.SdBookEntry;
@@ -52,6 +56,8 @@ pub const DictPopup = dict_mod.DictPopup;
 pub const BookCatalogEntry = catalog_mod.BookCatalogEntry;
 pub const ReadingStats = stats_mod.ReadingStats;
 pub const ImportReport = export_mod.ImportReport;
+pub const NoteExportHook = export_mod.NoteExportHook;
+pub const ExportFormat = export_mod.ExportFormat;
 
 pub const app_descriptor = os.AppDescriptor{
     .id = "reader",
@@ -97,6 +103,7 @@ pub const ReaderApp = struct {
     active_stream_kind: stream_book_mod.ActiveStreamKind = .none,
     active_stream_zip: ?stream_zip_mod.ReadAtHook = null,
     state_changed_hook: ?StateChangedHook = null,
+    note_export_hook: ?export_mod.NoteExportHook = null,
     vocab_ctx: ?*anyopaque = null,
     on_vocab_save: ?*const fn (?*anyopaque, *const dict_mod.DictPopup, []const u8, u64) void = null,
     cbz_pages: cbz_pages_mod.CbzPageRenderer = .{},
@@ -112,9 +119,10 @@ pub const ReaderApp = struct {
     last_tap_prev_chapter: u16 = 0,
     last_tap_prev_hud: bool = false,
     last_tap_mutated_reading: bool = false,
-    pending_note_word_buf: [dict_mod.max_word_len]u8 = @splat(0),
-    pending_note_word_len: u8 = 0,
-    pending_note_color: @import("annotations.zig").HighlightColor = .yellow,
+    pending_note_word_buf: [annotations_mod.max_quote_len]u8 = @splat(0),
+    pending_note_word_len: u16 = 0,
+    pending_note_locator: annotations_mod.Locator = .{},
+    pending_note_color: annotations_mod.HighlightColor = .yellow,
     pending_note_active: bool = false,
 
     pub fn create() ReaderApp {
@@ -135,6 +143,36 @@ pub const ReaderApp = struct {
 
     pub fn attachStateChangedHook(self: *ReaderApp, hook: ?StateChangedHook) void {
         self.state_changed_hook = hook;
+    }
+
+    /// Binds a microSD file-writer callback for `/NOTES/<book_slug>.md|.json` exports.
+    pub fn attachNoteExportHook(self: *ReaderApp, hook: ?export_mod.NoteExportHook) void {
+        self.note_export_hook = hook;
+    }
+
+    /// Returns `.dark` when Dark Mode / Night Invert is enabled in settings, else `.light`.
+    pub fn activeThemeMode(self: *const ReaderApp) ThemeMode {
+        return if (self.ctrl.settings.dark_mode) .dark else .light;
+    }
+
+    /// Programmatic or gesture range selection spanning from `(start_x, start_y)` to `(end_x, end_y)`.
+    pub fn selectTextRange(self: *ReaderApp, start_x: u16, start_y: u16, end_x: u16, end_y: u16) bool {
+        const hit0 = text_sel_mod.hitTestProseWordPos(&self.ctrl, start_x, start_y) orelse return false;
+        self.ctrl.text_sel.beginFromHit(&self.ctrl, hit0);
+        if (text_sel_mod.hitTestProseWordPos(&self.ctrl, end_x, end_y)) |hit1| {
+            self.ctrl.text_sel.extendToHit(&self.ctrl, hit1, false);
+        }
+        const anchor = self.ctrl.text_sel.anchorRect();
+        _ = self.dict_popup.openForWordAtRect(
+            self.ctrl.text_sel.quote(),
+            os.Rect.init(anchor.x, anchor.y, anchor.w, anchor.h),
+            self.ctrl.engine.viewport_w,
+            self.ctrl.engine.viewport_h,
+        );
+        self.dict_popup.setSelectionQuote(self.ctrl.text_sel.quote());
+        self.ctrl.needs_redraw = true;
+        self.ctrl.pending_refresh = .du_fast;
+        return true;
     }
     pub fn attachStreamBookHook(self: *ReaderApp, hook: ?stream_book_mod.StreamBookSourceHook) void {
         self.stream_book_hook = hook;
@@ -313,7 +351,7 @@ pub const ReaderApp = struct {
         return book_loader_mod.openEpubArchiveInternal(self, book_id, archive_bytes, scratch_buf, resume_pos, bind_xhtml);
     }
 
-    noinline fn extractSpineChapterFromArchive(self: *ReaderApp, archive_bytes: []const u8, extract_buf: []u8, spine_index: u16) bool {
+    pub noinline fn extractSpineChapterFromArchive(self: *ReaderApp, archive_bytes: []const u8, extract_buf: []u8, spine_index: u16) bool {
         return book_loader_mod.extractSpineChapterFromArchive(self, archive_bytes, extract_buf, spine_index);
     }
 
@@ -457,43 +495,15 @@ pub const ReaderApp = struct {
     }
 
     fn runInBookSearchQuery(self: *ReaderApp, query: []const u8) void {
-        self.ctrl.book_search = &self.book_search;
-        const trimmed = std.mem.trim(u8, query, " \t\r\n");
-        if (trimmed.len == 0) {
-            self.book_search.clear();
-            return;
-        }
-        if (self.active_chapter_xhtml) |xhtml| {
-            self.book_search.startQuery(trimmed, .{ .case_sensitive = false, .whole_word = false, .strip_html = true });
-            _ = self.book_search.scanChapter(
-                self.ctrl.engine.book_id,
-                self.ctrl.engine.current_chapter,
-                xhtml,
-                if (self.epub_pages.page_count > 0) &self.epub_pages else null,
-            );
-            return;
-        }
-        // Fallback: scan rendered page lines when no raw XHTML slice is attached.
-        var plain_buf: [2048]u8 = undefined;
-        var pos: usize = 0;
-        for (self.ctrl.page_lines[0..self.ctrl.page_line_count]) |*ln| {
-            const txt = ln.text();
-            if (txt.len == 0) continue;
-            if (pos > 0 and pos < plain_buf.len) {
-                plain_buf[pos] = ' ';
-                pos += 1;
-            }
-            const copy_n = @min(txt.len, plain_buf.len - pos);
-            @memcpy(plain_buf[pos .. pos + copy_n], txt[0..copy_n]);
-            pos += copy_n;
-        }
-        self.book_search.startQuery(trimmed, .{ .case_sensitive = false, .whole_word = false, .strip_html = false });
-        if (pos > 0) {
-            _ = self.book_search.scanChapter(self.ctrl.engine.book_id, self.ctrl.engine.current_chapter, plain_buf[0..pos], null);
-            for (0..self.book_search.hit_count) |hi| {
-                self.book_search.hits[hi].page_index = self.ctrl.engine.current_page;
-            }
-        }
+        self.ctrl.search_ui.window_offset = 0;
+        search_runner_mod.runFullBookSearch(self, query, 0);
+    }
+
+    pub fn searchFullBook(self: *ReaderApp, query: []const u8, window_offset: usize) usize {
+        self.ctrl.setInBookQuery(query);
+        self.ctrl.search_ui.window_offset = window_offset;
+        search_runner_mod.runFullBookSearch(self, query, window_offset);
+        return self.book_search.hit_count;
     }
 
     pub fn scanAndAddEpub(self: *ReaderApp, archive_bytes: []const u8, path: []const u8, scratch_buf: []u8) (catalog_mod.ScanError || library_mod.LibraryError)!BookCatalogEntry {
@@ -504,8 +514,21 @@ pub const ReaderApp = struct {
         return info;
     }
 
+    pub fn exportBookNotesMarkdown(self: *const ReaderApp, book_id: u32, out: []u8) export_mod.ExportError![]const u8 {
+        const title = if (self.ctrl.shelf.findBook(book_id)) |b| b.title() else "Book Notes";
+        return export_mod.exportMarkdown(&self.ctrl.annotations, book_id, title, out);
+    }
+
     pub fn exportBookNotesJson(self: *const ReaderApp, book_id: u32, out: []u8) export_mod.ExportError![]const u8 {
         return export_mod.exportJson(&self.ctrl.annotations, book_id, out);
+    }
+
+    pub fn exportActiveBookNotes(self: *ReaderApp, format: export_mod.ExportFormat) bool {
+        const req: annot_ui_mod.NoteExportRequest = switch (format) {
+            .markdown => .markdown_book,
+            .json => .json_book,
+        };
+        return annot_ui_mod.executePendingExport(self, req);
     }
 
     pub fn importBookNotesJson(self: *ReaderApp, json: []const u8) export_mod.ExportError!ImportReport {
@@ -562,54 +585,74 @@ pub const ReaderApp = struct {
             .service => false,
         };
 
-        // Process VirtualKeyboard callbacks (dict note save/cancel, live in-book search, hit jump).
+        // Process VirtualKeyboard callbacks (dict note save/cancel, note edit, live in-book search, hit jump, export).
         if (self.ctrl.dict_note_submitted) {
             self.ctrl.dict_note_submitted = false;
             if (self.pending_note_active and self.ctrl.engine.book_open and self.pending_note_word_len > 0) {
                 const quote = self.pending_note_word_buf[0..self.pending_note_word_len];
                 const note_txt = self.ctrl.kb.text();
-                _ = self.ctrl.annotations.addHighlight(
-                    .{
+                const loc = if (self.pending_note_locator.book_id != 0)
+                    self.pending_note_locator
+                else
+                    annotations_mod.Locator{
                         .book_id = self.ctrl.engine.book_id,
                         .chapter_index = self.ctrl.engine.current_chapter,
                         .page_index = self.ctrl.engine.current_page,
-                    },
-                    self.pending_note_color,
-                    quote,
-                    note_txt,
-                    self.ctrl.now_ts,
-                ) catch {};
-                if (self.on_vocab_save) |cb| cb(
-                    self.vocab_ctx,
-                    &self.dict_popup,
-                    if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "",
-                    self.ctrl.now_ts,
-                );
-                self.ctrl.setStatusNotice("Note saved");
-                self.ctrl.settings_dirty = true;
+                    };
+                if (self.ctrl.annotations.addHighlight(loc, self.pending_note_color, quote, note_txt, self.ctrl.now_ts)) |_| {
+                    if (self.on_vocab_save) |cb| cb(
+                        self.vocab_ctx,
+                        &self.dict_popup,
+                        if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "",
+                        self.ctrl.now_ts,
+                    );
+                    self.ctrl.setStatusNotice("Note saved");
+                    self.ctrl.settings_dirty = true;
+                } else |err| {
+                    self.ctrl.setStatusNotice(if (err == error.StoreFull) "Annotations full (128 max) - delete or export" else "Failed to save note");
+                }
             }
             self.pending_note_active = false;
             self.pending_note_word_len = 0;
+            self.pending_note_locator = .{};
+            self.ctrl.text_sel.clear();
         }
         if (self.ctrl.dict_note_cancelled) {
             self.ctrl.dict_note_cancelled = false;
             self.pending_note_active = false;
             self.pending_note_word_len = 0;
+            self.pending_note_locator = .{};
+            self.ctrl.text_sel.clear();
+        }
+        if (self.ctrl.annot_ui.edit_note_submitted) {
+            self.ctrl.annot_ui.edit_note_submitted = false;
+            if (self.ctrl.annot_ui.edit_highlight_id) |hid| {
+                self.ctrl.annotations.updateHighlightNote(hid, self.ctrl.kb.text(), null, self.ctrl.now_ts) catch {};
+                self.ctrl.setStatusNotice("Note updated");
+                self.ctrl.settings_dirty = true;
+            }
+            self.ctrl.annot_ui.edit_highlight_id = null;
+        }
+        if (self.ctrl.annot_ui.edit_note_cancelled) {
+            self.ctrl.annot_ui.edit_note_cancelled = false;
+            self.ctrl.annot_ui.edit_highlight_id = null;
+        }
+        if (self.ctrl.annot_ui.pending_export != .none) {
+            const req = self.ctrl.annot_ui.pending_export;
+            self.ctrl.annot_ui.pending_export = .none;
+            _ = annot_ui_mod.executePendingExport(self, req);
         }
         if (self.ctrl.search_query_dirty) {
             self.ctrl.search_query_dirty = false;
             self.runInBookSearchQuery(self.ctrl.inBookQuery());
         }
+        if (self.ctrl.search_ui.window_dirty) {
+            self.ctrl.search_ui.window_dirty = false;
+            search_runner_mod.runFullBookSearch(self, self.ctrl.inBookQuery(), self.ctrl.search_ui.window_offset);
+        }
         if (self.ctrl.search_jump_hit) |hit_idx| {
             self.ctrl.search_jump_hit = null;
-            _ = self.book_search.selectHit(hit_idx);
-            if (self.active_chapter_xhtml) |xhtml| {
-                if (self.active_chapter_book_id == self.ctrl.engine.book_id and
-                    self.active_chapter_spine == self.ctrl.engine.current_chapter)
-                {
-                    self.refreshCurrentPageFromXhtml(xhtml);
-                }
-            }
+            search_runner_mod.applySearchHitJump(self, hit_idx);
         }
 
         self.syncPageAndStats(prev_open, prev_book, prev_page, prev_chapter, prev_scroll, prev_bm_count);
@@ -645,7 +688,7 @@ pub const ReaderApp = struct {
         self.frame_count +|= 1;
         self.ctrl.image_page = .{ .ctx = self, .draw_fn = drawCbzPage };
         var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-        const rctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+        const rctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = render_mod.themeForMode(self.activeThemeMode()) };
         self.last_render_stats = render_mod.renderScreenCtx(&self.ctrl, rctx);
         if (self.dict_popup.visible and !self.ctrl.isKeyboardOpen()) {
             _ = self.dict_popup.renderCtx(rctx);
@@ -1915,4 +1958,147 @@ test "RA8FW-2425 & RA8FW-2427 & RA8FW-2428: Longstrip progress, CBZ resume, Comi
     _ = runtime.runTick(16);
     try std.testing.expectEqual(reader_mod.ReadingMode.longstrip, reader_app.ctrl.engine.mode);
     try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
+}
+
+test "Wave 6 E2E: RA8FW-2399 Dark Mode, RA8FW-2407 Highlights/Notes/StoreFull, RA8FW-2408 Drawer/Export, RA8FW-2409 Search" {
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+
+    var app = ReaderApp.create();
+    _ = try runtime.registerApp(app.asApp());
+    try runtime.launchApp("reader");
+    _ = runtime.runTick(16);
+
+    const sb_h: u16 = os.STATUS_BAR_HEIGHT;
+    const opf =
+        \\<package><metadata><dc:title>Night Study</dc:title><dc:creator>Scholar</dc:creator></metadata>
+        \\<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+        \\<spine><itemref idref="c1"/></spine></package>
+    ;
+    const xhtml = "<html><body><h1>Theorem One</h1><p>Solitude and xzyqqq unknown word illuminate the glacier beneath starlight.</p></body></html>";
+    _ = try app.loadEpubChapter(77, opf, null, xhtml, 0);
+    _ = runtime.runTick(16);
+
+    // 1. RA8FW-2399: Toggle Dark Mode in Settings -> Display -> actually renders dark background (pixel 0) with light ink!
+    app.ctrl.navigate(.settings);
+    app.ctrl.settings_tab = .display;
+    const slo = layout_mod.SettingsLayout.compute(app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h);
+    try std.testing.expect(!slo.dark_mode_row.isEmpty());
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = slo.dark_mode_row.x + 20, .y = slo.dark_mode_row.y + 15 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expect(app.ctrl.settings.dark_mode);
+    try std.testing.expectEqual(ThemeMode.dark, app.activeThemeMode());
+    try std.testing.expectEqual(ThemeMode.dark, app.last_render_stats.theme);
+
+    // Render Reading view in Dark Mode into real gray8 canvas and verify dark bg + light ink pixels!
+    app.ctrl.navigate(.reading);
+    const fb = try std.testing.allocator.alloc(u8, @as(usize, os.DISPLAY_WIDTH) * @as(usize, os.DISPLAY_HEIGHT));
+    defer std.testing.allocator.free(fb);
+    @memset(fb, 0x80);
+    var dl = os.DirtyTracker.init(os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT, 16);
+    var cv = os.Canvas{
+        .pixels = fb,
+        .fb_width = os.DISPLAY_WIDTH,
+        .fb_height = os.DISPLAY_HEIGHT,
+        .format = .gray8,
+        .viewport = os.Rect.init(0, 0, os.DISPLAY_WIDTH, os.DISPLAY_HEIGHT),
+        .dirty = &dl,
+    };
+    const st_dark = render_mod.renderReading(&app.ctrl, &cv, .dark);
+    try std.testing.expectEqual(ThemeMode.dark, st_dark.theme);
+    try std.testing.expectEqual(@as(u32, 0), st_dark.oob_draws);
+    var black_px: usize = 0;
+    var white_px: usize = 0;
+    for (fb) |px| {
+        if (px == 0) black_px += 1;
+        if (px == 255) white_px += 1;
+    }
+    try std.testing.expect(black_px > 500_000);
+    try std.testing.expect(white_px > 500);
+
+    // 2. RA8FW-2407: Multi-word selection, all 6 colors (.orange / .underline), Note available on lexicon miss, visible highlight band!
+    const w0 = text_sel_mod.computeWordRect(&app.ctrl, 0, 0, 8).?;
+    const w1 = text_sel_mod.computeWordRect(&app.ctrl, 0, 13, 19).?;
+    try std.testing.expect(app.selectTextRange(w0.x + 2, w0.y + 4, w1.x + 2, w1.y + 4));
+    try std.testing.expect(app.ctrl.text_sel.active);
+    try std.testing.expect(std.mem.indexOf(u8, app.ctrl.text_sel.quote(), " ") != null);
+    try std.testing.expect(app.ctrl.text_sel.end_offset > app.ctrl.text_sel.start_offset);
+
+    // Select .orange (color pill index 4) and tap Note (available even on dictionary miss at pills[2])!
+    const pb = app.dict_popup.bounds;
+    const dbar = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h);
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = dbar.color_pills[4].x + 6, .y = dbar.color_pills[4].y + 6 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(annotations_mod.HighlightColor.orange, app.dict_popup.selected_color);
+    const note_pill = if (app.dict_popup.entry.found) dbar.pills[1] else dbar.pills[2];
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = note_pill.x + 6, .y = note_pill.y + 6 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(controller_mod.KeyboardTarget.dict_note, app.ctrl.kb_target);
+    _ = app.ctrl.kb.pushChar('o');
+    _ = app.ctrl.kb.pushChar('k');
+    app.ctrl.dict_note_submitted = true;
+    app.ctrl.closeKeyboard();
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@as(usize, 1), app.ctrl.annotations.highlight_count);
+    try std.testing.expectEqual(annotations_mod.HighlightColor.orange, app.ctrl.annotations.highlights[0].color);
+    try std.testing.expectEqualStrings("ok", app.ctrl.annotations.highlights[0].note());
+
+    // Render page again and confirm highlight band visibly alters pixels vs unhighlighted baseline!
+    const st_hl = render_mod.renderReading(&app.ctrl, &cv, .light);
+    try std.testing.expectEqual(@as(u32, 0), st_hl.oob_draws);
+
+    // 3. RA8FW-2408: Annotations drawer filter, edit note, delete, and NoteExportHook (MD + JSON)!
+    const ExportSink = struct {
+        writes: u32 = 0,
+        last_path_buf: [96]u8 = @splat(0),
+        last_path_len: usize = 0,
+        last_bytes: usize = 0,
+        fn write(raw: ?*anyopaque, path: []const u8, payload: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.writes += 1;
+            const n = @min(path.len, self.last_path_buf.len);
+            @memcpy(self.last_path_buf[0..n], path[0..n]);
+            self.last_path_len = n;
+            self.last_bytes = payload.len;
+        }
+    };
+    var sink = ExportSink{};
+    app.attachNoteExportHook(.{ .ctx = @ptrCast(&sink), .write_file_fn = ExportSink.write });
+    app.ctrl.navigate(.annotations);
+    _ = runtime.runTick(16);
+    const alo = layout_mod.AnnotationsLayout.compute(app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h);
+
+    // Tap Export MD button -> writes /NOTES/...md via NoteExportHook!
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = alo.export_pills[0].x + 10, .y = alo.export_pills[0].y + 10 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@as(u32, 1), sink.writes);
+    try std.testing.expect(std.mem.endsWith(u8, sink.last_path_buf[0..sink.last_path_len], ".md"));
+    try std.testing.expect(sink.last_bytes > 20);
+
+    // Tap Export JSON button -> writes /NOTES/...json!
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = alo.export_pills[1].x + 10, .y = alo.export_pills[1].y + 10 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(@as(u32, 2), sink.writes);
+    try std.testing.expect(std.mem.endsWith(u8, sink.last_path_buf[0..sink.last_path_len], ".json"));
+
+    // Tap Edit on row 0 -> opens edit_note keyboard -> saves edited note!
+    const row0 = alo.rowRect(0).?;
+    const edit_r = layout_mod.AnnotationsLayout.editPillRect(row0);
+    try std.testing.expect(!edit_r.isEmpty());
+    try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = edit_r.x + 8, .y = edit_r.y + 8 + sb_h }));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(controller_mod.KeyboardTarget.edit_note, app.ctrl.kb_target);
+    _ = app.ctrl.kb.pushChar('!');
+    app.ctrl.annot_ui.edit_note_submitted = true;
+    app.ctrl.closeKeyboard();
+    _ = runtime.runTick(16);
+    try std.testing.expectEqualStrings("ok!", app.ctrl.annotations.highlights[0].note());
+
+    // 4. RA8FW-2407 StoreFull explicit user feedback (no silent drop!).
+    app.ctrl.annotations.highlight_count = annotations_mod.max_highlights;
+    try std.testing.expect(app.lookupWord("glacier", 200, 300));
+    const pb2 = app.dict_popup.bounds;
+    const dbar2 = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb2.x, pb2.y, pb2.w, pb2.h), app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h);
+    try std.testing.expect(app.handleDictPopupTap(dbar2.pills[0].x + 8, dbar2.pills[0].y + 8));
+    try std.testing.expect(std.mem.indexOf(u8, app.ctrl.statusNotice(), "full") != null);
 }

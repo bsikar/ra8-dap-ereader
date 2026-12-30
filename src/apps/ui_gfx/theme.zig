@@ -1,8 +1,9 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Semantic theme palette for `ra8-dap-ereader` (`epaper_light` E-Paper preset)
-//! with configurable global UI text scale multiplier (`ui_scale_pct`).
+//! Semantic theme palettes for `ra8-dap-ereader` (`epaper_light` and
+//! `epaper_dark` E-Paper presets) with configurable global UI text scale
+//! multiplier (`ui_scale_pct`).
 
 const std = @import("std");
 const surface = @import("surface.zig");
@@ -103,6 +104,16 @@ pub const Theme = struct {
         return .{ .px_height = clamped, .bold = base.bold };
     }
 
+    /// Returns true when the theme renders light ink on a dark background.
+    pub fn isDark(self: *const Theme) bool {
+        return self.bg.toGray8() < self.ink.toGray8();
+    }
+
+    /// Selects `epaper_dark` or `epaper_light` by boolean flag.
+    pub fn forDarkMode(dark: bool) *const Theme {
+        return if (dark) &epaper_dark else &epaper_light;
+    }
+
     /// Warm crisp monochrome E-Paper daylight theme (Kindle / Braun / Leica aesthetic).
     pub const epaper_light = Theme{
         .bg = Color.white,
@@ -125,4 +136,40 @@ pub const Theme = struct {
         .prefer_borders = true,
         .ui_scale_pct = ui_scale_default_pct,
     };
+
+    /// High-contrast night-invert E-Paper dark theme (pure white ink on true black).
+    pub const epaper_dark = Theme{
+        .bg = Color.black,
+        .surface = Color.ink_soft,
+        .surface_alt = Color.dark_gray,
+        .ink = Color.white,
+        .ink_soft = Color.paper_warm,
+        .muted = Color.silver,
+        .border = Color.slate,
+        .border_strong = Color.paper_tint,
+        .accent = Color.white,
+        .accent_fg = Color.black,
+        .track = Color.dark_gray,
+        .danger = Color.paper_warm,
+        .shadow_tint = Color.ink_soft,
+        .radius_card = 14,
+        .radius_pill = 36,
+        .pad_screen = 28,
+        .card_elevation = 2,
+        .prefer_borders = true,
+        .ui_scale_pct = ui_scale_default_pct,
+    };
 };
+
+test "Theme.epaper_dark provides inverted night palette with high contrast" {
+    try std.testing.expect(!Theme.epaper_light.isDark());
+    try std.testing.expect(Theme.epaper_dark.isDark());
+    try std.testing.expectEqual(@as(u8, 0), Theme.epaper_dark.bg.toGray8());
+    try std.testing.expectEqual(@as(u8, 255), Theme.epaper_dark.ink.toGray8());
+    try std.testing.expect(Theme.epaper_dark.accent.toGray8() > Theme.epaper_dark.accent_fg.toGray8());
+    try std.testing.expect(Theme.forDarkMode(true) == &Theme.epaper_dark);
+    try std.testing.expect(Theme.forDarkMode(false) == &Theme.epaper_light);
+    const scaled = Theme.epaper_dark.withUiScale(150);
+    try std.testing.expect(scaled.isDark());
+    try std.testing.expectEqual(@as(u16, 150), scaled.ui_scale_pct);
+}

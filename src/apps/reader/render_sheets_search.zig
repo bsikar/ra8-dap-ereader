@@ -92,12 +92,13 @@ pub fn renderInBookSearchCtx(ctrl: *const ReaderController, ctx: RenderCtx) Rend
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.hdr.title, "Find in Book", .left, ctx.theme.ink, ctx.theme.surface);
 
     const hit_count: usize = if (ctrl.book_search) |bs| bs.hit_count else 0;
+    const total_matches: usize = if (ctrl.book_search) |bs| @max(bs.total_matches, bs.hit_count) else 0;
     if (!lo.hdr.badge_pill.isEmpty()) {
         var hbuf: [32]u8 = undefined;
         var hw = ui_gfx.fmt.SliceWriter.init(&hbuf);
-        hw.writeUint(hit_count);
-        hw.writeSlice(if (hit_count == 1) " hit" else " hits");
-        ui_gfx.drawPill(ctx.surf, lo.hdr.badge_pill, ctx.font(.caption), hw.written(), hit_count > 0, if (hit_count > 0) ctx.theme.accent else ctx.theme.border_strong, if (hit_count > 0) ctx.theme.accent_fg else ctx.theme.surface);
+        hw.writeUint(total_matches);
+        hw.writeSlice(if (total_matches == 1) " hit" else " hits");
+        ui_gfx.drawPill(ctx.surf, lo.hdr.badge_pill, ctx.font(.caption), hw.written(), total_matches > 0, if (total_matches > 0) ctx.theme.accent else ctx.theme.border_strong, if (total_matches > 0) ctx.theme.accent_fg else ctx.theme.surface);
     }
     ops += 5;
 
@@ -111,7 +112,7 @@ pub fn renderInBookSearchCtx(ctrl: *const ReaderController, ctx: RenderCtx) Rend
             ctx.surf,
             ctx.font(.body),
             lo.query_box.insetXY(14, 6),
-            if (q.len > 0) q else "Tap to search in chapter...",
+            if (q.len > 0) q else "Tap to search full book...",
             .left,
             if (q.len > 0) ctx.theme.ink else ctx.theme.muted,
             ctx.theme.bg,
@@ -133,23 +134,31 @@ pub fn renderInBookSearchCtx(ctrl: *const ReaderController, ctx: RenderCtx) Rend
     const start: usize = page * per;
 
     if (hit_count == 0) {
-        const empty_msg = if (ctrl.inBookQuery().len == 0) "Type a word to search the active chapter" else "No matches found in active chapter";
+        const empty_msg = if (ctrl.inBookQuery().len == 0) "Type a word to search the entire book" else "No matches found in book";
         if (lo.list_area.h >= 32) {
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(lo.list_area.x +| 8, lo.list_area.y +| 16, lo.list_area.w -| 16, 32), empty_msg, .left, ctx.theme.muted, ctx.theme.bg);
             ops += 1;
         }
     } else if (ctrl.book_search) |bs| {
+        const show_ch = ctrl.engine.total_chapters > 1;
         var slot: usize = 0;
         while (slot < per and start + slot < bs.hit_count) : (slot += 1) {
             const row = lo.rowRect(slot) orelse break;
             const hit = &bs.hits[start + slot];
             const active = (start + slot == bs.active_hit);
             ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, if (active) ctx.theme.accent else ctx.theme.border, 1);
-            var pbuf: [24]u8 = undefined;
+            var pbuf: [32]u8 = undefined;
             var pw = ui_gfx.fmt.SliceWriter.init(&pbuf);
-            pw.writeSlice("p.");
-            pw.writeUint(@as(u64, hit.page_index) + 1);
-            const pg_w: u16 = @min(72, row.w / 4);
+            if (show_ch) {
+                pw.writeSlice("Ch.");
+                pw.writeUint(@as(u32, hit.spine_index) + 1);
+                pw.writeSlice(" p.");
+                pw.writeUint(@as(u64, hit.page_index) + 1);
+            } else {
+                pw.writeSlice("p.");
+                pw.writeUint(@as(u64, hit.page_index) + 1);
+            }
+            const pg_w: u16 = @min(if (show_ch) @as(u16, 112) else @as(u16, 76), row.w / 3);
             ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 10, row.y +| 16, pg_w, 30), ctx.font(.caption), pw.written(), active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
             const sx = row.x +| pg_w +| 20;
             if (row.right() > sx + 12) {
@@ -159,9 +168,12 @@ pub fn renderInBookSearchCtx(ctrl: *const ReaderController, ctx: RenderCtx) Rend
         }
     }
 
-    ops += render_mod.drawScrollbar(ctx, lo.scrollbar, page, total_pages);
+    const global_pages: usize = @max((total_matches + per - 1) / per, 1);
+    const win_page_base: usize = if (ctrl.book_search) |bs| (bs.window_offset / per) else 0;
+    const global_page: usize = @min(win_page_base + page, global_pages - 1);
+    ops += render_mod.drawScrollbar(ctx, lo.scrollbar, global_page, global_pages);
     if (!lo.footer.isEmpty()) {
-        ops += render_mod.drawPaginationFooter(ctx, lo.footer, lo.prev_page_pill, lo.page_label, lo.next_page_pill, page, total_pages);
+        ops += render_mod.drawPaginationFooter(ctx, lo.footer, lo.prev_page_pill, lo.page_label, lo.next_page_pill, global_page, global_pages);
     }
     return render_mod.finishStats(ctx, ops);
 }
@@ -240,11 +252,11 @@ pub fn drawDictActionBarCtx(popup_bounds: Rect, ctx: RenderCtx) u32 {
     const lo = layout_mod.DictActionBarLayout.compute(popup_bounds, ctx.surf.width(), ctx.surf.height());
     if (lo.bar.isEmpty()) return 0;
     ctx.surf.hline(lo.bar.x, lo.bar.y, lo.bar.w, ctx.theme.border);
-    const labels = [_][]const u8{ "Highlight", "Note", "Close" };
+    const labels = [_][]const u8{ "Highlight", "Note", "+Span", "Close" };
     for (labels, lo.pills, 0..) |lbl, r, idx| {
         if (r.isEmpty()) continue;
         const filled = (idx == 0);
         ui_gfx.drawPill(ctx.surf, r, ctx.font(.caption), lbl, filled, if (filled) ctx.theme.accent else ctx.theme.border_strong, if (filled) ctx.theme.accent_fg else ctx.theme.bg);
     }
-    return 4;
+    return 5;
 }

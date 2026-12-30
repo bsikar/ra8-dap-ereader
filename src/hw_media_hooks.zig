@@ -9,6 +9,8 @@ const builtin = @import("builtin");
 const board = @import("board");
 
 const board_controls = @import("hw_board_controls.zig");
+const reader_persist_mod = @import("hw_reader_persist.zig");
+const book_indexer_mod = @import("hw_book_indexer.zig");
 pub const sdram_epub_scratch_base = board_controls.sdram_epub_scratch_base;
 pub const sdram_epub_scratch_size = board_controls.sdram_epub_scratch_size;
 pub const sdram_wav_scratch_base = board_controls.sdram_wav_scratch_base;
@@ -63,13 +65,16 @@ pub fn MediaHooks(
     comptime ReaderMod: type,
 ) type {
     return struct {
+        const ReaderPersist = reader_persist_mod.ReaderPersistOps(Owner, ReaderMod);
+        const BookIndexer = book_indexer_mod.BookIndexerOps(Owner, ReaderMod);
+
         pub noinline fn readerLoadBook(raw: ?*anyopaque, path: []const u8, dst: []u8) anyerror!usize {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
             if (!self.sd_svc.isMounted()) return error.NotMounted;
             self.rebindIoPtrs();
             if (std.mem.startsWith(u8, path, board.sd_storage.dir_books ++ "/")) {
                 const fname = path[board.sd_storage.dir_books.len + 1 ..];
-                return self.sd_svc.readFileToBuf(board.sd_storage.dir_books, fname, dst);
+                if (std.mem.indexOfScalar(u8, fname, '/') == null) return self.sd_svc.readFileToBuf(board.sd_storage.dir_books, fname, dst);
             }
             return self.sd_svc.readFile(path, dst);
         }
@@ -89,49 +94,17 @@ pub fn MediaHooks(
         fn ownerNowMs(self: *const Owner) u64 {
             return if (@hasField(Owner, "last_uptime_ms")) self.last_uptime_ms else 0;
         }
-
         pub fn flushPendingDeviceState(self: *Owner, force: bool) bool {
-            if (!state_coalescer.dirty and !force) return false;
-            if (!@hasDecl(Owner, "persistDeviceState")) return false;
-            if (!state_coalescer.shouldFlush(ownerNowMs(self), force)) return false;
-            if (!self.persistDeviceState()) {
-                state_coalescer.dirty = true;
-                return false;
-            }
-            if (@hasField(Owner, "settings_app_ptr")) {
-                if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
-            }
+            if ((!state_coalescer.dirty and !force) or !@hasDecl(Owner, "persistDeviceState") or !state_coalescer.shouldFlush(ownerNowMs(self), force)) return false;
+            if (!self.persistDeviceState()) { state_coalescer.dirty = true; return false; }
+            if (@hasField(Owner, "settings_app_ptr")) if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
             return true;
         }
-
-        pub fn resetCoalescerForTest() void {
-            state_coalescer.reset();
-        }
+        pub fn resetCoalescerForTest() void { state_coalescer.reset(); }
 
         pub noinline fn readerStateChanged(raw: ?*anyopaque, app: *const ReaderMod.ReaderApp) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
-            if (!self.sd_svc.isMounted()) return;
-            const book_id = app.ctrl.engine.book_id;
-            const same_book = self.device_state.has_reader and self.device_state.reader.book_id_64 == book_id;
-            const prev_page: u16 = if (same_book) self.device_state.reader.page_index else 0;
-            // Preserve existing bookmarks for the active book instead of zeroing ReaderStateRecord.
-            var rec = if (same_book)
-                self.device_state.reader
-            else
-                board.sd_storage.ReaderStateRecord{};
-            rec.book_id_64 = book_id;
-            rec.chapter_index = app.ctrl.engine.current_chapter;
-            rec.page_index = @intCast(@min(app.ctrl.engine.current_page, std.math.maxInt(u16)));
-            if (app.activeBookPath()) |p| rec.setActivePath(p);
-            self.device_state.reader = rec;
-            self.device_state.has_reader = true;
-            const book_changed = state_coalescer.last_book_id != book_id;
-            const first_turn_from_zero = !book_changed and prev_page == 0 and rec.page_index > 0;
-            const is_suspended = if (@hasField(ReaderMod.ReaderApp, "suspended")) app.suspended else false;
-            state_coalescer.last_book_id = book_id;
-            if (!state_coalescer.shouldFlush(ownerNowMs(self), book_changed or first_turn_from_zero or is_suspended)) return;
-            if (!self.persistDeviceState()) return;
-            if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
+            ReaderPersist.handleReaderStateChanged(self, app, &state_coalescer, ownerNowMs(self));
         }
 
         fn refillAudioWindow(self: *Owner, dst: []u8, file_off: u64, keep_bytes: usize) bool {
@@ -807,23 +780,20 @@ pub fn MediaHooks(
             const n = try self.sd_svc.readFileToBuf(board.sd_storage.dir_camera, fname, dst);
             if (n >= 2 and dst[0] == 0xFF and dst[1] == 0xD8) {
                 const jpg_scratch = camJpegScratchBuf();
-                if (jpg_scratch.len >= n) {
+                const src_jpg = if (jpg_scratch.len >= n) blk: {
                     @memcpy(jpg_scratch[0..n], dst[0..n]);
-                    const img = try ReaderMod.cbz_decoder.decodeJpegToGray8(jpg_scratch[0..n], dst);
-                    return .{ .pixels = img.pixels, .width = img.width, .height = img.height };
-                }
-                if (n >= dst.len) return error.BufferTooSmall;
-                const img = try ReaderMod.cbz_decoder.decodeJpegToGray8(dst[0..n], dst[n..]);
+                    break :blk jpg_scratch[0..n];
+                } else blk: {
+                    if (n >= dst.len) return error.BufferTooSmall;
+                    break :blk dst[0..n];
+                };
+                const img = try ReaderMod.cbz_decoder.decodeJpegToGray8(src_jpg, if (jpg_scratch.len >= n) dst else dst[n..]);
                 return .{ .pixels = img.pixels, .width = img.width, .height = img.height };
             }
             const hdr = board.sd_storage.parsePgmHeader(dst[0..n]) orelse return error.CorruptState;
             const px_len: usize = @as(usize, hdr.width) * @as(usize, hdr.height);
             if (hdr.data_offset + px_len > n) return error.CorruptState;
-            return .{
-                .pixels = dst[hdr.data_offset .. hdr.data_offset + px_len],
-                .width = hdr.width,
-                .height = hdr.height,
-            };
+            return .{ .pixels = dst[hdr.data_offset .. hdr.data_offset + px_len], .width = hdr.width, .height = hdr.height };
         }
 
         pub fn cameraDeletePhoto(raw: ?*anyopaque, path: []const u8) anyerror!u32 {
@@ -838,29 +808,15 @@ pub fn MediaHooks(
             _ = try self.sd_svc.deleteFile(full_path);
             self.sd_photos_count -|= 1;
             self.sd_saves_count +|= 1;
-            if (self.runtime_ptr) |rt| {
-                if (self.cam_app_ptr) |capp| {
-                    if (self.settings_app_ptr) |sapp| self.pushStorageToApps(rt, sapp, capp);
-                    if (self.launcher_app_ptr) |lapp| self.publishMirror(capp, lapp);
-                }
-            }
+            if (self.runtime_ptr) |rt| if (self.cam_app_ptr) |capp| {
+                if (self.settings_app_ptr) |sapp| self.pushStorageToApps(rt, sapp, capp);
+                if (self.launcher_app_ptr) |lapp| self.publishMirror(capp, lapp);
+            };
             return self.sd_svc.stats.sd_free_kb;
         }
 
         pub fn reloadBooksLibrary(self: *Owner, reader_app: *ReaderMod.ReaderApp) void {
-            const items = self.sd_svc.listBooks(&self.dir_entries_scratch) catch {
-                self.sd_books_count = 0;
-                _ = reader_app.syncLibraryFromSd(&.{});
-                return;
-            };
-            for (items, 0..) |*it, i| {
-                self.books_scratch[i] = .{
-                    .name = it.name(),
-                    .file_size_bytes = it.file_size,
-                    .is_dir = it.is_dir,
-                };
-            }
-            self.sd_books_count = @intCast(reader_app.syncLibraryFromSd(self.books_scratch[0..items.len]));
+            BookIndexer.reloadBooksRecursive(self, reader_app);
         }
 
         pub fn reloadMusicLibrary(self: *Owner, dap_app: *DapMod.DapApp) void {

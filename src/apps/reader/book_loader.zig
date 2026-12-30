@@ -13,6 +13,7 @@ const cbz_pages_mod = @import("cbz_pages.zig");
 const zip_mod = @import("zip_reader.zig");
 const catalog_mod = @import("catalog_scanner.zig");
 const stream_zip_mod = @import("stream_zip.zig");
+const stream_book_mod = @import("stream_book.zig");
 
 pub const ExtractedEpub = struct {
     summary: epub_mod.OpfSummary,
@@ -27,18 +28,21 @@ pub noinline fn probeLibraryEpubMetadata(app: anytype) void {
     // META-INF/container.xml, and root OPF (~4-16 KiB) instead of slurping up to 2 MiB per EPUB!
     if (app.stream_book_hook) |shook| {
         if (app.book_loader) |bh| {
-            const work_buf = bh.scratch_buf;
-            if (work_buf.len >= 4096) {
-                const cont_cap = @min(work_buf.len / 4, 4096);
-                const cont_buf = work_buf[0..cont_cap];
-                const opf_buf = work_buf[cont_cap..];
+            const raw_buf = bh.scratch_buf;
+            if (raw_buf.len >= 4096) {
+                const comp_buf = if (shook.comp_scratch.len >= 4096) shook.comp_scratch else raw_buf[raw_buf.len / 2 ..];
+                const work_buf = if (shook.comp_scratch.len >= 4096) raw_buf else raw_buf[0 .. raw_buf.len / 2];
                 for (app.ctrl.shelf.books[0..app.ctrl.shelf.book_count]) |*book| {
                     if (book.format != .epub or book.path_len == 0) continue;
+                    if (book.author_len > 0 and !std.mem.eql(u8, book.author(), "--")) continue;
                     const read_hook = shook.open_fn(shook.ctx, book.path()) catch continue;
                     stream_zip_mod.StreamZipArchive.openInto(read_hook, shook.archive_storage) catch continue;
-                    const cont_xml = shook.archive_storage.readEntryByName(read_hook, "META-INF/container.xml", shook.comp_scratch, cont_buf) catch continue;
-                    const opf_path = zip_mod.extractContainerRootfile(cont_xml) orelse continue;
-                    const opf_xml = shook.archive_storage.readEntryByName(read_hook, opf_path, shook.comp_scratch, opf_buf) catch continue;
+                    const cont_xml = shook.archive_storage.readEntryByName(read_hook, "META-INF/container.xml", comp_buf, work_buf) catch continue;
+                    const opf_raw = zip_mod.extractContainerRootfile(cont_xml) orelse continue;
+                    if (opf_raw.len == 0 or opf_raw.len > 160) continue;
+                    var opf_path_buf: [160]u8 = undefined;
+                    @memcpy(opf_path_buf[0..opf_raw.len], opf_raw);
+                    const opf_xml = shook.archive_storage.readEntryByName(read_hook, opf_path_buf[0..opf_raw.len], comp_buf, work_buf) catch continue;
                     if (epub_mod.parseOpfMetadata(opf_xml)) |sum| {
                         app.ctrl.shelf.updateBookMetadata(book.id, sum.title(), sum.author());
                     } else |_| {}
@@ -51,6 +55,9 @@ pub noinline fn probeLibraryEpubMetadata(app: anytype) void {
     if (hook.scratch_buf.len < 2048) return;
     for (app.ctrl.shelf.books[0..app.ctrl.shelf.book_count]) |*book| {
         if (book.format != .epub or book.path_len == 0) continue;
+        if (book.author_len > 0 and !std.mem.eql(u8, book.author(), "--")) continue;
+        // Never stall attempting to slurp >scratch archives when no stream hook is attached.
+        if (book.file_size_bytes > 0 and book.file_size_bytes + 512 >= hook.scratch_buf.len) continue;
         const n = hook.load_book_fn(hook.ctx, book.path(), hook.scratch_buf) catch continue;
         if (n == 0 or n >= hook.scratch_buf.len or hook.scratch_buf.len - n < 512) continue;
         if (catalog_mod.probeEpubOpfMeta(hook.scratch_buf[0..n], hook.scratch_buf[n..])) |sum| {
@@ -284,7 +291,8 @@ pub noinline fn extractSpineChapterFromArchive(
     if (spine_index >= app.ctrl.engine.total_chapters or app.active_opf_path_len == 0) return false;
     const opf_path = app.active_opf_path_buf[0..app.active_opf_path_len];
     const opf_xml = zip_mod.readEntryDirect(archive_bytes, opf_path, extract_buf) catch return false;
-    const href = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_index) catch null) orelse return false;
+    const href_raw = (epub_mod.resolveSpineHrefInOpf(opf_xml, spine_index) catch null) orelse return false;
+    const href = if (std.mem.indexOfScalar(u8, href_raw, '#')) |hash| href_raw[0..hash] else href_raw;
     if (href.len == 0) return false;
     var ch_path_buf: [160]u8 = undefined;
     const ch_path = zip_mod.resolveOpfHref(opf_path, href, &ch_path_buf) orelse return false;
@@ -294,8 +302,10 @@ pub noinline fn extractSpineChapterFromArchive(
     const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
     app.ctrl.engine.total_pages = ch_pages;
     app.ctrl.engine.current_page = @min(app.ctrl.engine.current_page, ch_pages - 1);
+    if (app.ctrl.shelf.findBookMut(app.ctrl.engine.book_id)) |b| b.total_pages = ch_pages;
     app.active_chapter_xhtml = xhtml;
     app.active_chapter_spine = spine_index;
+    app.ctrl.setChapterHeading("");
     populatePageTextFromXhtml(app, xhtml, app.ctrl.engine.current_page, cfg);
     app.loaded_page_index = app.ctrl.engine.current_page;
     app.ctrl.needs_redraw = true;
@@ -376,11 +386,19 @@ pub noinline fn populatePageTextFromXhtml(app: anytype, xhtml: []const u8, page_
 }
 
 pub fn advanceChapterIfResident(app: anytype, delta: i8) bool {
-    if (app.active_archive_len == 0 or !app.ctrl.engine.book_open) return false;
+    if (!app.ctrl.engine.book_open or delta == 0) return false;
+    if (app.active_archive_len == 0) {
+        if (app.active_stream_kind == .stream_epub) {
+            return stream_book_mod.advanceStreamChapter(app, delta);
+        }
+        return false;
+    }
     const hook = app.book_loader orelse return false;
     if (app.active_archive_len >= hook.scratch_buf.len) return false;
 
-    var target: i32 = @as(i32, app.ctrl.engine.current_chapter) + delta;
+    const prev_chapter = app.ctrl.engine.current_chapter;
+    const prev_page = app.ctrl.engine.current_page;
+    var target: i32 = @as(i32, prev_chapter) + delta;
     while (target >= 0 and target < @as(i32, app.ctrl.engine.total_chapters)) : (target += delta) {
         const spine: u16 = @intCast(target);
         app.ctrl.engine.current_chapter = spine;
@@ -398,5 +416,7 @@ pub fn advanceChapterIfResident(app: anytype, delta: i8) bool {
             return true;
         }
     }
+    app.ctrl.engine.current_chapter = prev_chapter;
+    app.ctrl.engine.current_page = prev_page;
     return false;
 }

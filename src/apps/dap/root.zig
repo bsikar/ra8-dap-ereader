@@ -12,6 +12,8 @@ pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
 pub const drivers = @import("drivers.zig");
 pub const interaction = @import("interaction.zig");
+pub const tag_parser = @import("tag_parser.zig");
+pub const sd_scanner = @import("sd_scanner.zig");
 
 pub const Adapter = os_adapter.Adapter;
 pub const Layout = layout.Layout;

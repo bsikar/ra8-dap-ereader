@@ -14,6 +14,7 @@ const reader_mod = @import("reader.zig");
 const annotations_mod = @import("annotations.zig");
 const translate_mod = @import("translate_overlay.zig");
 const sync_mod = @import("sync.zig");
+const cbz_mod = @import("cbz_adapter.zig");
 const cbz_pages_mod = @import("cbz_pages.zig");
 const position_sync_mod = @import("position_sync.zig");
 const settings_input_mod = @import("settings_input.zig");
@@ -128,6 +129,13 @@ pub const ReaderController = struct {
     cadence_dirty: bool = true,
     settings_dirty: bool = false,
     reflow_dirty: bool = false,
+    rtl_sync_dirty: bool = false,
+    cbz_layout_dirty: bool = false,
+    cbz_spread_user_set: bool = false,
+    cbz_spread_mode: cbz_mod.SpreadMode = .single,
+    cbz_wide_mode: cbz_mod.WideSpreadMode = .fit_letterbox,
+    cbz_cover_single: bool = true,
+    longstrip_toggle_pending: ?bool = null,
     settings_tab: layout_mod.SettingsTab = .typography,
     book_sheet: BookActionSheetState = .{},
     est_minutes_left: ?u32 = null,
@@ -538,6 +546,18 @@ pub const ReaderController = struct {
 
     pub fn handlePinch(self: *ReaderController, scale_permille: u16) bool {
         if (self.screen != .reading or !self.engine.book_open or self.isKeyboardOpen()) return false;
+        if (self.engine.mode == .paged_reflow) {
+            if (scale_permille >= 1050) {
+                self.settings.stepFontSizePreset(1);
+            } else if (scale_permille <= 950) {
+                self.settings.stepFontSizePreset(-1);
+            } else return false;
+            self.settings.markDirty();
+            self.reflow_dirty = true;
+            self.settings_dirty = true;
+            self.markDirty(.gc16_full);
+            return true;
+        }
         const target_pct: u16 = @intCast(std.math.clamp(
             (@as(u32, self.engine.zoom.scale_pct) * @as(u32, @max(scale_permille, 100))) / 1000,
             reader_mod.min_zoom_pct,
@@ -852,7 +872,53 @@ pub const ReaderController = struct {
     }
 
     fn handleSettingsTap(self: *ReaderController, x: u16, y: u16) bool {
-        return settings_input_mod.handleSettingsTap(self, x, y);
+        if (self.settings_tab == .display) {
+            const lo = layout_mod.SettingsLayout.compute(@max(self.engine.viewport_w, 1), @max(self.engine.viewport_h, 1));
+            if (!lo.manga_card.isEmpty() and lo.manga_card.contains(x, y)) {
+                if (lo.longstrip_row.contains(x, y)) {
+                    const enable = self.engine.mode != .longstrip;
+                    self.engine.setLongstrip(enable);
+                    self.longstrip_toggle_pending = enable;
+                    self.settings_dirty = true;
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+                const sp_modes = [_]cbz_mod.SpreadMode{ .single, .dual_auto, .dual_forced };
+                for (lo.spread_pills, 0..) |r, idx| {
+                    if (!r.isEmpty() and r.contains(x, y)) {
+                        self.cbz_spread_mode = sp_modes[idx];
+                        self.cbz_spread_user_set = true;
+                        self.cbz_layout_dirty = true;
+                        self.settings_dirty = true;
+                        self.markDirty(.gc16_full);
+                        return true;
+                    }
+                }
+                const wd_modes = [_]cbz_mod.WideSpreadMode{ .fit_letterbox, .split_rtl_half, .rotate_90 };
+                for (lo.wide_pills, 0..) |r, idx| {
+                    if (!r.isEmpty() and r.contains(x, y)) {
+                        self.cbz_wide_mode = wd_modes[idx];
+                        self.cbz_layout_dirty = true;
+                        self.settings_dirty = true;
+                        self.markDirty(.gc16_full);
+                        return true;
+                    }
+                }
+                if (lo.cover_row.contains(x, y)) {
+                    self.cbz_cover_single = !self.cbz_cover_single;
+                    self.cbz_layout_dirty = true;
+                    self.settings_dirty = true;
+                    self.markDirty(.gc16_full);
+                    return true;
+                }
+            }
+        }
+        const prev_rtl = self.settings.rtl_default;
+        const ok = settings_input_mod.handleSettingsTap(self, x, y);
+        if (ok and self.settings.rtl_default != prev_rtl) {
+            self.rtl_sync_dirty = true;
+        }
+        return ok;
     }
 
     fn persistPosition(self: *ReaderController, pos: SavedPosition) void {

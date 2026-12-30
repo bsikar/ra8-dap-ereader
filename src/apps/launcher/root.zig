@@ -11,12 +11,17 @@ pub const os_adapter = @import("os_adapter.zig");
 pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
 pub const ui_wiring = @import("ui_wiring.zig");
+pub const status_bar = @import("status_bar.zig");
 pub const interaction = @import("interaction.zig");
 
 pub const Adapter = os_adapter.Adapter;
 pub const Layout = layout.Layout;
 pub const draw = render.draw;
 pub const drawQuickShadeOverlay = render.drawQuickShadeOverlay;
+pub const drawGlobalMicBannerOverlay = render.drawGlobalMicBannerOverlay;
+pub const MicBannerState = status_bar.MicBannerState;
+pub const HardwareMicChordDetector = status_bar.HardwareMicChordDetector;
+pub const drawGlobalMicBanner = status_bar.drawGlobalMicBanner;
 pub const PersistenceBridge = ui_wiring.PersistenceBridge;
 pub const UiShell = ui_wiring.UiShell;
 pub const TouchController = interaction.TouchController;

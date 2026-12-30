@@ -4,7 +4,8 @@
 //! Zero-heap freestanding header and container validators aligning
 //! `ra8-dap-ereader` with `ra8-firmware`'s `NPU1` (`.npub`) Ethos-U55 model
 //! container and `fw-translate`'s `TMNT` (`.tmnt`) NMT + `TRN1` (`.trn1`)
-//! translation sidecar contracts.
+//! translation sidecar contracts, plus explicit diagnostics for legacy raw
+//! `.vela` / `TFL3` files that require `.npub` packaging.
 
 const std = @import("std");
 
@@ -37,6 +38,9 @@ pub const trn1_bubble_bytes: usize = 44;
 pub const trn1_flag_in_progress: u16 = 1 << 0;
 pub const trn1_known_flags: u16 = trn1_flag_in_progress;
 
+pub const raw_vela_magic: u32 = 0x414C_4556; // Little-endian "VELA"
+pub const raw_tfl3_magic: u32 = 0x334C_4654; // Little-endian "TFL3"
+
 pub const ContainerError = error{
     TruncatedHeader,
     InvalidMagic,
@@ -52,6 +56,41 @@ pub const ModelContainerFormat = enum(u8) {
     npu1 = 1,
     tmnt = 2,
     trn1 = 3,
+};
+
+/// Explains why a probed model or sidecar file succeeded or failed validation.
+pub const DiagnosticReason = enum(u8) {
+    ok = 0,
+    missing = 1,
+    truncated_header = 2,
+    invalid_magic = 3,
+    unsupported_version = 4,
+    invalid_flags = 5,
+    size_mismatch = 6,
+    out_of_range = 7,
+    checksum_mismatch = 8,
+    legacy_raw_vela = 9,
+    legacy_raw_tfl3 = 10,
+    wrong_container = 11,
+    buffer_too_small = 12,
+
+    pub fn label(self: DiagnosticReason) []const u8 {
+        return switch (self) {
+            .ok => "OK",
+            .missing => "MISSING",
+            .truncated_header => "TRUNCATED",
+            .invalid_magic => "BAD_MAGIC",
+            .unsupported_version => "BAD_VER",
+            .invalid_flags => "BAD_FLAGS",
+            .size_mismatch => "SIZE_MISMATCH",
+            .out_of_range => "OUT_OF_RANGE",
+            .checksum_mismatch => "BAD_CRC",
+            .legacy_raw_vela => "RAW_VELA_USE_NPUB",
+            .legacy_raw_tfl3 => "RAW_TFL3_USE_NPUB",
+            .wrong_container => "WRONG_FMT",
+            .buffer_too_small => "NEEDS_LARGER_BUF",
+        };
+    }
 };
 
 pub const Npu1RegionRole = enum(u32) {
@@ -175,6 +214,30 @@ pub fn detectContainerFormat(head: []const u8) ModelContainerFormat {
     };
 }
 
+/// Detects legacy raw uncontainerized `"VELA"` or FlatBuffers `"TFL3"` prefixes
+/// so pack diagnostics can tell the user to repackage into `.NPUB`.
+pub fn detectLegacyRawDiagnostic(head: []const u8) ?DiagnosticReason {
+    if (head.len >= 4 and readU32Le(head, 0) == raw_vela_magic) {
+        return .legacy_raw_vela;
+    }
+    if (head.len >= 8 and readU32Le(head, 4) == raw_tfl3_magic) {
+        return .legacy_raw_tfl3;
+    }
+    return null;
+}
+
+pub fn diagnosticFromError(err: ContainerError) DiagnosticReason {
+    return switch (err) {
+        error.TruncatedHeader => .truncated_header,
+        error.InvalidMagic => .invalid_magic,
+        error.UnsupportedVersion => .unsupported_version,
+        error.InvalidFlags => .invalid_flags,
+        error.SizeMismatch => .size_mismatch,
+        error.OutOfRange => .out_of_range,
+        error.ChecksumMismatch => .checksum_mismatch,
+    };
+}
+
 /// Validates a 32-byte `NPU1` (`.npub`) header prefix without loading the payload.
 pub fn validateNpu1Header(head: []const u8, file_size: ?u64) ContainerError!Npu1Header {
     if (head.len < npu1_header_bytes) return error.TruncatedHeader;
@@ -246,6 +309,25 @@ pub fn validateNpu1Blob(blob: []const u8) ContainerError!Npu1BlobInfo {
     }
     info.arena_bytes = arena_used;
     return info;
+}
+
+/// Extracts an embedded baked region with matching `role` and 4-byte magic (e.g. `"TCHR"`
+/// charset table embedded inside an OCR `.npub` container).
+pub fn findBakedRegionByMagic(blob: []const u8, role: Npu1RegionRole, magic: u32) ?[]const u8 {
+    const info = validateNpu1Blob(blob) catch return null;
+    const target_role: u32 = @backingInt(role);
+    var r: u32 = 0;
+    while (r < info.header.region_count) : (r += 1) {
+        const reg = info.regions[r];
+        if (!reg.isBaked() or reg.role != target_role or reg.size < 4) continue;
+        const start: usize = @intCast(reg.data_offset);
+        const end: usize = start + @as(usize, @intCast(reg.size));
+        if (end > blob.len) continue;
+        if (readU32Le(blob[start..end], 0) == magic) {
+            return blob[start..end];
+        }
+    }
+    return null;
 }
 
 /// Validates a `TMNT` (`.tmnt`) header from either a 56..83 byte SD prefix or
@@ -437,24 +519,66 @@ pub fn isValidModelHeader(head: []const u8) bool {
     };
 }
 
+/// Canonical container-header validator alias (reconciles legacy `isValidVelaHeader` naming).
+pub fn isValidContainerHeader(head: []const u8) bool {
+    return switch (detectContainerFormat(head)) {
+        .npu1 => isValidNpu1Header(head),
+        .tmnt => isValidTmntHeader(head),
+        .trn1 => isValidTrn1Header(head),
+        .unknown => false,
+    };
+}
+
+/// Validates a header prefix and returns both the detected format and exact diagnostic reason.
+pub fn probeHeaderDiagnostic(head: []const u8, file_size: ?u64) struct {
+    format: ModelContainerFormat,
+    reason: DiagnosticReason,
+} {
+    const fmt = detectContainerFormat(head);
+    switch (fmt) {
+        .npu1 => {
+            _ = validateNpu1Header(head, file_size) catch |err| {
+                return .{ .format = .npu1, .reason = diagnosticFromError(err) };
+            };
+            return .{ .format = .npu1, .reason = .ok };
+        },
+        .tmnt => {
+            _ = validateTmntHeader(head, file_size) catch |err| {
+                return .{ .format = .tmnt, .reason = diagnosticFromError(err) };
+            };
+            return .{ .format = .tmnt, .reason = .ok };
+        },
+        .trn1 => {
+            _ = validateTrn1Header(head, file_size) catch |err| {
+                return .{ .format = .trn1, .reason = diagnosticFromError(err) };
+            };
+            return .{ .format = .trn1, .reason = .ok };
+        },
+        .unknown => {
+            if (detectLegacyRawDiagnostic(head)) |legacy| {
+                return .{ .format = .unknown, .reason = legacy };
+            }
+            if (head.len < 4) return .{ .format = .unknown, .reason = .truncated_header };
+            return .{ .format = .unknown, .reason = .invalid_magic };
+        },
+    }
+}
+
 test "npu_model_probe validates NPU1 header, regions, FNV-1a checksum and rejects TFL3/VELA" {
-    // Build a valid NPU1 blob: 32 B header + 2 region descriptors (32 B) + 16 B cmd + 32 B weights = 112 B.
     var blob: [112]u8 = @splat(0);
     std.mem.writeInt(u32, blob[0..4], npu1_magic, .little);
     std.mem.writeInt(u32, blob[4..8], npu1_version, .little);
     std.mem.writeInt(u32, blob[8..12], blob.len, .little);
-    std.mem.writeInt(u32, blob[12..16], 2, .little); // 2 regions
-    std.mem.writeInt(u32, blob[16..20], 64, .little); // cmd_offset
-    std.mem.writeInt(u32, blob[20..24], 16, .little); // cmd_bytes
-    std.mem.writeInt(u32, blob[24..28], 1, .little); // accel = ethos-u55-256
+    std.mem.writeInt(u32, blob[12..16], 2, .little);
+    std.mem.writeInt(u32, blob[16..20], 64, .little);
+    std.mem.writeInt(u32, blob[20..24], 16, .little);
+    std.mem.writeInt(u32, blob[24..28], 1, .little);
 
-    // Region 0: baked weights (32 B at offset 80).
     std.mem.writeInt(u32, blob[32..36], @backingInt(Npu1RegionRole.weights), .little);
     std.mem.writeInt(u32, blob[36..40], npu1_rflag_baked, .little);
     std.mem.writeInt(u32, blob[40..44], 32, .little);
     std.mem.writeInt(u32, blob[44..48], 80, .little);
 
-    // Region 1: runtime scratch arena (100 B -> aligned in arena).
     std.mem.writeInt(u32, blob[48..52], @backingInt(Npu1RegionRole.scratch), .little);
     std.mem.writeInt(u32, blob[52..56], 0, .little);
     std.mem.writeInt(u32, blob[56..60], 100, .little);
@@ -470,41 +594,42 @@ test "npu_model_probe validates NPU1 header, regions, FNV-1a checksum and reject
     try std.testing.expectEqual(@as(u32, 100), info.arena_bytes);
     try std.testing.expect(isValidNpu1Header(blob[0..64]));
     try std.testing.expect(isValidModelHeader(blob[0..64]));
+    try std.testing.expect(isValidContainerHeader(blob[0..64]));
 
-    // Payload bit flip fails FNV-1a verification.
     blob[90] ^= 0x01;
     try std.testing.expectError(error.ChecksumMismatch, validateNpu1Blob(&blob));
 
-    // Legacy raw TFL3 / VELA bytes must be rejected.
-    try std.testing.expect(!isValidModelHeader("\x20\x00\x00\x00TFL3extra0000000000000000000000000"));
-    try std.testing.expect(!isValidModelHeader("VELA\x01\x00\x00\x000000000000000000000000000000"));
+    const tfl3 = "\x20\x00\x00\x00TFL3extra0000000000000000000000000";
+    const vela = "VELA\x01\x00\x00\x000000000000000000000000000000";
+    try std.testing.expect(!isValidModelHeader(tfl3));
+    try std.testing.expect(!isValidModelHeader(vela));
+    try std.testing.expectEqual(DiagnosticReason.legacy_raw_tfl3, probeHeaderDiagnostic(tfl3, tfl3.len).reason);
+    try std.testing.expectEqual(DiagnosticReason.legacy_raw_vela, probeHeaderDiagnostic(vela, vela.len).reason);
 }
 
 test "npu_model_probe validates TMNT and TRN1 headers and CRC-32 sidecar" {
-    // Minimal 1-enc/1-dec SSRU TMNT header (8 + 16 + 21 = 45 tensors -> dir_end = 84 + 1080 = 1164).
     var tmnt: [tmnt_header_bytes]u8 = @splat(0);
     std.mem.writeInt(u32, tmnt[0x00..0x04], tmnt_magic, .little);
     std.mem.writeInt(u16, tmnt[0x04..0x06], tmnt_version, .little);
     std.mem.writeInt(u16, tmnt[0x06..0x08], tmnt_flag_decoder_ssru, .little);
     std.mem.writeInt(u32, tmnt[0x08..0x0C], 2048, .little);
-    tmnt[0x14] = 2; // ja-en
-    tmnt[0x15] = 4; // num_heads
-    tmnt[0x16] = 1; // num_enc
-    tmnt[0x17] = 1; // num_dec
-    std.mem.writeInt(u16, tmnt[0x18..0x1A], 256, .little); // d_model
-    std.mem.writeInt(u16, tmnt[0x1A..0x1C], 1024, .little); // d_ff
-    std.mem.writeInt(u16, tmnt[0x1C..0x1E], 256, .little); // max_seq
-    std.mem.writeInt(u32, tmnt[0x20..0x24], 32000, .little); // vocab_size
-    std.mem.writeInt(u32, tmnt[0x24..0x28], 0, .little); // unk
-    std.mem.writeInt(u32, tmnt[0x28..0x2C], 1, .little); // bos
-    std.mem.writeInt(u32, tmnt[0x2C..0x30], 2, .little); // eos
-    std.mem.writeInt(u32, tmnt[0x30..0x34], 3, .little); // pad
+    tmnt[0x14] = 2;
+    tmnt[0x15] = 4;
+    tmnt[0x16] = 1;
+    tmnt[0x17] = 1;
+    std.mem.writeInt(u16, tmnt[0x18..0x1A], 256, .little);
+    std.mem.writeInt(u16, tmnt[0x1A..0x1C], 1024, .little);
+    std.mem.writeInt(u16, tmnt[0x1C..0x1E], 256, .little);
+    std.mem.writeInt(u32, tmnt[0x20..0x24], 32000, .little);
+    std.mem.writeInt(u32, tmnt[0x24..0x28], 0, .little);
+    std.mem.writeInt(u32, tmnt[0x28..0x2C], 1, .little);
+    std.mem.writeInt(u32, tmnt[0x2C..0x30], 2, .little);
+    std.mem.writeInt(u32, tmnt[0x30..0x34], 3, .little);
     std.mem.writeInt(u32, tmnt[0x34..0x38], @bitCast(@as(f32, 1e-6)), .little);
-    std.mem.writeInt(u32, tmnt[0x48..0x4C], 45, .little); // tensor_count
-    std.mem.writeInt(u32, tmnt[0x4C..0x50], 1164, .little); // weights_off
-    std.mem.writeInt(u32, tmnt[0x50..0x54], 884, .little); // weights_bytes
+    std.mem.writeInt(u32, tmnt[0x48..0x4C], 45, .little);
+    std.mem.writeInt(u32, tmnt[0x4C..0x50], 1164, .little);
+    std.mem.writeInt(u32, tmnt[0x50..0x54], 884, .little);
 
-    // Prefix probe (64 B) and full 84 B header both validate cleanly.
     const t_pre = try validateTmntHeader(tmnt[0..64], 2048);
     try std.testing.expect(!t_pre.full_header_checked);
     const t_full = try validateTmntHeader(&tmnt, 2048);
@@ -512,19 +637,17 @@ test "npu_model_probe validates TMNT and TRN1 headers and CRC-32 sidecar" {
     try std.testing.expect(isValidTmntHeader(tmnt[0..64]));
     try std.testing.expect(isValidModelHeader(tmnt[0..64]));
 
-    // Invalid d_model not divisible by num_heads fails.
     std.mem.writeInt(u16, tmnt[0x18..0x1A], 255, .little);
     try std.testing.expectError(error.OutOfRange, validateTmntHeader(&tmnt, 2048));
 
-    // Minimal valid empty-page TRN1 sidecar (96 B).
     var trn: [trn1_header_bytes]u8 = @splat(0);
     std.mem.writeInt(u32, trn[0x00..0x04], trn1_magic, .little);
     std.mem.writeInt(u16, trn[0x04..0x06], trn1_version, .little);
     std.mem.writeInt(u32, trn[0x08..0x0C], trn1_header_bytes, .little);
-    std.mem.writeInt(u32, trn[0x30..0x34], 1, .little); // det ver
-    std.mem.writeInt(u32, trn[0x34..0x38], 1, .little); // ocr ver
-    std.mem.writeInt(u32, trn[0x38..0x3C], 1, .little); // nmt ver
-    trn[0x40] = 2; // japanese
+    std.mem.writeInt(u32, trn[0x30..0x34], 1, .little);
+    std.mem.writeInt(u32, trn[0x34..0x38], 1, .little);
+    std.mem.writeInt(u32, trn[0x38..0x3C], 1, .little);
+    trn[0x40] = 2;
     var crc = std.hash.Crc32.init();
     crc.update(trn[0..0x0C]);
     crc.update(&[_]u8{ 0, 0, 0, 0 });
@@ -534,6 +657,7 @@ test "npu_model_probe validates TMNT and TRN1 headers and CRC-32 sidecar" {
     const sh = try validateTrn1Sidecar(&trn);
     try std.testing.expectEqual(@as(u8, 2), sh.source_lang);
     try std.testing.expect(isValidTrn1Header(trn[0..64]));
+    try std.testing.expect(isValidContainerHeader(trn[0..64]));
 
     trn[0x40] = 1;
     try std.testing.expectError(error.ChecksumMismatch, validateTrn1Sidecar(&trn));
@@ -544,15 +668,14 @@ test "npu_model_probe accepts TMNT up to 32 enc/dec layers and max_seq_len 2048 
     std.mem.writeInt(u32, tmnt[0x00..0x04], tmnt_magic, .little);
     std.mem.writeInt(u16, tmnt[0x04..0x06], tmnt_version, .little);
     std.mem.writeInt(u16, tmnt[0x06..0x08], tmnt_flag_decoder_ssru, .little);
-    // 32 enc + 32 dec SSRU => 8 + 16*32 + 21*32 = 1192 tensors => dir_end = 84 + 28608 = 28692.
     std.mem.writeInt(u32, tmnt[0x08..0x0C], 30_000, .little);
-    tmnt[0x14] = 2; // ja-en
-    tmnt[0x15] = 8; // num_heads
-    tmnt[0x16] = 32; // num_enc
-    tmnt[0x17] = 32; // num_dec
-    std.mem.writeInt(u16, tmnt[0x18..0x1A], 512, .little); // d_model
-    std.mem.writeInt(u16, tmnt[0x1A..0x1C], 2048, .little); // d_ff
-    std.mem.writeInt(u16, tmnt[0x1C..0x1E], 2048, .little); // max_seq
+    tmnt[0x14] = 2;
+    tmnt[0x15] = 8;
+    tmnt[0x16] = 32;
+    tmnt[0x17] = 32;
+    std.mem.writeInt(u16, tmnt[0x18..0x1A], 512, .little);
+    std.mem.writeInt(u16, tmnt[0x1A..0x1C], 2048, .little);
+    std.mem.writeInt(u16, tmnt[0x1C..0x1E], 2048, .little);
     std.mem.writeInt(u32, tmnt[0x20..0x24], 32000, .little);
     std.mem.writeInt(u32, tmnt[0x24..0x28], 0, .little);
     std.mem.writeInt(u32, tmnt[0x28..0x2C], 1, .little);
@@ -568,7 +691,6 @@ test "npu_model_probe accepts TMNT up to 32 enc/dec layers and max_seq_len 2048 
     try std.testing.expectEqual(@as(u8, 32), hdr.num_dec_layers);
     try std.testing.expectEqual(@as(u16, 2048), hdr.max_seq_len);
 
-    // 33 layers and 2049 max_seq must still be rejected.
     var bad_layers = tmnt;
     bad_layers[0x16] = 33;
     try std.testing.expectError(error.OutOfRange, validateTmntHeader(&bad_layers, 30_000));

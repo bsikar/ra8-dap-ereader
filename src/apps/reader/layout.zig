@@ -566,6 +566,15 @@ pub const SettingsLayout = struct {
     warm_slider: Rect,
     warm_hit: Rect,
     warm_val: Rect,
+    manga_card: Rect = .{},
+    longstrip_row: Rect = .{},
+    longstrip_label: Rect = .{},
+    longstrip_toggle: Rect = .{},
+    spread_pills: [3]Rect = @splat(.{}),
+    wide_pills: [3]Rect = @splat(.{}),
+    cover_row: Rect = .{},
+    cover_label: Rect = .{},
+    cover_toggle: Rect = .{},
 
     pub fn compute(w: u16, h: u16) SettingsLayout {
         const vp = Rect.init(0, 0, w, h);
@@ -745,6 +754,35 @@ pub const SettingsLayout = struct {
             }
         }
 
+        const mg_y: u16 = fl_y +| fl_h +| 10;
+        const mg_h: u16 = 258;
+        const manga_card = if (h >= mg_y + mg_h + 12 and row_w >= 260) Rect.init(pad_x, mg_y, row_w, mg_h) else Rect{};
+        var longstrip_row = Rect{};
+        var longstrip_label = Rect{};
+        var longstrip_toggle = Rect{};
+        var spread_pills: [3]Rect = @splat(.{});
+        var wide_pills: [3]Rect = @splat(.{});
+        var cover_row = Rect{};
+        var cover_label = Rect{};
+        var cover_toggle = Rect{};
+        if (!manga_card.isEmpty()) {
+            const inner_x = manga_card.x +| 14;
+            const inner_w = manga_card.w -| 28;
+            longstrip_row = Rect.init(inner_x, manga_card.y +| 34, inner_w, 48);
+            longstrip_toggle = Rect.init(longstrip_row.right() -| 96, longstrip_row.y +| 2, 96, 44);
+            longstrip_label = Rect.init(longstrip_row.x, longstrip_row.y +| 4, longstrip_toggle.x -| (longstrip_row.x +| 10), 40);
+
+            const sp_band = Rect.init(inner_x, longstrip_row.bottom() +| 10, inner_w, 38);
+            for (0..3) |i| spread_pills[i] = sp_band.gridCell(3, 1, @intCast(i), 0, if (compact) 6 else 10, 0);
+
+            const wd_band = Rect.init(inner_x, sp_band.bottom() +| 10, inner_w, 38);
+            for (0..3) |i| wide_pills[i] = wd_band.gridCell(3, 1, @intCast(i), 0, if (compact) 6 else 10, 0);
+
+            cover_row = Rect.init(inner_x, wd_band.bottom() +| 10, inner_w, 48);
+            cover_toggle = Rect.init(cover_row.right() -| 96, cover_row.y +| 2, 96, 44);
+            cover_label = Rect.init(cover_row.x, cover_row.y +| 4, cover_toggle.x -| (cover_row.x +| 10), 40);
+        }
+
         return .{
             .viewport = vp,
             .header = top_s.top,
@@ -791,6 +829,15 @@ pub const SettingsLayout = struct {
             .warm_slider = warm_slider,
             .warm_hit = warm_hit,
             .warm_val = warm_val,
+            .manga_card = manga_card,
+            .longstrip_row = longstrip_row,
+            .longstrip_label = longstrip_label,
+            .longstrip_toggle = longstrip_toggle,
+            .spread_pills = spread_pills,
+            .wide_pills = wide_pills,
+            .cover_row = cover_row,
+            .cover_label = cover_label,
+            .cover_toggle = cover_toggle,
         };
     }
 };

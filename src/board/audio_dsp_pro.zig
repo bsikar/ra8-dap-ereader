@@ -7,7 +7,7 @@
 //! Built for Cortex-M33 CPU1 (`64 KiB` MRAM budget, zero runtime `libm`/float
 //! helpers in the audio path, lean `.bss`) and direct integration into
 //! `src/cpu1_main.zig` `pumpAudioIo()`:
-//! - 5-band Parametric EQ (peaking, low-shelf, high-shelf, Jury-stable Q2.30)
+//! - 10-band Parametric/Graphic EQ with dedicated headroom preamp (Jury-stable Q2.30)
 //! - L/R Balance (`-100..+100` constant-power attenuation, unity at center)
 //! - BS2B Crossfeed (`off`, `default` 700 Hz / 4.5 dB, `chu_moy`, `jan_meier`)
 //! - ReplayGain `VORBIS_COMMENT` parser + track/album gain + preamp + limiter
@@ -23,7 +23,7 @@ pub const q30_one: i64 = 1 << 30;
 pub const q30_one_i32: i32 = 1 << 30;
 pub const q31_max: i32 = std.math.maxInt(i32);
 pub const q31_min: i32 = std.math.minInt(i32);
-pub const eq_band_count: usize = 5;
+pub const eq_band_count: usize = 10;
 pub const min_sample_rate_hz: u32 = 8_000;
 pub const max_sample_rate_hz: u32 = 768_000;
 pub const default_sample_rate_hz: u32 = 48_000;
@@ -105,7 +105,7 @@ pub fn dbCentiToLinearQ30(db_centi: i32) i64 {
     return exp2Q30(@divTrunc(@as(i64, c) * 3_566_893_089, 2_000));
 }
 
-// 1. 5-Band Parametric Biquad EQ (Q2.30, pure-integer RBJ synthesis)
+// 1. 10-Band Parametric/Graphic Biquad EQ + Headroom Preamp (Q2.30, pure-integer RBJ)
 pub const EqFilterKind = enum(u8) { bypass = 0, peaking = 1, low_shelf = 2, high_shelf = 3 };
 pub const EqBandSpec = struct {
     kind: EqFilterKind = .bypass,
@@ -213,6 +213,8 @@ pub fn computeBiquadCoeffs(spec: EqBandSpec, sample_rate_hz: u32) DspError!Biqua
 pub const ParametricEq = struct {
     enabled: bool = false,
     sample_rate_hz: u32 = default_sample_rate_hz,
+    preamp_tenth_db: i16 = 0,
+    preamp_gain_q30: i32 = q30_one_i32,
     specs: [eq_band_count]EqBandSpec = defaultSpecs(),
     coeffs: [eq_band_count]BiquadCoeffs = @splat(BiquadCoeffs.unity),
     left_state: [eq_band_count]BiquadState = @splat(.{}),
@@ -221,12 +223,39 @@ pub const ParametricEq = struct {
 
     pub fn defaultSpecs() [eq_band_count]EqBandSpec {
         return .{
-            .{ .kind = .low_shelf, .freq_hz = 80, .q_milli = 707, .enabled = true },
-            .{ .kind = .peaking, .freq_hz = 320, .q_milli = 1_000, .enabled = true },
-            .{ .kind = .peaking, .freq_hz = 1_000, .q_milli = 1_000, .enabled = true },
-            .{ .kind = .peaking, .freq_hz = 3_500, .q_milli = 1_000, .enabled = true },
-            .{ .kind = .high_shelf, .freq_hz = 10_000, .q_milli = 707, .enabled = true },
+            .{ .kind = .low_shelf, .freq_hz = 31, .q_milli = 707, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 62, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 125, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 250, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 500, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 1_000, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 2_000, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 4_000, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .peaking, .freq_hz = 8_000, .q_milli = 1_414, .enabled = true },
+            .{ .kind = .high_shelf, .freq_hz = 16_000, .q_milli = 707, .enabled = true },
         };
+    }
+
+    pub fn setPreampTenthDb(self: *ParametricEq, tenth_db: i16) void {
+        const clamped = std.math.clamp(tenth_db, -240, 120);
+        self.preamp_tenth_db = clamped;
+        if (clamped == 0) {
+            self.preamp_gain_q30 = q30_one_i32;
+        } else {
+            const lin = dbCentiToLinearQ30(@as(i32, clamped) * 10);
+            self.preamp_gain_q30 = @intCast(std.math.clamp(lin, 0, q31_max));
+        }
+    }
+
+    pub fn computeAutoHeadroomPreampTenthDb(self: *const ParametricEq) i16 {
+        if (!self.enabled) return 0;
+        var max_boost: i16 = 0;
+        for (self.specs) |s| {
+            if (s.enabled and s.kind != .bypass and s.gain_tenth_db > max_boost) {
+                max_boost = s.gain_tenth_db;
+            }
+        }
+        return -max_boost;
     }
     pub fn init(sample_rate_hz: u32) DspError!ParametricEq {
         var self = ParametricEq{ .sample_rate_hz = sample_rate_hz };
@@ -258,6 +287,10 @@ pub const ParametricEq = struct {
         if (!self.enabled) return frame;
         var l = frame.left;
         var r = frame.right;
+        if (self.preamp_gain_q30 != q30_one_i32) {
+            l = satI32(mulQ30Sample(self.preamp_gain_q30, l), &self.saturation_count);
+            r = satI32(mulQ30Sample(self.preamp_gain_q30, r), &self.saturation_count);
+        }
         for (0..eq_band_count) |i| {
             if (!self.specs[i].enabled or self.specs[i].kind == .bypass or self.specs[i].gain_tenth_db == 0) continue;
             l = self.left_state[i].process(self.coeffs[i], l, &self.saturation_count);
@@ -383,13 +416,16 @@ pub const Bs2bCrossfeed = struct {
     }
 };
 
-// 4. ReplayGain (VORBIS_COMMENT parser + gain applier + peak limiter)
-pub const ReplayGainMode = enum(u8) { off = 0, track = 1, album = 2 };
+// 4. ReplayGain & EBU R128 (VORBIS_COMMENT/R128 parser + gain applier + peak limiter)
+pub const ReplayGainMode = enum(u8) { off = 0, track = 1, album = 2, ebu_r128 = 3 };
+pub const ebu_r128_ref_offset_centi_db: i16 = -500; // -23 LUFS vs ReplayGain -18 LUFS (-5.0 dB)
 pub const ReplayGainTags = struct {
     track_gain_centi_db: ?i16 = null,
     album_gain_centi_db: ?i16 = null,
     track_peak_q16: ?u32 = null,
     album_peak_q16: ?u32 = null,
+    r128_track_gain_centi_db: ?i16 = null,
+    r128_album_gain_centi_db: ?i16 = null,
 };
 
 fn trimAscii(s: []const u8) []const u8 {
@@ -458,7 +494,19 @@ pub fn parseReplayGainEntry(entry: []const u8, tags: *ReplayGainTags) void {
         if (parsePeakQ16(val)) |p| tags.track_peak_q16 = p;
     } else if (std.ascii.eqlIgnoreCase(key, "REPLAYGAIN_ALBUM_PEAK")) {
         if (parsePeakQ16(val)) |p| tags.album_peak_q16 = p;
+    } else if (std.ascii.eqlIgnoreCase(key, "R128_TRACK_GAIN")) {
+        if (parseR128Q78CentiDb(val)) |g| tags.r128_track_gain_centi_db = g;
+    } else if (std.ascii.eqlIgnoreCase(key, "R128_ALBUM_GAIN")) {
+        if (parseR128Q78CentiDb(val)) |g| tags.r128_album_gain_centi_db = g;
     }
+}
+
+pub fn parseR128Q78CentiDb(raw: []const u8) ?i16 {
+    const s = trimAscii(raw);
+    if (s.len == 0) return null;
+    const q78 = std.fmt.parseInt(i32, s, 10) catch return null;
+    const centi: i32 = @divTrunc(q78 * 100, 256);
+    return @intCast(std.math.clamp(centi, -6_000, 6_000));
 }
 
 pub fn parseVorbisCommentReplayGain(payload: []const u8) ReplayGainTags {
@@ -508,9 +556,22 @@ pub const ReplayGainProcessor = struct {
             self.effective_gain_q30 = q30_one;
             return;
         }
-        const tag_gain: ?i16 = if (self.mode == .track) self.tags.track_gain_centi_db orelse self.tags.album_gain_centi_db else self.tags.album_gain_centi_db orelse self.tags.track_gain_centi_db;
-        const tag_peak: ?u32 = if (self.mode == .track) self.tags.track_peak_q16 orelse self.tags.album_peak_q16 else self.tags.album_peak_q16 orelse self.tags.track_peak_q16;
-        var g = dbCentiToLinearQ30(@as(i32, tag_gain orelse 0) + @as(i32, self.preamp_tenth_db) * 10);
+        const resolved_gain_centi: i32 = switch (self.mode) {
+            .off => 0,
+            .track => @as(i32, self.tags.track_gain_centi_db orelse self.tags.album_gain_centi_db orelse 0),
+            .album => @as(i32, self.tags.album_gain_centi_db orelse self.tags.track_gain_centi_db orelse 0),
+            .ebu_r128 => if (self.tags.r128_track_gain_centi_db orelse self.tags.r128_album_gain_centi_db) |r128|
+                @as(i32, r128)
+            else if (self.tags.track_gain_centi_db orelse self.tags.album_gain_centi_db) |rg|
+                @as(i32, rg) + @as(i32, ebu_r128_ref_offset_centi_db)
+            else
+                @as(i32, ebu_r128_ref_offset_centi_db),
+        };
+        const tag_peak: ?u32 = if (self.mode == .album)
+            self.tags.album_peak_q16 orelse self.tags.track_peak_q16
+        else
+            self.tags.track_peak_q16 orelse self.tags.album_peak_q16;
+        var g = dbCentiToLinearQ30(resolved_gain_centi + @as(i32, self.preamp_tenth_db) * 10);
         if (self.prevent_clipping) {
             if (tag_peak) |peak| {
                 if (peak > 0) {
@@ -717,9 +778,21 @@ pub const I2cWriteFn = es9039_controller.I2cWriteFn;
 pub const I2cReadFn = es9039_controller.I2cReadFn;
 pub const RelayGuardOps = es9039_controller.RelayGuardOps;
 pub const Es9039Controller = es9039_controller.Es9039Controller;
+pub const audio_ipc_ext = @import("audio_ipc_ext.zig");
+pub const AudioDspExtIpc = audio_ipc_ext.AudioDspExtIpc;
+pub const ExtRgFlags = audio_ipc_ext.ExtRgFlags;
+pub const audio_dsp_ext_magic = audio_ipc_ext.audio_dsp_ext_magic;
+pub const audio_dsp_ext_addr = audio_ipc_ext.audio_dsp_ext_addr;
+pub const audioDspExtPtr = audio_ipc_ext.audioDspExtPtr;
+pub const publishAudioDspExt = audio_ipc_ext.publishAudioDspExt;
+pub const readAudioDspExt = audio_ipc_ext.readAudioDspExt;
+pub const AutoEqProfile = audio_ipc_ext.AutoEqProfile;
+pub const parseAutoEqTxt = audio_ipc_ext.parseAutoEqTxt;
+pub const parseId3v2ReplayGain = audio_ipc_ext.parseId3v2ReplayGain;
 
 test {
     _ = es9039_controller;
+    _ = audio_ipc_ext;
 }
 
 test "parametric EQ passes DC/unity cleanly, boosts bass on low shelf, and saturates safely" {
@@ -900,5 +973,35 @@ test "DspProChain fade gain and lean struct footprint" {
     const faded = chain.processPair(1_000_000, -1_000_000);
     try std.testing.expectEqual(@as(i32, 500_000), faded[0]);
     try std.testing.expectEqual(@as(i32, -500_000), faded[1]);
-    try std.testing.expect(@sizeOf(DspProChain) <= 512);
+    try std.testing.expect(@sizeOf(DspProChain) <= 1024);
+}
+
+test "10-band EQ preamp headroom prevents clipping and EBU R128 applies -23 LUFS reference" {
+    var eq = try ParametricEq.init(48_000);
+    eq.enabled = true;
+    try std.testing.expectEqual(@as(usize, 10), eq_band_count);
+    try eq.setBand(0, .{ .kind = .low_shelf, .freq_hz = 31, .q_milli = 707, .gain_tenth_db = 60, .enabled = true });
+    try eq.setBand(9, .{ .kind = .high_shelf, .freq_hz = 16_000, .q_milli = 707, .gain_tenth_db = 30, .enabled = true });
+    const auto_pre = eq.computeAutoHeadroomPreampTenthDb();
+    try std.testing.expectEqual(@as(i16, -60), auto_pre);
+    eq.setPreampTenthDb(auto_pre);
+    var out = StereoFrame{};
+    for (0..4_000) |_| out = eq.processFrame(.{ .left = 1_500_000_000, .right = -1_500_000_000 });
+    try std.testing.expectEqual(@as(u32, 0), eq.saturation_count);
+    try std.testing.expect(out.left > 1_400_000_000 and out.left < 1_600_000_000);
+
+    var rg = ReplayGainProcessor{};
+    var tags = ReplayGainTags{};
+    parseReplayGainEntry("REPLAYGAIN_TRACK_GAIN=-2.00 dB", &tags);
+    rg.setTags(tags);
+    rg.configure(.track, 0, true);
+    const g_track = rg.effective_gain_q30;
+    rg.configure(.ebu_r128, 0, true);
+    const g_r128 = rg.effective_gain_q30;
+    try std.testing.expect(g_r128 < g_track); // -7.0 dB vs -2.0 dB (-5.0 dB R128 ref offset)
+
+    parseReplayGainEntry("R128_TRACK_GAIN=-512", &tags); // -2.0 dB direct R128
+    try std.testing.expectEqual(@as(?i16, -200), tags.r128_track_gain_centi_db);
+    rg.setTags(tags);
+    try std.testing.expectEqual(g_track, rg.effective_gain_q30);
 }

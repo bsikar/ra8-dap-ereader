@@ -11,28 +11,22 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const board = @import("board");
-
 pub const daemon_core = "cortex-m33";
 pub const full_stack_enabled = build_options.has_fw_libs;
-
 pub const audio_signal_mirror_magic = board.ipc_layout.audio_signal_mirror_magic;
 pub const audio_signal_mirror_offset = board.ipc_layout.audio_signal_mirror_offset;
 pub const unmeasured_i16 = board.ipc_layout.unmeasured_i16;
 pub const unmeasured_u16 = board.ipc_layout.unmeasured_u16;
 pub const AudioSignalFlags = board.ipc_layout.AudioSignalFlags;
 pub const AudioSignalIpcMirror = board.ipc_layout.AudioSignalIpcMirror;
-
 pub const pcm_staging_magic = board.ipc_layout.pcm_staging_magic;
 pub const pcm_staging_ring_words = board.ipc_layout.pcm_staging_ring_words;
 pub const pcm_staging_ctrl_addr = board.ipc_layout.pcm_staging_ctrl_addr;
 pub const PcmStagingCtrl = board.ipc_layout.PcmStagingCtrl;
-
 pub const cpu1_audio_io = @import("cpu1_audio_io.zig");
 pub const PcmStagingRing = cpu1_audio_io.PcmStagingRing;
 const pcmMemoryBarrier = cpu1_audio_io.pcmMemoryBarrier;
-
 pub const tryReadTelemetrySnapshot = board.telemetry.tryReadTelemetrySnapshot;
-
 pub const Cpu1Clock = cpu1_audio_io.Cpu1Clock;
 pub const Ssie1Hw = cpu1_audio_io.Ssie1Hw;
 pub const PcmSignalAnalyzer = cpu1_audio_io.PcmSignalAnalyzer;
@@ -41,21 +35,17 @@ pub const Riic0BusLock = cpu1_audio_io.Riic0BusLock;
 pub const riic0_lock_magic = cpu1_audio_io.riic0_lock_magic;
 pub const riic0_lock_addr = cpu1_audio_io.riic0_lock_addr;
 pub const riic0LockPtr = cpu1_audio_io.riic0LockPtr;
-
 pub const AudioCore = if (full_stack_enabled) FullAudioCore else MinimalAudioCore;
-
 const MinimalAudioCore = struct {
     pub fn init() MinimalAudioCore {
         return .{};
     }
 };
-
 const FullAudioCore = struct {
     pub const fw_rpc = @import("fw_rpc");
     pub const fw_os_audio = @import("fw_os_audio");
     pub const fw_drv_audio = @import("fw_drv_audio");
     pub const fw_os_diagnostics = @import("fw_os_diagnostics");
-
     comptime {
         if (fw_os_audio.protocol_version != 1)
             @compileError("unexpected fw_os_audio protocol version");
@@ -67,7 +57,6 @@ const FullAudioCore = struct {
         _ = fw_drv_audio.transition_ramp.RateTransitionFsm;
         _ = fw_os_diagnostics.flight_recorder.DefaultFlightRecorder;
     }
-
     const RpcTransportGlue = struct {
         fn send(ctx: *anyopaque, bytes: []const u8) fw_rpc.Transport.Error!void {
             const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
@@ -93,7 +82,6 @@ const FullAudioCore = struct {
             .poll = poll,
         };
     };
-
     const WatchdogRelayGlue = struct {
         fn emergencyMute(ctx: *anyopaque, fault_bits: u16) void {
             const self: *FullAudioCore = @ptrCast(@alignCast(ctx));
@@ -105,14 +93,12 @@ const FullAudioCore = struct {
             self.daemon.routing.setUserMute(muted);
         }
     };
-
     const PipelineGlue = struct {
         fn applyDsp(ctx: *anyopaque, _: *const fw_os_audio.DspConfig) void {
             const self: *FullAudioCore = @ptrCast(@alignCast(ctx));
             self.syncDspProFromDaemon();
         }
     };
-
     local_snapshot: fw_os_audio.SharedSnapshot = .{},
     daemon: fw_os_audio.AudioDaemon = undefined,
     watchdog: fw_os_audio.DcAndUnderrunWatchdog = undefined,
@@ -124,7 +110,6 @@ const FullAudioCore = struct {
     rate_ramp: fw_drv_audio.transition_ramp.RateTransitionFsm = .{},
     flight_recorder: fw_os_diagnostics.flight_recorder.DefaultFlightRecorder = .{},
     board_handles: ?board.board_init.Cpu1BoardHandles = null,
-
     rpc_channel: board.ipc_transport.SharedRpcChannel = undefined,
     rpc_rx_buf: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0),
     rpc_tx_buf: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0),
@@ -145,8 +130,12 @@ const FullAudioCore = struct {
     es_dac_last_err: ?board.audio_dsp_pro.DacError = null,
     es_dac_mclk_family: ?board.clocks.audio_mclk.Family = null,
     es_dac_target_filter: board.audio_dsp_pro.DacFilterPreset = .linear_phase_fast_apodizing,
+    es_dac_target_thd: board.audio_dsp_pro.ThdCompConfig = .{},
     es_dac_target_rate: board.audio_dsp_pro.DacSampleRate = .pcm_48k,
     es_dac_target_depth: board.audio_dsp_pro.DacBitDepth = .bits_32,
+    dsp_ext_ipc: ?*volatile board.audio_dsp_pro.AudioDspExtIpc = null,
+    last_ext_seq: u32 = 0,
+    mic_muted: bool = false,
     hw_fault_latched: bool = false,
     thermal_fsm: cpu1_audio_io.ThermalHysteresisState = .{},
     last_sag: cpu1_audio_io.BatterySagEval = .{},
@@ -160,7 +149,6 @@ const FullAudioCore = struct {
     analog_route_pref: board.audio_dsp_pro.OutputRouteKind = .se_3_5mm,
     desktop_hi_z_12v: bool = true,
     now_ms: u64 = 0,
-
     pub noinline fn initInPlace(
         self: *FullAudioCore,
         hw: fw_os_audio.AmpHardware,
@@ -196,7 +184,6 @@ const FullAudioCore = struct {
         self.active_input_mux = .mute_gnd;
         self.desktop_hi_z_12v = true;
         self.last_sag = .{};
-
         const snap_ptr = shared_snapshot_override orelse &self.local_snapshot;
         snap_ptr.* = .{};
         // Initialize AudioDaemon strictly in-place to avoid placing its ~10 KiB
@@ -218,37 +205,51 @@ const FullAudioCore = struct {
         }, .{});
         _ = self.flight_recorder.record(0, .audio_fault, .info, 0x0100, 0, "cpu1_init");
     }
-
-    /// Mirror live `daemon.dsp` EQ bands, BS2B crossfeed, and loudness/ReplayGain
-    /// controls into `self.dsp_pro` without resetting filter state on unchanged fields.
+    pub fn attachDspExtIpc(self: *FullAudioCore, ext: *volatile board.audio_dsp_pro.AudioDspExtIpc) void {
+        self.dsp_ext_ipc = ext;
+        self.last_ext_seq = 0;
+    }
+    pub fn setThdComp(self: *FullAudioCore, cfg: board.audio_dsp_pro.ThdCompConfig) void {
+        self.es_dac_target_thd = cfg;
+    }
+    pub fn setMicMuted(self: *FullAudioCore, muted: bool) void {
+        self.mic_muted = muted;
+    }
+    /// Mirror live `daemon.dsp` 10-band EQ, headroom preamp, BS2B crossfeed,
+    /// ReplayGain/EBU R128, DAC filter/THD, and mic mute into `self.dsp_pro`.
     pub fn syncDspProFromDaemon(self: *FullAudioCore) void {
         const cfg = self.daemon.dsp;
         const sr = self.dsp_pro.eq.sample_rate_hz;
-        if (self.dsp_sync_valid and sr == self.last_synced_sr and std.meta.eql(cfg, self.last_synced_dsp)) {
+        const ext_opt: ?board.audio_dsp_pro.AudioDspExtIpc = if (self.dsp_ext_ipc) |ptr|
+            board.audio_dsp_pro.readAudioDspExt(ptr)
+        else
+            null;
+        const ext_changed = if (ext_opt) |e| e.seq != self.last_ext_seq else false;
+        if (self.dsp_sync_valid and !ext_changed and sr == self.last_synced_sr and std.meta.eql(cfg, self.last_synced_dsp)) {
             return;
         }
-
-        const default_specs = board.audio_dsp_pro.ParametricEq.defaultSpecs();
-        self.dsp_pro.eq.enabled = cfg.eq_enabled;
-        for (0..board.audio_dsp_pro.eq_band_count) |i| {
-            const b_lo: i16 = cfg.eq_bands_half_db[i * 2];
-            const b_hi: i16 = cfg.eq_bands_half_db[i * 2 + 1];
-            const gain_tenth_db: i16 = @intCast(std.math.clamp(@divTrunc((b_lo + b_hi) * 5, 2), -180, 180));
-            var spec = default_specs[i];
-            spec.gain_tenth_db = gain_tenth_db;
-            spec.enabled = cfg.eq_enabled and (spec.freq_hz * 2 < sr);
-            if (!self.dsp_sync_valid or sr != self.last_synced_sr or !std.meta.eql(self.dsp_pro.eq.specs[i], spec)) {
-                self.dsp_pro.eq.setBand(i, spec) catch {
-                    spec.enabled = false;
-                    spec.gain_tenth_db = 0;
-                    self.dsp_pro.eq.setBand(i, spec) catch {};
-                };
-            }
+        if (ext_opt) |e| {
+            self.es_dac_target_filter = e.dacFilter();
+            self.es_dac_target_thd = e.thdComp();
+            self.mic_muted = e.mic_muted != 0;
+            self.last_ext_seq = e.seq;
         }
-
-        const target_xf: board.audio_dsp_pro.Bs2bPreset = if (!cfg.crossfeed_enabled)
-            .off
-        else switch (cfg.crossfeed_preset) {
+        const target_rg: board.audio_dsp_pro.ReplayGainMode = switch (cfg.loudness_mode) {
+            .off => .off,
+            .track => .track,
+            .album => .album,
+            .ebu_r128 => .ebu_r128,
+        };
+        board.audio_dsp_pro.audio_ipc_ext.syncEqAndReplayGain(
+            &self.dsp_pro,
+            cfg.eq_enabled,
+            cfg.eq_bands_half_db,
+            target_rg,
+            cfg.loudness_preamp_tenth_db,
+            ext_opt,
+            !self.dsp_sync_valid or sr != self.last_synced_sr,
+        );
+        const target_xf: board.audio_dsp_pro.Bs2bPreset = if (!cfg.crossfeed_enabled) .off else switch (cfg.crossfeed_preset) {
             .off => .off,
             .subtle => .jan_meier,
             .meier => .chu_moy,
@@ -257,24 +258,10 @@ const FullAudioCore = struct {
         if (!self.dsp_sync_valid or target_xf != self.dsp_pro.crossfeed.preset or sr != self.dsp_pro.crossfeed.sample_rate_hz) {
             self.dsp_pro.crossfeed.configure(target_xf, sr) catch {};
         }
-
-        const target_rg: board.audio_dsp_pro.ReplayGainMode = switch (cfg.loudness_mode) {
-            .off => .off,
-            .track, .ebu_r128 => .track,
-            .album => .album,
-        };
-        if (!self.dsp_sync_valid or
-            target_rg != self.dsp_pro.replay_gain.mode or
-            cfg.loudness_preamp_tenth_db != self.dsp_pro.replay_gain.preamp_tenth_db)
-        {
-            self.dsp_pro.replay_gain.configure(target_rg, cfg.loudness_preamp_tenth_db, true);
-        }
-
         self.last_synced_dsp = cfg;
         self.last_synced_sr = sr;
         self.dsp_sync_valid = true;
     }
-
     pub fn attachRpc(self: *FullAudioCore, channel: board.ipc_transport.SharedRpcChannel) void {
         self.rpc_channel = channel;
         const wire: fw_rpc.Transport = .{
@@ -283,7 +270,6 @@ const FullAudioCore = struct {
         };
         self.daemon.attachRpc(wire, &self.rpc_rx_buf);
     }
-
     pub noinline fn initHardware(self: *FullAudioCore, mmio: board.hal_mmio.MmioBus, cfg: board.board_init.Cpu1InitConfig) !void {
         self.board_handles = null;
         const handles = board.board_init.initCpu1Board(mmio, cfg) catch |err| {
@@ -293,18 +279,15 @@ const FullAudioCore = struct {
         self.board_handles = handles;
         _ = self.flight_recorder.record(1, .audio_fault, .info, 0x0101, handles.dma_tx_channel, "cpu1_hw_ok");
     }
-
     pub fn tick(self: *FullAudioCore, dt_ms: u32, render_budget_frames: u32) void {
         self.now_ms +|= dt_ms;
         self.daemon.tick(self.now_ms, &self.rpc_tx_buf, render_budget_frames);
     }
-
     /// Inspect real rendered stereo PCM frames through the DC-offset watchdog.
     pub fn inspectRenderedFrames(self: *FullAudioCore, frames: []const [2]f64) bool {
         if (frames.len == 0) return false;
         return self.watchdog.inspectFramesF64(frames);
     }
-
     pub fn attachPcmRing(self: *FullAudioCore, ring: PcmStagingRing) void {
         self.pcm_ring = ring;
     }
@@ -314,14 +297,12 @@ const FullAudioCore = struct {
     pub fn latchHardwareFault(self: *FullAudioCore) void {
         self.hw_fault_latched = true;
     }
-
     pub fn clearHardwareFault(self: *FullAudioCore, mmio: board.hal_mmio.MmioBus) bool {
         if (builtin.os.tag == .freestanding and cpu1_audio_io.hasAudioHardwareFault(mmio)) return false;
         if (self.daemon.routing.hasCriticalFault() or self.watchdog.isFaulted() or self.last_hw_therm_alert) return false;
         self.hw_fault_latched = false;
         return true;
     }
-
     pub fn isFaultLocked(self: *const FullAudioCore, mmio: board.hal_mmio.MmioBus) bool {
         return self.hw_fault_latched or
             self.daemon.routing.hasCriticalFault() or
@@ -329,7 +310,6 @@ const FullAudioCore = struct {
             self.last_hw_therm_alert or
             (builtin.os.tag == .freestanding and cpu1_audio_io.hasAudioHardwareFault(mmio));
     }
-
     /// Sample `TelemetryIpcBridge` via seqlock, enforce Schmitt thermal hysteresis
     /// across all sensors, and gate 2S pack_mv sag + 3.0 A J201 discharge limit.
     pub fn stepSafetyTelemetry(
@@ -374,7 +354,6 @@ const FullAudioCore = struct {
         }
         return true;
     }
-
     /// True when CPU1 has no immediate RPC or pumpable SSIE1 work and should WFI.
     pub fn shouldWaitForInterrupt(self: *const FullAudioCore, mmio: board.hal_mmio.MmioBus) bool {
         if (self.daemon.server_attached and self.rpc_channel.poll() > 0) return false;
@@ -387,7 +366,6 @@ const FullAudioCore = struct {
         if (ring.availableWords() < 2) return true;
         return ctrl.sample_rate_hz <= 48_000 and Ssie1Hw.txFifoRoomWords(mmio) < 2;
     }
-
     /// Non-blocking SSIE1 TX/RX FIFO pump and live PCM/mic telemetry update.
     /// Never stalls CPU1 if TX FIFO is full or RX ADC is asleep/silent.
     pub fn pumpAudioIo(
@@ -399,7 +377,6 @@ const FullAudioCore = struct {
         const ring = self.pcm_ring orelse return;
         const ctrl = ring.ctrl;
         if (ctrl.magic != pcm_staging_magic) return;
-
         // RA8FW-2151: Never run SSIE1 TX or re-enable AUDIO_DIG_EN/AUDIO_AUX_EN while faulted!
         if (self.isFaultLocked(mmio)) {
             if (self.ssie1.tx_enabled or self.ssie1.rx_enabled) self.ssie1.setDirections(mmio, false, false);
@@ -411,7 +388,6 @@ const FullAudioCore = struct {
             self.signal_analyzer.setIdle();
             return;
         }
-
         const gen = ctrl.generation;
         if (gen != ctrl.consumed_generation) {
             pcmMemoryBarrier();
@@ -436,7 +412,6 @@ const FullAudioCore = struct {
         self.syncDspProFromDaemon();
         const atten = @min(ctrl.fade_atten_q30, @as(u32, @intCast(board.audio_dsp_pro.q30_one_i32)));
         self.dsp_pro.fade_gain_q30 = board.audio_dsp_pro.q30_one_i32 - @as(i32, @intCast(atten));
-
         const want_tx = (ctrl.stream_active != 0) or (ring.availableWords() >= 2);
         if (want_tx) {
             if (builtin.os.tag == .freestanding) {
@@ -488,14 +463,18 @@ const FullAudioCore = struct {
             var rx_n: u32 = 0;
             var max_peak: f64 = 0.0;
             while (rx_n < max_rx_frames) {
-                const fr = self.ssie1.tryReadStereoFrame(mmio) orelse break;
+                const raw_fr = self.ssie1.tryReadStereoFrame(mmio) orelse break;
+                const fr: [2]i32 = if (self.mic_muted) .{ 0, 0 } else raw_fr;
                 if (self.mic_rx_ring) |mring| _ = mring.writeStereoFrame(fr[0], fr[1]);
                 const nl = @abs(@as(f64, @floatFromInt(fr[0])) / 2_147_483_648.0);
                 const nr = @abs(@as(f64, @floatFromInt(fr[1])) / 2_147_483_648.0);
                 max_peak = @max(max_peak, @max(nl, nr));
                 rx_n += 1;
             }
-            if (rx_n > 0) {
+            if (self.mic_muted) {
+                self.mic_analyzer.setIdle();
+                if (rx_n > 0) ctrl.ssie_rx_words = self.ssie1.rx_words;
+            } else if (rx_n > 0) {
                 self.mic_analyzer.recordPeakLinear(max_peak, rx_n);
                 ctrl.ssie_rx_words = self.ssie1.rx_words;
             }
@@ -504,14 +483,12 @@ const FullAudioCore = struct {
             self.mic_analyzer.setIdle();
         }
     }
-
     fn nextEvenSignalSeq(self: *FullAudioCore) u32 {
         var next = (self.signal_mirror_seq +% 2) & ~@as(u32, 1);
         if (next == 0) next = 2;
         self.signal_mirror_seq = next;
         return next;
     }
-
     pub fn buildSignalMirror(self: *FullAudioCore) AudioSignalIpcMirror {
         const even_seq = self.nextEvenSignalSeq();
         var flags: u16 = AudioSignalFlags.valid;
@@ -539,18 +516,15 @@ const FullAudioCore = struct {
             .tx_frames = self.signal_analyzer.tx_frames,
         };
     }
-
     fn volumeStepFromHalfDb(volume_half_db: i16) u8 {
         const max_step: i16 = board.audio_dsp_pro.HearingProtectionCap.max_step;
         const clamped_atten: i16 = std.math.clamp(-volume_half_db, 0, max_step);
         return @intCast(max_step - clamped_atten);
     }
-
     /// Sets the target ES9039Q2M digital reconstruction filter applied via `setFilterGuarded`.
     pub fn setDacFilter(self: *FullAudioCore, preset: board.audio_dsp_pro.DacFilterPreset) void {
         self.es_dac_target_filter = preset;
     }
-
     fn desiredSampleRateAndDepth(self: *const FullAudioCore) struct {
         rate: board.audio_dsp_pro.DacSampleRate,
         depth: board.audio_dsp_pro.DacBitDepth,
@@ -566,7 +540,6 @@ const FullAudioCore = struct {
         }
         return .{ .rate = self.es_dac_target_rate, .depth = self.es_dac_target_depth };
     }
-
     /// Guarded ES9039Q2M lifecycle: defers cleanly while `AUDIO_DIG_EN`/`AUDIO_AUX_EN`
     /// are off, retries with bounded backoff on RIIC0 contention, re-initializes if
     /// rails power-cycle, and applies guarded MCLK (`selectAudioMclk`), format
@@ -579,7 +552,6 @@ const FullAudioCore = struct {
         const mmio_opt: ?board.hal_mmio.MmioBus = if (self.board_handles) |h| h.mmio else null;
         return self.serviceEs9039DacWithBus(dac, mmio_opt);
     }
-
     pub fn serviceEs9039DacWithBus(
         self: *FullAudioCore,
         dac: *board.audio_dsp_pro.Es9039Controller,
@@ -592,7 +564,6 @@ const FullAudioCore = struct {
             self.es_dac_last_err = error.IsolatorRailsOff;
             return false;
         }
-
         const active_r = self.daemon.routing.active_route;
         if (active_r == .bal_4_4mm) self.analog_route_pref = .bal_4_4mm else if (active_r == .se_3_5mm) self.analog_route_pref = .se_3_5mm;
         const route: board.audio_dsp_pro.OutputRouteKind = switch (active_r) {
@@ -622,7 +593,6 @@ const FullAudioCore = struct {
         const target_depth = if (use_xu_fmt) self.xu316_depth else fmt_target.depth;
         self.es_dac_target_rate = target_rate;
         self.es_dac_target_depth = target_depth;
-
         if (!self.es_dac_initialized) {
             if (self.es_dac_init_attempts > 0 and self.now_ms < self.es_dac_retry_at_ms) {
                 return false;
@@ -657,7 +627,6 @@ const FullAudioCore = struct {
             _ = self.flight_recorder.record(self.now_ms, .audio_fault, .info, 0x0102, 0, "es9039_ok");
             return true;
         }
-
         if (dac.route != route or dac.desktop_hv_enabled != want_desktop_hv) {
             dac.switchOutputRouteGuarded(route, want_desktop_hv) catch |err| {
                 self.es_dac_last_err = err;
@@ -666,21 +635,24 @@ const FullAudioCore = struct {
             };
             self.es_dac_last_vol_half_db = self.daemon.dsp.volume_half_db;
         }
-
         if (self.es_dac_initialized) {
             cpu1_audio_io.applyGuardedInputFormatAndMclk(dac, mmio_opt, &self.es_dac_mclk_family, target_mode, target_rate, target_depth) catch |err| {
                 self.es_dac_last_err = err;
                 if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;
             };
         }
-
         if (self.es_dac_initialized and dac.filter != self.es_dac_target_filter) {
             dac.setFilterGuarded(self.es_dac_target_filter) catch |err| {
                 self.es_dac_last_err = err;
                 if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;
             };
         }
-
+        if (self.es_dac_initialized and !std.meta.eql(dac.thd, self.es_dac_target_thd)) {
+            dac.setThdCompGuarded(self.es_dac_target_thd) catch |err| {
+                self.es_dac_last_err = err;
+                if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;
+            };
+        }
         if (self.es_dac_initialized and self.daemon.dsp.volume_half_db != self.es_dac_last_vol_half_db) {
             if (dac.setVolumeLR(vol_step, vol_step)) |_| {
                 self.es_dac_last_vol_half_db = self.daemon.dsp.volume_half_db;
@@ -706,11 +678,9 @@ const FullAudioCore = struct {
         }
         return self.es_dac_initialized;
     }
-
     /// Build an `Es9039Controller` guarded by Rev 1.1 `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424)
     /// and cross-core `Riic0BusLock` ownership + `RIIC0.ICCR2` busy verification.
     pub const makeEs9039Controller = cpu1_audio_io.makeEs9039Controller;
-
     /// Publish `AudioIpcMirror` with explicit memory barriers ordering payload before
     /// `magic` / `snapshot_seq` visibility on CPU0 and host/emulator readers.
     pub fn publishAudioMirror(
@@ -737,7 +707,6 @@ const FullAudioCore = struct {
         mirror_ptr.snapshot_seq = shared_snap.seq.load(.acquire);
         mmio.barrier();
     }
-
     /// Publish `AudioSignalIpcMirror` using the exact even/odd seqlock protocol matching
     /// `TelemetryIpcBridge` (`seq = odd`, barrier, word 0 + payload words 2..7, barrier,
     /// `seq = even`, barrier).
@@ -755,11 +724,9 @@ const FullAudioCore = struct {
         mmio.barrier();
     }
 };
-
 var cpu1_core_storage: AudioCore = undefined;
 /// Non-zero `.data` sentinel verified after `board.startup.initDataAndBss` at reset.
 var cpu1_data_init_sentinel: u32 = 0x5241_3831;
-
 fn initCpu1RuntimeMemory() void {
     if (builtin.os.tag != .freestanding) return;
     const syms = struct {
@@ -776,7 +743,6 @@ fn initCpu1RuntimeMemory() void {
     const blen = @intFromPtr(&syms.g_ra8_cpu1_bss_end) - @intFromPtr(bs);
     board.startup.initDataAndBss(ds[0..dlen], dl[0..dlen], bs[0..blen]) catch faultSpin();
 }
-
 fn currentSp() u32 {
     if (builtin.cpu.arch == .thumb) {
         return asm ("mov %[out], sp"
@@ -785,7 +751,6 @@ fn currentSp() u32 {
     }
     return 0;
 }
-
 fn trapCpu1Fault(kind: board.startup.FaultKind) noreturn {
     const mmio = board.hal_mmio.HardwareMmio.bus();
     const pc: u32 = @truncate(@intFromPtr(&trapCpu1Fault));
@@ -793,25 +758,20 @@ fn trapCpu1Fault(kind: board.startup.FaultKind) noreturn {
     _ = board.startup.faultTrap(mmio, .cpu1_m33, kind, 0, pc, lr, currentSp());
     faultSpin();
 }
-
 var cpu1_systick_ticks: u32 = 0;
-
 fn readCpu1SysTickTicks() u32 {
     const p: *const volatile u32 = &cpu1_systick_ticks;
     return p.*;
 }
-
 fn cpu1SysTickHandler() callconv(.c) void {
     const p: *volatile u32 = &cpu1_systick_ticks;
     p.* +%= 1;
 }
-
 inline fn cpu1WaitForInterrupt() void {
     if (builtin.os.tag == .freestanding and builtin.cpu.arch == .thumb) {
         asm volatile ("wfi" ::: .{ .memory = true });
     }
 }
-
 fn makeFaultHandler(comptime kind: board.startup.FaultKind) fn () callconv(.c) noreturn {
     return struct {
         fn handler() callconv(.c) noreturn {
@@ -819,7 +779,6 @@ fn makeFaultHandler(comptime kind: board.startup.FaultKind) fn () callconv(.c) n
         }
     }.handler;
 }
-
 pub fn bootCpu1() callconv(.c) noreturn {
     board.startup.writeMspLim(board.linker_contract.cpu1_stack_limit);
     initCpu1RuntimeMemory();
@@ -834,7 +793,6 @@ pub fn bootCpu1() callconv(.c) noreturn {
         const HardwareAmpGpio = struct {
             var token: u8 = 0;
             var reported_faults: u16 = FullAudioCore.fw_os_audio.protocol.FaultBits.none;
-
             fn setDacMute(_: *anyopaque, muted: bool) bool {
                 var pin = board.bsp_bindings.HardwareGpioPin.init(board.hal_mmio.HardwareMmio.bus(), board.gpio.audio.mute_relay_n);
                 pin.writeHigh(!muted);
@@ -870,16 +828,13 @@ pub fn bootCpu1() callconv(.c) noreturn {
                 return .{ .ptr = @ptrCast(&token), .setDacMute = setDacMute, .setOutputRelay = setOutputRelay, .setAmpStage = setAmpStage, .readFaults = readFaults };
             }
         };
-
         const shared_snap: *FullAudioCore.fw_os_audio.SharedSnapshot = @ptrFromInt(board.ipc_layout.seqlock_audio_snapshot.base);
         cpu1_core_storage.initInPlace(HardwareAmpGpio.bind(), shared_snap);
-
         var hw_chan = board.ipc_transport.SharedRpcChannel.cpu1Hardware();
         if (!hw_chan.isInitialized()) {
             hw_chan.resetBoth();
         }
         cpu1_core_storage.attachRpc(hw_chan);
-
         var cpu1_hw_fault = false;
         cpu1_core_storage.initHardware(mmio, .{
             .require_cpu0_magic = false,
@@ -895,7 +850,7 @@ pub fn bootCpu1() callconv(.c) noreturn {
         _ = cpu1_core_storage.serviceEs9039DacWithBus(&es_dac, mmio);
         cpu1_core_storage.attachPcmRing(PcmStagingRing.hardware());
         cpu1_core_storage.attachMicRxRing(cpu1_audio_io.MicRxRing.hardware());
-
+        cpu1_core_storage.attachDspExtIpc(board.audio_dsp_pro.audioDspExtPtr());
         // Fail-closed safety defaults until CPU0 publishes real live RIIC2 telemetry.
         cpu1_core_storage.daemon.updateSafety(.{
             .pd_desktop_capable = false,
@@ -904,7 +859,6 @@ pub fn bootCpu1() callconv(.c) noreturn {
             .temp_deci_c = board.power.thermal.critical_shutdown_board_dc,
             .thermal_tier = if (cpu1_hw_fault) .critical_shutdown else .hot_disable_desktop_amp,
         }, 0);
-
         const mb_base = board.ipc_layout.mailbox_header.base;
         const cpu1_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_heartbeat_ms");
         const tel_ptr: *const volatile board.ipc_layout.TelemetryIpcBridge = @ptrFromInt(mb_base + board.ipc_layout.telemetry_bridge_offset);
@@ -915,7 +869,6 @@ pub fn bootCpu1() callconv(.c) noreturn {
         clock.start(mmio, readCpu1SysTickTicks());
         cpu1_core_storage.now_ms = clock.now_ms;
         var published_initial = false;
-
         while (true) {
             const dt_ms = clock.sampleDtMs(mmio, readCpu1SysTickTicks());
             var state_changed = !published_initial or dt_ms > 0;
@@ -953,13 +906,10 @@ pub fn bootCpu1() callconv(.c) noreturn {
     }
     while (true) {}
 }
-
 fn faultSpin() callconv(.c) noreturn {
     while (true) {}
 }
-
 const cpu1_initial_sp: usize = board.linker_contract.sram_cpu1_audio.base + board.linker_contract.sram_cpu1_audio.size;
-
 const cpu1_vector_table = [8]*const anyopaque{
     @ptrFromInt(cpu1_initial_sp),
     @ptrCast(&bootCpu1),
@@ -970,16 +920,13 @@ const cpu1_vector_table = [8]*const anyopaque{
     @ptrCast(&makeFaultHandler(.usage_fault)),
     @ptrCast(&makeFaultHandler(.secure_fault)),
 } ++ @as([7]*const anyopaque, @splat(@ptrCast(&faultSpin))) ++ [1]*const anyopaque{@ptrCast(&cpu1SysTickHandler)};
-
 comptime {
     if (builtin.os.tag == .freestanding) {
         @export(&bootCpu1, .{ .name = "_start" });
         @export(&cpu1_vector_table, .{ .name = "g_cpu1_vectors", .section = ".cpu1_vectors" });
     }
 }
-
 pub fn main() void {}
-
 test {
     _ = cpu1_audio_io;
 }
@@ -1744,15 +1691,18 @@ test "syncDspProFromDaemon mirrors live EQ, BS2B crossfeed, and loudness into ds
 
     try std.testing.expect(core.dsp_pro.eq.enabled);
     try std.testing.expectEqual(@as(i16, 60), core.dsp_pro.eq.specs[0].gain_tenth_db);
+    try std.testing.expectEqual(@as(i16, 60), core.dsp_pro.eq.specs[1].gain_tenth_db);
+    try std.testing.expectEqual(@as(i16, -60), core.dsp_pro.eq.preamp_tenth_db);
     try std.testing.expectEqual(board.audio_dsp_pro.Bs2bPreset.chu_moy, core.dsp_pro.crossfeed.preset);
     try std.testing.expectEqual(board.audio_dsp_pro.ReplayGainMode.track, core.dsp_pro.replay_gain.mode);
     try std.testing.expectEqual(@as(i16, 30), core.dsp_pro.replay_gain.preamp_tenth_db);
 
-    // Feed left-only DC signal: crossfeed injects signal into right channel and EQ/preamp boosts left.
+    // Feed left-only DC signal: EQ auto-headroom (-6 dB) cancels +6 dB bass boost at DC (no clipping),
+    // crossfeed injects low-frequency feed into right channel, and +3 dB ReplayGain preamp scales both.
     var out = [2]i32{ 0, 0 };
-    for (0..1_000) |_| out = core.dsp_pro.processPair(100_000_000, 0);
-    try std.testing.expect(out[0] > 150_000_000);
-    try std.testing.expect(out[1] > 40_000_000);
+    for (0..4_000) |_| out = core.dsp_pro.processPair(100_000_000, 0);
+    try std.testing.expect(out[0] > 80_000_000 and out[0] < 130_000_000);
+    try std.testing.expect(out[1] > 35_000_000);
 
     // Volume-only change must NOT reset crossfeed delay state.
     const prev_cross_y_l = core.dsp_pro.crossfeed.cross_y_l;
@@ -2158,4 +2108,56 @@ test "USB-DAC mode unmutes ES9039Q2M when local SD stopped, switches SRC_SEL=00,
     try std.testing.expectEqual(board.xu316_driver.AudioInputMux.bt_rx_sink, core.active_input_mux);
     try std.testing.expect(!mk.outHigh(board.gpio.audio.src_sel1) and mk.outHigh(board.gpio.audio.src_sel0));
     try std.testing.expectEqual(board.audio_dsp_pro.OutputRouteKind.bal_4_4mm, dac.route);
+}
+
+test "AudioDspExtIpc wires true 10-band EQ, headroom preamp, ReplayGain/EBU R128, DAC filter/THD, and mic mute on CPU1" {
+    if (!full_stack_enabled) return;
+    var core: AudioCore = undefined;
+    core.initInPlace(AudioCore.fw_os_audio.AmpHardware.noop(), null);
+
+    var ext_slot: board.audio_dsp_pro.AudioDspExtIpc = .{};
+    core.attachDspExtIpc(&ext_slot);
+
+    var ext_cfg: board.audio_dsp_pro.AudioDspExtIpc = .{
+        .eq_preamp_tenth_db = -60,
+        .dac_filter = @backingInt(board.audio_dsp_pro.DacFilterPreset.minimum_phase_fast),
+        .thd_enabled = 1,
+        .thd_c2_ch1 = 64,
+        .thd_c2_ch2 = -64,
+        .thd_c3_ch1 = 32,
+        .thd_c3_ch2 = -32,
+        .mic_muted = 1,
+        .mic_active = 1,
+        .rg_preamp_tenth_db = -15,
+    };
+    ext_cfg.setReplayGainTags(.{
+        .track_gain_centi_db = -450,
+        .album_gain_centi_db = -300,
+        .track_peak_q16 = 62_000,
+    }, true);
+    board.audio_dsp_pro.publishAudioDspExt(&ext_slot, ext_cfg);
+
+    core.daemon.dsp.eq_enabled = true;
+    core.daemon.dsp.eq_bands_half_db = .{ 12, 0, -4, 2, 0, 4, 0, -2, 6, 8 };
+    core.daemon.dsp.loudness_mode = .ebu_r128;
+    core.daemon.dsp.loudness_preamp_tenth_db = -15;
+    core.syncDspProFromDaemon();
+
+    // True 10-band 1:1 mapping (no pairwise averaging) + dedicated EQ headroom preamp.
+    try std.testing.expectEqual(@as(i16, 60), core.dsp_pro.eq.specs[0].gain_tenth_db);
+    try std.testing.expectEqual(@as(i16, 0), core.dsp_pro.eq.specs[1].gain_tenth_db);
+    try std.testing.expectEqual(@as(i16, -20), core.dsp_pro.eq.specs[2].gain_tenth_db);
+    try std.testing.expectEqual(@as(i16, 40), core.dsp_pro.eq.specs[9].gain_tenth_db);
+    try std.testing.expectEqual(@as(i16, -60), core.dsp_pro.eq.preamp_tenth_db);
+
+    // True EBU R128 mode + ReplayGain tags + separate ReplayGain preamp.
+    try std.testing.expectEqual(board.audio_dsp_pro.ReplayGainMode.ebu_r128, core.dsp_pro.replay_gain.mode);
+    try std.testing.expectEqual(@as(?i16, -450), core.dsp_pro.replay_gain.tags.track_gain_centi_db);
+    try std.testing.expectEqual(@as(i16, -15), core.dsp_pro.replay_gain.preamp_tenth_db);
+
+    // DAC filter + THD C2/C3 + hardware mic mute synced from IPC.
+    try std.testing.expectEqual(board.audio_dsp_pro.DacFilterPreset.minimum_phase_fast, core.es_dac_target_filter);
+    try std.testing.expect(core.es_dac_target_thd.enabled);
+    try std.testing.expectEqual(@as(i16, 64), core.es_dac_target_thd.c2_ch1);
+    try std.testing.expect(core.mic_muted);
 }

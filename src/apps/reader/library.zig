@@ -179,6 +179,7 @@ pub const SdBookEntry = struct {
     is_dir: bool = false,
     title: ?[]const u8 = null,
     author: ?[]const u8 = null,
+    series: ?[]const u8 = null,
     total_pages: u32 = 1,
     book_id: ?u32 = null,
 };
@@ -271,6 +272,39 @@ pub fn deriveTitleFromFilename(name: []const u8, out: *[max_title_len]u8) []cons
     return out[0..n];
 }
 
+/// Derives a readable Author/Course/Series label from a nested `/BOOKS/...` path.
+/// Returns empty slice for flat `/BOOKS/file.epub` entries.
+pub fn deriveSeriesFromPath(path: []const u8, out: *[max_series_len]u8) []const u8 {
+    var rel = path;
+    if (rel.len >= 7 and asciiEqlIgnoreCase(rel[0..7], "/BOOKS/")) {
+        rel = rel[7..];
+    } else if (rel.len > 0 and rel[0] == '/') {
+        rel = rel[1..];
+    }
+    const last_slash = std.mem.lastIndexOfScalar(u8, rel, '/') orelse return "";
+    const dir_part = std.mem.trim(u8, rel[0..last_slash], "/ \t");
+    if (dir_part.len == 0) return "";
+
+    var pos: usize = 0;
+    var it = std.mem.splitScalar(u8, dir_part, '/');
+    while (it.next()) |seg_raw| {
+        const seg = std.mem.trim(u8, seg_raw, " \t");
+        if (seg.len == 0) continue;
+        if (pos > 0) {
+            if (pos + 3 > out.len) break;
+            @memcpy(out[pos .. pos + 3], " / ");
+            pos += 3;
+        }
+        for (seg) |ch| {
+            if (pos >= out.len) break;
+            out[pos] = if (ch == '_') ' ' else ch;
+            pos += 1;
+        }
+    }
+    const safe_len = ui_gfx.utf8SafeLen(out[0..pos]);
+    return out[0..safe_len];
+}
+
 pub const BookInput = struct {
     id: u32,
     title: []const u8,
@@ -322,6 +356,8 @@ pub const LayoutMetrics = struct {
 pub const LibraryShelf = struct {
     books: [max_books]BookEntry = @splat(.{}),
     book_count: usize = 0,
+    total_discovered: usize = 0,
+    truncated: bool = false,
     collections: [max_collections]Collection = @splat(.{}),
     view_mode: ViewMode = .grid,
     grid_columns: u8 = 3,
@@ -341,6 +377,8 @@ pub const LibraryShelf = struct {
 
     pub fn clearBooks(self: *LibraryShelf) void {
         self.book_count = 0;
+        self.total_discovered = 0;
+        self.truncated = false;
         self.page_index = 0;
         self.selected_index = 0;
     }
@@ -366,23 +404,36 @@ pub const LibraryShelf = struct {
                 deriveTitleFromFilename(base, &title_buf);
 
             const author_slice = if (item.author) |a| (if (a.len > 0) a else "--") else "--";
+            var series_buf: [max_series_len]u8 = @splat(0);
+            const series_slice = if (item.series) |sr|
+                (if (sr.len > 0) sr else deriveSeriesFromPath(full_path, &series_buf))
+            else
+                deriveSeriesFromPath(full_path, &series_buf);
             const id: u32 = if (item.book_id) |bid|
                 (if (bid != 0) bid else deterministicSdBookId(full_path))
             else
                 deterministicSdBookId(full_path);
 
+            self.total_discovered +|= 1;
             _ = self.addBook(.{
                 .id = id,
                 .title = title_slice,
                 .author = author_slice,
+                .series = series_slice,
                 .path = full_path,
                 .format = fmt,
                 .file_size_bytes = item.file_size_bytes,
                 .total_pages = @max(item.total_pages, 1),
                 .added_ts = @as(u64, entries.len - idx),
             }) catch |err| switch (err) {
-                error.DuplicateBookId => continue,
-                error.LibraryFull => break,
+                error.DuplicateBookId => {
+                    self.total_discovered -|= 1;
+                    continue;
+                },
+                error.LibraryFull => {
+                    self.truncated = true;
+                    continue;
+                },
                 else => continue,
             };
             added += 1;
@@ -942,4 +993,33 @@ test "library detectFormatFromName and syncFromSd accept .pdf and .djvu books (M
     try std.testing.expectEqual(@as(usize, 2), shelf.syncFromSd(&entries));
     try std.testing.expectEqual(BookFormat.pdf, shelf.books[0].format);
     try std.testing.expectEqual(BookFormat.djvu, shelf.books[1].format);
+}
+
+test "library syncFromSd indexes subfolder series paths and sets truncated flag past max_books" {
+    var shelf = LibraryShelf.init();
+    const nested = [_]SdBookEntry{
+        .{ .name = "Frank_Herbert/Dune/book1.epub", .file_size_bytes = 500_000 },
+        .{ .name = "/BOOKS/EE301/lecture_01.pdf", .file_size_bytes = 200_000 },
+        .{ .name = "alice.epub", .file_size_bytes = 120_000 },
+    };
+    const added = shelf.syncFromSd(&nested);
+    try std.testing.expectEqual(@as(usize, 3), added);
+    try std.testing.expect(!shelf.truncated);
+    try std.testing.expectEqual(@as(usize, 3), shelf.total_discovered);
+    try std.testing.expectEqualStrings("/BOOKS/Frank_Herbert/Dune/book1.epub", shelf.books[0].path());
+    try std.testing.expectEqualStrings("Frank Herbert / Dune", shelf.books[0].series());
+    try std.testing.expectEqualStrings("EE301", shelf.books[1].series());
+    try std.testing.expectEqualStrings("", shelf.books[2].series());
+
+    // Verify truncation warning when entries exceed max_books (128).
+    var many_names: [max_books + 5][24]u8 = undefined;
+    var many: [max_books + 5]SdBookEntry = undefined;
+    for (0..many.len) |i| {
+        const nm = std.fmt.bufPrint(&many_names[i], "b_{d:0>4}.epub", .{i}) catch unreachable;
+        many[i] = .{ .name = nm, .file_size_bytes = 1024 };
+    }
+    const capped = shelf.syncFromSd(&many);
+    try std.testing.expectEqual(max_books, capped);
+    try std.testing.expect(shelf.truncated);
+    try std.testing.expectEqual(max_books + 5, shelf.total_discovered);
 }

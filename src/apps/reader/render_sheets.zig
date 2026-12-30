@@ -543,6 +543,35 @@ fn renderSettingsDisplayTab(
         ui_gfx.drawTextAligned(ctx.surf, pill_font, lo.warm_val, wp_txt, .left, ctx.theme.muted, ctx.theme.surface);
         ops += 10;
     }
+
+    if (!lo.manga_card.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.manga_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.manga_card.x +| 14, lo.manga_card.y +| 10, lo.manga_card.w -| 28, 22), "MANGA & WEBTOON", .left, ctx.theme.muted, ctx.theme.surface);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.longstrip_label, "Webtoon / Long-Strip", .left, ctx.theme.ink, ctx.theme.surface);
+        drawUniformToggle(ctx.surf, lo.longstrip_toggle.x, lo.longstrip_toggle.y, ctrl.engine.mode == .longstrip, ctx.theme.accent, ctx.theme.bg);
+
+        const sp_labels = [_][]const u8{ "Single", "Dual Auto", "Dual" };
+        const sp_modes = [_]@import("cbz_adapter.zig").SpreadMode{ .single, .dual_auto, .dual_forced };
+        for (sp_labels, sp_modes, lo.spread_pills) |lbl, mode, r| {
+            if (r.isEmpty()) continue;
+            const active = ctrl.cbz_spread_mode == mode;
+            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+
+        const wd_labels = [_][]const u8{ "Fit", "Split", "Rot 90" };
+        const wd_modes = [_]@import("cbz_adapter.zig").WideSpreadMode{ .fit_letterbox, .split_rtl_half, .rotate_90 };
+        for (wd_labels, wd_modes, lo.wide_pills) |lbl, mode, r| {
+            if (r.isEmpty()) continue;
+            const active = ctrl.cbz_wide_mode == mode;
+            ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.cover_label, "Cover Single Page", .left, ctx.theme.ink, ctx.theme.surface);
+        drawUniformToggle(ctx.surf, lo.cover_toggle.x, lo.cover_toggle.y, ctrl.cbz_cover_single, ctx.theme.accent, ctx.theme.bg);
+        ops += 6;
+    }
     return ops;
 }
 

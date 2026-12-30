@@ -7,6 +7,7 @@
 //! output-route safety capping.
 
 const std = @import("std");
+const board = @import("board");
 
 pub const eq_band_count: usize = 10;
 pub const eq_min_half_db: i8 = -24;
@@ -252,14 +253,42 @@ pub const DacFilterPreset = enum(u3) {
     }
 };
 
+pub const ThdCompState = struct {
+    pub const max_coeff: i16 = board.audio_dsp_pro.ThdCompConfig.max_coeff;
+    enabled: bool = false,
+    c2_ch1: i16 = 0,
+    c2_ch2: i16 = 0,
+    c3_ch1: i16 = 0,
+    c3_ch2: i16 = 0,
+
+    pub fn toHardware(self: ThdCompState) board.audio_dsp_pro.ThdCompConfig {
+        return .{
+            .c2_ch1 = std.math.clamp(self.c2_ch1, -max_coeff, max_coeff),
+            .c2_ch2 = std.math.clamp(self.c2_ch2, -max_coeff, max_coeff),
+            .c3_ch1 = std.math.clamp(self.c3_ch1, -max_coeff, max_coeff),
+            .c3_ch2 = std.math.clamp(self.c3_ch2, -max_coeff, max_coeff),
+            .enabled = self.enabled,
+        };
+    }
+};
+
 pub const DspState = struct {
+    pub const rg_min_half_db: i8 = -12; // -6.0 dB
+    pub const rg_max_half_db: i8 = 12; // +6.0 dB
+
     eq_enabled: bool = true,
+    peq_active: bool = false,
+    peq_specs: [eq_band_count]board.audio_dsp_pro.EqBandSpec = board.audio_dsp_pro.ParametricEq.defaultSpecs(),
     preset: EqPreset = .flat,
     bands_half_db: [eq_band_count]i8 = @splat(0),
     selected_band: u8 = 0,
     crossfeed: CrossfeedMode = .off,
     loudness: LoudnessNorm = .off,
+    replaygain_preamp_half_db: i8 = 0,
+    replaygain_prevent_clipping: bool = true,
+    active_replay_gain: board.audio_dsp_pro.ReplayGainTags = .{},
     dac_filter: DacFilterPreset = .linear_phase_fast_apodizing,
+    thd_comp: ThdCompState = .{},
     preamp_half_db: i8 = 0,
     volume: VolumeControl = .{},
 
@@ -270,6 +299,7 @@ pub const DspState = struct {
     pub fn applyPreset(self: *DspState, preset: EqPreset) void {
         self.preset = preset;
         if (preset != .custom) {
+            self.peq_active = false;
             self.bands_half_db = preset.gainsHalfDb();
         }
         self.recomputePreamp();
@@ -315,6 +345,52 @@ pub const DspState = struct {
 
     pub fn cycleDacFilter(self: *DspState) void {
         self.dac_filter = self.dac_filter.next();
+    }
+
+    pub fn setDacFilter(self: *DspState, preset: DacFilterPreset) void {
+        self.dac_filter = preset;
+    }
+
+    pub fn setReplayGainPreampHalfDb(self: *DspState, half_db: i8) void {
+        self.replaygain_preamp_half_db = std.math.clamp(half_db, rg_min_half_db, rg_max_half_db);
+    }
+
+    pub fn adjustReplayGainPreamp(self: *DspState, delta_half_db: i8) void {
+        const next_val: i16 = @as(i16, self.replaygain_preamp_half_db) + delta_half_db;
+        self.replaygain_preamp_half_db = @intCast(std.math.clamp(next_val, rg_min_half_db, rg_max_half_db));
+    }
+
+    pub fn toggleThdComp(self: *DspState) void {
+        self.thd_comp.enabled = !self.thd_comp.enabled;
+    }
+
+    pub fn adjustThdC2(self: *DspState, delta: i16) void {
+        const next_c1: i32 = @as(i32, self.thd_comp.c2_ch1) + delta;
+        const clamped: i16 = @intCast(std.math.clamp(next_c1, -ThdCompState.max_coeff, ThdCompState.max_coeff));
+        self.thd_comp.c2_ch1 = clamped;
+        self.thd_comp.c2_ch2 = clamped;
+        if (clamped != 0) self.thd_comp.enabled = true;
+    }
+
+    pub fn adjustThdC3(self: *DspState, delta: i16) void {
+        const next_c1: i32 = @as(i32, self.thd_comp.c3_ch1) + delta;
+        const clamped: i16 = @intCast(std.math.clamp(next_c1, -ThdCompState.max_coeff, ThdCompState.max_coeff));
+        self.thd_comp.c3_ch1 = clamped;
+        self.thd_comp.c3_ch2 = clamped;
+        if (clamped != 0) self.thd_comp.enabled = true;
+    }
+
+    pub fn applyAutoEqProfile(self: *DspState, profile: board.audio_dsp_pro.AutoEqProfile) void {
+        self.peq_specs = profile.bands;
+        self.peq_active = profile.band_count > 0;
+        self.preset = .custom;
+        self.eq_enabled = true;
+        for (0..eq_band_count) |i| {
+            const half: i16 = @divTrunc(profile.bands[i].gain_tenth_db, 5);
+            self.bands_half_db[i] = @intCast(std.math.clamp(half, eq_min_half_db, eq_max_half_db));
+        }
+        const pre_half: i16 = @divTrunc(profile.preamp_tenth_db, 5);
+        self.preamp_half_db = @intCast(std.math.clamp(pre_half, -48, 0));
     }
 
     pub fn resetEqFlat(self: *DspState) void {

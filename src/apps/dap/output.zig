@@ -488,6 +488,21 @@ pub const RecorderError = enum(u8) {
     busy_recording,
 };
 
+pub const MicEarcon = enum(u8) {
+    none,
+    double_beep_muted,
+    single_beep_unmuted,
+};
+
+/// Hardware mic-mute hook for TLV320ADC5120 channel mute + XU316 UAC2 HID Telephony Mute sync.
+pub const MicMuteHwHook = struct {
+    ctx: ?*anyopaque = null,
+    set_adc_mute_fn: ?*const fn (ctx: ?*anyopaque, muted: bool) void = null,
+    sync_xu316_hid_mute_fn: ?*const fn (ctx: ?*anyopaque, muted: bool) void = null,
+    play_earcon_fn: ?*const fn (ctx: ?*anyopaque, earcon: MicEarcon) void = null,
+    trigger_haptic_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+};
+
 /// Inline/MEMS microphone recorder backed by TLV320ADC5120 + WAV writer on hardware.
 /// Defaults to `backend_attached = false` and `peak_dbfs_tenths = null` so the UI
 /// honestly reports unavailability until a real ADC + storage sink is attached.
@@ -503,6 +518,12 @@ pub const MicRecorderStub = struct {
     sample_rate_hz: u32 = 48_000,
     gain_db: u8 = 18,
     hpf_enabled: bool = true,
+    muted: bool = false,
+    usb_call_active: bool = false,
+    ptt_held: bool = false,
+    earcon_pending: MicEarcon = .none,
+    haptic_pulse_pending: bool = false,
+    mute_hw_hook: ?MicMuteHwHook = null,
     inline_mic_detected: bool = false,
     elapsed_ms: u32 = 0,
     peak_dbfs_tenths: ?i16 = null,
@@ -572,6 +593,60 @@ pub const MicRecorderStub = struct {
         self.hpf_enabled = !self.hpf_enabled;
     }
 
+    pub fn attachMuteHwHook(self: *MicRecorderStub, hook: ?MicMuteHwHook) void {
+        self.mute_hw_hook = hook;
+    }
+
+    pub fn isMicSessionActive(self: *const MicRecorderStub) bool {
+        return self.usb_call_active or (self.backend_attached and self.state == .recording);
+    }
+
+    pub fn isMicLive(self: *const MicRecorderStub) bool {
+        return self.isMicSessionActive() and !self.muted;
+    }
+
+    pub fn setUsbCallActive(self: *MicRecorderStub, active: bool) void {
+        self.usb_call_active = active;
+    }
+
+    pub fn setMuted(self: *MicRecorderStub, muted: bool) void {
+        const changed = (self.muted != muted);
+        self.muted = muted;
+        if (muted) self.peak_dbfs_tenths = null;
+        if (changed) {
+            const earcon: MicEarcon = if (muted) .double_beep_muted else .single_beep_unmuted;
+            self.earcon_pending = earcon;
+            self.haptic_pulse_pending = true;
+            if (self.mute_hw_hook) |hook| {
+                if (hook.set_adc_mute_fn) |f| f(hook.ctx, muted);
+                if (hook.sync_xu316_hid_mute_fn) |f| f(hook.ctx, muted);
+                if (hook.play_earcon_fn) |f| f(hook.ctx, earcon);
+                if (hook.trigger_haptic_fn) |f| f(hook.ctx);
+            }
+        }
+    }
+
+    pub fn toggleMute(self: *MicRecorderStub) void {
+        self.setMuted(!self.muted);
+    }
+
+    pub fn setPttHeld(self: *MicRecorderStub, held: bool) void {
+        self.ptt_held = held;
+        self.setMuted(!held);
+    }
+
+    pub fn consumeEarcon(self: *MicRecorderStub) MicEarcon {
+        const e = self.earcon_pending;
+        self.earcon_pending = .none;
+        return e;
+    }
+
+    pub fn consumeHapticPulse(self: *MicRecorderStub) bool {
+        const h = self.haptic_pulse_pending;
+        self.haptic_pulse_pending = false;
+        return h;
+    }
+
     pub fn start(self: *MicRecorderStub) void {
         if (!self.backend_attached) {
             self.state = .idle;
@@ -601,6 +676,10 @@ pub const MicRecorderStub = struct {
         if (!self.backend_attached or self.state != .recording) return;
         const next_ms = @as(u64, self.elapsed_ms) + dt_ms;
         self.elapsed_ms = @intCast(@min(next_ms, max_clip_ms));
+        if (self.muted) {
+            self.peak_dbfs_tenths = null;
+            return;
+        }
         if (measured_peak_tenths) |pk| {
             const clamped = std.math.clamp(pk, -960, 0);
             self.peak_dbfs_tenths = clamped;

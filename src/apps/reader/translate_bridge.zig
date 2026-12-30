@@ -3,25 +3,25 @@
 //!
 //! Honest zero-heap translation bridge for `src/apps/reader/translate_overlay.zig`.
 //!
-//! 1. Real microSD Ethos-U55 `NPU1` (`.npub`) + `TMNT` (`.tmnt`) model probe
-//!    (`ModelProbeHook`) inspecting `/MODELS/MANGA_OCR.NPUB` (+ optional
-//!    `/MODELS/MANGA_DET.NPUB`) and `/MODELS/MANGA_NMT.TMNT`, plus `TRN1`
-//!    (`.trn1`) chapter sidecar probing. Returns honest `.model_missing`
-//!    (-> `.fallback_model_missing`) when models are absent or invalid, and
-//!    NEVER fabricates translations or fake confidence scores.
-//! 2. Optional user-configured Wi-Fi translation bridge (`TranslateHttpHook`):
-//!    deterministic HTTP POST JSON request builder + strict bounded JSON
-//!    response parser populating `TranslateOverlay` speech bubbles with real
-//!    `ConfidenceBadge` scores and original-text peek, failing cleanly to
-//!    `.error_recoverable` or `.fallback_no_npu` when offline or malformed.
+//! 1. Sidecar-first routing: probes `/TRANSLATIONS/<book_id>.TRN1` FIRST,
+//!    completely independent of NPU model presence, so pre-baked PC or cached
+//!    chapter `.TRN1` sidecars render even when `/MODELS/*` are absent.
+//! 2. Per-language Ethos-U55 `NPU1` (`.npub`) + `TMNT` (`.tmnt`) model probe
+//!    aligned with `fw_translate.lang` (`ja_en`, `ko_en`, `zh_en`) with generic
+//!    fallback paths, legacy `.VELA`/TFL3 diagnostic detection, and a formatted
+//!    Translation Pack Status diagnostic report + Rescan SD entry point.
+//! 3. Optional user-configured Wi-Fi translation bridge (`TranslateHttpHook`)
+//!    with bounded JSON request/response codec (`translate_json.zig`).
 
 const std = @import("std");
-const ui_gfx = @import("ui_gfx");
+const fw_translate = @import("fw_translate");
 const overlay = @import("translate_overlay.zig");
 pub const npu_probe = @import("npu_model_probe.zig");
+pub const json = @import("translate_json.zig");
 
 pub const ContainerError = npu_probe.ContainerError;
 pub const ModelContainerFormat = npu_probe.ModelContainerFormat;
+pub const DiagnosticReason = npu_probe.DiagnosticReason;
 pub const Npu1Header = npu_probe.Npu1Header;
 pub const Npu1Region = npu_probe.Npu1Region;
 pub const Npu1RegionRole = npu_probe.Npu1RegionRole;
@@ -38,32 +38,40 @@ pub const isValidNpu1Header = npu_probe.isValidNpu1Header;
 pub const isValidTmntHeader = npu_probe.isValidTmntHeader;
 pub const isValidTrn1Header = npu_probe.isValidTrn1Header;
 pub const isValidModelHeader = npu_probe.isValidModelHeader;
+pub const isValidContainerHeader = npu_probe.isValidContainerHeader;
+
+pub const BridgeError = json.BridgeError;
+pub const RequestOptions = json.RequestOptions;
+pub const buildRequestJson = json.buildRequestJson;
+pub const parseResponseJson = json.parseResponseJson;
+pub const isSafeHttpEndpoint = json.isSafeHttpEndpoint;
+pub const max_json_depth = json.max_json_depth;
 
 pub const default_det_model_path: []const u8 = "/MODELS/MANGA_DET.NPUB";
 pub const default_ocr_model_path: []const u8 = "/MODELS/MANGA_OCR.NPUB";
 pub const default_nmt_model_path: []const u8 = "/MODELS/MANGA_NMT.TMNT";
 pub const default_sidecar_dir: []const u8 = "/TRANSLATIONS";
 
+pub const ocr_ja_model_path: []const u8 = "/MODELS/MANGA_OCR_JA.NPUB";
+pub const ocr_ko_model_path: []const u8 = "/MODELS/MANGA_OCR_KO.NPUB";
+pub const ocr_zh_model_path: []const u8 = "/MODELS/MANGA_OCR_ZH.NPUB";
+pub const nmt_ja_en_model_path: []const u8 = "/MODELS/MANGA_NMT_JA_EN.TMNT";
+pub const nmt_ko_en_model_path: []const u8 = "/MODELS/MANGA_NMT_KO_EN.TMNT";
+pub const nmt_zh_en_model_path: []const u8 = "/MODELS/MANGA_NMT_ZH_EN.TMNT";
+pub const legacy_ocr_vela_path: []const u8 = "/MODELS/MANGA_OCR.VELA";
+pub const legacy_det_vela_path: []const u8 = "/MODELS/MANGA_DET.VELA";
+
 pub const max_endpoint_url_len: usize = 160;
 pub const max_api_key_len: usize = 96;
 pub const max_http_req_len: usize = 1024;
 pub const max_http_resp_len: usize = 8192;
-pub const max_json_depth: usize = 8;
 pub const min_npu_model_bytes: u64 = npu_probe.npu1_header_bytes;
-
-pub const BridgeError = error{
-    BufferTooSmall,
-    InvalidEndpoint,
-    InvalidJson,
-    MissingField,
-    OutOfRange,
-    NestingTooDeep,
-};
 
 pub const TranslateRoute = enum(u8) {
     none = 0,
     local_npu = 1,
     wifi_http = 2,
+    local_sidecar = 3,
 };
 
 pub const BridgeMode = enum(u8) {
@@ -82,7 +90,53 @@ pub const BridgeFailure = enum(u8) {
     http_error = 6,
     malformed_response = 7,
     response_too_large = 8,
+    staging_buffer_too_small = 9,
 };
+
+/// Maps `TranslateOverlay.Language` to `fw_translate.lang.Language`.
+pub fn toFwLanguage(lang: overlay.Language) fw_translate.lang.Language {
+    return switch (lang) {
+        .ko => .korean,
+        .ja => .japanese,
+        .zh_hans, .zh_hant => .chinese,
+        else => .unknown,
+    };
+}
+
+/// Returns the per-language OCR `.NPUB` path aligned with `fw_translate.lang.ocrModelFor`.
+pub fn ocrModelPathFor(src: overlay.Language) []const u8 {
+    return switch (fw_translate.lang.ocrModelFor(toFwLanguage(src))) {
+        .japanese => ocr_ja_model_path,
+        .korean => ocr_ko_model_path,
+        .chinese => ocr_zh_model_path,
+        .none => default_ocr_model_path,
+    };
+}
+
+/// Returns the per-language NMT `.TMNT` path aligned with `fw_translate.lang.nmtModelFor`.
+pub fn nmtModelPathFor(src: overlay.Language) []const u8 {
+    return switch (fw_translate.lang.nmtModelFor(toFwLanguage(src))) {
+        .ja_en => nmt_ja_en_model_path,
+        .ko_en => nmt_ko_en_model_path,
+        .zh_en => nmt_zh_en_model_path,
+        .none => default_nmt_model_path,
+    };
+}
+
+/// Formats the deterministic SD path `/TRANSLATIONS/<8-HEX>.TRN1` for `book_id`.
+pub fn formatSidecarPath(book_id: u32, out: *[64]u8) []const u8 {
+    const prefix = default_sidecar_dir ++ "/";
+    const suffix = ".TRN1";
+    const hex = "0123456789ABCDEF";
+    @memcpy(out[0..prefix.len], prefix);
+    var shift: u5 = 28;
+    for (0..8) |i| {
+        out[prefix.len + i] = hex[@as(usize, (book_id >> shift) & 0xF)];
+        shift -|= 4;
+    }
+    @memcpy(out[prefix.len + 8 .. prefix.len + 8 + suffix.len], suffix);
+    return out[0 .. prefix.len + 8 + suffix.len];
+}
 
 pub const ModelFileStatus = struct {
     exists: bool = false,
@@ -91,6 +145,7 @@ pub const ModelFileStatus = struct {
     valid_header: bool = false,
     /// Compatibility alias populated by SD head-probe hooks.
     valid_vela_header: bool = false,
+    reason: DiagnosticReason = .missing,
 
     pub fn isReady(self: ModelFileStatus) bool {
         return self.exists and self.size_bytes >= min_npu_model_bytes and (self.valid_header or self.valid_vela_header);
@@ -108,21 +163,27 @@ pub const ModelFileStatus = struct {
         return self.format == .unknown or self.format == expected;
     }
 
+    pub fn diagnosticReason(self: ModelFileStatus, expected: ModelContainerFormat) DiagnosticReason {
+        if (!self.exists) return .missing;
+        if (self.isReadyAs(expected)) return .ok;
+        if (self.reason != .missing and self.reason != .ok) return self.reason;
+        if (self.format != .unknown and expected != .unknown and self.format != expected) {
+            return .wrong_container;
+        }
+        return .invalid_magic;
+    }
+
     /// Construct a validated `ModelFileStatus` from a file prefix read off microSD.
     pub fn fromHeaderPrefix(head: []const u8, file_size: u64) ModelFileStatus {
-        const fmt = detectContainerFormat(head);
-        const valid = switch (fmt) {
-            .npu1 => if (validateNpu1Header(head, file_size)) |_| true else |_| false,
-            .tmnt => if (validateTmntHeader(head, file_size)) |_| true else |_| false,
-            .trn1 => if (validateTrn1Header(head, file_size)) |_| true else |_| false,
-            .unknown => false,
-        };
+        const diag = npu_probe.probeHeaderDiagnostic(head, file_size);
+        const valid = diag.reason == .ok;
         return .{
             .exists = true,
             .size_bytes = file_size,
-            .format = fmt,
+            .format = diag.format,
             .valid_header = valid,
             .valid_vela_header = valid,
+            .reason = diag.reason,
         };
     }
 };
@@ -139,10 +200,27 @@ pub const ModelProbeHook = struct {
 
 pub const ModelProbeReport = struct {
     probed: bool = false,
+    source_lang: overlay.Language = .ja,
     det: ModelFileStatus = .{},
     ocr: ModelFileStatus = .{},
     nmt: ModelFileStatus = .{},
     sidecar: ModelFileStatus = .{},
+    det_path: []const u8 = default_det_model_path,
+    ocr_path: []const u8 = default_ocr_model_path,
+    nmt_path: []const u8 = default_nmt_model_path,
+    sidecar_path_buf: [64]u8 = @splat(0),
+    sidecar_path_len: u8 = 0,
+    legacy_vela_detected: bool = false,
+
+    pub fn sidecarPath(self: *const ModelProbeReport) []const u8 {
+        return self.sidecar_path_buf[0..self.sidecar_path_len];
+    }
+
+    pub fn setSidecarPath(self: *ModelProbeReport, path: []const u8) void {
+        const n = @min(path.len, self.sidecar_path_buf.len);
+        @memcpy(self.sidecar_path_buf[0..n], path[0..n]);
+        self.sidecar_path_len = @intCast(n);
+    }
 
     pub fn bothReady(self: ModelProbeReport) bool {
         if (!self.probed) return false;
@@ -153,6 +231,34 @@ pub const ModelProbeReport = struct {
 
     pub fn hasSidecar(self: ModelProbeReport) bool {
         return self.sidecar.isReadyAs(.trn1);
+    }
+
+    /// Formats a human-readable diagnostic sheet summary listing exact filenames,
+    /// container validation statuses, and `.VELA` packaging guidance.
+    pub fn formatDiagnostics(self: *const ModelProbeReport, out: []u8) []const u8 {
+        const sc_path = if (self.sidecar_path_len > 0) self.sidecarPath() else "/TRANSLATIONS/<id>.TRN1";
+        const sc_reason = self.sidecar.diagnosticReason(.trn1).label();
+        const det_reason = self.det.diagnosticReason(.npu1).label();
+        const ocr_reason = self.ocr.diagnosticReason(.npu1).label();
+        const nmt_reason = self.nmt.diagnosticReason(.tmnt).label();
+        const note = if (self.legacy_vela_detected) " [note: raw .VELA found; wrap as .NPUB]" else "";
+
+        return std.fmt.bufPrint(
+            out,
+            "Lang:{s} TRN1:{s}={s} DET:{s}={s} OCR:{s}={s} NMT:{s}={s}{s}",
+            .{
+                self.source_lang.isoCode(),
+                sc_path,
+                sc_reason,
+                self.det_path,
+                det_reason,
+                self.ocr_path,
+                ocr_reason,
+                self.nmt_path,
+                nmt_reason,
+                note,
+            },
+        ) catch out[0..0];
     }
 };
 
@@ -198,12 +304,6 @@ pub const TranslateHttpHook = struct {
     }
 };
 
-pub const RequestOptions = struct {
-    page_width: u16 = 0,
-    page_height: u16 = 0,
-    image_sha256_hex: []const u8 = "",
-};
-
 /// Honest zero-heap bridge implementing `translate_overlay.NpuBackend`.
 pub const TranslateBridge = struct {
     mode: BridgeMode = .auto,
@@ -217,9 +317,11 @@ pub const TranslateBridge = struct {
     api_key_buf: [max_api_key_len]u8 = @splat(0),
     api_key_len: u16 = 0,
 
+    active_book_id: ?u32 = null,
     last_probe: ModelProbeReport = .{},
     last_failure: BridgeFailure = .none,
     active_route: TranslateRoute = .none,
+    rescan_count: u32 = 0,
     pending_wifi: bool = false,
     pending_req: overlay.TranslateJobRequest = .{
         .book_id = 0,
@@ -253,6 +355,10 @@ pub const TranslateBridge = struct {
 
     pub fn setHttpHook(self: *TranslateBridge, http_hook: ?TranslateHttpHook) void {
         self.http_hook = http_hook;
+    }
+
+    pub fn setActiveBookId(self: *TranslateBridge, book_id: ?u32) void {
+        self.active_book_id = book_id;
     }
 
     /// Configures optional user-supplied HTTP/HTTPS translation endpoint.
@@ -290,26 +396,101 @@ pub const TranslateBridge = struct {
         self.pending_opts = opts;
     }
 
-    /// Probes `/MODELS/MANGA_OCR.NPUB`, optional `/MODELS/MANGA_DET.NPUB`, and
-    /// `/MODELS/MANGA_NMT.TMNT` on microSD.
+    /// Probes default model paths on microSD (backwards-compatible wrapper).
     pub fn probeModels(self: *TranslateBridge) ModelProbeReport {
+        return self.probeModelsFor(.auto);
+    }
+
+    /// Probes per-language OCR `.NPUB` and NMT `.TMNT` paths from `fw_translate.lang`
+    /// with fallback to generic `/MODELS/MANGA_OCR.NPUB` and `/MODELS/MANGA_NMT.TMNT`,
+    /// plus legacy `.VELA` filename diagnostic detection.
+    pub fn probeModelsFor(self: *TranslateBridge, src: overlay.Language) ModelProbeReport {
         const hook = self.model_probe orelse {
-            self.last_probe = .{ .probed = false };
+            self.last_probe = .{
+                .probed = false,
+                .source_lang = src,
+                .sidecar = self.last_probe.sidecar,
+                .sidecar_path_buf = self.last_probe.sidecar_path_buf,
+                .sidecar_path_len = self.last_probe.sidecar_path_len,
+            };
             return self.last_probe;
         };
-        const report = ModelProbeReport{
+
+        var report = ModelProbeReport{
             .probed = true,
+            .source_lang = src,
+            .det_path = default_det_model_path,
+            .ocr_path = default_ocr_model_path,
+            .nmt_path = default_nmt_model_path,
             .det = hook.probe(default_det_model_path),
-            .ocr = hook.probe(default_ocr_model_path),
-            .nmt = hook.probe(default_nmt_model_path),
             .sidecar = self.last_probe.sidecar,
+            .sidecar_path_buf = self.last_probe.sidecar_path_buf,
+            .sidecar_path_len = self.last_probe.sidecar_path_len,
         };
+
+        // Check per-language OCR path first, then generic fallback.
+        const lang_ocr_path = ocrModelPathFor(src);
+        if (!std.mem.eql(u8, lang_ocr_path, default_ocr_model_path)) {
+            const lang_ocr = hook.probe(lang_ocr_path);
+            if (lang_ocr.exists) {
+                report.ocr = lang_ocr;
+                report.ocr_path = lang_ocr_path;
+            } else {
+                const def_ocr = hook.probe(default_ocr_model_path);
+                report.ocr = def_ocr;
+                report.ocr_path = if (def_ocr.exists) default_ocr_model_path else lang_ocr_path;
+            }
+        } else {
+            report.ocr = hook.probe(default_ocr_model_path);
+        }
+
+        // Check per-language NMT path first, then generic fallback.
+        const lang_nmt_path = nmtModelPathFor(src);
+        if (!std.mem.eql(u8, lang_nmt_path, default_nmt_model_path)) {
+            const lang_nmt = hook.probe(lang_nmt_path);
+            if (lang_nmt.exists) {
+                report.nmt = lang_nmt;
+                report.nmt_path = lang_nmt_path;
+            } else {
+                const def_nmt = hook.probe(default_nmt_model_path);
+                report.nmt = def_nmt;
+                report.nmt_path = if (def_nmt.exists) default_nmt_model_path else lang_nmt_path;
+            }
+        } else {
+            report.nmt = hook.probe(default_nmt_model_path);
+        }
+
+        // Flag legacy raw `.VELA` files when `.NPUB` is missing or invalid.
+        if (!report.ocr.isReadyAs(.npu1)) {
+            if (report.ocr.reason == .legacy_raw_vela or report.ocr.reason == .legacy_raw_tfl3) {
+                report.legacy_vela_detected = true;
+            } else if (!report.ocr.exists) {
+                const leg = hook.probe(legacy_ocr_vela_path);
+                if (leg.exists) {
+                    report.legacy_vela_detected = true;
+                    report.ocr = leg;
+                    report.ocr.reason = .legacy_raw_vela;
+                    report.ocr_path = legacy_ocr_vela_path;
+                }
+            }
+        }
+        if (!report.det.isReadyAs(.npu1) and !report.det.exists) {
+            const leg_det = hook.probe(legacy_det_vela_path);
+            if (leg_det.exists) {
+                report.legacy_vela_detected = true;
+                report.det = leg_det;
+                report.det.reason = .legacy_raw_vela;
+                report.det_path = legacy_det_vela_path;
+            }
+        }
+
         self.last_probe = report;
         return report;
     }
 
     /// Probes a cached `TRN1` (`.trn1`) chapter translation sidecar on microSD.
     pub fn probeSidecar(self: *TranslateBridge, path: []const u8) ModelFileStatus {
+        self.last_probe.setSidecarPath(path);
         const hook = self.model_probe orelse {
             self.last_probe.sidecar = .{};
             return .{};
@@ -317,6 +498,22 @@ pub const TranslateBridge = struct {
         const st = hook.probe(path);
         self.last_probe.sidecar = st;
         return st;
+    }
+
+    /// Probes `/TRANSLATIONS/<8-HEX>.TRN1` for `book_id` independent of NPU models.
+    pub fn probeSidecarForBook(self: *TranslateBridge, book_id: u32) ModelFileStatus {
+        var path_buf: [64]u8 = undefined;
+        const path = formatSidecarPath(book_id, &path_buf);
+        return self.probeSidecar(path);
+    }
+
+    /// Re-scans SD card for both sidecar and per-language model packs (Rescan SD button).
+    pub fn rescanSd(self: *TranslateBridge, book_id: ?u32, src: overlay.Language) ModelProbeReport {
+        self.rescan_count +|= 1;
+        if (book_id orelse self.active_book_id) |bid| {
+            _ = self.probeSidecarForBook(bid);
+        }
+        return self.probeModelsFor(src);
     }
 
     /// Returns a drop-in `translate_overlay.NpuBackend` vtable for `TranslateOverlay`.
@@ -327,11 +524,26 @@ pub const TranslateBridge = struct {
             .submit_fn = submitVtable,
             .poll_fn = pollVtable,
             .cancel_fn = cancelVtable,
+            .availability_for_book_fn = availForBookVtable,
         };
     }
 
     pub fn checkAvailability(
         self: *TranslateBridge,
+        src: overlay.Language,
+        dst: overlay.Language,
+    ) overlay.NpuAvailability {
+        return self.checkAvailabilityForBook(self.active_book_id, src, dst);
+    }
+
+    /// Checks availability with sidecar-first priority:
+    /// 1. Pre-baked `/TRANSLATIONS/<book_id>.TRN1` sidecar (or resident runner sidecar)
+    ///    works completely independently of NPU model presence.
+    /// 2. Per-language local NPU models (`MANGA_OCR[_<lang>].NPUB` + `MANGA_NMT[_<lang>].TMNT`).
+    /// 3. Optional Wi-Fi endpoint when `mode == .auto` and online.
+    pub fn checkAvailabilityForBook(
+        self: *TranslateBridge,
+        book_id: ?u32,
         src: overlay.Language,
         dst: overlay.Language,
     ) overlay.NpuAvailability {
@@ -341,10 +553,19 @@ pub const TranslateBridge = struct {
             return self.checkWifiOnlyAvailability();
         }
 
-        const report = self.probeModels();
+        // 1. Check .TRN1 sidecar cache FIRST (independent of NPU model files!).
+        if (self.hasReadySidecarForBook(book_id, src, dst)) {
+            return .available;
+        }
+
+        // 2. Probe per-language + fallback Ethos-U55/TMNT model packs on microSD.
+        const report = self.probeModelsFor(src);
         if (report.bothReady()) {
             if (self.local_runner) |runner| {
-                const local_av = runner.availability(src, dst);
+                const local_av = if (book_id) |bid|
+                    runner.availabilityForBook(bid, src, dst)
+                else
+                    runner.availability(src, dst);
                 if (local_av == .available or self.mode == .local_npu_only) {
                     return local_av;
                 }
@@ -360,7 +581,7 @@ pub const TranslateBridge = struct {
             return .unavailable;
         }
 
-        // Local Vela models are absent or invalid.
+        // Local models absent or invalid -> check optional Wi-Fi route in auto mode.
         if (self.mode == .auto and self.canUseWifi()) {
             return .available;
         }
@@ -376,6 +597,31 @@ pub const TranslateBridge = struct {
             self.last_failure = .models_missing;
         }
         return .unavailable;
+    }
+
+    fn hasReadySidecarForBook(
+        self: *TranslateBridge,
+        book_id: ?u32,
+        src: overlay.Language,
+        dst: overlay.Language,
+    ) bool {
+        const runner = self.local_runner orelse return false;
+        if (book_id) |bid| {
+            if (self.model_probe != null) {
+                const sc = self.probeSidecarForBook(bid);
+                if (sc.format == .trn1 and sc.isReadyAs(.trn1)) {
+                    return runner.availabilityForBook(bid, src, dst) == .available;
+                }
+            }
+            if (runner.availability_for_book_fn != null) {
+                if (runner.availabilityForBook(bid, src, dst) == .available) {
+                    return true;
+                }
+            }
+        } else if (self.last_probe.sidecar.format == .trn1 and self.last_probe.hasSidecar()) {
+            return runner.availability(src, dst) == .available;
+        }
+        return false;
     }
 
     fn checkWifiOnlyAvailability(self: *TranslateBridge) overlay.NpuAvailability {
@@ -401,18 +647,33 @@ pub const TranslateBridge = struct {
         return self.checkAvailability(src, dst);
     }
 
+    fn availForBookVtable(ctx: *anyopaque, book_id: u32, src: overlay.Language, dst: overlay.Language) overlay.NpuAvailability {
+        const self: *TranslateBridge = @ptrCast(@alignCast(ctx));
+        return self.checkAvailabilityForBook(book_id, src, dst);
+    }
+
     fn submitVtable(ctx: *anyopaque, req: overlay.TranslateJobRequest) bool {
         const self: *TranslateBridge = @ptrCast(@alignCast(ctx));
         self.pending_wifi = false;
         self.active_route = .none;
         self.last_failure = .none;
 
-        // Route to real local Ethos-U55 runner only when Vela models are verified ready.
         if (self.mode != .wifi_only) {
-            const report = self.probeModels();
+            // 1. Route to local sidecar FIRST even when NPU models are completely absent.
+            if (self.hasReadySidecarForBook(req.book_id, req.source_lang, req.target_lang)) {
+                if (self.local_runner) |runner| {
+                    if (runner.submit(req)) {
+                        self.active_route = .local_sidecar;
+                        return true;
+                    }
+                }
+            }
+
+            // 2. Route to local Ethos-U55/TMNT runner when models are verified ready.
+            const report = self.probeModelsFor(req.source_lang);
             if (report.bothReady()) {
                 if (self.local_runner) |runner| {
-                    if (runner.availability(req.source_lang, req.target_lang) == .available) {
+                    if (runner.availabilityForBook(req.book_id, req.source_lang, req.target_lang) == .available) {
                         if (runner.submit(req)) {
                             self.active_route = .local_npu;
                             return true;
@@ -448,7 +709,7 @@ pub const TranslateBridge = struct {
         const self: *TranslateBridge = @ptrCast(@alignCast(ctx));
         switch (self.active_route) {
             .none => return .failed,
-            .local_npu => {
+            .local_npu, .local_sidecar => {
                 const runner = self.local_runner orelse {
                     self.active_route = .none;
                     self.last_failure = .npu_runtime_unbound;
@@ -516,7 +777,7 @@ pub const TranslateBridge = struct {
 
     fn cancelVtable(ctx: *anyopaque) void {
         const self: *TranslateBridge = @ptrCast(@alignCast(ctx));
-        if (self.active_route == .local_npu) {
+        if (self.active_route == .local_npu or self.active_route == .local_sidecar) {
             if (self.local_runner) |runner| runner.cancel();
         }
         self.pending_wifi = false;
@@ -524,444 +785,9 @@ pub const TranslateBridge = struct {
     }
 };
 
-/// Builds a deterministic JSON translation request payload into `out`.
-pub fn buildRequestJson(
-    out: []u8,
-    req: overlay.TranslateJobRequest,
-    opts: RequestOptions,
-) BridgeError![]const u8 {
-    var pos: usize = 0;
-    pos = try appendFmt(out, pos, "{{\"schema\":1,\"book_id\":{d},\"page_index\":{d},\"source_lang\":\"", .{
-        req.book_id,
-        req.page_index,
-    });
-    pos = try appendJsonEscaped(out, pos, req.source_lang.isoCode());
-    pos = try appendLit(out, pos, "\",\"target_lang\":\"");
-    pos = try appendJsonEscaped(out, pos, req.target_lang.isoCode());
-    pos = try appendLit(out, pos, "\"");
-
-    if (opts.page_width > 0 and opts.page_height > 0) {
-        pos = try appendFmt(out, pos, ",\"page_w\":{d},\"page_h\":{d}", .{
-            opts.page_width,
-            opts.page_height,
-        });
-    }
-    if (opts.image_sha256_hex.len > 0) {
-        pos = try appendLit(out, pos, ",\"image_sha256\":\"");
-        pos = try appendJsonEscaped(out, pos, opts.image_sha256_hex);
-        pos = try appendLit(out, pos, "\"");
-    }
-    pos = try appendLit(out, pos, "}");
-    return out[0..pos];
-}
-
-/// Strictly parses a bounded JSON translation response `{"bubbles":[...]}` into
-/// `out_bubbles`. Rejects malformed JSON, missing required fields, or invalid
-/// confidence scores (never fabricates translations or confidence values).
-pub fn parseResponseJson(
-    json: []const u8,
-    out_bubbles: []overlay.TranslatedBubble,
-) BridgeError!usize {
-    var p = JsonParser{ .src = json };
-    p.skipWs();
-    try p.expectChar('{');
-    p.skipWs();
-
-    var found_bubbles = false;
-    var count: usize = 0;
-    var key_buf: [32]u8 = undefined;
-
-    if (!p.consumeIf('}')) {
-        while (true) {
-            p.skipWs();
-            const key = try p.parseString(&key_buf);
-            p.skipWs();
-            try p.expectChar(':');
-            p.skipWs();
-
-            if (std.mem.eql(u8, key, "bubbles")) {
-                if (found_bubbles) return error.InvalidJson;
-                found_bubbles = true;
-                count = try p.parseBubblesArray(out_bubbles);
-            } else {
-                try p.skipValue(0);
-            }
-
-            p.skipWs();
-            if (p.consumeIf(',')) continue;
-            try p.expectChar('}');
-            break;
-        }
-    }
-
-    p.skipWs();
-    if (p.pos != p.src.len) return error.InvalidJson;
-    if (!found_bubbles) return error.MissingField;
-    return count;
-}
-
-/// Validates that `endpoint` is an HTTP or HTTPS URL with non-empty host and no control chars.
-pub fn isSafeHttpEndpoint(endpoint: []const u8) bool {
-    const rest = if (std.mem.startsWith(u8, endpoint, "https://"))
-        endpoint["https://".len..]
-    else if (std.mem.startsWith(u8, endpoint, "http://"))
-        endpoint["http://".len..]
-    else
-        return false;
-
-    if (rest.len == 0 or rest[0] == '/' or rest[0] == ':' or rest[0] == ' ') return false;
-    for (endpoint) |c| {
-        if (c <= 0x20 or c >= 0x7F) return false;
-    }
-    return true;
-}
-
-const JsonParser = struct {
-    src: []const u8,
-    pos: usize = 0,
-
-    fn skipWs(self: *JsonParser) void {
-        while (self.pos < self.src.len) : (self.pos += 1) {
-            switch (self.src[self.pos]) {
-                ' ', '\t', '\r', '\n' => {},
-                else => break,
-            }
-        }
-    }
-
-    fn peek(self: *const JsonParser) ?u8 {
-        if (self.pos >= self.src.len) return null;
-        return self.src[self.pos];
-    }
-
-    fn consumeIf(self: *JsonParser, ch: u8) bool {
-        if (self.pos < self.src.len and self.src[self.pos] == ch) {
-            self.pos += 1;
-            return true;
-        }
-        return false;
-    }
-
-    fn expectChar(self: *JsonParser, ch: u8) BridgeError!void {
-        if (!self.consumeIf(ch)) return error.InvalidJson;
-    }
-
-    fn parseBubblesArray(self: *JsonParser, out: []overlay.TranslatedBubble) BridgeError!usize {
-        try self.expectChar('[');
-        self.skipWs();
-        var count: usize = 0;
-        const limit = @min(out.len, overlay.max_bubbles);
-
-        if (self.consumeIf(']')) return 0;
-
-        while (true) {
-            self.skipWs();
-            const bubble = try self.parseBubbleObj(@intCast(count + 1));
-            if (count < limit) {
-                out[count] = bubble;
-                count += 1;
-            }
-            self.skipWs();
-            if (self.consumeIf(',')) continue;
-            try self.expectChar(']');
-            break;
-        }
-        return count;
-    }
-
-    fn parseBubbleObj(self: *JsonParser, default_id: u16) BridgeError!overlay.TranslatedBubble {
-        try self.expectChar('{');
-        self.skipWs();
-
-        var id: u16 = default_id;
-        var x: ?u16 = null;
-        var y: ?u16 = null;
-        var w: ?u16 = null;
-        var h: ?u16 = null;
-        var conf: ?u8 = null;
-        var vertical: bool = true;
-
-        var src_buf: [overlay.max_source_text_len]u8 = @splat(0);
-        var src_len: ?usize = null;
-        var tr_buf: [overlay.max_translated_text_len]u8 = @splat(0);
-        var tr_len: ?usize = null;
-        var key_buf: [32]u8 = undefined;
-
-        if (!self.consumeIf('}')) {
-            while (true) {
-                self.skipWs();
-                const key = try self.parseString(&key_buf);
-                self.skipWs();
-                try self.expectChar(':');
-                self.skipWs();
-
-                if (std.mem.eql(u8, key, "id")) {
-                    const v = try self.parseU64();
-                    if (v > std.math.maxInt(u16)) return error.OutOfRange;
-                    id = @intCast(v);
-                } else if (std.mem.eql(u8, key, "x")) {
-                    x = try self.parseU16();
-                } else if (std.mem.eql(u8, key, "y")) {
-                    y = try self.parseU16();
-                } else if (std.mem.eql(u8, key, "w")) {
-                    w = try self.parseU16();
-                } else if (std.mem.eql(u8, key, "h")) {
-                    h = try self.parseU16();
-                } else if (std.mem.eql(u8, key, "confidence")) {
-                    const v = try self.parseU64();
-                    if (v > 100) return error.OutOfRange;
-                    conf = @intCast(v);
-                } else if (std.mem.eql(u8, key, "vertical")) {
-                    vertical = try self.parseBool();
-                } else if (std.mem.eql(u8, key, "source")) {
-                    const s = try self.parseStringTrunc(&src_buf);
-                    src_len = s.len;
-                } else if (std.mem.eql(u8, key, "translated")) {
-                    const t = try self.parseStringTrunc(&tr_buf);
-                    tr_len = t.len;
-                } else {
-                    try self.skipValue(1);
-                }
-
-                self.skipWs();
-                if (self.consumeIf(',')) continue;
-                try self.expectChar('}');
-                break;
-            }
-        }
-
-        const rx = x orelse return error.MissingField;
-        const ry = y orelse return error.MissingField;
-        const rw = w orelse return error.MissingField;
-        const rh = h orelse return error.MissingField;
-        const rc = conf orelse return error.MissingField;
-        const sl = src_len orelse return error.MissingField;
-        const tl = tr_len orelse return error.MissingField;
-        if (rw == 0 or rh == 0 or tl == 0) return error.OutOfRange;
-
-        return overlay.TranslateOverlay.makeBubble(
-            id,
-            .{ .x = rx, .y = ry, .w = rw, .h = rh },
-            src_buf[0..sl],
-            tr_buf[0..tl],
-            rc,
-            vertical,
-        );
-    }
-
-    fn parseU16(self: *JsonParser) BridgeError!u16 {
-        const v = try self.parseU64();
-        if (v > std.math.maxInt(u16)) return error.OutOfRange;
-        return @intCast(v);
-    }
-
-    fn parseU64(self: *JsonParser) BridgeError!u64 {
-        const start = self.pos;
-        if (start >= self.src.len or !std.ascii.isDigit(self.src[start])) return error.InvalidJson;
-        if (self.src[start] == '0' and start + 1 < self.src.len and std.ascii.isDigit(self.src[start + 1])) {
-            return error.InvalidJson;
-        }
-        while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) : (self.pos += 1) {}
-        return std.fmt.parseInt(u64, self.src[start..self.pos], 10) catch return error.OutOfRange;
-    }
-
-    fn parseBool(self: *JsonParser) BridgeError!bool {
-        if (std.mem.startsWith(u8, self.src[self.pos..], "true")) {
-            self.pos += 4;
-            return true;
-        }
-        if (std.mem.startsWith(u8, self.src[self.pos..], "false")) {
-            self.pos += 5;
-            return false;
-        }
-        return error.InvalidJson;
-    }
-
-    fn parseString(self: *JsonParser, dst: []u8) BridgeError![]const u8 {
-        return self.parseStringInner(dst, false);
-    }
-
-    fn parseStringTrunc(self: *JsonParser, dst: []u8) BridgeError![]const u8 {
-        return self.parseStringInner(dst, true);
-    }
-
-    fn parseStringInner(self: *JsonParser, dst: []u8, allow_trunc: bool) BridgeError![]const u8 {
-        try self.expectChar('"');
-        var out_len: usize = 0;
-
-        while (self.pos < self.src.len) {
-            const c = self.src[self.pos];
-            self.pos += 1;
-            if (c == '"') {
-                const safe_len = ui_gfx.utf8SafeLen(dst[0..out_len]);
-                return dst[0..safe_len];
-            }
-            if (c < 0x20) return error.InvalidJson;
-            if (c != '\\') {
-                if (out_len < dst.len) {
-                    dst[out_len] = c;
-                    out_len += 1;
-                } else if (!allow_trunc) {
-                    return error.BufferTooSmall;
-                }
-                continue;
-            }
-            if (self.pos >= self.src.len) return error.InvalidJson;
-            const esc = self.src[self.pos];
-            self.pos += 1;
-            if (esc == 'u') {
-                const cp = try self.parseUnicodeEscape();
-                var enc: [4]u8 = undefined;
-                const elen = std.unicode.utf8Encode(cp, &enc) catch return error.InvalidJson;
-                if (out_len + elen <= dst.len) {
-                    @memcpy(dst[out_len .. out_len + elen], enc[0..elen]);
-                    out_len += elen;
-                } else if (!allow_trunc) {
-                    return error.BufferTooSmall;
-                }
-                continue;
-            }
-            const decoded: u8 = switch (esc) {
-                '"' => '"',
-                '\\' => '\\',
-                '/' => '/',
-                'b' => 0x08,
-                'f' => 0x0C,
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                else => return error.InvalidJson,
-            };
-            if (out_len < dst.len) {
-                dst[out_len] = decoded;
-                out_len += 1;
-            } else if (!allow_trunc) {
-                return error.BufferTooSmall;
-            }
-        }
-        return error.InvalidJson;
-    }
-
-    fn parseUnicodeEscape(self: *JsonParser) BridgeError!u21 {
-        if (self.pos + 4 > self.src.len) return error.InvalidJson;
-        const unit = std.fmt.parseInt(u16, self.src[self.pos .. self.pos + 4], 16) catch return error.InvalidJson;
-        self.pos += 4;
-        if (unit >= 0xD800 and unit <= 0xDBFF) {
-            if (self.pos + 6 > self.src.len or self.src[self.pos] != '\\' or self.src[self.pos + 1] != 'u') {
-                return error.InvalidJson;
-            }
-            const low = std.fmt.parseInt(u16, self.src[self.pos + 2 .. self.pos + 6], 16) catch return error.InvalidJson;
-            if (low < 0xDC00 or low > 0xDFFF) return error.InvalidJson;
-            self.pos += 6;
-            const hi_part: u21 = @as(u21, unit - 0xD800) << 10;
-            const lo_part: u21 = @as(u21, low - 0xDC00);
-            return 0x10000 + hi_part + lo_part;
-        }
-        if (unit >= 0xDC00 and unit <= 0xDFFF) return error.InvalidJson;
-        return @intCast(unit);
-    }
-
-    fn skipValue(self: *JsonParser, depth: usize) BridgeError!void {
-        if (depth >= max_json_depth) return error.NestingTooDeep;
-        self.skipWs();
-        const ch = self.peek() orelse return error.InvalidJson;
-        switch (ch) {
-            '"' => {
-                var scratch: [16]u8 = undefined;
-                _ = try self.parseStringTrunc(&scratch);
-            },
-            '{' => {
-                self.pos += 1;
-                self.skipWs();
-                if (self.consumeIf('}')) return;
-                var scratch: [16]u8 = undefined;
-                while (true) {
-                    self.skipWs();
-                    _ = try self.parseStringTrunc(&scratch);
-                    self.skipWs();
-                    try self.expectChar(':');
-                    try self.skipValue(depth + 1);
-                    self.skipWs();
-                    if (self.consumeIf(',')) continue;
-                    try self.expectChar('}');
-                    return;
-                }
-            },
-            '[' => {
-                self.pos += 1;
-                self.skipWs();
-                if (self.consumeIf(']')) return;
-                while (true) {
-                    try self.skipValue(depth + 1);
-                    self.skipWs();
-                    if (self.consumeIf(',')) continue;
-                    try self.expectChar(']');
-                    return;
-                }
-            },
-            't' => _ = try self.parseBool(),
-            'f' => _ = try self.parseBool(),
-            'n' => {
-                if (!std.mem.startsWith(u8, self.src[self.pos..], "null")) return error.InvalidJson;
-                self.pos += 4;
-            },
-            '-', '0'...'9' => try self.skipNumber(),
-            else => return error.InvalidJson,
-        }
-    }
-
-    fn skipNumber(self: *JsonParser) BridgeError!void {
-        if (self.consumeIf('-')) {}
-        if (self.pos >= self.src.len or !std.ascii.isDigit(self.src[self.pos])) return error.InvalidJson;
-        while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) : (self.pos += 1) {}
-        if (self.consumeIf('.')) {
-            if (self.pos >= self.src.len or !std.ascii.isDigit(self.src[self.pos])) return error.InvalidJson;
-            while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) : (self.pos += 1) {}
-        }
-        if (self.consumeIf('e') or self.consumeIf('E')) {
-            _ = self.consumeIf('+') or self.consumeIf('-');
-            if (self.pos >= self.src.len or !std.ascii.isDigit(self.src[self.pos])) return error.InvalidJson;
-            while (self.pos < self.src.len and std.ascii.isDigit(self.src[self.pos])) : (self.pos += 1) {}
-        }
-    }
-};
-
-fn appendLit(out: []u8, pos: usize, lit: []const u8) BridgeError!usize {
-    if (pos + lit.len > out.len) return error.BufferTooSmall;
-    @memcpy(out[pos .. pos + lit.len], lit);
-    return pos + lit.len;
-}
-
-fn appendFmt(out: []u8, pos: usize, comptime fmt: []const u8, args: anytype) BridgeError!usize {
-    const s = std.fmt.bufPrint(out[pos..], fmt, args) catch return error.BufferTooSmall;
-    return pos + s.len;
-}
-
-fn appendJsonEscaped(out: []u8, start_pos: usize, text: []const u8) BridgeError!usize {
-    var pos = start_pos;
-    for (text) |c| {
-        switch (c) {
-            '"' => pos = try appendLit(out, pos, "\\\""),
-            '\\' => pos = try appendLit(out, pos, "\\\\"),
-            '\n' => pos = try appendLit(out, pos, "\\n"),
-            '\r' => pos = try appendLit(out, pos, "\\r"),
-            '\t' => pos = try appendLit(out, pos, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    pos = try appendFmt(out, pos, "\\u00{x:0>2}", .{c});
-                } else {
-                    if (pos >= out.len) return error.BufferTooSmall;
-                    out[pos] = c;
-                    pos += 1;
-                }
-            },
-        }
-    }
-    return pos;
-}
-
 test {
     _ = npu_probe;
+    _ = json;
 }
 
 test "translate_bridge NPU1/TMNT/TRN1 probe returns fallback_model_missing when absent and rejects raw TFL3/VELA" {
@@ -1008,38 +834,32 @@ test "translate_bridge NPU1/TMNT/TRN1 probe returns fallback_model_missing when 
     var bridge = TranslateBridge.init(.{ .ctx = &sd, .probe_file = MockSdProbe.probe }, null);
     var ov = overlay.TranslateOverlay.init(bridge.asNpuBackend());
 
-    // Neither model present -> honest fallback_model_missing, zero fabricated bubbles.
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_model_missing, ov.toggle(1, 0));
     try std.testing.expectEqual(@as(usize, 0), ov.bubble_count);
     try std.testing.expectEqual(BridgeFailure.models_missing, bridge.last_failure);
     try std.testing.expectEqual(@as(u32, 1), sd.probed_ocr);
     try std.testing.expectEqual(@as(u32, 1), sd.probed_nmt);
 
-    // Only OCR .npub present, NMT .tmnt still missing -> still fallback_model_missing.
     sd.has_ocr = true;
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_model_missing, ov.requestPage(1, 1));
     try std.testing.expect(!bridge.last_probe.bothReady());
 
-    // Both NPU1 OCR and TMNT NMT present, but no local Ethos-U55 runtime bound -> honest fallback_no_npu.
     sd.has_nmt = true;
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_no_npu, ov.requestPage(1, 2));
     try std.testing.expect(bridge.last_probe.bothReady());
     try std.testing.expectEqual(BridgeFailure.npu_runtime_unbound, bridge.last_failure);
     try std.testing.expectEqual(@as(usize, 0), ov.bubble_count);
 
-    // TRN1 sidecar probe reports readiness cleanly.
     try std.testing.expect(!bridge.probeSidecar("/TRANSLATIONS/CH01.TRN1").isReadyAs(.trn1));
     sd.has_trn1 = true;
     try std.testing.expect(bridge.probeSidecar("/TRANSLATIONS/CH01.TRN1").isReadyAs(.trn1));
     try std.testing.expect(bridge.last_probe.hasSidecar());
 
-    // Raw uncontainerized TFL3/VELA headers are now rejected.
     try std.testing.expect(!isValidVelaHeader("\x20\x00\x00\x00TFL3extra"));
     try std.testing.expect(!isValidVelaHeader("VELA\x01\x00\x00\x00"));
     try std.testing.expect(!isValidVelaHeader("GARBAGE0"));
     try std.testing.expect(!isValidVelaHeader("short"));
 
-    // Valid NPU1 32-byte header prefix passes fromHeaderPrefix and isValidVelaHeader.
     var npu_hdr: [64]u8 = @splat(0);
     std.mem.writeInt(u32, npu_hdr[0..4], npu_probe.npu1_magic, .little);
     std.mem.writeInt(u32, npu_hdr[4..8], npu_probe.npu1_version, .little);
@@ -1051,6 +871,76 @@ test "translate_bridge NPU1/TMNT/TRN1 probe returns fallback_model_missing when 
     const st = ModelFileStatus.fromHeaderPrefix(&npu_hdr, 4096);
     try std.testing.expect(st.isReadyAs(.npu1));
     try std.testing.expect(!st.isReadyAs(.tmnt));
+}
+
+test "translate_bridge allows TRN1 sidecar rendering when all NPU models are absent and formats diagnostics" {
+    const SidecarOnlyProbe = struct {
+        has_legacy_vela: bool = false,
+
+        fn probe(ctx: ?*anyopaque, path: []const u8) ModelFileStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, path, "/TRANSLATIONS/0000002A.TRN1")) {
+                return .{
+                    .exists = true,
+                    .size_bytes = 512,
+                    .format = .trn1,
+                    .valid_header = true,
+                    .reason = .ok,
+                };
+            }
+            if (self.has_legacy_vela and std.mem.eql(u8, path, legacy_ocr_vela_path)) {
+                return .{
+                    .exists = true,
+                    .size_bytes = 1024,
+                    .format = .unknown,
+                    .valid_header = false,
+                    .reason = .legacy_raw_vela,
+                };
+            }
+            return .{};
+        }
+    };
+    const StubSidecarRunner = struct {
+        fn avail(_: *anyopaque, _: overlay.Language, _: overlay.Language) overlay.NpuAvailability {
+            return .available;
+        }
+        fn submit(_: *anyopaque, _: overlay.TranslateJobRequest) bool {
+            return true;
+        }
+        fn poll(_: *anyopaque, out: []overlay.TranslatedBubble) overlay.PollOutcome {
+            out[0] = overlay.TranslateOverlay.makeBubble(1, .{ .x = 80, .y = 90, .w = 200, .h = 100 }, "Annyeong", "Hello", 95, false);
+            return .{ .completed = 1 };
+        }
+        fn cancel(_: *anyopaque) void {}
+    };
+
+    var sd = SidecarOnlyProbe{};
+    var runner = StubSidecarRunner{};
+    var bridge = TranslateBridge.init(.{ .ctx = &sd, .probe_file = SidecarOnlyProbe.probe }, null);
+    bridge.setLocalRunner(.{
+        .ctx = &runner,
+        .availability_fn = StubSidecarRunner.avail,
+        .submit_fn = StubSidecarRunner.submit,
+        .poll_fn = StubSidecarRunner.poll,
+        .cancel_fn = StubSidecarRunner.cancel,
+    });
+
+    // Book 0x2A has /TRANSLATIONS/0000002A.TRN1 and ZERO NPU models -> MUST succeed via .local_sidecar!
+    var ov = overlay.TranslateOverlay.init(bridge.asNpuBackend());
+    try std.testing.expectEqual(overlay.OverlayStatus.detecting_bubbles, ov.toggle(0x2A, 0));
+    try std.testing.expectEqual(TranslateRoute.local_sidecar, bridge.active_route);
+    try std.testing.expectEqual(overlay.OverlayStatus.ready, ov.poll());
+    try std.testing.expectEqualStrings("Hello", ov.bubbles[0].translatedText());
+
+    // Book 0x99 has neither sidecar nor models; with legacy .VELA present, diagnostics explain the exact files.
+    sd.has_legacy_vela = true;
+    const rep = bridge.rescanSd(0x99, .ko);
+    try std.testing.expect(rep.legacy_vela_detected);
+    var diag_buf: [320]u8 = undefined;
+    const diag = rep.formatDiagnostics(&diag_buf);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "Lang:ko") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "MANGA_NMT_KO_EN.TMNT=MISSING") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "RAW_VELA_USE_NPUB") != null);
 }
 
 test "translate_bridge Wi-Fi HTTP JSON round-trip populates TranslateOverlay bubbles and peek" {
@@ -1107,7 +997,6 @@ test "translate_bridge Wi-Fi HTTP JSON round-trip populates TranslateOverlay bub
     try std.testing.expectEqual(overlay.OverlayStatus.ready, ov.poll());
     try std.testing.expectEqual(@as(usize, 2), ov.bubble_count);
 
-    // Verify request JSON payload was properly constructed.
     const sent = http.last_body[0..http.last_body_len];
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"book_id\":7") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"page_index\":12") != null);
@@ -1115,7 +1004,6 @@ test "translate_bridge Wi-Fi HTTP JSON round-trip populates TranslateOverlay bub
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"target_lang\":\"en\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"page_w\":1072") != null);
 
-    // Verify confidence badges and original-text peek.
     try std.testing.expectEqual(overlay.ConfidenceBadge.high, ov.bubbles[0].badge());
     try std.testing.expectEqual(overlay.ConfidenceBadge.medium, ov.bubbles[1].badge());
     try std.testing.expectEqualStrings("What?!", ov.bubbles[0].activeText());
@@ -1124,12 +1012,10 @@ test "translate_bridge Wi-Fi HTTP JSON round-trip populates TranslateOverlay bub
     try std.testing.expectEqualStrings("Matte!", ov.bubbles[1].sourceText());
     try std.testing.expect(!ov.bubbles[1].vertical_source);
 
-    // Offline -> honest fallback_no_npu.
     http.online_flag = false;
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_no_npu, ov.requestPage(7, 13));
     try std.testing.expectEqual(@as(usize, 0), ov.bubble_count);
 
-    // Malformed JSON -> honest error_recoverable (zero fabricated bubbles).
     http.online_flag = true;
     http.response_json = "{\"bubbles\":[{\"x\":10,\"y\":10,\"w\":50,\"h\":50,\"translated\":\"Hi\"}]}";
     try std.testing.expectEqual(overlay.OverlayStatus.detecting_bubbles, ov.requestPage(7, 14));
@@ -1137,7 +1023,6 @@ test "translate_bridge Wi-Fi HTTP JSON round-trip populates TranslateOverlay bub
     try std.testing.expectEqual(BridgeFailure.malformed_response, bridge.last_failure);
     try std.testing.expectEqual(@as(usize, 0), ov.bubble_count);
 
-    // HTTP 503 error -> error_recoverable.
     http.status_code = 503;
     http.response_json = "{\"bubbles\":[]}";
     try std.testing.expectEqual(overlay.OverlayStatus.detecting_bubbles, ov.requestPage(7, 15));
@@ -1153,10 +1038,8 @@ test "translate_bridge endpoint validation and strict JSON parser edge cases" {
     try bridge.configureWifi("http://translate.example.invalid:8080/api", "");
 
     var out: [4]overlay.TranslatedBubble = @splat(.{});
-    // Empty bubble list is valid (scenery page with 0 bubbles).
     try std.testing.expectEqual(@as(usize, 0), try parseResponseJson("{\"bubbles\":[]}", &out));
 
-    // Confidence > 100 rejected.
     try std.testing.expectError(
         error.OutOfRange,
         parseResponseJson(
@@ -1165,7 +1048,6 @@ test "translate_bridge endpoint validation and strict JSON parser edge cases" {
         ),
     );
 
-    // Zero width rejected.
     try std.testing.expectError(
         error.OutOfRange,
         parseResponseJson(
@@ -1174,10 +1056,8 @@ test "translate_bridge endpoint validation and strict JSON parser edge cases" {
         ),
     );
 
-    // Trailing garbage rejected.
     try std.testing.expectError(error.InvalidJson, parseResponseJson("{\"bubbles\":[]} junk", &out));
 
-    // Unicode BMP escape (\u306a\u306b) and extra unknown nested fields skipped cleanly.
     const unicode_json =
         \\{"meta":{"nested":[1,true,null,-3.5e2]},"bubbles":[
         \\  {"x":10,"y":20,"w":80,"h":40,"source":"\u306a\u306b","translated":"what","confidence":55,"extra":{"a":1}}
@@ -1239,11 +1119,9 @@ test "translate_bridge modes (local_npu_only, wifi_only) and real local runner d
     try std.testing.expectEqual(@as(usize, 1), ov.bubble_count);
     try std.testing.expectEqualStrings("Yes", ov.bubbles[0].translatedText());
 
-    // Thermal throttle propagates honestly.
     runner.avail_state = .thermal_throttled;
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_thermal, ov.requestPage(2, 1));
 
-    // wifi_only without configured Wi-Fi returns honest fallback_no_npu.
     bridge.setMode(.wifi_only);
     try std.testing.expectEqual(overlay.OverlayStatus.fallback_no_npu, ov.requestPage(2, 2));
     try std.testing.expectEqual(BridgeFailure.wifi_not_configured, bridge.last_failure);

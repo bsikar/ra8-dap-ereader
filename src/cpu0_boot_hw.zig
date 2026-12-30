@@ -6,6 +6,8 @@
 //! SPI1 EPD display transport bridge, and the freestanding monotonic clock.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 pub const board = @import("board");
 
 /// Rev 1.1 PCB uses inverting `U459` (`SN74LVC1G14DBVR`) on NC `J402` (`NBA1-24-001`),
@@ -102,7 +104,7 @@ pub const FreestandingClock = struct {
     pub const syst_rvr_addr: usize = 0xE000_E014;
     pub const syst_cvr_addr: usize = 0xE000_E018;
     pub const syst_val_mask: u32 = 0x00FF_FFFF;
-    pub const cycles_per_ms: u64 = 1_000_000; // RA8P1 Cortex-M85 CPUCLK0 = 1 GHz
+    pub const cycles_per_ms: u64 = 960_000; // RA8P1 Cortex-M85 CPUCLK0 = 960 MHz (PLL1P)
     pub const unclocked_probe_spins: u32 = 64;
 
     now_ms: u64 = 1,
@@ -123,6 +125,18 @@ pub const FreestandingClock = struct {
         mmio.write32(dwt_ctrl_addr, mmio.read32(dwt_ctrl_addr) | dwt_ctrl_cyccntena);
         self.last_cyccnt = mmio.read32(dwt_cyccnt_addr);
         self.last_systick = mmio.read32(syst_cvr_addr) & syst_val_mask;
+        // Release AGT0 module-stop (MSTPCRD[5] = 0) BEFORE programming AGT0 registers on real silicon.
+        board.hal_mmio.mstp.ungate(mmio, board.hal_mmio.mstp.off_mstpcrd, board.hal_mmio.mstp.mstpcrd_agt0);
+        _ = board.hal_mmio.timers.startAgtPeriodic(mmio, 0, 32_767, 0x40, 0x00);
+        if (board.hal_mmio.timers.agtBase(0)) |base| {
+            self.last_agt = mmio.read16(base + board.hal_mmio.timers.off_agt);
+            self.mmio_valid = true;
+        }
+    }
+
+    /// Re-start AGT0 after `ungateBoardPeripherals()` while preserving monotonic `now_ms`.
+    pub fn restartAgt0(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus) void {
+        board.hal_mmio.mstp.ungate(mmio, board.hal_mmio.mstp.off_mstpcrd, board.hal_mmio.mstp.mstpcrd_agt0);
         _ = board.hal_mmio.timers.startAgtPeriodic(mmio, 0, 32_767, 0x40, 0x00);
         if (board.hal_mmio.timers.agtBase(0)) |base| {
             self.last_agt = mmio.read16(base + board.hal_mmio.timers.off_agt);
@@ -193,7 +207,29 @@ pub const FreestandingClock = struct {
     }
 
     pub fn noteSleepMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, agt_slept_ms: u32) u32 {
+        const prev_cyc = self.last_cyccnt;
+        const prev_syst = self.last_systick;
         const active_ms = self.sampleDtMs(mmio, 0);
+        // If DWT or SysTick kept running across WFI (e.g. emulator or active core clock),
+        // trust the cycle-accurate core counter rather than letting a coarse AGT0 step inflate `now_ms`.
+        // Fall back to `agt_slept_ms` only when core counters genuinely froze (silicon WFI / Standby).
+        const min_live_cycles: u64 = cycles_per_ms / 20;
+        var core_clock_ran = (self.dwt_seen or self.systick_seen) and active_ms > 0;
+        if (!core_clock_ran and self.mmio_valid) {
+            if (self.dwt_seen) {
+                if ((self.last_cyccnt -% prev_cyc) >= min_live_cycles) core_clock_ran = true;
+            } else if (self.systick_seen) {
+                const rvr = mmio.read32(syst_rvr_addr) & syst_val_mask;
+                if (rvr != 0 and prev_syst <= rvr) {
+                    const delta_syst: u64 = if (prev_syst >= self.last_systick)
+                        prev_syst - self.last_systick
+                    else
+                        (@as(u64, rvr) + 1 - self.last_systick) + prev_syst;
+                    if (delta_syst >= min_live_cycles) core_clock_ran = true;
+                }
+            }
+        }
+        if (core_clock_ran) return active_ms;
         if (agt_slept_ms <= active_ms) return active_ms;
         self.now_ms +|= agt_slept_ms - active_ms;
         if (self.mmio_valid) {
@@ -234,6 +270,215 @@ pub const FreestandingClock = struct {
         self.delayMsWithMmio(board.hal_mmio.HardwareMmio.bus(), ms);
     }
 };
+
+const full_stack_enabled = build_options.has_fw_libs;
+const use_emu_spi_display_bridge = @hasDecl(build_options, "emu_bridges") and build_options.emu_bridges;
+const diag_fb_gray4_bytes: usize = 1072 * 1448 / 2;
+
+pub fn faultSpin() callconv(.c) noreturn {
+    while (true) {}
+}
+
+pub fn initCpu0RuntimeMemory() void {
+    if (builtin.os.tag != .freestanding) return;
+    const syms = struct {
+        extern var g_ra8_cpu0_data_start: u8;
+        extern var g_ra8_cpu0_data_end: u8;
+        extern const g_ra8_cpu0_data_load: u8;
+        extern var g_ra8_cpu0_bss_start: u8;
+        extern var g_ra8_cpu0_bss_end: u8;
+    };
+    const data_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_data_start);
+    const data_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_data_end);
+    const data_load: [*]const u8 = @ptrCast(&syms.g_ra8_cpu0_data_load);
+    const bss_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_bss_start);
+    const bss_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_bss_end);
+    const data_len = @intFromPtr(data_end) - @intFromPtr(data_start);
+    const bss_len = @intFromPtr(bss_end) - @intFromPtr(bss_start);
+    board.startup.initDataAndBss(
+        data_start[0..data_len],
+        data_load[0..data_len],
+        bss_start[0..bss_len],
+    ) catch faultSpin();
+}
+
+pub fn currentSp() u32 {
+    if (builtin.cpu.arch == .thumb) {
+        return asm ("mov %[out], sp"
+            : [out] "=r" (-> u32),
+        );
+    }
+    return 0;
+}
+
+/// Validate that a Cortex-M85 stacked exception frame pointer lies inside DTCM or on-chip SRAM.
+pub fn isValidExceptionFrameAddr(sp: u32) bool {
+    if ((sp & 0x3) != 0) return false;
+    const dtcm_base = board.linker_contract.dtcm_stack_hot.base;
+    const dtcm_end = dtcm_base + board.linker_contract.dtcm_stack_hot.size;
+    if (sp >= dtcm_base and sp + 32 <= dtcm_end) return true;
+    const sram_base: u32 = 0x2200_0000;
+    const sram_end: u32 = 0x221A_0000;
+    return (sp >= sram_base and sp + 32 <= sram_end);
+}
+
+pub fn formatHex32(buf: *[10]u8, val: u32) []const u8 {
+    const hex = "0123456789ABCDEF";
+    buf[0] = '0';
+    buf[1] = 'x';
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        const shift: u5 = @intCast(28 - i * 4);
+        buf[2 + i] = hex[@as(usize, (val >> shift) & 0xF)];
+    }
+    return buf[0..10];
+}
+
+pub fn formatFaultSummaryLine(out: []u8, kind_name: []const u8, pc: u32, cfsr: u32) []const u8 {
+    var pc_buf: [10]u8 = undefined;
+    var cf_buf: [10]u8 = undefined;
+    return std.fmt.bufPrint(out, "Fault: {s}   PC={s}   CFSR={s}", .{
+        kind_name,
+        formatHex32(&pc_buf, pc),
+        formatHex32(&cf_buf, cfsr),
+    }) catch kind_name;
+}
+
+/// Render a zero-heap Safe Mode / Fatal Fault diagnostic banner into a packed 1072x1448 gray4 FB.
+pub fn renderDiagnosticBanner(
+    fb: []u8,
+    title: []const u8,
+    line1: []const u8,
+    line2: []const u8,
+    footer: []const u8,
+) void {
+    if (comptime !full_stack_enabled) return;
+    const ui_gfx = @import("ui_gfx");
+    const fw_os = @import("fw_os");
+    var surf = ui_gfx.Surface.init(fw_os.DISPLAY_WIDTH, fw_os.DISPLAY_HEIGHT, fb, .gray4);
+    const th = ui_gfx.Theme.epaper_light;
+    surf.clear(th.bg);
+
+    const card = ui_gfx.Rect.init(72, 240, fw_os.DISPLAY_WIDTH - 144, 620);
+    ui_gfx.fillRoundedRect(&surf, card, 20, th.bg);
+    ui_gfx.strokeRoundedRect(&surf, card, 20, 4, th.ink);
+
+    const header = ui_gfx.Rect.init(card.x + 4, card.y + 4, card.w - 8, 96);
+    surf.fillRect(header, th.ink);
+    ui_gfx.drawTextAligned(&surf, th.font(.heading), header, title, .center, th.bg, th.ink);
+
+    _ = ui_gfx.drawTextWrapped(&surf, th.font(.body), ui_gfx.Rect.init(card.x + 36, card.y + 132, card.w - 72, 120), line1, .left, th.ink, th.bg, 4);
+    _ = ui_gfx.drawTextWrapped(&surf, th.font(.body), ui_gfx.Rect.init(card.x + 36, card.y + 276, card.w - 72, 140), line2, .left, th.ink, th.bg, 4);
+    ui_gfx.drawRule(&surf, card.x + 36, card.y + 470, card.w - 72, th.border_strong, false);
+    _ = ui_gfx.drawTextWrapped(&surf, th.font(.caption), ui_gfx.Rect.init(card.x + 36, card.y + 492, card.w - 72, 96), footer, .center, th.muted, th.bg, 3);
+}
+
+pub fn flushDiagnosticFramebuffer(mmio: board.hal_mmio.MmioBus, clock: *FreestandingClock, fb: []const u8) void {
+    if (comptime use_emu_spi_display_bridge) {
+        streamGray4FrameOverEmuSpi1(mmio, fb, 4);
+    } else {
+        var drv = board.epd_port9_driver.EpdPort9Driver.init(mmio);
+        drv.ensurePowerUp(200_000, 30, @ptrCast(clock), FreestandingClock.delayMs) catch return;
+        drv.flushGray4Framebuffer(fb, 4, null, 0) catch {};
+    }
+}
+
+pub fn renderAndFlushFaultBanner(
+    mmio: board.hal_mmio.MmioBus,
+    clock: *FreestandingClock,
+    kind_name: []const u8,
+    pc: u32,
+    cfsr: u32,
+) void {
+    if (!full_stack_enabled or builtin.os.tag != .freestanding) return;
+    const fb_ptr: [*]u8 = @ptrFromInt(board.linker_contract.sdram_epd_fb_front.base);
+    const fb = fb_ptr[0..diag_fb_gray4_bytes];
+    var l1: [96]u8 = undefined;
+    const l1_s = formatFaultSummaryLine(&l1, kind_name, pc, cfsr);
+    renderDiagnosticBanner(
+        fb,
+        "CPU0 FATAL FAULT",
+        l1_s,
+        "Crash record saved to NOINIT_CRASHLOG. Hardware halted safely.",
+        "Hold Power button to reset device.",
+    );
+    flushDiagnosticFramebuffer(mmio, clock, fb);
+}
+
+pub fn renderAndFlushInitError(
+    mmio: board.hal_mmio.MmioBus,
+    clock: *FreestandingClock,
+    title: []const u8,
+    line1: []const u8,
+    line2: []const u8,
+) void {
+    if (!full_stack_enabled or builtin.os.tag != .freestanding) return;
+    const fb_ptr: [*]u8 = @ptrFromInt(board.linker_contract.sdram_epd_fb_front.base);
+    const fb = fb_ptr[0..diag_fb_gray4_bytes];
+    renderDiagnosticBanner(fb, title, line1, line2, "Hold Power button to restart.");
+    flushDiagnosticFramebuffer(mmio, clock, fb);
+}
+
+pub fn runSafeModeBannerLoop(
+    mmio: board.hal_mmio.MmioBus,
+    clock: *FreestandingClock,
+    fb: []u8,
+    h: *board.board_init.Cpu0BoardHandles,
+) void {
+    var l1_buf: [96]u8 = undefined;
+    var l2_buf: [96]u8 = undefined;
+    const l1 = if (h.prior_crash) |cr|
+        formatFaultSummaryLine(&l1_buf, @tagName(std.enums.fromInt(board.startup.FaultKind, cr.fault_kind) orelse .hard_fault), cr.pc, cr.cfsr)
+    else
+        std.fmt.bufPrint(&l1_buf, "Crash-loop threshold reached ({d} consecutive faults).", .{h.boot_control.consecutive_crash_boots}) catch "Crash-loop safe mode active.";
+    const l2 = std.fmt.bufPrint(&l2_buf, "Total boots: {d}   Audio CPU1 & selftest paused for safety.", .{h.boot_control.total_boots}) catch "Audio CPU1 paused for safety.";
+    renderDiagnosticBanner(
+        fb,
+        "SAFE MODE - RECOVERY",
+        l1,
+        l2,
+        "Press Page Next to clear Safe Mode and continue, or hold Power to reboot.",
+    );
+    flushDiagnosticFramebuffer(mmio, clock, fb);
+    startCpu0SysTick(mmio);
+    const page_next = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.buttons.page_next_n);
+    while (page_next.readHigh()) {
+        _ = clock.sampleDtMs(mmio, 16);
+        board.power_modes.defaultWfi();
+    }
+    h.confirmHealthy();
+}
+
+pub fn makeFaultHandler(comptime kind: board.startup.FaultKind) fn () callconv(.naked) noreturn {
+    return struct {
+        fn handler() callconv(.naked) noreturn {
+            if (comptime builtin.cpu.arch == .thumb) {
+                asm volatile (
+                    \\tst lr, #4
+                    \\ite eq
+                    \\mrseq r1, msp
+                    \\mrsne r1, psp
+                    \\movs r0, %[k]
+                    \\b ra8_cpu0_trap_fault_with_frame
+                    :
+                    : [k] "i" (@as(u8, @backingInt(kind))),
+                );
+            } else {
+                unreachable;
+            }
+        }
+    }.handler;
+}
+
+pub fn cpu0SysTickHandler() callconv(.c) void {}
+
+pub fn startCpu0SysTick(mmio: board.hal_mmio.MmioBus) void {
+    // 10 ms Armv8-M SysTick @ 960 MHz CPUCLK0 (PLL1P) for drift-free WFI wakeups.
+    mmio.write32(0xE000_E010, 0);
+    mmio.write32(0xE000_E014, 9_600_000 - 1);
+    mmio.write32(0xE000_E018, 0);
+    mmio.write32(0xE000_E010, 0x0000_0007);
+}
 
 test "jack-detect polarity helpers and SPI1 RLE/LIT display streamer" {
     // Rev 1.1 U459 is inverting SN74LVC1G14DBVR (active-LOW): HIGH empty, LOW plugged.

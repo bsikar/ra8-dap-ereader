@@ -62,6 +62,7 @@ const FullSystem = struct {
     pub const fw_os_audio = @import("fw_os_audio");
     pub const fw_os_diagnostics = @import("fw_os_diagnostics");
     pub const fw_drv_comms = @import("fw_drv_comms");
+    pub const ui_gfx = @import("ui_gfx");
 
     pub const reader_mod = @import("apps/reader/root.zig");
     pub const dap_mod = @import("apps/dap/root.zig");
@@ -176,6 +177,10 @@ const FullSystem = struct {
         fn flush(ptr: *anyopaque, f: fw_os.FrameFlush) void {
             const self: *FullSystem = @ptrCast(@alignCast(ptr));
             const fb = self.runtime.compositor.framebuffer orelse return;
+            const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+            if (!on_launcher and self.launcher_app.inner.shade.open) {
+                self.renderQuickShadeOverlay(fb);
+            }
             self.input_wiring.drawOverlay(fb, self.hw_services.last_uptime_ms);
             const mmio = if (self.board_handles) |h| h.mmio else board.hal_mmio.HardwareMmio.bus();
             if (comptime use_emu_spi_display_bridge) {
@@ -186,11 +191,42 @@ const FullSystem = struct {
                 }
                 var drv = &(self.epd_drv.?);
                 drv.mmio = mmio;
+                // Re-enable EPD HV/VCOM rails if powered down during sleep before flushing.
+                if (!drv.isPowerGood()) {
+                    const power_res = if (builtin.os.tag == .freestanding)
+                        drv.ensurePowerUp(200_000, 30, @ptrCast(&cpu0_clock), FreestandingClock.delayMs)
+                    else
+                        drv.ensurePowerUp(4, 0, null, null);
+                    power_res catch {
+                        // Do not silently swallow PowerNotGood forever; keep dirty so next tick retries.
+                        self.runtime.compositor.dirty.markAll(f.mode);
+                        return;
+                    };
+                }
+                const panel_h: usize = board.epd_port9_driver.panel_height;
+                const start_row: usize = if (f.rect.h == 0) 0 else @min(@as(usize, f.rect.y), panel_h - 1);
+                const row_count: usize = if (f.rect.h == 0) panel_h else @max(@as(usize, 1), @min(@as(usize, f.rect.h), panel_h - start_row));
                 if (builtin.os.tag == .freestanding) {
                     const dma_addr: u32 = @intCast(@intFromPtr(&dma_strobe_buf));
-                    drv.flushGray4Framebuffer(fb, @backingInt(f.mode), &dma_strobe_buf, dma_addr) catch return;
+                    const back_ptr: [*]u8 = @ptrFromInt(board.linker_contract.sdram_epd_fb_back.base);
+                    const back_fb = back_ptr[0..fb_gray4_bytes];
+                    const prev_opt: ?[]const u8 = if (self.epd_back_fb_valid) back_fb else null;
+                    drv.flushGray4RowRange(fb, prev_opt, start_row, row_count, @backingInt(f.mode), &dma_strobe_buf, dma_addr) catch {
+                        self.runtime.compositor.dirty.markAll(f.mode);
+                        return;
+                    };
+                    const row_bytes = board.epd_port9_driver.gray4_bytes_per_line;
+                    const off = start_row * row_bytes;
+                    const len = row_count * row_bytes;
+                    if (off + len <= back_fb.len and off + len <= fb.len) {
+                        @memcpy(back_fb[off .. off + len], fb[off .. off + len]);
+                        self.epd_back_fb_valid = true;
+                    }
                 } else {
-                    drv.flushGray4Framebuffer(fb, @backingInt(f.mode), null, 0) catch return;
+                    drv.flushGray4RowRange(fb, null, start_row, row_count, @backingInt(f.mode), null, 0) catch {
+                        self.runtime.compositor.dirty.markAll(f.mode);
+                        return;
+                    };
                 }
             }
             self.epd_flushes +|= 1;
@@ -239,8 +275,14 @@ const FullSystem = struct {
     touch_events_seen: u32 = 0,
     input_wiring: hw_input_wiring.InputWiring(fw_os) = .{},
     epd_drv: ?board.epd_port9_driver.EpdPort9Driver = null,
+    epd_back_fb_valid: bool = false,
     epd_flushes: u32 = 0,
     tick_count: u32 = 0,
+    boot_healthy_confirmed: bool = false,
+    rtc_base_epoch_min: ?u64 = null,
+    tz_offset_min: i16 = 0,
+
+    pub const healthy_boot_confirm_ms: u64 = 5_000;
 
     noinline fn initOsApps(dst: *fw_os.AppManager) void {
         dst.* = fw_os.AppManager.init(.{});
@@ -362,6 +404,159 @@ const FullSystem = struct {
         self.enableTouchHardwareWithDelay(@ptrCast(&cpu0_clock), FreestandingClock.delayMs);
     }
 
+    /// Configure an optional wall-clock RTC anchor (UTC minutes since epoch) and signed
+    /// timezone offset in minutes (e.g. `-480` for UTC-8, `+540` for UTC+9).
+    pub fn setClockAnchor(self: *FullSystem, epoch_min: ?u64, tz_offset_min: i16) void {
+        self.rtc_base_epoch_min = epoch_min;
+        self.tz_offset_min = std.math.clamp(tz_offset_min, -720, 840);
+    }
+
+    /// Compute status-bar `(hour, minute)` applying configured RTC anchor & timezone offset
+    /// when present, or honest `00:00+` elapsed uptime when unconfigured.
+    pub fn computeClockHm(self: *const FullSystem, uptime_ms: u64) struct { hour: u8, minute: u8 } {
+        const elapsed_min: u64 = uptime_ms / 60_000;
+        const base_min: u64 = (self.rtc_base_epoch_min orelse 0) +| elapsed_min;
+        const day_min: i64 = @intCast(base_min % 1440);
+        const shifted: i64 = @mod(day_min + @as(i64, self.tz_offset_min), 1440);
+        const local_min: u64 = @intCast(shifted);
+        return .{
+            .hour = @intCast((local_min / 60) % 24),
+            .minute = @intCast(local_min % 60),
+        };
+    }
+
+    /// Confirm the current boot healthy in battery-backed `VBTBKR` once the device reaches
+    /// a stable uptime milestone so isolated faults never accumulate into permanent lockout.
+    pub fn confirmBootHealthyIfReady(self: *FullSystem, uptime_ms: u64) bool {
+        if (self.boot_healthy_confirmed) return false;
+        if (uptime_ms < healthy_boot_confirm_ms or self.tick_count == 0) return false;
+        if (self.board_handles) |*h| {
+            if (h.isReady() and !h.isSafeMode()) {
+                h.confirmHealthy();
+                self.boot_healthy_confirmed = true;
+                _ = self.flight_recorder.record(uptime_ms, .system, .info, 0x0003, 0, "boot_healthy");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Render QuickShade as a true system overlay over any active app (without leaving it).
+    pub noinline fn renderQuickShadeOverlay(self: *const FullSystem, fb: []u8) void {
+        const app = &self.launcher_app.inner;
+        const vp_y: u16 = fw_os.STATUS_BAR_HEIGHT;
+        const vp_h: u16 = fw_os.DISPLAY_HEIGHT -| vp_y;
+        var root_surf = ui_gfx.Surface.init(fw_os.DISPLAY_WIDTH, fw_os.DISPLAY_HEIGHT, fb, .gray4);
+        var surf = root_surf.subSurface(ui_gfx.Rect.init(0, vp_y, fw_os.DISPLAY_WIDTH, vp_h));
+        const th = ui_gfx.Theme.epaper_light;
+        const ctx: ui_gfx.RenderCtx = .{ .surf = &surf, .theme = &th };
+        const lo = launcher_mod.layout.Layout.compute(surf.width(), surf.height(), th.pad_screen);
+        const panel = lo.shade_panel;
+        if (panel.isEmpty()) return;
+
+        const shade_rad: u16 = @min(@as(u16, 24), panel.h / 4);
+        const scrim_y: u16 = panel.bottom() -| shade_rad;
+        if (scrim_y < surf.height()) {
+            ui_gfx.fillRectScrim(&surf, ui_gfx.Rect.init(0, scrim_y, surf.width(), surf.height() - scrim_y));
+        }
+        ui_gfx.fillRoundedRect(&surf, panel, shade_rad, th.bg);
+        ui_gfx.strokeRoundedRect(&surf, panel, shade_rad, 2, th.border_strong);
+        surf.fillRect(ui_gfx.Rect.init(panel.x, panel.y, panel.w, @min(shade_rad +| 4, panel.h)), th.bg);
+        if (!lo.shade_header_band.isEmpty()) {
+            ui_gfx.fillRectDither(&surf, lo.shade_header_band, th.surface.toGray8());
+            ui_gfx.drawRule(&surf, lo.margin_x, lo.shade_header_band.bottom(), panel.w -| (lo.margin_x *| 2), th.border, false);
+        }
+        if (!lo.shade_handle.isEmpty()) {
+            ui_gfx.fillRoundedRect(&surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
+        }
+        ui_gfx.drawTextAligned(&surf, ctx.font(.heading), lo.shade_title, "Quick Controls", .left, th.ink, th.surface);
+
+        const cr_tile = launcher_mod.interaction.cleanRefreshTileRect(&lo);
+        if (!cr_tile.isEmpty()) {
+            const cr_rad = @min(th.radius_pill, cr_tile.h / 2);
+            ui_gfx.fillRoundedRect(&surf, cr_tile, cr_rad, th.bg);
+            ui_gfx.strokeRoundedRect(&surf, cr_tile, cr_rad, 2, th.border_strong);
+            ui_gfx.drawTextAligned(&surf, ctx.font(.caption), cr_tile, "Clean Refresh", .center, th.ink, th.bg);
+        }
+        const close_r = launcher_mod.interaction.shadeClosePillRect(&lo);
+        if (!close_r.isEmpty()) {
+            const c_rad = @min(th.radius_pill, close_r.h / 2);
+            ui_gfx.fillRoundedRect(&surf, close_r, c_rad, th.bg);
+            ui_gfx.strokeRoundedRect(&surf, close_r, c_rad, 2, th.border_strong);
+            ui_gfx.drawIcon(&surf, .close, close_r.x +| (close_r.w -| 18) / 2, close_r.y +| (close_r.h -| 18) / 2, 18, th.ink, th.bg);
+        }
+
+        ui_gfx.drawTextAligned(&surf, ctx.font(.caption), lo.shade_eyebrow_left, "FRONTLIGHT", .left, th.muted, th.bg);
+        const sliders = [_]struct {
+            lbl: []const u8,
+            pct: u8,
+            lbl_r: ui_gfx.Rect,
+            bar_r: ui_gfx.Rect,
+            pct_r: ui_gfx.Rect,
+        }{
+            .{ .lbl = "Warm", .pct = app.shade.frontlight_warm_pct, .lbl_r = lo.shade_warm_label, .bar_r = lo.shade_warm_slider, .pct_r = lo.shade_warm_pct },
+            .{ .lbl = "Cool", .pct = app.shade.frontlight_cool_pct, .lbl_r = lo.shade_cool_label, .bar_r = lo.shade_cool_slider, .pct_r = lo.shade_cool_pct },
+        };
+        for (sliders) |sl| {
+            ui_gfx.drawTextAligned(&surf, ctx.font(.body), sl.lbl_r, sl.lbl, .left, th.ink, th.bg);
+            if (!sl.bar_r.isEmpty()) {
+                const track_h: u16 = @min(@as(u16, 12), sl.bar_r.h);
+                const track_y: u16 = sl.bar_r.y +| (sl.bar_r.h -| track_h) / 2;
+                const track = ui_gfx.Rect.init(sl.bar_r.x, track_y, sl.bar_r.w, track_h);
+                ui_gfx.fillRoundedRect(&surf, track, track_h / 2, th.surface);
+                ui_gfx.strokeRoundedRect(&surf, track, track_h / 2, 1, th.border_strong);
+                const fill_w: u16 = @intCast((@as(u32, track.w) * sl.pct) / 100);
+                if (fill_w >= 4) {
+                    ui_gfx.fillRoundedRect(&surf, ui_gfx.Rect.init(track.x, track.y, fill_w, track.h), track_h / 2, th.accent);
+                }
+            }
+            var pct_buf: [8]u8 = undefined;
+            const pct_txt = ui_gfx.fmt.fmtPercent(&pct_buf, sl.pct);
+            ui_gfx.drawTextAligned(&surf, ctx.font(.caption), sl.pct_r, pct_txt, .right, th.muted, th.bg);
+        }
+
+        ui_gfx.drawRule(&surf, lo.margin_x, lo.shade_divider_y, panel.w -| (lo.margin_x *| 2), th.border, false);
+        const tiles = [_]struct { title: []const u8, sub: []const u8, active: bool }{
+            .{ .title = "Wi-Fi", .sub = if (app.shade.wifi_enabled) "ON" else "OFF", .active = app.shade.wifi_enabled },
+            .{ .title = "Bluetooth", .sub = if (app.shade.bt_enabled) "ON" else "OFF", .active = app.shade.bt_enabled },
+            .{ .title = app.shade.audio_route.label(), .sub = if (app.shade.desktop_amp_active) "HIGH GAIN" else "OUTPUT", .active = app.shade.desktop_amp_active },
+            .{ .title = app.shade.refresh_mode.label(), .sub = "REFRESH", .active = false },
+        };
+        for (tiles, 0..) |t, i| {
+            const r = lo.shade_toggles[i];
+            if (r.isEmpty()) continue;
+            const bg = if (t.active) th.accent else th.bg;
+            const fg = if (t.active) th.accent_fg else th.ink;
+            const border = if (t.active) th.accent else th.border_strong;
+            ui_gfx.drawCardElevated(&surf, r, th.radius_card, bg, border, if (t.active) th.card_elevation else 1);
+            ui_gfx.drawTextAligned(&surf, ctx.font(.body), ui_gfx.Rect.init(r.x +| 8, r.y +| 24, r.w -| 16, 28), t.title, .center, fg, bg);
+            ui_gfx.drawTextAligned(&surf, ctx.font(.caption), ui_gfx.Rect.init(r.x +| 8, r.y +| 58, r.w -| 16, 24), t.sub, .center, fg, bg);
+        }
+    }
+
+    /// Route a viewport touch directly into the QuickShade system overlay when opened over another app.
+    pub fn handleQuickShadeOverlayTap(self: *FullSystem, x: u16, y: u16, kind: launcher_mod.interaction.TouchKind) bool {
+        if (!self.launcher_app.inner.shade.open) return false;
+        const vp_y: u16 = if (y >= fw_os.STATUS_BAR_HEIGHT) y - fw_os.STATUS_BAR_HEIGHT else 0;
+        const vp_h: u16 = fw_os.DISPLAY_HEIGHT -| fw_os.STATUS_BAR_HEIGHT;
+        const hit = launcher_mod.TouchController.handleTouch(&self.launcher_app.inner, fw_os.DISPLAY_WIDTH, vp_h, .{
+            .kind = kind,
+            .x = x,
+            .y = vp_y,
+        });
+        if (hit == .none) return false;
+        // Sync updated frontlight levels to compositor immediately.
+        const sh = &self.launcher_app.inner.shade;
+        self.runtime.compositor.frontlight.warm = sh.frontlight_warm_pct;
+        self.runtime.compositor.frontlight.cool = sh.frontlight_cool_pct;
+        self.runtime.compositor.frontlight.enabled = (sh.frontlight_warm_pct > 0 or sh.frontlight_cool_pct > 0);
+        if (self.launcher_app.inner.consumePendingSettingsSection()) |_| {
+            self.runtime.launchApp("settings") catch {};
+        }
+        self.runtime.compositor.dirty.markAll(if (sh.open) .du else .gc16);
+        return true;
+    }
+
     pub noinline fn pollTouchHardwareAt(self: *FullSystem, uptime_ms: u64) bool {
         const mmio = if (self.board_handles) |h| h.mmio else return false;
         const int_pin = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.touch.int_n);
@@ -374,6 +569,19 @@ const FullSystem = struct {
         var pkt: [27]u8 = @splat(0);
         const n = readTt21100PacketRiic0(mmio, &pkt);
         const sample = hw_input_wiring.decodeTt21100(&pkt, n) orelse return false;
+        const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+        if (!on_launcher and self.launcher_app.inner.shade.open) {
+            if (sample.down) {
+                self.touch_last_active_ms = uptime_ms;
+                const kind: launcher_mod.interaction.TouchKind = if (self.touch_down) .drag else .tap;
+                if (!self.touch_down) self.touch_events_seen +|= 1;
+                self.touch_down = true;
+                return self.handleQuickShadeOverlayTap(sample.x, sample.y, kind);
+            } else {
+                self.touch_down = false;
+                return false;
+            }
+        }
         if (sample.down) {
             self.touch_last_active_ms = uptime_ms;
             if (!self.touch_down) self.touch_events_seen +|= 1;
@@ -471,12 +679,10 @@ const FullSystem = struct {
         if (self.telemetry_seq == 0) self.telemetry_seq = 1;
         hw.writeToIpcBridge(mmio, self.telemetry_seq);
 
-        // 1. Update fw_os status bar clock from real elapsed uptime (honest 00:00+, never hardcoded 12:00).
-        const total_min = uptime_ms / 60_000;
-        const next_hour: u8 = @intCast((total_min / 60) % 24);
-        const next_min: u8 = @intCast(total_min % 60);
-        if (next_hour != self.runtime.clock_hour or next_min != self.runtime.clock_minute) {
-            self.runtime.setClock(next_hour, next_min);
+        // 1. Update fw_os status bar clock (configured RTC/TZ offset when available, else honest 00:00+ uptime).
+        const hm = self.computeClockHm(uptime_ms);
+        if (hm.hour != self.runtime.clock_hour or hm.minute != self.runtime.clock_minute) {
+            self.runtime.setClock(hm.hour, hm.minute);
         }
 
         // 2. Push live power telemetry into fw_os PowerService (drives top status bar battery %).
@@ -598,11 +804,17 @@ const FullSystem = struct {
             self.runtime.quick_shade_requested = false;
             const open_direct = self.input_wiring.open_shade_direct;
             self.input_wiring.open_shade_direct = false;
-            if (on_launcher) {
+            if (on_launcher or open_direct) {
+                // True system overlay: top-edge pull-down / Power hold opens QuickShade without calling goHome().
+                const fl = self.runtime.compositor.frontlight;
+                self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
+                self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
                 self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
+                self.runtime.compositor.dirty.markAll(.gc16);
             } else {
+                // Status-bar tap outside Launcher exits to Home cleanly.
+                self.launcher_app.inner.handleAction(.shade_close);
                 self.runtime.goHome() catch {};
-                if (open_direct) self.launcher_app.inner.handleAction(.shade_open);
                 on_launcher = true;
             }
         }
@@ -621,113 +833,87 @@ var cpu0_data_init_sentinel: u32 = 0x5241_3830;
 
 var cpu0_clock: FreestandingClock = .{};
 
-fn initCpu0RuntimeMemory() void {
-    if (builtin.os.tag != .freestanding) return;
-    const syms = struct {
-        extern var g_ra8_cpu0_data_start: u8;
-        extern var g_ra8_cpu0_data_end: u8;
-        extern const g_ra8_cpu0_data_load: u8;
-        extern var g_ra8_cpu0_bss_start: u8;
-        extern var g_ra8_cpu0_bss_end: u8;
-    };
-    const data_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_data_start);
-    const data_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_data_end);
-    const data_load: [*]const u8 = @ptrCast(&syms.g_ra8_cpu0_data_load);
-    const bss_start: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_bss_start);
-    const bss_end: [*]u8 = @ptrCast(&syms.g_ra8_cpu0_bss_end);
-    const data_len = @intFromPtr(data_end) - @intFromPtr(data_start);
-    const bss_len = @intFromPtr(bss_end) - @intFromPtr(bss_start);
-    board.startup.initDataAndBss(
-        data_start[0..data_len],
-        data_load[0..data_len],
-        bss_start[0..bss_len],
-    ) catch faultSpin();
-}
+pub const renderDiagnosticBanner = cpu0_boot_hw.renderDiagnosticBanner;
+const faultSpin = cpu0_boot_hw.faultSpin;
+const makeFaultHandler = cpu0_boot_hw.makeFaultHandler;
+const cpu0SysTickHandler = cpu0_boot_hw.cpu0SysTickHandler;
 
-fn currentSp() u32 {
-    if (builtin.cpu.arch == .thumb) {
-        return asm ("mov %[out], sp"
-            : [out] "=r" (-> u32),
-        );
-    }
-    return 0;
-}
-
-fn trapCpu0Fault(kind: board.startup.FaultKind) noreturn {
+export fn ra8_cpu0_trap_fault_with_frame(kind_u8: u8, frame_sp: u32) callconv(.c) noreturn {
     const mmio = board.hal_mmio.HardwareMmio.bus();
-    const boot_count: u32 = if (cpu0_system_storage.board_handles) |h| h.boot_control.total_boots else 0;
-    const pc: u32 = @truncate(@intFromPtr(&trapCpu0Fault));
-    const lr: u32 = @truncate(@returnAddress());
-    _ = board.startup.faultTrap(mmio, .cpu0_m85, kind, boot_count, pc, lr, currentSp());
+    const kind: board.startup.FaultKind = std.enums.fromInt(board.startup.FaultKind, kind_u8) orelse .hard_fault;
+    const boot_count: u32 = if (full_stack_enabled)
+        (if (cpu0_system_storage.board_handles) |h| h.boot_control.total_boots else 0)
+    else
+        0;
+    var pc: u32 = @truncate(@intFromPtr(&ra8_cpu0_trap_fault_with_frame));
+    var lr: u32 = @truncate(@returnAddress());
+    const sp: u32 = if (frame_sp != 0) frame_sp else cpu0_boot_hw.currentSp();
+    if (builtin.cpu.arch == .thumb and cpu0_boot_hw.isValidExceptionFrameAddr(frame_sp)) {
+        const frame: [*]const u32 = @ptrFromInt(frame_sp);
+        lr = frame[5];
+        pc = frame[6];
+    }
+    const rec = board.startup.faultTrap(mmio, .cpu0_m85, kind, boot_count, pc, lr, sp);
+    cpu0_boot_hw.renderAndFlushFaultBanner(mmio, &cpu0_clock, @tagName(kind), rec.pc, rec.cfsr);
     faultSpin();
 }
 
-fn makeFaultHandler(comptime kind: board.startup.FaultKind) fn () callconv(.c) noreturn {
-    return struct {
-        fn handler() callconv(.c) noreturn {
-            trapCpu0Fault(kind);
-        }
-    }.handler;
-}
-
-fn cpu0SysTickHandler() callconv(.c) void {}
-
-fn startCpu0SysTick(mmio: board.hal_mmio.MmioBus) void {
-    // 10 ms Armv8-M SysTick @ 1 GHz so idle WFI wakes deterministically on silicon and ra8-emulator.
-    mmio.write32(0xE000_E010, 0);
-    mmio.write32(0xE000_E014, 10_000_000 - 1);
-    mmio.write32(0xE000_E018, 0);
-    mmio.write32(0xE000_E010, 0x0000_0007);
+fn trapCpu0Fault(kind: board.startup.FaultKind) noreturn {
+    ra8_cpu0_trap_fault_with_frame(@backingInt(kind), cpu0_boot_hw.currentSp());
 }
 
 pub fn bootCpu0() callconv(.c) noreturn {
     board.startup.writeMspLim(board.linker_contract.cpu0_stack_limit);
-    initCpu0RuntimeMemory();
-    if (cpu0_data_init_sentinel != 0x5241_3830) {
-        trapCpu0Fault(.hard_fault);
-    }
+    cpu0_boot_hw.initCpu0RuntimeMemory();
+    if (cpu0_data_init_sentinel != 0x5241_3830) trapCpu0Fault(.hard_fault);
     if (full_stack_enabled) {
-        // Enable Armv8-M FPU (CP10/CP11) before any VFP/f64 init runs.
         const cpacr_mmio = board.hal_mmio.HardwareMmio.bus();
-        cpacr_mmio.write32(
-            board.startup.scb_cpacr_addr,
-            cpacr_mmio.read32(board.startup.scb_cpacr_addr) | board.startup.cpacr_fpu_full_access,
-        );
+        cpacr_mmio.write32(board.startup.scb_cpacr_addr, cpacr_mmio.read32(board.startup.scb_cpacr_addr) | board.startup.cpacr_fpu_full_access);
         cpacr_mmio.barrier();
         cpu0_clock.start(cpacr_mmio);
         cpu0_system_storage.init() catch faultSpin();
 
-        // Ensure shared-SRAM RPC rings are initialized before releasing CPU1.
         var hw_chan = board.ipc_transport.SharedRpcChannel.cpu0Hardware();
-        if (!hw_chan.isInitialized()) {
-            hw_chan.resetBoth();
-        }
+        if (!hw_chan.isInitialized()) hw_chan.resetBoth();
 
         cpu0_system_storage.initHardware(board.hal_mmio.HardwareMmio.bus(), .{
             .run_selftest = false,
-            .ospi_require_jedec = false,
-            .sdram_poll_limit = 64,
-            .cpu1_release_poll_limit = 64,
+            .ospi_require_jedec = !use_emu_spi_display_bridge,
+            .sdram_poll_limit = 1_000_000,
+            .cpu1_release_poll_limit = 1_000_000,
+            .epd_pwrgood_poll_limit = 200_000,
+            .epd_pwrgood_timeout_ms = 30,
             .probes = board.board_init.hardwareProbes(),
             .clock_ctx = @ptrCast(&cpu0_clock),
             .clock_now_ms = FreestandingClock.nowMs,
             .clock_delay_ms = FreestandingClock.delayMs,
-        }) catch faultSpin();
-        if (cpu0_system_storage.board_handles) |h| {
-            if (!h.isReady()) faultSpin();
+        }) catch {
+            cpu0_boot_hw.renderAndFlushInitError(cpacr_mmio, &cpu0_clock, "HARDWARE INIT ERROR", "Board bring-up returned an error before entering OS.", "Verify power rails, clocks, and SDRAM.");
+            faultSpin();
+        };
+        const mmio = board.hal_mmio.HardwareMmio.bus();
+        cpu0_clock.restartAgt0(mmio);
+
+        if (cpu0_system_storage.board_handles) |*h| {
+            if (!h.isReady()) {
+                cpu0_boot_hw.renderAndFlushInitError(mmio, &cpu0_clock, "BOARD BRING-UP HALTED", "A critical hardware bring-up check did not complete.", "Rails were rolled back to a safe state.");
+                faultSpin();
+            }
+            if (h.isSafeMode()) {
+                cpu0_system_storage.attachFreestandingDisplay();
+                cpu0_boot_hw.runSafeModeBannerLoop(mmio, &cpu0_clock, cpu0_system_storage.runtime.compositor.framebuffer.?, h);
+            }
         } else {
             faultSpin();
         }
 
-        const mmio = board.hal_mmio.HardwareMmio.bus();
         cpu0_system_storage.attachFreestandingDisplay();
         cpu0_system_storage.enableTouchHardware();
         const snap_ro: *const FullSystem.fw_os_audio.SharedSnapshot = @ptrFromInt(board.ipc_layout.seqlock_audio_snapshot.base);
         cpu0_system_storage.attachAudioIpc(hw_chan, snap_ro);
-        // Poll real RIIC2/RIIC1 hardware telemetry BEFORE Frame 1 renders so status bar & apps are live at boot.
         cpu0_system_storage.pollHardwareTelemetry(mmio, cpu0_clock.now_ms);
         cpu0_system_storage.attachHardwareServices(mmio);
-        startCpu0SysTick(mmio);
+        cpu0_boot_hw.startCpu0SysTick(mmio);
 
         const mb_base = board.ipc_layout.mailbox_header.base;
         const cpu1_ready_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
@@ -742,14 +928,8 @@ pub fn bootCpu0() callconv(.c) noreturn {
             pacer.accumulate(cpu0_clock.sampleDtMs(mmio, 16));
             const ipc_dt_ms: u32 = @intCast(@min(cpu0_clock.now_ms -| last_audio_ipc_ms, std.math.maxInt(u32)));
             last_audio_ipc_ms = cpu0_clock.now_ms;
-            const dap_active = if (cpu0_system_storage.runtime.apps.activeApp()) |a|
-                std.mem.eql(u8, a.id, FullSystem.dap_mod.DapApp.app_id)
-            else
-                false;
-            cpu0_system_storage.serviceAudioIpc(
-                (mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0,
-                if (dap_active) 0 else ipc_dt_ms,
-            );
+            const dap_active = if (cpu0_system_storage.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, FullSystem.dap_mod.DapApp.app_id) else false;
+            cpu0_system_storage.serviceAudioIpc((mmio.read32(cpu1_ready_addr) & 0xFFFF) != 0, if (dap_active) 0 else ipc_dt_ms);
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
             const has_work = touch_ev or btn_ev or cpu0_system_storage.tick_count == 0 or
                 cpu0_system_storage.runtime.quick_shade_requested or cpu0_system_storage.runtime.compositor.dirty.isDirty();
@@ -767,14 +947,12 @@ pub fn bootCpu0() callconv(.c) noreturn {
                 cpu0_system_storage.pollHardwareServices(cpu0_clock.now_ms);
             }
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
+            _ = cpu0_system_storage.confirmBootHealthyIfReady(cpu0_clock.now_ms);
+            pacer.accumulate(cpu0_clock.sampleDtMs(mmio, 0));
             const slept_ms = cpu0_system_storage.wavec_hooks.stepPowerGovernor(&cpu0_system_storage, mmio, gov_dt_ms, cpu0_clock.now_ms, touch_ev or btn_ev);
             if (slept_ms > 0) pacer.accumulate(cpu0_clock.noteSleepMs(mmio, slept_ms));
         }
     }
-    while (true) {}
-}
-
-fn faultSpin() callconv(.c) noreturn {
     while (true) {}
 }
 
@@ -1101,7 +1279,7 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
         fn bar(_: *anyopaque) void {}
     };
 
-    // 1. DWT_CYCCNT active @ 200 cycles/read: 2 ms = 2,000,000 cycles = 10,000 reads (> 4096 cap!).
+    // 1. DWT_CYCCNT active @ 200 cycles/read: 2 ms @ 960 MHz = 1,920,000 cycles = 9,600 reads (> 4096 cap!).
     //    Start near 32-bit wraparound and with sub_cycles = 600,000 to verify wrap + full duration.
     var dwt_hw: MockClockHw = .{ .dwt_step = 200 };
     var clk: FreestandingClock = .{};
@@ -1113,15 +1291,15 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     dwt_hw.reads = 0;
 
     clk.delayMsWithMmio(dwt_hw.bus(), 2);
-    // Must NOT exit early at 4096 spins; must wait >= 10,000 reads (~2.0 ms).
-    try std.testing.expect(dwt_hw.reads >= 10_000);
+    // Must NOT exit early at 4096 spins; must wait >= 9,600 reads (~2.0 ms @ 960 MHz).
+    try std.testing.expect(dwt_hw.reads >= 9_600);
     try std.testing.expectEqual(@as(u64, 52), clk.now_ms);
     try std.testing.expect(clk.sub_cycles >= 600_000);
 
-    // 2. SysTick down-counter fallback when DWT is stopped (10 ms reload @ 1 GHz, 500 cycles/read).
+    // 2. SysTick down-counter fallback when DWT is stopped (10 ms reload @ 960 MHz, 500 cycles/read).
     var syst_hw: MockClockHw = .{
         .dwt_step = 0,
-        .syst_rvr = 10_000_000 - 1,
+        .syst_rvr = 9_600_000 - 1,
         .syst_cvr = 500_000,
         .syst_step = 500,
     };
@@ -1129,9 +1307,9 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     syst_clk.start(syst_hw.bus());
     syst_hw.reads = 0;
     const syst_start_ms = syst_clk.now_ms;
-    syst_clk.delayMsWithMmio(syst_hw.bus(), 3); // crosses SysTick 0->9,999,999 reload!
+    syst_clk.delayMsWithMmio(syst_hw.bus(), 3); // crosses SysTick 0->9,599,999 reload!
     try std.testing.expect(syst_clk.systick_seen and !syst_clk.dwt_seen);
-    try std.testing.expect(syst_hw.reads >= 6_000);
+    try std.testing.expect(syst_hw.reads >= 5_760);
     try std.testing.expectEqual(syst_start_ms + 3, syst_clk.now_ms);
 
     // 3. AGT0 (32.768 kHz LOCO) fallback when DWT and SysTick are stopped.
@@ -1159,10 +1337,16 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     try std.testing.expectEqual(@as(u32, 10), clk.noteSleepMs(dwt_hw.bus(), 10));
     try std.testing.expectEqual(before_si + 10, clk.now_ms);
 
-    dwt_hw.dwt +%= 10_000_000;
+    dwt_hw.dwt +%= 9_600_000;
     const before_emu = clk.now_ms;
     try std.testing.expectEqual(@as(u32, 10), clk.noteSleepMs(dwt_hw.bus(), 10));
     try std.testing.expectEqual(before_emu + 10, clk.now_ms);
+
+    // Coarse emulator AGT0 step (e.g. 37 ms reported while DWT measured 10 ms) must not inflate now_ms.
+    dwt_hw.dwt +%= 9_600_000;
+    const before_coarse = clk.now_ms;
+    try std.testing.expectEqual(@as(u32, 10), clk.noteSleepMs(dwt_hw.bus(), 37));
+    try std.testing.expectEqual(before_coarse + 10, clk.now_ms);
 }
 
 test "FullSystem.tick accepts dt_ms=0 cleanly without fabricating elapsed time" {
@@ -1357,4 +1541,48 @@ test "RpcTransportGlue surfaces corrupted ring indices as BadMessage instead of 
     var buf: [16]u8 = undefined;
     try std.testing.expectError(error.BadMessage, wire.receive(&buf));
     try std.testing.expectError(error.BadMessage, wire.send("hi"));
+}
+
+test "QuickShade acts as true system overlay without calling goHome, and clock anchor applies TZ offset" {
+    if (!full_stack_enabled) return;
+    var sys: FullSystem = undefined;
+    try sys.init();
+    defer sys.deinit();
+
+    // Launch Reader and trigger QuickShade -> Reader MUST stay the active app!
+    try sys.launchApp("reader");
+    sys.runtime.quick_shade_requested = true;
+    sys.input_wiring.open_shade_direct = true;
+    _ = sys.tick(16);
+    try std.testing.expectEqualStrings("reader", sys.runtime.apps.activeApp().?.id);
+    try std.testing.expect(sys.launcher_app.inner.shade.open);
+
+    // Render QuickShade overlay into a gray4 framebuffer and verify non-blank overlay pixels.
+    const fb = try std.testing.allocator.alloc(u8, FullSystem.fb_gray4_bytes);
+    defer std.testing.allocator.free(fb);
+    @memset(fb, 0xFF);
+    sys.renderQuickShadeOverlay(fb);
+    var drawn_pixels: usize = 0;
+    for (fb) |b| {
+        if (b != 0xFF) drawn_pixels += 1;
+    }
+    try std.testing.expect(drawn_pixels > 500);
+
+    // Diagnostic Safe Mode / Fault banner renders crisp readable non-blank pixels.
+    @memset(fb, 0xFF);
+    renderDiagnosticBanner(fb, "SAFE MODE - RECOVERY", "Fault: hard_fault PC=0x02001234", "Boots: 4", "Press Page Next to continue");
+    var banner_pixels: usize = 0;
+    for (fb) |b| {
+        if (b != 0xFF) banner_pixels += 1;
+    }
+    try std.testing.expect(banner_pixels > 1000);
+
+    // Clock anchor + timezone offset (honest 00:00+ when unconfigured; local HH:MM when configured).
+    const base_hm = sys.computeClockHm(125 * 60_000);
+    try std.testing.expectEqual(@as(u8, 2), base_hm.hour);
+    try std.testing.expectEqual(@as(u8, 5), base_hm.minute);
+    sys.setClockAnchor(1 * 60 + 30, -480); // 01:30 UTC - 8h -> 17:30 local
+    const tz_hm = sys.computeClockHm(15 * 60_000); // +15 min -> 17:45
+    try std.testing.expectEqual(@as(u8, 17), tz_hm.hour);
+    try std.testing.expectEqual(@as(u8, 45), tz_hm.minute);
 }

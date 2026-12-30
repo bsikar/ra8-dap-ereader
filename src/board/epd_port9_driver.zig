@@ -27,10 +27,12 @@
 //!   (`GTIOR.OAE=1`, `GTIOR.OBE=0`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const bsp_bindings = @import("bsp_bindings.zig");
 const dma_channels = @import("dma_channels.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
+const i2c = @import("i2c.zig");
 const mcu = @import("mcu.zig");
 
 /// ED060KHE Carta 1300 physical panel geometry.
@@ -63,7 +65,14 @@ pub const gpt13_base_addr: usize = hal_mmio.timers.gpt_base_addr + @as(usize, gp
 /// strictly disabled (`OBE=0`, bit 24 = 0) to prevent `P514` (`EPD_OEH`) contention.
 pub const gpt13_gtior_ckh_only: u32 = (1 << 8) | 0x0000_0009;
 pub const gpt13_gtior_obe_bit: u32 = 1 << 24;
-pub const default_ckh_period_counts: u32 = 6; // 120 MHz / 6 = 20 MHz EPD_CKH
+/// 240 MHz PCLKD / 12 = 20.0 MHz EPD_CKH (strictly <= ED060KHE 20 MHz max source clock).
+pub const default_ckh_period_counts: u32 = 12;
+/// TPS651851 VCOM registers (`VCOM1 = 0x03`, `VCOM2 = 0x04`, 10 mV/LSB negative, default `-1500 mV`).
+pub const tps651851_reg_vcom1: u8 = 0x03;
+pub const tps651851_reg_vcom2: u8 = 0x04;
+pub const default_vcom_mv: i16 = -1500;
+/// Bounded timing hold iterations for LEH/OEH/OEV/CKV microsecond panel specs on 960 MHz silicon.
+pub const default_strobe_hold_iters: u32 = if (builtin.os.tag == .freestanding) 960 else 2;
 
 /// `PmnPFS` bit definitions (RA8P1 HUM Ch 20.2.5).
 pub const pfs_pdr_out: u32 = 1 << 2;
@@ -117,24 +126,37 @@ pub const DriveCode = enum(u2) {
     hold = 0b11,
 };
 
+/// Waveform drive polarity for DC-balanced electrophoretic refresh phases.
+/// `.inverted` drives the opposing polarity to cancel net DC bias across the frame.
+pub const PhasePolarity = enum(i2) {
+    normal = 1,
+    inverted = -1,
+};
+
 /// Single ED060KHE waveform phase thresholds (packed gray4 0..15 -> darken/lighten/nop).
 pub const WaveformPhase = struct {
     dark_thresh: u4,
     light_thresh: u4,
     border_high: bool = false,
+    polarity: PhasePolarity = .normal,
 };
 
+/// Fast DU/A2 transition schedule (uses opposing DC balance when `prev_fb` is supplied).
 pub const fast_waveform_phases = [_]WaveformPhase{
-    .{ .dark_thresh = 7, .light_thresh = 8, .border_high = false },
+    .{ .dark_thresh = 7, .light_thresh = 8, .border_high = false, .polarity = .normal },
 };
+/// DC-balanced GC4 schedule: 1 opposing balance phase + 1 target drive phase (net DC integral = 0).
 pub const gc4_waveform_phases = [_]WaveformPhase{
-    .{ .dark_thresh = 5, .light_thresh = 10, .border_high = false },
-    .{ .dark_thresh = 7, .light_thresh = 8, .border_high = false },
+    .{ .dark_thresh = 5, .light_thresh = 10, .border_high = false, .polarity = .inverted },
+    .{ .dark_thresh = 5, .light_thresh = 10, .border_high = false, .polarity = .normal },
 };
+/// DC-balanced GC16 schedule: 2 opposing pre-pulse/clear phases paired with 2 matched
+/// multi-level drive phases so every pixel experiences zero net DC bias.
 pub const gc16_waveform_phases = [_]WaveformPhase{
-    .{ .dark_thresh = 3, .light_thresh = 12, .border_high = true },
-    .{ .dark_thresh = 5, .light_thresh = 10, .border_high = false },
-    .{ .dark_thresh = 7, .light_thresh = 8, .border_high = false },
+    .{ .dark_thresh = 3, .light_thresh = 12, .border_high = true, .polarity = .inverted },
+    .{ .dark_thresh = 6, .light_thresh = 9, .border_high = false, .polarity = .inverted },
+    .{ .dark_thresh = 3, .light_thresh = 12, .border_high = false, .polarity = .normal },
+    .{ .dark_thresh = 6, .light_thresh = 9, .border_high = false, .polarity = .normal },
 };
 
 /// Map `fw_os.RefreshMode` backing code (0=none/fast, 1=a2, 2=du, 3=gc4, >=4=gc16)
@@ -164,6 +186,16 @@ pub fn pack4Pixels(px0: DriveCode, px1: DriveCode, px2: DriveCode, px3: DriveCod
         (@as(u8, @backingInt(px3)) << 6);
 }
 
+/// Invert a pixel drive polarity for DC-balanced opposing waveform phases.
+pub fn invertDriveCode(code: DriveCode) DriveCode {
+    return switch (code) {
+        .darken => .lighten,
+        .lighten => .darken,
+        .nop => .nop,
+        .hold => .hold,
+    };
+}
+
 /// Default 16-entry gray4 -> 2-bit drive LUT for a single waveform phase threshold
 /// (`gray <= dark_thresh` -> `.darken`, `gray >= light_thresh` -> `.lighten`, else `.nop`).
 pub fn buildPhaseLut(dark_thresh: u4, light_thresh: u4) [16]DriveCode {
@@ -177,6 +209,81 @@ pub fn buildPhaseLut(dark_thresh: u4, light_thresh: u4) [16]DriveCode {
         }
     }
     return lut;
+}
+
+/// Build a polarity-aware 16-entry LUT from a `WaveformPhase`.
+pub fn buildPolarizedPhaseLut(phase: WaveformPhase) [16]DriveCode {
+    var lut = buildPhaseLut(phase.dark_thresh, phase.light_thresh);
+    if (phase.polarity == .inverted) {
+        for (&lut) |*c| c.* = invertDriveCode(c.*);
+    }
+    return lut;
+}
+
+/// Compute DC-balanced `(prev_gray -> next_gray)` transition drive code for a single phase.
+/// Unchanged pixels in single-phase fast modes emit `.nop` to avoid unnecessary DC stress;
+/// changing pixels drive toward `next_gray` with phase polarity respected.
+pub fn transitionDriveCode(prev_gray: u4, next_gray: u4, phase: WaveformPhase) DriveCode {
+    if (prev_gray == next_gray and phase.polarity == .normal and phase.dark_thresh == 7 and phase.light_thresh == 8) {
+        return .nop;
+    }
+    var base: DriveCode = .nop;
+    if (next_gray < prev_gray) {
+        if (next_gray <= phase.dark_thresh or (prev_gray - next_gray) >= 4) base = .darken;
+    } else if (next_gray > prev_gray) {
+        if (next_gray >= phase.light_thresh or (next_gray - prev_gray) >= 4) base = .lighten;
+    } else {
+        if (next_gray <= phase.dark_thresh) {
+            base = .darken;
+        } else if (next_gray >= phase.light_thresh) {
+            base = .lighten;
+        }
+    }
+    return if (phase.polarity == .inverted) invertDriveCode(base) else base;
+}
+
+/// Pack one scanline using optional `prev_row` for `(prev -> next)` transition waveforms.
+pub fn packGray4TransitionRow(
+    prev_row: ?[]const u8,
+    next_row: []const u8,
+    phase: WaveformPhase,
+    out_drive: []u8,
+) Error!usize {
+    if (next_row.len == 0 or (next_row.len & 1) != 0) return error.InvalidGeometry;
+    const needed = next_row.len / 2;
+    if (out_drive.len < needed) return error.InvalidGeometry;
+    if (prev_row) |pr| {
+        if (pr.len != next_row.len) return error.InvalidGeometry;
+        for (0..needed) |i| {
+            const nb0 = next_row[i * 2];
+            const nb1 = next_row[i * 2 + 1];
+            const pb0 = pr[i * 2];
+            const pb1 = pr[i * 2 + 1];
+            out_drive[i] = pack4Pixels(
+                transitionDriveCode(@truncate(pb0 >> 4), @truncate(nb0 >> 4), phase),
+                transitionDriveCode(@truncate(pb0 & 0x0F), @truncate(nb0 & 0x0F), phase),
+                transitionDriveCode(@truncate(pb1 >> 4), @truncate(nb1 >> 4), phase),
+                transitionDriveCode(@truncate(pb1 & 0x0F), @truncate(nb1 & 0x0F), phase),
+            );
+        }
+        return needed;
+    }
+    const lut = buildPolarizedPhaseLut(phase);
+    return packGray4RowToDriveBytes(next_row, &lut, out_drive);
+}
+
+/// Encode signed panel VCOM (`-5110..0 mV`, 10 mV/LSB) into TPS651851 `VCOM1` (`0x03`) and `VCOM2[0]` (`0x04`).
+pub fn encodeTps651851Vcom(vcom_mv: i16) [2]u8 {
+    const abs_mv: u16 = if (vcom_mv < 0) @intCast(-@as(i32, vcom_mv)) else 0;
+    const steps: u16 = @min(abs_mv / 10, 511);
+    return .{ @truncate(steps & 0xFF), @truncate((steps >> 8) & 0x01) };
+}
+
+/// Program TPS651851 `VCOM1` (`0x03`) and `VCOM2` (`0x04`) over `I2C_PWR` (`RIIC2`).
+pub fn programTps651851Vcom(pwr_bus: *bsp_bindings.HardwareRiicBus, vcom_mv: i16) bsp_bindings.TransferError!void {
+    const enc = encodeTps651851Vcom(vcom_mv);
+    try pwr_bus.write(i2c.addr.tps651851, &.{ tps651851_reg_vcom1, enc[0] });
+    try pwr_bus.write(i2c.addr.tps651851, &.{ tps651851_reg_vcom2, enc[1] });
 }
 
 /// Convert one packed gray4 scanline (`536` bytes = `1072` pixels, high nibble = even X,
@@ -307,6 +414,8 @@ pub const EpdPort9Driver = struct {
     mmio: hal_mmio.MmioBus,
     ckh_period_counts: u32 = default_ckh_period_counts,
     dma_poll_limit: u32 = 32_768,
+    strobe_hold_iters: u32 = default_strobe_hold_iters,
+    vcom_mv: i16 = default_vcom_mv,
     initialized: bool = false,
     frame_active: bool = false,
     lines_clocked: u32 = 0,
@@ -323,6 +432,74 @@ pub const EpdPort9Driver = struct {
 
     fn readPin(self: *const EpdPort9Driver, sig: gpio.Signal) bool {
         return bsp_bindings.HardwareGpioPin.init(self.mmio, sig).readHigh();
+    }
+
+    pub fn isPowerGood(self: *const EpdPort9Driver) bool {
+        return self.readPin(gpio.epd.pwrgood);
+    }
+
+    /// Re-enable TPS651851 HV & VCOM rails after sleep/wake (`PERIPH_5V_EN -> EPD_WAKEUP ->
+    /// EPD_PWRUP -> timed EPD_PWRGOOD poll -> I2C VCOM 0x03/0x04 -> EPD_VCOM_CTRL`).
+    pub fn ensurePowerUp(
+        self: *EpdPort9Driver,
+        poll_limit: u32,
+        timeout_ms: u32,
+        delay_ctx: ?*anyopaque,
+        delay_ms_fn: ?*const fn (ptr: *anyopaque, ms: u32) void,
+    ) Error!void {
+        if (self.isPowerGood()) {
+            self.setPin(gpio.epd.vcom_ctrl, true);
+            self.mmio.barrier();
+            return;
+        }
+        self.setPin(gpio.power.periph_5v_en, true);
+        self.mmio.barrier();
+        if (delay_ms_fn) |df| {
+            if (delay_ctx) |ctx| df(ctx, 1);
+        }
+        self.setPin(gpio.epd.wakeup, true);
+        self.mmio.barrier();
+        self.setPin(gpio.epd.pwrup, true);
+        self.mmio.barrier();
+
+        var settled = false;
+        const fast_polls = @max(poll_limit, 1);
+        for (0..fast_polls) |_| {
+            if (self.isPowerGood()) {
+                settled = true;
+                break;
+            }
+        }
+        if (!settled) {
+            if (delay_ms_fn) |df| {
+                if (delay_ctx) |ctx| {
+                    for (0..timeout_ms) |_| {
+                        df(ctx, 1);
+                        if (self.isPowerGood()) {
+                            settled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!settled) {
+            preparePowerDown(self.mmio);
+            return error.PowerNotGood;
+        }
+        if (bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_pwr)) |bus_val| {
+            var pwr_bus = bus_val;
+            programTps651851Vcom(&pwr_bus, self.vcom_mv) catch {};
+        }
+        self.setPin(gpio.epd.vcom_ctrl, true);
+        self.mmio.barrier();
+    }
+
+    inline fn holdStrobeTiming(self: *const EpdPort9Driver) void {
+        var spin: u32 = 0;
+        while (spin < self.strobe_hold_iters) : (spin += 1) {
+            std.mem.doNotOptimizeAway(&spin);
+        }
     }
 
     fn ungatePeripherals(self: *const EpdPort9Driver) void {
@@ -465,33 +642,58 @@ pub const EpdPort9Driver = struct {
         self.lines_clocked +|= 1;
     }
 
-    /// Direct CPU-strobed scanline fallback (writes `strobe_words` directly to
-    /// `PORT9.PCNTR3` `0x4040_0128` then executes the `LEH`/`OEH`/`OEV`/`CKV` sequence).
+    /// Direct CPU-strobed scanline fallback: drives `PORT9.PCNTR3` (`0x4040_0128`) and
+    /// toggles `EPD_CKH` (`P515`) HIGH -> LOW per strobe word so every pixel quartet clocks
+    /// into the ED060KHE source shift register, then latches & advances the gate driver.
     pub fn clockScanlineDirect(self: *EpdPort9Driver, strobe_words: []const u32) Error!void {
         if (!self.frame_active) return error.PowerNotGood;
         if (strobe_words.len == 0 or strobe_words.len > strobes_per_line) return error.InvalidStrobeLength;
 
+        self.stopGpt13Ckh();
+        writePfsDualUnlock(self.mmio, gpio.epd.ckh.port, pfs_pdr_out | pfs_dscr_high);
+        defer writePfsDualUnlock(self.mmio, gpio.epd.ckh.port, pfs_pmr_periph | pfs_psel_gpt | pfs_dscr_high);
+
         self.setPin(gpio.epd.oeh, false);
         self.setPin(gpio.epd.leh, false);
+        self.setPin(gpio.epd.ckh, false);
         for (strobe_words) |word| {
             self.mmio.write32(port9_pcntr3_addr, word);
+            self.setPin(gpio.epd.ckh, true);
+            self.setPin(gpio.epd.ckh, false);
         }
         self.mmio.barrier();
         self.latchAndAdvanceGate();
         self.lines_clocked +|= 1;
     }
 
-    fn latchAndAdvanceGate(self: *const EpdPort9Driver) void {
-        // Pulse EPD_LEH (P814, GPIO_OUT) HIGH -> LOW to latch source shift register.
-        self.setPin(gpio.epd.leh, true);
-        self.mmio.barrier();
-        self.setPin(gpio.epd.leh, false);
-        // Enable source output (EPD_OEH P514 GPIO_OUT) + gate output (EPD_OEV P715),
-        // clock gate shift register (EPD_CKV P815), then release outputs.
-        self.setPin(gpio.epd.oeh, true);
-        self.setPin(gpio.epd.oev, true);
+    /// Advance the ED060KHE vertical gate shift register by one blank (non-driven) row
+    /// when skipping rows outside a partial dirty-rect flush window.
+    fn advanceGateBlank(self: *const EpdPort9Driver) void {
+        self.setPin(gpio.epd.oeh, false);
+        self.setPin(gpio.epd.oev, false);
         self.setPin(gpio.epd.ckv, true);
         self.mmio.barrier();
+        self.holdStrobeTiming();
+        self.setPin(gpio.epd.ckv, false);
+        self.mmio.barrier();
+    }
+
+    fn latchAndAdvanceGate(self: *const EpdPort9Driver) void {
+        // Pulse EPD_LEH (P814, GPIO_OUT) HIGH -> LOW with bounded hold to latch source shift register.
+        self.setPin(gpio.epd.leh, true);
+        self.mmio.barrier();
+        self.holdStrobeTiming();
+        self.setPin(gpio.epd.leh, false);
+        self.mmio.barrier();
+        self.holdStrobeTiming();
+        // Enable source output (EPD_OEH P514 GPIO_OUT) + gate output (EPD_OEV P715),
+        // clock gate shift register (EPD_CKV P815) with bounded pulse width, then release outputs.
+        self.setPin(gpio.epd.oeh, true);
+        self.setPin(gpio.epd.oev, true);
+        self.holdStrobeTiming();
+        self.setPin(gpio.epd.ckv, true);
+        self.mmio.barrier();
+        self.holdStrobeTiming();
         self.setPin(gpio.epd.ckv, false);
         self.setPin(gpio.epd.oev, false);
         self.setPin(gpio.epd.oeh, false);
@@ -517,6 +719,59 @@ pub const EpdPort9Driver = struct {
         }
     }
 
+    /// Flush rows `[start_row .. start_row + row_count)` of a packed 4-bpp gray4 framebuffer
+    /// over `PORT9.PCNTR3` using DC-balanced transition waveforms (`prev_fb` optional).
+    /// Skipped rows before `start_row` advance the vertical gate register blank (`EPD_OEH=0`).
+    pub fn flushGray4RowRange(
+        self: *EpdPort9Driver,
+        fb: []const u8,
+        prev_fb: ?[]const u8,
+        start_row: usize,
+        row_count: usize,
+        mode: u8,
+        dma_strobe_buf: ?*[strobes_per_line]u32,
+        dma_strobe_addr: u32,
+    ) Error!void {
+        if (row_count == 0 or start_row >= panel_height or row_count > panel_height - start_row) {
+            return error.InvalidGeometry;
+        }
+        const end_row = start_row + row_count;
+        if (fb.len < end_row * gray4_bytes_per_line) return error.InvalidGeometry;
+        if (prev_fb) |pfb| {
+            if (pfb.len < end_row * gray4_bytes_per_line) return error.InvalidGeometry;
+        }
+        if (!self.initialized) try self.configureHardware();
+
+        const phases = waveformPhasesForMode(mode);
+        var drive_bytes: [strobes_per_line]u8 = undefined;
+        var local_strobes: [strobes_per_line]u32 = undefined;
+        const strobes: *[strobes_per_line]u32 = dma_strobe_buf orelse &local_strobes;
+
+        for (phases) |phase| {
+            try self.beginFrame(phase.border_high);
+            errdefer self.endFrame();
+
+            for (0..start_row) |_| {
+                self.advanceGateBlank();
+            }
+
+            var row: usize = start_row;
+            while (row < end_row) : (row += 1) {
+                const row_off = row * gray4_bytes_per_line;
+                const row_slice = fb[row_off .. row_off + gray4_bytes_per_line];
+                const prev_slice: ?[]const u8 = if (prev_fb) |pfb| pfb[row_off .. row_off + gray4_bytes_per_line] else null;
+                _ = try packGray4TransitionRow(prev_slice, row_slice, phase, &drive_bytes);
+                _ = try buildScanlineStrobes(&drive_bytes, strobes);
+                if (dma_strobe_buf != null and dma_strobe_addr != 0) {
+                    try self.clockScanlineDma(strobes, dma_strobe_addr);
+                } else {
+                    try self.clockScanlineDirect(strobes);
+                }
+            }
+            self.endFrame();
+        }
+    }
+
     /// Flush `row_count` packed 4-bpp gray4 scanlines (`gray4_bytes_per_line` bytes each)
     /// over `PORT9.PCNTR3` using the phase schedule for `mode`. Uses `clockScanlineDma`
     /// when `dma_strobe_buf != null and dma_strobe_addr != 0`, otherwise `clockScanlineDirect`.
@@ -529,34 +784,7 @@ pub const EpdPort9Driver = struct {
         dma_strobe_buf: ?*[strobes_per_line]u32,
         dma_strobe_addr: u32,
     ) Error!void {
-        if (row_count == 0 or row_count > panel_height) return error.InvalidGeometry;
-        if (fb.len < row_count * gray4_bytes_per_line) return error.InvalidGeometry;
-        if (!self.initialized) try self.configureHardware();
-
-        const phases = waveformPhasesForMode(mode);
-        var drive_bytes: [strobes_per_line]u8 = undefined;
-        var local_strobes: [strobes_per_line]u32 = undefined;
-        const strobes: *[strobes_per_line]u32 = dma_strobe_buf orelse &local_strobes;
-
-        for (phases) |phase| {
-            const lut = buildPhaseLut(phase.dark_thresh, phase.light_thresh);
-            try self.beginFrame(phase.border_high);
-            errdefer self.endFrame();
-
-            var row: usize = 0;
-            while (row < row_count) : (row += 1) {
-                const row_off = row * gray4_bytes_per_line;
-                const row_slice = fb[row_off .. row_off + gray4_bytes_per_line];
-                _ = try packGray4RowToDriveBytes(row_slice, &lut, &drive_bytes);
-                _ = try buildScanlineStrobes(&drive_bytes, strobes);
-                if (dma_strobe_buf != null and dma_strobe_addr != 0) {
-                    try self.clockScanlineDma(strobes, dma_strobe_addr);
-                } else {
-                    try self.clockScanlineDirect(strobes);
-                }
-            }
-            self.endFrame();
-        }
+        return self.flushGray4RowRange(fb, null, 0, row_count, mode, dma_strobe_buf, dma_strobe_addr);
     }
 
     /// Flush a full `1072x1448` packed 4-bpp gray4 framebuffer (`776,128` bytes)
@@ -950,7 +1178,66 @@ test "flushGray4Rows drives direct and DMA Port 9 phases and fails closed on sho
     var dma_buf: [strobes_per_line]u32 align(32) = @splat(0);
     hw.beats_transferred = 0;
     try drv.flushGray4Rows(&two_rows, 2, 4, &dma_buf, 0x2200_4000);
-    try std.testing.expectEqual(@as(u32, 4), drv.frames_completed);
-    try std.testing.expectEqual(@as(u32, 6 * strobes_per_line), hw.beats_transferred);
+    try std.testing.expectEqual(@as(u32, 5), drv.frames_completed);
+    try std.testing.expectEqual(@as(u32, 8 * strobes_per_line), hw.beats_transferred);
     try std.testing.expect(!hw.gpt13_running);
+}
+
+test "ED060KHE DC-balanced waveforms, 20 MHz CKH divider, direct CKH toggle, partial row range, and VCOM encode" {
+    // 240 MHz PCLKD / 12 = 20 MHz <= 20 MHz max CKH.
+    try std.testing.expect(default_ckh_period_counts >= 12);
+
+    // Every gray level 0..15 across GC4 and GC16 phases has net DC balance == 0.
+    for ([_][]const WaveformPhase{ &gc4_waveform_phases, &gc16_waveform_phases }) |phases| {
+        for (0..16) |g| {
+            var dc_sum: i32 = 0;
+            for (phases) |ph| {
+                const lut = buildPolarizedPhaseLut(ph);
+                dc_sum += switch (lut[g]) {
+                    .darken => @as(i32, -1),
+                    .lighten => @as(i32, 1),
+                    .nop, .hold => @as(i32, 0),
+                };
+            }
+            try std.testing.expectEqual(@as(i32, 0), dc_sum);
+        }
+    }
+
+    // VCOM encoding: -1500 mV -> 150 (0x96, 0x00); -2600 mV -> 260 (0x04, 0x01).
+    try std.testing.expectEqualSlices(u8, &.{ 0x96, 0x00 }, &encodeTps651851Vcom(-1500));
+    try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x01 }, &encodeTps651851Vcom(-2600));
+
+    // Direct scanline fallback toggles EPD_CKH per strobe word and restores GPT13A mux.
+    var hw: MockEpdHw = .{};
+    var drv = EpdPort9Driver.init(hw.bus());
+    try drv.configureHardware();
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    try drv.beginFrame(false);
+    hw.write_count = 0;
+    var drive_bytes: [4]u8 = .{ 0x55, 0xAA, 0x0F, 0xF0 };
+    var strobes: [4]u32 = undefined;
+    _ = try buildScanlineStrobes(&drive_bytes, &strobes);
+    try drv.clockScanlineDirect(&strobes);
+    const ckh_pcntr3 = hal_mmio.port_io.pcntr3Addr(gpio.epd.ckh.port.bank);
+    const ckh_bit: u32 = @as(u32, 1) << gpio.epd.ckh.port.pin;
+    var ckh_high_pulses: usize = 0;
+    for (hw.writes[0..hw.write_count]) |op| {
+        if (op.addr == ckh_pcntr3 and op.val == ckh_bit) ckh_high_pulses += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), ckh_high_pulses);
+    drv.endFrame();
+
+    // Partial dirty-row flush only clocks rows inside [start_row .. start_row + row_count).
+    var four_rows: [4 * gray4_bytes_per_line]u8 = @splat(0x0F);
+    var prev_rows: [4 * gray4_bytes_per_line]u8 = @splat(0x0F);
+    four_rows[2 * gray4_bytes_per_line] = 0xF0;
+    drv.lines_clocked = 0;
+    try drv.flushGray4RowRange(&four_rows, &prev_rows, 2, 1, 2, null, 0);
+    try std.testing.expectEqual(@as(u32, 1), drv.lines_clocked);
+
+    // ensurePowerUp fails closed when PWRGOOD never rises, and succeeds when PWRGOOD is high.
+    hw.setInputPin(gpio.epd.pwrgood, false);
+    try std.testing.expectError(error.PowerNotGood, drv.ensurePowerUp(4, 0, null, null));
+    hw.setInputPin(gpio.epd.pwrgood, true);
+    try drv.ensurePowerUp(4, 0, null, null);
 }

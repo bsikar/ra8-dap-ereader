@@ -13,8 +13,8 @@ pub const app_name: []const u8 = "Hello E-Reader";
 pub const app_version: []const u8 = "0.1.0";
 pub const app_author: []const u8 = "RA8 Developer";
 
-/// Bitmask matching `src/board/app_installer.zig` (`PermissionsMask`).
-pub const permissions_mask: u32 = (1 << 0) | (1 << 6); // storage_read | frontlight
+/// Capability bitmask matching `src/board/app_installer.zig` (`CapMask`).
+pub const cap_mask: u64 = (1 << 0) | (1 << 3); // display | led (frontlight)
 
 /// Minimal host ABI v3 syscall table passed to `_start` / `fwapp_main`.
 pub const HostAbiV3 = extern struct {

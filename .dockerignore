@@ -1,0 +1,10 @@
+.git
+.github
+.zig-cache
+zig-out
+zig-pkg
+docs
+content/library/*.epub
+tests/fixtures
+*.img
+.DS_Store

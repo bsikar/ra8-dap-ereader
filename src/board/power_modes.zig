@@ -23,7 +23,15 @@ pub const scb_scr_addr: usize = 0xE000_ED10;
 
 pub const off_sbycr: usize = 0x00C;
 pub const off_prcr: usize = 0x3FA;
+/// RA8P1 internal buck DCDC control register (`R_SYSTEM + 0x440`, HUM Ch 11 / `ra8_hal` `vreg.zig`).
+pub const off_dcdcctl: usize = 0x440;
+pub const dcdcctl_dcdcon: u8 = 0x01;
+pub const dcdcctl_lcboost: u8 = 0x20;
 pub const off_dpsbycr: usize = 0xA00;
+/// RA8P1 `CPU_CTRL` block (`CPU1WAITCR` @ `0x4000_F054`) for CPU1 quiesce verification/halt.
+pub const cpu_ctrl_base: usize = 0x4000_F000;
+pub const off_cpu1_waitcr: usize = 0x054;
+pub const waitcr_cpuwait: u8 = 1 << 0;
 /// RA8P1 Low Power State Control Register (`LPSCR` @ `R_SYSTEM + 0xA90`, HUM Ch 11.2.21).
 pub const off_lpscr: usize = 0xA90;
 /// RA8P1 Deep Standby Interrupt Enable registers (`DPSIER0..3` `0xA08..0xA14`, `DPSIER4..5` `0xB40..0xB44`).
@@ -232,16 +240,61 @@ pub fn sanitizeDpsbycr(current: u8, iokeep: bool) u8 {
     return preserved | dcss | (if (iokeep) dpsbycr_iokeep else 0);
 }
 
-/// Check shared IPC mailbox (`0x2218_0000`) to confirm CPU1 (Cortex-M33) is either
-/// not yet released (`cpu1_magic_ack != mailbox_magic`) or has acknowledged quiesce
+/// Switch RA8P1 internal buck DCDC to LDO prior to Software Standby or Deep Software Standby
+/// (`RA8FW-A-29` Finding 6: on-chip DCDC is not supported in standby modes).
+/// Returns the prior `DCDCCTL` value if DCDC was enabled so Software Standby wake can restore it.
+pub fn switchDcdcToLdo(mmio: hal_mmio.MmioBus, keep_lcboost: bool) ?u8 {
+    const cur = mmio.read8(sysc_base + off_dcdcctl);
+    if ((cur & dcdcctl_dcdcon) == 0) return null;
+    mmio.write16(sysc_base + off_prcr, prcr_unlock_lpm);
+    mmio.write8(sysc_base + off_dcdcctl, if (keep_lcboost) dcdcctl_lcboost else 0x00);
+    mmio.write16(sysc_base + off_prcr, prcr_lock_all);
+    mmio.barrier();
+    return cur;
+}
+
+/// Restore internal buck DCDC after waking from Software Standby if it was active before sleep.
+pub fn restoreDcdcFromLdo(mmio: hal_mmio.MmioBus, prior_dcdcctl: ?u8) void {
+    const saved = prior_dcdcctl orelse return;
+    mmio.write16(sysc_base + off_prcr, prcr_unlock_lpm);
+    mmio.write8(sysc_base + off_dcdcctl, saved);
+    mmio.write16(sysc_base + off_prcr, prcr_lock_all);
+    mmio.barrier();
+}
+
+/// Check shared IPC mailbox (`0x2218_0000`) & `CPU1WAITCR` (`0x4000_F054`) to confirm CPU1
+/// (Cortex-M33) is either not yet released, held in `CPUWAIT`, or has acknowledged quiesce
 /// (`cpu1_ready == 0`) before CPU0 gates `MSTPCRA..E`.
 pub fn isCpu1IpcQuiesced(mmio: hal_mmio.MmioBus) bool {
+    if ((mmio.read8(cpu_ctrl_base + off_cpu1_waitcr) & waitcr_cpuwait) != 0) return true;
     const base = ipc_layout.mailbox_header.base;
     const ack = mmio.read32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_magic_ack"));
     if (ack != ipc_layout.mailbox_magic) return true;
     const ready_word = mmio.read32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready"));
     const cpu1_ready: u16 = @truncate(ready_word);
     return cpu1_ready == 0;
+}
+
+/// Quiesce an idle CPU1 (when audio is inactive) by parking `CPU1WAITCR.CPUWAIT=1` and
+/// clearing `cpu1_ready` in the IPC mailbox. Returns `true` if CPU1 was actively running
+/// and should be resumed on Software Standby wake.
+pub fn quiesceCpu1ForStandby(mmio: hal_mmio.MmioBus) bool {
+    if (isCpu1IpcQuiesced(mmio)) return false;
+    const base = ipc_layout.mailbox_header.base;
+    mmio.write8(cpu_ctrl_base + off_cpu1_waitcr, waitcr_cpuwait);
+    const ready_word = mmio.read32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready"));
+    mmio.write32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready"), ready_word & 0xFFFF_0000);
+    mmio.barrier();
+    return true;
+}
+
+/// Resume CPU1 after Software Standby wake if it was quiesced by `quiesceCpu1ForStandby`.
+pub fn resumeCpu1FromStandby(mmio: hal_mmio.MmioBus) void {
+    const base = ipc_layout.mailbox_header.base;
+    const ready_word = mmio.read32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready"));
+    mmio.write32(base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready"), (ready_word & 0xFFFF_0000) | 1);
+    mmio.write8(cpu_ctrl_base + off_cpu1_waitcr, 0);
+    mmio.barrier();
 }
 
 pub const WaitFn = *const fn () void;
@@ -315,6 +368,9 @@ pub const TransitionOptions = struct {
     deep_standby_tier: DeepStandbyTier = .deep_1,
     /// Optional extra `DSLPWUPIRQEN0..2` bits OR'd with the external IRQ wake mask.
     extra_dslpwupirqen: [3]u32 = @splat(0),
+    /// When true (caller confirmed audio is idle), automatically quiesce CPU1 via `CPU1WAITCR`
+    /// before entering Software/Deep Standby and resume it on Software Standby wake.
+    quiesce_cpu1_if_idle: bool = false,
     /// Injectable WFI hook for deterministic host unit tests.
     wait_fn: WaitFn = defaultWfi,
 };
@@ -343,7 +399,11 @@ pub fn enterLowPower(
             return routing;
         },
         .software_standby => {
+            const halted_cpu1 = if (opts.quiesce_cpu1_if_idle) quiesceCpu1ForStandby(mmio) else false;
+            errdefer if (halted_cpu1) resumeCpu1FromStandby(mmio);
             if (!isCpu1IpcQuiesced(mmio)) return error.Cpu1NotQuiesced;
+            const saved_dcdc = switchDcdcToLdo(mmio, false);
+            errdefer restoreDcdcFromLdo(mmio, saved_dcdc);
             try enterSdramSelfRefresh(mmio, opts.poll_limit);
             const saved_mstp = saveMstp(mmio);
             try quiesceMstp(mmio, opts.standby_mstp_keep);
@@ -372,11 +432,17 @@ pub fn enterLowPower(
             mmio.write8(sysc_base + off_lpscr, lpscr_lpmd_normal);
             mmio.write16(sysc_base + off_prcr, prcr_lock_all);
             restoreMstp(mmio, saved_mstp);
+            restoreDcdcFromLdo(mmio, saved_dcdc);
             try exitSdramSelfRefresh(mmio, opts.poll_limit);
+            if (halted_cpu1) resumeCpu1FromStandby(mmio);
             return routing;
         },
         .deep_software_standby => {
+            const halted_cpu1 = if (opts.quiesce_cpu1_if_idle) quiesceCpu1ForStandby(mmio) else false;
+            errdefer if (halted_cpu1) resumeCpu1FromStandby(mmio);
             if (!isCpu1IpcQuiesced(mmio)) return error.Cpu1NotQuiesced;
+            const saved_dcdc = switchDcdcToLdo(mmio, false);
+            errdefer restoreDcdcFromLdo(mmio, saved_dcdc);
             try enterSdramSelfRefresh(mmio, opts.poll_limit);
             try quiesceMstp(mmio, @splat(0));
 
@@ -740,4 +806,77 @@ test "WakeRouting.enableSignalIrqDs ignores null or out-of-range irq_channel saf
     try std.testing.expectEqual(@as(u32, 0), r.wupen0);
     try std.testing.expectEqual(@as(u32, 1) << 29, r.wupen1);
     try std.testing.expectEqual(@as(u8, 1) << 5, r.dpsier[5]);
+}
+
+test "power_modes switches DCDC->LDO before standby and supports idle CPU1 quiesce/resume handshake" {
+    const DcdcCpu1Mock = struct {
+        dcdcctl: u8 = 0x13, // DCDC active with OCP
+        dcdc_at_wfi: u8 = 0xFF,
+        cpu1_waitcr: u8 = 0,
+        cpu1_magic_ack: u32 = ipc_layout.mailbox_magic,
+        cpu1_ready: u32 = 1,
+        sdsr: u8 = 0,
+        prcr: u16 = prcr_lock_all,
+        var active: ?*@This() = null;
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn onWfi() void {
+            if (active) |s| s.dcdc_at_wfi = s.dcdcctl;
+        }
+        fn r8(ptr: *anyopaque, addr: usize) u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == sysc_base + off_dcdcctl) return s.dcdcctl;
+            if (addr == cpu_ctrl_base + off_cpu1_waitcr) return s.cpu1_waitcr;
+            if (addr == sdram_ospi_init.sdramc.base + sdram_ospi_init.sdramc.off_sdsr) return s.sdsr;
+            return 0;
+        }
+        fn w8(ptr: *anyopaque, addr: usize, val: u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == sysc_base + off_dcdcctl and (s.prcr & 0x0002) != 0) s.dcdcctl = val;
+            if (addr == cpu_ctrl_base + off_cpu1_waitcr) s.cpu1_waitcr = val;
+            if (addr == sdram_ospi_init.sdramc.base + sdram_ospi_init.sdramc.off_sdself) {
+                s.sdsr = if (val != 0) 0x10 else 0x00;
+            }
+        }
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(ptr: *anyopaque, addr: usize, val: u16) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (addr == sysc_base + off_prcr) s.prcr = val;
+        }
+        fn r32(ptr: *anyopaque, addr: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const mb = ipc_layout.mailbox_header.base;
+            if (addr == mb + @offsetOf(ipc_layout.MailboxHeader, "cpu1_magic_ack")) return s.cpu1_magic_ack;
+            if (addr == mb + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready")) return s.cpu1_ready;
+            return 0;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const mb = ipc_layout.mailbox_header.base;
+            if (addr == mb + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready")) s.cpu1_ready = val;
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+
+    var mock: DcdcCpu1Mock = .{};
+    DcdcCpu1Mock.active = &mock;
+    defer DcdcCpu1Mock.active = null;
+
+    // Without quiesce_cpu1_if_idle, active CPU1 blocks standby.
+    try std.testing.expectError(
+        error.Cpu1NotQuiesced,
+        enterLowPower(mock.bus(), .software_standby, PolicyWakeMask.sleep_default, .{ .wait_fn = DcdcCpu1Mock.onWfi }),
+    );
+    // With quiesce_cpu1_if_idle, CPU1 is halted for standby, DCDC switches to LDO at WFI, and both restore on wake.
+    _ = try enterLowPower(mock.bus(), .software_standby, PolicyWakeMask.sleep_default, .{
+        .quiesce_cpu1_if_idle = true,
+        .wait_fn = DcdcCpu1Mock.onWfi,
+    });
+    try std.testing.expectEqual(@as(u8, 0x00), mock.dcdc_at_wfi);
+    try std.testing.expectEqual(@as(u8, 0x13), mock.dcdcctl);
+    try std.testing.expectEqual(@as(u8, 0), mock.cpu1_waitcr);
+    try std.testing.expectEqual(@as(u32, 1), mock.cpu1_ready);
 }

@@ -103,7 +103,7 @@ pub const vin0 = struct {
     pub const int_eof: u32 = 0x0000_0002;
     pub const int_fme: u32 = 0x0000_0020;
     pub const int_axi_err: u32 = 0x0000_8000;
-    pub const int_w1c_mask: u32 = 0x8000_8001;
+    pub const int_w1c_mask: u32 = 0x8000_8000 | int_fos | int_eof | int_fme;
 
     pub const mtcstop_req: u32 = 0x0000_0001;
     pub const mtcstop_outstand: u32 = 0x003F_0000;
@@ -111,7 +111,8 @@ pub const vin0 = struct {
     /// `VNMB1..3` AXI DMA framebuffers MUST be 128-byte aligned (`addr & 0x7F == 0`).
     pub const mb_align_mask: u32 = 0x0000_007F;
     pub const st_settle_reads: usize = 10;
-    pub const max_dim: u16 = 4096;
+    /// Supports full 12 MP IMX708 sensor width (`4608x2592`) as well as binned preview.
+    pub const max_dim: u16 = 4608;
 
     pub const csi_dt_yuv422_8: u8 = 0x1E;
     pub const csi_dt_rgb888: u8 = 0x24;
@@ -273,11 +274,14 @@ pub const MipiVinDriver = struct {
     }
 
     /// Start MIPI CSI-2 RX (`MCT3.RXEN=1`) and arm `VIN0` AXI DMA (`MC.ST` settle -> `MC.ME=1`).
+    /// Clears stale `VIN0.INTS` (`FME`/`EOF`/`FOS`/`AXI_ERR`) before arming so Frame 2+ never
+    /// triggers on latched Frame-1 completion bits.
     pub fn startCapture(self: *MipiVinDriver, continuous: bool) Error!void {
         if (!self.isCameraPowered()) return error.NotPowered;
         const csi = mipi_csi2.base_addr;
         const v = vin0.base_addr;
 
+        self.mmio.write32(v + vin0.off_ints, vin0.int_w1c_mask);
         self.mmio.write32(csi + mipi_csi2.off_mct3, mipi_csi2.mct3_rxen);
         const mc_now = self.mmio.read32(v + vin0.off_mc) & ~vin0.mc_me;
         self.mmio.write32(v + vin0.off_mc, mc_now | vin0.mc_st);
@@ -307,11 +311,29 @@ pub const MipiVinDriver = struct {
                 break;
             }
         }
+        // Disable CSI-2 RX (`MCT3 = 0`) without asserting `RTCT.VSRST`, preserving
+        // lane (`MCT0`) and datatype (`DTEL`/`DTEH`) registers for Frame 2+ captures.
         self.mmio.write32(csi + mipi_csi2.off_mct3, 0);
-        self.mmio.write32(csi + mipi_csi2.off_rtct, mipi_csi2.rtct_vsrst);
+        self.mmio.write32(v + vin0.off_ints, vin0.int_w1c_mask);
         self.mmio.barrier();
         self.streaming = false;
         if (!drained) return error.VinStopTimeout;
+    }
+
+    /// Explicitly reset `MIPI_CSI2` (`RTCT.VSRST`), requiring `configurePipeline()` afterwards.
+    pub fn resetCsi2(self: *MipiVinDriver, poll_limit: u32) Error!void {
+        const csi = mipi_csi2.base_addr;
+        self.mmio.write32(csi + mipi_csi2.off_mct3, 0);
+        self.mmio.write32(csi + mipi_csi2.off_rtct, mipi_csi2.rtct_vsrst);
+        self.streaming = false;
+        self.initialized = false;
+        for (0..@max(poll_limit, 1)) |_| {
+            if ((self.mmio.read32(csi + mipi_csi2.off_rtst) & mipi_csi2.rtst_vsrsts) == 0) {
+                self.mmio.barrier();
+                return;
+            }
+        }
+        return error.CsiResetTimeout;
     }
 
     /// Probe `IMX708` chip ID (`0x0016..0x0017 == 0x0708`), write the 2-lane 24 MHz SCCB
@@ -483,6 +505,27 @@ test "MIPI_CSI2 (0x4034_7000) + VIN0 (0x4034_7400) pipeline init, start, stop, a
     try drv.stopCapture(16);
     try std.testing.expectEqual(@as(u32, 0), hw.csi_regs[mipi_csi2.off_mct3 / 4]);
     try std.testing.expectEqual(@as(u32, 0), hw.vin_regs[vin0.off_mc / 4] & vin0.mc_me);
+    // Frame-2 regression guard: stopCapture must preserve MCT0/DTEH (no RTCT.VSRST wipe) and W1C must clear FME & EOF.
+    try std.testing.expect((vin0.int_w1c_mask & vin0.int_fme) != 0);
+    try std.testing.expect((vin0.int_w1c_mask & vin0.int_eof) != 0);
+    try std.testing.expectEqual(mipi_csi2.mct0_vdln_2lanes | mipi_csi2.mct0_eccv13, hw.csi_regs[mipi_csi2.off_mct0 / 4]);
+    try std.testing.expectEqual(mipi_csi2.dteh_raw8, hw.csi_regs[mipi_csi2.off_dteh / 4]);
+
+    // Frame 2 re-arm succeeds without re-running configurePipeline().
+    try drv.startCapture(false);
+    try std.testing.expect(drv.streaming);
+    try std.testing.expectEqual(vin0.int_w1c_mask, hw.vin_regs[vin0.off_ints / 4]);
+    try drv.stopCapture(16);
+
+    // Full 12 MP IMX708 width (4608x2592) is accepted cleanly.
+    try drv.configurePipeline(.{
+        .width = 4608,
+        .height = 2592,
+        .stride_px = 4608,
+        .mb1_addr = 0x6840_0000,
+    });
+    try std.testing.expectEqual(@as(u32, 4607), hw.vin_regs[vin0.off_epprc / 4]);
+    try std.testing.expectEqual(@as(u32, 2591), hw.vin_regs[vin0.off_elprc / 4]);
 }
 
 test "MipiVinDriver rejects unpowered rail, misaligned VNMB buffers, invalid lanes, and wrong IMX708 ID" {

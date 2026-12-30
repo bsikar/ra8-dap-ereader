@@ -13,6 +13,7 @@ const bsp_bindings = @import("bsp_bindings.zig");
 const clock_tree_hw = @import("clock_tree_hw.zig");
 const clocks = @import("clocks.zig");
 const dma_channels = @import("dma_channels.zig");
+const epd_port9_driver = @import("epd_port9_driver.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const i2c = @import("i2c.zig");
@@ -168,14 +169,16 @@ pub const Cpu0InitConfig = struct {
     core_config: startup.BootConfig = startup.defaultCpu0Config(),
     clock_config: clock_tree_hw.Pll1Config = .{},
     sdram_vcc_mv: u16 = 3300,
-    sdram_poll_limit: u32 = 100_000,
+    sdram_poll_limit: u32 = 1_000_000,
     ospi_read_cmd: u8 = sdram_ospi_init.nor_xip.cmd_fast_read_4b,
     ospi_addr_bytes: u8 = 4,
     ospi_enable_dtr: bool = false,
     ospi_require_jedec: bool = true,
     cpu1_vtor_addr: u32 = linker_contract.mram_cpu1_audio_dsp.base,
-    cpu1_release_poll_limit: u32 = 100_000,
-    epd_pwrgood_poll_limit: u32 = 256,
+    cpu1_release_poll_limit: u32 = 1_000_000,
+    epd_pwrgood_poll_limit: u32 = 200_000,
+    epd_pwrgood_timeout_ms: u32 = 30,
+    epd_vcom_mv: i16 = epd_port9_driver.default_vcom_mv,
     bringup_policy: bringup.Policy = .{},
     crash_loop_threshold: u16 = default_crash_loop_threshold,
     /// Caller hint when resuming directly from Software Standby WFI.
@@ -426,7 +429,11 @@ pub fn configureTmp1075Thresholds(pwr_bus: *bsp_bindings.HardwareRiicBus, tlow_c
     try pwr_bus.write(i2c.addr.tmp1075, &.{ 0x03, @truncate(hi_raw >> 8), @truncate(hi_raw & 0xFF) });
 }
 
-/// Verify `MAX17261` `DevName == 0x4033` and run ModelGauge m5 EZ init if `Status.POR` (bit 1) is set.
+/// Bounded poll limits for MAX17261 EZ-Config `FSTAT.DNR` (0x3D bit 0) and `ModelCfg.Refresh` (0xDB bit 15).
+pub const max17261_ez_poll_limit: u32 = 128;
+
+/// Verify `MAX17261` `DevName == 0x4033` and run ModelGauge m5 EZ init if `Status.POR` (bit 1) is set,
+/// enforcing datasheet `FSTAT.DNR == 0` (pre-config) and `ModelCfg.Refresh == 0` (post-config) bounded polls.
 pub fn initMax17261EzPor(pwr_bus: *bsp_bindings.HardwareRiicBus) bsp_bindings.TransferError!bool {
     var dev_id_buf: [2]u8 = @splat(0);
     try pwr_bus.writeRead(i2c.addr.max17261, &.{0x21}, &dev_id_buf);
@@ -437,11 +444,36 @@ pub fn initMax17261EzPor(pwr_bus: *bsp_bindings.HardwareRiicBus) bsp_bindings.Tr
     const status = std.mem.readInt(u16, &st_buf, .little);
     if ((status & 0x0002) == 0) return false;
 
-    // 3500 mAh @ 10 mOhm (7000 * 0.5 mAh), IChgTerm=100 mA (640), VEmpty=3.0V/3.6V (0x965A), ModelCfg EZ (0x8000).
+    // 1. Wait for FSTAT.DNR (0x3D bit 0) == 0 before writing ModelGauge m5 EZ registers.
+    var dnr_clear = false;
+    for (0..max17261_ez_poll_limit) |_| {
+        var fstat_buf: [2]u8 = @splat(0);
+        try pwr_bus.writeRead(i2c.addr.max17261, &.{0x3D}, &fstat_buf);
+        if ((std.mem.readInt(u16, &fstat_buf, .little) & 0x0001) == 0) {
+            dnr_clear = true;
+            break;
+        }
+    }
+    if (!dnr_clear) return error.Timeout;
+
+    // 2. 3500 mAh @ 10 mOhm (7000 * 0.5 mAh), IChgTerm=100 mA (640), VEmpty=3.0V/3.6V (0x965A), ModelCfg EZ (0x8000).
     try pwr_bus.write(i2c.addr.max17261, &.{ 0x18, 0x58, 0x1B });
     try pwr_bus.write(i2c.addr.max17261, &.{ 0x1E, 0x80, 0x02 });
     try pwr_bus.write(i2c.addr.max17261, &.{ 0x3A, 0x5A, 0x96 });
     try pwr_bus.write(i2c.addr.max17261, &.{ 0xDB, 0x00, 0x80 });
+
+    // 3. Wait for ModelCfg.Refresh (0xDB bit 15) == 0 before clearing Status.POR.
+    var refresh_done = false;
+    for (0..max17261_ez_poll_limit) |_| {
+        var mcfg_buf: [2]u8 = @splat(0);
+        try pwr_bus.writeRead(i2c.addr.max17261, &.{0xDB}, &mcfg_buf);
+        if ((std.mem.readInt(u16, &mcfg_buf, .little) & 0x8000) == 0) {
+            refresh_done = true;
+            break;
+        }
+    }
+    if (!refresh_done) return error.Timeout;
+
     const cleared = status & ~@as(u16, 0x0002);
     try pwr_bus.write(i2c.addr.max17261, &.{ 0x00, @truncate(cleared & 0xFF), @truncate(cleared >> 8) });
     return true;
@@ -529,6 +561,8 @@ const HardwareBringupCtx = struct {
         sdram_ospi_init.initSdram16Bit(self.mmio, .{
             .vcc_mv = self.cfg.sdram_vcc_mv,
             .poll_limit = self.cfg.sdram_poll_limit,
+            .delay_ctx = self.cfg.clock_ctx,
+            .delay_ms_fn = self.cfg.clock_delay_ms,
         }) catch |err| {
             return switch (err) {
                 error.VccBelowSdramMin => .{ .fault = .vcc_below_sdram_min },
@@ -597,24 +631,45 @@ const HardwareBringupCtx = struct {
             return .ok;
         }
         if (self.cfg.probes.initEpdHv) |f| return f(self.cfg.probes.ptr, self.mmio);
-        // Rev 1.1 order: PERIPH_5V_EN (+5V0_PERIPH/+3V3_EPD_LOGIC) -> EPD_WAKEUP -> EPD_PWRUP -> EPD_PWRGOOD -> VCOM_CTRL.
+        // Rev 1.1 order: PERIPH_5V_EN (+5V0_PERIPH/+3V3_EPD_LOGIC) -> settle -> EPD_WAKEUP -> EPD_PWRUP
+        // -> timed EPD_PWRGOOD poll (>= 20 ms TPS651851 ramp) -> I2C VCOM (0x03/0x04) -> VCOM_CTRL.
         driveGpio(self.mmio, gpio.power.periph_5v_en, true);
         self.mmio.barrier();
+        if (self.cfg.clock_delay_ms) |df| {
+            if (self.cfg.clock_ctx) |ctx| df(ctx, 1);
+        }
         driveGpio(self.mmio, gpio.epd.wakeup, true);
+        self.mmio.barrier();
         driveGpio(self.mmio, gpio.epd.pwrup, true);
         self.mmio.barrier();
         const pwrgood = bsp_bindings.HardwareGpioPin.init(self.mmio, gpio.epd.pwrgood);
-        var wait_i: u32 = 0;
         var settled = false;
-        while (wait_i < @max(self.cfg.epd_pwrgood_poll_limit, 1)) : (wait_i += 1) {
+        for (0..@max(self.cfg.epd_pwrgood_poll_limit, 1)) |_| {
             if (pwrgood.readHigh()) {
                 settled = true;
                 break;
             }
         }
         if (!settled) {
+            if (self.cfg.clock_delay_ms) |df| {
+                if (self.cfg.clock_ctx) |ctx| {
+                    for (0..self.cfg.epd_pwrgood_timeout_ms) |_| {
+                        df(ctx, 1);
+                        if (pwrgood.readHigh()) {
+                            settled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!settled) {
             disableEpdHv(ptr);
             return .{ .fault = .epd_hv_fault };
+        }
+        if (bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_pwr)) |bus_val| {
+            var pwr_bus = bus_val;
+            epd_port9_driver.programTps651851Vcom(&pwr_bus, self.cfg.epd_vcom_mv) catch {};
         }
         driveGpio(self.mmio, gpio.epd.vcom_ctrl, true);
         self.mmio.barrier();
@@ -795,12 +850,14 @@ pub fn hardwareProbes() PlatformProbes {
 pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError!Cpu0BoardHandles {
     if (cfg.core_config.core != .cpu0_m85) return error.StartupFailed;
     startup.initCoreRegisters(mmio, cfg.core_config) catch return error.StartupFailed;
-    comptime {
-        dma_channels.validateAll() catch @compileError("board DMA/DTC contract validation failed");
-    }
+    comptime dma_channels.validateAll() catch @compileError("board DMA/DTC contract validation failed");
 
-    // 1. Read prior crash & persistent VBTBKR state before touching LPM or peripherals.
+    // 1. Read and immediately clear/invalidate NOINIT_CRASHLOG so subsequent clean warm
+    //    resets never re-read stale faults and permanently latch VBATT safe mode.
     const prior_crash = startup.readCrashRecord(mmio);
+    if (prior_crash != null) {
+        startup.clearCrashRecord(mmio);
+    }
     const reset = readResetSnapshot(mmio);
     const existing_ctrl = readBootControl(mmio);
     const classified = classifyBootAndUpdateControl(reset, prior_crash, existing_ctrl, cfg);
@@ -816,10 +873,11 @@ pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError
         return error.MpuLoadFailed;
     }
 
-    // 3. Clear SBYCR/DPSBYCR (releasing IOKEEP on Deep Standby wake), latch CWSF,
-    //    apply full Rev 1.1 PmnPFS pinmux table, and ungate required MSTPCR peripherals.
-    clearLpmWakeState(mmio, classified.mode == .warm_wake_deep_standby);
+    // 3. Apply full Rev 1.1 PmnPFS pinmux table FIRST while DPSBYCR.IOKEEP still holds
+    //    output latches (prevents POWER_KILL_N / AUDIO_MUTE_RELAY_N glitches on Deep Standby
+    //    wake), THEN clear IOKEEP/SBYCR/DPSIFR and ungate required MSTPCR peripherals.
     applyPinmuxTable(mmio);
+    clearLpmWakeState(mmio, classified.mode == .warm_wake_deep_standby);
     ungateBoardPeripherals(mmio);
 
     // 4. Execute the deterministic 10-step bringup sequencer with automatic rollback.
@@ -848,11 +906,7 @@ pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError
     const uart_esp32 = bsp_bindings.HardwareSciUart.init(mmio, hal_mmio.sci.esp32_channel) orelse return error.SciBindingFailed;
     const uart_bt = bsp_bindings.HardwareSciUart.init(mmio, hal_mmio.sci.bt_channel) orelse return error.SciBindingFailed;
 
-    const clk = bsp_bindings.HardwareClock.init(
-        cfg.clock_ctx orelse @ptrCast(&dummy_clock_ctx),
-        cfg.clock_now_ms orelse defaultClockNowMs,
-        cfg.clock_delay_ms orelse defaultClockDelayMs,
-    );
+    const clk = bsp_bindings.HardwareClock.init(cfg.clock_ctx orelse @ptrCast(&dummy_clock_ctx), cfg.clock_now_ms orelse defaultClockNowMs, cfg.clock_delay_ms orelse defaultClockDelayMs);
 
     return .{
         .mmio = mmio,
@@ -879,11 +933,7 @@ pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError
 
 /// Unified Cortex-M33 (CPU1) audio daemon board initialization ready for `src/cpu1_main.zig`.
 pub fn initCpu1Board(mmio: hal_mmio.MmioBus, cfg: Cpu1InitConfig) BoardInitError!Cpu1BoardHandles {
-    comptime {
-        if (@offsetOf(ipc_layout.MailboxHeader, "cpu1_fault_code") != @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready") + 2) {
-            @compileError("MailboxHeader cpu1_ready/cpu1_fault_code word packing changed");
-        }
-    }
+    comptime if (@offsetOf(ipc_layout.MailboxHeader, "cpu1_fault_code") != @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready") + 2) @compileError("MailboxHeader cpu1_ready/cpu1_fault_code word packing changed");
     if (cfg.core_config.core != .cpu1_m33) return error.StartupFailed;
     startup.initCoreRegisters(mmio, cfg.core_config) catch return error.StartupFailed;
     comptime {
@@ -898,35 +948,20 @@ pub fn initCpu1Board(mmio: hal_mmio.MmioBus, cfg: Cpu1InitConfig) BoardInitError
     desk_en.writeHigh(false);
     aux_en.writeHigh(false);
 
-    clock_tree_hw.selectAudioMclk(mmio, cfg.initial_mclk_family, true) catch {
-        return error.Cpu1AudioClockFailed;
-    };
+    clock_tree_hw.selectAudioMclk(mmio, cfg.initial_mclk_family, true) catch return error.Cpu1AudioClockFailed;
 
     // 2. Program CPU1 PMSAv8 non-cacheable IPC SRAM MPU region.
-    const cpu1_regions = [_]ipc_layout.Pmsav8Region{
-        ipc_layout.cpu1_ipc_mpu_region,
-    };
-    if (!hal_mmio.pmsav8_mpu.loadRegions(
-        mmio,
-        &cpu1_regions,
-        hal_mmio.pmsav8_mpu.default_mair0,
-        hal_mmio.pmsav8_mpu.default_mair1,
-    )) {
-        return error.MpuLoadFailed;
-    }
+    const cpu1_regions = [_]ipc_layout.Pmsav8Region{ipc_layout.cpu1_ipc_mpu_region};
+    if (!hal_mmio.pmsav8_mpu.loadRegions(mmio, &cpu1_regions, hal_mmio.pmsav8_mpu.default_mair0, hal_mmio.pmsav8_mpu.default_mair1)) return error.MpuLoadFailed;
 
     // 3. Verify CPU1 exclusive DMAC1 Ch 0 ownership for SSI1 TX (Rev 1.1 SSIE1_B is TX-only, no RX DMA).
     const ssi_tx = dma_channels.findDmacByName("AUDIO_SSI1_TX") orelse return error.DmaContractFailed;
-    if (ssi_tx.owner != .cpu1_m33 or ssi_tx.controller != .dmac1) {
-        return error.DmaContractFailed;
-    }
+    if (ssi_tx.owner != .cpu1_m33 or ssi_tx.controller != .dmac1) return error.DmaContractFailed;
 
     // 4. Verify CPU0 IPC mailbox magic and publish CPU1 ready ack on cacheline 1.
     const mb_base = ipc_layout.mailbox_header.base;
     const magic_seen = mmio.read32(mb_base + @offsetOf(ipc_layout.MailboxHeader, "magic"));
-    if (cfg.require_cpu0_magic and magic_seen != ipc_layout.mailbox_magic) {
-        return error.Cpu1MailboxMagicMissing;
-    }
+    if (cfg.require_cpu0_magic and magic_seen != ipc_layout.mailbox_magic) return error.Cpu1MailboxMagicMissing;
     mmio.write32(mb_base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_magic_ack"), ipc_layout.mailbox_magic);
     mmio.write32(mb_base + @offsetOf(ipc_layout.MailboxHeader, "cpu1_ready"), 1);
     mmio.barrier();
@@ -1074,8 +1109,8 @@ test "crash-loop safe mode preserves NOINIT_CRASHLOG + VBTBKR and skips EPD HV, 
 
     const recovered = cpu0.prior_crash orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 0x0201_2344), recovered.pc);
-    const rec_bus = startup.readCrashRecord(hw.bus()) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 0x0201_2344), rec_bus.pc);
+    // NOINIT_CRASHLOG is cleared after consumption so subsequent warm resets do not re-trigger safe mode.
+    try std.testing.expectEqual(@as(?startup.CrashRecord, null), startup.readCrashRecord(hw.bus()));
 
     try std.testing.expect(hw.pinHigh(gpio.power.kill_n));
     try std.testing.expect(cpu0.skipped_in_safe_mode.epd_hv);
@@ -1682,4 +1717,43 @@ test "boot pinmux, MSTPCR ungating, IIC1_CAM FMPE, and touch >=10ms power sequen
     try std.testing.expect(tc.delay_seen_ms >= 10);
     try std.testing.expect(tc.pwr_high_during_delay and tc.xres_low_during_delay);
     try std.testing.expect(hw.pinHigh(gpio.touch.pwr_en) and hw.pinHigh(gpio.touch.xres_n));
+}
+
+test "single fault followed by 3 clean warm resets does not permanently latch VBATT safe mode" {
+    var hw: FakeBoardHw = .{
+        .rstsr0 = 0,
+        .rstsr1 = 0,
+        .rstsr2 = sysc_regs.rstsr2_cwsf,
+    };
+    var crash: startup.CrashRecord = .{
+        .core_id = @backingInt(startup.CoreId.cpu0_m85),
+        .fault_kind = @backingInt(startup.FaultKind.hard_fault),
+        .boot_count = 1,
+        .pc = 0x0200_4444,
+        .lr = 0x0200_4401,
+        .sp = 0x2000_FC00,
+    };
+    crash.finalize();
+    startup.writeCrashRecord(hw.bus(), &crash);
+
+    // Boot 1 after fault: consumes & clears NOINIT_CRASHLOG, consecutive_crash_boots == 1 (not safe mode).
+    var b1 = try initCpu0Board(hw.bus(), .{ .run_selftest = false });
+    try std.testing.expect(!b1.isSafeMode());
+    try std.testing.expectEqual(@as(u16, 1), b1.boot_control.consecutive_crash_boots);
+    try std.testing.expect(b1.prior_crash != null);
+    try std.testing.expectEqual(@as(?startup.CrashRecord, null), startup.readCrashRecord(hw.bus()));
+
+    // Boots 2..4: clean warm resets without new faults must NOT increment consecutive_crash_boots or latch safe mode.
+    for (0..3) |_| {
+        const bn = try initCpu0Board(hw.bus(), .{ .run_selftest = false });
+        try std.testing.expect(!bn.isSafeMode());
+        try std.testing.expectEqual(@as(u16, 1), bn.boot_control.consecutive_crash_boots);
+        try std.testing.expectEqual(@as(?startup.CrashRecord, null), bn.prior_crash);
+    }
+
+    // confirmHealthy() clears consecutive_crash_boots back to 0.
+    b1.confirmHealthy();
+    const after_ok = readBootControl(hw.bus()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 0), after_ok.consecutive_crash_boots);
+    try std.testing.expectEqual(@as(u8, 0), after_ok.safe_mode_latched);
 }

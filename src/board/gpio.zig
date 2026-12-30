@@ -6,8 +6,34 @@
 //! at compile time by `validate.zig`).
 
 const std = @import("std");
+const hal_mmio = @import("hal_mmio.zig");
 const mcu = @import("mcu.zig");
 const pinmux = @import("pinmux.zig");
+
+/// Toggle an already-configured output pin atomically via `PCNTR3` (`POSR`/`PORR`)
+/// without touching `PCNTR1` (cross-core safe on shared RA8P1 ports 1/6/7/8).
+pub fn writePinAtomic(mmio: hal_mmio.MmioBus, sig: Signal, high: bool) void {
+    const bit: u32 = @as(u32, 1) << sig.port.pin;
+    const val: u32 = if (high) bit else (bit << 16);
+    mmio.write32(hal_mmio.port_io.pcntr3Addr(sig.port.bank), val);
+}
+
+/// Configure a pin as output with `PODR` programmed BEFORE `PDR=1` so active-low
+/// outputs (`POWER_KILL_N`, `AUDIO_MUTE_RELAY_N`, `TP_XRES_N`, `BT_RESET_N`) never glitch LOW.
+pub fn configureOutputSafe(mmio: hal_mmio.MmioBus, sig: Signal, initial_high: bool) void {
+    const bit: u32 = @as(u32, 1) << sig.port.pin;
+    const pcntr3_val: u32 = if (initial_high) bit else (bit << 16);
+    mmio.write32(hal_mmio.port_io.pcntr3Addr(sig.port.bank), pcntr3_val);
+    const pcntr1_addr = hal_mmio.port_io.port0_base +
+        @as(usize, sig.port.bank) * hal_mmio.port_io.port_stride +
+        hal_mmio.port_io.off_pcntr1;
+    const cur = mmio.read32(pcntr1_addr);
+    if ((cur & bit) == 0) {
+        const podr_bit: u32 = bit << 16;
+        const next = if (initial_high) (cur | bit | podr_bit) else ((cur | bit) & ~podr_bit);
+        mmio.write32(pcntr1_addr, next);
+    }
+}
 
 pub const Ball = mcu.Ball;
 pub const PortId = mcu.PortId;
@@ -242,6 +268,52 @@ test "Rev 1.1 ECO GPIO signals match pinmux ports, balls, and IRQ channels" {
     try std.testing.expect(internal_sd_nand.sck.port.eql(PortId.init(0xC, 2)));
     try std.testing.expect(internal_sd_nand.mosi.port.eql(PortId.init(0xC, 3)));
     try std.testing.expect(internal_sd_nand.miso.port.eql(PortId.init(0xC, 4)));
+
+    // Cross-core GPIO safety: configureOutputSafe sets PODR via PCNTR3 before PDR,
+    // and writePinAtomic never touches PCNTR1.
+    const MockGpioMmio = struct {
+        pcntr1: u32 = 0,
+        pcntr1_writes: usize = 0,
+        pcntr3_writes: usize = 0,
+        saw_podr_before_pdr: bool = false,
+        fn bus(self: *@This()) hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(ptr: *anyopaque, _: usize) u32 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.pcntr1;
+        }
+        fn w32(ptr: *anyopaque, addr: usize, val: u32) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const off = (addr - hal_mmio.port_io.port0_base) % hal_mmio.port_io.port_stride;
+            if (off == hal_mmio.port_io.off_pcntr3) {
+                s.pcntr3_writes += 1;
+                s.pcntr1 |= (val & 0xFFFF) << 16;
+                s.pcntr1 &= ~((val >> 16) << 16);
+            } else if (off == hal_mmio.port_io.off_pcntr1) {
+                s.pcntr1_writes += 1;
+                const bit: u32 = @as(u32, 1) << power.kill_n.port.pin;
+                if ((val & (bit << 16)) != 0 and s.pcntr3_writes > 0) s.saw_podr_before_pdr = true;
+                s.pcntr1 = val;
+            }
+        }
+        fn bar(_: *anyopaque) void {}
+    };
+    var gm: MockGpioMmio = .{};
+    configureOutputSafe(gm.bus(), power.kill_n, true);
+    try std.testing.expect(gm.saw_podr_before_pdr);
+    try std.testing.expectEqual(@as(usize, 1), gm.pcntr1_writes);
+    writePinAtomic(gm.bus(), power.kill_n, false);
+    try std.testing.expectEqual(@as(usize, 1), gm.pcntr1_writes);
+    try std.testing.expectEqual(@as(usize, 2), gm.pcntr3_writes);
 
     for ([_]Signal{
         epd.oeh,

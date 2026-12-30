@@ -270,6 +270,10 @@ pub const EreaderState = struct {
 
     /// Hardware reset default: `R283`/`R314` 100k pull-downs keep `PERIPH_5V_EN` LOW.
     periph_5v_en: bool = false,
+    /// Raw external `AUDIO_FAULT_N` (`P008`) input independent of `ES9039Q2M` DC-offset fault
+    /// so clearing DAC DC faults cleanly deasserts `AUDIO_FAULT_N` instead of self-AND latching.
+    ext_audio_fault_n: bool = true,
+    sd_gpio_configured: bool = false,
     manual_frontlight_override: bool = false,
     in_gpio_sync: bool = false,
     now_ns: u64 = 0,
@@ -326,7 +330,9 @@ pub const EreaderState = struct {
     pub fn syncSdhiPresence(self: *EreaderState) void {
         const ctrl = self.sdhi_ref orelse return;
         const card = self.host_card_ref orelse return;
-        if (self.sd.card_present) {
+        // Gate SDHI1 bus visibility on Rev 1.1 U103/TMUX1511 IO enable (`SD_PWR_EN -> SD_READY`
+        // + `SD_IO_REQ`) once firmware drives SD power GPIOs, while preserving host-only attach tests.
+        if (self.sd.card_present and (!self.sd_gpio_configured or self.sd.ioEnabled())) {
             ctrl.card = bus_line.line(card);
             self.sd.setMountedOnSdhi(true);
             const cap_blocks = card.capacity();
@@ -369,7 +375,7 @@ pub const EreaderState = struct {
         self.driveInput(g, pins.tp_int_n, self.touch.intNPin(), true);
         self.driveInput(g, pins.audio_aux_pg, self.amp.audioAuxPgPin(), false);
         self.driveInput(g, pins.audio_therm_alert_n, self.therm.alertNPin(), true);
-        const eff_audio_fault_n = self.amp.pins.audio_fault_n and self.dac.faultNPin();
+        const eff_audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin();
         self.driveInput(g, pins.audio_fault_n, eff_audio_fault_n, true);
         self.driveInput(g, pins.audio_adc_int_n, self.adc.intNPin(), true);
         self.driveInput(g, pins.hp_jack_det_35_n, self.amp.pins.hp_jack_det_35_n, true);
@@ -412,7 +418,7 @@ pub const EreaderState = struct {
     pub fn refreshAmpPowerInterlock(self: *EreaderState) void {
         var next_amp = self.amp.pins;
         next_amp.battery_overcurrent = !self.pd_a.pdPwrGoodPin() and self.gauge.exceedsJ201DischargeLimit();
-        next_amp.audio_fault_n = self.amp.pins.audio_fault_n and self.dac.faultNPin();
+        next_amp.audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin();
         self.amp.applyPins(next_amp, self.now_ns);
     }
 
@@ -444,7 +450,11 @@ pub const EreaderState = struct {
             self.flash.setFlashStrobe(readPin(g, pins.flash_strobe));
         }
 
+        if (isPinOutput(g, pins.sd_pwr_en) or isPinOutput(g, pins.sd_io_req)) {
+            self.sd_gpio_configured = true;
+        }
         self.sd.setControlPinsAt(readPin(g, pins.sd_pwr_en), readPin(g, pins.sd_io_req), self.now_ns);
+        self.syncSdhiPresence();
 
         const radio_boot = if (isPinOutput(g, pins.radio_boot)) readPin(g, pins.radio_boot) else true;
         const radio_hs = if (isPinOutput(g, pins.radio_handshake)) readPin(g, pins.radio_handshake) else false;
@@ -501,7 +511,7 @@ pub const EreaderState = struct {
         }
         next_amp.audio_mute_relay_n = readPin(g, pins.audio_mute_relay_n);
         next_amp.audio_therm_alert_n = self.therm.alertNPin();
-        next_amp.audio_fault_n = self.amp.pins.audio_fault_n and self.dac.faultNPin();
+        next_amp.audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin();
         next_amp.battery_overcurrent = !self.pd_a.pdPwrGoodPin() and self.gauge.exceedsJ201DischargeLimit();
         self.amp.applyPins(next_amp, self.now_ns);
 
@@ -542,9 +552,9 @@ pub const EreaderState = struct {
         // Rev 1.1 hardware reset: gated rails and I2C isolators (U301/U304/U328/U424 PCA9306, U404 TCA9617B) start OFF
         // (R283/R314 PERIPH_5V_EN PD, R315 TP_PWR_EN PD, R425/R427 AUDIO PD, R364 CAM PD).
         self.u301_epd_iso.setGate(false, false, 0);
-        self.pmic.attachIsolatorPtr(&self.u301_epd_iso);
+        self.pmic.attachIsolator(ics.i2c_bus.IsolatorHook.fromWithClock(ics.pca9306.Pca9306, &self.u301_epd_iso, &self.now_ns));
         self.u304_tp_iso.setGate(false, false, 0);
-        self.touch.attachIsolatorPtr(&self.u304_tp_iso);
+        self.touch.attachIsolator(ics.i2c_bus.IsolatorHook.fromWithClock(ics.pca9306.Pca9306, &self.u304_tp_iso, &self.now_ns));
         self.u404_audio_iso.setGate(false, false, 0);
         self.u424_dac_iso.setGate(false, false, 0);
         self.dac.attachCascadedIsolators(&self.u404_audio_iso, &self.u424_dac_iso);
@@ -573,10 +583,23 @@ pub const EreaderState = struct {
         try host.attachI2cChannel(0, makeRiicDevice(ics.es9039q2m.Es9039q2m, .i2c_sens, ics.es9039q2m.address, &self.br_dac, &self.dac));
         try host.attachI2cChannel(0, makeRiicDevice(ics.tlv320adc5120.Tlv320adc5120, .i2c_sens, ics.tlv320adc5120.address, &self.br_adc, &self.adc));
 
+        // Attach clock-backed settle-time checks on audio/DAC/camera stream bridges.
+        const iso_u404 = ics.i2c_bus.IsolatorHook.fromWithClock(ics.pca9306.Pca9306, &self.u404_audio_iso, &self.now_ns);
+        const iso_u424 = ics.i2c_bus.IsolatorHook.fromWithClock(ics.pca9306.Pca9306, &self.u424_dac_iso, &self.now_ns);
+        const iso_cam = ics.i2c_bus.IsolatorHook.fromWithClock(ics.pca9306.Pca9306, &self.cam_iso, &self.now_ns);
+        self.br_dac.attachSettleChecks(ics.es9039q2m.address, iso_u404, iso_u424);
+        self.br_adc.attachSettleChecks(ics.tlv320adc5120.address, iso_u404, null);
+        self.br_xu316.attachSettleChecks(ics.xu316.address, iso_u404, null);
+        self.dac.ext_clock_status_ptr = &self.xu316.status;
+        self.dac.ext_clock_status_mask = ics.xu316.reg.status_clock_locked_bit;
+
         // Per-channel RIIC1 (`IIC1_CAM`, ch 1): DW9807, IMX708, legacy OV5640 (unpopulated by default).
         try host.attachI2cChannel(1, makeRiicDevice(ics.camera.Dw9807, .iic1_cam, ics.camera.dw9807_address, &self.br_dw9807, &self.dw9807));
         try host.attachI2cChannel(1, makeRiicDevice(ics.camera.Imx708, .iic1_cam, ics.camera.imx708_address, &self.br_imx708, &self.imx708));
         try host.attachI2cChannel(1, makeRiicDevice(ics.camera.Ov5640, .iic1_cam, ics.camera.ov5640_address, &self.br_ov5640, &self.ov5640));
+        self.br_dw9807.attachSettleChecks(ics.camera.dw9807_address, iso_cam, null);
+        self.br_imx708.attachSettleChecks(ics.camera.imx708_address, iso_cam, null);
+        self.br_ov5640.attachSettleChecks(ics.camera.ov5640_address, iso_cam, null);
 
         // Per-channel RIIC2 (`I2C_PWR`, ch 2): TPS25751S A/B, TPS61052, MAX17261, TMP1075, TPS651851.
         try host.attachI2cChannel(2, makeRiicDevice(ics.tps25751s.Tps25751s, .i2c_pwr, ics.tps25751s.port_a_address, &self.br_pd_a, &self.pd_a));
@@ -644,6 +667,7 @@ pub const EreaderState = struct {
         self.als.tick(host.now_ns);
         self.buttons.tick(host.now_ns);
         self.sd.tick(host.now_ns);
+        self.syncSdhiPresence();
         self.pd_a.tick(host.now_ns);
         self.pd_b.tick(host.now_ns);
 
@@ -664,6 +688,9 @@ pub const EreaderState = struct {
                 self.epd.frontlight.set(0, 0);
             }
         } else |_| {}
+
+        // Re-evaluate SDHI1 presence after U103 SD_READY ramp ticks complete.
+        self.syncSdhiPresence();
 
         // Live SDHI1 block counters -> VirtualSdCard telemetry & dirty tracking.
         if (host.sdhiStats()) |st| {

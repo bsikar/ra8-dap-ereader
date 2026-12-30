@@ -142,12 +142,25 @@ pub const OspiTimingSpec = struct {
 pub const SdramConfig = struct {
     vcc_mv: u16 = 3300,
     sdclk_hz: u32 = 120_000_000,
-    poll_limit: u32 = 100_000,
+    /// Silicon-safe poll budget at 960 MHz CPUCLK0 (>= 200 us SDRAM auto-init window).
+    poll_limit: u32 = 1_000_000,
+    /// Optional monotonic millisecond delay callback for real-silicon timed waits.
+    delay_ctx: ?*anyopaque = null,
+    delay_ms_fn: ?*const fn (ptr: *anyopaque, ms: u32) void = null,
+    /// Maximum millisecond wait budget when `delay_ms_fn` is attached.
+    timeout_ms: u32 = 5,
 };
 
-fn waitSdramIdle(mmio: hal_mmio.MmioBus, limit: u32) bool {
-    for (0..limit) |_| {
+fn waitSdramIdle(mmio: hal_mmio.MmioBus, cfg: SdramConfig) bool {
+    for (0..cfg.poll_limit) |_| {
         if ((mmio.read8(sdramc.base + sdramc.off_sdsr) & sdramc.sdsr_busy_mask) == 0) return true;
+    }
+    if (cfg.delay_ms_fn) |df| {
+        const ctx = cfg.delay_ctx orelse return false;
+        for (0..cfg.timeout_ms) |_| {
+            df(ctx, 1);
+            if ((mmio.read8(sdramc.base + sdramc.off_sdsr) & sdramc.sdsr_busy_mask) == 0) return true;
+        }
     }
     return false;
 }
@@ -170,11 +183,11 @@ pub fn initSdram16Bit(mmio: hal_mmio.MmioBus, cfg: SdramConfig) MemInitError!voi
     mmio.write32(sdramc.base + sdramc.off_sdtr, sdramc.sdtr_init);
     mmio.write16(sdramc.base + sdramc.off_sdir, sdramc.sdir_init);
     mmio.write8(sdramc.base + sdramc.off_sdicr, sdramc.kick);
-    if (!waitSdramIdle(mmio, cfg.poll_limit)) return error.SdramInitTimeout;
+    if (!waitSdramIdle(mmio, cfg)) return error.SdramInitTimeout;
 
     // 3. Issue Mode Register Set (CAS latency 3), enable auto-refresh + burst access.
     mmio.write16(sdramc.base + sdramc.off_sdmod, sdramc.sdmod_lmr_cl3);
-    if (!waitSdramIdle(mmio, cfg.poll_limit)) return error.SdramInitTimeout;
+    if (!waitSdramIdle(mmio, cfg)) return error.SdramInitTimeout;
 
     mmio.write16(sdramc.base + sdramc.off_sdrfcr, sdrfcr_val);
     mmio.write8(sdramc.base + sdramc.off_sdrfen, sdramc.kick);

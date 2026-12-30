@@ -222,12 +222,16 @@ pub const BootMode = enum(u1) {
 
 fn drivePortPin(mmio: hal_mmio.MmioBus, p: mcu.PortId, high: bool) void {
     const bit: u32 = @as(u32, 1) << p.pin;
+    mmio.write32(hal_mmio.port_io.pcntr3Addr(p.bank), if (high) bit else (bit << 16));
     const pcntr1_addr = hal_mmio.port_io.port0_base +
         @as(usize, p.bank) * hal_mmio.port_io.port_stride +
         hal_mmio.port_io.off_pcntr1;
     const cur = mmio.read32(pcntr1_addr);
-    if ((cur & bit) == 0) mmio.write32(pcntr1_addr, cur | bit);
-    mmio.write32(hal_mmio.port_io.pcntr3Addr(p.bank), if (high) bit else (bit << 16));
+    if ((cur & bit) == 0) {
+        const podr_bit: u32 = bit << 16;
+        const next = if (high) (cur | bit | podr_bit) else ((cur | bit) & ~podr_bit);
+        mmio.write32(pcntr1_addr, next);
+    }
 }
 
 fn writePfsDualUnlock(mmio: hal_mmio.MmioBus, p: mcu.PortId, pfs_val: u32) void {

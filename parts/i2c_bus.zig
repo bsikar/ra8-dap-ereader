@@ -62,8 +62,24 @@ pub const I2cError = error{
 pub const IsolatorHook = struct {
     ctx: *anyopaque,
     checkAccessFn: *const fn (*anyopaque, u7) bool,
+    checkSettledAccessFn: ?*const fn (*anyopaque, u7, u64) bool = null,
+    now_ns_ptr: ?*const u64 = null,
 
     pub fn checkAccess(self: IsolatorHook, addr: u7) bool {
+        if (self.now_ns_ptr) |clock_ptr| {
+            if (clock_ptr.* > 0) {
+                if (self.checkSettledAccessFn) |settled_fn| {
+                    return settled_fn(self.ctx, addr, clock_ptr.*);
+                }
+            }
+        }
+        return self.checkAccessFn(self.ctx, addr);
+    }
+
+    pub fn checkSettledAccess(self: IsolatorHook, addr: u7, now_ns: u64) bool {
+        if (self.checkSettledAccessFn) |settled_fn| {
+            return settled_fn(self.ctx, addr, now_ns);
+        }
         return self.checkAccessFn(self.ctx, addr);
     }
 
@@ -73,8 +89,25 @@ pub const IsolatorHook = struct {
                 const p: *IsoT = @ptrCast(@alignCast(raw));
                 return p.checkAccess(addr);
             }
+            fn checkSettled(raw: *anyopaque, addr: u7, now_ns: u64) bool {
+                const p: *IsoT = @ptrCast(@alignCast(raw));
+                if (@hasDecl(IsoT, "checkSettledAccess")) {
+                    return p.checkSettledAccess(addr, now_ns);
+                }
+                return p.checkAccess(addr);
+            }
         };
-        return .{ .ctx = iso, .checkAccessFn = Glue.check };
+        return .{
+            .ctx = iso,
+            .checkAccessFn = Glue.check,
+            .checkSettledAccessFn = Glue.checkSettled,
+        };
+    }
+
+    pub fn fromWithClock(comptime IsoT: type, iso: *IsoT, now_ns_ptr: *const u64) IsolatorHook {
+        var hook = from(IsoT, iso);
+        hook.now_ns_ptr = now_ns_ptr;
+        return hook;
     }
 };
 
@@ -89,6 +122,9 @@ pub fn StreamBridge(comptime DeviceType: type) type {
 
         device: *DeviceType = undefined,
         bus: BusId = .i2c_pwr,
+        dev_addr: u7 = 0,
+        settle_hook_primary: ?IsolatorHook = null,
+        settle_hook_secondary: ?IsolatorHook = null,
         tx_buf: [80]u8 = @splat(0),
         tx_len: usize = 0,
         tx_overflow: bool = false,
@@ -104,6 +140,18 @@ pub fn StreamBridge(comptime DeviceType: type) type {
         pub fn bindOnBus(self: *Self, dev: *DeviceType, bus: BusId) void {
             self.bus = bus;
             self.bind(dev);
+        }
+
+        pub fn attachSettleChecks(self: *Self, addr: u7, primary: ?IsolatorHook, secondary: ?IsolatorHook) void {
+            self.dev_addr = addr;
+            self.settle_hook_primary = primary;
+            self.settle_hook_secondary = secondary;
+        }
+
+        fn checkSettleOnAck(self: *const Self, acked: bool) void {
+            if (!acked) return;
+            if (self.settle_hook_primary) |h| _ = h.checkAccess(self.dev_addr);
+            if (self.settle_hook_secondary) |h| _ = h.checkAccess(self.dev_addr);
         }
 
         /// Clear buffered TX bytes and overflow state after a bus abort or arbitration loss.
@@ -158,10 +206,12 @@ pub fn StreamBridge(comptime DeviceType: type) type {
         pub fn onAck(ctx: *anyopaque) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (!self.attached) return false;
-            if (comptime @hasDecl(DeviceType, "i2cBusAck")) {
-                return self.device.i2cBusAck();
-            }
-            return self.device.i2cAck();
+            const ok = if (comptime @hasDecl(DeviceType, "i2cBusAck"))
+                self.device.i2cBusAck()
+            else
+                self.device.i2cAck();
+            self.checkSettleOnAck(ok);
+            return ok;
         }
     };
 }
@@ -307,4 +357,29 @@ test "StreamBridge handles unattached, NACK/error recovery, read-overflow, and e
     try std.testing.expectEqual(@as(usize, 4), StreamBridge(FaultyDev).onRead(@ptrCast(&br), &dst));
     try std.testing.expectEqual(@as(u8, 0x77), dev.last_first_byte);
     try std.testing.expectEqualSlices(u8, &.{ 0xA5, 0xA5, 0xA5, 0xA5 }, &dst);
+}
+
+test "IsolatorHook.fromWithClock enforces checkSettledAccess using live clock" {
+    const FakeIso = struct {
+        enabled_ns: u64 = 10_000_000,
+        min_settle_ns: u64 = 5_000_000,
+        settle_violations: u32 = 0,
+        pub fn checkAccess(_: *@This(), _: u7) bool {
+            return true;
+        }
+        pub fn checkSettledAccess(self: *@This(), _: u7, now_ns: u64) bool {
+            if ((now_ns -| self.enabled_ns) < self.min_settle_ns) {
+                self.settle_violations +|= 1;
+            }
+            return true;
+        }
+    };
+    var iso: FakeIso = .{};
+    var now_ns: u64 = 11_000_000;
+    const hook = IsolatorHook.fromWithClock(FakeIso, &iso, &now_ns);
+    try std.testing.expect(hook.checkAccess(0x68));
+    try std.testing.expectEqual(@as(u32, 1), iso.settle_violations);
+    now_ns = 16_000_000;
+    try std.testing.expect(hook.checkAccess(0x68));
+    try std.testing.expectEqual(@as(u32, 1), iso.settle_violations);
 }

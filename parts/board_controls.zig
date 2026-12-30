@@ -206,6 +206,20 @@ pub fn collectFaults(self: *const EreaderState, sink: *cp.FaultSink) void {
             .timestamp_ns = self.now_ns,
         });
     }
+    if (self.u301_epd_iso.settle_violation_count > 0 or
+        self.u304_tp_iso.settle_violation_count > 0 or
+        self.u404_audio_iso.settle_violation_count > 0 or
+        self.u424_dac_iso.settle_violation_count > 0 or
+        self.cam_iso.settle_violation_count > 0)
+    {
+        sink.report(.{
+            .code = "I2C_ISOLATOR_SETTLE_VIOLATION",
+            .subsystem = "i2c",
+            .severity = .warning,
+            .message = "Power-gated I2C target accessed before PCA9306/TCA9617B rail settle window elapsed",
+            .timestamp_ns = self.now_ns,
+        });
+    }
     if (self.bt.seq_violation_count > 0) {
         sink.report(.{
             .code = "BT_SYS_CTRL_SEQ_FAULT",
@@ -577,6 +591,13 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
     if (std.mem.eql(u8, cmd, "faults.clear")) {
         self.amp.clearFaults();
         self.dac.clearDcFault();
+        self.ext_audio_fault_n = true;
+        self.amp.pins.audio_fault_n = true;
+        self.u301_epd_iso.settle_violation_count = 0;
+        self.u304_tp_iso.settle_violation_count = 0;
+        self.u404_audio_iso.settle_violation_count = 0;
+        self.u424_dac_iso.settle_violation_count = 0;
+        self.cam_iso.settle_violation_count = 0;
         self.epd.hv_not_ready_faults = 0;
         self.pmic.seq_fault_count = 0;
         self.pmic.clearIsolationFaults();

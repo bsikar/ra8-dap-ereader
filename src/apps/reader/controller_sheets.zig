@@ -9,6 +9,7 @@ const layout_mod = @import("layout.zig");
 const library_mod = @import("library.zig");
 const position_sync_mod = @import("position_sync.zig");
 const search_mod = @import("search.zig");
+const annot_ui_mod = @import("annotations_ui.zig");
 
 fn deleteBookFromLibrary(self: anytype, book_id: u32) void {
     if (self.engine.book_open and self.engine.book_id == book_id) _ = self.engine.closeBook(self.now_ts);
@@ -83,6 +84,26 @@ pub fn handleKeyboardTouch(self: anytype, kb_bounds: ui_gfx.Rect, x: u16, y: u16
                 return true;
             },
         },
+        .edit_note => switch (res) {
+            .none => return true,
+            .changed => {
+                self.markDirty(.du_fast);
+                return true;
+            },
+            .done => {
+                self.annot_ui.edit_note_submitted = true;
+                self.kb_target = .none;
+                self.kb.clearActiveKey();
+                self.markDirty(.gc16_full);
+                return true;
+            },
+            .cancelled => {
+                self.annot_ui.edit_note_cancelled = true;
+                self.closeKeyboard();
+                self.markDirty(.gc16_full);
+                return true;
+            },
+        },
     }
 }
 
@@ -144,7 +165,9 @@ pub fn stepAnnotationsPage(self: anytype, delta: i8) bool {
     const w = @max(self.engine.viewport_w, 1);
     const h = @max(self.engine.viewport_h, 1);
     const lo = layout_mod.AnnotationsLayout.compute(w, h);
-    const total = self.annotations.bookmark_count + self.annotations.highlight_count;
+    const active_bid: ?u32 = if (self.engine.book_open) self.engine.book_id else null;
+    var items: [annot_ui_mod.max_filtered_items]annot_ui_mod.FilteredAnnotItem = undefined;
+    const total = annot_ui_mod.collectFilteredItems(&self.annotations, self.annot_ui, active_bid, &items);
     const per = lo.rowsPerPage();
     const total_pages: usize = @max((total + per - 1) / per, 1);
     if (delta > 0 and self.annotations_page + 1 < total_pages) {
@@ -167,13 +190,52 @@ pub fn handleAnnotationsTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool 
         self.markDirty(.gc16_full);
         return true;
     }
+    // Filter bar: scope toggle, kind chips (All / BM / HL / Notes), color filter cycle.
+    if (!lo.filter_bar.isEmpty() and lo.filter_bar.contains(x, y)) {
+        if (!lo.scope_pill.isEmpty() and lo.scope_pill.contains(x, y)) {
+            self.annot_ui.scope = self.annot_ui.scope.toggle();
+            self.annotations_page = 0;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        const kinds = [_]annot_ui_mod.AnnotKindFilter{ .all, .bookmarks, .highlights, .notes };
+        for (kinds, lo.kind_pills) |kf, r| {
+            if (!r.isEmpty() and r.contains(x, y)) {
+                self.annot_ui.kind_filter = kf;
+                self.annotations_page = 0;
+                self.markDirty(.du_fast);
+                return true;
+            }
+        }
+        if (!lo.color_pill.isEmpty() and lo.color_pill.contains(x, y)) {
+            self.annot_ui.cycleColorFilter();
+            self.annotations_page = 0;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        return true;
+    }
+    // Export toolbar: Export MD / Export JSON / Export All.
+    if (!lo.export_bar.isEmpty() and lo.export_bar.contains(x, y)) {
+        const reqs = [_]annot_ui_mod.NoteExportRequest{ .markdown_book, .json_book, .markdown_all };
+        for (reqs, lo.export_pills) |req, r| {
+            if (!r.isEmpty() and r.contains(x, y)) {
+                self.annot_ui.pending_export = req;
+                self.markDirty(.du_fast);
+                return true;
+            }
+        }
+        return true;
+    }
     if (!lo.footer.isEmpty() and lo.footer.contains(x, y)) {
         if (!lo.prev_pill.isEmpty() and lo.prev_pill.contains(x, y)) return stepAnnotationsPage(self, -1);
         if (!lo.next_pill.isEmpty() and lo.next_pill.contains(x, y)) return stepAnnotationsPage(self, 1);
         return true;
     }
-    const bm_count = self.annotations.bookmark_count;
-    const total = bm_count + self.annotations.highlight_count;
+
+    const active_bid: ?u32 = if (self.engine.book_open) self.engine.book_id else null;
+    var items: [annot_ui_mod.max_filtered_items]annot_ui_mod.FilteredAnnotItem = undefined;
+    const total = annot_ui_mod.collectFilteredItems(&self.annotations, self.annot_ui, active_bid, &items);
     if (total == 0) return false;
     const per = lo.rowsPerPage();
     const total_pages: usize = @max((total + per - 1) / per, 1);
@@ -184,28 +246,38 @@ pub fn handleAnnotationsTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool 
     while (slot < per and start + slot < total) : (slot += 1) {
         const row = lo.rowRect(slot) orelse break;
         if (!row.contains(x, y)) continue;
-        const item_idx = start + slot;
+        const item = items[start + slot];
         const del_r = layout_mod.AnnotationsLayout.deletePillRect(row);
         if (!del_r.isEmpty() and del_r.contains(x, y)) {
-            if (item_idx < bm_count) {
-                const id = self.annotations.bookmarks[item_idx].id;
+            if (item.kind == .bookmark) {
+                const id = self.annotations.bookmarks[item.index].id;
                 self.annotations.removeBookmark(id) catch return false;
+                self.setStatusNotice("Bookmark deleted");
             } else {
-                const hl_idx = item_idx - bm_count;
-                const id = self.annotations.highlights[hl_idx].id;
+                const id = self.annotations.highlights[item.index].id;
                 self.annotations.removeHighlight(id) catch return false;
+                self.setStatusNotice("Highlight deleted");
             }
-            const new_total = self.annotations.bookmark_count + self.annotations.highlight_count;
+            const new_total = annot_ui_mod.collectFilteredItems(&self.annotations, self.annot_ui, active_bid, &items);
             const new_pages: usize = @max((new_total + per - 1) / per, 1);
             if (self.annotations_page >= new_pages) self.annotations_page = new_pages - 1;
             self.settings_dirty = true;
             self.markDirty(.gc16_full);
             return true;
         }
-        // Jump to annotation's chapter/page.
-        const target_book: u32 = if (item_idx < bm_count) self.annotations.bookmarks[item_idx].book_id else self.annotations.highlights[item_idx - bm_count].locator.book_id;
-        const target_ch: u16 = if (item_idx < bm_count) self.annotations.bookmarks[item_idx].chapter_index else self.annotations.highlights[item_idx - bm_count].locator.chapter_index;
-        const target_pg: u32 = if (item_idx < bm_count) self.annotations.bookmarks[item_idx].page_index else self.annotations.highlights[item_idx - bm_count].locator.page_index;
+        if (item.kind == .highlight) {
+            const edit_r = layout_mod.AnnotationsLayout.editPillRect(row);
+            if (!edit_r.isEmpty() and edit_r.contains(x, y)) {
+                const hl = &self.annotations.highlights[item.index];
+                self.annot_ui.edit_highlight_id = hl.id;
+                self.openKeyboard(.edit_note, hl.note(), ui_gfx.keyboard.max_capacity, "Edit note...");
+                return true;
+            }
+        }
+        // Jump to annotation's book/chapter/page (pushing jump history cleanly).
+        const target_book: u32 = if (item.kind == .bookmark) self.annotations.bookmarks[item.index].book_id else self.annotations.highlights[item.index].locator.book_id;
+        const target_ch: u16 = if (item.kind == .bookmark) self.annotations.bookmarks[item.index].chapter_index else self.annotations.highlights[item.index].locator.chapter_index;
+        const target_pg: u32 = if (item.kind == .bookmark) self.annotations.bookmarks[item.index].page_index else self.annotations.highlights[item.index].locator.page_index;
         if (!self.engine.book_open or (target_book != 0 and self.engine.book_id != target_book)) {
             if (target_book != 0 and self.shelf.findBook(target_book) != null) {
                 self.openBookById(target_book) catch {};
@@ -288,15 +360,33 @@ pub fn stepSearchPage(self: anytype, delta: i8) bool {
     const lo = layout_mod.InBookSearchLayout.compute(w, h, self.isKeyboardOpen());
     const per = lo.rowsPerPage();
     const total_pages: usize = @max((bs.hit_count + per - 1) / per, 1);
-    if (delta > 0 and self.search_page + 1 < total_pages) {
-        self.search_page += 1;
-        self.markDirty(.du_fast);
-        return true;
+    if (delta > 0) {
+        if (self.search_page + 1 < total_pages) {
+            self.search_page += 1;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        if (bs.hasNextWindow()) {
+            self.search_ui.window_offset = bs.nextWindowOffset();
+            self.search_ui.window_dirty = true;
+            self.search_page = 0;
+            self.markDirty(.du_fast);
+            return true;
+        }
     }
-    if (delta < 0 and self.search_page > 0) {
-        self.search_page -= 1;
-        self.markDirty(.du_fast);
-        return true;
+    if (delta < 0) {
+        if (self.search_page > 0) {
+            self.search_page -= 1;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        if (bs.hasPrevWindow()) {
+            self.search_ui.window_offset = bs.prevWindowOffset();
+            self.search_ui.window_dirty = true;
+            self.search_page = 0;
+            self.markDirty(.du_fast);
+            return true;
+        }
     }
     return false;
 }
@@ -395,9 +485,12 @@ fn handleBookSheetTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool {
             },
             1 => {
                 if (self.shelf.findBook(bid)) |b| {
-                    const added = self.annotations.toggleBookmark(b.id, 0, b.current_page, b.title(), self.now_ts) catch false;
-                    self.setStatusNotice(if (added) "Bookmarked" else "Bookmark removed");
-                    self.settings_dirty = true;
+                    if (self.annotations.toggleBookmark(b.id, 0, b.current_page, b.title(), self.now_ts)) |added| {
+                        self.setStatusNotice(if (added) "Bookmarked" else "Bookmark removed");
+                        self.settings_dirty = true;
+                    } else |err| {
+                        self.setStatusNotice(if (err == error.StoreFull) "Bookmarks full (64 max)" else "Bookmark failed");
+                    }
                 }
                 self.closeBookActionSheet();
             },

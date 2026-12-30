@@ -120,6 +120,8 @@ pub const DictPopup = struct {
     history_depth: usize = 0,
     backend: ?DictBackend = null,
     selected_color: annotations_mod.HighlightColor = .yellow,
+    selection_quote_buf: [annotations_mod.max_quote_len]u8 = @splat(0),
+    selection_quote_len: u16 = 0,
 
     pub fn init(backend: ?DictBackend) DictPopup {
         return .{ .backend = backend };
@@ -127,6 +129,17 @@ pub const DictPopup = struct {
 
     pub fn setSelectedColor(self: *DictPopup, color: annotations_mod.HighlightColor) void {
         self.selected_color = color;
+    }
+
+    pub fn setSelectionQuote(self: *DictPopup, text: []const u8) void {
+        const n = ui_gfx.utf8SafeLen(text[0..@min(text.len, self.selection_quote_buf.len)]);
+        if (n > 0) @memcpy(self.selection_quote_buf[0..n], text[0..n]);
+        self.selection_quote_len = @intCast(n);
+    }
+
+    pub fn activeQuote(self: *const DictPopup) []const u8 {
+        if (self.selection_quote_len > 0) return self.selection_quote_buf[0..self.selection_quote_len];
+        return self.queryWord();
     }
 
     pub fn setBackend(self: *DictPopup, backend: ?DictBackend) void {
@@ -168,6 +181,7 @@ pub const DictPopup = struct {
         }
 
         self.query_len = copyTrunc(&self.query_buf, norm);
+        self.selection_quote_len = 0;
         self.entry = self.lookupWithStemming(norm);
         self.word_rect = word_rect;
         const body = self.bodyText();
@@ -199,6 +213,7 @@ pub const DictPopup = struct {
     pub fn close(self: *DictPopup) void {
         self.visible = false;
         self.history_depth = 0;
+        self.selection_quote_len = 0;
     }
 
     /// Returns true if `(x, y)` lies outside the popup and dismisses it cleanly.
@@ -297,21 +312,18 @@ pub const DictPopup = struct {
             );
         }
 
-        // 4b. Highlight color selector pills (Yellow / Blue / Pink / Green).
+        // 4b. Highlight color selector pills (all 6 HighlightColor variants).
         if (!action_lo.color_bar.isEmpty()) {
             ctx.surf.hline(r.x +| 2, action_lo.color_bar.y, r.w -| 4, ctx.theme.border);
-            const color_labels = [_][]const u8{ "Yellow", "Blue", "Pink", "Green" };
-            const short_labels = [_][]const u8{ "Yel", "Blu", "Pnk", "Grn" };
-            const use_short = action_lo.color_pills[0].w < 84;
+            const color_labels = [_][]const u8{ "Yel", "Blu", "Pnk", "Grn", "Org", "Und" };
             for (layout_mod.DictActionBarLayout.color_choices, action_lo.color_pills, 0..) |col, cp_r, ci| {
                 if (cp_r.isEmpty()) continue;
                 const active = self.selected_color == col;
-                const lbl = if (use_short) short_labels[ci] else color_labels[ci];
                 ui_gfx.drawPill(
                     ctx.surf,
                     cp_r,
                     ctx.font(.caption),
-                    lbl,
+                    color_labels[ci],
                     active,
                     if (active) ctx.theme.accent else ctx.theme.border_strong,
                     if (active) ctx.theme.accent_fg else ctx.theme.bg,
@@ -319,13 +331,13 @@ pub const DictPopup = struct {
             }
         }
 
-        // 5. Integrated 1px internal divider + action buttons inside the SAME rounded card.
+        // 5. Integrated 1px internal divider + 4 action buttons (`Note` ALWAYS visible!).
         if (!action_lo.bar.isEmpty()) {
             ctx.surf.hline(r.x +| 2, action_lo.bar.y, r.w -| 4, ctx.theme.border);
             const labels = if (self.entry.found)
-                [_][]const u8{ "Highlight", "Note", "Close" }
+                [_][]const u8{ "Highlight", "Note", "+Span", "Close" }
             else
-                [_][]const u8{ "Translate", "Highlight", "Close" };
+                [_][]const u8{ "Translate", "Highlight", "Note", "Close" };
             for (labels, action_lo.pills, 0..) |lbl, pill_r, idx| {
                 if (pill_r.isEmpty()) continue;
                 const filled = (idx == 0);

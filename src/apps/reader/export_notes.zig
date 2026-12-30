@@ -27,6 +27,105 @@ pub const ImportReport = struct {
     highlights_imported: usize = 0,
 };
 
+pub const ExportFormat = enum(u8) {
+    markdown = 0,
+    json = 1,
+};
+
+/// Zero-heap host callback for writing exported Markdown/JSON notes to `/NOTES/<slug>.md|.json`.
+pub const NoteExportHook = struct {
+    ctx: ?*anyopaque = null,
+    write_file_fn: *const fn (ctx: ?*anyopaque, path: []const u8, payload: []const u8) anyerror!void,
+};
+
+/// Builds a clean microSD export path `/NOTES/<sanitized_slug>.<ext>` (ASCII safe, zero heap).
+pub fn buildExportPath(book_title: []const u8, ext: []const u8, out: []u8) []const u8 {
+    const prefix = "/NOTES/";
+    if (out.len <= prefix.len + ext.len + 2) return out[0..0];
+    var pos: usize = 0;
+    @memcpy(out[0..prefix.len], prefix);
+    pos = prefix.len;
+
+    const max_slug = @min(@as(usize, 48), out.len - pos - ext.len - 1);
+    var slug_len: usize = 0;
+    var prev_us = true;
+    for (book_title) |c| {
+        if (slug_len >= max_slug) break;
+        if (std.ascii.isAlphanumeric(c)) {
+            out[pos] = std.ascii.toLower(c);
+            pos += 1;
+            slug_len += 1;
+            prev_us = false;
+        } else if (!prev_us and (c == ' ' or c == '-' or c == '_' or c == '.')) {
+            out[pos] = '_';
+            pos += 1;
+            slug_len += 1;
+            prev_us = true;
+        }
+    }
+    while (slug_len > 0 and out[pos - 1] == '_') {
+        pos -= 1;
+        slug_len -= 1;
+    }
+    if (slug_len == 0) {
+        const fb = "book_notes";
+        const n = @min(fb.len, max_slug);
+        @memcpy(out[pos .. pos + n], fb[0..n]);
+        pos += n;
+    }
+    out[pos] = '.';
+    pos += 1;
+    @memcpy(out[pos .. pos + ext.len], ext);
+    pos += ext.len;
+    return out[0..pos];
+}
+
+/// Exports ALL bookmarks and highlights across every book in `mgr` as structured Markdown.
+pub fn exportAllMarkdown(mgr: *const AnnotationManager, out: []u8) ExportError![]const u8 {
+    var pos: usize = 0;
+    pos = try appendStr(out, pos, "# All Reading Notes\n\n## Bookmarks\n");
+    if (mgr.bookmark_count == 0) {
+        pos = try appendStr(out, pos, "- (none)\n");
+    } else {
+        for (mgr.bookmarks[0..mgr.bookmark_count]) |bm| {
+            pos = try appendStr(out, pos, "- [Book ");
+            pos = try appendUint(out, pos, bm.book_id);
+            pos = try appendStr(out, pos, "] Ch.");
+            pos = try appendUint(out, pos, @as(u32, bm.chapter_index) + 1);
+            pos = try appendStr(out, pos, " p.");
+            pos = try appendUint(out, pos, @as(u64, bm.page_index) + 1);
+            pos = try appendStr(out, pos, ": ");
+            pos = try appendStr(out, pos, bm.label());
+            pos = try appendStr(out, pos, "\n");
+        }
+    }
+    pos = try appendStr(out, pos, "\n## Highlights\n");
+    if (mgr.highlight_count == 0) {
+        pos = try appendStr(out, pos, "- (none)\n");
+    } else {
+        for (mgr.highlights[0..mgr.highlight_count]) |hl| {
+            pos = try appendStr(out, pos, "> ");
+            pos = try appendStr(out, pos, hl.quote());
+            pos = try appendStr(out, pos, "\n- [Book ");
+            pos = try appendUint(out, pos, hl.locator.book_id);
+            pos = try appendStr(out, pos, " | ");
+            pos = try appendStr(out, pos, hl.color.name());
+            pos = try appendStr(out, pos, "] Ch.");
+            pos = try appendUint(out, pos, @as(u32, hl.locator.chapter_index) + 1);
+            pos = try appendStr(out, pos, " p.");
+            pos = try appendUint(out, pos, @as(u64, hl.locator.page_index) + 1);
+            pos = try appendStr(out, pos, "\n");
+            if (hl.note_len > 0) {
+                pos = try appendStr(out, pos, "- Note: ");
+                pos = try appendStr(out, pos, hl.note());
+                pos = try appendStr(out, pos, "\n");
+            }
+            pos = try appendStr(out, pos, "\n");
+        }
+    }
+    return out[0..pos];
+}
+
 /// Exports all bookmarks, highlights, and notes for `book_id` as strict RFC 8259 JSON.
 pub fn exportJson(mgr: *const AnnotationManager, book_id: u32, out: []u8) ExportError![]const u8 {
     var pos: usize = 0;
@@ -562,4 +661,14 @@ test "export_notes subtraction-safe JSON escape bounds and buffer-too-small reje
     _ = try mgr.addBookmark(1, 0, 1, "Short", 10);
     var tiny: [8]u8 = undefined;
     try std.testing.expectError(error.BufferTooSmall, exportJson(&mgr, 1, &tiny));
+
+    // Path sanitization and Export All Markdown.
+    var pbuf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("/NOTES/frankenstein_1818.md", buildExportPath("Frankenstein: (1818)!", "md", &pbuf));
+    try std.testing.expectEqualStrings("/NOTES/book_notes.json", buildExportPath("   ", "json", &pbuf));
+    _ = try mgr.addHighlight(.{ .book_id = 2, .chapter_index = 1, .page_index = 4 }, .pink, "Passage", "My margin note", 20);
+    var all_buf: [1024]u8 = undefined;
+    const all_md = try exportAllMarkdown(&mgr, &all_buf);
+    try std.testing.expect(std.mem.indexOf(u8, all_md, "# All Reading Notes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_md, "My margin note") != null);
 }

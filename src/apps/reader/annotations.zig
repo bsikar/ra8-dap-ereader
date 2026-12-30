@@ -60,6 +60,15 @@ pub const Locator = struct {
     page_index: u32 = 0,
     start_offset: u32 = 0,
     end_offset: u32 = 0,
+    /// Optional normalized PDF page bounding rect in permille (`0..1000`).
+    pdf_x0: u16 = 0,
+    pdf_y0: u16 = 0,
+    pdf_x1: u16 = 0,
+    pdf_y1: u16 = 0,
+
+    pub fn hasPdfRect(self: Locator) bool {
+        return self.pdf_x1 > self.pdf_x0 and self.pdf_y1 > self.pdf_y0;
+    }
 };
 
 pub const Bookmark = struct {
@@ -155,7 +164,9 @@ pub const AnnotationManager = struct {
         return id;
     }
 
-    /// Toggles a bookmark on `(book_id, page_index)`. Returns `true` if added, `false` if removed.
+    /// Toggles a bookmark on `(book_id, chapter_index, page_index)`.
+    /// Returns `true` if added, `false` if removed. Keyed per chapter so
+    /// multi-chapter books never collide on matching page numbers (`RA8FW-2407`).
     pub fn toggleBookmark(
         self: *AnnotationManager,
         book_id: u32,
@@ -166,13 +177,20 @@ pub const AnnotationManager = struct {
     ) AnnotationError!bool {
         for (0..self.bookmark_count) |i| {
             const bm = &self.bookmarks[i];
-            if (bm.book_id == book_id and bm.page_index == page_index) {
+            if (bm.book_id == book_id and bm.chapter_index == chapter_index and bm.page_index == page_index) {
                 try self.removeBookmark(bm.id);
                 return false;
             }
         }
         _ = try self.addBookmark(book_id, chapter_index, page_index, label_text, ts);
         return true;
+    }
+
+    pub fn isChapterPageBookmarked(self: *const AnnotationManager, book_id: u32, chapter_index: u16, page_index: u32) bool {
+        for (self.bookmarks[0..self.bookmark_count]) |bm| {
+            if (bm.book_id == book_id and bm.chapter_index == chapter_index and bm.page_index == page_index) return true;
+        }
+        return false;
     }
 
     pub fn isPageBookmarked(self: *const AnnotationManager, book_id: u32, page_index: u32) bool {
@@ -287,6 +305,24 @@ pub const AnnotationManager = struct {
         for (0..self.highlight_count) |i| {
             const loc = self.highlights[i].locator;
             if (loc.book_id == book_id and loc.page_index == page_index and n < out_indices.len) {
+                out_indices[n] = i;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    pub fn highlightsOnChapterPage(
+        self: *const AnnotationManager,
+        book_id: u32,
+        chapter_index: u16,
+        page_index: u32,
+        out_indices: []usize,
+    ) usize {
+        var n: usize = 0;
+        for (0..self.highlight_count) |i| {
+            const loc = self.highlights[i].locator;
+            if (loc.book_id == book_id and loc.chapter_index == chapter_index and loc.page_index == page_index and n < out_indices.len) {
                 out_indices[n] = i;
                 n += 1;
             }
@@ -941,4 +977,32 @@ test "AnnotationManager dirty tracking hooks and encode/decode aliases" {
     try std.testing.expect(!dec.isDirty());
     try std.testing.expectEqual(@as(usize, 1), dec.bookmark_count);
     try std.testing.expectEqualStrings("Ch 2 start", dec.bookmarks[0].label());
+}
+
+test "RA8FW-2407: (chapter, page) bookmark keying prevents multi-chapter collisions" {
+    var mgr = AnnotationManager.init();
+    try std.testing.expect(try mgr.toggleBookmark(10, 0, 1, "Ch 1 p 2", 100));
+    try std.testing.expect(mgr.isChapterPageBookmarked(10, 0, 1));
+    try std.testing.expect(!mgr.isChapterPageBookmarked(10, 7, 1));
+
+    // Toggling Ch 8 p 2 adds a second bookmark instead of deleting Ch 1's bookmark!
+    try std.testing.expect(try mgr.toggleBookmark(10, 7, 1, "Ch 8 p 2", 200));
+    try std.testing.expectEqual(@as(usize, 2), mgr.bookmark_count);
+    try std.testing.expect(mgr.isChapterPageBookmarked(10, 0, 1));
+    try std.testing.expect(mgr.isChapterPageBookmarked(10, 7, 1));
+
+    // Removing Ch 8 p 2 leaves Ch 1 p 2 intact.
+    try std.testing.expect(!try mgr.toggleBookmark(10, 7, 1, "Ch 8 p 2", 300));
+    try std.testing.expectEqual(@as(usize, 1), mgr.bookmark_count);
+    try std.testing.expect(mgr.isChapterPageBookmarked(10, 0, 1));
+    try std.testing.expect(!mgr.isChapterPageBookmarked(10, 7, 1));
+
+    // Chapter-scoped highlight lookup isolates chapters cleanly.
+    _ = try mgr.addHighlight(.{ .book_id = 10, .chapter_index = 0, .page_index = 1, .start_offset = 0, .end_offset = 5 }, .yellow, "Alpha", "", 310);
+    _ = try mgr.addHighlight(.{ .book_id = 10, .chapter_index = 3, .page_index = 1, .start_offset = 0, .end_offset = 4 }, .blue, "Beta", "Note", 320);
+    var idxs: [4]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 1), mgr.highlightsOnChapterPage(10, 0, 1, &idxs));
+    try std.testing.expectEqualStrings("Alpha", mgr.highlights[idxs[0]].quote());
+    try std.testing.expectEqual(@as(usize, 1), mgr.highlightsOnChapterPage(10, 3, 1, &idxs));
+    try std.testing.expectEqualStrings("Beta", mgr.highlights[idxs[0]].quote());
 }

@@ -20,6 +20,8 @@ const position_sync_mod = @import("position_sync.zig");
 const settings_input_mod = @import("settings_input.zig");
 const controller_sheets_mod = @import("controller_sheets.zig");
 const search_mod = @import("search.zig");
+const annot_ui_mod = @import("annotations_ui.zig");
+const text_sel_mod = @import("text_selection.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 pub const LibraryShelf = library_mod.LibraryShelf;
@@ -72,6 +74,7 @@ pub const KeyboardTarget = enum(u8) {
     library_search = 1,
     dict_note = 2,
     in_book_search = 3,
+    edit_note = 4,
 };
 
 pub const BookAction = enum(u8) {
@@ -102,6 +105,7 @@ pub const ControllerError = error{
     NoBookOpen,
     LibraryLockedByUsb,
     NoPendingConflict,
+    StoreFull,
 };
 
 pub const ReaderController = struct {
@@ -163,6 +167,9 @@ pub const ReaderController = struct {
     search_jump_hit: ?usize = null,
     dict_note_submitted: bool = false,
     dict_note_cancelled: bool = false,
+    annot_ui: annot_ui_mod.AnnotationsUiState = .{},
+    text_sel: text_sel_mod.TextSelection = .{},
+    search_ui: search_mod.SearchUiState = .{},
 
     pub fn init() ReaderController {
         return .{};
@@ -387,7 +394,7 @@ pub const ReaderController = struct {
                 self.markDirty(.gc16_full);
                 return true;
             }
-            if (self.kb_target == .dict_note) {
+            if (self.kb_target == .dict_note or self.kb_target == .edit_note) {
                 return true;
             }
             // For `.in_book_search`, allow tapping results / back / prev / next above keyboard.
@@ -572,6 +579,7 @@ pub const ReaderController = struct {
         if (self.isKeyboardOpen()) {
             if (btn == .back) {
                 if (self.kb_target == .dict_note) self.dict_note_cancelled = true;
+                if (self.kb_target == .edit_note) self.annot_ui.edit_note_cancelled = true;
                 self.closeKeyboard();
                 self.markDirty(.gc16_full);
                 return true;
@@ -664,7 +672,14 @@ pub const ReaderController = struct {
             self.engine.current_page,
             label_text,
             self.now_ts,
-        ) catch return error.NoBookOpen;
+        ) catch |err| {
+            if (err == error.StoreFull) {
+                self.setStatusNotice("Bookmarks full (64 max) - delete old bookmarks");
+                self.markDirty(.du_fast);
+                return error.StoreFull;
+            }
+            return error.NoBookOpen;
+        };
         self.markDirty(.du_fast);
         return added;
     }
@@ -872,47 +887,6 @@ pub const ReaderController = struct {
     }
 
     fn handleSettingsTap(self: *ReaderController, x: u16, y: u16) bool {
-        if (self.settings_tab == .display) {
-            const lo = layout_mod.SettingsLayout.compute(@max(self.engine.viewport_w, 1), @max(self.engine.viewport_h, 1));
-            if (!lo.manga_card.isEmpty() and lo.manga_card.contains(x, y)) {
-                if (lo.longstrip_row.contains(x, y)) {
-                    const enable = self.engine.mode != .longstrip;
-                    self.engine.setLongstrip(enable);
-                    self.longstrip_toggle_pending = enable;
-                    self.settings_dirty = true;
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-                const sp_modes = [_]cbz_mod.SpreadMode{ .single, .dual_auto, .dual_forced };
-                for (lo.spread_pills, 0..) |r, idx| {
-                    if (!r.isEmpty() and r.contains(x, y)) {
-                        self.cbz_spread_mode = sp_modes[idx];
-                        self.cbz_spread_user_set = true;
-                        self.cbz_layout_dirty = true;
-                        self.settings_dirty = true;
-                        self.markDirty(.gc16_full);
-                        return true;
-                    }
-                }
-                const wd_modes = [_]cbz_mod.WideSpreadMode{ .fit_letterbox, .split_rtl_half, .rotate_90 };
-                for (lo.wide_pills, 0..) |r, idx| {
-                    if (!r.isEmpty() and r.contains(x, y)) {
-                        self.cbz_wide_mode = wd_modes[idx];
-                        self.cbz_layout_dirty = true;
-                        self.settings_dirty = true;
-                        self.markDirty(.gc16_full);
-                        return true;
-                    }
-                }
-                if (lo.cover_row.contains(x, y)) {
-                    self.cbz_cover_single = !self.cbz_cover_single;
-                    self.cbz_layout_dirty = true;
-                    self.settings_dirty = true;
-                    self.markDirty(.gc16_full);
-                    return true;
-                }
-            }
-        }
         const prev_rtl = self.settings.rtl_default;
         const ok = settings_input_mod.handleSettingsTap(self, x, y);
         if (ok and self.settings.rtl_default != prev_rtl) {

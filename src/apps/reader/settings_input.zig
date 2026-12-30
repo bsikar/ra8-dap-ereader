@@ -5,6 +5,7 @@
 
 const layout_mod = @import("layout.zig");
 const settings_mod = @import("settings.zig");
+const cbz_mod = @import("cbz_adapter.zig");
 
 pub fn handleSettingsSliderDrag(ctrl: anytype, x: u16, y: u16) bool {
     if (ctrl.screen != .settings or ctrl.settings_tab != .display) return false;
@@ -130,6 +131,12 @@ pub fn handleSettingsTap(ctrl: anytype, x: u16, y: u16) bool {
                 markFormattingChanged(ctrl);
                 return true;
             }
+            if (!lo.dark_mode_row.isEmpty() and lo.dark_mode_row.contains(x, y)) {
+                _ = ctrl.settings.toggleDarkMode();
+                ctrl.settings_dirty = true;
+                ctrl.markDirty(.gc16_full);
+                return true;
+            }
             const zones = [_]settings_mod.TapZoneLayout{ .standard, .one_hand_left, .one_hand_right, .edges_only };
             if (hitPill(&lo.tap_zone_pills, x, y)) |idx| {
                 ctrl.settings.tap_zone_layout = zones[idx];
@@ -149,6 +156,40 @@ pub fn handleSettingsTap(ctrl: anytype, x: u16, y: u16) bool {
                 return true;
             }
             if (handleFrontlightSliders(ctrl, lo, x, y)) return true;
+            if (!lo.manga_card.isEmpty() and lo.manga_card.contains(x, y)) {
+                if (lo.longstrip_row.contains(x, y)) {
+                    const enable = ctrl.engine.mode != .longstrip;
+                    ctrl.engine.setLongstrip(enable);
+                    ctrl.longstrip_toggle_pending = enable;
+                    ctrl.settings_dirty = true;
+                    ctrl.markDirty(.gc16_full);
+                    return true;
+                }
+                const sp_modes = [_]cbz_mod.SpreadMode{ .single, .dual_auto, .dual_forced };
+                if (hitPill(&lo.spread_pills, x, y)) |idx| {
+                    ctrl.cbz_spread_mode = sp_modes[idx];
+                    ctrl.cbz_spread_user_set = true;
+                    ctrl.cbz_layout_dirty = true;
+                    ctrl.settings_dirty = true;
+                    ctrl.markDirty(.gc16_full);
+                    return true;
+                }
+                const wd_modes = [_]cbz_mod.WideSpreadMode{ .fit_letterbox, .split_rtl_half, .rotate_90 };
+                if (hitPill(&lo.wide_pills, x, y)) |idx| {
+                    ctrl.cbz_wide_mode = wd_modes[idx];
+                    ctrl.cbz_layout_dirty = true;
+                    ctrl.settings_dirty = true;
+                    ctrl.markDirty(.gc16_full);
+                    return true;
+                }
+                if (lo.cover_row.contains(x, y)) {
+                    ctrl.cbz_cover_single = !ctrl.cbz_cover_single;
+                    ctrl.cbz_layout_dirty = true;
+                    ctrl.settings_dirty = true;
+                    ctrl.markDirty(.gc16_full);
+                    return true;
+                }
+            }
         },
     }
     return false;

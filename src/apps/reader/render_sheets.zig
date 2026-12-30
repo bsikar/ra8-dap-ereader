@@ -14,6 +14,7 @@ const settings_mod = @import("settings.zig");
 const layout_mod = @import("layout.zig");
 const render_mod = @import("render.zig");
 const sheets_search = @import("render_sheets_search.zig");
+const render_annotations_mod = @import("render_annotations.zig");
 
 const ReaderController = controller_mod.ReaderController;
 const RenderCtx = ui_gfx.RenderCtx;
@@ -35,8 +36,10 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     const lo = layout_mod.TocLayout.compute(w, h, ctrl.engine.rtl_active);
 
     if (!lo.shadow.isEmpty()) {
-        const s0: u8 = if (ctrl.engine.rtl_active) 255 else 168;
-        const s1: u8 = if (ctrl.engine.rtl_active) 168 else 255;
+        const edge_near: u8 = if (ctx.theme.isDark()) 72 else 168;
+        const edge_far: u8 = if (ctx.theme.isDark()) 0 else 255;
+        const s0: u8 = if (ctrl.engine.rtl_active) edge_far else edge_near;
+        const s1: u8 = if (ctrl.engine.rtl_active) edge_near else edge_far;
         ui_gfx.drawGradientBand(ctx.surf, lo.shadow, s0, s1, false);
         ops += 1;
     }
@@ -118,130 +121,7 @@ pub fn renderTocDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderS
     return render_mod.finishStats(ctx, ops);
 }
 
-pub fn renderAnnotationsDrawerCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStats {
-    var ops: u32 = 0;
-    ctx.surf.clear(ctx.theme.bg);
-    ops += 1;
-    const w = ctx.surf.width();
-    const h = ctx.surf.height();
-    if (w < 80 or h < 120) return render_mod.finishStats(ctx, ops);
-
-    const lo = layout_mod.AnnotationsLayout.compute(w, h);
-    ctx.surf.fillRect(lo.hdr.header, ctx.theme.surface);
-    ctx.surf.hline(0, lo.hdr.header.bottom() -| 1, w, ctx.theme.border_strong);
-    render_mod.drawIconPill(ctx, lo.hdr.back_pill, .back, "Back", false, ctx.font(.body));
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.hdr.title, "Annotations", .left, ctx.theme.ink, ctx.theme.surface);
-
-    if (!lo.hdr.badge_pill.isEmpty()) {
-        var cnt_buf: [40]u8 = undefined;
-        var bw_w = ui_gfx.fmt.SliceWriter.init(&cnt_buf);
-        bw_w.writeUint(ctrl.annotations.bookmark_count);
-        bw_w.writeSlice(" BM  ");
-        bw_w.writeUint(ctrl.annotations.highlight_count);
-        bw_w.writeSlice(" HL");
-        ui_gfx.drawPill(ctx.surf, lo.hdr.badge_pill, ctx.font(.caption), bw_w.written(), true, ctx.theme.accent, ctx.theme.accent_fg);
-    }
-    ops += 5;
-
-    const bm_count = ctrl.annotations.bookmark_count;
-    const total = bm_count + ctrl.annotations.highlight_count;
-    const per = lo.rowsPerPage();
-    const total_pages: usize = @max((total + per - 1) / per, 1);
-    const page: usize = @min(ctrl.annotations_page, total_pages - 1);
-    const start: usize = page * per;
-
-    if (total == 0) {
-        ui_gfx.drawTextAligned(
-            ctx.surf,
-            ctx.font(.body),
-            Rect.init(lo.list_area.x +| 8, lo.list_area.y +| 24, lo.list_area.w -| 16, 32),
-            "No bookmarks or highlights yet",
-            .left,
-            ctx.theme.muted,
-            ctx.theme.bg,
-        );
-        ops += 1;
-    } else {
-        var slot: usize = 0;
-        while (slot < per and start + slot < total) : (slot += 1) {
-            const row = lo.rowRect(slot) orelse break;
-            const del_r = layout_mod.AnnotationsLayout.deletePillRect(row);
-            const content_right = if (!del_r.isEmpty()) del_r.x -| 10 else row.right() -| 12;
-            const item_idx = start + slot;
-
-            if (item_idx < bm_count) {
-                const bm = ctrl.annotations.bookmarks[item_idx];
-                ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
-                ui_gfx.drawIcon(ctx.surf, .bookmark, row.x +| 12, row.y +| 12, 22, ctx.theme.ink, ctx.theme.surface);
-                var loc_buf: [32]u8 = undefined;
-                var lw = ui_gfx.fmt.SliceWriter.init(&loc_buf);
-                lw.writeSlice("Ch.");
-                lw.writeUint(@as(u32, bm.chapter_index) + 1);
-                lw.writeSlice(" p.");
-                lw.writeUint(@as(u64, bm.page_index) + 1);
-                const loc_w: u16 = @min(126, row.w / 3);
-                ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 40, row.y +| 10, loc_w, 26), ctx.font(.caption), lw.written(), false, ctx.theme.border_strong, ctx.theme.bg);
-                const lbl_x = row.x +| 14;
-                ui_gfx.drawTextAligned(
-                    ctx.surf,
-                    ctx.font(.body),
-                    Rect.init(lbl_x, row.y +| 44, content_right -| lbl_x, 28),
-                    if (bm.label().len > 0) bm.label() else "Bookmark",
-                    .left,
-                    ctx.theme.ink,
-                    ctx.theme.surface,
-                );
-            } else {
-                const hl = ctrl.annotations.highlights[item_idx - bm_count];
-                ui_gfx.drawCardElevated(ctx.surf, row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border_strong, 1);
-                ctx.surf.fillRect(Rect.init(row.x +| 4, row.y +| 8, 5, row.h -| 16), ctx.theme.accent);
-                const badge_w: u16 = @min(88, row.w / 4);
-                ui_gfx.drawPill(ctx.surf, Rect.init(row.x +| 16, row.y +| 8, badge_w, 24), ctx.font(.caption), hl.color.name(), true, ctx.theme.accent, ctx.theme.accent_fg);
-                var loc_buf: [32]u8 = undefined;
-                var lw = ui_gfx.fmt.SliceWriter.init(&loc_buf);
-                lw.writeSlice("Ch.");
-                lw.writeUint(@as(u32, hl.locator.chapter_index) + 1);
-                lw.writeSlice(" p.");
-                lw.writeUint(@as(u64, hl.locator.page_index) + 1);
-                const q_x = row.x +| 24 +| badge_w;
-                if (content_right > q_x + 12) {
-                    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(q_x, row.y +| 10, content_right -| q_x, 22), lw.written(), .left, ctx.theme.muted, ctx.theme.surface);
-                }
-                ui_gfx.drawTextAligned(
-                    ctx.surf,
-                    ctx.font(.book_body),
-                    Rect.init(row.x +| 16, row.y +| 36, content_right -| (row.x +| 16), 24),
-                    hl.quote(),
-                    .left,
-                    ctx.theme.ink,
-                    ctx.theme.surface,
-                );
-                if (hl.note_len > 0) {
-                    var note_buf: [128]u8 = undefined;
-                    var nw = ui_gfx.fmt.SliceWriter.init(&note_buf);
-                    nw.writeSlice("Note: ");
-                    nw.writeSlice(hl.note());
-                    ui_gfx.drawTextAligned(
-                        ctx.surf,
-                        ctx.font(.caption),
-                        Rect.init(row.x +| 16, row.y +| 60, content_right -| (row.x +| 16), 18),
-                        nw.written(),
-                        .left,
-                        ctx.theme.muted,
-                        ctx.theme.surface,
-                    );
-                }
-            }
-            if (!del_r.isEmpty()) {
-                ui_gfx.drawPill(ctx.surf, del_r, ctx.font(.caption), "Del", false, ctx.theme.border_strong, ctx.theme.bg);
-            }
-            ops += 5;
-        }
-    }
-    ops += render_mod.drawScrollbar(ctx, lo.scrollbar, page, total_pages);
-    ops += render_mod.drawPaginationFooter(ctx, lo.footer, lo.prev_pill, lo.page_label, lo.next_pill, page, total_pages);
-    return render_mod.finishStats(ctx, ops);
-}
+pub const renderAnnotationsDrawerCtx = render_annotations_mod.renderAnnotationsDrawerCtx;
 
 pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStats {
     var ops: u32 = 0;
@@ -498,6 +378,15 @@ fn renderSettingsDisplayTab(
             ops += 1;
         }
         ops += 2;
+    }
+
+    if (!lo.dark_mode_row.isEmpty()) {
+        ui_gfx.drawCardElevated(ctx.surf, lo.dark_mode_row, @min(ctx.theme.radius_card, 10), ctx.theme.surface, ctx.theme.border, 1);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.dark_mode_label, "Dark Mode", .left, ctx.theme.ink, ctx.theme.surface);
+        if (!lo.dark_mode_toggle.isEmpty()) {
+            drawUniformToggle(ctx.surf, lo.dark_mode_toggle.x, lo.dark_mode_toggle.y, s.dark_mode, ctx.theme.accent, ctx.theme.bg);
+        }
+        ops += 3;
     }
 
     if (!lo.tap_zone_card.isEmpty()) {

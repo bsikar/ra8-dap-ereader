@@ -1,6 +1,6 @@
 # Safety Invariants
 
-Hardware and firmware safety locks enforced across the RA8P1 E-Reader and audiophile DAP (`src/board/`, all 12 reusable `fw_*` platform libraries, and the `emu/` virtual board). Every safety-critical power rail, relay, isolator, and cryptographic gate defaults to a hardware-safe or fail-closed state across MCU reset, brownout, or software fault.
+Hardware and firmware safety locks enforced across the RA8P1 E-Reader and DAP (`src/board/`, all 12 reusable `fw_*` platform libraries, and the `emu/` virtual board). Every safety-critical power rail, relay, isolator, and cryptographic gate defaults to a hardware-safe or fail-closed state across MCU reset, brownout, or software fault.
 
 ## 1. Relay Hot-Switch & Break-Before-Make Anti-Pop
 

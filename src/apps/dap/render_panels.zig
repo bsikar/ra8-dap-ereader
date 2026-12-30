@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Secondary panels for the Audiophile DAP renderer: Output/Amp routing,
+//! Secondary panels for the DAP renderer: Output/Amp routing,
 //! DAC digital filter roll-off plot, live signal telemetry, and Field Recorder.
 
 const std = @import("std");

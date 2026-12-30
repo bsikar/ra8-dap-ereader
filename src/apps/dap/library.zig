@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-allocation audiophile music library index for the first-party DAP app.
+//! Zero-allocation music library index for the DAP app.
 //! Supports Artist, Album, Track, Folder, CUE sheet, Playlist, and Audiobook
 //! views with bounded fixed-capacity storage and resume bookmark tracking.
 

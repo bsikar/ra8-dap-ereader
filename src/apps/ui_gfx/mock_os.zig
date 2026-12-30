@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Shared zero-heap `MockOs` test double for first-party `os_adapter.zig` unit
+//! Shared zero-heap `MockOs` test double for `os_adapter.zig` unit
 //! tests (`launcher`, `files`, `camera`, `dap`, `settings`).
 
 const std = @import("std");

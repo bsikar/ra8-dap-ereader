@@ -1,8 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Typed `fw_os_audio` & `fw_os.Services` driver bridge for the first-party
-//! Audiophile DAP app. Zero mocks in production code: binds directly via
+//! Typed `fw_os_audio` & `fw_os.Services` driver bridge for the //! DAP app. Zero mocks in production code: binds directly via
 //! comptime types to `fw_os_audio.AudioClient`, `fw_os_audio.protocol`, and
 //! `fw_os.Services` (audio, power, thermal).
 

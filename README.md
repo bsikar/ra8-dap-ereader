@@ -6,7 +6,7 @@
 [![EIL: ra8-emulator](https://img.shields.io/badge/EIL-ra8--emulator-blueviolet)](https://github.com/bsikar/ra8-emulator)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Pure-Zig dual-core **Renesas RA8P1** product firmware, board BSP, first-party `fw_os` apps, and Rev 1.1 virtual handheld for the 6" E-Ink e-reader and portable/desktop audiophile DAP. Built on platform libraries from [`bsikar/ra8-firmware`](https://github.com/bsikar/ra8-firmware) with Rev 1.1 schematics and CAD in [`bsikar/ra8-hardware`](https://github.com/bsikar/ra8-hardware).
+Dual-core Zig **Renesas RA8P1** product firmware, board BSP, `fw_os` apps, and Rev 1.1 virtual handheld for the 6" E-Ink e-reader and portable/desktop DAP. Built on platform libraries from [`bsikar/ra8-firmware`](https://github.com/bsikar/ra8-firmware) with Rev 1.1 schematics and CAD in [`bsikar/ra8-hardware`](https://github.com/bsikar/ra8-hardware).
 
 ## Architecture
 

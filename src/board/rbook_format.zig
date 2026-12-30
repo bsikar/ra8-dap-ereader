@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig, zero-heap, freestanding Cortex-M85 reader, writer, and integrity
+//! Zig, zero-heap, freestanding Cortex-M85 reader, writer, and integrity
 //! verifier for the native E-Ink `.RBOOK` v1 pre-baked book/manga pack format.
 //!
 //! Binary layout (`"RBOK"` v1, little-endian, naturally aligned):

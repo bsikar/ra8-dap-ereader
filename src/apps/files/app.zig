@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! First-party editorial E-Ink File Explorer application controller (`files`).
+//! editorial E-Ink File Explorer application controller (`files`).
 //! Zero-heap freestanding state machine supporting directory browsing, sorting,
 //! quick-jump shortcuts, pagination, action sheet, rename/new-folder text input,
 //! move folder picker, delete confirmation, and honest SD/error states.

@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Public entry point & zero-heap filesystem/navigation hooks for the
-//! first-party editorial E-Ink File Explorer app (`app_id = "files"`,
+//! editorial E-Ink File Explorer app (`app_id = "files"`,
 //! `display_name = "Files"`).
 
 const std = @import("std");
@@ -46,7 +46,7 @@ pub const EntryKind = enum(u8) {
         };
     }
 
-    /// Canonical first-party app route for each supported file kind.
+    /// Canonical app route for each supported file kind.
     pub fn targetAppId(self: EntryKind) ?[]const u8 {
         return switch (self) {
             .book => "reader",

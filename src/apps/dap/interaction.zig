@@ -1,8 +1,8 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap touch hit-testing & `fw_drv_audio` Phase-2 action
-//! controller for the first-party Audiophile DAP app.
+//! Zig zero-heap touch hit-testing & `fw_drv_audio` Phase-2 action
+//! controller for the DAP app.
 //! All touch hitboxes are queried strictly from `layout.zig` (`lo.<widget>.contains`)
 //! so rendering and input geometry stay single-source across viewports.
 
@@ -44,7 +44,7 @@ pub const BtCodecProfileChoice = enum(u8) {
     }
 };
 
-/// State for ES9039Q2M advanced audiophile hardware controls + wet-jack lockout.
+/// State for ES9039Q2M advanced hardware controls + wet-jack lockout.
 pub const HardwareDspControls = struct {
     dac_filter: DacFilterPreset = .linear_phase_fast_apodizing,
     thd_c2_ch1: i16 = 0,

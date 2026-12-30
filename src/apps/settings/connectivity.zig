@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Wi-Fi (ESP32-C6 via fw_c6link) and Bluetooth (FSC-BT1058) settings state
-//! machines for the first-party System Settings app.
+//! machines for the System Settings app.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");

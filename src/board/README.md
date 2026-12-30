@@ -1,8 +1,8 @@
 # RA8P1 E-Reader Board Support Package (`src/board/`)
 
-Pure-Zig, zero-dependency, freestanding-compatible board support package for the
+Zero-dependency Zig, freestanding-compatible board support package for the
 Renesas `R7KA8P1KFLCAC#UC0` (`PLBG0289JA-A`, BGA289 12x12 mm) ereader and
-audiophile DAP board.
+DAP board.
 
 Every ball, port, alternate function, IRQ channel, voltage domain, clock source,
 I2C bus/address, memory window, and open bringup TBD is derived 100% read-only

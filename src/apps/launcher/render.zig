@@ -66,7 +66,7 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
         drawCurrentlyReadingHero(ctx, &lo, latest_book);
     }
 
-    // 2b. Appended 5th first-party Files tile (sits below middle section without moving 2x2 cards)
+    // 2b. Appended 5th Files tile (sits below middle section without moving 2x2 cards)
     if (!lo.files_card.isEmpty()) {
         if (app.reg.findIndex("files")) |fidx| {
             const entry = &app.reg.entries[fidx];

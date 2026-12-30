@@ -1,6 +1,6 @@
 # Bring-Up & Debug Runbook
 
-Practical bring-up, hardware verification, emulator debugging, and crash-triage guide for the RA8P1 E-Reader and audiophile DAP (`bsikar/ra8-dap-ereader`).
+Practical bring-up, hardware verification, emulator debugging, and crash-triage guide for the RA8P1 E-Reader and DAP (`bsikar/ra8-dap-ereader`).
 
 ## 1. Dual-Core Cold-Boot Sequence (`src/board/board_init.zig`)
 

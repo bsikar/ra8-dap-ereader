@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! First-party Audiophile DAP application state machine and UI controller.
+//! DAP application state machine and UI controller.
 //! Coordinates Library browse, Now Playing (cover art hook, codec badge, seek,
 //! gapless queue, 10-band EQ, crossfeed, loudness norm, 0.5 dB volume),
 //! Output/Amp switcher with PD & thermal lockouts, and Mic Recorder stub.

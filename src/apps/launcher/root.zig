@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Public entry point for the first-party Home Launcher & `.fwapp` app module.
+//! Public entry point for the Home Launcher & `.fwapp` app module.
 
 pub const registry = @import("registry.zig");
 pub const recent = @import("recent.zig");

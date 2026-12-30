@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Editorial E-Ink renderer for the first-party File Explorer app (`files`).
+//! Editorial E-Ink renderer for the File Explorer app (`files`).
 //! Built strictly on `ui_gfx` (`Surface`, `Color`, `Rect`, `Theme`, `RenderCtx`,
 //! baked 4-bit AA fonts, vector primitives & icons) with single-source geometry
 //! from `src/apps/files/layout.zig` and zero heap allocation.

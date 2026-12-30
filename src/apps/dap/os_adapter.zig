@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-boilerplate `fw_os.App` adapter for the first-party Audiophile DAP app.
+//! `fw_os.App` adapter for the DAP app.
 //! Wires `fw_os` touch/button/tick/lifecycle events and `Services.audio` into
 //! `DapApp`, and renders every DAP screen onto `fw_os.Canvas`.
 

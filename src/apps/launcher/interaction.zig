@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap touch hit-testing (top-edge QuickShade swipe, 2x2 core
+//! Zig zero-heap touch hit-testing (top-edge QuickShade swipe, 2x2 core
 //! cards, `.fwapp` strip, recent feed), Hall-effect sleep cover handler, and
 //! 4-angle orientation rotation dispatcher matching `fw_drv_display.blit`.
 
@@ -207,7 +207,7 @@ pub const TouchController = struct {
             return .hero_book_launch;
         }
 
-        // Appended 5th first-party Files tile (sits below hero/fwapp without shifting 2x2 cards)
+        // Appended 5th Files tile (sits below hero/fwapp without shifting 2x2 cards)
         if (!lo.files_card.isEmpty() and lo.files_card.contains(px, py)) {
             if (app.reg.findIndex("files")) |fidx| {
                 app.handleAction(.{ .select_tile_index = fidx });
@@ -448,7 +448,7 @@ test "launcher touch preserves e2e_boot DAP center, launches hero book card, and
     const hero_reader = home.consumeLaunchIntent() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("reader", hero_reader);
 
-    // Tapping appended Files tile launches first-party Files app.
+    // Tapping appended Files tile launches Files app.
     try std.testing.expectEqual(HitResult.core_card_launch, TouchController.handleTouch(&home, 1072, 1408, .{
         .kind = .tap,
         .x = 536,

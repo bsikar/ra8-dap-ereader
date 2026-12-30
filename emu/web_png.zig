@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig PNG encoder for the Virtual Handheld web session (`emu/web_session.zig`).
+//! Zig PNG encoder for the Virtual Handheld web session (`emu/web_session.zig`).
 //!
 //! Encodes `ED060KHE` packed 4-bit grayscale (`1072x1448`, high nibble = even X,
 //! low nibble = odd X) natively as PNG color type 0, bit depth 4 (`1` filter

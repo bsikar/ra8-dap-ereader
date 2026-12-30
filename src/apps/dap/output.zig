@@ -1,8 +1,8 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Audiophile output route & amp stage switcher plus inline/MEMS mic recorder
-//! stub for the first-party DAP app.
+//! output route & amp stage switcher plus inline/MEMS mic recorder
+//! stub for the DAP app.
 //! Enforces break-before-make relay transitions, blocks +/-12V Desktop amp mode
 //! on 3.5mm SE earbuds, requires USB-C PD >= 20W for Desktop mode, and demotes
 //! immediately on thermal hot/critical trips.

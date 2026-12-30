@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-boilerplate `fw_os.App` adapter for the first-party Home Launcher app.
+//! `fw_os.App` adapter for the Home Launcher app.
 //! Dispatches app grid launches through `AppContext.launchApp`, synchronizes
 //! frontlight sliders via `AppContext.setFrontlight`, and renders the 3x3
 //! app grid, recent activity strip, and pull-down quick-toggles shade.

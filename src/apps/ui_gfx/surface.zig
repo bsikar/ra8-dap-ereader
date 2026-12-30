@@ -536,7 +536,7 @@ pub const Surface = struct {
     }
 };
 
-/// Shared `fw_os.AppDescriptor` builder for first-party apps.
+/// Shared `fw_os.AppDescriptor` builder for apps.
 pub fn firstPartyDescriptor(
     comptime Os: type,
     id: []const u8,

@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap, pure-integer Q2.30 Audiophile DSP Pro chain and live ES9039Q2M
+//! Zero-heap, pure-integer Q2.30 Audio DSP Pro chain and live ES9039Q2M
 //! DAC + U404/U424 isolator/mute-relay controller for `bsikar/ra8-dap-ereader`.
 //!
 //! Built for Cortex-M33 CPU1 (`64 KiB` MRAM budget, zero runtime `libm`/float

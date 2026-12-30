@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Public entry point for the first-party System Settings app module.
+//! Public entry point for the System Settings app module.
 
 pub const connectivity = @import("connectivity.zig");
 pub const device = @import("device.zig");

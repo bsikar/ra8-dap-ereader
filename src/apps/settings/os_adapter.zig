@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-boilerplate `fw_os.App` adapter for the first-party Settings app.
+//! `fw_os.App` adapter for the Settings app.
 //! Propagates frontlight & GC16 cadence changes back to `fw_os.AppContext`
 //! and renders each settings section cleanly on the 1072x1448 E-Ink canvas.
 

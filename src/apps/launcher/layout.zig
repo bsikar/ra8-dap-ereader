@@ -44,7 +44,7 @@ pub const Layout = struct {
     hero_resume_pill: Rect,
     hero_badge_pill: Rect,
 
-    // Appended 5th first-party app tile (Files)
+    // Appended 5th app tile (Files)
     files_card: Rect,
 
     // Recent Activity Feed
@@ -217,7 +217,7 @@ pub const Layout = struct {
         else
             .{};
 
-        // 3c. Appended first-party Files tile (sits below hero/fwapp without shifting existing 1072x1408 rects)
+        // 3c. Appended Files tile (sits below hero/fwapp without shifting existing 1072x1408 rects)
         const files_gap: u16 = if (compact) 8 else 12;
         const files_h: u16 = if (compact) 40 else 56;
         const files_top: u16 = @max(hero_card.bottom(), fwapp_band.bottom()) +| files_gap;

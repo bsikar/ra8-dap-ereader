@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Phase-3 wiring for the first-party Home Launcher app:
+//! Phase-3 wiring for the Home Launcher app:
 //! - `PersistenceBridge(fw_os)`: persists `LAST_APP_ID`, frontlight warm/cool,
 //!   audio route, and developer unsigned `.fwapp` flag in `fw_os.StateStore`.
 //! - `UiShell(fw_os)`: wires `fw_os.ui.GridView`, `ListView`, `QuickShade`,

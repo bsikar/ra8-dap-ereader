@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Display-agnostic concrete Audiophile DAP renderer backed by `ui_gfx.RenderCtx`,
+//! Display-agnostic concrete DAP renderer backed by `ui_gfx.RenderCtx`,
 //! baked 4-bit AA Liberation 2 fonts, semantic `Theme` tokens, and single-source
 //! `layout.zig` geometry. Zero `anytype`, zero raw `u4` pixel coupling.
 

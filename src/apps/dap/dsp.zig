@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Audiophile DSP control state for the first-party DAP app:
+//! Audio DSP control state for the DAP app:
 //! 10-band ISO EQ with presets and custom editor, Bauer/Meier crossfeed,
 //! loudness normalization, and 0.5 dB precision volume control with
 //! output-route safety capping.

@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! First-party Home Launcher controller unifying the app grid (E-Reader,
+//! Home Launcher controller unifying the app grid (E-Reader,
 //! Music/DAP, Camera, Settings + discovered `.fwapp` third-party apps),
 //! recent activity feed, and pull-down quick-toggles shade.
 

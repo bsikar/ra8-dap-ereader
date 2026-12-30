@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Brighton Sikarskie
 
-//! Cortex-M33 (cpu1) always-running audiophile audio daemon entrypoint.
+//! Cortex-M33 (cpu1) always-running audio daemon entrypoint.
 //! Coordinates `board.board_init.initCpu1Board()`, `fw_os_audio.AudioDaemon`,
 //! `fw_os_audio.DcAndUnderrunWatchdog`, zero-heap `fw_drv_audio` DSP/safety,
 //! `fw_os_diagnostics.FlightRecorder`, shared-SRAM `fw_rpc` IPC polling,

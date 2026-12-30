@@ -5,7 +5,7 @@
 //! Wires `board.board_init.initCpu0Board()`, the runtime-active `ra8-firmware`
 //! libraries (`fw_os`, `fw_os_audio`, `fw_os_diagnostics`, `fw_drv_comms`, and
 //! `fw_app` via `board.app_installer`, plus `fw_rpc`),
-//! all 6 first-party apps (`launcher`, `reader`, `dap`, `camera`, `settings`, `files`),
+//! all 6 apps (`launcher`, `reader`, `dap`, `camera`, `settings`, `files`),
 //! RA8P1 SDRAM `1072x1448` gray4 framebuffer + SPI1 EPD flush bridge,
 //! `TT21100` RIIC0 touch polling, and shared-SRAM `AudioClient` IPC.
 
@@ -307,7 +307,7 @@ const FullSystem = struct {
 
     pub noinline fn init(self: *FullSystem) !void {
         in_place_init.initDefaultsInPlace(FullSystem, self, &.{"runtime"});
-        // Restore the first-party Launcher app tiles and fw_os.Os strictly in-place
+        // Restore the Launcher app tiles and fw_os.Os strictly in-place
         // to stay well clear of CPU0's 32 KiB DTCM stack limit (MSPLIM).
         self.launcher_app.inner.reg.initWithFirstPartyInPlace();
         self.launcher_app.inner.attachCleanRefreshHook(.{
@@ -1126,7 +1126,7 @@ test "full cpu0 system wires active firmware libs, registers 6 apps, preserves 5
     try sys.init();
     defer sys.deinit();
 
-    // Verify all 5 first-party Launcher tiles survived initDefaultsInPlace.
+    // Verify all 5 Launcher tiles survived initDefaultsInPlace.
     try std.testing.expectEqual(@as(usize, 5), sys.launcher_app.inner.reg.count);
 
     // QuickShade Clean Refresh and long-press section deep-link hooks route cleanly.

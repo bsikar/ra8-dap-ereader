@@ -10,6 +10,7 @@ const dap_app = @import("app.zig");
 const dap_dsp = @import("dsp.zig");
 const dap_out = @import("output.zig");
 const dap_layout = @import("layout.zig");
+const lib_nav_mod = @import("library_nav.zig");
 const dap_render = @import("render.zig");
 
 const Color = ui_gfx.Color;
@@ -580,10 +581,11 @@ pub noinline fn drawLibraryPager(app: *const dap_app.DapApp, ctx: RenderCtx, lo:
     const per_page = lo.libraryRowsPerPage();
     if (total_items <= per_page) return;
     const th = ctx.theme;
-    const cur_page: usize = (app.lib_page_offset / per_page) + 1;
+    const off = app.currentLibOffset();
+    const cur_page: usize = (off / per_page) + 1;
     const total_pages: usize = (total_items + per_page - 1) / per_page;
-    const has_prev = app.lib_page_offset > 0;
-    const has_next = app.lib_page_offset + per_page < total_items;
+    const has_prev = off > 0;
+    const has_next = off + per_page < total_items;
 
     if (!lo.lib_pager_prev.isEmpty()) {
         pill(ctx, lo.lib_pager_prev, .caption, "< PREV", false, if (has_prev) th.ink else th.border, th.bg);
@@ -606,11 +608,119 @@ pub noinline fn drawLibraryPager(app: *const dap_app.DapApp, ctx: RenderCtx, lo:
         const thumb_h: u16 = @max(@as(u16, 28), @as(u16, @intCast((@as(u32, sb.h) * per_page) / total_items)));
         const max_off = total_items -| per_page;
         const thumb_y: u16 = if (max_off > 0)
-            sb.y +| @as(u16, @intCast((@as(u32, sb.h -| thumb_h) * @min(app.lib_page_offset, max_off)) / max_off))
+            sb.y +| @as(u16, @intCast((@as(u32, sb.h -| thumb_h) * @min(off, max_off)) / max_off))
         else
             sb.y;
         ctx.surf.fillRect(Rect.init(sb.x, thumb_y, sb.w, @min(thumb_h, sb.bottom() -| thumb_y)), th.accent);
     }
+}
+
+pub noinline fn drawLibraryDrillHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
+    if (!app.lib_nav.isDrilled() or lo.lib_drill_bar.isEmpty()) return;
+    const th = ctx.theme;
+    const bar = lo.lib_drill_bar;
+    ui_gfx.fillRoundedRect(ctx.surf, bar, 10, th.surface);
+    ui_gfx.strokeRoundedRect(ctx.surf, bar, 10, 1, th.border_strong);
+    pill(ctx, lo.lib_drill_back, .caption, "< BACK", false, th.ink, th.bg);
+    pill(ctx, lo.lib_drill_play_all, .caption, "PLAY ALL", true, th.accent, th.accent_fg);
+    const tx = lo.lib_drill_back.right() +| 12;
+    const tw = lo.lib_drill_play_all.x -| tx -| 12;
+    if (tw > 24) {
+        var bbuf: [144]u8 = undefined;
+        const crumb = app.lib_nav.formatBreadcrumb(&bbuf);
+        txt(ctx, Rect.init(tx, bar.y, tw, bar.h), .caption, crumb, .left, th.ink, th.surface);
+    }
+}
+
+pub noinline fn drawLibraryAzRail(ctx: RenderCtx, lo: *const dap_layout.Layout, total_items: usize) void {
+    const rail = lo.lib_az_rail;
+    if (rail.isEmpty() or total_items < 2) return;
+    const th = ctx.theme;
+    const letters = lib_nav_mod.az_letters;
+    const cell_h: u16 = @max(rail.h / @as(u16, @intCast(letters.len)), 12);
+    ui_gfx.fillRoundedRect(ctx.surf, rail, 6, th.surface);
+    for (letters, 0..) |ch, i| {
+        const cy: u16 = rail.y +| @as(u16, @intCast(i)) * cell_h;
+        if (cy + cell_h > rail.bottom()) break;
+        const s_ch = [_]u8{ch};
+        txt(ctx, Rect.init(rail.x, cy, rail.w, cell_h), .caption, &s_ch, .center, th.muted, th.surface);
+    }
+}
+
+pub fn formatTrackLoadError(err: dap_app.TrackLoadError) []const u8 {
+    return switch (err) {
+        error.LoaderUnavailable => "Audio loader unavailable",
+        error.SdNotMounted => "SD card not mounted",
+        error.TrackNotFound => "Track file not found on SD",
+        error.UnsupportedFormat => "Unsupported audio format",
+        error.BufferTooSmall => "Track too large for decode buffer",
+        error.IoFailed => "SD read error while loading track",
+    };
+}
+
+pub noinline fn drawTrackErrorBanner(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
+    const err = app.track_load_error orelse return;
+    const b = lo.err_banner;
+    if (b.isEmpty()) return;
+    const th = ctx.theme;
+    ui_gfx.drawCardElevated(ctx.surf, b, th.radius_card, th.bg, th.danger, th.card_elevation);
+    ui_gfx.strokeRoundedRect(ctx.surf, b, th.radius_card, 3, th.danger);
+    const badge = Rect.init(b.x +| 12, b.y +| 14, 72, 26);
+    pill(ctx, badge, .caption, "ERROR", true, th.danger, th.accent_fg);
+    const text_x = badge.right() +| 10;
+    const right_edge = if (app.nextQueuedTrackId() != null) lo.err_skip_btn.x else lo.err_dismiss_btn.x;
+    const text_w = right_edge -| text_x -| 10;
+    if (text_w > 40) {
+        txt(ctx, Rect.init(text_x, b.y +| 10, text_w, 34), .body, formatTrackLoadError(err), .left, th.ink, th.bg);
+        const fname = app.trackLoadErrorTitle();
+        const sub = if (fname.len > 0) fname else "Check file format or SD card";
+        txt(ctx, Rect.init(text_x, b.y +| 48, text_w, 28), .caption, sub, .left, th.muted, th.bg);
+    }
+    if (app.nextQueuedTrackId() != null) {
+        pill(ctx, lo.err_skip_btn, .caption, "SKIP NEXT", true, th.accent, th.accent_fg);
+    }
+    pill(ctx, lo.err_dismiss_btn, .caption, "DISMISS", false, th.border_strong, th.bg);
+}
+
+pub noinline fn drawTrackModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
+    const th = ctx.theme;
+    const tr = app.modalTrack();
+    if (app.track_modal == .action_sheet) {
+        if (lo.track_sheet_card.isEmpty()) return;
+        dap_render.drawModalScrim(ctx.surf, lo.track_sheet_card);
+        ui_gfx.drawCardElevated(ctx.surf, lo.track_sheet_card, th.radius_card, th.bg, th.border_strong, 3);
+        ui_gfx.strokeRoundedRect(ctx.surf, lo.track_sheet_card, th.radius_card, 3, th.border_strong);
+        txt(ctx, lo.track_sheet_title, .body, if (tr) |t| t.title() else "Track Actions", .center, th.ink, th.bg);
+        var sbuf: [96]u8 = undefined;
+        const sub = if (tr) |t| dap_render.formatTrackSubtitle(t, &sbuf) else "";
+        txt(ctx, lo.track_sheet_subtitle, .caption, sub, .center, th.muted, th.bg);
+        const labels = [4][]const u8{ "Play Now", "Play Next", "Add to Queue", "Track Info" };
+        for (lo.track_sheet_btns, 0..) |br, i| pill(ctx, br, .body, labels[i], i == 0, th.accent, if (i == 0) th.accent_fg else th.surface);
+        if (lo.track_sheet_cancel_rule_y > 0 and lo.track_sheet_card.w > 56) {
+            ui_gfx.drawRule(ctx.surf, lo.track_sheet_card.x +| 28, lo.track_sheet_cancel_rule_y, lo.track_sheet_card.w -| 56, th.border, false);
+        }
+        pill(ctx, lo.track_sheet_cancel, .body, "Cancel", false, th.border_strong, th.bg);
+        return;
+    }
+    if (lo.track_info_card.isEmpty()) return;
+    dap_render.drawModalScrim(ctx.surf, lo.track_info_card);
+    ui_gfx.drawCardElevated(ctx.surf, lo.track_info_card, th.radius_card, th.bg, th.border_strong, 3);
+    ui_gfx.strokeRoundedRect(ctx.surf, lo.track_info_card, th.radius_card, 3, th.border_strong);
+    txt(ctx, lo.track_info_title, .heading, "Track Info", .center, th.ink, th.bg);
+    if (tr) |t| {
+        var bbuf: [44]u8 = undefined;
+        var dbuf: [20]u8 = undefined;
+        var abuf: [96]u8 = undefined;
+        const rows = [5][]const u8{
+            t.title(),
+            dap_render.formatTrackSubtitle(t, &abuf),
+            dap_render.formatHiResBadge(t, &bbuf),
+            dap_render.formatDurationOrDash(t.duration_ms, &dbuf),
+            t.folder(),
+        };
+        for (lo.track_info_rows, 0..) |rr, i| txt(ctx, rr, .caption, rows[i], .left, if (i == 0) th.ink else th.muted, th.bg);
+    }
+    pill(ctx, lo.track_info_close, .body, "Close", true, th.accent, th.accent_fg);
 }
 
 pub noinline fn drawSafetyConfirmModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {

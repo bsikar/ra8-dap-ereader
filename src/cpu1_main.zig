@@ -106,6 +106,9 @@ const FullAudioCore = struct {
     dsp_pro: board.audio_dsp_pro.DspProChain = undefined,
     last_synced_dsp: fw_os_audio.DspConfig = .{},
     last_synced_sr: u32 = 0,
+    last_ring_sr: u32 = 0,
+    last_ring_bits: u8 = 0,
+    last_ring_active: bool = false,
     dsp_sync_valid: bool = false,
     rate_ramp: fw_drv_audio.transition_ramp.RateTransitionFsm = .{},
     flight_recorder: fw_os_diagnostics.flight_recorder.DefaultFlightRecorder = .{},
@@ -391,23 +394,32 @@ const FullAudioCore = struct {
         const gen = ctrl.generation;
         if (gen != ctrl.consumed_generation) {
             pcmMemoryBarrier();
-            self.signal_analyzer.resetWindow(ctrl.bit_depth);
-            self.dsp_pro.resetState();
-            if (ctrl.sample_rate_hz >= 8_000 and ctrl.sample_rate_hz <= 768_000) {
-                self.dsp_pro.setSampleRate(ctrl.sample_rate_hz) catch {
-                    self.dsp_pro.eq.sample_rate_hz = ctrl.sample_rate_hz;
-                };
-                self.es_dac_target_rate = cpu1_audio_io.dacSampleRateFromHz(ctrl.sample_rate_hz);
-                self.es_dac_target_depth = cpu1_audio_io.dacBitDepthFromBits(ctrl.bit_depth);
-                self.ssie1.configureFormat(mmio, ctrl.sample_rate_hz, ctrl.bit_depth);
-                self.dsp_sync_valid = false;
+            const fmt_changed = !self.last_ring_active or ctrl.stream_active == 0 or
+                ctrl.sample_rate_hz != self.last_ring_sr or ctrl.bit_depth != self.last_ring_bits;
+            if (fmt_changed) {
+                self.signal_analyzer.resetWindow(ctrl.bit_depth);
+                self.dsp_pro.resetState();
+                if (ctrl.sample_rate_hz >= 8_000 and ctrl.sample_rate_hz <= 768_000) {
+                    self.dsp_pro.setSampleRate(ctrl.sample_rate_hz) catch {
+                        self.dsp_pro.eq.sample_rate_hz = ctrl.sample_rate_hz;
+                    };
+                    self.es_dac_target_rate = cpu1_audio_io.dacSampleRateFromHz(ctrl.sample_rate_hz);
+                    self.es_dac_target_depth = cpu1_audio_io.dacBitDepthFromBits(ctrl.bit_depth);
+                    self.ssie1.configureFormat(mmio, ctrl.sample_rate_hz, ctrl.bit_depth);
+                    self.dsp_sync_valid = false;
+                }
             }
             if (ctrl.stream_active == 0) {
                 ctrl.tail_words = ctrl.head_words;
                 pcmMemoryBarrier();
             }
+            self.last_ring_sr = ctrl.sample_rate_hz;
+            self.last_ring_bits = ctrl.bit_depth;
+            self.last_ring_active = (ctrl.stream_active != 0);
             ctrl.consumed_generation = gen;
             pcmMemoryBarrier();
+        } else if (ctrl.stream_active == 0) {
+            self.last_ring_active = false;
         }
         self.syncDspProFromDaemon();
         const atten = @min(ctrl.fade_atten_q30, @as(u32, @intCast(board.audio_dsp_pro.q30_one_i32)));
@@ -2160,4 +2172,64 @@ test "AudioDspExtIpc wires true 10-band EQ, headroom preamp, ReplayGain/EBU R128
     try std.testing.expect(core.es_dac_target_thd.enabled);
     try std.testing.expectEqual(@as(i16, 64), core.es_dac_target_thd.c2_ch1);
     try std.testing.expect(core.mic_muted);
+}
+
+test "cpu1 pumpAudioIo preserves DSP delay state across format-matched gapless boundary" {
+    if (!full_stack_enabled) return;
+    const TestSsieMmio = struct {
+        tx_writes: u32 = 0,
+        fn r8(_: *anyopaque, _: usize) u8 {
+            return 0;
+        }
+        fn w8(_: *anyopaque, _: usize, _: u8) void {}
+        fn r16(_: *anyopaque, _: usize) u16 {
+            return 0;
+        }
+        fn w16(_: *anyopaque, _: usize, _: u16) void {}
+        fn r32(_: *anyopaque, addr: usize) u32 {
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssifsr) return Ssie1Hw.ssifsr_tde;
+            return 0;
+        }
+        fn w32(ctx: *anyopaque, addr: usize, _: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (addr == Ssie1Hw.base_addr + Ssie1Hw.off_ssiftdr) self.tx_writes += 1;
+        }
+        fn bar(_: *anyopaque) void {}
+        fn bus(self: *@This()) board.hal_mmio.MmioBus {
+            return .{ .ptr = self, .read8Fn = r8, .write8Fn = w8, .read16Fn = r16, .write16Fn = w16, .read32Fn = r32, .write32Fn = w32, .barrierFn = bar };
+        }
+    };
+    var core: FullAudioCore = undefined;
+    core.initInPlace(FullAudioCore.fw_os_audio.AmpHardware.noop(), null);
+    var mock: TestSsieMmio = .{};
+    var ctrl: PcmStagingCtrl = .{};
+    var buf: [64]u32 = @splat(0);
+    const ring = PcmStagingRing.fromSlice(&ctrl, &buf);
+    core.attachPcmRing(ring);
+    ctrl.magic = pcm_staging_magic;
+    ctrl.track_id = 1;
+    ctrl.sample_rate_hz = 48_000;
+    ctrl.bit_depth = 24;
+    ctrl.channels = 2;
+    ctrl.stream_active = 1;
+    ctrl.generation = 1;
+    for (0..8) |_| {
+        buf[ctrl.head_words & 63] = @bitCast(@as(i32, 100_000));
+        buf[(ctrl.head_words + 1) & 63] = @bitCast(@as(i32, -100_000));
+        ctrl.head_words += 2;
+    }
+    core.pumpAudioIo(mock.bus(), 8, 0);
+    const tx_after_t1 = core.signal_analyzer.tx_frames;
+    try std.testing.expectEqual(@as(u32, 8), tx_after_t1);
+    // Seamless format-matched boundary (48 kHz / 24-bit unchanged, stream_active == 1):
+    // must NOT reset signal_analyzer/dsp_pro or flush ring!
+    ctrl.track_id = 2;
+    ctrl.generation +%= 1;
+    buf[ctrl.head_words & 63] = @bitCast(@as(i32, 100_000));
+    buf[(ctrl.head_words + 1) & 63] = @bitCast(@as(i32, -100_000));
+    ctrl.head_words += 2;
+    core.pumpAudioIo(mock.bus(), 1, 0);
+    try std.testing.expectEqual(ctrl.generation, ctrl.consumed_generation);
+    try std.testing.expectEqual(@as(u32, 9), core.signal_analyzer.tx_frames);
+    try std.testing.expect(core.ssie1.tx_words >= 18);
 }

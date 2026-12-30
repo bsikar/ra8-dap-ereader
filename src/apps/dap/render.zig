@@ -41,8 +41,9 @@ pub noinline fn draw(app: *const dap_app.DapApp, ctx: RenderCtx) RenderStats {
         .recorder => render_panels.drawRecorder(app, ctx, &lo),
     }
     drawBottomNav(app, ctx, &lo);
-    if (app.track_modal != .none) drawTrackModal(app, ctx, &lo);
+    if (app.track_modal != .none) render_panels.drawTrackModal(app, ctx, &lo);
     if (app.safety_modal != .none) render_panels.drawSafetyConfirmModal(app, ctx, &lo);
+    if (app.track_load_error != null) render_panels.drawTrackErrorBanner(app, ctx, &lo);
     return .{ .screen = app.screen, .primitives = 1 };
 }
 
@@ -147,7 +148,7 @@ pub noinline fn formatElapsed(pos_ms: u32, dur_ms: u32, buf: []u8) []const u8 {
     return formatMmSs(pos_ms, buf);
 }
 
-fn formatDurationOrDash(ms: u32, buf: []u8) []const u8 {
+pub fn formatDurationOrDash(ms: u32, buf: []u8) []const u8 {
     if (ms == 0) return "--:--";
     if (ms < 1000) {
         var w = ui_gfx.fmt.SliceWriter.init(buf);
@@ -159,7 +160,7 @@ fn formatDurationOrDash(ms: u32, buf: []u8) []const u8 {
     return formatMmSs(ms, buf);
 }
 
-fn formatHiResBadge(tr: *const dap_lib.TrackMeta, out: []u8) []const u8 {
+pub fn formatHiResBadge(tr: *const dap_lib.TrackMeta, out: []u8) []const u8 {
     return tr.formatBadgeWithSep(" \xC2\xB7 ", out);
 }
 
@@ -184,7 +185,7 @@ fn isUnknownMeta(s: []const u8) bool {
     return s.len == 0 or std.mem.eql(u8, s, "--");
 }
 
-noinline fn formatTrackSubtitle(tr: *const dap_lib.TrackMeta, buf: []u8) []const u8 {
+pub noinline fn formatTrackSubtitle(tr: *const dap_lib.TrackMeta, buf: []u8) []const u8 {
     const art = tr.artist();
     const alb = tr.album();
     const has_art = !isUnknownMeta(art);
@@ -264,8 +265,8 @@ noinline fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
     }
 }
 
-noinline fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row_idx: usize, is_sel: bool, primary: []const u8, secondary: []const u8, badge_txt: ?[]const u8, right_sub: ?[]const u8) bool {
-    const card = lo.libraryRowCard(row_idx);
+noinline fn drawLibraryRowCardDrilled(ctx: RenderCtx, lo: *const dap_layout.Layout, row_idx: usize, drilled: bool, is_sel: bool, primary: []const u8, secondary: []const u8, badge_txt: ?[]const u8, right_sub: ?[]const u8) bool {
+    const card = lo.libraryRowCardFor(row_idx, drilled);
     if (card.isEmpty() or card.w < 32) return false;
     const th = ctx.theme;
     const bg = if (is_sel) th.surface else th.bg;
@@ -297,7 +298,8 @@ noinline fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row
 }
 
 noinline fn drawTrackListByIds(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout, ids: []const u32) usize {
-    const start = @min(app.lib_page_offset, ids.len);
+    const start = @min(app.currentLibOffset(), ids.len);
+    const drilled = app.lib_nav.isDrilled();
     var shown: usize = 0;
     for (ids[start..], 0..) |tid, row_idx| {
         const tr = app.lib.findTrack(tid) orelse continue;
@@ -320,7 +322,7 @@ noinline fn drawTrackListByIds(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *
             dw.writeSlice(sub_str);
             break :blk dw.written();
         } else sub_str;
-        if (!drawLibraryRowCard(ctx, lo, row_idx, start + row_idx == app.selected_index, tr.title(), disp_sub, formatHiResBadge(tr, &bbuf), rsub)) break;
+        if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, drilled, start + row_idx == app.selected_index, tr.title(), disp_sub, formatHiResBadge(tr, &bbuf), rsub)) break;
         shown += 1;
     }
     return shown;
@@ -350,29 +352,48 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
     var item_count: usize = 0;
     var tmp_ids: [dap_lib.max_tracks]u32 = undefined;
     var tmp_names: [dap_lib.max_tracks][]const u8 = undefined;
-    switch (app.browse_tab) {
+    const off = app.currentLibOffset();
+    if (app.lib_nav.isDrilled()) {
+        render_panels.drawLibraryDrillHeader(app, ctx, lo);
+        if (app.lib_nav.drill_level == .artist_albums) {
+            const n = app.lib.collectUniqueAlbums(app.lib_nav.drillArtist(), &tmp_names);
+            item_count = n;
+            const st = @min(off, n);
+            for (tmp_names[st..n], 0..) |alb, row_idx| {
+                const cnt = app.lib.collectTracksByAlbum(alb, &tmp_ids);
+                var sbuf: [32]u8 = undefined;
+                if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, true, st + row_idx == app.selected_index, alb, fmtCount(&sbuf, cnt, "track(s)"), "ALBUM >", null)) break;
+            }
+        } else {
+            const n = app.lib_nav.collectDrilledTrackIds(&app.lib, &tmp_ids);
+            item_count = n;
+            _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
+        }
+    } else switch (app.browse_tab) {
         .artists => {
             const n = app.lib.collectUniqueArtists(&tmp_names);
             item_count = n;
-            for (tmp_names[0..n], 0..) |art, row_idx| {
+            const st = @min(off, n);
+            for (tmp_names[st..n], 0..) |art, row_idx| {
                 const cnt = app.lib.collectTracksByArtist(art, &tmp_ids);
                 var sbuf: [32]u8 = undefined;
                 const display_art = if (isUnknownMeta(art)) "Unknown Artist" else art;
-                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, display_art, fmtCount(&sbuf, cnt, "track(s)"), "ARTIST", null)) break;
+                if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, false, st + row_idx == app.selected_index, display_art, fmtCount(&sbuf, cnt, "track(s)"), "ARTIST >", null)) break;
             }
         },
         .albums => {
             const n = app.lib.collectUniqueAlbums(null, &tmp_names);
             item_count = n;
-            for (tmp_names[0..n], 0..) |alb, row_idx| {
+            const st = @min(off, n);
+            for (tmp_names[st..n], 0..) |alb, row_idx| {
                 const cnt = app.lib.collectTracksByAlbum(alb, &tmp_ids);
                 const first_art = if (cnt > 0) (if (app.lib.findTrack(tmp_ids[0])) |ft| ft.artist() else "") else "";
                 var cbuf: [24]u8 = undefined;
                 var sbuf: [80]u8 = undefined;
                 const cnt_s = fmtCount(&cbuf, cnt, "track(s)");
                 const sub = if (isUnknownMeta(first_art)) cnt_s else fmtJoin(&sbuf, first_art, " \xC2\xB7 ", cnt_s);
-                const badge = if (app.lib.albumHasMultipleDiscs(alb)) "MULTI-DISC" else "ALBUM";
-                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, alb, sub, badge, null)) break;
+                const badge = if (app.lib.albumHasMultipleDiscs(alb)) "MULTI-DISC >" else "ALBUM >";
+                if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, false, st + row_idx == app.selected_index, alb, sub, badge, null)) break;
             }
         },
         .tracks => {
@@ -383,24 +404,27 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
         .folders => {
             const n = app.lib.collectUniqueFolders(&tmp_names);
             item_count = n;
-            for (tmp_names[0..n], 0..) |fld, row_idx| {
+            const st = @min(off, n);
+            for (tmp_names[st..n], 0..) |fld, row_idx| {
                 const cnt = app.lib.collectTracksByFolder(fld, &tmp_ids);
                 var sbuf: [32]u8 = undefined;
-                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, fld, fmtCount(&sbuf, cnt, "file(s)"), "FOLDER", null)) break;
+                if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, false, st + row_idx == app.selected_index, fld, fmtCount(&sbuf, cnt, "file(s)"), "FOLDER >", null)) break;
             }
         },
         .cue_sheets => {
             item_count = app.lib.cue_count;
-            for (app.lib.cue_sheets[0..app.lib.cue_count], 0..) |*c, row_idx| {
+            const st = @min(off, item_count);
+            for (app.lib.cue_sheets[st..item_count], 0..) |*c, row_idx| {
                 var sbuf: [32]u8 = undefined;
-                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, c.title(), c.path(), "CUE", fmtCount(&sbuf, c.track_count, "track(s)"))) break;
+                if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, false, st + row_idx == app.selected_index, c.title(), c.path(), "CUE", fmtCount(&sbuf, c.track_count, "track(s)"))) break;
             }
         },
         .playlists => {
             item_count = app.lib.playlist_count;
-            for (app.lib.playlists[0..app.lib.playlist_count], 0..) |*pl, row_idx| {
+            const st = @min(off, item_count);
+            for (app.lib.playlists[st..item_count], 0..) |*pl, row_idx| {
                 var sbuf: [32]u8 = undefined;
-                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, pl.name(), fmtCount(&sbuf, pl.track_count, "track(s)"), "PLAYLIST", null)) break;
+                if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, false, st + row_idx == app.selected_index, pl.name(), fmtCount(&sbuf, pl.track_count, "track(s)"), "PLAYLIST", null)) break;
             }
         },
         .audiobooks => {
@@ -409,6 +433,7 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
             _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
         },
     }
+    render_panels.drawLibraryAzRail(ctx, lo, item_count);
     render_panels.drawLibraryPager(app, ctx, lo, item_count);
     if (item_count == 0 and !lo.lib_empty_card.isEmpty()) {
         const ec = lo.lib_empty_card;
@@ -889,50 +914,10 @@ noinline fn drawBottomNav(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
     }
 }
 
-noinline fn drawModalScrim(surf: *Surface, _: Rect) void {
+pub noinline fn drawModalScrim(surf: *Surface, _: Rect) void {
     ui_gfx.fillRectScrim(surf, Rect.init(0, 0, surf.width(), surf.height()));
 }
 
-noinline fn drawTrackModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
-    const th = ctx.theme;
-    const tr = app.modalTrack();
-    if (app.track_modal == .action_sheet) {
-        if (lo.track_sheet_card.isEmpty()) return;
-        drawModalScrim(ctx.surf, lo.track_sheet_card);
-        ui_gfx.drawCardElevated(ctx.surf, lo.track_sheet_card, th.radius_card, th.bg, th.border_strong, 3);
-        ui_gfx.strokeRoundedRect(ctx.surf, lo.track_sheet_card, th.radius_card, 3, th.border_strong);
-        txt(ctx, lo.track_sheet_title, .body, if (tr) |t| t.title() else "Track Actions", .center, th.ink, th.bg);
-        var sbuf: [96]u8 = undefined;
-        const sub = if (tr) |t| formatTrackSubtitle(t, &sbuf) else "";
-        txt(ctx, lo.track_sheet_subtitle, .caption, sub, .center, th.muted, th.bg);
-        const labels = [4][]const u8{ "Play Now", "Play Next", "Add to Queue", "Track Info" };
-        for (lo.track_sheet_btns, 0..) |br, i| pill(ctx, br, .body, labels[i], i == 0, th.accent, if (i == 0) th.accent_fg else th.surface);
-        if (lo.track_sheet_cancel_rule_y > 0 and lo.track_sheet_card.w > 56) {
-            ui_gfx.drawRule(ctx.surf, lo.track_sheet_card.x +| 28, lo.track_sheet_cancel_rule_y, lo.track_sheet_card.w -| 56, th.border, false);
-        }
-        pill(ctx, lo.track_sheet_cancel, .body, "Cancel", false, th.border_strong, th.bg);
-        return;
-    }
-    if (lo.track_info_card.isEmpty()) return;
-    drawModalScrim(ctx.surf, lo.track_info_card);
-    ui_gfx.drawCardElevated(ctx.surf, lo.track_info_card, th.radius_card, th.bg, th.border_strong, 3);
-    ui_gfx.strokeRoundedRect(ctx.surf, lo.track_info_card, th.radius_card, 3, th.border_strong);
-    txt(ctx, lo.track_info_title, .heading, "Track Info", .center, th.ink, th.bg);
-    if (tr) |t| {
-        var bbuf: [44]u8 = undefined;
-        var dbuf: [20]u8 = undefined;
-        var abuf: [96]u8 = undefined;
-        const rows = [5][]const u8{
-            t.title(),
-            formatTrackSubtitle(t, &abuf),
-            formatHiResBadge(t, &bbuf),
-            formatDurationOrDash(t.duration_ms, &dbuf),
-            t.folder(),
-        };
-        for (lo.track_info_rows, 0..) |rr, i| txt(ctx, rr, .caption, rows[i], .left, if (i == 0) th.ink else th.muted, th.bg);
-    }
-    pill(ctx, lo.track_info_close, .body, "Close", true, th.accent, th.accent_fg);
-}
 test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light) across full and compact viewports with zero OOB" {
     var dap = dap_app.DapApp.init();
     try dap.lib.addTrack(.{

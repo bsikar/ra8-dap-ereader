@@ -107,6 +107,26 @@ pub const MicMuteHook = struct {
     set_mic_mute_fn: *const fn (ctx: ?*anyopaque, muted: bool) void,
 };
 
+pub const PocketHoldHook = struct {
+    ctx: ?*anyopaque = null,
+    set_pocket_hold_fn: *const fn (ctx: ?*anyopaque, locked: bool) void,
+};
+
+pub const ShadeAudioCmd = enum(u8) {
+    none,
+    prev_track,
+    toggle_play_pause,
+    next_track,
+    volume_down,
+    volume_up,
+    toggle_mute,
+};
+
+pub const AudioControlHook = struct {
+    ctx: ?*anyopaque = null,
+    on_cmd_fn: *const fn (ctx: ?*anyopaque, cmd: ShadeAudioCmd) void,
+};
+
 pub const QuickShade = struct {
     open: bool = false,
     frontlight_warm_pct: u8 = 30,
@@ -126,6 +146,11 @@ pub const QuickShade = struct {
     open_settings_hook: ?OpenSettingsSectionHook = null,
     clean_refresh_hook: ?CleanRefreshHook = null,
     mic_mute_hook: ?MicMuteHook = null,
+    pocket_hold_enabled: bool = false,
+    pending_pocket_hold: ?bool = null,
+    pending_audio_cmd: ShadeAudioCmd = .none,
+    pocket_hold_hook: ?PocketHoldHook = null,
+    audio_ctrl_hook: ?AudioControlHook = null,
 
     pub fn init() QuickShade {
         return .{};
@@ -184,6 +209,54 @@ pub const QuickShade = struct {
 
     pub fn toggleMicMute(self: *QuickShade) void {
         self.setMicMuted(!self.mic_muted);
+    }
+
+    pub fn attachPocketHoldHook(self: *QuickShade, hook: PocketHoldHook) void {
+        self.pocket_hold_hook = hook;
+    }
+
+    pub fn attachAudioControlHook(self: *QuickShade, hook: AudioControlHook) void {
+        self.audio_ctrl_hook = hook;
+    }
+
+    pub fn setPocketHold(self: *QuickShade, locked: bool) void {
+        self.pocket_hold_enabled = locked;
+        self.pending_pocket_hold = locked;
+        if (self.pocket_hold_hook) |hook| {
+            hook.set_pocket_hold_fn(hook.ctx, locked);
+            self.pending_pocket_hold = null;
+        }
+    }
+
+    pub fn togglePocketHold(self: *QuickShade) void {
+        self.setPocketHold(!self.pocket_hold_enabled);
+    }
+
+    pub fn syncPocketHold(self: *QuickShade, locked: bool) bool {
+        const changed = self.pocket_hold_enabled != locked;
+        self.pocket_hold_enabled = locked;
+        return changed;
+    }
+
+    pub fn consumePendingPocketHold(self: *QuickShade) ?bool {
+        const v = self.pending_pocket_hold;
+        self.pending_pocket_hold = null;
+        return v;
+    }
+
+    pub fn requestAudioCmd(self: *QuickShade, cmd: ShadeAudioCmd) void {
+        if (cmd == .none) return;
+        if (self.audio_ctrl_hook) |hook| {
+            hook.on_cmd_fn(hook.ctx, cmd);
+            return;
+        }
+        self.pending_audio_cmd = cmd;
+    }
+
+    pub fn consumePendingAudioCmd(self: *QuickShade) ShadeAudioCmd {
+        const cmd = self.pending_audio_cmd;
+        self.pending_audio_cmd = .none;
+        return cmd;
     }
 
     pub fn requestOpenSettingsSection(self: *QuickShade, section: SettingsSection) void {

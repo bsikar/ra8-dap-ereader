@@ -9,6 +9,7 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const interaction = @import("interaction.zig");
+const shade_render = @import("shade_render.zig");
 const layout = @import("layout.zig");
 const launcher_app = @import("app.zig");
 const recent = @import("recent.zig");
@@ -699,6 +700,8 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
         const m_lbl = if (muted) "MIC MUTED" else if (app.shade.mic_active) "MIC LIVE" else "MIC MUTE";
         drawThemedPill(ctx, mic_tile, ctx.font(.caption), m_lbl, muted or app.shade.mic_active, hdr_bg);
     }
+    shade_render.drawHoldLockPill(ctx, lo, app.shade.pocket_hold_enabled);
+    shade_render.drawMediaVolumeStrip(ctx, lo, app.live_audio.playing, app.live_audio.title(), app.live_audio.volume_half_db, app.live_audio.volume_muted);
     const cr_tile = interaction.cleanRefreshTileRect(lo);
     if (!cr_tile.isEmpty()) {
         const cr_rad = @min(th.radius_pill, cr_tile.h / 2);

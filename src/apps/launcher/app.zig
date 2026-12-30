@@ -17,6 +17,9 @@ pub const SettingsSection = quick_shade.SettingsSection;
 pub const OpenSettingsSectionHook = quick_shade.OpenSettingsSectionHook;
 pub const CleanRefreshHook = quick_shade.CleanRefreshHook;
 pub const MicMuteHook = quick_shade.MicMuteHook;
+pub const PocketHoldHook = quick_shade.PocketHoldHook;
+pub const AudioControlHook = quick_shade.AudioControlHook;
+pub const ShadeAudioCmd = quick_shade.ShadeAudioCmd;
 pub const FrontlightPreset = quick_shade.FrontlightPreset;
 
 pub const PlayPauseHook = struct {
@@ -33,6 +36,8 @@ pub const LiveAudioStatus = struct {
     artist_len: u8 = 0,
     route: quick_shade.AudioRoute = .se_3_5mm,
     desktop_amp_active: bool = false,
+    volume_half_db: i16 = -40,
+    volume_muted: bool = false,
 
     pub fn title(self: *const LiveAudioStatus) []const u8 {
         return self.title_buf[0..self.title_len];
@@ -96,6 +101,13 @@ pub const Action = union(enum) {
     shade_toggle_wifi,
     shade_toggle_bt,
     shade_toggle_mic_mute,
+    shade_toggle_pocket_hold,
+    shade_audio_prev,
+    shade_audio_play_pause,
+    shade_audio_next,
+    shade_volume_down,
+    shade_volume_up,
+    shade_toggle_mute,
     shade_clean_refresh,
     mini_bar_toggle_play_pause,
     open_settings_section: quick_shade.SettingsSection,
@@ -157,6 +169,22 @@ pub const LauncherApp = struct {
     pub fn syncMicStatus(self: *LauncherApp, active: bool, muted: bool) void {
         if (self.shade.syncMicStatus(active, muted)) {
             self.dirty_refresh = .fast_du;
+        }
+    }
+
+    pub fn attachPocketHoldHook(self: *LauncherApp, hook: PocketHoldHook) void {
+        self.shade.attachPocketHoldHook(hook);
+    }
+
+    pub fn attachAudioControlHook(self: *LauncherApp, hook: AudioControlHook) void {
+        self.shade.attachAudioControlHook(hook);
+    }
+
+    pub fn syncAudioVolume(self: *LauncherApp, volume_half_db: i16, muted: bool) void {
+        if (self.live_audio.volume_half_db != volume_half_db or self.live_audio.volume_muted != muted) {
+            self.live_audio.volume_half_db = volume_half_db;
+            self.live_audio.volume_muted = muted;
+            if (self.shade.open and self.dirty_refresh == .none) self.dirty_refresh = .fast_du;
         }
     }
 
@@ -295,6 +323,42 @@ pub const LauncherApp = struct {
             },
             .shade_toggle_mic_mute => {
                 self.shade.toggleMicMute();
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_toggle_pocket_hold => {
+                self.shade.togglePocketHold();
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_audio_prev => {
+                self.shade.requestAudioCmd(.prev_track);
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_audio_play_pause => {
+                self.live_audio.playing = !self.live_audio.playing;
+                if (self.play_pause_hook) |hook| {
+                    hook.toggle_play_pause_fn(hook.ctx);
+                } else {
+                    self.shade.requestAudioCmd(.toggle_play_pause);
+                }
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_audio_next => {
+                self.shade.requestAudioCmd(.next_track);
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_volume_down => {
+                self.live_audio.volume_half_db = @max(self.live_audio.volume_half_db - 2, -199);
+                self.shade.requestAudioCmd(.volume_down);
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_volume_up => {
+                self.live_audio.volume_half_db = @min(self.live_audio.volume_half_db + 2, 0);
+                self.shade.requestAudioCmd(.volume_up);
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_toggle_mute => {
+                self.live_audio.volume_muted = !self.live_audio.volume_muted;
+                self.shade.requestAudioCmd(.toggle_mute);
                 self.dirty_refresh = .fast_du;
             },
             .shade_clean_refresh => {

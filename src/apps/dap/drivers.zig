@@ -96,6 +96,7 @@ pub const AudioSignalMirrorBridge = struct {
         if (changed) {
             app.dirty_refresh = .fast_du;
         }
+        app.syncCpu1PlayedFrames(mirror.tx_frames);
         if (mirror.micPeakDbfsDc()) |pk| {
             if (app.recorder.backend_attached and app.recorder.state == .recording) {
                 app.feedRecorderPeak(recorder_dt_ms, pk);
@@ -170,6 +171,33 @@ pub const PcmStagingRing = struct {
         pcmBarrier();
         self.ctrl.stream_active = 1;
         pcmBarrier();
+    }
+
+    /// Seamless format-matched gapless handoff: updates `track_id` in place without
+    /// tearing down `stream_active` or bumping `generation` when sample rate, bit depth,
+    /// and channel count match. Falls back to `beginTrack` on format change or stopped ring.
+    pub fn beginTrackGapless(
+        self: *const PcmStagingRing,
+        track_id: u32,
+        sample_rate_hz: u32,
+        bit_depth: u8,
+        channels: u8,
+    ) bool {
+        const eff_sr: u32 = if (sample_rate_hz > 0) sample_rate_hz else 48_000;
+        const eff_bps: u8 = if (bit_depth > 0) bit_depth else 16;
+        const eff_ch: u8 = if (channels > 0) channels else 2;
+        if (self.ctrl.magic == pcm_staging_magic and
+            self.ctrl.stream_active != 0 and
+            self.ctrl.sample_rate_hz == eff_sr and
+            self.ctrl.bit_depth == eff_bps and
+            self.ctrl.channels == eff_ch)
+        {
+            self.ctrl.track_id = track_id;
+            pcmBarrier();
+            return true;
+        }
+        self.beginTrack(track_id, eff_sr, eff_bps, eff_ch);
+        return false;
     }
 
     pub fn stopStream(self: *const PcmStagingRing) void {
@@ -938,4 +966,21 @@ test "AudioBridge separates EQ headroom from ReplayGain preamp and publishes DAC
     try std.testing.expectEqual(@as(i16, 96), ext.thdComp().c2_ch1);
     try std.testing.expectEqual(@as(u8, 1), ext.mic_muted);
     try std.testing.expectEqual(@as(?i16, -625), ext.replayGainTags().track_gain_centi_db);
+}
+
+test "PcmStagingRing.beginTrackGapless preserves stream_active and generation when format matches" {
+    var ctrl: PcmStagingCtrl = .{};
+    var buf: [64]u32 = @splat(0);
+    const ring = PcmStagingRing.fromSlice(&ctrl, &buf);
+    ring.beginTrack(10, 48_000, 24, 2);
+    const gen_after_t1 = ctrl.generation;
+    try std.testing.expect(ring.writeStereoFrame(1000, -1000));
+    try std.testing.expect(ring.beginTrackGapless(11, 48_000, 24, 2));
+    try std.testing.expectEqual(gen_after_t1, ctrl.generation);
+    try std.testing.expectEqual(@as(u8, 1), ctrl.stream_active);
+    try std.testing.expectEqual(@as(u32, 11), ctrl.track_id);
+    try std.testing.expectEqual(@as(u32, 2), ring.availableWords());
+    try std.testing.expect(!ring.beginTrackGapless(12, 96_000, 24, 2));
+    try std.testing.expectEqual(gen_after_t1 +% 1, ctrl.generation);
+    try std.testing.expectEqual(@as(u32, 96_000), ctrl.sample_rate_hz);
 }

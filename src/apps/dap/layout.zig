@@ -38,6 +38,10 @@ pub const Layout = struct {
     lib_pager_label: Rect = .{},
     lib_pager_next: Rect = .{},
     lib_scrollbar: Rect = .{},
+    lib_az_rail: Rect = .{},
+    lib_drill_bar: Rect = .{},
+    lib_drill_back: Rect = .{},
+    lib_drill_play_all: Rect = .{},
 
     // Screen 2: Now Playing
     np_art: Rect = .{},
@@ -108,6 +112,9 @@ pub const Layout = struct {
     safety_modal_card: Rect = .{},
     safety_modal_cancel: Rect = .{},
     safety_modal_confirm: Rect = .{},
+    err_banner: Rect = .{},
+    err_skip_btn: Rect = .{},
+    err_dismiss_btn: Rect = .{},
 
     pub fn compute(w: u16, h: u16, has_lockout: bool) Layout {
         var lo: Layout = .{
@@ -136,6 +143,7 @@ pub const Layout = struct {
         computeOutputAmp(&lo, body, has_lockout);
         computeRecorder(&lo, body);
         computeTrackModals(&lo);
+        computeErrorBanner(&lo);
         return lo;
     }
 
@@ -148,6 +156,48 @@ pub const Layout = struct {
     }
 
     /// Returns the full touch hit rect for Library track `row_idx`.
+    pub fn libraryListFor(self: *const Layout, drilled: bool) Rect {
+        if (!drilled or self.lib_drill_bar.isEmpty()) return self.lib_list;
+        const dy = self.lib_drill_bar.h +| 8;
+        if (self.lib_list.h <= dy) return .{};
+        return Rect.init(self.lib_list.x, self.lib_list.y +| dy, self.lib_list.w, self.lib_list.h -| dy);
+    }
+
+    pub fn libraryRowCardFor(self: *const Layout, row_idx: usize, drilled: bool) Rect {
+        const list = self.libraryListFor(drilled);
+        if (list.isEmpty() or self.lib_row_h == 0) return .{};
+        const y_off: u32 = @as(u32, @intCast(row_idx)) * self.lib_row_h;
+        if (y_off + self.lib_row_h > list.h) return .{};
+        const card_h = self.lib_row_h -| self.lib_row_gap;
+        if (card_h < 24) return .{};
+        return Rect.init(list.x, list.y +| @as(u16, @intCast(y_off)), list.w, card_h);
+    }
+
+    pub fn libraryRowHitFor(self: *const Layout, row_idx: usize, drilled: bool) Rect {
+        const list = self.libraryListFor(drilled);
+        if (list.isEmpty() or self.lib_row_h == 0) return .{};
+        const y_off: u32 = @as(u32, @intCast(row_idx)) * self.lib_row_h;
+        if (y_off + self.lib_row_h > list.h) return .{};
+        return Rect.init(list.x, list.y +| @as(u16, @intCast(y_off)), list.w, self.lib_row_h);
+    }
+
+    fn computeErrorBanner(lo: *Layout) void {
+        const w = lo.viewport.w;
+        const h = lo.viewport.h;
+        if (w < 240 or h < 240) return;
+        const bh: u16 = if (lo.compact) 82 else 96;
+        const pad: u16 = if (lo.compact) 12 else 24;
+        const nav_top: u16 = if (!lo.nav_bar.isEmpty()) lo.nav_bar.y else h;
+        if (nav_top <= bh + 12) return;
+        lo.err_banner = Rect.init(pad, nav_top -| bh -| 10, w -| (pad * 2), bh);
+        const btn_h: u16 = if (lo.compact) 34 else 40;
+        const btn_y: u16 = lo.err_banner.y +| (lo.err_banner.h -| btn_h) / 2;
+        const dis_w: u16 = if (lo.compact) 84 else 116;
+        const skip_w: u16 = if (lo.compact) 96 else 132;
+        lo.err_dismiss_btn = Rect.init(lo.err_banner.right() -| 12 -| dis_w, btn_y, dis_w, btn_h);
+        lo.err_skip_btn = Rect.init(lo.err_dismiss_btn.x -| 10 -| skip_w, btn_y, skip_w, btn_h);
+    }
+
     pub fn libraryRowHit(self: *const Layout, row_idx: usize) Rect {
         if (self.lib_list.isEmpty() or self.lib_row_h == 0) return .{};
         const ry_u32: u32 = @as(u32, self.lib_list.y) + @as(u32, @intCast(row_idx)) * self.lib_row_h;
@@ -214,7 +264,15 @@ pub const Layout = struct {
             lo.lib_row_gap = 10;
             if (list_bottom > list_top + pager_h + 88 and w > 40) {
                 const list_h = list_bottom -| list_top -| (pager_h + 8);
-                lo.lib_list = Rect.init(20, list_top, w -| 40, list_h);
+                const az_w: u16 = if (w >= 640) 28 else 0;
+                lo.lib_list = Rect.init(20, list_top, w -| 40 -| (if (az_w > 0) az_w + 6 else 0), list_h);
+                if (az_w > 0) {
+                    lo.lib_az_rail = Rect.init(w -| 16 -| az_w, list_top, az_w, list_h);
+                }
+                const drill_h: u16 = 46;
+                lo.lib_drill_bar = Rect.init(20, list_top, lo.lib_list.w, drill_h);
+                lo.lib_drill_back = Rect.init(20, list_top +| 4, 116, drill_h -| 8);
+                lo.lib_drill_play_all = Rect.init(lo.lib_drill_bar.right() -| 144, list_top +| 4, 144, drill_h -| 8);
                 const py = lo.lib_list.bottom() +| 8;
                 const pw: u16 = 180;
                 lo.lib_pager_prev = Rect.init(20, py, pw, pager_h);
@@ -251,6 +309,12 @@ pub const Layout = struct {
         lo.lib_list = list_area;
         lo.lib_row_h = 68;
         lo.lib_row_gap = 8;
+        if (list_area.h >= 120 and list_area.w >= 200) {
+            const dh: u16 = 38;
+            lo.lib_drill_bar = Rect.init(list_area.x, list_area.y, list_area.w, dh);
+            lo.lib_drill_back = Rect.init(list_area.x, list_area.y +| 3, 84, dh -| 6);
+            lo.lib_drill_play_all = Rect.init(list_area.right() -| 104, list_area.y +| 3, 104, dh -| 6);
+        }
         if (list_area.w >= 120 and list_area.h >= 120) {
             const cw = @min(list_area.w -| 16, 360);
             const ch: u16 = 124;

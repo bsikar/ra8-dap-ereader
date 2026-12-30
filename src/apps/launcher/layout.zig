@@ -88,6 +88,15 @@ pub const Layout = struct {
     shade_toggles: [4]Rect,
     shade_preset_band: Rect,
     shade_presets: [4]Rect,
+    shade_media_strip: Rect = .{},
+    shade_media_title: Rect = .{},
+    shade_media_prev: Rect = .{},
+    shade_media_play: Rect = .{},
+    shade_media_next: Rect = .{},
+    shade_vol_down: Rect = .{},
+    shade_vol_label: Rect = .{},
+    shade_vol_up: Rect = .{},
+    shade_vol_mute: Rect = .{},
 
     /// Computes layout using the default E-Paper screen padding (`Theme.epaper_light.pad_screen`).
     pub fn computeDefault(w: u16, h: u16) Layout {
@@ -261,7 +270,7 @@ pub const Layout = struct {
             .{};
 
         // 5. Pull-down Quick Controls Shade (clears core_cards[2..3].bottom() = 500; sliders x=148 y=148/220)
-        const shade_max_h: u16 = if (compact) 404 else 544;
+        const shade_max_h: u16 = if (compact) 456 else 588;
         const shade_h: u16 = @min(h, shade_max_h);
         const sh_split = root.splitTop(shade_h);
         const shade_panel = sh_split.top;
@@ -308,11 +317,56 @@ pub const Layout = struct {
             shade_presets[i] = shade_preset_band.gridCell(4, 1, @intCast(i), 0, tile_gap, 0);
         }
 
+        const media_y: u16 = shade_preset_band.bottom() +| (if (compact) @as(u16, 8) else 12);
+        const media_h: u16 = if (compact) 44 else 56;
+        const shade_media_strip: Rect = if (media_y +| media_h +| 20 <= shade_h and w > tile_margin *| 2)
+            Rect.init(tile_margin, media_y, w -| (tile_margin *| 2), media_h)
+        else
+            .{};
+        var shade_media_title: Rect = .{};
+        var shade_media_prev: Rect = .{};
+        var shade_media_play: Rect = .{};
+        var shade_media_next: Rect = .{};
+        var shade_vol_down: Rect = .{};
+        var shade_vol_label: Rect = .{};
+        var shade_vol_up: Rect = .{};
+        var shade_vol_mute: Rect = .{};
+        if (!shade_media_strip.isEmpty()) {
+            const inner = shade_media_strip.insetXY(if (compact) 6 else 10, if (compact) 5 else 7);
+            const btn_w: u16 = if (compact) 38 else 58;
+            const mute_w: u16 = if (compact) 52 else 78;
+            const vlbl_w: u16 = if (compact) 54 else 82;
+            const gap_m: u16 = if (compact) 4 else 8;
+            var rem_m = inner;
+            const s_mute = rem_m.splitRight(@min(mute_w, rem_m.w));
+            shade_vol_mute = s_mute.right;
+            rem_m = s_mute.rest.splitRight(@min(gap_m, s_mute.rest.w)).rest;
+            const s_vup = rem_m.splitRight(@min(btn_w, rem_m.w));
+            shade_vol_up = s_vup.right;
+            rem_m = s_vup.rest.splitRight(@min(gap_m, s_vup.rest.w)).rest;
+            const s_vlbl = rem_m.splitRight(@min(vlbl_w, rem_m.w));
+            shade_vol_label = s_vlbl.right;
+            rem_m = s_vlbl.rest.splitRight(@min(gap_m, s_vlbl.rest.w)).rest;
+            const s_vdn = rem_m.splitRight(@min(btn_w, rem_m.w));
+            shade_vol_down = s_vdn.right;
+            rem_m = s_vdn.rest.splitRight(@min(gap_m * 2, s_vdn.rest.w)).rest;
+            const s_nxt = rem_m.splitRight(@min(btn_w, rem_m.w));
+            shade_media_next = s_nxt.right;
+            rem_m = s_nxt.rest.splitRight(@min(gap_m, s_nxt.rest.w)).rest;
+            const s_ply = rem_m.splitRight(@min(btn_w, rem_m.w));
+            shade_media_play = s_ply.right;
+            rem_m = s_ply.rest.splitRight(@min(gap_m, s_ply.rest.w)).rest;
+            const s_prv = rem_m.splitRight(@min(btn_w, rem_m.w));
+            shade_media_prev = s_prv.right;
+            rem_m = s_prv.rest.splitRight(@min(gap_m, s_prv.rest.w)).rest;
+            if (rem_m.w >= 40) shade_media_title = rem_m;
+        }
+
         const handle_want: u16 = if (compact) 72 else 88;
         const handle_w: u16 = @min(handle_want, w);
         const handle_h: u16 = 6;
         const shade_handle: Rect = if (shade_h >= 24)
-            Rect.init((w -| handle_w) / 2, shade_h -| 18, handle_w, handle_h)
+            Rect.init((w -| handle_w) / 2, shade_h -| 16, handle_w, handle_h)
         else
             .{};
 
@@ -376,6 +430,15 @@ pub const Layout = struct {
             .shade_toggles = shade_toggles,
             .shade_preset_band = shade_preset_band,
             .shade_presets = shade_presets,
+            .shade_media_strip = shade_media_strip,
+            .shade_media_title = shade_media_title,
+            .shade_media_prev = shade_media_prev,
+            .shade_media_play = shade_media_play,
+            .shade_media_next = shade_media_next,
+            .shade_vol_down = shade_vol_down,
+            .shade_vol_label = shade_vol_label,
+            .shade_vol_up = shade_vol_up,
+            .shade_vol_mute = shade_vol_mute,
         };
     }
 };

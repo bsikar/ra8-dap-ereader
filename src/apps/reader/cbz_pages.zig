@@ -7,6 +7,7 @@
 //! page rect via `cbz_decoder.loadAndCompositeSpread`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
 const cbz_mod = @import("cbz_adapter.zig");
 const decoder = @import("cbz_decoder.zig");
@@ -119,7 +120,7 @@ pub const Gray4PageCache = struct {
         return self.backing[off .. off + self.slot_stride];
     }
 
-    pub fn lookup(
+    pub noinline fn lookup(
         self: *Gray4PageCache,
         book_tag: u64,
         page_index: u32,
@@ -142,7 +143,7 @@ pub const Gray4PageCache = struct {
         return null;
     }
 
-    pub fn allocSlot(
+    pub noinline fn allocSlot(
         self: *Gray4PageCache,
         book_tag: u64,
         page_index: u32,
@@ -156,12 +157,7 @@ pub const Gray4PageCache = struct {
         var found_free = false;
         var oldest_seq: u32 = std.math.maxInt(u32);
         for (self.slots[0..self.slot_count], 0..) |sl, idx| {
-            if (sl.valid and sl.book_tag == book_tag and sl.page_index == page_index and sl.generation == generation) {
-                chosen = idx;
-                found_free = true;
-                break;
-            }
-            if (!sl.valid) {
+            if (!sl.valid or (sl.book_tag == book_tag and sl.page_index == page_index and sl.generation == generation)) {
                 chosen = idx;
                 found_free = true;
                 break;
@@ -188,42 +184,43 @@ pub const Gray4PageCache = struct {
         return self.slotSlice(chosen)[0..byte_len];
     }
 
+    noinline fn copyGray4Rect(src: []const u8, src_stride: usize, sx0: usize, sy0: usize, dst: []u8, dst_stride: usize, dx0: usize, dy0: usize, w: usize, h: usize) void {
+        if ((sx0 & 1) == 0 and (dx0 & 1) == 0 and (w & 1) == 0) {
+            const cb = w >> 1;
+            for (0..h) |ry| {
+                @memcpy(dst[(dy0 + ry) * dst_stride + (dx0 >> 1) ..][0..cb], src[(sy0 + ry) * src_stride + (sx0 >> 1) ..][0..cb]);
+            }
+            return;
+        }
+        for (0..h) |ry| {
+            const srow = src[(sy0 + ry) * src_stride ..];
+            const drow = dst[(dy0 + ry) * dst_stride ..];
+            for (0..w) |rx| {
+                const sx = sx0 + rx;
+                const sb = srow[sx >> 1];
+                const g4: u8 = if ((sx & 1) == 0) (sb >> 4) else (sb & 0x0F);
+                const dx = dx0 + rx;
+                const bi = dx >> 1;
+                drow[bi] = if ((dx & 1) == 0) (drow[bi] & 0x0F) | (g4 << 4) else (drow[bi] & 0xF0) | g4;
+            }
+        }
+    }
+
     /// Fast 2-pixel-per-byte blit from cached packed `gray4` buffer into `surf` at `rect`.
     pub noinline fn blitToSurface(src: []const u8, w: u16, h: u16, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
         if (w == 0 or h == 0 or rect.w != w or rect.h != h) return false;
         const src_stride = ui_gfx.Surface.bytesPerRow(w, .gray4);
         if (src.len < src_stride * @as(usize, h)) return false;
         if (surf.format == .gray4 and surf.pixels != null) {
-            const fb = surf.pixels.?;
             const gx0: usize = @as(usize, surf.clip.x) + rect.x;
             const gy0: usize = @as(usize, surf.clip.y) + rect.y;
             const max_w: usize = if (gx0 < surf.fb_w) @min(@as(usize, w), surf.fb_w - gx0) else 0;
             const max_h: usize = if (gy0 < surf.fb_h) @min(@as(usize, h), surf.fb_h - gy0) else 0;
-            if ((gx0 & 1) == 0 and (max_w & 1) == 0) {
-                const copy_bytes = max_w >> 1;
-                const dst_x_byte = gx0 >> 1;
-                for (0..max_h) |dy| {
-                    const dst_off = (gy0 + dy) * surf.stride_bytes + dst_x_byte;
-                    const src_off = dy * src_stride;
-                    @memcpy(fb[dst_off .. dst_off + copy_bytes], src[src_off .. src_off + copy_bytes]);
-                }
-                surf.markDirtyLocal(rect);
-                return true;
-            }
-            for (0..max_h) |dy| {
-                const src_row = src[dy * src_stride ..];
-                const dst_row = fb[(gy0 + dy) * surf.stride_bytes ..];
-                for (0..max_w) |dx| {
-                    const sb = src_row[dx >> 1];
-                    const g4: u8 = if ((dx & 1) == 0) (sb >> 4) else (sb & 0x0F);
-                    const gx = gx0 + dx;
-                    const bi = gx >> 1;
-                    dst_row[bi] = if ((gx & 1) == 0) (dst_row[bi] & 0x0F) | (g4 << 4) else (dst_row[bi] & 0xF0) | g4;
-                }
-            }
+            copyGray4Rect(src, src_stride, 0, 0, surf.pixels.?, surf.stride_bytes, gx0, gy0, max_w, max_h);
             surf.markDirtyLocal(rect);
             return true;
         }
+        if (builtin.os.tag == .freestanding) return false;
         for (0..h) |dy| {
             const src_row = src[dy * src_stride ..];
             for (0..w) |dx| {
@@ -238,37 +235,50 @@ pub const Gray4PageCache = struct {
     /// Snapshot rendered packed `gray4` pixels from `surf` at `rect` into `dst`.
     pub noinline fn captureFromSurface(surf: *const ui_gfx.Surface, rect: ui_gfx.Rect, dst: []u8) bool {
         if (rect.w == 0 or rect.h == 0 or surf.format != .gray4 or surf.pixels == null) return false;
-        const fb = surf.pixels.?;
         const dst_stride = ui_gfx.Surface.bytesPerRow(rect.w, .gray4);
-        if (dst.len < dst_stride * @as(usize, rect.h)) return false;
+        const total = dst_stride * @as(usize, rect.h);
+        if (dst.len < total) return false;
         const gx0: usize = @as(usize, surf.clip.x) + rect.x;
         const gy0: usize = @as(usize, surf.clip.y) + rect.y;
         if (gx0 + rect.w > surf.fb_w or gy0 + rect.h > surf.fb_h) return false;
-        if ((gx0 & 1) == 0 and (rect.w & 1) == 0) {
-            const copy_bytes = @as(usize, rect.w) >> 1;
-            const src_x_byte = gx0 >> 1;
-            for (0..rect.h) |dy| {
-                const src_off = (gy0 + dy) * surf.stride_bytes + src_x_byte;
-                const dst_off = dy * dst_stride;
-                @memcpy(dst[dst_off .. dst_off + copy_bytes], fb[src_off .. src_off + copy_bytes]);
-            }
-            return true;
-        }
-        for (0..rect.h) |dy| {
-            const src_row = fb[(gy0 + dy) * surf.stride_bytes ..];
-            const dst_row = dst[dy * dst_stride ..];
-            @memset(dst_row[0..dst_stride], 0);
-            for (0..rect.w) |dx| {
-                const gx = gx0 + dx;
-                const sb = src_row[gx >> 1];
-                const g4: u8 = if ((gx & 1) == 0) (sb >> 4) else (sb & 0x0F);
-                const bi = dx >> 1;
-                dst_row[bi] = if ((dx & 1) == 0) (dst_row[bi] & 0x0F) | (g4 << 4) else (dst_row[bi] & 0xF0) | g4;
-            }
-        }
+        if (((gx0 | rect.w) & 1) != 0) @memset(dst[0..total], 0);
+        copyGray4Rect(surf.pixels.?, surf.stride_bytes, gx0, gy0, dst, dst_stride, 0, 0, rect.w, rect.h);
         return true;
     }
 };
+
+pub const RenderErrorInfo = struct {
+    err: DecodeError,
+    format: decoder.ImageFormat = .unknown,
+    width: u32 = 0,
+    height: u32 = 0,
+    page_index: usize = 0,
+};
+
+pub fn describeDecodeError(err: DecodeError) []const u8 {
+    return switch (err) {
+        error.UnsupportedFormat => "Unsupported format",
+        error.UnsupportedProgressive => "Unsupported progressive JPEG",
+        error.UnsupportedArithmetic => "Unsupported arithmetic JPEG",
+        error.UnsupportedColorSpace => "Unsupported color space",
+        error.UnsupportedInterlaced => "Unsupported interlaced image",
+        error.UnsupportedBitDepth => "Unsupported bit depth",
+        error.InvalidJpeg => "Corrupt JPEG",
+        error.InvalidPng => "Corrupt PNG",
+        error.InvalidPgm => "Corrupt PGM",
+        error.InvalidWebp => "Corrupt WebP",
+        error.InvalidDeflate => "Corrupt deflate stream",
+        error.TruncatedInput => "Truncated image",
+        error.BufferTooSmall => "Decode buffer too small",
+        error.InvalidDimensions => "Dimensions out of range",
+        error.InvalidCropRect => "Invalid crop rect",
+        error.IoFailed => "Archive read failed",
+    };
+}
+
+pub fn formatName(fmt: decoder.ImageFormat) []const u8 {
+    return ([5][]const u8{ "", "JPEG", "PNG", "PGM", "WebP" })[@backingInt(fmt)];
+}
 
 pub const CbzPageRenderer = struct {
     loader: ?CbzPageLoaderHook = null,
@@ -278,7 +288,42 @@ pub const CbzPageRenderer = struct {
     page_generation: u32 = 1,
     cache_book_tag: u64 = 0x4342_5A30,
     last_error: ?DecodeError = null,
+    last_error_info: ?RenderErrorInfo = null,
     pages_drawn: u32 = 0,
+
+    pub fn formatErrorMessage(self: *const CbzPageRenderer, out: []u8) []const u8 {
+        const err = self.last_error orelse {
+            if (self.bufs == null) return "Image decode buffer unavailable";
+            if (self.loader == null and self.resident_archive.len == 0) return "Archive reader unavailable";
+            return "Unable to render image page";
+        };
+        const base = describeDecodeError(err);
+        if (self.last_error_info) |info| {
+            const fnm = formatName(info.format);
+            const has_dim = info.width > 0 and info.height > 0;
+            if (has_dim or fnm.len > 0) {
+                var w = ui_gfx.fmt.SliceWriter.init(out);
+                w.writeSlice(base);
+                w.writeSlice(" (");
+                if (has_dim) {
+                    w.writeUint(info.width);
+                    w.writeByte('x');
+                    w.writeUint(info.height);
+                    if (fnm.len > 0) w.writeByte(' ');
+                }
+                if (fnm.len > 0) w.writeSlice(fnm);
+                w.writeByte(')');
+                return w.written();
+            }
+        }
+        return base;
+    }
+
+    noinline fn failErr(self: *CbzPageRenderer, err: DecodeError, w: u32, h: u32, page_index: usize) bool {
+        self.last_error = err;
+        self.last_error_info = .{ .err = err, .width = w, .height = h, .page_index = page_index };
+        return false;
+    }
 
     pub fn bumpGeneration(self: *CbzPageRenderer) void {
         self.page_generation +%= 1;
@@ -286,13 +331,13 @@ pub const CbzPageRenderer = struct {
     }
 
     /// Explicit host loader if attached, else a loader over `resident_archive`.
-    pub fn effectiveLoader(self: *CbzPageRenderer) ?CbzPageLoaderHook {
+    pub noinline fn effectiveLoader(self: *CbzPageRenderer) ?CbzPageLoaderHook {
         if (self.loader) |l| return l;
         if (self.resident_archive.len == 0) return null;
         return .{ .ctx = self, .read_entry = readResident };
     }
 
-    fn cbzBookTag(self: *const CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, zoom: reader_mod.ZoomState) u64 {
+    noinline fn cbzBookTag(self: *const CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, zoom: reader_mod.ZoomState) u64 {
         const tag_rtl: u64 = if (cbz.rtl) 1 else 0;
         const tag_mode: u64 = @as(u64, @backingInt(cbz.spread_mode)) << 1;
         const tag_wide: u64 = @as(u64, @backingInt(cbz.wide_spread_mode)) << 3;
@@ -300,6 +345,31 @@ pub const CbzPageRenderer = struct {
         const tag_cnt: u64 = @as(u64, @intCast(cbz.page_count)) << 8;
         const p0_off: u64 = if (cbz.page_count > 0) cbz.pages[0].archive_offset else 0;
         return self.cache_book_tag ^ tag_rtl ^ tag_mode ^ tag_wide ^ tag_cov ^ tag_cnt ^ (p0_off << 24) ^ zoom_blit_mod.zoomCacheTag(zoom);
+    }
+
+    noinline fn drawSpreadSlot(cbz: *const cbz_mod.CbzAdapter, slot: cbz_mod.SpreadSlot, hook: CbzPageLoaderHook, bufs: CbzRenderBuffers, zoom: reader_mod.ZoomState, rot90: bool, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) DecodeError!void {
+        const p0 = &cbz.pages[slot.primary_page];
+        const secondary: ?decoder.SpreadPageRef = if (slot.secondary_page) |si|
+            .{ .entry_offset = cbz.pages[si].archive_offset, .compressed_size = cbz.pages[si].compressed_size }
+        else
+            null;
+        return decoder.loadAndCompositeSpread(
+            hook,
+            .{ .entry_offset = p0.archive_offset, .compressed_size = p0.compressed_size, .half_crop = mapHalfCrop(slot.half_split) },
+            secondary,
+            surf,
+            rect,
+            bufs.io_scratch,
+            bufs.gray8_scratch,
+            bufs.decode_scratch,
+            .{
+                .rtl = cbz.rtl,
+                .gutter_crop_pct = slot.gutter_crop_pct,
+                .dither = bufs.dither,
+                .zoom = .{ .scale_pct = zoom.scale_pct, .pan_x = zoom.pan_x, .pan_y = zoom.pan_y },
+                .rotate_90 = rot90,
+            },
+        );
     }
 
     fn mapHalfCrop(hc: cbz_mod.HalfSplit) decoder.HalfCrop {
@@ -311,7 +381,7 @@ pub const CbzPageRenderer = struct {
     }
 
     /// Decodes spread `spread_idx` of `cbz` at 100% zoom into `rect` on `surf`.
-    pub noinline fn renderSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
+    pub fn renderSpread(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, spread_idx: usize, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
         return self.renderSpreadWithViewport(cbz, spread_idx, .{}, surf, rect);
     }
 
@@ -324,8 +394,8 @@ pub const CbzPageRenderer = struct {
         surf: *ui_gfx.Surface,
         rect: ui_gfx.Rect,
     ) bool {
-        const bufs = self.bufs orelse return false;
-        const hook = self.effectiveLoader() orelse return false;
+        const bufs = self.bufs orelse return self.failErr(error.BufferTooSmall, 0, 0, spread_idx);
+        const hook = self.effectiveLoader() orelse return self.failErr(error.IoFailed, 0, 0, spread_idx);
         const slot = cbz.spreadAt(spread_idx) orelse return false;
         const book_tag = self.cbzBookTag(cbz, zoom);
         const page_u32: u32 = @intCast(spread_idx);
@@ -341,34 +411,9 @@ pub const CbzPageRenderer = struct {
         }
 
         const p0 = &cbz.pages[slot.primary_page];
-        const secondary: ?decoder.SpreadPageRef = if (slot.secondary_page) |si|
-            .{ .entry_offset = cbz.pages[si].archive_offset, .compressed_size = cbz.pages[si].compressed_size }
-        else
-            null;
         const rot90 = (cbz.wide_spread_mode == .rotate_90) and slot.is_landscape_solo and slot.secondary_page == null;
-        decoder.loadAndCompositeSpread(
-            hook,
-            .{
-                .entry_offset = p0.archive_offset,
-                .compressed_size = p0.compressed_size,
-                .half_crop = mapHalfCrop(slot.half_split),
-            },
-            secondary,
-            surf,
-            rect,
-            bufs.io_scratch,
-            bufs.gray8_scratch,
-            bufs.decode_scratch,
-            .{
-                .rtl = cbz.rtl,
-                .gutter_crop_pct = slot.gutter_crop_pct,
-                .dither = bufs.dither,
-                .zoom = .{ .scale_pct = zoom.scale_pct, .pan_x = zoom.pan_x, .pan_y = zoom.pan_y },
-                .rotate_90 = rot90,
-            },
-        ) catch |err| {
-            self.last_error = err;
-            return false;
+        drawSpreadSlot(cbz, slot, hook, bufs, zoom, rot90, surf, rect) catch |err| {
+            return self.failErr(err, p0.width_px, p0.fullHeightPx(), slot.primary_page);
         };
 
         if (self.page_cache) |cache| {
@@ -379,6 +424,7 @@ pub const CbzPageRenderer = struct {
         }
 
         self.last_error = null;
+        self.last_error_info = null;
         self.pages_drawn +|= 1;
         return true;
     }
@@ -392,9 +438,10 @@ pub const CbzPageRenderer = struct {
         surf: *ui_gfx.Surface,
         rect: ui_gfx.Rect,
     ) bool {
-        const bufs = self.bufs orelse return false;
-        const hook = self.effectiveLoader() orelse return false;
-        const ok = longstrip_mod.compositeLongstripViewport(
+        const bufs = self.bufs orelse return self.failErr(error.BufferTooSmall, 0, 0, 0);
+        const hook = self.effectiveLoader() orelse return self.failErr(error.IoFailed, 0, 0, 0);
+        var err_out: ?DecodeError = null;
+        const ok = longstrip_mod.compositeLongstripViewportWithErr(
             cbz,
             hook,
             global_y,
@@ -405,10 +452,14 @@ pub const CbzPageRenderer = struct {
             bufs.gray8_scratch,
             bufs.decode_scratch,
             bufs.dither,
+            &err_out,
         );
         if (ok) {
             self.last_error = null;
+            self.last_error_info = null;
             self.pages_drawn +|= 1;
+        } else if (err_out) |e| {
+            _ = self.failErr(e, 0, 0, 0);
         }
         return ok;
     }
@@ -427,22 +478,7 @@ pub const CbzPageRenderer = struct {
         const dst = cache.allocSlot(book_tag, page_u32, self.page_generation, width, height, needed) orelse return false;
         @memset(dst, 0xFF);
         var surf = ui_gfx.Surface.init(width, height, dst, .gray4);
-        const p0 = &cbz.pages[slot.primary_page];
-        const secondary: ?decoder.SpreadPageRef = if (slot.secondary_page) |si|
-            .{ .entry_offset = cbz.pages[si].archive_offset, .compressed_size = cbz.pages[si].compressed_size }
-        else
-            null;
-        decoder.loadAndCompositeSpread(
-            hook,
-            .{ .entry_offset = p0.archive_offset, .compressed_size = p0.compressed_size },
-            secondary,
-            &surf,
-            surf.bounds(),
-            bufs.io_scratch,
-            bufs.gray8_scratch,
-            bufs.decode_scratch,
-            .{ .rtl = cbz.rtl, .gutter_crop_pct = slot.gutter_crop_pct, .dither = bufs.dither },
-        ) catch {
+        drawSpreadSlot(cbz, slot, hook, bufs, .{}, false, &surf, surf.bounds()) catch {
             cache.invalidateBook(book_tag);
             return false;
         };
@@ -459,13 +495,13 @@ pub const CbzPageRenderer = struct {
 /// `compressed_size` comes from the central directory (data-descriptor safe). SD hosts
 /// may pass a window read from the file starting at the local header with offset 0.
 pub noinline fn readLocalEntry(archive: []const u8, entry_offset: u64, compressed_size: u32, dst: []u8) DecodeError![]const u8 {
-    if (entry_offset > archive.len or archive.len - entry_offset < 30) return error.TruncatedInput;
+    if (entry_offset > archive.len or archive.len - @as(usize, @intCast(entry_offset)) < 30) return error.TruncatedInput;
     const lfh = archive[@intCast(entry_offset)..];
     if (std.mem.readInt(u32, lfh[0..4], .little) != 0x0403_4b50) return error.IoFailed;
     const method = std.mem.readInt(u16, lfh[8..10], .little);
-    const data_start: u64 = 30 + @as(u64, std.mem.readInt(u16, lfh[26..28], .little)) + std.mem.readInt(u16, lfh[28..30], .little);
-    if (data_start + compressed_size > lfh.len) return error.TruncatedInput;
-    const payload = lfh[@intCast(data_start)..][0..compressed_size];
+    const data_start: usize = 30 + @as(usize, std.mem.readInt(u16, lfh[26..28], .little)) + std.mem.readInt(u16, lfh[28..30], .little);
+    if (data_start > lfh.len or compressed_size > lfh.len - data_start) return error.TruncatedInput;
+    const payload = lfh[data_start..][0..compressed_size];
     switch (method) {
         0 => {
             if (payload.len > dst.len) return error.BufferTooSmall;
@@ -491,20 +527,19 @@ pub noinline fn indexCbzArchiveWithMeta(cbz: *cbz_mod.CbzAdapter, archive_bytes:
     var comic_off: ?u64 = null;
     var comic_comp_sz: u32 = 0;
 
-    var cur: u64 = cd.central_dir_offset;
-    const cd_end: u64 = @as(u64, cd.central_dir_offset) + @as(u64, cd.central_dir_size);
+    var cur: usize = @intCast(cd.central_dir_offset);
+    const cd_end: usize = @min(archive_bytes.len, cur +| @as(usize, @intCast(cd.central_dir_size)));
     var seen: u32 = 0;
     while (cur + 46 <= cd_end and seen < cd.total_records) : (seen += 1) {
-        const idx: usize = @intCast(cur);
-        if (std.mem.readInt(u32, archive_bytes[idx..][0..4], .little) != 0x0201_4b50) break;
-        const comp_sz = std.mem.readInt(u32, archive_bytes[idx + 20 ..][0..4], .little);
-        const name_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 28 ..][0..2], .little);
-        const extra_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 30 ..][0..2], .little);
-        const cmt_len: u64 = std.mem.readInt(u16, archive_bytes[idx + 32 ..][0..2], .little);
-        const lfh_off = std.mem.readInt(u32, archive_bytes[idx + 42 ..][0..4], .little);
+        if (std.mem.readInt(u32, archive_bytes[cur..][0..4], .little) != 0x0201_4b50) break;
+        const comp_sz = std.mem.readInt(u32, archive_bytes[cur + 20 ..][0..4], .little);
+        const name_len: usize = std.mem.readInt(u16, archive_bytes[cur + 28 ..][0..2], .little);
+        const extra_len: usize = std.mem.readInt(u16, archive_bytes[cur + 30 ..][0..2], .little);
+        const cmt_len: usize = std.mem.readInt(u16, archive_bytes[cur + 32 ..][0..2], .little);
+        const lfh_off = std.mem.readInt(u32, archive_bytes[cur + 42 ..][0..4], .little);
         const rec_end = cur + 46 + name_len + extra_len + cmt_len;
         if (rec_end > cd_end) break;
-        const name = archive_bytes[idx + 46 .. idx + 46 + @as(usize, @intCast(name_len))];
+        const name = archive_bytes[cur + 46 .. cur + 46 + name_len];
         cur = rec_end;
         if (name.len == 0 or name[name.len - 1] == '/') continue;
         if (comic_info_mod.isComicInfoName(name)) {
@@ -518,6 +553,8 @@ pub noinline fn indexCbzArchiveWithMeta(cbz: *cbz_mod.CbzAdapter, archive_bytes:
             cbz.addPage(name, lfh_off, comp_sz, dims.width, dims.height) catch {
                 cbz.truncated = true;
             };
+        } else if (isKnownUnsupportedImageName(name)) {
+            cbz.unsupported_image_count +|= 1;
         }
     }
 
@@ -534,18 +571,25 @@ pub noinline fn indexCbzArchiveWithMeta(cbz: *cbz_mod.CbzAdapter, archive_bytes:
 }
 
 /// Populates `cbz` with all supported image entries from a resident CBZ ZIP archive.
-pub noinline fn indexCbzArchive(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const u8) bool {
+pub fn indexCbzArchive(cbz: *cbz_mod.CbzAdapter, archive_bytes: []const u8) bool {
     return indexCbzArchiveWithMeta(cbz, archive_bytes) != null;
 }
 
-/// Returns true only for image extensions decoded by `cbz_decoder.zig` (JPEG, PNG, PGM P5).
-pub fn isSupportedImageName(name: []const u8) bool {
+noinline fn matchExt(name: []const u8, exts: []const []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
     const ext = name[dot..];
-    for ([_][]const u8{ ".jpg", ".jpeg", ".png", ".pgm" }) |e| {
-        if (std.ascii.eqlIgnoreCase(ext, e)) return true;
-    }
+    for (exts) |e| if (std.ascii.eqlIgnoreCase(ext, e)) return true;
     return false;
+}
+
+/// Returns true for image extensions decoded by `cbz_decoder.zig` (JPEG, PNG, WebP, PGM P5).
+pub fn isSupportedImageName(name: []const u8) bool {
+    return matchExt(name, &.{ ".jpg", ".jpeg", ".png", ".webp", ".pgm" });
+}
+
+/// Returns true for common image extensions not yet decoded (so CBZ open reports honest format error).
+pub fn isKnownUnsupportedImageName(name: []const u8) bool {
+    return matchExt(name, &.{ ".avif", ".heic", ".heif", ".jxl", ".bmp", ".gif", ".tif", ".tiff" });
 }
 
 const test_pgm = "P5\n4 4\n255\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
@@ -734,4 +778,20 @@ test "RA8FW-2427 & RA8FW-2428: indexCbzArchiveWithMeta probes real image dims an
     try std.testing.expectEqual(@as(?bool, false), meta.rtl);
     try std.testing.expect(!cbz.rtl);
     try std.testing.expectEqualStrings("Saga", meta.series());
+}
+
+test "RA8FW-2423 & RA8FW-2424: WebP supported extension and honest decode error formatting" {
+    try std.testing.expect(isSupportedImageName("001.webp"));
+    try std.testing.expect(isSupportedImageName("page_02.WEBP"));
+    try std.testing.expect(isKnownUnsupportedImageName("003.avif"));
+    try std.testing.expect(!isSupportedImageName("003.avif"));
+
+    var r = CbzPageRenderer{
+        .last_error = error.BufferTooSmall,
+        .last_error_info = .{ .err = error.BufferTooSmall, .format = .jpeg, .width = 1600, .height = 2400 },
+    };
+    var buf: [96]u8 = undefined;
+    const msg = r.formatErrorMessage(&buf);
+    try std.testing.expectEqualStrings("Decode buffer too small (1600x2400 JPEG)", msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "Book file not loaded") == null);
 }

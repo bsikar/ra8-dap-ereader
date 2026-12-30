@@ -593,6 +593,11 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
         self.dac.clearDcFault();
         self.ext_audio_fault_n = true;
         self.amp.pins.audio_fault_n = true;
+        self.u301_epd_iso.settle_violation_count = 0;
+        self.u304_tp_iso.settle_violation_count = 0;
+        self.u404_audio_iso.settle_violation_count = 0;
+        self.u424_dac_iso.settle_violation_count = 0;
+        self.cam_iso.settle_violation_count = 0;
         self.epd.hv_not_ready_faults = 0;
         self.pmic.seq_fault_count = 0;
         self.pmic.clearIsolationFaults();

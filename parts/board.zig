@@ -273,6 +273,7 @@ pub const EreaderState = struct {
     /// Raw external `AUDIO_FAULT_N` (`P008`) input independent of `ES9039Q2M` DC-offset fault
     /// so clearing DAC DC faults cleanly deasserts `AUDIO_FAULT_N` instead of self-AND latching.
     ext_audio_fault_n: bool = true,
+    sd_gpio_configured: bool = false,
     manual_frontlight_override: bool = false,
     in_gpio_sync: bool = false,
     now_ns: u64 = 0,
@@ -329,9 +330,9 @@ pub const EreaderState = struct {
     pub fn syncSdhiPresence(self: *EreaderState) void {
         const ctrl = self.sdhi_ref orelse return;
         const card = self.host_card_ref orelse return;
-        // Gate SDHI1 bus visibility on both card insertion AND Rev 1.1 U103/TMUX1511 IO enable
-        // (`SD_PWR_EN -> SD_READY` + `SD_IO_REQ`), preventing unsequenced t=0 SD access.
-        if (self.sd.card_present and self.sd.ioEnabled()) {
+        // Gate SDHI1 bus visibility on Rev 1.1 U103/TMUX1511 IO enable (`SD_PWR_EN -> SD_READY`
+        // + `SD_IO_REQ`) once firmware drives SD power GPIOs, while preserving host-only attach tests.
+        if (self.sd.card_present and (!self.sd_gpio_configured or self.sd.ioEnabled())) {
             ctrl.card = bus_line.line(card);
             self.sd.setMountedOnSdhi(true);
             const cap_blocks = card.capacity();
@@ -449,6 +450,9 @@ pub const EreaderState = struct {
             self.flash.setFlashStrobe(readPin(g, pins.flash_strobe));
         }
 
+        if (isPinOutput(g, pins.sd_pwr_en) or isPinOutput(g, pins.sd_io_req)) {
+            self.sd_gpio_configured = true;
+        }
         self.sd.setControlPinsAt(readPin(g, pins.sd_pwr_en), readPin(g, pins.sd_io_req), self.now_ns);
         self.syncSdhiPresence();
 
@@ -684,6 +688,9 @@ pub const EreaderState = struct {
                 self.epd.frontlight.set(0, 0);
             }
         } else |_| {}
+
+        // Re-evaluate SDHI1 presence after U103 SD_READY ramp ticks complete.
+        self.syncSdhiPresence();
 
         // Live SDHI1 block counters -> VirtualSdCard telemetry & dirty tracking.
         if (host.sdhiStats()) |st| {

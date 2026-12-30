@@ -207,7 +207,29 @@ pub const FreestandingClock = struct {
     }
 
     pub fn noteSleepMs(self: *FreestandingClock, mmio: board.hal_mmio.MmioBus, agt_slept_ms: u32) u32 {
+        const prev_cyc = self.last_cyccnt;
+        const prev_syst = self.last_systick;
         const active_ms = self.sampleDtMs(mmio, 0);
+        // If DWT or SysTick kept running across WFI (e.g. emulator or active core clock),
+        // trust the cycle-accurate core counter rather than letting a coarse AGT0 step inflate `now_ms`.
+        // Fall back to `agt_slept_ms` only when core counters genuinely froze (silicon WFI / Standby).
+        const min_live_cycles: u64 = cycles_per_ms / 20;
+        var core_clock_ran = (self.dwt_seen or self.systick_seen) and active_ms > 0;
+        if (!core_clock_ran and self.mmio_valid) {
+            if (self.dwt_seen) {
+                if ((self.last_cyccnt -% prev_cyc) >= min_live_cycles) core_clock_ran = true;
+            } else if (self.systick_seen) {
+                const rvr = mmio.read32(syst_rvr_addr) & syst_val_mask;
+                if (rvr != 0 and prev_syst <= rvr) {
+                    const delta_syst: u64 = if (prev_syst >= self.last_systick)
+                        prev_syst - self.last_systick
+                    else
+                        (@as(u64, rvr) + 1 - self.last_systick) + prev_syst;
+                    if (delta_syst >= min_live_cycles) core_clock_ran = true;
+                }
+            }
+        }
+        if (core_clock_ran) return active_ms;
         if (agt_slept_ms <= active_ms) return active_ms;
         self.now_ms +|= agt_slept_ms - active_ms;
         if (self.mmio_valid) {

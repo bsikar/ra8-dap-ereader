@@ -799,17 +799,24 @@ const FullSystem = struct {
 
     pub noinline fn tick(self: *FullSystem, dt_ms: u32) fw_os.TickResult {
         self.tick_count +|= 1;
-        const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+        var on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
         if (self.runtime.quick_shade_requested) {
             self.runtime.quick_shade_requested = false;
             const open_direct = self.input_wiring.open_shade_direct;
             self.input_wiring.open_shade_direct = false;
-            // True system overlay: toggle/open QuickShade without calling goHome() so the active app stays alive.
-            const fl = self.runtime.compositor.frontlight;
-            self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
-            self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
-            self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
-            self.runtime.compositor.dirty.markAll(.gc16);
+            if (on_launcher or open_direct) {
+                // True system overlay: top-edge pull-down / Power hold opens QuickShade without calling goHome().
+                const fl = self.runtime.compositor.frontlight;
+                self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
+                self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
+                self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
+                self.runtime.compositor.dirty.markAll(.gc16);
+            } else {
+                // Status-bar tap outside Launcher exits to Home cleanly.
+                self.launcher_app.inner.handleAction(.shade_close);
+                self.runtime.goHome() catch {};
+                on_launcher = true;
+            }
         }
         self.runtime.compositor.setMiniPlayerSuppressed(on_launcher);
         return self.runtime.runTick(dt_ms);
@@ -941,6 +948,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
             }
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
             _ = cpu0_system_storage.confirmBootHealthyIfReady(cpu0_clock.now_ms);
+            pacer.accumulate(cpu0_clock.sampleDtMs(mmio, 0));
             const slept_ms = cpu0_system_storage.wavec_hooks.stepPowerGovernor(&cpu0_system_storage, mmio, gov_dt_ms, cpu0_clock.now_ms, touch_ev or btn_ev);
             if (slept_ms > 0) pacer.accumulate(cpu0_clock.noteSleepMs(mmio, slept_ms));
         }
@@ -1333,6 +1341,12 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     const before_emu = clk.now_ms;
     try std.testing.expectEqual(@as(u32, 10), clk.noteSleepMs(dwt_hw.bus(), 10));
     try std.testing.expectEqual(before_emu + 10, clk.now_ms);
+
+    // Coarse emulator AGT0 step (e.g. 37 ms reported while DWT measured 10 ms) must not inflate now_ms.
+    dwt_hw.dwt +%= 9_600_000;
+    const before_coarse = clk.now_ms;
+    try std.testing.expectEqual(@as(u32, 10), clk.noteSleepMs(dwt_hw.bus(), 37));
+    try std.testing.expectEqual(before_coarse + 10, clk.now_ms);
 }
 
 test "FullSystem.tick accepts dt_ms=0 cleanly without fabricating elapsed time" {

@@ -67,8 +67,10 @@ pub const IsolatorHook = struct {
 
     pub fn checkAccess(self: IsolatorHook, addr: u7) bool {
         if (self.now_ns_ptr) |clock_ptr| {
-            if (self.checkSettledAccessFn) |settled_fn| {
-                return settled_fn(self.ctx, addr, clock_ptr.*);
+            if (clock_ptr.* > 0) {
+                if (self.checkSettledAccessFn) |settled_fn| {
+                    return settled_fn(self.ctx, addr, clock_ptr.*);
+                }
             }
         }
         return self.checkAccessFn(self.ctx, addr);

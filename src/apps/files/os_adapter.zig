@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-boilerplate `fw_os.App` adapter for the first-party File Explorer app
+//! `fw_os.App` adapter for the File Explorer app
 //! (`files`). Matches the exact `fw_os.App` contract (`descriptor`, `asApp`,
 //! `init`, `onEvent`, `onFrame`, `onSuspend`, `onResume`, `deinit`).
 

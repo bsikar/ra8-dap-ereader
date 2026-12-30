@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap touch hit-testing driven strictly by `layout.Layout`,
+//! Zig zero-heap touch hit-testing driven strictly by `layout.Layout`,
 //! plus `fw_drv_power` P3 power-budget/J201 runtime telemetry view and
 //! `fw_drv_display` P4 VCOM/ghosting/wear diagnostics view.
 

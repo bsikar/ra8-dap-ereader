@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Secondary panels for the Audiophile DAP renderer: Output/Amp routing,
+//! Secondary panels for the DAP renderer: Output/Amp routing,
 //! DAC digital filter roll-off plot, live signal telemetry, and Field Recorder.
 
 const std = @import("std");
@@ -110,7 +110,12 @@ noinline fn drawDacFilterCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: 
     const filt = app.dsp_state.dac_filter;
     const pad_x: u16 = if (compact) 14 else 24;
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, th.bg, th.border_strong, th.card_elevation);
-    txt(ctx, Rect.init(card.x +| pad_x, card.y +| 12, card.w / 2, 30), .caption, "DIGITAL FILTER", .left, th.ink, th.bg);
+    txt(ctx, Rect.init(card.x +| pad_x, card.y +| 12, card.w / 3, 30), .caption, "DIGITAL FILTER", .left, th.ink, th.bg);
+    if (card.w > 640) {
+        const thd_r = dacThdPillRect(card, compact);
+        const thd_on = app.dsp_state.thd_comp.enabled;
+        pill(ctx, thd_r, .caption, if (thd_on) "THD C2/C3: ON" else "THD C2/C3: OFF", thd_on, th.accent, if (thd_on) th.accent_fg else th.surface);
+    }
     if (card.w > 460) {
         const pr = Rect.init(card.right() -| (pad_x +| 272), card.y +| 12, 272, 30);
         const rad = @min(th.radius_pill, pr.h / 2);
@@ -163,9 +168,37 @@ noinline fn drawDacFilterCard(app: *const dap_app.DapApp, ctx: RenderCtx, card: 
         ui_gfx.drawLineAA(ctx.surf, px_arr[i], py_arr[i], px_arr[i + 1], py_arr[i + 1], 3, th.accent, th.surface);
     }
 
-    txt(ctx, Rect.init(plot.x, plot.bottom() +| 4, 72, 20), .caption, "0.0 Fs", .left, th.muted, th.bg);
-    txt(ctx, Rect.init(nyq_x -| 64, plot.bottom() +| 4, 128, 20), .caption, "0.50 Fs NYQ", .center, th.ink, th.bg);
-    txt(ctx, Rect.init(plot.right() -| 72, plot.bottom() +| 4, 72, 20), .caption, "1.0 Fs", .right, th.muted, th.bg);
+    if (!compact and card.w >= 560) {
+        const flbls = [_][]const u8{ "MP", "LA", "LF", "LR", "LS", "MF", "MS", "MD" };
+        for (0..8) |fi| {
+            const pr = dacFilterPresetPillRect(card, fi);
+            if (pr.isEmpty()) continue;
+            const active = (@backingInt(filt) == fi);
+            pill(ctx, pr, .caption, flbls[fi], active, th.accent, if (active) th.accent_fg else th.surface);
+        }
+    } else {
+        txt(ctx, Rect.init(plot.x, plot.bottom() +| 4, 72, 20), .caption, "0.0 Fs", .left, th.muted, th.bg);
+        txt(ctx, Rect.init(nyq_x -| 64, plot.bottom() +| 4, 128, 20), .caption, "0.50 Fs NYQ", .center, th.ink, th.bg);
+        txt(ctx, Rect.init(plot.right() -| 72, plot.bottom() +| 4, 72, 20), .caption, "1.0 Fs", .right, th.muted, th.bg);
+    }
+}
+
+pub fn dacThdPillRect(card: Rect, compact: bool) Rect {
+    if (compact or card.w <= 640 or card.h < 50) return .{};
+    return Rect.init(card.right() -| (24 +| 272 +| 12 +| 156), card.y +| 12, 156, 30);
+}
+
+pub fn dacFilterPresetPillRect(card: Rect, idx: usize) Rect {
+    if (idx >= 8 or card.w < 560 or card.h < 120) return .{};
+    const strip = Rect.init(card.x +| 72, card.bottom() -| 30, card.w -| 96, 24);
+    return strip.gridCell(8, 1, @intCast(idx), 0, 6, 0);
+}
+
+pub fn recorderMutePillRect(sc: Rect, compact: bool) Rect {
+    if (sc.isEmpty() or sc.w < 360 or sc.h < 60) return .{};
+    const w: u16 = if (compact) 116 else 160;
+    const h: u16 = if (compact) 30 else 36;
+    return Rect.init(sc.x +| 212, sc.y +| (sc.h -| (h +| 14)), w, h);
 }
 
 noinline fn drawTelemetryKvRow(ctx: RenderCtx, x: u16, y: u16, w: u16, label: []const u8, val: []const u8, val_fg: Color) void {
@@ -301,20 +334,25 @@ pub noinline fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *co
         ui_gfx.drawCardElevated(ctx.surf, sc, th.radius_card, th.surface, th.border_strong, th.card_elevation);
         txt(ctx, Rect.init(sc.x +| 20, sc.y +| 14, sc.w -| 210, 32), if (lo.compact) .body else .heading, app.recorder.source.label(), .left, th.ink, th.surface);
 
-        const state_txt = if (!attached) "UNAVAILABLE" else switch (app.recorder.state) {
+        const state_txt = if (!attached) "UNAVAILABLE" else if (app.recorder.muted) "[ X MIC MUTED ]" else switch (app.recorder.state) {
             .idle => "IDLE",
-            .recording => if (has_live) "RECORDING" else "ARMED",
+            .recording => "[ * MIC LIVE ]",
             .paused => "PAUSED",
             .saved => "SAVED",
         };
         const badge_r = Rect.init(sc.x +| 20, sc.y +| (sc.h -| 50), 184, 36);
-        if (is_live_rec) {
+        if (is_live_rec and !app.recorder.muted) {
             const rad = @min(th.radius_pill, badge_r.h / 2);
             ui_gfx.fillRoundedRect(ctx.surf, badge_r, rad, th.accent);
             ui_gfx.fillCircleAA(ctx.surf, @intCast(badge_r.x +| 20), @intCast(badge_r.y +| badge_r.h / 2), 5, th.accent_fg, th.accent);
             txt(ctx, Rect.init(badge_r.x +| 30, badge_r.y, badge_r.w -| 38, badge_r.h), .caption, state_txt, .center, th.accent_fg, th.accent);
         } else {
-            pill(ctx, badge_r, .caption, state_txt, false, th.border_strong, th.bg);
+            pill(ctx, badge_r, .caption, state_txt, app.recorder.muted, if (app.recorder.muted) th.accent else th.border_strong, if (app.recorder.muted) th.accent_fg else th.bg);
+        }
+        const mute_r = recorderMutePillRect(sc, lo.compact);
+        if (!mute_r.isEmpty()) {
+            const m_lbl = if (app.recorder.muted) "UNMUTE MIC" else "MUTE MIC";
+            pill(ctx, mute_r, .caption, m_lbl, app.recorder.muted, th.accent, if (app.recorder.muted) th.accent_fg else th.bg);
         }
 
         if (sc.w > 300) {

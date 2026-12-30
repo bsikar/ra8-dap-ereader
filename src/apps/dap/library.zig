@@ -1,15 +1,17 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-allocation audiophile music library index for the first-party DAP app.
+//! Zero-allocation music library index for the DAP app.
 //! Supports Artist, Album, Track, Folder, CUE sheet, Playlist, and Audiobook
 //! views with bounded fixed-capacity storage and resume bookmark tracking.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
+const board = @import("board");
 const copyBounded = ui_gfx.copyUtf8Bounded;
 
-pub const max_tracks: usize = 64;
+pub const max_tracks: usize = 256;
+pub const max_indexed_tracks: usize = 16_384;
 pub const max_cue_sheets: usize = 16;
 pub const max_cue_tracks: usize = 16;
 pub const max_playlists: usize = 12;
@@ -112,6 +114,7 @@ pub const TrackSpec = struct {
     resume_position_ms: u32 = 0,
     chapter_index: u16 = 0,
     chapter_count: u16 = 0,
+    replay_gain: board.audio_dsp_pro.ReplayGainTags = .{},
 };
 
 pub const TrackMeta = struct {
@@ -136,6 +139,7 @@ pub const TrackMeta = struct {
     resume_position_ms: u32 = 0,
     chapter_index: u16 = 0,
     chapter_count: u16 = 0,
+    replay_gain: board.audio_dsp_pro.ReplayGainTags = .{},
 
     pub fn init(spec: TrackSpec) TrackMeta {
         var meta: TrackMeta = .{
@@ -152,6 +156,7 @@ pub const TrackMeta = struct {
             .resume_position_ms = @min(spec.resume_position_ms, spec.duration_ms),
             .chapter_index = if (spec.chapter_count > 0) @min(spec.chapter_index, spec.chapter_count - 1) else spec.chapter_index,
             .chapter_count = spec.chapter_count,
+            .replay_gain = spec.replay_gain,
         };
         meta.title_len = copyBounded(max_title_len, &meta.title_buf, spec.title);
         meta.artist_len = copyBounded(max_name_len, &meta.artist_buf, spec.artist);
@@ -286,6 +291,7 @@ pub const LibraryError = error{
 
 pub const MusicLibrary = struct {
     tracks: [max_tracks]TrackMeta = @splat(.{}),
+    external_tracks: ?[]TrackMeta = null,
     track_count: usize = 0,
     cue_sheets: [max_cue_sheets]CueSheet = @splat(.{}),
     cue_count: usize = 0,
@@ -296,22 +302,58 @@ pub const MusicLibrary = struct {
         return .{};
     }
 
-    pub fn addTrack(self: *MusicLibrary, spec: TrackSpec) LibraryError!void {
-        if (self.findTrack(spec.id) != null) return error.DuplicateId;
-        if (self.track_count >= max_tracks) return error.LibraryFull;
-        self.tracks[self.track_count] = TrackMeta.init(spec);
+    /// Attaches an external SDRAM-backed track buffer (e.g. `>= 16,384` tracks).
+    pub fn attachExternalStore(self: *MusicLibrary, buf: []TrackMeta) void {
+        const keep = @min(self.track_count, buf.len);
+        const src = self.trackSlice();
+        if (keep > 0) @memcpy(buf[0..keep], src[0..keep]);
+        self.external_tracks = buf;
+        self.track_count = keep;
+    }
+
+    pub fn capacity(self: *const MusicLibrary) usize {
+        return if (self.external_tracks) |ext| ext.len else max_tracks;
+    }
+
+    pub fn trackSlice(self: *const MusicLibrary) []const TrackMeta {
+        const base: []const TrackMeta = if (self.external_tracks) |ext| ext else &self.tracks;
+        return base[0..@min(self.track_count, base.len)];
+    }
+
+    pub fn trackSliceMut(self: *MusicLibrary) []TrackMeta {
+        const base: []TrackMeta = if (self.external_tracks) |ext| ext else &self.tracks;
+        return base[0..@min(self.track_count, base.len)];
+    }
+
+    pub fn clearTracks(self: *MusicLibrary) void {
+        self.track_count = 0;
+    }
+
+    pub fn appendRawTrack(self: *MusicLibrary, meta: TrackMeta) LibraryError!void {
+        const cap = self.capacity();
+        if (self.track_count >= cap) return error.LibraryFull;
+        if (self.external_tracks) |ext| {
+            ext[self.track_count] = meta;
+        } else {
+            self.tracks[self.track_count] = meta;
+        }
         self.track_count += 1;
     }
 
+    pub fn addTrack(self: *MusicLibrary, spec: TrackSpec) LibraryError!void {
+        if (self.findTrack(spec.id) != null) return error.DuplicateId;
+        try self.appendRawTrack(TrackMeta.init(spec));
+    }
+
     pub fn findTrack(self: *const MusicLibrary, track_id: u32) ?*const TrackMeta {
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (t.id == track_id) return t;
         }
         return null;
     }
 
     pub fn findTrackMut(self: *MusicLibrary, track_id: u32) ?*TrackMeta {
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSliceMut()) |*t| {
             if (t.id == track_id) return t;
         }
         return null;
@@ -359,7 +401,7 @@ pub const MusicLibrary = struct {
 
     pub fn collectUniqueArtists(self: *const MusicLibrary, out: [][]const u8) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (t.is_audiobook) continue;
             const art = t.artist();
             if (!containsSlice(out[0..count], art) and count < out.len) {
@@ -376,7 +418,7 @@ pub const MusicLibrary = struct {
         out: [][]const u8,
     ) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (t.is_audiobook) continue;
             if (artist_filter) |af| {
                 if (!std.mem.eql(u8, t.artist(), af)) continue;
@@ -392,7 +434,7 @@ pub const MusicLibrary = struct {
 
     pub fn collectUniqueFolders(self: *const MusicLibrary, out: [][]const u8) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             const fld = t.folder();
             if (!containsSlice(out[0..count], fld) and count < out.len) {
                 out[count] = fld;
@@ -402,53 +444,96 @@ pub const MusicLibrary = struct {
         return count;
     }
 
+    pub fn albumHasMultipleDiscs(self: *const MusicLibrary, album_name: []const u8) bool {
+        var first_disc: ?u8 = null;
+        for (self.trackSlice()) |*t| {
+            if (!std.mem.eql(u8, t.album(), album_name)) continue;
+            const d = if (t.disc_no == 0) 1 else t.disc_no;
+            if (d > 1) return true;
+            if (first_disc) |fd| {
+                if (fd != d) return true;
+            } else first_disc = d;
+        }
+        return false;
+    }
+
+    fn trackComesBefore(self: *const MusicLibrary, a_id: u32, b_id: u32, group_by_album: bool) bool {
+        const a = self.findTrack(a_id) orelse return false;
+        const b = self.findTrack(b_id) orelse return true;
+        if (group_by_album) {
+            const ord = std.mem.order(u8, a.album(), b.album());
+            if (ord != .eq) return ord == .lt;
+        }
+        const ad = if (a.disc_no == 0) 1 else a.disc_no;
+        const bd = if (b.disc_no == 0) 1 else b.disc_no;
+        if (ad != bd) return ad < bd;
+        if (a.track_no != b.track_no) return a.track_no < b.track_no;
+        return a.id < b.id;
+    }
+
+    fn sortTrackIds(self: *const MusicLibrary, ids: []u32, group_by_album: bool) void {
+        var i: usize = 1;
+        while (i < ids.len) : (i += 1) {
+            const key = ids[i];
+            var j = i;
+            while (j > 0 and self.trackComesBefore(key, ids[j - 1], group_by_album)) : (j -= 1) {
+                ids[j] = ids[j - 1];
+            }
+            ids[j] = key;
+        }
+    }
+
     pub fn collectTracksByArtist(self: *const MusicLibrary, artist_name: []const u8, out: []u32) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (!t.is_audiobook and std.mem.eql(u8, t.artist(), artist_name) and count < out.len) {
                 out[count] = t.id;
                 count += 1;
             }
         }
+        self.sortTrackIds(out[0..count], true);
         return count;
     }
 
     pub fn collectTracksByAlbum(self: *const MusicLibrary, album_name: []const u8, out: []u32) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (std.mem.eql(u8, t.album(), album_name) and count < out.len) {
                 out[count] = t.id;
                 count += 1;
             }
         }
+        self.sortTrackIds(out[0..count], false);
         return count;
     }
 
     pub fn collectTracksByFolder(self: *const MusicLibrary, folder_path: []const u8, out: []u32) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (std.mem.eql(u8, t.folder(), folder_path) and count < out.len) {
                 out[count] = t.id;
                 count += 1;
             }
         }
+        self.sortTrackIds(out[0..count], false);
         return count;
     }
 
     pub fn collectAudiobooks(self: *const MusicLibrary, out: []u32) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (t.is_audiobook and count < out.len) {
                 out[count] = t.id;
                 count += 1;
             }
         }
+        self.sortTrackIds(out[0..count], false);
         return count;
     }
 
     pub fn collectMusicTracks(self: *const MusicLibrary, out: []u32) usize {
         var count: usize = 0;
-        for (self.tracks[0..self.track_count]) |*t| {
+        for (self.trackSlice()) |*t| {
             if (!t.is_audiobook and count < out.len) {
                 out[count] = t.id;
                 count += 1;
@@ -706,4 +791,28 @@ test "dap library fault injection: full capacities, duplicate IDs, chapter clamp
     var empty_ids: [0]u32 = .{};
     try std.testing.expectEqual(@as(usize, 0), lib.collectUniqueArtists(&empty_names));
     try std.testing.expectEqual(@as(usize, 0), lib.collectMusicTracks(&empty_ids));
+}
+
+test "library supports multi-disc (disc_no, track_no) sorting and SDRAM-scale external store" {
+    var lib = MusicLibrary.init();
+    try lib.addTrack(.{ .id = 10, .title = "D2T2", .artist = "Box", .album = "Anthology", .disc_no = 2, .track_no = 2 });
+    try lib.addTrack(.{ .id = 11, .title = "D1T2", .artist = "Box", .album = "Anthology", .disc_no = 1, .track_no = 2 });
+    try lib.addTrack(.{ .id = 12, .title = "D2T1", .artist = "Box", .album = "Anthology", .disc_no = 2, .track_no = 1 });
+    try lib.addTrack(.{ .id = 13, .title = "D1T1", .artist = "Box", .album = "Anthology", .disc_no = 1, .track_no = 1 });
+
+    var ids: [8]u32 = undefined;
+    const n = lib.collectTracksByAlbum("Anthology", &ids);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqualSlices(u32, &.{ 13, 11, 12, 10 }, ids[0..n]);
+    try std.testing.expect(lib.albumHasMultipleDiscs("Anthology"));
+
+    const ext = try std.testing.allocator.alloc(TrackMeta, 512);
+    defer std.testing.allocator.free(ext);
+    lib.attachExternalStore(ext);
+    try std.testing.expectEqual(@as(usize, 512), lib.capacity());
+    try std.testing.expectEqual(@as(usize, 4), lib.track_count);
+    for (0..300) |i| {
+        try lib.addTrack(.{ .id = 1000 + @as(u32, @intCast(i)), .title = "T", .artist = "A", .album = "B" });
+    }
+    try std.testing.expectEqual(@as(usize, 304), lib.track_count);
 }

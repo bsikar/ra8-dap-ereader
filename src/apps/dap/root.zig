@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Public entry point for the first-party Audiophile DAP app module.
+//! Public entry point for the DAP app module.
 
 pub const library = @import("library.zig");
 pub const dsp = @import("dsp.zig");
@@ -12,6 +12,8 @@ pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
 pub const drivers = @import("drivers.zig");
 pub const interaction = @import("interaction.zig");
+pub const tag_parser = @import("tag_parser.zig");
+pub const sd_scanner = @import("sd_scanner.zig");
 
 pub const Adapter = os_adapter.Adapter;
 pub const Layout = layout.Layout;

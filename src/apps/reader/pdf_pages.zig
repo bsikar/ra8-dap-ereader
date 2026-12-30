@@ -10,6 +10,8 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const fw_pdf = @import("fw_pdf");
 const cbz_pages = @import("cbz_pages.zig");
+const reader_mod = @import("reader.zig");
+const zoom_blit = @import("zoom_blit.zig");
 
 pub const PdfError = fw_pdf.PdfError;
 
@@ -116,16 +118,27 @@ pub const PdfPageRenderer = struct {
         return .{ .page_count = self.page_count };
     }
 
-    /// Renders `page_index` into `rect` on `surf` in bounded-RAM grayscale bands.
+    /// Renders `page_index` at 100% zoom into `rect` on `surf`.
     pub noinline fn renderPage(
         self: *PdfPageRenderer,
         page_index: u32,
         surf: *ui_gfx.Surface,
         rect: ui_gfx.Rect,
     ) bool {
+        return self.renderPageZoomed(page_index, .{}, surf, rect);
+    }
+
+    /// Renders `page_index` into `rect` on `surf` with real zoom & pan (vector re-rasterization for PDF, scaled band crop for DjVu).
+    pub noinline fn renderPageZoomed(
+        self: *PdfPageRenderer,
+        page_index: u32,
+        zoom: reader_mod.ZoomState,
+        surf: *ui_gfx.Surface,
+        rect: ui_gfx.Rect,
+    ) bool {
         if (self.kind == .none or page_index >= self.page_count) return false;
         if (rect.w == 0 or rect.h == 0) return false;
-        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ self.page_count;
+        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ self.page_count ^ zoom_blit.zoomCacheTag(zoom);
         if (self.page_cache) |cache| {
             if (cache.lookup(doc_tag, page_index, self.page_generation, rect.w, rect.h)) |cached_px| {
                 if (cbz_pages.Gray4PageCache.blitToSurface(cached_px, rect.w, rect.h, surf, rect)) {
@@ -155,10 +168,13 @@ pub const PdfPageRenderer = struct {
                     self.last_error = error.BufferTooSmall;
                     return false;
                 };
-                const page = fw_pdf.pages.getPage(doc, page_index, split.work) catch |err| {
+                var page = fw_pdf.pages.getPage(doc, page_index, split.work) catch |err| {
                     self.last_error = err;
                     return false;
                 };
+                if (zoom.isZoomed()) {
+                    page.crop_box = zoom_blit.computePdfZoomedCropBox(page.crop_box, page.rotate, zoom, rect.w, rect.h);
+                }
 
                 var band_y: u32 = 0;
                 while (band_y < dst_h) {
@@ -177,19 +193,44 @@ pub const PdfPageRenderer = struct {
             },
             .djvu => {
                 const doc = if (self.djvu_doc) |*d| d else return false;
-                var band_y: u32 = 0;
-                while (band_y < dst_h) {
-                    const cur_h: u32 = @min(max_band_h, dst_h - band_y);
-                    var canvas = fw_pdf.BandCanvas.init(bufs.band_scratch, dst_w, band_y, cur_h, dst_h) catch |err| {
-                        self.last_error = err;
-                        return false;
-                    };
-                    doc.renderPageBand(page_index, &canvas, bufs.work_scratch) catch |err| {
-                        self.last_error = err;
-                        return false;
-                    };
-                    blitBandToSurface(&canvas, surf, rect);
-                    band_y += cur_h;
+                const scale_pct: u32 = std.math.clamp(@as(u32, zoom.scale_pct), reader_mod.min_zoom_pct, reader_mod.max_zoom_pct);
+                const scaled_w: u32 = @max((dst_w * scale_pct) / 100, dst_w);
+                const scaled_h: u32 = @max((dst_h * scale_pct) / 100, dst_h);
+                if (zoom.isZoomed() and bufs.band_scratch.len >= scaled_w) {
+                    const z_band_h: u32 = @intCast(@min(@as(usize, dst_h), bufs.band_scratch.len / @as(usize, scaled_w)));
+                    const max_px: u32 = scaled_w -| dst_w;
+                    const max_py: u32 = scaled_h -| dst_h;
+                    const px: u32 = @min(@as(u32, @intCast(@max(zoom.pan_x, 0))), max_px);
+                    const py: u32 = @min(@as(u32, @intCast(@max(zoom.pan_y, 0))), max_py);
+                    var band_y: u32 = 0;
+                    while (band_y < dst_h) {
+                        const cur_h: u32 = @min(z_band_h, dst_h - band_y);
+                        var canvas = fw_pdf.BandCanvas.init(bufs.band_scratch, scaled_w, py + band_y, cur_h, scaled_h) catch |err| {
+                            self.last_error = err;
+                            return false;
+                        };
+                        doc.renderPageBand(page_index, &canvas, bufs.work_scratch) catch |err| {
+                            self.last_error = err;
+                            return false;
+                        };
+                        blitBandCroppedToSurface(&canvas, px, band_y, surf, rect);
+                        band_y += cur_h;
+                    }
+                } else {
+                    var band_y: u32 = 0;
+                    while (band_y < dst_h) {
+                        const cur_h: u32 = @min(max_band_h, dst_h - band_y);
+                        var canvas = fw_pdf.BandCanvas.init(bufs.band_scratch, dst_w, band_y, cur_h, dst_h) catch |err| {
+                            self.last_error = err;
+                            return false;
+                        };
+                        doc.renderPageBand(page_index, &canvas, bufs.work_scratch) catch |err| {
+                            self.last_error = err;
+                            return false;
+                        };
+                        blitBandToSurface(&canvas, surf, rect);
+                        band_y += cur_h;
+                    }
                 }
             },
         }
@@ -209,7 +250,7 @@ pub const PdfPageRenderer = struct {
     pub noinline fn prefetchPage(self: *PdfPageRenderer, page_index: u32, width: u16, height: u16) bool {
         const cache = self.page_cache orelse return false;
         if (!cache.isAttached() or self.kind == .none or page_index >= self.page_count or width == 0 or height == 0) return false;
-        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ self.page_count;
+        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ self.page_count ^ zoom_blit.zoomCacheTag(.{});
         if (cache.lookup(doc_tag, page_index, self.page_generation, width, height) != null) return true;
         const needed = ui_gfx.Surface.bytesPerRow(width, .gray4) * @as(usize, height);
         const dst = cache.allocSlot(doc_tag, page_index, self.page_generation, width, height, needed) orelse return false;
@@ -273,6 +314,21 @@ fn splitContentAndWork(explicit_content: []u8, rem_work: []u8) ?SplitWork {
         .content = rem_work[0..c_len],
         .work = rem_work[c_len..],
     };
+}
+
+fn blitBandCroppedToSurface(canvas: *const fw_pdf.BandCanvas, src_x0: u32, dst_y0: u32, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) void {
+    const w: usize = @min(@as(usize, rect.w), @as(usize, canvas.width -| src_x0));
+    const h: usize = @min(@as(usize, canvas.band_height), @as(usize, rect.h -| @as(u16, @intCast(@min(dst_y0, rect.h)))));
+    if (w == 0 or h == 0) return;
+    for (0..h) |dy| {
+        const py: u16 = rect.y +| @as(u16, @intCast(dst_y0 + dy));
+        const row = canvas.pixels[dy * canvas.width + src_x0 ..];
+        for (0..w) |dx| {
+            const px: u16 = rect.x +| @as(u16, @intCast(dx));
+            const g4 = ui_gfx.bayerGray4(px, py, row[dx]);
+            surf.setPixel(px, py, ui_gfx.Color.fromGray4(g4));
+        }
+    }
 }
 
 fn blitBandToSurface(canvas: *const fw_pdf.BandCanvas, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) void {
@@ -409,6 +465,16 @@ test "PdfPageRenderer opens and renders real PDF 1.7 document into ui_gfx.Surfac
     try std.testing.expectEqual(ui_gfx.Color.fromGray4(0x0), surf.getPixel(32, 32));
     try std.testing.expectEqual(ui_gfx.Color.fromGray4(0xF), surf.getPixel(1, 1));
     try std.testing.expect(!renderer.renderPage(1, &surf, surf.bounds()));
+
+    // RA8FW-2413: Zoomed 200% PDF re-rasterization centered on the black rect darkens outer pixels.
+    var z_center = reader_mod.ZoomState{};
+    z_center.setScale(200, 64, 64);
+    z_center.pan(32, 32, 64, 64);
+    var px_zoom: [64 * 32]u8 = @splat(0xFF);
+    var surf_zoom = ui_gfx.Surface.init(64, 64, &px_zoom, .gray4);
+    try std.testing.expect(renderer.renderPageZoomed(0, z_center, &surf_zoom, surf_zoom.bounds()));
+    try std.testing.expect(!std.mem.eql(u8, &px, &px_zoom));
+    try std.testing.expectEqual(ui_gfx.Color.fromGray4(0x0), surf_zoom.getPixel(32, 32));
 }
 
 test "PdfPageRenderer opens and renders minimal DjVu document via fw_pdf (M5)" {
@@ -443,4 +509,8 @@ test "PdfPageRenderer opens and renders minimal DjVu document via fw_pdf (M5)" {
     try std.testing.expect(renderer.renderPage(0, &surf, surf.bounds()));
     try std.testing.expectEqual(@as(u32, 1), renderer.pages_drawn);
     try std.testing.expectEqual(ui_gfx.Color.fromGray4(0xF), surf.getPixel(16, 16));
+    var z_dj = reader_mod.ZoomState{};
+    z_dj.setScale(200, 32, 32);
+    z_dj.pan(16, 16, 32, 32);
+    try std.testing.expect(renderer.renderPageZoomed(0, z_dj, &surf, surf.bounds()));
 }

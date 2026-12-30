@@ -1,14 +1,15 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Typed `fw_os_audio` & `fw_os.Services` driver bridge for the first-party
-//! Audiophile DAP app. Zero mocks in production code: binds directly via
+//! Typed `fw_os_audio` & `fw_os.Services` driver bridge for the //! DAP app. Zero mocks in production code: binds directly via
 //! comptime types to `fw_os_audio.AudioClient`, `fw_os_audio.protocol`, and
 //! `fw_os.Services` (audio, power, thermal).
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ipc_layout = @import("board").ipc_layout;
+const board = @import("board");
+const ipc_layout = board.ipc_layout;
+const audio_dsp_pro = board.audio_dsp_pro;
 const dap_app = @import("app.zig");
 const dap_dsp = @import("dsp.zig");
 const dap_out = @import("output.zig");
@@ -305,11 +306,57 @@ pub fn AudioBridge(comptime AudioMod: type) type {
             };
         }
 
+        pub fn mapHardwareDacFilter(preset: dap_dsp.DacFilterPreset) audio_dsp_pro.DacFilterPreset {
+            return switch (preset) {
+                .minimum_phase => .minimum_phase,
+                .linear_phase_fast_apodizing => .linear_phase_fast_apodizing,
+                .linear_phase_fast => .linear_phase_fast,
+                .linear_phase_fast_low_ripple => .linear_phase_fast_low_ripple,
+                .linear_phase_slow => .linear_phase_slow,
+                .minimum_phase_fast => .minimum_phase_fast,
+                .minimum_phase_slow => .minimum_phase_slow,
+                .minimum_phase_slow_low_dispersion => .minimum_phase_slow_low_dispersion,
+            };
+        }
+
+        pub fn buildExtIpc(app: *const dap_app.DapApp) audio_dsp_pro.AudioDspExtIpc {
+            const thd = app.dsp_state.thd_comp.toHardware();
+            var ext = audio_dsp_pro.AudioDspExtIpc{
+                .eq_preamp_tenth_db = @as(i16, app.dsp_state.preamp_half_db) * 5,
+                .eq_peq_override = @intFromBool(app.dsp_state.peq_active),
+                .dac_filter = @backingInt(mapHardwareDacFilter(app.dsp_state.dac_filter)),
+                .thd_enabled = @intFromBool(thd.enabled),
+                .mic_muted = @intFromBool(app.recorder.muted),
+                .mic_active = @intFromBool(app.recorder.isMicSessionActive()),
+                .thd_c2_ch1 = thd.c2_ch1,
+                .thd_c2_ch2 = thd.c2_ch2,
+                .thd_c3_ch1 = thd.c3_ch1,
+                .thd_c3_ch2 = thd.c3_ch2,
+                .rg_preamp_tenth_db = @as(i16, app.dsp_state.replaygain_preamp_half_db) * 5,
+                .rg_track_id = if (app.currentTrack()) |t| t.id else 0,
+            };
+            const rg_tags = if (app.currentTrack()) |t| t.replay_gain else app.dsp_state.active_replay_gain;
+            ext.setReplayGainTags(rg_tags, app.dsp_state.replaygain_prevent_clipping);
+            for (0..audio_dsp_pro.eq_band_count) |i| {
+                const sp = app.dsp_state.peq_specs[i];
+                ext.peq_freq_hz[i] = @intCast(@min(sp.freq_hz, std.math.maxInt(u16)));
+                ext.peq_q_milli[i] = sp.q_milli;
+                ext.peq_gain_tenth_db[i] = sp.gain_tenth_db;
+                ext.peq_kind[i] = @backingInt(sp.kind);
+            }
+            return ext;
+        }
+
+        pub fn publishExtState(app: *const dap_app.DapApp, dst: *volatile audio_dsp_pro.AudioDspExtIpc) void {
+            audio_dsp_pro.publishAudioDspExt(dst, buildExtIpc(app));
+        }
+
         /// Dispatches the most recent `DapApp.last_command` to `fw_os_audio.AudioClient`.
         pub fn flushCommand(app: *const dap_app.DapApp, client: *AudioMod.AudioClient) !void {
             switch (app.last_command.kind) {
                 .none => {},
                 .play_track => {
+                    publishExtState(app, audio_dsp_pro.audioDspExtPtr());
                     if (@hasDecl(AudioMod.AudioClient, "playTrack")) {
                         _ = try client.playTrack(app.last_command.track_id, app.last_command.position_ms);
                     } else {
@@ -344,6 +391,7 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                     _ = try client.setAmpMode(mapAmpMode(app.last_command.amp_mode));
                 },
                 .sync_dsp => {
+                    publishExtState(app, audio_dsp_pro.audioDspExtPtr());
                     _ = try client.setEq(
                         app.dsp_state.eq_enabled,
                         mapEqPreset(app.dsp_state.preset),
@@ -355,7 +403,7 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                     );
                     _ = try client.setLoudnessNorm(
                         mapLoudness(app.dsp_state.loudness),
-                        @as(i16, app.dsp_state.preamp_half_db) * 5,
+                        @as(i16, app.dsp_state.replaygain_preamp_half_db) * 5,
                     );
                 },
             }
@@ -826,4 +874,68 @@ test "AudioBridge syncFromStatus preserves dc_fault_count and flushCommand order
     try Bridge.flushCommand(&dap, &client);
     try std.testing.expectEqual(want_atten, client.last_vol_half_db);
     try std.testing.expect(!client.last_muted);
+}
+
+test "AudioBridge separates EQ headroom from ReplayGain preamp and publishes DAC filter/THD/RG/mic over IPC" {
+    const MockClient = struct {
+        pub const OutputRoute = dap_out.OutputRoute;
+        pub const AmpMode = dap_out.AmpMode;
+        pub const EqPreset = enum { flat, bass_boost, vocal, classical, jazz, rock, custom };
+        pub const CrossfeedPreset = enum { off, subtle, meier, strong };
+        pub const LoudnessNormMode = enum { off, track, album, ebu_r128 };
+        pub const RepeatMode = dap_app.RepeatMode;
+        pub const AudioStatus = struct {
+            state: enum { stopped, playing, paused } = .stopped,
+            position_ms: u32 = 0,
+            duration_ms: u32 = 0,
+            route: OutputRoute = .se_3_5mm,
+            amp_mode: AmpMode = .portable,
+            desktop_lockout_reason: enum { none, se_headphone_connected, no_pd_power, thermal_limit } = .none,
+        };
+        pub const AudioClient = struct {
+            last_rg_preamp: i16 = 999,
+            last_rg_mode: LoudnessNormMode = .off,
+            pub fn play(_: *@This()) !void {}
+            pub fn pause(_: *@This()) !void {}
+            pub fn seekMs(_: *@This(), _: u32) !void {}
+            pub fn setMuted(_: *@This(), _: bool) !void {}
+            pub fn setVolumeHalfDb(_: *@This(), _: i16) !void {}
+            pub fn setOutputRoute(_: *@This(), _: OutputRoute) !void {}
+            pub fn setAmpMode(_: *@This(), _: AmpMode) !void {}
+            pub fn setEq(_: *@This(), _: bool, _: EqPreset, _: [10]i8) !void {}
+            pub fn setCrossfeed(_: *@This(), _: bool, _: CrossfeedPreset) !void {}
+            pub fn setLoudnessNorm(self: *@This(), m: LoudnessNormMode, pre: i16) !void {
+                self.last_rg_mode = m;
+                self.last_rg_preamp = pre;
+            }
+        };
+    };
+
+    var app = dap_app.DapApp.init();
+    try app.lib.addTrack(.{
+        .id = 7,
+        .title = "RG Track",
+        .artist = "Artist",
+        .album = "Album",
+        .replay_gain = .{ .track_gain_centi_db = -625, .track_peak_q16 = 61_000 },
+    });
+    app.handleAction(.{ .play_track_id = 7 });
+    app.handleAction(.{ .apply_eq_preset = .bass_boost }); // EQ headroom = -4.0 dB (-40 tenth-dB)
+    app.handleAction(.{ .adjust_rg_preamp = 4 }); // RG preamp = +2.0 dB (+20 tenth-dB)
+    app.handleAction(.{ .select_dac_filter = .minimum_phase_slow });
+    app.handleAction(.{ .adjust_thd_c2 = 96 });
+    app.handleAction(.{ .recorder_set_mute = true });
+
+    var client = MockClient.AudioClient{};
+    try AudioBridge(MockClient).flushCommand(&app, &client);
+    // ReplayGain preamp MUST NOT be polluted by EQ headroom (-40)!
+    try std.testing.expectEqual(@as(i16, 20), client.last_rg_preamp);
+
+    const ext = audio_dsp_pro.readAudioDspExt(audio_dsp_pro.audioDspExtPtr()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i16, -40), ext.eq_preamp_tenth_db);
+    try std.testing.expectEqual(@as(i16, 20), ext.rg_preamp_tenth_db);
+    try std.testing.expectEqual(audio_dsp_pro.DacFilterPreset.minimum_phase_slow, ext.dacFilter());
+    try std.testing.expectEqual(@as(i16, 96), ext.thdComp().c2_ch1);
+    try std.testing.expectEqual(@as(u8, 1), ext.mic_muted);
+    try std.testing.expectEqual(@as(?i16, -625), ext.replayGainTags().track_gain_centi_db);
 }

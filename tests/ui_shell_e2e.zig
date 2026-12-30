@@ -631,7 +631,7 @@ test "E2E: multi-app switching under thermal and low-battery pressure preserves 
     var ov = os.OverlayController.init(.{});
     const app_ids = [_][]const u8{ "reader", "dap", "camera", "settings" };
 
-    // Escalate thermal & battery pressure while rapidly switching across all 4 first-party apps.
+    // Escalate thermal & battery pressure while rapidly switching across all 4 apps.
     for (0..16) |step| {
         try os_inst.launchApp(app_ids[step % app_ids.len]);
         const batt: u8 = @intCast(20 -| step);

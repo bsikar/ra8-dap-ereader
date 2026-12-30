@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Brighton Sikarskie
 //
 // RFC 0002 unified verification contract for bsikar/ra8-dap-ereader (RA8P1 dual-core
-// Cortex-M85 cpu0 OS/UI + Cortex-M33 cpu1 audiophile audio daemon).
+// Cortex-M85 cpu0 OS/UI + Cortex-M33 cpu1 audio daemon).
 .{
     .schema_version = 1,
     .shared = .{

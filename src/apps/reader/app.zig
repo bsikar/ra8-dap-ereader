@@ -31,6 +31,10 @@ const stream_zip_mod = @import("stream_zip.zig");
 const stream_book_mod = @import("stream_book.zig");
 const book_loader_mod = @import("book_loader.zig");
 const app_input_mod = @import("app_input.zig");
+const comic_info_mod = @import("comic_info.zig");
+const zoom_blit_mod = @import("zoom_blit.zig");
+const longstrip_mod = @import("longstrip.zig");
+const cbz_open_mod = @import("cbz_open.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const SdBookEntry = library_mod.SdBookEntry;
@@ -183,23 +187,37 @@ pub const ReaderApp = struct {
     fn drawCbzPage(ctx: *anyopaque, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
         const self: *ReaderApp = @ptrCast(@alignCast(ctx));
         const fmt = self.ctrl.engine.format;
+        const zoom = self.ctrl.engine.zoom;
         if (fmt == .rbook) {
             const rh = self.rbook_hook orelse return false;
-            return rh.render_page_fn(rh.ctx, self.ctrl.engine.current_page, surf, rect);
+            const scratch: ?[]u8 = if (self.cbz_pages.bufs) |b| b.gray8_scratch else null;
+            return zoom_blit_mod.renderRbookWithZoom(rh, self.ctrl.engine.current_page, zoom, scratch, surf, rect);
         }
         if (fmt == .pdf or fmt == .djvu) {
-            return self.pdf_pages.renderPage(self.ctrl.engine.current_page, surf, rect);
+            return self.pdf_pages.renderPageZoomed(self.ctrl.engine.current_page, zoom, surf, rect);
         }
-        if (self.cbz.page_count == 0 or !(fmt == .cbz or fmt == .manga)) return false;
+        const is_longstrip = (self.ctrl.engine.mode == .longstrip) or (fmt == .longstrip);
+        if (self.cbz.page_count == 0 or !(fmt == .cbz or fmt == .manga or is_longstrip)) return false;
         if (self.active_stream_kind == .stream_cbz and self.active_stream_zip != null) {
             const prev_loader = self.cbz_pages.loader;
             self.cbz_pages.loader = .{ .ctx = self, .read_entry = readStreamedCbzPage };
             defer self.cbz_pages.loader = prev_loader;
-            return self.cbz_pages.renderSpread(&self.cbz, self.ctrl.engine.current_page, surf, rect);
+            if (is_longstrip) {
+                return self.cbz_pages.renderLongstrip(&self.cbz, self.ctrl.engine.stripGlobalY(), zoom, surf, rect);
+            }
+            return self.cbz_pages.renderSpreadWithViewport(&self.cbz, self.ctrl.engine.current_page, zoom, surf, rect);
         }
         const res: []const u8 = if (self.book_loader) |h| h.scratch_buf[0..@min(self.active_archive_len, h.scratch_buf.len)] else &.{};
         self.cbz_pages.resident_archive = res;
-        return self.cbz_pages.renderSpread(&self.cbz, self.ctrl.engine.current_page, surf, rect);
+        if (is_longstrip) {
+            return self.cbz_pages.renderLongstrip(&self.cbz, self.ctrl.engine.stripGlobalY(), zoom, surf, rect);
+        }
+        return self.cbz_pages.renderSpreadWithViewport(&self.cbz, self.ctrl.engine.current_page, zoom, surf, rect);
+    }
+
+    /// Synchronizes RTL across `engine`, `cbz`, spread layout, cache, and shelf metadata.
+    pub fn applyEffectiveRtl(self: *ReaderApp, rtl: bool) void {
+        cbz_open_mod.applyEffectiveRtl(self, rtl);
     }
 
     /// Populates the Library shelf from SD `/BOOKS` entries (`.epub`, `.cbz`, `.txt`),
@@ -259,9 +277,9 @@ pub const ReaderApp = struct {
         return book_loader_mod.loadEpubChapter(self, book_id, opf_xml, ncx_xml, chapter_xhtml, spine_index);
     }
 
-    /// Natural-sorts loaded CBZ pages and opens the reader engine aligned to spread count.
+    /// Natural-sorts loaded CBZ pages, restores saved page, and opens the reader engine.
     pub fn openLoadedCbz(self: *ReaderApp, book_id: u32) cbz_mod.CbzError!usize {
-        return book_loader_mod.openLoadedCbz(self, book_id);
+        return cbz_open_mod.openLoadedCbzWithResume(self, book_id, null, null);
     }
 
     /// Decodes a remote KOSync JSON payload and reconciles it through `ReaderController`.
@@ -298,7 +316,7 @@ pub const ReaderApp = struct {
     }
 
     pub noinline fn openCbzFromBytes(self: *ReaderApp, book_id: u32, archive_bytes: []const u8) bool {
-        return book_loader_mod.openCbzFromBytes(self, book_id, archive_bytes);
+        return cbz_open_mod.openCbzFromBytesWithResume(self, book_id, archive_bytes, null, null);
     }
 
     pub noinline fn openPdfFromBytes(
@@ -363,6 +381,24 @@ pub const ReaderApp = struct {
     /// enters Reading view, and notifies `on_state_changed_fn`. Fails cleanly with an
     /// honest status notice if no loader is attached or loading fails.
     pub noinline fn openBookFromLibrary(self: *ReaderApp, book_id: u32) bool {
+        if (self.ctrl.shelf.findBook(book_id)) |book| {
+            const fmt = book.format;
+            if ((fmt == .cbz or fmt == .manga or fmt == .longstrip) and book.path_len > 0) {
+                if (self.ctrl.sync.usb_msc.state == .host_mounted_locked) {
+                    return self.failLibraryOpen("Library locked while USB connected");
+                }
+                const saved = self.ctrl.findSavedPosition(book_id);
+                var pbuf: [library_mod.max_path_len]u8 = undefined;
+                const plen = @min(book.path().len, pbuf.len);
+                @memcpy(pbuf[0..plen], book.path()[0..plen]);
+                const doc_fmt: reader_mod.DocumentFormat = switch (fmt) {
+                    .manga => .manga,
+                    .longstrip => .longstrip,
+                    else => .cbz,
+                };
+                return cbz_open_mod.openCbzOrLongstripFromLibrary(self, book_id, doc_fmt, pbuf[0..plen], saved);
+            }
+        }
         return stream_book_mod.openBookFromLibraryImpl(self, book_id);
     }
 
@@ -494,6 +530,7 @@ pub const ReaderApp = struct {
         const prev_book = self.ctrl.engine.book_id;
         const prev_page = self.ctrl.engine.current_page;
         const prev_chapter = self.ctrl.engine.current_chapter;
+        const prev_scroll = self.ctrl.engine.scroll_y_px;
         const prev_bm_count = self.ctrl.annotations.bookmark_count;
 
         const handled: bool = switch (ev) {
@@ -569,7 +606,8 @@ pub const ReaderApp = struct {
             }
         }
 
-        self.syncPageAndStats(prev_open, prev_book, prev_page, prev_chapter, prev_bm_count);
+        self.syncPageAndStats(prev_open, prev_book, prev_page, prev_chapter, prev_scroll, prev_bm_count);
+        self.flushCbzAndRtlSync();
         const settings_changed = self.ctrl.settings_dirty or self.ctrl.settings.isDirty() or self.ctrl.annotations.isDirty();
         if (self.ctrl.reflow_dirty) {
             self.ctrl.reflow_dirty = false;
@@ -592,6 +630,7 @@ pub const ReaderApp = struct {
             self.ctrl.reflow_dirty = false;
             self.reflowActiveChapter();
         }
+        self.flushCbzAndRtlSync();
         self.syncHardwareSettings(ctx);
 
         const hint = self.ctrl.takePendingRefresh();
@@ -643,7 +682,22 @@ pub const ReaderApp = struct {
         return app_input_mod.handleButton(self, ctx, b);
     }
 
-    fn syncPageAndStats(self: *ReaderApp, prev_open: bool, prev_book: u32, prev_page: u32, prev_chapter: u16, prev_bm_count: usize) void {
+    fn flushCbzAndRtlSync(self: *ReaderApp) void {
+        if (self.ctrl.longstrip_toggle_pending) |enable| {
+            self.ctrl.longstrip_toggle_pending = null;
+            cbz_open_mod.applyLongstripMode(self, enable);
+        }
+        if (self.ctrl.cbz_layout_dirty) {
+            self.ctrl.cbz_layout_dirty = false;
+            cbz_open_mod.syncCbzLayoutFromController(self);
+        }
+        if (self.ctrl.rtl_sync_dirty) {
+            self.ctrl.rtl_sync_dirty = false;
+            cbz_open_mod.applyEffectiveRtl(self, self.ctrl.settings.rtl_default);
+        }
+    }
+
+    fn syncPageAndStats(self: *ReaderApp, prev_open: bool, prev_book: u32, prev_page: u32, prev_chapter: u16, prev_scroll: u32, prev_bm_count: usize) void {
         if (!self.ctrl.engine.book_open) {
             if (prev_open) {
                 _ = self.stats.endSession(self.ctrl.now_ts);
@@ -711,7 +765,8 @@ pub const ReaderApp = struct {
             return;
         }
         self.updateReadingEta();
-        if (chapter_changed or self.ctrl.annotations.bookmark_count != prev_bm_count) self.notifyStateChanged();
+        const scroll_changed = self.ctrl.engine.mode == .longstrip and self.ctrl.engine.scroll_y_px != prev_scroll;
+        if (chapter_changed or scroll_changed or self.ctrl.annotations.bookmark_count != prev_bm_count) self.notifyStateChanged();
     }
 
     fn updateReadingEta(self: *ReaderApp) void {
@@ -865,14 +920,18 @@ test "ReaderApp Phase 3 EPUB reflow, CBZ spread, and KOSync JSON integration" {
     _ = runtime.runTick(16);
     try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
 
-    // CBZ spread integration.
+    // CBZ spread integration (portrait defaults to single-page = 3 spreads; dual_auto = 2 spreads).
     reader_app.cbz.reset();
     try reader_app.cbz.addPage("p2.jpg", 200, 50, 1000, 1400);
     try reader_app.cbz.addPage("p1.jpg", 100, 50, 1000, 1400);
     try reader_app.cbz.addPage("p0.jpg", 0, 50, 1000, 1400);
+    const portrait_spreads = try reader_app.openLoadedCbz(11);
+    try std.testing.expectEqual(@as(usize, 3), portrait_spreads);
+    try std.testing.expect(reader_app.ctrl.engine.rtl_active);
+    reader_app.ctrl.cbz_spread_mode = .dual_auto;
+    reader_app.ctrl.cbz_spread_user_set = true;
     const spreads = try reader_app.openLoadedCbz(11);
     try std.testing.expectEqual(@as(usize, 2), spreads);
-    try std.testing.expect(reader_app.ctrl.engine.rtl_active);
 
     // KOSync JSON reconciliation through ReaderApp.
     reader_app.ctrl.sync.kosync.policy = .furthest_progress;
@@ -1725,4 +1784,129 @@ test "ReaderApp seamless EPUB chapter boundary advance on touch taps and swipes"
     try std.testing.expect(runtime.pushTouch(.{ .action = .swipe_right, .x = 500, .y = 700 }));
     _ = runtime.runTick(16);
     try std.testing.expect(app.ctrl.engine.current_chapter < next_ch);
+}
+
+test "Wave 2 Lane B submodules are unit-tested" {
+    _ = comic_info_mod;
+    _ = zoom_blit_mod;
+    _ = longstrip_mod;
+    _ = cbz_open_mod;
+}
+
+test "RA8FW-2413: ZoomState magnifies and pans rendered CBZ and RBOOK pixels end-to-end" {
+    var reader_app = ReaderApp.create();
+    reader_app.ctrl.setViewport(64, 64);
+
+    const MockCbz = struct {
+        const hdr = "P5\n8 8\n255\n";
+        fn read(_: ?*anyopaque, _: u64, _: u32, dst: []u8) cbz_pages_mod.DecodeError![]const u8 {
+            @memcpy(dst[0..hdr.len], hdr);
+            var pos: usize = hdr.len;
+            for (0..8) |y| {
+                for (0..8) |x| {
+                    dst[pos] = if (x < 4 and y < 4) 0 else if (x >= 4 and y >= 4) 255 else 128;
+                    pos += 1;
+                }
+            }
+            return dst[0..pos];
+        }
+    };
+    var io: [256]u8 = undefined;
+    var g8: [256]u8 = undefined;
+    reader_app.cbz.reset();
+    try reader_app.cbz.addPage("quad.pgm", 0, 80, 8, 8);
+    _ = try reader_app.openLoadedCbz(501);
+    reader_app.attachCbzPageLoader(.{ .ctx = null, .read_entry = MockCbz.read }, .{ .io_scratch = &io, .gray8_scratch = &g8, .dither = .nearest });
+
+    var fb1: [64 * 32]u8 = @splat(0xFF);
+    var surf1 = ui_gfx.Surface.init(64, 64, &fb1, .gray4);
+    reader_app.ctrl.engine.zoom.setScale(200, 64, 64);
+    try std.testing.expect(ReaderApp.drawCbzPage(&reader_app, &surf1, surf1.bounds()));
+    try std.testing.expectEqual(@as(u4, 0), surf1.getPixel(48, 48).toGray4());
+
+    var fb2: [64 * 32]u8 = @splat(0xFF);
+    var surf2 = ui_gfx.Surface.init(64, 64, &fb2, .gray4);
+    reader_app.ctrl.engine.zoom.pan(64, 64, 64, 64);
+    try std.testing.expect(ReaderApp.drawCbzPage(&reader_app, &surf2, surf2.bounds()));
+    try std.testing.expectEqual(@as(u4, 15), surf2.getPixel(16, 16).toGray4());
+    try std.testing.expect(!std.mem.eql(u8, &fb1, &fb2));
+
+    // .RBOOK zoom & pan end-to-end via RbookHostHook + drawCbzPage.
+    const MockRbook = struct {
+        fn open(_: ?*anyopaque, _: []const u8) anyerror!stream_book_mod.RbookOpenInfo {
+            return .{ .page_count = 1, .panel_w = 64, .panel_h = 64 };
+        }
+        fn render(_: ?*anyopaque, _: u32, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) bool {
+            surf.fillRect(rect, ui_gfx.Color.white);
+            surf.fillRect(ui_gfx.Rect.init(rect.x, rect.y, rect.w / 2, rect.h / 2), ui_gfx.Color.black);
+            return true;
+        }
+    };
+    var rbook_scratch: [64 * 64]u8 = undefined;
+    reader_app.attachCbzPageLoader(null, .{ .io_scratch = &io, .gray8_scratch = &rbook_scratch });
+    reader_app.attachRbookHook(.{ .open_fn = MockRbook.open, .render_page_fn = MockRbook.render });
+    reader_app.ctrl.engine.openBook(.{ .book_id = 502, .format = .rbook, .total_pages = 1 }, reader_app.ctrl.settings);
+
+    @memset(&fb1, 0xFF);
+    reader_app.ctrl.engine.zoom.setScale(200, 64, 64);
+    try std.testing.expect(ReaderApp.drawCbzPage(&reader_app, &surf1, surf1.bounds()));
+    try std.testing.expectEqual(@as(u4, 0), surf1.getPixel(48, 48).toGray4());
+
+    @memset(&fb2, 0xFF);
+    reader_app.ctrl.engine.zoom.pan(64, 64, 64, 64);
+    try std.testing.expect(ReaderApp.drawCbzPage(&reader_app, &surf2, surf2.bounds()));
+    try std.testing.expectEqual(@as(u4, 15), surf2.getPixel(16, 16).toGray4());
+}
+
+test "RA8FW-2425 & RA8FW-2427 & RA8FW-2428: Longstrip progress, CBZ resume, ComicInfo RTL, and Settings sync" {
+    var runtime = os.Os.init(.{});
+    defer runtime.deinit();
+    var reader_app = ReaderApp.create();
+    _ = try runtime.registerApp(reader_app.asApp());
+    try runtime.launchApp("reader");
+    _ = runtime.runTick(16);
+
+    // 1. Longstrip single tall strip reports < 1000 at px 0 and clamps at total_h - viewport_h.
+    reader_app.cbz.reset();
+    try reader_app.cbz.addPage("strip0.pgm", 0, 100, 1072, 4344);
+    _ = try reader_app.openLoadedCbz(601);
+    try std.testing.expectEqual(reader_mod.ReadingMode.longstrip, reader_app.ctrl.engine.mode);
+    try std.testing.expect(reader_app.ctrl.engine.progressPermille() < 500);
+    _ = reader_app.ctrl.engine.scrollVertical(10_000, reader_app.ctrl.settings);
+    try std.testing.expectEqual(@as(u64, 4344 - @as(u64, reader_app.ctrl.engine.viewport_h)), reader_app.ctrl.engine.stripGlobalY());
+    try std.testing.expectEqual(@as(u16, 1000), reader_app.ctrl.engine.progressPermille());
+
+    // 2. CBZ resumes at saved page (NOT Page 0!).
+    reader_app.restoreSavedPosition(602, 0, 3, 9000);
+    reader_app.cbz.reset();
+    for (0..6) |i| {
+        var nbuf: [16]u8 = undefined;
+        const nm = try std.fmt.bufPrint(&nbuf, "p{d}.jpg", .{i});
+        try reader_app.cbz.addPage(nm, i * 100, 50, 1000, 1400);
+    }
+    _ = try reader_app.openLoadedCbz(602);
+    try std.testing.expectEqual(@as(u32, 3), reader_app.ctrl.engine.current_page);
+    try std.testing.expectEqual(@as(usize, 3), reader_app.cbz.current_spread);
+
+    // 3. Settings Display RTL toggle synchronizes app.cbz.rtl AND engine.rtl_active.
+    reader_app.applyEffectiveRtl(false);
+    try std.testing.expect(!reader_app.cbz.rtl);
+    try std.testing.expect(!reader_app.ctrl.engine.rtl_active);
+    reader_app.applyEffectiveRtl(true);
+    try std.testing.expect(reader_app.cbz.rtl);
+    try std.testing.expect(reader_app.ctrl.engine.rtl_active);
+
+    // 4. Settings Display Manga & Webtoon UI toggles work with zero OOB draws.
+    reader_app.ctrl.navigate(.settings);
+    reader_app.ctrl.settings_tab = .display;
+    const lo = layout_mod.SettingsLayout.compute(1072, 1448);
+    try std.testing.expect(!lo.manga_card.isEmpty());
+    try std.testing.expect(reader_app.ctrl.handleTap(lo.spread_pills[1].x + 10, lo.spread_pills[1].y + 10));
+    try std.testing.expectEqual(cbz_mod.SpreadMode.dual_auto, reader_app.ctrl.cbz_spread_mode);
+    try std.testing.expect(reader_app.ctrl.handleTap(lo.wide_pills[1].x + 10, lo.wide_pills[1].y + 10));
+    try std.testing.expectEqual(cbz_mod.WideSpreadMode.split_rtl_half, reader_app.ctrl.cbz_wide_mode);
+    try std.testing.expect(reader_app.ctrl.handleTap(lo.longstrip_row.x + 20, lo.longstrip_row.y + 20));
+    _ = runtime.runTick(16);
+    try std.testing.expectEqual(reader_mod.ReadingMode.longstrip, reader_app.ctrl.engine.mode);
+    try std.testing.expectEqual(@as(u32, 0), reader_app.last_render_stats.oob_draws);
 }

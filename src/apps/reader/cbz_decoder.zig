@@ -45,8 +45,9 @@ pub const DecodeError = error{
 pub const ImageFormat = enum(u8) { unknown = 0, jpeg = 1, png = 2, pgm = 3 };
 pub const ImageInfo = struct { format: ImageFormat, width: u16, height: u16, components: u8 };
 pub const DitherMode = enum(u8) { bayer4x4 = 0, floyd_steinberg = 1, nearest = 2 };
-pub const ScaleMode = enum(u8) { fit_contain = 0, fit_cover = 1, stretch = 2 };
+pub const ScaleMode = enum(u8) { fit_contain = 0, fit_cover = 1, stretch = 2, fit_width = 3 };
 pub const CropRect = struct { x: u16 = 0, y: u16 = 0, w: u16 = 0, h: u16 = 0 };
+pub const HalfCrop = enum(u8) { none = 0, left_half = 1, right_half = 2 };
 pub const ZoomViewport = struct { scale_pct: u16 = 100, pan_x: i32 = 0, pan_y: i32 = 0 };
 pub const Gray8Image = struct { width: u16, height: u16, pixels: []const u8 };
 
@@ -56,6 +57,7 @@ pub const DecodeOptions = struct {
     scale_mode: ScaleMode = .fit_contain,
     bg_gray4: u4 = 15,
     zoom: ZoomViewport = .{},
+    rotate_90: bool = false,
     /// Required for `.floyd_steinberg`: at least `2 * dst_rect.w` signed error cells.
     fs_error_buf: ?[]i16 = null,
 };
@@ -69,14 +71,17 @@ pub const CbzPageLoaderHook = struct {
     }
 };
 
-pub const SpreadPageRef = struct { entry_offset: u64, compressed_size: u32, crop: ?CropRect = null };
+pub const SpreadPageRef = struct { entry_offset: u64, compressed_size: u32, crop: ?CropRect = null, half_crop: HalfCrop = .none };
 
 pub const SpreadOptions = struct {
     rtl: bool = true,
     gutter_gap_px: u16 = 0,
     gutter_crop_pct: u8 = 0,
     dither: DitherMode = .bayer4x4,
+    scale_mode: ScaleMode = .fit_contain,
     bg_gray4: u4 = 15,
+    zoom: ZoomViewport = .{},
+    rotate_90: bool = false,
     fs_error_buf: ?[]i16 = null,
 };
 
@@ -134,16 +139,74 @@ pub fn decodeImageToGray4Buffer(bytes: []const u8, out_gray4: []u8, dst_w: u16, 
     return decodeImageToGray4(bytes, &surf, surf.bounds(), gray8_scratch, decode_scratch, opts);
 }
 
-fn renderSpreadHalf(raw: []const u8, explicit_crop: ?CropRect, is_left_slot: ?bool, dst: *ui_gfx.Surface, rect: ui_gfx.Rect, gray8_scratch: []u8, decode_scratch: []u8, opts: SpreadOptions) DecodeError!void {
+fn computeHalfCrop(w: u16, h: u16, hc: HalfCrop) ?CropRect {
+    if (hc == .none or w <= 1 or h == 0) return null;
+    const hw: u16 = @max(w / 2, 1);
+    return switch (hc) {
+        .none => null,
+        .left_half => .{ .x = 0, .y = 0, .w = hw, .h = h },
+        .right_half => .{ .x = hw, .y = 0, .w = @max(w -| hw, 1), .h = h },
+    };
+}
+
+fn renderSpreadHalf(raw: []const u8, explicit_crop: ?CropRect, half_crop: HalfCrop, is_left_slot: ?bool, dst: *ui_gfx.Surface, rect: ui_gfx.Rect, gray8_scratch: []u8, decode_scratch: []u8, opts: SpreadOptions) DecodeError!void {
     const img = try decodeToGray8(raw, gray8_scratch, decode_scratch);
-    const crop = explicit_crop orelse if (is_left_slot) |is_left|
+    const crop = explicit_crop orelse computeHalfCrop(img.width, img.height, half_crop) orelse if (is_left_slot) |is_left|
         computeInnerGutterCrop(img.width, img.height, opts.gutter_crop_pct, is_left)
     else
         null;
     try scaleAndDitherToSurface(img, dst, rect, .{
         .crop = crop,
         .dither = opts.dither,
-        .scale_mode = .fit_contain,
+        .scale_mode = opts.scale_mode,
+        .bg_gray4 = opts.bg_gray4,
+        .zoom = opts.zoom,
+        .rotate_90 = opts.rotate_90 and is_left_slot == null,
+        .fs_error_buf = opts.fs_error_buf,
+    });
+}
+
+fn renderZoomedDualHalf(
+    raw: []const u8,
+    explicit_crop: ?CropRect,
+    is_left: bool,
+    dst: *ui_gfx.Surface,
+    cl: ui_gfx.Rect,
+    gray8_scratch: []u8,
+    decode_scratch: []u8,
+    opts: SpreadOptions,
+) DecodeError!void {
+    const scale_pct: u32 = std.math.clamp(@as(u32, opts.zoom.scale_pct), 100, 400);
+    const scaled_w: u64 = (@as(u64, cl.w) * scale_pct) / 100;
+    const half_sw: u64 = @max(scaled_w / 2, 1);
+    const max_pan_x: u64 = scaled_w -| cl.w;
+    const pan_x: u64 = @min(@as(u64, @intCast(@max(opts.zoom.pan_x, 0))), max_pan_x);
+    const view_x0: u64 = pan_x;
+    const view_x1: u64 = pan_x + cl.w;
+    const half_x0: u64 = if (is_left) 0 else half_sw;
+    const half_x1: u64 = if (is_left) half_sw else scaled_w;
+    const ov_x0: u64 = @max(view_x0, half_x0);
+    const ov_x1: u64 = @min(view_x1, half_x1);
+    if (ov_x1 <= ov_x0) return;
+
+    const dst_x: u16 = cl.x +| @as(u16, @intCast(ov_x0 - view_x0));
+    const dst_w: u16 = @intCast(ov_x1 - ov_x0);
+    const img = try decodeToGray8(raw, gray8_scratch, decode_scratch);
+    const base_crop = explicit_crop orelse computeInnerGutterCrop(img.width, img.height, opts.gutter_crop_pct, is_left) orelse CropRect{ .x = 0, .y = 0, .w = img.width, .h = img.height };
+    const half_span: u64 = @max(half_x1 - half_x0, 1);
+    const local_x0: u64 = ov_x0 - half_x0;
+    const local_x1: u64 = ov_x1 - half_x0;
+    const cx0: u16 = base_crop.x +| @as(u16, @intCast(@min((local_x0 * base_crop.w) / half_span, base_crop.w -| 1)));
+    const cx1: u16 = base_crop.x +| @as(u16, @intCast(@min((local_x1 * base_crop.w + half_span - 1) / half_span, base_crop.w)));
+    const scaled_h: u64 = (@as(u64, cl.h) * scale_pct) / 100;
+    const max_pan_y: u64 = scaled_h -| cl.h;
+    const pan_y: u64 = @min(@as(u64, @intCast(@max(opts.zoom.pan_y, 0))), max_pan_y);
+    const cy0: u16 = base_crop.y +| @as(u16, @intCast(@min((pan_y * base_crop.h) / @max(scaled_h, 1), base_crop.h -| 1)));
+    const cy1: u16 = base_crop.y +| @as(u16, @intCast(@min(((pan_y + cl.h) * base_crop.h + scaled_h - 1) / @max(scaled_h, 1), base_crop.h)));
+    try scaleAndDitherToSurface(img, dst, ui_gfx.Rect.init(dst_x, cl.y, dst_w, cl.h), .{
+        .crop = .{ .x = cx0, .y = cy0, .w = @max(cx1 -| cx0, 1), .h = @max(cy1 -| cy0, 1) },
+        .dither = opts.dither,
+        .scale_mode = .stretch,
         .bg_gray4 = opts.bg_gray4,
         .fs_error_buf = opts.fs_error_buf,
     });
@@ -166,11 +229,16 @@ pub fn compositeSpreadToSurface(left_bytes: ?[]const u8, right_bytes: ?[]const u
     if (cl.isEmpty()) return;
     dst.fillRect(cl, ui_gfx.Color.fromGray4(opts.bg_gray4));
     if (left_bytes != null and right_bytes != null) {
-        const rects = splitSpreadRects(cl, opts.gutter_gap_px) orelse return;
-        try renderSpreadHalf(left_bytes.?, null, true, dst, rects.left, gray8_scratch, decode_scratch, opts);
-        try renderSpreadHalf(right_bytes.?, null, false, dst, rects.right, gray8_scratch, decode_scratch, opts);
+        if (opts.zoom.scale_pct > 100) {
+            try renderZoomedDualHalf(left_bytes.?, null, true, dst, cl, gray8_scratch, decode_scratch, opts);
+            try renderZoomedDualHalf(right_bytes.?, null, false, dst, cl, gray8_scratch, decode_scratch, opts);
+        } else {
+            const rects = splitSpreadRects(cl, opts.gutter_gap_px) orelse return;
+            try renderSpreadHalf(left_bytes.?, null, .none, true, dst, rects.left, gray8_scratch, decode_scratch, opts);
+            try renderSpreadHalf(right_bytes.?, null, .none, false, dst, rects.right, gray8_scratch, decode_scratch, opts);
+        }
     } else if (left_bytes orelse right_bytes) |solo| {
-        try renderSpreadHalf(solo, null, null, dst, cl, gray8_scratch, decode_scratch, opts);
+        try renderSpreadHalf(solo, null, .none, null, dst, cl, gray8_scratch, decode_scratch, opts);
     }
 }
 
@@ -189,16 +257,23 @@ pub fn loadAndCompositeSpread(hook: CbzPageLoaderHook, primary_page: SpreadPageR
     if (cl.isEmpty()) return;
     dst.fillRect(cl, ui_gfx.Color.fromGray4(opts.bg_gray4));
     if (secondary_page) |sec| {
-        const rects = splitSpreadRects(cl, opts.gutter_gap_px) orelse return;
         const left_ref = if (opts.rtl) sec else primary_page;
         const right_ref = if (opts.rtl) primary_page else sec;
-        const left_raw = try hook.loadPage(left_ref.entry_offset, left_ref.compressed_size, io_scratch);
-        try renderSpreadHalf(left_raw, left_ref.crop, true, dst, rects.left, gray8_scratch, decode_scratch, opts);
-        const right_raw = try hook.loadPage(right_ref.entry_offset, right_ref.compressed_size, io_scratch);
-        try renderSpreadHalf(right_raw, right_ref.crop, false, dst, rects.right, gray8_scratch, decode_scratch, opts);
+        if (opts.zoom.scale_pct > 100) {
+            const left_raw = try hook.loadPage(left_ref.entry_offset, left_ref.compressed_size, io_scratch);
+            try renderZoomedDualHalf(left_raw, left_ref.crop, true, dst, cl, gray8_scratch, decode_scratch, opts);
+            const right_raw = try hook.loadPage(right_ref.entry_offset, right_ref.compressed_size, io_scratch);
+            try renderZoomedDualHalf(right_raw, right_ref.crop, false, dst, cl, gray8_scratch, decode_scratch, opts);
+        } else {
+            const rects = splitSpreadRects(cl, opts.gutter_gap_px) orelse return;
+            const left_raw = try hook.loadPage(left_ref.entry_offset, left_ref.compressed_size, io_scratch);
+            try renderSpreadHalf(left_raw, left_ref.crop, left_ref.half_crop, true, dst, rects.left, gray8_scratch, decode_scratch, opts);
+            const right_raw = try hook.loadPage(right_ref.entry_offset, right_ref.compressed_size, io_scratch);
+            try renderSpreadHalf(right_raw, right_ref.crop, right_ref.half_crop, false, dst, rects.right, gray8_scratch, decode_scratch, opts);
+        }
     } else {
         const raw = try hook.loadPage(primary_page.entry_offset, primary_page.compressed_size, io_scratch);
-        try renderSpreadHalf(raw, primary_page.crop, null, dst, cl, gray8_scratch, decode_scratch, opts);
+        try renderSpreadHalf(raw, primary_page.crop, primary_page.half_crop, null, dst, cl, gray8_scratch, decode_scratch, opts);
     }
 }
 
@@ -562,12 +637,41 @@ inline fn addErrClamp(cell: *i16, delta: i32) void {
     cell.* = @intCast(std.math.clamp(@as(i32, cell.*) + delta, -512, 512));
 }
 
+fn scaleAndDitherRotated90(src: Gray8Image, dst: *ui_gfx.Surface, cl: ui_gfx.Rect, opts: DecodeOptions) DecodeError!void {
+    const plan = try buildSamplePlan(src.height, src.width, cl, opts);
+    const out = plan.out_rect;
+    if (out.x > cl.x or out.y > cl.y or out.w < cl.w or out.h < cl.h) dst.fillRect(cl, ui_gfx.Color.fromGray4(opts.bg_gray4));
+    dst.markDirtyLocal(out);
+    for (0..out.h) |dy_u| {
+        const dy: u16 = @intCast(dy_u);
+        const py = out.y +| dy;
+        const ly_fp = plan.src_y0_fp + @as(u64, dy_u) * plan.step_y_fp;
+        const sx = std.math.clamp(@as(usize, @intCast(ly_fp >> FP_SHIFT)), 0, @as(usize, src.width) - 1);
+        for (0..out.w) |dx_u| {
+            const dx: u16 = @intCast(dx_u);
+            const px = out.x +| dx;
+            const lx_fp = plan.src_x0_fp + @as(u64, dx_u) * plan.step_x_fp;
+            const lx = std.math.clamp(@as(usize, @intCast(lx_fp >> FP_SHIFT)), 0, @as(usize, src.height) - 1);
+            const sy = (@as(usize, src.height) - 1) - lx;
+            const luma = src.pixels[sy * src.width + sx];
+            const col: ui_gfx.Color = if (dst.format == .gray8)
+                ui_gfx.Color.fromGray8(luma)
+            else if (opts.dither == .bayer4x4)
+                ui_gfx.Color.fromGray4(ui_gfx.bayerGray4(px, py, luma))
+            else
+                ui_gfx.Color.fromGray8(luma);
+            dst.setPixelUncheckedDirty(px, py, col);
+        }
+    }
+}
+
 /// Scales and dithers an 8-bit grayscale image directly into `dst_rect` on `dst`.
 pub noinline fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, dst_rect: ui_gfx.Rect, opts: DecodeOptions) DecodeError!void {
     if (src.width == 0 or src.height == 0) return error.InvalidDimensions;
     if (src.pixels.len < @as(usize, src.width) * @as(usize, src.height)) return error.TruncatedInput;
     const cl = dst_rect.clamp(dst.width(), dst.height());
     if (cl.isEmpty()) return;
+    if (opts.rotate_90) return scaleAndDitherRotated90(src, dst, cl, opts);
     const plan = try buildSamplePlan(src.width, src.height, cl, opts);
     const out = plan.out_rect;
     const use_fs = opts.dither == .floyd_steinberg and dst.format == .gray4;

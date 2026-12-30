@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Display-agnostic concrete Audiophile DAP renderer backed by `ui_gfx.RenderCtx`,
+//! Display-agnostic concrete DAP renderer backed by `ui_gfx.RenderCtx`,
 //! baked 4-bit AA Liberation 2 fonts, semantic `Theme` tokens, and single-source
 //! `layout.zig` geometry. Zero `anytype`, zero raw `u4` pixel coupling.
 
@@ -31,7 +31,6 @@ pub noinline fn draw(app: *const dap_app.DapApp, ctx: RenderCtx) RenderStats {
     const h = ctx.surf.height();
     ctx.surf.clear(ctx.theme.bg);
     if (w < 16 or h < 16) return .{ .screen = app.screen, .primitives = 1 };
-
     const lo = dap_layout.Layout.compute(w, h, app.out_ctrl.active_lockout != .none);
     drawTopHeader(app, ctx, &lo);
     switch (app.screen) {
@@ -91,7 +90,6 @@ fn drawBackPillCompat(ctx: RenderCtx, rect: Rect, label: []const u8) void {
         ui_gfx.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
     }
 }
-
 /// Draws a crisp geometric microphone capsule + cradle icon for Field Recorder chrome.
 fn drawMicIcon(surf: *Surface, x: u16, y: u16, size: u16, fg: Color, bg: Color) void {
     if (size < 12) return;
@@ -112,7 +110,6 @@ fn drawMicIcon(surf: *Surface, x: u16, y: u16, size: u16, fg: Color, bg: Color) 
     const base_w: u16 = @max(size / 2, 8);
     surf.fillRect(Rect.init(@intCast(@max(cx - @as(i32, base_w / 2), 0)), base_y, base_w, 2), fg);
 }
-
 /// Draws a crisp concentric record-dot icon for the REC navigation tab.
 fn drawRecDotIcon(surf: *Surface, x: u16, y: u16, size: u16, fg: Color, bg: Color) void {
     if (size < 12) return;
@@ -227,15 +224,13 @@ noinline fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
     const th = ctx.theme;
     ui_gfx.fillRectDither(ctx.surf, lo.header, th.surface.toGray8());
     ctx.surf.fillRect(Rect.init(lo.header.x, lo.header.bottom() -| 2, lo.header.w, 2), th.border_strong);
-
     if (!lo.header_back_pill.isEmpty()) {
         drawBackPillCompat(ctx, lo.header_back_pill, if (app.screen == .library) "Home" else "Back");
     }
-
     const title = switch (app.screen) {
         .library => "MUSIC LIBRARY",
         .now_playing => "NOW PLAYING",
-        .eq_editor => "10-BAND PARAMETRIC EQ",
+        .eq_editor => if (app.dsp_state.peq_active) "10-BAND PARAMETRIC EQ" else "10-BAND GRAPHIC EQ",
         .output_amp => "OUTPUT & AMP STAGE",
         .recorder => "FIELD RECORDER",
     };
@@ -276,7 +271,6 @@ noinline fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row
     const bg = if (is_sel) th.surface else th.bg;
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, bg, if (is_sel) th.border_strong else th.border, if (is_sel) th.card_elevation else 1);
     if (is_sel and card.h > 28) ui_gfx.fillRoundedRect(ctx.surf, Rect.init(card.x +| 2, card.y +| 12, 4, card.h -| 24), 2, th.accent);
-
     const disc_r: i32 = if (lo.compact) 16 else 21;
     const dcx: i32 = @as(i32, card.x) + disc_r + 16;
     const dcy: i32 = @as(i32, card.y) + @as(i32, card.h / 2);
@@ -285,13 +279,11 @@ noinline fn drawLibraryRowCard(ctx: RenderCtx, lo: *const dap_layout.Layout, row
     ui_gfx.strokeCircleAA(ctx.surf, dcx, dcy, @max(disc_r - 6, 4), 1, th.muted, disc_col);
     ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, @max(@divTrunc(disc_r, 3), 4), th.surface, disc_col);
     ui_gfx.fillCircleAA(ctx.surf, dcx, dcy, 2, disc_col, th.surface);
-
     const left_x: u16 = card.x +| @as(u16, @intCast(disc_r * 2)) +| 30;
     const right_w: u16 = if (card.w > 460) 264 else if (card.w > 340) 140 else 0;
     const text_w: u16 = (card.right() -| right_w) -| left_x -| 10;
     txt(ctx, Rect.init(left_x, card.y +| 8, text_w, 30), .body, primary, .left, th.ink, bg);
     txt(ctx, Rect.init(left_x, card.y +| 40, text_w, 22), .caption, secondary, .left, th.muted, bg);
-
     if (right_w > 0) {
         const rx = card.right() -| right_w -| 12;
         if (right_w >= 200 and badge_txt != null) {
@@ -319,7 +311,16 @@ noinline fn drawTrackListByIds(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *
             formatDurationOrDash(tr.duration_ms, &dbuf)
         else
             null;
-        if (!drawLibraryRowCard(ctx, lo, row_idx, start + row_idx == app.selected_index, tr.title(), sub_str, formatHiResBadge(tr, &bbuf), rsub)) break;
+        var disc_buf: [140]u8 = undefined;
+        const disp_sub = if (tr.disc_no > 1) blk: {
+            var dw = ui_gfx.fmt.SliceWriter.init(&disc_buf);
+            dw.writeSlice("Disc ");
+            dw.writeUint(tr.disc_no);
+            dw.writeSlice(" - ");
+            dw.writeSlice(sub_str);
+            break :blk dw.written();
+        } else sub_str;
+        if (!drawLibraryRowCard(ctx, lo, row_idx, start + row_idx == app.selected_index, tr.title(), disp_sub, formatHiResBadge(tr, &bbuf), rsub)) break;
         shown += 1;
     }
     return shown;
@@ -346,7 +347,6 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
     if (lo.browse_rule_y > 0 and lo.viewport.w > 40) {
         ui_gfx.drawRule(ctx.surf, lo.lib_list.x, lo.browse_rule_y, lo.lib_list.w, th.border, false);
     }
-
     var item_count: usize = 0;
     var tmp_ids: [dap_lib.max_tracks]u32 = undefined;
     var tmp_names: [dap_lib.max_tracks][]const u8 = undefined;
@@ -371,7 +371,8 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
                 var sbuf: [80]u8 = undefined;
                 const cnt_s = fmtCount(&cbuf, cnt, "track(s)");
                 const sub = if (isUnknownMeta(first_art)) cnt_s else fmtJoin(&sbuf, first_art, " \xC2\xB7 ", cnt_s);
-                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, alb, sub, "ALBUM", null)) break;
+                const badge = if (app.lib.albumHasMultipleDiscs(alb)) "MULTI-DISC" else "ALBUM";
+                if (!drawLibraryRowCard(ctx, lo, row_idx, row_idx == app.selected_index, alb, sub, badge, null)) break;
             }
         },
         .tracks => {
@@ -408,7 +409,6 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
             _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
         },
     }
-
     render_panels.drawLibraryPager(app, ctx, lo, item_count);
     if (item_count == 0 and !lo.lib_empty_card.isEmpty()) {
         const ec = lo.lib_empty_card;
@@ -429,7 +429,6 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
         }
     }
 }
-
 /// Applies smooth 4-bit Bayer-dithered anisotropic diagonal groove sheen across the vinyl disc ring.
 noinline fn drawVinylSheenDithered(surf: *Surface, cx: i32, cy: i32, inner_r: i32, outer_r: i32) void {
     const r_in2: i32 = inner_r * inner_r;
@@ -439,7 +438,6 @@ noinline fn drawVinylSheenDithered(surf: *Surface, cx: i32, cy: i32, inner_r: i3
     const x1: i32 = @min(cx + outer_r, @as(i32, surf.width()) - 1);
     const y1: i32 = @min(cy + outer_r, @as(i32, surf.height()) - 1);
     if (x0 > x1 or y0 > y1) return;
-
     var py: i32 = y0;
     while (py <= y1) : (py += 1) {
         const dy = py - cy;
@@ -469,11 +467,9 @@ noinline fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rec
     const rad = @min(th.radius_card +| 6, art.w / 6);
     ui_gfx.drawCardElevated(ctx.surf, art, rad, th.surface, th.border_strong, @min(th.card_elevation +| 1, 3));
     if (art.w < 120) return;
-
     const inner = art.inset(if (art.w >= 260) 14 else 8);
     ui_gfx.fillRoundedRectDither(ctx.surf, inner, @max(rad -| 4, 6), th.surface_alt.toGray8());
     ui_gfx.strokeRoundedRect(ctx.surf, inner, @max(rad -| 4, 6), 1, th.border);
-
     if (art.w >= 260) {
         const t_off: u16 = 26;
         const corners = [_][2]u16{
@@ -487,7 +483,6 @@ noinline fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rec
             ctx.surf.vline(pt[0] +| 3, pt[1], 8, th.muted);
         }
     }
-
     const cx: i32 = @intCast(art.x + art.w / 2);
     const cy: i32 = @intCast(art.y + art.h / 2);
     const outer_r: i32 = @intCast((art.w -| (if (art.w >= 260) @as(u16, 56) else 28)) / 2);
@@ -495,15 +490,12 @@ noinline fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rec
         ui_gfx.drawIcon(ctx.surf, .vinyl, art.x +| (art.w -| 64) / 2, art.y +| (art.h -| 64) / 2, 64, th.ink, th.surface_alt);
         return;
     }
-
     const vinyl_black = Color.fromGray8(18);
     const groove_a = Color.fromGray8(44);
     const groove_b = Color.fromGray8(64);
     ui_gfx.fillCircleAA(ctx.surf, cx, cy, outer_r, vinyl_black, th.surface_alt);
-
     const lbl_r: i32 = @min(@max(@divTrunc(outer_r, 3) + 10, 32), outer_r - 12);
     drawVinylSheenDithered(ctx.surf, cx, cy, lbl_r + 3, outer_r - 2);
-
     const step_g: i32 = if (outer_r >= 120) 14 else 12;
     var gr: i32 = outer_r - 10;
     var gi: usize = 0;
@@ -527,14 +519,12 @@ noinline fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rec
 noinline fn drawNowPlaying(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
     const th = ctx.theme;
     drawVinylSleeve(app, ctx, lo.np_art);
-
     if (app.currentTrack()) |tr| {
         const title_role: FontRole = if (lo.compact) .body else .display;
         const sub_role: FontRole = if (lo.compact) .caption else .body;
         txt(ctx, lo.np_title, title_role, tr.title(), .center, th.ink, th.bg);
         var sub_buf: [112]u8 = undefined;
         txt(ctx, lo.np_subtitle, sub_role, formatTrackSubtitle(tr, &sub_buf), .center, th.muted, th.bg);
-
         var bbuf: [44]u8 = undefined;
         var brbuf: [24]u8 = undefined;
         pill(ctx, lo.np_badges[0], .caption, formatHiResBadge(tr, &bbuf), true, th.accent, th.accent_fg);
@@ -542,10 +532,8 @@ noinline fn drawNowPlaying(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *cons
     } else {
         txt(ctx, lo.np_title, if (lo.compact) .body else .display, "Not Playing", .center, th.muted, th.bg);
     }
-
     const pct: u8 = if (app.duration_ms > 0) @intCast(@min((@as(u64, app.position_ms) * 100) / app.duration_ms, 100)) else 0;
     ui_gfx.drawSlider(ctx.surf, lo.np_scrubber, pct, th.accent, th.bg, th.track);
-
     var t_pos: [16]u8 = undefined;
     var t_dur: [16]u8 = undefined;
     const t_role: FontRole = if (lo.compact) .caption else .body;
@@ -560,7 +548,6 @@ noinline fn drawNowPlaying(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *cons
         txt(ctx, lo.np_track_count, .caption, qw.written(), .center, th.muted, th.bg);
     }
     txt(ctx, lo.np_time_dur, t_role, formatDurationOrDash(app.duration_ms, &t_dur), .right, th.muted, th.bg);
-
     if (!lo.np_shuffle.isEmpty()) {
         const sh_fill = if (app.shuffle) th.accent else th.surface;
         const sh_fg = if (app.shuffle) th.accent_fg else th.muted;
@@ -578,7 +565,6 @@ noinline fn drawNowPlaying(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *cons
             txt(ctx, Rect.init(lo.np_repeat.x +| 50, lo.np_repeat.y, 24, lo.np_repeat.h), .caption, if (app.repeat == .one) "1" else "A", .center, rp_fg, rp_fill);
         }
     }
-
     if (!lo.np_prev.isEmpty()) {
         const pr = if (lo.compact) lo.np_prev else lo.np_prev.insetXY(24, 2);
         ui_gfx.drawCardElevated(ctx.surf, pr, pr.h / 2, th.bg, th.border_strong, 1);
@@ -619,7 +605,6 @@ noinline fn drawNowPlaying(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *cons
             ui_gfx.drawIcon(ctx.surf, .next, nr.x +| (nr.w -| isz) / 2, nr.y +| (nr.h -| isz) / 2, isz, th.ink, th.bg);
         }
     }
-
     if (!lo.np_vol_card.isEmpty()) drawVolumeConsole(app, ctx, lo);
 }
 
@@ -627,10 +612,8 @@ noinline fn drawVolumeConsole(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *c
     const th = ctx.theme;
     const card = lo.np_vol_card;
     ui_gfx.drawCardElevated(ctx.surf, card, th.radius_card, th.surface, th.border_strong, th.card_elevation);
-
     const vol = app.dsp_state.volume;
     const pm: u16 = if (vol.muted) 0 else @intCast((@as(u32, @min(vol.step, dap_dsp.VolumeControl.max_step)) * 1000) / dap_dsp.VolumeControl.max_step);
-
     if (!lo.np_vol_dial.isEmpty()) {
         const d = lo.np_vol_dial;
         const gcx: i32 = @intCast(d.x + d.w / 2);
@@ -717,7 +700,6 @@ noinline fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const 
     pill(ctx, lo.eq_pills[1], .caption, fmtJoin(&xbuf, "XFEED: ", "", app.dsp_state.crossfeed.label()), app.dsp_state.crossfeed != .off, th.accent, if (app.dsp_state.crossfeed != .off) th.accent_fg else th.bg);
     pill(ctx, lo.eq_pills[2], .caption, fmtJoin(&lbuf, "R128: ", "", app.dsp_state.loudness.label()), app.dsp_state.loudness != .off, th.accent, if (app.dsp_state.loudness != .off) th.accent_fg else th.bg);
     pill(ctx, lo.eq_pills[3], .caption, if (app.dsp_state.eq_enabled) "EQ ON" else "EQ BYPASS", app.dsp_state.eq_enabled, th.accent, if (app.dsp_state.eq_enabled) th.accent_fg else th.bg);
-
     const ch = lo.eq_chart;
     if (ch.w < 40 or ch.h < 40) return;
     const col_w: u16 = ch.w / @as(u16, dap_dsp.eq_band_count);
@@ -799,7 +781,6 @@ noinline fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const 
             ui_gfx.strokeCircleAA(ctx.surf, pts_x[b], pts_y[b], r_unsel, if (lo.compact) 2 else 3, curve_fg, hbg);
             ui_gfx.fillCircleAA(ctx.surf, pts_x[b], pts_y[b], 2, curve_fg, th.bg);
         }
-
         const lr = lo.eq_freq_labels[b];
         if (!lr.isEmpty()) {
             var fbuf: [8]u8 = undefined;
@@ -820,7 +801,6 @@ noinline fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const 
             }
         }
     }
-
     if (!lo.eq_info_card.isEmpty()) {
         const ic = lo.eq_info_card;
         const g_half: i32 = app.dsp_state.bands_half_db[sel_b];
@@ -835,24 +815,28 @@ noinline fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const 
         dw.writeByte(if ((abs_h & 1) == 1) '5' else '0');
         dw.writeSlice(" dB");
         const pre_abs: u32 = @intCast(@abs(@as(i32, app.dsp_state.preamp_half_db)));
-        var prebuf: [40]u8 = undefined;
+        const rg_h: i32 = app.dsp_state.replaygain_preamp_half_db;
+        const rg_abs: u32 = @intCast(@abs(rg_h));
+        var prebuf: [64]u8 = undefined;
         var prew = ui_gfx.fmt.SliceWriter.init(&prebuf);
-        prew.writeSlice("HEADROOM PREAMP: -");
+        prew.writeSlice("EQ HEADROOM -");
         prew.writeUint(pre_abs / 2);
         prew.writeByte('.');
         prew.writeByte(if ((pre_abs & 1) == 1) '5' else '0');
+        prew.writeSlice(" dB | RG ");
+        prew.writeByte(if (rg_h > 0) '+' else if (rg_h < 0) '-' else ' ');
+        prew.writeUint(rg_abs / 2);
+        prew.writeByte('.');
+        prew.writeByte(if ((rg_abs & 1) == 1) '5' else '0');
         prew.writeSlice(" dB");
-
         ui_gfx.drawCardElevated(ctx.surf, ic, th.radius_card, th.surface, th.border_strong, th.card_elevation);
         const tw = if (!lo.eq_fine_btns[0].isEmpty()) lo.eq_fine_btns[0].x -| ic.x -| 36 else ic.w -| 32;
         txt(ctx, Rect.init(ic.x +| 20, ic.y +| (if (lo.compact) @as(u16, 12) else 24), tw, 36), if (lo.compact) .body else .heading, dw.written(), .left, th.ink, th.surface);
         txt(ctx, Rect.init(ic.x +| 20, ic.y +| (if (lo.compact) @as(u16, 46) else 70), tw, 24), .caption, prew.written(), .left, th.muted, th.surface);
-
         pill(ctx, lo.eq_fine_btns[0], .body, "-0.5", false, th.border_strong, th.bg);
         pill(ctx, lo.eq_fine_btns[1], .caption, "0 dB", false, th.muted, th.bg);
         pill(ctx, lo.eq_fine_btns[2], .body, "+0.5", false, th.border_strong, th.bg);
     }
-
     if (!lo.eq_preset_hdr.isEmpty()) {
         txt(ctx, lo.eq_preset_hdr, .caption, "QUICK PRESETS", .left, th.muted, th.bg);
         const quick_presets = [_]dap_dsp.EqPreset{ .flat, .reference, .bass_boost, .vocal, .classical, .jazz, .rock, .warm_tube };
@@ -867,13 +851,11 @@ noinline fn drawBottomNav(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
     const th = ctx.theme;
     ctx.surf.fillRect(lo.nav_bar, th.bg);
     ctx.surf.fillRect(Rect.init(lo.nav_bar.x, lo.nav_bar.y, lo.nav_bar.w, 2), th.border_strong);
-
     const labels = [_][]const u8{ "LIB", "PLAY", "EQ", "AMP", "REC" };
     const icons = [_]ui_gfx.IconKind{ .toc, .vinyl, .sliders, routeIconKind(app.out_ctrl.route), .vinyl };
     const isz: u16 = if (lo.compact) 20 else 24;
     const active_idx: usize = @backingInt(app.screen);
     const icon_off_y: u16 = if (lo.compact) 10 else 13;
-
     for (labels, 0..) |lbl, i| {
         const slot = lo.nav_tabs[i];
         if (slot.isEmpty()) continue;
@@ -951,7 +933,6 @@ noinline fn drawTrackModal(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *cons
     }
     pill(ctx, lo.track_info_close, .body, "Close", true, th.accent, th.accent_fg);
 }
-
 test "dap renderer draws all 5 screens cleanly on gray4 (epaper_light) across full and compact viewports with zero OOB" {
     var dap = dap_app.DapApp.init();
     try dap.lib.addTrack(.{

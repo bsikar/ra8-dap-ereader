@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Single-source-of-truth responsive layout geometry for the Audiophile DAP app.
+//! Single-source-of-truth responsive layout geometry for the DAP app.
 //! Shared by both `render.zig` and `interaction.zig` using `ui_gfx.Rect`
 //! combinators so rendered controls and touch hitboxes never drift.
 //! Preserves exact frozen `1072x1344` E2E/unit-test hitboxes (incl. Library

@@ -217,6 +217,8 @@ pub const ReaderEngine = struct {
     current_chapter: u16 = 0,
     page_height_px: u32 = display_height_px,
     scroll_y_px: u32 = 0,
+    strip_total_height_px: u64 = 0,
+    strip_global_y_px: u64 = 0,
     viewport_w: u16 = display_width_px,
     viewport_h: u16 = display_height_px,
     hud_visible: bool = false,
@@ -240,6 +242,8 @@ pub const ReaderEngine = struct {
         self.total_pages = @max(params.total_pages, 1);
         self.total_chapters = params.total_chapters;
         self.page_height_px = @max(params.page_height_px, 1);
+        self.strip_total_height_px = 0;
+        self.strip_global_y_px = 0;
         self.mode = ReadingMode.fromFormat(params.format, settings.rtl_default);
         self.rtl_active = if (params.rtl_override) |ov|
             ov
@@ -275,6 +279,8 @@ pub const ReaderEngine = struct {
         const snap = self.capturePosition(now_ts);
         self.book_open = false;
         self.total_chapters = 0;
+        self.strip_total_height_px = 0;
+        self.strip_global_y_px = 0;
         self.hud_visible = false;
         self.zoom.reset();
         return snap;
@@ -299,7 +305,41 @@ pub const ReaderEngine = struct {
             self.mode = if (self.format == .manga) .manga_rtl else .paged_fixed;
             self.rtl_active = (self.mode == .manga_rtl);
             self.scroll_y_px = 0;
+            self.strip_total_height_px = 0;
+            self.strip_global_y_px = 0;
         }
+    }
+
+    pub fn setLongstripLayout(self: *ReaderEngine, total_height_px: u64, slice_count: u32) void {
+        self.strip_total_height_px = total_height_px;
+        self.total_pages = @max(slice_count, 1);
+        const max_g = total_height_px -| @as(u64, self.viewport_h);
+        self.strip_global_y_px = @min(self.strip_global_y_px, max_g);
+        self.scroll_y_px = @intCast(@min(self.strip_global_y_px, std.math.maxInt(u32)));
+    }
+
+    pub fn setLongstripGlobalY(self: *ReaderEngine, global_y: u64) void {
+        const total_h = self.effectiveStripTotalHeight();
+        const max_g = total_h -| @as(u64, self.viewport_h);
+        const clamped = @min(global_y, max_g);
+        self.strip_global_y_px = clamped;
+        if (self.strip_total_height_px > 0) {
+            self.scroll_y_px = @intCast(@min(clamped, std.math.maxInt(u32)));
+        } else {
+            const ph: u64 = @max(self.page_height_px, 1);
+            self.current_page = @intCast(@min(clamped / ph, self.total_pages -| 1));
+            self.scroll_y_px = @intCast(clamped % ph);
+        }
+    }
+
+    pub fn effectiveStripTotalHeight(self: *const ReaderEngine) u64 {
+        if (self.strip_total_height_px > 0) return self.strip_total_height_px;
+        return @as(u64, self.total_pages) * @as(u64, @max(self.page_height_px, 1));
+    }
+
+    pub fn stripGlobalY(self: *const ReaderEngine) u64 {
+        if (self.strip_total_height_px > 0) return self.strip_global_y_px;
+        return @as(u64, self.current_page) * @as(u64, @max(self.page_height_px, 1)) + @as(u64, self.scroll_y_px);
     }
 
     pub fn addTocEntry(self: *ReaderEngine, title_text: []const u8, chapter_index: u16, page_index: u32, depth: u8) ReaderError!void {
@@ -401,20 +441,32 @@ pub const ReaderEngine = struct {
             return if (delta_y_px > 0) self.nextPage(settings) else self.prevPage(settings);
         }
 
-        const total_h: i64 = @as(i64, self.total_pages) * @as(i64, self.page_height_px);
-        const cur_global: i64 = @as(i64, self.current_page) * @as(i64, self.page_height_px) + @as(i64, self.scroll_y_px);
-        const max_global: i64 = @max(total_h - 1, 0);
-        const next_global: i64 = std.math.clamp(cur_global + @as(i64, delta_y_px), 0, max_global);
+        const total_h: u64 = self.effectiveStripTotalHeight();
+        const cur_global: u64 = self.stripGlobalY();
+        const max_global: u64 = total_h -| @as(u64, self.viewport_h);
+        const next_global: u64 = if (delta_y_px >= 0)
+            @min(cur_global +| @as(u64, @intCast(delta_y_px)), max_global)
+        else
+            cur_global -| @as(u64, @intCast(-@as(i64, delta_y_px)));
 
-        const next_page: u32 = @intCast(@divFloor(next_global, @as(i64, self.page_height_px)));
-        const next_scroll: u32 = @intCast(@mod(next_global, @as(i64, self.page_height_px)));
-
-        if (next_page == self.current_page and next_scroll == self.scroll_y_px) {
+        if (next_global == cur_global) {
             return if (delta_y_px > 0) .reached_book_end else .reached_book_start;
         }
-        const page_changed = next_page != self.current_page;
-        self.current_page = next_page;
-        self.scroll_y_px = next_scroll;
+        var page_changed = false;
+        self.strip_global_y_px = next_global;
+        if (self.strip_total_height_px > 0) {
+            self.scroll_y_px = @intCast(@min(next_global, std.math.maxInt(u32)));
+            const approx_slice: u32 = @intCast(@min((next_global * self.total_pages) / @max(total_h, 1), self.total_pages -| 1));
+            page_changed = approx_slice != self.current_page;
+            self.current_page = approx_slice;
+        } else {
+            const ph: u64 = @max(self.page_height_px, 1);
+            const next_page: u32 = @intCast(@min(next_global / ph, self.total_pages -| 1));
+            const next_scroll: u32 = @intCast(next_global % ph);
+            page_changed = next_page != self.current_page;
+            self.current_page = next_page;
+            self.scroll_y_px = next_scroll;
+        }
         self.syncChapterFromToc();
         self.progress_dirty = true;
         if (page_changed) {
@@ -540,6 +592,14 @@ pub const ReaderEngine = struct {
 
     pub fn progressPermille(self: *const ReaderEngine) u16 {
         if (!self.book_open or self.total_pages == 0) return 0;
+        if (self.mode == .longstrip) {
+            const total_h = self.effectiveStripTotalHeight();
+            if (total_h == 0) return 0;
+            const vh: u64 = @max(@as(u64, self.viewport_h), 1);
+            if (total_h <= vh) return 1000;
+            const bottom = @min(self.stripGlobalY() +| vh, total_h);
+            return @intCast(@min((bottom * 1000) / total_h, 1000));
+        }
         if (self.total_pages == 1) return 1000;
         return @intCast(@min(((@as(u64, self.current_page) + 1) * 1000) / @as(u64, self.total_pages), 1000));
     }
@@ -549,7 +609,7 @@ pub const ReaderEngine = struct {
             .book_id = self.book_id,
             .chapter_index = self.current_chapter,
             .page_index = self.current_page,
-            .scroll_y_px = self.scroll_y_px,
+            .scroll_y_px = if (self.mode == .longstrip and self.strip_total_height_px > 0) @intCast(@min(self.strip_global_y_px, std.math.maxInt(u32))) else self.scroll_y_px,
             .progress_permille = self.progressPermille(),
             .timestamp_s = now_ts,
         };

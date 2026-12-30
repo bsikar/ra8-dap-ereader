@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! First-party Home Launcher controller unifying the app grid (E-Reader,
+//! Home Launcher controller unifying the app grid (E-Reader,
 //! Music/DAP, Camera, Settings + discovered `.fwapp` third-party apps),
 //! recent activity feed, and pull-down quick-toggles shade.
 
@@ -16,6 +16,7 @@ pub const RadioControlHook = quick_shade.RadioControlHook;
 pub const SettingsSection = quick_shade.SettingsSection;
 pub const OpenSettingsSectionHook = quick_shade.OpenSettingsSectionHook;
 pub const CleanRefreshHook = quick_shade.CleanRefreshHook;
+pub const MicMuteHook = quick_shade.MicMuteHook;
 pub const FrontlightPreset = quick_shade.FrontlightPreset;
 
 pub const PlayPauseHook = struct {
@@ -94,6 +95,7 @@ pub const Action = union(enum) {
     shade_frontlight_preset: quick_shade.FrontlightPreset,
     shade_toggle_wifi,
     shade_toggle_bt,
+    shade_toggle_mic_mute,
     shade_clean_refresh,
     mini_bar_toggle_play_pause,
     open_settings_section: quick_shade.SettingsSection,
@@ -142,6 +144,20 @@ pub const LauncherApp = struct {
 
     pub fn detachCleanRefreshHook(self: *LauncherApp) void {
         self.shade.detachCleanRefreshHook();
+    }
+
+    pub fn attachMicMuteHook(self: *LauncherApp, hook: MicMuteHook) void {
+        self.shade.attachMicMuteHook(hook);
+    }
+
+    pub fn detachMicMuteHook(self: *LauncherApp) void {
+        self.shade.detachMicMuteHook();
+    }
+
+    pub fn syncMicStatus(self: *LauncherApp, active: bool, muted: bool) void {
+        if (self.shade.syncMicStatus(active, muted)) {
+            self.dirty_refresh = .fast_du;
+        }
     }
 
     pub fn attachAudioPlayPauseHook(self: *LauncherApp, hook: PlayPauseHook) void {
@@ -275,6 +291,10 @@ pub const LauncherApp = struct {
             },
             .shade_toggle_bt => {
                 self.shade.toggleBt();
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_toggle_mic_mute => {
+                self.shade.toggleMicMute();
                 self.dirty_refresh = .fast_du;
             },
             .shade_clean_refresh => {

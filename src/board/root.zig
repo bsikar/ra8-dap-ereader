@@ -1,8 +1,8 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig board support package (`src/board/`) for the Renesas RA8P1
-//! (`R7KA8P1KFLCAC#UC0`, BGA289 12x12 mm) ereader & audiophile DAP hardware.
+//! Zig board support package (`src/board/`) for the Renesas RA8P1
+//! (`R7KA8P1KFLCAC#UC0`, BGA289 12x12 mm) ereader & DAP hardware.
 //! Derived 100% read-only from `bsikar/ra8-hardware` (`specs/*.json`).
 
 pub const ra8_target_model = @import("ra8_target_model");

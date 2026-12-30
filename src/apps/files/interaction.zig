@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap touch hit-testing for the first-party File Explorer app,
+//! Zig zero-heap touch hit-testing for the File Explorer app,
 //! driven strictly by single-source geometry from `src/apps/files/layout.zig`.
 
 const std = @import("std");

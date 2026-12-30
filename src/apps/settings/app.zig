@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! First-party System Settings application controller unifying Wi-Fi,
+//! System Settings application controller unifying Wi-Fi,
 //! Bluetooth, Display/Frontlight, Power/2S Battery/PD, Task Manager, Storage,
 //! Apps (.fwapp), Thermal, About/Versions, fw_ota Update, and Factory Reset screens.
 

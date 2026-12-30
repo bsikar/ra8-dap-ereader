@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Home Launcher application registry combining core first-party apps
+//! Home Launcher application registry combining core apps
 //! (E-Reader, Music/DAP, Camera, Settings, Files) with discovered third-party
 //! `.fwapp` MPU-sandboxed applications, signature policy, and grid pagination.
 
@@ -89,7 +89,7 @@ pub const AppRegistry = struct {
     page_index: usize = 0,
     selected_index: usize = 0,
 
-    /// Initialize the 5 first-party Launcher tiles strictly in-place so
+    /// Initialize the 5 Launcher tiles strictly in-place so
     /// freestanding boot avoids staging a ~3.2 KiB struct on CPU0's 16 KiB stack.
     pub fn initWithFirstPartyInPlace(self: *AppRegistry) void {
         @memset(std.mem.asBytes(self), 0);

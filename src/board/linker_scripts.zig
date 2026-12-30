@@ -17,6 +17,11 @@ pub const cpu0_default_stack_size: u32 = linker_contract.cpu0_default_stack_size
 pub const cpu0_default_stack_bytes: u32 = cpu0_default_stack_size;
 pub const cpu1_default_stack_size: u32 = linker_contract.cpu1_default_stack_size;
 pub const cpu1_default_stack_bytes: u32 = cpu1_default_stack_size;
+/// Top 1 MiB of external 64 MiB SDRAM (`0x6BF0_0000..0x6C00_0000`) reserved for
+/// CPU0 read-only assets/tables (staged from NOR_FONTS_UI by MCUboot on hardware
+/// and via ELF PT_LOAD in emulator), keeping MRAM_APP_A strictly for executable code.
+pub const sdram_rodata_size: u32 = 1024 * 1024;
+pub const sdram_rodata_base: u32 = linker_contract.sdram_app_assets_cache.base + linker_contract.sdram_app_assets_cache.size - sdram_rodata_size;
 
 pub const MemoryEntry = struct {
     ld_name: []const u8,
@@ -40,7 +45,8 @@ pub const cpu0_memory_entries = [_]MemoryEntry{
     .{ .ld_name = "SDRAM_EPD_FB_PREV", .attrs = "rw", .base = linker_contract.sdram_epd_fb_prev.base, .size = linker_contract.sdram_epd_fb_prev.size },
     .{ .ld_name = "SDRAM_CAMERA", .attrs = "rw", .base = linker_contract.sdram_camera_capture.base, .size = linker_contract.sdram_camera_capture.size },
     .{ .ld_name = "SDRAM_FWAPP", .attrs = "rw", .base = linker_contract.sdram_fwapp_arena.base, .size = linker_contract.sdram_fwapp_arena.size },
-    .{ .ld_name = "SDRAM_CACHE", .attrs = "rw", .base = linker_contract.sdram_app_assets_cache.base, .size = linker_contract.sdram_app_assets_cache.size },
+    .{ .ld_name = "SDRAM_CACHE", .attrs = "rw", .base = linker_contract.sdram_app_assets_cache.base, .size = linker_contract.sdram_app_assets_cache.size - sdram_rodata_size },
+    .{ .ld_name = "SDRAM_RODATA", .attrs = "r", .base = sdram_rodata_base, .size = sdram_rodata_size },
     .{ .ld_name = "NOR_WAVEFORMS", .attrs = "rx", .base = linker_contract.nor_epd_waveforms.base, .size = linker_contract.nor_epd_waveforms.size },
     .{ .ld_name = "NOR_FONTS_UI", .attrs = "rx", .base = linker_contract.nor_fonts_ui.base, .size = linker_contract.nor_fonts_ui.size },
     .{ .ld_name = "NOR_NPU_MODELS", .attrs = "rx", .base = linker_contract.nor_npu_models.base, .size = linker_contract.nor_npu_models.size },
@@ -107,8 +113,12 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\    .text : ALIGN(4)
         \\    {
         \\        *(.text*)
-        \\        *(.rodata*)
         \\    } > MRAM_APP_A
+        \\
+        \\    .rodata : ALIGN(4)
+        \\    {
+        \\        *(.rodata*)
+        \\    } > SDRAM_RODATA
         \\
         \\    .itcm_code : ALIGN(4)
         \\    {
@@ -373,6 +383,7 @@ test "generated CPU0 M85 and CPU1 M33 linker scripts match linker_contract byte-
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_top             = g_ra8_cpu0_stack_top;") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "_stack_limit           = g_ra8_cpu0_stack_limit;") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "MRAM_APP_A (rx) : ORIGIN = 0x02010000, LENGTH = 0x000E0000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "SDRAM_RODATA (r) : ORIGIN = 0x6BF00000, LENGTH = 0x00100000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "SRAM_IPC (rw) : ORIGIN = 0x22180000, LENGTH = 0x00010000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "SDRAM_EPD_FB_FRONT (rw) : ORIGIN = 0x68000000, LENGTH = 0x00100000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8p1_cpu0_m85_ld, "NOR_WAVEFORMS (rx) : ORIGIN = 0x90440000, LENGTH = 0x00200000") != null);

@@ -775,17 +775,24 @@ const FullSystem = struct {
             self.launcher_app.inner.sleep_requested = false;
             self.input_wiring.enterManualSleep(self, self.hw_services.last_uptime_ms);
         }
-        const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+        var on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
         if (self.runtime.quick_shade_requested) {
             self.runtime.quick_shade_requested = false;
             const open_direct = self.input_wiring.open_shade_direct;
             self.input_wiring.open_shade_direct = false;
-            // True system overlay (`RA8FW-2544`): NEVER calls goHome() when opening QuickShade.
-            const fl = self.runtime.compositor.frontlight;
-            self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
-            self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
-            self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
-            self.runtime.compositor.dirty.markAll(.gc16);
+            if (on_launcher or open_direct) {
+                // True system overlay (`RA8FW-2544`): top-edge pull-down / Power hold opens QuickShade without goHome().
+                const fl = self.runtime.compositor.frontlight;
+                self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
+                self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
+                self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
+                self.runtime.compositor.dirty.markAll(.gc16);
+            } else {
+                // Plain status-bar tap outside Launcher exits to Home cleanly.
+                self.launcher_app.inner.handleAction(.shade_close);
+                self.runtime.goHome() catch {};
+                on_launcher = true;
+            }
         }
         self.runtime.compositor.setMiniPlayerSuppressed(on_launcher);
         return self.runtime.runTick(dt_ms);

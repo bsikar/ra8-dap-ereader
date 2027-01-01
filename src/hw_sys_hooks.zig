@@ -163,8 +163,11 @@ pub fn SystemHooks(comptime FullSystem: type) type {
             const self: *FullSystem = @ptrCast(@alignCast(raw orelse return false));
             if (!self.hw_services.attached) return false;
             _ = self.hw_services.flushDeviceStateIfDirty(true);
+            self.hw_services.rebindIoPtrs();
             self.hw_services.sd_svc.safeEject();
+            self.hw_services.sd_hw.powerDownRails();
             self.hw_services.sd_safe_ejected = true;
+            self.hw_services.clearMountedMedia(&self.reader_app, &self.dap_app.inner);
             self.hw_services.pushStorageToApps(&self.runtime, &self.settings_app.inner, &self.camera_app.inner);
             return true;
         }

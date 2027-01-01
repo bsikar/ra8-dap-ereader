@@ -699,7 +699,7 @@ pub fn HwServices(
             Media.reloadBooksLibrary(self, reader_app);
         }
 
-        fn clearMountedMedia(self: *Self, reader_app: *ReaderMod.ReaderApp, dap_app: *DapMod.DapApp) void {
+        pub fn clearMountedMedia(self: *Self, reader_app: *ReaderMod.ReaderApp, dap_app: *DapMod.DapApp) void {
             self.sd_photos_count = 0;
             self.sd_books_count = 0;
             self.sd_music_count = 0;

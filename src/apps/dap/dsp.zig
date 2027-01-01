@@ -74,9 +74,18 @@ pub const CrossfeedMode = enum(u8) {
     pub fn label(self: CrossfeedMode) []const u8 {
         return switch (self) {
             .off => "Off",
-            .subtle => "Subtle",
-            .medium => "Medium",
-            .strong => "Strong",
+            .subtle => "Jan Meier (650Hz 9.5dB)",
+            .medium => "Chu Moy (700Hz 6.0dB)",
+            .strong => "BS2B Default (700Hz 4.5dB)",
+        };
+    }
+
+    pub fn shortLabel(self: CrossfeedMode) []const u8 {
+        return switch (self) {
+            .off => "Off",
+            .subtle => "Meier 9.5dB",
+            .medium => "Cmoy 6.0dB",
+            .strong => "BS2B 4.5dB",
         };
     }
 
@@ -118,15 +127,26 @@ pub const VolumeControl = struct {
     step: u8 = default_safe_step,
     muted: bool = false,
     limit_step: u8 = max_step,
+    user_max_lock_step: u8 = max_step,
 
     pub fn init(initial_step: u8) VolumeControl {
         return .{ .step = @min(initial_step, max_step) };
     }
 
+    pub fn effectiveLimit(self: *const VolumeControl) u8 {
+        return @min(self.limit_step, self.user_max_lock_step);
+    }
+
+    pub fn setUserMaxLock(self: *VolumeControl, cap: u8) void {
+        self.user_max_lock_step = @min(cap, max_step);
+        const eff = self.effectiveLimit();
+        if (self.step > eff) self.step = eff;
+    }
+
     pub fn stepUp(self: *VolumeControl, half_db_steps: u8) void {
         self.muted = false;
         const next_val: u16 = @as(u16, self.step) + @as(u16, half_db_steps);
-        self.step = @intCast(@min(next_val, self.limit_step));
+        self.step = @intCast(@min(next_val, self.effectiveLimit()));
     }
 
     pub fn stepDown(self: *VolumeControl, half_db_steps: u8) void {
@@ -138,7 +158,7 @@ pub const VolumeControl = struct {
     }
 
     pub fn setStep(self: *VolumeControl, target: u8) void {
-        self.step = @min(target, self.limit_step);
+        self.step = @min(target, self.effectiveLimit());
     }
 
     pub fn setLimit(self: *VolumeControl, cap: u8) void {
@@ -238,6 +258,19 @@ pub const DacFilterPreset = enum(u3) {
         };
     }
 
+    pub fn description(self: DacFilterPreset) []const u8 {
+        return switch (self) {
+            .minimum_phase => "Zero pre-ringing, punchy natural transients",
+            .linear_phase_fast_apodizing => "Balanced reference, cleans mastering pre-echo",
+            .linear_phase_fast => "Flattest frequency response to 20 kHz",
+            .linear_phase_fast_low_ripple => "Ultra-low passband ripple, neutral studio",
+            .linear_phase_slow => "Gentle treble roll-off, relaxed soundstage",
+            .minimum_phase_fast => "Fast decay with crisp percussion attack",
+            .minimum_phase_slow => "Smooth analog-like roll-off, zero pre-ring",
+            .minimum_phase_slow_low_dispersion => "Low phase shift, open vocal imaging",
+        };
+    }
+
     /// Normalized filter magnitude attenuation curve across 10 frequency points (0.0..1.0 Fs).
     pub fn rolloffAtten(self: DacFilterPreset) [10]u16 {
         return switch (self) {
@@ -290,6 +323,12 @@ pub const DspState = struct {
     dac_filter: DacFilterPreset = .linear_phase_fast_apodizing,
     thd_comp: ThdCompState = .{},
     preamp_half_db: i8 = 0,
+    balance_half_db: i8 = 0, // -20..+20 (-10.0..+10.0 dB in 0.5 dB steps, RA8FW-2369)
+    mono_downmix: bool = false,
+    custom_saved_bands_half_db: [eq_band_count]i8 = @splat(0),
+    has_saved_custom: bool = false,
+    autoeq_name_buf: [32]u8 = @splat(0),
+    autoeq_name_len: u8 = 0,
     volume: VolumeControl = .{},
 
     pub fn init() DspState {
@@ -328,6 +367,83 @@ pub const DspState = struct {
 
     pub fn selectPrevBand(self: *DspState) void {
         self.selected_band = @intCast((@as(usize, self.selected_band) + eq_band_count - 1) % eq_band_count);
+    }
+
+    pub fn adjustBalanceHalfDb(self: *DspState, delta: i8) void {
+        const next: i16 = @as(i16, self.balance_half_db) + delta;
+        self.balance_half_db = @intCast(std.math.clamp(next, -20, 20));
+    }
+
+    pub fn resetBalance(self: *DspState) void {
+        self.balance_half_db = 0;
+    }
+
+    pub fn toggleMonoDownmix(self: *DspState) void {
+        self.mono_downmix = !self.mono_downmix;
+    }
+
+    pub fn resetFlat(self: *DspState) void {
+        self.peq_active = false;
+        self.peq_specs = board.audio_dsp_pro.ParametricEq.defaultSpecs();
+        self.applyPreset(.flat);
+    }
+
+    pub fn saveCustomSlot(self: *DspState) void {
+        self.custom_saved_bands_half_db = self.bands_half_db;
+        self.has_saved_custom = true;
+        self.preset = .custom;
+    }
+
+    pub fn adjustSelectedBandFreq(self: *DspState, up: bool) void {
+        const idx: usize = @min(self.selected_band, eq_band_count - 1);
+        self.peq_active = true;
+        self.preset = .custom;
+        const cur = self.peq_specs[idx].freq_hz;
+        const step: u32 = if (cur < 100) 5 else if (cur < 1000) 25 else if (cur < 5000) 100 else 500;
+        self.peq_specs[idx].freq_hz = if (up) @min(cur + step, 20_000) else @max(cur -| step, 20);
+        self.peq_specs[idx].gain_tenth_db = @as(i16, self.bands_half_db[idx]) * 5;
+        self.peq_specs[idx].enabled = true;
+    }
+
+    pub fn adjustSelectedBandQ(self: *DspState, up: bool) void {
+        const idx: usize = @min(self.selected_band, eq_band_count - 1);
+        self.peq_active = true;
+        self.preset = .custom;
+        const cur = self.peq_specs[idx].q_milli;
+        self.peq_specs[idx].q_milli = if (up) @min(cur + 100, 12_000) else @max(cur -| 100, 200);
+        self.peq_specs[idx].gain_tenth_db = @as(i16, self.bands_half_db[idx]) * 5;
+        self.peq_specs[idx].enabled = true;
+    }
+
+    pub fn cycleSelectedBandKind(self: *DspState) void {
+        const idx: usize = @min(self.selected_band, eq_band_count - 1);
+        self.peq_active = true;
+        self.preset = .custom;
+        self.peq_specs[idx].kind = switch (self.peq_specs[idx].kind) {
+            .peaking => .low_shelf,
+            .low_shelf => .high_shelf,
+            .high_shelf => .bypass,
+            .bypass => .peaking,
+        };
+        self.peq_specs[idx].enabled = self.peq_specs[idx].kind != .bypass;
+    }
+
+    pub fn importAutoEqTxt(self: *DspState, name: []const u8, txt: []const u8) bool {
+        const prof = board.autoeq_parser.parseParametricEqTxt(name, txt) orelse return false;
+        self.peq_specs = prof.bands;
+        self.peq_active = true;
+        self.preset = .custom;
+        self.eq_enabled = true;
+        for (0..eq_band_count) |i| {
+            const half_db: i16 = @divTrunc(prof.bands[i].gain_tenth_db, 5);
+            self.bands_half_db[i] = @intCast(std.math.clamp(half_db, eq_min_half_db, eq_max_half_db));
+        }
+        self.preamp_half_db = @intCast(std.math.clamp(@divTrunc(prof.preamp_tenth_db, 5), -24, 0));
+        const n = @min(prof.name().len, self.autoeq_name_buf.len);
+        @memset(&self.autoeq_name_buf, 0);
+        @memcpy(self.autoeq_name_buf[0..n], prof.name()[0..n]);
+        self.autoeq_name_len = @intCast(n);
+        return true;
     }
 
     pub fn toggleEq(self: *DspState) void {

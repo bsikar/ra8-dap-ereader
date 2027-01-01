@@ -13,6 +13,8 @@ const dap_lib = @import("library.zig");
 const dap_out = @import("output.zig");
 const dap_layout = @import("layout.zig");
 const render_panels = @import("render_panels.zig");
+const render_usb_dac = @import("render_usb_dac.zig");
+const render_modals = @import("render_modals.zig");
 
 const Color = ui_gfx.Color;
 const Rect = ui_gfx.Rect;
@@ -39,6 +41,24 @@ pub noinline fn draw(app: *const dap_app.DapApp, ctx: RenderCtx) RenderStats {
         .eq_editor => drawEqEditor(app, ctx, &lo),
         .output_amp => render_panels.drawOutputAmp(app, ctx, &lo),
         .recorder => render_panels.drawRecorder(app, ctx, &lo),
+        .usb_dac => render_usb_dac.drawUsbDacScreen(app, ctx, &lo),
+    }
+    if (app.screen == .now_playing) {
+        const th = ctx.theme;
+        render_modals.drawNowPlayingFaultBanner(app, ctx, &lo);
+        if (!lo.np_seek_back_15.isEmpty()) pill(ctx, lo.np_seek_back_15, .caption, "-15s", false, th.border_strong, th.bg);
+        if (!lo.np_seek_fwd_15.isEmpty()) pill(ctx, lo.np_seek_fwd_15, .caption, "+15s", false, th.border_strong, th.bg);
+        if (!lo.np_overflow_pill.isEmpty()) {
+            const ov_lbl = if (app.sleep_timer_mode != .off) "Options (ZZZ)" else "Options...";
+            pill(ctx, lo.np_overflow_pill, .caption, ov_lbl, app.sleep_timer_mode != .off, th.accent, if (app.sleep_timer_mode != .off) th.accent_fg else th.surface);
+        }
+    }
+    switch (app.active_drawer) {
+        .none => {},
+        .queue => render_modals.drawQueueDrawer(app, ctx, &lo),
+        .overflow => render_modals.drawOverflowDrawer(app, ctx, &lo),
+        .filter_picker => render_modals.drawFilterPickerModal(app, ctx, &lo),
+        .dual_jack => render_modals.drawDualJackPromptModal(app, ctx, &lo),
     }
     drawBottomNav(app, ctx, &lo);
     if (app.track_modal != .none) render_panels.drawTrackModal(app, ctx, &lo);
@@ -234,6 +254,7 @@ noinline fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
         .eq_editor => if (app.dsp_state.peq_active) "10-BAND PARAMETRIC EQ" else "10-BAND GRAPHIC EQ",
         .output_amp => "OUTPUT & AMP STAGE",
         .recorder => "FIELD RECORDER",
+        .usb_dac => "DESKTOP USB-DAC",
     };
     if (!lo.header_icon.isEmpty()) {
         if (app.screen == .recorder) {
@@ -245,6 +266,7 @@ noinline fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
                 .eq_editor => .sliders,
                 .output_amp => routeIconKind(app.out_ctrl.route),
                 .recorder => .vinyl,
+                .usb_dac => .sliders,
             };
             ui_gfx.drawIcon(ctx.surf, hdr_icon, lo.header_icon.x, lo.header_icon.y, lo.header_icon.w, th.ink, th.surface);
         }
@@ -721,9 +743,9 @@ noinline fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const 
     var pbuf: [32]u8 = undefined;
     var xbuf: [32]u8 = undefined;
     var lbuf: [32]u8 = undefined;
-    pill(ctx, lo.eq_pills[0], .caption, fmtJoin(&pbuf, "PRESET: ", "", app.dsp_state.preset.label()), false, th.border_strong, th.surface);
-    pill(ctx, lo.eq_pills[1], .caption, fmtJoin(&xbuf, "XFEED: ", "", app.dsp_state.crossfeed.label()), app.dsp_state.crossfeed != .off, th.accent, if (app.dsp_state.crossfeed != .off) th.accent_fg else th.bg);
-    pill(ctx, lo.eq_pills[2], .caption, fmtJoin(&lbuf, "R128: ", "", app.dsp_state.loudness.label()), app.dsp_state.loudness != .off, th.accent, if (app.dsp_state.loudness != .off) th.accent_fg else th.bg);
+    pill(ctx, lo.eq_pills[0], .caption, fmtJoin(&pbuf, "Preset: ", "", app.dsp_state.preset.label()), false, th.border_strong, th.surface);
+    pill(ctx, lo.eq_pills[1], .caption, fmtJoin(&xbuf, "Crossfeed: ", "", app.dsp_state.crossfeed.shortLabel()), app.dsp_state.crossfeed != .off, th.accent, if (app.dsp_state.crossfeed != .off) th.accent_fg else th.bg);
+    pill(ctx, lo.eq_pills[2], .caption, fmtJoin(&lbuf, "Loudness: ", "", app.dsp_state.loudness.label()), app.dsp_state.loudness != .off, th.accent, if (app.dsp_state.loudness != .off) th.accent_fg else th.bg);
     pill(ctx, lo.eq_pills[3], .caption, if (app.dsp_state.eq_enabled) "EQ ON" else "EQ BYPASS", app.dsp_state.eq_enabled, th.accent, if (app.dsp_state.eq_enabled) th.accent_fg else th.bg);
     const ch = lo.eq_chart;
     if (ch.w < 40 or ch.h < 40) return;
@@ -864,7 +886,13 @@ noinline fn drawEqEditor(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const 
     }
     if (!lo.eq_preset_hdr.isEmpty()) {
         txt(ctx, lo.eq_preset_hdr, .caption, "QUICK PRESETS", .left, th.muted, th.bg);
-        const quick_presets = [_]dap_dsp.EqPreset{ .flat, .reference, .bass_boost, .vocal, .classical, .jazz, .rock, .warm_tube };
+        if (!lo.eq_peq_btns[0].isEmpty()) {
+            const peq_lbls = [_][]const u8{ "Freq +", "Q +", "Type", "Reset Flat", "Save Custom" };
+            for (peq_lbls, 0..) |pl, pi| {
+                pill(ctx, lo.eq_peq_btns[pi], .caption, pl, false, th.border_strong, th.bg);
+            }
+        }
+        const quick_presets = [_]dap_dsp.EqPreset{ .flat, .reference, .bass_boost, .vocal, .classical, .jazz, .rock, .electronic, .warm_tube };
         for (quick_presets, 0..) |pr, idx| {
             const active = (app.dsp_state.preset == pr);
             pill(ctx, lo.eq_presets[idx], .caption, pr.label(), active, th.accent, if (active) th.accent_fg else th.surface);
@@ -879,7 +907,7 @@ noinline fn drawBottomNav(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
     const labels = [_][]const u8{ "LIB", "PLAY", "EQ", "AMP", "REC" };
     const icons = [_]ui_gfx.IconKind{ .toc, .vinyl, .sliders, routeIconKind(app.out_ctrl.route), .vinyl };
     const isz: u16 = if (lo.compact) 20 else 24;
-    const active_idx: usize = @backingInt(app.screen);
+    const active_idx: usize = if (app.screen == .usb_dac) 3 else @backingInt(app.screen);
     const icon_off_y: u16 = if (lo.compact) 10 else 13;
     for (labels, 0..) |lbl, i| {
         const slot = lo.nav_tabs[i];

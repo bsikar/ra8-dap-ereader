@@ -336,6 +336,10 @@ pub fn syncTaskManager(
     const active_id = if (sys.runtime.apps.activeApp()) |a| a.id else "launcher";
     const uptime_s: u32 = @truncate(uptime_ms / 1000);
     const dap_playing = sys.dap_app.inner.playback == .playing;
+    sys.settings_app.inner.power.syncChargeLimitFromGovernor(power_gov.charge_limit_80_pct);
+    if (sys.settings_app.inner.display.sleep_timeout_s > 0) {
+        power_gov.custom_sleep_timeout_s = sys.settings_app.inner.display.sleep_timeout_s;
+    }
 
     const launcher_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "launcher_app")) @sizeOf(@TypeOf(sys.launcher_app)) else 0);
     const reader_sram_kib: u16 = bytesToKibCeil(if (@hasField(@TypeOf(sys.*), "reader_app")) @sizeOf(@TypeOf(sys.reader_app)) else 0);

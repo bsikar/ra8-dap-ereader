@@ -267,6 +267,19 @@ pub noinline fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
     render.txt(ctx, Rect.init(sc.x +| 64, sc.y +| 14, sc.w -| 84, 36), .body, lbl, .left, th.ink, th.surface);
     render.drawTelemetryBar(ctx, Rect.init(sc.x +| 20, sc.y +| 68, sc.w -| 40, 24), @as(u16, @min(app.ota.download_pct, 100)) * 10, true, null);
 
+    if (app.ota.last_error != .none) {
+        render.txt(ctx, Rect.init(sc.x +| 20, sc.bottom() -| 30, sc.w -| 40, 24), .caption, app.ota.last_error.label(), .left, th.danger, th.surface);
+    } else if (app.ota.availableVersion().len > 0) {
+        var vbf: BufFmt = .{};
+        vbf.str("Available: v");
+        vbf.str(app.ota.availableVersion());
+        if (app.ota.image_size_kb > 0) {
+            vbf.str(" (");
+            vbf.u32Dec(app.ota.image_size_kb);
+            vbf.str(" KB)");
+        }
+        render.txt(ctx, Rect.init(sc.x +| 20, sc.bottom() -| 30, sc.w -| 40, 24), .caption, vbf.slice(), .left, th.ink_soft, th.surface);
+    }
     if (!lo.ota_action_btn.isEmpty()) {
         const btn_lbl = switch (app.ota.state) {
             .update_available => "Download & Apply",

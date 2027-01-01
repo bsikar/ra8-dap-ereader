@@ -187,6 +187,14 @@ pub fn WaveCHooks(
                 .ctx = @ptrCast(self),
                 .open_section_fn = onQuickShadeOpenSection,
             });
+            sys.launcher_app.inner.attachAudioPlayPauseHook(.{
+                .ctx = @ptrCast(self),
+                .toggle_play_pause_fn = onLauncherPlayPause,
+            });
+            sys.launcher_app.inner.attachAudioRouteHook(.{
+                .ctx = @ptrCast(self),
+                .on_route_changed_fn = onQuickShadeAudioRoute,
+            });
             sys.files_app.inner.attachOpenFileHook(.{
                 .ctx = @ptrCast(self),
                 .open_fn = onFilesOpenTarget,
@@ -396,6 +404,25 @@ pub fn WaveCHooks(
             sys.hw_services.device_state.power = self.power_gov.toDeviceStateRecord();
             sys.hw_services.device_state.has_power = true;
             _ = sys.hw_services.persistDeviceState();
+        }
+
+        fn onLauncherPlayPause(raw: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return));
+            const sys = self.sys_ptr orelse return;
+            sys.dap_app.inner.handleAction(.toggle_play_pause);
+        }
+
+        fn onQuickShadeAudioRoute(raw: ?*anyopaque, route: LauncherMod.quick_shade.AudioRoute) void {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return));
+            const sys = self.sys_ptr orelse return;
+            const RouteT = @TypeOf(sys.dap_app.inner.out_ctrl.route);
+            const mapped: RouteT = switch (route) {
+                .se_3_5mm => .se_3_5mm,
+                .bal_4_4mm => .bal_4_4mm,
+                .bluetooth => .bluetooth,
+                .usb_dac => .usb_dac,
+            };
+            sys.dap_app.inner.handleAction(.{ .select_output_route = mapped });
         }
 
         fn onQuickShadeOpenSection(raw: ?*anyopaque, section: LauncherMod.SettingsSection) void {

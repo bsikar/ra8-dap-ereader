@@ -157,11 +157,37 @@ pub const BtI2sMode = enum(u8) {
     }
 };
 
+pub const AvrcpCommand = bt_parse.AvrcpCommand;
+pub const AvrcpUrcEvent = bt_parse.AvrcpUrcEvent;
+pub const parseAvrcpUrcLine = bt_parse.parseAvrcpUrcLine;
+
 pub const LdacQuality = enum(u8) {
     adaptive = 0,
     mobile_330 = 1,
     standard_660 = 2,
     high_990 = 3,
+
+    pub fn label(self: LdacQuality) []const u8 {
+        return switch (self) {
+            .adaptive => "ABR",
+            .mobile_330 => "330 kbps",
+            .standard_660 => "660 kbps",
+            .high_990 => "990 kbps",
+        };
+    }
+
+    pub fn next(self: LdacQuality) LdacQuality {
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
+    }
+
+    pub fn atArg(self: LdacQuality) []const u8 {
+        return switch (self) {
+            .adaptive => "0",
+            .mobile_330 => "1",
+            .standard_660 => "2",
+            .high_990 => "3",
+        };
+    }
 };
 
 pub const BtTelemetry = struct {
@@ -377,6 +403,15 @@ pub const BtFscDriver = struct {
     last_activity_ms: u64 = 0,
     last_peer_addr_buf: [max_addr_len]u8 = @splat(0),
     last_peer_addr_len: u8 = 0,
+    ldac_quality: LdacQuality = .adaptive,
+    avrcp_abs_vol_enabled: bool = true,
+    auto_reconnect_enabled: bool = true,
+    pending_scan_after_por: bool = false,
+    pending_connect_buf: [max_addr_len]u8 = @splat(0),
+    pending_connect_len: u8 = 0,
+    auto_reconnect_attempted: bool = false,
+    last_avrcp_vol: u8 = 64,
+    last_urc_event: AvrcpUrcEvent = .none,
 
     pub fn init(transport: ?ByteTransport) BtFscDriver {
         return .{ .transport = transport };
@@ -568,6 +603,71 @@ pub const BtFscDriver = struct {
         var cmd_buf: [max_cmd_bytes]u8 = undefined;
         const cmd = std.fmt.bufPrint(&cmd_buf, "AT+PLIST=0,{s}", .{norm[0..]}) catch return error.InvalidArgument;
         _ = try self.exchangeCommand(cmd);
+    }
+
+    /// Queue a scan/connect tapped during the 125 ms FSC-BT1058 POR window (`RA8FW-2348`).
+    pub fn queuePendingConnect(self: *BtFscDriver, addr_raw: []const u8) void {
+        self.pending_connect_len = copyBounded(max_addr_len, &self.pending_connect_buf, addr_raw);
+    }
+
+    pub fn takePendingConnect(self: *BtFscDriver, out: *[max_addr_len]u8) ?[]const u8 {
+        if (self.pending_connect_len == 0) return null;
+        const n = self.pending_connect_len;
+        @memcpy(out[0..n], self.pending_connect_buf[0..n]);
+        self.pending_connect_len = 0;
+        return out[0..n];
+    }
+
+    /// Set LDAC quality tier (`AT+LDACQ=<0..3>`: ABR / 330 / 660 / 990 kbps, `RA8FW-2345`).
+    pub fn setLdacQuality(self: *BtFscDriver, tier: LdacQuality) Error!void {
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+LDACQ={s}", .{tier.atArg()}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+        self.ldac_quality = tier;
+    }
+
+    /// Send AVRCP transport command (`AT+PLAYPAUSE` / `AT+FORWARD` / `AT+BACKWARD`, `RA8FW-2346`).
+    pub fn sendAvrcpCommand(self: *BtFscDriver, cmd: AvrcpCommand) Error!void {
+        _ = try self.exchangeCommand(cmd.atCommand());
+    }
+
+    /// Sync AVRCP Absolute Volume (`0..127` -> `AT+SPKVOL=<v>`, `RA8FW-2346`).
+    pub fn setAvrcpVolume(self: *BtFscDriver, vol_0_127: u8) Error!void {
+        const clamped = @min(vol_0_127, 127);
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+SPKVOL={d}", .{clamped}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+        self.last_avrcp_vol = clamped;
+    }
+
+    /// Push local Now Playing metadata to remote AVRCP peer (`AT+TRACKINFO=title,artist,album`, `RA8FW-2346`).
+    pub fn pushTrackMetadata(self: *BtFscDriver, title: []const u8, artist: []const u8, album: []const u8) Error!void {
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+TRACKINFO={s},{s},{s}", .{
+            title[0..@min(title.len, 24)],
+            artist[0..@min(artist.len, 20)],
+            album[0..@min(album.len, 20)],
+        }) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+    }
+
+    /// Non-blocking drain of unsolicited AVRCP URCs (`+SPKVOL`, `+PLAYSTAT`, `+AVRCPSTAT`, `+TRACKINFO`).
+    pub fn pollAvrcpUrcs(self: *BtFscDriver) AvrcpUrcEvent {
+        const tr = self.transport orelse return .none;
+        var tmp: [128]u8 = @splat(0);
+        const n = tr.read(&tmp) catch return .none;
+        if (n == 0) return .none;
+        var lines = std.mem.splitScalar(u8, tmp[0..n], '\n');
+        var found: AvrcpUrcEvent = .none;
+        while (lines.next()) |ln| {
+            const ev = parseAvrcpUrcLine(ln);
+            if (ev != .none) {
+                found = ev;
+                self.last_urc_event = ev;
+                if (ev == .spk_vol) self.last_avrcp_vol = ev.spk_vol;
+            }
+        }
+        return found;
     }
 
     /// Configures FSC-BT1058 internal 48 kHz A2DP resampler (`AT+A2DPRES=0` disables

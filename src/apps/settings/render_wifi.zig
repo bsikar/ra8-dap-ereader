@@ -220,7 +220,8 @@ pub noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderC
     const bt_title_end: u16 = if (app.bt.enabled and !scan_r.isEmpty()) scan_r.x -| 8 else lo.bt_toggle.x -| 12;
     txt(ctx, Rect.init(tc.x +| 60, tc.y, bt_title_end -| (tc.x +| 60), tc.h), .body, if (lo.compact) "Bluetooth" else "Bluetooth Audio", .left, th.ink, th.surface);
     if (app.bt.enabled and !scan_r.isEmpty()) {
-        drawPillBtn(ctx, scan_r, .caption, if (app.bt.discovering) "Scanning" else "Scan", app.bt.discovering, th.surface);
+        const scan_lbl = if (app.bt.starting) "BT starting..." else if (app.bt.discovering) "Scanning" else "Scan";
+        drawPillBtn(ctx, scan_r, .caption, scan_lbl, app.bt.discovering or app.bt.starting, th.surface);
     }
     if (!lo.bt_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.bt_toggle.x, lo.bt_toggle.y, app.bt.enabled, th.accent, th.surface);
 
@@ -234,6 +235,8 @@ pub noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderC
             ui_gfx.drawCardElevated(ctx.surf, er, th.radius_card, th.bg, th.border, 0);
             const msg = if (!app.bt.enabled)
                 "Bluetooth is off"
+            else if (app.bt.starting)
+                "Initializing Bluetooth radio..."
             else if (app.bt.discovering)
                 "Searching for devices..."
             else

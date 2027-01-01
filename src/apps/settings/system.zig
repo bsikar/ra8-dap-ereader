@@ -58,6 +58,19 @@ pub const OtaErrorReason = enum(u8) {
     download_error,
     signature_invalid,
     flash_write_error,
+    check_timeout,
+
+    pub fn label(self: OtaErrorReason) []const u8 {
+        return switch (self) {
+            .none => "",
+            .no_network => "Connect to Wi-Fi to check for updates",
+            .low_battery_guard => "Battery below 20% - charge before updating",
+            .download_error => "Download interrupted - retry on Wi-Fi",
+            .signature_invalid => "Update signature invalid - rejected",
+            .flash_write_error => "Flash write failed - current slot intact",
+            .check_timeout => "Update server unreachable - try again later",
+        };
+    }
 };
 
 pub const OtaController = struct {
@@ -67,6 +80,7 @@ pub const OtaController = struct {
     available_ver_len: u8 = 0,
     image_size_kb: u32 = 0,
     download_pct: u8 = 0,
+    check_elapsed_ms: u32 = 0,
     reboot_requested: bool = false,
 
     pub fn init() OtaController {
@@ -84,8 +98,21 @@ pub const OtaController = struct {
         }
         self.last_error = .none;
         self.state = .checking;
+        self.check_elapsed_ms = 0;
         self.download_pct = 0;
         return true;
+    }
+
+    /// Bounded OTA check timeout (`10 s`) so `.checking` never spins forever (`RA8FW-2540`).
+    pub fn tickCheckTimeout(self: *OtaController, dt_ms: u32) bool {
+        if (self.state != .checking) return false;
+        self.check_elapsed_ms +|= dt_ms;
+        if (self.check_elapsed_ms >= 10_000) {
+            self.state = .failed;
+            self.last_error = .check_timeout;
+            return true;
+        }
+        return false;
     }
 
     pub fn onCheckComplete(self: *OtaController, update_found: bool, new_ver: []const u8, size_kb: u32) void {

@@ -717,6 +717,23 @@ pub fn InputWiring(comptime FwOs: type) type {
                     model.total_pages = sys.reader_app.ctrl.engine.total_pages;
                 }
             }
+            var np_status_buf: [64]u8 = undefined;
+            if (@hasField(@TypeOf(sys.*), "dap_app")) {
+                const dap_playing = sys.dap_app.inner.playback == .playing;
+                const dap_active = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "dap") else false;
+                if (dap_playing or (dap_active and model.book_title.len == 0)) {
+                    if (sys.dap_app.inner.currentTrack()) |tr| {
+                        model.book_title = tr.title();
+                        model.book_author = tr.artist();
+                        var sw = ui_gfx.fmt.SliceWriter.init(&np_status_buf);
+                        sw.writeSlice("NOW PLAYING | ");
+                        sw.writeSlice(tr.codec.label());
+                        sw.writeSlice(" | ");
+                        sw.writeSlice(sys.dap_app.inner.out_ctrl.route.label());
+                        model.status_line = sw.written();
+                    }
+                }
+            }
             if (@hasField(@TypeOf(sys.*), "last_telemetry")) {
                 if (sys.last_telemetry.soc_pct) |soc| model.battery_pct = soc else model.show_battery = false;
                 model.battery_charging = sys.last_telemetry.isCharging();

@@ -213,3 +213,65 @@ pub fn hasAlpha(s: []const u8) bool {
     }
     return false;
 }
+
+pub const AvrcpCommand = enum(u8) {
+    play_pause,
+    next_track,
+    prev_track,
+
+    pub fn atCommand(self: AvrcpCommand) []const u8 {
+        return switch (self) {
+            .play_pause => "AT+PLAYPAUSE",
+            .next_track => "AT+FORWARD",
+            .prev_track => "AT+BACKWARD",
+        };
+    }
+};
+
+pub const AvrcpUrcEvent = union(enum) {
+    none,
+    play_state: u8, // 0=stopped, 1=playing, 2=paused
+    avrcp_stat: u8,
+    spk_vol: u8, // 0..127 Absolute Volume
+    track_info: struct {
+        title_buf: [48]u8 = @splat(0),
+        title_len: u8 = 0,
+        artist_buf: [48]u8 = @splat(0),
+        artist_len: u8 = 0,
+        album_buf: [48]u8 = @splat(0),
+        album_len: u8 = 0,
+    },
+};
+
+pub fn parseAvrcpUrcLine(line: []const u8) AvrcpUrcEvent {
+    if (at_util.stripAtPrefix(line, "+SPKVOL")) |p| {
+        const clean = trimQuotesAndSpace(p);
+        if (std.fmt.parseInt(u8, clean, 10)) |v| {
+            return .{ .spk_vol = @min(v, 127) };
+        } else |_| {}
+    }
+    if (at_util.stripAtPrefix(line, "+PLAYSTAT")) |p| {
+        const clean = trimQuotesAndSpace(p);
+        if (std.fmt.parseInt(u8, clean, 10)) |v| {
+            return .{ .play_state = v };
+        } else |_| {}
+    }
+    if (at_util.stripAtPrefix(line, "+AVRCPSTAT")) |p| {
+        const clean = trimQuotesAndSpace(p);
+        if (std.fmt.parseInt(u8, clean, 10)) |v| {
+            return .{ .avrcp_stat = v };
+        } else |_| {}
+    }
+    if (at_util.stripAtPrefix(line, "+TRACKINFO")) |p| {
+        var it = std.mem.splitScalar(u8, p, ',');
+        const t = trimQuotesAndSpace(it.next() orelse "");
+        const ar = trimQuotesAndSpace(it.next() orelse "");
+        const al = trimQuotesAndSpace(it.rest());
+        var ev: @FieldType(AvrcpUrcEvent, "track_info") = .{};
+        ev.title_len = at_util.copyBounded(48, &ev.title_buf, t);
+        ev.artist_len = at_util.copyBounded(48, &ev.artist_buf, ar);
+        ev.album_len = at_util.copyBounded(48, &ev.album_buf, al);
+        return .{ .track_info = ev };
+    }
+    return .none;
+}

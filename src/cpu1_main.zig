@@ -128,8 +128,11 @@ const FullAudioCore = struct {
     es_dac_deferred: bool = false,
     es_dac_retry_at_ms: u64 = 0,
     es_dac_init_attempts: u32 = 0,
-    es_dac_last_vol_half_db: i16 = -40,
+    es_dac_last_vol_half_db: i16 = -90,
+    es_dac_last_balance_half_db: i8 = 0,
+    es_dac_target_balance_half_db: i8 = 0,
     es_dac_last_muted: bool = true,
+    fault_recovery: board.audio_fault_recovery.AudioFaultRecovery = .{},
     es_dac_last_err: ?board.audio_dsp_pro.DacError = null,
     es_dac_mclk_family: ?board.clocks.audio_mclk.Family = null,
     es_dac_target_filter: board.audio_dsp_pro.DacFilterPreset = .linear_phase_fast_apodizing,
@@ -176,8 +179,11 @@ const FullAudioCore = struct {
         self.flight_recorder.cfg = .{};
         self.flight_recorder.next_seq = 1;
         self.signal_analyzer = .{};
-        self.es_dac_last_vol_half_db = -40;
+        self.es_dac_last_vol_half_db = -90;
+        self.es_dac_last_balance_half_db = 0;
+        self.es_dac_target_balance_half_db = 0;
         self.es_dac_last_muted = true;
+        self.fault_recovery = .{};
         self.es_dac_mclk_family = null;
         self.es_dac_target_filter = .linear_phase_fast_apodizing;
         self.es_dac_target_rate = .pcm_48k;
@@ -235,6 +241,7 @@ const FullAudioCore = struct {
             self.es_dac_target_filter = e.dacFilter();
             self.es_dac_target_thd = e.thdComp();
             self.mic_muted = e.mic_muted != 0;
+            self.es_dac_target_balance_half_db = std.math.clamp(e.balance_half_db, -20, 20);
             self.last_ext_seq = e.seq;
         }
         const target_rg: board.audio_dsp_pro.ReplayGainMode = switch (cfg.loudness_mode) {
@@ -437,8 +444,7 @@ const FullAudioCore = struct {
                     if (!aux.readHigh()) aux.writeHigh(true);
                     mmio.barrier();
                     if (!cpu1_audio_io.pollAudioAuxPowerGood(mmio, cpu1_audio_io.default_aux_pg_poll_limit)) {
-                        aux.writeHigh(false);
-                        mmio.barrier();
+                        self.fault_recovery.recordAuxPgFault(mmio);
                         self.latchHardwareFault();
                         return;
                     }
@@ -665,9 +671,13 @@ const FullAudioCore = struct {
                 if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;
             };
         }
-        if (self.es_dac_initialized and self.daemon.dsp.volume_half_db != self.es_dac_last_vol_half_db) {
-            if (dac.setVolumeLR(vol_step, vol_step)) |_| {
+        if (self.es_dac_initialized and (self.daemon.dsp.volume_half_db != self.es_dac_last_vol_half_db or self.es_dac_target_balance_half_db != self.es_dac_last_balance_half_db)) {
+            const bal = self.es_dac_target_balance_half_db;
+            const left_step: u8 = if (bal > 0) vol_step -| @as(u8, @intCast(bal)) else vol_step;
+            const right_step: u8 = if (bal < 0) vol_step -| @as(u8, @intCast(-@as(i16, bal))) else vol_step;
+            if (dac.setVolumeLR(left_step, right_step)) |_| {
                 self.es_dac_last_vol_half_db = self.daemon.dsp.volume_half_db;
+                self.es_dac_last_balance_half_db = bal;
             } else |err| {
                 self.es_dac_last_err = err;
                 if (err == error.IsolatorRailsOff) self.es_dac_initialized = false;

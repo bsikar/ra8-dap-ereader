@@ -62,6 +62,8 @@ pub const bt_codecs = [_]connectivity.BtCodec{
     .aac,
     .aptx,
     .aptx_hd,
+    .aptx_adaptive,
+    .aptx_lossless,
     .ldac,
 };
 

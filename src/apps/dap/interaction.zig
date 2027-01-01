@@ -13,6 +13,8 @@ const dap_lib = @import("library.zig");
 const dap_out = @import("output.zig");
 const dap_layout = @import("layout.zig");
 const render_panels = @import("render_panels.zig");
+const render_modals = @import("render_modals.zig");
+const render_usb_dac = @import("render_usb_dac.zig");
 const lib_nav_mod = @import("library_nav.zig");
 
 pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_left, swipe_right, swipe_up, swipe_down };
@@ -186,12 +188,16 @@ pub const TouchController = struct {
             }
         }
 
+        if (app.active_drawer != .none and input.kind == .tap) {
+            return handleActiveDrawerTouch(app, &lo, px, py);
+        }
         return switch (app.screen) {
             .library => handleLibraryTouch(app, &lo, input),
             .now_playing => handleNowPlayingTouch(app, &lo, input),
             .eq_editor => handleEqTouch(app, &lo, input),
             .output_amp => handleOutputAmpTouch(app, &lo, input),
             .recorder => handleRecorderTouch(app, &lo, input),
+            .usb_dac => handleUsbDacTouch(app, &lo, px, py),
         };
     }
 
@@ -502,6 +508,26 @@ pub const TouchController = struct {
         }
 
         if (input.kind != .tap) return .none;
+        if (app.out_ctrl.fault_class == .recoverable_desktop_oc and render_modals.faultRearmButtonRect(lo).contains(px, py)) {
+            app.handleAction(.rearm_amp_oc);
+            return .amp_mode_card;
+        }
+        if (lo.np_track_count.contains(px, py)) {
+            app.handleAction(.{ .open_drawer = .queue });
+            return .track_action_sheet_open;
+        }
+        if (lo.np_seek_back_15.contains(px, py)) {
+            app.handleAction(.{ .seek_relative_ms = -15_000 });
+            return .scrubber_seek;
+        }
+        if (lo.np_seek_fwd_15.contains(px, py)) {
+            app.handleAction(.{ .seek_relative_ms = 15_000 });
+            return .scrubber_seek;
+        }
+        if (lo.np_overflow_pill.contains(px, py)) {
+            app.handleAction(.{ .open_drawer = .overflow });
+            return .track_action_sheet_open;
+        }
         if (lo.np_shuffle.contains(px, py)) {
             app.handleAction(.toggle_shuffle);
             return .transport_shuffle;
@@ -596,7 +622,28 @@ pub const TouchController = struct {
             return .eq_fine_adjust;
         }
 
-        const quick_presets = [_]dap_dsp.EqPreset{ .flat, .reference, .bass_boost, .vocal, .classical, .jazz, .rock, .warm_tube };
+        if (lo.eq_peq_btns[0].contains(px, py)) {
+            app.handleAction(.{ .eq_freq_step = true });
+            return .eq_fine_adjust;
+        }
+        if (lo.eq_peq_btns[1].contains(px, py)) {
+            app.handleAction(.{ .eq_q_step = true });
+            return .eq_fine_adjust;
+        }
+        if (lo.eq_peq_btns[2].contains(px, py)) {
+            app.handleAction(.eq_cycle_kind);
+            return .eq_fine_adjust;
+        }
+        if (lo.eq_peq_btns[3].contains(px, py)) {
+            app.handleAction(.eq_reset_flat);
+            return .eq_preset_pill;
+        }
+        if (lo.eq_peq_btns[4].contains(px, py)) {
+            app.handleAction(.eq_save_custom);
+            return .eq_preset_pill;
+        }
+
+        const quick_presets = [_]dap_dsp.EqPreset{ .flat, .reference, .bass_boost, .vocal, .classical, .jazz, .rock, .electronic, .warm_tube };
         for (quick_presets, 0..) |pr, idx| {
             if (lo.eq_presets[idx].contains(px, py)) {
                 app.handleAction(.{ .apply_eq_preset = pr });
@@ -689,6 +736,126 @@ pub const TouchController = struct {
         if (lo.rec_hpf_toggle.contains(px, py)) {
             app.handleAction(.recorder_toggle_hpf);
             return .recorder_control;
+        }
+        return .none;
+    }
+
+    fn handleActiveDrawerTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, px: i32, py: i32) HitResult {
+        switch (app.active_drawer) {
+            .queue => {
+                const r = render_modals.computeQueueDrawerRects(lo);
+                if (r.close_btn.contains(px, py) or !r.sheet.contains(px, py)) {
+                    app.handleAction(.close_drawer);
+                    return .track_sheet_dismiss;
+                }
+                if (r.clear_btn.contains(px, py)) {
+                    app.handleAction(.queue_clear);
+                    return .track_sheet_dismiss;
+                }
+                for (0..8) |slot| {
+                    const qi = app.queue_scroll_offset + slot;
+                    if (qi >= app.queue_len) break;
+                    if (r.row_remove[slot].contains(px, py)) {
+                        app.handleAction(.{ .queue_remove_index = qi });
+                        return .library_track;
+                    }
+                    if (r.rows[slot].contains(px, py)) {
+                        app.handleAction(.{ .queue_jump_index = qi });
+                        return .library_track;
+                    }
+                }
+            },
+            .overflow => {
+                const r = render_modals.computeOverflowDrawerRects(lo);
+                if (r.close_btn.contains(px, py) or !r.sheet.contains(px, py)) {
+                    app.handleAction(.close_drawer);
+                    return .track_sheet_dismiss;
+                }
+                if (r.sleep_btn.contains(px, py)) {
+                    app.handleAction(.cycle_sleep_timer);
+                    return .transport_repeat;
+                }
+                if (r.ab_loop_btn.contains(px, py)) {
+                    app.handleAction(.ab_loop_tap);
+                    return .transport_repeat;
+                }
+                if (r.gapless_btn.contains(px, py)) {
+                    app.handleAction(.toggle_gapless);
+                    return .transport_repeat;
+                }
+                if (r.fav_btn.contains(px, py)) {
+                    app.handleAction(.toggle_favorite);
+                    return .transport_repeat;
+                }
+                if (r.info_btn.contains(px, py)) {
+                    app.handleAction(.close_drawer);
+                    if (app.currentTrack()) |tr| app.handleAction(.{ .open_track_action_sheet = tr.id });
+                    return .track_action_sheet_open;
+                }
+            },
+            .filter_picker => {
+                const r = render_modals.computeFilterPickerRects(lo);
+                if (r.close_btn.contains(px, py) or !r.sheet.contains(px, py)) {
+                    app.handleAction(.close_drawer);
+                    return .track_sheet_dismiss;
+                }
+                for (0..8) |i| {
+                    if (r.items[i].contains(px, py)) {
+                        app.handleAction(.{ .select_dac_filter = @fromBackingInt(@as(u3, @intCast(i))) });
+                        app.handleAction(.close_drawer);
+                        return .dac_filter_card;
+                    }
+                }
+            },
+            .dual_jack => {
+                const r = render_modals.computeDualJackRects(lo);
+                if (r.use_35.contains(px, py)) {
+                    app.handleAction(.{ .select_output_route = .se_3_5mm });
+                    app.handleAction(.close_drawer);
+                    return .output_route_card;
+                }
+                if (r.use_44.contains(px, py)) {
+                    app.handleAction(.{ .select_output_route = .bal_4_4mm });
+                    app.handleAction(.close_drawer);
+                    return .output_route_card;
+                }
+                app.handleAction(.close_drawer);
+                return .track_sheet_dismiss;
+            },
+            .none => {},
+        }
+        return .none;
+    }
+
+    fn handleUsbDacTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, px: i32, py: i32) HitResult {
+        const r = render_usb_dac.computeUsbDacRects(lo);
+        if (r.profile_pill.contains(px, py)) {
+            app.handleAction(.toggle_uac2_profile);
+            return .output_route_card;
+        }
+        if (r.sidetone_pill.contains(px, py)) {
+            app.handleAction(.cycle_sidetone);
+            return .output_route_card;
+        }
+        if (r.port_pill.contains(px, py)) {
+            app.handleAction(.cycle_usb_data_port);
+            return .output_route_card;
+        }
+        if (r.meters_pill.contains(px, py)) {
+            app.handleAction(.toggle_desk_meters);
+            return .output_route_card;
+        }
+        if (r.vol_down.contains(px, py)) {
+            app.handleAction(.{ .volume_down = 1 });
+            return .volume_control;
+        }
+        if (r.vol_mute.contains(px, py)) {
+            app.handleAction(.toggle_mute);
+            return .volume_control;
+        }
+        if (r.vol_up.contains(px, py)) {
+            app.handleAction(.{ .volume_up = 1 });
+            return .volume_control;
         }
         return .none;
     }

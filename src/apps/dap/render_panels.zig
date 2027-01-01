@@ -30,11 +30,21 @@ pub noinline fn drawOutputAmp(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *c
     txt(ctx, lo.amp_route_hdr, .caption, "OUTPUT ROUTE", .left, th.muted, th.bg);
 
     const routes = [_]dap_out.OutputRoute{ .se_3_5mm, .bal_4_4mm, .bluetooth, .usb_dac };
+    var bt_sub_buf: [48]u8 = undefined;
+    const bt_sub: []const u8 = if (app.out_ctrl.signal.btPeerName()) |pn| blk: {
+        var bw = ui_gfx.fmt.SliceWriter.init(&bt_sub_buf);
+        bw.writeSlice(pn);
+        if (app.out_ctrl.signal.bt_codec.label()) |cl| {
+            bw.writeSlice(" - ");
+            bw.writeSlice(cl);
+        }
+        break :blk bw.written();
+    } else if (app.out_ctrl.signal.bt_codec.label()) |cl| cl else "Tap to connect BT";
     const route_subs = [_][]const u8{
-        "Unbalanced",
-        "Balanced",
-        "LDAC \xC2\xB7 aptX HD",
-        "USB Audio",
+        "Headphones (SE)",
+        "Balanced (4.4mm)",
+        bt_sub,
+        "Desktop USB-DAC",
     };
     const route_icons = [_]ui_gfx.IconKind{ .jack_35, .jack_44, .bluetooth, .sliders };
     for (routes, 0..) |r, idx| {
@@ -69,7 +79,11 @@ pub noinline fn drawOutputAmp(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *c
         pill(ctx, lo.amp_lineout_pill, .caption, if (lo_on) "LINE OUT: 0 dB ON" else "FIXED LINE OUT", lo_on, if (lo_on) th.danger else th.border_strong, if (lo_on) th.accent_fg else th.bg);
     }
     const modes = [_]dap_out.AmpMode{ .portable, .desktop };
-    const mode_subs = [_][]const u8{ "Portable \xC2\xB7 Low/Mid Gain", "Desktop \xC2\xB7 High Gain" };
+    const desktop_hint = if (app.out_ctrl.canEnableDesktop() != .none)
+        app.out_ctrl.canEnableDesktop().bannerText()
+    else
+        "Desktop +/-12V High Gain";
+    const mode_subs = [_][]const u8{ "Portable +/-5V (Low/High Gain)", desktop_hint };
     const desktop_locked = (app.out_ctrl.canEnableDesktop() != .none);
     for (modes, 0..) |m, idx| {
         const c = lo.amp_modes[idx];
@@ -380,7 +394,8 @@ pub noinline fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *co
     if (!lo.rec_vu_card.isEmpty()) {
         const vc = lo.rec_vu_card;
         ui_gfx.drawCardElevated(ctx.surf, vc, th.radius_card, th.bg, th.border_strong, th.card_elevation);
-        txt(ctx, Rect.init(vc.x +| 20, vc.y +| 14, vc.w / 2, 24), .caption, "INPUT PEAK LEVEL (dBFS)", .left, th.muted, th.bg);
+        const vu_hdr = if (app.recorder.clip_latched) "INPUT LEVEL [CLIP!]" else "INPUT LEVEL (dBFS)";
+        txt(ctx, Rect.init(vc.x +| 20, vc.y +| 14, vc.w / 2, 24), .caption, vu_hdr, .left, if (app.recorder.clip_latched) th.danger else th.muted, th.bg);
         var pkbuf: [24]u8 = undefined;
         var pm: u16 = 0;
         var pk_s: []const u8 = "-- dBFS";
@@ -399,7 +414,7 @@ pub noinline fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *co
         const meter_r = Rect.init(vc.x +| 20, vc.y +| 54, vc.w -| 40, if (lo.compact) 30 else 42);
         fillAreaTone(ctx, meter_r, 32);
         ui_gfx.drawProgressBar(ctx.surf, meter_r, pm, th.accent, th.surface_alt, th.border_strong, false);
-        const db_marks = [_][]const u8{ "-96", "-72", "-48", "-24", "0 dB" };
+        const db_marks = [_][]const u8{ "-48", "-24", "-12", "-6", "0 dB" };
         for (db_marks, 0..) |mk, mi| {
             const mx = meter_r.x +| @as(u16, @intCast((@as(u32, meter_r.w -| 48) * mi) / 4));
             txt(ctx, Rect.init(mx, meter_r.bottom() +| 8, 48, 20), .caption, mk, if (mi == 0) .left else if (mi == 4) .right else .center, th.muted, th.bg);
@@ -409,10 +424,11 @@ pub noinline fn drawRecorder(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *co
     if (!lo.rec_btns[0].isEmpty()) {
         const br: FontRole = if (lo.compact) .caption else .body;
         const btn_fg = if (attached) th.border_strong else th.border;
-        const rec_lbl = if (is_live_rec) "PAUSE" else "RECORD";
+        // RA8FW-2596: Match label strictly to recorder.state so RECORD never executes pause.
+        const rec_lbl = if (is_rec) "PAUSE" else "RECORD";
         pill(ctx, lo.rec_btns[0], br, rec_lbl, attached, if (attached) th.accent else btn_fg, if (attached) th.accent_fg else th.bg);
         pill(ctx, lo.rec_btns[1], br, "STOP & SAVE", false, btn_fg, th.surface);
-        pill(ctx, lo.rec_btns[2], br, if (app.recorder.source == .mems_im73a135) "SRC: MEMS" else "SRC: TRRS", false, btn_fg, th.bg);
+        pill(ctx, lo.rec_btns[2], br, app.recorder.source.label(), false, btn_fg, th.bg);
     }
 
     if (!lo.rec_wave_card.isEmpty()) drawRecorderWaveformCard(app, ctx, lo.rec_wave_card, lo.compact);

@@ -26,6 +26,7 @@ const board_controls_mod = @import("hw_board_controls.zig");
 const media_hooks_mod = @import("hw_media_hooks.zig");
 const radio_hooks_mod = @import("hw_radio_hooks.zig");
 const services_helpers = @import("hw_services_helpers.zig");
+const audio_hw_mod = @import("hw_audio_hw_wiring.zig");
 const reader_persist_mod = @import("hw_reader_persist.zig");
 const book_indexer_mod = @import("hw_book_indexer.zig");
 
@@ -186,6 +187,7 @@ pub fn HwServices(
         cam_has_powered_off: bool = false,
         cam_last_pwr_off_ms: u64 = 0,
         cam_thermal_throttled: bool = false,
+        audio_hw: audio_hw_mod.AudioHwController = .{},
         cam_ready: bool = false,
         cam_has_raw_bayer: bool = false,
         cam_shutter_btn: DebouncedButton = .{ .debounce_ms = cam_shutter_debounce_ms },
@@ -686,6 +688,14 @@ pub fn HwServices(
             self.flac_dec = null;
             self.mp3_active = false;
             if (builtin.os.tag == .freestanding) DapMod.PcmStagingRing.hardware().stopStream();
+            if (@hasField(@TypeOf(reader_app.*), "ctrl")) {
+                if (reader_app.ctrl.engine.book_open) {
+                    reader_app.ctrl.engine.book_open = false;
+                    reader_app.ctrl.screen = .library;
+                    reader_app.ctrl.clearPageText();
+                    reader_app.ctrl.needs_redraw = true;
+                }
+            }
             _ = reader_app.syncLibraryFromSd(&.{});
             _ = dap_app.syncLibraryFromSd(&.{});
         }
@@ -885,6 +895,22 @@ pub fn HwServices(
                 }
             }
 
+            if (@hasField(@TypeOf(dap_app.*), "recorder") and @hasField(@TypeOf(dap_app.*), "out_ctrl")) {
+                _ = self.audio_hw.syncMicIfChanged(self.mmio, dap_app.recorder.source == .inline_trrs_ctia, dap_app.recorder.gain_db, dap_app.recorder.hpf_enabled, dap_app.recorder.muted);
+                if (@hasField(@TypeOf(dap_app.out_ctrl), "sidetone_level")) {
+                    _ = self.audio_hw.syncXu316IfChanged(self.mmio, dap_app.out_ctrl.sidetone_level, dap_app.out_ctrl.uac2_profile);
+                }
+                switch (self.audio_hw.ctia_irq.poll(self.mmio, uptime_ms)) {
+                    .short_press => if (@hasDecl(@TypeOf(dap_app.*), "handleAction")) dap_app.handleAction(if (dap_app.recorder.isMicSessionActive()) .recorder_toggle_mute else .toggle_play_pause),
+                    .long_press => if (@hasDecl(@TypeOf(dap_app.*), "handleAction")) dap_app.handleAction(.next_track),
+                    .none => {},
+                }
+                if (self.audio_hw.wet_jack.pollAndGuard(self.mmio) and @hasDecl(@TypeOf(dap_app.out_ctrl), "setWetJackMute")) dap_app.out_ctrl.setWetJackMute(true);
+                if (self.audio_hw.fault_recovery.poll(self.mmio, uptime_ms) and @hasDecl(@TypeOf(dap_app.out_ctrl), "setFaultClass")) dap_app.out_ctrl.setFaultClass(self.audio_hw.fault_recovery.fault_class);
+            }
+            if (@hasField(@TypeOf(settings_app.*), "ota") and @hasDecl(@TypeOf(settings_app.ota), "tickCheckTimeout")) {
+                if (settings_app.ota.tickCheckTimeout(50)) settings_app.dirty_refresh = .fast_du;
+            }
             Radios.pollRadios(self, runtime, uptime_ms, settings_app, dap_app);
             self.pollCamera(runtime, uptime_ms, camera_app);
             self.pollSensors();
@@ -908,6 +934,7 @@ pub fn HwServices(
 test {
     _ = board_controls_mod;
     _ = media_hooks_mod;
+    _ = audio_hw_mod;
     _ = radio_hooks_mod;
     _ = reader_persist_mod;
     _ = book_indexer_mod;

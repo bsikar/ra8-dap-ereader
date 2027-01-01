@@ -79,6 +79,11 @@ pub const AudioSignalMirrorBridge = struct {
             .bt_rssi_dbm = prev.bt_rssi_dbm,
             .bt_snr_db = prev.bt_snr_db,
             .bt_bitrate_kbps = prev.bt_bitrate_kbps,
+            .bt_codec = prev.bt_codec,
+            .bt_sample_rate_hz = prev.bt_sample_rate_hz,
+            .bt_role = prev.bt_role,
+            .bt_peer_name_buf = prev.bt_peer_name_buf,
+            .bt_peer_name_len = prev.bt_peer_name_len,
         };
     }
 
@@ -91,14 +96,22 @@ pub const AudioSignalMirrorBridge = struct {
     ) bool {
         if (!mirror.isValid()) return false;
         const next_sig = toSignalTelemetry(mirror, app.out_ctrl.signal);
-        const changed = !std.meta.eql(app.out_ctrl.signal, next_sig);
+        const non_meter_changed = (app.out_ctrl.signal.clock_locked != next_sig.clock_locked) or
+            (app.out_ctrl.signal.underrun_count != next_sig.underrun_count) or
+            (app.out_ctrl.signal.dc_fault_count != next_sig.dc_fault_count);
+        const meter_changed = (app.out_ctrl.signal.rms_dbfs_dc != next_sig.rms_dbfs_dc) or
+            (app.out_ctrl.signal.peak_dbfs_dc != next_sig.peak_dbfs_dc) or
+            (app.out_ctrl.signal.snr_db_dc != next_sig.snr_db_dc);
         app.out_ctrl.signal = next_sig;
-        if (changed) {
+        const shows_meters = (app.screen == .output_amp) or (app.screen == .usb_dac and app.out_ctrl.desk_meters_enabled);
+        app.meter_last_refresh_ms +|= recorder_dt_ms;
+        if (non_meter_changed or (meter_changed and shows_meters and app.meter_last_refresh_ms >= 1000)) {
             app.dirty_refresh = .fast_du;
+            app.meter_last_refresh_ms = 0;
         }
         app.syncCpu1PlayedFrames(mirror.tx_frames);
         if (mirror.micPeakDbfsDc()) |pk| {
-            if (app.recorder.backend_attached and app.recorder.state == .recording) {
+            if (app.recorder.backend_attached and (app.recorder.state == .recording or app.screen == .recorder or app.screen == .usb_dac)) {
                 app.feedRecorderPeak(recorder_dt_ms, pk);
             }
         }
@@ -356,6 +369,8 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                 .thd_enabled = @intFromBool(thd.enabled),
                 .mic_muted = @intFromBool(app.recorder.muted),
                 .mic_active = @intFromBool(app.recorder.isMicSessionActive()),
+                .balance_half_db = app.dsp_state.balance_half_db,
+                .mono_downmix = @intFromBool(app.dsp_state.mono_downmix),
                 .thd_c2_ch1 = thd.c2_ch1,
                 .thd_c2_ch2 = thd.c2_ch2,
                 .thd_c3_ch1 = thd.c3_ch1,

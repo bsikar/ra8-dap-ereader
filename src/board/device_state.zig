@@ -45,14 +45,48 @@ pub const ReaderStateRecord = struct {
     }
 };
 
+pub const OutputProfileRecord = struct {
+    volume_half_db: i16 = -90,
+    max_volume_lock: u8 = 199,
+    high_gain: bool = false,
+    amp_mode: u8 = 0,
+    eq_preset: u8 = 0,
+    dac_filter: u8 = 0,
+};
+
 pub const DapStateRecord = struct {
-    volume_half_db: i16 = -60,
+    volume_half_db: i16 = -90,
     route: u8 = 0,
     amp_mode: u8 = 0,
     eq_preset: u8 = 0,
     dac_filter: u8 = 0,
     last_track_id: u32 = 0,
     resume_pos_ms: u32 = 0,
+    balance_half_db: i8 = 0,
+    mono_downmix: bool = false,
+    max_volume_lock: u8 = 199,
+    quiet_mic_mode: bool = true,
+    sleep_cover_mode: u8 = 0, // 0=Auto, 1=Book, 2=NowPlaying, 3=Minimal
+    has_custom_peq: bool = false,
+    peq_preamp_tenth_db: i16 = 0,
+    peq_gain_tenth_db: [10]i16 = @splat(0),
+    peq_freq_hz: [10]u16 = .{ 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 },
+    peq_q_milli: [10]u16 = .{ 707, 1414, 1414, 1414, 1414, 1414, 1414, 1414, 1414, 707 },
+    peq_kind: [10]u8 = .{ 2, 1, 1, 1, 1, 1, 1, 1, 1, 3 },
+    route_profiles: [4]OutputProfileRecord = @splat(.{}),
+    last_bt_addr_buf: [20]u8 = @splat(0),
+    last_bt_addr_len: u8 = 0,
+
+    pub fn lastBtAddr(self: *const DapStateRecord) ?[]const u8 {
+        return if (self.last_bt_addr_len == 0) null else self.last_bt_addr_buf[0..self.last_bt_addr_len];
+    }
+
+    pub fn setLastBtAddr(self: *DapStateRecord, addr: []const u8) void {
+        const n = @min(addr.len, self.last_bt_addr_buf.len);
+        @memset(&self.last_bt_addr_buf, 0);
+        @memcpy(self.last_bt_addr_buf[0..n], addr[0..n]);
+        self.last_bt_addr_len = @intCast(n);
+    }
 };
 
 pub const RecentEntryWire = struct {

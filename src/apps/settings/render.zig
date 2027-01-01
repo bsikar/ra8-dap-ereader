@@ -611,8 +611,12 @@ noinline fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: 
     }
 
     var pd_bf: BufFmt = .{};
-    pd_bf.str("USB-C PD: ");
-    const pd_active = (app.power.pd_watts orelse 0) > 0;
+    const pd_active = (app.power.pd_watts orelse 0) >= 20;
+    if (!pd_active and app.power.usb_vbus_present) {
+        pd_bf.str("USB 5V (Non-PD - Portable Only)");
+    } else {
+        pd_bf.str("USB-C PD: ");
+    }
     if (app.power.pd_watts) |pw| {
         if (app.power.pdVolts()) |pv| {
             pd_bf.u32Dec(pv);

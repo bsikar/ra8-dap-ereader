@@ -443,6 +443,12 @@ pub fn applyGuardedInputFormatAndMclk(
     const format_changed = dac.input_mode != mode or dac.sample_rate != rate or dac.bit_depth != depth;
     if (!family_changed and !format_changed) return;
 
+    if (mode == .dsd_native) {
+        if (mmio) |bus| {
+            sleepMicAdcForDsd(bus);
+        }
+    }
+
     const was_muted = dac.muted;
     if (family_changed) {
         if (!was_muted) {
@@ -464,6 +470,16 @@ pub fn applyGuardedInputFormatAndMclk(
     if (family_changed and !was_muted) {
         try dac.setMute(false);
     }
+}
+
+/// Put U450 (`TLV320ADC5120` @ `0x4E` on `I2C_SENS`) into sleep/Hi-Z (`SLEEP_CFG = 0x00`)
+/// before enabling Native DSD so 2.82-22.58 MHz DSD clocks never violate U450 FSYNC <= 768 kHz.
+pub fn sleepMicAdcForDsd(mmio: board.hal_mmio.MmioBus) void {
+    const lock = riic0LockPtr();
+    if (!lock.tryAcquireCpu1(mmio, 16)) return;
+    defer lock.releaseCpu1(mmio);
+    var bus = board.bsp_bindings.HardwareRiicBus.init(mmio, .i2c_sens) orelse return;
+    bus.write(0x4E, &.{ 0x02, 0x00 }) catch {};
 }
 
 pub fn applyGuardedFormatAndMclk(

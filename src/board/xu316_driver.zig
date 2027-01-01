@@ -33,6 +33,12 @@ pub const reg = struct {
     pub const clock_cfg: u8 = 0x06;
     pub const host_vol_atten: u8 = 0x07;
     pub const error_code: u8 = 0x08;
+    pub const sidetone_en: u8 = 0x09;
+    pub const sidetone_gain_db: u8 = 0x0A;
+    pub const uac2_profile: u8 = 0x0B;
+    pub const fb_ppm_lo: u8 = 0x0C;
+    pub const fb_ppm_hi: u8 = 0x0D;
+    pub const capture_rate: u8 = 0x0E;
 
     pub const status_ready_bit: u8 = 0x01;
     pub const status_usb_enum_bit: u8 = 0x02;
@@ -282,6 +288,67 @@ pub fn isInterruptAsserted(mmio: hal_mmio.MmioBus) bool {
     return !bsp_bindings.HardwareGpioPin.init(mmio, gpio.audio.xu_int_n).readHigh();
 }
 
+pub const SidetoneLevel = enum(u8) {
+    off = 0,
+    low = 1,
+    med = 2,
+    high = 3,
+
+    pub fn label(self: SidetoneLevel) []const u8 {
+        return switch (self) {
+            .off => "OFF",
+            .low => "LOW (-18 dB)",
+            .med => "MED (-10 dB)",
+            .high => "HIGH (-3 dB)",
+        };
+    }
+
+    pub fn shortLabel(self: SidetoneLevel) []const u8 {
+        return switch (self) {
+            .off => "OFF",
+            .low => "LOW",
+            .med => "MED",
+            .high => "HIGH",
+        };
+    }
+
+    pub fn gainDb(self: SidetoneLevel) i8 {
+        return switch (self) {
+            .off => -30,
+            .low => -18,
+            .med => -10,
+            .high => -3,
+        };
+    }
+
+    pub fn next(self: SidetoneLevel) SidetoneLevel {
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
+    }
+};
+
+pub const Uac2Profile = enum(u8) {
+    call_gaming_duplex = 0,
+    audiophile_exclusive = 1,
+
+    pub fn label(self: Uac2Profile) []const u8 {
+        return switch (self) {
+            .call_gaming_duplex => "Call/Gaming 48k Duplex",
+            .audiophile_exclusive => "Audiophile Exclusive",
+        };
+    }
+
+    pub fn shortLabel(self: Uac2Profile) []const u8 {
+        return switch (self) {
+            .call_gaming_duplex => "Call 48k",
+            .audiophile_exclusive => "Exclusive",
+        };
+    }
+
+    pub fn toggle(self: Uac2Profile) Uac2Profile {
+        return if (self == .call_gaming_duplex) .audiophile_exclusive else .call_gaming_duplex;
+    }
+};
+
 pub const Xu316State = struct {
     present: bool = false,
     fw_ver: u8 = 0,
@@ -296,6 +363,10 @@ pub const Xu316State = struct {
     sample_rate_hz: u32 = 0,
     host_vol_atten: u8 = 0,
     error_code: u8 = 0,
+    sidetone_level: SidetoneLevel = .off,
+    uac2_profile: Uac2Profile = .call_gaming_duplex,
+    fb_ppm: i16 = 0,
+    capture_rate: Uac2Rate = .pcm_48k,
 
     pub fn formatFwVersion(self: *const Xu316State, out: []u8) ?[]const u8 {
         if (!self.present or self.fw_ver == 0) return null;
@@ -349,7 +420,29 @@ pub const Xu316Driver = struct {
         self.state.sample_rate_hz = rate.hz();
         self.state.host_vol_atten = vol;
         self.state.error_code = err_code;
+        const fb_lo = self.i2c_read(self.ctx, self.i2c_addr, reg.fb_ppm_lo) catch 0;
+        const fb_hi = self.i2c_read(self.ctx, self.i2c_addr, reg.fb_ppm_hi) catch 0;
+        self.state.fb_ppm = @bitCast(@as(u16, fb_lo) | (@as(u16, fb_hi) << 8));
+        const cap_r = self.i2c_read(self.ctx, self.i2c_addr, reg.capture_rate) catch 0;
+        self.state.capture_rate = Uac2Rate.fromByte(cap_r);
         return self.state;
+    }
+
+    pub fn setSidetone(self: *Xu316Driver, level: SidetoneLevel, hpf_120hz: bool, auto_mute: bool) Xu316Error!void {
+        try self.ensureRails();
+        const cfg: u8 = (if (level != .off) @as(u8, 0x01) else 0) |
+            (if (hpf_120hz) @as(u8, 0x02) else 0) |
+            (if (auto_mute) @as(u8, 0x04) else 0);
+        try self.i2c_write(self.ctx, self.i2c_addr, reg.sidetone_en, cfg);
+        try self.i2c_write(self.ctx, self.i2c_addr, reg.sidetone_gain_db, @bitCast(level.gainDb()));
+        self.state.sidetone_level = level;
+    }
+
+    pub fn setUac2Profile(self: *Xu316Driver, profile: Uac2Profile) Xu316Error!void {
+        try self.ensureRails();
+        try self.i2c_write(self.ctx, self.i2c_addr, reg.uac2_profile, @backingInt(profile));
+        self.state.uac2_profile = profile;
+        if (profile == .audiophile_exclusive) self.state.capture_rate = .none;
     }
 
     pub fn setUsbDacActive(self: *Xu316Driver) Xu316Error!void {

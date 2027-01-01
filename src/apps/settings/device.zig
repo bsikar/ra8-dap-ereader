@@ -47,6 +47,33 @@ pub const RefreshPreference = enum(u8) {
     }
 };
 
+pub const SleepCoverMode = enum(u8) {
+    auto = 0,
+    book = 1,
+    now_playing = 2,
+    minimal = 3,
+
+    pub fn label(self: SleepCoverMode) []const u8 {
+        return switch (self) {
+            .auto => "Auto",
+            .book => "Book Cover",
+            .now_playing => "Now Playing",
+            .minimal => "Minimal",
+        };
+    }
+
+    pub fn next(self: SleepCoverMode) SleepCoverMode {
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
+    }
+};
+
+pub const AudioSafetySettings = struct {
+    max_volume_lock_step: u8 = 199,
+    quiet_mic_call_mode: bool = true,
+    auto_switch_on_jack: bool = true,
+    sleep_cover_mode: SleepCoverMode = .auto,
+};
+
 pub const DisplaySettings = struct {
     pub const min_gc16_cadence: u8 = 1;
     pub const max_gc16_cadence: u8 = 30;
@@ -147,6 +174,7 @@ pub const PowerStatus = struct {
     pd_mv: ?u16 = null,
     pd_watts: ?u16 = null,
     desktop_amp_capable: bool = false,
+    usb_vbus_present: bool = false,
 
     pub fn isCharging(self: *const PowerStatus) bool {
         return if (self.charge_state) |cs| cs.isCharging() else false;
@@ -181,6 +209,10 @@ pub const PowerStatus = struct {
         return soc >= 20;
     }
 
+    pub fn syncChargeLimitFromGovernor(self: *PowerStatus, enabled: bool) void {
+        self.charge_limit_80_pct = enabled;
+    }
+
     pub fn updateTelemetry(self: *PowerStatus, incoming: PowerStatus) void {
         const keep_limit = self.charge_limit_80_pct;
         self.* = incoming;
@@ -192,9 +224,8 @@ pub const PowerStatus = struct {
         } else if (self.pd_voltage != .none) {
             self.pd_mv = @as(u16, self.pd_voltage.volts()) * 1000;
         }
-        const watts = self.pd_watts orelse 0;
-        const mv = self.pd_mv orelse (@as(u16, self.pd_voltage.volts()) * 1000);
-        self.desktop_amp_capable = incoming.desktop_amp_capable or (watts >= 20 and mv >= 9000);
+        // RA8FW-2321: Honor thermal/wet Desktop-HV lockouts computed by main.zig without overriding.
+        self.desktop_amp_capable = incoming.desktop_amp_capable;
     }
 };
 
@@ -461,12 +492,24 @@ test "display, 2S power/PD health, SD/NOR storage math, and thermal formatting" 
     try std.testing.expect(!pwr.allowsOtaUpdate());
     try std.testing.expect(!pwr.desktop_amp_capable);
 
+    // RA8FW-2321: 30W/15V with thermal/wet lockout (desktop_amp_capable=false) must NOT be overridden to true.
     pwr.updateTelemetry(.{
         .soc_pct = 12,
         .pack_mv = 7400,
         .charge_state = .fast_charge,
         .pd_mv = 15_000,
         .pd_watts = 30,
+        .desktop_amp_capable = false,
+    });
+    try std.testing.expect(!pwr.desktop_amp_capable);
+
+    pwr.updateTelemetry(.{
+        .soc_pct = 12,
+        .pack_mv = 7400,
+        .charge_state = .fast_charge,
+        .pd_mv = 15_000,
+        .pd_watts = 30,
+        .desktop_amp_capable = true,
     });
     try std.testing.expect(pwr.allowsOtaUpdate());
     try std.testing.expect(pwr.desktop_amp_capable);

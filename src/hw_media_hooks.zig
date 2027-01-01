@@ -11,6 +11,8 @@ const board = @import("board");
 const board_controls = @import("hw_board_controls.zig");
 const reader_persist_mod = @import("hw_reader_persist.zig");
 const book_indexer_mod = @import("hw_book_indexer.zig");
+const media_scan_mod = @import("hw_media_scan.zig");
+const media_codecs_mod = @import("hw_media_codecs.zig");
 pub const sdram_epub_scratch_base = board_controls.sdram_epub_scratch_base;
 pub const sdram_epub_scratch_size = board_controls.sdram_epub_scratch_size;
 pub const sdram_wav_scratch_base = board_controls.sdram_wav_scratch_base;
@@ -67,6 +69,7 @@ pub fn MediaHooks(
     return struct {
         const ReaderPersist = reader_persist_mod.ReaderPersistOps(Owner, ReaderMod);
         const BookIndexer = book_indexer_mod.BookIndexerOps(Owner, ReaderMod);
+        const MediaScan = media_scan_mod.MediaScanOps(Owner, DapMod, ReaderMod);
 
         pub noinline fn readerLoadBook(raw: ?*anyopaque, path: []const u8, dst: []u8) anyerror!usize {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
@@ -172,6 +175,33 @@ pub fn MediaHooks(
             max_frames: usize,
         ) void {
             if (!self.wav_streaming) return;
+            const loop_one = if (self.dap_app_ptr) |dapp| dapp.repeat == .one else false;
+            if (media_codecs_mod.isExtActive()) {
+                var ext_buf: [32]board.wav_parser.PcmFrameI32 = undefined;
+                var esent: usize = 0;
+                while (esent < max_frames and ring.freeWords() >= 2) {
+                    const want = @min(ext_buf.len, @min(max_frames - esent, ring.freeWords() / 2));
+                    if (want == 0) break;
+                    const got = media_codecs_mod.readExtBatch(ext_buf[0..want], loop_one, &self.wav_frame_cursor);
+                    if (got == 0) {
+                        if (!loop_one) {
+                            self.wav_streaming = false;
+                            ring.stopStream();
+                        }
+                        break;
+                    }
+                    for (ext_buf[0..got]) |fr| {
+                        if (!ring.writeStereoFrame(fr.left, fr.right)) break;
+                    }
+                    esent += got;
+                }
+                return;
+            }
+            if (media_codecs_mod.statePtr().hitCueEnd(self.wav_frame_cursor)) {
+                self.wav_streaming = false;
+                ring.stopStream();
+                return;
+            }
             if (self.flac_dec) |*dec| {
                 var sent: usize = 0;
                 var rewound_since_frame = false;
@@ -329,10 +359,22 @@ pub fn MediaHooks(
             }
         }
 
-        fn startRing(self: *Owner, track_id: u32, sr: u32, bps: u8, ch: u8, paused: bool) void {
+        fn startRingFmt(self: *Owner, track_id: u32, sr: u32, bps: u8, ch: u8, fmt: u8, dsd_code: u8, paused: bool) void {
             if (builtin.os.tag != .freestanding) return;
             const ring = DapMod.PcmStagingRing.hardware();
-            ring.beginTrack(track_id, sr, bps, ch);
+            const spd: u8 = if (self.dap_app_ptr) |dapp| dapp.playback_speed_pct else 100;
+            ring.beginTrackWithFormat(track_id, sr, bps, ch, fmt, dsd_code, spd);
+            if (paused) ring.stopStream() else pumpWavFrames(self, 512);
+        }
+
+        fn startRing(self: *Owner, track_id: u32, sr: u32, bps: u8, ch: u8, paused: bool) void {
+            startRingFmt(self, track_id, sr, bps, ch, 0, 0, paused);
+        }
+
+        fn seekRing(self: *Owner, track_id: u32, sr: u32, bps: u8, ch: u8, paused: bool) void {
+            if (builtin.os.tag != .freestanding) return;
+            const ring = DapMod.PcmStagingRing.hardware();
+            ring.seekTrack(track_id, sr, bps, ch);
             if (paused) ring.stopStream() else pumpWavFrames(self, 512);
         }
 
@@ -343,11 +385,12 @@ pub fn MediaHooks(
             self.flac_dec = null;
             self.aiff_info = null;
             self.mp3_active = false;
+            media_codecs_mod.statePtr().reset();
             self.wav_frame_cursor = 0;
             self.wav_streaming = true;
         }
 
-        pub fn dapLoadTrack(
+        pub noinline fn dapLoadTrack(
             raw: ?*anyopaque,
             track: *const DapMod.library.TrackMeta,
             start_ms: u32,
@@ -361,7 +404,12 @@ pub fn MediaHooks(
             self.rebindIoPtrs();
             audio_stream.reset();
             var full_pbuf: [96]u8 = undefined;
-            const full_path = joinDirAndFile(&full_pbuf, board.sd_storage.dir_music, fname) orelse return error.TrackNotFound;
+            const full_path = if (fname.len > 0 and fname[0] == '/')
+                fname
+            else
+                (joinDirAndFile(&full_pbuf, board.sd_storage.dir_music, fname) orelse return error.TrackNotFound);
+            const f_dir = media_scan_mod.dirName(full_path);
+            const f_base = media_scan_mod.baseName(full_path);
             const n = blk: {
                 if (comptime (@hasDecl(@FieldType(Owner, "sd_svc"), "statFileSize") and @hasDecl(@FieldType(Owner, "sd_svc"), "readFileRange"))) {
                     const fsize = self.sd_svc.statFileSize(full_path) catch |err| switch (err) {
@@ -380,7 +428,7 @@ pub fn MediaHooks(
                         break :blk got;
                     }
                 }
-                break :blk self.sd_svc.readFileToBuf(board.sd_storage.dir_music, fname, dst) catch |err| switch (err) {
+                break :blk self.sd_svc.readFileToBuf(f_dir, f_base, dst) catch |err| switch (err) {
                     error.CardNotPresent, error.NotMounted, error.HotEjectLatched => return error.SdNotMounted,
                     error.NotFound => return error.TrackNotFound,
                     error.BufferTooSmall => return error.BufferTooSmall,
@@ -388,86 +436,108 @@ pub fn MediaHooks(
                 };
             };
 
-            if (board.flac_decoder.isFlac(dst[0..n])) {
-                var dec = board.flac_decoder.Decoder.init(
-                    dst[0..n],
-                    flacPlanarBuf(),
-                    .{ .verify_md5 = false, .conceal_errors = true },
-                ) catch |err| switch (err) {
-                    error.BufferTooSmall => return error.BufferTooSmall,
-                    else => return error.UnsupportedFormat,
-                };
-                const si = dec.info.stream;
-                if (start_ms > 0) {
-                    const target_sample = (@as(u64, start_ms) * @as(u64, si.sample_rate_hz)) / 1000;
-                    dec.seekToSample(target_sample) catch {};
-                }
-                resetDecoders(self, track.id, n);
-                self.flac_dec = dec;
-                self.wav_frame_cursor = dec.samples_out;
-                startRing(self, track.id, si.sample_rate_hz, si.bits_per_sample, si.channels, false);
-                return .{
-                    .track_id = track.id,
-                    .codec = .flac,
-                    .sample_rate_hz = si.sample_rate_hz,
-                    .channels = si.channels,
-                    .bits_per_sample = si.bits_per_sample,
-                    .duration_ms = dec.info.durationMs(),
-                    .total_bytes = n,
-                    .pcm_data_offset = dec.info.audio_offset,
-                    .pcm_data_len = n -| dec.info.audio_offset,
-                };
+            const cov_opt = MediaScan.decodeCoverArtForTrack(self, full_path, dst[0..n]);
+            var loaded = try loadDecodedTrack(self, track, fname, dst[0..n], start_ms);
+            if (cov_opt) |cv| {
+                loaded.cover_art_pixels = cv.pixels;
+                loaded.cover_art_w = cv.width;
+                loaded.cover_art_h = cv.height;
+                loaded.cover_art_stride = cv.stride;
             }
+            return loaded;
+        }
 
-            if (board.aiff_cue_parser.parseAiffHeader(dst[0..n])) |ainfo| {
-                resetDecoders(self, track.id, n);
-                self.aiff_info = ainfo;
-                self.wav_frame_cursor = @intCast(@min((@as(u64, start_ms) * @as(u64, ainfo.sample_rate_hz)) / 1000, ainfo.frameCount()));
-                startRing(self, track.id, ainfo.sample_rate_hz, @intCast(ainfo.sample_size), @intCast(ainfo.channels), false);
-                return .{
-                    .track_id = track.id,
-                    .codec = .aiff,
-                    .sample_rate_hz = ainfo.sample_rate_hz,
-                    .channels = @intCast(ainfo.channels),
-                    .bits_per_sample = @intCast(ainfo.sample_size),
-                    .duration_ms = ainfo.durationMs(),
-                    .total_bytes = n,
-                    .pcm_data_offset = ainfo.data_offset,
-                    .pcm_data_len = ainfo.data_len,
-                };
-            } else |_| {}
-
-            if (endsWithIgnoreCase(fname, ".MP3")) {
-                const minfo = board.mp3_decoder.parseMp3Header(dst[0..n]) catch return error.UnsupportedFormat;
-                if (mp3DecoderPtr()) |mdec| {
-                    mdec.initInPlace(minfo, dst[0..n], .{ .conceal_errors = true });
-                    if (start_ms > 0) mdec.seekMs(start_ms) catch {};
-                    self.mp3_active = true;
-                } else {
-                    self.mp3_active = false;
-                }
-                const mp3_ok = self.mp3_active;
-                resetDecoders(self, track.id, n);
-                self.mp3_active = mp3_ok;
-                self.wav_streaming = mp3_ok;
-                if (mp3_ok) startRing(self, track.id, minfo.sampleRateHz(), 16, minfo.channels(), false);
-                return .{
-                    .track_id = track.id,
-                    .codec = .mp3,
-                    .sample_rate_hz = minfo.sampleRateHz(),
-                    .channels = minfo.channels(),
-                    .bits_per_sample = 16,
-                    .duration_ms = minfo.durationMs(),
-                    .total_bytes = n,
-                    .pcm_data_offset = minfo.audio_offset,
-                    .pcm_data_len = minfo.audioBytes(),
-                };
+        noinline fn loadDecodedTrack(self: *Owner, track: *const DapMod.library.TrackMeta, fname: []const u8, data: []const u8, start_ms: u32) DapMod.TrackLoadError!DapMod.LoadedTrackInfo {
+            if (media_codecs_mod.tryLoadExtCodec(DapMod, track.id, data, start_ms, track.cue_end_ms)) |ext_info| {
+                const est = media_codecs_mod.statePtr().*;
+                resetDecoders(self, track.id, data.len);
+                media_codecs_mod.statePtr().* = est;
+                self.wav_frame_cursor = (@as(u64, start_ms) * @as(u64, est.sample_rate_hz)) / 1000;
+                startRingFmt(self, track.id, est.sample_rate_hz, est.bit_depth, est.channels, est.audio_format, est.dsd_rate_code, false);
+                return ext_info;
             }
-
-            const info = board.wav_parser.parseWavHeader(dst[0..n]) catch return error.UnsupportedFormat;
-
-            resetDecoders(self, track.id, n);
+            if (board.flac_decoder.isFlac(data)) return loadFlacTrack(self, track, data, start_ms);
+            if (loadAiffTrack(self, track, data, start_ms)) |ai| return ai;
+            if (endsWithIgnoreCase(fname, ".MP3")) return loadMp3Track(self, track, data, start_ms);
+            return loadWavTrack(self, track, data, start_ms);
+        }
+        noinline fn loadFlacTrack(self: *Owner, track: *const DapMod.library.TrackMeta, data: []const u8, start_ms: u32) DapMod.TrackLoadError!DapMod.LoadedTrackInfo {
+            var dec = board.flac_decoder.Decoder.init(data, flacPlanarBuf(), .{ .verify_md5 = false, .conceal_errors = true }) catch |err| switch (err) {
+                error.BufferTooSmall => return error.BufferTooSmall,
+                else => return error.UnsupportedFormat,
+            };
+            const si = dec.info.stream;
+            if (start_ms > 0) dec.seekToSample((@as(u64, start_ms) * @as(u64, si.sample_rate_hz)) / 1000) catch {};
+            resetDecoders(self, track.id, data.len);
+            self.flac_dec = dec;
+            media_codecs_mod.statePtr().setCueBounds(si.sample_rate_hz, track.cue_offset_ms, track.cue_end_ms);
+            self.wav_frame_cursor = dec.samples_out;
+            startRing(self, track.id, si.sample_rate_hz, si.bits_per_sample, si.channels, false);
+            const flac_bytes = if (audio_stream.active) @as(usize, @intCast(@min(audio_stream.file_size, std.math.maxInt(usize)))) else data.len;
+            return .{
+                .track_id = track.id,
+                .codec = .flac,
+                .sample_rate_hz = si.sample_rate_hz,
+                .channels = si.channels,
+                .bits_per_sample = si.bits_per_sample,
+                .duration_ms = dec.info.durationMs(),
+                .bitrate_kbps = dec.info.averageBitrateKbps(flac_bytes),
+                .total_bytes = flac_bytes,
+                .pcm_data_offset = dec.info.audio_offset,
+                .pcm_data_len = flac_bytes -| dec.info.audio_offset,
+            };
+        }
+        noinline fn loadAiffTrack(self: *Owner, track: *const DapMod.library.TrackMeta, data: []const u8, start_ms: u32) ?DapMod.LoadedTrackInfo {
+            const ainfo = board.aiff_cue_parser.parseAiffHeader(data) catch return null;
+            resetDecoders(self, track.id, data.len);
+            self.aiff_info = ainfo;
+            media_codecs_mod.statePtr().setCueBounds(ainfo.sample_rate_hz, track.cue_offset_ms, track.cue_end_ms);
+            self.wav_frame_cursor = @intCast(@min((@as(u64, start_ms) * @as(u64, ainfo.sample_rate_hz)) / 1000, ainfo.frameCount()));
+            startRing(self, track.id, ainfo.sample_rate_hz, @intCast(ainfo.sample_size), @intCast(ainfo.channels), false);
+            return .{
+                .track_id = track.id,
+                .codec = .aiff,
+                .sample_rate_hz = ainfo.sample_rate_hz,
+                .channels = @intCast(ainfo.channels),
+                .bits_per_sample = @intCast(ainfo.sample_size),
+                .duration_ms = ainfo.durationMs(),
+                .total_bytes = data.len,
+                .pcm_data_offset = ainfo.data_offset,
+                .pcm_data_len = ainfo.data_len,
+            };
+        }
+        noinline fn loadMp3Track(self: *Owner, track: *const DapMod.library.TrackMeta, data: []const u8, start_ms: u32) DapMod.TrackLoadError!DapMod.LoadedTrackInfo {
+            const minfo = board.mp3_decoder.parseMp3Header(data) catch return error.UnsupportedFormat;
+            var mp3_ok = false;
+            if (mp3DecoderPtr()) |mdec| {
+                mdec.initInPlace(minfo, data, .{ .conceal_errors = true });
+                if (start_ms > 0) mdec.seekMs(start_ms) catch {};
+                mp3_ok = true;
+            }
+            resetDecoders(self, track.id, data.len);
+            self.mp3_active = mp3_ok;
+            self.wav_streaming = mp3_ok;
+            if (mp3_ok) startRing(self, track.id, minfo.sampleRateHz(), 16, minfo.channels(), false);
+            media_codecs_mod.statePtr().setCueBounds(minfo.sampleRateHz(), track.cue_offset_ms, track.cue_end_ms);
+            self.wav_frame_cursor = (@as(u64, start_ms) * @as(u64, minfo.sampleRateHz())) / 1000;
+            return .{
+                .track_id = track.id,
+                .codec = .mp3,
+                .sample_rate_hz = minfo.sampleRateHz(),
+                .channels = minfo.channels(),
+                .bits_per_sample = 16,
+                .duration_ms = minfo.durationMs(),
+                .bitrate_kbps = minfo.averageBitrateKbps(),
+                .total_bytes = data.len,
+                .pcm_data_offset = minfo.audio_offset,
+                .pcm_data_len = minfo.audioBytes(),
+            };
+        }
+        noinline fn loadWavTrack(self: *Owner, track: *const DapMod.library.TrackMeta, data: []const u8, start_ms: u32) DapMod.TrackLoadError!DapMod.LoadedTrackInfo {
+            const info = board.wav_parser.parseWavHeader(data) catch return error.UnsupportedFormat;
+            resetDecoders(self, track.id, data.len);
             self.wav_info = info;
+            media_codecs_mod.statePtr().setCueBounds(info.sample_rate_hz, track.cue_offset_ms, track.cue_end_ms);
             self.wav_frame_cursor = @intCast(@min((@as(u64, start_ms) * @as(u64, info.sample_rate_hz)) / 1000, info.frameCount()));
             startRing(self, track.id, info.sample_rate_hz, @intCast(info.bits_per_sample), @intCast(info.channels), false);
             return .{
@@ -477,18 +547,13 @@ pub fn MediaHooks(
                 .channels = @intCast(info.channels),
                 .bits_per_sample = @intCast(info.bits_per_sample),
                 .duration_ms = info.durationMs(),
-                .total_bytes = n,
+                .total_bytes = data.len,
                 .pcm_data_offset = info.data_offset,
                 .pcm_data_len = info.data_len,
             };
         }
 
-        pub fn dapStreamTrackChunk(
-            raw: ?*anyopaque,
-            track_id: u32,
-            byte_offset: usize,
-            dst: []u8,
-        ) DapMod.TrackLoadError!usize {
+        pub fn dapStreamTrackChunk(raw: ?*anyopaque, track_id: u32, byte_offset: usize, dst: []u8) DapMod.TrackLoadError!usize {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return error.LoaderUnavailable));
             if (track_id != self.wav_track_id or self.wav_loaded_len == 0) return error.TrackNotFound;
             if (audio_stream.active and audio_stream.track_id == track_id) {
@@ -504,10 +569,16 @@ pub fn MediaHooks(
             return take;
         }
 
-        pub fn dapSeekTrack(raw: ?*anyopaque, track_id: u32, position_ms: u32) void {
+        pub noinline fn dapSeekTrack(raw: ?*anyopaque, track_id: u32, position_ms: u32) void {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return));
             if (track_id != self.wav_track_id) return;
             const is_paused = if (self.dap_app_ptr) |dapp| dapp.playback == .paused else false;
+            if (media_codecs_mod.seekExtCodec(track_id, position_ms, &self.wav_frame_cursor)) {
+                const est = media_codecs_mod.statePtr();
+                self.wav_streaming = true;
+                seekRing(self, track_id, est.sample_rate_hz, est.bit_depth, est.channels, is_paused);
+                return;
+            }
             if (self.flac_dec) |*dec| {
                 const si = dec.info.stream;
                 if (audio_stream.active and audio_stream.win_file_off > 0) {
@@ -517,7 +588,7 @@ pub fn MediaHooks(
                 dec.seekToSample((@as(u64, position_ms) * @as(u64, si.sample_rate_hz)) / 1000) catch {};
                 self.wav_frame_cursor = dec.samples_out;
                 self.wav_streaming = true;
-                startRing(self, track_id, si.sample_rate_hz, si.bits_per_sample, si.channels, is_paused);
+                seekRing(self, track_id, si.sample_rate_hz, si.bits_per_sample, si.channels, is_paused);
                 return;
             }
             if (self.mp3_active) {
@@ -530,21 +601,21 @@ pub fn MediaHooks(
                     }
                 }
                 mdec.seekMs(position_ms) catch {};
-                self.wav_frame_cursor = 0;
+                self.wav_frame_cursor = (@as(u64, position_ms) * @as(u64, mdec.info.sampleRateHz())) / 1000;
                 self.wav_streaming = true;
-                startRing(self, track_id, mdec.info.sampleRateHz(), 16, mdec.info.channels(), is_paused);
+                seekRing(self, track_id, mdec.info.sampleRateHz(), 16, mdec.info.channels(), is_paused);
                 return;
             }
             if (self.aiff_info) |ainfo| {
                 self.wav_frame_cursor = @intCast(@min((@as(u64, position_ms) * @as(u64, ainfo.sample_rate_hz)) / 1000, ainfo.frameCount()));
                 self.wav_streaming = true;
-                startRing(self, track_id, ainfo.sample_rate_hz, @intCast(ainfo.sample_size), @intCast(ainfo.channels), is_paused);
+                seekRing(self, track_id, ainfo.sample_rate_hz, @intCast(ainfo.sample_size), @intCast(ainfo.channels), is_paused);
                 return;
             }
             const info = self.wav_info orelse return;
             self.wav_frame_cursor = @intCast(@min((@as(u64, position_ms) * @as(u64, info.sample_rate_hz)) / 1000, info.frameCount()));
             self.wav_streaming = true;
-            startRing(self, track_id, info.sample_rate_hz, @intCast(info.bits_per_sample), @intCast(info.channels), is_paused);
+            seekRing(self, track_id, info.sample_rate_hz, @intCast(info.bits_per_sample), @intCast(info.channels), is_paused);
         }
 
         pub fn dapStateChanged(raw: ?*anyopaque, app: *const DapMod.DapApp) void {
@@ -566,10 +637,23 @@ pub fn MediaHooks(
             state_coalescer.last_track_id = tid;
             if (!state_coalescer.shouldFlush(ownerNowMs(self), track_changed or is_suspended)) return;
             if (!self.persistDeviceState()) return;
-            if (self.favorites.count() > 0) {
-                if (self.favorites.encode(&self.favs_io_scratch)) |enc| {
-                    _ = self.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.dap_extras.favs_file_name, enc) catch {};
-                } else |_| {}
+            if (comptime @hasField(DapMod.DapApp, "lib")) {
+                self.favorites.clear();
+                for (app.lib.trackSlice()) |*tr| {
+                    if (!tr.is_favorite) continue;
+                    const p = self.findMusicFile(tr.id) orelse tr.title();
+                    _ = self.favorites.add(p) catch {};
+                }
+            }
+            if (self.favorites.encode(&self.favs_io_scratch)) |enc| {
+                _ = self.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.dap_extras.favs_file_name, enc) catch {};
+            } else |_| {}
+            if (comptime @hasField(DapMod.DapApp, "sheets")) {
+                if (app.sheets.bookmarks.dirty) {
+                    if (app.sheets.bookmarks.encode(media_scan_mod.bookmarksIoBuf())) |benc| {
+                        _ = self.sd_svc.writeFileAtomic(board.sd_storage.dir_state, board.audio_bookmarks.bookmarks_file_name, benc) catch {};
+                    } else |_| {}
+                }
             }
             if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
         }
@@ -824,62 +908,18 @@ pub fn MediaHooks(
             BookIndexer.reloadBooksRecursive(self, reader_app);
         }
 
-        pub fn reloadMusicLibrary(self: *Owner, dap_app: *DapMod.DapApp) void {
-            const items = self.sd_svc.listMusic(&self.dir_entries_scratch) catch {
-                self.sd_music_count = 0;
-                self.music_file_count = 0;
-                _ = dap_app.syncLibraryFromSd(&.{});
-                return;
-            };
-            const specs = &self.tracks_scratch;
-            var count: usize = 0;
-            for (items) |*it| {
-                if (count >= board.sd_storage.max_dir_list) break;
-                const nm = it.name();
-                const tid = deterministicTrackId(nm);
-                var ref = MusicFileRef{ .track_id = tid };
-                const nlen = @min(nm.len, ref.name_buf.len);
-                @memcpy(ref.name_buf[0..nlen], nm[0..nlen]);
-                ref.name_len = @intCast(nlen);
-                self.music_files[count] = ref;
+        pub noinline fn reloadMusicLibrary(self: *Owner, dap_app: *DapMod.DapApp) void {
+            MediaScan.reloadMusicLibrary(self, dap_app);
+        }
 
-                if (endsWithIgnoreCase(nm, ".CUE")) {
-                    if (cueSheetPtr()) |sheet| {
-                        const dst = wavScratchBuf();
-                        if (dst.len > 0) {
-                            if (self.sd_svc.readFileToBuf(board.sd_storage.dir_music, nm, dst)) |cn| {
-                                board.aiff_cue_parser.parseCueSheet(dst[0..cn], sheet) catch {};
-                            } else |_| {}
-                        }
-                    }
-                    continue;
-                }
-                const codec: DapMod.library.Codec = if (endsWithIgnoreCase(nm, ".WAV"))
-                    .wav
-                else if (endsWithIgnoreCase(nm, ".FLAC"))
-                    .flac
-                else if (endsWithIgnoreCase(nm, ".AIFF") or endsWithIgnoreCase(nm, ".AIF"))
-                    .aiff
-                else
-                    .mp3;
-                const dot = std.mem.lastIndexOfScalar(u8, nm, '.') orelse nm.len;
-                const title = if (dot > 0) nm[0..dot] else nm;
-                specs[count] = .{
-                    .id = tid,
-                    .title = title,
-                    .artist = "--",
-                    .album = "MicroSD",
-                    .folder = board.sd_storage.dir_music,
-                    .codec = codec,
-                    .sample_rate_hz = 48_000,
-                    .bit_depth = 16,
-                    .duration_ms = 0,
-                    .track_no = @intCast(count + 1),
-                };
-                count += 1;
-            }
-            self.music_file_count = count;
-            self.sd_music_count = @intCast(dap_app.syncLibraryFromSd(specs[0..count]));
+        pub noinline fn dapOpenFilePath(raw: ?*anyopaque, dap_app: *DapMod.DapApp, path: []const u8) bool {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
+            return MediaScan.openAudioFilePath(self, dap_app, path);
+        }
+
+        pub noinline fn dapSavePlaylist(raw: ?*anyopaque, pl: *const DapMod.library.Playlist) void {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return));
+            MediaScan.savePlaylistToM3u(self, pl);
         }
 
         pub fn reloadCameraGallery(self: *Owner, camera_app: *CameraMod.CameraApp) void {

@@ -20,13 +20,16 @@ pub const max_title_len: usize = 64;
 pub const max_name_len: usize = 48;
 pub const max_path_len: usize = 96;
 
+pub const browse_tab_count: usize = 9;
 pub const BrowseTab = enum(u8) {
     artists,
     albums,
     tracks,
+    genres,
     folders,
     cue_sheets,
     playlists,
+    favorites,
     audiobooks,
 
     pub fn label(self: BrowseTab) []const u8 {
@@ -34,19 +37,21 @@ pub const BrowseTab = enum(u8) {
             .artists => "Artists",
             .albums => "Albums",
             .tracks => "Tracks",
+            .genres => "Genres",
             .folders => "Folders",
             .cue_sheets => "CUE Sheets",
             .playlists => "Playlists",
+            .favorites => "Favorites",
             .audiobooks => "Audiobooks",
         };
     }
 
     pub fn next(self: BrowseTab) BrowseTab {
-        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 7));
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % browse_tab_count));
     }
 
     pub fn prev(self: BrowseTab) BrowseTab {
-        return @fromBackingInt(@intCast((@backingInt(self) + 6) % 7));
+        return @fromBackingInt(@intCast((@backingInt(self) + (browse_tab_count - 1)) % browse_tab_count));
     }
 };
 
@@ -108,9 +113,14 @@ pub const TrackSpec = struct {
     duration_ms: u32 = 180_000,
     track_no: u16 = 1,
     disc_no: u8 = 1,
+    genre: []const u8 = "",
     cue_offset_ms: u32 = 0,
+    cue_end_ms: u32 = 0,
+    file_size_bytes: u32 = 0,
+    bitrate_kbps: u32 = 0,
     has_cover_art: bool = false,
     is_audiobook: bool = false,
+    is_favorite: bool = false,
     resume_position_ms: u32 = 0,
     chapter_index: u16 = 0,
     chapter_count: u16 = 0,
@@ -133,9 +143,15 @@ pub const TrackMeta = struct {
     duration_ms: u32 = 0,
     track_no: u16 = 1,
     disc_no: u8 = 1,
+    genre_buf: [24]u8 = @splat(0),
+    genre_len: u8 = 0,
     cue_offset_ms: u32 = 0,
+    cue_end_ms: u32 = 0,
+    file_size_bytes: u32 = 0,
+    bitrate_kbps: u32 = 0,
     has_cover_art: bool = false,
     is_audiobook: bool = false,
+    is_favorite: bool = false,
     resume_position_ms: u32 = 0,
     chapter_index: u16 = 0,
     chapter_count: u16 = 0,
@@ -151,8 +167,12 @@ pub const TrackMeta = struct {
             .track_no = spec.track_no,
             .disc_no = spec.disc_no,
             .cue_offset_ms = spec.cue_offset_ms,
+            .cue_end_ms = spec.cue_end_ms,
+            .file_size_bytes = spec.file_size_bytes,
+            .bitrate_kbps = spec.bitrate_kbps,
             .has_cover_art = spec.has_cover_art,
             .is_audiobook = spec.is_audiobook,
+            .is_favorite = spec.is_favorite,
             .resume_position_ms = @min(spec.resume_position_ms, spec.duration_ms),
             .chapter_index = if (spec.chapter_count > 0) @min(spec.chapter_index, spec.chapter_count - 1) else spec.chapter_index,
             .chapter_count = spec.chapter_count,
@@ -162,7 +182,16 @@ pub const TrackMeta = struct {
         meta.artist_len = copyBounded(max_name_len, &meta.artist_buf, spec.artist);
         meta.album_len = copyBounded(max_name_len, &meta.album_buf, spec.album);
         meta.folder_len = copyBounded(max_path_len, &meta.folder_buf, spec.folder);
+        meta.genre_len = copyBounded(24, &meta.genre_buf, spec.genre);
         return meta;
+    }
+
+    pub fn genre(self: *const TrackMeta) []const u8 {
+        return self.genre_buf[0..self.genre_len];
+    }
+
+    pub fn isVirtualCue(self: *const TrackMeta) bool {
+        return self.cue_end_ms > self.cue_offset_ms;
     }
 
     pub fn title(self: *const TrackMeta) []const u8 {
@@ -215,12 +244,21 @@ pub const TrackMeta = struct {
         return self.formatBadgeWithSep(" ", out);
     }
 
-    /// Computes uncompressed stream bitrate in kbps (`sample_rate_hz * bit_depth * channels / 1000`).
+    /// Computes real average bitrate in kbps for compressed tracks, falling back to
+    /// uncompressed stream rate only for PCM (`WAV`/`AIFF`) and 1-bit `DSD` (RA8FW-2373).
     pub fn estimatedBitrateKbps(self: *const TrackMeta, channels: u8) u32 {
-        const ch: u64 = if (channels > 0) channels else 2;
-        const bps: u64 = if (self.codec.isDsd()) 1 else @max(@as(u64, self.bit_depth), 1);
-        const kbps: u64 = (@as(u64, self.sample_rate_hz) * bps * ch) / 1000;
-        return @intCast(@min(kbps, std.math.maxInt(u32)));
+        if (self.bitrate_kbps > 0) return self.bitrate_kbps;
+        if (self.file_size_bytes > 0 and self.duration_ms > 0) {
+            const real_kbps: u64 = (@as(u64, self.file_size_bytes) * 8) / @as(u64, self.duration_ms);
+            if (real_kbps > 0) return @intCast(@min(real_kbps, std.math.maxInt(u32)));
+        }
+        if (self.codec == .wav or self.codec == .aiff or self.codec.isDsd()) {
+            const ch: u64 = if (channels > 0) channels else 2;
+            const bps: u64 = if (self.codec.isDsd()) 1 else @max(@as(u64, self.bit_depth), 1);
+            const kbps: u64 = (@as(u64, self.sample_rate_hz) * bps * ch) / 1000;
+            return @intCast(@min(kbps, std.math.maxInt(u32)));
+        }
+        return 0;
     }
 };
 
@@ -329,6 +367,14 @@ pub const MusicLibrary = struct {
         self.track_count = 0;
     }
 
+    pub fn clearCueSheets(self: *MusicLibrary) void {
+        self.cue_count = 0;
+    }
+
+    pub fn clearPlaylists(self: *MusicLibrary) void {
+        self.playlist_count = 0;
+    }
+
     pub fn appendRawTrack(self: *MusicLibrary, meta: TrackMeta) LibraryError!void {
         const cap = self.capacity();
         if (self.track_count >= cap) return error.LibraryFull;
@@ -397,6 +443,25 @@ pub const MusicLibrary = struct {
             if (pl.id == id) return pl;
         }
         return null;
+    }
+
+    pub fn findPlaylistMut(self: *MusicLibrary, id: u16) ?*Playlist {
+        for (self.playlists[0..self.playlist_count]) |*pl| {
+            if (pl.id == id) return pl;
+        }
+        return null;
+    }
+
+    pub fn deletePlaylist(self: *MusicLibrary, id: u16) bool {
+        for (0..self.playlist_count) |i| {
+            if (self.playlists[i].id == id) {
+                var j = i;
+                while (j + 1 < self.playlist_count) : (j += 1) self.playlists[j] = self.playlists[j + 1];
+                self.playlist_count -= 1;
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn collectUniqueArtists(self: *const MusicLibrary, out: [][]const u8) usize {
@@ -542,6 +607,71 @@ pub const MusicLibrary = struct {
         return count;
     }
 
+    pub fn collectUniqueGenres(self: *const MusicLibrary, out: [][]const u8) usize {
+        var count: usize = 0;
+        for (self.trackSlice()) |*t| {
+            const g = t.genre();
+            if (g.len == 0) continue;
+            if (!containsSlice(out[0..count], g) and count < out.len) {
+                out[count] = g;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    pub fn collectTracksByGenre(self: *const MusicLibrary, genre_name: []const u8, out: []u32) usize {
+        var count: usize = 0;
+        for (self.trackSlice()) |*t| {
+            if (std.ascii.eqlIgnoreCase(t.genre(), genre_name) and count < out.len) {
+                out[count] = t.id;
+                count += 1;
+            }
+        }
+        self.sortTrackIds(out[0..count], true);
+        return count;
+    }
+
+    pub fn collectFavorites(self: *const MusicLibrary, out: []u32) usize {
+        var count: usize = 0;
+        for (self.trackSlice()) |*t| {
+            if (t.is_favorite and count < out.len) {
+                out[count] = t.id;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    pub fn toggleFavorite(self: *MusicLibrary, track_id: u32) ?bool {
+        const tr = self.findTrackMut(track_id) orelse return null;
+        tr.is_favorite = !tr.is_favorite;
+        return tr.is_favorite;
+    }
+
+    pub fn setFavorite(self: *MusicLibrary, track_id: u32, fav: bool) bool {
+        const tr = self.findTrackMut(track_id) orelse return false;
+        tr.is_favorite = fav;
+        return true;
+    }
+
+    pub fn searchTracks(self: *const MusicLibrary, query: []const u8, out: []u32) usize {
+        if (query.len == 0) return self.collectMusicTracks(out);
+        var count: usize = 0;
+        for (self.trackSlice()) |*t| {
+            if (count >= out.len) break;
+            if (containsIgnoreCase(t.title(), query) or
+                containsIgnoreCase(t.artist(), query) or
+                containsIgnoreCase(t.album(), query) or
+                containsIgnoreCase(t.genre(), query))
+            {
+                out[count] = t.id;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
     pub fn saveAudiobookBookmark(
         self: *MusicLibrary,
         track_id: u32,
@@ -580,6 +710,16 @@ fn appendUint(out: []u8, pos: *usize, val: u64) bool {
 fn containsSlice(haystack: []const []const u8, needle: []const u8) bool {
     for (haystack) |item| {
         if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
     }
     return false;
 }

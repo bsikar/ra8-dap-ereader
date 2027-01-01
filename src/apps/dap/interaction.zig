@@ -7,6 +7,7 @@
 //! so rendering and input geometry stay single-source across viewports.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const dap_app = @import("app.zig");
 const dap_dsp = @import("dsp.zig");
 const dap_lib = @import("library.zig");
@@ -96,6 +97,9 @@ pub const HitResult = enum(u8) {
     library_az_jump,
     error_banner_skip,
     error_banner_dismiss,
+    overlay_sheet_action,
+    favorite_toggle,
+    audiobook_control,
 };
 
 /// Pixel-accurate touch controller strictly backed by `src/apps/dap/layout.zig`.
@@ -113,6 +117,9 @@ pub const TouchController = struct {
                 app.handleAction(.cancel_safety_modal);
             }
             return .safety_modal_action;
+        }
+        if (app.sheets.active != .none) {
+            return handleOverlaySheetTouch(app, &lo, input);
         }
         if (app.track_modal != .none) {
             return handleTrackModalTouch(app, &lo, input);
@@ -201,6 +208,9 @@ pub const TouchController = struct {
         };
     }
 
+    noinline fn handleOverlaySheetTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
+        return if (@import("sheets.zig").handleOverlaySheetTouch(app, lo, input.x, input.y, input.kind == .tap)) .overlay_sheet_action else .none;
+    }
     fn handleTrackModalTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
         if (input.kind != .tap) return .none;
         const px: i32 = input.x;
@@ -239,13 +249,27 @@ pub const TouchController = struct {
         return .none;
     }
 
-    fn resolveTrackIdForRow(app: *const dap_app.DapApp, row: usize) ?u32 {
+    noinline fn resolveTrackIdForRow(app: *const dap_app.DapApp, row: usize) ?u32 {
         var ids: [dap_lib.max_tracks]u32 = undefined;
         var names: [dap_lib.max_tracks][]const u8 = undefined;
+        if (app.sheets.search_active) {
+            const n = app.lib.searchTracks(app.sheets.searchQuery(), &ids);
+            return if (row < n) ids[row] else null;
+        }
         return switch (app.browse_tab) {
             .tracks => blk: {
                 const n = app.lib.collectMusicTracks(&ids);
                 break :blk if (row < n) ids[row] else null;
+            },
+            .favorites => blk: {
+                const n = app.lib.collectFavorites(&ids);
+                break :blk if (row < n) ids[row] else null;
+            },
+            .genres => blk: {
+                const n = app.lib.collectUniqueGenres(&names);
+                if (row >= n) break :blk null;
+                const cnt = app.lib.collectTracksByGenre(names[row], &ids);
+                break :blk if (cnt > 0) ids[0] else null;
             },
             .audiobooks => blk: {
                 const n = app.lib.collectAudiobooks(&ids);
@@ -298,9 +322,17 @@ pub const TouchController = struct {
             return true;
         }
         switch (app.browse_tab) {
-            .tracks, .audiobooks => {
+            .tracks, .favorites, .audiobooks => {
                 const tid = resolveTrackIdForRow(app, row) orelse return false;
                 app.handleAction(.{ .open_track_action_sheet = tid });
+                return true;
+            },
+            .genres => {
+                const n = app.lib.collectUniqueGenres(&names);
+                if (row >= n) return false;
+                const cnt = app.lib.collectTracksByGenre(names[row], &ids);
+                if (cnt == 0) return false;
+                app.handleAction(.{ .open_group_action_sheet = .{ .kind = .genre, .name = names[row], .id = 0, .fallback_track_id = ids[0] } });
                 return true;
             },
             .artists => {
@@ -342,7 +374,7 @@ pub const TouchController = struct {
         }
     }
 
-    fn handleLibraryTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
+    noinline fn handleLibraryTouch(app: *dap_app.DapApp, lo: *const dap_layout.Layout, input: TouchInput) HitResult {
         if (input.kind != .tap and input.kind != .long_press) return .none;
         const px: i32 = input.x;
         const py: i32 = input.y;
@@ -361,6 +393,15 @@ pub const TouchController = struct {
             return .none;
         }
 
+        if (!lo.lib_search_btn.isEmpty() and lo.lib_search_btn.contains(px, py)) {
+            if (app.sheets.search_active) {
+                app.handleAction(.clear_search);
+            } else {
+                app.sheets.openSearchKeyboard(lo.viewport.w, lo.viewport.h);
+                app.dirty_refresh = .fast_du;
+            }
+            return .overlay_sheet_action;
+        }
         for (lo.browse_tabs, 0..) |tab_r, idx| {
             if (tab_r.contains(px, py)) {
                 app.handleAction(.{ .select_browse_tab = @fromBackingInt(@intCast(idx)) });
@@ -396,101 +437,11 @@ pub const TouchController = struct {
             const vis_row = (input.y - list_r.y) / lo.lib_row_h;
             if (!lo.libraryRowHitFor(vis_row, drilled).contains(px, py)) return .none;
             const row = off + vis_row;
-            if (drilled) {
-                if (app.lib_nav.drill_level == .artist_albums) {
-                    var names: [dap_lib.max_tracks][]const u8 = undefined;
-                    const n = app.lib.collectUniqueAlbums(app.lib_nav.drillArtist(), &names);
-                    if (row < n) {
-                        app.selected_index = row;
-                        app.handleAction(.{ .drill_album = .{ .name = names[row], .from_artist = true } });
-                        return .library_drill_open;
-                    }
-                } else {
-                    var ids: [dap_lib.max_tracks]u32 = undefined;
-                    const n = app.lib_nav.collectDrilledTrackIds(&app.lib, &ids);
-                    if (row < n) {
-                        app.selected_index = row;
-                        app.handleAction(.{ .play_track_id = ids[row] });
-                        return .library_track;
-                    }
-                }
-                return .none;
-            }
-            switch (app.browse_tab) {
-                .artists => {
-                    var names: [dap_lib.max_tracks][]const u8 = undefined;
-                    var ids: [dap_lib.max_tracks]u32 = undefined;
-                    const n = app.lib.collectUniqueArtists(&names);
-                    if (row < n) {
-                        app.selected_index = row;
-                        if (app.lib.collectTracksByArtist(names[row], &ids) <= 1) {
-                            app.handleAction(.{ .play_artist = names[row] });
-                            return .library_track;
-                        }
-                        app.handleAction(.{ .drill_artist = names[row] });
-                        return .library_drill_open;
-                    }
-                },
-                .albums => {
-                    var names: [dap_lib.max_tracks][]const u8 = undefined;
-                    var ids: [dap_lib.max_tracks]u32 = undefined;
-                    const n = app.lib.collectUniqueAlbums(null, &names);
-                    if (row < n) {
-                        app.selected_index = row;
-                        if (app.lib.collectTracksByAlbum(names[row], &ids) <= 1) {
-                            app.handleAction(.{ .play_album = names[row] });
-                            return .library_track;
-                        }
-                        app.handleAction(.{ .drill_album = .{ .name = names[row], .from_artist = false } });
-                        return .library_drill_open;
-                    }
-                },
-                .tracks => {
-                    var ids: [dap_lib.max_tracks]u32 = undefined;
-                    const n = app.lib.collectMusicTracks(&ids);
-                    if (row < n) {
-                        app.selected_index = row;
-                        app.handleAction(.{ .play_track_id = ids[row] });
-                        return .library_track;
-                    }
-                },
-                .folders => {
-                    var names: [dap_lib.max_tracks][]const u8 = undefined;
-                    var ids: [dap_lib.max_tracks]u32 = undefined;
-                    const n = app.lib.collectUniqueFolders(&names);
-                    if (row < n) {
-                        app.selected_index = row;
-                        if (app.lib.collectTracksByFolder(names[row], &ids) <= 1) {
-                            app.handleAction(.{ .play_folder = names[row] });
-                            return .library_track;
-                        }
-                        app.handleAction(.{ .drill_folder = names[row] });
-                        return .library_drill_open;
-                    }
-                },
-                .cue_sheets => {
-                    if (row < app.lib.cue_count) {
-                        app.selected_index = row;
-                        app.handleAction(.{ .play_cue_sheet = app.lib.cue_sheets[row].id });
-                        return .library_track;
-                    }
-                },
-                .playlists => {
-                    if (row < app.lib.playlist_count) {
-                        app.selected_index = row;
-                        app.handleAction(.{ .play_playlist = app.lib.playlists[row].id });
-                        return .library_track;
-                    }
-                },
-                .audiobooks => {
-                    var ids: [dap_lib.max_tracks]u32 = undefined;
-                    const n = app.lib.collectAudiobooks(&ids);
-                    if (row < n) {
-                        app.selected_index = row;
-                        app.handleAction(.{ .play_track_id = ids[row] });
-                        return .library_track;
-                    }
-                },
+            const res = @import("sheets.zig").resolveLibraryListTap(dap_app, HitResult, app, row, drilled);
+            if (res.action) |act| {
+                app.selected_index = row;
+                app.handleAction(act);
+                return res.hit;
             }
         }
         return .none;
@@ -512,9 +463,12 @@ pub const TouchController = struct {
             app.handleAction(.rearm_amp_oc);
             return .amp_mode_card;
         }
-        if (lo.np_track_count.contains(px, py)) {
-            app.handleAction(.{ .open_drawer = .queue });
-            return .track_action_sheet_open;
+        if (!lo.np_track_count.isEmpty() and app.queue_len > 0) {
+            const qhit = ui_gfx.Rect.init(lo.np_track_count.x, lo.np_track_count.y -| 6, lo.np_track_count.w, lo.np_track_count.h +| 12);
+            if (qhit.contains(px, py)) {
+                app.handleAction(.open_up_next);
+                return .overlay_sheet_action;
+            }
         }
         if (lo.np_seek_back_15.contains(px, py)) {
             app.handleAction(.{ .seek_relative_ms = -15_000 });
@@ -527,6 +481,30 @@ pub const TouchController = struct {
         if (lo.np_overflow_pill.contains(px, py)) {
             app.handleAction(.{ .open_drawer = .overflow });
             return .track_action_sheet_open;
+        }
+        if (!lo.np_fav_btn.isEmpty() and lo.np_fav_btn.contains(px, py)) {
+            app.handleAction(.toggle_current_favorite);
+            return .favorite_toggle;
+        }
+        if (app.currentTrack()) |cur| {
+            if (cur.is_audiobook and !lo.np_ab_back15.isEmpty()) {
+                if (lo.np_ab_back15.contains(px, py)) {
+                    app.handleAction(.skip_back_15s);
+                    return .audiobook_control;
+                }
+                if (lo.np_ab_fwd30.contains(px, py)) {
+                    app.handleAction(.skip_fwd_30s);
+                    return .audiobook_control;
+                }
+                if (lo.np_ab_speed.contains(px, py)) {
+                    app.handleAction(.cycle_playback_speed);
+                    return .audiobook_control;
+                }
+                if (lo.np_ab_bm.contains(px, py)) {
+                    app.handleAction(.open_bookmarks);
+                    return .audiobook_control;
+                }
+            }
         }
         if (lo.np_shuffle.contains(px, py)) {
             app.handleAction(.toggle_shuffle);

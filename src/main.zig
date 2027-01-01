@@ -617,15 +617,13 @@ const FullSystem = struct {
 
         // Flush pending user-driven DAP commands BEFORE polling CPU1's SharedSnapshot
         // so stale pre-command CPU1 state never clobbers pending volume/mute/route changes.
-        if (self.audio_client.isReady() and self.dap_app.inner.last_command.kind != .none) {
-            if (Bridge.flushCommand(&self.dap_app.inner, &self.audio_client)) {
-                self.dap_app.inner.last_command.kind = .none;
-            } else |_| {}
+        if (self.audio_client.isReady() and self.dap_app.inner.hasPendingCommands()) {
+            _ = Bridge.flushAllCommands(&self.dap_app.inner, &self.audio_client) catch {};
         }
 
         var st: fw_os_audio.AudioStatus = undefined;
         if (self.audio_client.pollStatus(&st)) {
-            const has_pending_cmd = (self.dap_app.inner.last_command.kind != .none) or
+            const has_pending_cmd = self.dap_app.inner.hasPendingCommands() or
                 (self.audio_client.rpc_client.pending.count() > 0);
             const sd_streaming = self.hw_services.wav_streaming;
             const prev_play = self.dap_app.inner.playback;

@@ -112,14 +112,24 @@ pub const TagText = struct {
     }
 };
 
+pub const max_seek_points: usize = 32;
+pub const SeekPoint = struct {
+    sample_number: u64 = 0,
+    stream_offset: u64 = 0,
+    frame_samples: u16 = 0,
+};
+
 pub const FlacInfo = struct {
     stream: StreamInfo,
     /// Byte offset of the first audio frame inside the file.
     audio_offset: usize,
     has_vorbis_comment: bool = false,
+    has_picture: bool = false,
     title: TagText = .{},
     artist: TagText = .{},
     album: TagText = .{},
+    seek_points: [max_seek_points]SeekPoint = @splat(.{}),
+    seek_point_count: u8 = 0,
 
     pub fn frameCount(self: FlacInfo) u64 {
         return self.stream.total_samples;
@@ -127,6 +137,13 @@ pub const FlacInfo = struct {
 
     pub fn durationMs(self: FlacInfo) u32 {
         return self.stream.durationMs();
+    }
+
+    pub fn averageBitrateKbps(self: FlacInfo, file_bytes: usize) u32 {
+        const dur = self.durationMs();
+        if (dur == 0 or file_bytes <= self.audio_offset) return 0;
+        const kbps: u64 = (@as(u64, file_bytes - self.audio_offset) * 8) / @as(u64, dur);
+        return @intCast(@min(kbps, std.math.maxInt(u32)));
     }
 };
 
@@ -366,6 +383,20 @@ pub fn parseFlacHeader(bytes: []const u8) FlacError!FlacInfo {
         } else switch (kind) {
             .streaminfo => return FlacError.InvalidMetadata,
             .vorbis_comment => parseVorbisComment(body, &info),
+            .seektable => {
+                var sp: usize = 0;
+                while (sp + 18 <= body.len and info.seek_point_count < max_seek_points) : (sp += 18) {
+                    const sn = std.mem.readInt(u64, body[sp..][0..8], .big);
+                    if (sn == std.math.maxInt(u64)) continue;
+                    info.seek_points[info.seek_point_count] = .{
+                        .sample_number = sn,
+                        .stream_offset = std.mem.readInt(u64, body[sp + 8 ..][0..8], .big),
+                        .frame_samples = std.mem.readInt(u16, body[sp + 16 ..][0..2], .big),
+                    };
+                    info.seek_point_count += 1;
+                }
+            },
+            .picture => info.has_picture = true,
             else => if (@backingInt(kind) == 127) return FlacError.InvalidMetadata,
         }
         pos += len;
@@ -885,7 +916,16 @@ pub const Decoder = struct {
         if (si.total_samples != 0 and target >= si.total_samples) return FlacError.SeekOutOfRange;
         var best = self.info.audio_offset;
         var best_first: u64 = 0;
-        var off = self.info.audio_offset;
+        for (self.info.seek_points[0..self.info.seek_point_count]) |sp| {
+            if (sp.sample_number <= target and sp.sample_number >= best_first) {
+                const cand = self.info.audio_offset +| @as(usize, @intCast(@min(sp.stream_offset, std.math.maxInt(usize))));
+                if (cand < self.file.len) {
+                    best = cand;
+                    best_first = sp.sample_number;
+                }
+            }
+        }
+        var off = best;
         while (findNextFrame(si, self.file, off)) |cand| {
             const hdr = parseFrameHeader(si, self.file[cand..]) catch break;
             const first = hdr.firstSample(si);

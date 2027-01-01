@@ -27,6 +27,8 @@ pub const ParsedTags = struct {
     bit_depth: u8 = 16,
     channels: u8 = 2,
     duration_ms: u32 = 0,
+    bitrate_kbps: u32 = 0,
+    file_size_bytes: u32 = 0,
     track_no: u16 = 1,
     disc_no: u8 = 1,
     has_cover_art: bool = false,
@@ -58,10 +60,13 @@ pub const ParsedTags = struct {
             .artist = eff_artist,
             .album = eff_album,
             .folder = folder,
+            .genre = self.genre(),
             .codec = self.codec,
             .sample_rate_hz = if (self.sample_rate_hz > 0) self.sample_rate_hz else 44_100,
             .bit_depth = if (self.codec.isDsd()) 1 else if (self.bit_depth > 0) self.bit_depth else 16,
             .duration_ms = self.duration_ms,
+            .file_size_bytes = self.file_size_bytes,
+            .bitrate_kbps = self.bitrate_kbps,
             .track_no = if (self.track_no > 0) self.track_no else 1,
             .disc_no = if (self.disc_no > 0) self.disc_no else 1,
             .has_cover_art = self.has_cover_art,
@@ -101,6 +106,7 @@ pub fn codecFromFilename(name: []const u8) ?library.Codec {
     if (std.ascii.eqlIgnoreCase(ext, "mp3")) return .mp3;
     if (std.ascii.eqlIgnoreCase(ext, "aif") or std.ascii.eqlIgnoreCase(ext, "aiff")) return .aiff;
     if (std.ascii.eqlIgnoreCase(ext, "dsf") or std.ascii.eqlIgnoreCase(ext, "dff")) return .dsd64;
+    if (std.ascii.eqlIgnoreCase(ext, "alac")) return .alac;
     if (std.ascii.eqlIgnoreCase(ext, "m4a") or std.ascii.eqlIgnoreCase(ext, "aac") or std.ascii.eqlIgnoreCase(ext, "m4b")) return .aac;
     if (std.ascii.eqlIgnoreCase(ext, "opus")) return .opus;
     if (std.ascii.eqlIgnoreCase(ext, "ogg")) return .ogg;
@@ -485,10 +491,14 @@ pub fn parseMp3Header(bytes: []const u8, file_size: u64, tags: *ParsedTags) bool
             const frames: u64 = std.mem.readInt(u32, bytes[pos + 50 ..][0..4], .big);
             if (frames > 0 and sr > 0) tags.duration_ms = @intCast(@min((frames * spf * 1000) / sr, std.math.maxInt(u32)));
         }
+        if (is_v1 and br_v1_l3[br_idx] > 0) tags.bitrate_kbps = br_v1_l3[br_idx];
         if (tags.duration_ms == 0 and is_v1 and br_v1_l3[br_idx] > 0 and file_size > start) {
             const audio_bytes = file_size - start;
             const bps_bytes: u64 = (@as(u64, br_v1_l3[br_idx]) * 1000) / 8;
             tags.duration_ms = @intCast(@min((audio_bytes * 1000) / bps_bytes, std.math.maxInt(u32)));
+        } else if (tags.duration_ms > 0 and file_size > start) {
+            const avg: u64 = ((file_size - start) * 8) / tags.duration_ms;
+            if (avg > 0) tags.bitrate_kbps = @intCast(@min(avg, std.math.maxInt(u32)));
         }
         return true;
     }
@@ -496,16 +506,73 @@ pub fn parseMp3Header(bytes: []const u8, file_size: u64, tags: *ParsedTags) bool
 }
 
 /// Top-level header-only parser combining format headers, ID3/Vorbis tags, ReplayGain, and path fallback.
-pub fn parseAudioHeader(
+noinline fn parseDffTags(header_bytes: []const u8, tags: *ParsedTags) void {
+    if (board.dsd_decoder.parseDffHeader(header_bytes)) |di| {
+        tags.codec = switch (di.rate) {
+            .dsd64 => .dsd64,
+            .dsd128 => .dsd128,
+            .dsd256 => .dsd256,
+            .dsd512 => .dsd512,
+        };
+        tags.sample_rate_hz = di.sample_rate_hz;
+        tags.channels = di.channels;
+        tags.bit_depth = 1;
+        tags.duration_ms = di.durationMs();
+        tags.bitrate_kbps = di.bitrateKbps();
+    } else |_| {}
+}
+
+noinline fn parseM4aTags(header_bytes: []const u8, file_size: u64, tags: *ParsedTags) void {
+    if (board.m4a_decoder.parseM4aHeader(header_bytes)) |mi| {
+        tags.codec = if (mi.codec == .alac) .alac else .aac;
+        tags.sample_rate_hz = mi.sample_rate_hz;
+        tags.channels = mi.channels;
+        tags.bit_depth = mi.bits_per_sample;
+        tags.duration_ms = mi.duration_ms;
+        tags.bitrate_kbps = mi.bitrateKbps(@intCast(@min(file_size, std.math.maxInt(usize))));
+        tags.has_cover_art = mi.covr.len > 0;
+        if (mi.title.len > 0) tags.title_len = copyClean(library.max_title_len, &tags.title_buf, mi.title.slice());
+        if (mi.artist.len > 0) tags.artist_len = copyClean(library.max_name_len, &tags.artist_buf, mi.artist.slice());
+        if (mi.album.len > 0) tags.album_len = copyClean(library.max_name_len, &tags.album_buf, mi.album.slice());
+        if (mi.genre.len > 0) tags.genre_len = copyClean(32, &tags.genre_buf, mi.genre.slice());
+        if (mi.track_no > 0) tags.track_no = mi.track_no;
+        if (mi.disc_no > 0) tags.disc_no = mi.disc_no;
+    } else |_| {}
+}
+
+noinline fn parseOggTags(header_bytes: []const u8, file_size: u64, tags: *ParsedTags) void {
+    if (board.ogg_opus_decoder.parseOggHeader(header_bytes)) |oi| {
+        tags.codec = if (oi.codec == .opus) .opus else .ogg;
+        tags.sample_rate_hz = oi.sample_rate_hz;
+        tags.channels = oi.channels;
+        tags.bit_depth = 16;
+        tags.duration_ms = oi.durationMs();
+        tags.bitrate_kbps = oi.bitrateKbps(@intCast(@min(file_size, std.math.maxInt(usize))));
+        tags.has_cover_art = oi.has_picture;
+        tags.replay_gain = oi.replay_gain;
+        if (oi.title.len > 0) tags.title_len = copyClean(library.max_title_len, &tags.title_buf, oi.title.slice());
+        if (oi.artist.len > 0) tags.artist_len = copyClean(library.max_name_len, &tags.artist_buf, oi.artist.slice());
+        if (oi.album.len > 0) tags.album_len = copyClean(library.max_name_len, &tags.album_buf, oi.album.slice());
+        if (oi.genre.len > 0) tags.genre_len = copyClean(32, &tags.genre_buf, oi.genre.slice());
+    } else |_| {}
+}
+
+pub noinline fn parseAudioHeader(
     filename: []const u8,
     folder: []const u8,
     header_bytes: []const u8,
     file_size: u64,
 ) ParsedTags {
-    var tags = ParsedTags{};
+    var tags = ParsedTags{ .file_size_bytes = @intCast(@min(file_size, std.math.maxInt(u32))) };
     if (codecFromFilename(filename)) |c| tags.codec = c;
     if (header_bytes.len >= 4) {
-        if (!parseFlacHeader(header_bytes, &tags) and
+        if (board.dsd_decoder.isDff(header_bytes)) {
+            parseDffTags(header_bytes, &tags);
+        } else if (board.m4a_decoder.isM4aOrAac(header_bytes)) {
+            parseM4aTags(header_bytes, file_size, &tags);
+        } else if (board.ogg_opus_decoder.isOgg(header_bytes)) {
+            parseOggTags(header_bytes, file_size, &tags);
+        } else if (!parseFlacHeader(header_bytes, &tags) and
             !parseWavHeader(header_bytes, file_size, &tags) and
             !parseAiffHeader(header_bytes, &tags) and
             !parseDsfHeader(header_bytes, &tags))

@@ -137,8 +137,12 @@ const FullAudioCore = struct {
     es_dac_mclk_family: ?board.clocks.audio_mclk.Family = null,
     es_dac_target_filter: board.audio_dsp_pro.DacFilterPreset = .linear_phase_fast_apodizing,
     es_dac_target_thd: board.audio_dsp_pro.ThdCompConfig = .{},
+    es_dac_target_mode: board.audio_dsp_pro.DacInputMode = .i2s_pcm,
     es_dac_target_rate: board.audio_dsp_pro.DacSampleRate = .pcm_48k,
     es_dac_target_depth: board.audio_dsp_pro.DacBitDepth = .bits_32,
+    seek_fade: board.audio_dsp_pro.SeekFadeEnvelope = .{},
+    last_seek_fade_seq: u8 = 0,
+    last_ring_fmt: u8 = 0,
     dsp_ext_ipc: ?*volatile board.audio_dsp_pro.AudioDspExtIpc = null,
     last_ext_seq: u32 = 0,
     mic_muted: bool = false,
@@ -402,16 +406,20 @@ const FullAudioCore = struct {
         if (gen != ctrl.consumed_generation) {
             pcmMemoryBarrier();
             const fmt_changed = !self.last_ring_active or ctrl.stream_active == 0 or
-                ctrl.sample_rate_hz != self.last_ring_sr or ctrl.bit_depth != self.last_ring_bits;
+                ctrl.sample_rate_hz != self.last_ring_sr or ctrl.bit_depth != self.last_ring_bits or
+                ctrl.audio_format != self.last_ring_fmt;
             if (fmt_changed) {
+                const rf = cpu1_audio_io.resolveRingDacFormat(ctrl.audio_format, ctrl.dsd_rate_code, ctrl.sample_rate_hz, ctrl.bit_depth);
+                self.es_dac_target_mode = rf.mode;
+                self.dsp_pro.bypass_all = rf.is_dsd;
                 self.signal_analyzer.resetWindow(ctrl.bit_depth);
                 self.dsp_pro.resetState();
                 if (ctrl.sample_rate_hz >= 8_000 and ctrl.sample_rate_hz <= 768_000) {
                     self.dsp_pro.setSampleRate(ctrl.sample_rate_hz) catch {
                         self.dsp_pro.eq.sample_rate_hz = ctrl.sample_rate_hz;
                     };
-                    self.es_dac_target_rate = cpu1_audio_io.dacSampleRateFromHz(ctrl.sample_rate_hz);
-                    self.es_dac_target_depth = cpu1_audio_io.dacBitDepthFromBits(ctrl.bit_depth);
+                    self.es_dac_target_rate = rf.rate;
+                    self.es_dac_target_depth = rf.depth;
                     self.ssie1.configureFormat(mmio, ctrl.sample_rate_hz, ctrl.bit_depth);
                     self.dsp_sync_valid = false;
                 }
@@ -422,6 +430,7 @@ const FullAudioCore = struct {
             }
             self.last_ring_sr = ctrl.sample_rate_hz;
             self.last_ring_bits = ctrl.bit_depth;
+            self.last_ring_fmt = ctrl.audio_format;
             self.last_ring_active = (ctrl.stream_active != 0);
             ctrl.consumed_generation = gen;
             pcmMemoryBarrier();
@@ -429,6 +438,10 @@ const FullAudioCore = struct {
             self.last_ring_active = false;
         }
         self.syncDspProFromDaemon();
+        if (ctrl.seek_fade_seq != self.last_seek_fade_seq) {
+            self.last_seek_fade_seq = ctrl.seek_fade_seq;
+            if (!self.dsp_pro.bypass_all) self.seek_fade.trigger(ctrl.sample_rate_hz);
+        }
         const atten = @min(ctrl.fade_atten_q30, @as(u32, @intCast(board.audio_dsp_pro.q30_one_i32)));
         self.dsp_pro.fade_gain_q30 = board.audio_dsp_pro.q30_one_i32 - @as(i32, @intCast(atten));
         const want_tx = (ctrl.stream_active != 0) or (ring.availableWords() >= 2);
@@ -454,7 +467,12 @@ const FullAudioCore = struct {
             while (sent < max_tx_frames) {
                 if (Ssie1Hw.txFifoRoomWords(mmio) < 2) break;
                 const raw_fr = ring.peekStereoFrame() orelse break;
-                const fr = self.dsp_pro.processPair(raw_fr[0], raw_fr[1]);
+                var fr = self.dsp_pro.processPair(raw_fr[0], raw_fr[1]);
+                if (!self.dsp_pro.bypass_all and self.seek_fade.isActive()) {
+                    const sf = self.seek_fade.nextGainQ30();
+                    if (sf.crossed_zero) self.dsp_pro.resetState();
+                    fr = board.audio_dsp_pro.DspProChain.applyQ30Gain(sf.gain_q30, fr, &self.dsp_pro.saturation_count);
+                }
                 if (!self.ssie1.tryWriteStereoFrame(mmio, fr[0], fr[1])) break;
                 ring.consumeStereoFrame();
                 sent += 1;
@@ -606,7 +624,7 @@ const FullAudioCore = struct {
         const vol_step = volumeStepFromHalfDb(self.daemon.dsp.volume_half_db);
         const fmt_target = self.desiredSampleRateAndDepth();
         const use_xu_fmt = (active_r == .usb_dac) and self.xu316_stream_active;
-        const target_mode: board.audio_dsp_pro.DacInputMode = if (use_xu_fmt) self.xu316_input_mode else .i2s_pcm;
+        const target_mode: board.audio_dsp_pro.DacInputMode = if (use_xu_fmt) self.xu316_input_mode else self.es_dac_target_mode;
         const target_rate = if (use_xu_fmt) self.xu316_rate else fmt_target.rate;
         const target_depth = if (use_xu_fmt) self.xu316_depth else fmt_target.depth;
         self.es_dac_target_rate = target_rate;

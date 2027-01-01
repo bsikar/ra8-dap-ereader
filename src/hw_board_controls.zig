@@ -449,7 +449,19 @@ pub const sdram_rec_wav_base: usize = sdram_cue_sheet_base + sdram_cue_sheet_siz
 pub const sdram_rec_wav_size: usize = 256 * 1024;
 pub const sdram_cam_jpeg_scratch_base: usize = sdram_rec_wav_base + sdram_rec_wav_size;
 pub const sdram_cam_jpeg_scratch_size: usize = 128 * 1024;
-pub const sdram_media_scratch_end: usize = sdram_cam_jpeg_scratch_base + sdram_cam_jpeg_scratch_size;
+pub const sdram_cover_art_base: usize = sdram_cam_jpeg_scratch_base + sdram_cam_jpeg_scratch_size;
+pub const sdram_cover_art_size: usize = 128 * 1024;
+pub const sdram_cover_decode_base: usize = sdram_cover_art_base + sdram_cover_art_size;
+pub const sdram_cover_decode_size: usize = 512 * 1024;
+pub const sdram_dsd_dec_base: usize = sdram_cover_decode_base + sdram_cover_decode_size;
+pub const sdram_dsd_dec_size: usize = 16 * 1024;
+pub const sdram_m4a_dec_base: usize = sdram_dsd_dec_base + sdram_dsd_dec_size;
+pub const sdram_m4a_dec_size: usize = 64 * 1024;
+pub const sdram_ogg_dec_base: usize = sdram_m4a_dec_base + sdram_m4a_dec_size;
+pub const sdram_ogg_dec_size: usize = 64 * 1024;
+pub const sdram_scan_scratch_base: usize = sdram_ogg_dec_base + sdram_ogg_dec_size;
+pub const sdram_scan_scratch_size: usize = 128 * 1024;
+pub const sdram_media_scratch_end: usize = sdram_scan_scratch_base + sdram_scan_scratch_size;
 
 comptime {
     const cam = board.linker_contract.sdram_camera_capture;
@@ -461,12 +473,21 @@ comptime {
         @compileError("mp3_decoder.Decoder exceeds SDRAM window");
     if (@sizeOf(board.aiff_cue_parser.CueSheet) > sdram_cue_sheet_size)
         @compileError("aiff_cue_parser.CueSheet exceeds SDRAM window");
+    if (@sizeOf(board.dsd_decoder.Decoder) > sdram_dsd_dec_size)
+        @compileError("dsd_decoder.Decoder exceeds SDRAM window");
+    if (@sizeOf(board.m4a_decoder.Decoder) > sdram_m4a_dec_size)
+        @compileError("m4a_decoder.Decoder exceeds SDRAM window");
+    if (@sizeOf(board.ogg_opus_decoder.Decoder) > sdram_ogg_dec_size)
+        @compileError("ogg_opus_decoder.Decoder exceeds SDRAM window");
 }
 
 pub const MusicFileRef = struct {
     track_id: u32 = 0,
-    name_buf: [64]u8 = @splat(0),
+    name_buf: [96]u8 = @splat(0),
     name_len: u8 = 0,
+    cue_offset_ms: u32 = 0,
+    cue_end_ms: u32 = 0,
+    file_size: u32 = 0,
 
     pub fn name(self: *const MusicFileRef) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -497,6 +518,15 @@ pub fn recWavBuf() []u8 {
 }
 pub fn camJpegScratchBuf() []u8 {
     return sdramSlice(sdram_cam_jpeg_scratch_base, sdram_cam_jpeg_scratch_size);
+}
+pub fn coverArtBuf() []u8 {
+    return sdramSlice(sdram_cover_art_base, sdram_cover_art_size);
+}
+pub fn coverDecodeBuf() []u8 {
+    return sdramSlice(sdram_cover_decode_base, sdram_cover_decode_size);
+}
+pub fn scanScratchBuf() []u8 {
+    return sdramSlice(sdram_scan_scratch_base, sdram_scan_scratch_size);
 }
 
 test "hw_board_controls enforces 650 mW frontlight cap, 300 mA flash cap, debounce, relays, and anti-back-powering" {

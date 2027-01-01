@@ -477,10 +477,14 @@ pub fn WaveCHooks(
                     return true;
                 },
                 .audio => {
-                    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
-                    const base = if (slash) |idx| path[idx + 1 ..] else path;
-                    const tid = media.deterministicTrackId(base);
-                    sys.dap_app.inner.handleAction(.{ .play_track_id = tid });
+                    if (sys.dap_app.inner.file_path_open_fn != null) {
+                        sys.dap_app.inner.handleAction(.{ .play_file_path = path });
+                    } else {
+                        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+                        const base = if (slash) |idx| path[idx + 1 ..] else path;
+                        const tid = media.deterministicTrackId(base);
+                        sys.dap_app.inner.handleAction(.{ .play_track_id = tid });
+                    }
                     sys.runtime.launchApp("dap") catch return false;
                     return true;
                 },

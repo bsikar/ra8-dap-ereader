@@ -162,6 +162,15 @@ pub const Mp3Info = struct {
         return if (self.audio_end > self.audio_offset) self.audio_end - self.audio_offset else 0;
     }
 
+    pub fn averageBitrateKbps(self: Mp3Info) u32 {
+        const dur = self.durationMs();
+        if (dur > 0 and self.audioBytes() > 0) {
+            const kbps: u64 = (@as(u64, self.audioBytes()) * 8) / @as(u64, dur);
+            if (kbps > 0) return @intCast(@min(kbps, std.math.maxInt(u32)));
+        }
+        return self.first_frame.bitrate_kbps;
+    }
+
     pub fn totalSamples(self: Mp3Info) u64 {
         const spf: u64 = self.first_frame.samples_per_frame;
         if (self.vbr.has_frames and self.vbr.total_frames > 0) {

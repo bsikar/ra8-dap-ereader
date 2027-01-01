@@ -16,6 +16,7 @@ pub const DrillLevel = enum(u8) {
     artist_albums,
     album_tracks,
     folder_tracks,
+    genre_tracks,
 };
 
 pub const GroupTargetKind = enum(u8) {
@@ -23,12 +24,13 @@ pub const GroupTargetKind = enum(u8) {
     artist,
     album,
     folder,
+    genre,
     cue_sheet,
     playlist,
 };
 
 pub const LibraryViewStack = struct {
-    per_tab_offset: [7]usize = @splat(0),
+    per_tab_offset: [library.browse_tab_count]usize = @splat(0),
     drill_level: DrillLevel = .root,
     drill_from_artist: bool = false,
     drill_artist_buf: [library.max_name_len]u8 = @splat(0),
@@ -37,6 +39,8 @@ pub const LibraryViewStack = struct {
     drill_album_len: u8 = 0,
     drill_folder_buf: [library.max_path_len]u8 = @splat(0),
     drill_folder_len: u8 = 0,
+    drill_genre_buf: [24]u8 = @splat(0),
+    drill_genre_len: u8 = 0,
     drill_offset: usize = 0,
     artist_albums_offset: usize = 0,
 
@@ -61,12 +65,16 @@ pub const LibraryViewStack = struct {
         return self.drill_folder_buf[0..self.drill_folder_len];
     }
 
+    pub fn drillGenre(self: *const LibraryViewStack) []const u8 {
+        return self.drill_genre_buf[0..self.drill_genre_len];
+    }
+
     pub fn modalGroupName(self: *const LibraryViewStack) []const u8 {
         return self.modal_group_name_buf[0..self.modal_group_name_len];
     }
 
     pub fn tabIndex(tab: library.BrowseTab) usize {
-        return @min(@as(usize, @backingInt(tab)), 6);
+        return @min(@as(usize, @backingInt(tab)), library.browse_tab_count - 1);
     }
 
     pub fn currentOffset(self: *const LibraryViewStack, tab: library.BrowseTab) usize {
@@ -132,10 +140,19 @@ pub const LibraryViewStack = struct {
         self.drill_offset = 0;
     }
 
+    pub fn pushGenre(self: *LibraryViewStack, genre_name: []const u8) void {
+        const n = @min(genre_name.len, self.drill_genre_buf.len);
+        @memcpy(self.drill_genre_buf[0..n], genre_name[0..n]);
+        self.drill_genre_len = @intCast(n);
+        self.drill_from_artist = false;
+        self.drill_level = .genre_tracks;
+        self.drill_offset = 0;
+    }
+
     pub fn pop(self: *LibraryViewStack) bool {
         switch (self.drill_level) {
             .root => return false,
-            .artist_albums, .folder_tracks => {
+            .artist_albums, .folder_tracks, .genre_tracks => {
                 self.drill_level = .root;
                 self.drill_from_artist = false;
                 self.drill_offset = 0;
@@ -202,6 +219,10 @@ pub const LibraryViewStack = struct {
                 w.writeSlice("Folders > ");
                 w.writeSlice(if (self.drill_folder_len > 0) self.drillFolder() else "/");
             },
+            .genre_tracks => {
+                w.writeSlice("Genres > ");
+                w.writeSlice(if (self.drill_genre_len > 0) self.drillGenre() else "Unknown");
+            },
         }
         return w.written();
     }
@@ -233,6 +254,7 @@ pub const LibraryViewStack = struct {
                 break :blk kept;
             },
             .folder_tracks => lib.collectTracksByFolder(self.drillFolder(), out_ids),
+            .genre_tracks => lib.collectTracksByGenre(self.drillGenre(), out_ids),
         };
     }
 
@@ -241,14 +263,16 @@ pub const LibraryViewStack = struct {
         var names: [library.max_tracks][]const u8 = undefined;
         return switch (self.drill_level) {
             .artist_albums => lib.collectUniqueAlbums(self.drillArtist(), &names),
-            .album_tracks, .folder_tracks => self.collectDrilledTrackIds(lib, &ids),
+            .album_tracks, .folder_tracks, .genre_tracks => self.collectDrilledTrackIds(lib, &ids),
             .root => switch (tab) {
                 .artists => lib.collectUniqueArtists(&names),
                 .albums => lib.collectUniqueAlbums(null, &names),
                 .tracks => lib.collectMusicTracks(&ids),
+                .genres => lib.collectUniqueGenres(&names),
                 .folders => lib.collectUniqueFolders(&names),
                 .cue_sheets => lib.cue_count,
                 .playlists => lib.playlist_count,
+                .favorites => lib.collectFavorites(&ids),
                 .audiobooks => lib.collectAudiobooks(&ids),
             },
         };
@@ -259,12 +283,14 @@ pub const LibraryViewStack = struct {
         var names: [library.max_tracks][]const u8 = undefined;
         const idx_opt: ?usize = switch (self.drill_level) {
             .artist_albums => findLetterIndexInNames(names[0..lib.collectUniqueAlbums(self.drillArtist(), &names)], letter),
-            .album_tracks, .folder_tracks => findLetterIndexInTrackIds(lib, ids[0..self.collectDrilledTrackIds(lib, &ids)], letter),
+            .album_tracks, .folder_tracks, .genre_tracks => findLetterIndexInTrackIds(lib, ids[0..self.collectDrilledTrackIds(lib, &ids)], letter),
             .root => switch (tab) {
                 .artists => findLetterIndexInNames(names[0..lib.collectUniqueArtists(&names)], letter),
                 .albums => findLetterIndexInNames(names[0..lib.collectUniqueAlbums(null, &names)], letter),
+                .genres => findLetterIndexInNames(names[0..lib.collectUniqueGenres(&names)], letter),
                 .folders => findLetterIndexInNames(names[0..lib.collectUniqueFolders(&names)], letter),
                 .tracks => findLetterIndexInTrackIds(lib, ids[0..lib.collectMusicTracks(&ids)], letter),
+                .favorites => findLetterIndexInTrackIds(lib, ids[0..lib.collectFavorites(&ids)], letter),
                 .audiobooks => findLetterIndexInTrackIds(lib, ids[0..lib.collectAudiobooks(&ids)], letter),
                 .cue_sheets, .playlists => null,
             },
@@ -291,6 +317,7 @@ pub const LibraryViewStack = struct {
             .artist => lib.collectTracksByArtist(self.modalGroupName(), out_ids),
             .album => lib.collectTracksByAlbum(self.modalGroupName(), out_ids),
             .folder => lib.collectTracksByFolder(self.modalGroupName(), out_ids),
+            .genre => lib.collectTracksByGenre(self.modalGroupName(), out_ids),
             .cue_sheet => blk: {
                 for (lib.cue_sheets[0..lib.cue_count]) |*c| {
                     if (c.id == self.modal_group_id) {
@@ -326,6 +353,7 @@ pub fn collectGroupTrackIds(
         .artist => lib.collectTracksByArtist(name, out_ids),
         .album => lib.collectTracksByAlbum(name, out_ids),
         .folder => lib.collectTracksByFolder(name, out_ids),
+        .genre => lib.collectTracksByGenre(name, out_ids),
         .cue_sheet => blk: {
             for (lib.cue_sheets[0..lib.cue_count]) |*c| {
                 if (c.id == id) {

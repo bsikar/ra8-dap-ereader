@@ -27,7 +27,7 @@ pub const EntryKind = enum(u8) {
         if (dot_idx + 1 >= entry_name.len) return .other;
         const ext = entry_name[dot_idx + 1 ..];
         if (extIn(ext, &.{ "epub", "cbz", "rbook", "txt", "pdf", "djvu" })) return .book;
-        if (extIn(ext, &.{ "wav", "flac", "mp3", "ogg", "opus", "aac", "m4a" })) return .audio;
+        if (extIn(ext, &.{ "wav", "flac", "mp3", "aif", "aiff", "dsf", "dff", "ogg", "opus", "aac", "alac", "m4a", "m4b", "m3u", "m3u8", "cue" })) return .audio;
         if (extIn(ext, &.{ "pgm", "ppm", "bmp", "png", "jpg", "jpeg", "gif" })) return .image;
         if (eqlIgnoreCase(ext, "fwapp")) {
             return .app_pkg;
@@ -373,5 +373,11 @@ test "isOptimizableExt matches .epub and .cbz case-insensitively and rejects oth
     }
     for ([_][]const u8{ "", ".epub", ".cbz", "book.rbook", "book.RBOOK", "notes.txt", "doc.pdf", "track.flac", "photo.jpg", "BOOKS", "trailing." }) |nm| {
         try std.testing.expect(!isOptimizableExt(nm));
+    }
+}
+
+test "EntryKind.classify recognizes DSD, ALAC, M4B, M3U8, AIFF, and CUE as audio (RA8FW-2351)" {
+    for ([_][]const u8{ "a.dsf", "b.DFF", "c.m4b", "d.alac", "e.opus", "f.ogg", "g.m3u8", "h.cue", "i.aiff" }) |nm| {
+        try std.testing.expectEqual(EntryKind.audio, EntryKind.classify(nm, false));
     }
 }

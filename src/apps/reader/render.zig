@@ -22,7 +22,6 @@ const render_library_mod = @import("render_library.zig");
 const hl_render = @import("highlight_render.zig");
 const annotations_mod = @import("annotations.zig");
 const translate_ui_mod = @import("translate_ui.zig");
-const stats_mod = @import("stats.zig");
 
 pub const renderLibraryCtx = render_library_mod.renderLibraryCtx;
 
@@ -72,16 +71,12 @@ pub fn renderScreenCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStat
         .search => sheets_mod.renderInBookSearchCtx(ctrl, ctx),
         .study_stats => blk_st: {
             ctx.surf.clear(ctx.theme.bg);
-            var dummy = stats_mod.ReadingStats.init();
-            const sp = ctrl.stats_ptr orelse &dummy;
-            const ops_s = ctrl.study_ui.render(sp, ctrl.chapter_est_minutes_left, ctrl.est_minutes_left, ctrl.now_ts, ctx);
+            const ops_s = ctrl.study_ui.render(ctrl.stats_ptr, ctrl.chapter_est_minutes_left, ctrl.est_minutes_left, ctrl.now_ts, ctx);
             break :blk_st finishStats(ctx, ops_s + 1);
         },
         .vocab_review => blk_vr: {
             ctx.surf.clear(ctx.theme.bg);
-            var empty_vs = @import("vocab_builder.zig").VocabStore.init();
-            const vp = ctrl.vocab_store_ptr orelse &empty_vs;
-            const ops_v = ctrl.vocab_ui.render(vp, ctx);
+            const ops_v = ctrl.vocab_ui.render(ctrl.vocab_store_ptr, ctx);
             break :blk_vr finishStats(ctx, ops_v + 1);
         },
         .translate_langs => blk_tl: {
@@ -493,8 +488,8 @@ pub fn drawProseRun(
         }
         return;
     }
-    const px_h: u8 = @intCast(std.math.clamp(ui_gfx.lineHeight(font), 12, 64));
-    ui_gfx.drawTextFamilyPx(surf, ui_gfx.activeFamily(), px_h, is_bold, x, y, text, fg, bg);
+    const spec = ui_gfx.font.faceSpec(font);
+    ui_gfx.drawTextFamilyPx(surf, ui_gfx.activeFamily(), spec.px_height, is_bold or spec.bold, x, y, text, fg, bg);
 }
 
 pub fn drawJustifiedLine(

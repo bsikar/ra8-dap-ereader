@@ -370,6 +370,26 @@ pub const StreamingViewportSink = struct {
     noinline fn emitBlendedRow(self: *StreamingViewportSink, dy: u16, top: []const u8, bot: []const u8, fy: u32) void {
         const out = self.plan.out_rect;
         const py = out.y +| dy;
+        if (self.dst.format == .gray8 and self.dst.pixels != null) {
+            const fb = self.dst.pixels.?;
+            const gx0: usize = @as(usize, self.dst.clip.x) + out.x;
+            const gy: usize = @as(usize, self.dst.clip.y) + py;
+            if (gy < self.dst.fb_h and gx0 < self.dst.fb_w) {
+                const cw: usize = @min(@as(usize, out.w), self.dst.fb_w - gx0);
+                const row_off = gy * self.dst.stride_bytes + gx0;
+                if (row_off + cw <= fb.len) {
+                    if (fy == 0) {
+                        @memcpy(fb[row_off .. row_off + cw], top[0..cw]);
+                    } else {
+                        const inv = 256 - fy;
+                        for (0..cw) |dx| {
+                            fb[row_off + dx] = @intCast((@as(u32, top[dx]) * inv + @as(u32, bot[dx]) * fy + 128) >> 8);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         if (builtin.os.tag != .freestanding and self.use_fs) @memset(self.fs_nxt, 0);
         for (0..out.w) |dx_u| {
             const dx: u16 = @intCast(dx_u);

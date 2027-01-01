@@ -120,7 +120,7 @@ pub const VocabReviewState = struct {
         return .none;
     }
 
-    pub fn render(self: *const VocabReviewState, store: *const vocab_mod.VocabStore, ctx: RenderCtx) u32 {
+    pub fn render(self: *const VocabReviewState, store: ?*const vocab_mod.VocabStore, ctx: RenderCtx) u32 {
         var ops: u32 = 0;
         const w = ctx.surf.width();
         const h = ctx.surf.height();
@@ -133,7 +133,7 @@ pub const VocabReviewState = struct {
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(lo.header.x +| 18, lo.header.y +| 12, lo.header.w -| 270, 34), "Vocabulary Review", .left, ctx.theme.ink, ctx.theme.surface);
         ui_gfx.drawPill(ctx.surf, lo.close_btn, ctx.font(.caption), "X", false, ctx.theme.border_strong, ctx.theme.bg);
 
-        const st = store.stats();
+        const st: vocab_mod.ReviewStats = if (store) |st_p| st_p.stats() else .{};
         var sb: [36]u8 = undefined;
         var sw = ui_gfx.fmt.SliceWriter.init(&sb);
         sw.writeUint(st.mastered);
@@ -146,7 +146,8 @@ pub const VocabReviewState = struct {
         ui_gfx.drawCardElevated(ctx.surf, lo.card, 10, ctx.theme.surface, ctx.theme.border_strong, 1);
         ops += 1;
 
-        if (self.currentEntry(store)) |entry| {
+        const cur_entry = if (store) |st_p| self.currentEntry(st_p) else null;
+        if (cur_entry) |entry| {
             const inner = lo.card.insetXY(22, 18);
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.heading), Rect.init(inner.x, inner.y, inner.w, 46), entry.word(), .center, ctx.theme.ink, ctx.theme.surface);
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(inner.x, inner.y +| 50, inner.w, 24), entry.pos.abbrev(), .center, ctx.theme.muted, ctx.theme.surface);
@@ -176,7 +177,8 @@ pub const VocabReviewState = struct {
                 ops += 1;
             }
         } else {
-            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.card, if (store.count == 0) "No saved words yet. Long-press a word and tap + Vocab." else "All cards mastered!", .center, ctx.theme.muted, ctx.theme.surface);
+            const empty_store = if (store) |st_p| st_p.count == 0 else true;
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), lo.card, if (empty_store) "No saved words yet. Long-press a word and tap + Vocab." else "All cards mastered!", .center, ctx.theme.muted, ctx.theme.surface);
             ops += 1;
         }
 

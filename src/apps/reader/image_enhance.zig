@@ -409,9 +409,9 @@ inline fn fsStepPixel(raw: u8, lut: ?*const [256]u8, st: *FsDitherState, dx: usi
     const val: i32 = std.math.clamp(@as(i32, luma) + st.cur[dx], 0, 255);
     const q4: u8 = nearest_gray4_lut[@intCast(val)];
     const diff: i32 = val - @as(i32, q4) * 17;
-    const e3 = @divTrunc(diff * 3, 16);
-    const e5 = @divTrunc(diff * 5, 16);
-    const e1 = @divTrunc(diff, 16);
+    const e3 = (diff * 3) >> 4;
+    const e5 = (diff * 5) >> 4;
+    const e1 = diff >> 4;
     const e7 = diff - e3 - e5 - e1;
     if (dx + 1 < w) addErrClamp(&st.cur[dx + 1], e7);
     if (dx > 0) addErrClamp(&st.nxt[dx - 1], e3);

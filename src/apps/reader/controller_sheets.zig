@@ -788,9 +788,7 @@ pub fn handleReadingOverlaysTap(self: anytype, w: u16, h: u16, lo: layout_mod.Re
 }
 
 pub fn handleStudyStatsTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool {
-    var dummy = @import("stats.zig").ReadingStats.init();
-    const st_ptr = self.stats_ptr orelse &dummy;
-    const act = self.study_ui.handleTap(st_ptr, w, h, x, y);
+    const act = self.study_ui.handleTap(self.stats_ptr, w, h, x, y);
     switch (act) {
         .closed => {
             self.screen = if (self.engine.book_open) .reading else .library;

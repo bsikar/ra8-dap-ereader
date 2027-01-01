@@ -246,19 +246,23 @@ pub const StudyUiState = struct {
         return self.pomodoro.tick(dt_ms);
     }
 
-    pub fn handleTap(self: *StudyUiState, stats: *stats_mod.ReadingStats, w: u16, h: u16, x: u16, y: u16) StudyUiAction {
+    pub fn handleTap(self: *StudyUiState, stats: ?*stats_mod.ReadingStats, w: u16, h: u16, x: u16, y: u16) StudyUiAction {
         const lo = StudyModalLayout.compute(w, h);
         if (!lo.modal.contains(x, y) or lo.close_btn.contains(x, y)) return .closed;
         if (lo.vocab_btn.contains(x, y)) return .open_vocab_review;
 
         if (lo.goal_dec.contains(x, y)) {
-            stats.setDailyGoalMinutes(stats.daily_goal_minutes -| 5);
-            self.stats_dirty = true;
+            if (stats) |st| {
+                st.setDailyGoalMinutes(st.daily_goal_minutes -| 5);
+                self.stats_dirty = true;
+            }
             return .goal_changed;
         }
         if (lo.goal_inc.contains(x, y)) {
-            stats.setDailyGoalMinutes(stats.daily_goal_minutes +| 5);
-            self.stats_dirty = true;
+            if (stats) |st| {
+                st.setDailyGoalMinutes(st.daily_goal_minutes +| 5);
+                self.stats_dirty = true;
+            }
             return .goal_changed;
         }
 
@@ -294,7 +298,7 @@ pub const StudyUiState = struct {
 
     pub fn render(
         self: *const StudyUiState,
-        stats: *const stats_mod.ReadingStats,
+        stats: ?*const stats_mod.ReadingStats,
         chapter_eta_min: ?u32,
         book_eta_min: ?u32,
         now_ts: u64,
@@ -313,10 +317,12 @@ pub const StudyUiState = struct {
 
         // Reading Stats Card
         ui_gfx.drawCardElevated(ctx.surf, lo.stats_card, 10, ctx.theme.surface, ctx.theme.border_strong, 1);
-        const wpm = stats.rollingWpm() orelse 240;
+        const wpm: u16 = if (stats) |st| (st.rollingWpm() orelse 240) else 240;
         const day_idx: u32 = @intCast(@min(now_ts / 86400, std.math.maxInt(u32)));
-        const streak = stats.currentStreakDays(day_idx);
-        const today_min: u32 = stats.secondsReadOnDay(day_idx) / 60;
+        const streak: u16 = if (stats) |st| st.currentStreakDays(day_idx) else 0;
+        const today_min: u32 = if (stats) |st| (st.secondsReadOnDay(day_idx) / 60) else 0;
+        const total_pages: u64 = if (stats) |st| st.total_pages_read else 0;
+        const goal_min: u16 = if (stats) |st| st.daily_goal_minutes else stats_mod.default_goal_minutes;
         var l1: [64]u8 = undefined;
         var w1 = ui_gfx.fmt.SliceWriter.init(&l1);
         w1.writeSlice("Speed: ");
@@ -324,7 +330,7 @@ pub const StudyUiState = struct {
         w1.writeSlice(" WPM   Streak: ");
         w1.writeUint(streak);
         w1.writeSlice(" d   Pages: ");
-        w1.writeUint(@intCast(@min(stats.total_pages_read, std.math.maxInt(u32))));
+        w1.writeUint(@intCast(@min(total_pages, std.math.maxInt(u32))));
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(lo.stats_card.x +| 16, lo.stats_card.y +| 16, lo.stats_card.w -| 32, 32), w1.written(), .left, ctx.theme.ink, ctx.theme.surface);
 
         var l2: [64]u8 = undefined;
@@ -346,12 +352,12 @@ pub const StudyUiState = struct {
         w3.writeSlice("Daily Goal: ");
         w3.writeUint(today_min);
         w3.writeSlice(" / ");
-        w3.writeUint(stats.daily_goal_minutes);
+        w3.writeUint(goal_min);
         w3.writeSlice(" min");
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(lo.stats_card.x +| 16, lo.stats_card.bottom() -| 48, lo.stats_card.w -| 140, 32), w3.written(), .left, ctx.theme.ink, ctx.theme.surface);
         ui_gfx.drawPill(ctx.surf, lo.goal_dec, ctx.font(.body), "-", false, ctx.theme.border_strong, ctx.theme.bg);
         ui_gfx.drawPill(ctx.surf, lo.goal_inc, ctx.font(.body), "+", false, ctx.theme.border_strong, ctx.theme.bg);
-        const goal_pm: u16 = @intCast(@min((today_min * 1000) / @max(@as(u32, stats.daily_goal_minutes), 1), 1000));
+        const goal_pm: u16 = @intCast(@min((today_min * 1000) / @max(@as(u32, goal_min), 1), 1000));
         ui_gfx.drawProgressBar(ctx.surf, Rect.init(lo.stats_card.x +| 16, lo.stats_card.y +| 104, lo.stats_card.w -| 32, 12), goal_pm, ctx.theme.accent, ctx.theme.bg, ctx.theme.border, false);
         ops += 7;
 

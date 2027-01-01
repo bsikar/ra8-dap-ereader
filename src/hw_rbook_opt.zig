@@ -259,7 +259,7 @@ pub fn RbookAndStreamHost(
         rbook_open: bool = false,
         rbook_generation: u32 = 1,
         page_cache: ReaderMod.cbz_pages.Gray4PageCache = .{},
-        opt_dither: ReaderMod.cbz_decoder.DitherMode = .floyd_steinberg,
+        opt_dither: ReaderMod.cbz_decoder.DitherMode = .bayer4x4,
         opt_enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings = .{},
         opt_fs_error_buf: [ReaderMod.cbz_decoder.fs_error_buf_len]i16 = @splat(0),
 
@@ -490,7 +490,7 @@ pub fn RbookAndStreamHost(
             io_buf: []u8,
             gray8_buf: []u8,
             decode_buf: []u8,
-            dither: ReaderMod.cbz_decoder.DitherMode = .floyd_steinberg,
+            dither: ReaderMod.cbz_decoder.DitherMode = .bayer4x4,
             enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings = .{},
             fs_error_buf: ?[]i16 = null,
 

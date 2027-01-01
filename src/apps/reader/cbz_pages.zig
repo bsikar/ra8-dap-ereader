@@ -41,7 +41,7 @@ pub const CbzRenderBuffers = struct {
     io_scratch: []u8,
     gray8_scratch: []u8,
     decode_scratch: []u8 = &.{},
-    dither: decoder.DitherMode = .floyd_steinberg,
+    dither: decoder.DitherMode = .bayer4x4,
     fs_error_buf: ?[]i16 = null,
     enhance: image_enhance.ImageEnhanceSettings = .{},
 };

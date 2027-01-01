@@ -170,8 +170,19 @@ pub const PcmStagingRing = struct {
         bit_depth: u8,
         channels: u8,
     ) void {
-        // Quiesce stream_active before mutating track metadata and never move
-        // head_words backwards toward a concurrently advancing tail_words.
+        self.beginTrackWithFormat(track_id, sample_rate_hz, bit_depth, channels, 0, 0, 100);
+    }
+
+    pub fn beginTrackWithFormat(
+        self: *const PcmStagingRing,
+        track_id: u32,
+        sample_rate_hz: u32,
+        bit_depth: u8,
+        channels: u8,
+        audio_format: u8,
+        dsd_rate_code: u8,
+        speed_pct: u8,
+    ) void {
         self.ctrl.stream_active = 0;
         pcmBarrier();
         self.ctrl.magic = pcm_staging_magic;
@@ -179,11 +190,40 @@ pub const PcmStagingRing = struct {
         self.ctrl.sample_rate_hz = if (sample_rate_hz > 0) sample_rate_hz else 48_000;
         self.ctrl.bit_depth = if (bit_depth > 0) bit_depth else 16;
         self.ctrl.channels = if (channels > 0) channels else 2;
+        self.ctrl.audio_format = audio_format;
+        self.ctrl.dsd_rate_code = dsd_rate_code;
+        self.ctrl.speed_q8 = if (speed_pct == 0) 100 else speed_pct;
         pcmBarrier();
         self.ctrl.generation +%= 1;
         pcmBarrier();
         self.ctrl.stream_active = 1;
         pcmBarrier();
+    }
+
+    /// Pop-free seek transition (RA8FW-2365): signals CPU1 5 ms raised-cosine
+    /// fade-out/fade-in without tearing down `stream_active` or bumping `generation`.
+    pub fn seekTrack(
+        self: *const PcmStagingRing,
+        track_id: u32,
+        sample_rate_hz: u32,
+        bit_depth: u8,
+        channels: u8,
+    ) void {
+        const eff_sr: u32 = if (sample_rate_hz > 0) sample_rate_hz else 48_000;
+        const eff_bps: u8 = if (bit_depth > 0) bit_depth else 16;
+        const eff_ch: u8 = if (channels > 0) channels else 2;
+        if (self.ctrl.magic == pcm_staging_magic and
+            self.ctrl.sample_rate_hz == eff_sr and
+            self.ctrl.bit_depth == eff_bps and
+            self.ctrl.channels == eff_ch)
+        {
+            self.ctrl.track_id = track_id;
+            self.ctrl.seek_fade_seq +%= 1;
+            self.ctrl.stream_active = 1;
+            pcmBarrier();
+            return;
+        }
+        self.beginTrack(track_id, eff_sr, eff_bps, eff_ch);
     }
 
     /// Seamless format-matched gapless handoff: updates `track_id` in place without
@@ -394,17 +434,16 @@ pub fn AudioBridge(comptime AudioMod: type) type {
             audio_dsp_pro.publishAudioDspExt(dst, buildExtIpc(app));
         }
 
-        /// Dispatches the most recent `DapApp.last_command` to `fw_os_audio.AudioClient`.
-        pub fn flushCommand(app: *const dap_app.DapApp, client: *AudioMod.AudioClient) !void {
-            switch (app.last_command.kind) {
+        pub fn flushOneCommand(app: *const dap_app.DapApp, cmd: dap_app.DaemonCommand, client: *AudioMod.AudioClient) !void {
+            switch (cmd.kind) {
                 .none => {},
                 .play_track => {
                     publishExtState(app, audio_dsp_pro.audioDspExtPtr());
                     if (@hasDecl(AudioMod.AudioClient, "playTrack")) {
-                        _ = try client.playTrack(app.last_command.track_id, app.last_command.position_ms);
+                        _ = try client.playTrack(cmd.track_id, cmd.position_ms);
                     } else {
-                        if (app.last_command.position_ms > 0) {
-                            _ = try client.seekMs(app.last_command.position_ms);
+                        if (cmd.position_ms > 0) {
+                            _ = try client.seekMs(cmd.position_ms);
                         }
                         _ = try client.play();
                     }
@@ -416,22 +455,18 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                     _ = try client.pause();
                 },
                 .seek_ms => {
-                    _ = try client.seekMs(app.last_command.position_ms);
+                    _ = try client.seekMs(cmd.position_ms);
                 },
                 .set_volume_half_db => {
-                    // Use raw step attenuation (not attenuationHalfDb(), which returns max_step when muted)
-                    // so muting preserves the user's volume step across CPU1 snapshot sync and unmute.
                     const atten: i16 = -@as(i16, dap_dsp.VolumeControl.max_step -| app.dsp_state.volume.step);
-                    // Send mute state before volume: AudioClient.setMuted re-sends cached_status.volume_half_db,
-                    // whereas setVolumeHalfDb preserves the mute state (mute_action = 2) and applies `atten`.
                     _ = try client.setMuted(app.dsp_state.volume.muted);
                     _ = try client.setVolumeHalfDb(atten);
                 },
                 .set_output_route => {
-                    _ = try client.setOutputRoute(mapRoute(app.last_command.route));
+                    _ = try client.setOutputRoute(mapRoute(cmd.route));
                 },
                 .set_amp_mode => {
-                    _ = try client.setAmpMode(mapAmpMode(app.last_command.amp_mode));
+                    _ = try client.setAmpMode(mapAmpMode(cmd.amp_mode));
                 },
                 .sync_dsp => {
                     publishExtState(app, audio_dsp_pro.audioDspExtPtr());
@@ -450,6 +485,27 @@ pub fn AudioBridge(comptime AudioMod: type) type {
                     );
                 },
             }
+        }
+
+        /// Dispatches the most recent `DapApp.last_command` to `fw_os_audio.AudioClient`.
+        pub fn flushCommand(app: *const dap_app.DapApp, client: *AudioMod.AudioClient) !void {
+            return flushOneCommand(app, app.last_command, client);
+        }
+
+        /// Drains all queued FIFO commands from `DapApp.cmd_queue` without dropping route/mute/DSP commands (RA8FW-2366).
+        pub fn flushAllCommands(app: *dap_app.DapApp, client: *AudioMod.AudioClient) !usize {
+            var flushed: usize = 0;
+            while (app.peekCommand()) |cmd| {
+                try flushOneCommand(app, cmd, client);
+                _ = app.popCommand();
+                flushed += 1;
+            }
+            if (flushed == 0 and app.last_command.kind != .none) {
+                try flushOneCommand(app, app.last_command, client);
+                app.last_command.kind = .none;
+                flushed = 1;
+            }
+            return flushed;
         }
 
         /// Pulls live `fw_os_audio.AudioStatus` back into `DapApp` playback/lockout state.
@@ -998,4 +1054,31 @@ test "PcmStagingRing.beginTrackGapless preserves stream_active and generation wh
     try std.testing.expect(!ring.beginTrackGapless(12, 96_000, 24, 2));
     try std.testing.expectEqual(gen_after_t1 +% 1, ctrl.generation);
     try std.testing.expectEqual(@as(u32, 96_000), ctrl.sample_rate_hz);
+}
+
+test "AudioBridge.flushAllCommands drains multi-slot ring and PcmStagingRing.seekTrack triggers seek_fade_seq (RA8FW-2365/2366)" {
+    var dap = dap_app.DapApp.init();
+    try dap.lib.addTrack(.{ .id = 1, .title = "Aja", .artist = "Steely Dan", .album = "Aja", .duration_ms = 300_000 });
+    var client = StubAudioMod.AudioClient{};
+    const Bridge = AudioBridge(StubAudioMod);
+
+    dap.handleAction(.{ .select_output_route = .bal_4_4mm });
+    dap.handleAction(.{ .volume_up = 2 });
+    dap.handleAction(.{ .volume_up = 4 });
+    dap.handleAction(.{ .apply_eq_preset = .jazz });
+    const flushed = try Bridge.flushAllCommands(&dap, &client);
+    try std.testing.expectEqual(@as(usize, 3), flushed);
+    try std.testing.expectEqual(StubAudioMod.OutputRoute.bal_4_4mm, client.last_route);
+    try std.testing.expect(client.eq_synced);
+    try std.testing.expect(!dap.hasPendingCommands());
+
+    var ctrl: PcmStagingCtrl = .{};
+    var words: [64]u32 = @splat(0);
+    const ring = PcmStagingRing.fromSlice(&ctrl, &words);
+    ring.beginTrack(1, 48_000, 24, 2);
+    const gen_before = ctrl.generation;
+    const seq_before = ctrl.seek_fade_seq;
+    ring.seekTrack(1, 48_000, 24, 2);
+    try std.testing.expectEqual(gen_before, ctrl.generation);
+    try std.testing.expectEqual(seq_before +% 1, ctrl.seek_fade_seq);
 }

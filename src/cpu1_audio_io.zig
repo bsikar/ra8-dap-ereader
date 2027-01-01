@@ -409,6 +409,33 @@ pub fn dacBitDepthFromBits(bit_depth: u8) board.audio_dsp_pro.DacBitDepth {
     };
 }
 
+pub const ResolvedRingFormat = struct {
+    mode: board.audio_dsp_pro.DacInputMode = .i2s_pcm,
+    rate: board.audio_dsp_pro.DacSampleRate = .pcm_48k,
+    depth: board.audio_dsp_pro.DacBitDepth = .bits_32,
+    is_dsd: bool = false,
+};
+
+/// Maps `PcmStagingCtrl` format/DSD fields into ES9039Q2M mode, rate, and bit depth.
+pub fn resolveRingDacFormat(audio_format: u8, dsd_rate_code: u8, sample_rate_hz: u32, bit_depth: u8) ResolvedRingFormat {
+    if (audio_format == 1 or audio_format == 2) {
+        const dsd_rate: board.audio_dsp_pro.DacSampleRate = switch (dsd_rate_code) {
+            2 => .dsd128,
+            3 => .dsd256,
+            4 => .dsd512,
+            else => .dsd64,
+        };
+        const mode: board.audio_dsp_pro.DacInputMode = if (audio_format == 2 or dsd_rate == .dsd512) .dsd_native else .dop;
+        return .{ .mode = mode, .rate = dsd_rate, .depth = if (mode == .dop) .bits_24 else .bits_32, .is_dsd = true };
+    }
+    return .{
+        .mode = .i2s_pcm,
+        .rate = dacSampleRateFromHz(sample_rate_hz),
+        .depth = dacBitDepthFromBits(bit_depth),
+        .is_dsd = false,
+    };
+}
+
 /// Selects the dual-oscillator MCLK family (45.1584 MHz vs 49.152 MHz) for `rate`.
 pub fn mclkFamilyFromRate(rate: board.audio_dsp_pro.DacSampleRate) board.clocks.audio_mclk.Family {
     return if (rate.is44k1Family()) .family_44k1 else .family_48k;
@@ -1370,4 +1397,21 @@ test "ThermalHysteresisState prevents relay chatter at 50 C and BatterySagEval e
     const got = mring.readStereoFrame() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual([2]i32{ 12345, -67890 }, got);
     try std.testing.expectEqual(@as(?[2]i32, null), mring.readStereoFrame());
+}
+
+test "resolveRingDacFormat maps DoP and Native DSD512 accurately (RA8FW-2351)" {
+    const dop64 = resolveRingDacFormat(1, 1, 176_400, 24);
+    try std.testing.expect(dop64.is_dsd);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacInputMode.dop, dop64.mode);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.dsd64, dop64.rate);
+
+    const nat512 = resolveRingDacFormat(2, 4, 705_600, 32);
+    try std.testing.expect(nat512.is_dsd);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacInputMode.dsd_native, nat512.mode);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.dsd512, nat512.rate);
+
+    const pcm = resolveRingDacFormat(0, 0, 96_000, 24);
+    try std.testing.expect(!pcm.is_dsd);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacInputMode.i2s_pcm, pcm.mode);
+    try std.testing.expectEqual(board.audio_dsp_pro.DacSampleRate.pcm_96k, pcm.rate);
 }

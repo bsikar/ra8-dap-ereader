@@ -305,7 +305,14 @@ pub const PcmStagingCtrl = extern struct {
     stream_active: u8 = 0,
     mic_capture_en: u8 = 0,
     fade_atten_q30: u32 = 0,
-    _pad0: [4]u8 = @splat(0),
+    /// Stream wire format: 0 = I2S PCM, 1 = DoP v1.1, 2 = Native DSD.
+    audio_format: u8 = 0,
+    /// DSD rate code when `audio_format != 0`: 1=DSD64, 2=DSD128, 3=DSD256, 4=DSD512.
+    dsd_rate_code: u8 = 0,
+    /// Incremented on seek to trigger CPU1 5 ms cosine fade-out/fade-in without pop.
+    seek_fade_seq: u8 = 0,
+    /// Playback speed percentage (0 or 100 = 1.00x; 75..200 = 0.75x..2.00x).
+    speed_q8: u8 = 0,
 
     // Cacheline 1: written exclusively by CPU1 (Cortex-M33 consumer).
     tail_words: u32 align(32) = 0,

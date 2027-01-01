@@ -25,13 +25,37 @@ pub const PrestagedTrack = struct {
 };
 
 pub fn resolveDurationMs(duration_ms: u32, pcm_data_len: usize, sample_rate_hz: u32, channels: u8, bits_per_sample: u8) u32 {
+    return resolveDurationMsForCodec(.wav, duration_ms, pcm_data_len, sample_rate_hz, channels, bits_per_sample, 0);
+}
+
+/// Resolves duration safely per codec: never treats compressed FLAC/MP3/AAC/Opus/OGG
+/// byte counts as raw uncompressed PCM (RA8FW-2365).
+pub fn resolveDurationMsForCodec(
+    codec: library.Codec,
+    duration_ms: u32,
+    pcm_data_len: usize,
+    sample_rate_hz: u32,
+    channels: u8,
+    bits_per_sample: u8,
+    bitrate_kbps: u32,
+) u32 {
     if (duration_ms > 0) return duration_ms;
-    if (pcm_data_len > 0 and sample_rate_hz > 0 and channels > 0 and bits_per_sample >= 8) {
-        const bpf: u64 = @as(u64, channels) * (@as(u64, bits_per_sample) / 8);
-        if (bpf > 0) {
-            const total_frames: u64 = @as(u64, pcm_data_len) / bpf;
-            return @intCast(@min((total_frames * 1000) / sample_rate_hz, std.math.maxInt(u32)));
+    if (codec == .wav or codec == .aiff) {
+        if (pcm_data_len > 0 and sample_rate_hz > 0 and channels > 0 and bits_per_sample >= 8) {
+            const bpf: u64 = @as(u64, channels) * (@as(u64, bits_per_sample) / 8);
+            if (bpf > 0) {
+                const frames = @as(u64, pcm_data_len) / bpf;
+                return @intCast(@min((frames * 1000) / @as(u64, sample_rate_hz), std.math.maxInt(u32)));
+            }
         }
+        return 0;
+    }
+    if (codec.isDsd() and pcm_data_len > 0 and sample_rate_hz > 0 and channels > 0) {
+        const bits: u64 = (@as(u64, pcm_data_len) / channels) * 8;
+        return @intCast(@min((bits * 1000) / @as(u64, sample_rate_hz), std.math.maxInt(u32)));
+    }
+    if (bitrate_kbps > 0 and pcm_data_len > 0) {
+        return @intCast(@min((@as(u64, pcm_data_len) * 8) / @as(u64, bitrate_kbps), std.math.maxInt(u32)));
     }
     return 0;
 }

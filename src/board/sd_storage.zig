@@ -22,6 +22,14 @@ pub const dir_books = "/BOOKS";
 pub const dir_music = "/MUSIC";
 pub const dir_camera = "/DCIM/RA8CAM";
 pub const dir_apps = "/APPS";
+pub const dir_audiobooks = "/AUDIOBOOKS";
+pub const dir_podcasts = "/PODCASTS";
+pub const music_extensions = [_][]const u8{
+    ".WAV",  ".FLAC", ".MP3", ".AIFF", ".AIF",
+    ".DSF",  ".DFF",  ".M4A", ".M4B",  ".AAC",
+    ".ALAC", ".OPUS", ".OGG", ".CUE",  ".M3U",
+    ".M3U8",
+};
 pub const dir_fwapps = "/FWAPPS";
 pub const dir_translations = "/TRANSLATIONS";
 pub const dir_models = "/MODELS";
@@ -660,7 +668,13 @@ pub fn SdStorageService(comptime Comms: type) type {
             _ = self.refreshStats();
         }
         pub fn listMusic(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
-            return self.listDirByExt(dir_music, &.{ ".WAV", ".FLAC", ".MP3", ".AIFF", ".AIF", ".CUE" }, out);
+            return self.listDirByExt(dir_music, &music_extensions, out);
+        }
+        pub fn listAudiobooks(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
+            return self.listDirByExt(dir_audiobooks, &music_extensions, out);
+        }
+        pub fn listPodcasts(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
+            return self.listDirByExt(dir_podcasts, &music_extensions, out);
         }
         pub fn listCamera(self: *Self, out: []MediaEntry) StorageError![]MediaEntry {
             return self.listDirByExt(dir_camera, &.{ ".JPG", ".PGM" }, out);

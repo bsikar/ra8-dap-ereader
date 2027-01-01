@@ -63,6 +63,12 @@ pub const xu316_driver = @import("xu316_driver.zig");
 pub const usb_crossbar = @import("usb_crossbar.zig");
 pub const audio_fault_recovery = @import("audio_fault_recovery.zig");
 pub const autoeq_parser = @import("autoeq_parser.zig");
+pub const dsd_decoder = @import("dsd_decoder.zig");
+pub const m4a_decoder = @import("m4a_decoder.zig");
+pub const ogg_opus_decoder = @import("ogg_opus_decoder.zig");
+pub const m3u_parser = @import("m3u_parser.zig");
+pub const cover_art_decoder = @import("cover_art_decoder.zig");
+pub const audio_bookmarks = @import("audio_bookmarks.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.

@@ -279,6 +279,8 @@ pub fn HwServices(
                 .on_seek_fn = Media.dapSeekTrack,
             });
             dap_app.setOnStateChanged(@ptrCast(self), Media.dapStateChanged);
+            if (comptime @hasDecl(DapMod.DapApp, "setFilePathOpenHook")) dap_app.setFilePathOpenHook(@ptrCast(self), Media.dapOpenFilePath);
+            if (comptime @hasDecl(DapMod.DapApp, "setPlaylistSaveHook")) dap_app.setPlaylistSaveHook(@ptrCast(self), Media.dapSavePlaylist);
 
             camera_app.gal.attachCaptureSink(.{
                 .ctx = @ptrCast(self),
@@ -387,7 +389,7 @@ pub fn HwServices(
             _ = self.wakeMicAdcHardware();
         }
 
-        pub fn restoreDapStateRecord(dap_app: *DapMod.DapApp, drec: board.sd_storage.DapStateRecord) void {
+        pub noinline fn restoreDapStateRecord(dap_app: *DapMod.DapApp, drec: board.sd_storage.DapStateRecord) void {
             if (std.enums.fromInt(DapMod.output.OutputRoute, drec.route)) |saved_route| {
                 _ = dap_app.out_ctrl.setRoute(saved_route);
             }
@@ -407,9 +409,23 @@ pub fn HwServices(
             if (std.enums.fromInt(DapMod.dsp.DacFilterPreset, drec.dac_filter)) |flt| {
                 dap_app.dsp_state.dac_filter = flt;
             }
+            if (comptime @hasField(DapMod.DapApp, "lib")) {
+                if (drec.last_track_id != 0) {
+                    if (dap_app.lib.findTrackMut(drec.last_track_id)) |tr| {
+                        dap_app.queue[0] = tr.id;
+                        dap_app.natural_queue[0] = tr.id;
+                        dap_app.queue_len = 1;
+                        dap_app.queue_index = 0;
+                        dap_app.duration_ms = tr.duration_ms;
+                        dap_app.position_ms = if (tr.duration_ms > 0) @min(drec.resume_pos_ms, tr.duration_ms) else drec.resume_pos_ms;
+                        dap_app.playback = .paused;
+                        if (tr.is_audiobook) tr.resume_position_ms = dap_app.position_ms;
+                    }
+                }
+            }
         }
 
-        fn mountAndRestore(
+        noinline fn mountAndRestore(
             self: *Self,
             runtime: *FwOs.Os,
             settings_app: *SettingsMod.SettingsApp,
@@ -438,6 +454,15 @@ pub fn HwServices(
 
             Media.reloadBooksLibrary(self, reader_app);
             ReaderPersist.restoreAllReaderState(self, reader_app, have_state);
+            if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &self.favs_io_scratch)) |fn_len| {
+                decodeFavoritesInto(self.favs_io_scratch[0..fn_len], &self.favorites) catch {};
+            } else |_| {}
+            if (comptime @hasField(DapMod.DapApp, "sheets")) {
+                const bm_io = @import("hw_media_scan.zig").bookmarksIoBuf();
+                if (self.sd_svc.readFile(board.audio_bookmarks.bookmarks_file_path, bm_io)) |bn| {
+                    dap_app.sheets.bookmarks.decode(bm_io[0..bn]) catch {};
+                } else |_| {}
+            }
             Media.reloadMusicLibrary(self, dap_app);
             Media.reloadCameraGallery(self, camera_app);
 
@@ -445,9 +470,6 @@ pub fn HwServices(
                 self.sd_state_loaded_mask |= 0x02;
                 restoreDapStateRecord(dap_app, self.device_state.dap);
             }
-            if (self.sd_svc.readFile(board.dap_extras.favs_file_path, &self.favs_io_scratch)) |fn_len| {
-                decodeFavoritesInto(self.favs_io_scratch[0..fn_len], &self.favorites) catch {};
-            } else |_| {}
 
             if (have_state and self.device_state.has_recent) {
                 self.sd_state_loaded_mask |= 0x04;

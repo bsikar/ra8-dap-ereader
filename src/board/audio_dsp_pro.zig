@@ -711,6 +711,65 @@ pub const GaplessQueue = struct {
     }
 };
 
+// 5b. 5 ms Raised-Cosine Seek Fade-Out / Fade-In Envelope (RA8FW-2365)
+pub const SeekFadeStep = struct {
+    gain_q30: i32 = q30_one_i32,
+    crossed_zero: bool = false,
+};
+
+pub const SeekFadeEnvelope = struct {
+    pub const Phase = enum(u8) { idle = 0, fading_out = 1, fading_in = 2 };
+    phase: Phase = .idle,
+    half_len: u32 = 240,
+    cursor: u32 = 0,
+
+    pub fn trigger(self: *SeekFadeEnvelope, sample_rate_hz: u32) void {
+        const sr: u32 = if (sample_rate_hz >= 8_000) sample_rate_hz else 48_000;
+        self.half_len = std.math.clamp((sr * 5) / 1000, 16, 4096);
+        self.cursor = 0;
+        self.phase = .fading_out;
+    }
+
+    pub fn isActive(self: *const SeekFadeEnvelope) bool {
+        return self.phase != .idle;
+    }
+
+    /// Raised-cosine half-ramp `0.5 * (1 + cos(pi * t))` in Q30.
+    fn cosineQ30(step: u32, total: u32, rising: bool) i32 {
+        if (total == 0) return q30_one_i32;
+        const t: f64 = @as(f64, @floatFromInt(@min(step, total))) / @as(f64, @floatFromInt(total));
+        const c: f64 = @cos(std.math.pi * t);
+        const g: f64 = if (rising) 0.5 * (1.0 - c) else 0.5 * (1.0 + c);
+        return @intFromFloat(std.math.clamp(g, 0.0, 1.0) * @as(f64, @floatFromInt(q30_one_i32)));
+    }
+
+    pub fn nextGainQ30(self: *SeekFadeEnvelope) SeekFadeStep {
+        switch (self.phase) {
+            .idle => return .{ .gain_q30 = q30_one_i32, .crossed_zero = false },
+            .fading_out => {
+                self.cursor += 1;
+                const g = cosineQ30(self.cursor, self.half_len, false);
+                if (self.cursor >= self.half_len) {
+                    self.phase = .fading_in;
+                    self.cursor = 0;
+                    return .{ .gain_q30 = 0, .crossed_zero = true };
+                }
+                return .{ .gain_q30 = g, .crossed_zero = false };
+            },
+            .fading_in => {
+                self.cursor += 1;
+                const g = cosineQ30(self.cursor, self.half_len, true);
+                if (self.cursor >= self.half_len) {
+                    self.phase = .idle;
+                    self.cursor = 0;
+                    return .{ .gain_q30 = q30_one_i32, .crossed_zero = false };
+                }
+                return .{ .gain_q30 = g, .crossed_zero = false };
+            },
+        }
+    }
+};
+
 // 6. Combined Zero-Heap CPU1 DSP Pro Chain
 pub const DspProChain = struct {
     eq: ParametricEq = .{},
@@ -758,6 +817,10 @@ pub const DspProChain = struct {
     pub fn processPair(self: *DspProChain, left: i32, right: i32) [2]i32 {
         const out = self.processFrame(.{ .left = left, .right = right });
         return .{ out.left, out.right };
+    }
+    pub fn applyQ30Gain(gain_q30: i32, frame: [2]i32, sat: *u32) [2]i32 {
+        const g = std.math.clamp(gain_q30, 0, q30_one_i32);
+        return .{ satI32(mulQ30Sample(g, frame[0]), sat), satI32(mulQ30Sample(g, frame[1]), sat) };
     }
 };
 
@@ -1004,4 +1067,26 @@ test "10-band EQ preamp headroom prevents clipping and EBU R128 applies -23 LUFS
     try std.testing.expectEqual(@as(?i16, -200), tags.r128_track_gain_centi_db);
     rg.setTags(tags);
     try std.testing.expectEqual(g_track, rg.effective_gain_q30);
+}
+
+test "SeekFadeEnvelope executes 5ms cosine fade-out, zero-crossing reset, and fade-in (RA8FW-2365)" {
+    var env = SeekFadeEnvelope{};
+    env.trigger(48_000);
+    try std.testing.expect(env.isActive());
+    try std.testing.expectEqual(@as(u32, 240), env.half_len);
+    var zero_crossings: u32 = 0;
+    var min_gain: i32 = q30_one_i32;
+    var steps: u32 = 0;
+    while (env.isActive() and steps < 1000) : (steps += 1) {
+        const s = env.nextGainQ30();
+        if (s.gain_q30 < min_gain) min_gain = s.gain_q30;
+        if (s.crossed_zero) {
+            zero_crossings += 1;
+            try std.testing.expectEqual(@as(i32, 0), s.gain_q30);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 1), zero_crossings);
+    try std.testing.expectEqual(@as(i32, 0), min_gain);
+    try std.testing.expectEqual(@as(u32, 480), steps);
+    try std.testing.expect(!env.isActive());
 }

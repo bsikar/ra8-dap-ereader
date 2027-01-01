@@ -15,6 +15,7 @@ const dap_layout = @import("layout.zig");
 const render_panels = @import("render_panels.zig");
 const render_usb_dac = @import("render_usb_dac.zig");
 const render_modals = @import("render_modals.zig");
+const render_sheets = @import("render_sheets.zig");
 
 const Color = ui_gfx.Color;
 const Rect = ui_gfx.Rect;
@@ -62,6 +63,7 @@ pub noinline fn draw(app: *const dap_app.DapApp, ctx: RenderCtx) RenderStats {
     }
     drawBottomNav(app, ctx, &lo);
     if (app.track_modal != .none) render_panels.drawTrackModal(app, ctx, &lo);
+    if (app.sheets.active != .none) render_sheets.drawOverlaySheet(app, ctx, &lo);
     if (app.safety_modal != .none) render_panels.drawSafetyConfirmModal(app, ctx, &lo);
     if (app.track_load_error != null) render_panels.drawTrackErrorBanner(app, ctx, &lo);
     return .{ .screen = app.screen, .primitives = 1 };
@@ -151,9 +153,17 @@ fn writeTwoDigits(w: *ui_gfx.fmt.SliceWriter, v: u64) void {
 pub noinline fn formatMmSs(ms: u32, buf: []u8) []const u8 {
     var w = ui_gfx.fmt.SliceWriter.init(buf);
     const total_s: u64 = ms / 1000;
-    w.writeUint(total_s / 60);
-    w.writeByte(':');
-    writeTwoDigits(&w, total_s % 60);
+    if (total_s >= 3600) {
+        w.writeUint(total_s / 3600);
+        w.writeByte(':');
+        writeTwoDigits(&w, (total_s % 3600) / 60);
+        w.writeByte(':');
+        writeTwoDigits(&w, total_s % 60);
+    } else {
+        w.writeUint(total_s / 60);
+        w.writeByte(':');
+        writeTwoDigits(&w, total_s % 60);
+    }
     return w.written();
 }
 
@@ -186,7 +196,16 @@ pub fn formatHiResBadge(tr: *const dap_lib.TrackMeta, out: []u8) []const u8 {
 
 fn formatBitrateBadge(app: *const dap_app.DapApp, tr: *const dap_lib.TrackMeta, out: []u8) []const u8 {
     const ch: u8 = if (app.loaded_track) |lt| lt.channels else 2;
-    const kbps = tr.estimatedBitrateKbps(ch);
+    var kbps = tr.estimatedBitrateKbps(ch);
+    if (kbps == 0) {
+        if (app.loaded_track) |lt| {
+            if (lt.bitrate_kbps > 0) {
+                kbps = lt.bitrate_kbps;
+            } else if (lt.total_bytes > 0 and app.duration_ms > 0) {
+                kbps = @intCast(@min((@as(u64, lt.total_bytes) * 8) / app.duration_ms, std.math.maxInt(u32)));
+            }
+        }
+    }
     var w = ui_gfx.fmt.SliceWriter.init(out);
     if (kbps >= 10_000) {
         const tenths_mbps = (kbps + 50) / 100;
@@ -275,6 +294,10 @@ noinline fn drawTopHeader(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const
         const role: FontRole = if (lo.compact) .body else .heading;
         txt(ctx, lo.header_title, role, title, .left, th.ink, th.surface);
     }
+    if (app.screen == .library and !lo.lib_search_btn.isEmpty()) {
+        const s_lbl = if (app.sheets.search_active) "Clear" else "Search";
+        pill(ctx, lo.lib_search_btn, .caption, s_lbl, app.sheets.search_active, th.accent, if (app.sheets.search_active) th.accent_fg else th.bg);
+    }
     if (!lo.header_route_pill.isEmpty()) {
         pill(ctx, lo.header_route_pill, .caption, app.out_ctrl.route.label(), false, th.muted, th.bg);
     }
@@ -352,8 +375,8 @@ noinline fn drawTrackListByIds(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *
 
 noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const dap_layout.Layout) void {
     const th = ctx.theme;
-    const tabs = [_]dap_lib.BrowseTab{ .artists, .albums, .tracks, .folders, .cue_sheets, .playlists, .audiobooks };
-    const tab_labels = [_][]const u8{ "Artists", "Albums", "Tracks", "Folders", "CUE", "Lists", "Books" };
+    const tabs = [_]dap_lib.BrowseTab{ .artists, .albums, .tracks, .genres, .folders, .cue_sheets, .playlists, .favorites, .audiobooks };
+    const tab_labels = [_][]const u8{ "Artists", "Albums", "Tracks", "Genres", "Folders", "CUE", "Lists", "Favs", "Books" };
     for (tabs, tab_labels, 0..) |tab, tlbl, i| {
         const tr = lo.browse_tabs[i].insetXY(4, 5);
         if (tr.w < 12 or tr.h < 12) continue;
@@ -375,7 +398,11 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
     var tmp_ids: [dap_lib.max_tracks]u32 = undefined;
     var tmp_names: [dap_lib.max_tracks][]const u8 = undefined;
     const off = app.currentLibOffset();
-    if (app.lib_nav.isDrilled()) {
+    if (app.sheets.search_active) {
+        const n = app.lib.searchTracks(app.sheets.searchQuery(), &tmp_ids);
+        item_count = n;
+        _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
+    } else if (app.lib_nav.isDrilled()) {
         render_panels.drawLibraryDrillHeader(app, ctx, lo);
         if (app.lib_nav.drill_level == .artist_albums) {
             const n = app.lib.collectUniqueAlbums(app.lib_nav.drillArtist(), &tmp_names);
@@ -420,6 +447,21 @@ noinline fn drawLibrary(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *const d
         },
         .tracks => {
             const n = app.lib.collectMusicTracks(&tmp_ids);
+            item_count = n;
+            _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
+        },
+        .genres => {
+            const n = app.lib.collectUniqueGenres(&tmp_names);
+            item_count = n;
+            const st = @min(off, n);
+            for (tmp_names[st..n], 0..) |g, row_idx| {
+                const cnt = app.lib.collectTracksByGenre(g, &tmp_ids);
+                var sbuf: [32]u8 = undefined;
+                if (!drawLibraryRowCardDrilled(ctx, lo, row_idx, false, st + row_idx == app.selected_index, g, fmtCount(&sbuf, cnt, "track(s)"), "GENRE >", null)) break;
+            }
+        },
+        .favorites => {
+            const n = app.lib.collectFavorites(&tmp_ids);
             item_count = n;
             _ = drawTrackListByIds(app, ctx, lo, tmp_ids[0..n]);
         },
@@ -517,6 +559,7 @@ noinline fn drawVinylSleeve(app: *const dap_app.DapApp, ctx: RenderCtx, art: Rec
     const inner = art.inset(if (art.w >= 260) 14 else 8);
     ui_gfx.fillRoundedRectDither(ctx.surf, inner, @max(rad -| 4, 6), th.surface_alt.toGray8());
     ui_gfx.strokeRoundedRect(ctx.surf, inner, @max(rad -| 4, 6), 1, th.border);
+    if (render_sheets.blitCoverArtGray4(app, ctx, inner)) return;
     if (art.w >= 260) {
         const t_off: u16 = 26;
         const corners = [_][2]u16{
@@ -652,6 +695,7 @@ noinline fn drawNowPlaying(app: *const dap_app.DapApp, ctx: RenderCtx, lo: *cons
             ui_gfx.drawIcon(ctx.surf, .next, nr.x +| (nr.w -| isz) / 2, nr.y +| (nr.h -| isz) / 2, isz, th.ink, th.bg);
         }
     }
+    render_sheets.drawNowPlayingExtras(app, ctx, lo);
     if (!lo.np_vol_card.isEmpty()) drawVolumeConsole(app, ctx, lo);
 }
 
@@ -1161,4 +1205,38 @@ test "dap renderer epaper_light preserves paper background and high foreground c
         try std.testing.expect(bright_px * 2 > total_px);
         try std.testing.expect(dark_px > 2000);
     }
+}
+
+test "formatMmSs renders H:MM:SS for >=1h podcasts and drawVinylSleeve blits cover_art pixels (RA8FW-2362/2363)" {
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("5:05", formatMmSs(305_000, &buf));
+    try std.testing.expectEqualStrings("1:01:01", formatMmSs(3_661_000, &buf));
+    try std.testing.expectEqualStrings("3:00:00", formatMmSs(10_800_000, &buf));
+
+    var dap = dap_app.DapApp.init();
+    try dap.lib.addTrack(.{ .id = 55, .title = "Cover Track", .artist = "A", .album = "B", .duration_ms = 60_000 });
+    dap.handleAction(.{ .play_track_id = 55 });
+
+    // Render without cover art vs with solid dark cover art; pixels inside art rect must differ.
+    var fb_a: [160 * 320]u8 = @splat(0xFF);
+    var fb_b: [160 * 320]u8 = @splat(0xFF);
+    var surf_a = Surface.init(320, 320, &fb_a, .gray4);
+    var surf_b = Surface.init(320, 320, &fb_b, .gray4);
+    const th = ui_gfx.Theme.epaper_light;
+    const ctx_a = RenderCtx{ .surf = &surf_a, .theme = &th };
+    const ctx_b = RenderCtx{ .surf = &surf_b, .theme = &th };
+    const art_r = Rect.init(10, 10, 280, 280);
+    drawVinylSleeve(&dap, ctx_a, art_r);
+
+    var cov_pix: [16 * 8]u8 = @splat(0x11); // solid dark gray4 (1)
+    dap.cover_art = .{
+        .track_id = 55,
+        .available = true,
+        .width_px = 16,
+        .height_px = 16,
+        .stride_bytes = 8,
+        .pixels_gray4 = &cov_pix,
+    };
+    drawVinylSleeve(&dap, ctx_b, art_r);
+    try std.testing.expect(!std.mem.eql(u8, &fb_a, &fb_b));
 }

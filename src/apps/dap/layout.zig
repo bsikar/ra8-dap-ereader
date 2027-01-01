@@ -29,7 +29,8 @@ pub const Layout = struct {
     nav_tabs: [5]Rect = @splat(.{}),
 
     // Screen 1: Library
-    browse_tabs: [7]Rect = @splat(.{}),
+    browse_tabs: [9]Rect = @splat(.{}),
+    lib_search_btn: Rect = .{},
     browse_rule_y: u16 = 0,
     lib_list: Rect = .{},
     lib_row_h: u16 = 88,
@@ -68,6 +69,11 @@ pub const Layout = struct {
     np_seek_back_15: Rect = .{},
     np_seek_fwd_15: Rect = .{},
     np_overflow_pill: Rect = .{},
+    np_fav_btn: Rect = .{},
+    np_ab_back15: Rect = .{},
+    np_ab_fwd30: Rect = .{},
+    np_ab_speed: Rect = .{},
+    np_ab_bm: Rect = .{},
 
     // Screen 3: 10-Band Parametric EQ
     eq_pills: [4]Rect = @splat(.{}),
@@ -120,6 +126,11 @@ pub const Layout = struct {
     err_banner: Rect = .{},
     err_skip_btn: Rect = .{},
     err_dismiss_btn: Rect = .{},
+    sheet_card: Rect = .{},
+    sheet_title: Rect = .{},
+    sheet_close_btn: Rect = .{},
+    sheet_action_a: Rect = .{},
+    sheet_action_b: Rect = .{},
 
     pub fn compute(w: u16, h: u16, has_lockout: bool) Layout {
         var lo: Layout = .{
@@ -243,6 +254,12 @@ pub const Layout = struct {
             lo.header_route_pill = Rect.init(sp.right.x, pill_y, sp.right.w, pill_h);
             rem = sp.rest.splitRight(@min(12, sp.rest.w)).rest;
         }
+        if (w > 640 and rem.w >= 180) {
+            const sr_w: u16 = 86;
+            const sp = rem.splitRight(sr_w);
+            lo.lib_search_btn = Rect.init(sp.right.x, pill_y, sp.right.w, pill_h);
+            rem = sp.rest.splitRight(@min(10, sp.rest.w)).rest;
+        }
         if (w >= 96 and rem.w >= 48) {
             const ic_sz: u16 = if (lo.compact) 22 else 28;
             const sp = rem.splitLeft(ic_sz);
@@ -259,8 +276,8 @@ pub const Layout = struct {
             // Frozen e2e_boot.zig / interaction.zig coordinates:
             // browse tabs inset 20px matching lib_list.x=20; track rows list_top=128, row_h=88
             const tab_strip = Rect.init(20, 66, w -| 40, 46);
-            for (0..7) |i| {
-                lo.browse_tabs[i] = tab_strip.gridCell(7, 1, @intCast(i), 0, 0, 0);
+            for (0..9) |i| {
+                lo.browse_tabs[i] = tab_strip.gridCell(9, 1, @intCast(i), 0, 0, 0);
             }
             lo.browse_rule_y = 116;
             const list_top: u16 = 128;
@@ -299,8 +316,8 @@ pub const Layout = struct {
 
         const sp_tabs = body.splitTop(@min(38, body.h));
         const tab_band = sp_tabs.top.insetXY(12, 0);
-        for (0..7) |i| {
-            lo.browse_tabs[i] = tab_band.gridCell(7, 1, @intCast(i), 0, 0, 0);
+        for (0..9) |i| {
+            lo.browse_tabs[i] = tab_band.gridCell(9, 1, @intCast(i), 0, 0, 0);
         }
         lo.browse_rule_y = sp_tabs.top.bottom() +| 3;
         const full_list = sp_tabs.rest.insetXY(12, 8);
@@ -347,8 +364,15 @@ pub const Layout = struct {
                 const bx: u16 = (w -| 564) / 2;
                 lo.np_badges[0] = Rect.init(bx, badge_y, 340, 40);
                 lo.np_badges[1] = Rect.init(bx +| 360, badge_y, 204, 40);
+                if (bx +| 676 <= w -| 20) lo.np_fav_btn = Rect.init(bx +| 580, badge_y, 96, 40);
             } else {
                 lo.np_badges[0] = Rect.init(36, badge_y, @min(text_w, 340), 38);
+            }
+            if (art_x >= 164) {
+                lo.np_ab_back15 = Rect.init(36, lo.np_art.y +| 136, 112, 44);
+                lo.np_ab_speed = Rect.init(36, lo.np_art.y +| 196, 112, 44);
+                lo.np_ab_fwd30 = Rect.init(w -| 148, lo.np_art.y +| 136, 112, 44);
+                lo.np_ab_bm = Rect.init(w -| 148, lo.np_art.y +| 196, 112, 44);
             }
 
             const bar_y: u16 = @min(92 +| art_size +| 28 +| 172, h -| 240);
@@ -749,6 +773,46 @@ pub const Layout = struct {
         const btn_band = sin.splitBottom(if (lo.compact) 46 else 54).bottom;
         lo.safety_modal_cancel = btn_band.gridCell(2, 1, 0, 0, 14, 0);
         lo.safety_modal_confirm = btn_band.gridCell(2, 1, 1, 0, 14, 0);
+
+        // Up-Next Queue / Playlist Editor / Bookmarks overlay sheet
+        const qsw: u16 = @min(@as(u16, 760), w -| 32);
+        const qsh: u16 = @min(if (lo.compact) @as(u16, 440) else 620, h -| 48);
+        lo.sheet_card = Rect.init((w -| qsw) / 2, (h -| qsh) / 2, qsw, qsh);
+        const qin = lo.sheet_card.insetXY(20, 16);
+        lo.sheet_title = Rect.init(qin.x, qin.y, qin.w -| 110, 38);
+        lo.sheet_close_btn = Rect.init(qin.right() -| 96, qin.y, 96, 38);
+        const foot_y = qin.bottom() -| 44;
+        const act_w: u16 = @min(180, (qin.w -| 16) / 2);
+        lo.sheet_action_a = Rect.init(qin.x, foot_y, act_w, 42);
+        lo.sheet_action_b = Rect.init(qin.right() -| act_w, foot_y, act_w, 42);
+    }
+
+    pub fn sheetRowRect(self: *const Layout, idx: usize) Rect {
+        if (self.sheet_card.isEmpty()) return .{};
+        const qin = self.sheet_card.insetXY(20, 16);
+        const top = qin.y +| 52;
+        const row_h: u16 = if (self.compact) 48 else 64;
+        const y = top +| @as(u16, @intCast(idx)) * (row_h +| 8);
+        if (y +| row_h +| 52 > qin.bottom()) return .{};
+        return Rect.init(qin.x, y, qin.w, row_h);
+    }
+
+    pub fn sheetRowUpBtn(self: *const Layout, idx: usize) Rect {
+        const r = self.sheetRowRect(idx);
+        if (r.isEmpty() or r.w < 160) return .{};
+        return Rect.init(r.right() -| 144, r.y +| 8, 40, r.h -| 16);
+    }
+
+    pub fn sheetRowDownBtn(self: *const Layout, idx: usize) Rect {
+        const r = self.sheetRowRect(idx);
+        if (r.isEmpty() or r.w < 160) return .{};
+        return Rect.init(r.right() -| 98, r.y +| 8, 40, r.h -| 16);
+    }
+
+    pub fn sheetRowRemoveBtn(self: *const Layout, idx: usize) Rect {
+        const r = self.sheetRowRect(idx);
+        if (r.isEmpty() or r.w < 110) return .{};
+        return Rect.init(r.right() -| 52, r.y +| 8, 42, r.h -| 16);
     }
 };
 

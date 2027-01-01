@@ -254,12 +254,14 @@ pub const EreaderState = struct {
     buttons: ButtonState = .{},
     bt: ics.fsc_bt1058.FscBt1058 = .{},
     amp: ics.amp_relay.AmpRelayMonitor = .{},
-    // Power-gated I2C bus isolators: U301/U304/U328/U424 are PCA9306DCUR; U404 is TCA9617BDCUR (uses same bus-gate model).
+    // Power-gated I2C bus isolators: U301/U304/U328/U424 are PCA9306DCUR; U404 is TCA9617BDCUR (with V_OLB errata model).
     u301_epd_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U301_EPD", ics.pca9306.u301_pmic_settle_ns),
     u304_tp_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U304_TP", ics.pca9306.u304_tp_settle_ns),
-    u404_audio_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U404_AUDIO", ics.pca9306.u404_audio_settle_ns),
+    u404_audio_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initTca9617b("U404_AUDIO", ics.pca9306.u404_audio_settle_ns),
     u424_dac_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U424_DAC", ics.pca9306.u424_dac_settle_ns),
     cam_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U328_CAM", ics.pca9306.u328_cam_settle_ns),
+    /// Optional Rev 1 errata hook: models U316 output short forcing `AUDIO_FAULT_N` LOW until cleared.
+    u316_short_errata: bool = false,
     ov5640: ics.camera.Ov5640 = .{},
     imx708: ics.camera.Imx708 = .{},
     dw9807: ics.camera.Dw9807 = .{},
@@ -375,7 +377,7 @@ pub const EreaderState = struct {
         self.driveInput(g, pins.tp_int_n, self.touch.intNPin(), true);
         self.driveInput(g, pins.audio_aux_pg, self.amp.audioAuxPgPin(), false);
         self.driveInput(g, pins.audio_therm_alert_n, self.therm.alertNPin(), true);
-        const eff_audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin();
+        const eff_audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin() and !self.u316_short_errata;
         self.driveInput(g, pins.audio_fault_n, eff_audio_fault_n, true);
         self.driveInput(g, pins.audio_adc_int_n, self.adc.intNPin(), true);
         self.driveInput(g, pins.hp_jack_det_35_n, self.amp.pins.hp_jack_det_35_n, true);
@@ -418,7 +420,7 @@ pub const EreaderState = struct {
     pub fn refreshAmpPowerInterlock(self: *EreaderState) void {
         var next_amp = self.amp.pins;
         next_amp.battery_overcurrent = !self.pd_a.pdPwrGoodPin() and self.gauge.exceedsJ201DischargeLimit();
-        next_amp.audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin();
+        next_amp.audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin() and !self.u316_short_errata;
         self.amp.applyPins(next_amp, self.now_ns);
     }
 
@@ -430,11 +432,12 @@ pub const EreaderState = struct {
         self.u301_epd_iso.setGate(self.periph_5v_en, self.periph_5v_en, self.now_ns);
         self.pd_a.setPeriph5vEn(self.periph_5v_en);
         self.pd_b.setPeriph5vEn(self.periph_5v_en);
-        self.pmic.setPins(
+        self.pmic.setPinsAt(
             self.periph_5v_en,
             readPin(g, pins.epd_wakeup),
             readPin(g, pins.epd_pwrup),
             readPin(g, pins.epd_vcom_ctrl),
+            self.now_ns,
         );
 
         const tp_en = readPin(g, pins.tp_pwr_en);
@@ -511,7 +514,7 @@ pub const EreaderState = struct {
         }
         next_amp.audio_mute_relay_n = readPin(g, pins.audio_mute_relay_n);
         next_amp.audio_therm_alert_n = self.therm.alertNPin();
-        next_amp.audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin();
+        next_amp.audio_fault_n = self.ext_audio_fault_n and self.dac.faultNPin() and !self.u316_short_errata;
         next_amp.battery_overcurrent = !self.pd_a.pdPwrGoodPin() and self.gauge.exceedsJ201DischargeLimit();
         self.amp.applyPins(next_amp, self.now_ns);
 
@@ -663,6 +666,7 @@ pub const EreaderState = struct {
         if (host.host_card != null) self.host_card_ref = host.host_card;
 
         self.pwr_ctl.tick(host.now_ns);
+        self.pmic.tick(host.now_ns);
         self.gauge.tick(host.delta_ns);
         self.als.tick(host.now_ns);
         self.buttons.tick(host.now_ns);

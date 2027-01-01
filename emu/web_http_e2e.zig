@@ -92,6 +92,8 @@ const MockSession = struct {
 
     audio_seq: u64 = 10,
     audio_rate_hz: u32 = 48_000,
+    cam_image_bytes: usize = 0,
+    cam_uploads: u32 = 0,
 
     fn handle(self: *MockSession) web_server.SessionHandle {
         return .{
@@ -116,6 +118,7 @@ const MockSession = struct {
         .listSdJson = listSdJsonImpl,
         .downloadSd = downloadSdImpl,
         .deleteSd = deleteSdImpl,
+        .uploadCameraImage = uploadCameraImageImpl,
         .reboot = rebootImpl,
         .setPaused = setPausedImpl,
         .readAudio = readAudioImpl,
@@ -264,6 +267,17 @@ const MockSession = struct {
             }
         }
         return error.NotFound;
+    }
+
+    fn uploadCameraImageImpl(ctx: *anyopaque, bytes: []const u8) web_server.SessionError!void {
+        const self = fromCtx(ctx);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (bytes.len > 0 and (bytes.len < 2 or bytes[0] != 'P' or (bytes[1] != '5' and bytes[1] != '2'))) {
+            return error.InvalidArgument;
+        }
+        self.cam_image_bytes = bytes.len;
+        self.cam_uploads += 1;
     }
 
     fn listSdJsonImpl(ctx: *anyopaque, gpa: std.mem.Allocator) web_server.SessionError![]u8 {
@@ -576,6 +590,41 @@ test "web_server loopback E2E: auth, CSP, status, frame, touch, control, elf, sd
         var bad_ct = try sendAuthedPost(gpa, io, port, "/api/touch", "text/plain", "{\"action\":\"tap\",\"x\":10,\"y\":10}");
         defer bad_ct.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 415), bad_ct.status);
+
+        // Multi-touch contact ID + cancel action + out-of-range ID rejection
+        var mt_ok = try sendAuthedPost(gpa, io, port, "/api/touch", "application/json", "{\"action\":\"down\",\"id\":2,\"x\":400,\"y\":600}");
+        defer mt_ok.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), mt_ok.status);
+        try std.testing.expectEqual(@as(u8, 2), mock.last_touch.id);
+
+        var mt_cancel = try sendAuthedPost(gpa, io, port, "/api/touch", "application/json", "{\"action\":\"cancel\",\"id\":2,\"x\":400,\"y\":600}");
+        defer mt_cancel.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), mt_cancel.status);
+        try std.testing.expectEqual(web_server.TouchAction.cancel, mock.last_touch.action);
+
+        var mt_bad = try sendAuthedPost(gpa, io, port, "/api/touch", "application/json", "{\"action\":\"down\",\"id\":10,\"x\":400,\"y\":600}");
+        defer mt_bad.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), mt_bad.status);
+    }
+
+    // 6b. POST /api/camera/image -> valid PGM 200, invalid 400, ?clear=1 200
+    {
+        const pgm = "P5\n2 2\n255\n\x10\x20\x30\x40";
+        var cam_ok = try sendAuthedPost(gpa, io, port, "/api/camera/image", "application/octet-stream", pgm);
+        defer cam_ok.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), cam_ok.status);
+        try std.testing.expect(std.mem.indexOf(u8, cam_ok.body, "\"source\":\"host-pgm\"") != null);
+        try std.testing.expectEqual(pgm.len, mock.cam_image_bytes);
+
+        var cam_bad = try sendAuthedPost(gpa, io, port, "/api/camera/image", "application/octet-stream", "BADDATA");
+        defer cam_bad.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), cam_bad.status);
+
+        var cam_clr = try sendAuthedPost(gpa, io, port, "/api/camera/image?clear=1", "application/octet-stream", "");
+        defer cam_clr.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), cam_clr.status);
+        try std.testing.expect(std.mem.indexOf(u8, cam_clr.body, "\"source\":\"virtual-optics\"") != null);
+        try std.testing.expectEqual(@as(usize, 0), mock.cam_image_bytes);
     }
 
     // 7. POST /api/control -> valid 200, malformed JSON 400
@@ -1006,4 +1055,68 @@ test "web_server loopback E2E: streaming 64 KiB SD upload with dynamic > 32 MiB 
     var over_resp = try rawHttpRequest(gpa, io, port, over_req);
     defer over_resp.deinit(gpa);
     try std.testing.expectEqual(@as(u16, 413), over_resp.status);
+}
+
+test "web_server loopback E2E: ELF upload uses per-read idle timeout instead of fixed total deadline" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock: MockSession = .{ .io = io };
+    var server = try web_server.Server.init(gpa, io, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .ui_html = test_ui_html,
+        .read_timeout_ms = 120,
+    }, mock.handle());
+    defer server.deinit();
+
+    const srv_thread = try std.Thread.spawn(.{}, serverThreadMain, .{&server});
+    defer {
+        server.stop();
+        srv_thread.join();
+    }
+
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(server.port()) };
+    const conn = try addr.connect(io, .{ .mode = .stream });
+    defer conn.close(io);
+
+    const part1 = "\x7fELF\x01\x01\x01\x00";
+    const part2 = "0123456789abcdef";
+    const part3 = "fedcba9876543210";
+    const part4 = "slow-link-elf-ok";
+    const total = part1.len + part2.len + part3.len + part4.len;
+
+    var wbuf: [512]u8 = undefined;
+    var sw = conn.writer(io, &wbuf);
+    try sw.interface.print(
+        "POST /api/elf?slot=cpu0&name=slow.elf&reboot=0 HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1:{d}\r\n" ++
+            "Content-Type: application/octet-stream\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Connection: close\r\n\r\n",
+        .{ server.port(), total },
+    );
+    try sw.interface.flush();
+
+    // Send 4 chunks spaced 50ms apart (~200ms total > 120ms read_timeout_ms, each gap < 120ms).
+    for ([_][]const u8{ part1, part2, part3, part4 }) |chunk| {
+        io.sleep(.fromMilliseconds(50), .awake) catch {};
+        try sw.interface.writeAll(chunk);
+        try sw.interface.flush();
+    }
+
+    var rbuf: [1024]u8 = undefined;
+    var sr = conn.reader(io, &rbuf);
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(gpa);
+    while (true) {
+        const got = sr.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        try resp.appendSlice(gpa, got);
+        sr.interface.toss(got.len);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "200 OK") != null);
+    try std.testing.expectEqual(total, mock.cpu0_size);
 }

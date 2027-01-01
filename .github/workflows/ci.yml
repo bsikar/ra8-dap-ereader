@@ -5,7 +5,7 @@ on:
   push:
     branches: [dev, main]
   pull_request:
-    branches: [dev]
+    branches: [dev, main]
   workflow_dispatch:
 
 concurrency:
@@ -39,6 +39,11 @@ jobs:
           python3 tools/verify_library_manifest.py --selftest
           python3 tools/check_driver_parity.py --selftest
           python3 tools/gen_release_sbom.py --selftest
+          python3 tools/optimize_rbook.py --selftest
+          python3 tools/build_dict_pack.py --selftest
+          python3 tools/push_elf_web.py --selftest
+          python3 tools/pack_fwapp.py --selftest
+          python3 examples/hello_fwapp/pack_fwapp.py --selftest
 
       - name: Enforce EPUB manifest, parity & deterministic SBOM
         shell: bash
@@ -73,14 +78,15 @@ jobs:
             zig fmt --check verify.zon
           fi
 
-      - name: Run standalone host unit tests
+      - name: Run pinned-deps host tests and freestanding build (build.zig.zon)
         shell: bash
         run: |
           set -euo pipefail
           zig build test --summary all
+          zig build freestanding --summary all
 
   freestanding-and-verify:
-    name: Full 12-lib + 7 E2E, freestanding ELFs & EIL
+    name: Full 16-lib + 7 E2E, freestanding ELFs & EIL
     needs: [build-and-test]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -138,7 +144,7 @@ jobs:
           rm -rf "${tmp}"
           echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
 
-      - name: Run 12-lib + 7 E2E suites and build freestanding MRAM ELFs
+      - name: Run full 16-lib + 7 E2E suites and build freestanding MRAM ELFs
         shell: bash
         run: |
           set -euo pipefail
@@ -165,24 +171,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d ra8-firmware/tools/ra8_verify ] && [ -f ra8-dap-ereader/verify.zon ]; then
-            zig build --build-file ra8-firmware/tools/ra8_verify/build.zig --release=safe
-            ./ra8-firmware/tools/ra8_verify/zig-out/bin/ra8_verify \
-              validate ra8-dap-ereader/verify.zon
-            ./ra8-firmware/tools/ra8_verify/zig-out/bin/ra8_verify manifest export-json \
-              --repo-root ra8-dap-ereader \
-              --out ra8-dap-ereader/zig-out/verify/manifest.json
-          fi
-          if [ -d ra8-firmware/tools/eil_harness ] && \
-            [ -f ra8-dap-ereader/zig-out/verify/manifest.json ]; then
-            zig build --build-file ra8-firmware/tools/eil_harness/build.zig \
-              --release=safe -Demu-optimize=ReleaseFast
-            ./ra8-firmware/tools/eil_harness/zig-out/bin/ra8_eil run \
-              --manifest ra8-dap-ereader/zig-out/verify/manifest.json \
-              --repo-root ra8-dap-ereader \
-              --artifacts ra8-dap-ereader/zig-out/eil-artifacts \
-              -j 2
-          fi
+          test -d ra8-firmware/tools/ra8_verify || { echo "ERROR: missing ra8-firmware/tools/ra8_verify" >&2; exit 1; }
+          test -f ra8-dap-ereader/verify.zon || { echo "ERROR: missing ra8-dap-ereader/verify.zon" >&2; exit 1; }
+          test -d ra8-firmware/tools/eil_harness || { echo "ERROR: missing ra8-firmware/tools/eil_harness" >&2; exit 1; }
+          zig build --build-file ra8-firmware/tools/ra8_verify/build.zig --release=safe
+          ./ra8-firmware/tools/ra8_verify/zig-out/bin/ra8_verify \
+            validate ra8-dap-ereader/verify.zon
+          ./ra8-firmware/tools/ra8_verify/zig-out/bin/ra8_verify manifest export-json \
+            --repo-root ra8-dap-ereader \
+            --out ra8-dap-ereader/zig-out/verify/manifest.json
+          test -f ra8-dap-ereader/zig-out/verify/manifest.json || { echo "ERROR: manifest export missing" >&2; exit 1; }
+          zig build --build-file ra8-firmware/tools/eil_harness/build.zig \
+            --release=safe -Demu-optimize=ReleaseFast
+          ./ra8-firmware/tools/eil_harness/zig-out/bin/ra8_eil run \
+            --manifest ra8-dap-ereader/zig-out/verify/manifest.json \
+            --repo-root ra8-dap-ereader \
+            --artifacts ra8-dap-ereader/zig-out/eil-artifacts \
+            -j 2
 
       - name: Upload EIL SARIF report
         if: always() && hashFiles('ra8-dap-ereader/zig-out/eil-artifacts/eil-results.sarif') != ''

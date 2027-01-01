@@ -468,14 +468,13 @@ pub fn WaveCHooks(
                     return true;
                 },
                 .image => {
-                    sys.camera_app.inner.handleAction(.open_gallery);
-                    for (sys.camera_app.inner.gal.entries[0..sys.camera_app.inner.gal.count], 0..) |*pe, idx| {
-                        if (std.ascii.eqlIgnoreCase(pe.path(), path)) {
-                            sys.camera_app.inner.handleAction(.{ .gallery_select = idx });
-                            break;
-                        }
+                    if (sys.hw_services.attached and sys.hw_services.sd_svc.isMounted()) {
+                        sys.hw_services.rebindIoPtrs();
+                        sys.hw_services.reloadCameraGallery(&sys.camera_app.inner);
                     }
+                    sys.camera_app.inner.pending_open_gallery = true;
                     sys.runtime.launchApp("camera") catch return false;
+                    sys.camera_app.inner.openPhotoPath(path);
                     return true;
                 },
                 .other => {

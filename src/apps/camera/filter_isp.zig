@@ -163,7 +163,7 @@ pub fn applyEvAndFilterToRggb8InPlace(
 
             const luma_raw: u8 = switch (mono_filter) {
                 .standard => unreachable,
-                .high_contrast => @intCast((77 * r + 150 * g + 29 * b + 128) >> 8),
+                .high_contrast, .document => @intCast((77 * r + 150 * g + 29 * b + 128) >> 8),
                 .yellow => @intCast((115 * r + 128 * g + 13 * b + 128) >> 8),
                 .red => @intCast((192 * r + 51 * g + 13 * b + 128) >> 8),
             };
@@ -222,4 +222,13 @@ test "Bayer8 EV bias and spectral monochrome filters transform pixels determinis
     var ev_buf = [_]u8{ 80, 80, 80, 80 };
     try std.testing.expect(!applyEvAndFilterToRggb8InPlace(&ev_buf, 2, 2, 3, .standard));
     try std.testing.expect(ev_buf[0] > 120);
+}
+
+test "RA8FW-2444: Bayer8 document/whiteboard preset produces high-contrast monochrome ink and paper" {
+    var ink = [_]u8{ 80, 80, 80, 80 };
+    var paper = [_]u8{ 185, 185, 185, 185 };
+    try std.testing.expect(applyEvAndFilterToRggb8InPlace(&ink, 2, 2, 0, .document));
+    try std.testing.expect(applyEvAndFilterToRggb8InPlace(&paper, 2, 2, 0, .document));
+    try std.testing.expect(ink[0] < 25);
+    try std.testing.expect(paper[0] > 235);
 }

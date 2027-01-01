@@ -7,8 +7,10 @@
 //! move folder picker, delete confirmation, and honest SD/error states.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const hooks = @import("root.zig");
 const bulk = @import("bulk.zig");
+const features = @import("features.zig");
 
 pub const max_name_len = hooks.max_name_len;
 pub const max_path_len = hooks.max_path_len;
@@ -20,6 +22,7 @@ pub const EntryKind = hooks.EntryKind;
 pub const FileKind = hooks.FileKind;
 pub const FileEntry = hooks.FileEntry;
 pub const FileError = hooks.FileError;
+pub const StorageSpace = hooks.StorageSpace;
 pub const FileOpsHook = hooks.FileOpsHook;
 pub const FsBackend = hooks.FsBackend;
 pub const OpenFileHook = hooks.OpenFileHook;
@@ -29,23 +32,39 @@ pub const TextInputHook = hooks.TextInputHook;
 pub const OptimizeError = hooks.OptimizeError;
 pub const OptimizeReport = hooks.OptimizeReport;
 pub const OptimizeFileHook = hooks.OptimizeFileHook;
+pub const TypeFilter = features.TypeFilter;
+pub const ClipboardOp = features.ClipboardOp;
+pub const ClipboardState = features.ClipboardState;
+pub const SearchResult = features.SearchResult;
 pub const isOptimizableExt = hooks.isOptimizableExt;
 pub const isValidEntryName = hooks.isValidEntryName;
 pub const normalizePath = hooks.normalizePath;
 pub const joinPath = hooks.joinPath;
 pub const parentPath = hooks.parentPath;
 pub const formatSize = hooks.formatSize;
+pub const formatModDate = hooks.formatModDate;
+pub const formatModDateTime = hooks.formatModDateTime;
+pub const formatStorageSpace = hooks.formatStorageSpace;
 
 pub const SortMode = enum(u8) {
     name,
     size,
     entry_type,
+    date,
 
     pub fn next(self: SortMode) SortMode {
         return switch (self) {
             .name => .size,
             .size => .entry_type,
-            .entry_type => .name,
+            .entry_type => .date,
+            .date => .name,
+        };
+    }
+
+    pub fn defaultAsc(self: SortMode) bool {
+        return switch (self) {
+            .name, .entry_type => true,
+            .size, .date => false,
         };
     }
 
@@ -54,6 +73,7 @@ pub const SortMode = enum(u8) {
             .name => "Name",
             .size => "Size",
             .entry_type => "Type",
+            .date => "Date",
         };
     }
 
@@ -62,6 +82,25 @@ pub const SortMode = enum(u8) {
             .name => "Sort: Name",
             .size => "Sort: Size",
             .entry_type => "Sort: Type",
+            .date => "Sort: Date",
+        };
+    }
+
+    pub fn shortLabelWithDir(self: SortMode, asc: bool) []const u8 {
+        return switch (self) {
+            .name => if (asc) "Name ^" else "Name v",
+            .size => if (asc) "Size ^" else "Size v",
+            .entry_type => if (asc) "Type ^" else "Type v",
+            .date => if (asc) "Date ^" else "Date v",
+        };
+    }
+
+    pub fn pillLabelWithDir(self: SortMode, asc: bool) []const u8 {
+        return switch (self) {
+            .name => if (asc) "Sort: Name ^" else "Sort: Name v",
+            .size => if (asc) "Sort: Size ^" else "Sort: Size v",
+            .entry_type => if (asc) "Sort: Type ^" else "Sort: Type v",
+            .date => if (asc) "Sort: Date ^" else "Sort: Date v",
         };
     }
 };
@@ -138,6 +177,10 @@ pub const ToastNotice = enum(u8) {
     optimize_verify_failed,
     optimize_unavailable,
     optimize_none_selected,
+    copied,
+    cut,
+    pasted,
+    clipboard_empty,
 
     pub fn fromFileError(err: FileError) ToastNotice {
         return switch (err) {
@@ -177,6 +220,10 @@ pub const ToastNotice = enum(u8) {
             .optimize_verify_failed => "Verify failed: original kept",
             .optimize_unavailable => "Optimize unavailable",
             .optimize_none_selected => "No EPUB/CBZ selected",
+            .copied => "COPIED TO CLIPBOARD",
+            .cut => "CUT TO CLIPBOARD",
+            .pasted => "PASTED",
+            .clipboard_empty => "Clipboard empty",
         };
     }
 };
@@ -193,7 +240,14 @@ pub const Action = union(enum) {
     navigate_up,
     quick_jump: QuickJump,
     cycle_sort,
+    toggle_sort_dir,
     set_sort: SortMode,
+    set_type_filter: TypeFilter,
+    open_search,
+    close_search,
+    toggle_search_recursive,
+    set_search_query: []const u8,
+    clear_search,
     activate_row: usize,
     open_action_sheet: usize,
     next_page,
@@ -203,6 +257,8 @@ pub const Action = union(enum) {
     action_sheet_optimize,
     action_sheet_rename,
     action_sheet_move,
+    action_sheet_copy,
+    action_sheet_cut,
     action_sheet_delete,
     action_sheet_info,
     action_sheet_cancel,
@@ -213,9 +269,14 @@ pub const Action = union(enum) {
     bulk_toggle_row: usize,
     bulk_select_all,
     bulk_clear_selection,
+    bulk_copy,
+    bulk_cut,
     bulk_move,
     bulk_delete,
     bulk_optimize,
+    clipboard_paste,
+    clipboard_clear,
+    optimize_toggle_keep_original,
     optimize_confirm,
     optimize_cancel,
     text_input_char: u8,
@@ -229,6 +290,7 @@ pub const Action = union(enum) {
     move_prev_page,
     move_confirm,
     move_cancel,
+    delete_toggle_recursive,
     delete_confirm,
     delete_cancel,
     dismiss_toast,
@@ -267,18 +329,38 @@ pub const FilesApp = struct {
     bulk_move_pending: bool = false,
     bulk_delete_pending: bool = false,
     optimize_bulk_pending: bool = false,
+    delete_recursive: bool = false,
+    optimize_keep_original: bool = false,
 
     sort_mode: SortMode = .name,
+    sort_asc: bool = true,
+    type_filter: TypeFilter = .all,
     page_index: usize = 0,
     rows_per_page: usize = 10,
 
     modal: ModalState = .none,
     selected_entry_idx: usize = 0,
 
+    kb: ui_gfx.keyboard.KeyboardState = .{},
     input_purpose: TextInputPurpose = .new_folder,
     input_buf: [max_name_len]u8 = @splat(0),
     input_len: u8 = 0,
     external_keyboard_active: bool = false,
+
+    search_buf: [max_name_len]u8 = @splat(0),
+    search_len: u8 = 0,
+    search_recursive: bool = false,
+    search_bar_open: bool = false,
+    filtered_indices: [max_dir_entries]u16 = @splat(0),
+    filtered_count: usize = 0,
+    search_results: [features.max_search_results]SearchResult = @splat(.{}),
+    search_result_count: usize = 0,
+    search_scan_buf: [16]FileEntry = @splat(.{}),
+
+    clipboard: ClipboardState = .{},
+    storage_free_bytes: u64 = 0,
+    storage_total_bytes: u64 = 0,
+    storage_valid: bool = false,
 
     move_targets: [max_move_targets]MoveTarget = @splat(.{}),
     move_target_count: usize = 0,
@@ -310,6 +392,8 @@ pub const FilesApp = struct {
     pub fn initInPlace(self: *FilesApp) void {
         @memset(std.mem.asBytes(self), 0);
         self.optimize_hook = null;
+        self.kb = .{};
+        self.sort_asc = true;
         self.path_buf[0] = '/';
         self.path_len = 1;
         self.rows_per_page = 10;
@@ -320,82 +404,87 @@ pub const FilesApp = struct {
     pub fn attachFileOps(self: *FilesApp, hook: FileOpsHook) void {
         self.file_ops = hook;
     }
-
     pub fn attachFsBackend(self: *FilesApp, hook: FsBackend) void {
         self.file_ops = hook;
     }
-
     pub fn attachOpenFileHook(self: *FilesApp, hook: OpenFileHook) void {
         self.open_hook = hook;
     }
-
     pub fn attachLaunchHomeHook(self: *FilesApp, hook: LaunchHomeHook) void {
         self.launch_home = hook;
     }
-
     pub fn attachTextInputHook(self: *FilesApp, hook: TextInputHook) void {
         self.text_input_hook = hook;
     }
-
     pub fn setOptimizeHook(self: *FilesApp, hook: ?OptimizeFileHook) void {
         self.optimize_hook = hook;
     }
-
+    pub fn setStorageSpace(self: *FilesApp, free_bytes: u64, total_bytes: u64) void {
+        self.storage_free_bytes = free_bytes;
+        self.storage_total_bytes = total_bytes;
+        self.storage_valid = total_bytes > 0;
+        self.dirty_refresh = .fast_du;
+    }
     pub fn enterBulkMode(self: *FilesApp) void {
         bulk.enterBulkMode(self);
     }
-
     pub fn exitBulkMode(self: *FilesApp) void {
         bulk.exitBulkMode(self);
     }
-
     pub fn toggleSelectIndex(self: *FilesApp, idx: usize) void {
         bulk.toggleSelectIndex(self, idx);
     }
-
     pub fn isIndexSelected(self: *const FilesApp, idx: usize) bool {
         return idx < self.entry_count and self.selected_flags[idx];
     }
-
     pub fn selectAll(self: *FilesApp) void {
         bulk.selectAll(self);
     }
-
     pub fn clearSelection(self: *FilesApp) void {
         bulk.clearSelection(self);
     }
-
     pub fn selectedCount(self: *const FilesApp) usize {
         return bulk.selectedCount(self);
     }
-
     pub fn selectedOptimizableCount(self: *const FilesApp) usize {
         return bulk.selectedOptimizableCount(self);
     }
-
     pub fn isSelectedEntryOptimizable(self: *const FilesApp) bool {
         const e = self.selectedEntry() orelse return false;
         return !e.is_dir and hooks.isOptimizableExt(e.name());
     }
-
+    pub fn hasSelectedDirForDelete(self: *const FilesApp) bool {
+        if (self.bulk_delete_pending) {
+            for (0..self.entry_count) |i| {
+                if (self.selected_flags[i] and self.entries[i].is_dir) return true;
+            }
+            return false;
+        }
+        return if (self.selectedEntry()) |e| e.is_dir else false;
+    }
     pub fn startBulkMove(self: *FilesApp) void {
         bulk.startBulkMove(self);
     }
-
     pub fn startBulkDelete(self: *FilesApp) void {
         bulk.startBulkDelete(self);
     }
-
     pub fn startBulkOptimize(self: *FilesApp) void {
         bulk.startBulkOptimize(self);
     }
-
     pub fn confirmBulkDelete(self: *FilesApp) void {
         bulk.confirmBulkDelete(self);
     }
-
     pub fn confirmOptimize(self: *FilesApp) void {
         bulk.confirmOptimize(self);
+    }
+    pub fn syncFromKeyboard(self: *FilesApp) void {
+        features.syncFromKeyboard(self);
+    }
+    pub fn clearSearchState(self: *FilesApp) void {
+        self.search_len = 0;
+        self.search_recursive = false;
+        self.search_bar_open = false;
+        self.search_result_count = 0;
     }
 
     pub fn toastText(self: *const FilesApp) []const u8 {
@@ -411,6 +500,10 @@ pub const FilesApp = struct {
         }
         if (self.rows_per_page == 0) self.rows_per_page = 10;
         if (self.move_rows_per_page == 0) self.move_rows_per_page = 6;
+        if (self.kb.max_len == 0) {
+            self.kb = .{};
+            self.sort_asc = true;
+        }
         self.active = true;
         self.exit_requested = false;
         self.modal = .none;
@@ -456,6 +549,53 @@ pub const FilesApp = struct {
         return self.input_buf[0..self.input_len];
     }
 
+    pub fn searchQuery(self: *const FilesApp) []const u8 {
+        return self.search_buf[0..self.search_len];
+    }
+
+    pub fn isSearchBarVisible(self: *const FilesApp) bool {
+        return self.search_bar_open or self.search_len > 0 or self.search_recursive;
+    }
+
+    pub fn isRecursiveSearchActive(self: *const FilesApp) bool {
+        return self.search_recursive and self.search_len > 0;
+    }
+
+    pub fn isViewFiltered(self: *const FilesApp) bool {
+        return self.type_filter != .all or self.search_len > 0;
+    }
+
+    pub fn visibleCount(self: *const FilesApp) usize {
+        if (self.isRecursiveSearchActive()) return self.search_result_count;
+        if (self.isViewFiltered()) return self.filtered_count;
+        return self.entry_count;
+    }
+
+    pub fn visibleToRawIndex(self: *const FilesApp, vis_idx: usize) ?usize {
+        if (self.isRecursiveSearchActive()) return null;
+        if (self.isViewFiltered()) {
+            if (vis_idx >= self.filtered_count) return null;
+            const raw: usize = self.filtered_indices[vis_idx];
+            return if (raw < self.entry_count) raw else null;
+        }
+        return if (vis_idx < self.entry_count) vis_idx else null;
+    }
+
+    pub fn visibleEntry(self: *const FilesApp, vis_idx: usize) ?*const FileEntry {
+        if (self.isRecursiveSearchActive()) {
+            return if (vis_idx < self.search_result_count) &self.search_results[vis_idx].entry else null;
+        }
+        const raw = self.visibleToRawIndex(vis_idx) orelse return null;
+        return &self.entries[raw];
+    }
+
+    pub fn visibleEntryDir(self: *const FilesApp, vis_idx: usize) []const u8 {
+        if (self.isRecursiveSearchActive() and vis_idx < self.search_result_count) {
+            return self.search_results[vis_idx].dirPath();
+        }
+        return self.currentPath();
+    }
+
     pub fn selectedEntry(self: *const FilesApp) ?*const FileEntry {
         if (self.entry_count == 0 or self.selected_entry_idx >= self.entry_count) return null;
         return &self.entries[self.selected_entry_idx];
@@ -470,7 +610,7 @@ pub const FilesApp = struct {
     }
 
     pub fn pageCount(self: *const FilesApp) usize {
-        return pageCountFor(self.entry_count, self.rows_per_page);
+        return pageCountFor(self.visibleCount(), self.rows_per_page);
     }
 
     pub fn pageCountFor(total: usize, per_page: usize) usize {
@@ -485,7 +625,7 @@ pub const FilesApp = struct {
 
     pub fn pageStartIndex(self: *const FilesApp, per_page: usize) usize {
         const step = @max(per_page, 1);
-        const total_pages = pageCountFor(self.entry_count, step);
+        const total_pages = pageCountFor(self.visibleCount(), step);
         const clamped_page = @min(self.page_index, total_pages - 1);
         return clamped_page * step;
     }
@@ -537,257 +677,7 @@ pub const FilesApp = struct {
     }
 
     pub fn handleAction(self: *FilesApp, action: Action) void {
-        switch (action) {
-            .refresh => {
-                self.refreshDir(true);
-                self.dirty_refresh = .quality_gc16;
-            },
-            .navigate_to => |target| self.navigateToPath(target),
-            .navigate_up => {
-                if (self.isAtRoot()) return;
-                var parent_buf: [max_path_len]u8 = undefined;
-                self.navigateToPath(parentPath(self.currentPath(), &parent_buf));
-            },
-            .quick_jump => |qj| self.navigateToPath(qj.path()),
-            .cycle_sort => {
-                self.sort_mode = self.sort_mode.next();
-                self.sortEntries();
-                self.page_index = 0;
-                self.dirty_refresh = .fast_du;
-            },
-            .set_sort => |mode| {
-                self.sort_mode = mode;
-                self.sortEntries();
-                self.page_index = 0;
-                self.dirty_refresh = .fast_du;
-            },
-            .activate_row => |row_idx| {
-                const abs_idx = self.pageStartIndex(self.rows_per_page) + row_idx;
-                if (abs_idx >= self.entry_count) return;
-                self.selected_entry_idx = abs_idx;
-                self.activateSelectedEntry();
-            },
-            .open_action_sheet => |row_idx| {
-                const abs_idx = self.pageStartIndex(self.rows_per_page) + row_idx;
-                if (abs_idx >= self.entry_count) return;
-                self.selected_entry_idx = abs_idx;
-                self.modal = .action_sheet;
-                self.dirty_refresh = .fast_du;
-            },
-            .next_page => {
-                if (self.page_index + 1 < self.pageCount()) {
-                    self.page_index += 1;
-                    self.dirty_refresh = .fast_du;
-                    self.settle_gc16_ms = page_settle_delay_ms;
-                }
-            },
-            .prev_page => {
-                if (self.page_index > 0) {
-                    self.page_index -= 1;
-                    self.dirty_refresh = .fast_du;
-                    self.settle_gc16_ms = page_settle_delay_ms;
-                }
-            },
-            .jump_pages => |delta| {
-                const total = self.pageCount();
-                if (total > 0 and delta != 0) {
-                    const next_idx: usize = if (delta > 0)
-                        @min(self.page_index +| @as(usize, @intCast(delta)), total - 1)
-                    else
-                        self.page_index -| @as(usize, @intCast(-@as(i32, delta)));
-                    if (next_idx != self.page_index) {
-                        self.page_index = next_idx;
-                        self.dirty_refresh = .fast_du;
-                        self.settle_gc16_ms = page_settle_delay_ms;
-                    }
-                }
-            },
-            .action_sheet_open => {
-                if (self.modal != .action_sheet) return;
-                self.modal = .none;
-                self.activateSelectedEntry();
-            },
-            .action_sheet_optimize => {
-                if (self.modal != .action_sheet) return;
-                bulk.startSingleOptimize(self);
-            },
-            .action_sheet_rename => {
-                if (self.modal != .action_sheet) return;
-                const entry = self.selectedEntry() orelse {
-                    self.modal = .none;
-                    return;
-                };
-                self.beginTextInput(.rename_entry, entry.name());
-            },
-            .action_sheet_move => {
-                if (self.modal != .action_sheet) return;
-                if (self.selectedEntry() == null) {
-                    self.modal = .none;
-                    return;
-                }
-                self.bulk_move_pending = false;
-                bulk.buildMoveTargets(self);
-                self.modal = .move_picker;
-                self.dirty_refresh = .fast_du;
-            },
-            .action_sheet_delete => {
-                if (self.modal != .action_sheet) return;
-                if (self.selectedEntry() == null) {
-                    self.modal = .none;
-                    return;
-                }
-                self.bulk_delete_pending = false;
-                self.modal = .delete_confirm;
-                self.dirty_refresh = .fast_du;
-            },
-            .action_sheet_info => {
-                if (self.modal != .action_sheet) return;
-                if (self.selectedEntry() == null) {
-                    self.modal = .none;
-                    return;
-                }
-                self.modal = .info_sheet;
-                self.dirty_refresh = .fast_du;
-            },
-            .action_sheet_cancel => {
-                if (self.modal == .action_sheet) {
-                    self.modal = .none;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .info_close => {
-                if (self.modal == .info_sheet) {
-                    self.modal = .none;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .open_new_folder => {
-                if (!self.sd_mounted) {
-                    self.showToast(.sd_not_mounted);
-                    return;
-                }
-                self.beginTextInput(.new_folder, "");
-            },
-            .enter_bulk_mode => {
-                if (!self.sd_mounted) {
-                    self.showToast(.sd_not_mounted);
-                    return;
-                }
-                self.enterBulkMode();
-            },
-            .exit_bulk_mode => self.exitBulkMode(),
-            .bulk_toggle_row => |row_idx| {
-                const abs_idx = self.pageStartIndex(self.rows_per_page) + row_idx;
-                self.toggleSelectIndex(abs_idx);
-            },
-            .bulk_select_all => self.selectAll(),
-            .bulk_clear_selection => self.clearSelection(),
-            .bulk_move => self.startBulkMove(),
-            .bulk_delete => self.startBulkDelete(),
-            .bulk_optimize => self.startBulkOptimize(),
-            .optimize_confirm => self.confirmOptimize(),
-            .optimize_cancel => {
-                if (self.modal == .optimize_confirm) {
-                    self.modal = .none;
-                    self.optimize_bulk_pending = false;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .text_input_char => |ch| {
-                if (self.modal != .text_input) return;
-                if (ch < 0x20 or ch > 0x7E or ch == '/' or ch == '\\') return;
-                if (self.input_len < max_name_len) {
-                    self.input_buf[self.input_len] = ch;
-                    self.input_len += 1;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .text_input_backspace => {
-                if (self.modal == .text_input and self.input_len > 0) {
-                    self.input_len -= 1;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .text_input_clear => {
-                if (self.modal == .text_input and self.input_len > 0) {
-                    self.input_len = 0;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .text_input_set => |text| {
-                if (self.modal != .text_input) return;
-                const n = @min(text.len, max_name_len);
-                @memcpy(self.input_buf[0..n], text[0..n]);
-                self.input_len = @intCast(n);
-                self.dirty_refresh = .fast_du;
-            },
-            .text_input_confirm => {
-                if (self.modal == .text_input) self.confirmTextInput();
-            },
-            .text_input_cancel => {
-                if (self.modal == .text_input) {
-                    self.modal = .none;
-                    self.external_keyboard_active = false;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .move_select_target => |row_idx| {
-                if (self.modal != .move_picker) return;
-                const abs_idx = self.move_page_index * @max(self.move_rows_per_page, 1) + row_idx;
-                if (abs_idx < self.move_target_count) {
-                    self.move_selected_idx = abs_idx;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .move_next_page => {
-                if (self.modal == .move_picker and self.move_page_index + 1 < self.movePageCount()) {
-                    self.move_page_index += 1;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .move_prev_page => {
-                if (self.modal == .move_picker and self.move_page_index > 0) {
-                    self.move_page_index -= 1;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .move_confirm => {
-                if (self.modal == .move_picker) bulk.confirmMove(self);
-            },
-            .move_cancel => {
-                if (self.modal == .move_picker) {
-                    self.modal = .none;
-                    self.bulk_move_pending = false;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .delete_confirm => {
-                if (self.modal == .delete_confirm) bulk.confirmDelete(self);
-            },
-            .delete_cancel => {
-                if (self.modal == .delete_confirm) {
-                    self.modal = .none;
-                    self.bulk_delete_pending = false;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .dismiss_toast => {
-                if (self.toast != .none) {
-                    self.toast = .none;
-                    self.toast_ttl_ms = 0;
-                    self.toast_msg_len = 0;
-                    self.dirty_refresh = .fast_du;
-                }
-            },
-            .go_home => {
-                self.modal = .none;
-                self.external_keyboard_active = false;
-                self.exitBulkMode();
-                self.exit_requested = true;
-                if (self.launch_home.go_home) |cb| cb(self.launch_home.ctx);
-                self.dirty_refresh = .quality_gc16;
-            },
-        }
+        features.handleAction(self, action);
     }
 
     pub fn showToast(self: *FilesApp, notice: ToastNotice) void {
@@ -804,6 +694,18 @@ pub const FilesApp = struct {
         self.toast_msg_len = @intCast(n);
         self.toast_ttl_ms = if (notice == .none) 0 else default_toast_ttl_ms;
         self.dirty_refresh = .fast_du;
+    }
+
+    pub fn clampPagePublic(self: *FilesApp) void {
+        self.clampPage();
+    }
+
+    pub fn activateSelectedEntryPublic(self: *FilesApp) void {
+        self.activateSelectedEntry();
+    }
+
+    pub fn navigateToPathPublic(self: *FilesApp, target: []const u8) void {
+        self.navigateToPath(target);
     }
 
     fn clampPage(self: *FilesApp) void {
@@ -848,7 +750,11 @@ pub const FilesApp = struct {
         self.sd_mounted = true;
         self.setCurrentPath(norm);
         self.exitBulkMode();
+        self.type_filter = .all;
+        self.clearSearchState();
+        features.refreshStorageAndDirCounts(self);
         self.sortEntries();
+        features.rebuildVisibleView(self);
         self.page_index = 0;
         self.selected_entry_idx = 0;
         self.modal = .none;
@@ -859,6 +765,7 @@ pub const FilesApp = struct {
         const list_fn = self.file_ops.list_dir orelse {
             self.sd_mounted = false;
             self.entry_count = 0;
+            self.storage_valid = false;
             if (report_error_toast) self.showToast(.sd_not_mounted);
             return;
         };
@@ -867,6 +774,7 @@ pub const FilesApp = struct {
             if (err == error.SdNotMounted) {
                 self.sd_mounted = false;
                 self.entry_count = 0;
+                self.storage_valid = false;
             }
             if (report_error_toast) self.showToast(ToastNotice.fromFileError(err));
             return;
@@ -874,7 +782,9 @@ pub const FilesApp = struct {
 
         self.entry_count = @min(count, max_dir_entries);
         self.sd_mounted = true;
+        features.refreshStorageAndDirCounts(self);
         self.sortEntries();
+        features.rebuildVisibleView(self);
         self.clampPage();
         if (self.selected_entry_idx >= self.entry_count) {
             self.selected_entry_idx = if (self.entry_count > 0) self.entry_count - 1 else 0;
@@ -898,10 +808,6 @@ pub const FilesApp = struct {
         }
     }
 
-    fn beginTextInput(self: *FilesApp, purpose: TextInputPurpose, initial: []const u8) void {
-        bulk.beginTextInput(self, purpose, initial);
-    }
-
     pub fn handleOpError(self: *FilesApp, err: FileError, close_modal: bool) void {
         if (err == error.SdNotMounted) {
             self.sd_mounted = false;
@@ -915,42 +821,10 @@ pub const FilesApp = struct {
         self.showToast(ToastNotice.fromFileError(err));
     }
 
-    fn confirmTextInput(self: *FilesApp) void {
-        bulk.confirmTextInput(self);
-    }
-
     fn sortEntries(self: *FilesApp) void {
-        if (self.entry_count <= 1) return;
-        const slice = self.entries[0..self.entry_count];
-        var i: usize = 1;
-        while (i < slice.len) : (i += 1) {
-            const key = slice[i];
-            const key_sel = self.selected_flags[i];
-            var j: usize = i;
-            while (j > 0 and entryLessThan(self.sort_mode, key, slice[j - 1])) : (j -= 1) {
-                slice[j] = slice[j - 1];
-                self.selected_flags[j] = self.selected_flags[j - 1];
-            }
-            slice[j] = key;
-            self.selected_flags[j] = key_sel;
-        }
+        features.sortEntries(self);
     }
 };
-
-fn entryLessThan(mode: SortMode, a: FileEntry, b: FileEntry) bool {
-    if (a.is_dir != b.is_dir) return a.is_dir;
-    return switch (mode) {
-        .name => hooks.compareNamesIgnoreCase(a.name(), b.name()) == .lt,
-        .size => if (a.size_bytes != b.size_bytes)
-            a.size_bytes > b.size_bytes
-        else
-            hooks.compareNamesIgnoreCase(a.name(), b.name()) == .lt,
-        .entry_type => if (@backingInt(a.kind) != @backingInt(b.kind))
-            @backingInt(a.kind) < @backingInt(b.kind)
-        else
-            hooks.compareNamesIgnoreCase(a.name(), b.name()) == .lt,
-    };
-}
 
 test "files defaults honestly without attached hooks: no fabricated entries, SD unmounted" {
     var app = FilesApp.init();
@@ -1515,4 +1389,146 @@ test "files pagination uses fast_du with 400ms GC16 settle, supports +/-5 page j
 
     app.handleAction(.{ .jump_pages = -5 });
     try std.testing.expectEqual(@as(usize, 1), app.page_index);
+}
+
+test "files sort direction (Name/Size/Type/Date asc/desc), type filters, recursive search, timestamps, and dir counts" {
+    const ExtraFs = struct {
+        copied_n: u32 = 0,
+        moved_n: u32 = 0,
+        rmdir_rec_n: u32 = 0,
+        last_dst_name_buf: [max_name_len]u8 = @splat(0),
+        last_dst_name_len: usize = 0,
+        last_opened_buf: [max_path_len]u8 = @splat(0),
+        last_opened_len: usize = 0,
+
+        fn listDir(_: ?*anyopaque, dir_path: []const u8, out: []FileEntry) FileError!usize {
+            const d1: u16 = ((2025 - 1980) << 9) | (1 << 5) | 10;
+            const d2: u16 = ((2026 - 1980) << 9) | (4 << 5) | 12;
+            if (std.mem.eql(u8, dir_path, "/")) {
+                out[0] = FileEntry.initWithMeta("BOOKS", 0, true, null, d1, 0);
+                out[1] = FileEntry.initWithMeta("zeta.epub", 500, false, null, d1, 0);
+                out[2] = FileEntry.initWithMeta("alpha.flac", 9000, false, null, d2, (14 << 11) | (30 << 5));
+                out[3] = FileEntry.initWithMeta("mid.jpg", 2000, false, null, d2, 0);
+                return 4;
+            }
+            if (std.mem.eql(u8, dir_path, "/BOOKS")) {
+                out[0] = FileEntry.initWithMeta("hidden_dune.epub", 4096, false, null, d2, 0);
+                return 1;
+            }
+            return 0;
+        }
+        fn countDir(_: ?*anyopaque, dir_path: []const u8) FileError!u16 {
+            return if (std.mem.eql(u8, dir_path, "/BOOKS")) 1 else 0;
+        }
+        fn storageSpace(_: ?*anyopaque) FileError!StorageSpace {
+            return .{ .free_bytes = 18 * 1024 * 1024 * 1024, .total_bytes = 64 * 1024 * 1024 * 1024 };
+        }
+        fn copyEntry(ctx: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, dst_name: []const u8) FileError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.copied_n += 1;
+            const n = @min(dst_name.len, self.last_dst_name_buf.len);
+            @memcpy(self.last_dst_name_buf[0..n], dst_name[0..n]);
+            self.last_dst_name_len = n;
+        }
+        fn moveEntry(ctx: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8) FileError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.moved_n += 1;
+        }
+        fn renameEntry(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8) FileError!void {}
+        fn rmdirRec(ctx: ?*anyopaque, _: []const u8, _: []const u8) FileError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.rmdir_rec_n += 1;
+        }
+        fn openFile(ctx: ?*anyopaque, _: FileKind, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(path.len, self.last_opened_buf.len);
+            @memcpy(self.last_opened_buf[0..n], path[0..n]);
+            self.last_opened_len = n;
+            return true;
+        }
+    };
+
+    var fs = ExtraFs{};
+    var app: FilesApp = undefined;
+    app.initInPlace();
+    app.attachFileOps(.{
+        .ctx = &fs,
+        .list_dir = ExtraFs.listDir,
+        .count_dir = ExtraFs.countDir,
+        .storage_space = ExtraFs.storageSpace,
+        .copy_entry = ExtraFs.copyEntry,
+        .move = ExtraFs.moveEntry,
+        .rename = ExtraFs.renameEntry,
+        .rmdir_recursive = ExtraFs.rmdirRec,
+    });
+    app.attachOpenFileHook(.{ .ctx = &fs, .open_fn = ExtraFs.openFile });
+    app.onEnter();
+
+    // Folder item count cached & SD storage space populated.
+    try std.testing.expectEqual(@as(?u16, 1), app.entries[0].item_count);
+    try std.testing.expect(app.storage_valid);
+    var sp_buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("18.0 GiB free / 64.0 GiB", formatStorageSpace(&sp_buf, app.storage_free_bytes, app.storage_total_bytes));
+    var dt_buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("2026-04-12 14:30", formatModDateTime(&dt_buf, app.entries[1].mod_date, app.entries[1].mod_time));
+
+    // Name asc -> Name desc reverses file order while keeping dirs first.
+    try std.testing.expectEqualStrings("alpha.flac", app.entries[1].name());
+    try std.testing.expectEqualStrings("Sort: Name ^", app.sort_mode.pillLabelWithDir(app.sort_asc));
+    app.handleAction(.toggle_sort_dir);
+    try std.testing.expectEqualStrings("Sort: Name v", app.sort_mode.pillLabelWithDir(app.sort_asc));
+    try std.testing.expectEqualStrings("BOOKS", app.entries[0].name());
+    try std.testing.expectEqualStrings("zeta.epub", app.entries[1].name());
+
+    // Date sort puts newest file first by default.
+    app.handleAction(.{ .set_sort = .date });
+    try std.testing.expect(!app.sort_asc);
+    try std.testing.expectEqualStrings("alpha.flac", app.entries[1].name());
+
+    // In-folder type filter chips filter visible view without mutating entry_count.
+    app.handleAction(.{ .set_type_filter = .books });
+    try std.testing.expectEqual(@as(usize, 1), app.visibleCount());
+    try std.testing.expectEqualStrings("zeta.epub", app.visibleEntry(0).?.name());
+    app.handleAction(.{ .set_type_filter = .all });
+    try std.testing.expectEqual(@as(usize, 4), app.visibleCount());
+
+    // Recursive SD search finds nested /BOOKS/hidden_dune.epub and opens its full nested path.
+    app.handleAction(.{ .set_search_query = "hidden_dune" });
+    try std.testing.expectEqual(@as(usize, 0), app.visibleCount());
+    app.handleAction(.toggle_search_recursive);
+    try std.testing.expectEqual(@as(usize, 1), app.visibleCount());
+    try std.testing.expectEqualStrings("/BOOKS", app.visibleEntryDir(0));
+    app.handleAction(.{ .activate_row = 0 });
+    try std.testing.expectEqualStrings("/BOOKS/hidden_dune.epub", fs.last_opened_buf[0..fs.last_opened_len]);
+    app.handleAction(.clear_search);
+
+    // Same-folder Copy + Paste auto-suffixes `_copy`, and clipboard persists after copy-paste.
+    app.handleAction(.{ .open_action_sheet = 1 }); // alpha.flac
+    app.handleAction(.action_sheet_copy);
+    try std.testing.expect(app.clipboard.isActive());
+    app.handleAction(.clipboard_paste);
+    try std.testing.expectEqual(@as(u32, 1), fs.copied_n);
+    try std.testing.expectEqualStrings("alpha_copy.flac", fs.last_dst_name_buf[0..fs.last_dst_name_len]);
+    try std.testing.expect(app.clipboard.isActive());
+
+    // Cut persists across navigation to /BOOKS, executes move on paste, then clears clipboard.
+    app.handleAction(.{ .open_action_sheet = 1 });
+    app.handleAction(.action_sheet_cut);
+    app.handleAction(.{ .quick_jump = .books });
+    try std.testing.expect(app.clipboard.isActive());
+    app.handleAction(.clipboard_paste);
+    try std.testing.expectEqual(@as(u32, 1), fs.moved_n);
+    try std.testing.expect(!app.clipboard.isActive());
+
+    // Keep-original optimize fallback uses copy_entry + optimize_fn + rename even without optimize_keep_fn.
+    var opt = MockOptimizer{};
+    app.setOptimizeHook(opt.hook());
+    app.handleAction(.{ .open_action_sheet = 0 }); // hidden_dune.epub
+    app.handleAction(.action_sheet_optimize);
+    app.handleAction(.optimize_toggle_keep_original);
+    try std.testing.expect(app.optimize_keep_original);
+    app.confirmOptimize();
+    try std.testing.expectEqual(@as(u32, 1), opt.calls);
+    try std.testing.expectEqual(@as(u32, 2), fs.copied_n);
+    try std.testing.expectEqualStrings("Saved .RBOOK (original kept)", app.toastText());
 }

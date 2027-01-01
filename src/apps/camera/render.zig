@@ -12,8 +12,10 @@ const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const cam_app = @import("app.zig");
 const cam_gallery = @import("gallery.zig");
+const cam_tools = @import("gallery_tools.zig");
 const cam_layout = @import("layout.zig");
 const cam_sensor = @import("sensor.zig");
+const gal_render = @import("render_gallery.zig");
 
 const Rect = ui_gfx.Rect;
 const Color = ui_gfx.Color;
@@ -38,50 +40,6 @@ const HistogramData = struct {
     clip_high: bool = false,
 };
 
-fn drawBackPillCompat(ctx: RenderCtx, rect: Rect, label: []const u8) void {
-    if (@hasDecl(ui_gfx.chrome, "drawBackPill")) {
-        ui_gfx.chrome.drawBackPill(ctx, rect, label);
-        return;
-    }
-    const br = rect.clamp(ctx.surf.width(), ctx.surf.height());
-    if (br.w < 24 or br.h < 20) return;
-    const th = ctx.theme;
-    const rad = @min(th.radius_pill, br.h / 2);
-    ui_gfx.fillRoundedRect(ctx.surf, br, rad, th.bg);
-    ui_gfx.strokeRoundedRect(ctx.surf, br, rad, 2, th.border_strong);
-    const icon_sz: u16 = @min(@max(br.h -| 20, 14), 22);
-    const iy: u16 = br.y +| (br.h -| icon_sz) / 2;
-    if (br.w >= 76 and label.len > 0) {
-        const ix: u16 = br.x +| 12;
-        ui_gfx.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
-        const lbl_x = ix +| icon_sz +| 4;
-        const lbl_r = Rect.init(lbl_x, br.y, br.right() -| (lbl_x +| 8), br.h);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lbl_r, label, .center, th.ink, th.bg);
-    } else {
-        const ix: u16 = br.x +| (br.w -| icon_sz) / 2;
-        ui_gfx.drawIcon(ctx.surf, .back, ix, iy, icon_sz, th.ink, th.bg);
-    }
-}
-
-fn writeUintZeroPad(w: *ui_gfx.fmt.SliceWriter, val: u64, min_width: usize) void {
-    var tmp: [20]u8 = undefined;
-    var v = val;
-    var i: usize = tmp.len;
-    if (v == 0) {
-        i -= 1;
-        tmp[i] = '0';
-    } else {
-        while (v > 0) : (v /= 10) {
-            i -= 1;
-            tmp[i] = @intCast('0' + (v % 10));
-        }
-    }
-    const digits = tmp.len - i;
-    var pad: usize = digits;
-    while (pad < min_width) : (pad += 1) w.writeByte('0');
-    w.writeSlice(tmp[i..]);
-}
-
 pub const Renderer = struct {
     pub noinline fn draw(app: *const cam_app.CameraApp, ctx: RenderCtx) RenderStats {
         const surf = ctx.surf;
@@ -90,7 +48,10 @@ pub const Renderer = struct {
 
         return switch (app.screen) {
             .viewfinder => drawViewfinder(app, ctx, &lo),
-            .gallery => drawGallery(app, ctx, &lo),
+            .gallery => blk: {
+                const gs = gal_render.drawGallery(app, ctx, &lo);
+                break :blk .{ .screen = .gallery, .modal_drawn = gs.modal_drawn };
+            },
         };
     }
 
@@ -99,36 +60,41 @@ pub const Renderer = struct {
         const surf = ctx.surf;
         const th = ctx.theme;
 
-        // 1. Top monochrome rangefinder exposure HUD strip
+        // 1. Top monochrome rangefinder exposure & readiness HUD strip
         drawExposureHud(app, ctx, lo);
 
-        // 2. Full-bleed IMX708 viewfinder (live preview buffer or honest standby)
+        // 2. Aspect-ratio preserved IMX708 viewfinder (live preview buffer or honest standby/cooldown)
         const vf = lo.viewfinder;
         if (vf.w >= 32 and vf.h >= 32) {
             if (app.has_preview) {
-                drawBufferedPreview(app, surf, vf);
+                const fit = drawBufferedPreview(app, surf, th.surface_alt, vf);
 
-                // Rule-of-thirds dashed grid + double-halo corner framing ticks
-                if (vf.w >= 96 and vf.h >= 96) {
-                    const third_x = vf.w / 3;
-                    const third_y = vf.h / 3;
+                // Toggleable 3x3 Rule-of-Thirds / Document-Scan framing grid + corner framing ticks
+                if (fit.w >= 96 and fit.h >= 96 and app.grid_mode != .off) {
+                    const third_x = fit.w / 3;
+                    const third_y = fit.h / 3;
                     const grid_hi = th.bg;
                     const grid_lo = th.muted;
-                    drawDashedVLine(surf, vf.x +| third_x, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
-                    drawDashedVLine(surf, vf.x +| third_x * 2, vf.y +| 24, vf.h -| 48, grid_hi, grid_lo);
-                    drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y, vf.w -| 48, grid_hi, grid_lo);
-                    drawDashedHLine(surf, vf.x +| 24, vf.y +| third_y * 2, vf.w -| 48, grid_hi, grid_lo);
+                    drawDashedVLine(surf, fit.x +| third_x, fit.y +| 12, fit.h -| 24, grid_hi, grid_lo);
+                    drawDashedVLine(surf, fit.x +| third_x * 2, fit.y +| 12, fit.h -| 24, grid_hi, grid_lo);
+                    drawDashedHLine(surf, fit.x +| 12, fit.y +| third_y, fit.w -| 24, grid_hi, grid_lo);
+                    drawDashedHLine(surf, fit.x +| 12, fit.y +| third_y * 2, fit.w -| 24, grid_hi, grid_lo);
+
+                    if (app.grid_mode == .document_frame and fit.w >= 140 and fit.h >= 140) {
+                        const doc_r = fit.insetXY(fit.w / 10, fit.h / 10);
+                        surf.strokeRect(doc_r, 2, th.bg);
+                        surf.strokeRect(doc_r.inset(2), 1, th.ink);
+                        drawCornerTicks(surf, doc_r, 28, 3, th.ink);
+                    }
 
                     if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
-                        const tick_hi = th.bg;
-                        const tick_lo = th.ink;
-                        drawCornerTicks(surf, lo.vf_frame, 24, 4, tick_hi);
-                        drawCornerTicks(surf, lo.vf_frame.inset(1), 22, 2, tick_lo);
+                        drawCornerTicks(surf, lo.vf_frame, 24, 4, th.bg);
+                        drawCornerTicks(surf, lo.vf_frame.inset(1), 22, 2, th.ink);
                     }
                 }
 
-                // Live 32-bin luminance histogram widget (only drawn when live pixels exist)
-                if (!lo.vf_histogram.isEmpty()) {
+                // Toggleable live 32-bin luminance histogram widget
+                if (app.show_histogram and !lo.vf_histogram.isEmpty()) {
                     drawHistogramWidget(app, ctx, lo.vf_histogram);
                     stats.histogram_drawn = true;
                 }
@@ -140,23 +106,36 @@ pub const Renderer = struct {
                 drawStandbyViewfinder(app, ctx, lo);
             }
 
-            // Compact -2..0..+2 EV bias scale (real user EV setting)
+            // Interactive viewfinder toggles: HIST / GRID / TMR
+            drawViewfinderToggles(app, ctx, lo);
+
+            // Compact EV -2..0..+2 exposure bias slider
             if (!lo.vf_ev_scale.isEmpty()) {
                 drawEvScale(app, ctx, lo.vf_ev_scale);
             }
 
-            // Resolution & active monochrome filter micro-badge
+            // Interactive digital zoom pill (1.0x / 2.0x / 4.0x)
+            if (!lo.vf_zoom_pill.isEmpty()) {
+                drawZoomPill(app, ctx, lo.vf_zoom_pill);
+            }
+
+            // Interactive resolution picker pill ("3 MP v")
             if (!lo.vf_spec_badge.isEmpty()) {
                 drawSpecBadge(app, ctx, lo.vf_spec_badge);
             }
 
-            // Status / error notice toast (dynamically sized, centered cleanly in upper safe zone)
+            // Self-timer countdown overlay when armed (3s / 10s)
+            if (app.self_timer_remaining_ms > 0 and vf.w >= 140 and vf.h >= 140) {
+                drawSelfTimerBadge(app, ctx, vf);
+            }
+
+            // Status / error notice toast (with filename on save and cooldown hint)
             if (app.notice != .none and !lo.vf_notice.isEmpty()) {
-                drawViewfinderToast(app.notice, ctx, lo, app.has_preview);
+                drawViewfinderToast(app, ctx, lo, app.has_preview and app.show_histogram);
             }
         }
 
-        // 3. Monochrome film filter pill strip
+        // 3. Monochrome film filter pill strip + active filter tooltip
         if (!lo.filter_bar.isEmpty()) {
             drawFilterStrip(app, ctx, lo);
         }
@@ -175,7 +154,6 @@ pub const Renderer = struct {
         const vf = lo.viewfinder;
         surf.fillRect(vf, th.surface_alt);
 
-        // Subtle rangefinder corner framing ticks around standby frame
         if (lo.vf_frame.w >= 24 and lo.vf_frame.h >= 24) {
             drawCornerTicks(surf, lo.vf_frame, 24, 2, th.muted);
         }
@@ -187,18 +165,45 @@ pub const Renderer = struct {
             const title_r = Rect.init(vf.x +| 24, cy -| 8, vf.w -| 48, 38);
             const sub_r = Rect.init(vf.x +| 24, cy +| 34, vf.w -| 48, 28);
             const title_font = if (vf.w >= 400) ctx.font(.heading) else ctx.font(.body);
-            const title_txt = if (!app.sensor_ctrl.thermal.allowsCamera())
+
+            var sub_buf: [64]u8 = undefined;
+            const title_txt = if (app.burst_cooldown_active)
+                "CAMERA COOLDOWN (30s limit)"
+            else if (!app.sensor_ctrl.thermal.allowsCamera())
                 "Thermal Shutdown"
             else
-                "No Sensor Signal";
-            const sub_txt = if (!app.sensor_ctrl.thermal.allowsCamera())
-                "Camera rails powered off"
+                "Camera Standby";
+
+            const sub_txt: []const u8 = if (app.burst_cooldown_active) blk: {
+                var sw = ui_gfx.fmt.SliceWriter.init(&sub_buf);
+                if (app.cooldown_remaining_ms > 0) {
+                    const secs: u32 = (app.cooldown_remaining_ms + 999) / 1000;
+                    sw.writeSlice("Cooling (");
+                    sw.writeUint(secs);
+                    sw.writeSlice("s) - TAP TO RESUME");
+                } else {
+                    sw.writeSlice("TAP TO RESUME");
+                }
+                break :blk sw.written();
+            } else if (!app.sensor_ctrl.thermal.allowsCamera())
+                "Camera rails powered off - let device cool"
             else if (!app.sensor_ctrl.backend_attached)
-                "Camera Standby"
+                "No sensor signal detected"
             else
                 "Waiting for sensor frame";
+
             ui_gfx.drawTextAligned(surf, title_font, title_r, title_txt, .center, th.ink, th.surface_alt);
             ui_gfx.drawTextAligned(surf, ctx.font(.caption), sub_r, sub_txt, .center, th.muted, th.surface_alt);
+
+            // Explicit [ Tap to Resume ] / [ Wake / Retry ] button (RA8FW-2443 & RA8FW-2597)
+            if (!lo.vf_standby_wake_btn.isEmpty()) {
+                const wb = lo.vf_standby_wake_btn;
+                const r = @min(th.radius_pill, wb.h / 2);
+                const btn_lbl = if (app.burst_cooldown_active) "Tap to Resume" else "Wake / Retry";
+                ui_gfx.fillRoundedRect(surf, wb, r, th.accent);
+                ui_gfx.strokeRoundedRect(surf, wb, r, 2, th.border_strong);
+                ui_gfx.drawTextAligned(surf, ctx.font(.body), wb.insetXY(10, 0), btn_lbl, .center, th.accent_fg, th.accent);
+            }
         }
     }
 
@@ -227,10 +232,14 @@ pub const Renderer = struct {
         }
         if (!lo.hud_preview_pill.isEmpty()) {
             const r = @min(th.radius_pill, lo.hud_preview_pill.h / 2);
-            const mode_lbl = if (!app.has_preview) "STANDBY" else switch (app.sensor_ctrl.preview_mode) {
-                .du_4hz_dither => "LIVE",
-                .a2_8hz_fast => "FAST",
-                .gc16_1hz_detail => "CRISP",
+            const mode_lbl = if (app.burst_cooldown_active)
+                "COOLDOWN"
+            else if (!app.has_preview)
+                "STANDBY"
+            else switch (app.sensor_ctrl.preview_mode) {
+                .du_4hz_dither => "LIVE v",
+                .a2_8hz_fast => "FAST v",
+                .gc16_1hz_detail => "CRISP v",
             };
             const pill_stroke = if (app.has_preview) hud_fg else hud_rule;
             const pill_fg = if (app.has_preview) hud_fg else hud_sub;
@@ -239,28 +248,61 @@ pub const Renderer = struct {
             ui_gfx.drawTextAligned(
                 surf,
                 ctx.font(.caption),
-                lo.hud_preview_pill.insetXY(8, 0),
+                lo.hud_preview_pill.insetXY(6, 0),
                 mode_lbl,
                 .center,
                 pill_fg,
                 hud_bg,
             );
         }
-        const has_ae = app.sensor_ctrl.ae.exposure_us != null or app.sensor_ctrl.ae.iso != null;
-        if (!lo.hud_exposure.isEmpty() and (app.has_preview or has_ae)) {
+        // Read-only exposure / capture readiness telemetry (replaces cryptic '-- . --' with readable status)
+        if (!lo.hud_exposure.isEmpty()) {
             var exp_buf: [48]u8 = undefined;
-            const exp_str = app.sensor_ctrl.formatExposure(&exp_buf);
+            const exp_str = app.formatHudStatus(&exp_buf);
             ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_exposure, exp_str, .center, hud_sub, hud_bg);
         }
         if (!lo.hud_ev_pill.isEmpty()) {
             var ev_buf: [16]u8 = undefined;
             const ev_str = app.sensor_ctrl.formatEv(&ev_buf);
-            const ev_fill = hud_fg;
-            const ev_ink = hud_bg;
             const r = @min(th.radius_pill, lo.hud_ev_pill.h / 2);
-            ui_gfx.fillRoundedRect(surf, lo.hud_ev_pill, r, ev_fill);
-            ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_ev_pill.insetXY(6, 0), ev_str, .center, ev_ink, ev_fill);
+            ui_gfx.fillRoundedRect(surf, lo.hud_ev_pill, r, hud_fg);
+            ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.hud_ev_pill.insetXY(6, 0), ev_str, .center, hud_bg, hud_fg);
         }
+    }
+
+    noinline fn drawViewfinderToggles(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
+        const surf = ctx.surf;
+        const th = ctx.theme;
+        const items = [_]struct { r: Rect, lbl: []const u8, active: bool }{
+            .{ .r = lo.vf_toggle_hist, .lbl = "HIST", .active = app.show_histogram },
+            .{ .r = lo.vf_toggle_grid, .lbl = app.grid_mode.label(), .active = app.grid_mode != .off },
+            .{ .r = lo.vf_toggle_timer, .lbl = app.self_timer.label(), .active = app.self_timer != .off },
+        };
+        for (items) |it| {
+            if (it.r.isEmpty()) continue;
+            const rad = @min(th.radius_pill, it.r.h / 2);
+            if (it.active) {
+                ui_gfx.fillRoundedRect(surf, it.r, rad, th.accent);
+                ui_gfx.strokeRoundedRect(surf, it.r, rad, 2, th.accent_fg);
+                ui_gfx.drawTextAligned(surf, ctx.font(.caption), it.r.insetXY(4, 0), it.lbl, .center, th.accent_fg, th.accent);
+            } else {
+                ui_gfx.fillRoundedRect(surf, it.r, rad, th.bg);
+                ui_gfx.strokeRoundedRect(surf, it.r, rad, 2, th.border_strong);
+                ui_gfx.drawTextAligned(surf, ctx.font(.caption), it.r.insetXY(4, 0), it.lbl, .center, th.ink, th.bg);
+            }
+        }
+    }
+
+    noinline fn drawSelfTimerBadge(app: *const cam_app.CameraApp, ctx: RenderCtx, vf: Rect) void {
+        const secs: u32 = (app.self_timer_remaining_ms + 999) / 1000;
+        var buf: [16]u8 = undefined;
+        var sw = ui_gfx.fmt.SliceWriter.init(&buf);
+        sw.writeUint(secs);
+        sw.writeByte('s');
+        const br = Rect.init(vf.x +| (vf.w -| 112) / 2, vf.y +| (vf.h -| 72) / 2, 112, 72);
+        ui_gfx.fillRoundedRect(ctx.surf, br, 16, ctx.theme.accent);
+        ui_gfx.strokeRoundedRect(ctx.surf, br, 16, 3, ctx.theme.accent_fg);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.heading), br, sw.written(), .center, ctx.theme.accent_fg, ctx.theme.accent);
     }
 
     noinline fn drawFocusReticle(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -302,7 +344,7 @@ pub const Renderer = struct {
 
         if (!ret.pill.isEmpty()) {
             const af_lbl = switch (app.sensor_ctrl.af_state) {
-                .idle => "AF READY",
+                .idle => "TAP TO FOCUS",
                 .scanning => "AF...",
                 .locked => "AF LOCK",
                 .failed => "AF FAIL",
@@ -422,12 +464,13 @@ pub const Renderer = struct {
         ui_gfx.fillRoundedRect(surf, rect, r, th.bg);
         ui_gfx.strokeRoundedRect(surf, rect, r, 2, th.border_strong);
 
-        const s_l = rect.insetXY(10, 0).splitLeft(28);
+        // Explicit EV exposure label ("EV -2 ... +2") so users immediately recognize the control
+        const s_l = rect.insetXY(10, 0).splitLeft(46);
         const s_r = s_l.rest.splitRight(28);
-        ui_gfx.drawTextAligned(surf, ctx.font(.caption), s_l.left, "-2", .left, th.ink, th.bg);
+        ui_gfx.drawTextAligned(surf, ctx.font(.caption), s_l.left, "EV -2", .left, th.ink, th.bg);
         ui_gfx.drawTextAligned(surf, ctx.font(.caption), s_r.right, "+2", .right, th.ink, th.bg);
 
-        const rail_r = s_r.rest.insetXY(8, 0);
+        const rail_r = s_r.rest.insetXY(6, 0);
         if (rail_r.w < 24) return;
         const rail_y: u16 = rail_r.y +| rail_r.h / 2;
         surf.hline(rail_r.x, rail_y, rail_r.w, th.muted);
@@ -455,72 +498,50 @@ pub const Renderer = struct {
         ui_gfx.fillCircleAA(surf, ev_px, rail_y, 3, th.accent_fg, th.accent);
     }
 
+    noinline fn drawZoomPill(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
+        const surf = ctx.surf;
+        const th = ctx.theme;
+        var buf: [12]u8 = undefined;
+        const z_lbl = cam_tools.formatZoom(app.zoom_permille, &buf);
+        const zoomed = app.zoom_permille > 1000;
+        const r = @min(th.radius_pill, rect.h / 2);
+        const bg = if (zoomed) th.accent else th.bg;
+        const fg = if (zoomed) th.accent_fg else th.ink;
+        ui_gfx.fillRoundedRect(surf, rect, r, bg);
+        ui_gfx.strokeRoundedRect(surf, rect, r, 2, th.border_strong);
+        ui_gfx.drawTextAligned(surf, ctx.font(.caption), rect.insetXY(6, 0), z_lbl, .center, fg, bg);
+    }
+
     noinline fn drawSpecBadge(app: *const cam_app.CameraApp, ctx: RenderCtx, rect: Rect) void {
         const surf = ctx.surf;
         const th = ctx.theme;
-        const mp_lbl = switch (app.sensor_ctrl.resolution) {
-            .binned_1536x864 => "1.3MP",
-            .hd_2304x1296 => "3MP",
-            .full_4608x2592 => "12MP",
-        };
-        var buf: [32]u8 = undefined;
+        var buf: [24]u8 = undefined;
         var sw = ui_gfx.fmt.SliceWriter.init(&buf);
-        sw.writeSlice(mp_lbl);
-        sw.writeSlice(" \xC2\xB7 ");
-        sw.writeSlice(app.sensor_ctrl.mono_filter.label());
+        sw.writeSlice(app.sensor_ctrl.resolution.shortLabel());
+        sw.writeSlice(" v");
         const r = @min(th.radius_pill, rect.h / 2);
         ui_gfx.fillRoundedRect(surf, rect, r, th.bg);
         ui_gfx.strokeRoundedRect(surf, rect, r, 2, th.border_strong);
         ui_gfx.drawTextAligned(surf, ctx.font(.caption), rect.insetXY(8, 0), sw.written(), .center, th.ink, th.bg);
     }
 
-    fn noticeMessage(notice: cam_app.StatusNotice) []const u8 {
-        return switch (notice) {
-            .none => "",
-            .saved_ok => "PHOTO SAVED TO SD",
-            .sensor_unavailable => "NO CAMERA SENSOR",
-            .capture_unavailable => "CAPTURE UNAVAILABLE",
-            .sd_not_mounted => "NO SD CARD",
-            .storage_full => "SD STORAGE FULL",
-            .gallery_full => "GALLERY INDEX FULL",
-            .flash_thermal_locked => "FLASH THERMAL LOCKOUT",
-            .camera_thermal_shutdown => "CAMERA THERMAL SHUTDOWN",
-            .photo_deleted => "PHOTO DELETED",
-            .delete_failed => "DELETE FAILED",
-            .photo_load_failed => "PHOTO LOAD FAILED",
-        };
-    }
-
-    noinline fn drawViewfinderToast(notice: cam_app.StatusNotice, ctx: RenderCtx, lo: *const Layout, hist_visible: bool) void {
-        const msg = noticeMessage(notice);
+    noinline fn drawViewfinderToast(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout, hist_visible: bool) void {
+        var mbuf: [64]u8 = undefined;
+        const msg = gal_render.noticeMessage(app, &mbuf);
         if (msg.len == 0) return;
         const font_id = ctx.font(.caption);
         const text_w: u16 = ui_gfx.measureText(font_id, msg);
-        const max_w: u16 = @min(@as(u16, 340), lo.vf_safe.w -| 16);
-        const pill_w: u16 = @min(@max(text_w +| 48, 160), max_w);
-        const pill_h: u16 = 44;
+        const max_w: u16 = @min(@as(u16, 460), lo.vf_safe.w -| 16);
+        const pill_w: u16 = @min(@max(text_w +| 40, 160), max_w);
+        const pill_h: u16 = 42;
         var tx: u16 = lo.vf_safe.x +| (lo.vf_safe.w -| pill_w) / 2;
         if (hist_visible and !lo.vf_histogram.isEmpty() and tx +| pill_w +| 16 > lo.vf_histogram.x) {
             const clamped_w = @min(pill_w, lo.vf_notice.w);
             tx = lo.vf_notice.x +| (lo.vf_notice.w -| clamped_w) / 2;
-            drawNoticeBanner(notice, ctx, Rect.init(tx, lo.vf_notice.y, clamped_w, pill_h));
+            gal_render.drawNoticeBanner(app, ctx, Rect.init(tx, lo.vf_notice.y, clamped_w, pill_h));
             return;
         }
-        drawNoticeBanner(notice, ctx, Rect.init(tx, lo.vf_safe.y, pill_w, pill_h));
-    }
-
-    noinline fn drawNoticeBanner(notice: cam_app.StatusNotice, ctx: RenderCtx, rect: Rect) void {
-        const msg = noticeMessage(notice);
-        if (msg.len == 0) return;
-        const th = ctx.theme;
-        const fill = th.accent;
-        const fg = th.accent_fg;
-        const rad = @min(th.radius_pill, rect.h / 2);
-        ui_gfx.fillRoundedRect(ctx.surf, rect, rad, fill);
-        ui_gfx.strokeRoundedRect(ctx.surf, rect, rad, 2, fg);
-        const body_fits = rect.w >= ui_gfx.measureText(ctx.font(.body), msg) +| 32 and rect.h >= 44;
-        const banner_font = if (body_fits) ctx.font(.body) else ctx.font(.caption);
-        ui_gfx.drawTextAligned(ctx.surf, banner_font, rect.insetXY(12, 0), msg, .center, fg, fill);
+        gal_render.drawNoticeBanner(app, ctx, Rect.init(tx, lo.vf_safe.y, pill_w, pill_h));
     }
 
     noinline fn drawFilterStrip(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) void {
@@ -529,7 +550,7 @@ pub const Renderer = struct {
         surf.fillRect(lo.filter_bar, th.surface);
         surf.fillRect(Rect.init(lo.filter_bar.x, lo.filter_bar.y, lo.filter_bar.w, 2), th.border_strong);
 
-        const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red };
+        const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red, .document };
         const compact = surf.width() < 640;
         const f_id = if (compact) ctx.font(.caption) else ctx.font(.body);
         for (filters, 0..) |flt, idx| {
@@ -539,12 +560,24 @@ pub const Renderer = struct {
             const r = @min(th.radius_pill, pr.h / 2);
             if (active) {
                 ui_gfx.fillRoundedRect(surf, pr, r, th.accent);
-                ui_gfx.drawTextAligned(surf, f_id, pr.insetXY(6, 0), flt.label(), .center, th.accent_fg, th.accent);
+                ui_gfx.drawTextAligned(surf, f_id, pr.insetXY(4, 0), flt.label(), .center, th.accent_fg, th.accent);
             } else {
                 ui_gfx.fillRoundedRect(surf, pr, r, th.bg);
                 ui_gfx.strokeRoundedRect(surf, pr, r, 2, th.border_strong);
-                ui_gfx.drawTextAligned(surf, f_id, pr.insetXY(6, 0), flt.label(), .center, th.ink_soft, th.bg);
+                ui_gfx.drawTextAligned(surf, f_id, pr.insetXY(4, 0), flt.label(), .center, th.ink_soft, th.bg);
             }
+        }
+        // Subtle active filter explanation tooltip (RA8FW-2597)
+        if (!lo.filter_tooltip.isEmpty() and lo.filter_tooltip.h >= 16) {
+            ui_gfx.drawTextAligned(
+                surf,
+                ctx.font(.caption),
+                lo.filter_tooltip,
+                app.sensor_ctrl.mono_filter.tooltip(),
+                .center,
+                th.muted,
+                th.surface,
+            );
         }
     }
 
@@ -554,7 +587,7 @@ pub const Renderer = struct {
         surf.fillRect(lo.deck_bar, th.surface);
         ui_gfx.drawRule(surf, lo.deck_bar.x, lo.deck_bar.y, lo.deck_bar.w, th.border, false);
 
-        // Left: Gallery card (only draws thumbnail if latest saved photo has real thumbnail data)
+        // Left: Gallery card (retains per-entry thumbnail via thumbnailForId with aspect-fit)
         if (!lo.deck_gallery_card.isEmpty()) {
             const gc = lo.deck_gallery_card;
             ui_gfx.drawCardElevated(surf, gc, th.radius_card, th.bg, th.border_strong, @min(th.card_elevation, 1));
@@ -562,10 +595,8 @@ pub const Renderer = struct {
             if (gc.w >= 164) {
                 const thumb_r = Rect.init(gc.x +| 14, gc.y +| (gc.h -| 52) / 2, 52, 52);
                 if (app.gal.current()) |cur| {
-                    if (app.gal.viewerPixelsForId(cur.id)) |vp| {
-                        drawGray8Scaled(surf, thumb_r, vp.pixels, vp.width, vp.height);
-                    } else if (cur.hasThumbnail()) {
-                        drawGray8Scaled(surf, thumb_r, cur.thumbnail.?, cur.thumb_w, cur.thumb_h);
+                    if (app.gal.thumbnailForId(cur.id)) |thp| {
+                        gal_render.drawGray8AspectFit(surf, thumb_r, th.surface_alt, thp.pixels, thp.width, thp.height);
                     } else {
                         ui_gfx.fillRoundedRect(surf, thumb_r, 6, th.surface_alt);
                         ui_gfx.drawIcon(surf, .camera, thumb_r.x +| 14, thumb_r.y +| 14, 24, th.muted, th.surface_alt);
@@ -581,8 +612,9 @@ pub const Renderer = struct {
             ui_gfx.drawTextAligned(surf, ctx.font(.caption), top_l.top, "GALLERY", .left, th.ink, th.bg);
             var cbuf: [20]u8 = undefined;
             var cw = ui_gfx.fmt.SliceWriter.init(&cbuf);
-            cw.writeUint(app.gal.count);
-            cw.writeSlice(if (app.gal.count == 1) " PHOTO" else " PHOTOS");
+            const total_cnt = app.gal.totalCount();
+            cw.writeUint(total_cnt);
+            cw.writeSlice(if (total_cnt == 1) " PHOTO" else " PHOTOS");
             ui_gfx.drawTextAligned(surf, ctx.font(.caption), top_l.rest, cw.written(), .left, th.muted, th.bg);
         }
 
@@ -604,7 +636,7 @@ pub const Renderer = struct {
             ui_gfx.fillCircleAA(surf, sh_cx, sh_cy, dimple_r, th.border, th.accent);
         }
 
-        // Right: Flash / Torch card with matching 2-row eyebrow+value layout
+        // Right: Flash / Light card with friendly labels (Off, Auto, Flash, Light)
         if (!lo.deck_flash_card.isEmpty()) {
             const fc = lo.deck_flash_card;
             const lit = app.sensor_ctrl.flash.mode == .on_strobe or app.sensor_ctrl.flash.mode == .torch;
@@ -615,14 +647,10 @@ pub const Renderer = struct {
             const inner = fc.insetXY(12, 12);
             const rows = inner.splitTop(inner.h / 2);
             const val_lbl = if (app.sensor_ctrl.flash.thermal_locked)
-                "THERMAL LOCK"
-            else switch (app.sensor_ctrl.flash.mode) {
-                .off => "OFF",
-                .auto => "AUTO",
-                .on_strobe => "STROBE",
-                .torch => "TORCH",
-            };
-            ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.top, "FLASH", .center, fg, bg);
+                "Cool Down"
+            else
+                app.sensor_ctrl.flash.mode.friendlyLabel();
+            ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.top, "LIGHT", .center, fg, bg);
             ui_gfx.drawTextAligned(surf, ctx.font(.caption), rows.rest, val_lbl, .center, sub_fg, bg);
         }
     }
@@ -682,13 +710,21 @@ pub const Renderer = struct {
         }
     }
 
-    noinline fn drawBufferedPreview(app: *const cam_app.CameraApp, surf: *Surface, dst: Rect) void {
-        if (dst.isEmpty()) return;
+    /// Blits live preview buffer with uniform 4:3 aspect-ratio letterboxing,
+    /// active `zoom_permille` digital crop, and optional 150ms shutter-flash invert.
+    noinline fn drawBufferedPreview(app: *const cam_app.CameraApp, surf: *Surface, matte: Color, outer_dst: Rect) Rect {
+        if (outer_dst.isEmpty()) return outer_dst;
+        surf.fillRect(outer_dst, matte);
+        const pw: u16 = cam_app.CameraApp.preview_w;
+        const ph: u16 = cam_app.CameraApp.preview_h;
+        const crop = cam_tools.zoomCropRect(pw, ph, app.zoom_permille, 0, 0);
+        const dst = cam_tools.fitAspectRect(outer_dst, crop.w, crop.h);
+        if (dst.isEmpty()) return dst;
         surf.markDirtyLocal(dst);
-        if (surf.pixels == null) return;
+        if (surf.pixels == null) return dst;
+
         const lut = buildFilterLut(app.sensor_ctrl.mono_filter, app.sensor_ctrl.ev_thirds);
-        const pw: u32 = cam_app.CameraApp.preview_w;
-        const ph: u32 = cam_app.CameraApp.preview_h;
+        const invert = app.shutter_flash_ms > 0;
         var row_buf: [1088]u8 = undefined;
         var srow0: [cam_app.CameraApp.preview_w]u8 = undefined;
         var srow1: [cam_app.CameraApp.preview_w]u8 = undefined;
@@ -696,9 +732,13 @@ pub const Renderer = struct {
         const draw_w: u16 = @min(dst.w, @as(u16, @intCast(row_buf.len)));
         const x_denom: u32 = @max(@as(u32, draw_w) -| 1, 1);
         const y_denom: u32 = @max(@as(u32, dst.h) -| 1, 1);
-        const sx_step_q16: u32 = ((pw - 1) << 16) / x_denom;
-        const sy_step_q16: u32 = ((ph - 1) << 16) / y_denom;
-        var sy_q16: u32 = 0;
+        const cw_span: u32 = @max(@as(u32, crop.w) -| 1, 1);
+        const ch_span: u32 = @max(@as(u32, crop.h) -| 1, 1);
+        const sx_step_q16: u32 = (cw_span << 16) / x_denom;
+        const sy_step_q16: u32 = (ch_span << 16) / y_denom;
+        const x_base_q16: u32 = @as(u32, crop.x) << 16;
+        var sy_q16: u32 = @as(u32, crop.y) << 16;
+
         for (0..dst.h) |dy_idx| {
             const dy: u16 = @intCast(dy_idx);
             const sy_fp: u32 = sy_q16 >> 8;
@@ -711,7 +751,7 @@ pub const Renderer = struct {
             }
             const fy: u32 = sy_fp & 0xFF;
             const iy: u32 = 256 - fy;
-            var sx_q16: u32 = 0;
+            var sx_q16: u32 = x_base_q16;
             for (0..draw_w) |dx_idx| {
                 const dx: u16 = @intCast(dx_idx);
                 const sx_fp: u32 = sx_q16 >> 8;
@@ -721,7 +761,8 @@ pub const Renderer = struct {
                 const ix: u32 = 256 - fx;
                 const top: u32 = (@as(u32, srow0[x0]) * ix + @as(u32, srow0[x1]) * fx) >> 8;
                 const bot: u32 = (@as(u32, srow1[x0]) * ix + @as(u32, srow1[x1]) * fx) >> 8;
-                row_buf[dx] = lut[(top * iy + bot * fy) >> 8];
+                const val = lut[(top * iy + bot * fy) >> 8];
+                row_buf[dx] = if (invert) 255 - val else val;
                 sx_q16 += sx_step_q16;
             }
             const py: u16 = dst.y +| dy;
@@ -746,207 +787,7 @@ pub const Renderer = struct {
             }
             sy_q16 += sy_step_q16;
         }
-    }
-
-    fn drawGray8Scaled(surf: *Surface, dst: Rect, src: []const u8, src_w: u16, src_h: u16) void {
-        if (dst.isEmpty() or src_w == 0 or src_h == 0) return;
-        if (src.len < @as(usize, src_w) * src_h) return;
-        if (surf.pixels == null) {
-            surf.markDirtyLocal(dst);
-            return;
-        }
-        var row_buf: [1088]u8 = undefined;
-        const draw_w: u16 = @min(dst.w, @as(u16, @intCast(row_buf.len)));
-        for (0..dst.h) |dy_idx| {
-            const dy: u16 = @intCast(dy_idx);
-            const sy: usize = (@as(u32, dy) * src_h) / dst.h;
-            const row_off = sy * src_w;
-            for (0..draw_w) |dx_idx| {
-                const dx: u16 = @intCast(dx_idx);
-                const sx: usize = (@as(u32, dx) * src_w) / draw_w;
-                row_buf[dx] = src[row_off + sx];
-            }
-            surf.blitGray8Dither(Rect.init(dst.x, dst.y +| dy, draw_w, 1), row_buf[0..draw_w], draw_w);
-        }
-    }
-
-    noinline fn drawGallery(app: *const cam_app.CameraApp, ctx: RenderCtx, lo: *const Layout) RenderStats {
-        const surf = ctx.surf;
-        const th = ctx.theme;
-
-        // Top editorial header
-        if (!lo.gal_header.isEmpty()) {
-            surf.fillRect(lo.gal_header, th.surface);
-            if (lo.gal_header.bottom() < surf.height()) {
-                ui_gfx.drawRule(surf, lo.gal_header.x, lo.gal_header.bottom(), lo.gal_header.w, th.border_strong, false);
-            }
-            if (!lo.gal_back_pill.isEmpty()) {
-                drawBackPillCompat(ctx, lo.gal_back_pill, "Camera");
-            }
-            if (!lo.gal_title.isEmpty()) {
-                const title_font = if (lo.gal_title.w >= 240) ctx.font(.body) else ctx.font(.caption);
-                var tbuf: [40]u8 = undefined;
-                var tw = ui_gfx.fmt.SliceWriter.init(&tbuf);
-                if (app.gal.count > 0) {
-                    if (lo.gal_title.w >= 300) {
-                        tw.writeSlice("PHOTO GALLERY  \xC2\xB7  ");
-                    }
-                    tw.writeUint(app.gal.selected_index + 1);
-                    tw.writeSlice(" / ");
-                    tw.writeUint(app.gal.count);
-                } else {
-                    tw.writeSlice("PHOTO GALLERY");
-                }
-                ui_gfx.drawTextAligned(surf, title_font, lo.gal_title, tw.written(), .center, th.ink, th.surface);
-            }
-            if (!lo.gal_delete_pill.isEmpty()) {
-                const dp = lo.gal_delete_pill;
-                const r = @min(th.radius_pill, dp.h / 2);
-                const cnt: []const u8 = if (app.gal.count > 0) "DELETE" else "0 PHOTOS";
-                ui_gfx.fillRoundedRect(surf, dp, r, th.bg);
-                ui_gfx.strokeRoundedRect(surf, dp, r, 2, th.border_strong);
-                ui_gfx.drawTextAligned(surf, ctx.font(.caption), dp.insetXY(8, 0), cnt, .center, th.ink, th.bg);
-            }
-        }
-
-        // Main framed photograph + EXIF plate (only draws real loaded or cached pixels)
-        var notice_rect: Rect = .{};
-        if (app.gal.current()) |p| {
-            const pc = lo.gal_photo_card;
-            if (!pc.isEmpty()) {
-                ui_gfx.drawCardElevated(surf, pc, th.radius_card, th.bg, th.border_strong, th.card_elevation);
-                const inner = pc.inset(18);
-                const split = inner.splitBottom(@min(@as(u16, 86), inner.h / 3));
-                const img_r = split.rest.splitBottom(@min(@as(u16, 12), split.rest.h)).rest;
-                if (img_r.w >= 48 and img_r.h >= 48) {
-                    if (app.gal.viewerPixels()) |vp| {
-                        drawGray8Scaled(surf, img_r, vp.pixels, vp.width, vp.height);
-                    } else if (p.hasThumbnail()) {
-                        drawGray8Scaled(surf, img_r, p.thumbnail.?, p.thumb_w, p.thumb_h);
-                    } else {
-                        surf.fillRect(img_r, th.surface_alt);
-                        const empty_lbl = if (app.gal.viewer_load_failed)
-                            "Photo load failed"
-                        else
-                            "Preview unavailable";
-                        ui_gfx.drawTextAligned(
-                            surf,
-                            ctx.font(.body),
-                            img_r.insetXY(16, 0),
-                            empty_lbl,
-                            .center,
-                            th.muted,
-                            th.surface_alt,
-                        );
-                    }
-                    surf.strokeRect(img_r, 2, th.border_strong);
-                    if (img_r.w >= 140 and img_r.h >= 80) {
-                        const bw: u16 = @min(@as(u16, 340), img_r.w -| 24);
-                        notice_rect = Rect.init(img_r.x +| (img_r.w -| bw) / 2, img_r.y +| 12, bw, 44);
-                    }
-                }
-                const meta_rows = split.bottom.splitTop(split.bottom.h / 2);
-                ui_gfx.drawTextAligned(surf, ctx.font(.body), meta_rows.top, p.displayName(), .center, th.ink, th.bg);
-                var mbuf: [72]u8 = undefined;
-                var mw = ui_gfx.fmt.SliceWriter.init(&mbuf);
-                mw.writeUint(p.width);
-                mw.writeByte('x');
-                mw.writeUint(p.height);
-                mw.writeSlice(" \xC2\xB7 ");
-                mw.writeUint(p.size_kb);
-                mw.writeSlice(" KB \xC2\xB7 ");
-                mw.writeSlice(if (p.flash_fired) "FLASH" else "NO FLASH");
-                ui_gfx.drawTextAligned(surf, ctx.font(.caption), meta_rows.rest, mw.written(), .center, th.muted, th.bg);
-            }
-        } else if (surf.width() >= 120 and surf.height() >= 200) {
-            if (surf.width() >= 160 and lo.gal_header.bottom() +| 72 < 220) {
-                const bw: u16 = @min(@as(u16, 340), surf.width() -| 48);
-                notice_rect = Rect.init((surf.width() -| bw) / 2, lo.gal_header.bottom() +| 24, bw, 44);
-            }
-            ui_gfx.drawTextAligned(
-                surf,
-                ctx.font(.body),
-                Rect.init(32, 220, surf.width() -| 64, 44),
-                "No captures stored on microSD",
-                .center,
-                th.muted,
-                th.bg,
-            );
-        }
-
-        // Dedicated anchored bottom filmstrip rail
-        if (!lo.gal_strip_rail.isEmpty() and app.gal.count > 0) {
-            surf.fillRect(lo.gal_strip_rail, th.surface);
-            ui_gfx.drawRule(surf, lo.gal_strip_rail.x, lo.gal_strip_rail.y, lo.gal_strip_rail.w, th.border_strong, false);
-        }
-        if (!lo.gal_strip.isEmpty() and app.gal.count > 0) {
-            const vis = @min(app.gal.count, lo.gal_thumb_count);
-            for (0..vis) |idx| {
-                const tr = lo.gal_thumbs[idx];
-                if (tr.isEmpty()) continue;
-                const selected = idx == app.gal.selected_index;
-                const bg = if (selected) th.accent else th.bg;
-                const fg = if (selected) th.accent_fg else th.ink;
-                ui_gfx.drawCardElevated(surf, tr, @min(th.radius_card, 10), bg, th.border_strong, if (selected) th.card_elevation else 1);
-                const mini = Rect.init(tr.x +| 10, tr.y +| 10, tr.w -| 20, tr.h -| 40);
-                const entry = &app.gal.entries[idx];
-                if (app.gal.viewerPixelsForId(entry.id)) |vp| {
-                    drawGray8Scaled(surf, mini, vp.pixels, vp.width, vp.height);
-                } else if (entry.hasThumbnail()) {
-                    drawGray8Scaled(surf, mini, entry.thumbnail.?, entry.thumb_w, entry.thumb_h);
-                } else {
-                    surf.fillRect(mini, th.surface_alt);
-                    ui_gfx.drawTextAligned(surf, ctx.font(.caption), mini, "--", .center, th.muted, th.surface_alt);
-                }
-                surf.strokeRect(mini, 1, if (selected) th.accent_fg else th.border_strong);
-                var idbuf: [16]u8 = undefined;
-                var idw = ui_gfx.fmt.SliceWriter.init(&idbuf);
-                idw.writeByte('#');
-                writeUintZeroPad(&idw, entry.id, 3);
-                ui_gfx.drawTextAligned(surf, ctx.font(.caption), Rect.init(tr.x +| 8, tr.bottom() -| 26, tr.w -| 16, 22), idw.written(), .center, fg, bg);
-            }
-            if (lo.gal_strip_rail.bottom() > lo.gal_strip.bottom() +| 30) {
-                const hint_r = Rect.init(32, lo.gal_strip.bottom() +| 12, surf.width() -| 64, 24);
-                ui_gfx.drawTextAligned(surf, ctx.font(.caption), hint_r, "Swipe or tap thumbnail  \xC2\xB7  Stored on microSD", .center, th.muted, th.surface);
-            }
-        }
-
-        // Gallery status/error banner (suppressed while delete modal is open)
-        if (app.notice != .none and !app.gal.delete_confirm_pending and !notice_rect.isEmpty()) {
-            drawNoticeBanner(app.notice, ctx, notice_rect);
-        }
-
-        // Two-step delete confirmation modal with sparse 31.25% Bayer scrim
-        if (app.gal.delete_confirm_pending) {
-            if (!lo.gal_modal.isEmpty()) {
-                const m = lo.gal_modal;
-                const w = surf.width();
-                const h = surf.height();
-                ui_gfx.fillRectScrim(surf, Rect.init(0, 0, w, h));
-
-                ui_gfx.drawCardElevated(surf, m, th.radius_card, th.bg, th.border_strong, 3);
-                ui_gfx.strokeRoundedRect(surf, m, th.radius_card, 3, th.border_strong);
-                ui_gfx.drawTextAligned(surf, ctx.font(.heading), Rect.init(m.x +| 20, m.y +| 32, m.w -| 40, 44), "DELETE THIS PHOTO?", .center, th.ink, th.bg);
-                if (m.h >= 200) {
-                    if (app.gal.current()) |cur| {
-                        ui_gfx.drawTextAligned(surf, ctx.font(.caption), Rect.init(m.x +| 20, m.y +| 82, m.w -| 40, 28), cur.displayName(), .center, th.muted, th.bg);
-                    }
-                }
-                if (!lo.gal_modal_cancel.isEmpty() and !lo.gal_modal_confirm.isEmpty()) {
-                    const cr = @min(th.radius_pill, lo.gal_modal_cancel.h / 2);
-                    ui_gfx.fillRoundedRect(surf, lo.gal_modal_cancel, cr, th.bg);
-                    ui_gfx.strokeRoundedRect(surf, lo.gal_modal_cancel, cr, 2, th.border_strong);
-                    ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.gal_modal_cancel, "CANCEL", .center, th.ink, th.bg);
-
-                    const del_bg = th.accent;
-                    ui_gfx.fillRoundedRect(surf, lo.gal_modal_confirm, cr, del_bg);
-                    ui_gfx.drawTextAligned(surf, ctx.font(.body), lo.gal_modal_confirm, "DELETE", .center, th.accent_fg, del_bg);
-                }
-            }
-            return .{ .screen = .gallery, .modal_drawn = true };
-        }
-
-        return .{ .screen = .gallery };
+        return dst;
     }
 };
 
@@ -1319,4 +1160,95 @@ test "camera delete confirmation modal uses sparse Bayer scrim preserving photo 
     try std.testing.expect(preserved > total / 2);
     try std.testing.expect(scrimmed > total / 5);
     try std.testing.expectEqual(@as(u32, 0), surf_mod.oob_writes);
+}
+
+test "RA8FW-2443/2444/2597/2650: renderer visibly reflects PreviewZoom, shutter flash, histogram/grid/timer, and cooldown" {
+    const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(1072, .gray4) * 1408);
+    defer std.testing.allocator.free(buf);
+    var surf = Surface.init(1072, 1408, buf, .gray4);
+    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
+    var cam = cam_app.CameraApp.init();
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+    cam.onEnter();
+    const frame = testGradientFrame();
+    cam.setPreviewFrame(&frame);
+
+    const s1 = Renderer.draw(&cam, ctx);
+    try std.testing.expect(s1.histogram_drawn);
+    const crc_1x = surf.crc32();
+
+    // Digital zoom 2.0x changes rendered viewfinder pixels & zoom badge.
+    cam.handleAction(.cycle_zoom);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_2x = surf.crc32();
+    try std.testing.expect(crc_2x != crc_1x);
+
+    // Toggling histogram hides it and reports histogram_drawn = false.
+    cam.handleAction(.toggle_histogram);
+    const s_nohist = Renderer.draw(&cam, ctx);
+    try std.testing.expect(!s_nohist.histogram_drawn);
+    try std.testing.expect(surf.crc32() != crc_2x);
+
+    // Document/Whiteboard preset + document frame grid + shutter flash invert render distinctly.
+    cam.handleAction(.{ .set_mono_filter = .document });
+    cam.handleAction(.cycle_grid_mode);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_doc = surf.crc32();
+    cam.handleAction(.{ .shutter_press = 400 });
+    try std.testing.expect(cam.shutter_flash_ms > 0);
+    _ = Renderer.draw(&cam, ctx);
+    try std.testing.expect(surf.crc32() != crc_doc);
+
+    // Burst cooldown renders cooldown standby + Wake/Resume button cleanly without OOB writes.
+    cam.handleAction(.{ .burst_cooldown = 5000 });
+    const s_cd = Renderer.draw(&cam, ctx);
+    try std.testing.expect(!s_cd.histogram_drawn);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+}
+
+test "RA8FW-2445/2598: gallery renderer draws zoom, rotate 90, whiteboard mode, OCR, rename modal, and load-failed retry" {
+    const buf = try std.testing.allocator.alloc(u8, Surface.bytesPerRow(1072, .gray4) * 1408);
+    defer std.testing.allocator.free(buf);
+    var surf = Surface.init(1072, 1408, buf, .gray4);
+    const ctx = RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+
+    var cam = cam_app.CameraApp.init();
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testSinkWrite });
+    cam.attachPhotoLoader(.{ .load_photo_fn = testRenderPhotoLoader });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+    cam.onEnter();
+    for (0..8) |i| cam.handleAction(.{ .shutter_press = 100 + i });
+    cam.handleAction(.open_gallery);
+
+    _ = Renderer.draw(&cam, ctx);
+    const crc_base = surf.crc32();
+
+    cam.handleAction(.gallery_rotate_90);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_rot = surf.crc32();
+    try std.testing.expect(crc_rot != crc_base);
+
+    cam.handleAction(.gallery_toggle_whiteboard);
+    _ = Renderer.draw(&cam, ctx);
+    const crc_wb = surf.crc32();
+    try std.testing.expect(crc_wb != crc_rot);
+
+    cam.handleAction(.gallery_zoom_cycle);
+    _ = Renderer.draw(&cam, ctx);
+    try std.testing.expect(surf.crc32() != crc_wb);
+
+    cam.handleAction(.gallery_open_rename);
+    const s_ren = Renderer.draw(&cam, ctx);
+    try std.testing.expect(s_ren.modal_drawn);
+    cam.handleAction(.gallery_cancel_rename);
+
+    // Simulate photo load failure -> explicit Retry button renders cleanly.
+    cam.gal.clearViewer();
+    cam.gal.viewer_load_failed = true;
+    _ = Renderer.draw(&cam, ctx);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
 }

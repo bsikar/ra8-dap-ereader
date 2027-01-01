@@ -75,6 +75,8 @@ pub const default_pll1_ccr_960mhz: u32 = 0x0000_F002;
 pub const default_pll1_ccr2_960mhz: u16 = 0x0331;
 pub const default_sckdivcr_960mhz: u32 = 0x3223_3432;
 pub const default_sckdivcr2_960mhz: u16 = 0x2120;
+/// Canonical GPT peripheral clock (`PCLKD = 240 MHz` under `default_sckdivcr_960mhz`).
+pub const default_pclkd_hz: u32 = 240_000_000;
 
 /// Verified RA8P1 264 MHz PLL2 defaults for OSPI0 (`OM_0_SCLK = OCTACLK / 2 = 132 MHz <= 133 MHz`):
 /// - `24 MHz / 3 * 132 = 1056 MHz VCO`, `PLODIVP = /4 -> PLL2P = 264 MHz`.

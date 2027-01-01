@@ -69,8 +69,8 @@ zig build -Dwith-emu=true
 
 # Run over Streamable HTTP (--mcp-http) or standalone ra8_emulator CLI
 ./zig-out/bin/ra8-dap-ereader-mcp --mcp-http --parts-dir parts --sd-image card.img --sd-writable
-ra8_emulator run --parts-dir parts --sd-image card.img --sd-writable \
-  zig-out/bin/ra8_dap_ereader_cpu0_m85.elf
+ra8_emulator zig-out/bin/ra8_dap_ereader_cpu0_m85.elf \
+  --parts-dir parts --sd-image card.img --sd-writable
 ```
 
 Pass `--fork=../ra8-emulator` to `zig build` when testing against a local

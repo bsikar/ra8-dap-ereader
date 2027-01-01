@@ -447,7 +447,7 @@ button[aria-pressed="true"] {
 
 .device-frame {
   position: relative;
-  padding: clamp(7px, 1.6vmin, 15px);
+  padding: clamp(6px, 1.3vmin, 12px) clamp(8px, 1.6vmin, 15px);
   border-radius: clamp(12px, 2.2vmin, 20px);
   background: linear-gradient(160deg, var(--bezel-hi) 0%, var(--bezel-lo) 100%);
   border: 1px solid var(--bezel-edge);
@@ -456,14 +456,187 @@ button[aria-pressed="true"] {
     inset 0 1px 0 rgba(255, 255, 255, 0.72),
     inset 0 -1px 0 rgba(27, 26, 24, 0.08);
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 5px;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.bezel-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+  min-height: 18px;
+}
+
+.bezel-als {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  min-height: 18px;
+  min-width: auto;
+  border-radius: 999px;
+  border: 1px solid rgba(27, 26, 24, 0.14);
+  background: rgba(255, 255, 255, 0.35);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+}
+
+.bezel-als:hover {
+  background: rgba(255, 255, 255, 0.65);
+}
+
+.als-lens {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #55606e 0%, #1d2228 65%, #0c0e11 100%);
+  border: 1px solid rgba(27, 26, 24, 0.45);
+  flex: 0 0 auto;
+}
+
+.bezel-leds {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.bezel-led {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+}
+
+.bezel-led-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #aba498;
+  border: 1px solid rgba(27, 26, 24, 0.25);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.bezel-led.on[data-led="power"] .bezel-led-dot {
+  background: #2f9e66;
+  box-shadow: 0 0 6px rgba(47, 158, 102, 0.8);
+}
+
+.bezel-led.on[data-led="charge"] .bezel-led-dot {
+  background: #d98218;
+  box-shadow: 0 0 6px rgba(217, 130, 24, 0.85);
+}
+
+.bezel-led.on[data-led="cam_flash"] .bezel-led-dot {
+  background: #fff6d6;
+  border-color: #d9b24c;
+  box-shadow: 0 0 8px rgba(255, 232, 145, 0.95);
+}
+
+.bezel-led.on[data-led="audio_fault"] .bezel-led-dot {
+  background: #d63a2f;
+  box-shadow: 0 0 7px rgba(214, 58, 47, 0.9);
+}
+
+.bezel-led.on {
+  color: var(--ink);
+}
+
+.bezel-bottom {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 2px 0;
+  flex-wrap: wrap;
+}
+
+.port-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px;
+  min-height: 18px;
+  min-width: auto;
+  border-radius: 5px;
+  border: 1px solid rgba(27, 26, 24, 0.14);
+  background: rgba(255, 255, 255, 0.34);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.1;
+}
+
+.port-tag:hover {
+  background: rgba(255, 255, 255, 0.68);
+  border-color: var(--border-strong);
+}
+
+.port-tag.active {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.port-tag svg {
+  width: 10px;
+  height: 10px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: 0 0 auto;
+}
+
+.port-jack-ring {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  background: rgba(27, 26, 24, 0.18);
+  flex: 0 0 auto;
+}
+
+.port-mic-guard {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px dashed currentColor;
+  background: repeating-linear-gradient(45deg, rgba(27, 26, 24, 0.35) 0 1px, transparent 1px 2px);
+  flex: 0 0 auto;
+}
+
+.port-usbc-slot {
+  width: 12px;
+  height: 5px;
+  border-radius: 999px;
+  border: 1.3px solid currentColor;
+  background: rgba(27, 26, 24, 0.22);
+  flex: 0 0 auto;
 }
 
 .screen-well {
   position: relative;
-  --stage-pad: clamp(22px, 4.4vmin, 42px);
-  width: min(calc(100cqw - var(--stage-pad)), calc((100cqh - var(--stage-pad)) * 1072 / 1448));
+  --stage-pad-x: clamp(24px, 4.4vmin, 42px);
+  --stage-pad-y: clamp(68px, 10vmin, 92px);
+  width: min(calc(100cqw - var(--stage-pad-x)), calc((100cqh - var(--stage-pad-y)) * 1072 / 1448));
   aspect-ratio: 1072 / 1448;
   max-width: 100%;
   max-height: 100%;
@@ -481,8 +654,13 @@ button[aria-pressed="true"] {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
-  cursor: crosshair;
+  cursor: pointer;
   background: #f4f2ec;
+}
+
+#epd-canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .fl-layer {
@@ -514,13 +692,20 @@ button[aria-pressed="true"] {
 
 .touch-dot {
   position: absolute;
-  width: 24px;
-  height: 24px;
-  margin-left: -12px;
-  margin-top: -12px;
+  width: 26px;
+  height: 26px;
+  margin-left: -13px;
+  margin-top: -13px;
   border-radius: 50%;
-  border: 2px solid rgba(39, 88, 75, 0.65);
-  background: rgba(39, 88, 75, 0.12);
+  border: 2px solid rgba(39, 88, 75, 0.72);
+  background: rgba(39, 88, 75, 0.14);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   pointer-events: none;
   opacity: 0;
   transform: scale(0.7);
@@ -537,21 +722,22 @@ button[aria-pressed="true"] {
   left: 50%;
   bottom: calc(74px + env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%) translateY(10px);
-  max-width: min(92vw, 440px);
+  max-width: min(92vw, 460px);
   padding: 8px 14px;
-  border-radius: 999px;
+  border-radius: 14px;
   background: var(--ink);
   color: #f7f4ee;
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.35;
+  text-align: center;
   box-shadow: var(--shadow-md);
   opacity: 0;
   pointer-events: none;
   transition: opacity 180ms ease, transform 180ms ease;
-  z-index: 20;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  z-index: 25;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .toast-bar.visible {
@@ -572,25 +758,33 @@ button[aria-pressed="true"] {
 }
 
 .thumbbar-inner {
-  max-width: 780px;
+  max-width: 920px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  gap: 5px;
 }
 
 .thumb-btn {
   position: relative;
   flex-direction: column;
   gap: 3px;
-  padding: 7px 6px;
+  padding: 6px 4px;
   min-height: 46px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   border-radius: 10px;
   background: var(--surface-raised);
   border: 1px solid var(--border);
   color: var(--ink);
+}
+
+.thumb-btn.is-held,
+button.is-held {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+  box-shadow: inset 0 0 0 1px var(--warn-border);
 }
 
 .thumb-btn svg {
@@ -625,18 +819,80 @@ button[aria-pressed="true"] {
   display: none;
 }
 
-@media (max-width: 559px) {
+@media (max-width: 639px) {
   .thumbbar-inner {
-    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-columns: repeat(15, minmax(0, 1fr));
   }
   .thumb-btn.row-1 {
     grid-column: span 3;
   }
   .thumb-btn.row-2 {
+    grid-column: span 3;
+  }
+  .thumb-btn.row-2-wide {
     grid-column: span 4;
   }
   .toast-bar {
     bottom: calc(122px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .topbar {
+    grid-column: 1 / -1;
+    padding-top: max(4px, env(safe-area-inset-top, 0px));
+    padding-bottom: 4px;
+  }
+  .stage {
+    padding: 4px 6px;
+  }
+  .device-frame {
+    padding: 4px 6px;
+    gap: 3px;
+  }
+  .screen-well {
+    --stage-pad-x: 16px;
+    --stage-pad-y: 50px;
+  }
+  .bezel-bottom {
+    gap: 2px;
+  }
+  .port-tag, .bezel-als, .bezel-led {
+    font-size: 8px;
+  }
+  .thumbbar {
+    border-top: 0;
+    border-left: 1px solid var(--border);
+    padding: 6px max(6px, env(safe-area-inset-right, 0px)) max(6px, env(safe-area-inset-bottom, 0px)) 6px;
+    overflow-y: auto;
+    width: 126px;
+  }
+  .thumbbar-inner {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .thumb-btn,
+  .thumb-btn.row-1,
+  .thumb-btn.row-2,
+  .thumb-btn.row-2-wide {
+    grid-column: span 1;
+    min-height: 36px;
+    padding: 4px 2px;
+    font-size: 10px;
+  }
+  .modal-dialog {
+    max-height: 94dvh;
+  }
+  .file-list {
+    max-height: 240px;
+    min-height: 96px;
+  }
+  .toast-bar {
+    bottom: 14px;
   }
 }
 
@@ -700,7 +956,7 @@ dialog::backdrop {
   gap: 14px;
 }
 
-/* Slide-Over Hardware & Sensors Drawer Dialog */
+/* Slide-Over Hardware & Sensors Drawer Dialog (Standard CSS Transform for Safari/Firefox/Chrome) */
 .drawer-dialog {
   inset: 0;
   width: 100%;
@@ -712,7 +968,6 @@ dialog::backdrop {
   border: 0;
   background: transparent;
   overflow: hidden;
-  timeline-scope: --drawer-x;
 }
 
 .drawer-dialog::backdrop {
@@ -723,60 +978,23 @@ dialog::backdrop {
   position: fixed;
   inset: 0;
   background: rgba(24, 22, 19, 0.42);
-  pointer-events: none;
   opacity: 0;
+  transition: opacity 180ms ease;
   z-index: 0;
 }
 
-@keyframes drawer-scrim-fade {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-@supports (animation-timeline: scroll()) and (timeline-scope: --drawer-x) {
-  .drawer-scrim {
-    animation: drawer-scrim-fade linear both;
-    animation-timeline: --drawer-x;
-  }
-}
-
-.drawer-scroller {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: row;
-  width: 100%;
-  height: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scroll-snap-type: x mandatory;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-  scroll-timeline: --drawer-x x;
-}
-
-.drawer-scroller::-webkit-scrollbar {
-  display: none;
-}
-
-.drawer-scroller.slider-dragging {
-  overflow-x: hidden;
-}
-
-.drawer-dismiss-zone {
-  flex: 0 0 100%;
-  width: 100%;
-  height: 100%;
-  scroll-snap-align: start;
+.drawer-dialog.is-open .drawer-scrim {
+  opacity: 1;
 }
 
 .drawer-sheet {
-  flex: 0 0 min(420px, 92vw);
-  width: min(420px, 92vw);
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  width: min(440px, 94vw);
   height: 100%;
-  scroll-snap-align: end;
-  scroll-snap-stop: always;
-  scroll-initial-target: nearest;
   background: var(--surface);
   border-left: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
@@ -785,6 +1003,95 @@ dialog::backdrop {
   padding-top: env(safe-area-inset-top, 0px);
   padding-right: env(safe-area-inset-right, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
+  transform: translateX(100%);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.drawer-dialog.is-open .drawer-sheet {
+  transform: translateX(0);
+}
+
+.drawer-sheet.dragging {
+  transition: none;
+}
+
+.lab-details > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  user-select: none;
+}
+
+.lab-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lab-details > summary::after {
+  content: "+";
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.lab-details[open] > summary::after {
+  content: "-";
+}
+
+.lab-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.kbd-list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 14px;
+  align-items: center;
+  margin: 0;
+}
+
+.kbd-list dt {
+  margin: 0;
+}
+
+.kbd-list dd {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+kbd {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cam-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+#cam-preview {
+  width: 84px;
+  height: 63px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: #1b1a18;
+  flex: 0 0 auto;
 }
 
 .drawer-header {
@@ -1221,6 +1528,7 @@ progress {
       <button type="button" class="pill-fault-btn" id="hdr-fault-pill" hidden aria-label="View active hardware faults">0 Faults</button>
       <span class="pill mono" id="audio-rate-badge" hidden title="Active audio sample rate and volume">48 kHz</span>
       <span class="pill" id="refresh-badge" title="EPD refresh count">Refreshes 0</span>
+      <button type="button" class="pill pill-btn" id="btn-shortcuts" title="Keyboard shortcuts and touch gestures (?)" aria-label="Show keyboard shortcuts and gestures">?</button>
       <button type="button" class="pill pill-btn" id="conn-pill" data-state="reconnecting" title="Click to reconnect or unlock">
         <span class="pill-dot" aria-hidden="true"></span>
         <span id="conn-label">Connecting</span>
@@ -1230,12 +1538,33 @@ progress {
 
   <main class="stage">
     <div class="device-frame">
+      <div class="bezel-top">
+        <button type="button" class="bezel-als" id="bezel-als" title="Front Optical Sensor: OPT4001 Ambient Light Sensor (auto-frontlight; not a camera)">
+          <span class="als-lens" aria-hidden="true"></span>
+          <span>ALS (OPT4001)</span>
+        </button>
+        <div class="bezel-leds" role="group" aria-label="Hardware status LEDs">
+          <span class="bezel-led" id="led-power" data-led="power" title="Power LED (LTC2954 MAIN_PWR_EN)">
+            <span class="bezel-led-dot" aria-hidden="true"></span><span>PWR</span>
+          </span>
+          <span class="bezel-led" id="led-charge" data-led="charge" title="Charge LED (BQ25798 CHG_STAT)">
+            <span class="bezel-led-dot" aria-hidden="true"></span><span>CHG</span>
+          </span>
+          <span class="bezel-led" id="led-cam-flash" data-led="cam_flash" title="Camera Flash/Torch LED (TPS61052)">
+            <span class="bezel-led-dot" aria-hidden="true"></span><span>FLASH</span>
+          </span>
+          <span class="bezel-led" id="led-audio-fault" data-led="audio_fault" title="Audio Fault LED (AUDIO_FAULT_N / relay guard)">
+            <span class="bezel-led-dot" aria-hidden="true"></span><span>FAULT</span>
+          </span>
+        </div>
+      </div>
+
       <div class="screen-well" id="screen-well">
-        <canvas id="epd-canvas" width="1072" height="1448" aria-label="Virtual E-Ink display 1072 by 1448"></canvas>
+        <canvas id="epd-canvas" width="1072" height="1448" role="application" tabindex="0" aria-label="Virtual E-Ink display 1072 by 1448, connecting"></canvas>
         <div class="fl-layer fl-warm" id="fl-warm" aria-hidden="true"></div>
         <div class="fl-layer fl-cool" id="fl-cool" aria-hidden="true"></div>
         <div class="screen-glare" aria-hidden="true"></div>
-        <div class="touch-dot" id="touch-dot" aria-hidden="true"></div>
+        <div id="touch-dots-layer" aria-hidden="true"></div>
         <div class="screen-overlay" id="screen-overlay" hidden>
           <div>
             <div class="screen-overlay-title" id="screen-overlay-title">Connecting</div>
@@ -1244,6 +1573,25 @@ progress {
           <button type="button" class="btn-primary" id="screen-overlay-btn" hidden>Reconnect</button>
         </div>
       </div>
+
+      <div class="bezel-bottom" role="group" aria-label="Bottom edge enclosure ports">
+        <button type="button" class="port-tag" id="port-44" data-open-card="jacks-card" title="4.4mm Balanced Headphone Jack (Desktop +/-12V HV &amp; IEM)">
+          <span class="port-jack-ring" aria-hidden="true"></span><span>4.4 BAL</span>
+        </button>
+        <button type="button" class="port-tag" id="port-35" data-open-card="jacks-card" title="3.5mm Single-Ended Headphone Jack + CTIA Inline Mic">
+          <span class="port-jack-ring" aria-hidden="true"></span><span>3.5 SE</span>
+        </button>
+        <button type="button" class="port-tag" id="port-mic" data-open-card="jacks-card" title="Onboard MEMS Microphone (recessed acoustic mesh guard - do not insert pins)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+          <span class="port-mic-guard" aria-hidden="true"></span><span>MIC</span>
+        </button>
+        <button type="button" class="port-tag" id="port-usbc-pd" data-open-card="sensors-card" title="USB-C Port 1: USB-PD Power Input (&gt;=20W required for Desktop +/-12V amp mode)">
+          <span class="port-usbc-slot" aria-hidden="true"></span><span>USB-C PD (&ge;20W)</span>
+        </button>
+        <button type="button" class="port-tag" id="port-usbc-data" data-open-card="sensors-card" title="USB-C Port 2: Host Data Transfer &amp; XMOS XU316 USB-DAC Audio">
+          <span class="port-usbc-slot" aria-hidden="true"></span><span>USB-C DATA/DAC</span>
+        </button>
+      </div>
     </div>
   </main>
 
@@ -1251,31 +1599,39 @@ progress {
 
   <nav class="thumbbar" aria-label="Handheld controls">
     <div class="thumbbar-inner">
-      <button type="button" class="thumb-btn row-1" id="tb-page-prev" aria-label="Previous page">
+      <button type="button" class="thumb-btn row-1" id="tb-page-prev" data-hw-key="page_prev" title="Previous page (Left Arrow; press and hold for long-press)" aria-label="Previous page">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
         <span>Page &lt;</span>
       </button>
-      <button type="button" class="thumb-btn row-1" id="tb-page-next" aria-label="Next page">
+      <button type="button" class="thumb-btn row-1" id="tb-page-next" data-hw-key="page_next" title="Next page (Right Arrow; press and hold for long-press)" aria-label="Next page">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
         <span>Page &gt;</span>
       </button>
-      <button type="button" class="thumb-btn row-1" id="tb-vol-down" aria-label="Volume down">
+      <button type="button" class="thumb-btn row-1" id="tb-vol-down" data-hw-key="vol_down" title="Volume down (Down Arrow or -; press and hold for long-press)" aria-label="Volume down">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15 12h6"/></svg>
         <span>Vol -</span>
       </button>
-      <button type="button" class="thumb-btn row-1" id="tb-vol-up" aria-label="Volume up">
+      <button type="button" class="thumb-btn row-1" id="tb-vol-up" data-hw-key="vol_up" title="Volume up (Up Arrow or +; press and hold for long-press)" aria-label="Volume up">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15 12h6M18 9v6"/></svg>
         <span>Vol +</span>
       </button>
-      <button type="button" class="thumb-btn row-2" id="tb-audio" aria-pressed="false" aria-label="Toggle live audio playback">
+      <button type="button" class="thumb-btn row-1" id="tb-shutter" data-hw-key="cam_shutter" title="Camera shutter (C; press and hold for long-press)" aria-label="Camera shutter">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-2h6l2 2h3v11H4z"/><circle cx="12" cy="13.5" r="3.2"/></svg>
+        <span>Shutter</span>
+      </button>
+      <button type="button" class="thumb-btn row-2" id="tb-power" title="Power button: tap 80ms / hold 1500ms (P / Shift+P)" aria-label="Power button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+        <span>Power</span>
+      </button>
+      <button type="button" class="thumb-btn row-2-wide" id="tb-audio" aria-pressed="false" title="Toggle live WebAudio playback (M)" aria-label="Toggle live audio playback">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
         <span id="tb-audio-label">Audio</span>
       </button>
-      <button type="button" class="thumb-btn row-2" id="tb-upload" aria-label="Open firmware and SD card upload dialog">
+      <button type="button" class="thumb-btn row-2-wide" id="tb-upload" title="Firmware ELF, microSD &amp; Camera scene upload (U)" aria-label="Open firmware, SD, and camera upload dialog">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></svg>
         <span>Upload</span>
       </button>
-      <button type="button" class="thumb-btn row-2" id="tb-controls" aria-label="Open hardware and sensors drawer">
+      <button type="button" class="thumb-btn row-2-wide" id="tb-controls" title="Hardware &amp; Sensors drawer (H)" aria-label="Open hardware and sensors drawer">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
         <span>Controls</span>
         <span class="badge-dot" id="tb-fault-badge" hidden>0</span>
@@ -1284,8 +1640,8 @@ progress {
   </nav>
 </div>
 
-<!-- Native Upload ELF & SD Modal -->
-<dialog id="upload-dialog" class="modal-dialog" closedby="any" aria-labelledby="upload-title">
+<!-- Native Upload ELF, SD & Camera Scene Modal -->
+<dialog id="upload-dialog" class="modal-dialog" aria-labelledby="upload-title">
   <div class="modal-header">
     <h2 id="upload-title" class="modal-title">Firmware &amp; SD Storage</h2>
     <button type="button" class="icon-btn" id="upload-close" autofocus aria-label="Close upload dialog">
@@ -1389,19 +1745,36 @@ progress {
         <li class="file-item"><span class="hint">Loading SD file list...</span></li>
       </ul>
     </section>
+
+    <section class="card" id="camera-upload-card">
+      <div class="card-head">
+        <h3 class="section-title">Camera Scene Image (IMX708)</h3>
+        <span class="hint mono">PNG / JPEG / PGM</span>
+      </div>
+      <div class="cam-preview-row">
+        <canvas id="cam-preview" width="84" height="63" aria-label="Camera scene grayscale preview"></canvas>
+        <div style="flex:1 1 auto;min-width:0;">
+          <input type="file" class="file-input" id="cam-file" accept=".pgm,image/png,image/jpeg,image/webp,image/bmp" aria-label="Select camera test scene image">
+          <p class="hint" style="margin:4px 0 0;">Converted locally to 8-bit grayscale P5 PGM (max 256x256) and streamed to virtual IMX708 CEU.</p>
+        </div>
+      </div>
+      <div class="row-between">
+        <button type="button" id="btn-clear-cam" title="Revert virtual camera to synthetic test pattern">Reset Pattern</button>
+        <button type="button" class="btn-primary" id="btn-upload-cam">Upload Scene</button>
+      </div>
+      <p class="status-msg" id="cam-status"></p>
+    </section>
   </div>
 </dialog>
 
-<!-- Native Hardware & Sensors Slide-Over Swipe-to-Dismiss Drawer -->
-<dialog id="controls-dialog" class="drawer-dialog" closedby="any" aria-labelledby="drawer-title">
+<!-- Native Hardware & Sensors Slide-Over Drawer -->
+<dialog id="controls-dialog" class="drawer-dialog" aria-labelledby="drawer-title">
   <div class="drawer-scrim" id="drawer-scrim" aria-hidden="true"></div>
-  <div class="drawer-scroller" id="drawer-scroller">
-    <div class="drawer-dismiss-zone" id="drawer-dismiss-zone" aria-hidden="true"></div>
-    <section class="drawer-sheet" id="drawer-sheet">
-      <div class="drawer-header">
+  <section class="drawer-sheet" id="drawer-sheet">
+      <div class="drawer-header" id="drawer-header">
         <div class="drawer-title-wrap">
           <h2 id="drawer-title" class="modal-title">Hardware &amp; Sensors</h2>
-          <span class="drawer-swipe-hint">Swipe right or press Esc to close</span>
+          <span class="drawer-swipe-hint">Swipe header right, click outside, or press Esc</span>
         </div>
         <button type="button" class="icon-btn" id="drawer-close" autofocus aria-label="Close hardware drawer">
           <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
@@ -1412,26 +1785,37 @@ progress {
         <section class="card" id="faults-card">
           <div class="card-head">
             <h3 class="section-title">Active Faults</h3>
-            <button type="button" class="btn-danger" id="btn-clear-faults">Clear Faults</button>
+            <button type="button" class="btn-danger" id="btn-clear-faults" disabled>Clear Faults</button>
           </div>
           <div class="fault-list" id="fault-list">
             <div class="fault-empty">No active hardware faults</div>
           </div>
         </section>
 
-        <section class="card">
+        <section class="card" id="buttons-card">
           <div class="card-head">
-            <h3 class="section-title">Hardware Buttons</h3>
+            <h3 class="section-title">Hardware Buttons &amp; Chords</h3>
+            <div class="row" style="gap:4px;">
+              <button type="button" class="chip-btn" id="btn-hold-mode" aria-pressed="false" title="Toggle sticky Hold / Long-Press mode to hold multiple keys for chords">Hold Mode</button>
+              <button type="button" class="chip-btn btn-danger" id="btn-release-keys" hidden title="Release all held hardware buttons">Release All</button>
+            </div>
+          </div>
+          <p class="hint">Press and hold any key for long-press, or toggle Hold Mode to combine keys.</p>
+          <div class="grid-2">
+            <button type="button" data-hw-key="page_prev" title="Hold for long-press (Left Arrow)">Page Prev</button>
+            <button type="button" data-hw-key="page_next" title="Hold for long-press (Right Arrow)">Page Next</button>
+            <button type="button" data-hw-key="vol_down" title="Hold for long-press (Down / -)">Vol -</button>
+            <button type="button" data-hw-key="vol_up" title="Hold for long-press (Up / +)">Vol +</button>
+            <button type="button" data-hw-key="cam_shutter" title="Hold for long-press (C)">Cam Shutter</button>
+            <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="80" title="Short power tap (P)">Power Short (80ms)</button>
+            <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="1500" title="Long power press (Shift+P)">Power Long (1500ms)</button>
+            <button type="button" class="btn-danger" data-ctrl-cmd="power.cycle" data-ctrl-arg="" title="Cold LTC2954 power cycle">Power Cycle</button>
           </div>
           <div class="grid-2">
-            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="page_prev,80">Page Prev</button>
-            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="page_next,80">Page Next</button>
-            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="vol_down,80">Vol -</button>
-            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="vol_up,80">Vol +</button>
-            <button type="button" data-ctrl-cmd="button.press" data-ctrl-arg="cam_shutter,80">Cam Shutter</button>
-            <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="80">Power Short (80ms)</button>
-            <button type="button" data-ctrl-cmd="power.button_ms" data-ctrl-arg="1500">Power Long (1500ms)</button>
-            <button type="button" class="btn-danger" data-ctrl-cmd="power.cycle" data-ctrl-arg="">Power Cycle</button>
+            <button type="button" data-ctrl-cmd="button.chord" data-ctrl-arg="page_prev+page_next,150" title="Hardware chord: Page Prev + Page Next (G)">GC16 Refresh (Prev+Next)</button>
+            <button type="button" data-ctrl-cmd="button.chord" data-ctrl-arg="vol_down+vol_up,150" title="Hardware chord: Vol- + Vol+ (K)">Play/Pause (Vol-+Vol+)</button>
+            <button type="button" id="btn-pinch-out" title="Simulate 2-finger pinch-in / zoom out on display center (or Ctrl+Wheel)">Pinch Zoom -</button>
+            <button type="button" id="btn-pinch-in" title="Simulate 2-finger pinch-out / zoom in on display center (or Ctrl+Wheel)">Pinch Zoom +</button>
           </div>
         </section>
 
@@ -1456,38 +1840,43 @@ progress {
           </div>
         </section>
 
-        <section class="card">
+        <section class="card" id="jacks-card">
           <div class="card-head">
-            <h3 class="section-title">Switches &amp; Jacks</h3>
+            <h3 class="section-title">Switches, Jacks &amp; Mic</h3>
           </div>
           <div class="grid-2">
-            <label class="toggle-row">
-              <span>Cover Closed</span>
+            <label class="toggle-row" title="Hall magnetic folio cover sensor (independent of accelerometer orientation)">
+              <span>Cover Closed (Hall)</span>
               <input type="checkbox" id="tgl-cover">
             </label>
             <label class="toggle-row">
-              <span>SD Present</span>
+              <span>microSD Present</span>
               <input type="checkbox" id="tgl-sd" checked>
             </label>
-            <label class="toggle-row">
+            <label class="toggle-row" title="3.5mm Single-Ended Jack + CTIA Mic (HP_JACK_DET_35_N)">
               <span>3.5mm SE Jack</span>
               <input type="checkbox" id="tgl-jack-35">
             </label>
-            <label class="toggle-row">
+            <label class="toggle-row" title="4.4mm Balanced Jack (HP_JACK_DET_44_N)">
               <span>4.4mm Bal Jack</span>
               <input type="checkbox" id="tgl-jack-44">
+            </label>
+            <button type="button" id="btn-trrs-mic" title="Press and hold to assert CTIA 3.5mm TRRS inline headset button IRQ (TLV320ADC5120)">TRRS Inline Button</button>
+            <label class="toggle-row" title="Inject 1 kHz -6 dBFS test tone into MEMS/TRRS ADC (TLV320ADC5120)">
+              <span>Mic 1kHz Tone</span>
+              <input type="checkbox" id="tgl-mic-tone">
             </label>
           </div>
         </section>
 
-        <section class="card">
+        <section class="card" id="sensors-card">
           <div class="card-head">
-            <h3 class="section-title">Sensors &amp; Power</h3>
+            <h3 class="section-title">Sensors, Power &amp; Thermals</h3>
           </div>
 
           <div class="slider-block">
             <div class="slider-head">
-              <label for="rng-lux">OPT4001 Ambient Lux</label>
+              <label for="rng-lux">Ambient Light Sensor (OPT4001)</label>
               <span class="slider-val" id="val-lux">300 lux</span>
             </div>
             <input type="range" id="rng-lux" min="0" max="1000" step="1" value="496">
@@ -1503,7 +1892,7 @@ progress {
 
           <div class="slider-block">
             <div class="slider-head">
-              <span>LIS2DTW12 Orientation</span>
+              <span>Orientation / Accelerometer (LIS2DTW12)</span>
               <span class="slider-val" id="val-orient">portrait</span>
             </div>
             <div class="grid-3" id="orient-group">
@@ -1511,14 +1900,15 @@ progress {
               <button type="button" class="seg-btn" data-orient="landscape_cw" aria-pressed="false">90 deg</button>
               <button type="button" class="seg-btn" data-orient="portrait_inv" aria-pressed="false">180 deg</button>
               <button type="button" class="seg-btn" data-orient="landscape_ccw" aria-pressed="false">270 deg</button>
-              <button type="button" class="seg-btn" data-orient="flat" data-face="up" aria-pressed="false">Face Up</button>
-              <button type="button" class="seg-btn" data-orient="flat" data-face="down" aria-pressed="false">Face Down</button>
+              <button type="button" class="seg-btn" data-orient="face_up" aria-pressed="false">Face Up</button>
+              <button type="button" class="seg-btn" data-orient="face_down" aria-pressed="false">Face Down</button>
             </div>
+            <p class="hint">Face Up/Down sets accelerometer Z-axis (+1g/-1g) independently of the Hall magnetic cover.</p>
           </div>
 
           <div class="slider-block">
             <div class="slider-head">
-              <label for="rng-batt">Battery State of Charge</label>
+              <label for="rng-batt">Battery Charge (MAX17261)</label>
               <span class="slider-val" id="val-batt">85% (8100 mV)</span>
             </div>
             <input type="range" id="rng-batt" min="0" max="100" step="1" value="85">
@@ -1526,24 +1916,165 @@ progress {
 
           <div class="slider-block">
             <div class="slider-head">
-              <span>USB-PD Contract</span>
+              <label for="rng-batt-ma">Battery Current (MAX17261)</label>
+              <span class="slider-val" id="val-batt-ma">-250 mA</span>
+            </div>
+            <input type="range" id="rng-batt-ma" min="-2500" max="2000" step="50" value="-250">
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <span>USB-C Port 1: PD Power (TPS25751S A)</span>
               <span class="slider-val" id="val-pd">0V</span>
             </div>
-            <div class="seg-group" id="pd-group">
+            <div class="grid-3" id="pd-group">
               <button type="button" class="seg-btn" data-pd="0,0" data-pd-label="0V" aria-pressed="true">0V</button>
               <button type="button" class="seg-btn" data-pd="5000,3000" data-pd-label="5V 3A" aria-pressed="false">5V 3A</button>
+              <button type="button" class="seg-btn" data-pd="9000,3000" data-pd-label="9V 3A" aria-pressed="false">9V 3A</button>
+              <button type="button" class="seg-btn" data-pd="12000,3000" data-pd-label="12V 3A" aria-pressed="false">12V 3A</button>
+              <button type="button" class="seg-btn" data-pd="15000,3000" data-pd-label="15V 3A" aria-pressed="false">15V 3A</button>
               <button type="button" class="seg-btn" data-pd="20000,3000" data-pd-label="20V 3A" aria-pressed="false">20V 3A</button>
             </div>
           </div>
 
           <div class="slider-block">
             <div class="slider-head">
-              <label for="rng-temp">Audio Temp (TMP1075)</label>
+              <span>USB-C Port 2: Data / USB-DAC (Port B &amp; XU316)</span>
+              <span class="slider-val" id="val-pdb">0V</span>
+            </div>
+            <div class="seg-group" id="pdb-group">
+              <button type="button" class="seg-btn" data-pdb="0,0" data-pdb-label="0V" aria-pressed="true">Unplugged</button>
+              <button type="button" class="seg-btn" data-pdb="5000,1500" data-pdb-label="5V 1.5A" aria-pressed="false">Host 5V</button>
+              <button type="button" class="seg-btn" data-pdb="5000,3000" data-pdb-label="5V 3A" aria-pressed="false">Host 15W</button>
+            </div>
+            <div class="row" style="margin-top:4px;">
+              <label class="field-label" style="flex:1 1 auto;">
+                <span>USB-DAC Host Stream (XU316 UAC2)</span>
+                <select class="select-input" id="sel-xu316-stream">
+                  <option value="none,none" selected>Stopped (Standby)</option>
+                  <option value="pcm_16,pcm_44k1">PCM 16-bit / 44.1 kHz</option>
+                  <option value="pcm_24,pcm_48k">PCM 24-bit / 48 kHz</option>
+                  <option value="pcm_24,pcm_96k">PCM 24-bit / 96 kHz</option>
+                  <option value="pcm_32,pcm_192k">PCM 32-bit / 192 kHz</option>
+                  <option value="dop,pcm_176k4">DoP / 176.4 kHz</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-temp">Thermal Zone 1: Audio Amp (TMP1075)</label>
               <span class="slider-val" id="val-temp">32 C</span>
             </div>
             <input type="range" id="rng-temp" min="15" max="95" step="1" value="32">
           </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-epd-temp">Thermal Zone 2: E-Ink Panel (TPS651851)</label>
+              <span class="slider-val" id="val-epd-temp">25 C</span>
+            </div>
+            <input type="range" id="rng-epd-temp" min="0" max="60" step="1" value="25">
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-board-temp">Thermal Zone 3: Board / MCU (LIS2DTW12)</label>
+              <span class="slider-val" id="val-board-temp">25 C</span>
+            </div>
+            <input type="range" id="rng-board-temp" min="10" max="85" step="1" value="25">
+          </div>
+
+          <div class="slider-block">
+            <div class="slider-head">
+              <label for="rng-batt-temp">Thermal Zone 4: Battery Pack (MAX17261 / BQ25798)</label>
+              <span class="slider-val" id="val-batt-temp">25 C</span>
+            </div>
+            <input type="range" id="rng-batt-temp" min="0" max="65" step="1" value="25">
+          </div>
         </section>
+
+        <details class="card lab-details" id="fault-lab">
+          <summary class="section-title">Fault Injection &amp; Radio Lab</summary>
+          <div class="lab-body">
+            <div class="slider-block">
+              <div class="slider-head"><span>Wi-Fi 6 Radio (ESP32-C6)</span></div>
+              <div class="grid-3">
+                <button type="button" class="chip-btn" data-ctrl-cmd="wifi.fault" data-ctrl-arg="timeout">Timeout</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="wifi.fault" data-ctrl-arg="drop">Drop Link</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="wifi.fault" data-ctrl-arg="clear">Clear</button>
+              </div>
+              <div class="grid-2" style="margin-top:4px;">
+                <button type="button" class="chip-btn" data-ctrl-cmd="wifi.telemetry" data-ctrl-arg="-48,-95,6,143">Strong (-48 dBm)</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="wifi.telemetry" data-ctrl-arg="-84,-95,11,14">Weak (-84 dBm)</button>
+              </div>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-head"><span>Bluetooth Peer (FSC-BT1058)</span></div>
+              <div class="grid-2">
+                <button type="button" class="chip-btn" data-ctrl-cmd="bt.connect" data-ctrl-arg="AA:BB:CC:11:22:33,Studio-IEM,LDAC,88">Connect LDAC</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="bt.connect" data-ctrl-arg="AA:BB:CC:44:55:66,Desk-DAC,APTX,95">Connect aptX</button>
+              </div>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-head"><span>Liquid / Moisture Lockout</span></div>
+              <div class="grid-2">
+                <label class="toggle-row">
+                  <span>USB-C PD Wet</span>
+                  <input type="checkbox" id="tgl-pd-wet">
+                </label>
+                <label class="toggle-row">
+                  <span>USB-C Data Wet</span>
+                  <input type="checkbox" id="tgl-pdb-wet">
+                </label>
+              </div>
+              <div class="grid-3" style="margin-top:4px;">
+                <button type="button" class="chip-btn" data-ctrl-cmd="amp.moisture" data-ctrl-arg="1500,0">3.5mm Wet</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="amp.moisture" data-ctrl-arg="0,1500">4.4mm Wet</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="amp.moisture" data-ctrl-arg="0,0">Dry Clear</button>
+              </div>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-head"><span>Bus &amp; Sensor Faults</span></div>
+              <div class="grid-2">
+                <label class="toggle-row">
+                  <span>TMP1075 Stuck-Low</span>
+                  <input type="checkbox" id="tgl-therm-stuck">
+                </label>
+                <label class="toggle-row">
+                  <span>PMIC I2C NACK</span>
+                  <input type="checkbox" id="tgl-pmic-nack">
+                </label>
+                <label class="toggle-row">
+                  <span>OPT4001 CRC Fault</span>
+                  <input type="checkbox" id="tgl-als-crc">
+                </label>
+              </div>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-head"><span>Drop Detection (LIS2DTW12)</span></div>
+              <div class="grid-3">
+                <button type="button" class="chip-btn" data-ctrl-cmd="accel.drop" data-ctrl-arg="freefall">Freefall</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="accel.drop" data-ctrl-arg="impact">Impact</button>
+                <button type="button" class="chip-btn" data-ctrl-cmd="accel.drop" data-ctrl-arg="clear">Clear</button>
+              </div>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-head">
+                <label for="rng-cam-af">Camera Autofocus Target (IMX708 / DW9807)</label>
+                <span class="slider-val" id="val-cam-af">512</span>
+              </div>
+              <input type="range" id="rng-cam-af" min="0" max="1023" step="1" value="512">
+              <button type="button" id="btn-open-cam-upload">Upload Camera Scene Image...</button>
+            </div>
+          </div>
+        </details>
 
         <section class="card">
           <div class="card-head">
@@ -1558,6 +2089,40 @@ progress {
           </div>
         </section>
       </div>
+    </section>
+</dialog>
+
+<!-- Keyboard Shortcuts & Gestures Legend Modal -->
+<dialog id="shortcuts-dialog" class="modal-dialog" aria-labelledby="shortcuts-title">
+  <div class="modal-header">
+    <h2 id="shortcuts-title" class="modal-title">Keyboard Shortcuts &amp; Gestures</h2>
+    <button type="button" class="icon-btn" id="shortcuts-close" autofocus aria-label="Close shortcuts legend">
+      <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div class="modal-body">
+    <section class="card">
+      <h3 class="section-title">Hardware Keys (Hold Supported)</h3>
+      <dl class="kbd-list">
+        <dt><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></dt><dd>Page Prev / Page Next (hold for long-press)</dd>
+        <dt><kbd>&uarr;</kbd> <kbd>+</kbd> / <kbd>&darr;</kbd> <kbd>-</kbd></dt><dd>Volume Up / Volume Down (hold for long-press)</dd>
+        <dt><kbd>C</kbd></dt><dd>Camera Shutter (hold for long-press)</dd>
+        <dt><kbd>P</kbd> / <kbd>Shift+P</kbd></dt><dd>Power Short (80ms) / Power Long (1500ms)</dd>
+        <dt><kbd>G</kbd></dt><dd>Chord: GC16 Full Refresh (Page Prev + Page Next)</dd>
+        <dt><kbd>K</kbd></dt><dd>Chord: Play / Pause (Vol- + Vol+)</dd>
+      </dl>
+    </section>
+    <section class="card">
+      <h3 class="section-title">Touch, Pinch &amp; Web UI</h3>
+      <dl class="kbd-list">
+        <dt><kbd>Ctrl</kbd> + Wheel</dt><dd>2-finger Pinch-Zoom simulator at cursor on display</dd>
+        <dt>Multi-Touch</dt><dd>Up to 10 simultaneous touch contacts (TT21100 IDs 0-9)</dd>
+        <dt><kbd>M</kbd></dt><dd>Toggle live WebAudio playback</dd>
+        <dt><kbd>Space</kbd></dt><dd>Pause / Resume simulation</dd>
+        <dt><kbd>U</kbd></dt><dd>Open Firmware, SD &amp; Camera Upload dialog</dd>
+        <dt><kbd>H</kbd></dt><dd>Open Hardware &amp; Sensors drawer</dd>
+        <dt><kbd>?</kbd> / <kbd>Esc</kbd></dt><dd>Toggle shortcuts legend / Close active dialog</dd>
+      </dl>
     </section>
   </div>
 </dialog>
@@ -1599,7 +2164,19 @@ progress {
   var ctx = canvas.getContext("2d", { alpha: false });
   var flWarm = document.getElementById("fl-warm");
   var flCool = document.getElementById("fl-cool");
-  var touchDot = document.getElementById("touch-dot");
+  var touchDotsLayer = document.getElementById("touch-dots-layer");
+  var ledPower = document.getElementById("led-power");
+  var ledCharge = document.getElementById("led-charge");
+  var ledCamFlash = document.getElementById("led-cam-flash");
+  var ledAudioFault = document.getElementById("led-audio-fault");
+  var port44 = document.getElementById("port-44");
+  var port35 = document.getElementById("port-35");
+  var portUsbcPd = document.getElementById("port-usbc-pd");
+  var portUsbcData = document.getElementById("port-usbc-data");
+  var bezelAls = document.getElementById("bezel-als");
+  var btnShortcuts = document.getElementById("btn-shortcuts");
+  var shortcutsDialog = document.getElementById("shortcuts-dialog");
+  var shortcutsClose = document.getElementById("shortcuts-close");
 
   var connPill = document.getElementById("conn-pill");
   var connLabel = document.getElementById("conn-label");
@@ -1631,11 +2208,25 @@ progress {
   var uploadDialog = document.getElementById("upload-dialog");
   var uploadClose = document.getElementById("upload-close");
   var controlsDialog = document.getElementById("controls-dialog");
-  var drawerScroller = document.getElementById("drawer-scroller");
   var drawerScrim = document.getElementById("drawer-scrim");
-  var drawerDismissZone = document.getElementById("drawer-dismiss-zone");
   var drawerSheet = document.getElementById("drawer-sheet");
+  var drawerHeader = document.getElementById("drawer-header");
   var drawerClose = document.getElementById("drawer-close");
+  var btnClearFaults = document.getElementById("btn-clear-faults");
+  var btnHoldMode = document.getElementById("btn-hold-mode");
+  var btnReleaseKeys = document.getElementById("btn-release-keys");
+  var btnPinchIn = document.getElementById("btn-pinch-in");
+  var btnPinchOut = document.getElementById("btn-pinch-out");
+  var btnTrrsMic = document.getElementById("btn-trrs-mic");
+  var tglMicTone = document.getElementById("tgl-mic-tone");
+  var tbPower = document.getElementById("tb-power");
+
+  var camFileInput = document.getElementById("cam-file");
+  var camPreview = document.getElementById("cam-preview");
+  var btnUploadCam = document.getElementById("btn-upload-cam");
+  var btnClearCam = document.getElementById("btn-clear-cam");
+  var camStatus = document.getElementById("cam-status");
+  var btnOpenCamUpload = document.getElementById("btn-open-cam-upload");
 
   var simStatePill = document.getElementById("sim-state-pill");
   var btnReboot = document.getElementById("btn-reboot");
@@ -1678,10 +2269,28 @@ progress {
   var valOrient = document.getElementById("val-orient");
   var rngBatt = document.getElementById("rng-batt");
   var valBatt = document.getElementById("val-batt");
+  var rngBattMa = document.getElementById("rng-batt-ma");
+  var valBattMa = document.getElementById("val-batt-ma");
   var pdGroup = document.getElementById("pd-group");
   var valPd = document.getElementById("val-pd");
+  var pdbGroup = document.getElementById("pdb-group");
+  var valPdb = document.getElementById("val-pdb");
+  var selXu316Stream = document.getElementById("sel-xu316-stream");
   var rngTemp = document.getElementById("rng-temp");
   var valTemp = document.getElementById("val-temp");
+  var rngEpdTemp = document.getElementById("rng-epd-temp");
+  var valEpdTemp = document.getElementById("val-epd-temp");
+  var rngBoardTemp = document.getElementById("rng-board-temp");
+  var valBoardTemp = document.getElementById("val-board-temp");
+  var rngBattTemp = document.getElementById("rng-batt-temp");
+  var valBattTemp = document.getElementById("val-batt-temp");
+  var tglPdWet = document.getElementById("tgl-pd-wet");
+  var tglPdbWet = document.getElementById("tgl-pdb-wet");
+  var tglThermStuck = document.getElementById("tgl-therm-stuck");
+  var tglPmicNack = document.getElementById("tgl-pmic-nack");
+  var tglAlsCrc = document.getElementById("tgl-als-crc");
+  var rngCamAf = document.getElementById("rng-cam-af");
+  var valCamAf = document.getElementById("val-cam-af");
 
   var faultList = document.getElementById("fault-list");
   var telemetryGrid = document.getElementById("telemetry-grid");
@@ -1732,17 +2341,23 @@ progress {
   };
 
   var touchState = {
-    pointerId: null,
-    lastMoveAt: 0,
-    pendingMove: null,
-    moveTimer: null
+    pointers: Object.create(null),
+    slotsInUse: [false, false, false, false, false, false, false, false, false, false],
+    queue: [],
+    flushing: false,
+    lastErrAt: 0,
+    pinchDotsTimer: null
+  };
+
+  var hwKeyState = {
+    holdMode: false,
+    held: Object.create(null),
+    kbdDown: Object.create(null)
   };
 
   var drawerState = {
-    hasOpened: false,
     closing: false,
-    closeFallbackTimer: null,
-    usesNativeTimeline: false
+    closeTimer: null
   };
 
   function clamp(v, lo, hi) {
@@ -1826,11 +2441,19 @@ progress {
     screenOverlay.hidden = true;
   }
 
+  function updateCanvasAriaLabel() {
+    if (!canvas) return;
+    var statusText = state.authFailed ? "authentication required" : (!state.connected ? "disconnected" : (state.paused ? "paused" : "live"));
+    var genText = state.refreshGen >= 0 ? (", refresh " + state.refreshGen) : "";
+    canvas.setAttribute("aria-label", "Virtual E-Ink display 1072 by 1448, " + statusText + genText);
+  }
+
   function setConnectionUI() {
     if (state.authFailed) {
       connPill.setAttribute("data-state", "error");
       connLabel.textContent = "Auth required";
       connPill.title = "Click to enter access token";
+      updateCanvasAriaLabel();
       updateCanvasOverlay();
       return;
     }
@@ -1839,6 +2462,7 @@ progress {
       connLabel.textContent = "Reconnecting";
       connPill.title = "Click to reconnect now";
       pauseAudioPolling();
+      updateCanvasAriaLabel();
       updateCanvasOverlay();
       return;
     }
@@ -1853,6 +2477,7 @@ progress {
       connPill.title = "Connected (click to refresh)";
       if (audioState.enabled && !audioState.polling) pollAudioOnce();
     }
+    updateCanvasAriaLabel();
     updateCanvasOverlay();
   }
 
@@ -1867,6 +2492,7 @@ progress {
   function setRefreshCount(gen) {
     if (typeof gen !== "number" || !isFinite(gen) || gen < 0) return;
     refreshBadge.textContent = "Refreshes " + Math.floor(gen);
+    updateCanvasAriaLabel();
   }
 
   function applyFrontlight(coolRaw, warmRaw) {
@@ -2024,7 +2650,7 @@ progress {
     });
   }
 
-  /* ---- Touch Pointer Events (Canvas Only) ---- */
+  /* ---- Multi-Touch Pointer Events & Serialized FIFO Queue (Canvas Only) ---- */
   function mapPointerToPanel(ev) {
     var rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0, px: 0, py: 0 };
@@ -2038,111 +2664,266 @@ progress {
     };
   }
 
-  function postTouch(action, x, y) {
+  function showTouchError(msg) {
+    var now = performance.now();
+    if (now - touchState.lastErrAt > 2000) {
+      touchState.lastErrAt = now;
+      showToast("Touch failed: " + msg);
+    }
+  }
+
+  function enqueueTouch(action, x, y, id) {
+    var slotId = clamp(typeof id === "number" ? id : 0, 0, 9);
+    if (action === "move") {
+      // Coalesce consecutive pending moves for the same contact slot without reordering across down/up/cancel.
+      for (var i = touchState.queue.length - 1; i >= 0; i--) {
+        var q = touchState.queue[i];
+        if (q.id === slotId) {
+          if (q.action === "move") {
+            q.x = x;
+            q.y = y;
+            return;
+          }
+          break;
+        }
+      }
+    }
+    touchState.queue.push({ action: action, x: x, y: y, id: slotId });
+    flushTouchQueue();
+  }
+
+  function flushTouchQueue() {
+    if (touchState.flushing || touchState.queue.length === 0) return;
+    touchState.flushing = true;
+    var item = touchState.queue.shift();
     fetch("/api/touch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: action, x: x, y: y })
+      body: JSON.stringify({ action: item.action, x: item.x, y: item.y, id: item.id })
     }).then(function (resp) {
-      handleAuthStatus(resp);
-    }).catch(function () {
-      /* Ignore transient network drops during drag */
+      if (handleAuthStatus(resp)) {
+        touchState.queue.length = 0;
+        return;
+      }
+      if (!resp.ok) {
+        return resp.text().then(function (txt) {
+          showTouchError(txt || ("HTTP " + resp.status));
+        });
+      }
+    }).catch(function (err) {
+      showTouchError(err && err.message ? err.message : "network error");
+    }).finally(function () {
+      touchState.flushing = false;
+      if (touchState.queue.length > 0) flushTouchQueue();
     });
   }
 
-  function clearPendingMove() {
-    if (touchState.moveTimer) {
-      clearTimeout(touchState.moveTimer);
-      touchState.moveTimer = null;
+  function allocTouchSlot() {
+    for (var i = 0; i < touchState.slotsInUse.length; i++) {
+      if (!touchState.slotsInUse[i]) {
+        touchState.slotsInUse[i] = true;
+        return i;
+      }
     }
-    touchState.pendingMove = null;
+    return -1;
   }
 
-  function positionTouchDot(pt, active) {
-    touchDot.style.left = pt.px.toFixed(2) + "%";
-    touchDot.style.top = pt.py.toFixed(2) + "%";
+  function activeTouchCount() {
+    var n = 0;
+    for (var i = 0; i < touchState.slotsInUse.length; i++) {
+      if (touchState.slotsInUse[i]) n++;
+    }
+    return n;
+  }
+
+  function createOrUpdateDot(rec, pt, active) {
+    if (!touchDotsLayer) return;
+    if (!rec.dotEl) {
+      var d = document.createElement("div");
+      d.className = "touch-dot";
+      touchDotsLayer.appendChild(d);
+      rec.dotEl = d;
+    }
+    rec.dotEl.style.left = pt.px.toFixed(2) + "%";
+    rec.dotEl.style.top = pt.py.toFixed(2) + "%";
+    rec.dotEl.textContent = activeTouchCount() > 1 ? String(rec.slotId) : "";
     if (active) {
-      touchDot.classList.add("active");
+      rec.dotEl.classList.add("active");
     } else {
-      touchDot.classList.remove("active");
+      rec.dotEl.classList.remove("active");
+      var el = rec.dotEl;
+      rec.dotEl = null;
+      setTimeout(function () {
+        if (el.parentNode) el.parentNode.removeChild(el);
+      }, 160);
+    }
+  }
+
+  function clearRecMoveTimer(rec) {
+    if (rec && rec.moveTimer) {
+      clearTimeout(rec.moveTimer);
+      rec.moveTimer = null;
     }
   }
 
   canvas.addEventListener("pointerdown", function (ev) {
     if (ev.button !== undefined && ev.button !== 0) return;
     ev.preventDefault();
-    touchState.pointerId = ev.pointerId;
+    if (typeof canvas.focus === "function") {
+      try { canvas.focus({ preventScroll: true }); } catch (_) {}
+    }
+    var key = String(ev.pointerId);
+    if (touchState.pointers[key]) return;
+    var slotId = allocTouchSlot();
+    if (slotId < 0) return;
     try {
       canvas.setPointerCapture(ev.pointerId);
-    } catch (_) {
-      /* Some synthetic events cannot capture */
-    }
-    clearPendingMove();
+    } catch (_) {}
     var pt = mapPointerToPanel(ev);
-    touchState.lastMoveAt = performance.now();
-    positionTouchDot(pt, true);
-    postTouch("down", pt.x, pt.y);
+    var rec = {
+      pointerId: ev.pointerId,
+      slotId: slotId,
+      lastMoveAt: performance.now(),
+      lastSentX: pt.x,
+      lastSentY: pt.y,
+      pendingMove: null,
+      moveTimer: null,
+      dotEl: null
+    };
+    touchState.pointers[key] = rec;
+    createOrUpdateDot(rec, pt, true);
+    enqueueTouch("down", pt.x, pt.y, slotId);
   });
 
   canvas.addEventListener("pointermove", function (ev) {
-    if (touchState.pointerId === null || ev.pointerId !== touchState.pointerId) return;
+    var rec = touchState.pointers[String(ev.pointerId)];
+    if (!rec) return;
     ev.preventDefault();
     var pt = mapPointerToPanel(ev);
-    positionTouchDot(pt, true);
+    createOrUpdateDot(rec, pt, true);
     var now = performance.now();
-    var elapsed = now - touchState.lastMoveAt;
+    var elapsed = now - rec.lastMoveAt;
     if (elapsed >= MOVE_INTERVAL_MS) {
-      touchState.lastMoveAt = now;
-      touchState.pendingMove = null;
-      postTouch("move", pt.x, pt.y);
+      clearRecMoveTimer(rec);
+      rec.lastMoveAt = now;
+      rec.pendingMove = null;
+      rec.lastSentX = pt.x;
+      rec.lastSentY = pt.y;
+      enqueueTouch("move", pt.x, pt.y, rec.slotId);
     } else {
-      touchState.pendingMove = pt;
-      if (!touchState.moveTimer) {
-        touchState.moveTimer = setTimeout(function () {
-          touchState.moveTimer = null;
-          if (touchState.pointerId !== null && touchState.pendingMove) {
-            var nextPt = touchState.pendingMove;
-            touchState.pendingMove = null;
-            touchState.lastMoveAt = performance.now();
-            postTouch("move", nextPt.x, nextPt.y);
+      rec.pendingMove = pt;
+      if (!rec.moveTimer) {
+        rec.moveTimer = setTimeout(function () {
+          rec.moveTimer = null;
+          if (touchState.pointers[String(rec.pointerId)] === rec && rec.pendingMove) {
+            var nextPt = rec.pendingMove;
+            rec.pendingMove = null;
+            rec.lastMoveAt = performance.now();
+            rec.lastSentX = nextPt.x;
+            rec.lastSentY = nextPt.y;
+            enqueueTouch("move", nextPt.x, nextPt.y, rec.slotId);
           }
         }, Math.max(1, MOVE_INTERVAL_MS - elapsed));
       }
     }
   });
 
-  function finishTouch(ev) {
-    if (touchState.pointerId === null || ev.pointerId !== touchState.pointerId) return;
+  function finishTouch(ev, upAction) {
+    var key = String(ev.pointerId);
+    var rec = touchState.pointers[key];
+    if (!rec) return;
     ev.preventDefault();
-    touchState.pointerId = null;
-    clearPendingMove();
+    delete touchState.pointers[key];
+    clearRecMoveTimer(rec);
     var pt = mapPointerToPanel(ev);
-    positionTouchDot(pt, false);
+    // Flush any queued or final move coordinates before lifting so swipes never clip.
+    var finalMove = rec.pendingMove || ((pt.x !== rec.lastSentX || pt.y !== rec.lastSentY) ? pt : null);
+    rec.pendingMove = null;
+    if (finalMove) {
+      enqueueTouch("move", finalMove.x, finalMove.y, rec.slotId);
+    }
+    enqueueTouch(upAction || "up", pt.x, pt.y, rec.slotId);
+    touchState.slotsInUse[rec.slotId] = false;
+    createOrUpdateDot(rec, pt, false);
     try {
       if (canvas.hasPointerCapture(ev.pointerId)) {
         canvas.releasePointerCapture(ev.pointerId);
       }
-    } catch (_) {
-      /* Ignore */
-    }
-    postTouch("up", pt.x, pt.y);
+    } catch (_) {}
   }
 
-  canvas.addEventListener("pointerup", finishTouch);
-  canvas.addEventListener("pointercancel", finishTouch);
+  canvas.addEventListener("pointerup", function (ev) { finishTouch(ev, "up"); });
+  canvas.addEventListener("pointercancel", function (ev) { finishTouch(ev, "cancel"); });
+
+  function showSyntheticPinchDots(p0, p1) {
+    if (!touchDotsLayer) return;
+    var old = touchDotsLayer.querySelectorAll(".touch-dot.pinch-sim");
+    for (var i = 0; i < old.length; i++) old[i].parentNode.removeChild(old[i]);
+    var pts = [p0, p1];
+    for (var j = 0; j < pts.length; j++) {
+      var d = document.createElement("div");
+      d.className = "touch-dot active pinch-sim";
+      d.style.left = ((pts[j].x / (EPD_W - 1)) * 100).toFixed(2) + "%";
+      d.style.top = ((pts[j].y / (EPD_H - 1)) * 100).toFixed(2) + "%";
+      d.textContent = String(j);
+      touchDotsLayer.appendChild(d);
+    }
+    if (touchState.pinchDotsTimer) clearTimeout(touchState.pinchDotsTimer);
+    touchState.pinchDotsTimer = setTimeout(function () {
+      var dots = touchDotsLayer.querySelectorAll(".touch-dot.pinch-sim");
+      for (var k = 0; k < dots.length; k++) dots[k].parentNode.removeChild(dots[k]);
+    }, 320);
+  }
+
+  function simulatePinch(cx, cy, zoomIn) {
+    var startHalf = zoomIn ? 75 : 220;
+    var endHalf = zoomIn ? 220 : 75;
+    var steps = 4;
+    for (var s = 0; s <= steps; s++) {
+      var frac = s / steps;
+      var half = Math.round(startHalf + (endHalf - startHalf) * frac);
+      var x0 = clamp(cx - half, 0, EPD_W - 1);
+      var y0 = clamp(cy - Math.round(half * 0.4), 0, EPD_H - 1);
+      var x1 = clamp(cx + half, 0, EPD_W - 1);
+      var y1 = clamp(cy + Math.round(half * 0.4), 0, EPD_H - 1);
+      var act = s === 0 ? "down" : "move";
+      enqueueTouch(act, x0, y0, 0);
+      enqueueTouch(act, x1, y1, 1);
+      if (s === steps) {
+        showSyntheticPinchDots({ x: x0, y: y0 }, { x: x1, y: y1 });
+        enqueueTouch("up", x0, y0, 0);
+        enqueueTouch("up", x1, y1, 1);
+      }
+    }
+    showToast(zoomIn ? "Pinch zoom in (+)" : "Pinch zoom out (-)");
+  }
+
+  canvas.addEventListener("wheel", function (ev) {
+    if (!ev.ctrlKey) return;
+    ev.preventDefault();
+    var pt = mapPointerToPanel(ev);
+    simulatePinch(pt.x, pt.y, ev.deltaY < 0);
+  }, { passive: false });
 
   /* ---- Hardware Control Commands ---- */
   function formatControlToast(cmd, arg) {
     var c = String(cmd || "");
     var a = String(arg || "");
-    if (c === "button.press") {
-      var key = a.split(",")[0];
-      if (key === "page_prev") return "Previous page";
-      if (key === "page_next") return "Next page";
-      if (key === "vol_up") return "Volume up";
-      if (key === "vol_down") return "Volume down";
-      if (key === "cam_shutter") return "Camera shutter";
-      return "Button pressed";
+    if (c === "button.press" || c === "button.set") {
+      var partsB = a.split(",");
+      var key = partsB[0];
+      var lbl = key === "page_prev" ? "Previous page" :
+        (key === "page_next" ? "Next page" :
+        (key === "vol_up" ? "Volume up" :
+        (key === "vol_down" ? "Volume down" :
+        (key === "cam_shutter" ? "Camera shutter" : "Button"))));
+      if (c === "button.set") return lbl + (partsB[1] === "1" ? " held" : " released");
+      return lbl;
+    }
+    if (c === "button.chord") {
+      if (a.indexOf("page_prev") !== -1) return "Chord: GC16 Refresh (Prev+Next)";
+      if (a.indexOf("vol_down") !== -1 || a.indexOf("vol_up") !== -1) return "Chord: Play/Pause (Vol-+Vol+)";
+      return "Hardware chord triggered";
     }
     if (c === "power.button_ms") return (parseInt(a, 10) >= 1000) ? "Power button (long press)" : "Power button";
     if (c === "power.cycle") return "Power cycle triggered";
@@ -2159,11 +2940,18 @@ progress {
     }
     if (c === "als.lux") return "Ambient light: " + a + " lux";
     if (c === "accel.orientation") return "Orientation: " + a;
-    if (c === "battery.set") return "Battery set to " + (a.split(",")[0] || a) + "%";
-    if (c === "pd.contract") return a === "0,0" ? "USB-PD unplugged" : "USB-PD contract updated";
+    if (c === "battery.set") return "Battery updated (" + (a.split(",")[0] || a) + "%, " + (a.split(",")[2] || "0") + " mA)";
+    if (c === "pd.contract") return a === "0,0" ? "USB-C PD unplugged" : "USB-C PD contract updated";
+    if (c === "pd_b.contract") return a === "0,0" ? "USB-C Data/DAC unplugged" : "USB-C Data/DAC updated";
     if (c === "thermal.temp_mc") return "Audio temp: " + Math.round(Number(a) / 1000) + " C";
+    if (c === "thermal.epd_temp_c") return "E-Ink panel temp: " + a + " C";
+    if (c === "thermal.board_temp_mc") return "Board temp: " + Math.round(Number(a) / 1000) + " C";
+    if (c === "thermal.battery_temp_mc") return "Battery temp: " + Math.round(Number(a) / 1000) + " C";
+    if (c === "adc.headset_btn") return a === "1" ? "TRRS inline button pressed" : "TRRS inline button released";
+    if (c === "adc.mic_tone") return a === "off" ? "Mic test tone stopped" : "Mic 1 kHz test tone active";
+    if (c === "xu316.stream") return "USB-DAC stream: " + a;
     if (c === "faults.clear") return "Hardware faults cleared";
-    return "Control updated";
+    return c + " updated";
   }
   function sendControl(cmd, arg, silent) {
     return fetch("/api/control", {
@@ -2248,6 +3036,7 @@ progress {
   function renderFaults(faults) {
     var arr = Array.isArray(faults) ? faults : [];
     var count = arr.length;
+    if (btnClearFaults) btnClearFaults.disabled = (count === 0);
     if (count > 0) {
       hdrFaultPill.textContent = count + (count === 1 ? " Fault" : " Faults");
       hdrFaultPill.hidden = false;
@@ -2342,6 +3131,11 @@ progress {
     syncControlsFromTelemetry(map);
   }
 
+  function setLedEl(el, on) {
+    if (!el) return;
+    if (on) el.classList.add("on"); else el.classList.remove("on");
+  }
+
   function syncControlsFromTelemetry(map) {
     if (map["frontlight.cool_permille"] !== undefined || map["frontlight.warm_permille"] !== undefined) {
       applyFrontlight(
@@ -2355,6 +3149,21 @@ progress {
     if (typeof map["sdcard.present"] === "boolean") {
       tglSd.checked = map["sdcard.present"];
     }
+    if (typeof map["amp.jack_35"] === "boolean") {
+      tglJack35.checked = map["amp.jack_35"];
+      if (port35) port35.classList.toggle("active", map["amp.jack_35"]);
+    }
+    if (typeof map["amp.jack_44"] === "boolean") {
+      tglJack44.checked = map["amp.jack_44"];
+      if (port44) port44.classList.toggle("active", map["amp.jack_44"]);
+    }
+    setLedEl(ledPower, Boolean(map["led.power"]));
+    setLedEl(ledCharge, Boolean(map["led.charge"]));
+    setLedEl(ledCamFlash, Boolean(map["led.cam_flash"]));
+    setLedEl(ledAudioFault, Boolean(map["led.audio_fault"]));
+    if (portUsbcData) {
+      portUsbcData.classList.toggle("active", Boolean(map["xu316.ready"]) || (typeof map["xu316.sample_rate_hz"] === "number" && map["xu316.sample_rate_hz"] > 0));
+    }
     if (typeof map["als.lux"] === "number" && document.activeElement !== rngLux) {
       setLuxDisplay(map["als.lux"], true);
     }
@@ -2364,26 +3173,46 @@ progress {
       var pmv = typeof map["battery.pack_mv"] === "number" ? map["battery.pack_mv"] : Math.round(6400 + soc * 20);
       valBatt.textContent = soc + "% (" + pmv + " mV)";
     }
+    if (typeof map["battery.current_ma"] === "number" && rngBattMa && document.activeElement !== rngBattMa) {
+      var bma = clamp(Math.round(map["battery.current_ma"]), -2500, 2000);
+      rngBattMa.value = String(bma);
+      if (valBattMa) valBattMa.textContent = (bma > 0 ? "+" : "") + bma + " mA";
+    }
     if (typeof map["thermal.audio_temp_mc"] === "number" && document.activeElement !== rngTemp) {
       var c = clamp(Math.round(map["thermal.audio_temp_mc"] / 1000), 15, 95);
       rngTemp.value = String(c);
       valTemp.textContent = c + " C";
     }
+    if (typeof map["thermal.epd_temp_c"] === "number" && rngEpdTemp && document.activeElement !== rngEpdTemp) {
+      var ec = clamp(Math.round(map["thermal.epd_temp_c"]), 0, 60);
+      rngEpdTemp.value = String(ec);
+      if (valEpdTemp) valEpdTemp.textContent = ec + " C";
+    }
+    if (typeof map["thermal.board_temp_mc"] === "number" && rngBoardTemp && document.activeElement !== rngBoardTemp) {
+      var bc = clamp(Math.round(map["thermal.board_temp_mc"] / 1000), 10, 85);
+      rngBoardTemp.value = String(bc);
+      if (valBoardTemp) valBoardTemp.textContent = bc + " C";
+    }
+    if (typeof map["thermal.battery_temp_mc"] === "number" && rngBattTemp && document.activeElement !== rngBattTemp) {
+      var btc = clamp(Math.round(map["thermal.battery_temp_mc"] / 1000), 0, 65);
+      rngBattTemp.value = String(btc);
+      if (valBattTemp) valBattTemp.textContent = btc + " C";
+    }
     if (typeof map["accel.orientation"] === "string") {
       var orientVal = map["accel.orientation"];
-      valOrient.textContent = orientVal;
+      var zMg = typeof map["accel.z_mg"] === "number" ? map["accel.z_mg"] : 1000;
+      var effectivePreset = orientVal === "flat" ? (zMg < 0 ? "face_down" : "face_up") : orientVal;
+      valOrient.textContent = effectivePreset;
       var oBtns = orientGroup.querySelectorAll("button[data-orient]");
       for (var oi = 0; oi < oBtns.length; oi++) {
-        var oAttr = oBtns[oi].getAttribute("data-orient");
-        var oFace = oBtns[oi].getAttribute("data-face");
-        var isMatch = (oAttr === orientVal) && (!oFace || (oFace === "down" ? tglCover.checked : !tglCover.checked));
-        oBtns[oi].setAttribute("aria-pressed", isMatch ? "true" : "false");
+        oBtns[oi].setAttribute("aria-pressed", oBtns[oi].getAttribute("data-orient") === effectivePreset ? "true" : "false");
       }
     }
     if (typeof map["pd.contract_mv"] === "number") {
       var mv = map["pd.contract_mv"];
       var ma = typeof map["pd.contract_ma"] === "number" ? map["pd.contract_ma"] : 0;
       state.pdConnected = mv > 0 && ma > 0;
+      if (portUsbcPd) portUsbcPd.classList.toggle("active", state.pdConnected);
       valPd.textContent = state.pdConnected ? (Math.round(mv / 1000) + "V " + (ma / 1000).toFixed(1).replace(/\.0$/, "") + "A") : "0V";
       var pdKey = state.pdConnected ? (mv + "," + ma) : "0,0";
       var pBtns = pdGroup.querySelectorAll("button[data-pd]");
@@ -2447,6 +3276,7 @@ progress {
     if (data.faults !== undefined) {
       renderFaults(data.faults);
     } else if (typeof data.fault_count === "number") {
+      if (btnClearFaults) btnClearFaults.disabled = (data.fault_count === 0);
       if (data.fault_count > 0) {
         hdrFaultPill.textContent = data.fault_count + (data.fault_count === 1 ? " Fault" : " Faults");
         hdrFaultPill.hidden = false;
@@ -3353,158 +4183,420 @@ progress {
 
   btnSdRefresh.addEventListener("click", fetchSdList);
 
-  /* ---- Hardware & Sensors Slide-Over Drawer ---- */
-  drawerState.usesNativeTimeline = (
-    typeof CSS !== "undefined" &&
-    typeof CSS.supports === "function" &&
-    CSS.supports("animation-timeline: scroll()") &&
-    CSS.supports("timeline-scope: --drawer-x")
-  );
-
-  function updateDrawerScrimFallback() {
-    if (drawerState.usesNativeTimeline) return;
-    var maxScroll = drawerScroller.scrollWidth - drawerScroller.clientWidth;
-    var ratio = maxScroll > 0 ? clamp(drawerScroller.scrollLeft / maxScroll, 0, 1) : 1;
-    drawerScrim.style.opacity = ratio.toFixed(3);
+  /* ---- Camera Scene Upload (PNG/JPEG/WebP/BMP -> P5 PGM -> POST /api/camera/image) ---- */
+  function drawPgmPreview(w, h, pixels) {
+    if (!camPreview) return;
+    var pctx = camPreview.getContext("2d");
+    if (!pctx) return;
+    var tmp = document.createElement("canvas");
+    tmp.width = w;
+    tmp.height = h;
+    var tctx = tmp.getContext("2d");
+    var imgData = tctx.createImageData(w, h);
+    for (var i = 0; i < w * h; i++) {
+      var v = pixels[i];
+      var o = i * 4;
+      imgData.data[o] = v;
+      imgData.data[o + 1] = v;
+      imgData.data[o + 2] = v;
+      imgData.data[o + 3] = 255;
+    }
+    tctx.putImageData(imgData, 0, 0);
+    pctx.fillStyle = "#1b1a18";
+    pctx.fillRect(0, 0, camPreview.width, camPreview.height);
+    var scale = Math.min(camPreview.width / w, camPreview.height / h);
+    var dw = Math.max(1, Math.round(w * scale));
+    var dh = Math.max(1, Math.round(h * scale));
+    pctx.drawImage(tmp, Math.floor((camPreview.width - dw) / 2), Math.floor((camPreview.height - dh) / 2), dw, dh);
   }
 
-  drawerScroller.addEventListener("scroll", updateDrawerScrimFallback, { passive: true });
-
-  var prefersReducedMotion = function () {
-    return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  };
-
-  var drawerObserver = new IntersectionObserver(function (entries) {
-    if (!controlsDialog.open) return;
-    for (var i = 0; i < entries.length; i++) {
-      var entry = entries[i];
-      if (entry.target !== drawerSheet) continue;
-      if (entry.intersectionRatio >= 0.5) {
-        drawerState.hasOpened = true;
-      } else if (drawerState.hasOpened && entry.intersectionRatio <= 0.02) {
-        if (drawerState.closeFallbackTimer) {
-          clearTimeout(drawerState.closeFallbackTimer);
-          drawerState.closeFallbackTimer = null;
-        }
-        drawerState.hasOpened = false;
-        drawerState.closing = false;
-        if (controlsDialog.open) controlsDialog.close("swipe");
-      }
+  function convertImageFileToPgmBytes(file) {
+    var nameLower = String(file.name || "").toLowerCase();
+    if (nameLower.slice(-4) === ".pgm") {
+      return file.arrayBuffer().then(function (ab) { return new Uint8Array(ab); });
     }
-  }, {
-    root: drawerScroller,
-    threshold: [0, 0.02, 0.5, 0.95]
-  });
-
-  drawerObserver.observe(drawerSheet);
-
-  function openControlsDrawer(focusFaults) {
-    if (controlsDialog.open) return;
-    drawerState.hasOpened = false;
-    drawerState.closing = false;
-    controlsDialog.showModal();
-    fetchStatus();
-
-    /* Safari fallback for scroll-initial-target via double-rAF */
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () {
-        if (!controlsDialog.open) return;
-        var maxScroll = drawerScroller.scrollWidth - drawerScroller.clientWidth;
-        if (maxScroll > 0 && drawerScroller.scrollLeft < maxScroll * 0.5) {
-          drawerScroller.scrollTo({
-            left: maxScroll,
-            behavior: prefersReducedMotion() ? "auto" : "smooth"
-          });
-        }
-        updateDrawerScrimFallback();
-        if (focusFaults) {
-          var fc = document.getElementById("faults-card");
-          if (fc && typeof fc.scrollIntoView === "function") {
-            fc.scrollIntoView({ behavior: "auto", block: "start" });
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var sw = img.naturalWidth || img.width || 160;
+          var sh = img.naturalHeight || img.height || 120;
+          var maxDim = 256;
+          var dw = sw >= sh ? Math.min(sw, maxDim) : Math.max(1, Math.round((sw * Math.min(sh, maxDim)) / sh));
+          var dh = sh > sw ? Math.min(sh, maxDim) : Math.max(1, Math.round((sh * Math.min(sw, maxDim)) / sw));
+          var off = document.createElement("canvas");
+          off.width = dw;
+          off.height = dh;
+          var octx = off.getContext("2d");
+          octx.drawImage(img, 0, 0, dw, dh);
+          var rgba = octx.getImageData(0, 0, dw, dh).data;
+          var header = "P5\n" + dw + " " + dh + "\n255\n";
+          var out = new Uint8Array(header.length + dw * dh);
+          for (var h = 0; h < header.length; h++) out[h] = header.charCodeAt(h);
+          var gray = out.subarray(header.length);
+          for (var i = 0; i < dw * dh; i++) {
+            var o = i * 4;
+            gray[i] = Math.round(rgba[o] * 0.299 + rgba[o + 1] * 0.587 + rgba[o + 2] * 0.114);
           }
+          drawPgmPreview(dw, dh, gray);
+          resolve(out);
+        } catch (err) {
+          reject(err);
+        } finally {
+          URL.revokeObjectURL(url);
         }
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error("Could not decode image"));
+      };
+      img.src = url;
+    });
+  }
+
+  if (btnUploadCam && camFileInput) {
+    btnUploadCam.addEventListener("click", function () {
+      var file = camFileInput.files && camFileInput.files[0];
+      if (!file) {
+        camStatus.setAttribute("data-tone", "err");
+        camStatus.textContent = "Choose a PNG, JPEG, WebP, BMP, or PGM image first.";
+        return;
+      }
+      btnUploadCam.disabled = true;
+      camStatus.removeAttribute("data-tone");
+      camStatus.textContent = "Encoding grayscale PGM and uploading...";
+      convertImageFileToPgmBytes(file).then(function (pgmBytes) {
+        return fetch("/api/camera/image", {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: pgmBytes
+        }).then(function (resp) {
+          if (handleAuthStatus(resp)) throw new Error("Unauthorized");
+          if (!resp.ok) return resp.text().then(function (t) { throw new Error(t || ("HTTP " + resp.status)); });
+          return resp.json();
+        });
+      }).then(function (res) {
+        camStatus.setAttribute("data-tone", "ok");
+        camStatus.textContent = "Loaded camera scene (" + formatBytes(res.bytes || 0) + " P5 PGM).";
+        showToast("Camera scene updated");
+      }).catch(function (err) {
+        camStatus.setAttribute("data-tone", "err");
+        camStatus.textContent = "Camera upload failed: " + err.message;
+      }).finally(function () {
+        btnUploadCam.disabled = false;
       });
+    });
+  }
+
+  if (btnClearCam) {
+    btnClearCam.addEventListener("click", function () {
+      btnClearCam.disabled = true;
+      fetch("/api/camera/image?clear=1", { method: "POST" })
+        .then(function (resp) {
+          if (handleAuthStatus(resp)) throw new Error("Unauthorized");
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          camStatus.setAttribute("data-tone", "ok");
+          camStatus.textContent = "Reverted virtual camera to synthetic test pattern.";
+          if (camPreview) {
+            var pctx = camPreview.getContext("2d");
+            if (pctx) {
+              pctx.fillStyle = "#1b1a18";
+              pctx.fillRect(0, 0, camPreview.width, camPreview.height);
+            }
+          }
+          showToast("Camera reverted to test pattern");
+        })
+        .catch(function (err) {
+          camStatus.setAttribute("data-tone", "err");
+          camStatus.textContent = "Reset failed: " + err.message;
+        })
+        .finally(function () {
+          btnClearCam.disabled = false;
+        });
+    });
+  }
+
+  if (btnOpenCamUpload) {
+    btnOpenCamUpload.addEventListener("click", function () {
+      closeControlsDrawer("camera");
+      openUploadModal();
+      setTimeout(function () {
+        var cc = document.getElementById("camera-upload-card");
+        if (cc && typeof cc.scrollIntoView === "function") cc.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 60);
+    });
+  }
+
+  /* ---- Hardware & Sensors Slide-Over Drawer (Standard CSS Transform) ---- */
+  function prefersReducedMotion() {
+    return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function openControlsDrawer(targetCardId) {
+    if (drawerState.closeTimer) {
+      clearTimeout(drawerState.closeTimer);
+      drawerState.closeTimer = null;
+    }
+    drawerState.closing = false;
+    if (!controlsDialog.open) {
+      controlsDialog.showModal();
+    }
+    fetchStatus();
+    requestAnimationFrame(function () {
+      controlsDialog.classList.add("is-open");
+      if (targetCardId) {
+        var id = targetCardId === true ? "faults-card" : String(targetCardId);
+        var el = document.getElementById(id);
+        if (el && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ behavior: "auto", block: "start" });
+        }
+      }
     });
   }
 
   function closeControlsDrawer(reason) {
     if (!controlsDialog.open || drawerState.closing) return;
     drawerState.closing = true;
-    if (prefersReducedMotion() || drawerScroller.scrollLeft <= 1) {
-      drawerState.hasOpened = false;
+    controlsDialog.classList.remove("is-open");
+    drawerSheet.style.transform = "";
+    drawerSheet.classList.remove("dragging");
+    if (prefersReducedMotion()) {
       drawerState.closing = false;
       controlsDialog.close(reason || "close");
       return;
     }
-    drawerScroller.scrollTo({ left: 0, behavior: "smooth" });
-    if (drawerState.closeFallbackTimer) clearTimeout(drawerState.closeFallbackTimer);
-    drawerState.closeFallbackTimer = setTimeout(function () {
-      drawerState.closeFallbackTimer = null;
-      drawerState.hasOpened = false;
+    if (drawerState.closeTimer) clearTimeout(drawerState.closeTimer);
+    drawerState.closeTimer = setTimeout(function () {
+      drawerState.closeTimer = null;
       drawerState.closing = false;
       if (controlsDialog.open) controlsDialog.close(reason || "close");
-    }, 360);
+    }, 230);
   }
 
   attachOutsideDismiss(controlsDialog, drawerSheet, function () {
     closeControlsDrawer("backdrop");
   });
 
-  drawerDismissZone.addEventListener("click", function () {
-    closeControlsDrawer("backdrop");
-  });
+  if (drawerScrim) {
+    drawerScrim.addEventListener("click", function () {
+      closeControlsDrawer("backdrop");
+    });
+  }
 
   drawerClose.addEventListener("click", function () {
     closeControlsDrawer("close");
   });
 
+  controlsDialog.addEventListener("cancel", function (ev) {
+    ev.preventDefault();
+    closeControlsDrawer("esc");
+  });
+
   controlsDialog.addEventListener("close", function () {
-    drawerState.hasOpened = false;
     drawerState.closing = false;
-    drawerScroller.scrollLeft = 0;
-    if (!drawerState.usesNativeTimeline) drawerScrim.style.opacity = "0";
-    if (drawerState.closeFallbackTimer) {
-      clearTimeout(drawerState.closeFallbackTimer);
-      drawerState.closeFallbackTimer = null;
+    controlsDialog.classList.remove("is-open");
+    drawerSheet.style.transform = "";
+    drawerSheet.classList.remove("dragging");
+    if (drawerState.closeTimer) {
+      clearTimeout(drawerState.closeTimer);
+      drawerState.closeTimer = null;
     }
   });
+
+  /* Optional swipe-right gesture on drawer header (standard pointer events, zero Safari scroll-snap bugs) */
+  if (drawerHeader) {
+    var swipeStartX = null;
+    var swipeDx = 0;
+    drawerHeader.addEventListener("pointerdown", function (ev) {
+      if (ev.target && ev.target.closest("button")) return;
+      swipeStartX = ev.clientX;
+      swipeDx = 0;
+      drawerSheet.classList.add("dragging");
+      try { drawerHeader.setPointerCapture(ev.pointerId); } catch (_) {}
+    });
+    drawerHeader.addEventListener("pointermove", function (ev) {
+      if (swipeStartX === null) return;
+      swipeDx = Math.max(0, ev.clientX - swipeStartX);
+      drawerSheet.style.transform = "translateX(" + swipeDx + "px)";
+    });
+    function endHeaderSwipe(ev) {
+      if (swipeStartX === null) return;
+      var moved = swipeDx;
+      swipeStartX = null;
+      swipeDx = 0;
+      drawerSheet.classList.remove("dragging");
+      try { if (drawerHeader.hasPointerCapture(ev.pointerId)) drawerHeader.releasePointerCapture(ev.pointerId); } catch (_) {}
+      if (moved > 80) {
+        closeControlsDrawer("swipe");
+      } else {
+        drawerSheet.style.transform = "";
+      }
+    }
+    drawerHeader.addEventListener("pointerup", endHeaderSwipe);
+    drawerHeader.addEventListener("pointercancel", endHeaderSwipe);
+  }
 
   document.getElementById("tb-controls").addEventListener("click", function () {
     openControlsDrawer(false);
   });
   hdrFaultPill.addEventListener("click", function () {
-    openControlsDrawer(true);
+    openControlsDrawer("faults-card");
   });
+  if (bezelAls) {
+    bezelAls.addEventListener("click", function () {
+      openControlsDrawer("sensors-card");
+    });
+  }
+  var portTags = document.querySelectorAll(".port-tag[data-open-card]");
+  for (var pti = 0; pti < portTags.length; pti++) {
+    portTags[pti].addEventListener("click", function (ev) {
+      var target = ev.currentTarget.getAttribute("data-open-card") || "jacks-card";
+      openControlsDrawer(target);
+    });
+  }
 
-  /* Prevent range slider drags from triggering horizontal drawer swipe */
-  var drawerRanges = controlsDialog.querySelectorAll('input[type="range"]');
-  function lockDrawerScrollX() {
-    drawerScroller.classList.add("slider-dragging");
+  /* Shortcuts Modal */
+  if (shortcutsDialog) {
+    attachOutsideDismiss(shortcutsDialog, shortcutsDialog, function () {
+      shortcutsDialog.close("backdrop");
+    });
   }
-  function unlockDrawerScrollX() {
-    drawerScroller.classList.remove("slider-dragging");
+  function toggleShortcutsDialog() {
+    if (!shortcutsDialog) return;
+    if (shortcutsDialog.open) {
+      shortcutsDialog.close("toggle");
+    } else {
+      shortcutsDialog.showModal();
+    }
   }
-  for (var ri = 0; ri < drawerRanges.length; ri++) {
-    drawerRanges[ri].addEventListener("pointerdown", lockDrawerScrollX);
-    drawerRanges[ri].addEventListener("pointerup", unlockDrawerScrollX);
-    drawerRanges[ri].addEventListener("pointercancel", unlockDrawerScrollX);
-  }
-  window.addEventListener("pointerup", unlockDrawerScrollX);
-  window.addEventListener("pointercancel", unlockDrawerScrollX);
+  if (btnShortcuts) btnShortcuts.addEventListener("click", toggleShortcutsDialog);
+  if (shortcutsClose) shortcutsClose.addEventListener("click", function () { shortcutsDialog.close("close"); });
 
-  /* ---- Wire Bottom Thumb Bar & Drawer Controls ---- */
-  document.getElementById("tb-page-prev").addEventListener("click", function () {
-    sendControl("button.press", "page_prev,80", false);
-  });
-  document.getElementById("tb-page-next").addEventListener("click", function () {
-    sendControl("button.press", "page_next,80", false);
-  });
-  document.getElementById("tb-vol-down").addEventListener("click", function () {
-    sendControl("button.press", "vol_down,80", false);
-  });
-  document.getElementById("tb-vol-up").addEventListener("click", function () {
-    sendControl("button.press", "vol_up,80", false);
-  });
+  /* ---- Wire Holdable Hardware Buttons (pointerdown/up button.set + Hold Mode) ---- */
+  function syncHeldButtonStyles() {
+    var anyHeld = false;
+    var hwBtns = document.querySelectorAll("button[data-hw-key]");
+    for (var i = 0; i < hwBtns.length; i++) {
+      var k = hwBtns[i].getAttribute("data-hw-key");
+      var held = Boolean(hwKeyState.held[k]);
+      if (held) anyHeld = true;
+      hwBtns[i].classList.toggle("is-held", held);
+      if (hwKeyState.holdMode) {
+        hwBtns[i].setAttribute("aria-pressed", held ? "true" : "false");
+      } else {
+        hwBtns[i].removeAttribute("aria-pressed");
+      }
+    }
+    if (btnReleaseKeys) btnReleaseKeys.hidden = !anyHeld;
+  }
+
+  function setHardwareKey(key, down, silent) {
+    if (!key) return;
+    hwKeyState.held[key] = Boolean(down);
+    syncHeldButtonStyles();
+    sendControl("button.set", key + "," + (down ? "1" : "0"), Boolean(silent));
+  }
+
+  function releaseAllHeldKeys() {
+    var keys = Object.keys(hwKeyState.held);
+    for (var i = 0; i < keys.length; i++) {
+      if (hwKeyState.held[keys[i]]) {
+        setHardwareKey(keys[i], false, true);
+      }
+    }
+    showToast("Released all held keys");
+  }
+
+  if (btnHoldMode) {
+    btnHoldMode.addEventListener("click", function () {
+      hwKeyState.holdMode = !hwKeyState.holdMode;
+      btnHoldMode.setAttribute("aria-pressed", hwKeyState.holdMode ? "true" : "false");
+      syncHeldButtonStyles();
+      showToast(hwKeyState.holdMode ? "Hold Mode ON: tap keys to hold/combine for chords" : "Hold Mode OFF");
+    });
+  }
+  if (btnReleaseKeys) {
+    btnReleaseKeys.addEventListener("click", releaseAllHeldKeys);
+  }
+
+  var allHwButtons = document.querySelectorAll("button[data-hw-key]");
+  for (var hwi = 0; hwi < allHwButtons.length; hwi++) {
+    (function (btn) {
+      var key = btn.getAttribute("data-hw-key");
+      var activePtr = null;
+      btn.addEventListener("pointerdown", function (ev) {
+        if (ev.button !== undefined && ev.button !== 0) return;
+        if (hwKeyState.holdMode) return;
+        activePtr = ev.pointerId;
+        try { btn.setPointerCapture(ev.pointerId); } catch (_) {}
+        setHardwareKey(key, true, true);
+      });
+      function releasePtr(ev) {
+        if (activePtr === null || ev.pointerId !== activePtr) return;
+        activePtr = null;
+        try { if (btn.hasPointerCapture(ev.pointerId)) btn.releasePointerCapture(ev.pointerId); } catch (_) {}
+        setHardwareKey(key, false, true);
+      }
+      btn.addEventListener("pointerup", releasePtr);
+      btn.addEventListener("pointercancel", releasePtr);
+      btn.addEventListener("lostpointercapture", function () {
+        if (activePtr !== null) {
+          activePtr = null;
+          setHardwareKey(key, false, true);
+        }
+      });
+      btn.addEventListener("click", function (ev) {
+        if (hwKeyState.holdMode) {
+          setHardwareKey(key, !hwKeyState.held[key], false);
+          return;
+        }
+        // Keyboard activation (Enter/Space) produces detail === 0 with no pointerdown.
+        if (ev.detail === 0) {
+          sendControl("button.press", key + ",80", false);
+        }
+      });
+    })(allHwButtons[hwi]);
+  }
+
+  /* Promoted Thumb Bar Power Button: tap < 600ms = Short (80ms), hold >= 600ms = Long (1500ms) */
+  if (tbPower) {
+    var pwrDownAt = 0;
+    var pwrPtr = null;
+    tbPower.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      pwrPtr = ev.pointerId;
+      pwrDownAt = performance.now();
+      tbPower.classList.add("is-held");
+      try { tbPower.setPointerCapture(ev.pointerId); } catch (_) {}
+    });
+    function releasePower(ev, fire) {
+      if (pwrPtr === null || ev.pointerId !== pwrPtr) return;
+      var heldMs = performance.now() - pwrDownAt;
+      pwrPtr = null;
+      tbPower.classList.remove("is-held");
+      try { if (tbPower.hasPointerCapture(ev.pointerId)) tbPower.releasePointerCapture(ev.pointerId); } catch (_) {}
+      if (fire) {
+        sendControl("power.button_ms", heldMs >= 600 ? "1500" : "80", false);
+      }
+    }
+    tbPower.addEventListener("pointerup", function (ev) { releasePower(ev, true); });
+    tbPower.addEventListener("pointercancel", function (ev) { releasePower(ev, false); });
+    tbPower.addEventListener("click", function (ev) {
+      if (ev.detail === 0) sendControl("power.button_ms", "80", false);
+    });
+  }
+
+  if (btnPinchIn) {
+    btnPinchIn.addEventListener("click", function () {
+      simulatePinch(Math.floor(EPD_W / 2), Math.floor(EPD_H / 2), true);
+    });
+  }
+  if (btnPinchOut) {
+    btnPinchOut.addEventListener("click", function () {
+      simulatePinch(Math.floor(EPD_W / 2), Math.floor(EPD_H / 2), false);
+    });
+  }
 
   controlsDialog.addEventListener("click", function (ev) {
     var ctrlBtn = ev.target.closest("button[data-ctrl-cmd]");
@@ -3517,9 +4609,11 @@ progress {
     }
   });
 
-  document.getElementById("btn-clear-faults").addEventListener("click", function () {
-    sendControl("faults.clear", "", false);
-  });
+  if (btnClearFaults) {
+    btnClearFaults.addEventListener("click", function () {
+      sendControl("faults.clear", "", false);
+    });
+  }
 
   tglCover.addEventListener("change", function () {
     sendControl("cover.set", tglCover.checked ? "closed" : "open", false);
@@ -3535,6 +4629,37 @@ progress {
   }
   tglJack35.addEventListener("change", sendJackState);
   tglJack44.addEventListener("change", sendJackState);
+
+  if (btnTrrsMic) {
+    var trrsPtr = null;
+    btnTrrsMic.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      trrsPtr = ev.pointerId;
+      btnTrrsMic.classList.add("is-held");
+      try { btnTrrsMic.setPointerCapture(ev.pointerId); } catch (_) {}
+      sendControl("adc.headset_btn", "1", false);
+    });
+    function releaseTrrs(ev) {
+      if (trrsPtr === null || ev.pointerId !== trrsPtr) return;
+      trrsPtr = null;
+      btnTrrsMic.classList.remove("is-held");
+      try { if (btnTrrsMic.hasPointerCapture(ev.pointerId)) btnTrrsMic.releasePointerCapture(ev.pointerId); } catch (_) {}
+      sendControl("adc.headset_btn", "0", true);
+    }
+    btnTrrsMic.addEventListener("pointerup", releaseTrrs);
+    btnTrrsMic.addEventListener("pointercancel", releaseTrrs);
+    btnTrrsMic.addEventListener("click", function (ev) {
+      if (ev.detail === 0) {
+        sendControl("adc.headset_btn", "1", false);
+        setTimeout(function () { sendControl("adc.headset_btn", "0", true); }, 120);
+      }
+    });
+  }
+  if (tglMicTone) {
+    tglMicTone.addEventListener("change", function () {
+      sendControl("adc.mic_tone", tglMicTone.checked ? "1000,-60" : "off", false);
+    });
+  }
 
   /* OPT4001 Logarithmic Lux Slider (0..100000) */
   function sliderToLux(pos) {
@@ -3572,43 +4697,43 @@ progress {
     sendControl("als.lux", String(lux), false);
   });
 
-  /* LIS2DTW12 Orientation Presets */
+  /* LIS2DTW12 Orientation Presets (Decoupled from Hall cover.set) */
   orientGroup.addEventListener("click", function (ev) {
     var btn = ev.target.closest("button[data-orient]");
     if (!btn) return;
     var preset = btn.getAttribute("data-orient");
-    var face = btn.getAttribute("data-face");
     var all = orientGroup.querySelectorAll("button[data-orient]");
     for (var i = 0; i < all.length; i++) {
       all[i].setAttribute("aria-pressed", all[i] === btn ? "true" : "false");
     }
-    valOrient.textContent = face ? ("flat (" + face + ")") : preset;
+    valOrient.textContent = preset;
     sendControl("accel.orientation", preset, false);
-    if (face === "down") {
-      tglCover.checked = true;
-      sendControl("cover.set", "closed", true);
-    } else if (face === "up") {
-      tglCover.checked = false;
-      sendControl("cover.set", "open", true);
-    }
   });
 
-  /* Battery % -> 2S pack mV + current */
+  /* Battery % + Battery Current Slider -> MAX17261 */
   function updateBattLabel() {
     var soc = clamp(parseInt(rngBatt.value, 10) || 0, 0, 100);
     var mv = Math.round(6400 + soc * 20);
+    var ma = rngBattMa ? clamp(parseInt(rngBattMa.value, 10) || 0, -2500, 2000) : (state.pdConnected ? 500 : -250);
     valBatt.textContent = soc + "% (" + mv + " mV)";
-    return { soc: soc, mv: mv };
+    if (valBattMa) valBattMa.textContent = (ma > 0 ? "+" : "") + ma + " mA";
+    return { soc: soc, mv: mv, ma: ma };
   }
 
   rngBatt.addEventListener("input", updateBattLabel);
   rngBatt.addEventListener("change", function () {
     var b = updateBattLabel();
-    var ma = state.pdConnected ? 500 : -250;
-    sendControl("battery.set", b.soc + "," + b.mv + "," + ma, false);
+    sendControl("battery.set", b.soc + "," + b.mv + "," + b.ma, false);
   });
+  if (rngBattMa) {
+    rngBattMa.addEventListener("input", updateBattLabel);
+    rngBattMa.addEventListener("change", function () {
+      var b = updateBattLabel();
+      sendControl("battery.set", b.soc + "," + b.mv + "," + b.ma, false);
+    });
+  }
 
-  /* USB-PD Contract Presets */
+  /* USB-C Port 1 PD Contract Presets */
   pdGroup.addEventListener("click", function (ev) {
     var btn = ev.target.closest("button[data-pd]");
     if (!btn) return;
@@ -3623,7 +4748,28 @@ progress {
     sendControl("pd.contract", arg, false);
   });
 
-  /* TMP1075 Audio Temp (C -> mC) */
+  /* USB-C Port 2 Data/DAC Presets + XU316 Stream */
+  if (pdbGroup) {
+    pdbGroup.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("button[data-pdb]");
+      if (!btn) return;
+      var arg = btn.getAttribute("data-pdb") || "0,0";
+      var lbl = btn.getAttribute("data-pdb-label") || "0V";
+      var all = pdbGroup.querySelectorAll("button[data-pdb]");
+      for (var i = 0; i < all.length; i++) {
+        all[i].setAttribute("aria-pressed", all[i] === btn ? "true" : "false");
+      }
+      if (valPdb) valPdb.textContent = lbl;
+      sendControl("pd_b.contract", arg, false);
+    });
+  }
+  if (selXu316Stream) {
+    selXu316Stream.addEventListener("change", function () {
+      sendControl("xu316.stream", selXu316Stream.value, false);
+    });
+  }
+
+  /* 4 Thermal Zones */
   rngTemp.addEventListener("input", function () {
     valTemp.textContent = rngTemp.value + " C";
   });
@@ -3632,24 +4778,127 @@ progress {
     valTemp.textContent = c + " C";
     sendControl("thermal.temp_mc", String(c * 1000), false);
   });
+  if (rngEpdTemp) {
+    rngEpdTemp.addEventListener("input", function () {
+      if (valEpdTemp) valEpdTemp.textContent = rngEpdTemp.value + " C";
+    });
+    rngEpdTemp.addEventListener("change", function () {
+      var c = clamp(parseInt(rngEpdTemp.value, 10) || 25, 0, 60);
+      if (valEpdTemp) valEpdTemp.textContent = c + " C";
+      sendControl("thermal.epd_temp_c", String(c), false);
+    });
+  }
+  if (rngBoardTemp) {
+    rngBoardTemp.addEventListener("input", function () {
+      if (valBoardTemp) valBoardTemp.textContent = rngBoardTemp.value + " C";
+    });
+    rngBoardTemp.addEventListener("change", function () {
+      var c = clamp(parseInt(rngBoardTemp.value, 10) || 25, 10, 85);
+      if (valBoardTemp) valBoardTemp.textContent = c + " C";
+      sendControl("thermal.board_temp_mc", String(c * 1000), false);
+    });
+  }
+  if (rngBattTemp) {
+    rngBattTemp.addEventListener("input", function () {
+      if (valBattTemp) valBattTemp.textContent = rngBattTemp.value + " C";
+    });
+    rngBattTemp.addEventListener("change", function () {
+      var c = clamp(parseInt(rngBattTemp.value, 10) || 25, 0, 65);
+      if (valBattTemp) valBattTemp.textContent = c + " C";
+      sendControl("thermal.battery_temp_mc", String(c * 1000), false);
+    });
+  }
 
-  /* Keyboard Shortcuts (when no modal or input is active) */
+  /* Fault Injection & Radio Lab Controls */
+  if (tglPdWet) tglPdWet.addEventListener("change", function () { sendControl("pd.wet", tglPdWet.checked ? "1" : "0", false); });
+  if (tglPdbWet) tglPdbWet.addEventListener("change", function () { sendControl("pd_b.wet", tglPdbWet.checked ? "1" : "0", false); });
+  if (tglThermStuck) tglThermStuck.addEventListener("change", function () { sendControl("thermal.stuck_low", tglThermStuck.checked ? "1" : "0", false); });
+  if (tglPmicNack) tglPmicNack.addEventListener("change", function () { sendControl("pmic.nack", tglPmicNack.checked ? "1" : "0", false); });
+  if (tglAlsCrc) tglAlsCrc.addEventListener("change", function () { sendControl("als.crc_fault", tglAlsCrc.checked ? "1" : "0", false); });
+  if (rngCamAf) {
+    rngCamAf.addEventListener("input", function () {
+      if (valCamAf) valCamAf.textContent = rngCamAf.value;
+    });
+    rngCamAf.addEventListener("change", function () {
+      var code = clamp(parseInt(rngCamAf.value, 10) || 512, 0, 1023);
+      if (valCamAf) valCamAf.textContent = String(code);
+      sendControl("cam.af_target", String(code), false);
+    });
+  }
+
+  /* Guarded Keyboard Shortcuts (never hijack Ctrl/Meta/Alt browser chords) */
+  function mapKeyToHwButton(key) {
+    if (key === "ArrowLeft") return "page_prev";
+    if (key === "ArrowRight") return "page_next";
+    if (key === "ArrowUp" || key === "+" || key === "=") return "vol_up";
+    if (key === "ArrowDown" || key === "-") return "vol_down";
+    if (key === "c" || key === "C") return "cam_shutter";
+    return null;
+  }
+
   document.addEventListener("keydown", function (ev) {
-    if (uploadDialog.open || controlsDialog.open) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     var tag = ev.target && ev.target.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    if (ev.key === "ArrowLeft") {
+    if (ev.key === "?") {
+      if (uploadDialog.open || controlsDialog.open || (authDialog && authDialog.open)) return;
       ev.preventDefault();
-      sendControl("button.press", "page_prev,80", true);
-    } else if (ev.key === "ArrowRight") {
+      toggleShortcutsDialog();
+      return;
+    }
+    if (uploadDialog.open || controlsDialog.open || (authDialog && authDialog.open) || (shortcutsDialog && shortcutsDialog.open)) return;
+
+    var hwKey = mapKeyToHwButton(ev.key);
+    if (hwKey) {
       ev.preventDefault();
-      sendControl("button.press", "page_next,80", true);
-    } else if (ev.key === "ArrowUp" || ev.key === "+") {
+      if (!ev.repeat && !hwKeyState.kbdDown[hwKey]) {
+        hwKeyState.kbdDown[hwKey] = true;
+        setHardwareKey(hwKey, true, true);
+      }
+      return;
+    }
+    if (ev.key === "p") {
       ev.preventDefault();
-      sendControl("button.press", "vol_up,80", true);
-    } else if (ev.key === "ArrowDown" || ev.key === "-") {
+      sendControl("power.button_ms", "80", false);
+    } else if (ev.key === "P") {
       ev.preventDefault();
-      sendControl("button.press", "vol_down,80", true);
+      sendControl("power.button_ms", "1500", false);
+    } else if (ev.key === "g" || ev.key === "G") {
+      ev.preventDefault();
+      sendControl("button.chord", "page_prev+page_next,150", false);
+    } else if (ev.key === "k" || ev.key === "K") {
+      ev.preventDefault();
+      sendControl("button.chord", "vol_down+vol_up,150", false);
+    } else if (ev.key === "m" || ev.key === "M") {
+      ev.preventDefault();
+      if (audioState.enabled) stopAudio(); else startAudio();
+    } else if (ev.key === "u" || ev.key === "U") {
+      ev.preventDefault();
+      openUploadModal();
+    } else if (ev.key === "h" || ev.key === "H") {
+      ev.preventDefault();
+      openControlsDrawer(false);
+    } else if (ev.key === " " && tag !== "BUTTON" && tag !== "A") {
+      ev.preventDefault();
+      btnPauseToggle.click();
+    }
+  });
+
+  document.addEventListener("keyup", function (ev) {
+    var hwKey = mapKeyToHwButton(ev.key);
+    if (hwKey && hwKeyState.kbdDown[hwKey]) {
+      hwKeyState.kbdDown[hwKey] = false;
+      setHardwareKey(hwKey, false, true);
+    }
+  });
+
+  window.addEventListener("blur", function () {
+    var kbdKeys = Object.keys(hwKeyState.kbdDown);
+    for (var i = 0; i < kbdKeys.length; i++) {
+      if (hwKeyState.kbdDown[kbdKeys[i]]) {
+        hwKeyState.kbdDown[kbdKeys[i]] = false;
+        setHardwareKey(kbdKeys[i], false, true);
+      }
     }
   });
 

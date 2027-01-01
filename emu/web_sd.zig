@@ -452,7 +452,7 @@ pub fn upsertFileStreaming(
     };
     const clus_bytes: usize = @as(usize, bpb.spc) * 512;
     if (clus_bytes == 0 or clus_bytes > stream_chunk_bytes) return error.InvalidFat32Image;
-    if (content_len > 0 and (content_len + clus_bytes - 1) / clus_bytes > bpb.total_clusters) return error.SdFileTooLarge;
+    if (content_len > 0 and (content_len + clus_bytes - 1) / clus_bytes > bpb.total_clusters) return error.NoSpaceLeft;
 
     var fat: FatCache = .{ .store = store, .bpb = bpb };
     fat.loadFsInfoHint();
@@ -463,8 +463,13 @@ pub fn upsertFileStreaming(
     errdefer if (first_clus >= 2) {
         setLock(locks, &locked, true);
         // Flush any newly linked FAT entries before walking & freeing the chain so
-        // clusters allocated across a FAT sector boundary are never leaked.
-        fat.flush() catch {};
+        // clusters allocated across a FAT sector boundary are never leaked; if no
+        // dirty sector is buffered, invalidate to pick up fresh FAT sectors.
+        if (fat.dirty) {
+            fat.flush() catch {};
+        } else {
+            fat.invalidate();
+        }
         fat.freeChain(first_clus) catch {};
         fat.flush() catch {};
         fat.updateFsInfo();
@@ -490,8 +495,16 @@ pub fn upsertFileStreaming(
         fat.invalidate();
         for (0..need_c) |ci| {
             const c = try fat.allocCluster();
+            if (first_clus == 0) {
+                first_clus = c;
+            } else {
+                fat.writeEntry(prev_tail, c) catch |err| {
+                    fat.writeEntry(c, 0) catch {};
+                    fat.flush() catch {};
+                    return err;
+                };
+            }
             run_clus[ci] = c;
-            if (first_clus == 0) first_clus = c else try fat.writeEntry(prev_tail, c);
             prev_tail = c;
         }
         try fat.flush();
@@ -906,4 +919,55 @@ test "web_sd readFileFromStore and deleteFileFromStore handle LFN files and free
     try deleteFileFromStore(store, "BOOKS/My Long Novel Title.pdf");
     try std.testing.expectError(error.FileNotFound, readFileFromStore(alloc, store, "BOOKS/My Long Novel Title.pdf", max_sd_file_bytes));
     try std.testing.expectEqual(@as(usize, 0), summarizeStore(alloc, store).file_count);
+}
+
+test "web_sd rolls back FAT chain across FAT sector boundary on ENOSPC with zero leaked clusters" {
+    const gpa = std.testing.allocator;
+    var img = sd_image.Image.init(gpa);
+    defer img.deinit();
+    // 128*1024 sectors (64 MiB): valid FAT32 volume (>= 65525 clusters, spans multiple FAT sectors).
+    try std.testing.expect(img.resize(128 * 1024));
+    const store: SectorStore = .{ .mem_rw = &img };
+    try formatStoreFat32(store, "EREADER");
+    const bpb = (try Fat32Bpb.parseStore(store)) orelse return error.TestUnexpectedResult;
+    const clus_bytes: usize = @as(usize, bpb.spc) * 512;
+
+    // Leave exactly 140 free clusters (spanning FAT sector 0 -> FAT sector 1, > 128 entries).
+    var fat: FatCache = .{ .store = store, .bpb = bpb };
+    const free_start: u32 = 3;
+    const free_count: u32 = 140;
+    try std.testing.expect(free_start + free_count <= bpb.max_cluster);
+    var c: u32 = free_start + free_count;
+    while (c <= bpb.max_cluster) : (c += 1) {
+        try fat.writeEntry(c, sd_fat.value.fat32_end_of_chain);
+    }
+    try fat.flush();
+
+    const GenStream = struct {
+        rem: u64,
+        fn read(ctx: *anyopaque, dst: []u8) StreamReadError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.rem == 0) return 0;
+            const n: usize = @intCast(@min(@as(u64, dst.len), self.rem));
+            @memset(dst[0..n], 0x42);
+            self.rem -= n;
+            return n;
+        }
+    };
+    // Request 150 clusters -> allocates 140 across FAT sector boundary then hits error.NoSpaceLeft.
+    const want_bytes: u64 = @as(u64, 150) * clus_bytes;
+    var gs: GenStream = .{ .rem = want_bytes };
+    try std.testing.expectError(
+        error.NoSpaceLeft,
+        upsertFileStreaming(store, "BOOKS/too_big_for_free.epub", want_bytes, &gs, GenStream.read, null),
+    );
+
+    // Every single one of the 140 free clusters must have been rolled back to 0 (no leaks).
+    var verify_fat: FatCache = .{ .store = store, .bpb = bpb };
+    var leaked: u32 = 0;
+    var k: u32 = free_start;
+    while (k < free_start + free_count) : (k += 1) {
+        if ((try verify_fat.readEntry(k)) != 0) leaked += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 0), leaked);
 }

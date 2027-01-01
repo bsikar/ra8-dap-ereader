@@ -9,6 +9,7 @@
 //! floor, sunlight boost, manual override, and exact 0.4375 mlux/code CRC decode).
 
 const std = @import("std");
+const clock_tree_hw = @import("clock_tree_hw.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const bsp_bindings = @import("bsp_bindings.zig");
 const ipc_layout = @import("ipc_layout.zig");
@@ -24,7 +25,8 @@ pub const MAX_STRING_CURRENT_MA: u32 = 20;
 pub const COOL_MAX_MW: u32 = (COOL_VF_MV * MAX_STRING_CURRENT_MA) / 1000; // 420 mW
 pub const WARM_MAX_MW: u32 = (WARM_VF_MV * MAX_STRING_CURRENT_MA) / 1000; // 360 mW
 pub const POWER_CAP_MW: u32 = 650; // Strict combined Rev 1.1 thermal/power cap
-pub const PWM_PERIOD_DEFAULT: u32 = 5000; // 125 MHz / 5000 = 25 kHz
+pub const GPT_CLOCK_HZ: u32 = clock_tree_hw.default_pclkd_hz;
+pub const PWM_PERIOD_DEFAULT: u32 = GPT_CLOCK_HZ / 25_000; // 240 MHz PCLKD / 9600 = 25 kHz
 pub const MIN_PWM_FREQ_HZ: u32 = 6_500; // TI SLVS790E Sec. 9.2.1.2.2 EasyScale floor
 pub const MAX_PWM_FREQ_HZ: u32 = 100_000;
 pub const CCT_WARM_K: u16 = 2700;

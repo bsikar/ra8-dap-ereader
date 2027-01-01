@@ -66,11 +66,18 @@ pub const FileOpsError = error{
 pub const DirItemKind = enum(u8) { dir, book, audio, image, app_pkg, other };
 pub const SortMode = enum(u8) { name, size, kind };
 
+pub const StorageSpace = struct {
+    free_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+};
+
 pub const DirItem = struct {
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     size_bytes: u32 = 0,
     first_cluster: u32 = 0,
+    mod_date: u16 = 0,
+    mod_time: u16 = 0,
     is_dir: bool = false,
     kind: DirItemKind = .other,
 
@@ -114,6 +121,8 @@ pub fn SdFileOps(comptime Comms: type) type {
             short_len: u8 = 0,
             first_cluster: u32 = 0,
             file_size: u32 = 0,
+            mod_date: u16 = 0,
+            mod_time: u16 = 0,
             is_dir: bool = false,
             fn name(self: *const @This()) []const u8 {
                 return self.name_buf[0..self.name_len];
@@ -172,7 +181,15 @@ pub fn SdFileOps(comptime Comms: type) type {
                     const nm = e.name();
                     if (nm.len == 0 or nm[0] == '.') return true;
                     if (ctx.count < ctx.out.len) {
-                        var item = DirItem{ .name_len = e.name_len, .size_bytes = if (e.is_dir) 0 else e.file_size, .first_cluster = e.first_cluster, .is_dir = e.is_dir, .kind = classifyKind(nm, e.is_dir) };
+                        var item = DirItem{
+                            .name_len = e.name_len,
+                            .size_bytes = if (e.is_dir) 0 else e.file_size,
+                            .first_cluster = e.first_cluster,
+                            .mod_date = e.mod_date,
+                            .mod_time = e.mod_time,
+                            .is_dir = e.is_dir,
+                            .kind = classifyKind(nm, e.is_dir),
+                        };
                         @memcpy(item.name_buf[0..e.name_len], nm);
                         ctx.out[ctx.count] = item;
                         ctx.count += 1;
@@ -184,6 +201,59 @@ pub fn SdFileOps(comptime Comms: type) type {
             try scanDirLiveEntries(vol, block_io, dir_clus, false, &ctx);
             sortDirItems(out[0..ctx.count], sort);
             return out[0..ctx.count];
+        }
+
+        /// Count live non-dot entries in `dir_path` up to `limit` without allocating `DirItem` buffers.
+        pub fn countDirEntries(vol: *FatVol, block_io: BlockIo, dir_path: []const u8, limit: u16) FileOpsError!u16 {
+            try bindIo(vol, block_io, false);
+            const dir_clus = try resolveDirPath(vol, block_io, dir_path, null);
+            const Ctx = struct {
+                limit: u16,
+                count: u16 = 0,
+                fn onEntry(ctx: *@This(), e: *const FoundEntry) bool {
+                    const nm = e.name();
+                    if (nm.len == 0 or nm[0] == '.') return true;
+                    if (ctx.count < ctx.limit) ctx.count += 1;
+                    return ctx.count < ctx.limit;
+                }
+            };
+            var ctx = Ctx{ .limit = limit };
+            try scanDirLiveEntries(vol, block_io, dir_clus, false, &ctx);
+            return ctx.count;
+        }
+
+        /// Query free and total volume capacity from FSInfo (or a bounded FAT scan fallback).
+        pub fn queryStorageSpace(vol: *FatVol, block_io: BlockIo) FileOpsError!StorageSpace {
+            try bindIo(vol, block_io, false);
+            const clus_bytes: u64 = @as(u64, vol.bpb.sectors_per_cluster) * @as(u64, SECTOR_SIZE);
+            const total_bytes: u64 = @as(u64, vol.bpb.total_clusters) * clus_bytes;
+            if (vol.bpb.reserved_sectors >= 2) {
+                var sec: [SECTOR_SIZE]u8 = undefined;
+                try readSector(block_io, vol.bpb.partition_lba + 1, &sec);
+                if (std.mem.readInt(u32, sec[0..4], .little) == fsinfo_lead_sig and
+                    std.mem.readInt(u32, sec[fsinfo_off_struct..][0..4], .little) == fsinfo_struct_sig and
+                    std.mem.readInt(u32, sec[fsinfo_off_trail..][0..4], .little) == fsinfo_trail_sig)
+                {
+                    const cur_free = std.mem.readInt(u32, sec[fsinfo_off_free..][0..4], .little);
+                    if (cur_free != fsinfo_unknown and cur_free <= vol.bpb.total_clusters) {
+                        return .{ .free_bytes = @as(u64, cur_free) * clus_bytes, .total_bytes = total_bytes };
+                    }
+                }
+            }
+            const scan_secs = @min(vol.bpb.fat_size_sectors, @as(u32, 512));
+            var free_clus: u32 = 0;
+            var sec: [SECTOR_SIZE]u8 = undefined;
+            for (0..scan_secs) |s_idx| {
+                const s: u32 = @intCast(s_idx);
+                try readSector(block_io, vol.bpb.fat_start_lba + s, &sec);
+                const start_e: usize = if (s == 0) 2 else 0;
+                for (start_e..SECTOR_SIZE / 4) |e| {
+                    const clus = s * (SECTOR_SIZE / 4) + @as(u32, @intCast(e));
+                    if (clus - 2 >= vol.bpb.total_clusters) break;
+                    if ((std.mem.readInt(u32, sec[e * 4 ..][0..4], .little) & 0x0FFF_FFFF) == 0) free_clus += 1;
+                }
+            }
+            return .{ .free_bytes = @as(u64, @min(free_clus, vol.bpb.total_clusters)) * clus_bytes, .total_bytes = total_bytes };
         }
 
         /// Rename an entry inside `dir_path` (8.3 or LFN), preserving exact
@@ -529,6 +599,8 @@ pub fn SdFileOps(comptime Comms: type) type {
                             .short_slot = .{ .lba = lba, .offset = @intCast(off) },
                             .first_cluster = readEntryCluster(ent),
                             .file_size = std.mem.readInt(u32, ent[28..32], .little),
+                            .mod_time = std.mem.readInt(u16, ent[22..24], .little),
+                            .mod_date = std.mem.readInt(u16, ent[24..26], .little),
                             .is_dir = (ent[11] & 0x10) != 0,
                         };
                         @memcpy(&entry.raw_short, ent);
@@ -1776,4 +1848,36 @@ test "SdFileOps removeDirRecursive deletes nested non-empty directories and UTF-
     for (root_items) |it| {
         try std.testing.expect(!std.ascii.eqlIgnoreCase(it.name(), "ALBUMS"));
     }
+}
+
+test "SdFileOps countDirEntries, queryStorageSpace, and FAT32 mod_date/mod_time extraction" {
+    const Ops = SdFileOps(TestComms);
+    var disk = TestRamDisk{};
+    disk.formatFat32();
+    const io = disk.io();
+    var vol = try TestComms.Fat32Volume.mount(io, .{ .enforce_min_fat32_clusters = false });
+
+    const sp0 = try Ops.queryStorageSpace(&vol, io);
+    try std.testing.expectEqual(@as(u64, 120 * SECTOR_SIZE), sp0.total_bytes);
+    try std.testing.expectEqual(@as(u64, 119 * SECTOR_SIZE), sp0.free_bytes);
+
+    try Ops.createDir(&vol, io, "/", "BOOKS");
+    var aw = try TestComms.AtomicFileWriter.begin(&vol, "/BOOKS", "DUNE.TXT", 1);
+    try aw.write("spice");
+    _ = try aw.commit(.{ .verify_readback = true });
+
+    try std.testing.expectEqual(@as(u16, 1), try Ops.countDirEntries(&vol, io, "/BOOKS", 512));
+    try std.testing.expectEqual(@as(u16, 1), try Ops.countDirEntries(&vol, io, "/", 512));
+
+    // Stamp FAT32 write date (2026-04-12) and time (14:30:00) onto BOOKS entry in root sector 8.
+    const fat_date: u16 = ((2026 - 1980) << 9) | (4 << 5) | 12;
+    const fat_time: u16 = (14 << 11) | (30 << 5);
+    std.mem.writeInt(u16, disk.sectors[8][22..24], fat_time, .little);
+    std.mem.writeInt(u16, disk.sectors[8][24..26], fat_date, .little);
+
+    var items: [4]DirItem = undefined;
+    const listed = try Ops.listDirEntries(&vol, io, "/", &items, .name);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqual(fat_date, listed[0].mod_date);
+    try std.testing.expectEqual(fat_time, listed[0].mod_time);
 }

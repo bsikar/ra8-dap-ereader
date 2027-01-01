@@ -1,6 +1,6 @@
 # Safety Invariants
 
-Hardware and firmware safety locks enforced across the RA8P1 E-Reader and DAP (`src/board/`, all 12 reusable `fw_*` platform libraries, and the `emu/` virtual board). Every safety-critical power rail, relay, isolator, and cryptographic gate defaults to a hardware-safe or fail-closed state across MCU reset, brownout, or software fault.
+Hardware and firmware safety locks enforced across the RA8P1 E-Reader and DAP (`src/board/`, the reusable `fw_*` platform libraries, and the `parts/` + `emu/` virtual board). Every safety-critical power rail, relay, isolator, and cryptographic gate defaults to a hardware-safe or fail-closed state across MCU reset, brownout, or software fault.
 
 ## 1. Relay Hot-Switch & Break-Before-Make Anti-Pop
 
@@ -24,7 +24,7 @@ Hardware and firmware safety locks enforced across the RA8P1 E-Reader and DAP (`
 
 ## 4. Tiered Thermal Policy, Hardware Alert & Predictive Telemetry
 
-- **Hardware:** `TI TMP1075DGKR` (`0x49` on `I2C_PWR`) centered in the `8x BUF634A` + `LT8582` hot zone. Open-drain `AUDIO_THERM_ALERT_N` (`P108` / `IRQ24`) notifies the MCU and hardware-locks `AUDIO_DESK_ACTIVE` off.
+- **Hardware:** `TI TMP1075DGKR` (`0x49` on `I2C_PWR`) centered in the `8x BUF634A` + `LT8582` hot zone. Open-drain `AUDIO_THERM_ALERT_N` (`P805` / `IRQ30`) notifies the MCU and hardware-locks `AUDIO_DESK_ACTIVE` off.
 - **Firmware Tiers (`fw_drv_power.tmp1075`, `fw_os_diagnostics.thermal_telemetry`):**
 
 | Tier | Enter | Exit (Hysteresis) | Action |
@@ -84,7 +84,7 @@ Hardware and firmware safety locks enforced across the RA8P1 E-Reader and DAP (`
 - **Accelerometer (`LIS2DTW12TR`, `I2C_SENS` `0x18`):** `fw_drv_sensors.accel` verifies `WHO_AM_I = 0x44`, uses 6-byte `IF_ADD_INC` atomic bursts across `2g/4g/8g/16g`, and debounces orientation/freefall/impact events.
 - **Magnetic Cover (`DRV5032` Hall sensor, `COVER_INT_N` `P412` / `IRQ20-DS`):** `fw_drv_sensors.hall_cover` debounces cover open/close transitions and routes deep-standby wake safely without enabling HV display rails on transient magnetic glitches.
 - **Capacitive Touch (`TT21100`, `I2C_SENS` `0x24`):** Isolated behind `U304 PCA9306DCUR` gated by `TP_PWR_EN` (`P502`) so I2C stays unpowered in Deep Standby with zero back-power into `VDD_TOUCH_1V8`.
-- **USB-DAC Bridge & Audio I2C Isolation (`XMOS XU316`, `I2C_SENS` `0x42`, `XU_INT_N` `P012`):** `U404`/`U424 PCA9306DCUR` isolate `XU316`, `ES9039Q2M` (`0x48`), and `TLV320ADC5120` (`0x4E`) whenever `AUDIO_DIG_EN` (`P712`) or `AUDIO_AUX_EN` (`P107`) is off. `fw_drv_audio.{xu316_usb,usb_uac2}` gates power/reset (`XU_CORE_EN` `PB00`, `XU_RESET_N` `P710`, `USB_HUB_RESET_N` `PD07`), enforces an exclusive USB-DAC ownership lock preventing concurrent DAP/BT contention, clamps 16.16 async feedback within UAC2 ppm limits, and permits `XU_CLK_SEL` (`P711`: `45.1584` vs `49.152 MHz`) toggles only while the audio path is muted.
+- **USB-DAC Bridge & Audio I2C Isolation (`XMOS XU316`, `I2C_SENS` `0x42`, `XU_INT_N` `P012`):** `U404 TCA9617BDCUR` and `U424 PCA9306DCUR` isolate `XU316`, `ES9039Q2M` (`0x48`), and `TLV320ADC5120` (`0x4E`) whenever `AUDIO_DIG_EN` (`P712`) or `AUDIO_AUX_EN` (`P107`) is off. `fw_drv_audio.{xu316_usb,usb_uac2}` gates power/reset (`XU_CORE_EN` `PB00`, `XU_RESET_N` `P710`, `USB_HUB_RESET_N` `PD07`), enforces an exclusive USB-DAC ownership lock preventing concurrent DAP/BT contention, clamps 16.16 async feedback within UAC2 ppm limits, and permits `XU_CLK_SEL` (`P711`: `45.1584` vs `49.152 MHz`) toggles only while the audio path is muted.
 
 ## 11. VBATT Backup Partitioning, Crash-Loop Safe Mode & Security Boundaries
 

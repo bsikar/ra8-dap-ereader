@@ -18,30 +18,53 @@ pub const u304_tp_settle_ns: u64 = 10_000_000;
 pub const u404_audio_settle_ns: u64 = 10_000_000;
 pub const u424_dac_settle_ns: u64 = 10_000_000;
 
+pub const IsolatorKind = enum(u8) {
+    /// Passive bidirectional FET switch (`TI PCA9306DCUR`: U301, U304, U328, U424).
+    pca9306 = 0,
+    /// Active level-translating buffer (`TI TCA9617BDCUR`: U404, static B-side V_OLB ~0.52 V).
+    tca9617b = 1,
+};
+
 pub const Telemetry = struct {
     name: []const u8,
+    kind: IsolatorKind,
     enabled: bool,
     rail_powered: bool,
     pass_through: bool,
     isolated_access_count: u32,
     last_violating_addr: u7,
     settle_violation_count: u32,
+    volb_errata_fault_count: u32,
 };
 
 pub const Pca9306 = struct {
     name: []const u8 = "U328_CAM",
+    kind: IsolatorKind = .pca9306,
     enable_pin: bool = false,
     rail_powered: bool = false,
     enabled_since_ns: u64 = 0,
     min_settle_ns: u64 = u328_cam_settle_ns,
+    /// Optional Rev 1 errata injection: models `TCA9617B` B-side `V_OLB` (~0.52 V) incompatibility
+    /// when paired with another static-offset buffer on the same segment.
+    inject_volb_conflict: bool = false,
 
     isolated_access_count: u32 = 0,
     last_violating_addr: u7 = 0,
     settle_violation_count: u32 = 0,
+    volb_errata_fault_count: u32 = 0,
 
     pub fn initNamed(name: []const u8, min_settle_ns: u64) Pca9306 {
         return .{
             .name = name,
+            .kind = .pca9306,
+            .min_settle_ns = min_settle_ns,
+        };
+    }
+
+    pub fn initTca9617b(name: []const u8, min_settle_ns: u64) Pca9306 {
+        return .{
+            .name = name,
+            .kind = .tca9617b,
             .min_settle_ns = min_settle_ns,
         };
     }
@@ -77,6 +100,11 @@ pub const Pca9306 = struct {
             self.last_violating_addr = addr;
             return false;
         }
+        if (self.kind == .tca9617b and self.inject_volb_conflict) {
+            self.volb_errata_fault_count +|= 1;
+            self.last_violating_addr = addr;
+            return false;
+        }
         return true;
     }
 
@@ -92,17 +120,20 @@ pub const Pca9306 = struct {
         self.isolated_access_count = 0;
         self.last_violating_addr = 0;
         self.settle_violation_count = 0;
+        self.volb_errata_fault_count = 0;
     }
 
     pub fn telemetry(self: *const Pca9306) Telemetry {
         return .{
             .name = self.name,
+            .kind = self.kind,
             .enabled = self.enable_pin,
             .rail_powered = self.rail_powered,
             .pass_through = self.isPassThrough(),
             .isolated_access_count = self.isolated_access_count,
             .last_violating_addr = self.last_violating_addr,
             .settle_violation_count = self.settle_violation_count,
+            .volb_errata_fault_count = self.volb_errata_fault_count,
         };
     }
 };
@@ -153,4 +184,21 @@ test "PCA9306 supports named Rev 1.1 isolator domains and saturates fault counte
     try std.testing.expectEqual(@as(u32, 0), iso.isolated_access_count);
     try std.testing.expectEqual(@as(u32, 0), iso.settle_violation_count);
     try std.testing.expect(!iso.hasViolation());
+}
+
+test "TCA9617B isolator models static V_OLB errata injection independently from passive PCA9306" {
+    var iso_u404 = Pca9306.initTca9617b("U404_AUDIO", u404_audio_settle_ns);
+    iso_u404.setGate(true, true, 0);
+    try std.testing.expectEqual(IsolatorKind.tca9617b, iso_u404.telemetry().kind);
+    try std.testing.expect(iso_u404.checkAccess(0x48));
+
+    iso_u404.inject_volb_conflict = true;
+    try std.testing.expect(!iso_u404.checkAccess(0x48));
+    try std.testing.expectEqual(@as(u32, 1), iso_u404.volb_errata_fault_count);
+    try std.testing.expectEqual(@as(u7, 0x48), iso_u404.last_violating_addr);
+
+    iso_u404.inject_volb_conflict = false;
+    iso_u404.clearFaults();
+    try std.testing.expect(iso_u404.checkAccess(0x48));
+    try std.testing.expectEqual(@as(u32, 0), iso_u404.volb_errata_fault_count);
 }

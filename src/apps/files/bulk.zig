@@ -7,6 +7,7 @@
 const std = @import("std");
 const hooks = @import("root.zig");
 const files_app = @import("app.zig");
+const features = @import("features.zig");
 
 const FilesApp = files_app.FilesApp;
 const FileError = hooks.FileError;
@@ -95,6 +96,7 @@ pub fn startBulkDelete(self: *FilesApp) void {
     self.bulk_delete_pending = true;
     self.bulk_move_pending = false;
     self.optimize_bulk_pending = false;
+    self.delete_recursive = false;
     self.modal = .delete_confirm;
     self.dirty_refresh = .fast_du;
 }
@@ -107,6 +109,7 @@ pub fn startBulkOptimize(self: *FilesApp) void {
     self.optimize_bulk_pending = true;
     self.bulk_move_pending = false;
     self.bulk_delete_pending = false;
+    self.optimize_keep_original = false;
     self.modal = .optimize_confirm;
     self.dirty_refresh = .fast_du;
 }
@@ -125,6 +128,7 @@ pub fn startSingleOptimize(self: *FilesApp) void {
     self.optimize_bulk_pending = false;
     self.bulk_move_pending = false;
     self.bulk_delete_pending = false;
+    self.optimize_keep_original = false;
     self.modal = .optimize_confirm;
     self.dirty_refresh = .fast_du;
 }
@@ -306,7 +310,11 @@ pub fn confirmDelete(self: *FilesApp) void {
     @memcpy(entry_name, entry.name());
     const is_dir = entry.is_dir;
 
-    const res: FileError!void = if (is_dir and self.file_ops.rmdir != null)
+    const recursive = self.delete_recursive;
+    self.delete_recursive = false;
+    const res: FileError!void = if (is_dir and recursive and self.file_ops.rmdir_recursive != null)
+        self.file_ops.rmdir_recursive.?(self.file_ops.ctx, self.currentPath(), entry_name)
+    else if (is_dir and self.file_ops.rmdir != null)
         self.file_ops.rmdir.?(self.file_ops.ctx, self.currentPath(), entry_name)
     else if (self.file_ops.delete_entry) |del_fn|
         del_fn(self.file_ops.ctx, self.currentPath(), entry_name, is_dir)
@@ -330,6 +338,8 @@ pub fn confirmBulkDelete(self: *FilesApp) void {
         return;
     }
 
+    const recursive = self.delete_recursive;
+    self.delete_recursive = false;
     var succeeded: usize = 0;
     var skipped: usize = 0;
     var last_err: FileError = error.IoFailed;
@@ -342,7 +352,9 @@ pub fn confirmBulkDelete(self: *FilesApp) void {
         @memcpy(nm, e.name());
         const is_dir = e.is_dir;
 
-        const res: FileError!void = if (is_dir and self.file_ops.rmdir != null)
+        const res: FileError!void = if (is_dir and recursive and self.file_ops.rmdir_recursive != null)
+            self.file_ops.rmdir_recursive.?(self.file_ops.ctx, self.currentPath(), nm)
+        else if (is_dir and self.file_ops.rmdir != null)
             self.file_ops.rmdir.?(self.file_ops.ctx, self.currentPath(), nm)
         else if (self.file_ops.delete_entry) |del_fn|
             del_fn(self.file_ops.ctx, self.currentPath(), nm, is_dir)
@@ -384,13 +396,53 @@ pub fn confirmBulkDelete(self: *FilesApp) void {
     }
 }
 
+fn runOptimizeSingle(
+    self: *FilesApp,
+    hook: hooks.OptimizeFileHook,
+    abs_path: []const u8,
+    entry_name: []const u8,
+    keep_orig: bool,
+) OptimizeError!hooks.OptimizeReport {
+    if (!keep_orig) return hook.optimize_fn(hook.ctx, abs_path);
+    if (hook.optimize_keep_fn) |keep_fn| return keep_fn(hook.ctx, abs_path);
+    const copy_fn = self.file_ops.copy_entry orelse return error.BackendUnavailable;
+    const rename_fn = self.file_ops.rename orelse return error.BackendUnavailable;
+
+    var bk_buf: [max_name_len]u8 = undefined;
+    const bk_prefix = "~BK_";
+    const take = @min(entry_name.len, max_name_len - bk_prefix.len);
+    @memcpy(bk_buf[0..bk_prefix.len], bk_prefix);
+    @memcpy(bk_buf[bk_prefix.len..][0..take], entry_name[0..take]);
+    const bk_name = bk_buf[0 .. bk_prefix.len + take];
+
+    copy_fn(self.file_ops.ctx, self.currentPath(), entry_name, self.currentPath(), bk_name) catch |err| {
+        return switch (err) {
+            error.DiskFull => error.LowSpace,
+            error.SdNotMounted => error.SdNotMounted,
+            else => error.IoError,
+        };
+    };
+    const report = hook.optimize_fn(hook.ctx, abs_path) catch |err| {
+        if (self.file_ops.delete_entry) |del_fn| del_fn(self.file_ops.ctx, self.currentPath(), bk_name, false) catch {};
+        return err;
+    };
+    rename_fn(self.file_ops.ctx, self.currentPath(), bk_name, entry_name) catch |err| {
+        if (err == error.NameExists) {
+            if (self.file_ops.delete_entry) |del_fn| del_fn(self.file_ops.ctx, self.currentPath(), bk_name, false) catch {};
+        }
+    };
+    return report;
+}
+
 pub fn confirmOptimize(self: *FilesApp) void {
     // Safety invariant: never execute destructive optimize unless optimize_confirm modal is open.
     if (self.modal != .optimize_confirm) return;
     self.modal = .none;
 
     const is_bulk = self.optimize_bulk_pending;
+    const keep_orig = self.optimize_keep_original;
     self.optimize_bulk_pending = false;
+    self.optimize_keep_original = false;
 
     const hook = self.optimize_hook orelse {
         if (is_bulk) self.exitBulkMode();
@@ -407,15 +459,22 @@ pub fn confirmOptimize(self: *FilesApp) void {
             self.showCustomToast(.optimize_none_selected, "No EPUB/CBZ selected");
             return;
         }
+        var name_copy: [max_name_len]u8 = undefined;
+        const nm = name_copy[0..entry.name_len];
+        @memcpy(nm, entry.name());
         var path_buf: [max_path_len]u8 = undefined;
-        const abs_path = hooks.joinPath(self.currentPath(), entry.name(), &path_buf);
-        const report = hook.optimize_fn(hook.ctx, abs_path) catch |err| {
+        const abs_path = hooks.joinPath(self.currentPath(), nm, &path_buf);
+        const report = runOptimizeSingle(self, hook, abs_path, nm, keep_orig) catch |err| {
             emitOptimizeErrorToast(self, err);
             return;
         };
         self.refreshDir(false);
         self.dirty_refresh = .quality_gc16;
-        emitOptimizeSavedToast(self, report.saved_bytes, report.original_bytes);
+        if (keep_orig) {
+            self.showCustomToast(.optimize_ok, "Saved .RBOOK (original kept)");
+        } else {
+            emitOptimizeSavedToast(self, report.saved_bytes, report.original_bytes);
+        }
         return;
     }
 
@@ -429,9 +488,12 @@ pub fn confirmOptimize(self: *FilesApp) void {
         if (!self.selected_flags[i]) continue;
         const e = &self.entries[i];
         if (e.is_dir or !hooks.isOptimizableExt(e.name())) continue;
+        var name_copy: [max_name_len]u8 = undefined;
+        const nm = name_copy[0..e.name_len];
+        @memcpy(nm, e.name());
         var path_buf: [max_path_len]u8 = undefined;
-        const abs_path = hooks.joinPath(self.currentPath(), e.name(), &path_buf);
-        const report = hook.optimize_fn(hook.ctx, abs_path) catch |err| {
+        const abs_path = hooks.joinPath(self.currentPath(), nm, &path_buf);
+        const report = runOptimizeSingle(self, hook, abs_path, nm, keep_orig) catch |err| {
             if (err == error.SdNotMounted) {
                 self.exitBulkMode();
                 self.sd_mounted = false;
@@ -456,7 +518,11 @@ pub fn confirmOptimize(self: *FilesApp) void {
     if (opt_ok == 0 and opt_err == 0) {
         self.showCustomToast(.optimize_none_selected, "No EPUB/CBZ selected");
     } else if (opt_ok > 0 and opt_err == 0) {
-        emitOptimizeSavedToast(self, total_saved, total_orig);
+        if (keep_orig) {
+            self.showCustomToast(.optimize_ok, "Saved .RBOOK (originals kept)");
+        } else {
+            emitOptimizeSavedToast(self, total_saved, total_orig);
+        }
     } else if (opt_ok == 0) {
         emitOptimizeErrorToast(self, first_err);
     } else {
@@ -520,6 +586,12 @@ pub fn beginTextInput(self: *FilesApp, purpose: hooks.TextInputPurpose, initial:
     const n = @min(initial.len, max_name_len);
     @memcpy(self.input_buf[0..n], initial[0..n]);
     self.input_len = @intCast(n);
+    const placeholder: []const u8 = switch (purpose) {
+        .new_folder => "Folder name...",
+        .rename_entry => "New name...",
+        .search => "Search files...",
+    };
+    self.kb.reset(self.input_buf[0..self.input_len], max_name_len, placeholder, false);
     self.modal = .text_input;
     self.external_keyboard_active = false;
     if (self.text_input_hook.requestTextInput) |req_fn| {
@@ -534,6 +606,20 @@ pub fn beginTextInput(self: *FilesApp, purpose: hooks.TextInputPurpose, initial:
 }
 
 pub fn confirmTextInput(self: *FilesApp) void {
+    if (self.input_purpose == .search) {
+        const q = std.mem.trim(u8, self.inputText(), " \t");
+        const n = @min(q.len, max_name_len);
+        @memcpy(self.search_buf[0..n], q[0..n]);
+        self.search_len = @intCast(n);
+        self.search_bar_open = (self.search_len > 0 or self.search_recursive);
+        self.modal = .none;
+        self.external_keyboard_active = false;
+        self.page_index = 0;
+        features.rebuildVisibleView(self);
+        self.dirty_refresh = .fast_du;
+        return;
+    }
+
     const candidate = std.mem.trim(u8, self.inputText(), " \t");
     if (!hooks.isValidEntryName(candidate)) {
         self.showToast(.invalid_name);
@@ -541,6 +627,7 @@ pub fn confirmTextInput(self: *FilesApp) void {
     }
 
     switch (self.input_purpose) {
+        .search => unreachable,
         .new_folder => {
             const mkdir_fn = self.file_ops.mkdir orelse {
                 self.handleOpError(error.SdNotMounted, true);

@@ -21,8 +21,8 @@ pub const ElfSlot = enum {
     }
 };
 
-pub const TouchAction = enum { down, move, up, tap };
-pub const TouchRequest = struct { action: TouchAction, x: u16, y: u16, ms: u32 = 80 };
+pub const TouchAction = enum { down, move, up, cancel, tap };
+pub const TouchRequest = struct { action: TouchAction, x: u16, y: u16, ms: u32 = 80, id: u8 = 0 };
 
 pub const EventState = struct {
     refresh_count: u64 = 0,
@@ -105,7 +105,7 @@ pub fn validateSdRelPath(path: []const u8) bool {
     return true;
 }
 
-pub const Route = enum { index, auth, status, frame, events, touch, control, elf, sd_upload, sd_list, sd_file, reboot, pause, @"resume", audio };
+pub const Route = enum { index, auth, status, frame, events, touch, control, elf, sd_upload, sd_list, sd_file, camera_image, reboot, pause, @"resume", audio };
 
 pub const RouteMatch = struct {
     route: Route,
@@ -132,6 +132,7 @@ pub fn matchRoute(path: []const u8) ?RouteMatch {
         .{ "/api/sd/upload", Route.sd_upload, "POST", null },
         .{ "/api/sd/list", Route.sd_list, "GET", null },
         .{ "/api/sd/file", Route.sd_file, "GET", "DELETE" },
+        .{ "/api/camera/image", Route.camera_image, "POST", null },
         .{ "/api/reboot", Route.reboot, "POST", null },
         .{ "/api/pause", Route.pause, "POST", null },
         .{ "/api/resume", Route.@"resume", "POST", null },
@@ -365,6 +366,36 @@ pub fn readExactBody(
     max_len: usize,
     require_content_length: bool,
 ) BodyReadError![]u8 {
+    return readExactBodyWithIdle(gpa, guard, null, reader, req, body_prefix, max_len, require_content_length);
+}
+
+/// Reads an exact `Content-Length` body while refreshing the wait deadline on
+/// each incoming chunk (`idle_timeout_ms`), so large ELF or camera image
+/// uploads over slow links do not hit a fixed total timeout while stalled peers
+/// still time out cleanly with `error.ReadTimeout`.
+pub fn readExactBodyIdle(
+    gpa: std.mem.Allocator,
+    guard: ReadGuard,
+    idle_timeout_ms: u32,
+    reader: *std.Io.Reader,
+    req: *const ParsedRequest,
+    body_prefix: []const u8,
+    max_len: usize,
+    require_content_length: bool,
+) BodyReadError![]u8 {
+    return readExactBodyWithIdle(gpa, guard, idle_timeout_ms, reader, req, body_prefix, max_len, require_content_length);
+}
+
+fn readExactBodyWithIdle(
+    gpa: std.mem.Allocator,
+    guard: ReadGuard,
+    idle_timeout_ms: ?u32,
+    reader: *std.Io.Reader,
+    req: *const ParsedRequest,
+    body_prefix: []const u8,
+    max_len: usize,
+    require_content_length: bool,
+) BodyReadError![]u8 {
     const content_len_u64 = req.content_length orelse {
         if (require_content_length) return error.MissingContentLength;
         return try gpa.alloc(u8, 0);
@@ -377,7 +408,13 @@ pub fn readExactBody(
     var filled: usize = @min(body_prefix.len, content_len);
     @memcpy(body[0..filled], body_prefix[0..filled]);
     while (filled < content_len) {
-        if (reader.bufferedLen() == 0) try waitReadable(guard);
+        if (reader.bufferedLen() == 0) {
+            var iter_guard = guard;
+            if (idle_timeout_ms) |ms| {
+                iter_guard.deadline = std.Io.Clock.awake.now(guard.io).addDuration(.fromMilliseconds(@as(i64, ms)));
+            }
+            try waitReadable(iter_guard);
+        }
         const chunk = reader.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => return error.TruncatedBody,
             else => return error.ReadFailed,
@@ -447,7 +484,12 @@ pub fn parseTouchJson(gpa: std.mem.Allocator, body: []const u8) !TouchRequest {
         if (ms_val != .integer or ms_val.integer < 1 or ms_val.integer > 10_000) return error.InvalidTouch;
         ms = @intCast(ms_val.integer);
     }
-    return .{ .action = action, .x = @intCast(x_val.integer), .y = @intCast(y_val.integer), .ms = ms };
+    var id: u8 = 0;
+    if (parsed.value.object.get("id")) |id_val| {
+        if (id_val != .integer or id_val.integer < 0 or id_val.integer >= 10) return error.InvalidTouch;
+        id = @intCast(id_val.integer);
+    }
+    return .{ .action = action, .x = @intCast(x_val.integer), .y = @intCast(y_val.integer), .ms = ms, .id = id };
 }
 
 pub fn writeSseState(w: *std.Io.Writer, state: EventState) !void {
@@ -644,15 +686,27 @@ test "parseTouchJson validates action, coordinates, and optional duration bounds
     try std.testing.expectEqual(@as(u16, 1447), t1.y);
     try std.testing.expectEqual(@as(u32, 120), t1.ms);
 
-    const t2 = try parseTouchJson(gpa, "{\"action\":\"down\",\"x\":0,\"y\":0}");
+    const t2 = try parseTouchJson(gpa, "{\"action\":\"down\",\"x\":0,\"y\":0,\"id\":2}");
     try std.testing.expectEqual(TouchAction.down, t2.action);
     try std.testing.expectEqual(@as(u32, 80), t2.ms);
+    try std.testing.expectEqual(@as(u8, 2), t2.id);
+
+    const t3 = try parseTouchJson(gpa, "{\"action\":\"cancel\",\"x\":50,\"y\":60,\"id\":9}");
+    try std.testing.expectEqual(TouchAction.cancel, t3.action);
+    try std.testing.expectEqual(@as(u8, 9), t3.id);
 
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"tap\",\"x\":1072,\"y\":0}"));
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"tap\",\"x\":0,\"y\":1448}"));
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"tap\",\"x\":-1,\"y\":0}"));
+    try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"down\",\"x\":10,\"y\":10,\"id\":10}"));
+    try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"down\",\"x\":10,\"y\":10,\"id\":-1}"));
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"swipe\",\"x\":10,\"y\":10}"));
     try std.testing.expectError(error.InvalidTouch, parseTouchJson(gpa, "{\"action\":\"tap\",\"x\":10,\"y\":10,\"ms\":0}"));
+
+    const cam_route = matchRoute("/api/camera/image") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Route.camera_image, cam_route.route);
+    try std.testing.expect(cam_route.allowsMethod("POST"));
+    try std.testing.expect(!cam_route.allowsMethod("GET"));
 }
 
 test "parseRequestHead parses multi-GB u64 Content-Length values cleanly" {

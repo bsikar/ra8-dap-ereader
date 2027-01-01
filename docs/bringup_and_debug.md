@@ -14,7 +14,7 @@ CPU0 (`Cortex-M85` @ 1 GHz, `src/main.zig`, MRAM `0x0201_0000`) executes `board_
 | 2 | `initSdram` | 64 MiB 16-bit `IS42S16320F-6BLI` (`0x6800_0000`) SDRAMC init + walk-1 / alias test |
 | 3 | `initOspiNor` | 64 MiB `IS25LX512M-JHLE` on `OSPI0 CS1` (`0x9000_0000`), verify JEDEC `0x9D 0x5A 0x1A` + XIP |
 | 4 | `holdPowerLatch` | Drive `LTC2954` `POWER_KILL_N` (`P207`) HIGH to latch `MAIN_PWR_EN` |
-| 5 | `probeI2cAndIsolators` | Initialize `RIIC0/1/2` (`ICE=1`, `BBSY=0`); confirm `PCA9306` isolators (`U301`, `U304`, `U328`, `U404`, `U424`) |
+| 5 | `probeI2cAndIsolators` | Initialize `RIIC0/1/2` (`ICE=1`, `BBSY=0`); confirm I2C isolators (`U301/U304/U328/U424 PCA9306DCUR`, `U404 TCA9617BDCUR`) |
 | 6 | `probePdChargerProxy` | Probe `TPS25751S` (`0x20`/`0x21`) and verify `BQ25798` (`0x6B`) via `I2Cr`/`I2Cw` 4CC proxy |
 | 7 | `checkFuelGaugePor` | Read `MAX17261` (`0x36`), handle POR recovery, enforce minimum `VBAT` boot floor |
 | 8 | `checkThermalGate` | Sample `TMP1075` (`0x49`); refuse boot and release `KILL#` if above critical thermal limit |
@@ -68,9 +68,22 @@ Always unlock with `PRCR = 0xA502` and `VBTBER.VBAE = 0x08` before accessing `VB
 | :--- | :--- | :--- | :--- |
 | `I2C_PD_LOCAL` | `TPS25751` Port A `I2Cc` | `CAT24C512` (`0x50`), `BQ25798` (`0x6B`) | Private bus; MCU accesses `0x6B` ONLY via `0x20` `I2Cr`/`I2Cw` 4CC proxy |
 | `I2C_PWR` | `RA8P1 IIC2_A` (`P709`/`P708`) | `TPS25751` A (`0x20`), B (`0x21`), `TPS61052` (`0x33`), `MAX17261` (`0x36`), `TMP1075` (`0x49`), `TPS651851` (`0x68`) | `U301 PCA9306` isolates `0x68` until `PERIPH_5V_EN` rises |
-| `I2C_SENS` | `RA8P1 IIC0_A` (`P410`/`P409`) | `LIS2DTW12` (`0x18`), `TT21100` (`0x24`), `XU316` (`0x42`), `OPT4001` (`0x44`), `ES9039Q2M` (`0x48`), `TLV320ADC5120` (`0x4E`) | `U304 PCA9306` isolates `0x24` (`TP_PWR_EN`); `U404`/`U424` isolate audio ICs (`AUDIO_DIG_EN`/`AUDIO_AUX_EN`) |
+| `I2C_SENS` | `RA8P1 IIC0_A` (`P410`/`P409`) | `LIS2DTW12` (`0x18`), `TT21100` (`0x24`), `XU316` (`0x42`), `OPT4001` (`0x44`), `ES9039Q2M` (`0x48`), `TLV320ADC5120` (`0x4E`) | `U304 PCA9306` isolates `0x24` (`TP_PWR_EN`); `U404 TCA9617BDCUR` + `U424 PCA9306DCUR` isolate audio ICs (`AUDIO_DIG_EN`/`AUDIO_AUX_EN`) |
 | `IIC1_CAM` | `RA8P1 IIC1_A` (`P512`/`P511`) | `DW9807` VCM (`0x0C`), `IMX708` (`0x1A`) | `U328 PCA9306` (`VREF2=EN` tied to `CAM_3V3`); `OV5640` (`0x3C`) unpopulated |
 | `I2C_PDB_LOCAL` | `TPS25751` Port B `I2Cc` | `CAT24C512` (`0x50`) | Private patch EEPROM for Port B |
+
+## 3b. External Port Map & Front Optical Sensor (Rev 1.1)
+
+To prevent mis-plugging high-voltage Desktop PD power, USB-DAC data cables, or probing the MEMS microphone pinhole:
+
+| Location | Enclosure Label | Hardware Role & Signal Notes |
+| :--- | :--- | :--- |
+| Bottom Left | `4.4 BAL` (`J402`) | 4.4 mm Pentaconn balanced headphone output (`+/-5 V`, `+/-8.5 V`, `+/-12 V` Desktop HV; `HP_JACK_DET_44_N` `P010`) |
+| Bottom Mid-Left | `3.5 SE` (`J401`) | 3.5 mm CTIA TRRS single-ended headphone + inline mic (`+/-5 V` portable only, HV hardware-locked; `HP_JACK_DET_35_N` `P009`) |
+| Bottom Center | `MIC` (recessed) | Acoustic port for onboard `IM73A135` MEMS microphone -- **not** a SIM-eject or factory-reset hole |
+| Bottom Mid-Right | `USB-C PD` (Port A) | Primary USB-C Power Delivery (`TPS25751S @ 0x20` + `BQ25798` 2S charger); **plug >=20 W USB-C PD here for Desktop +/-12 V amp mode** |
+| Bottom Right | `USB-C DATA/DAC` (Port B) | Secondary USB-C data & `XMOS XU316` UAC2 Desktop USB-DAC / PC transfer (`TPS25751S @ 0x21`, `USB2512B` hub) |
+| Front Top-Left Bezel | `ALS` (`OPT4001`) | Ambient light sensor (`I2C_SENS @ 0x44`, `ALS_INT_N` `P011`) for auto-frontlight -- **not** a selfie camera or status LED |
 
 ## 4. First-Article Silicon & Sample-Receipt Bring-Up Gates (`src/board/tbds.zig`)
 
@@ -94,7 +107,7 @@ Always unlock with `PRCR = 0xA502` and `VBTBER.VBAE = 0x08` before accessing `VB
 # 1. Standalone host unit tests (board BSP, apps, parts/ IC & EPD models)
 zig build test
 
-# 2. Full-stack host tests wired against all 12 ra8-firmware libs
+# 2. Full-stack host tests wired against all 16 ra8-firmware libs + 3 leaf packages
 zig build test -Dfw-root=/path/to/ra8-firmware
 
 # 3. Build freestanding Cortex-M85 (CPU0) and Cortex-M33 (CPU1) MRAM ELFs

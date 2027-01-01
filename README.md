@@ -13,7 +13,7 @@ Dual-core Zig **Renesas RA8P1** product firmware, board BSP, `fw_os` apps, and R
 <img src="docs/architecture.svg" alt="Dual-core RA8P1 architecture: Cortex-M85 running fw_os apps and hardware drivers, Cortex-M33 running the always-on fw_os_audio DSP daemon over lock-free IPC, and the emu/ virtual board plugin wired into ra8-emulator and ra8-dap-ereader-mcp" width="100%">
 
 
-On-device storage uses standard formats on microSD: JSON (`/STATE/DEVICE.JSN`, reader settings/notes), Extended M3U (`/STATE/FAVS.M3U`), drop-in TrueType (`/FONTS/*.TTF`), streaming EPUB/CBZ and pre-baked `.RBOOK` (`/BOOKS/`), StarDict / `.RDIC` dictionaries (`/DICTS/`), signed `.fwapp` v3 apps (`/APPS/`), and Ethos-U55 offline translation models ([`bsikar/fw-translate`](https://github.com/bsikar/fw-translate)).
+On-device storage uses standard formats on microSD: JSON (`/STATE/DEVICE.JSN`, reader settings/notes), Extended M3U (`/STATE/FAVS.M3U`), drop-in TrueType (`/FONTS/*.TTF`), streaming EPUB/CBZ/PDF/DjVu ([`bsikar/fw-pdf`](https://github.com/bsikar/fw-pdf)) and pre-baked `.RBOOK` (`/BOOKS/`), StarDict / `.RDIC` dictionaries (`/DICTS/`), signed `.fwapp` v3 apps (`/APPS/`), and Ethos-U55 offline translation models ([`bsikar/fw-translate`](https://github.com/bsikar/fw-translate)).
 
 ## Power & Audio
 
@@ -28,7 +28,7 @@ Hardware and firmware interlocks (relay break-before-make, 3.5 mm SE HV lockout,
 Requires **Zig 0.17.0** and Python 3 (pass `--fork=../ra8-emulator` to test against a local [`bsikar/ra8-emulator`](https://github.com/bsikar/ra8-emulator) checkout):
 
 ```sh
-# Standalone & full host tests, formatting, and freestanding MRAM ELFs (-Demu-bridges=true for virtual handheld / web UI)
+# Standalone & full host tests (16 ra8-firmware libs + fw_fonts + 3 leaf packages), formatting, and freestanding MRAM ELFs (-Demu-bridges=true for virtual handheld / web UI)
 zig build test && zig build fmt-check
 zig build test -Dfw-root=../ra8-firmware
 zig build freestanding -Dfw-root=../ra8-firmware

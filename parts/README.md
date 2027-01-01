@@ -19,7 +19,7 @@ pin-edge IRQs), while `emu/` hosts E2E boot, soak, and MCP test harnesses.
 | :--- | :--- | :--- | :--- | :--- |
 | `ED060KHE` | `epd_ed060khe.zig`, `epd_spi_bridge.zig` | `SPI1` (emu bridge; silicon GLCDC/Port-9) | `EPD_D0..D7`, `EPD_CKH` (`P515`), `EPD_SPH` (`P904`), `EPD_SPV` (`P513`) | `1072x1448` 16-gray Carta 1300 EPD panel (`0xF1..0xF4` full RLE + `0xF5` partial rect) |
 | `TPS651851` | `tps651851.zig` | `I2C_PWR` (`RIIC2` @ `0x68`) | `PERIPH_5V_EN` (`P501`), `EPD_WAKEUP` (`P905`), `EPD_PWRUP` (`P906`), `EPD_VCOM_CTRL` (`P907`), `EPD_PWRGOOD` (`P500`), `EPD_INT_N` (`P001`); `U301 PCA9306` | EPD HV PMIC (`+22V/-20V/+15V/-15V/VCOM`) |
-| `2x TPS61165` | `tps61165.zig` | `GPT10` PWM | `FL_COOL_PWM` (`P810`/GTIOC10A), `FL_WARM_PWM` (`P811`/GTIOC10B) | Dual cool/warm frontlight boost driver synced live from `GPT10` (`650 mW` cap, `5..100 kHz`) |
+| `2x TPS61165` | `tps61165.zig` | `GPT10` PWM | `FL_COOL_PWM` (`P810`/GTIOC10A), `FL_WARM_PWM` (`P811`/GTIOC10B) | Dual cool/warm frontlight boost driver synced live from `GPT10` (`650 mW` cap, `6.5..100 kHz`) |
 | `TT21100` | `tt21100.zig` | `I2C_SENS` (`RIIC0` @ `0x24`) | `TP_PWR_EN` (`P502`), `TP_XRES_N` (`P703`), `TP_INT_N` (`P000`/IRQ6-DS); `U304 PCA9306` | 1.8V capacitive multi-touch controller with HID commands |
 
 ### Storage & Radios
@@ -34,10 +34,10 @@ pin-edge IRQs), while `emu/` hosts E2E boot, soak, and MCP test harnesses.
 
 | Part | Source | Bus / Addr | Key Pins & Isolator | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| `ES9039Q2M` | `es9039q2m.zig` | `I2C_SENS` (`RIIC0` @ `0x48`) + `SSIE1` TX | `AUDIO_DIG_EN` (`P712`), `AUDIO_AUX_EN` (`P107`), `AUDIO_FAULT_N` (`P008`); `U404+U424 PCA9306` | Stereo reference DAC + real `SSIE1` PCM tap (RMS/peak/SNR/clock-lock/DC-fault) |
-| `TLV320ADC5120` | `tlv320adc5120.zig` | `I2C_SENS` (`RIIC0` @ `0x4E`) + `SSIE1` RX | `AUDIO_DIG_EN` (`P712`), `AUDIO_ADC_INT_N` (`P908`); `U404 PCA9306` | 2-ch audio ADC + `SSIE1` RX PCM capture source |
+| `ES9039Q2M` | `es9039q2m.zig` | `I2C_SENS` (`RIIC0` @ `0x48`) + `SSIE1` TX | `AUDIO_DIG_EN` (`P712`), `AUDIO_AUX_EN` (`P107`), `AUDIO_FAULT_N` (`P008`); `U404 TCA9617B + U424 PCA9306` | Stereo reference DAC + real `SSIE1` PCM tap (RMS/peak/SNR/clock-lock/DC-fault) |
+| `TLV320ADC5120` | `tlv320adc5120.zig` | `I2C_SENS` (`RIIC0` @ `0x4E`) + `SSIE1` RX (emu bridge) | `AUDIO_DIG_EN` (`P712`), `AUDIO_ADC_INT_N` (`PC13`/IRQ1); `U404 TCA9617B` | 2-ch audio ADC + `SSIE1` RX PCM capture bridge (silicon routes PCM to `XU316`) |
 | `Amp / Relays` | `amp_relay.zig` | `GPIO` + `ADC_B` (`AN003`, `AN007`) | `AUDIO_OUT_SEL` (`PC15`), `AUDIO_MUTE_RELAY_N` (`P600`), `AUDIO_AUX_PG` (`PC14`), `AUDIO_DESK_EN` (`P809`), `AUDIO_HP_RAIL_SEL` (`P812`), `AUDIO_GAIN_SEL` (`P606`), `AUDIO_SRC_SEL0/1` (`P304/P305`), `HP_JACK_DET_35_N` (`P009`), `HP_JACK_DET_44_N` (`P010`), `JACK35_MOIST_ADC` (`P003`), `JACK44_MOIST_ADC` (`P007`) | Omron `K404`/`K405` break-before-make safety, 3.5 mm HV lockout, and jack moisture ADC |
-| `XU316` | `xu316.zig` | `I2C_SENS` (`RIIC0` @ `0x42`) | `XU_CORE_EN` (`PB00`), `XU_RESET_N` (`P710`), `XU_CLK_SEL` (`P711`), `XU_INT_N` (`P012`/IRQ15), `USB_HUB_RESET_N` (`PD07`); `U404 PCA9306` | USB Audio Class 2.0 (UAC2) bridge control target |
+| `XU316` | `xu316.zig` | `I2C_SENS` (`RIIC0` @ `0x42`) | `XU_CORE_EN` (`PB00`), `XU_RESET_N` (`P710`), `XU_CLK_SEL` (`P711`), `XU_INT_N` (`P012`/IRQ15), `USB_HUB_RESET_N` (`PD07`); `U404 TCA9617B` | USB Audio Class 2.0 (UAC2) bridge control target |
 | `IMX708` + `DW9807` + `TPS61052` | `camera.zig`, `pca9306.zig` | `IIC1_CAM` (`RIIC1` @ `0x1A`/`0x0C`) + `CEU`; `I2C_PWR` (`RIIC2` @ `0x33`) | `CAM_PWR_EN` (`P415`), `FLASH_STROBE` (`P206`), `CAM_SHUTTER_N` (`P909`/IRQ21-DS); `U328 PCA9306` | Rear 12MP PDAF sensor (`CEU` virtual frame provider / host PGM loader), VCM AF, and flash/torch |
 
 ### Power, Thermal & Sensors
@@ -47,7 +47,7 @@ pin-edge IRQs), while `emu/` hosts E2E boot, soak, and MCP test harnesses.
 | `MAX17261` | `max17261.zig` | `I2C_PWR` (`RIIC2` @ `0x36`) | `GAUGE_ALERT_N` (`P005`/IRQ10) | 2S fuel gauge (SoC, pack mV, cell delta, cycles, health, Coulomb tick) |
 | `2x TPS25751S` | `tps25751s.zig` | `I2C_PWR` (`RIIC2` @ `0x20`, `0x21`) | `PD_PWR_GOOD` (`P411`), `PD_B_PWR_GOOD` (`PC05`), `PD_INT_N` (`P002`), `PD_B_INT_N` (`P312`), `WET_PORT_FAULT_N` (`P006`), `WET_PORT_B_FAULT_N` (`PC12`), `VBUS_DET` (`P408`), `USB_OTG_A/B_EN` (`PC09/PC08`) | Dual USB-C PD + wet-port controllers; Port A proxies `BQ25798` via `I2Cr`/`I2Cw` 4CC |
 | `BQ25798` | `bq25798.zig` | `I2C_PD_LOCAL` (`0x6B` via `RIIC2@0x20`) | `CHG_CE_N` (`P308`), `CHG_INT_N` (`P004`/IRQ9), `CHG_STAT` (`P413`) | 2S NVDC buck-boost charger isolated from MCU multi-controller traffic |
-| `TMP1075` | `tmp1075.zig` | `I2C_PWR` (`RIIC2` @ `0x49`) | `AUDIO_THERM_ALERT_N` (`P108`) | Audio hot-zone thermal sensor with hardware alert |
+| `TMP1075` | `tmp1075.zig` | `I2C_PWR` (`RIIC2` @ `0x49`) | `AUDIO_THERM_ALERT_N` (`P805`/IRQ30) | Audio hot-zone thermal sensor with hardware alert |
 | `OPT4001` | `opt4001.zig` | `I2C_SENS` (`RIIC0` @ `0x44`) | `ALS_INT_N` (`P011`/IRQ16) | Ambient light sensor with 4-bit measurement CRC |
 | `LIS2DTW12` | `lis2dtw12.zig` | `I2C_SENS` (`RIIC0` @ `0x18`) | `SENS_INT1` (`P306`/IRQ28) | 3-axis accelerometer (orientation, freefall, impact) |
 | `LTC2954` | `ltc2954.zig` | `GPIO` | `POWER_BUTTON_N` (`P303`/IRQ29-DS), `POWER_KILL_N` (`P207`) | Always-on pushbutton supervisor and emergency `KILL#` latch |
@@ -71,8 +71,8 @@ entries in the exact schema parsed by
 
 ```sh
 # Run standalone ra8_emulator CLI with declarative parts directory + writable FAT32 SD image:
-ra8_emulator run --parts-dir parts --sd-image ./sdcard.img --sd-writable \
-  zig-out/bin/ra8_dap_ereader_cpu0_m85.elf
+ra8_emulator zig-out/bin/ra8_dap_ereader_cpu0_m85.elf \
+  --parts-dir parts --sd-image ./sdcard.img --sd-writable
 
 # Run ereader MCP server over stdio with parts/ + writable SD image:
 zig build mcp -Dwith-emu=true -- \
@@ -115,7 +115,7 @@ optional `sd_image` / `camera_image` / `sd_writable` defaults in `parts/manifest
 | `power.cycle` | *(empty)* | Cold-cycle `LTC2954` to clear latched `KILL#` shutdown |
 | `sd.present` | `0\|1` | Insert (`1`) or hot-eject (`0`) microSD; flags `SD_UNSAFE_HOT_EJECT` if active |
 | `wifi.fault` | `timeout\|drop\|clear` | Inject or clear `ESP32-C6` Wi-Fi link/transport faults (`drop`) |
-| `wifi.telemetry` | `<rssi>,<noise>,<ch>,<mbps>` | Override live `ESP32-C6` RSSI/noise-floor/channel/rate telemetry (`-54,-92,36,866`) |
+| `wifi.telemetry` | `<rssi>,<noise>,<ch>,<mbps>` | Override live 2.4 GHz `ESP32-C6` RSSI/noise-floor/channel (1..14)/rate (<=143 Mbps) telemetry (`-54,-92,6,143`) |
 | `bt.link` | `<rssi>,<txp>,<snr>,<lq>,<codec>,<kbps>[,<batt>]` | Override live `FSC-BT1058` BLE/A2DP link telemetry (`-62,4,28,94,LDAC,990,88`) |
 | `bt.connect` | `<addr>,<name>[,<codec>[,<batt>]]` | Connect a simulated `FSC-BT1058` Bluetooth audio peer (`112233445566,FocalUtopia,LDAC,88`) |
 | `accel.orientation` | `portrait\|landscape_cw\|portrait_inv\|landscape_ccw\|flat` | Set `LIS2DTW12` gravity orientation preset (`landscape_cw`) |

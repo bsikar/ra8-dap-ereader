@@ -223,6 +223,7 @@ pub fn dispatchWithRegistry(
                     "  --sd-new SPEC    Create formatted FAT32 image (e.g. fat32:EREADER)\n" ++
                     "  --cam-image PATH Load host PGM grayscale frame into virtual IMX708 CEU sensor\n" ++
                     "  --mcp-http       Forward to streamable HTTP transport (when supported)\n" ++
+                    "  --web            Start the Virtual Handheld HTTP/1.1 + SSE web UI server\n" ++
                     "  --help, -h       Show this help text and exit\n",
             );
             try stdout_writer.interface.flush();
@@ -240,6 +241,8 @@ pub const WebCliOptions = struct {
     parts_dir: ?[]const u8 = null,
     sd_image: ?[]const u8 = null,
     sd_writable: bool = false,
+    sd_new: ?[]const u8 = null,
+    cam_image: ?[]const u8 = null,
     paused: bool = false,
 };
 
@@ -281,6 +284,12 @@ pub fn parseWebCliOptions(argv: []const []const u8, env: *const std.process.Envi
             } else if (std.mem.eql(u8, arg, "--sd-image")) {
                 opts.sd_image = val;
                 i += 1;
+            } else if (std.mem.eql(u8, arg, "--sd-new")) {
+                opts.sd_new = val;
+                i += 1;
+            } else if (std.mem.eql(u8, arg, "--cam-image")) {
+                opts.cam_image = val;
+                i += 1;
             } else if (flagTakesValue(arg)) {
                 i += 1;
             }
@@ -293,7 +302,8 @@ const WebSessionAdapter = struct {
     fn mapErr(err: anyerror) web_server.SessionError {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.ElfTooLarge, error.SdFileTooLarge, error.NoSpaceLeft => error.TooLarge,
+            error.NoSpaceLeft, error.DiskFull => error.NoSpaceLeft,
+            error.ElfTooLarge, error.SdFileTooLarge => error.TooLarge,
             error.InvalidElfMagic,
             error.InvalidElfImage,
             error.NoLoadableSegment,
@@ -308,6 +318,9 @@ const WebSessionAdapter = struct {
             error.InvalidCharacter,
             error.Overflow,
             error.InvalidFat32Image,
+            error.InvalidPgm,
+            error.UnsupportedMaxval,
+            error.TruncatedPixels,
             => error.InvalidArgument,
             else => error.InternalError,
         };
@@ -331,10 +344,11 @@ const WebSessionAdapter = struct {
     fn touch(ctx: *anyopaque, req: web_server.TouchRequest) web_server.SessionError!void {
         const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
         switch (req.action) {
-            .down => s.touchDown(req.x, req.y) catch |e| return mapErr(e),
-            .move => s.touchMove(req.x, req.y) catch |e| return mapErr(e),
-            .up => s.touchUp(req.x, req.y) catch |e| return mapErr(e),
-            .tap => s.touchTap(req.x, req.y, req.ms) catch |e| return mapErr(e),
+            .down => s.injectTouchId(req.id, .down, req.x, req.y, 200) catch |e| return mapErr(e),
+            .move => s.injectTouchId(req.id, .move, req.x, req.y, 200) catch |e| return mapErr(e),
+            .up => s.injectTouchId(req.id, .up, req.x, req.y, 0) catch |e| return mapErr(e),
+            .cancel => s.injectTouchId(req.id, .cancel, req.x, req.y, 0) catch |e| return mapErr(e),
+            .tap => s.touchTapId(req.id, req.x, req.y, req.ms) catch |e| return mapErr(e),
         }
     }
     fn control(ctx: *anyopaque, cmd: []const u8, arg: []const u8, out_buf: []u8) web_server.SessionError![]const u8 {
@@ -379,6 +393,10 @@ const WebSessionAdapter = struct {
         const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
         s.deleteSdFile(rel_path) catch |e| return mapErr(e);
     }
+    fn uploadCameraImage(ctx: *anyopaque, bytes: []const u8) web_server.SessionError!void {
+        const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
+        s.loadCameraImage(bytes) catch |e| return mapErr(e);
+    }
     fn reboot(ctx: *anyopaque) web_server.SessionError!void {
         const s: *web_session.WebSession = @ptrCast(@alignCast(ctx));
         s.reboot() catch |e| return mapErr(e);
@@ -420,6 +438,7 @@ const WebSessionAdapter = struct {
         .listSdJson = listSdJson,
         .downloadSd = downloadSd,
         .deleteSd = deleteSd,
+        .uploadCameraImage = uploadCameraImage,
         .reboot = reboot,
         .setPaused = setPaused,
         .readAudio = readAudio,
@@ -464,6 +483,8 @@ fn runWebServer(
         .cpu1_elf_path = opts.cpu1,
         .sd_image_path = opts.sd_image,
         .sd_writable = opts.sd_writable,
+        .sd_new_spec = opts.sd_new,
+        .cam_image_path = opts.cam_image,
         .paused = opts.paused,
     });
     defer sess.deinit();
@@ -738,9 +759,27 @@ test "WebSessionAdapter.mapErr maps exact web_session and board_controls errors 
     try std.testing.expectEqual(web_server.SessionError.InvalidArgument, WebSessionAdapter.mapErr(error.InvalidFat32Image));
     try std.testing.expectEqual(web_server.SessionError.TooLarge, WebSessionAdapter.mapErr(web_session.SessionError.ElfTooLarge));
     try std.testing.expectEqual(web_server.SessionError.TooLarge, WebSessionAdapter.mapErr(web_session.SessionError.SdFileTooLarge));
+    try std.testing.expectEqual(web_server.SessionError.NoSpaceLeft, WebSessionAdapter.mapErr(error.NoSpaceLeft));
+    try std.testing.expectEqual(web_server.SessionError.NoSpaceLeft, WebSessionAdapter.mapErr(error.DiskFull));
+    try std.testing.expectEqual(web_server.SessionError.InvalidArgument, WebSessionAdapter.mapErr(error.InvalidPgm));
     try std.testing.expectEqual(web_server.SessionError.InvalidElf, WebSessionAdapter.mapErr(web_session.SessionError.InvalidElfMagic));
     try std.testing.expectEqual(web_server.SessionError.InvalidElf, WebSessionAdapter.mapErr(web_session.SessionError.InvalidElfImage));
     try std.testing.expectEqual(web_server.SessionError.InvalidElf, WebSessionAdapter.mapErr(error.NoLoadableSegment));
     try std.testing.expectEqual(web_server.SessionError.OutOfMemory, WebSessionAdapter.mapErr(error.OutOfMemory));
     try std.testing.expectEqual(web_server.SessionError.InternalError, WebSessionAdapter.mapErr(error.Unexpected));
+
+    const empty_env: std.process.Environ.Map = .init(std.testing.allocator);
+    const wopts = try parseWebCliOptions(&.{
+        "ra8-dap-ereader-mcp",
+        "--web",
+        "--sd-image",
+        "sd.img",
+        "--sd-new",
+        "fat32:BOOKS",
+        "--cam-image",
+        "scene.pgm",
+    }, &empty_env);
+    try std.testing.expectEqualStrings("sd.img", wopts.sd_image.?);
+    try std.testing.expectEqualStrings("fat32:BOOKS", wopts.sd_new.?);
+    try std.testing.expectEqualStrings("scene.pgm", wopts.cam_image.?);
 }

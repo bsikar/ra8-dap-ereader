@@ -6,10 +6,12 @@
 
 pub const sensor = @import("sensor.zig");
 pub const gallery = @import("gallery.zig");
+pub const gallery_tools = @import("gallery_tools.zig");
 pub const app = @import("app.zig");
 pub const layout = @import("layout.zig");
 pub const os_adapter = @import("os_adapter.zig");
 pub const render = @import("render.zig");
+pub const render_gallery = @import("render_gallery.zig");
 pub const interaction = @import("interaction.zig");
 pub const filter_isp = @import("filter_isp.zig");
 
@@ -24,6 +26,8 @@ pub const CameraApp = app.CameraApp;
 pub const Screen = app.Screen;
 pub const Action = app.Action;
 pub const StatusNotice = app.StatusNotice;
+pub const GridMode = app.GridMode;
+pub const SelfTimerMode = app.SelfTimerMode;
 pub const SensorState = sensor.SensorState;
 pub const PreviewMode = sensor.PreviewMode;
 pub const CaptureResolution = sensor.CaptureResolution;
@@ -44,6 +48,12 @@ pub const CaptureRequest = gallery.CaptureRequest;
 pub const CaptureSink = gallery.CaptureSink;
 pub const PhotoLoaderHook = gallery.PhotoLoaderHook;
 pub const PhotoDeleteHook = gallery.PhotoDeleteHook;
+pub const PhotoPageHook = gallery.PhotoPageHook;
+pub const PhotoPageResult = gallery.PhotoPageResult;
+pub const PhotoRenameHook = gallery.PhotoRenameHook;
+pub const PhotoAttachNoteHook = gallery.PhotoAttachNoteHook;
+pub const PhotoOcrHook = gallery.PhotoOcrHook;
+pub const OcrAnalysis = gallery_tools.OcrAnalysis;
 pub const LoadError = gallery.LoadError;
 pub const DeleteError = gallery.DeleteError;
 pub const Gallery = gallery.Gallery;

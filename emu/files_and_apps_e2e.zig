@@ -718,8 +718,8 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     try std.testing.expect(darkPixelFractionPct(state) < 35);
     try maybeDumpStage9(state, "19_files_explorer");
 
-    // 2. Long-press first Files row (536, 290) -> opens Action Sheet (Open/Rename/Move/Delete/Info).
-    try longPressAndSettle(sess, mounted, state, &started, false, 536, 290, 12, 2);
+    // 2. Long-press first Files row (536, 333) -> opens Action Sheet (Open/Rename/Move/Copy|Cut/Info/Delete).
+    try longPressAndSettle(sess, mounted, state, &started, false, 536, 333, 12, 2);
     try maybeDumpStage9(state, "20_files_action_sheet");
     // Dismiss sheet by tapping outside (120, 120).
     try tapAndSettle(sess, mounted, state, &started, false, 120, 120, 2);
@@ -728,8 +728,9 @@ test "Wave C E2E 1: Files Explorer + Action Sheet, QuickShade Pull, KOReader Ser
     try swipeAndSettle(sess, mounted, state, &started, false, 536, 12, 536, 260, 2);
     try std.testing.expect(darkPixelFractionPct(state) < 50);
     try maybeDumpStage9(state, "15_quickshade_clean_refresh");
-    // Close QuickShade by tapping below panel (global pull already returned to Launcher Home).
+    // Close QuickShade by tapping below panel (true system overlay returns to Files), then tap < Home (92, 76).
     try tapAndSettle(sess, mounted, state, &started, false, 536, 760, 2);
+    try tapAndSettle(sess, mounted, state, &started, false, 92, 76, 2);
 
     // 4. Launch Reader (275, 182) -> open alice.epub (slot 0 at 186, 260) first so .recent sort keeps
     // alice.epub in slot 0 and manga.cbz deterministically in slot 1 (536, 260).
@@ -926,11 +927,11 @@ test "Stage 13 E2E 3: Files Bulk Select, Destructive Optimize (.RBOOK) Modal, Li
     const crc_files = state.epd.visibleCrc32();
     try std.testing.expect(crc_files != crc_home);
 
-    // 2. Tap `Select` pill at (868, 140) -> enter Bulk Select mode -> toggle row 0 at (536, 290).
-    try tapAndSettle(sess, mounted, state, &started, false, 868, 140, 2);
+    // 2. Tap `Select` pill at (990, 140) -> enter Bulk Select mode -> toggle row 0 at (536, 333).
+    try tapAndSettle(sess, mounted, state, &started, false, 990, 140, 2);
     const crc_bulk_enter = state.epd.visibleCrc32();
     try std.testing.expect(crc_bulk_enter != crc_files);
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 290, 2);
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 333, 2);
     const crc_bulk_sel = state.epd.visibleCrc32();
     try std.testing.expect(crc_bulk_sel != crc_bulk_enter);
     // Verify checkboxes + Bulk Action Bar are cleanly rendered (non-muddy E-Ink contrast).
@@ -942,22 +943,22 @@ test "Stage 13 E2E 3: Files Bulk Select, Destructive Optimize (.RBOOK) Modal, Li
     try tapAndSettle(sess, mounted, state, &started, false, 320, 198, 3);
     const crc_books_dir = state.epd.visibleCrc32();
 
-    // 4. Long-press Row 1 (`manga.cbz` at 536, 395) -> Action Sheet -> tap `Optimize (.RBOOK)` at (536, 623).
-    try longPressAndSettle(sess, mounted, state, &started, false, 536, 395, 12, 2);
+    // 4. Long-press Row 1 (`manga.cbz` at 536, 437) -> Action Sheet -> tap `Optimize (.RBOOK)` at (536, 864).
+    try longPressAndSettle(sess, mounted, state, &started, false, 536, 437, 12, 2);
     const crc_sheet = state.epd.visibleCrc32();
     try std.testing.expect(crc_sheet != crc_books_dir);
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 623, 3);
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 864, 3);
     const crc_opt_modal = state.epd.visibleCrc32();
     try std.testing.expect(crc_opt_modal != crc_sheet);
     // Verify sparse Bayer scrim keeps overall dark pixel fraction crisp (< 40%).
     try std.testing.expect(darkPixelFractionPct(state) < 40);
     try maybeDumpStage9(state, "20c_files_optimize_confirm");
 
-    // 5. Confirm `Optimize & Replace` at (705, 913) -> runs live freestanding CBZ -> ~OPTxxxx.TMP -> verifyRbook -> manga.rbook!
+    // 5. Confirm `Optimize & Replace` at (705, 945) -> runs live freestanding CBZ -> ~OPTxxxx.TMP -> verifyRbook -> manga.rbook!
     const flushes_pre_opt = state.epd.refresh_count;
-    try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = 705, .y = 913, .pressure = 128 }));
+    try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .down, .x = 705, .y = 945, .pressure = 128 }));
     try drainTouch(sess, state, &started, false);
-    try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = 705, .y = 913, .pressure = 0 }));
+    try std.testing.expect(mounted.injectTouch(.{ .id = 0, .action = .up, .x = 705, .y = 945, .pressure = 0 }));
     try drainTouch(sess, state, &started, false);
 
     // Wait for Cortex-M85 optimize + decode + RLE + FAT32 write + read-back CRC verify + atomic swap + UI redraw.
@@ -989,9 +990,9 @@ test "Stage 13 E2E 3: Files Bulk Select, Destructive Optimize (.RBOOK) Modal, Li
     try std.testing.expectEqual(@as(u32, 1), vrep.page_count);
     try std.testing.expectEqual(@as(u64, rb.len), vrep.total_size);
 
-    // 7. Tap `manga.rbook` (Row 1 at 536, 395) in Files Explorer -> launches Reader & renders the pre-baked .RBOOK page!
+    // 7. Tap `manga.rbook` (Row 1 at 536, 437) in Files Explorer -> launches Reader & renders the pre-baked .RBOOK page!
     const crc_after_opt = state.epd.visibleCrc32();
-    try tapAndSettle(sess, mounted, state, &started, false, 536, 395, 24);
+    try tapAndSettle(sess, mounted, state, &started, false, 536, 437, 24);
     const crc_rbook_reader = state.epd.visibleCrc32();
     try std.testing.expect(crc_rbook_reader != crc_after_opt);
     const rbook_dark = darkPixelFractionPct(state);

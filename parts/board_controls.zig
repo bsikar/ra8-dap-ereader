@@ -48,7 +48,7 @@ pub fn collectTelemetry(self: *const EreaderState, sink: *cp.TelemetrySink) void
     sink.emit(.{ .subsystem = "frontlight", .key = "cct_k", .value = .{ .uint = fl_t.cct_kelvin }, .unit = "K" });
     sink.emit(.{ .subsystem = "touch", .key = "active_contacts", .value = .{ .uint = self.touch.activeCount() } });
 
-    // DAC & Amp (10)
+    // DAC & Amp (12)
     sink.emit(.{ .subsystem = "dac", .key = "sample_rate_hz", .value = .{ .uint = dac_t.sample_rate_hz }, .unit = "Hz" });
     sink.emit(.{ .subsystem = "dac", .key = "volume_ch1_half_db", .value = .{ .int = dac_t.volume_ch1_half_db }, .unit = "0.5dB" });
     sink.emit(.{ .subsystem = "dac", .key = "muted", .value = .{ .boolean = dac_t.all_muted } });
@@ -59,8 +59,10 @@ pub fn collectTelemetry(self: *const EreaderState, sink: *cp.TelemetrySink) void
     sink.emit(.{ .subsystem = "amp", .key = "route", .value = .{ .text = self.amp.pins.audio_out_sel.label() } });
     sink.emit(.{ .subsystem = "amp", .key = "rail_mv", .value = .{ .milli = amp_mode.railMilliVolts() }, .unit = "mV" });
     sink.emit(.{ .subsystem = "amp", .key = "relays_safe", .value = .{ .boolean = self.amp.isSafe() } });
+    sink.emit(.{ .subsystem = "amp", .key = "jack_35", .value = .{ .boolean = self.amp.jack35Inserted() } });
+    sink.emit(.{ .subsystem = "amp", .key = "jack_44", .value = .{ .boolean = self.amp.jack44Inserted() } });
 
-    // PD, Charger, Battery, Thermal (13)
+    // PD, Charger, Battery, Thermal (16)
     sink.emit(.{ .subsystem = "pd", .key = "mode", .value = .{ .text = pd_t.power_mode.label() } });
     sink.emit(.{ .subsystem = "pd", .key = "contract_mv", .value = .{ .milli = pd_t.voltage_mv }, .unit = "mV" });
     sink.emit(.{ .subsystem = "pd", .key = "contract_ma", .value = .{ .milli = pd_t.current_ma }, .unit = "mA" });
@@ -73,6 +75,9 @@ pub fn collectTelemetry(self: *const EreaderState, sink: *cp.TelemetrySink) void
     sink.emit(.{ .subsystem = "battery", .key = "pack_mv", .value = .{ .milli = fg_t.pack_mv }, .unit = "mV" });
     sink.emit(.{ .subsystem = "battery", .key = "current_ma", .value = .{ .milli = fg_t.current_ma }, .unit = "mA" });
     sink.emit(.{ .subsystem = "thermal", .key = "audio_temp_mc", .value = .{ .milli = th_t.temp_mc }, .unit = "mC" });
+    sink.emit(.{ .subsystem = "thermal", .key = "epd_temp_c", .value = .{ .int = self.pmic.panel_temp_c }, .unit = "C" });
+    sink.emit(.{ .subsystem = "thermal", .key = "board_temp_mc", .value = .{ .milli = self.accel.temp_mc }, .unit = "mC" });
+    sink.emit(.{ .subsystem = "thermal", .key = "battery_temp_mc", .value = .{ .milli = self.gauge.temp_mc }, .unit = "mC" });
     sink.emit(.{ .subsystem = "thermal", .key = "alert_active", .value = .{ .boolean = th_t.alert_active } });
 
     // Radios & Camera (9)
@@ -86,7 +91,7 @@ pub fn collectTelemetry(self: *const EreaderState, sink: *cp.TelemetrySink) void
     sink.emit(.{ .subsystem = "wifi", .key = "snr_db", .value = .{ .uint = wifi_t.snr_db }, .unit = "dB" });
     sink.emit(.{ .subsystem = "wifi", .key = "tls_active", .value = .{ .boolean = wifi_t.tls_active } });
 
-    // Power ctl, SDHI, Sensors, XU316 (14 -> total 55 <= 64)
+    // Power ctl, SDHI, Sensors, XU316, Virtual LEDs (18 -> total 64 <= 64)
     sink.emit(.{ .subsystem = "power_ctl", .key = "state", .value = .{ .text = pwr_t.state.label() } });
     sink.emit(.{ .subsystem = "power_ctl", .key = "main_pwr_en", .value = .{ .boolean = pwr_t.main_pwr_en } });
     sink.emit(.{ .subsystem = "sdcard", .key = "present", .value = .{ .boolean = sd_t.card_present } });
@@ -101,6 +106,10 @@ pub fn collectTelemetry(self: *const EreaderState, sink: *cp.TelemetrySink) void
     sink.emit(.{ .subsystem = "xu316", .key = "sample_rate_hz", .value = .{ .uint = xu_t.sample_rate_hz }, .unit = "Hz" });
     sink.emit(.{ .subsystem = "xu316", .key = "host_muted", .value = .{ .boolean = xu_t.host_muted } });
     sink.emit(.{ .subsystem = "xu316", .key = "host_vol_half_db", .value = .{ .uint = xu_t.host_vol_half_db }, .unit = "0.5dB" });
+    sink.emit(.{ .subsystem = "led", .key = "power", .value = .{ .boolean = pwr_t.main_pwr_en } });
+    sink.emit(.{ .subsystem = "led", .key = "charge", .value = .{ .boolean = !self.charger.chgStatPin() } });
+    sink.emit(.{ .subsystem = "led", .key = "cam_flash", .value = .{ .boolean = self.flash.isIlluminating() } });
+    sink.emit(.{ .subsystem = "led", .key = "audio_fault", .value = .{ .boolean = !self.ext_audio_fault_n or self.dac.dcFaultActive() or !self.amp.isSafe() } });
 }
 
 pub fn collectFaults(self: *const EreaderState, sink: *cp.FaultSink) void {
@@ -342,6 +351,25 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
         if (self.gpio_ref) |g| self.syncInputsToGpio(g);
         return std.fmt.bufPrint(out_buf, "wet={}", .{wet});
     }
+    if (std.mem.eql(u8, cmd, "pd_b.contract")) {
+        var it = std.mem.splitScalar(u8, arg, ',');
+        const mv = try std.fmt.parseInt(u16, it.next() orelse return error.InvalidArg, 10);
+        const ma = try std.fmt.parseInt(u16, it.next() orelse return error.InvalidArg, 10);
+        if (it.next() != null) return error.InvalidArg;
+        if (mv == 0 or ma == 0) self.pd_b.disconnect() else self.pd_b.setPdContract(mv, ma);
+        if (self.gpio_ref) |g| self.syncInputsToGpio(g);
+        return std.fmt.bufPrint(out_buf, "port_b:{s}:{d}mV/{d}mA", .{
+            self.pd_b.powerMode().label(),
+            self.pd_b.contract_mv,
+            self.pd_b.contract_ma,
+        });
+    }
+    if (std.mem.eql(u8, cmd, "pd_b.wet")) {
+        const wet = try parseBoolArg(arg);
+        self.pd_b.setWetPortFault(wet);
+        if (self.gpio_ref) |g| self.syncInputsToGpio(g);
+        return std.fmt.bufPrint(out_buf, "port_b_wet={}", .{wet});
+    }
     if (std.mem.eql(u8, cmd, "thermal.temp_mc")) {
         const mc = try std.fmt.parseInt(i32, arg, 10);
         self.therm.setTempMilliC(mc);
@@ -350,6 +378,23 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
         self.amp.applyPins(next_amp, self.now_ns);
         if (self.gpio_ref) |g| self.syncInputsToGpio(g);
         return std.fmt.bufPrint(out_buf, "{d}mC,alert={}", .{ self.therm.temp_mc, self.therm.telemetry().alert_active });
+    }
+    if (std.mem.eql(u8, cmd, "thermal.epd_temp_c")) {
+        const tc = try std.fmt.parseInt(i8, arg, 10);
+        self.pmic.setPanelTempC(tc);
+        return std.fmt.bufPrint(out_buf, "epd={d}C", .{self.pmic.panel_temp_c});
+    }
+    if (std.mem.eql(u8, cmd, "thermal.board_temp_mc")) {
+        const mc = try std.fmt.parseInt(i32, arg, 10);
+        self.accel.temp_mc = std.math.clamp(mc, -40_000, 125_000);
+        return std.fmt.bufPrint(out_buf, "board={d}mC", .{self.accel.temp_mc});
+    }
+    if (std.mem.eql(u8, cmd, "thermal.battery_temp_mc")) {
+        const mc = try std.fmt.parseInt(i32, arg, 10);
+        const clamped = std.math.clamp(mc, -20_000, 85_000);
+        self.gauge.setBattery(self.gauge.soc_pct, self.gauge.pack_mv, self.gauge.current_ma, clamped);
+        self.charger.setBatteryState(self.gauge.pack_mv, @intCast(@divTrunc(clamped, 1000)));
+        return std.fmt.bufPrint(out_buf, "battery={d}mC", .{self.gauge.temp_mc});
     }
     if (std.mem.eql(u8, cmd, "thermal.stuck_low")) {
         const stuck = try parseBoolArg(arg);
@@ -463,6 +508,38 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
         if (self.gpio_ref) |g| self.syncInputsToGpio(g);
         return std.fmt.bufPrint(out_buf, "{s}={}", .{ @tagName(kind), down });
     }
+    if (std.mem.eql(u8, cmd, "button.chord")) {
+        var it = std.mem.splitScalar(u8, arg, ',');
+        const pair = it.next() orelse return error.InvalidArg;
+        const dur_ms = if (it.next()) |ms_s| try std.fmt.parseInt(u32, ms_s, 10) else 150;
+        if (it.next() != null) return error.InvalidArg;
+        var kit = std.mem.splitScalar(u8, pair, '+');
+        const k1 = try parseButtonKind(kit.next() orelse return error.InvalidArg);
+        const k2 = try parseButtonKind(kit.next() orelse return error.InvalidArg);
+        if (kit.next() != null) return error.InvalidArg;
+        self.buttons.pressTimed(k1, self.now_ns, dur_ms);
+        self.buttons.pressTimed(k2, self.now_ns, dur_ms);
+        if (self.gpio_ref) |g| self.syncInputsToGpio(g);
+        return std.fmt.bufPrint(out_buf, "{s}+{s}:{d}ms", .{ @tagName(k1), @tagName(k2), dur_ms });
+    }
+    if (std.mem.eql(u8, cmd, "adc.headset_btn")) {
+        const pressed = try parseBoolArg(arg);
+        self.adc.triggerHeadsetButtonIrq(pressed);
+        if (self.gpio_ref) |g| self.syncInputsToGpio(g);
+        return std.fmt.bufPrint(out_buf, "headset_btn={}", .{pressed});
+    }
+    if (std.mem.eql(u8, cmd, "adc.mic_tone")) {
+        if (std.mem.eql(u8, arg, "off") or std.mem.eql(u8, arg, "0")) {
+            self.adc.clearInput();
+            return std.fmt.bufPrint(out_buf, "mic_tone=off", .{});
+        }
+        var it = std.mem.splitScalar(u8, arg, ',');
+        const freq_hz = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidArg, 10);
+        const level_dbfs_dc = if (it.next()) |ls| try std.fmt.parseInt(i16, ls, 10) else @as(i16, -60);
+        if (it.next() != null or freq_hz == 0) return error.InvalidArg;
+        self.adc.setInputTone(freq_hz, level_dbfs_dc);
+        return std.fmt.bufPrint(out_buf, "mic_tone={d}Hz/{d}", .{ freq_hz, level_dbfs_dc });
+    }
     if (std.mem.eql(u8, cmd, "power.button_ms")) {
         const dur_ms = try std.fmt.parseInt(u32, arg, 10);
         const kind = self.pwr_ctl.injectPress(dur_ms);
@@ -533,11 +610,19 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
         return std.fmt.bufPrint(out_buf, "lux={d}", .{self.als.milli_lux / 1000});
     }
     if (std.mem.eql(u8, cmd, "accel.orientation")) {
-        const preset = std.meta.stringToEnum(ics.lis2dtw12.OrientationPreset, arg) orelse return error.InvalidArg;
-        self.accel.setOrientation(preset);
+        if (std.mem.eql(u8, arg, "face_down")) {
+            self.accel.setOrientation(.flat);
+            self.accel.z_mg = -1000;
+        } else if (std.mem.eql(u8, arg, "face_up")) {
+            self.accel.setOrientation(.flat);
+            self.accel.z_mg = 1000;
+        } else {
+            const preset = std.meta.stringToEnum(ics.lis2dtw12.OrientationPreset, arg) orelse return error.InvalidArg;
+            self.accel.setOrientation(preset);
+        }
         if (self.gpio_ref) |g| self.syncInputsToGpio(g);
         return std.fmt.bufPrint(out_buf, "{s}:x={d},y={d},z={d}", .{
-            preset.label(),
+            self.accel.orientation.label(),
             self.accel.x_mg,
             self.accel.y_mg,
             self.accel.z_mg,
@@ -616,8 +701,75 @@ pub fn control(self: *EreaderState, cmd: []const u8, arg: []const u8, out_buf: [
         self.als.injectCrcFault(false);
         self.accel.clearDrop();
         self.xu316.clearFault();
+        self.pd_a.setWetPortFault(false);
+        self.pd_b.setWetPortFault(false);
         if (self.gpio_ref) |g| self.syncInputsToGpio(g);
         return std.fmt.bufPrint(out_buf, "cleared", .{});
     }
     return error.UnknownCommand;
+}
+
+test "board_controls telemetry emits <= 64 items with jack, LED, and 4 thermal zone fields" {
+    const gpa = std.testing.allocator;
+    const panel = try ics.epd_ed060khe.EpdPanel.init(gpa);
+    var st: EreaderState = .{ .allocator = gpa, .epd = panel };
+    defer st.epd.deinit(gpa);
+
+    var out: [128]u8 = undefined;
+    _ = try control(&st, "amp.jack", "1,0", &out);
+    _ = try control(&st, "thermal.epd_temp_c", "34", &out);
+    _ = try control(&st, "thermal.board_temp_mc", "41000", &out);
+    _ = try control(&st, "thermal.battery_temp_mc", "37000", &out);
+    _ = try control(&st, "accel.orientation", "face_down", &out);
+    // Decoupled: face_down sets z_mg = -1000 without closing magnetic Hall cover.
+    try std.testing.expectEqual(@as(i32, -1000), st.accel.z_mg);
+    try std.testing.expect(!st.cover_closed);
+
+    _ = try control(&st, "button.chord", "page_prev+page_next,150", &out);
+    try std.testing.expect(st.buttons.isPressed(.page_prev));
+    try std.testing.expect(st.buttons.isPressed(.page_next));
+
+    _ = try control(&st, "pd_b.contract", "5000,1500", &out);
+    try std.testing.expectEqual(@as(u16, 5000), st.pd_b.contract_mv);
+    _ = try control(&st, "adc.headset_btn", "1", &out);
+    try std.testing.expect(!st.adc.intNPin());
+
+    var sink: cp.TelemetrySink = .{};
+    collectTelemetry(&st, &sink);
+    try std.testing.expectEqual(@as(u32, 0), sink.dropped);
+    try std.testing.expect(sink.items().len <= 64);
+
+    var saw_j35 = false;
+    var saw_j44 = false;
+    var saw_led_pwr = false;
+    var saw_led_chg = false;
+    var saw_led_flash = false;
+    var saw_led_fault = false;
+    var saw_epd_t = false;
+    var saw_board_t = false;
+    var saw_batt_t = false;
+    for (sink.items()) |it| {
+        if (std.mem.eql(u8, it.subsystem, "amp") and std.mem.eql(u8, it.key, "jack_35")) {
+            saw_j35 = it.value.boolean;
+        } else if (std.mem.eql(u8, it.subsystem, "amp") and std.mem.eql(u8, it.key, "jack_44")) {
+            saw_j44 = !it.value.boolean;
+        } else if (std.mem.eql(u8, it.subsystem, "led") and std.mem.eql(u8, it.key, "power")) {
+            saw_led_pwr = true;
+        } else if (std.mem.eql(u8, it.subsystem, "led") and std.mem.eql(u8, it.key, "charge")) {
+            saw_led_chg = true;
+        } else if (std.mem.eql(u8, it.subsystem, "led") and std.mem.eql(u8, it.key, "cam_flash")) {
+            saw_led_flash = true;
+        } else if (std.mem.eql(u8, it.subsystem, "led") and std.mem.eql(u8, it.key, "audio_fault")) {
+            saw_led_fault = true;
+        } else if (std.mem.eql(u8, it.subsystem, "thermal") and std.mem.eql(u8, it.key, "epd_temp_c")) {
+            saw_epd_t = (it.value.int == 34);
+        } else if (std.mem.eql(u8, it.subsystem, "thermal") and std.mem.eql(u8, it.key, "board_temp_mc")) {
+            saw_board_t = (it.value.milli == 41000);
+        } else if (std.mem.eql(u8, it.subsystem, "thermal") and std.mem.eql(u8, it.key, "battery_temp_mc")) {
+            saw_batt_t = (it.value.milli == 37000);
+        }
+    }
+    try std.testing.expect(saw_j35 and saw_j44);
+    try std.testing.expect(saw_led_pwr and saw_led_chg and saw_led_flash and saw_led_fault);
+    try std.testing.expect(saw_epd_t and saw_board_t and saw_batt_t);
 }

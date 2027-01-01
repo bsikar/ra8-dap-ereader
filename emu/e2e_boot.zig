@@ -232,6 +232,7 @@ test "e2e boot: live cpu0 Cortex-M85 ELF boots on ra8p1 + ereader, executes inst
         cpu0_initial_sp,
     );
     defer std.testing.allocator.free(cpu0_elf.bytes);
+    try std.testing.expect(cpu0_elf.is_real_built_elf);
 
     var opened = try ra8.session.openWithRegistry(
         std.testing.allocator,
@@ -339,6 +340,7 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
     );
     defer std.testing.allocator.free(cpu0_elf.bytes);
     try std.testing.expect(cpu0_elf.is_real_built_elf);
+    try std.testing.expect(cpu0_elf.is_real_built_elf);
 
     const cpu1_elf = try loadBootElf(
         std.testing.allocator,
@@ -436,7 +438,7 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
     try std.testing.expect(boot_tel_seq >= 1);
     try std.testing.expectEqual(@as(u8, 82), try readU8At(sess, tel_base + 0x08)); // MAX17261 SoC
     try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, tel_base + 0x09)); // PD desktop fail-closed
-    try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, tel_base + 0x0A)); // P108 therm alert inactive
+    try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, tel_base + 0x0A)); // P805 therm alert inactive
     try std.testing.expectEqual(@as(u8, 0), try readU8At(sess, tel_base + 0x0B)); // BQ25798 not_charging via I2Cr
     try std.testing.expectEqual(@as(i16, 340), try readI16Le(sess, tel_base + 0x0C)); // TMP1075 34.0 C
     try std.testing.expectEqual(@as(i16, 260), try readI16Le(sess, tel_base + 0x0E)); // MAX17261 26.0 C
@@ -508,7 +510,7 @@ test "e2e dual-core boot: live cpu0 M85 + cpu1 M33 full-stack boot, EPD flush, t
     try std.testing.expectEqual(@as(u32, 1), try readU32Le(sess, mirror_base + 0x18)); // rpc_peer_ready == 1
     try std.testing.expectEqual(@as(u32, 0), try readU32Le(sess, mirror_base + 0x1C)); // watchdog_faulted == 0
 
-    // 5. Verify hardware thermal alert fail-closed lockout: TMP1075 82.0 C trips P108 AUDIO_THERM_ALERT_N LOW,
+    // 5. Verify hardware thermal alert fail-closed lockout: TMP1075 82.0 C trips P805 AUDIO_THERM_ALERT_N LOW,
     //    which BOTH CPU0 TelemetryIpcBridge and CPU1 HardwareAmpGpio latch immediately without fw_rpc storm.
     const hb_before_th = try readU32Le(sess, ipc_base + 0x0C);
     _ = try mounted.control("thermal.temp_mc", "82000", &ctl_buf);

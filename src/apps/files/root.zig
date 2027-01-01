@@ -81,10 +81,18 @@ pub const FileKind = enum(u8) {
     }
 };
 
+pub const StorageSpace = struct {
+    free_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+};
+
 pub const FileEntry = struct {
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     size_bytes: u64 = 0,
+    item_count: ?u16 = null,
+    mod_date: u16 = 0,
+    mod_time: u16 = 0,
     is_dir: bool = false,
     kind: EntryKind = .other,
 
@@ -101,6 +109,21 @@ pub const FileEntry = struct {
         const n = @min(entry_name.len, max_name_len);
         @memcpy(e.name_buf[0..n], entry_name[0..n]);
         e.name_len = @intCast(n);
+        return e;
+    }
+
+    pub fn initWithMeta(
+        entry_name: []const u8,
+        size_bytes: u64,
+        is_dir: bool,
+        item_count: ?u16,
+        mod_date: u16,
+        mod_time: u16,
+    ) FileEntry {
+        var e = init(entry_name, size_bytes, is_dir);
+        e.item_count = if (is_dir) item_count else null;
+        e.mod_date = mod_date;
+        e.mod_time = mod_time;
         return e;
     }
 
@@ -130,6 +153,10 @@ pub const FileOpsHook = struct {
     delete_entry: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, is_dir: bool) FileError!void = null,
     mkdir: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void = null,
     rmdir: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void = null,
+    rmdir_recursive: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void = null,
+    copy_entry: ?*const fn (ctx: ?*anyopaque, src_dir: []const u8, src_name: []const u8, dst_dir: []const u8, dst_name: []const u8) FileError!void = null,
+    storage_space: ?*const fn (ctx: ?*anyopaque) FileError!StorageSpace = null,
+    count_dir: ?*const fn (ctx: ?*anyopaque, dir_path: []const u8) FileError!u16 = null,
 };
 
 pub const FsBackend = FileOpsHook;
@@ -152,6 +179,7 @@ pub const LaunchHomeHook = struct {
 pub const TextInputPurpose = enum(u8) {
     new_folder,
     rename_entry,
+    search,
 };
 
 /// Optional external keyboard callback so `ui_gfx/keyboard.zig` can bind cleanly.
@@ -181,11 +209,12 @@ pub const OptimizeReport = struct {
     pages: u32 = 0,
 };
 
-/// Pluggable destructive `.EPUB`/`.CBZ` -> 4-bit `.RBOOK` optimizer hook.
+/// Pluggable `.EPUB`/`.CBZ` -> 4-bit `.RBOOK` optimizer hook.
 /// Invoked strictly after explicit user confirmation in `ModalState.optimize_confirm`.
 pub const OptimizeFileHook = struct {
     ctx: ?*anyopaque = null,
     optimize_fn: *const fn (ctx: ?*anyopaque, abs_path: []const u8) OptimizeError!OptimizeReport,
+    optimize_keep_fn: ?*const fn (ctx: ?*anyopaque, abs_path: []const u8) OptimizeError!OptimizeReport = null,
 };
 
 /// Returns true iff `entry_name` ends with `.epub` or `.cbz` (case-insensitive).
@@ -315,11 +344,55 @@ pub fn formatSize(buf: []u8, size_bytes: u64, is_dir: bool) []const u8 {
     }
 }
 
+pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    const limit = haystack.len - needle.len + 1;
+    for (0..limit) |i| {
+        if (eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Formats a FAT32 packed write date (`YYYY-MM-DD`), returning `""` if unset/invalid.
+pub fn formatModDate(buf: []u8, mod_date: u16) []const u8 {
+    if (mod_date == 0) return "";
+    const year: u32 = 1980 + @as(u32, (mod_date >> 9) & 0x7F);
+    const month: u32 = (mod_date >> 5) & 0x0F;
+    const day: u32 = mod_date & 0x1F;
+    if (month < 1 or month > 12 or day < 1 or day > 31) return "";
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ year, month, day }) catch "";
+}
+
+/// Formats a FAT32 packed write date & time (`YYYY-MM-DD HH:MM`), returning `""` if unset.
+pub fn formatModDateTime(buf: []u8, mod_date: u16, mod_time: u16) []const u8 {
+    if (mod_date == 0) return "";
+    const year: u32 = 1980 + @as(u32, (mod_date >> 9) & 0x7F);
+    const month: u32 = (mod_date >> 5) & 0x0F;
+    const day: u32 = mod_date & 0x1F;
+    if (month < 1 or month > 12 or day < 1 or day > 31) return "";
+    const hour: u32 = (mod_time >> 11) & 0x1F;
+    const minute: u32 = (mod_time >> 5) & 0x3F;
+    if (hour > 23 or minute > 59) return formatModDate(buf, mod_date);
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ year, month, day, hour, minute }) catch "";
+}
+
+/// Formats SD free / total capacity (e.g., `"18.4 GiB free / 64.0 GiB"`).
+pub fn formatStorageSpace(buf: []u8, free_bytes: u64, total_bytes: u64) []const u8 {
+    var f_buf: [24]u8 = undefined;
+    var t_buf: [24]u8 = undefined;
+    const f_str = formatSize(&f_buf, free_bytes, false);
+    const t_str = formatSize(&t_buf, total_bytes, false);
+    return std.fmt.bufPrint(buf, "{s} free / {s}", .{ f_str, t_str }) catch "";
+}
+
 pub const app = @import("app.zig");
 pub const bulk = @import("bulk.zig");
+pub const features = @import("features.zig");
 pub const layout = @import("layout.zig");
 pub const interaction = @import("interaction.zig");
 pub const render = @import("render.zig");
+pub const render_modals = @import("render_modals.zig");
 pub const os_adapter = @import("os_adapter.zig");
 pub const sd_backend = @import("sd_backend.zig");
 
@@ -331,6 +404,11 @@ pub const ToastNotice = app.ToastNotice;
 pub const RefreshHint = app.RefreshHint;
 pub const Action = app.Action;
 pub const MoveTarget = app.MoveTarget;
+pub const TypeFilter = features.TypeFilter;
+pub const ClipboardOp = features.ClipboardOp;
+pub const ClipboardItem = features.ClipboardItem;
+pub const ClipboardState = features.ClipboardState;
+pub const SearchResult = features.SearchResult;
 
 pub const Layout = layout.Layout;
 pub const RowLayout = layout.RowLayout;

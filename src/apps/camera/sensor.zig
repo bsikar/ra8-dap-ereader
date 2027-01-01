@@ -133,6 +133,14 @@ pub const CaptureResolution = enum(u8) {
             .full_4608x2592 => 2200,
         };
     }
+
+    pub fn shortLabel(self: CaptureResolution) []const u8 {
+        return switch (self) {
+            .binned_1536x864 => "1.3 MP",
+            .hd_2304x1296 => "3 MP",
+            .full_4608x2592 => "12 MP",
+        };
+    }
 };
 
 pub const AfState = enum(u8) {
@@ -170,6 +178,15 @@ pub const FlashMode = enum(u8) {
         };
     }
 
+    pub fn friendlyLabel(self: FlashMode) []const u8 {
+        return switch (self) {
+            .off => "Off",
+            .auto => "Auto",
+            .on_strobe => "Flash",
+            .torch => "Light",
+        };
+    }
+
     pub fn next(self: FlashMode) FlashMode {
         return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
     }
@@ -180,6 +197,7 @@ pub const MonoFilter = enum(u8) {
     high_contrast,
     yellow,
     red,
+    document,
 
     pub fn label(self: MonoFilter) []const u8 {
         return switch (self) {
@@ -187,11 +205,22 @@ pub const MonoFilter = enum(u8) {
             .high_contrast => "HI-CON",
             .yellow => "YELLOW",
             .red => "RED",
+            .document => "DOC",
+        };
+    }
+
+    pub fn tooltip(self: MonoFilter) []const u8 {
+        return switch (self) {
+            .standard => "Natural monochrome",
+            .high_contrast => "Deep shadows & crisp highlights",
+            .yellow => "Yellow: Sky contrast",
+            .red => "Red: Dramatic contrast",
+            .document => "Doc/Whiteboard: Crisp text scan",
         };
     }
 
     pub fn next(self: MonoFilter) MonoFilter {
-        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 5));
     }
 
     /// Maps an 8-bit grayscale sensor sample through a continuous monotonic
@@ -214,6 +243,13 @@ pub const MonoFilter = enum(u8) {
                 const sq: i32 = @divTrunc(base * base, 255);
                 const cu: i32 = @divTrunc(sq * base, 255);
                 break :blk @divTrunc(base * 2 + sq * 5 + cu * 3, 10);
+            },
+            .document => blk: {
+                // High-contrast Document / Whiteboard preset: crushes ink strokes to black
+                // and lifts paper/whiteboard mid-highlights cleanly toward paper white.
+                if (base <= 105) break :blk @divTrunc(base * 20, 105);
+                if (base >= 165) break :blk 235 + @divTrunc((base - 165) * 20, 90);
+                break :blk 20 + @divTrunc((base - 105) * 215, 60);
             },
         };
         return @intCast(std.math.clamp(v, 0, 255));
@@ -943,4 +979,19 @@ test "RA8FW-2441: bounded DW9807 AF sweep completes cleanly without freezing pre
     try std.testing.expect(sc.tick(af_timeout_ms));
     try std.testing.expectEqual(SensorState.previewing, sc.state);
     try std.testing.expectEqual(AfState.failed, sc.af_state);
+}
+
+test "RA8FW-2444/2597: Document/Whiteboard preset, filter tooltips, and friendly flash labels" {
+    try std.testing.expectEqualStrings("DOC", MonoFilter.document.label());
+    try std.testing.expect(MonoFilter.yellow.tooltip().len > 0);
+    try std.testing.expect(MonoFilter.red.tooltip().len > 0);
+    try std.testing.expect(MonoFilter.document.tooltip().len > 0);
+    // Document preset pushes dark ink near 0 and paper near 255.
+    try std.testing.expect(MonoFilter.document.mapLuma(80, 0, false) < 25);
+    try std.testing.expect(MonoFilter.document.mapLuma(180, 0, false) > 235);
+    try std.testing.expectEqual(MonoFilter.document, MonoFilter.red.next());
+    try std.testing.expectEqual(MonoFilter.standard, MonoFilter.document.next());
+    try std.testing.expectEqualStrings("Flash", FlashMode.on_strobe.friendlyLabel());
+    try std.testing.expectEqualStrings("Light", FlashMode.torch.friendlyLabel());
+    try std.testing.expectEqualStrings("3 MP", CaptureResolution.hd_2304x1296.shortLabel());
 }

@@ -10,6 +10,8 @@
 const std = @import("std");
 const testing = std.testing;
 const board = @import("board");
+const fw_rpc = @import("fw_rpc");
+const fw_os_audio = @import("fw_os_audio");
 const power = @import("fw_drv_power");
 const audio = @import("fw_drv_audio");
 const rtc = @import("fw_drv_rtc");
@@ -819,4 +821,106 @@ test "E2E dual-core IPC 256-frame wrap burst with interleaved CRC faults and the
     try testing.expectEqual(power.tmp1075.ThermalTier.critical_shutdown, thermal_policy.evaluate(80_000));
     try testing.expectEqual(power.tmp1075.ThermalTier.critical_shutdown, thermal_policy.evaluate(30_000));
     try testing.expect(!power.desktopAmpAllowed(pd_contract, thermal_policy));
+}
+
+test "E2E 7: production SharedRpcChannel + fw_rpc AudioClient <-> AudioDaemon round-trip, wrap, and corruption recovery" {
+    const RpcGlue = struct {
+        fn send(ctx: *anyopaque, bytes: []const u8) fw_rpc.Transport.Error!void {
+            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
+            ch.send(bytes) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
+        }
+        fn receive(ctx: *anyopaque, into: []u8) fw_rpc.Transport.Error!usize {
+            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
+            return ch.receive(into) catch |err| return switch (err) {
+                error.Full => error.LinkFull,
+                error.Corrupted => error.BadMessage,
+            };
+        }
+        fn poll(ctx: *anyopaque) usize {
+            const ch: *board.ipc_transport.SharedRpcChannel = @ptrCast(@alignCast(ctx));
+            return ch.poll();
+        }
+        const vtable: fw_rpc.Transport.VTable = .{
+            .send = send,
+            .receive = receive,
+            .poll = poll,
+        };
+    };
+
+    var pair: board.ipc_transport.LoopbackPair = .{};
+    pair.init();
+    var cpu0_ch = pair.cpu0Channel();
+    var cpu1_ch = pair.cpu1Channel();
+    try testing.expect(cpu0_ch.isInitialized());
+    try testing.expect(cpu1_ch.isInitialized());
+
+    // Force head/tail near ring capacity to prove production SpscRing wrap-around.
+    pair.cmd_ctrl.head = board.ipc_transport.ring_capacity - 12;
+    pair.cmd_ctrl.tail = pair.cmd_ctrl.head;
+    pair.evt_ctrl.head = board.ipc_transport.ring_capacity - 12;
+    pair.evt_ctrl.tail = pair.evt_ctrl.head;
+
+    var snap: fw_os_audio.SharedSnapshot = .{};
+    var srv_rx: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0);
+    var srv_tx: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0);
+    var cli_rx: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0);
+    var cli_tx: [fw_os_audio.protocol.Env.max_frame]u8 = @splat(0);
+
+    const srv_wire: fw_rpc.Transport = .{ .ctx = @ptrCast(&cpu1_ch), .vtable = &RpcGlue.vtable };
+    const cli_wire: fw_rpc.Transport = .{ .ctx = @ptrCast(&cpu0_ch), .vtable = &RpcGlue.vtable };
+
+    var daemon = fw_os_audio.AudioDaemon.init(
+        fw_os_audio.AudioPipeline.noop(),
+        fw_os_audio.AmpHardware.noop(),
+        .{},
+        &snap,
+    );
+    var track: fw_os_audio.QueueTrack = .{
+        .track_id = 1,
+        .duration_ms = 180_000,
+        .sample_rate_hz = 48_000,
+        .bit_depth = 24,
+        .codec = .flac,
+    };
+    track.setTitle("IPC Reference");
+    track.setArtist("RA8");
+    const tracks = [_]fw_os_audio.QueueTrack{track};
+    try daemon.loadQueue(&tracks, 0, .off, false, 1, false, false);
+    daemon.attachRpc(srv_wire, &srv_rx);
+    var client = fw_os_audio.AudioClient.init(cli_wire, &cli_rx, &cli_tx, &snap);
+
+    try client.greet();
+    daemon.tick(10, &srv_tx, 480);
+    _ = try client.poll();
+    try testing.expect(client.isReady());
+
+    _ = try client.setVolumeHalfDb(-18);
+    _ = try client.setOutputRoute(.bal_4_4mm);
+    _ = try client.play();
+    for (0..8) |step| {
+        daemon.tick(@intCast(20 + step * 10), &srv_tx, 480);
+        _ = try client.poll();
+    }
+
+    var st: fw_os_audio.AudioStatus = undefined;
+    try testing.expect(client.pollStatus(&st));
+    try testing.expectEqual(fw_os_audio.PlaybackState.playing, st.state);
+    try testing.expectEqual(@as(i16, -18), st.volume_half_db);
+    try testing.expectEqual(fw_os_audio.OutputRoute.bal_4_4mm, st.route);
+
+    // Corrupting ring header capacity latches broken state cleanly and resetBoth() recovers.
+    pair.cmd_ctrl.capacity = 0;
+    try testing.expectError(error.Corrupted, cpu0_ch.send("abc"));
+    try testing.expect(cpu0_ch.broken);
+    try testing.expectEqual(@as(usize, 1), cpu0_ch.poll());
+    cpu0_ch.resetBoth();
+    cpu1_ch.broken = false;
+    try testing.expect(cpu0_ch.isInitialized());
+    try cpu0_ch.send("ok");
+    var echo: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), try cpu1_ch.receive(&echo));
+    try testing.expectEqualStrings("ok", echo[0..2]);
 }

@@ -878,8 +878,12 @@ def run_selftest() -> int:
             zf.writestr("META-INF/container.xml", cont_xml)
             zf.writestr(
                 "OEBPS/content.opf",
-                '<?xml version="1.0"?><package version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB Manga</dc:title><dc:creator>Brighton</dc:creator></metadata>'
-                '<manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/><item id="img1" href="img1.pgm" media-type="image/x-portable-graymap"/></manifest><spine><itemref idref="p1"/></spine></package>',
+                '<?xml version="1.0"?><package version="3.0">'
+                '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                "<dc:title>EPUB Manga</dc:title><dc:creator>Test Author</dc:creator></metadata>"
+                '<manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>'
+                '<item id="img1" href="img1.pgm" media-type="image/x-portable-graymap"/></manifest>'
+                '<spine><itemref idref="p1"/></spine></package>',
             )
             zf.writestr("OEBPS/p1.xhtml", '<html><body><img src="img1.pgm"/></body></html>')
             zf.writestr("OEBPS/img1.pgm", pgms[0])

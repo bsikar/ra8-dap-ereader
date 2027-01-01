@@ -455,11 +455,18 @@ pub fn insertDirEntry(store: SectorStore, bpb: Fat32Bpb, fat: *FatCache, dir_clu
     }
 
     const new_clus = try fat.allocCluster();
+    var dir_linked = false;
+    errdefer if (!dir_linked) {
+        fat.flush() catch {};
+        fat.freeChain(new_clus) catch {};
+        fat.flush() catch {};
+    };
     const new_base = bpb.clusterLba(new_clus) orelse return error.InvalidFat32Image;
     const z: sd_image.Block = @splat(0);
     for (0..bpb.spc) |s| if (!store.writeBlock(new_base + @as(u32, @intCast(s)), &z)) return error.SdIoError;
     try fat.writeEntry(last_clus, new_clus);
     try fat.flush();
+    dir_linked = true;
     for (0..bpb.spc) |s| {
         var off: usize = 0;
         while (off + 32 <= 512 and run_len < count) : (off += 32) {
@@ -534,4 +541,40 @@ pub fn walkFat32Dir(allocator: std.mem.Allocator, store: SectorStore, bpb: Fat32
             return true;
         }
     }.visit);
+}
+
+test "web_sd_fat ensureDirCluster rolls back allocated cluster when directory insertion fails" {
+    const gpa = std.testing.allocator;
+    var img = sd_image.Image.init(gpa);
+    defer img.deinit();
+    try std.testing.expect(img.resize(128 * 1024));
+    const store: SectorStore = .{ .mem_rw = &img };
+    try web_sd.formatStoreFat32(store, "EREADER");
+    const bpb = (try Fat32Bpb.parseStore(store)) orelse return error.TestUnexpectedResult;
+
+    // Fill the root directory cluster with non-free entries so insertDirEntry must
+    // allocate a new directory cluster, and fill all remaining FAT clusters except 1
+    // so ensureDirCluster allocates the last cluster and insertDirEntry hits NoSpaceLeft.
+    const root_lba = bpb.clusterLba(bpb.root_clus) orelse return error.TestUnexpectedResult;
+    var filled: sd_image.Block = @splat(0x20);
+    for (0..16) |slot| {
+        filled[slot * 32] = 'A';
+        filled[slot * 32 + 11] = 0x20;
+    }
+    for (0..bpb.spc) |s| try std.testing.expect(store.writeBlock(root_lba + @as(u32, @intCast(s)), &filled));
+
+    var fat: FatCache = .{ .store = store, .bpb = bpb };
+    var c: u32 = 3;
+    while (c < bpb.max_cluster) : (c += 1) {
+        try fat.writeEntry(c, sd_fat.value.fat32_end_of_chain);
+    }
+    try fat.flush();
+
+    // Only bpb.max_cluster is free; ensureDirCluster takes it, then insertDirEntry
+    // cannot extend root_clus -> error.NoSpaceLeft -> errdefer must free bpb.max_cluster!
+    try std.testing.expectError(
+        error.NoSpaceLeft,
+        ensureDirCluster(store, bpb, &fat, bpb.root_clus, "SUBDIR"),
+    );
+    try std.testing.expectEqual(@as(u32, 0), try fat.readEntry(bpb.max_cluster));
 }

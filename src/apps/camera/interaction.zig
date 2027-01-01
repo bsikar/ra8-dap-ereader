@@ -40,6 +40,24 @@ pub const HitResult = enum(u8) {
     filter_select,
     gallery_back,
     gallery_delete_btn,
+    vf_zoom_cycle,
+    vf_toggle_hist,
+    vf_toggle_grid,
+    vf_toggle_timer,
+    vf_standby_wake,
+    gallery_prev_btn,
+    gallery_next_btn,
+    gallery_strip_prev,
+    gallery_strip_next,
+    gallery_retry,
+    gallery_tool_zoom,
+    gallery_tool_rotate,
+    gallery_tool_wb,
+    gallery_tool_ocr,
+    gallery_tool_rename,
+    gallery_tool_note,
+    gallery_pan,
+    gallery_rename_key,
 };
 
 /// Digital pinch-zoom preview state (1.0x .. 4.0x in permille units).
@@ -102,8 +120,8 @@ pub const TouchController = struct {
         input: TouchInput,
     ) HitResult {
         if (input.kind == .pinch) {
-            _ = zoom.applyPinch(input.scale_permille);
-            app.dirty_refresh = .fast_du;
+            const z = zoom.applyPinch(input.scale_permille);
+            app.handleAction(.{ .set_zoom_permille = z });
             return .pinch_zoom;
         }
         const px: i32 = input.x;
@@ -111,7 +129,7 @@ pub const TouchController = struct {
 
         // Interactive -2..+2 EV scale slider (accepts both tap and drag, before viewfinder AF ROI).
         if ((input.kind == .tap or input.kind == .drag) and !lo.vf_ev_scale.isEmpty() and lo.vf_ev_scale.contains(px, py)) {
-            const rail = lo.vf_ev_scale.insetXY(10, 0).splitLeft(28).rest.splitRight(28).rest.insetXY(8, 0);
+            const rail = lo.vf_ev_scale.insetXY(10, 0).splitLeft(46).rest.splitRight(28).rest.insetXY(6, 0);
             if (rail.w > 0) {
                 const rel: i32 = @intCast(std.math.clamp(px - @as(i32, rail.x), 0, @as(i32, rail.w)));
                 const span: i32 = @as(i32, cam_sensor.ev_max_thirds) - cam_sensor.ev_min_thirds;
@@ -122,7 +140,7 @@ pub const TouchController = struct {
         }
         if (input.kind != .tap) return .none;
 
-        // Top HUD bar: left exits to Home, right wraps EV cleanly, mid cycles preview mode
+        // Top HUD bar: Home (left), Preview mode pill only (mid-left), EV cycle (right)
         if (lo.hud_home_hit.contains(px, py)) {
             app.handleAction(.exit_camera);
             return .hud_home;
@@ -131,23 +149,50 @@ pub const TouchController = struct {
             app.handleAction(.ev_cycle);
             return .hud_ev_step;
         }
-        if (lo.hud_preview_hit.contains(px, py)) {
+        if (!lo.hud_preview_hit.isEmpty() and lo.hud_preview_hit.contains(px, py)) {
             app.handleAction(.cycle_preview_mode);
             return .hud_preview_cycle;
         }
 
-        // Resolution & filter spec badge (bottom-right of viewfinder) cycles resolution instead of AF ROI.
+        // Viewfinder interactive toggles: Histogram, Grid, Self-Timer, Zoom, Resolution
+        if (!lo.vf_toggle_hist.isEmpty() and lo.vf_toggle_hist.contains(px, py)) {
+            app.handleAction(.toggle_histogram);
+            return .vf_toggle_hist;
+        }
+        if (!lo.vf_toggle_grid.isEmpty() and lo.vf_toggle_grid.contains(px, py)) {
+            app.handleAction(.cycle_grid_mode);
+            return .vf_toggle_grid;
+        }
+        if (!lo.vf_toggle_timer.isEmpty() and lo.vf_toggle_timer.contains(px, py)) {
+            app.handleAction(.cycle_self_timer);
+            return .vf_toggle_timer;
+        }
+        if (!lo.vf_zoom_pill.isEmpty() and lo.vf_zoom_pill.contains(px, py)) {
+            app.handleAction(.cycle_zoom);
+            zoom.zoom_permille = app.zoom_permille;
+            return .vf_zoom_cycle;
+        }
         if (!lo.vf_spec_badge.isEmpty() and lo.vf_spec_badge.contains(px, py)) {
             app.handleAction(.cycle_resolution);
             return .vf_spec_cycle;
         }
 
-        // Bottom control deck: Gallery (left), Flash (right), Shutter (center)
+        // Standby / Cooldown Wake & Retry button
+        if (!app.has_preview) {
+            if ((!lo.vf_standby_wake_btn.isEmpty() and lo.vf_standby_wake_btn.contains(px, py)) or
+                (app.burst_cooldown_active and lo.viewfinder.contains(px, py)))
+            {
+                app.handleAction(.wake_standby);
+                return .vf_standby_wake;
+            }
+        }
+
+        // Bottom control deck: Gallery (left), Flash (right, only when visible), Shutter (center)
         if (lo.deck_gallery_hit.contains(px, py)) {
             app.handleAction(.open_gallery);
             return .deck_gallery;
         }
-        if (lo.deck_flash_hit.contains(px, py)) {
+        if (!lo.deck_flash_hit.isEmpty() and lo.deck_flash_hit.contains(px, py)) {
             app.handleAction(.cycle_flash_mode);
             return .deck_flash;
         }
@@ -156,9 +201,9 @@ pub const TouchController = struct {
             return .deck_shutter;
         }
 
-        // Monochrome filter pill strip (STD, HI-CON, YELLOW, RED)
+        // Monochrome filter pill strip (STD, HI-CON, YELLOW, RED, DOC)
         if (lo.filter_bar.contains(px, py)) {
-            const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red };
+            const filters = [_]cam_sensor.MonoFilter{ .standard, .high_contrast, .yellow, .red, .document };
             for (lo.filter_pills, 0..) |pill_r, idx| {
                 if (pill_r.contains(px, py)) {
                     app.handleAction(.{ .set_mono_filter = filters[idx] });
@@ -182,7 +227,25 @@ pub const TouchController = struct {
         const px: i32 = input.x;
         const py: i32 = input.y;
 
-        // Two-step delete modal intercepts all taps when active
+        // Interactive rename keyboard modal intercepts all taps when open
+        if (app.gal_rename_open) {
+            if (input.kind != .tap) return .none;
+            const kbd_bounds = ui_gfx.keyboard.KeyboardState.defaultBoundsFor(lo.root.w, lo.root.h);
+            if (!kbd_bounds.contains(px, py)) {
+                app.handleAction(.gallery_cancel_rename);
+                return .modal_cancel;
+            }
+            const kres = app.gal_rename_kbd.handleTouchAt(kbd_bounds, px, py);
+            switch (kres) {
+                .done => app.handleAction(.gallery_commit_rename),
+                .cancelled => app.handleAction(.gallery_cancel_rename),
+                .none => {},
+                else => app.dirty_refresh = .fast_du,
+            }
+            return .gallery_rename_key;
+        }
+
+        // Two-step delete modal intercepts all taps when active; tapping outside backdrop cancels cleanly.
         if (app.gal.delete_confirm_pending) {
             if (input.kind != .tap) return .none;
             if (lo.gal_modal_cancel.contains(px, py)) {
@@ -193,7 +256,29 @@ pub const TouchController = struct {
                 app.handleAction(.gallery_confirm_delete);
                 return .modal_confirm_delete;
             }
+            if (!lo.gal_modal.contains(px, py)) {
+                app.handleAction(.gallery_cancel_delete);
+                return .modal_cancel;
+            }
             return .none;
+        }
+
+        // Pinch-to-zoom in Gallery (1.0x..4.0x)
+        if (input.kind == .pinch) {
+            const cur: u32 = app.gal_zoom_permille;
+            const next_z: u16 = @intCast(std.math.clamp((cur * @max(input.scale_permille, 100)) / 1000, 1000, 4000));
+            app.handleAction(.{ .gallery_zoom_set = next_z });
+            return .pinch_zoom;
+        }
+
+        // Drag-to-pan in Gallery when zoomed in
+        if (input.kind == .drag and app.gal_zoom_permille > 1000 and lo.gal_photo_card.contains(px, py)) {
+            const cx: i32 = @as(i32, lo.gal_photo_card.x) + @as(i32, lo.gal_photo_card.w / 2);
+            const cy: i32 = @as(i32, lo.gal_photo_card.y) + @as(i32, lo.gal_photo_card.h / 2);
+            const dx: i16 = @intCast(std.math.clamp(@divTrunc(px - cx, 8), -64, 64));
+            const dy: i16 = @intCast(std.math.clamp(@divTrunc(py - cy, 8), -64, 64));
+            app.handleAction(.{ .gallery_pan = .{ .dx = dx, .dy = dy } });
+            return .gallery_pan;
         }
 
         if (input.kind == .swipe_left) {
@@ -213,13 +298,75 @@ pub const TouchController = struct {
                 app.handleAction(.gallery_request_delete);
                 return .gallery_delete_btn;
             }
+            // Explicit Prev / Next photo buttons
+            if (app.gal.totalCount() > 1 and !lo.gal_prev_btn.isEmpty() and lo.gal_prev_btn.contains(px, py)) {
+                app.handleAction(.gallery_prev);
+                return .gallery_prev_btn;
+            }
+            if (app.gal.totalCount() > 1 and !lo.gal_next_btn.isEmpty() and lo.gal_next_btn.contains(px, py)) {
+                app.handleAction(.gallery_next);
+                return .gallery_next_btn;
+            }
+            // Explicit Retry button when photo load failed
+            if (app.gal.viewer_load_failed and !lo.gal_retry_btn.isEmpty() and lo.gal_retry_btn.contains(px, py)) {
+                app.handleAction(.gallery_retry_load);
+                return .gallery_retry;
+            }
+            // Gallery review tools bar: Zoom, Rotate, WB, OCR, Rename, Note
+            if (app.gal.count > 0 and !lo.gal_toolbar.isEmpty() and lo.gal_toolbar.contains(px, py)) {
+                const tool_hits = [_]HitResult{
+                    .gallery_tool_zoom,
+                    .gallery_tool_rotate,
+                    .gallery_tool_wb,
+                    .gallery_tool_ocr,
+                    .gallery_tool_rename,
+                    .gallery_tool_note,
+                };
+                for (lo.gal_tool_pills, 0..) |pr, idx| {
+                    if (!pr.isEmpty() and pr.contains(px, py)) {
+                        switch (idx) {
+                            0 => app.handleAction(.gallery_zoom_cycle),
+                            1 => app.handleAction(.gallery_rotate_90),
+                            2 => app.handleAction(.gallery_toggle_whiteboard),
+                            3 => app.handleAction(.gallery_run_ocr),
+                            4 => app.handleAction(.gallery_open_rename),
+                            5 => app.handleAction(.gallery_attach_note),
+                            else => {},
+                        }
+                        return tool_hits[idx];
+                    }
+                }
+            }
+            // Sliding filmstrip arrows `<` / `>`
+            if (app.gal.count > 0 and !lo.gal_strip_prev.isEmpty() and lo.gal_strip_prev.contains(px, py)) {
+                app.handleAction(.gallery_strip_prev);
+                return .gallery_strip_prev;
+            }
+            if (app.gal.count > 0 and !lo.gal_strip_next.isEmpty() and lo.gal_strip_next.contains(px, py)) {
+                app.handleAction(.gallery_strip_next);
+                return .gallery_strip_next;
+            }
+            // Sliding filmstrip thumbnails indexed relative to filmstrip_offset
             for (lo.gal_thumbs[0..lo.gal_thumb_count], 0..) |tr, idx| {
-                if (idx < app.gal.count and tr.contains(px, py)) {
-                    app.handleAction(.{ .gallery_select = idx });
+                const entry_idx = app.gal.filmstrip_offset + idx;
+                if (entry_idx < app.gal.count and tr.contains(px, py)) {
+                    app.handleAction(.{ .gallery_select = entry_idx });
                     return .gallery_thumb;
                 }
             }
+            // Main photo card: double-tap toggles 1x <-> 2x zoom; single tap reloads/selects
             if (app.gal.count > 0 and lo.gal_photo_card.contains(px, py)) {
+                const dt = input.timestamp_s -| app.gal_last_tap_ms;
+                const dx = if (input.x >= app.gal_last_tap_x) input.x - app.gal_last_tap_x else app.gal_last_tap_x - input.x;
+                const dy = if (input.y >= app.gal_last_tap_y) input.y - app.gal_last_tap_y else app.gal_last_tap_y - input.y;
+                const is_dbl = (app.gal_last_tap_ms != 0) and (dt <= 1) and (dx <= 48) and (dy <= 48);
+                app.gal_last_tap_ms = if (input.timestamp_s == 0) 1 else input.timestamp_s;
+                app.gal_last_tap_x = input.x;
+                app.gal_last_tap_y = input.y;
+                if (is_dbl) {
+                    app.handleAction(.{ .gallery_zoom_set = if (app.gal_zoom_permille > 1000) 1000 else 2000 });
+                    return .pinch_zoom;
+                }
                 app.handleAction(.{ .gallery_select = app.gal.selected_index });
                 return .gallery_thumb;
             }
@@ -437,4 +584,111 @@ test "camera interaction fault injection: zero zoom_permille, tiny frames, maxIn
     try std.testing.expect(ae_hi.exposure_lines <= 4096 and ae_hi.exposure_lines >= 16);
     try std.testing.expect(ae_lo.exposure_lines <= 4096 and ae_lo.exposure_lines >= 16);
     try std.testing.expect(ae_hi.exposure_lines > ae_lo.exposure_lines);
+}
+
+test "RA8FW-2597/2598/2650/2445: zoom pill, toggles, standby wake, backdrop modal dismiss, sliding strip & retry" {
+    var cam = cam_app.CameraApp.init();
+    var zoom = PreviewZoom{};
+    var hooks = TestInteractionHooks{};
+    cam.sensor_ctrl.attachBackend(true);
+    cam.gal.attachCaptureSink(.{ .write_fn = testInteractionSinkWrite });
+    cam.attachPhotoLoader(.{ .ctx = @ptrCast(&hooks), .load_photo_fn = TestInteractionHooks.loadPhoto });
+    cam.attachPhotoDelete(.{ .ctx = @ptrCast(&hooks), .delete_photo_fn = TestInteractionHooks.deletePhoto });
+    cam.handleAction(.{ .update_storage = .{ .sd_mounted = true, .free_kb = 512_000 } });
+    cam.onEnter();
+
+    const lo = cam_layout.Layout.compute(1072, 1408, &ui_gfx.Theme.epaper_light);
+
+    // Tapping read-only exposure telemetry must NOT cycle preview mode (RA8FW-2597).
+    const pm_before = cam.sensor_ctrl.preview_mode;
+    try std.testing.expectEqual(HitResult.none, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.hud_exposure.x + 20,
+        .y = lo.hud_exposure.y + 20,
+    }));
+    try std.testing.expectEqual(pm_before, cam.sensor_ctrl.preview_mode);
+
+    // Tapping interactive preview pill DOES cycle preview mode.
+    try std.testing.expectEqual(HitResult.hud_preview_cycle, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.hud_preview_pill.x + 20,
+        .y = lo.hud_preview_pill.y + 20,
+    }));
+    try std.testing.expect(cam.sensor_ctrl.preview_mode != pm_before);
+
+    // Zoom pill cycles 1x -> 2x -> 4x and syncs PreviewZoom + CameraApp.zoom_permille.
+    try std.testing.expectEqual(HitResult.vf_zoom_cycle, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.vf_zoom_pill.x + 20,
+        .y = lo.vf_zoom_pill.y + 12,
+    }));
+    try std.testing.expectEqual(@as(u16, 2000), cam.zoom_permille);
+    try std.testing.expectEqual(@as(u16, 2000), zoom.zoom_permille);
+
+    // Histogram, Grid, Self-Timer toggles work via touch.
+    try std.testing.expectEqual(HitResult.vf_toggle_hist, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.vf_toggle_hist.x + 12,
+        .y = lo.vf_toggle_hist.y + 12,
+    }));
+    try std.testing.expect(!cam.show_histogram);
+    try std.testing.expectEqual(HitResult.vf_toggle_grid, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.vf_toggle_grid.x + 12,
+        .y = lo.vf_toggle_grid.y + 12,
+    }));
+    try std.testing.expectEqual(cam_app.GridMode.document_frame, cam.grid_mode);
+    try std.testing.expectEqual(HitResult.vf_toggle_timer, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.vf_toggle_timer.x + 12,
+        .y = lo.vf_toggle_timer.y + 12,
+    }));
+    try std.testing.expectEqual(cam_app.SelfTimerMode.sec_3, cam.self_timer);
+    cam.self_timer = .off;
+
+    // Standby Wake/Retry button resumes from burst cooldown.
+    cam.handleAction(.{ .burst_cooldown = 4000 });
+    try std.testing.expectEqual(HitResult.vf_standby_wake, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.vf_standby_wake_btn.x + 20,
+        .y = lo.vf_standby_wake_btn.y + 12,
+    }));
+    try std.testing.expect(!cam.burst_cooldown_active);
+
+    // Save 8 photos, open gallery, verify sliding filmstrip arrows, Prev/Next, pinch, and backdrop modal dismiss.
+    for (0..8) |i| cam.handleAction(.{ .shutter_press = 100 + i });
+    cam.handleAction(.open_gallery);
+    try std.testing.expectEqual(@as(usize, 2), cam.gal.filmstrip_offset);
+
+    try std.testing.expectEqual(HitResult.gallery_strip_prev, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.gal_strip_prev.x + 10,
+        .y = lo.gal_strip_prev.y + 20,
+    }));
+    try std.testing.expectEqual(@as(usize, 1), cam.gal.filmstrip_offset);
+
+    try std.testing.expectEqual(HitResult.pinch_zoom, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .pinch,
+        .scale_permille = 2000,
+    }));
+    try std.testing.expectEqual(@as(u16, 2000), cam.gal_zoom_permille);
+
+    // Delete modal backdrop tap dismisses modal cleanly.
+    cam.handleAction(.gallery_request_delete);
+    try std.testing.expect(cam.gal.delete_confirm_pending);
+    try std.testing.expectEqual(HitResult.modal_cancel, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = 10,
+        .y = 10,
+    }));
+    try std.testing.expect(!cam.gal.delete_confirm_pending);
+
+    // Explicit Retry button triggers reload on viewer_load_failed.
+    cam.gal.viewer_load_failed = true;
+    try std.testing.expectEqual(HitResult.gallery_retry, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
+        .kind = .tap,
+        .x = lo.gal_retry_btn.x + 20,
+        .y = lo.gal_retry_btn.y + 12,
+    }));
+    try std.testing.expect(!cam.gal.viewer_load_failed);
 }

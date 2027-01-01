@@ -78,7 +78,7 @@ const mstpcre_addr: usize = 0x4020_3010;
 const mstp_ceu_bit = services_helpers.mstp_ceu_bit;
 const mstp_gpt10_bit: u32 = @as(u32, 1) << 21;
 
-const fl_pwm_period: u32 = 5000; // 125 MHz / 5000 = 25 kHz (TPS61165 optimal band)
+const fl_pwm_period: u32 = board.frontlight_auto.PWM_PERIOD_DEFAULT; // 240 MHz PCLKD / 9600 = 25 kHz (TPS61165 optimal band)
 const sdram_cam_dma_base = services_helpers.sdram_cam_dma_base;
 const tlv320_i2c_addr: u7 = 0x4E;
 const ungateMstpBit = board_controls_mod.ungateMstpBit;
@@ -692,7 +692,20 @@ pub fn HwServices(
         }
 
         fn pollCamera(self: *Self, runtime: *const FwOs.Os, uptime_ms: u64, camera_app: *CameraMod.CameraApp) void {
+            if (comptime @hasDecl(CameraMod.CameraApp, "consumeResumeRequest")) {
+                if (camera_app.consumeResumeRequest()) self.cam_thermal_throttled = false;
+            }
+            const was_throttled = self.cam_thermal_throttled;
             Camera.pollCamera(self, runtime, uptime_ms, camera_app);
+            if (!was_throttled and self.cam_thermal_throttled) {
+                if (comptime @hasDecl(CameraMod.CameraApp, "handleAction") and @hasDecl(CameraMod, "Action") and @hasField(CameraMod.Action, "burst_cooldown")) {
+                    camera_app.handleAction(.{ .burst_cooldown = 5_000 });
+                }
+            }
+        }
+
+        pub fn reloadCameraGallery(self: *Self, camera_app: *CameraMod.CameraApp) void {
+            Media.reloadCameraGallery(self, camera_app);
         }
 
         pub fn reloadBooksLibrary(self: *Self, reader_app: *ReaderMod.ReaderApp) void {

@@ -683,8 +683,6 @@ pub const BtFscDriver = struct {
     /// Configures LDAC quality/bitrate preset (`AT+LDACQ=<0..3>`).
     pub fn setLdacBitrate(self: *BtFscDriver, quality: LdacQuality) Error!void {
         return self.setLdacQuality(quality);
-    }", .{@backingInt(quality)}) catch return error.InvalidArgument;
-        _ = try self.exchangeCommand(cmd);
     }
 
     /// Configures FSC-BT1058 internal 48 kHz A2DP resampler (`AT+A2DPRES=0` disables

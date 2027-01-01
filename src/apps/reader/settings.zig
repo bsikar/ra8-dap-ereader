@@ -83,6 +83,16 @@ pub const FontFamily = enum(u8) {
         };
     }
 
+    pub fn displayLabel(self: FontFamily) []const u8 {
+        return switch (self) {
+            .serif => "Serif (Literata)",
+            .sans_serif => "Sans Serif",
+            .monospace => "Monospace",
+            .dyslexic => "OpenDyslexic",
+            .cjk_mincho => "Japanese Serif (Mincho)",
+        };
+    }
+
     pub fn name(self: FontFamily) []const u8 {
         return @tagName(self);
     }
@@ -282,6 +292,49 @@ pub const Margins = struct {
     }
 };
 
+pub const RefreshWaveform = enum(u8) {
+    crisp = 0,
+    balanced = 1,
+    fast = 2,
+    turbo = 3,
+
+    pub fn label(self: RefreshWaveform) []const u8 {
+        return switch (self) {
+            .crisp => "Crisp",
+            .balanced => "Balanced",
+            .fast => "Fast",
+            .turbo => "Turbo",
+        };
+    }
+};
+
+pub const OrientationLock = enum(u8) {
+    auto = 0,
+    portrait = 1,
+    landscape = 2,
+
+    pub fn label(self: OrientationLock) []const u8 {
+        return switch (self) {
+            .auto => "Auto",
+            .portrait => "Portrait",
+            .landscape => "Landscape",
+        };
+    }
+
+    pub fn next(self: OrientationLock) OrientationLock {
+        return switch (self) {
+            .auto => .portrait,
+            .portrait => .landscape,
+            .landscape => .auto,
+        };
+    }
+};
+
+pub const FrontlightMixPct = struct {
+    warm_pct: u8,
+    cool_pct: u8,
+};
+
 pub const FrontlightMix = struct {
     cool_duty: u16,
     warm_duty: u16,
@@ -347,6 +400,35 @@ pub const FrontlightState = struct {
         const cool_duty: u16 = @intCast((total_duty * c) / 100);
         return .{ .cool_duty = cool_duty, .warm_duty = warm_duty };
     }
+
+    /// Converts perceptual gamma PWM duty into 0..100 warm/cool percentages for
+    /// `fw_os.AppContext.setFrontlight`, preserving 1% ultra-dim nighttime steps.
+    pub fn computeDutyPercent(self: FrontlightState) FrontlightMixPct {
+        if (self.brightness_pct == 0) return .{ .warm_pct = 0, .cool_pct = 0 };
+        const mix = self.computeDuty();
+        var warm: u8 = @intCast((@as(u32, mix.warm_duty) * 100 + 32767) / 65535);
+        var cool: u8 = @intCast((@as(u32, mix.cool_duty) * 100 + 32767) / 65535);
+        if (warm == 0 and cool == 0) {
+            if (self.warmth_pct >= 50) warm = 1 else cool = 1;
+        }
+        return .{ .warm_pct = @min(warm, 100), .cool_pct = @min(cool, 100) };
+    }
+
+    /// Synchronizes local state from live system warm/cool percentages without marking dirty.
+    pub fn syncFromSystem(self: *FrontlightState, warm_pct: u8, cool_pct: u8) void {
+        const total: u16 = @min(@as(u16, warm_pct) + @as(u16, cool_pct), 100);
+        if (total == 0) {
+            self.brightness_pct = 0;
+            self.preset = .off;
+            return;
+        }
+        // Invert quadratic perceptual curve: b = isqrt(total * 100).
+        var b: u8 = @intCast(std.math.sqrt(@as(u32, total) * 100));
+        if (b == 0) b = 1;
+        self.brightness_pct = @min(b, 100);
+        self.warmth_pct = @intCast((@as(u32, warm_pct) * 100) / total);
+        self.preset = .custom;
+    }
 };
 
 pub const ReaderSettings = struct {
@@ -373,6 +455,16 @@ pub const ReaderSettings = struct {
     auto_crop_margins: bool = false,
     fast_du_turns: bool = true,
     a2_for_scroll: bool = true,
+    refresh_waveform: RefreshWaveform = .balanced,
+    orientation_lock: OrientationLock = .auto,
+    guided_panel_view: bool = false,
+    lock_zoom_across_pages: bool = false,
+    two_column_pdf: bool = false,
+    image_enhance_preset: u8 = 0,
+    image_dither_mode: u8 = 0,
+    gutter_crop_pct: u8 = 0,
+    longstrip_overlap_pct: u8 = 20,
+    custom_font_index: ?u8 = null,
     dirty: bool = false,
 
     pub fn defaults() ReaderSettings {
@@ -1080,4 +1172,20 @@ test "RA8FW-2534: dyslexia spacing controls, expanded bounds, and 1-tap preset r
     const dec = try ReaderSettings.decode(buf[0..n]);
     s.clearDirty();
     try std.testing.expectEqual(s, dec);
+}
+
+test "RA8FW-2405 & RA8FW-2589: perceptual gamma computeDutyPercent preserves 1% night step and syncFromSystem" {
+    var fl = FrontlightState{};
+    fl.setCustom(1, 80);
+    const dim = fl.computeDutyPercent();
+    try std.testing.expectEqual(@as(u8, 1), dim.warm_pct + dim.cool_pct);
+    fl.setCustom(50, 50);
+    const mid = fl.computeDutyPercent();
+    // Quadratic perceptual gamma: 50% brightness -> ~25% total PWM duty, not linear 50%!
+    try std.testing.expect(mid.warm_pct + mid.cool_pct <= 28);
+    fl.syncFromSystem(20, 5);
+    try std.testing.expect(fl.brightness_pct >= 45 and fl.brightness_pct <= 55);
+    try std.testing.expectEqualStrings("Japanese Serif (Mincho)", FontFamily.cjk_mincho.displayLabel());
+    try std.testing.expectEqualStrings("Crisp", RefreshWaveform.crisp.label());
+    try std.testing.expectEqual(OrientationLock.portrait, OrientationLock.auto.next());
 }

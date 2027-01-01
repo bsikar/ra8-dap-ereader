@@ -22,6 +22,11 @@ const controller_sheets_mod = @import("controller_sheets.zig");
 const search_mod = @import("search.zig");
 const annot_ui_mod = @import("annotations_ui.zig");
 const text_sel_mod = @import("text_selection.zig");
+const study_ui_mod = @import("study_ui.zig");
+const vocab_ui_mod = @import("vocab_ui.zig");
+const translate_ui_mod = @import("translate_ui.zig");
+const vocab_mod = @import("vocab_builder.zig");
+const stats_mod = @import("stats.zig");
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
 pub const LibraryShelf = library_mod.LibraryShelf;
@@ -67,6 +72,9 @@ pub const Screen = enum(u8) {
     settings = 5,
     kosync_conflict = 6,
     search = 7,
+    study_stats = 8,
+    vocab_review = 9,
+    translate_langs = 10,
 };
 
 pub const KeyboardTarget = enum(u8) {
@@ -75,6 +83,7 @@ pub const KeyboardTarget = enum(u8) {
     dict_note = 2,
     in_book_search = 3,
     edit_note = 4,
+    new_collection = 5,
 };
 
 pub const BookAction = enum(u8) {
@@ -93,11 +102,16 @@ pub const BookAction = enum(u8) {
     }
 };
 
+pub const DeleteFileHook = controller_sheets_mod.DeleteFileHook;
+pub const FrontlightPullHook = controller_sheets_mod.FrontlightPullHook;
+pub const CoverThumbHook = controller_sheets_mod.CoverThumbHook;
+
 pub const BookActionSheetState = struct {
     visible: bool = false,
     book_id: u32 = 0,
     showing_info: bool = false,
     confirming_delete: bool = false,
+    assigning_collection: bool = false,
 };
 
 pub const ControllerError = error{
@@ -142,6 +156,19 @@ pub const ReaderController = struct {
     longstrip_toggle_pending: ?bool = null,
     settings_tab: layout_mod.SettingsTab = .typography,
     book_sheet: BookActionSheetState = .{},
+    sort_menu_open: bool = false,
+    next_volume_prompt_id: ?u32 = null,
+    study_ui: study_ui_mod.StudyUiState = .{},
+    vocab_ui: vocab_ui_mod.VocabReviewState = .{},
+    vocab_store_ptr: ?*vocab_mod.VocabStore = null,
+    stats_ptr: ?*stats_mod.ReadingStats = null,
+    chapter_est_minutes_left: ?u32 = null,
+    loupe_toggle_requested: bool = false,
+    manual_refresh_requested: bool = false,
+    vocab_export_requested: bool = false,
+    delete_file_hook: ?DeleteFileHook = null,
+    frontlight_pull_hook: ?FrontlightPullHook = null,
+    cover_thumb_hook: ?CoverThumbHook = null,
     est_minutes_left: ?u32 = null,
     battery_pct: ?u8 = null,
     home_requested: bool = false,
@@ -462,6 +489,7 @@ pub const ReaderController = struct {
                                 },
                                 else => {
                                     self.engine.hud_visible = false;
+                                    self.settings_tab = if (self.engine.isFixedLayout()) .page_image else .typography;
                                     self.navigate(.settings);
                                 },
                             }
@@ -469,6 +497,7 @@ pub const ReaderController = struct {
                         }
                         return true;
                     }
+                    if (controller_sheets_mod.handleReadingQuickStripTap(self, w, h, lo, x, y)) return true;
                 } else if (self.engine.book_open and !lo.dogear_zone.isEmpty() and lo.dogear_zone.contains(x, y)) {
                     _ = self.toggleCurrentPageBookmark("Dog-Ear Bookmark") catch return false;
                     return true;
@@ -479,6 +508,7 @@ pub const ReaderController = struct {
                     self.markDirty(.du_fast);
                     return true;
                 }
+                if (controller_sheets_mod.handleReadingOverlaysTap(self, w, h, lo, x, y)) return true;
                 if (self.translate.tapBubbleAt(x, y) != null) {
                     self.markDirty(.du_fast);
                     return true;
@@ -493,29 +523,33 @@ pub const ReaderController = struct {
             .annotations => return self.handleAnnotationsTap(w, h, x, y),
             .sync => return self.handleSyncTap(w, h, x, y),
             .search => return self.handleSearchTap(w, h, x, y),
-            .kosync_conflict => {
-                const lo = layout_mod.ConflictLayout.compute(w, h);
-                if (lo.cancel_pill.contains(x, y)) {
-                    self.cancelKosyncConflict();
-                    return true;
-                }
-                const choice: UserConflictChoice = if (lo.keep_local_pill.contains(x, y))
-                    .keep_local
-                else if (lo.use_remote_pill.contains(x, y))
-                    .use_remote
-                else
-                    return false;
-                _ = self.resolveKosyncConflict(choice) catch return false;
-                return true;
-            },
+            .study_stats => return controller_sheets_mod.handleStudyStatsTap(self, w, h, x, y),
+            .vocab_review => return controller_sheets_mod.handleVocabReviewTap(self, w, h, x, y),
+            .translate_langs => return controller_sheets_mod.handleTranslateLangsTap(self, w, h, x, y),
+            .kosync_conflict => return controller_sheets_mod.handleKosyncConflictTap(self, w, h, x, y),
         }
     }
 
     pub fn handleDoubleTap(self: *ReaderController, x: u16, y: u16) bool {
-        if (self.screen != .reading or self.isKeyboardOpen()) return false;
-        const action = self.engine.handleDoubleTap(x, y);
-        self.afterReaderAction(action);
-        return action != .none;
+        if (self.screen != .reading or self.isKeyboardOpen() or !self.engine.book_open) return false;
+        if (!self.engine.isFixedLayout()) return false;
+        const lo = layout_mod.ReadingLayout.computeForSettings(@max(self.engine.viewport_w, 1), @max(self.engine.viewport_h, 1), self.settings, self.engine.rtl_active);
+        self.engine.zoom.doubleTapCycle(x, y, lo.page_rect);
+        self.engine.last_refresh_hint = .gc16_full;
+        self.afterReaderAction(.zoom_changed);
+        return true;
+    }
+
+    pub fn handlePinchAt(self: *ReaderController, scale_permille: u16, focal_x: u16, focal_y: u16) bool {
+        if (self.screen != .reading or !self.engine.book_open or self.isKeyboardOpen()) return false;
+        if (self.engine.mode == .paged_reflow) return self.handlePinch(scale_permille);
+        const lo = layout_mod.ReadingLayout.computeForSettings(@max(self.engine.viewport_w, 1), @max(self.engine.viewport_h, 1), self.settings, self.engine.rtl_active);
+        self.engine.zoom.pinchBegin(1000);
+        self.engine.zoom.pinchUpdateAnchored(@max(scale_permille, 100), focal_x, focal_y, lo.page_rect);
+        self.engine.zoom.pinchEnd();
+        self.engine.armIdleSettle();
+        self.markDirty(.du_fast);
+        return true;
     }
 
     pub fn handleSwipe(self: *ReaderController, dir: SwipeDirection) bool {
@@ -571,6 +605,7 @@ pub const ReaderController = struct {
             reader_mod.max_zoom_pct,
         ));
         self.engine.zoom.setScale(target_pct, self.engine.viewport_w, self.engine.viewport_h);
+        self.engine.armIdleSettle();
         self.markDirty(.du_fast);
         return true;
     }
@@ -588,6 +623,11 @@ pub const ReaderController = struct {
         }
         switch (self.screen) {
             .reading => {
+                if (btn == .back and self.engine.canJumpBack()) {
+                    const jb_act = self.engine.jumpBack() catch .none;
+                    self.afterReaderAction(jb_act);
+                    return jb_act != .none;
+                }
                 const action = self.engine.handleHardwareButton(btn, self.settings);
                 if (action == .translate_toggled) {
                     _ = self.translate.toggle(self.engine.book_id, self.engine.current_page);
@@ -632,7 +672,7 @@ pub const ReaderController = struct {
                 if (btn == .page_prev) return self.stepSearchPage(-1);
                 return false;
             },
-            .sync, .settings => {
+            .sync, .settings, .study_stats, .vocab_review, .translate_langs => {
                 if (btn == .back) {
                     self.screen = if (self.engine.book_open) .reading else .library;
                     self.markDirty(.gc16_full);
@@ -714,7 +754,10 @@ pub const ReaderController = struct {
 
     /// Periodic tick for polling offline Ethos-U55 translation and USB-MSC rescans.
     pub fn onTick(self: *ReaderController, dt_ms: u32) void {
-        _ = dt_ms;
+        if (self.engine.tickSettle(dt_ms)) {
+            self.markDirty(.gc16_full);
+        }
+        controller_sheets_mod.handleStudyTick(self, dt_ms);
         const prev_ov = self.translate.status;
         if (prev_ov == .detecting_bubbles or prev_ov == .translating) {
             const next_ov = self.translate.poll();
@@ -740,7 +783,10 @@ pub const ReaderController = struct {
     }
 
     pub fn onResume(self: *ReaderController) void {
-        self.frontlight_dirty = true;
+        if (self.frontlight_pull_hook) |hk| {
+            const live = hk.pull_fn(hk.ctx);
+            self.settings.frontlight.syncFromSystem(live.warm_pct, live.cool_pct);
+        }
         self.cadence_dirty = true;
         if (self.screen == .reading and self.engine.book_open and self.translate.enabled and self.translate.status == .idle) {
             _ = self.translate.requestPage(self.engine.book_id, self.engine.current_page);
@@ -823,6 +869,13 @@ pub const ReaderController = struct {
         }
         if (action == .page_changed) {
             _ = self.translate.onPageChanged(self.engine.book_id, self.engine.current_page);
+        }
+        if (action == .reached_book_end and self.engine.book_open) {
+            if (self.shelf.findNextVolume(self.engine.book_id)) |next_id| {
+                self.next_volume_prompt_id = next_id;
+                self.markDirty(.gc16_full);
+                return;
+            }
         }
         self.markDirty(self.engine.last_refresh_hint);
     }
@@ -1047,6 +1100,10 @@ test "controller grid tap, TOC tap, pinch zoom, and NPU tick/suspend/resume" {
     // Pinch zoom and double-tap reset.
     try std.testing.expect(ctrl.handlePinch(1500));
     try std.testing.expectEqual(@as(u16, 150), ctrl.engine.zoom.scale_pct);
+    try std.testing.expect(ctrl.handleDoubleTap(400, 400));
+    try std.testing.expectEqual(@as(u16, 200), ctrl.engine.zoom.scale_pct);
+    try std.testing.expect(ctrl.handleDoubleTap(400, 400));
+    try std.testing.expectEqual(@as(u16, 300), ctrl.engine.zoom.scale_pct);
     try std.testing.expect(ctrl.handleDoubleTap(400, 400));
     try std.testing.expect(!ctrl.engine.zoom.isZoomed());
 

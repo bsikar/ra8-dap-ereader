@@ -20,6 +20,7 @@ pub const ExtractedEpub = struct {
     chosen_spine: usize,
     chosen_xhtml: []const u8,
     ncx_xml: ?[]const u8,
+    nav_xml: ?[]const u8 = null,
 };
 
 pub noinline fn probeLibraryEpubMetadata(app: anytype) void {
@@ -198,11 +199,37 @@ noinline fn extractEpubEntries(
             ncx_xml = zip_mod.readEntryDirect(archive_bytes, ncx_path, scratch_buf[chosen_len..]) catch null;
         }
     }
-    return .{ .summary = summary, .chosen_spine = chosen_spine, .chosen_xhtml = chosen_xhtml, .ncx_xml = ncx_xml };
+    var nav_xml: ?[]const u8 = null;
+    if (ncx_xml == null and chosen_len < scratch_buf.len) {
+        var nav_href_buf: [epub_mod.max_href_len]u8 = undefined;
+        if (epub_mod.epub_rich.findNavHrefInOpf(opf_xml, &nav_href_buf)) |nav_href| {
+            var nav_path_buf: [160]u8 = undefined;
+            if (zip_mod.resolveOpfHref(opf_path, nav_href, &nav_path_buf)) |nav_path| {
+                nav_xml = zip_mod.readEntryDirect(archive_bytes, nav_path, scratch_buf[chosen_len..]) catch null;
+            }
+        }
+    }
+    return .{ .summary = summary, .chosen_spine = chosen_spine, .chosen_xhtml = chosen_xhtml, .ncx_xml = ncx_xml, .nav_xml = nav_xml };
 }
 
 /// Streams NCX `<navPoint>` entries directly into `ctrl.engine` TOC without
 /// allocating a `[24]TocNavPoint` (~4.7 KiB) array on DTCM stack.
+/// Applies EPUB 3 `nav.xhtml` TOC entries (up to 256) when NCX is absent or empty.
+pub noinline fn applyNavXhtmlToc(app: anytype, nav_xml: []const u8, chosen_spine: usize, set_heading: bool) void {
+    var entries: [32]epub_mod.epub_rich.NavTocEntry = @splat(.{});
+    const n = epub_mod.epub_rich.parseNavXhtmlToc(nav_xml, &entries);
+    const pkg_opt: ?*const epub_mod.OpfPackage = if (app.epub_pkg) |*p| (if (p.manifest_count > 0) p else null) else null;
+    for (0..n) |i| {
+        const e = &entries[i];
+        const ch_idx: u16 = if (pkg_opt) |pkg|
+            (if (pkg.findSpineByHref(e.href())) |si| @intCast(si) else @intCast(i))
+        else
+            @intCast(i);
+        app.ctrl.engine.addTocEntry(e.title(), ch_idx, 0, e.depth) catch break;
+        if (set_heading and ch_idx == chosen_spine) app.ctrl.setChapterHeading(e.title());
+    }
+}
+
 pub noinline fn applyNcxToc(app: anytype, ncx_xml: []const u8, chosen_spine: usize, set_heading: bool) void {
     const pkg_opt: ?*const epub_mod.OpfPackage = if (app.epub_pkg) |*p| (if (p.manifest_count > 0) p else null) else null;
     const Ctx = struct {
@@ -214,7 +241,7 @@ pub noinline fn applyNcxToc(app: anytype, ncx_xml: []const u8, chosen_spine: usi
 
         fn onPoint(raw: ?*anyopaque, pt: *const epub_mod.TocNavPoint) bool {
             const s: *@This() = @ptrCast(@alignCast(raw.?));
-            if (s.idx >= 24) return false;
+            if (s.idx >= 256) return false;
             const i = s.idx;
             s.idx += 1;
             const ch_idx: u16 = if (s.pkg) |pkg|
@@ -223,7 +250,7 @@ pub noinline fn applyNcxToc(app: anytype, ncx_xml: []const u8, chosen_spine: usi
                 @intCast(i);
             s.ctrl.engine.addTocEntry(pt.label(), ch_idx, 0, pt.depth) catch return false;
             if (s.set_heading and ch_idx == s.chosen_spine) s.ctrl.setChapterHeading(pt.label());
-            return s.idx < 24;
+            return s.idx < 256;
         }
     };
     var ctx = Ctx{
@@ -248,7 +275,7 @@ pub noinline fn openEpubArchiveInternal(
     const ext = try extractEpubEntries(app, archive_bytes, scratch_buf, cfg, pref_spine);
     const sum = ext.summary;
 
-    const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    const ch_pages: u32 = @max(@max(app.epub_pages.total_pages, @as(u32, @intCast(app.epub_pages.page_count))), 1);
     const total_chapters: u16 = @intCast(@min(sum.spine_count, std.math.maxInt(u16)));
     const resumed_same_ch = if (resume_pos) |rp| (rp.chapter_index == ext.chosen_spine) else false;
     const start_page: u32 = if (resumed_same_ch) @min(resume_pos.?.page_index, ch_pages - 1) else 0;
@@ -261,7 +288,7 @@ pub noinline fn openEpubArchiveInternal(
     if (app.ctrl.shelf.findBookMut(book_id)) |shelf_book| {
         if (sum.title().len > 0) shelf_book.setTitle(sum.title());
         if (sum.author().len > 0) shelf_book.setAuthor(sum.author());
-        shelf_book.total_pages = ch_pages;
+        shelf_book.total_pages = @max(ch_pages * @max(@as(u32, total_chapters), 1), shelf_book.total_pages);
     }
 
     app.ctrl.clearStatusNotice();
@@ -277,6 +304,7 @@ pub noinline fn openEpubArchiveInternal(
     app.ctrl.engine.current_page = start_page;
 
     if (ext.ncx_xml) |ncx| applyNcxToc(app, ncx, ext.chosen_spine, true);
+    if (app.ctrl.engine.toc_count == 0) if (ext.nav_xml) |nav| applyNavXhtmlToc(app, nav, ext.chosen_spine, true);
     populatePageTextFromXhtml(app, ext.chosen_xhtml, start_page, cfg);
     app.enterReadingView(book_id);
     return app.epub_pages.page_count;
@@ -299,7 +327,7 @@ pub noinline fn extractSpineChapterFromArchive(
     const xhtml = zip_mod.readEntryDirect(archive_bytes, ch_path, extract_buf) catch return false;
     const cfg = app.reflowConfig();
     epub_mod.indexChapterPagesInto(xhtml, spine_index, cfg, &app.epub_pages);
-    const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    const ch_pages: u32 = @max(@max(app.epub_pages.total_pages, @as(u32, @intCast(app.epub_pages.page_count))), 1);
     app.ctrl.engine.total_pages = ch_pages;
     app.ctrl.engine.current_page = @min(app.ctrl.engine.current_page, ch_pages - 1);
     if (app.ctrl.shelf.findBookMut(app.ctrl.engine.book_id)) |b| b.total_pages = ch_pages;
@@ -350,7 +378,7 @@ pub noinline fn reflowActiveChapter(app: anytype) void {
         0;
     const cfg = app.reflowConfig();
     epub_mod.indexChapterPagesInto(xhtml, app.active_chapter_spine, cfg, &app.epub_pages);
-    const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    const ch_pages: u32 = @max(@max(app.epub_pages.total_pages, @as(u32, @intCast(app.epub_pages.page_count))), 1);
     app.ctrl.engine.total_pages = ch_pages;
     if (app.ctrl.shelf.findBookMut(app.ctrl.engine.book_id)) |b| b.total_pages = ch_pages;
     const mapped: u32 = @min(app.epub_pages.pageForByteOffset(cur_byte), ch_pages - 1);

@@ -7,6 +7,7 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const stream_zip = @import("stream_zip.zig");
+const cbr_mod = @import("cbr_stream.zig");
 const zip_mod = @import("zip_reader.zig");
 const epub_mod = @import("epub_adapter.zig");
 const epub_opf = @import("epub_opf.zig");
@@ -304,7 +305,7 @@ pub noinline fn openStreamEpubBook(
         }
     }
 
-    const ch_pages: u32 = @max(@as(u32, @intCast(app.epub_pages.page_count)), 1);
+    const ch_pages: u32 = @max(@max(app.epub_pages.total_pages, @as(u32, @intCast(app.epub_pages.page_count))), 1);
     const total_chapters: u16 = @intCast(@min(summary.spine_count, std.math.maxInt(u16)));
     const resumed_same_ch = if (saved) |rp| (rp.chapter_index == chosen_spine) else false;
     const start_page: u32 = if (resumed_same_ch) @min(saved.?.page_index, ch_pages - 1) else 0;
@@ -320,7 +321,7 @@ pub noinline fn openStreamEpubBook(
     if (app.ctrl.shelf.findBookMut(book_id)) |shelf_book| {
         if (summary.title().len > 0) shelf_book.setTitle(summary.title());
         if (summary.author().len > 0) shelf_book.setAuthor(summary.author());
-        shelf_book.total_pages = ch_pages;
+        shelf_book.total_pages = @max(ch_pages * @max(@as(u32, total_chapters), 1), shelf_book.total_pages);
     }
 
     app.ctrl.clearStatusNotice();
@@ -336,6 +337,17 @@ pub noinline fn openStreamEpubBook(
     app.ctrl.engine.current_page = start_page;
 
     if (ncx_xml) |ncx| app.applyNcxToc(ncx, chosen_spine, true);
+    if (app.ctrl.engine.toc_count == 0 and chosen_len < work_all.len) {
+        var nav_href_buf: [epub_mod.max_href_len]u8 = undefined;
+        if (epub_mod.epub_rich.findNavHrefInOpf(opf_xml, &nav_href_buf)) |nav_href| {
+            var nav_path_buf: [160]u8 = undefined;
+            if (zip_mod.resolveOpfHref(opf_path, nav_href, &nav_path_buf)) |nav_path| {
+                if (sh.archive_storage.readEntryByName(read_hook, nav_path, comp_buf, work_all[chosen_len..])) |nav_xml| {
+                    @import("book_loader.zig").applyNavXhtmlToc(app, nav_xml, chosen_spine, true);
+                } else |_| {}
+            }
+        }
+    }
     app.populatePageTextFromXhtml(chosen_xhtml, start_page, cfg);
     app.enterReadingView(book_id);
     return true;
@@ -479,6 +491,37 @@ pub noinline fn openBookFromLibraryImpl(app: anytype, book_id: u32) bool {
             .txt => app.openTxtBuffer(book_id, raw_bytes, saved),
             .cbz, .manga => {
                 if (!app.openCbzFromBytes(book_id, raw_bytes)) return app.failLibraryOpen("Invalid CBZ archive");
+                app.active_archive_len = n;
+            },
+            .cbr => {
+                const SliceCtx = struct {
+                    bytes: []const u8,
+                    fn readAt(raw: ?*anyopaque, off: u64, dst: []u8) usize {
+                        const s: *const @This() = @ptrCast(@alignCast(raw.?));
+                        if (off >= s.bytes.len) return 0;
+                        const o: usize = @intCast(off);
+                        const take = @min(dst.len, s.bytes.len - o);
+                        @memcpy(dst[0..take], s.bytes[o .. o + take]);
+                        return take;
+                    }
+                };
+                var sctx = SliceCtx{ .bytes = raw_bytes };
+                const rhook = stream_zip.ReadAtHook{ .ctx = &sctx, .file_size = raw_bytes.len, .read_at = SliceCtx.readAt };
+                var cbr_arch: cbr_mod.StreamCbrArchive = undefined;
+                cbr_mod.StreamCbrArchive.openInto(rhook, &cbr_arch) catch |e| {
+                    return app.failLibraryOpen(cbr_mod.errorMessage(e));
+                };
+                if (cbr_arch.entry_count == 0) {
+                    return app.failLibraryOpen(if (cbr_arch.hasCompressedOnlyEntries())
+                        "Compressed RAR unsupported - convert to CBZ"
+                    else
+                        "Empty CBR archive");
+                }
+                app.cbz.reset();
+                for (cbr_arch.entries[0..cbr_arch.entry_count]) |*ent| {
+                    app.cbz.addPage(ent.name(), ent.data_offset, @intCast(@min(ent.packed_size, std.math.maxInt(u32))), 0, 0) catch break;
+                }
+                _ = app.openLoadedCbz(book_id) catch return app.failLibraryOpen("Invalid CBR archive");
                 app.active_archive_len = n;
             },
             .pdf => {

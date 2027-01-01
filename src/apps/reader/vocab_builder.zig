@@ -11,6 +11,7 @@
 const std = @import("std");
 
 pub const default_state_path: []const u8 = "/STATE/VOCAB.TXT";
+pub const default_anki_export_path: []const u8 = "/VOCAB/ANKI.TSV";
 pub const max_entries: usize = 256;
 pub const max_word_len: usize = 48;
 pub const max_def_len: usize = 160;
@@ -420,6 +421,47 @@ pub const VocabStore = struct {
         return w.written();
     }
 
+    /// Formats a single `VocabEntry` as an Anki 2.1+ 5-column TSV row
+    /// (`word\tpos\tdefinition\tcontext\tbook`) suitable for streaming SD append
+    /// to `/VOCAB/ANKI.TSV` even beyond the 256-entry in-RAM cap.
+    pub fn formatAnkiRow(entry: *const VocabEntry, out: []u8) VocabError![]const u8 {
+        var w = SliceWriter.init(out);
+        w.writeSanitizedField(entry.word());
+        w.writeByte('\t');
+        w.writeSlice(entry.pos.abbrev());
+        w.writeByte('\t');
+        w.writeSanitizedField(entry.definition());
+        w.writeByte('\t');
+        w.writeSanitizedField(entry.contextSnippet());
+        w.writeByte('\t');
+        w.writeSanitizedField(entry.bookTitle());
+        w.writeByte('\n');
+        if (w.overflowed) return error.BufferTooSmall;
+        return w.written();
+    }
+
+    /// Exports the vocabulary store with standard Anki 2.1+ TSV directives
+    /// (`#separator:tab`, `#html:false`, `#columns:...`) for direct Anki Desktop import.
+    pub fn exportAnkiTsv(self: *const VocabStore, out: []u8) VocabError![]const u8 {
+        var w = SliceWriter.init(out);
+        w.writeSlice("#separator:tab\n#html:false\n#columns:Word\tPartOfSpeech\tDefinition\tContext\tBook\n");
+        for (self.entries[0..self.count]) |*entry| {
+            w.writeSanitizedField(entry.word());
+            w.writeByte('\t');
+            w.writeSlice(entry.pos.abbrev());
+            w.writeByte('\t');
+            w.writeSanitizedField(entry.definition());
+            w.writeByte('\t');
+            w.writeSanitizedField(entry.contextSnippet());
+            w.writeByte('\t');
+            w.writeSanitizedField(entry.bookTitle());
+            w.writeByte('\n');
+            if (w.overflowed) return error.BufferTooSmall;
+        }
+        if (w.overflowed) return error.BufferTooSmall;
+        return w.written();
+    }
+
     /// Parses a single tab- or pipe-delimited line into a `VocabEntry`.
     pub fn parseLine(raw_line: []const u8, delim_hint: ?Delimiter) VocabError!VocabEntry {
         const line = std.mem.trim(u8, raw_line, "\r\n");
@@ -675,4 +717,22 @@ test "VocabStore parseText tolerates CRLF, comments, 7-column legacy lines, dupl
     }
     try std.testing.expectEqual(max_entries, full.len());
     try std.testing.expectError(error.StoreFull, full.addOrUpdate(.{ .word = "overflowword" }));
+}
+
+test "RA8FW-2411: exportAnkiTsv emits Anki 2.1+ directives and formatAnkiRow formats 5-column TSV" {
+    var store = VocabStore.init();
+    _ = try store.addOrUpdate(.{
+        .word = "ubiquitous",
+        .pos = .adjective,
+        .definition = "Present everywhere.",
+        .book_title = "Design Notes",
+        .context_snippet = "Sensors became ubiquitous in modern cities.",
+    });
+    var buf: [1024]u8 = undefined;
+    const tsv = try store.exportAnkiTsv(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, tsv, "#separator:tab\n#html:false\n#columns:"));
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "ubiquitous\tadj.\tPresent everywhere.\tSensors became ubiquitous in modern cities.\tDesign Notes\n") != null);
+    var rbuf: [512]u8 = undefined;
+    const row = try VocabStore.formatAnkiRow(&store.entries[0], &rbuf);
+    try std.testing.expect(std.mem.startsWith(u8, row, "ubiquitous\tadj.\t"));
 }

@@ -144,7 +144,7 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
     // 3-Tab navigation bar (Typography | Layout | Display).
     ctx.surf.fillRect(lo.tab_bar, ctx.theme.bg);
     ctx.surf.hline(0, lo.tab_bar.bottom() -| 1, w, ctx.theme.border);
-    const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display };
+    const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display, .page_image };
     for (tabs, lo.tab_pills) |tab, r| {
         if (r.isEmpty()) continue;
         const active = ctrl.settings_tab == tab;
@@ -156,6 +156,7 @@ pub fn renderSettingsSheetCtx(ctrl: *const ReaderController, ctx: RenderCtx) Ren
         .typography => renderSettingsTypographyTab(ctrl, ctx, lo, pill_font),
         .layout => renderSettingsLayoutTab(ctrl, ctx, lo, pill_font),
         .display => renderSettingsDisplayTab(ctrl, ctx, lo, pill_font),
+        .page_image => renderSettingsPageImageTab(ctrl, ctx, lo, pill_font),
     };
     return render_mod.finishStats(ctx, ops);
 }
@@ -288,7 +289,8 @@ fn renderSettingsLayoutTab(
         for (presets, lo.margin_preset_pills) |preset, r| {
             if (r.isEmpty()) continue;
             const active = matched != null and matched.? == preset;
-            const lbl = if (wide_labels) preset.detailLabel() else preset.label();
+            _ = wide_labels;
+            const lbl = preset.label();
             ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, active, if (active) ctx.theme.accent else ctx.theme.border_strong, if (active) ctx.theme.accent_fg else ctx.theme.bg);
             ops += 1;
         }
@@ -316,13 +318,9 @@ fn renderSettingsLayoutTab(
     if (!lo.layout_info_card.isEmpty()) {
         const cfg = epub_mod.ReflowConfig.fromSettings(s, ctrl.engine.viewport_w, ctrl.engine.viewport_h);
         var cw = ui_gfx.fmt.SliceWriter.init(&val_buf);
-        cw.writeSlice("Canvas: ");
-        cw.writeUint(cfg.contentTextWidth());
-        cw.writeSlice(" x ");
-        cw.writeUint(cfg.effectiveContentHeight());
-        cw.writeSlice(" px  \xC2\xB7  ~");
+        cw.writeSlice("Estimated layout: ~");
         cw.writeUint(cfg.linesPerPage());
-        cw.writeSlice(" lines/page");
+        cw.writeSlice(" lines per page");
         drawSettingsRow(ctx, lo.layout_info_card, cw.written());
         ops += 2;
     }
@@ -341,9 +339,9 @@ fn renderSettingsDisplayTab(
 
     if (!lo.gc16_card.isEmpty()) {
         ui_gfx.drawCardElevated(ctx.surf, lo.gc16_card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
-        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.gc16_card.x +| 14, lo.gc16_card.y +| 10, lo.gc16_card.w -| 28, 22), "GC16 FULL REFRESH", .left, ctx.theme.muted, ctx.theme.surface);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(lo.gc16_card.x +| 14, lo.gc16_card.y +| 10, lo.gc16_card.w -| 28, 22), "FULL REFRESH EVERY (PAGES)", .left, ctx.theme.muted, ctx.theme.surface);
         const active_idx = s.gc16PresetIndex();
-        const gc_labels = [_][]const u8{ "Off", "3", "6", "12", "20" };
+        const gc_labels = [_][]const u8{ "Off", "3 pages", "6 pages", "12 pages", "20 pages" };
         for (gc_labels, lo.gc16_pills, 0..) |lbl, r, i| {
             if (r.isEmpty()) continue;
             const active = i == active_idx;
@@ -461,6 +459,81 @@ fn renderSettingsDisplayTab(
         drawUniformToggle(ctx.surf, lo.cover_toggle.x, lo.cover_toggle.y, ctrl.cbz_cover_single, ctx.theme.accent, ctx.theme.bg);
         ops += 6;
     }
+    const dlo = layout_mod.DisplayExtrasLayout.compute(lo.viewport.w, lo.viewport.h, lo.gc16_card, lo.footer_card, lo.dark_mode_row);
+    if (!dlo.refresh_now_btn.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, dlo.refresh_now_btn, ctx.font(.caption), "Clean Refresh Now", false, ctx.theme.accent, ctx.theme.bg);
+        ops += 1;
+    }
+    const wave_modes = [_]settings_mod.RefreshWaveform{ .crisp, .balanced, .fast, .turbo };
+    for (wave_modes, dlo.waveform_pills) |wm, wr| {
+        if (wr.isEmpty()) continue;
+        const act = s.refresh_waveform == wm;
+        ui_gfx.drawPill(ctx.surf, wr, ctx.font(.caption), wm.label(), act, if (act) ctx.theme.accent else ctx.theme.border_strong, if (act) ctx.theme.accent_fg else ctx.theme.bg);
+        ops += 1;
+    }
+    const finfos = [_]settings_mod.FooterInfoMode{ .page_count, .percent, .time_left, .clock_battery };
+    const flbls = [_][]const u8{ "Page", "Percent", "Time Left", "Clock" };
+    for (finfos, flbls, dlo.footer_info_pills) |fm, flb, fr| {
+        if (fr.isEmpty()) continue;
+        const act = s.footer_info_mode == fm;
+        ui_gfx.drawPill(ctx.surf, fr, ctx.font(.caption), flb, act, if (act) ctx.theme.accent else ctx.theme.border_strong, if (act) ctx.theme.accent_fg else ctx.theme.bg);
+        ops += 1;
+    }
+    if (!dlo.stats_btn.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, dlo.stats_btn, ctx.font(.caption), "Stats & Timer", false, ctx.theme.border_strong, ctx.theme.bg);
+        ops += 1;
+    }
+    if (!dlo.orient_btn.isEmpty()) {
+        ui_gfx.drawPill(ctx.surf, dlo.orient_btn, ctx.font(.caption), s.orientation_lock.label(), false, ctx.theme.border_strong, ctx.theme.bg);
+        ops += 1;
+    }
+    return ops;
+}
+
+fn renderSettingsPageImageTab(
+    ctrl: *const ReaderController,
+    ctx: RenderCtx,
+    lo: layout_mod.SettingsLayout,
+    pill_font: ui_gfx.FontId,
+) u32 {
+    var ops: u32 = 0;
+    const s = ctrl.settings;
+    const plo = layout_mod.PageImageSettingsLayout.compute(lo.viewport.w, lo.viewport.h, lo.tab_bar.bottom() +| 12);
+    if (plo.card.w < 160 or plo.card.h < 160) return ops;
+
+    ui_gfx.drawCardElevated(ctx.surf, plo.card, ctx.theme.radius_card, ctx.theme.surface, ctx.theme.border, 1);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), plo.crop_row, "Auto-Crop Margins", .left, ctx.theme.ink, ctx.theme.surface);
+    drawUniformToggle(ctx.surf, plo.crop_toggle.x, plo.crop_toggle.y, s.auto_crop_margins, ctx.theme.accent, ctx.theme.bg);
+
+    const presets = [_][]const u8{ "Original", "Manga Crisp", "Newsprint", "Blueprint" };
+    for (presets, plo.preset_pills, 0..) |lbl, r, idx| {
+        const act = s.image_enhance_preset == idx;
+        ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, act, if (act) ctx.theme.accent else ctx.theme.border_strong, if (act) ctx.theme.accent_fg else ctx.theme.bg);
+    }
+    const dithers = [_][]const u8{ "Nearest", "Floyd-S", "Bayer" };
+    for (dithers, plo.dither_pills, 0..) |lbl, r, idx| {
+        const act = s.image_dither_mode == idx;
+        ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, act, if (act) ctx.theme.accent else ctx.theme.border_strong, if (act) ctx.theme.accent_fg else ctx.theme.bg);
+    }
+
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), plo.twocol_row, "2-Column PDF Reflow", .left, ctx.theme.ink, ctx.theme.surface);
+    drawUniformToggle(ctx.surf, plo.twocol_toggle.x, plo.twocol_toggle.y, s.two_column_pdf, ctx.theme.accent, ctx.theme.bg);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), plo.guided_row, "Manga Guided Panels", .left, ctx.theme.ink, ctx.theme.surface);
+    drawUniformToggle(ctx.surf, plo.guided_toggle.x, plo.guided_toggle.y, s.guided_panel_view, ctx.theme.accent, ctx.theme.bg);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), plo.lock_zoom_row, "Lock Zoom Across Pages", .left, ctx.theme.ink, ctx.theme.surface);
+    drawUniformToggle(ctx.surf, plo.lock_zoom_toggle.x, plo.lock_zoom_toggle.y, s.lock_zoom_across_pages, ctx.theme.accent, ctx.theme.bg);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), plo.longstrip_row, "Vertical Webtoon (STRIP)", .left, ctx.theme.ink, ctx.theme.surface);
+    drawUniformToggle(ctx.surf, plo.longstrip_toggle.x, plo.longstrip_toggle.y, ctrl.engine.mode == .longstrip, ctx.theme.accent, ctx.theme.bg);
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), plo.rtl_row, "Right-to-Left (This Book)", .left, ctx.theme.ink, ctx.theme.surface);
+    drawUniformToggle(ctx.surf, plo.rtl_toggle.x, plo.rtl_toggle.y, ctrl.engine.rtl_active, ctx.theme.accent, ctx.theme.bg);
+
+    const sp_labels = [_][]const u8{ "Single", "Dual Auto", "Dual Spread" };
+    const sp_modes = [_]@import("cbz_adapter.zig").SpreadMode{ .single, .dual_auto, .dual_forced };
+    for (sp_labels, sp_modes, plo.spread_pills) |lbl, mode, r| {
+        const act = ctrl.cbz_spread_mode == mode;
+        ui_gfx.drawPill(ctx.surf, r, pill_font, lbl, act, if (act) ctx.theme.accent else ctx.theme.border_strong, if (act) ctx.theme.accent_fg else ctx.theme.bg);
+    }
+    ops += 20;
     return ops;
 }
 

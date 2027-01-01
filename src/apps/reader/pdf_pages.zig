@@ -18,8 +18,13 @@ const pdf_xref = @import("pdf_xref.zig");
 const pdf_stream = @import("pdf_stream.zig");
 const djvu_stream = @import("djvu_stream.zig");
 const pdf_reading = @import("pdf_reading.zig");
+const image_enhance = @import("image_enhance.zig");
 
 pub const PdfError = pdf_xref.PdfError;
+pub const ImageEnhanceSettings = image_enhance.ImageEnhanceSettings;
+pub const ImageDitherMode = image_enhance.ImageDitherMode;
+pub const blitBandToSurface = image_enhance.blitBandToSurface;
+pub const blitBandToSurfaceEnhanced = image_enhance.blitBandToSurfaceEnhanced;
 pub const BlockReadHook = pdf_xref.BlockReadHook;
 pub const SliceBlockSource = pdf_xref.SliceBlockSource;
 pub const PagedXrefIndex = pdf_xref.PagedXrefIndex;
@@ -45,6 +50,7 @@ pub const PdfRenderBuffers = struct {
     band_scratch: []u8,
     work_scratch: []u8,
     content_scratch: []u8 = &.{},
+    fs_error_buf: ?[]i16 = null,
 };
 
 pub const OpenSummary = struct {
@@ -110,6 +116,25 @@ pub const PdfPageRenderer = struct {
     toc_entries: [pdf_reading.max_pdf_toc_entries]PdfTocEntry = undefined,
     toc_count: usize = 0,
     layout_cache: PageLayoutInfo = .{},
+    enhance: image_enhance.ImageEnhanceSettings = .{},
+    fs_error_buf: [image_enhance.fs_error_buf_len]i16 = @splat(0),
+
+    pub fn setEnhance(self: *PdfPageRenderer, settings: image_enhance.ImageEnhanceSettings) void {
+        var norm = settings;
+        norm.normalize();
+        self.enhance = norm;
+        self.bumpGeneration();
+    }
+
+    pub fn setDitherMode(self: *PdfPageRenderer, mode: image_enhance.ImageDitherMode) void {
+        self.enhance.dither_mode = mode;
+        self.bumpGeneration();
+    }
+
+    fn effectiveFsBuf(self: *PdfPageRenderer) []i16 {
+        if (self.bufs) |b| if (b.fs_error_buf) |eb| return eb;
+        return &self.fs_error_buf;
+    }
 
     pub fn bumpGeneration(self: *PdfPageRenderer) void {
         self.page_generation +%= 1;
@@ -454,7 +479,7 @@ pub const PdfPageRenderer = struct {
         const mode_tag: u64 = (@as(u64, @backingInt(self.nav_mode)) << 40) ^
             (@as(u64, @intFromBool(self.auto_crop_margins)) << 36) ^
             (@as(u64, self.sub_viewport_index) << 28);
-        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ mode_tag ^ self.page_count ^ zoom_blit.zoomCacheTag(zoom);
+        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ mode_tag ^ self.page_count ^ zoom_blit.zoomCacheTag(zoom) ^ self.enhance.cacheHash();
         if (self.page_cache) |cache| {
             if (cache.lookup(doc_tag, page_index, self.page_generation, rect.w, rect.h)) |cached_px| {
                 if (cbz_pages.Gray4PageCache.blitToSurface(cached_px, rect.w, rect.h, surf, rect)) {
@@ -518,7 +543,7 @@ pub const PdfPageRenderer = struct {
         const mode_tag: u64 = (@as(u64, @backingInt(self.nav_mode)) << 40) ^
             (@as(u64, @intFromBool(self.auto_crop_margins)) << 36) ^
             (@as(u64, self.sub_viewport_index) << 28);
-        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ mode_tag ^ self.page_count ^ zoom_blit.zoomCacheTag(.{});
+        const doc_tag = self.cache_book_tag ^ (@as(u64, @backingInt(self.kind)) << 48) ^ mode_tag ^ self.page_count ^ zoom_blit.zoomCacheTag(.{}) ^ self.enhance.cacheHash();
         if (cache.lookup(doc_tag, page_index, self.page_generation, width, height) != null) return true;
         const needed = ui_gfx.Surface.bytesPerRow(width, .gray4) * @as(usize, height);
         const dst = cache.allocSlot(doc_tag, page_index, self.page_generation, width, height, needed) orelse return false;
@@ -783,6 +808,7 @@ pub const PdfPageRenderer = struct {
         surf: *ui_gfx.Surface,
         rect: ui_gfx.Rect,
     ) bool {
+        var fs = image_enhance.FsDitherState.init(self.effectiveFsBuf(), dst_w);
         var band_y: u32 = 0;
         while (band_y < dst_h) {
             const cur_h: u32 = @min(max_band_h, dst_h - band_y);
@@ -794,7 +820,7 @@ pub const PdfPageRenderer = struct {
                 self.last_error = err;
                 return false;
             };
-            pdf_reading.blitBandToSurface(&canvas, surf, rect);
+            image_enhance.blitBandToSurfaceEnhanced(&canvas, surf, rect, self.enhance, if (fs.active) &fs else null);
             band_y += cur_h;
         }
         return true;
@@ -882,6 +908,7 @@ pub const PdfPageRenderer = struct {
                 const zoom_py: u32 = if (zoom.isZoomed()) @intCast(@max(zoom.pan_y, 0)) else 0;
                 const px: u32 = @min(crop_px +| zoom_px, max_px);
                 const py: u32 = @min(crop_py +| zoom_py, max_py);
+                var fs = image_enhance.FsDitherState.init(self.effectiveFsBuf(), dst_w);
                 var band_y: u32 = 0;
                 while (band_y < dst_h) {
                     const cur_h: u32 = @min(z_band_h, dst_h - band_y);
@@ -893,12 +920,13 @@ pub const PdfPageRenderer = struct {
                         self.last_error = err;
                         return false;
                     };
-                    pdf_reading.blitBandCroppedToSurface(&canvas, px, band_y, surf, rect);
+                    image_enhance.blitBandCroppedToSurfaceEnhanced(&canvas, px, band_y, surf, rect, self.enhance, if (fs.active) &fs else null);
                     band_y += cur_h;
                 }
                 return true;
             }
         }
+        var fs = image_enhance.FsDitherState.init(self.effectiveFsBuf(), dst_w);
         var band_y: u32 = 0;
         while (band_y < dst_h) {
             const cur_h: u32 = @min(max_band_h, dst_h - band_y);
@@ -910,7 +938,7 @@ pub const PdfPageRenderer = struct {
                 self.last_error = err;
                 return false;
             };
-            pdf_reading.blitBandToSurface(&canvas, surf, rect);
+            image_enhance.blitBandToSurfaceEnhanced(&canvas, surf, rect, self.enhance, if (fs.active) &fs else null);
             band_y += cur_h;
         }
         return true;

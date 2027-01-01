@@ -18,7 +18,12 @@ const png_mod = @import("img_png_decode.zig");
 const webp_mod = @import("img_webp_vp8l.zig");
 const vp8_mod = @import("img_webp_vp8.zig");
 const scaler_mod = @import("img_stream_scaler.zig");
+pub const image_enhance = @import("image_enhance.zig");
 
+pub const ImageEnhancePreset = image_enhance.ImageEnhancePreset;
+pub const ImageEnhanceSettings = image_enhance.ImageEnhanceSettings;
+pub const ImageDitherMode = image_enhance.ImageDitherMode;
+pub const fs_error_buf_len = image_enhance.fs_error_buf_len;
 pub const JpegState = jpeg_mod.JpegState;
 pub const decodeJpegToGray8WithState = jpeg_mod.decodeJpegToGray8WithState;
 pub const decodeJpegToGray8 = jpeg_mod.decodeJpegToGray8;
@@ -71,6 +76,22 @@ pub const ImageInfo = struct {
     }
 };
 pub const DitherMode = enum(u8) { bayer4x4 = 0, floyd_steinberg = 1, nearest = 2 };
+
+pub fn ditherModeFromEnhance(mode: ImageDitherMode) DitherMode {
+    return switch (mode) {
+        .nearest => .nearest,
+        .floyd_steinberg => .floyd_steinberg,
+        .bayer4x4 => .bayer4x4,
+    };
+}
+
+pub fn enhanceDitherFromDecoder(mode: DitherMode) ImageDitherMode {
+    return switch (mode) {
+        .nearest => .nearest,
+        .floyd_steinberg => .floyd_steinberg,
+        .bayer4x4 => .bayer4x4,
+    };
+}
 pub const ScaleMode = enum(u8) { fit_contain = 0, fit_cover = 1, stretch = 2, fit_width = 3 };
 pub const CropRect = struct { x: u16 = 0, y: u16 = 0, w: u16 = 0, h: u16 = 0 };
 pub const HalfCrop = enum(u8) { none = 0, left_half = 1, right_half = 2 };
@@ -87,6 +108,8 @@ pub const DecodeOptions = struct {
     rotate_90: bool = false,
     /// Required for `.floyd_steinberg`: at least `2 * dst_rect.w` signed error cells.
     fs_error_buf: ?[]i16 = null,
+    /// Optional image legibility enhancement (levels, gamma, contrast, 3x3 embolden).
+    enhance: ImageEnhanceSettings = .{},
 };
 
 /// Zero-heap host callback for streaming a single CBZ page entry into caller scratch.
@@ -110,6 +133,7 @@ pub const SpreadOptions = struct {
     zoom: ZoomViewport = .{},
     rotate_90: bool = false,
     fs_error_buf: ?[]i16 = null,
+    enhance: ImageEnhanceSettings = .{},
 };
 
 const PNG_SIG = png_mod.PNG_SIG;
@@ -178,6 +202,65 @@ pub noinline fn decodeImageToGray4(bytes: []const u8, dst: *ui_gfx.Surface, dst_
     const safe_g8: []u8 = if (!scaler_mod.slicesOverlap(bytes, gray8_scratch)) gray8_scratch else &.{};
     const safe_dec: []u8 = if (!scaler_mod.slicesOverlap(bytes, decode_scratch)) decode_scratch else &.{};
 
+    const out_r = plan_preview.out_rect;
+    const stage_bytes: usize = @as(usize, out_r.w) * @as(usize, out_r.h);
+    const need_fs_stage = builtin.os.tag == .freestanding and opts.dither == .floyd_steinberg and dst.format == .gray4 and
+        opts.fs_error_buf != null and opts.fs_error_buf.?.len >= @as(usize, out_r.w) * 2;
+    const want_stage = !opts.rotate_90 and (!opts.enhance.isIdentity() or need_fs_stage);
+
+    if (want_stage and stage_bytes > 0 and safe_g8.len >= stage_bytes) {
+        const g8_tail = safe_g8[stage_bytes..];
+        var s_buf: []u8 = &.{};
+        var w_buf: []u8 = &.{};
+        if (g8_tail.len >= sink_need) {
+            s_buf = g8_tail[0..sink_need];
+            w_buf = if (safe_dec.len > g8_tail.len - sink_need) safe_dec else g8_tail[sink_need..];
+        } else if (safe_dec.len >= sink_need) {
+            s_buf = safe_dec[0..sink_need];
+            w_buf = safe_dec[sink_need..];
+        }
+        if (s_buf.len >= sink_need) {
+            const stage_px = safe_g8[0..stage_bytes];
+            var stage_surf = ui_gfx.Surface.init(out_r.w, out_r.h, stage_px, .gray8);
+            var stage_opts = opts;
+            stage_opts.dither = .nearest;
+            stage_opts.fs_error_buf = null;
+            var stage_plan = plan_preview;
+            stage_plan.out_rect = stage_surf.bounds();
+            var sink: StreamingViewportSink = undefined;
+            try sink.initWithPlan(iw, ih, &stage_surf, stage_surf.bounds(), stage_plan, stage_opts, s_buf);
+            switch (info.format) {
+                .png => try png_mod.decodePngToSink(bytes, w_buf, &sink),
+                .jpeg => try jpeg_mod.decodeJpegToSink(bytes, w_buf, &sink),
+                .webp => try webp_mod.decodeWebpToSink(bytes, w_buf, &sink),
+                .pgm => try decodePgmToSink(bytes, w_buf, &sink),
+                .unknown => return error.UnsupportedFormat,
+            }
+            if (out_r.w < cl.w or out_r.h < cl.h) {
+                dst.fillRect(cl, ui_gfx.Color.fromGray4(opts.bg_gray4));
+            }
+            if (opts.enhance.embolden_px > 0) {
+                image_enhance.emboldenMinFilter3x3InPlace(stage_px, out_r.w, out_r.h, opts.enhance.embolden_px);
+            }
+            var fs = image_enhance.FsDitherState.init(opts.fs_error_buf, out_r.w);
+            image_enhance.blitGray8RectToSurface(
+                stage_px,
+                out_r.w,
+                0,
+                0,
+                out_r.w,
+                out_r.h,
+                dst,
+                out_r.x,
+                out_r.y,
+                opts.enhance,
+                enhanceDitherFromDecoder(opts.dither),
+                if (fs.active) &fs else null,
+            );
+            return info;
+        }
+    }
+
     var host_sink_fallback: if (builtin.os.tag == .freestanding) [0]u8 else [4096]u8 = undefined;
     var sink_buf: []u8 = &.{};
     var work_buf: []u8 = &.{};
@@ -202,6 +285,9 @@ pub noinline fn decodeImageToGray4(bytes: []const u8, dst: *ui_gfx.Surface, dst_
         .webp => try webp_mod.decodeWebpToSink(bytes, work_buf, &sink),
         .pgm => try decodePgmToSink(bytes, work_buf, &sink),
         .unknown => return error.UnsupportedFormat,
+    }
+    if (!opts.enhance.isLutIdentity()) {
+        image_enhance.applyLutToGray4SurfaceRect(dst, out_r, opts.enhance);
     }
     return info;
 }
@@ -253,6 +339,7 @@ noinline fn renderSpreadHalf(raw: []const u8, explicit_crop: ?CropRect, half_cro
         .zoom = opts.zoom,
         .rotate_90 = opts.rotate_90 and is_left_slot == null,
         .fs_error_buf = opts.fs_error_buf,
+        .enhance = opts.enhance,
     });
 }
 
@@ -296,6 +383,7 @@ noinline fn renderZoomedDualHalf(
         .scale_mode = .stretch,
         .bg_gray4 = opts.bg_gray4,
         .fs_error_buf = opts.fs_error_buf,
+        .enhance = opts.enhance,
     });
 }
 
@@ -536,6 +624,8 @@ pub noinline fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, d
     dst.markDirtyLocal(out);
     const step_x32: u32 = plan.step_x_fp;
     const half32: u32 = FP_ONE >> 1;
+    const lut_val = if (!opts.enhance.isLutIdentity()) opts.enhance.buildLumaLut() else undefined;
+    const has_lut = !opts.enhance.isLutIdentity();
     if (use_fs) {
         const eb = opts.fs_error_buf.?;
         var cur = eb[0..out.w];
@@ -548,18 +638,20 @@ pub noinline fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, d
             @memset(nxt, 0);
             for (0..out.w) |dx_u| {
                 const dx: u16 = @intCast(dx_u);
-                const s_luma = if (downscale) sampleDownscale(src, plan, dx, dy) else sampleBilinearPx(src, plan, rc, ax -| half32);
+                const raw_luma = if (downscale) sampleDownscale(src, plan, dx, dy) else sampleBilinearPx(src, plan, rc, ax -| half32);
+                const s_luma = if (has_lut) lut_val[raw_luma] else raw_luma;
                 ax +%= step_x32;
                 const val: i32 = std.math.clamp(@as(i32, s_luma) + cur[dx], 0, 255);
-                const q4: u4 = @intCast((@as(u32, @intCast(val)) * 15 + 127) / 255);
+                const q4: u4 = image_enhance.quantizeNearestGray4(@intCast(val));
                 const diff: i32 = val - @as(i32, q4) * 17;
-                const e7 = @divTrunc(diff * 7, 16);
                 const e3 = @divTrunc(diff * 3, 16);
                 const e5 = @divTrunc(diff * 5, 16);
+                const e1 = @divTrunc(diff, 16);
+                const e7 = diff - e3 - e5 - e1;
                 if (dx + 1 < out.w) addErrClamp(&cur[dx + 1], e7);
                 if (dx > 0) addErrClamp(&nxt[dx - 1], e3);
                 addErrClamp(&nxt[dx], e5);
-                if (dx + 1 < out.w) addErrClamp(&nxt[dx + 1], diff - e7 - e3 - e5);
+                if (dx + 1 < out.w) addErrClamp(&nxt[dx + 1], e1);
                 dst.setPixelUncheckedDirty(out.x +| dx, out.y +| dy, ui_gfx.Color.fromGray4(q4));
             }
             std.mem.swap([]i16, &cur, &nxt);
@@ -580,19 +672,21 @@ pub noinline fn scaleAndDitherToSurface(src: Gray8Image, dst: *ui_gfx.Surface, d
             for (0..out.w) |dx_u| {
                 const gx = gx0 + dx_u;
                 const px = out.x +| @as(u16, @intCast(dx_u));
-                const luma = sampleBilinearPx(src, plan, rc, ax -| half32);
+                const raw_luma = sampleBilinearPx(src, plan, rc, ax -| half32);
+                const luma = if (has_lut) lut_val[raw_luma] else raw_luma;
                 ax +%= step_x32;
                 if (gx >= dst.fb_w) continue;
-                const q4: u8 = if (opts.dither == .bayer4x4) ui_gfx.bayerGray4(px, py, luma) else (luma >> 4);
+                const q4: u8 = if (opts.dither == .bayer4x4) ui_gfx.bayerGray4(px, py, luma) else image_enhance.quantizeNearestGray4(luma);
                 const bi = gx >> 1;
                 row_dst[bi] = if ((gx & 1) == 0) (row_dst[bi] & 0x0F) | (q4 << 4) else (row_dst[bi] & 0xF0) | q4;
             }
         } else for (0..out.w) |dx_u| {
             const dx: u16 = @intCast(dx_u);
             const px = out.x +| dx;
-            const luma = if (downscale) sampleDownscale(src, plan, dx, dy) else sampleBilinearPx(src, plan, rc, ax -| half32);
+            const raw_luma = if (downscale) sampleDownscale(src, plan, dx, dy) else sampleBilinearPx(src, plan, rc, ax -| half32);
+            const luma = if (has_lut) lut_val[raw_luma] else raw_luma;
             ax +%= step_x32;
-            const col: ui_gfx.Color = if (dst.format == .gray8) ui_gfx.Color.fromGray8(luma) else if (opts.dither == .bayer4x4) ui_gfx.Color.fromGray4(ui_gfx.bayerGray4(px, py, luma)) else ui_gfx.Color.fromGray8(luma);
+            const col: ui_gfx.Color = if (dst.format == .gray8) ui_gfx.Color.fromGray8(luma) else if (opts.dither == .bayer4x4) ui_gfx.Color.fromGray4(ui_gfx.bayerGray4(px, py, luma)) else ui_gfx.Color.fromGray4(image_enhance.quantizeNearestGray4(luma));
             dst.setPixelUncheckedDirty(px, py, col);
         }
     }
@@ -604,6 +698,7 @@ test {
     _ = jpeg_prog_mod;
     _ = webp_mod;
     _ = vp8_mod;
+    _ = image_enhance;
 }
 
 test "detectFormat and PGM P5 decoding with comments, scaling, streaming >65535px, and fault handling" {

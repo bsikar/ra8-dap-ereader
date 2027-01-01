@@ -33,7 +33,7 @@ pub const sdram_stream_zip_io_size: usize = 1024 * 1024;
 pub const sdram_rbook_meta_base: usize = sdram_stream_zip_io_base + sdram_stream_zip_io_size;
 pub const sdram_rbook_meta_size: usize = 256 * 1024;
 pub const sdram_page_cache_slot_bytes: usize = 768 * 1024;
-pub const sdram_page_cache_slots: usize = 8;
+pub const sdram_page_cache_slots: usize = 6;
 pub const sdram_page_cache_base: usize = sdram_rbook_meta_base + sdram_rbook_meta_size;
 pub const sdram_page_cache_size: usize = sdram_page_cache_slots * sdram_page_cache_slot_bytes;
 pub const sdram_rbook_end: usize = sdram_page_cache_base + sdram_page_cache_size;
@@ -67,7 +67,7 @@ pub noinline fn detectStreamEpubRtl(
 }
 
 comptime {
-    if (sdram_rbook_end > assets_cache.base + assets_cache.size)
+    if (sdram_rbook_end > board.linker_scripts.sdram_rodata_base)
         @compileError("hw_rbook_opt SDRAM scratch overflows SDRAM_APP_ASSETS_CACHE");
     if (sdram_rbook_page_size < rbook.default_panel_gray4_bytes)
         @compileError("sdram_rbook_page_size must hold one 1072x1448 gray4 page");
@@ -259,6 +259,21 @@ pub fn RbookAndStreamHost(
         rbook_open: bool = false,
         rbook_generation: u32 = 1,
         page_cache: ReaderMod.cbz_pages.Gray4PageCache = .{},
+        opt_dither: ReaderMod.cbz_decoder.DitherMode = .bayer4x4,
+        opt_enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings = .{},
+        opt_fs_error_buf: [ReaderMod.cbz_decoder.fs_error_buf_len]i16 = @splat(0),
+
+        pub fn setOptimizeDither(self: *Self, mode: ReaderMod.cbz_decoder.DitherMode) void {
+            self.opt_dither = mode;
+            self.opt_enhance.dither_mode = ReaderMod.cbz_decoder.enhanceDitherFromDecoder(mode);
+        }
+
+        pub fn setOptimizeEnhance(self: *Self, enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings) void {
+            var norm = enhance;
+            norm.normalize();
+            self.opt_enhance = norm;
+            self.opt_dither = ReaderMod.cbz_decoder.ditherModeFromEnhance(norm.dither_mode);
+        }
 
         pub fn invalidatePageCache(self: *Self) void {
             self.page_cache.invalidateAll();
@@ -475,6 +490,9 @@ pub fn RbookAndStreamHost(
             io_buf: []u8,
             gray8_buf: []u8,
             decode_buf: []u8,
+            dither: ReaderMod.cbz_decoder.DitherMode = .bayer4x4,
+            enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings = .{},
+            fs_error_buf: ?[]i16 = null,
 
             fn hook(self: *OptPageProvider) rbook.PageProviderHook {
                 return .{ .ctx = @ptrCast(self), .fetch_page_fn = fetchPage };
@@ -493,7 +511,12 @@ pub fn RbookAndStreamHost(
                     rbook.default_panel_h,
                     p.gray8_buf,
                     p.decode_buf,
-                    .{ .dither = .bayer4x4, .scale_mode = .fit_contain },
+                    .{
+                        .dither = p.dither,
+                        .scale_mode = .fit_contain,
+                        .fs_error_buf = p.fs_error_buf,
+                        .enhance = p.enhance,
+                    },
                 ) catch return rbook.Error.IoError;
                 return .{
                     .width = rbook.default_panel_w,
@@ -592,6 +615,9 @@ pub fn RbookAndStreamHost(
                 .io_buf = io_buf,
                 .gray8_buf = gray8_buf,
                 .decode_buf = decode_buf,
+                .dither = self.opt_dither,
+                .enhance = self.opt_enhance,
+                .fs_error_buf = &self.opt_fs_error_buf,
             };
 
             const write_rep = rbook.writeRbookFromPages(
@@ -851,8 +877,8 @@ test "hw_rbook_opt propagates OPF RTL flag and supports 256B nested temp paths" 
 test "hw_rbook_opt SDRAM layout separates stream_zip_io from rbook_io and reclaims 6 MiB page cache" {
     try std.testing.expect(sdram_stream_zip_io_base >= sdram_rbook_io_base + sdram_rbook_io_size);
     try std.testing.expect(sdram_page_cache_base >= sdram_rbook_meta_base + sdram_rbook_meta_size);
-    try std.testing.expectEqual(@as(usize, 8), sdram_page_cache_slots);
-    try std.testing.expectEqual(@as(usize, 6 * 1024 * 1024), sdram_page_cache_size);
+    try std.testing.expectEqual(@as(usize, 6), sdram_page_cache_slots);
+    try std.testing.expectEqual(@as(usize, 6 * 768 * 1024), sdram_page_cache_size);
     try std.testing.expect(sdram_rbook_end <= assets_cache.base + assets_cache.size);
     try std.testing.expectEqual(@as(usize, 1024), max_opt_pages);
 }

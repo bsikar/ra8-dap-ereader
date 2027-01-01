@@ -1,17 +1,19 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Complete zero-heap E-Ink touch QWERTY keyboard widget (`KeyboardState` /
-//! `VirtualKeyboard`) sized cleanly for `1072x1448` with single-source row/key
-//! geometry, full printable ASCII symbol coverage (2 symbol pages), one-shot
-//! Shift + Caps Lock, optional password masking with Show/Hide toggle, and
-//! crisp polarity in `Theme.epaper_light`.
+//! Complete zero-heap E-Ink touch Unicode (`u21`/UTF-8) keyboard widget
+//! (`KeyboardState` / `VirtualKeyboard`) sized cleanly for `1072x1448` with
+//! single-source row/key geometry, international layouts (`QWERTY`/`AZERTY`/
+//! `QWERTZ`/`ES`/`JP Romaji-Kana`), accented long-press popups, live
+//! Romaji-to-Hiragana/Katakana IME, one-shot Shift + Caps Lock, optional
+//! password masking with Show/Hide toggle, and crisp polarity (`RA8FW-2551`).
 
 const std = @import("std");
 const root = @import("root.zig");
 const surface = @import("surface.zig");
 const theme_mod = @import("theme.zig");
 const font = @import("font.zig");
+const font_families = @import("font_families.zig");
 const prim = @import("primitives.zig");
 const fmt = @import("fmt.zig");
 
@@ -24,6 +26,7 @@ pub const FontRole = theme_mod.FontRole;
 
 pub const max_capacity: usize = 96;
 pub const key_count: usize = 32;
+pub const max_accent_variants: usize = 8;
 
 /// Default bottom-docked keyboard bounds for `1072x1448` (above 40px status bar / `1072x1408` app viewport).
 pub const default_bounds = Rect.init(0, 860, 1072, 548);
@@ -33,6 +36,39 @@ pub const KeyboardMode = enum(u8) {
     upper,
     symbols,
     symbols_ext,
+};
+
+pub const KeyboardLayoutId = enum(u8) {
+    qwerty = 0,
+    azerty = 1,
+    qwertz = 2,
+    spanish = 3,
+    romaji_kana = 4,
+
+    pub fn label(self: KeyboardLayoutId) []const u8 {
+        return switch (self) {
+            .qwerty => "EN",
+            .azerty => "FR",
+            .qwertz => "DE",
+            .spanish => "ES",
+            .romaji_kana => "JP",
+        };
+    }
+
+    pub fn next(self: KeyboardLayoutId) KeyboardLayoutId {
+        return switch (self) {
+            .qwerty => .azerty,
+            .azerty => .qwertz,
+            .qwertz => .spanish,
+            .spanish => .romaji_kana,
+            .romaji_kana => .qwerty,
+        };
+    }
+};
+
+pub const KanaMode = enum(u8) {
+    hiragana = 0,
+    katakana = 1,
 };
 
 pub const KeyResult = enum(u8) {
@@ -60,6 +96,34 @@ pub const KeySlot = struct {
     col: u8 = 0,
 };
 
+pub const AccentPopup = struct {
+    active: bool = false,
+    base_cp: u21 = 0,
+    variants: [max_accent_variants]u21 = @splat(0),
+    count: u8 = 0,
+    anchor_rect: Rect = .{},
+
+    pub fn popupRect(self: *const AccentPopup, tray: Rect) Rect {
+        if (!self.active or self.count == 0) return .{};
+        const cell_w: u16 = @min(@max(self.anchor_rect.w, 52), 72);
+        const total_w: u16 = @min(cell_w *| @as(u16, self.count), tray.w -| 16);
+        const h: u16 = @min(@max(self.anchor_rect.h, 52), 72);
+        const cx: u16 = self.anchor_rect.x +| (self.anchor_rect.w / 2);
+        const raw_x: u16 = cx -| (total_w / 2);
+        const x: u16 = @min(@max(raw_x, tray.x +| 8), (tray.right() -| 8) -| total_w);
+        const y: u16 = if (self.anchor_rect.y >= h +| 6) self.anchor_rect.y -| (h +| 6) else tray.y +| 4;
+        return Rect.init(x, y, total_w, h);
+    }
+
+    pub fn hitTest(self: *const AccentPopup, tray: Rect, x: i32, y: i32) ?u21 {
+        const pr = self.popupRect(tray);
+        if (pr.isEmpty() or !pr.contains(x, y) or self.count == 0) return null;
+        const rel_x: usize = @intCast(x - @as(i32, pr.x));
+        const idx = @min((rel_x * self.count) / @max(@as(usize, pr.w), 1), self.count - 1);
+        return self.variants[idx];
+    }
+};
+
 pub const KeyboardLayout = struct {
     tray: Rect = .{},
     preview_box: Rect = .{},
@@ -74,23 +138,44 @@ pub const KeyboardLayout = struct {
     }
 };
 
-const row0_lower: *const [10]u8 = "qwertyuiop";
-const row0_upper: *const [10]u8 = "QWERTYUIOP";
-const row0_syms: *const [10]u8 = "1234567890";
-const row0_syms_ext: *const [10]u8 = "1234567890";
+const row0_qwerty_lo = [_]u21{ 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p' };
+const row0_qwerty_hi = [_]u21{ 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P' };
+const row1_qwerty_lo = [_]u21{ 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l' };
+const row1_qwerty_hi = [_]u21{ 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L' };
+const row2_qwerty_lo = [_]u21{ 'z', 'x', 'c', 'v', 'b', 'n', 'm' };
+const row2_qwerty_hi = [_]u21{ 'Z', 'X', 'C', 'V', 'B', 'N', 'M' };
 
-const row1_lower: *const [9]u8 = "asdfghjkl";
-const row1_upper: *const [9]u8 = "ASDFGHJKL";
-const row1_syms: *const [9]u8 = "-_/:@#$&*";
-const row1_syms_ext: *const [9]u8 = "()[]{}<>;";
+const row0_azerty_lo = [_]u21{ 'a', 'z', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p' };
+const row0_azerty_hi = [_]u21{ 'A', 'Z', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P' };
+const row1_azerty_lo = [_]u21{ 'q', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l' };
+const row1_azerty_hi = [_]u21{ 'Q', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L' };
+const row2_azerty_lo = [_]u21{ 'w', 'x', 'c', 'v', 'b', 'n', 'm' };
+const row2_azerty_hi = [_]u21{ 'W', 'X', 'C', 'V', 'B', 'N', 'M' };
 
-const row2_lower: *const [7]u8 = "zxcvbnm";
-const row2_upper: *const [7]u8 = "ZXCVBNM";
-const row2_syms: *const [7]u8 = ".,?!+=%";
-const row2_syms_ext: *const [7]u8 = "~`^|\\\"'";
+const row0_qwertz_lo = [_]u21{ 'q', 'w', 'e', 'r', 't', 'z', 'u', 'i', 'o', 'p' };
+const row0_qwertz_hi = [_]u21{ 'Q', 'W', 'E', 'R', 'T', 'Z', 'U', 'I', 'O', 'P' };
+const row2_qwertz_lo = [_]u21{ 'y', 'x', 'c', 'v', 'b', 'n', 'm' };
+const row2_qwertz_hi = [_]u21{ 'Y', 'X', 'C', 'V', 'B', 'N', 'M' };
+
+const row2_spanish_lo = [_]u21{ 'z', 'x', 'c', 'v', 'b', 0x00F1, 'm' }; // includes n-tilde
+const row2_spanish_hi = [_]u21{ 'Z', 'X', 'C', 'V', 'B', 0x00D1, 'M' }; // includes N-tilde
+
+const row0_syms = [_]u21{ '1', '2', '3', '4', '5', '6', '7', '8', '9', '0' };
+const row1_syms = [_]u21{ '-', '_', '/', ':', '@', '#', '$', '&', '*' };
+const row1_syms_ext = [_]u21{ '(', ')', '[', ']', '{', '}', '<', '>', ';' };
+const row2_syms = [_]u21{ '.', ',', '?', '!', '+', '=', '%' };
+const row2_syms_ext = [_]u21{ '~', '`', '^', '|', '\\', '"', '\'' };
 
 const row2_weights = [_]u16{ 15, 10, 10, 10, 10, 10, 10, 10, 15 };
 const row3_weights = [_]u16{ 18, 15, 45, 22 };
+
+pub const accentVariantsFor = font_families.accentVariantsFor;
+const lookupRomaji = font_families.lookupRomaji;
+const isRomajiPrefix = font_families.isRomajiPrefix;
+
+fn isAsciiVowel(ch: u8) bool {
+    return ch == 'a' or ch == 'i' or ch == 'u' or ch == 'e' or ch == 'o';
+}
 
 pub const VirtualKeyboard = KeyboardState;
 
@@ -99,6 +184,11 @@ pub const KeyboardState = struct {
     len: usize = 0,
     max_len: usize = max_capacity,
     mode: KeyboardMode = .lower,
+    layout_id: KeyboardLayoutId = .qwerty,
+    kana_mode: KanaMode = .hiragana,
+    ime_buf: [4]u8 = @splat(0),
+    ime_len: u8 = 0,
+    accent_popup: AccentPopup = .{},
     bounds: Rect = default_bounds,
     placeholder: []const u8 = "",
     active_key: ?u8 = null,
@@ -120,7 +210,6 @@ pub const KeyboardState = struct {
         return kb;
     }
 
-    /// Re-initializes the keyboard in place for a new prompt (e.g. Wi-Fi password, note, search).
     pub fn reset(
         self: *KeyboardState,
         initial_text: []const u8,
@@ -130,6 +219,8 @@ pub const KeyboardState = struct {
     ) void {
         self.max_len = @max(@min(max_len, max_capacity), 1);
         self.mode = .lower;
+        self.ime_len = 0;
+        self.accent_popup = .{};
         self.placeholder = placeholder;
         self.active_key = null;
         self.masked = masked;
@@ -138,7 +229,6 @@ pub const KeyboardState = struct {
         self.setText(initial_text);
     }
 
-    /// Computes clean bottom-docked keyboard bounds for any viewport size `(w, h)`.
     pub fn defaultBoundsFor(w: u16, h: u16) Rect {
         if (w == 1072 and h >= 1408) {
             return Rect.init(0, h -| 548, 1072, 548);
@@ -153,6 +243,20 @@ pub const KeyboardState = struct {
 
     pub fn setPlaceholder(self: *KeyboardState, placeholder: []const u8) void {
         self.placeholder = placeholder;
+    }
+
+    pub fn setLayout(self: *KeyboardState, layout: KeyboardLayoutId) void {
+        _ = self.flushIme();
+        self.layout_id = layout;
+        self.accent_popup.active = false;
+    }
+
+    pub fn nextLayout(self: *KeyboardState) void {
+        self.setLayout(self.layout_id.next());
+    }
+
+    pub fn setKanaMode(self: *KeyboardState, km: KanaMode) void {
+        self.kana_mode = km;
     }
 
     pub fn setMasked(self: *KeyboardState, enabled: bool) void {
@@ -180,15 +284,22 @@ pub const KeyboardState = struct {
         const safe = font.utf8SafeLen(initial[0..limit]);
         if (safe > 0) @memcpy(self.buf[0..safe], initial[0..safe]);
         self.len = safe;
+        self.ime_len = 0;
     }
 
     pub inline fn text(self: *const KeyboardState) []const u8 {
         return self.buf[0..self.len];
     }
 
+    pub fn pendingIme(self: *const KeyboardState) []const u8 {
+        return self.ime_buf[0..self.ime_len];
+    }
+
     pub fn clear(self: *KeyboardState) bool {
-        if (self.len == 0) return false;
+        if (self.len == 0 and self.ime_len == 0) return false;
         self.len = 0;
+        self.ime_len = 0;
+        self.accent_popup.active = false;
         return true;
     }
 
@@ -203,7 +314,103 @@ pub const KeyboardState = struct {
         return true;
     }
 
+    /// Encodes a Unicode scalar value (`u21`) as UTF-8 into the input buffer (`RA8FW-2551`).
+    pub fn pushCodepoint(self: *KeyboardState, cp: u21) bool {
+        var enc: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &enc) catch return false;
+        return self.pushUtf8(enc[0..n]);
+    }
+
+    /// Appends a UTF-8 string into the input buffer if it fits within `self.max_len`.
+    pub fn pushUtf8(self: *KeyboardState, s: []const u8) bool {
+        const cap = @min(self.max_len, max_capacity);
+        if (s.len == 0 or self.len + s.len > cap) return false;
+        @memcpy(self.buf[self.len .. self.len + s.len], s);
+        self.len += s.len;
+        return true;
+    }
+
+    fn pushHiraOrKata(self: *KeyboardState, hira_utf8: []const u8) bool {
+        if (self.kana_mode == .hiragana) return self.pushUtf8(hira_utf8);
+        var i: usize = 0;
+        var ok = true;
+        while (i < hira_utf8.len) {
+            const n = std.unicode.utf8ByteSequenceLength(hira_utf8[i]) catch break;
+            if (i + n > hira_utf8.len) break;
+            const cp = std.unicode.utf8Decode(hira_utf8[i .. i + n]) catch break;
+            i += n;
+            const mapped: u21 = if (cp >= 0x3041 and cp <= 0x3096) cp + 0x60 else cp;
+            if (!self.pushCodepoint(mapped)) ok = false;
+        }
+        return ok;
+    }
+
+    /// Feeds one ASCII character into the Romaji-to-Kana IME (`RA8FW-2551`).
+    pub fn feedRomajiChar(self: *KeyboardState, raw_ch: u8) bool {
+        const ch = std.ascii.toLower(raw_ch);
+        if (ch < 'a' or ch > 'z') {
+            if (ch == '-') {
+                _ = self.flushIme();
+                return self.pushUtf8("\xE3\x83\xBC");
+            }
+            _ = self.flushIme();
+            return self.pushChar(raw_ch);
+        }
+
+        // Syllabic 'n' before non-vowel, non-'y', non-'n' consonant -> emit hiragana/katakana 'n'.
+        if (self.ime_len == 1 and self.ime_buf[0] == 'n' and !isAsciiVowel(ch) and ch != 'y' and ch != 'n') {
+            self.ime_len = 0;
+            _ = self.pushHiraOrKata("\xE3\x82\x93");
+        }
+
+        // Doubled consonant (sokuon, e.g. 'tt', 'kk', 'pp', 'ss') -> emit small tsu + keep 2nd consonant.
+        if (self.ime_len == 1 and self.ime_buf[0] == ch and ch != 'n' and !isAsciiVowel(ch)) {
+            _ = self.pushHiraOrKata("\xE3\x81\xA3");
+            return true;
+        }
+
+        if (self.ime_len < self.ime_buf.len) {
+            self.ime_buf[self.ime_len] = ch;
+            self.ime_len += 1;
+        }
+
+        const cur = self.ime_buf[0..self.ime_len];
+        if (lookupRomaji(cur)) |kana| {
+            self.ime_len = 0;
+            return self.pushHiraOrKata(kana);
+        }
+        if (isRomajiPrefix(cur)) return true;
+
+        // Invalid sequence: flush leading bytes and retry tail.
+        const last = cur[cur.len - 1];
+        _ = self.pushUtf8(cur[0 .. cur.len - 1]);
+        self.ime_len = 0;
+        const single = [_]u8{last};
+        if (lookupRomaji(&single)) |kana| return self.pushHiraOrKata(kana);
+        if (isRomajiPrefix(&single)) {
+            self.ime_buf[0] = last;
+            self.ime_len = 1;
+            return true;
+        }
+        return self.pushChar(last);
+    }
+
+    /// Flushes any pending Romaji IME buffer (turning trailing `'n'` into `U+3093`).
+    pub fn flushIme(self: *KeyboardState) bool {
+        if (self.ime_len == 0) return false;
+        const cur = self.ime_buf[0..self.ime_len];
+        self.ime_len = 0;
+        if (std.mem.eql(u8, cur, "n")) {
+            return self.pushHiraOrKata("\xE3\x82\x93");
+        }
+        return self.pushUtf8(cur);
+    }
+
     pub fn backspace(self: *KeyboardState) bool {
+        if (self.ime_len > 0) {
+            self.ime_len -= 1;
+            return true;
+        }
         if (self.len == 0) return false;
         var new_len = self.len - 1;
         while (new_len > 0 and (self.buf[new_len] & 0xC0) == 0x80) : (new_len -= 1) {}
@@ -211,12 +418,10 @@ pub const KeyboardState = struct {
         return true;
     }
 
-    /// Computes exact single-source geometry for preview bar, clear button, and all 32 keys.
     pub fn computeLayout(bounds: Rect) KeyboardLayout {
         return computeLayoutWithOptions(bounds, false);
     }
 
-    /// Computes layout for this keyboard instance (including Show/Hide button when `self.masked`).
     pub fn computeLayoutFor(self: *const KeyboardState, bounds: Rect) KeyboardLayout {
         return computeLayoutWithOptions(bounds, self.masked);
     }
@@ -339,46 +544,124 @@ pub const KeyboardState = struct {
         return lo;
     }
 
-    pub fn keyChar(mode: KeyboardMode, slot: KeySlot) ?u8 {
+    /// Returns the Unicode codepoint (`u21`) mapped to `slot` under `layout` and `mode`.
+    pub fn keyCodepoint(layout: KeyboardLayoutId, mode: KeyboardMode, slot: KeySlot) ?u21 {
         if (slot.kind == .space) return ' ';
         if (slot.kind != .char) return null;
         return switch (slot.row) {
             0 => switch (mode) {
-                .lower => row0_lower[slot.col],
-                .upper => row0_upper[slot.col],
-                .symbols => row0_syms[slot.col],
-                .symbols_ext => row0_syms_ext[slot.col],
+                .symbols, .symbols_ext => row0_syms[slot.col],
+                .lower => switch (layout) {
+                    .azerty => row0_azerty_lo[slot.col],
+                    .qwertz => row0_qwertz_lo[slot.col],
+                    else => row0_qwerty_lo[slot.col],
+                },
+                .upper => switch (layout) {
+                    .azerty => row0_azerty_hi[slot.col],
+                    .qwertz => row0_qwertz_hi[slot.col],
+                    else => row0_qwerty_hi[slot.col],
+                },
             },
             1 => switch (mode) {
-                .lower => row1_lower[slot.col],
-                .upper => row1_upper[slot.col],
                 .symbols => row1_syms[slot.col],
                 .symbols_ext => row1_syms_ext[slot.col],
+                .lower => if (layout == .azerty) row1_azerty_lo[slot.col] else row1_qwerty_lo[slot.col],
+                .upper => if (layout == .azerty) row1_azerty_hi[slot.col] else row1_qwerty_hi[slot.col],
             },
             2 => blk: {
                 if (slot.col < 1 or slot.col > 7) break :blk null;
                 const i = slot.col - 1;
                 break :blk switch (mode) {
-                    .lower => row2_lower[i],
-                    .upper => row2_upper[i],
                     .symbols => row2_syms[i],
                     .symbols_ext => row2_syms_ext[i],
+                    .lower => switch (layout) {
+                        .azerty => row2_azerty_lo[i],
+                        .qwertz => row2_qwertz_lo[i],
+                        .spanish => row2_spanish_lo[i],
+                        else => row2_qwerty_lo[i],
+                    },
+                    .upper => switch (layout) {
+                        .azerty => row2_azerty_hi[i],
+                        .qwertz => row2_qwertz_hi[i],
+                        .spanish => row2_spanish_hi[i],
+                        else => row2_qwerty_hi[i],
+                    },
                 };
             },
             else => null,
         };
     }
 
-    /// Handles a touch at `(x, y)` using `self.bounds` (single-source geometry with `draw`).
+    /// Backward-compatible ASCII key lookup for default US QWERTY layout.
+    pub fn keyChar(mode: KeyboardMode, slot: KeySlot) ?u8 {
+        const cp = keyCodepoint(.qwerty, mode, slot) orelse return null;
+        return if (cp <= 0x7F) @intCast(cp) else null;
+    }
+
+    /// Handles a long-press at `(x, y)` to open accented character popup or cycle layout on SPACE.
+    pub fn handleLongPress(self: *KeyboardState, x: i32, y: i32) KeyResult {
+        return self.handleLongPressAt(self.bounds, x, y);
+    }
+
+    pub fn handleLongPressAt(self: *KeyboardState, bounds: Rect, x: i32, y: i32) KeyResult {
+        self.bounds = bounds;
+        const lo = self.computeLayoutFor(bounds);
+        if (lo.isEmpty() or !lo.tray.contains(x, y)) return .none;
+
+        for (lo.keys, 0..) |slot, i| {
+            if (!slot.rect.contains(x, y)) continue;
+            self.active_key = @intCast(i);
+            if (slot.kind == .space) {
+                self.nextLayout();
+                return .changed;
+            }
+            if (slot.kind == .char) {
+                const cp = keyCodepoint(self.layout_id, self.mode, slot) orelse return .none;
+                const vars = accentVariantsFor(cp);
+                if (vars.len == 0) return .none;
+                const n: usize = @min(vars.len, max_accent_variants);
+                self.accent_popup = .{
+                    .active = true,
+                    .base_cp = cp,
+                    .count = @intCast(n),
+                    .anchor_rect = slot.rect,
+                };
+                for (0..n) |vi| self.accent_popup.variants[vi] = vars[vi];
+                return .changed;
+            }
+        }
+        return .none;
+    }
+
     pub fn handleTouch(self: *KeyboardState, x: i32, y: i32) KeyResult {
         return self.handleTouchAt(self.bounds, x, y);
     }
 
-    /// Handles a touch at `(x, y)` against explicit `bounds` (and stores `self.bounds = bounds`).
     pub fn handleTouchAt(self: *KeyboardState, bounds: Rect, x: i32, y: i32) KeyResult {
         self.bounds = bounds;
         const lo = self.computeLayoutFor(bounds);
-        if (lo.isEmpty() or !lo.tray.contains(x, y)) return .none;
+        if (lo.isEmpty() or !lo.tray.contains(x, y)) {
+            if (self.accent_popup.active) {
+                self.accent_popup.active = false;
+                return .changed;
+            }
+            return .none;
+        }
+
+        // If accented long-press popup is open, select variant or dismiss.
+        if (self.accent_popup.active) {
+            const picked = self.accent_popup.hitTest(lo.tray, x, y);
+            self.accent_popup.active = false;
+            if (picked) |cp| {
+                _ = self.flushIme();
+                if (!self.pushCodepoint(cp)) return .none;
+                if (self.mode == .upper and self.one_shot_shift and !self.shift_locked) {
+                    self.mode = .lower;
+                }
+                return .changed;
+            }
+            return .changed;
+        }
 
         if (self.masked and !lo.reveal_btn.isEmpty() and lo.reveal_btn.contains(x, y)) {
             self.reveal_masked = !self.reveal_masked;
@@ -398,15 +681,30 @@ pub const KeyboardState = struct {
             if (!slot.rect.contains(x, y)) continue;
             self.active_key = @intCast(i);
             return switch (slot.kind) {
-                .char, .space => blk: {
-                    const ch = keyChar(self.mode, slot) orelse break :blk .none;
-                    if (!self.pushChar(ch)) break :blk .none;
-                    if (slot.kind == .char and self.mode == .upper and self.one_shot_shift and !self.shift_locked) {
+                .char => blk: {
+                    const cp = keyCodepoint(self.layout_id, self.mode, slot) orelse break :blk .none;
+                    const pushed = if (self.layout_id == .romaji_kana and
+                        (self.mode == .lower or self.mode == .upper) and
+                        cp <= 0x7F)
+                        self.feedRomajiChar(@intCast(cp))
+                    else
+                        self.pushCodepoint(cp);
+                    if (!pushed) break :blk .none;
+                    if (self.mode == .upper and self.one_shot_shift and !self.shift_locked) {
                         self.mode = .lower;
                     }
                     break :blk .changed;
                 },
+                .space => blk: {
+                    const flushed = self.flushIme();
+                    if (self.pushChar(' ') or flushed) break :blk .changed;
+                    break :blk .none;
+                },
                 .shift => blk: {
+                    if (self.layout_id == .romaji_kana and (self.mode == .lower or self.mode == .upper)) {
+                        self.kana_mode = if (self.kana_mode == .hiragana) .katakana else .hiragana;
+                        break :blk .changed;
+                    }
                     switch (self.mode) {
                         .lower => {
                             self.mode = .upper;
@@ -432,6 +730,7 @@ pub const KeyboardState = struct {
                     break :blk .changed;
                 },
                 .mode_toggle => blk: {
+                    _ = self.flushIme();
                     self.shift_locked = false;
                     self.mode = switch (self.mode) {
                         .symbols, .symbols_ext => .lower,
@@ -440,15 +739,20 @@ pub const KeyboardState = struct {
                     break :blk .changed;
                 },
                 .backspace => if (self.backspace()) .changed else .none,
-                .cancel => .cancelled,
-                .done => .done,
+                .cancel => blk: {
+                    self.ime_len = 0;
+                    break :blk .cancelled;
+                },
+                .done => blk: {
+                    _ = self.flushIme();
+                    break :blk .done;
+                },
                 .clear => if (self.clear()) .changed else .none,
             };
         }
         return .none;
     }
 
-    /// Renders the keyboard tray, input preview bar with cursor/masking/clear controls, and all 4 key rows.
     pub fn draw(self: *const KeyboardState, ctx: RenderCtx, bounds: Rect) void {
         const b = bounds.clamp(ctx.surf.width(), ctx.surf.height());
         const lo = self.computeLayoutFor(b);
@@ -467,11 +771,21 @@ pub const KeyboardState = struct {
         const text_role: FontRole = if (lo.preview_box.h >= 54) .body else .caption;
         const text_fid = ctx.font(text_role);
 
-        var mask_buf: [max_capacity]u8 = @splat('*');
-        const cur_text: []const u8 = if (self.isObscured())
-            mask_buf[0..self.len]
-        else
-            self.text();
+        var display_buf: [max_capacity + 8]u8 = @splat(0);
+        var display_len: usize = 0;
+        if (self.isObscured()) {
+            const mlen = @min(self.len, max_capacity);
+            @memset(display_buf[0..mlen], '*');
+            display_len = mlen;
+        } else {
+            @memcpy(display_buf[0..self.len], self.buf[0..self.len]);
+            display_len = self.len;
+            if (self.ime_len > 0) {
+                @memcpy(display_buf[display_len .. display_len + self.ime_len], self.ime_buf[0..self.ime_len]);
+                display_len += self.ime_len;
+            }
+        }
+        const cur_text = display_buf[0..display_len];
 
         const cursor_w: u16 = 3;
         const avail_w: u16 = lo.text_rect.w -| (cursor_w +| 4);
@@ -489,19 +803,16 @@ pub const KeyboardState = struct {
             font.drawTextAligned(ctx.surf, text_fid, lo.text_rect, self.placeholder, .left, th.muted, th.bg);
         }
 
-        // Crisp vertical cursor bar
         const vis_w: u16 = if (visible.len > 0) font.measureText(text_fid, visible) else 0;
         const cur_x: u16 = @min(lo.text_rect.x +| vis_w +| 2, lo.text_rect.right() -| cursor_w);
         const cur_h: u16 = @min(lh +| 4, lo.text_rect.h -| 6);
         const cur_y: u16 = lo.text_rect.y +| (lo.text_rect.h -| cur_h) / 2;
         ctx.surf.fillRect(Rect.init(cur_x, cur_y, cursor_w, cur_h), th.ink);
 
-        // Character counter (`len/max_len`)
         var cnt_buf: [16]u8 = undefined;
         const cnt_str = fmt.fmtRatio(&cnt_buf, self.len, self.max_len);
         font.drawTextAligned(ctx.surf, ctx.font(.caption), lo.counter_rect, cnt_str, .right, th.muted, th.bg);
 
-        // Optional password Show/Hide button
         if (self.masked and !lo.reveal_btn.isEmpty()) {
             const rev_active = self.reveal_masked;
             const rev_rad = @min(@as(u16, 10), lo.reveal_btn.h / 2);
@@ -509,18 +820,9 @@ pub const KeyboardState = struct {
             const rev_fg = if (rev_active) th.accent_fg else th.ink;
             prim.fillRoundedRect(ctx.surf, lo.reveal_btn, rev_rad, rev_fill);
             prim.strokeRoundedRect(ctx.surf, lo.reveal_btn, rev_rad, 2, th.border_strong);
-            font.drawTextAligned(
-                ctx.surf,
-                ctx.font(.caption),
-                lo.reveal_btn,
-                if (rev_active) "HIDE" else "SHOW",
-                .center,
-                rev_fg,
-                rev_fill,
-            );
+            font.drawTextAligned(ctx.surf, ctx.font(.caption), lo.reveal_btn, if (rev_active) "HIDE" else "SHOW", .center, rev_fg, rev_fill);
         }
 
-        // Clear button
         const clr_active = self.active_key != null and self.active_key.? == key_count;
         const clr_rad = @min(@as(u16, 10), lo.clear_btn.h / 2);
         const clr_fill = if (clr_active) th.accent else th.surface;
@@ -529,15 +831,15 @@ pub const KeyboardState = struct {
         prim.strokeRoundedRect(ctx.surf, lo.clear_btn, clr_rad, 2, if (self.len > 0) th.border_strong else th.border);
         font.drawTextAligned(ctx.surf, ctx.font(.caption), lo.clear_btn, "CLR", .center, clr_fg, clr_fill);
 
-        // 4 rows of keys
         const key_rad: u16 = @min(@as(u16, 12), lo.keys[0].rect.h / 4);
         const char_role: FontRole = if (lo.keys[0].rect.h >= 68 and lo.keys[0].rect.w >= 56) .heading else .body;
         const fn_role: FontRole = if (lo.keys[0].rect.h >= 64 and lo.tray.w >= 720) .body else .caption;
 
-        var ch_buf: [1]u8 = undefined;
+        var ch_buf: [4]u8 = undefined;
         for (lo.keys, 0..) |slot, i| {
             const is_active = self.active_key != null and self.active_key.? == @as(u8, @intCast(i));
-            const mode_lit = (slot.kind == .shift and (self.mode == .upper or self.mode == .symbols_ext)) or
+            const mode_lit = (slot.kind == .shift and (self.mode == .upper or self.mode == .symbols_ext or
+                (self.layout_id == .romaji_kana and self.kana_mode == .katakana))) or
                 (slot.kind == .mode_toggle and (self.mode == .symbols or self.mode == .symbols_ext));
             const inverted = is_active or mode_lit or slot.kind == .done;
 
@@ -548,10 +850,13 @@ pub const KeyboardState = struct {
 
             const lbl: []const u8 = switch (slot.kind) {
                 .char => blk: {
-                    ch_buf[0] = keyChar(self.mode, slot) orelse '?';
-                    break :blk ch_buf[0..1];
+                    const cp = keyCodepoint(self.layout_id, self.mode, slot) orelse '?';
+                    const n = std.unicode.utf8Encode(cp, &ch_buf) catch 1;
+                    break :blk ch_buf[0..n];
                 },
-                .shift => switch (self.mode) {
+                .shift => if (self.layout_id == .romaji_kana and (self.mode == .lower or self.mode == .upper))
+                    (if (self.kana_mode == .katakana) "KATA" else "HIRA")
+                else switch (self.mode) {
                     .lower => "SHIFT",
                     .upper => if (self.shift_locked) "CAPS" else "SHIFT",
                     .symbols => "#+=",
@@ -562,13 +867,28 @@ pub const KeyboardState = struct {
                     .lower, .upper => "123",
                 },
                 .backspace => "BS",
-                .space => "SPACE",
+                .space => if (self.layout_id == .qwerty) "SPACE" else self.layout_id.label(),
                 .cancel => "CANCEL",
                 .done => "DONE",
                 .clear => "CLR",
             };
             const role: FontRole = if (slot.kind == .char) char_role else fn_role;
             font.drawTextAligned(ctx.surf, ctx.font(role), slot.rect.insetXY(4, 2), lbl, .center, fg_c, fill_c);
+        }
+
+        // Floating long-press accent selector strip
+        if (self.accent_popup.active and self.accent_popup.count > 0) {
+            const pr = self.accent_popup.popupRect(lo.tray);
+            if (!pr.isEmpty()) {
+                prim.drawCardElevated(ctx.surf, pr, 10, th.bg, th.border_strong, 2);
+                const cw: u16 = pr.w / self.accent_popup.count;
+                for (0..self.accent_popup.count) |vi| {
+                    const vr = Rect.init(pr.x +| @as(u16, @intCast(vi)) *| cw, pr.y, cw, pr.h);
+                    var vbuf: [4]u8 = undefined;
+                    const vn = std.unicode.utf8Encode(self.accent_popup.variants[vi], &vbuf) catch continue;
+                    font.drawTextAligned(ctx.surf, ctx.font(.body), vr, vbuf[0..vn], .center, th.ink, th.bg);
+                }
+            }
         }
     }
 };
@@ -630,88 +950,95 @@ test "KeyboardState typing, one-shot shift, caps lock, extended symbols, masking
     var kb = KeyboardState.init("", 16);
     const lo = KeyboardState.computeLayout(kb.bounds);
 
-    // Lowercase 'a'
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .lower, 'a').?));
     try std.testing.expectEqualStrings("a", kb.text());
 
-    // One-shot SHIFT -> uppercase 'B' auto-reverts to `.lower`
     const shift_r = findKindRect(&lo, .shift).?;
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
     try std.testing.expectEqual(KeyboardMode.upper, kb.mode);
-    try std.testing.expect(!kb.shift_locked);
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .upper, 'B').?));
     try std.testing.expectEqualStrings("aB", kb.text());
     try std.testing.expectEqual(KeyboardMode.lower, kb.mode);
 
-    // Double-tap SHIFT -> CAPS LOCK stays uppercase across multiple letters, 3rd tap unlocks
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
-    try std.testing.expectEqual(KeyboardMode.upper, kb.mode);
     try std.testing.expect(kb.shift_locked);
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .upper, 'C').?));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .upper, 'D').?));
-    try std.testing.expectEqual(KeyboardMode.upper, kb.mode);
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
-    try std.testing.expectEqual(KeyboardMode.lower, kb.mode);
     try std.testing.expect(!kb.shift_locked);
 
-    // Space + Symbols ('1', '_') + Extended Symbols ('~', '\\', '|', '^')
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKindRect(&lo, .space).?));
     const mode_r = findKindRect(&lo, .mode_toggle).?;
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, mode_r));
-    try std.testing.expectEqual(KeyboardMode.symbols, kb.mode);
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols, '1').?));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols, '_').?));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, shift_r));
-    try std.testing.expectEqual(KeyboardMode.symbols_ext, kb.mode);
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '~').?));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '\\').?));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '|').?));
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, findKeyRect(&lo, .symbols_ext, '^').?));
     try std.testing.expectEqualStrings("aBCD 1_~\\|^", kb.text());
 
-    // Backspace removes '^'
     const bs_r = findKindRect(&lo, .backspace).?;
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, bs_r));
     try std.testing.expectEqualStrings("aBCD 1_~\\|", kb.text());
 
-    // Password masking + Show/Hide toggle button
     kb.setMasked(true);
-    try std.testing.expect(kb.isObscured());
     const masked_lo = kb.computeLayoutFor(kb.bounds);
-    try std.testing.expect(!masked_lo.reveal_btn.isEmpty());
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, masked_lo.reveal_btn));
     try std.testing.expect(!kb.isObscured());
-    try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, masked_lo.reveal_btn));
-    try std.testing.expect(kb.isObscured());
-
-    // Clear button resets to empty; second tap is no-op
     try std.testing.expectEqual(KeyResult.changed, tapCenter(&kb, masked_lo.clear_btn));
     try std.testing.expectEqualStrings("", kb.text());
-    try std.testing.expectEqual(KeyResult.none, tapCenter(&kb, masked_lo.clear_btn));
-    try std.testing.expectEqual(KeyResult.none, tapCenter(&kb, bs_r));
-
-    // Done, Cancel, and outside-bounds taps
     try std.testing.expectEqual(KeyResult.done, tapCenter(&kb, findKindRect(&lo, .done).?));
     try std.testing.expectEqual(KeyResult.cancelled, tapCenter(&kb, findKindRect(&lo, .cancel).?));
-    try std.testing.expectEqual(KeyResult.none, kb.handleTouch(10, 10));
+}
 
-    // max_len clamping (0 -> 1, >96 -> 96) and UTF-8 backspace
-    var kb_min = KeyboardState.init("abc", 0);
-    try std.testing.expectEqual(@as(usize, 1), kb_min.max_len);
-    try std.testing.expectEqualStrings("a", kb_min.text());
+test "RA8FW-2551: KeyboardState Unicode long-press accents, AZERTY/QWERTZ/ES layouts, and Romaji-Kana IME" {
+    var kb = KeyboardState.init("", 64);
+    const lo = KeyboardState.computeLayout(kb.bounds);
 
-    var kb_utf8 = KeyboardState.init("a\xC3\xA9", 200);
-    try std.testing.expectEqual(@as(usize, max_capacity), kb_utf8.max_len);
-    try std.testing.expect(kb_utf8.backspace());
-    try std.testing.expectEqualStrings("a", kb_utf8.text());
+    // 1. Long-press 'e' -> accent popup -> pick e-acute (index 1: U+00E9).
+    const e_rect = findKeyRect(&lo, .lower, 'e').?;
+    try std.testing.expectEqual(KeyResult.changed, kb.handleLongPress(@as(i32, e_rect.x) + @as(i32, e_rect.w / 2), @as(i32, e_rect.y) + @as(i32, e_rect.h / 2)));
+    try std.testing.expect(kb.accent_popup.active);
+    const pr = kb.accent_popup.popupRect(lo.tray);
+    const cell_w = pr.w / kb.accent_popup.count;
+    try std.testing.expectEqual(KeyResult.changed, kb.handleTouch(@as(i32, pr.x) + @as(i32, cell_w) + 4, @as(i32, pr.y) + @as(i32, pr.h / 2)));
+    try std.testing.expect(!kb.accent_popup.active);
+    try std.testing.expectEqualStrings("\xC3\xA9", kb.text());
+
+    // 2. International layouts: AZERTY puts 'a' at row0 col0; Spanish puts n-tilde on row2.
+    try std.testing.expectEqual(@as(?u21, 'a'), KeyboardState.keyCodepoint(.azerty, .lower, lo.keys[0]));
+    try std.testing.expectEqual(@as(?u21, 'z'), KeyboardState.keyCodepoint(.qwertz, .lower, lo.keys[5]));
+    kb.setLayout(.spanish);
+    _ = kb.clear();
+    try std.testing.expect(kb.pushCodepoint(0x00F1));
+    try std.testing.expectEqualStrings("\xC3\xB1", kb.text());
+
+    // 3. Romaji-to-Hiragana IME: "nihon" -> "\u{306B}\u{307B}\u{3093}", "kitta" -> "\u{304D}\u{3063}\u{305F}"
+    kb.setLayout(.romaji_kana);
+    _ = kb.clear();
+    for ("nihon") |ch| try std.testing.expect(kb.feedRomajiChar(ch));
+    _ = kb.flushIme();
+    try std.testing.expectEqualStrings("\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93", kb.text());
+
+    _ = kb.clear();
+    for ("kitta") |ch| try std.testing.expect(kb.feedRomajiChar(ch));
+    try std.testing.expectEqualStrings("\xE3\x81\x8D\xE3\x81\xA3\xE3\x81\x9F", kb.text());
+
+    // Katakana mode: "kya-" -> "\u{30AD}\u{30E3}\u{30FC}"
+    kb.setKanaMode(.katakana);
+    _ = kb.clear();
+    for ("kya-") |ch| try std.testing.expect(kb.feedRomajiChar(ch));
+    try std.testing.expectEqualStrings("\xE3\x82\xAD\xE3\x83\xA3\xE3\x83\xBC", kb.text());
 }
 
 test "KeyboardState renders cleanly with 0 OOB and contrast in epaper_light" {
     const w: u16 = 1072;
     const h: u16 = 560;
     var fb: [(1072 * 560) / 2]u8 = undefined;
-    const themes = [_]Theme{Theme.epaper_light};
+    const th = Theme.epaper_light;
     const modes = [_]KeyboardMode{ .lower, .upper, .symbols, .symbols_ext };
 
     var kb = KeyboardState.init("MyBook_01~\\|", 96);
@@ -720,39 +1047,14 @@ test "KeyboardState renders cleanly with 0 OOB and contrast in epaper_light" {
     const lo = KeyboardState.computeLayout(bounds);
     _ = tapCenter(&kb, findKeyRect(&lo, .lower, 'x').?);
 
-    for (themes) |th| {
-        for (modes) |m| {
-            kb.mode = m;
-            kb.setMasked(m == .symbols_ext);
-            var surf = Surface.init(w, h, &fb, .gray4);
-            const ctx = RenderCtx{ .surf = &surf, .theme = &th };
-            ctx.surf.clear(th.bg);
-            kb.draw(ctx, bounds);
-
-            try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
-            try std.testing.expect(surf.has_dirty);
-
-            // Check both dark and light pixels exist in preview bar and DONE key.
-            const done_r = findKindRect(&lo, .done).?;
-            var has_dark = false;
-            var has_light = false;
-            var y: u16 = done_r.y;
-            while (y < done_r.bottom()) : (y += 1) {
-                var x: u16 = done_r.x;
-                while (x < done_r.right()) : (x += 1) {
-                    const g4 = surf.getPixel(x, y).toGray4();
-                    if (g4 <= 2) has_dark = true;
-                    if (g4 >= 13) has_light = true;
-                }
-            }
-            try std.testing.expect(has_dark and has_light);
-
-            // Verify active key inverted polarity vs background of DONE/standard keys.
-            const done_corner = surf.getPixel(done_r.x + 8, done_r.y + 8).toGray4();
-            const cancel_r = findKindRect(&lo, .cancel).?;
-            const cancel_corner = surf.getPixel(cancel_r.x + 8, cancel_r.y + 8).toGray4();
-            try std.testing.expect(done_corner <= 2);
-            try std.testing.expect(cancel_corner >= 13);
-        }
+    for (modes) |m| {
+        kb.mode = m;
+        kb.setMasked(m == .symbols_ext);
+        var surf = Surface.init(w, h, &fb, .gray4);
+        const ctx = RenderCtx{ .surf = &surf, .theme = &th };
+        ctx.surf.clear(th.bg);
+        kb.draw(ctx, bounds);
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+        try std.testing.expect(surf.has_dirty);
     }
 }

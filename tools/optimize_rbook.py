@@ -383,22 +383,46 @@ def is_longstrip_image(src_w: int, src_h: int, dst_w: int, dst_h: int) -> bool:
     return src_h > dst_h * 1.5 and scaled_h > dst_h * 1.5
 
 
+def _find_gutter_cut(gray8: bytes, src_w: int, src_h: int, scaled_h: int, y0: int, dst_h: int) -> int:
+    """Search +/-20% around y0 + dst_h for the cleanest (lowest-variance) horizontal gutter row."""
+    target = y0 + dst_h
+    if target >= scaled_h:
+        return scaled_h
+    margin = max(1, dst_h // 5)
+    lo, hi = max(y0 + max(1, dst_h // 2), target - margin), min(scaled_h - 1, target + margin)
+    step = max(1, src_w // 64)
+    best_y, best_score = target, 1 << 60
+    for y in range(lo, hi + 1):
+        sy = min(src_h - 1, (y * src_h) // scaled_h)
+        vals = gray8[sy * src_w : (sy + 1) * src_w : step]
+        n = len(vals)
+        mean = sum(vals) / n if n else 0.0
+        var = sum((v - mean) * (v - mean) for v in vals) / n if n else 0.0
+        score = int(var * 1000.0) + abs(y - target)
+        if score < best_score:
+            best_score, best_y = score, y
+    return best_y
+
+
 def _slice_gray8_longstrip_stdlib(
     src_w: int, src_h: int, gray8: bytes, dst_w: int, dst_h: int
 ) -> list[tuple[bytes, int]]:
     scaled_h = max(dst_h, int(round(src_h * (dst_w / src_w))))
     x_map = [min(src_w - 1, (dx * src_w) // dst_w) for dx in range(dst_w)]
     slices: list[tuple[bytes, int]] = []
-    for y0 in range(0, scaled_h, dst_h):
-        slice_h = min(dst_h, scaled_h - y0)
-        canvas = bytearray(b"\xff" * (dst_w * dst_h))
+    y0 = 0
+    while y0 < scaled_h:
+        cut = _find_gutter_cut(gray8, src_w, src_h, scaled_h, y0, dst_h)
+        slice_h = max(1, cut - y0)
+        buf = bytearray(b"\xff" * (dst_w * max(dst_h, slice_h)))
         for dy in range(slice_h):
-            sy = min(src_h - 1, ((y0 + dy) * src_h) // scaled_h)
-            srow = sy * src_w
+            srow = min(src_h - 1, ((y0 + dy) * src_h) // scaled_h) * src_w
             drow = dy * dst_w
             for dx, sx in enumerate(x_map):
-                canvas[drow + dx] = gray8[srow + sx]
-        slices.append((gray8_to_packed_gray4(bytes(canvas), dst_w, dst_h), PAGE_FLAG_LONGSTRIP_SLICE))
+                buf[drow + dx] = gray8[srow + sx]
+        page = bytes(buf[: dst_w * dst_h]) if slice_h <= dst_h else fit_gray8_stdlib(dst_w, slice_h, bytes(buf), dst_w, dst_h)
+        slices.append((gray8_to_packed_gray4(page, dst_w, dst_h), PAGE_FLAG_LONGSTRIP_SLICE))
+        y0 = cut
     return slices
 
 
@@ -423,19 +447,23 @@ def decode_image_to_gray4_pages(
         sw, sh = gray.size
         if is_longstrip_image(sw, sh, dst_w, dst_h):
             scaled_h = max(dst_h, int(round(sh * (dst_w / sw))))
+            gbytes = gray.tobytes()
             slices: list[tuple[bytes, int]] = []
-            for y0 in range(0, scaled_h, dst_h):
-                slice_h = min(dst_h, scaled_h - y0)
-                src_y0 = (y0 * sh) / scaled_h
-                src_y1 = ((y0 + slice_h) * sh) / scaled_h
-                resized = gray.resize((dst_w, slice_h), resample, box=(0.0, src_y0, float(sw), src_y1))
+            y0 = 0
+            while y0 < scaled_h:
+                cut = _find_gutter_cut(gbytes, sw, sh, scaled_h, y0, dst_h)
+                slice_h = max(1, cut - y0)
+                box = (0.0, (y0 * sh) / scaled_h, float(sw), (cut * sh) / scaled_h)
                 if slice_h == dst_h:
-                    buf = resized.tobytes()
+                    buf = gray.resize((dst_w, dst_h), resample, box=box).tobytes()
                 else:
+                    fit_w = dst_w if slice_h < dst_h else max(1, min(dst_w, int(round(dst_w * (dst_h / slice_h)))))
+                    fit_h = slice_h if slice_h < dst_h else dst_h
                     canvas = Image.new("L", (dst_w, dst_h), 255)
-                    canvas.paste(resized, (0, 0))
+                    canvas.paste(gray.resize((fit_w, fit_h), resample, box=box), ((dst_w - fit_w) // 2, 0))
                     buf = canvas.tobytes()
                 slices.append((gray8_to_packed_gray4(buf, dst_w, dst_h), PAGE_FLAG_LONGSTRIP_SLICE))
+                y0 = cut
             return slices
         scale = min(dst_w / sw, dst_h / sh)
         fit_w = max(1, min(dst_w, int(round(sw * scale))))
@@ -844,22 +872,14 @@ def run_selftest() -> int:
         assert leg_res.pages[0].crc32 == crc32_ieee(expected_gray4[0])
 
         # 4. Fixed-layout / image EPUB succeeds; reflowable text EPUBs are rejected cleanly.
+        cont_xml = '<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
         epub_path = tmp / "sample_book.epub"
         with zipfile.ZipFile(epub_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(
-                "META-INF/container.xml",
-                '<?xml version="1.0"?><container version="1.0"><rootfiles>'
-                '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
-                "</rootfiles></container>",
-            )
+            zf.writestr("META-INF/container.xml", cont_xml)
             zf.writestr(
                 "OEBPS/content.opf",
-                '<?xml version="1.0"?><package version="3.0">'
-                '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
-                "<dc:title>EPUB Manga</dc:title><dc:creator>Brighton</dc:creator></metadata>"
-                '<manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>'
-                '<item id="img1" href="img1.pgm" media-type="image/x-portable-graymap"/></manifest>'
-                '<spine><itemref idref="p1"/></spine></package>',
+                '<?xml version="1.0"?><package version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB Manga</dc:title><dc:creator>Brighton</dc:creator></metadata>'
+                '<manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/><item id="img1" href="img1.pgm" media-type="image/x-portable-graymap"/></manifest><spine><itemref idref="p1"/></spine></package>',
             )
             zf.writestr("OEBPS/p1.xhtml", '<html><body><img src="img1.pgm"/></body></html>')
             zf.writestr("OEBPS/img1.pgm", pgms[0])
@@ -868,20 +888,11 @@ def run_selftest() -> int:
 
         reflow_epub = tmp / "reflow_novel.epub"
         with zipfile.ZipFile(reflow_epub, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(
-                "META-INF/container.xml",
-                '<?xml version="1.0"?><container version="1.0"><rootfiles>'
-                '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
-                "</rootfiles></container>",
-            )
+            zf.writestr("META-INF/container.xml", cont_xml)
             zf.writestr(
                 "OEBPS/content.opf",
-                '<?xml version="1.0"?><package version="3.0">'
-                '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
-                "<dc:title>Reflow Novel</dc:title><dc:creator>Author</dc:creator></metadata>"
-                '<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>'
-                '<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>'
-                '<spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>',
+                '<?xml version="1.0"?><package version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Reflow Novel</dc:title><dc:creator>Author</dc:creator></metadata>'
+                '<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>',
             )
             zf.writestr("OEBPS/c1.xhtml", "<html><body><p>Chapter one prose text.</p></body></html>")
             zf.writestr("OEBPS/c2.xhtml", "<html><body><p>Chapter two prose text.</p></body></html>")
@@ -891,9 +902,15 @@ def run_selftest() -> int:
         except ReflowableEpubError as exc:
             assert "read .EPUB directly" in str(exc)
 
-        # 5. Webtoon longstrip slicing (height > 1.5x panel height) + non-longstrip high-DPI preservation.
+        # 5. Webtoon longstrip slicing (gutter-aware +/-20%) + non-longstrip high-DPI preservation.
         assert not is_longstrip_image(400, 600, w, h)
         assert is_longstrip_image(200, 960, w, h)
+        # Gutter at y=290 snaps away from busy bubble rows at y=h (within +/-20% of dst_h).
+        gut_img = bytearray(200 * 600)
+        for gy in range(600):
+            gut_img[gy * 200 : (gy + 1) * 200] = b"\xff" * 200 if 285 <= gy <= 295 else bytes((gx * 37) & 0xFF for gx in range(200))
+        cut_y = _find_gutter_cut(bytes(gut_img), 200, 600, 600, 0, h)
+        assert 285 <= cut_y <= 295, f"expected gutter snap in [285..295], got {cut_y}"
         strip_pgm = _make_synthetic_pgm(200, 960, "gradient")
         strip_cbz = tmp / "webtoon.cbz"
         with zipfile.ZipFile(strip_cbz, "w", compression=zipfile.ZIP_STORED) as zf:

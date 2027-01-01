@@ -69,7 +69,13 @@ pub fn resolveBookDocHash(ctrl: anytype, book_id: u32, out: *[sync_mod.max_doc_h
 }
 
 pub fn persistPosition(ctrl: anytype, pos: SavedPosition) void {
-    _ = ctrl.shelf.updateProgress(pos.book_id, pos.page_index, ctrl.engine.total_pages, pos.timestamp_s) catch {};
+    const total_pages: u32 = if (ctrl.engine.book_open and ctrl.engine.book_id == pos.book_id)
+        @max(ctrl.engine.total_pages, 1)
+    else if (ctrl.shelf.findBook(pos.book_id)) |b|
+        @max(b.total_pages, 1)
+    else
+        @max(pos.page_index +| 1, 1);
+    _ = ctrl.shelf.updateProgress(pos.book_id, pos.page_index, total_pages, pos.timestamp_s) catch {};
     upsertSavedPosition(&ctrl.saved_positions, &ctrl.saved_position_count, pos);
 
     var doc_hash_buf: [sync_mod.max_doc_hash_len]u8 = undefined;

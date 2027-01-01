@@ -43,6 +43,16 @@ pub const render_annotations = @import("render_annotations.zig");
 pub const text_selection = @import("text_selection.zig");
 pub const highlight_render = @import("highlight_render.zig");
 pub const book_search_runner = @import("book_search_runner.zig");
+pub const library_series = @import("library_series.zig");
+pub const vocab_ui = @import("vocab_ui.zig");
+pub const study_ui = @import("study_ui.zig");
+pub const epub_rich = @import("epub_rich.zig");
+pub const translate_ui = @import("translate_ui.zig");
+pub const loupe = @import("loupe.zig");
+pub const image_enhance = @import("image_enhance.zig");
+pub const guided_panels = @import("guided_panels.zig");
+pub const longstrip = @import("longstrip.zig");
+pub const cbr_stream = @import("cbr_stream.zig");
 
 pub const SdDict = sd_dict.SdDict;
 pub const StarDictReader = sd_dict.StarDictReader;
@@ -166,5 +176,15 @@ test {
     _ = text_selection;
     _ = highlight_render;
     _ = book_search_runner;
+    _ = library_series;
+    _ = vocab_ui;
+    _ = study_ui;
+    _ = epub_rich;
+    _ = translate_ui;
+    _ = loupe;
+    _ = image_enhance;
+    _ = guided_panels;
+    _ = longstrip;
+    _ = cbr_stream;
     _ = @import("deep_hardening.zig");
 }

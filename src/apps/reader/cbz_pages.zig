@@ -16,9 +16,13 @@ const reader_mod = @import("reader.zig");
 const comic_info_mod = @import("comic_info.zig");
 const longstrip_mod = @import("longstrip.zig");
 const zoom_blit_mod = @import("zoom_blit.zig");
+const image_enhance = @import("image_enhance.zig");
+const loupe_mod = @import("loupe.zig");
 
 pub const CbzPageLoaderHook = decoder.CbzPageLoaderHook;
 pub const DecodeError = decoder.DecodeError;
+pub const ImageEnhanceSettings = image_enhance.ImageEnhanceSettings;
+pub const ImageDitherMode = image_enhance.ImageDitherMode;
 
 /// Draws fixed-layout page pixels into `page_rect`; returns true when the page was drawn.
 pub const ImagePageHook = struct {
@@ -38,6 +42,8 @@ pub const CbzRenderBuffers = struct {
     gray8_scratch: []u8,
     decode_scratch: []u8 = &.{},
     dither: decoder.DitherMode = .bayer4x4,
+    fs_error_buf: ?[]i16 = null,
+    enhance: image_enhance.ImageEnhanceSettings = .{},
 };
 
 /// Zero-heap, fixed-slot decoded `gray4` SDRAM page cache shared by CBZ, PDF/DjVu, and `.RBOOK`.
@@ -290,6 +296,33 @@ pub const CbzPageRenderer = struct {
     last_error: ?DecodeError = null,
     last_error_info: ?RenderErrorInfo = null,
     pages_drawn: u32 = 0,
+    enhance: image_enhance.ImageEnhanceSettings = .{},
+    dither_override: ?decoder.DitherMode = null,
+    fs_error_buf: [image_enhance.fs_error_buf_len]i16 = @splat(0),
+
+    pub fn setEnhance(self: *CbzPageRenderer, settings: image_enhance.ImageEnhanceSettings) void {
+        var norm = settings;
+        norm.normalize();
+        self.enhance = norm;
+        self.dither_override = decoder.ditherModeFromEnhance(norm.dither_mode);
+        self.bumpGeneration();
+    }
+
+    pub fn setDitherMode(self: *CbzPageRenderer, mode: decoder.DitherMode) void {
+        self.dither_override = mode;
+        self.enhance.dither_mode = decoder.enhanceDitherFromDecoder(mode);
+        self.bumpGeneration();
+    }
+
+    pub fn effectiveDither(self: *const CbzPageRenderer) decoder.DitherMode {
+        if (self.dither_override) |m| return m;
+        if (self.bufs) |b| return b.dither;
+        return decoder.ditherModeFromEnhance(self.enhance.dither_mode);
+    }
+
+    fn effectiveFsBuf(self: *CbzPageRenderer, bufs: CbzRenderBuffers) []i16 {
+        return bufs.fs_error_buf orelse &self.fs_error_buf;
+    }
 
     pub fn formatErrorMessage(self: *const CbzPageRenderer, out: []u8) []const u8 {
         const err = self.last_error orelse {
@@ -344,15 +377,19 @@ pub const CbzPageRenderer = struct {
         const tag_cov: u64 = if (cbz.cover_single) @as(u64, 1) << 5 else 0;
         const tag_cnt: u64 = @as(u64, @intCast(cbz.page_count)) << 8;
         const p0_off: u64 = if (cbz.page_count > 0) cbz.pages[0].archive_offset else 0;
-        return self.cache_book_tag ^ tag_rtl ^ tag_mode ^ tag_wide ^ tag_cov ^ tag_cnt ^ (p0_off << 24) ^ zoom_blit_mod.zoomCacheTag(zoom);
+        const tag_dith: u64 = @as(u64, @backingInt(self.effectiveDither())) << 6;
+        const tag_gut: u64 = @as(u64, cbz.gutter_crop_pct) << 18;
+        return self.cache_book_tag ^ tag_rtl ^ tag_mode ^ tag_wide ^ tag_cov ^ tag_dith ^ tag_cnt ^ tag_gut ^
+            (p0_off << 24) ^ zoom_blit_mod.zoomCacheTag(zoom) ^ self.enhance.cacheHash();
     }
 
-    noinline fn drawSpreadSlot(cbz: *const cbz_mod.CbzAdapter, slot: cbz_mod.SpreadSlot, hook: CbzPageLoaderHook, bufs: CbzRenderBuffers, zoom: reader_mod.ZoomState, rot90: bool, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) DecodeError!void {
+    noinline fn drawSpreadSlot(self: *CbzPageRenderer, cbz: *const cbz_mod.CbzAdapter, slot: cbz_mod.SpreadSlot, hook: CbzPageLoaderHook, bufs: CbzRenderBuffers, zoom: reader_mod.ZoomState, rot90: bool, surf: *ui_gfx.Surface, rect: ui_gfx.Rect) DecodeError!void {
         const p0 = &cbz.pages[slot.primary_page];
         const secondary: ?decoder.SpreadPageRef = if (slot.secondary_page) |si|
             .{ .entry_offset = cbz.pages[si].archive_offset, .compressed_size = cbz.pages[si].compressed_size }
         else
             null;
+        const eff_enhance = if (!self.enhance.isIdentity()) self.enhance else bufs.enhance;
         return decoder.loadAndCompositeSpread(
             hook,
             .{ .entry_offset = p0.archive_offset, .compressed_size = p0.compressed_size, .half_crop = mapHalfCrop(slot.half_split) },
@@ -364,10 +401,12 @@ pub const CbzPageRenderer = struct {
             bufs.decode_scratch,
             .{
                 .rtl = cbz.rtl,
-                .gutter_crop_pct = slot.gutter_crop_pct,
-                .dither = bufs.dither,
+                .gutter_crop_pct = if (slot.gutter_crop_pct > 0) slot.gutter_crop_pct else eff_enhance.gutter_crop_pct,
+                .dither = self.effectiveDither(),
                 .zoom = .{ .scale_pct = zoom.scale_pct, .pan_x = zoom.pan_x, .pan_y = zoom.pan_y },
                 .rotate_90 = rot90,
+                .fs_error_buf = self.effectiveFsBuf(bufs),
+                .enhance = eff_enhance,
             },
         );
     }
@@ -412,7 +451,7 @@ pub const CbzPageRenderer = struct {
 
         const p0 = &cbz.pages[slot.primary_page];
         const rot90 = (cbz.wide_spread_mode == .rotate_90) and slot.is_landscape_solo and slot.secondary_page == null;
-        drawSpreadSlot(cbz, slot, hook, bufs, zoom, rot90, surf, rect) catch |err| {
+        self.drawSpreadSlot(cbz, slot, hook, bufs, zoom, rot90, surf, rect) catch |err| {
             return self.failErr(err, p0.width_px, p0.fullHeightPx(), slot.primary_page);
         };
 
@@ -441,7 +480,8 @@ pub const CbzPageRenderer = struct {
         const bufs = self.bufs orelse return self.failErr(error.BufferTooSmall, 0, 0, 0);
         const hook = self.effectiveLoader() orelse return self.failErr(error.IoFailed, 0, 0, 0);
         var err_out: ?DecodeError = null;
-        const ok = longstrip_mod.compositeLongstripViewportWithErr(
+        const eff_enhance = if (!self.enhance.isIdentity()) self.enhance else bufs.enhance;
+        const ok = longstrip_mod.compositeLongstripViewportEnhanced(
             cbz,
             hook,
             global_y,
@@ -451,7 +491,9 @@ pub const CbzPageRenderer = struct {
             bufs.io_scratch,
             bufs.gray8_scratch,
             bufs.decode_scratch,
-            bufs.dither,
+            self.effectiveDither(),
+            eff_enhance,
+            self.effectiveFsBuf(bufs),
             &err_out,
         );
         if (ok) {
@@ -478,7 +520,7 @@ pub const CbzPageRenderer = struct {
         const dst = cache.allocSlot(book_tag, page_u32, self.page_generation, width, height, needed) orelse return false;
         @memset(dst, 0xFF);
         var surf = ui_gfx.Surface.init(width, height, dst, .gray4);
-        drawSpreadSlot(cbz, slot, hook, bufs, .{}, false, &surf, surf.bounds()) catch {
+        self.drawSpreadSlot(cbz, slot, hook, bufs, .{}, false, &surf, surf.bounds()) catch {
             cache.invalidateBook(book_tag);
             return false;
         };
@@ -602,6 +644,11 @@ fn testLfh(comptime method: u16, comptime name: []const u8, comptime payload: []
     @memcpy(out[30..][0..name.len], name);
     @memcpy(out[30 + name.len ..][0..payload.len], payload);
     return out;
+}
+
+test {
+    _ = loupe_mod;
+    _ = longstrip_mod;
 }
 
 test "cbz_pages readLocalEntry: stored, deflate stored-block, and fault injection" {

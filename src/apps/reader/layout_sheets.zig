@@ -126,6 +126,7 @@ pub const DictActionBarLayout = struct {
     pills: [4]Rect,
     color_bar: Rect = .{},
     color_pills: [6]Rect = @splat(.{}),
+    vocab_pill: Rect = .{},
 
     /// All 6 `HighlightColor` options (preserving index 1 = `.blue` for existing callers).
     pub const color_choices = [_]annotations_mod.HighlightColor{ .yellow, .blue, .pink, .green, .orange, .underline };
@@ -153,7 +154,11 @@ pub const DictActionBarLayout = struct {
                 color_pills[ci] = cin.gridCell(6, 1, @intCast(ci), 0, 4, 0);
             }
         }
-        return .{ .bar = bar, .pills = pills, .color_bar = color_bar, .color_pills = color_pills };
+        const vocab_pill = if (popup_bounds.w >= 200 and popup_bounds.h >= 72)
+            Rect.init(popup_bounds.right() -| 96, popup_bounds.y +| 8, 86, 32).clamp(w, h)
+        else
+            Rect{};
+        return .{ .bar = bar, .pills = pills, .color_bar = color_bar, .color_pills = color_pills, .vocab_pill = vocab_pill };
     }
 };
 
@@ -497,5 +502,232 @@ pub const InBookSearchLayout = struct {
         const y_u32: u32 = @as(u32, self.list_area.y) + @as(u32, @intCast(slot)) * row_pitch;
         if (y_u32 + row_height > @as(u32, self.list_area.y) + self.list_area.h) return null;
         return Rect.init(self.list_area.x, @intCast(y_u32), self.list_area.w, row_height);
+    }
+};
+
+pub const SortDropdownLayout = struct {
+    menu: Rect,
+    rows: [7]Rect,
+
+    pub fn compute(sort_pill: Rect, w: u16, h: u16) SortDropdownLayout {
+        const mw: u16 = @min(@max(sort_pill.w +| 40, 200), w -| 24);
+        const row_h: u16 = 44;
+        const mh: u16 = row_h * 7 + 8;
+        const mx: u16 = if (sort_pill.right() >= mw) sort_pill.right() -| mw else 12;
+        const my: u16 = @min(sort_pill.bottom() +| 4, h -| mh -| 8);
+        const menu = Rect.init(mx, my, mw, mh).clamp(w, h);
+        var rows: [7]Rect = @splat(.{});
+        for (0..7) |i| {
+            rows[i] = Rect.init(menu.x +| 4, menu.y +| 4 +| @as(u16, @intCast(i)) * row_h, menu.w -| 8, row_h -| 2).clamp(w, h);
+        }
+        return .{ .menu = menu, .rows = rows };
+    }
+};
+
+pub const ReadingQuickStripLayout = struct {
+    bar: Rect,
+    bookmark_pill: Rect,
+    refresh_pill: Rect,
+    stats_pill: Rect,
+    pin_pill: Rect,
+    // Contextual fixed-layout tools (Loupe, Crop, 2-Col, Rotate, Lock Zoom)
+    loupe_pill: Rect,
+    crop_pill: Rect,
+    twocol_pill: Rect,
+    rotate_pill: Rect,
+    lock_zoom_pill: Rect,
+    // Floating return pill (`<- Back to Ch. X p.Y`) & next-volume banner
+    jump_back_pill: Rect,
+    next_vol_banner: Rect,
+    next_vol_open_btn: Rect,
+    next_vol_dismiss_btn: Rect,
+    // Interactive zoom minimap aligned to page_rect
+    minimap_box: Rect,
+    minimap_thumb: Rect,
+    minimap_badge: Rect,
+
+    pub fn compute(w: u16, h: u16, page_rect: Rect, hud_bar: Rect, rtl: bool, is_fixed: bool) ReadingQuickStripLayout {
+        const y0: u16 = hud_bar.bottom() +| 4;
+        const bar_h: u16 = 42;
+        const bar = Rect.init(12, y0, w -| 24, bar_h).clamp(w, h);
+        const gap: u16 = if (w < 640) 4 else 8;
+        const count: u16 = if (is_fixed) 9 else 4;
+        var slots: [9]Rect = @splat(.{});
+        for (0..count) |i| {
+            slots[i] = bar.gridCell(count, 1, @intCast(i), 0, gap, 0);
+        }
+
+        const jb_w: u16 = @min(220, w -| 32);
+        const jb_y: u16 = if (page_rect.bottom() >= 52) page_rect.bottom() -| 48 else h -| 96;
+        const jump_back_pill = Rect.init(page_rect.x +| 12, jb_y, jb_w, 38).clamp(w, h);
+
+        const nv_w: u16 = @min(w -| 32, 640);
+        const nv_x: u16 = (w -| nv_w) / 2;
+        const nv_y: u16 = if (page_rect.bottom() >= 110) page_rect.bottom() -| 104 else h -| 152;
+        const next_vol_banner = Rect.init(nv_x, nv_y, nv_w, 56).clamp(w, h);
+        const next_vol_dismiss_btn = Rect.init(next_vol_banner.right() -| 50, next_vol_banner.y +| 10, 40, 36).clamp(w, h);
+        const next_vol_open_btn = Rect.init(next_vol_dismiss_btn.x -| 124, next_vol_banner.y +| 10, 116, 36).clamp(w, h);
+
+        const map_w: u16 = 132;
+        const map_h: u16 = 168;
+        var minimap_box = Rect{};
+        var minimap_thumb = Rect{};
+        var minimap_badge = Rect{};
+        if (page_rect.w >= map_w + 24 and page_rect.h >= map_h + 24) {
+            const mx: u16 = if (rtl) (page_rect.x +| 14) else (page_rect.right() -| (map_w +| 14));
+            const my: u16 = page_rect.bottom() -| (map_h +| 14);
+            minimap_box = Rect.init(mx, my, map_w, map_h);
+            minimap_thumb = Rect.init(mx +| 6, my +| 6, map_w -| 12, map_h -| 34);
+            minimap_badge = Rect.init(mx +| 6, minimap_box.bottom() -| 28, map_w -| 12, 24);
+        }
+
+        return .{
+            .bar = bar,
+            .bookmark_pill = slots[0],
+            .refresh_pill = slots[1],
+            .stats_pill = slots[2],
+            .pin_pill = slots[3],
+            .loupe_pill = if (is_fixed) slots[4] else .{},
+            .crop_pill = if (is_fixed) slots[5] else .{},
+            .twocol_pill = if (is_fixed) slots[6] else .{},
+            .rotate_pill = if (is_fixed) slots[7] else .{},
+            .lock_zoom_pill = if (is_fixed) slots[8] else .{},
+            .jump_back_pill = jump_back_pill,
+            .next_vol_banner = next_vol_banner,
+            .next_vol_open_btn = next_vol_open_btn,
+            .next_vol_dismiss_btn = next_vol_dismiss_btn,
+            .minimap_box = minimap_box,
+            .minimap_thumb = minimap_thumb,
+            .minimap_badge = minimap_badge,
+        };
+    }
+};
+
+pub const DisplayExtrasLayout = struct {
+    refresh_now_btn: Rect,
+    waveform_pills: [4]Rect,
+    footer_info_pills: [4]Rect,
+    stats_btn: Rect,
+    orient_btn: Rect,
+
+    pub fn compute(w: u16, h: u16, gc16_card: Rect, footer_card: Rect, dark_row: Rect) DisplayExtrasLayout {
+        _ = h;
+        const pad_x: u16 = if (w < 640) 14 else 24;
+        const refresh_now_btn = if (!gc16_card.isEmpty())
+            Rect.init(gc16_card.right() -| 176, gc16_card.y +| 4, 162, 26)
+        else
+            Rect{};
+        var waveform_pills: [4]Rect = @splat(.{});
+        if (!gc16_card.isEmpty() and gc16_card.w >= 320) {
+            const band = Rect.init(gc16_card.x +| 14, gc16_card.bottom() -| 36, gc16_card.w -| 28, 30);
+            for (0..4) |i| waveform_pills[i] = band.gridCell(4, 1, @intCast(i), 0, 6, 0);
+        }
+        var footer_info_pills: [4]Rect = @splat(.{});
+        if (!footer_card.isEmpty() and footer_card.w >= 320) {
+            const fband = Rect.init(footer_card.x +| 14, footer_card.bottom() -| 36, footer_card.w -| 28, 30);
+            for (0..4) |i| footer_info_pills[i] = fband.gridCell(4, 1, @intCast(i), 0, 6, 0);
+        }
+        const stats_btn = if (!dark_row.isEmpty() and dark_row.w >= 400)
+            Rect.init(dark_row.x +| 160, dark_row.y +| 7, 130, 40)
+        else
+            Rect.init(pad_x, 0, 0, 0);
+        const orient_btn = if (!dark_row.isEmpty() and dark_row.w >= 540)
+            Rect.init(stats_btn.right() +| 10, dark_row.y +| 7, 140, 40)
+        else
+            Rect{};
+        return .{
+            .refresh_now_btn = refresh_now_btn,
+            .waveform_pills = waveform_pills,
+            .footer_info_pills = footer_info_pills,
+            .stats_btn = stats_btn,
+            .orient_btn = orient_btn,
+        };
+    }
+};
+
+pub const PageImageSettingsLayout = struct {
+    card: Rect,
+    crop_row: Rect,
+    crop_toggle: Rect,
+    preset_pills: [4]Rect,
+    dither_pills: [3]Rect,
+    twocol_row: Rect,
+    twocol_toggle: Rect,
+    guided_row: Rect,
+    guided_toggle: Rect,
+    lock_zoom_row: Rect,
+    lock_zoom_toggle: Rect,
+    longstrip_row: Rect,
+    longstrip_toggle: Rect,
+    rtl_row: Rect,
+    rtl_toggle: Rect,
+    spread_pills: [3]Rect,
+
+    pub fn compute(w: u16, h: u16, body_y: u16) PageImageSettingsLayout {
+        const pad_x: u16 = if (w < 640) 14 else 24;
+        const row_w: u16 = w -| (pad_x * 2);
+        const card = Rect.init(pad_x, body_y, row_w, h -| (body_y +| 16)).clamp(w, h);
+        const ix = card.x +| 14;
+        const iw = card.w -| 28;
+        var y = card.y +| 12;
+        const row_h: u16 = 48;
+        const gap: u16 = 8;
+
+        const crop_row = Rect.init(ix, y, iw, row_h).clamp(w, h);
+        const crop_toggle = Rect.init(crop_row.right() -| 96, crop_row.y +| 2, 96, 44).clamp(w, h);
+        y +|= row_h +| gap;
+
+        var preset_pills: [4]Rect = @splat(.{});
+        const pband = Rect.init(ix, y +| 22, iw, 36).clamp(w, h);
+        for (0..4) |i| preset_pills[i] = pband.gridCell(4, 1, @intCast(i), 0, 6, 0);
+        y +|= 66;
+
+        var dither_pills: [3]Rect = @splat(.{});
+        const dband = Rect.init(ix, y +| 22, iw, 36).clamp(w, h);
+        for (0..3) |i| dither_pills[i] = dband.gridCell(3, 1, @intCast(i), 0, 8, 0);
+        y +|= 66;
+
+        const twocol_row = Rect.init(ix, y, iw, row_h).clamp(w, h);
+        const twocol_toggle = Rect.init(twocol_row.right() -| 96, twocol_row.y +| 2, 96, 44).clamp(w, h);
+        y +|= row_h +| gap;
+
+        const guided_row = Rect.init(ix, y, iw, row_h).clamp(w, h);
+        const guided_toggle = Rect.init(guided_row.right() -| 96, guided_row.y +| 2, 96, 44).clamp(w, h);
+        y +|= row_h +| gap;
+
+        const lock_zoom_row = Rect.init(ix, y, iw, row_h).clamp(w, h);
+        const lock_zoom_toggle = Rect.init(lock_zoom_row.right() -| 96, lock_zoom_row.y +| 2, 96, 44).clamp(w, h);
+        y +|= row_h +| gap;
+
+        const longstrip_row = Rect.init(ix, y, iw, row_h).clamp(w, h);
+        const longstrip_toggle = Rect.init(longstrip_row.right() -| 96, longstrip_row.y +| 2, 96, 44).clamp(w, h);
+        y +|= row_h +| gap;
+
+        const rtl_row = Rect.init(ix, y, iw, row_h).clamp(w, h);
+        const rtl_toggle = Rect.init(rtl_row.right() -| 96, rtl_row.y +| 2, 96, 44).clamp(w, h);
+        y +|= row_h +| gap;
+
+        var spread_pills: [3]Rect = @splat(.{});
+        const sband = Rect.init(ix, y +| 20, iw, 36).clamp(w, h);
+        for (0..3) |i| spread_pills[i] = sband.gridCell(3, 1, @intCast(i), 0, 8, 0);
+
+        return .{
+            .card = card,
+            .crop_row = crop_row,
+            .crop_toggle = crop_toggle,
+            .preset_pills = preset_pills,
+            .dither_pills = dither_pills,
+            .twocol_row = twocol_row,
+            .twocol_toggle = twocol_toggle,
+            .guided_row = guided_row,
+            .guided_toggle = guided_toggle,
+            .lock_zoom_row = lock_zoom_row,
+            .lock_zoom_toggle = lock_zoom_toggle,
+            .longstrip_row = longstrip_row,
+            .longstrip_toggle = longstrip_toggle,
+            .rtl_row = rtl_row,
+            .rtl_toggle = rtl_toggle,
+            .spread_pills = spread_pills,
+        };
     }
 };

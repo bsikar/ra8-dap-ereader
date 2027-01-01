@@ -312,10 +312,16 @@ pub fn bodyFontForFamily(family: settings_mod.FontFamily) ui_gfx.FontId {
     };
 }
 
+/// Maps `font_size_pt` (8..48 pt) continuously to glyph pixel height (16..64 px).
+pub fn prosePxHeight(font_size_pt: u8) u8 {
+    const pt: u16 = std.math.clamp(font_size_pt, settings_mod.min_font_size_pt, settings_mod.max_font_size_pt);
+    const px: u16 = (pt * 3 + 1) / 2;
+    return @intCast(std.math.clamp(px, 16, 64));
+}
+
 pub fn bodyFontForSettings(family: settings_mod.FontFamily, font_size_pt: u8, font_bold: bool) ui_gfx.FontId {
-    _ = font_bold;
     return switch (family) {
-        .sans_serif, .monospace => if (font_size_pt <= 14) .sans_18 else if (font_size_pt >= 25) .sans_34_bold else .sans_24,
+        .sans_serif, .monospace => if (font_size_pt <= 14) .sans_18 else if (font_size_pt >= 25 and font_bold) .sans_34_bold else .sans_24,
         .serif, .dyslexic, .cjk_mincho => if (font_size_pt <= 14) .serif_20 else if (font_size_pt <= 18) .serif_24 else if (font_size_pt <= 24) .serif_28 else .serif_34,
     };
 }
@@ -339,9 +345,9 @@ pub fn proseMetricsEx(
     const pad_x: u16 = if (page_w >= 640) 32 else @min(20, page_w / 10);
     const text_w: u16 = @max(page_w -| (pad_x * 2), 16);
     const indent_px: u16 = if (text_w >= 480) 36 else if (text_w >= 240) 20 else 0;
-    const base_lh: u16 = @max(ui_gfx.lineHeight(font), 12);
-    const pt_delta: i16 = @as(i16, font_size_pt) - 16;
-    const extra_pt_gap: u16 = if (pt_delta > 0) @intCast(@divTrunc(pt_delta * 3, 2)) else 0;
+    const cont_px: u16 = prosePxHeight(font_size_pt);
+    const base_lh: u16 = @max(@max(ui_gfx.lineHeight(font), cont_px), 12);
+    const extra_pt_gap: u16 = 0;
     const pct: u32 = std.math.clamp(
         line_spacing_pct,
         settings_mod.min_line_spacing_pct,
@@ -457,19 +463,41 @@ pub fn monoCellWidth(font: ui_gfx.FontId) u16 {
     return ui_gfx.measureText(font, "0") +| 2;
 }
 
+pub fn isEastAsianWide(cp: u21) bool {
+    return isCjkBreakable(cp) or (cp >= 0x20000 and cp <= 0x3FFFF);
+}
+
 pub fn measureProseText(font: ui_gfx.FontId, text: []const u8, monospace: bool, bold: bool) u16 {
     if (monospace) {
         const cell: u32 = monoCellWidth(font) + @intFromBool(bold);
-        var count: u32 = 0;
+        var cells: u32 = 0;
         var i: usize = 0;
         while (i < text.len and text[i] != '\n') {
-            i += @min(std.unicode.utf8ByteSequenceLength(text[i]) catch 1, text.len - i);
-            count += 1;
+            const seq = @min(std.unicode.utf8ByteSequenceLength(text[i]) catch 1, text.len - i);
+            const cp = std.unicode.utf8Decode(text[i .. i + seq]) catch @as(u21, '?');
+            cells += if (isEastAsianWide(cp)) 2 else 1;
+            i += seq;
         }
-        return @intCast(@min(count * cell, std.math.maxInt(u16)));
+        return @intCast(@min(cells * cell, std.math.maxInt(u16)));
     }
     const w = ui_gfx.measureText(font, text);
     return if (bold and w > 0) w +| 1 else w;
+}
+
+pub fn measureProseTextPx(px_h: u8, text: []const u8, monospace: bool, bold: bool) u16 {
+    if (monospace) {
+        const cell: u32 = @max(@as(u32, ui_gfx.measureTextPx(px_h, bold, "0")) + 2, 6);
+        var cells: u32 = 0;
+        var i: usize = 0;
+        while (i < text.len and text[i] != '\n') {
+            const seq = @min(std.unicode.utf8ByteSequenceLength(text[i]) catch 1, text.len - i);
+            const cp = std.unicode.utf8Decode(text[i .. i + seq]) catch @as(u21, '?');
+            cells += if (isEastAsianWide(cp)) 2 else 1;
+            i += seq;
+        }
+        return @intCast(@min(cells * cell, std.math.maxInt(u16)));
+    }
+    return ui_gfx.measureTextPx(px_h, bold, text);
 }
 
 pub const HyphenBreak = struct {

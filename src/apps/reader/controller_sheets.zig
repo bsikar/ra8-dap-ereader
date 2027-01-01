@@ -10,8 +10,17 @@ const library_mod = @import("library.zig");
 const position_sync_mod = @import("position_sync.zig");
 const search_mod = @import("search.zig");
 const annot_ui_mod = @import("annotations_ui.zig");
+const library_series_mod = @import("library_series.zig");
+const translate_ui_mod = @import("translate_ui.zig");
 
 fn deleteBookFromLibrary(self: anytype, book_id: u32) void {
+    if (self.delete_file_hook) |dh| {
+        if (self.shelf.findBook(book_id)) |b| {
+            if (b.path().len > 0) _ = dh.delete_fn(dh.ctx, b.path());
+        }
+        var cbuf: [library_series_mod.max_cover_path_len]u8 = undefined;
+        _ = dh.delete_fn(dh.ctx, library_series_mod.coverCachePath(book_id, &cbuf));
+    }
     if (self.engine.book_open and self.engine.book_id == book_id) _ = self.engine.closeBook(self.now_ts);
     self.shelf.removeBook(book_id) catch return;
     position_sync_mod.removeSavedPosition(&self.saved_positions, &self.saved_position_count, book_id);
@@ -74,6 +83,31 @@ pub fn handleKeyboardTouch(self: anytype, kb_bounds: ui_gfx.Rect, x: u16, y: u16
             .done => {
                 self.setInBookQuery(self.kb.text());
                 self.search_query_dirty = true;
+                self.closeKeyboard();
+                self.markDirty(.gc16_full);
+                return true;
+            },
+            .cancelled => {
+                self.closeKeyboard();
+                self.markDirty(.gc16_full);
+                return true;
+            },
+        },
+        .new_collection => switch (res) {
+            .none, .changed => {
+                self.markDirty(.du_fast);
+                return true;
+            },
+            .done => {
+                if (self.shelf.createCollection(self.kb.text())) |cid| {
+                    if (self.book_sheet.visible and self.book_sheet.book_id != 0) {
+                        self.shelf.assignToCollection(self.book_sheet.book_id, cid, true) catch {};
+                    }
+                    self.setStatusNotice("Collection created");
+                    self.settings_dirty = true;
+                } else |_| {
+                    self.setStatusNotice("Could not create collection");
+                }
                 self.closeKeyboard();
                 self.markDirty(.gc16_full);
                 return true;
@@ -512,6 +546,22 @@ pub fn handleLibraryTap(self: anytype, x: u16, y: u16) bool {
     const w = @max(self.engine.viewport_w, 1);
     const h = @max(self.engine.viewport_h, 1);
     if (self.book_sheet.visible) return handleBookSheetTap(self, w, h, x, y);
+    if (self.sort_menu_open) {
+        const lo_s = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
+        const dlo = layout_mod.SortDropdownLayout.compute(lo_s.sort_pill, w, h);
+        const all_sorts = [_]library_mod.SortKey{ .recent, .title_asc, .title_desc, .author_asc, .progress_desc, .added_desc, .size_desc };
+        for (dlo.rows, 0..) |r, idx| {
+            if (r.contains(x, y)) {
+                self.shelf.setSortKey(all_sorts[idx]);
+                self.sort_menu_open = false;
+                self.markDirty(.gc16_full);
+                return true;
+            }
+        }
+        self.sort_menu_open = false;
+        self.markDirty(.gc16_full);
+        return true;
+    }
     const lo = layout_mod.LibraryLayout.computeForShelf(w, h, self.shelf.shouldShowFilterBar());
 
     // Header controls hit-tested via LibraryLayout.
@@ -535,14 +585,8 @@ pub fn handleLibraryTap(self: anytype, x: u16, y: u16) bool {
             return true;
         }
         if (lo.sort_pill.contains(x, y)) {
-            const next_sort: library_mod.SortKey = switch (self.shelf.sort_key) {
-                .recent => .title_asc,
-                .title_asc => .author_asc,
-                .author_asc => .progress_desc,
-                else => .recent,
-            };
-            self.shelf.setSortKey(next_sort);
-            self.markDirty(.gc16_full);
+            self.sort_menu_open = !self.sort_menu_open;
+            self.markDirty(.du_fast);
             return true;
         }
         return false;
@@ -605,4 +649,252 @@ pub fn handleLibraryTap(self: anytype, x: u16, y: u16) bool {
     const book_id = self.hitTestLibraryBook(x, y) orelse return false;
     self.openBookById(book_id) catch return false;
     return true;
+}
+
+pub fn handleReadingQuickStripTap(self: anytype, w: u16, h: u16, lo: layout_mod.ReadingLayout, x: u16, y: u16) bool {
+    const qlo = layout_mod.ReadingQuickStripLayout.compute(w, h, lo.page_rect, lo.hud_bar, self.engine.rtl_active, self.engine.isFixedLayout());
+    if (!qlo.bar.contains(x, y)) return false;
+    if (qlo.bookmark_pill.contains(x, y)) {
+        if (self.toggleCurrentPageBookmark(self.chapterHeading())) |added| {
+            self.setStatusNotice(if (added) "Bookmark added" else "Bookmark removed");
+        } else |_| {}
+        return true;
+    }
+    if (qlo.refresh_pill.contains(x, y)) {
+        self.manual_refresh_requested = true;
+        self.engine.pages_since_gc16 = 0;
+        self.setStatusNotice("Refreshing screen...");
+        self.markDirty(.gc16_full);
+        return true;
+    }
+    if (qlo.stats_pill.contains(x, y)) {
+        self.engine.hud_visible = false;
+        self.navigate(.study_stats);
+        return true;
+    }
+    if (qlo.pin_pill.contains(x, y)) {
+        const pinned = self.engine.pinCurrentPage();
+        self.setStatusNotice(if (pinned) "Page pinned for quick switch" else "Page already pinned");
+        self.markDirty(.du_fast);
+        return true;
+    }
+    if (self.engine.isFixedLayout()) {
+        if (!qlo.loupe_pill.isEmpty() and qlo.loupe_pill.contains(x, y)) {
+            self.engine.hud_visible = false;
+            self.loupe_toggle_requested = true;
+            self.markDirty(.du_fast);
+            return true;
+        }
+        if (!qlo.crop_pill.isEmpty() and qlo.crop_pill.contains(x, y)) {
+            self.settings.auto_crop_margins = !self.settings.auto_crop_margins;
+            self.settings.markDirty();
+            self.settings_dirty = true;
+            self.cbz_layout_dirty = true;
+            self.setStatusNotice(if (self.settings.auto_crop_margins) "Auto-crop enabled" else "Auto-crop off");
+            self.markDirty(.gc16_full);
+            return true;
+        }
+        if (!qlo.twocol_pill.isEmpty() and qlo.twocol_pill.contains(x, y)) {
+            self.settings.two_column_pdf = !self.settings.two_column_pdf;
+            self.settings.markDirty();
+            self.settings_dirty = true;
+            self.setStatusNotice(if (self.settings.two_column_pdf) "2-column reading on" else "Single-column reading");
+            self.markDirty(.gc16_full);
+            return true;
+        }
+        if (!qlo.rotate_pill.isEmpty() and qlo.rotate_pill.contains(x, y)) {
+            self.settings.orientation_lock = self.settings.orientation_lock.next();
+            self.settings.markDirty();
+            self.settings_dirty = true;
+            self.setStatusNotice(self.settings.orientation_lock.label());
+            self.markDirty(.gc16_full);
+            return true;
+        }
+        if (!qlo.lock_zoom_pill.isEmpty() and qlo.lock_zoom_pill.contains(x, y)) {
+            self.settings.lock_zoom_across_pages = !self.settings.lock_zoom_across_pages;
+            self.settings.markDirty();
+            self.settings_dirty = true;
+            self.setStatusNotice(if (self.settings.lock_zoom_across_pages) "Zoom locked across pages" else "Zoom resets on page turn");
+            self.markDirty(.du_fast);
+            return true;
+        }
+    }
+    return true;
+}
+
+pub fn handleReadingOverlaysTap(self: anytype, w: u16, h: u16, lo: layout_mod.ReadingLayout, x: u16, y: u16) bool {
+    const qlo = layout_mod.ReadingQuickStripLayout.compute(w, h, lo.page_rect, lo.hud_bar, self.engine.rtl_active, self.engine.isFixedLayout());
+
+    // 1. Translation Retry / Language Pair banner hit-test BEFORE tap zones (RA8FW-2585).
+    if (self.translate.enabled and self.translate.status != .ready and self.translate.status != .disabled and self.translate.status != .idle) {
+        const rlo = translate_ui_mod.RetryBannerLayout.compute(w, h, self.engine.hud_visible);
+        if (rlo.banner.contains(x, y)) {
+            if (rlo.lang_btn.contains(x, y)) {
+                self.navigate(.translate_langs);
+                return true;
+            }
+            if (rlo.retry_btn.contains(x, y) or rlo.banner.contains(x, y)) {
+                _ = self.translate.requestPage(self.engine.book_id, self.engine.current_page);
+                self.markDirty(.du_fast);
+                return true;
+            }
+        }
+    }
+
+    // 2. Interactive zoom minimap: tap % badge resets zoom; tap thumbnail pans viewport directly (RA8FW-2415).
+    if (self.engine.zoom.isZoomed() and !qlo.minimap_box.isEmpty() and qlo.minimap_box.contains(x, y)) {
+        if (!qlo.minimap_badge.isEmpty() and qlo.minimap_badge.contains(x, y)) {
+            self.engine.zoom.reset();
+            self.engine.last_refresh_hint = .gc16_full;
+            self.afterReaderAction(.zoom_changed);
+            return true;
+        }
+        if (!qlo.minimap_thumb.isEmpty() and qlo.minimap_thumb.contains(x, y)) {
+            const nx: u16 = @intCast((@as(u32, x - qlo.minimap_thumb.x) * 1000) / @max(qlo.minimap_thumb.w, 1));
+            const ny: u16 = @intCast((@as(u32, y - qlo.minimap_thumb.y) * 1000) / @max(qlo.minimap_thumb.h, 1));
+            self.engine.zoom.panToMinimapPermille(nx, ny, @max(lo.page_rect.w, 1), @max(lo.page_rect.h, 1));
+            self.engine.armIdleSettle();
+            self.markDirty(.du_fast);
+            return true;
+        }
+        return true;
+    }
+
+    // 3. Next-volume auto-advance banner (RA8FW-2401).
+    if (self.next_volume_prompt_id) |next_id| {
+        if (qlo.next_vol_banner.contains(x, y)) {
+            if (qlo.next_vol_dismiss_btn.contains(x, y)) {
+                self.next_volume_prompt_id = null;
+                self.markDirty(.gc16_full);
+                return true;
+            }
+            if (qlo.next_vol_open_btn.contains(x, y)) {
+                self.next_volume_prompt_id = null;
+                self.openBookById(next_id) catch return true;
+                return true;
+            }
+            return true;
+        }
+    }
+
+    // 4. Floating `<- Back` return pill when jump history is non-empty (RA8FW-2404).
+    if (self.engine.canJumpBack() and !qlo.jump_back_pill.isEmpty() and qlo.jump_back_pill.contains(x, y)) {
+        const act = self.engine.jumpBack() catch return true;
+        self.afterReaderAction(act);
+        return true;
+    }
+
+    return false;
+}
+
+pub fn handleStudyStatsTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool {
+    const act = self.study_ui.handleTap(self.stats_ptr, w, h, x, y);
+    switch (act) {
+        .closed => {
+            self.screen = if (self.engine.book_open) .reading else .library;
+            self.markDirty(.gc16_full);
+        },
+        .open_vocab_review => {
+            if (self.vocab_store_ptr) |vs| self.vocab_ui.open(vs);
+            self.navigate(.vocab_review);
+        },
+        .pomodoro_changed, .sleep_timer_changed, .goal_changed => {
+            self.settings_dirty = true;
+            self.markDirty(.du_fast);
+        },
+        .none => {},
+    }
+    return true;
+}
+
+pub fn handleVocabReviewTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool {
+    const vs = self.vocab_store_ptr orelse {
+        self.screen = if (self.engine.book_open) .reading else .library;
+        self.markDirty(.gc16_full);
+        return true;
+    };
+    const act = self.vocab_ui.handleTap(vs, w, h, x, y);
+    switch (act) {
+        .closed => {
+            self.screen = if (self.engine.book_open) .reading else .library;
+            self.markDirty(.gc16_full);
+        },
+        .export_requested => {
+            self.vocab_export_requested = true;
+            self.setStatusNotice("Exported Anki TSV to /VOCAB/ANKI.TSV");
+            self.markDirty(.du_fast);
+        },
+        .revealed, .reviewed_again, .reviewed_mastered => {
+            self.settings_dirty = true;
+            self.markDirty(.du_fast);
+        },
+        .none => {},
+    }
+    return true;
+}
+
+pub fn handleTranslateLangsTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool {
+    const act = translate_ui_mod.handleLangPickerTap(&self.translate, w, h, x, y);
+    switch (act) {
+        .closed => {
+            self.screen = if (self.engine.book_open) .reading else .library;
+            self.markDirty(.gc16_full);
+        },
+        .pair_selected => {
+            self.setStatusNotice("Translation language pair updated");
+            self.markDirty(.du_fast);
+        },
+        .retry_requested => {
+            _ = self.translate.requestPage(self.engine.book_id, self.engine.current_page);
+            self.screen = .reading;
+            self.markDirty(.gc16_full);
+        },
+        .none => {},
+    }
+    return true;
+}
+
+pub const DeleteFileHook = struct {
+    ctx: ?*anyopaque = null,
+    delete_fn: *const fn (ctx: ?*anyopaque, path: []const u8) bool,
+};
+
+pub const FrontlightPullHook = struct {
+    ctx: ?*anyopaque = null,
+    pull_fn: *const fn (ctx: ?*anyopaque) @import("settings.zig").FrontlightMixPct,
+};
+
+pub const CoverThumbHook = struct {
+    ctx: ?*anyopaque = null,
+    load_fn: *const fn (ctx: ?*anyopaque, book_id: u32) ?[]const u8,
+};
+
+pub fn handleKosyncConflictTap(self: anytype, w: u16, h: u16, x: u16, y: u16) bool {
+    const lo = layout_mod.ConflictLayout.compute(w, h);
+    if (lo.cancel_pill.contains(x, y)) {
+        self.cancelKosyncConflict();
+        return true;
+    }
+    const choice: @import("sync.zig").UserConflictChoice = if (lo.keep_local_pill.contains(x, y))
+        .keep_local
+    else if (lo.use_remote_pill.contains(x, y))
+        .use_remote
+    else
+        return false;
+    _ = self.resolveKosyncConflict(choice) catch return false;
+    return true;
+}
+
+pub fn handleStudyTick(self: anytype, dt_ms: u32) void {
+    switch (self.study_ui.tick(dt_ms)) {
+        .work_complete => {
+            self.setStatusNotice("Focus session complete - take a break!");
+            self.markDirty(.gc16_full);
+        },
+        .break_complete => {
+            self.setStatusNotice("Break finished - ready to focus");
+            self.markDirty(.gc16_full);
+        },
+        .none => {},
+    }
 }

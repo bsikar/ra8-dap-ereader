@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
+const series_mod = @import("library_series.zig");
 
 pub const max_books: usize = 128;
 pub const max_collections: usize = 32;
@@ -67,6 +68,7 @@ pub const BookFormat = enum(u8) {
 pub const ViewMode = enum(u8) {
     grid = 0,
     list = 1,
+    series_stack = 2,
 };
 
 pub const SortKey = enum(u8) {
@@ -189,6 +191,7 @@ pub fn detectFormatFromName(filename: []const u8) ?BookFormat {
     const ext = filename[dot..];
     if (asciiEqlIgnoreCase(ext, ".epub")) return .epub;
     if (asciiEqlIgnoreCase(ext, ".cbz")) return .cbz;
+    if (asciiEqlIgnoreCase(ext, ".cbr")) return .cbr;
     if (asciiEqlIgnoreCase(ext, ".rbook")) return .rbook;
     if (asciiEqlIgnoreCase(ext, ".pdf")) return .pdf;
     if (asciiEqlIgnoreCase(ext, ".djvu") or asciiEqlIgnoreCase(ext, ".djv")) return .djvu;
@@ -667,6 +670,14 @@ pub const LibraryShelf = struct {
         return count;
     }
 
+    pub fn findNextVolume(self: *const LibraryShelf, book_id: u32) ?u32 {
+        return series_mod.findNextVolume(self, book_id);
+    }
+
+    pub fn buildSeriesGroups(self: *const LibraryShelf, out: []series_mod.SeriesGroup) usize {
+        return series_mod.buildSeriesGroups(self, out);
+    }
+
     fn findBookIndex(self: *const LibraryShelf, book_id: u32) ?usize {
         for (0..self.book_count) |i| {
             if (self.books[i].id == book_id) return i;
@@ -719,16 +730,16 @@ fn comesBefore(shelf: *const LibraryShelf, a_idx: usize, b_idx: usize) bool {
             a.last_opened_ts > b.last_opened_ts
         else
             a.added_ts > b.added_ts,
-        .title_asc => compareIgnoreCase(a.title(), b.title()) == .lt,
-        .title_desc => compareIgnoreCase(a.title(), b.title()) == .gt,
+        .title_asc => series_mod.compareNaturalIgnoreCase(a.title(), b.title()) == .lt,
+        .title_desc => series_mod.compareNaturalIgnoreCase(a.title(), b.title()) == .gt,
         .author_asc => blk: {
-            const cmp = compareIgnoreCase(a.author(), b.author());
-            break :blk if (cmp != .eq) cmp == .lt else compareIgnoreCase(a.title(), b.title()) == .lt;
+            const cmp = series_mod.compareNaturalIgnoreCase(a.author(), b.author());
+            break :blk if (cmp != .eq) cmp == .lt else series_mod.compareNaturalIgnoreCase(a.title(), b.title()) == .lt;
         },
         .progress_desc => if (a.progress_permille != b.progress_permille)
             a.progress_permille > b.progress_permille
         else
-            compareIgnoreCase(a.title(), b.title()) == .lt,
+            series_mod.compareNaturalIgnoreCase(a.title(), b.title()) == .lt,
         .added_desc => a.added_ts > b.added_ts,
         .size_desc => a.file_size_bytes > b.file_size_bytes,
     };

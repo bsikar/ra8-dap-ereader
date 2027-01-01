@@ -2,9 +2,11 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap in-book full-text search engine over raw XHTML or plain text
-//! chapters. Strips tags and decodes common HTML entities on the fly, maps
-//! byte offsets to reflowed pages via `ChapterPageIndex`, and extracts
-//! UTF-8-safe context snippets with highlight spans.
+//! chapters. Strips tags and decodes common HTML entities on the fly, performs
+//! Unicode case-folding and Unicode word-boundary classification across
+//! Latin-1, Latin Extended-A/B, Greek, Cyrillic, Vietnamese, Arabic, Hebrew,
+//! and CJK (`RA8FW-2551`), maps byte offsets to reflowed pages via
+//! `ChapterPageIndex`, and extracts UTF-8-safe context snippets.
 
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
@@ -40,6 +42,97 @@ pub const SearchUiState = struct {
     window_offset: usize = 0,
     window_dirty: bool = false,
 };
+
+/// Unicode simple case-folding covering ASCII, Latin-1 Supplement, Latin
+/// Extended-A, Greek (including final sigma), Cyrillic, Vietnamese (Latin
+/// Extended Additional), and Fullwidth Latin (`RA8FW-2551`).
+pub fn unicodeFoldLower(cp: u21) u21 {
+    if (cp >= 'A' and cp <= 'Z') return cp + 32;
+    if (cp < 0x80) return cp;
+    // Latin-1 Supplement uppercase: U+00C0..U+00D6, U+00D8..U+00DE -> +0x20
+    if ((cp >= 0x00C0 and cp <= 0x00D6) or (cp >= 0x00D8 and cp <= 0x00DE)) return cp + 0x20;
+    // Latin Extended-A
+    if (cp >= 0x0100 and cp <= 0x017F) {
+        if (cp == 0x0130) return 'i'; // Turkish dotted I -> i
+        if (cp == 0x0178) return 0x00FF; // Y with diaeresis -> y with diaeresis
+        if (cp <= 0x012E and (cp & 1) == 0) return cp + 1;
+        if (cp >= 0x0132 and cp <= 0x0136 and (cp & 1) == 0) return cp + 1;
+        if (cp >= 0x0139 and cp <= 0x0147 and (cp & 1) == 1) return cp + 1;
+        if (cp >= 0x014A and cp <= 0x0176 and (cp & 1) == 0) return cp + 1;
+        if (cp >= 0x0179 and cp <= 0x017D and (cp & 1) == 1) return cp + 1;
+        return cp;
+    }
+    // Greek & Coptic
+    if (cp >= 0x0386 and cp <= 0x03CE) {
+        if (cp == 0x0386) return 0x03AC; // Alpha tonos
+        if (cp >= 0x0388 and cp <= 0x038A) return cp + 0x25; // Epsilon/Eta/Iota tonos
+        if (cp == 0x038C) return 0x03CC; // Omicron tonos
+        if (cp == 0x038E or cp == 0x038F) return cp + 0x3F; // Upsilon/Omega tonos
+        if ((cp >= 0x0391 and cp <= 0x03A1) or (cp >= 0x03A3 and cp <= 0x03AB)) return cp + 0x20;
+        if (cp == 0x03C2) return 0x03C3; // Final sigma -> medial sigma
+        return cp;
+    }
+    // Cyrillic
+    if (cp >= 0x0400 and cp <= 0x040F) return cp + 0x50;
+    if (cp >= 0x0410 and cp <= 0x042F) return cp + 0x20;
+    if (cp >= 0x0460 and cp <= 0x0480 and (cp & 1) == 0) return cp + 1;
+    if (cp >= 0x048A and cp <= 0x04BE and (cp & 1) == 0) return cp + 1;
+    if (cp >= 0x04C1 and cp <= 0x04CD and (cp & 1) == 1) return cp + 1;
+    if (cp >= 0x04D0 and cp <= 0x04FE and (cp & 1) == 0) return cp + 1;
+    // Latin Extended Additional (Vietnamese, German capital sharp-s)
+    if (cp == 0x1E9E) return 0x00DF;
+    if (cp >= 0x1E00 and cp <= 0x1EFF and (cp & 1) == 0) return cp + 1;
+    // Fullwidth ASCII Latin A..Z -> a..z
+    if (cp >= 0xFF21 and cp <= 0xFF3A) return cp + 0x20;
+    return cp;
+}
+
+/// Returns `true` for Unicode letters, digits, combining marks, and `'_'` used
+/// for whole-word boundary checks across Western, Greek, Cyrillic, Arabic,
+/// Hebrew, and Vietnamese scripts (`RA8FW-2551`).
+pub fn isUnicodeWordChar(cp: u21) bool {
+    if (cp < 0x80) {
+        const b: u8 = @intCast(cp);
+        return std.ascii.isAlphanumeric(b) or b == '_';
+    }
+    return (cp >= 0x00C0 and cp <= 0x00D6) or
+        (cp >= 0x00D8 and cp <= 0x00F6) or
+        (cp >= 0x00F8 and cp <= 0x024F) or
+        (cp >= 0x0300 and cp <= 0x036F) or
+        (cp >= 0x0370 and cp <= 0x03FF) or
+        (cp >= 0x0400 and cp <= 0x052F) or
+        (cp >= 0x05D0 and cp <= 0x05EA) or
+        (cp >= 0x0620 and cp <= 0x064A) or
+        (cp >= 0x0660 and cp <= 0x06D5) or
+        (cp >= 0x0E01 and cp <= 0x0E3A) or
+        (cp >= 0x0E40 and cp <= 0x0E4E) or
+        (cp >= 0x1E00 and cp <= 0x1EFF) or
+        (cp >= 0xFF10 and cp <= 0xFF19) or
+        (cp >= 0xFF21 and cp <= 0xFF3A) or
+        (cp >= 0xFF41 and cp <= 0xFF5A);
+}
+
+fn isCjkUnspaced(cp: u21) bool {
+    return (cp >= 0x3040 and cp <= 0x30FF) or
+        (cp >= 0x3400 and cp <= 0x9FFF) or
+        (cp >= 0xAC00 and cp <= 0xD7AF) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0x20000 and cp <= 0x323AF);
+}
+
+/// Decodes a UTF-8 string into `out_cps` (applying optional Unicode case-folding).
+pub fn decodeQueryCodepoints(text: []const u8, case_sensitive: bool, out_cps: []u21) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and n < out_cps.len) {
+        const dec = decodeNextUtf8(text, i);
+        i = dec.next;
+        const cp = if (dec.cp < 0x80 and isAsciiSpace(@intCast(dec.cp))) @as(u21, ' ') else dec.cp;
+        out_cps[n] = if (case_sensitive) cp else unicodeFoldLower(cp);
+        n += 1;
+    }
+    return n;
+}
 
 pub const InBookSearch = struct {
     query_buf: [max_query_len]u8 = @splat(0),
@@ -79,8 +172,6 @@ pub const InBookSearch = struct {
         self.startQueryWindow(query, options, 0);
     }
 
-    /// Starts a windowed query skipping the first `window_offset` matches and
-    /// capturing the next `max_hits` matches while counting exact `total_matches`.
     pub fn startQueryWindow(self: *InBookSearch, query: []const u8, options: SearchOptions, window_offset: usize) void {
         self.clear();
         const trimmed = std.mem.trim(u8, query, " \t\r\n");
@@ -107,7 +198,6 @@ pub const InBookSearch = struct {
         return self.window_offset -| max_hits;
     }
 
-    /// Scans a plain-text PDF or DjVu page (`page_index`) and appends hits.
     pub fn scanPlainPage(self: *InBookSearch, book_id: u32, page_index: u32, page_text: []const u8) usize {
         const saved_strip = self.options.strip_html;
         self.options.strip_html = false;
@@ -120,8 +210,8 @@ pub const InBookSearch = struct {
         return added;
     }
 
-    /// Scans `chapter_bytes` (XHTML or plain text) and appends matching hits into `self.hits`.
-    /// Returns the number of newly added hits for this chapter.
+    /// Scans `chapter_bytes` (XHTML or plain text) with Unicode case-folding &
+    /// Unicode word-boundary checks, appending matching hits into `self.hits`.
     pub fn scanChapter(
         self: *InBookSearch,
         book_id: u32,
@@ -132,10 +222,17 @@ pub const InBookSearch = struct {
         const needle = self.queryText();
         if (needle.len == 0 or chapter_bytes.len == 0) return 0;
 
+        var needle_cps: [max_query_len]u21 = undefined;
+        const needle_len = decodeQueryCodepoints(needle, self.options.case_sensitive, &needle_cps);
+        if (needle_len == 0) return 0;
+        const needle_first_cjk = isCjkUnspaced(needle_cps[0]);
+        const needle_last_cjk = isCjkUnspaced(needle_cps[needle_len - 1]);
+
         var added: usize = 0;
-        // Rolling normalized window for streaming tag-stripped matching (zero heap!).
-        var ring_bytes: [max_query_len + 64]u8 = @splat(0);
-        var ring_offsets: [max_query_len + 64]u32 = @splat(0);
+        const ring_cap = max_query_len + 16;
+        var ring_cps: [ring_cap]u21 = @splat(0);
+        var ring_offsets: [ring_cap]u32 = @splat(0);
+        var ring_end_offsets: [ring_cap]u32 = @splat(0);
         var ring_len: usize = 0;
 
         var skip_depth: usize = 0;
@@ -159,7 +256,7 @@ pub const InBookSearch = struct {
                 } else if (isSkipClose(tag)) {
                     if (skip_depth > 0) skip_depth -= 1;
                 } else if (skip_depth == 0 and isBlockTag(tag) and !last_was_space) {
-                    pushRing(&ring_bytes, &ring_offsets, &ring_len, ' ', @intCast(i));
+                    pushCpRing(&ring_cps, &ring_offsets, &ring_end_offsets, &ring_len, ' ', @intCast(i), @intCast(i + gt + 1));
                     last_was_space = true;
                 }
                 i += gt + 1;
@@ -173,8 +270,8 @@ pub const InBookSearch = struct {
 
             const src_off: u32 = @intCast(i);
             var dec_buf: [8]u8 = undefined;
-            var chunk: []const u8 = chapter_bytes[i .. i + 1];
-            var step: usize = 1;
+            var chunk: []const u8 = undefined;
+            var step: usize = 0;
 
             if (self.options.strip_html and b == '&') {
                 if (std.mem.indexOfScalar(u8, chapter_bytes[i..@min(i + 12, chapter_bytes.len)], ';')) |semi| {
@@ -185,24 +282,34 @@ pub const InBookSearch = struct {
                     }
                 }
             }
+            if (step == 0) {
+                const dec = decodeNextUtf8(chapter_bytes, i);
+                step = dec.next - i;
+                chunk = chapter_bytes[i..dec.next];
+            }
             i += step;
+            const src_end: u32 = @intCast(i);
 
-            for (chunk) |ch| {
-                const norm: u8 = if (isAsciiSpace(ch)) ' ' else ch;
-                if (norm == ' ' and last_was_space) continue;
-                last_was_space = (norm == ' ');
-                pushRing(&ring_bytes, &ring_offsets, &ring_len, norm, src_off);
+            var ci: usize = 0;
+            while (ci < chunk.len) {
+                const dec = decodeNextUtf8(chunk, ci);
+                ci = dec.next;
+                const norm_cp: u21 = if (dec.cp < 0x80 and isAsciiSpace(@intCast(dec.cp))) ' ' else dec.cp;
+                if (norm_cp == ' ' and last_was_space) continue;
+                last_was_space = (norm_cp == ' ');
+                const folded_cp = if (self.options.case_sensitive) norm_cp else unicodeFoldLower(norm_cp);
+                pushCpRing(&ring_cps, &ring_offsets, &ring_end_offsets, &ring_len, folded_cp, src_off, src_end);
 
-                if (ring_len >= needle.len) {
-                    const cand_start = ring_len - needle.len;
-                    if (sliceMatches(ring_bytes[cand_start..ring_len], needle, self.options.case_sensitive)) {
-                        const left_ok = if (!self.options.whole_word) true else blk: {
+                if (ring_len >= needle_len) {
+                    const cand_start = ring_len - needle_len;
+                    if (std.mem.eql(u21, ring_cps[cand_start..ring_len], needle_cps[0..needle_len])) {
+                        const left_ok = if (!self.options.whole_word or needle_first_cjk) true else blk: {
                             if (cand_start == 0) break :blk prev_boundary_ok;
-                            break :blk !isWordChar(ring_bytes[cand_start - 1]);
+                            break :blk !isUnicodeWordChar(ring_cps[cand_start - 1]);
                         };
-                        const right_ok = if (!self.options.whole_word) true else blk: {
-                            const next_byte = peekNextPlainByte(chapter_bytes, i, self.options.strip_html);
-                            break :blk if (next_byte) |nb| !isWordChar(nb) else true;
+                        const right_ok = if (!self.options.whole_word or needle_last_cjk) true else blk: {
+                            const next_cp = peekNextPlainCodepoint(chapter_bytes, i, self.options.strip_html);
+                            break :blk if (next_cp) |ncp| !isUnicodeWordChar(ncp) else true;
                         };
 
                         if (left_ok and right_ok) {
@@ -211,15 +318,17 @@ pub const InBookSearch = struct {
                             if (global_idx >= self.window_offset) {
                                 if (self.hit_count < max_hits) {
                                     const match_off = ring_offsets[cand_start];
+                                    const match_end = ring_end_offsets[ring_len - 1];
+                                    const match_bytes: u16 = @intCast(@min(match_end -| match_off, std.math.maxInt(u16)));
                                     const pg: u32 = if (page_index_opt) |pidx| pidx.pageForByteOffset(match_off) else 0;
                                     var hit = InBookHit{
                                         .book_id = book_id,
                                         .spine_index = spine_index,
                                         .page_index = pg,
                                         .byte_offset = match_off,
-                                        .match_len = @intCast(needle.len),
+                                        .match_len = if (match_bytes > 0) match_bytes else @intCast(needle.len),
                                     };
-                                    buildSnippet(chapter_bytes, match_off, needle.len, self.options.strip_html, &hit);
+                                    buildSnippet(chapter_bytes, match_off, hit.match_len, self.options.strip_html, &hit);
                                     self.hits[self.hit_count] = hit;
                                     self.hit_count += 1;
                                     added += 1;
@@ -230,8 +339,8 @@ pub const InBookSearch = struct {
                         }
                     }
                 }
-                if (ring_len == ring_bytes.len) {
-                    prev_boundary_ok = !isWordChar(ring_bytes[0]);
+                if (ring_len == ring_cps.len) {
+                    prev_boundary_ok = !isUnicodeWordChar(ring_cps[0]);
                 }
             }
         }
@@ -265,7 +374,6 @@ pub const InBookSearch = struct {
         return self.hit_count > 0;
     }
 
-    /// Exports current in-book search hits into `library.SearchHit` records.
     pub fn exportToLibraryHits(self: *const InBookSearch, out: []library_mod.SearchHit) usize {
         const count = @min(self.hit_count, out.len);
         for (0..count) |idx| {
@@ -287,24 +395,44 @@ pub const InBookSearch = struct {
     }
 };
 
-fn pushRing(bytes: []u8, offsets: []u32, len: *usize, b: u8, off: u32) void {
-    if (len.* < bytes.len) {
-        bytes[len.*] = b;
+fn decodeNextUtf8(src: []const u8, start: usize) struct { cp: u21, next: usize } {
+    if (start >= src.len) return .{ .cp = 0, .next = src.len };
+    const b = src[start];
+    if (b < 0x80) return .{ .cp = b, .next = start + 1 };
+    const n = std.unicode.utf8ByteSequenceLength(b) catch return .{ .cp = b, .next = start + 1 };
+    if (start + n > src.len) return .{ .cp = b, .next = start + 1 };
+    const cp = std.unicode.utf8Decode(src[start .. start + n]) catch return .{ .cp = b, .next = start + 1 };
+    return .{ .cp = cp, .next = start + n };
+}
+
+fn pushCpRing(
+    cps: []u21,
+    offsets: []u32,
+    end_offsets: []u32,
+    len: *usize,
+    cp: u21,
+    off: u32,
+    end_off: u32,
+) void {
+    if (len.* < cps.len) {
+        cps[len.*] = cp;
         offsets[len.*] = off;
+        end_offsets[len.*] = end_off;
         len.* += 1;
         return;
     }
-    const keep = bytes.len - 1;
-    std.mem.copyForwards(u8, bytes[0..keep], bytes[1..]);
+    const keep = cps.len - 1;
+    std.mem.copyForwards(u21, cps[0..keep], cps[1..]);
     std.mem.copyForwards(u32, offsets[0..keep], offsets[1..]);
-    bytes[keep] = b;
+    std.mem.copyForwards(u32, end_offsets[0..keep], end_offsets[1..]);
+    cps[keep] = cp;
     offsets[keep] = off;
+    end_offsets[keep] = end_off;
 }
 
 fn buildSnippet(src: []const u8, match_off: u32, match_len: usize, strip_html: bool, hit: *InBookHit) void {
     if (match_off >= src.len) return;
     var start_scan: usize = if (match_off > 32) @as(usize, match_off) - 32 else 0;
-    // Advance past any orphan UTF-8 continuation bytes so snippet starts on a valid codepoint.
     while (start_scan < match_off and (src[start_scan] & 0xC0) == 0x80) : (start_scan += 1) {}
     const end_u64: u64 = @as(u64, match_off) + @as(u64, match_len) + 56;
     const end_scan: usize = @intCast(@min(end_u64, @as(u64, src.len)));
@@ -366,7 +494,7 @@ fn buildSnippet(src: []const u8, match_off: u32, match_len: usize, strip_html: b
     hit.snippet_len = @intCast(ui_gfx.utf8SafeLen(hit.snippet_buf[0..out_i]));
 }
 
-fn peekNextPlainByte(src: []const u8, start: usize, strip_html: bool) ?u8 {
+fn peekNextPlainCodepoint(src: []const u8, start: usize, strip_html: bool) ?u21 {
     var i = start;
     while (i < src.len) {
         if (strip_html and src[i] == '<') {
@@ -381,22 +509,9 @@ fn peekNextPlainByte(src: []const u8, start: usize, strip_html: bool) ?u8 {
             if (isBlockTag(tag)) return ' ';
             continue;
         }
-        return src[i];
+        return decodeNextUtf8(src, i).cp;
     }
     return null;
-}
-
-fn sliceMatches(a: []const u8, b: []const u8, case_sensitive: bool) bool {
-    if (a.len != b.len) return false;
-    if (case_sensitive) return std.mem.eql(u8, a, b);
-    for (a, b) |ca, cb| {
-        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
-    }
-    return true;
-}
-
-fn isWordChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
 const isAsciiSpace = @import("epub_opf.zig").isAsciiSpace;
@@ -447,7 +562,6 @@ test "in-book search strips HTML, decodes entities, honors whole-word, and maps 
     const page_idx = epub_mod.indexChapterPages(xhtml, 2, .{});
     var search = InBookSearch.init();
 
-    // Whole-word case-insensitive search matches "monster" and "Monster", skips "monsters" and <head>.
     search.startQuery("monster", .{ .whole_word = true, .case_sensitive = false });
     const found = search.scanChapter(7, 2, xhtml, &page_idx);
     try std.testing.expectEqual(@as(usize, 2), found);
@@ -455,17 +569,40 @@ test "in-book search strips HTML, decodes entities, honors whole-word, and maps 
     try std.testing.expect(search.hits[0].snippet().len > 0);
     try std.testing.expect(std.mem.indexOf(u8, search.hits[0].snippet(), "monster") != null);
 
-    // Navigation cursor wraps cleanly.
     try std.testing.expectEqual(search.hits[0].byte_offset, search.currentHit().?.byte_offset);
     try std.testing.expectEqual(search.hits[1].byte_offset, search.nextHit().?.byte_offset);
     try std.testing.expectEqual(search.hits[0].byte_offset, search.nextHit().?.byte_offset);
     try std.testing.expectEqual(search.hits[1].byte_offset, search.prevHit().?.byte_offset);
 
-    // Export to library.SearchHit contract.
     var lib_hits: [4]library_mod.SearchHit = undefined;
     try std.testing.expectEqual(@as(usize, 2), search.exportToLibraryHits(&lib_hits));
     try std.testing.expect(lib_hits[0].from_full_text);
     try std.testing.expectEqual(@as(u32, 7), lib_hits[0].book_id);
+}
+
+test "RA8FW-2551: Unicode case-folding and whole-word classification across Latin-1, Greek, Cyrillic, and CJK" {
+    const doc =
+        "<p>CAF\xC3\x89 caf\xC3\xA9 caf\xC3\xA9s \xCE\x9B\xCF\x8C\xCE\xB3\xCE\xBF\xCF\x82 " ++
+        "\xCE\xBB\xCF\x8C\xCE\xB3\xCE\xBF\xCF\x83 \xD0\x9C\xD0\x98\xD0\xA0 \xD0\xBC\xD0\xB8\xD1\x80 " ++
+        "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE6\x9C\xAC</p>";
+
+    var search = InBookSearch.init();
+
+    // Latin-1 accented case-fold + whole-word skips "cafes" (plural with 's').
+    search.startQuery("caf\xC3\xA9", .{ .whole_word = true, .case_sensitive = false });
+    try std.testing.expectEqual(@as(usize, 2), search.scanChapter(1, 0, doc, null));
+
+    // Greek case-folding + final sigma normalization (Logos / logos).
+    search.startQuery("\xCE\xBB\xCF\x8C\xCE\xB3\xCE\xBF\xCF\x82", .{ .whole_word = true, .case_sensitive = false });
+    try std.testing.expectEqual(@as(usize, 2), search.scanChapter(1, 0, doc, null));
+
+    // Cyrillic case-folding (MIR / mir).
+    search.startQuery("\xD0\xBC\xD0\xB8\xD1\x80", .{ .whole_word = true, .case_sensitive = false });
+    try std.testing.expectEqual(@as(usize, 2), search.scanChapter(1, 0, doc, null));
+
+    // CJK matches inside unspaced text even when whole_word = true.
+    search.startQuery("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", .{ .whole_word = true, .case_sensitive = false });
+    try std.testing.expectEqual(@as(usize, 1), search.scanChapter(1, 0, doc, null));
 }
 
 test "in-book search runs directly over real inflated Importance of Being Earnest EPUB chapter" {
@@ -506,7 +643,6 @@ test "in-book search runs directly over real inflated Importance of Being Earnes
 
 test "RA8FW-2409: windowed in-book search lifts 64-hit cap and scans multi-page PDF text" {
     var search = InBookSearch.init();
-    // Create 90 occurrences across 3 pages -> window 0 gets 64, window 1 gets remaining 26, total = 90.
     var page_buf: [600]u8 = undefined;
     var pos: usize = 0;
     for (0..30) |_| {
@@ -526,7 +662,6 @@ test "RA8FW-2409: windowed in-book search lifts 64-hit cap and scans multi-page 
     try std.testing.expect(search.hasNextWindow());
     try std.testing.expect(!search.hasPrevWindow());
 
-    // Second window starts at offset 64 -> captures hits 65..90 (26 hits, all on page 2!).
     const next_off = search.nextWindowOffset();
     search.startQueryWindow("lemma", .{ .whole_word = true }, next_off);
     _ = search.scanPlainPage(9, 0, page_txt);

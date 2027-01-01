@@ -120,11 +120,21 @@ pub const DictPopup = struct {
     history_depth: usize = 0,
     backend: ?DictBackend = null,
     selected_color: annotations_mod.HighlightColor = .yellow,
+    context_buf: [128]u8 = @splat(0),
+    context_len: u8 = 0,
     selection_quote_buf: [annotations_mod.max_quote_len]u8 = @splat(0),
     selection_quote_len: u16 = 0,
 
     pub fn init(backend: ?DictBackend) DictPopup {
         return .{ .backend = backend };
+    }
+
+    pub fn setContextSnippet(self: *DictPopup, snippet: []const u8) void {
+        self.context_len = ui_gfx.copyUtf8Trunc(&self.context_buf, snippet);
+    }
+
+    pub fn contextSnippet(self: *const DictPopup) []const u8 {
+        return self.context_buf[0..self.context_len];
     }
 
     pub fn setSelectedColor(self: *DictPopup, color: annotations_mod.HighlightColor) void {
@@ -329,6 +339,11 @@ pub const DictPopup = struct {
                     if (active) ctx.theme.accent_fg else ctx.theme.bg,
                 );
             }
+        }
+
+        // 4b. Dedicated `+ Vocab` pill in header (RA8FW-2411).
+        if (!action_lo.vocab_pill.isEmpty()) {
+            ui_gfx.drawPill(ctx.surf, action_lo.vocab_pill, ctx.font(.caption), "+ Vocab", false, ctx.theme.accent, ctx.theme.surface);
         }
 
         // 5. Integrated 1px internal divider + 4 action buttons (`Note` ALWAYS visible!).

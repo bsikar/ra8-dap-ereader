@@ -58,7 +58,7 @@ pub fn handleSettingsTap(ctrl: anytype, x: u16, y: u16) bool {
         return false;
     }
 
-    const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display };
+    const tabs = [_]layout_mod.SettingsTab{ .typography, .layout, .display, .page_image };
     if (hitPill(&lo.tab_pills, x, y)) |idx| {
         ctrl.settings_tab = tabs[idx];
         ctrl.markDirty(.gc16_full);
@@ -113,6 +113,43 @@ pub fn handleSettingsTap(ctrl: anytype, x: u16, y: u16) bool {
             }
         },
         .display => {
+            const dlo = layout_mod.DisplayExtrasLayout.compute(w, h, lo.gc16_card, lo.footer_card, lo.dark_mode_row);
+            if (!dlo.refresh_now_btn.isEmpty() and dlo.refresh_now_btn.contains(x, y)) {
+                ctrl.manual_refresh_requested = true;
+                ctrl.engine.pages_since_gc16 = 0;
+                ctrl.setStatusNotice("Clean screen refresh triggered");
+                ctrl.markDirty(.gc16_full);
+                return true;
+            }
+            const waves = [_]settings_mod.RefreshWaveform{ .crisp, .balanced, .fast, .turbo };
+            if (hitPill(&dlo.waveform_pills, x, y)) |widx| {
+                ctrl.settings.refresh_waveform = waves[widx];
+                ctrl.settings.fast_du_turns = (waves[widx] != .crisp);
+                ctrl.settings.a2_for_scroll = (waves[widx] == .fast or waves[widx] == .turbo);
+                ctrl.settings.markDirty();
+                ctrl.settings_dirty = true;
+                ctrl.markDirty(.du_fast);
+                return true;
+            }
+            const finfos = [_]settings_mod.FooterInfoMode{ .page_count, .percent, .time_left, .clock_battery };
+            if (hitPill(&dlo.footer_info_pills, x, y)) |fidx| {
+                ctrl.settings.footer_info_mode = finfos[fidx];
+                ctrl.settings.markDirty();
+                ctrl.settings_dirty = true;
+                ctrl.markDirty(.du_fast);
+                return true;
+            }
+            if (!dlo.stats_btn.isEmpty() and dlo.stats_btn.contains(x, y)) {
+                ctrl.navigate(.study_stats);
+                return true;
+            }
+            if (!dlo.orient_btn.isEmpty() and dlo.orient_btn.contains(x, y)) {
+                ctrl.settings.orientation_lock = ctrl.settings.orientation_lock.next();
+                ctrl.settings.markDirty();
+                ctrl.settings_dirty = true;
+                ctrl.markDirty(.du_fast);
+                return true;
+            }
             if (hitPill(&lo.gc16_pills, x, y)) |idx| {
                 ctrl.settings.setGc16CadencePreset(idx);
                 ctrl.cadence_dirty = true;
@@ -189,6 +226,68 @@ pub fn handleSettingsTap(ctrl: anytype, x: u16, y: u16) bool {
                     ctrl.markDirty(.gc16_full);
                     return true;
                 }
+            }
+        },
+        .page_image => {
+            const plo = layout_mod.PageImageSettingsLayout.compute(w, h, lo.tab_bar.bottom() +| 12);
+            if (plo.crop_row.contains(x, y)) {
+                ctrl.settings.auto_crop_margins = !ctrl.settings.auto_crop_margins;
+                ctrl.cbz_layout_dirty = true;
+                markFormattingChanged(ctrl);
+                return true;
+            }
+            if (hitPill(&plo.preset_pills, x, y)) |pidx| {
+                ctrl.settings.image_enhance_preset = @intCast(pidx);
+                ctrl.cbz_layout_dirty = true;
+                markFormattingChanged(ctrl);
+                return true;
+            }
+            if (hitPill(&plo.dither_pills, x, y)) |didx| {
+                ctrl.settings.image_dither_mode = @intCast(didx);
+                ctrl.cbz_layout_dirty = true;
+                markFormattingChanged(ctrl);
+                return true;
+            }
+            if (plo.twocol_row.contains(x, y)) {
+                ctrl.settings.two_column_pdf = !ctrl.settings.two_column_pdf;
+                markFormattingChanged(ctrl);
+                return true;
+            }
+            if (plo.guided_row.contains(x, y)) {
+                ctrl.settings.guided_panel_view = !ctrl.settings.guided_panel_view;
+                markFormattingChanged(ctrl);
+                return true;
+            }
+            if (plo.lock_zoom_row.contains(x, y)) {
+                ctrl.settings.lock_zoom_across_pages = !ctrl.settings.lock_zoom_across_pages;
+                ctrl.settings.markDirty();
+                ctrl.settings_dirty = true;
+                ctrl.markDirty(.du_fast);
+                return true;
+            }
+            if (plo.longstrip_row.contains(x, y)) {
+                const next_ls = ctrl.engine.mode != .longstrip;
+                ctrl.engine.setLongstrip(next_ls);
+                ctrl.longstrip_toggle_pending = next_ls;
+                ctrl.cbz_layout_dirty = true;
+                markFormattingChanged(ctrl);
+                return true;
+            }
+            if (plo.rtl_row.contains(x, y)) {
+                const next_rtl = !ctrl.engine.rtl_active;
+                ctrl.engine.setRtl(next_rtl);
+                if (ctrl.shelf.findBookMut(ctrl.engine.book_id)) |b| b.rtl_override = next_rtl;
+                ctrl.rtl_sync_dirty = true;
+                markFormattingChanged(ctrl);
+                return true;
+            }
+            const sps = [_]cbz_mod.SpreadMode{ .single, .dual_auto, .dual_forced };
+            if (hitPill(&plo.spread_pills, x, y)) |sidx| {
+                ctrl.cbz_spread_mode = sps[sidx];
+                ctrl.cbz_spread_user_set = true;
+                ctrl.cbz_layout_dirty = true;
+                markFormattingChanged(ctrl);
+                return true;
             }
         },
     }

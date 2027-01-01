@@ -8,6 +8,12 @@
 const std = @import("std");
 const ui_gfx = @import("ui_gfx");
 const reader_mod = @import("reader.zig");
+pub const guided_panels = @import("guided_panels.zig");
+
+pub const GuidedPanelState = guided_panels.GuidedPanelState;
+pub const PanelRect = guided_panels.PanelRect;
+pub const PanelList = guided_panels.PanelList;
+pub const ReadingOrder = guided_panels.ReadingOrder;
 
 pub const max_cbz_pages: usize = 1024;
 pub const max_page_name_len: usize = 96;
@@ -122,6 +128,7 @@ pub const CbzAdapter = struct {
     wide_spread_mode: WideSpreadMode = .fit_letterbox,
     cover_single: bool = true,
     gutter_crop_pct: u8 = 0,
+    guided_view_enabled: bool = false,
     current_spread: usize = 0,
 
     pub fn init(rtl: bool) CbzAdapter {
@@ -217,6 +224,27 @@ pub const CbzAdapter = struct {
 
     pub fn setGutterCropPct(self: *CbzAdapter, pct: u8) void {
         self.gutter_crop_pct = @min(pct, max_gutter_crop_pct);
+    }
+
+    pub fn setGuidedView(self: *CbzAdapter, enabled: bool) void {
+        self.guided_view_enabled = enabled;
+    }
+
+    pub fn toggleGuidedView(self: *CbzAdapter) bool {
+        self.guided_view_enabled = !self.guided_view_enabled;
+        return self.guided_view_enabled;
+    }
+
+    pub fn guidedReadingOrder(self: *const CbzAdapter) ReadingOrder {
+        return if (self.rtl) .rtl else .ltr;
+    }
+
+    pub fn panelToZoomState(panel: PanelRect, img_w: u16, img_h: u16, viewport_w: u16, viewport_h: u16) reader_mod.ZoomState {
+        return panel.toZoomState(img_w, img_h, viewport_w, viewport_h);
+    }
+
+    pub fn panelToCropRect(panel: PanelRect) CropRect {
+        return .{ .x = panel.x, .y = panel.y, .w = panel.w, .h = panel.h };
     }
 
     fn slotsForStep(self: *const CbzAdapter, idx: usize, step: usize) usize {
@@ -414,6 +442,10 @@ fn compareDigitRuns(a: []const u8, b: []const u8) std.math.Order {
     const tb = std.mem.trimStart(u8, b, "0");
     if (ta.len != tb.len) return std.math.order(ta.len, tb.len);
     return std.mem.order(u8, ta, tb);
+}
+
+test {
+    _ = guided_panels;
 }
 
 test "CBZ natural sorting, RTL dual-page spread pairing, and landscape solo handling" {

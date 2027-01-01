@@ -15,11 +15,13 @@ const opf_mod = @import("epub_opf.zig");
 pub const cjk_wrap = @import("cjk_wrap.zig");
 pub const ruby_spans = @import("ruby_spans.zig");
 pub const vertical_text = @import("vertical_text.zig");
+pub const epub_rich = @import("epub_rich.zig");
 
 comptime {
     _ = cjk_wrap;
     _ = ruby_spans;
     _ = vertical_text;
+    _ = epub_rich;
 }
 
 pub const ReaderSettings = settings_mod.ReaderSettings;
@@ -112,6 +114,7 @@ pub const ReflowLine = struct {
     is_heading: bool = false,
     split_root_indented: bool = false,
     after_heading_before: bool = false,
+    style: epub_rich.InlineStyleFlags = .{},
     split_root_after_heading: bool = false,
 
     pub fn text(self: *const ReflowLine) []const u8 {
@@ -139,6 +142,7 @@ pub const ChapterPageIndex = struct {
     spine_index: u16 = 0,
     pages: [max_chapter_pages]PageSpan = @splat(.{}),
     page_count: usize = 0,
+    total_pages: u32 = 0,
     total_lines: u32 = 0,
     truncated: bool = false,
 
@@ -196,6 +200,7 @@ const WrapState = struct {
     next_line_indented: bool,
     after_heading: bool,
     in_heading: bool = false,
+    active_style: epub_rich.InlineStyleFlags = .{},
     para_line_count: u16 = 0,
     sink: LineSink,
     ruby_sink: ?RubySink = null,
@@ -264,7 +269,7 @@ const WrapState = struct {
         self.pending_space = false;
     }
 
-    fn emitBlockEnd(self: *WrapState, end_byte: u32) void {
+    pub fn emitBlockEnd(self: *WrapState, end_byte: u32) void {
         if (self.line.len == 0) return;
         const short_block = (self.para_line_count == 0 and self.line.len <= 48);
         const was_heading_or_title = self.in_heading or (self.after_heading and short_block);
@@ -296,7 +301,7 @@ const WrapState = struct {
         self.ruby_base_word_off = 0;
     }
 
-    fn appendWordBytes(self: *WrapState, bytes: []const u8, src_start: u32, src_end: u32, cp: u21) void {
+    pub fn appendWordBytes(self: *WrapState, bytes: []const u8, src_start: u32, src_end: u32, cp: u21) void {
         if (bytes.len > max_line_bytes -| self.word_len) {
             self.flushWord(src_start);
             self.word_start_byte = src_start;
@@ -311,7 +316,7 @@ const WrapState = struct {
         self.word_last_cp = cp;
     }
 
-    fn flushWord(self: *WrapState, word_end_byte: u32) void {
+    pub fn flushWord(self: *WrapState, word_end_byte: u32) void {
         if (self.word_len == 0) return;
         const orig_len = self.word_len;
         self.word_len = 0;
@@ -545,6 +550,8 @@ pub noinline fn streamReflowXhtmlWithRuby(
                     }
                     const q_cp = cjk_wrap.decodeFirstCodepoint(q_utf8) orelse '"';
                     ws.appendWordBytes(q_utf8, @intCast(i), tag_end, q_cp);
+                } else {
+                    epub_rich.applyRichInlineTag(&ws, tag, @intCast(i), tag_end);
                 }
             }
             i = tag_end;
@@ -691,31 +698,36 @@ pub noinline fn indexChapterPagesInto(xhtml: []const u8, spine_index: u16, cfg: 
             }
 
             if (self.lines_in_cur_page == 0) {
+                self.index.total_pages += 1;
                 if (self.index.page_count >= max_chapter_pages) {
                     self.index.truncated = true;
-                    return;
+                    self.lines_in_cur_page = 1;
+                    self.cur_page_y = 0;
+                } else {
+                    const s_start = if (line.split_line_offset > 0) line.split_root_byte else line.start_byte;
+                    const s_indent = if (line.split_line_offset > 0) line.split_root_indented else line.is_indented;
+                    const s_after_h = if (line.split_line_offset > 0) line.split_root_after_heading else line.after_heading_before;
+                    self.index.pages[self.index.page_count] = .{
+                        .start_byte = line.start_byte,
+                        .end_byte = line.end_byte,
+                        .line_count = 1,
+                        .stream_start_byte = s_start,
+                        .stream_end_byte = s_end,
+                        .skip_lines = line.split_line_offset,
+                        .indent_first_line = s_indent,
+                        .after_heading = s_after_h,
+                    };
+                    self.index.page_count += 1;
+                    self.lines_in_cur_page = 1;
+                    self.cur_page_y = 0;
                 }
-                const s_start = if (line.split_line_offset > 0) line.split_root_byte else line.start_byte;
-                const s_indent = if (line.split_line_offset > 0) line.split_root_indented else line.is_indented;
-                const s_after_h = if (line.split_line_offset > 0) line.split_root_after_heading else line.after_heading_before;
-                self.index.pages[self.index.page_count] = .{
-                    .start_byte = line.start_byte,
-                    .end_byte = line.end_byte,
-                    .line_count = 1,
-                    .stream_start_byte = s_start,
-                    .stream_end_byte = s_end,
-                    .skip_lines = line.split_line_offset,
-                    .indent_first_line = s_indent,
-                    .after_heading = s_after_h,
-                };
-                self.index.page_count += 1;
-                self.lines_in_cur_page = 1;
-                self.cur_page_y = 0;
             } else {
-                const slot = &self.index.pages[self.index.page_count - 1];
-                slot.end_byte = line.end_byte;
-                slot.stream_end_byte = @max(slot.stream_end_byte, s_end);
-                slot.line_count +|= 1;
+                if (!self.index.truncated and self.index.page_count > 0) {
+                    const slot = &self.index.pages[self.index.page_count - 1];
+                    slot.end_byte = line.end_byte;
+                    slot.stream_end_byte = @max(slot.stream_end_byte, s_end);
+                    slot.line_count +|= 1;
+                }
                 self.lines_in_cur_page += 1;
             }
 
@@ -783,7 +795,11 @@ fn extractPageWithSinks(
     sink: LineSink,
     ruby_sink: ?RubySink,
 ) EpubError!usize {
-    if (page_index >= page_index_table.page_count) return error.PageOutOfRange;
+    const effective_total: u32 = @max(page_index_table.total_pages, @as(u32, @intCast(page_index_table.page_count)));
+    if (page_index >= effective_total) return error.PageOutOfRange;
+    if (page_index >= max_chapter_pages) {
+        return extractWindowedPageWithSinks(xhtml, page_index, cfg, max_lines, sink, ruby_sink);
+    }
     const span = page_index_table.pages[page_index];
     if (span.start_byte >= span.end_byte) return 0;
     const s_start: usize = @min(if (span.skip_lines > 0) span.stream_start_byte else span.start_byte, xhtml.len);
@@ -884,6 +900,33 @@ pub fn extractPageRubyRuns(
         .{ .ctx = &col, .emit_fn = Col.onRuby },
     );
     return col.n;
+}
+
+fn extractWindowedPageWithSinks(xhtml: []const u8, target_page: u32, cfg: ReflowConfig, max_lines: usize, sink: LineSink, ruby_sink: ?RubySink) EpubError!usize {
+    const WinCtx = struct {
+        target_page: u32,
+        lines_per_page: usize,
+        cur_page: u32 = 0,
+        lines_in_cur: usize = 0,
+        emitted: usize = 0,
+        max_lines: usize,
+        sink: LineSink,
+        fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.lines_in_cur >= self.lines_per_page) {
+                self.cur_page += 1;
+                self.lines_in_cur = 0;
+            }
+            if (self.cur_page == self.target_page and self.emitted < self.max_lines) {
+                self.sink.emit(line);
+                self.emitted += 1;
+            }
+            self.lines_in_cur += 1;
+        }
+    };
+    var wctx = WinCtx{ .target_page = target_page, .lines_per_page = @max(cfg.linesPerPage(), 1), .max_lines = max_lines, .sink = sink };
+    _ = streamReflowXhtmlWithRuby(xhtml, cfg, .{ .ctx = &wctx, .emit_fn = WinCtx.onLine }, ruby_sink);
+    return wctx.emitted;
 }
 
 const HyphenBreak = cjk_wrap.HyphenBreak;
@@ -1355,7 +1398,9 @@ test "4-tier real serif mapping across 12..36 pt and typographic entity decoding
     try std.testing.expectEqual(ui_gfx.FontId.serif_34, bodyFontForSettings(.serif, 36, true));
     try std.testing.expectEqual(ui_gfx.FontId.sans_18, bodyFontForSettings(.sans_serif, 12, false));
     try std.testing.expectEqual(ui_gfx.FontId.sans_24, bodyFontForSettings(.sans_serif, 18, false));
-    try std.testing.expectEqual(ui_gfx.FontId.sans_34_bold, bodyFontForSettings(.sans_serif, 28, false));
+    try std.testing.expectEqual(ui_gfx.FontId.sans_24, bodyFontForSettings(.sans_serif, 28, false));
+    try std.testing.expectEqual(ui_gfx.FontId.sans_34_bold, bodyFontForSettings(.sans_serif, 28, true));
+    try std.testing.expectEqual(@as(u8, 42), cjk_wrap.prosePxHeight(28));
 
     var out: [8]u8 = undefined;
     try std.testing.expectEqualStrings("\xE2\x80\x9C", out[0..decodeEntity("ldquo", &out)]);
@@ -1474,4 +1519,32 @@ test "RA8FW-2432 epub_adapter CJK reflow: zero spurious ASCII spaces, U+3000 ind
             }
         }
     }
+}
+
+test "RA8FW-2403: streamReflowXhtml preserves sup/sub notation, table cells, inline images, and style flags" {
+    const xhtml = "<html><body><p>Formula 10<sup>-3</sup> and H<sub>2</sub>O with <b>bold</b> and <i>italic</i> <img src=\"fig1.png\"/></p><table><tr><td>A</td><td>B</td></tr></table></body></html>";
+    const Col = struct {
+        buf: [512]u8 = @splat(0),
+        len: usize = 0,
+        saw_bold: bool = false,
+        fn onLine(ctx: *anyopaque, line: *const ReflowLine) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (line.style.bold) self.saw_bold = true;
+            const t = line.text();
+            const take = @min(t.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len .. self.len + take], t[0..take]);
+            self.len += take;
+            if (self.len < self.buf.len) {
+                self.buf[self.len] = '\n';
+                self.len += 1;
+            }
+        }
+    };
+    var col = Col{};
+    _ = streamReflowXhtml(xhtml, .{}, .{ .ctx = &col, .emit_fn = Col.onLine });
+    const out = col.buf[0..col.len];
+    try std.testing.expect(std.mem.indexOf(u8, out, "10^-3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "H_2O") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[Image]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "A | B") != null);
 }

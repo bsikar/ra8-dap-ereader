@@ -259,6 +259,21 @@ pub fn RbookAndStreamHost(
         rbook_open: bool = false,
         rbook_generation: u32 = 1,
         page_cache: ReaderMod.cbz_pages.Gray4PageCache = .{},
+        opt_dither: ReaderMod.cbz_decoder.DitherMode = .floyd_steinberg,
+        opt_enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings = .{},
+        opt_fs_error_buf: [ReaderMod.cbz_decoder.fs_error_buf_len]i16 = @splat(0),
+
+        pub fn setOptimizeDither(self: *Self, mode: ReaderMod.cbz_decoder.DitherMode) void {
+            self.opt_dither = mode;
+            self.opt_enhance.dither_mode = ReaderMod.cbz_decoder.enhanceDitherFromDecoder(mode);
+        }
+
+        pub fn setOptimizeEnhance(self: *Self, enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings) void {
+            var norm = enhance;
+            norm.normalize();
+            self.opt_enhance = norm;
+            self.opt_dither = ReaderMod.cbz_decoder.ditherModeFromEnhance(norm.dither_mode);
+        }
 
         pub fn invalidatePageCache(self: *Self) void {
             self.page_cache.invalidateAll();
@@ -475,6 +490,9 @@ pub fn RbookAndStreamHost(
             io_buf: []u8,
             gray8_buf: []u8,
             decode_buf: []u8,
+            dither: ReaderMod.cbz_decoder.DitherMode = .floyd_steinberg,
+            enhance: ReaderMod.cbz_decoder.ImageEnhanceSettings = .{},
+            fs_error_buf: ?[]i16 = null,
 
             fn hook(self: *OptPageProvider) rbook.PageProviderHook {
                 return .{ .ctx = @ptrCast(self), .fetch_page_fn = fetchPage };
@@ -493,7 +511,12 @@ pub fn RbookAndStreamHost(
                     rbook.default_panel_h,
                     p.gray8_buf,
                     p.decode_buf,
-                    .{ .dither = .bayer4x4, .scale_mode = .fit_contain },
+                    .{
+                        .dither = p.dither,
+                        .scale_mode = .fit_contain,
+                        .fs_error_buf = p.fs_error_buf,
+                        .enhance = p.enhance,
+                    },
                 ) catch return rbook.Error.IoError;
                 return .{
                     .width = rbook.default_panel_w,
@@ -592,6 +615,9 @@ pub fn RbookAndStreamHost(
                 .io_buf = io_buf,
                 .gray8_buf = gray8_buf,
                 .decode_buf = decode_buf,
+                .dither = self.opt_dither,
+                .enhance = self.opt_enhance,
+                .fs_error_buf = &self.opt_fs_error_buf,
             };
 
             const write_rep = rbook.writeRbookFromPages(

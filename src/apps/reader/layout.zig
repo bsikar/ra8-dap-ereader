@@ -474,12 +474,14 @@ pub const SettingsTab = enum(u8) {
     typography = 0,
     layout = 1,
     display = 2,
+    page_image = 3,
 
     pub fn label(self: SettingsTab) []const u8 {
         return switch (self) {
             .typography => "Typography",
             .layout => "Layout",
             .display => "Display",
+            .page_image => "Page/Image",
         };
     }
 };
@@ -520,7 +522,7 @@ pub const SettingsLayout = struct {
     back_pill: Rect,
     header_title: Rect,
     tab_bar: Rect,
-    tab_pills: [3]Rect,
+    tab_pills: [4]Rect,
 
     // Tab 0: Typography
     typo_label: Rect,
@@ -594,9 +596,9 @@ pub const SettingsLayout = struct {
         // 3-Tab navigation bar (y = 64..116).
         const tab_bar = Rect.init(0, 64, w, @min(52, h -| 64));
         const tab_band = Rect.init(pad_x, 72, row_w, @min(36, tab_bar.h -| 14)).clamp(w, h);
-        var tab_pills: [3]Rect = @splat(.{});
-        for (0..3) |i| {
-            tab_pills[i] = tab_band.gridCell(3, 1, @intCast(i), 0, if (compact) 6 else 12, 0);
+        var tab_pills: [4]Rect = @splat(.{});
+        for (0..4) |i| {
+            tab_pills[i] = tab_band.gridCell(4, 1, @intCast(i), 0, if (compact) 4 else 8, 0);
         }
 
         const body_y: u16 = 128;
@@ -671,7 +673,7 @@ pub const SettingsLayout = struct {
 
         // Tab 2: Display (GC16 Refresh, Footer, Status Bar, Dark Mode, Tap Zones, RTL, Frontlight).
         const tall = h >= 960;
-        const gc16_h: u16 = if (tall) 86 else 82;
+        const gc16_h: u16 = if (tall) 120 else 112;
         const gc16_card = if (h >= body_y + gc16_h) Rect.init(pad_x, body_y, row_w, gc16_h) else Rect{};
         var gc16_pills: [5]Rect = @splat(.{});
         if (!gc16_card.isEmpty()) {
@@ -682,7 +684,7 @@ pub const SettingsLayout = struct {
         }
 
         const foot_y: u16 = body_y +| gc16_h +| 8;
-        const foot_h: u16 = if (tall) 86 else 82;
+        const foot_h: u16 = if (tall) 120 else 112;
         const footer_card = if (h >= foot_y + foot_h) Rect.init(pad_x, foot_y, row_w, foot_h) else Rect{};
         var footer_pills: [3]Rect = @splat(.{});
         if (!footer_card.isEmpty()) {
@@ -872,6 +874,10 @@ pub const ConflictLayout = layout_sheets.ConflictLayout;
 pub const AnnotationsLayout = layout_sheets.AnnotationsLayout;
 pub const SyncLayout = layout_sheets.SyncLayout;
 pub const InBookSearchLayout = layout_sheets.InBookSearchLayout;
+pub const SortDropdownLayout = layout_sheets.SortDropdownLayout;
+pub const ReadingQuickStripLayout = layout_sheets.ReadingQuickStripLayout;
+pub const DisplayExtrasLayout = layout_sheets.DisplayExtrasLayout;
+pub const PageImageSettingsLayout = layout_sheets.PageImageSettingsLayout;
 
 fn expectInside(vp: Rect, r: Rect) !void {
     if (r.isEmpty()) return;

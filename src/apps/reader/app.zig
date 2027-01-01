@@ -39,6 +39,9 @@ const annotations_mod = @import("annotations.zig");
 const annot_ui_mod = @import("annotations_ui.zig");
 const text_sel_mod = @import("text_selection.zig");
 const search_runner_mod = @import("book_search_runner.zig");
+const loupe_mod = @import("loupe.zig");
+const image_enhance_mod = @import("image_enhance.zig");
+const guided_panels_mod = @import("guided_panels.zig");
 
 pub const ReaderController = controller_mod.ReaderController;
 pub const SdBookEntry = library_mod.SdBookEntry;
@@ -96,6 +99,8 @@ pub const ReaderApp = struct {
     lan_rx: LanDropReceiver = LanDropReceiver.init(0, null),
     book_search: InBookSearch = InBookSearch.init(),
     dict_popup: DictPopup = DictPopup.init(null),
+    loupe: loupe_mod.LoupeState = loupe_mod.LoupeState.init(),
+    guided_panels: guided_panels_mod.GuidedPanelState = guided_panels_mod.GuidedPanelState.init(false, true),
     stats: ReadingStats = ReadingStats.init(),
     book_loader: ?BookLoaderHook = null,
     stream_book_hook: ?stream_book_mod.StreamBookSourceHook = null,
@@ -269,10 +274,16 @@ pub const ReaderApp = struct {
     pub fn syncLibraryFromSd(self: *ReaderApp, entries: []const SdBookEntry) usize {
         const count = self.ctrl.shelf.syncFromSd(entries);
         self.probeLibraryEpubMetadata();
-        for (self.ctrl.saved_positions[0..self.ctrl.saved_position_count]) |pos| {
+        for (self.ctrl.saved_positions[0..self.ctrl.saved_position_count]) |*pos| {
             if (self.ctrl.shelf.findBookMut(pos.book_id)) |book| {
-                book.current_page = pos.page_index;
-                book.progress_permille = pos.progress_permille;
+                const denom: u32 = @max(book.total_pages, 1);
+                book.current_page = @min(pos.page_index, denom - 1);
+                const pm: u16 = if (denom > 1)
+                    @intCast(@min(((@as(u64, book.current_page) + 1) * 1000) / @as(u64, denom), 1000))
+                else
+                    pos.progress_permille;
+                book.progress_permille = pm;
+                pos.progress_permille = pm;
                 book.last_opened_ts = pos.timestamp_s;
             }
         }
@@ -297,8 +308,16 @@ pub const ReaderApp = struct {
     /// Seeds a persisted reading position (e.g. from `/STATE/READER.BIN` on boot).
     pub fn restoreSavedPosition(self: *ReaderApp, book_id: u32, chapter_index: u16, page_index: u32, timestamp_s: u64) void {
         if (book_id == 0) return;
-        const total: u32 = if (self.ctrl.shelf.findBook(book_id)) |b| @max(b.total_pages, page_index +| 1) else page_index +| 1;
-        const pm: u16 = if (total <= 1) 1000 else @intCast(@min(((@as(u64, page_index) + 1) * 1000) / @as(u64, total), 1000));
+        var pm: u16 = 0;
+        if (self.ctrl.shelf.findBookMut(book_id)) |b| {
+            if (b.total_pages > 1) {
+                const clamped_pg = @min(page_index, b.total_pages - 1);
+                pm = @intCast(@min(((@as(u64, clamped_pg) + 1) * 1000) / @as(u64, b.total_pages), 1000));
+                b.current_page = clamped_pg;
+                b.progress_permille = pm;
+                b.last_opened_ts = timestamp_s;
+            }
+        }
         self.ctrl.recordSavedPosition(.{ .book_id = book_id, .chapter_index = chapter_index, .page_index = page_index, .progress_permille = pm, .timestamp_s = timestamp_s });
     }
 
@@ -546,6 +565,7 @@ pub const ReaderApp = struct {
         self.ctrl.setViewport(ctx.viewport.w, ctx.viewport.h);
         self.ctrl.setClockSec(ctx.uptime_ms / 1000);
         self.ctrl.book_search = &self.book_search;
+        self.ctrl.stats_ptr = &self.stats;
         self.syncHardwareSettings(ctx);
         self.initialized = true;
     }
@@ -554,6 +574,7 @@ pub const ReaderApp = struct {
         self.ctrl.setViewport(ctx.viewport.w, ctx.viewport.h);
         self.ctrl.setClockSec(ctx.uptime_ms / 1000);
         self.ctrl.book_search = &self.book_search;
+        self.ctrl.stats_ptr = &self.stats;
 
         const prev_open = self.ctrl.engine.book_open;
         const prev_book = self.ctrl.engine.book_id;
@@ -600,6 +621,9 @@ pub const ReaderApp = struct {
                         .page_index = self.ctrl.engine.current_page,
                     };
                 if (self.ctrl.annotations.addHighlight(loc, self.pending_note_color, quote, note_txt, self.ctrl.now_ts)) |_| {
+                    var ctx_buf: [128]u8 = undefined;
+                    const sent = @import("vocab_ui.zig").extractSentenceContext(&self.ctrl.page_lines, self.ctrl.page_line_count, quote, &ctx_buf);
+                    if (sent.len > 0) self.dict_popup.setContextSnippet(sent);
                     if (self.on_vocab_save) |cb| cb(
                         self.vocab_ctx,
                         &self.dict_popup,
@@ -690,8 +714,15 @@ pub const ReaderApp = struct {
         var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
         const rctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = render_mod.themeForMode(self.activeThemeMode()) };
         self.last_render_stats = render_mod.renderScreenCtx(&self.ctrl, rctx);
+        if (self.loupe.isActive() and self.ctrl.screen == .reading and !self.ctrl.isKeyboardOpen()) {
+            const vp = ui_gfx.Rect.init(0, 0, surf.width(), surf.height());
+            _ = self.loupe.render(&surf, .{ .surface = .{ .surf = &surf, .page_rect = vp } }, vp, null);
+        }
         if (self.dict_popup.visible and !self.ctrl.isKeyboardOpen()) {
             _ = self.dict_popup.renderCtx(rctx);
+        }
+        if (ui_gfx.consumeMissingCjkHint() and self.ctrl.statusNotice().len == 0) {
+            self.ctrl.setStatusNotice(ui_gfx.missing_cjk_hint_message);
         }
         surf.commitToFwOsCanvas(canvas);
         const mode = mapRefreshHint(hint);
@@ -736,7 +767,24 @@ pub const ReaderApp = struct {
             self.ctrl.longstrip_toggle_pending = null;
             cbz_open_mod.applyLongstripMode(self, enable);
         }
+        if (self.ctrl.loupe_toggle_requested) {
+            self.ctrl.loupe_toggle_requested = false;
+            const vp = ui_gfx.Rect.init(0, 0, @max(self.ctrl.engine.viewport_w, 1), @max(self.ctrl.engine.viewport_h, 1));
+            if (self.loupe.isActive()) self.loupe.dismiss() else self.loupe.beginCircle(vp.w / 2, vp.h / 2, vp);
+        }
         if (self.ctrl.cbz_layout_dirty) {
+            const preset: image_enhance_mod.ImageEnhancePreset = @fromBackingInt(@intCast(@min(self.ctrl.settings.image_enhance_preset, 3)));
+            const dither: image_enhance_mod.ImageDitherMode = @fromBackingInt(@intCast(@min(self.ctrl.settings.image_dither_mode, 2)));
+            var enh = image_enhance_mod.ImageEnhanceSettings.fromPreset(preset);
+            enh.dither_mode = dither;
+            enh.gutter_crop_pct = self.ctrl.settings.gutter_crop_pct;
+            self.cbz_pages.setEnhance(enh);
+            self.cbz_pages.setDitherMode(@import("cbz_decoder.zig").ditherModeFromEnhance(dither));
+            self.pdf_pages.setEnhance(enh);
+            self.pdf_pages.setDitherMode(dither);
+            self.cbz.setGuidedView(self.ctrl.settings.guided_panel_view);
+            self.guided_panels.setEnabled(self.ctrl.settings.guided_panel_view);
+            self.guided_panels.setRtl(self.ctrl.engine.rtl_active);
             self.ctrl.cbz_layout_dirty = false;
             cbz_open_mod.syncCbzLayoutFromController(self);
         }
@@ -819,16 +867,21 @@ pub const ReaderApp = struct {
     }
 
     fn updateReadingEta(self: *ReaderApp) void {
-        const rem_pages = self.ctrl.engine.total_pages -| (self.ctrl.engine.current_page +| 1);
-        self.ctrl.est_minutes_left = self.stats.estimateRemainingMinutes(rem_pages, @max(countPageWords(&self.ctrl), 200));
+        const wpp = @max(countPageWords(&self.ctrl), 200);
+        const ch_rem = self.ctrl.engine.total_pages -| (self.ctrl.engine.current_page +| 1);
+        self.ctrl.chapter_est_minutes_left = self.stats.estimateRemainingMinutes(ch_rem, wpp);
+        const rem_ch: u32 = if (self.ctrl.engine.total_chapters > 1)
+            @as(u32, self.ctrl.engine.total_chapters -| (self.ctrl.engine.current_chapter +| 1))
+        else
+            0;
+        const book_rem: u32 = ch_rem +| (rem_ch *| @max(self.ctrl.engine.total_pages, 1));
+        self.ctrl.est_minutes_left = self.stats.estimateRemainingMinutes(book_rem, wpp);
     }
 
     fn syncHardwareSettings(self: *ReaderApp, ctx: *os.AppContext) void {
         if (self.ctrl.frontlight_dirty) {
-            const fl = self.ctrl.settings.frontlight;
-            const b: u16 = @min(fl.brightness_pct, 100);
-            const w: u16 = @min(fl.warmth_pct, 100);
-            ctx.setFrontlight(@intCast((b * w) / 100), @intCast((b * (100 - w)) / 100));
+            const mix = self.ctrl.settings.frontlight.computeDutyPercent();
+            ctx.setFrontlight(mix.warm_pct, mix.cool_pct);
             self.ctrl.frontlight_dirty = false;
         }
         if (self.ctrl.cadence_dirty) {
@@ -924,6 +977,9 @@ test "ReaderApp renders all screens in Light theme with zero OOB draws" {
 
     try std.testing.expect(runtime.pushTouch(.{ .action = .long_press, .x = 500, .y = 500 }));
     _ = runtime.runTick(16);
+    try std.testing.expect(reader_app.loupe.isActive());
+    reader_app.loupe.dismiss();
+    _ = try reader_app.ctrl.toggleCurrentPageBookmark("Manga Ch.1");
     try std.testing.expect(reader_app.ctrl.annotations.isPageBookmarked(2, 0));
 
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 500, .y = 600 }));
@@ -2101,4 +2157,31 @@ test "Wave 6 E2E: RA8FW-2399 Dark Mode, RA8FW-2407 Highlights/Notes/StoreFull, R
     const dbar2 = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb2.x, pb2.y, pb2.w, pb2.h), app.ctrl.engine.viewport_w, app.ctrl.engine.viewport_h);
     try std.testing.expect(app.handleDictPopupTap(dbar2.pills[0].x + 8, dbar2.pills[0].y + 8));
     try std.testing.expect(std.mem.indexOf(u8, app.ctrl.statusNotice(), "full") != null);
+}
+
+test "RA8FW-2645: restoreSavedPosition computes true mid-book progress percentage (never bogus 100%)" {
+    var app = ReaderApp{};
+    _ = try app.ctrl.shelf.addBook(.{ .id = 101, .title = "Alice", .total_pages = 112 });
+    _ = try app.ctrl.shelf.addBook(.{ .id = 102, .title = "War and Peace", .total_pages = 618 });
+    app.restoreSavedPosition(101, 0, 14, 1000);
+    app.restoreSavedPosition(102, 4, 210, 2000);
+    const b101 = app.ctrl.shelf.findBook(101).?;
+    const b102 = app.ctrl.shelf.findBook(102).?;
+    // (14 + 1) / 112 = 13.3% (133 permille), (210 + 1) / 618 = 34.1% (341 permille)
+    try std.testing.expect(b101.progressPercent() >= 12 and b101.progressPercent() <= 14);
+    try std.testing.expect(b102.progressPercent() >= 33 and b102.progressPercent() <= 35);
+}
+
+test "RA8FW-2405: onResume pulls live system frontlight instead of clobbering with stale defaults" {
+    const Puller = struct {
+        fn pull(_: ?*anyopaque) @import("settings.zig").FrontlightMixPct {
+            return .{ .warm_pct = 12, .cool_pct = 4 };
+        }
+    };
+    var app = ReaderApp{};
+    app.ctrl.frontlight_dirty = false;
+    app.ctrl.frontlight_pull_hook = .{ .pull_fn = Puller.pull };
+    app.ctrl.onResume();
+    try std.testing.expect(!app.ctrl.frontlight_dirty);
+    try std.testing.expect(app.ctrl.settings.frontlight.brightness_pct >= 35 and app.ctrl.settings.frontlight.brightness_pct <= 45);
 }

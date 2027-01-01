@@ -14,7 +14,9 @@ pub const TapZoneLayout = settings_mod.TapZoneLayout;
 pub const display_width_px = settings_mod.display_width_px;
 pub const display_height_px = settings_mod.display_height_px;
 
-pub const max_toc_entries: usize = 64;
+pub const max_toc_entries: usize = 256;
+pub const max_pinned_pages: usize = 4;
+pub const idle_settle_delay_ms: u32 = 350;
 pub const max_jump_history: usize = 16;
 pub const max_toc_title_len: usize = 64;
 pub const min_zoom_pct: u16 = 100;
@@ -169,6 +171,54 @@ pub const ZoomState = struct {
         self.setScale(@intCast(std.math.clamp(raw, min_zoom_pct, max_zoom_pct)), viewport_w, viewport_h);
     }
 
+    pub fn doubleTapCycle(self: *ZoomState, tap_x: u16, tap_y: u16, page_rect: ui_gfx.Rect) void {
+        const next_scale: u16 = if (self.scale_pct < 175) 200 else if (self.scale_pct < 275) 300 else min_zoom_pct;
+        if (next_scale == min_zoom_pct) {
+            self.reset();
+            return;
+        }
+        const pw: u16 = @max(page_rect.w, 1);
+        const ph: u16 = @max(page_rect.h, 1);
+        const lx: i32 = @as(i32, std.math.clamp(tap_x, page_rect.x, page_rect.right())) - @as(i32, page_rect.x);
+        const ly: i32 = @as(i32, std.math.clamp(tap_y, page_rect.y, page_rect.bottom())) - @as(i32, page_rect.y);
+        const old_scale: i32 = @max(@as(i32, self.scale_pct), 100);
+        const content_x: i32 = @divTrunc((self.pan_x + lx) * 100, old_scale);
+        const content_y: i32 = @divTrunc((self.pan_y + ly) * 100, old_scale);
+        self.scale_pct = next_scale;
+        self.pan_x = @divTrunc(content_x * @as(i32, next_scale), 100) - @divTrunc(@as(i32, pw), 2);
+        self.pan_y = @divTrunc(content_y * @as(i32, next_scale), 100) - @divTrunc(@as(i32, ph), 2);
+        self.clampPan(pw, ph);
+    }
+
+    pub fn pinchUpdateAnchored(self: *ZoomState, finger_distance_px: u16, focal_x: u16, focal_y: u16, page_rect: ui_gfx.Rect) void {
+        if (!self.pinch_active) return;
+        const dist: u32 = @max(finger_distance_px, 1);
+        const raw: u32 = (@as(u32, self.pinch_base_scale) * dist) / @as(u32, self.pinch_start_dist);
+        const next_scale: u16 = @intCast(std.math.clamp(raw, min_zoom_pct, max_zoom_pct));
+        const pw: u16 = @max(page_rect.w, 1);
+        const ph: u16 = @max(page_rect.h, 1);
+        const lx: i32 = @as(i32, std.math.clamp(focal_x, page_rect.x, page_rect.right())) - @as(i32, page_rect.x);
+        const ly: i32 = @as(i32, std.math.clamp(focal_y, page_rect.y, page_rect.bottom())) - @as(i32, page_rect.y);
+        const old_scale: i32 = @max(@as(i32, self.scale_pct), 100);
+        const content_x: i32 = @divTrunc((self.pan_x + lx) * 100, old_scale);
+        const content_y: i32 = @divTrunc((self.pan_y + ly) * 100, old_scale);
+        self.scale_pct = next_scale;
+        self.pan_x = @divTrunc(content_x * @as(i32, next_scale), 100) - lx;
+        self.pan_y = @divTrunc(content_y * @as(i32, next_scale), 100) - ly;
+        self.clampPan(pw, ph);
+    }
+
+    pub fn panToMinimapPermille(self: *ZoomState, norm_x_pm: u16, norm_y_pm: u16, page_w: u16, page_h: u16) void {
+        if (!self.isZoomed()) return;
+        const scaled_w: i32 = @intCast((@as(u32, page_w) * @as(u32, self.scale_pct)) / 100);
+        const scaled_h: i32 = @intCast((@as(u32, page_h) * @as(u32, self.scale_pct)) / 100);
+        const cx: i32 = @intCast((@as(u32, @intCast(@max(scaled_w, 1))) * @min(norm_x_pm, 1000)) / 1000);
+        const cy: i32 = @intCast((@as(u32, @intCast(@max(scaled_h, 1))) * @min(norm_y_pm, 1000)) / 1000);
+        self.pan_x = cx - @as(i32, page_w / 2);
+        self.pan_y = cy - @as(i32, page_h / 2);
+        self.clampPan(page_w, page_h);
+    }
+
     pub fn pinchEnd(self: *ZoomState) void {
         self.pinch_active = false;
     }
@@ -227,6 +277,14 @@ pub const ReaderEngine = struct {
     toc_count: usize = 0,
     jump_history: [max_jump_history]JumpEntry = @splat(.{}),
     jump_history_len: usize = 0,
+    jump_forward: [max_jump_history]SavedPosition = @splat(.{}),
+    jump_forward_len: usize = 0,
+    pinned_pages: [max_pinned_pages]SavedPosition = @splat(.{}),
+    pinned_count: usize = 0,
+    scroll_distance_since_gc16_px: u32 = 0,
+    settle_timer_ms: u32 = 0,
+    settle_pending: bool = false,
+    resume_hairline_y: ?u64 = null,
     pages_since_gc16: u16 = 0,
     last_refresh_hint: RefreshHint = .none,
     progress_dirty: bool = false,
@@ -253,7 +311,13 @@ pub const ReaderEngine = struct {
         self.zoom.reset();
         self.toc_count = 0;
         self.jump_history_len = 0;
+        self.jump_forward_len = 0;
+        self.pinned_count = 0;
         self.pages_since_gc16 = 0;
+        self.scroll_distance_since_gc16_px = 0;
+        self.settle_timer_ms = 0;
+        self.settle_pending = false;
+        self.resume_hairline_y = null;
         self.last_refresh_hint = .gc16_full;
 
         if (params.resume_pos) |pos| {
@@ -387,9 +451,30 @@ pub const ReaderEngine = struct {
         return .page_changed;
     }
 
+    pub fn canJumpBack(self: *const ReaderEngine) bool {
+        return self.book_open and self.jump_history_len > 0;
+    }
+
+    pub fn canJumpForward(self: *const ReaderEngine) bool {
+        return self.book_open and self.jump_forward_len > 0;
+    }
+
+    pub fn peekJumpBack(self: *const ReaderEngine) ?JumpEntry {
+        if (self.jump_history_len == 0) return null;
+        return self.jump_history[self.jump_history_len - 1];
+    }
+
     pub fn jumpBack(self: *ReaderEngine) ReaderError!ReaderAction {
         if (!self.book_open) return error.NoBookOpen;
         if (self.jump_history_len == 0) return error.JumpHistoryEmpty;
+        if (self.jump_forward_len < max_jump_history) {
+            self.jump_forward[self.jump_forward_len] = .{
+                .book_id = self.book_id,
+                .chapter_index = self.current_chapter,
+                .page_index = self.current_page,
+            };
+            self.jump_forward_len += 1;
+        }
         self.jump_history_len -= 1;
         const prev = self.jump_history[self.jump_history_len];
         self.current_chapter = prev.chapter_index;
@@ -403,13 +488,88 @@ pub const ReaderEngine = struct {
         return .page_changed;
     }
 
+    pub fn jumpForward(self: *ReaderEngine) ReaderError!ReaderAction {
+        if (!self.book_open) return error.NoBookOpen;
+        if (self.jump_forward_len == 0) return error.JumpHistoryEmpty;
+        self.pushJumpHistoryRaw(self.current_chapter, self.current_page);
+        self.jump_forward_len -= 1;
+        const nxt = self.jump_forward[self.jump_forward_len];
+        self.current_chapter = nxt.chapter_index;
+        self.current_page = @min(nxt.page_index, self.total_pages -| 1);
+        self.scroll_y_px = 0;
+        self.zoom.reset();
+        self.syncChapterFromToc();
+        self.pages_since_gc16 = 0;
+        self.last_refresh_hint = .gc16_full;
+        self.progress_dirty = true;
+        return .page_changed;
+    }
+
+    pub fn pinCurrentPage(self: *ReaderEngine) bool {
+        if (!self.book_open) return false;
+        for (self.pinned_pages[0..self.pinned_count]) |p| {
+            if (p.chapter_index == self.current_chapter and p.page_index == self.current_page) return false;
+        }
+        const snap = SavedPosition{ .book_id = self.book_id, .chapter_index = self.current_chapter, .page_index = self.current_page };
+        if (self.pinned_count < max_pinned_pages) {
+            self.pinned_pages[self.pinned_count] = snap;
+            self.pinned_count += 1;
+        } else {
+            for (0..max_pinned_pages - 1) |k| self.pinned_pages[k] = self.pinned_pages[k + 1];
+            self.pinned_pages[max_pinned_pages - 1] = snap;
+        }
+        return true;
+    }
+
+    pub fn jumpToPinned(self: *ReaderEngine, slot: usize) ReaderError!ReaderAction {
+        if (!self.book_open) return error.NoBookOpen;
+        if (slot >= self.pinned_count) return error.InvalidPage;
+        const p = self.pinned_pages[slot];
+        self.pushJumpHistory(self.current_chapter, self.current_page);
+        self.current_chapter = p.chapter_index;
+        self.current_page = @min(p.page_index, self.total_pages -| 1);
+        self.scroll_y_px = 0;
+        self.zoom.reset();
+        self.last_refresh_hint = .gc16_full;
+        self.progress_dirty = true;
+        return .page_changed;
+    }
+
+    pub fn tickSettle(self: *ReaderEngine, dt_ms: u32) bool {
+        if (!self.settle_pending) return false;
+        if (dt_ms < self.settle_timer_ms) {
+            self.settle_timer_ms -= dt_ms;
+            return false;
+        }
+        self.settle_pending = false;
+        self.settle_timer_ms = 0;
+        self.last_refresh_hint = .gc16_full;
+        return true;
+    }
+
+    pub fn armIdleSettle(self: *ReaderEngine) void {
+        self.settle_pending = true;
+        self.settle_timer_ms = idle_settle_delay_ms;
+    }
+
+    pub fn wholeBookProgressPermille(self: *const ReaderEngine) u16 {
+        if (self.total_chapters > 1 and self.format == .epub) {
+            const ch_total: u64 = self.total_chapters;
+            const ch_cur: u64 = @min(@as(u64, self.current_chapter), ch_total - 1);
+            const pg_total: u64 = @max(self.total_pages, 1);
+            const pg_cur: u64 = @min(@as(u64, self.current_page) + 1, pg_total);
+            return @intCast(@min((ch_cur * pg_total * 1000 + pg_cur * 1000) / (ch_total * pg_total), 1000));
+        }
+        return self.progressPermille();
+    }
+
     pub fn nextPage(self: *ReaderEngine, settings: ReaderSettings) ReaderAction {
         if (!self.book_open) return .none;
         if (self.current_page + 1 >= self.total_pages) return .reached_book_end;
         const prev_chapter = self.current_chapter;
         self.current_page += 1;
         self.scroll_y_px = 0;
-        self.zoom.reset();
+        if (!settings.lock_zoom_across_pages) self.zoom.reset();
         self.syncChapterFromToc();
         self.recordPageTurnRefresh(settings, self.current_chapter != prev_chapter);
         self.progress_dirty = true;
@@ -422,7 +582,7 @@ pub const ReaderEngine = struct {
         const prev_chapter = self.current_chapter;
         self.current_page -= 1;
         self.scroll_y_px = 0;
-        self.zoom.reset();
+        if (!settings.lock_zoom_across_pages) self.zoom.reset();
         self.syncChapterFromToc();
         self.recordPageTurnRefresh(settings, self.current_chapter != prev_chapter);
         self.progress_dirty = true;
@@ -435,6 +595,7 @@ pub const ReaderEngine = struct {
         if (self.zoom.isZoomed()) {
             self.zoom.pan(0, delta_y_px, self.viewport_w, self.viewport_h);
             self.last_refresh_hint = if (settings.a2_for_scroll) .a2_pan else .du_fast;
+            self.armIdleSettle();
             return .scrolled;
         }
         if (self.mode != .longstrip) {
@@ -469,10 +630,19 @@ pub const ReaderEngine = struct {
         }
         self.syncChapterFromToc();
         self.progress_dirty = true;
-        if (page_changed) {
-            self.recordPageTurnRefresh(settings, false);
+        if (page_changed) {}
+        const abs_delta: u32 = @intCast(if (delta_y_px < 0) -delta_y_px else delta_y_px);
+        self.resume_hairline_y = self.stripGlobalY();
+        self.scroll_distance_since_gc16_px +|= abs_delta;
+        const screen_h: u32 = @max(self.viewport_h, 1);
+        const cadence_screens: u32 = if (settings.gc16_cadence == 0) 1 else settings.gc16_cadence;
+        if (self.scroll_distance_since_gc16_px >= screen_h * cadence_screens) {
+            self.scroll_distance_since_gc16_px = 0;
+            self.settle_pending = false;
+            self.last_refresh_hint = .gc16_full;
         } else {
             self.last_refresh_hint = if (settings.a2_for_scroll) .a2_pan else .du_fast;
+            self.armIdleSettle();
         }
         return .scrolled;
     }
@@ -510,8 +680,17 @@ pub const ReaderEngine = struct {
         }
 
         if (self.mode == .longstrip) {
-            const step: i32 = @intCast(@max((@as(u32, self.viewport_h) * 3) / 4, 1));
+            const overlap: u32 = std.math.clamp(settings.longstrip_overlap_pct, 5, 45);
+            const step: i32 = @intCast(@max((@as(u32, self.viewport_h) * (100 - overlap)) / 100, 1));
             return self.scrollVertical(if (zone == .right) step else -step, settings);
+        }
+
+        if (self.zoom.isZoomed() and self.isFixedLayout()) {
+            const pan_dx: i32 = @intCast(@max(self.viewport_w / 3, 80));
+            self.zoom.pan(if (zone == .right) pan_dx else -pan_dx, 0, self.viewport_w, self.viewport_h);
+            self.last_refresh_hint = if (settings.a2_for_scroll) .a2_pan else .du_fast;
+            self.armIdleSettle();
+            return .scrolled;
         }
 
         const go_next = if (self.rtl_active) (zone == .left) else (zone == .right);
@@ -620,6 +799,11 @@ pub const ReaderEngine = struct {
     }
 
     fn pushJumpHistory(self: *ReaderEngine, chapter_index: u16, page_index: u32) void {
+        self.jump_forward_len = 0;
+        self.pushJumpHistoryRaw(chapter_index, page_index);
+    }
+
+    fn pushJumpHistoryRaw(self: *ReaderEngine, chapter_index: u16, page_index: u32) void {
         const entry = JumpEntry{ .chapter_index = chapter_index, .page_index = page_index };
         if (self.jump_history_len < max_jump_history) {
             self.jump_history[self.jump_history_len] = entry;
@@ -845,4 +1029,36 @@ test "reader one_hand_left tap-zone parity: 0..44% next, 45..74% prev, 75..100% 
     // Top 10% -> HUD toggle off
     try std.testing.expectEqual(ReaderAction.hud_toggled, eng.handleTap(100, 50, settings));
     try std.testing.expect(!eng.hud_visible);
+}
+
+test "RA8FW-2404 & RA8FW-2415 & RA8FW-2426: jump history, pinned pages, anchored zoom cycle, and longstrip GC16 settle" {
+    var eng = ReaderEngine.init();
+    var s = ReaderSettings.defaults();
+    s.gc16_cadence = 2;
+    eng.openBook(.{ .book_id = 55, .format = .cbz, .total_pages = 20, .total_chapters = 1 }, s);
+    try std.testing.expectEqual(ReaderAction.page_changed, try eng.jumpToPage(10, true, s));
+    try std.testing.expect(eng.canJumpBack());
+    try std.testing.expect(eng.pinCurrentPage());
+    try std.testing.expectEqual(ReaderAction.page_changed, try eng.jumpBack());
+    try std.testing.expectEqual(@as(u32, 0), eng.current_page);
+    try std.testing.expect(eng.canJumpForward());
+    try std.testing.expectEqual(ReaderAction.page_changed, try eng.jumpForward());
+    try std.testing.expectEqual(@as(u32, 10), eng.current_page);
+
+    // Progressive double-tap cycle anchored to page_rect (100 -> 200 -> 300 -> 100)
+    const pr = ui_gfx.Rect.init(48, 56, 976, 1336);
+    eng.zoom.doubleTapCycle(500, 700, pr);
+    try std.testing.expectEqual(@as(u16, 200), eng.zoom.scale_pct);
+    eng.zoom.doubleTapCycle(500, 700, pr);
+    try std.testing.expectEqual(@as(u16, 300), eng.zoom.scale_pct);
+    eng.zoom.doubleTapCycle(500, 700, pr);
+    try std.testing.expectEqual(@as(u16, 100), eng.zoom.scale_pct);
+
+    // Long-strip pixel-distance GC16 cadence decoupled from slice seams + 350ms idle settle
+    eng.setLongstrip(true);
+    eng.setLongstripLayout(20000, 14);
+    _ = eng.scrollVertical(400, s);
+    try std.testing.expect(eng.settle_pending);
+    try std.testing.expect(eng.tickSettle(400));
+    try std.testing.expectEqual(RefreshHint.gc16_full, eng.last_refresh_hint);
 }

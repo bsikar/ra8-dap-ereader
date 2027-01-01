@@ -440,7 +440,7 @@ pub const TranslateOverlay = struct {
 
         const backend = self.backend orelse {
             self.status = .fallback_no_npu;
-            self.setStatusMsg("Offline NPU unavailable; showing original manga");
+            self.setStatusMsg("Offline translation unavailable; showing original page");
             return self.status;
         };
 
@@ -448,12 +448,12 @@ pub const TranslateOverlay = struct {
             .available => {},
             .busy => {
                 self.status = .detecting_bubbles;
-                self.setStatusMsg("NPU busy; queued page");
+                self.setStatusMsg("Translation busy; page queued");
                 return self.status;
             },
             .thermal_throttled => {
                 self.status = .fallback_thermal;
-                self.setStatusMsg("NPU paused (thermal limit); showing original");
+                self.setStatusMsg("Offline translation paused while device cools down");
                 return self.status;
             },
             .model_missing => {
@@ -470,7 +470,7 @@ pub const TranslateOverlay = struct {
             },
             .unavailable => {
                 self.status = .fallback_no_npu;
-                self.setStatusMsg("Ethos-U55 offline; showing original manga");
+                self.setStatusMsg("Offline translation unavailable; showing original page");
                 return self.status;
             },
         }
@@ -532,7 +532,7 @@ pub const TranslateOverlay = struct {
         if (self.status != .detecting_bubbles and self.status != .translating) return self.status;
         const backend = self.backend orelse {
             self.status = .fallback_no_npu;
-            self.setStatusMsg("Offline NPU unavailable; showing original manga");
+            self.setStatusMsg("Offline translation unavailable; showing original page");
             return self.status;
         };
 
@@ -544,7 +544,7 @@ pub const TranslateOverlay = struct {
             .pending_translate => |pct| {
                 self.status = .translating;
                 self.progress_pct = @min(pct, 99);
-                self.setStatusMsg("Translating bubbles on Ethos-U55...");
+                self.setStatusMsg("Translating speech bubbles...");
             },
             .completed => |count| {
                 self.bubble_count = @min(count, max_bubbles);
@@ -560,7 +560,7 @@ pub const TranslateOverlay = struct {
                 self.clearBubbles();
                 self.status = .error_recoverable;
                 self.progress_pct = 0;
-                self.setStatusMsg("Translation failed; tap to retry");
+                self.setStatusMsg("Translation failed");
             },
         }
         return self.status;

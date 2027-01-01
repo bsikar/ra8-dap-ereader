@@ -36,10 +36,12 @@ pub const sdram_cbz_gray8_size: usize = 2 * 1024 * 1024;
 pub const sdram_cbz_decode_base: usize = sdram_cbz_gray8_base + sdram_cbz_gray8_size;
 pub const sdram_cbz_decode_size: usize = 1024 * 1024;
 pub const sdram_dict_pack_base: usize = sdram_cbz_decode_base + sdram_cbz_decode_size;
-pub const sdram_dict_pack_size: usize = 512 * 1024;
+pub const sdram_dict_pack_size: usize = 128 * 1024;
 pub const sdram_cjk_font_base: usize = sdram_dict_pack_base + sdram_dict_pack_size;
-pub const sdram_cjk_font_size: usize = 8 * 1024 * 1024;
-pub const sdram_fwapp_scratch_base: usize = sdram_cjk_font_base + sdram_cjk_font_size;
+pub const sdram_cjk_font_size: usize = 9 * 1024 * 1024;
+pub const sdram_glyph_cache_base: usize = sdram_cjk_font_base + sdram_cjk_font_size;
+pub const sdram_glyph_cache_size: usize = ui_gfx.sdram_glyph_cache_recommended_bytes;
+pub const sdram_fwapp_scratch_base: usize = sdram_glyph_cache_base + sdram_glyph_cache_size;
 pub const sdram_fwapp_scratch_size: usize = 512 * 1024;
 pub const sdram_vocab_store_base: usize = sdram_fwapp_scratch_base + sdram_fwapp_scratch_size;
 pub const sdram_vocab_store_size: usize = 128 * 1024;
@@ -131,6 +133,8 @@ pub fn WaveCHooks(
         ota_updater: board.ota_updater.OtaUpdater = .{},
 
         dict: ReaderMod.SdDict = ReaderMod.SdDict.init(),
+        stream_dict_path_buf: [64]u8 = @splat(0),
+        stream_dict_path_len: u8 = 0,
         dict_slice_src: ReaderMod.sd_dict.SliceChunkSource = .{ .data = &.{} },
         dict_mounted: bool = false,
 
@@ -226,6 +230,11 @@ pub fn WaveCHooks(
                 .sleep_unused_rails = taskSleepUnusedRails,
             });
 
+            sys.reader_app.ctrl.delete_file_hook = .{ .ctx = @ptrCast(self), .delete_fn = onReaderDeleteFile };
+            sys.reader_app.ctrl.vocab_store_ptr = vocabStorePtr();
+            if (builtin.os.tag == .freestanding) {
+                _ = ui_gfx.bindGlyphCacheSdram(sdramSlice(sdram_glyph_cache_base, sdram_glyph_cache_size));
+            }
             // Wire CBZ manga decoder to non-aliasing SDRAM scratch windows when freestanding.
             if (builtin.os.tag == .freestanding) {
                 sys.reader_app.attachCbzPageLoader(null, .{
@@ -335,20 +344,38 @@ pub fn WaveCHooks(
                 } else |_| {}
             }
 
-            // Optional SD offline dictionary (/DICTS/EN.RDIC) + standard TTF fallback font (/FONTS/CJK.TTF or /FONTS/*.TTF).
+            // Streaming SD offline dictionary (/DICTS/*.RDIC, no 512 KiB cap) + 19 MiB Pan-CJK .TTC/.TTF font mount.
             if (builtin.os.tag == .freestanding) {
-                const dict_buf = sdramSlice(sdram_dict_pack_base, sdram_dict_pack_size);
-                if (sys.hw_services.sd_svc.readFile(ReaderMod.sd_dict.default_dict_path, dict_buf)) |dn| {
-                    self.dict_slice_src = .{ .data = dict_buf[0..dn] };
-                    self.dict.close();
-                    if (self.dict.open(self.dict_slice_src.hook())) |_| {
-                        sys.reader_app.attachDictBackend(self.dict.asDictBackend());
-                        self.dict_mounted = true;
+                const dict_candidates = [_][]const u8{ ReaderMod.sd_dict.default_dict_path, "/DICTS/JA.RDIC" };
+                for (dict_candidates) |dp| {
+                    if (sys.hw_services.sd_svc.statFileSize(dp)) |dsz| {
+                        if (dsz > 0) {
+                            const pl = @min(dp.len, self.stream_dict_path_buf.len);
+                            @memcpy(self.stream_dict_path_buf[0..pl], dp[0..pl]);
+                            self.stream_dict_path_len = @intCast(pl);
+                            if (streamDictSlotPtr()) |slot| {
+                                slot.* = ReaderMod.sd_dict.StreamingRdicSlot.init();
+                                const rhook = ReaderMod.sd_dict.ReadRangeHook{ .ctx = @ptrCast(self), .read_range = readStreamDictRange };
+                                if (slot.openStreaming(rhook, dsz, dp)) |_| {
+                                    sys.reader_app.attachDictBackend(slot.dict.asDictBackend());
+                                    self.dict_mounted = true;
+                                    break;
+                                } else |_| {}
+                            }
+                        }
                     } else |_| {}
-                } else |_| {}
-
+                }
                 const cjk_buf = sdramSlice(sdram_cjk_font_base, sdram_cjk_font_size);
-                var font_len: ?usize = sys.hw_services.sd_svc.readFile(ui_gfx.ttf_fallback.default_sd_path, cjk_buf) catch null;
+                const font_paths = [_][]const u8{
+                    ui_gfx.ttf_fallback.default_cjk_mincho_path,
+                    ui_gfx.ttf_fallback.default_cjk_gothic_path,
+                    ui_gfx.ttf_fallback.default_sd_path,
+                };
+                var font_len: ?usize = null;
+                for (font_paths) |fp| {
+                    font_len = sys.hw_services.sd_svc.readFile(fp, cjk_buf) catch null;
+                    if (font_len != null) break;
+                }
                 if (font_len == null) {
                     const items = sys.hw_services.sd_svc.listDir(ui_gfx.ttf_fallback.default_sd_dir, &sys.hw_services.dir_entries_scratch) catch &.{};
                     for (items) |*it| {
@@ -362,8 +389,9 @@ pub fn WaveCHooks(
                     }
                 }
                 if (font_len) |cn| {
-                    if (self.fallback_font.mountBytes(cjk_buf[0..cn])) |_| {
+                    if (self.fallback_font.mountPreferredCjk(cjk_buf[0..cn], .jp)) |_| {
                         ReaderMod.ReaderApp.attachFallbackFont(&self.fallback_font);
+                        ui_gfx.attachCjkMinchoFont(&self.fallback_font);
                         self.cjk_mounted = true;
                     } else |_| {}
                 }
@@ -885,6 +913,15 @@ pub fn WaveCHooks(
             return true;
         }
 
+        fn streamDictSlotPtr() ?*ReaderMod.sd_dict.StreamingRdicSlot {
+            comptime {
+                if (@sizeOf(ReaderMod.sd_dict.StreamingRdicSlot) > sdram_dict_pack_size)
+                    @compileError("StreamingRdicSlot exceeds SDRAM_DICT_PACK window");
+            }
+            if (builtin.os.tag == .freestanding) return @ptrFromInt(sdram_dict_pack_base);
+            return null;
+        }
+
         fn vocabStorePtr() ?*ReaderMod.VocabStore {
             comptime {
                 if (@sizeOf(ReaderMod.VocabStore) > sdram_vocab_store_size)
@@ -904,7 +941,10 @@ pub fn WaveCHooks(
                 .definition = popup.entry.definition(),
                 .book_title = book_title,
                 .timestamp_s = ts,
-            }) catch return;
+                .context_snippet = popup.contextSnippet(),
+            }) catch |err| {
+                if (err != error.StoreFull) return;
+            };
             if (!sys.hw_services.sd_svc.isMounted()) return;
             const vbuf = sdramSlice(sdram_vocab_io_base, sdram_vocab_io_size);
             if (vbuf.len == 0) return;
@@ -914,8 +954,28 @@ pub fn WaveCHooks(
                 sys.hw_services.recordStorageWriteFailure(err);
                 return;
             };
+            if (vs.exportAnkiTsv(vbuf)) |anki_tsv| {
+                _ = sys.hw_services.sd_svc.writeFileAtomic("/VOCAB", "ANKI.TSV", anki_tsv) catch {};
+            } else |_| {}
             sys.hw_services.refreshLowStorageWarning();
             vs.dirty = false;
+        }
+
+        fn readStreamDictRange(raw: ?*anyopaque, offset: u64, dst: []u8) usize {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return 0));
+            const sys = self.sys_ptr orelse return 0;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted() or self.stream_dict_path_len == 0) return 0;
+            sys.hw_services.rebindIoPtrs();
+            return sys.hw_services.sd_svc.readFileRange(self.stream_dict_path_buf[0..self.stream_dict_path_len], offset, dst) catch 0;
+        }
+
+        fn onReaderDeleteFile(raw: ?*anyopaque, path: []const u8) bool {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return false));
+            const sys = self.sys_ptr orelse return false;
+            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return false;
+            sys.hw_services.rebindIoPtrs();
+            _ = sys.hw_services.sd_svc.deleteFile(path) catch return false;
+            return true;
         }
 
         fn wifiIsOnline(raw: ?*anyopaque) bool {

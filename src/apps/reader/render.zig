@@ -21,6 +21,8 @@ const sheets_mod = @import("render_sheets.zig");
 const render_library_mod = @import("render_library.zig");
 const hl_render = @import("highlight_render.zig");
 const annotations_mod = @import("annotations.zig");
+const translate_ui_mod = @import("translate_ui.zig");
+const stats_mod = @import("stats.zig");
 
 pub const renderLibraryCtx = render_library_mod.renderLibraryCtx;
 
@@ -68,6 +70,25 @@ pub fn renderScreenCtx(ctrl: *const ReaderController, ctx: RenderCtx) RenderStat
         .settings => sheets_mod.renderSettingsSheetCtx(ctrl, ctx),
         .kosync_conflict => sheets_mod.renderKosyncConflictModalCtx(ctrl, ctx),
         .search => sheets_mod.renderInBookSearchCtx(ctrl, ctx),
+        .study_stats => blk_st: {
+            ctx.surf.clear(ctx.theme.bg);
+            var dummy = stats_mod.ReadingStats.init();
+            const sp = ctrl.stats_ptr orelse &dummy;
+            const ops_s = ctrl.study_ui.render(sp, ctrl.chapter_est_minutes_left, ctrl.est_minutes_left, ctrl.now_ts, ctx);
+            break :blk_st finishStats(ctx, ops_s + 1);
+        },
+        .vocab_review => blk_vr: {
+            ctx.surf.clear(ctx.theme.bg);
+            var empty_vs = @import("vocab_builder.zig").VocabStore.init();
+            const vp = ctrl.vocab_store_ptr orelse &empty_vs;
+            const ops_v = ctrl.vocab_ui.render(vp, ctx);
+            break :blk_vr finishStats(ctx, ops_v + 1);
+        },
+        .translate_langs => blk_tl: {
+            ctx.surf.clear(ctx.theme.bg);
+            const ops_t = translate_ui_mod.renderLangPickerModal(&ctrl.translate, ctx);
+            break :blk_tl finishStats(ctx, ops_t + 1);
+        },
     };
     if (ctrl.isKeyboardOpen()) {
         const kb_bounds = ui_gfx.keyboard.KeyboardState.defaultBoundsFor(ctx.surf.width(), ctx.surf.height());
@@ -341,12 +362,12 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
     const fstyle = ctrl.settings.effectiveFooterStyle();
     if (ctrl.engine.book_open and fstyle != .hidden and !lo.footer_left.isEmpty()) {
         if (fstyle == .full and !lo.footer_bar.isEmpty()) {
-            ui_gfx.drawProgressBar(ctx.surf, lo.footer_bar, ctrl.engine.progressPermille(), ctx.theme.ink, ctx.theme.surface, ctx.theme.border, rtl);
+            ui_gfx.drawProgressBar(ctx.surf, lo.footer_bar, ctrl.engine.wholeBookProgressPermille(), ctx.theme.ink, ctx.theme.surface, ctx.theme.border, rtl);
             ops += 1;
         }
         var pg_buf: [48]u8 = undefined;
         var pct_buf: [16]u8 = undefined;
-        const pct_val = ctrl.engine.progressPermille() / 10;
+        const pct_val = ctrl.engine.wholeBookProgressPermille() / 10;
         const pg_txt = formatFooterLeft(ctrl, fstyle, pct_val, &pg_buf);
         const pct_txt = ui_gfx.fmt.fmtPercent(&pct_buf, pct_val);
 
@@ -372,20 +393,31 @@ pub noinline fn drawReadingContentsCtx(ctrl: *const ReaderController, ctx: Rende
             const sh1: u8 = if (ctx.theme.isDark()) 0 else 255;
             ui_gfx.drawGradientBand(ctx.surf, lo.hud_shadow, sh0, sh1, true);
         }
-        const labels = [_][]const u8{ "Back", "TOC", "Find", "Notes", "Trans", "Sync", "Aa" };
+        const labels = [_][]const u8{ "Back", "TOC", "Find", "Notes", "Translate", "Sync", "Aa" };
         const icons = [_]ui_gfx.IconKind{ .back, .toc, .info, .bookmark, .display, .wifi, .sliders };
         const hud_font = if (lo.hud_slots[0].w >= 130) ctx.font(.body) else ctx.font(.caption);
         for (labels, icons, 0..) |lbl, icon, zi| {
             const pill_r = lo.hudPillRect(zi);
             if (zi == 2) {
                 drawSearchHudPill(ctx, pill_r, lbl, hud_font);
+            } else if (zi == 4) {
+                const filled = ctrl.translate.enabled;
+                const rad = @min(ctx.theme.radius_pill, pill_r.h / 2);
+                const bg = if (filled) ctx.theme.accent else ctx.theme.bg;
+                const fg = if (filled) ctx.theme.accent_fg else ctx.theme.border_strong;
+                ui_gfx.fillRoundedRect(ctx.surf, pill_r, rad, bg);
+                ui_gfx.strokeRoundedRect(ctx.surf, pill_r, rad, 2, if (filled) ctx.theme.accent else ctx.theme.border_strong);
+                translate_ui_mod.drawTranslateGlyphIcon(ctx.surf, pill_r.x +| 8, pill_r.y +| (pill_r.h -| 20) / 2, 20, fg, bg);
+                ui_gfx.drawTextAligned(ctx.surf, hud_font, Rect.init(pill_r.x +| 32, pill_r.y, pill_r.w -| 36, pill_r.h), lbl, .left, fg, bg);
             } else {
-                const filled = (zi == 6) or (zi == 4 and ctrl.translate.enabled);
+                const filled = (zi == 6);
                 drawIconPill(ctx, pill_r, icon, lbl, filled, hud_font);
             }
         }
+        ops += drawReadingQuickStrip(ctx, ctrl, w, h, lo);
         ops += 10;
     }
+    ops += drawReadingFloatingPills(ctx, ctrl, w, h, lo);
     if (ctrl.engine.book_open and ctrl.statusNotice().len > 0) {
         ops += hl_render.drawStatusToast(ctx, ctrl.statusNotice());
     }
@@ -461,8 +493,8 @@ pub fn drawProseRun(
         }
         return;
     }
-    ui_gfx.drawText(surf, font, x, y, text, fg, bg);
-    if (is_bold) ui_gfx.drawText(surf, font, x + 1, y, text, fg, bg);
+    const px_h: u8 = @intCast(std.math.clamp(ui_gfx.lineHeight(font), 12, 64));
+    ui_gfx.drawTextFamilyPx(surf, ui_gfx.activeFamily(), px_h, is_bold, x, y, text, fg, bg);
 }
 
 pub fn drawJustifiedLine(
@@ -531,6 +563,10 @@ noinline fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, pa
     var ops: u32 = 0;
     if (page.w < 64 or page.h < 80) return ops;
 
+    const fam_id = ui_gfx.FontFamilyId.fromSettingsOrdinal(@backingInt(ctrl.settings.font_family));
+    const prev_fam = ui_gfx.activeFamily();
+    ui_gfx.setActiveFamily(fam_id);
+    defer ui_gfx.setActiveFamily(prev_fam);
     const body_font = epub_mod.bodyFontForSettings(ctrl.settings.font_family, ctrl.settings.font_size_pt, ctrl.settings.font_bold);
     const serif_head = (ctrl.settings.font_family == .serif or ctrl.settings.font_family == .dyslexic or ctrl.settings.font_family == .cjk_mincho);
     const head_font = headingFontForSettings(ctx, ctrl.settings.font_family);
@@ -553,11 +589,11 @@ noinline fn drawReflowRealText(ctx: RenderCtx, ctrl: *const ReaderController, pa
         y +|= @max(h_lines, 1) *| (h_lh +| 4) +| 10;
         ops += 1;
 
-        const measured_h = ui_gfx.measureText(h_font, ctrl.chapterHeading());
-        const orn_w: u16 = @min(text_w, @max(measured_h, 120));
-        const mid_x: u16 = text_x +| orn_w / 2;
+        const orn_w: u16 = @min(text_w, @max((text_w * 3) / 5, 160));
+        const orn_x: u16 = text_x +| (text_w -| orn_w) / 2;
+        const mid_x: u16 = orn_x +| orn_w / 2;
         if (orn_w >= 60 and @as(u32, y) + 12 < y_limit) {
-            ui_gfx.drawRule(ctx.surf, text_x, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
+            ui_gfx.drawRule(ctx.surf, orn_x, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
             ui_gfx.drawRule(ctx.surf, mid_x +| 12, y + 3, (orn_w / 2) -| 12, ctx.theme.border_strong, false);
             ui_gfx.fillCircleAA(ctx.surf, @intCast(mid_x), @intCast(y + 3), 3, ctx.theme.accent, ctx.theme.bg);
             ops += 3;
@@ -679,8 +715,13 @@ fn drawZoomMinimap(ctx: RenderCtx, ctrl: *const ReaderController, page: Rect, rt
     const scale: u32 = @max(ctrl.engine.zoom.scale_pct, 100);
     const vw: u16 = @max(@as(u16, @intCast((@as(u32, map_w - 12) * 100) / scale)), 10);
     const vh: u16 = @max(@as(u16, @intCast((@as(u32, map_h - 32) * 100) / scale)), 10);
-    const scaled_full_w: u64 = @max((@as(u64, ctrl.engine.viewport_w) * scale) / 100, 1);
-    const scaled_full_h: u64 = @max((@as(u64, ctrl.engine.viewport_h) * scale) / 100, 1);
+    const scaled_full_w: u64 = @max((@as(u64, @max(page.w, 1)) * scale) / 100, 1);
+    const scaled_full_h: u64 = @max((@as(u64, @max(page.h, 1)) * scale) / 100, 1);
+    // Miniature page thumbnail guides inside minimap frame.
+    var gy: u16 = box.y +| 14;
+    while (gy + 8 < box.bottom() -| 30) : (gy += 14) {
+        ctx.surf.hline(box.x +| 10, gy, map_w -| 20, ctx.theme.border);
+    }
     const pan_x_u: u64 = @intCast(@max(ctrl.engine.zoom.pan_x, 0));
     const pan_y_u: u64 = @intCast(@max(ctrl.engine.zoom.pan_y, 0));
     const max_vx: u64 = @as(u64, (map_w - 12) -| vw);
@@ -710,6 +751,7 @@ noinline fn drawTranslateOverlay(ctx: RenderCtx, ctrl: *const ReaderController) 
             if (box.w < 24 or box.h < 24) continue;
 
             ui_gfx.drawCardElevated(ctx.surf, box, @min(ctx.theme.radius_card, 8), ctx.theme.bg, ctx.theme.border_strong, ctx.theme.card_elevation);
+            translate_ui_mod.drawBubblePeekCue(ctx.surf, box, ctx.theme.ink, ctx.theme.surface);
             _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.caption), Rect.init(box.x +| 8, box.y +| 6, box.w -| 16, box.h -| 28), b.translatedText(), .left, ctx.theme.ink, ctx.theme.bg, 2);
             ops += 2;
 
@@ -846,6 +888,66 @@ fn formatFooterLeft(ctrl: *const ReaderController, fstyle: @import("settings.zig
         },
     }
     return w.written();
+}
+
+fn drawReadingQuickStrip(ctx: RenderCtx, ctrl: *const ReaderController, w: u16, h: u16, lo: layout_mod.ReadingLayout) u32 {
+    var ops: u32 = 0;
+    const qlo = layout_mod.ReadingQuickStripLayout.compute(w, h, lo.page_rect, lo.hud_bar, ctrl.engine.rtl_active, ctrl.engine.isFixedLayout());
+    ctx.surf.fillRect(qlo.bar, ctx.theme.surface);
+    const bm_on = ctrl.annotations.isChapterPageBookmarked(ctrl.engine.book_id, ctrl.engine.current_chapter, ctrl.engine.current_page);
+    ui_gfx.drawPill(ctx.surf, qlo.bookmark_pill, ctx.font(.caption), if (bm_on) "Bookmarked" else "Bookmark", bm_on, if (bm_on) ctx.theme.accent else ctx.theme.border_strong, if (bm_on) ctx.theme.accent_fg else ctx.theme.bg);
+    ui_gfx.drawPill(ctx.surf, qlo.refresh_pill, ctx.font(.caption), "Refresh", false, ctx.theme.border_strong, ctx.theme.bg);
+    ui_gfx.drawPill(ctx.surf, qlo.stats_pill, ctx.font(.caption), "Stats", false, ctx.theme.border_strong, ctx.theme.bg);
+    ui_gfx.drawPill(ctx.surf, qlo.pin_pill, ctx.font(.caption), "Pin", false, ctx.theme.border_strong, ctx.theme.bg);
+    ops += 5;
+    if (ctrl.engine.isFixedLayout()) {
+        ui_gfx.drawPill(ctx.surf, qlo.loupe_pill, ctx.font(.caption), "Loupe", false, ctx.theme.border_strong, ctx.theme.bg);
+        ui_gfx.drawPill(ctx.surf, qlo.crop_pill, ctx.font(.caption), "Crop", ctrl.settings.auto_crop_margins, if (ctrl.settings.auto_crop_margins) ctx.theme.accent else ctx.theme.border_strong, if (ctrl.settings.auto_crop_margins) ctx.theme.accent_fg else ctx.theme.bg);
+        ui_gfx.drawPill(ctx.surf, qlo.twocol_pill, ctx.font(.caption), "2-Col", ctrl.settings.two_column_pdf, if (ctrl.settings.two_column_pdf) ctx.theme.accent else ctx.theme.border_strong, if (ctrl.settings.two_column_pdf) ctx.theme.accent_fg else ctx.theme.bg);
+        ui_gfx.drawPill(ctx.surf, qlo.rotate_pill, ctx.font(.caption), ctrl.settings.orientation_lock.label(), false, ctx.theme.border_strong, ctx.theme.bg);
+        ui_gfx.drawPill(ctx.surf, qlo.lock_zoom_pill, ctx.font(.caption), "LockZ", ctrl.settings.lock_zoom_across_pages, if (ctrl.settings.lock_zoom_across_pages) ctx.theme.accent else ctx.theme.border_strong, if (ctrl.settings.lock_zoom_across_pages) ctx.theme.accent_fg else ctx.theme.bg);
+        ops += 5;
+    }
+    return ops;
+}
+
+fn drawReadingFloatingPills(ctx: RenderCtx, ctrl: *const ReaderController, w: u16, h: u16, lo: layout_mod.ReadingLayout) u32 {
+    var ops: u32 = 0;
+    const qlo = layout_mod.ReadingQuickStripLayout.compute(w, h, lo.page_rect, lo.hud_bar, ctrl.engine.rtl_active, ctrl.engine.isFixedLayout());
+    if (ctrl.engine.canJumpBack()) {
+        if (ctrl.engine.peekJumpBack()) |prev| {
+            var jbuf: [32]u8 = undefined;
+            var jw = ui_gfx.fmt.SliceWriter.init(&jbuf);
+            jw.writeSlice("<- Ch.");
+            jw.writeUint(prev.chapter_index + 1);
+            jw.writeSlice(" p.");
+            jw.writeUint(prev.page_index + 1);
+            ui_gfx.drawPill(ctx.surf, qlo.jump_back_pill, ctx.font(.caption), jw.written(), false, ctx.theme.accent, ctx.theme.surface);
+            ops += 1;
+        }
+    }
+    if (ctrl.next_volume_prompt_id) |nid| {
+        ui_gfx.drawCardElevated(ctx.surf, qlo.next_vol_banner, 10, ctx.theme.surface, ctx.theme.accent, 2);
+        const ntitle = if (ctrl.shelf.findBook(nid)) |nb| nb.title() else "Next Volume";
+        var vbuf: [64]u8 = undefined;
+        var vw = ui_gfx.fmt.SliceWriter.init(&vbuf);
+        vw.writeSlice("Next: ");
+        vw.writeSlice(ntitle[0..@min(ntitle.len, 48)]);
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(qlo.next_vol_banner.x +| 14, qlo.next_vol_banner.y +| 10, qlo.next_vol_open_btn.x -| (qlo.next_vol_banner.x +| 20), 36), vw.written(), .left, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawPill(ctx.surf, qlo.next_vol_open_btn, ctx.font(.caption), "Open Next", true, ctx.theme.accent, ctx.theme.accent_fg);
+        ui_gfx.drawPill(ctx.surf, qlo.next_vol_dismiss_btn, ctx.font(.caption), "X", false, ctx.theme.border_strong, ctx.theme.bg);
+        ops += 4;
+    }
+    if (ctrl.translate.enabled and ctrl.translate.status != .ready and ctrl.translate.status != .disabled and ctrl.translate.status != .idle) {
+        const rlo = translate_ui_mod.RetryBannerLayout.compute(w, h, ctrl.engine.hud_visible);
+        ui_gfx.drawCardElevated(ctx.surf, rlo.banner, 8, ctx.theme.surface, ctx.theme.border_strong, 2);
+        const msg = translate_ui_mod.humanizeStatusMessage(ctrl.translate.status, ctrl.translate.statusMessage());
+        ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(rlo.banner.x +| 12, rlo.banner.y +| 8, rlo.retry_btn.x -| (rlo.banner.x +| 18), 36), msg, .left, ctx.theme.ink, ctx.theme.surface);
+        ui_gfx.drawPill(ctx.surf, rlo.retry_btn, ctx.font(.caption), "Retry", true, ctx.theme.accent, ctx.theme.accent_fg);
+        ui_gfx.drawPill(ctx.surf, rlo.lang_btn, ctx.font(.caption), "Languages", false, ctx.theme.border_strong, ctx.theme.bg);
+        ops += 4;
+    }
+    return ops;
 }
 
 test "render all 1072x1448 views with zero OOB draws, non-empty pixels, and deterministic CRC-32" {

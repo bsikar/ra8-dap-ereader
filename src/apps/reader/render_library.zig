@@ -11,6 +11,7 @@ const library_mod = @import("library.zig");
 const layout_mod = @import("layout.zig");
 const render_mod = @import("render.zig");
 const sheets_mod = @import("render_sheets.zig");
+const library_series_mod = @import("library_series.zig");
 
 const ReaderController = controller_mod.ReaderController;
 const RenderCtx = ui_gfx.RenderCtx;
@@ -181,6 +182,16 @@ pub noinline fn renderLibraryCtx(ctrl: *const ReaderController, ctx: RenderCtx, 
         ui_gfx.drawPill(ctx.surf, lo.next_page_pill, ctx.font(.caption), "Next >", false, if (has_next) ctx.theme.border_strong else ctx.theme.border, ctx.theme.bg);
     }
     ops += 5;
+    if (ctrl.sort_menu_open) {
+        const dlo = layout_mod.SortDropdownLayout.compute(lo.sort_pill, w, h);
+        ui_gfx.drawCardElevated(ctx.surf, dlo.menu, 8, ctx.theme.bg, ctx.theme.border_strong, 2);
+        const all_sorts = [_]library_mod.SortKey{ .recent, .title_asc, .title_desc, .author_asc, .progress_desc, .added_desc, .size_desc };
+        for (all_sorts, dlo.rows) |sk, sr| {
+            const act = ctrl.shelf.sort_key == sk;
+            ui_gfx.drawPill(ctx.surf, sr, ctx.font(.caption), sortLabel(sk), act, if (act) ctx.theme.accent else ctx.theme.border, if (act) ctx.theme.accent_fg else ctx.theme.bg);
+            ops += 1;
+        }
+    }
     if (ctrl.book_sheet.visible) {
         ops += sheets_mod.drawBookActionSheetCtx(ctrl, ctx);
     }
@@ -229,18 +240,37 @@ noinline fn renderLibraryGrid(
                 ui_gfx.drawIcon(ctx.surf, .bookmark, cover.right() -| 30, cover.y +| 8, 22, ctx.theme.ink, ctx.theme.surface_alt);
             }
 
-            if (cover.h >= 120 and cov_tw >= 64) {
-                const title_box_h: u16 = cover.h -| 96;
-                _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.book_body), Rect.init(cov_tx, cover.y +| 48, cov_tw, title_box_h), book.title(), .left, ctx.theme.ink, ctx.theme.surface_alt, 2);
-                ui_gfx.drawRule(ctx.surf, cov_tx, cover.bottom() -| 44, cov_tw, ctx.theme.border_strong, true);
-                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(cov_tx, cover.bottom() -| 32, cov_tw, 24), book.author(), .left, ctx.theme.muted, ctx.theme.surface_alt);
+            const drew_pgm = if (ctrl.cover_thumb_hook) |ch| blk_cov: {
+                if (ch.load_fn(ch.ctx, book.id)) |pgm_bytes| {
+                    if (library_series_mod.parsePgmThumbnail(pgm_bytes)) |thumb| {
+                        library_series_mod.blitCoverThumbnail(ctx.surf, cover.insetXY(2, 2), thumb);
+                        break :blk_cov true;
+                    }
+                }
+                break :blk_cov false;
+            } else false;
+            if (!drew_pgm and cover.h >= 120 and cov_tw >= 64) {
+                // Clean editorial emblem & series badge without duplicating title/author shown below card.
+                if (book.series().len > 0) {
+                    var sbuf: [40]u8 = undefined;
+                    var sw = ui_gfx.fmt.SliceWriter.init(&sbuf);
+                    sw.writeSlice(book.series());
+                    if (book.series_index > 0) {
+                        sw.writeSlice(" #");
+                        sw.writeUint(book.series_index);
+                    }
+                    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(cov_tx, cover.bottom() -| 34, cov_tw, 24), sw.written(), .left, ctx.theme.muted, ctx.theme.surface_alt);
+                }
+                const mono_h: u16 = cover.h -| 96;
+                const first_ch = if (book.title().len > 0) book.title()[0..@min(std.unicode.utf8ByteSequenceLength(book.title()[0]) catch 1, book.title().len)] else "?";
+                ui_gfx.drawTextAligned(ctx.surf, ctx.font(.heading), Rect.init(cov_tx, cover.y +| 44, cov_tw, mono_h), first_ch, .center, ctx.theme.ink, ctx.theme.surface_alt);
             }
             ops += 6;
         }
 
         const meta_y: u16 = cover.bottom() +| 10;
         const menu_r = layout_mod.LibraryLayout.gridCardMenuRect(card);
-        const meta_w: u16 = if (!menu_r.isEmpty()) (menu_r.x -| (card.x +| 22)) else (card.w -| 36);
+        const meta_w: u16 = if (!menu_r.isEmpty()) (menu_r.x -| (card.x +| 32)) else (card.w -| 36);
         if (@as(u32, meta_y) + 54 <= card.bottom()) {
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.body), Rect.init(card.x +| 18, meta_y, meta_w, 28), book.title(), .left, ctx.theme.ink, card_bg);
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), Rect.init(card.x +| 18, meta_y +| 30, card.w -| 36, 20), book.author(), .left, ctx.theme.muted, card_bg);

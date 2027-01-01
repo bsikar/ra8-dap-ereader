@@ -14,10 +14,43 @@ const book_loader_mod = @import("book_loader.zig");
 const stream_book_mod = @import("stream_book.zig");
 const annotations_mod = @import("annotations.zig");
 const text_sel_mod = @import("text_selection.zig");
+const vocab_ui_mod = @import("vocab_ui.zig");
 
 pub fn handleDictPopupTap(self: anytype, x: u16, y: u16) bool {
     const pb = self.dict_popup.bounds;
     const bar = layout_mod.DictActionBarLayout.compute(ui_gfx.Rect.init(pb.x, pb.y, pb.w, pb.h), self.ctrl.engine.viewport_w, self.ctrl.engine.viewport_h);
+
+    // Dedicated `+ Vocab` pill capturing surrounding sentence context (RA8FW-2411).
+    if (!bar.vocab_pill.isEmpty() and bar.vocab_pill.contains(x, y)) {
+        const wtxt = self.dict_popup.activeQuote();
+        if (wtxt.len > 0) {
+            var sbuf: [128]u8 = undefined;
+            const sent = vocab_ui_mod.extractSentenceContext(&self.ctrl.page_lines, self.ctrl.page_line_count, wtxt, &sbuf);
+            if (sent.len > 0) self.dict_popup.setContextSnippet(sent);
+            if (self.on_vocab_save) |cb| {
+                cb(
+                    self.vocab_ctx,
+                    &self.dict_popup,
+                    if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "",
+                    self.ctrl.now_ts,
+                );
+            } else if (self.ctrl.vocab_store_ptr) |vs| {
+                _ = vs.addOrUpdate(.{
+                    .word = wtxt,
+                    .pos = @fromBackingInt(@intCast(@backingInt(self.dict_popup.entry.pos))),
+                    .definition = self.dict_popup.entry.definition(),
+                    .book_title = if (self.ctrl.shelf.findBook(self.ctrl.engine.book_id)) |b| b.title() else "",
+                    .timestamp_s = self.ctrl.now_ts,
+                    .context_snippet = self.dict_popup.contextSnippet(),
+                }) catch {};
+            }
+            self.ctrl.setStatusNotice("Saved to Vocabulary");
+            self.ctrl.settings_dirty = true;
+            self.ctrl.needs_redraw = true;
+            self.ctrl.pending_refresh = .du_fast;
+        }
+        return true;
+    }
 
     // Highlight color selector pills (all 6 HighlightColor options).
     for (layout_mod.DictActionBarLayout.color_choices, bar.color_pills) |col, cr| {
@@ -92,6 +125,9 @@ pub fn handleDictPopupTap(self: anytype, x: u16, y: u16) bool {
                         .page_index = self.ctrl.engine.current_page,
                     };
                 if (self.ctrl.annotations.addHighlight(loc, self.dict_popup.selected_color, qtext, "", self.ctrl.now_ts)) |_| {
+                    var sbuf: [128]u8 = undefined;
+                    const sent = vocab_ui_mod.extractSentenceContext(&self.ctrl.page_lines, self.ctrl.page_line_count, qtext, &sbuf);
+                    if (sent.len > 0) self.dict_popup.setContextSnippet(sent);
                     if (self.on_vocab_save) |cb| cb(
                         self.vocab_ctx,
                         &self.dict_popup,
@@ -133,6 +169,22 @@ pub noinline fn handleTouch(self: anytype, ctx: *os.AppContext, t: os.TouchEvent
             .tap => self.ctrl.handleTap(t.x, t.y),
             .swipe_left, .swipe_right, .swipe_up, .swipe_down, .pinch_in, .pinch_out, .long_press, .move => true,
             .down, .up, .cancel => false,
+        };
+    }
+    if (self.loupe.isActive() and self.ctrl.screen == .reading) {
+        const vp = ui_gfx.Rect.init(0, 0, @max(self.ctrl.engine.viewport_w, 1), @max(self.ctrl.engine.viewport_h, 1));
+        return switch (t.action) {
+            .move => blk_lm: {
+                if (self.loupe.updateDrag(t.x, t.y, vp)) self.ctrl.markDirty(.du_fast);
+                break :blk_lm true;
+            },
+            .tap => blk_lt: {
+                _ = self.loupe.handleTap(t.x, t.y, vp);
+                self.ctrl.markDirty(if (self.loupe.isActive()) .du_fast else .gc16_full);
+                break :blk_lt true;
+            },
+            .up, .cancel => false,
+            else => true,
         };
     }
     if (self.dict_popup.visible) {
@@ -262,17 +314,26 @@ pub noinline fn handleTouch(self: anytype, ctx: *os.AppContext, t: os.TouchEvent
                 self.ctrl.pending_refresh = .du_fast;
                 break :blk true;
             }
-            if (self.ctrl.page_line_count == 0) {
-                _ = self.ctrl.toggleCurrentPageBookmark("Quick Bookmark") catch false;
+            if (self.ctrl.page_line_count == 0 and self.ctrl.engine.isFixedLayout()) {
+                const vp = ui_gfx.Rect.init(0, 0, @max(self.ctrl.engine.viewport_w, 1), @max(self.ctrl.engine.viewport_h, 1));
+                self.loupe.beginCircle(t.x, t.y, vp);
+                self.ctrl.setStatusNotice("Magnifier Loupe active");
+                self.ctrl.markDirty(.du_fast);
                 break :blk true;
             }
             break :blk false;
         } else if (self.ctrl.screen == .library) self.ctrl.handleLibraryLongPress(t.x, t.y) else false,
         .swipe_left => handleSwipeWithChapterAdvance(self, .left),
         .swipe_right => handleSwipeWithChapterAdvance(self, .right),
-        .swipe_up => handleSwipeWithChapterAdvance(self, .up),
-        .swipe_down => handleSwipeWithChapterAdvance(self, .down),
-        .pinch_in, .pinch_out => self.ctrl.handlePinch(t.scale_permille),
+        .swipe_up => if (self.ctrl.screen == .reading and self.ctrl.engine.book_open and t.x < 64)
+            adjustFrontlightEdgeSwipe(self, 1)
+        else
+            handleSwipeWithChapterAdvance(self, .up),
+        .swipe_down => if (self.ctrl.screen == .reading and self.ctrl.engine.book_open and t.x < 64)
+            adjustFrontlightEdgeSwipe(self, -1)
+        else
+            handleSwipeWithChapterAdvance(self, .down),
+        .pinch_in, .pinch_out => self.ctrl.handlePinchAt(t.scale_permille, t.x, t.y),
         .move => self.ctrl.handleSettingsSliderDrag(t.x, t.y),
         .down, .up, .cancel => false,
     };
@@ -428,4 +489,21 @@ fn isDoubleTap(self: anytype, now_ms: u64, x: u16, y: u16) bool {
     const dx = if (x >= self.last_tap_x) x - self.last_tap_x else self.last_tap_x - x;
     const dy = if (y >= self.last_tap_y) y - self.last_tap_y else self.last_tap_y - y;
     return dx <= 48 and dy <= 48;
+}
+
+fn adjustFrontlightEdgeSwipe(self: anytype, dir: i8) bool {
+    const cur = self.ctrl.settings.frontlight.brightness_pct;
+    const step: i8 = if (cur <= 15) 1 else 5;
+    self.ctrl.settings.frontlight.adjustBrightness(if (dir > 0) step else -step);
+    self.ctrl.settings.markDirty();
+    self.ctrl.frontlight_dirty = true;
+    self.ctrl.settings_dirty = true;
+    var msg_buf: [32]u8 = undefined;
+    var sw = ui_gfx.fmt.SliceWriter.init(&msg_buf);
+    sw.writeSlice("Frontlight: ");
+    sw.writeUint(self.ctrl.settings.frontlight.brightness_pct);
+    sw.writeByte('%');
+    self.ctrl.setStatusNotice(sw.written());
+    self.ctrl.markDirty(.du_fast);
+    return true;
 }

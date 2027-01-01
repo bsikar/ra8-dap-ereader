@@ -50,8 +50,11 @@ pub const tokenizeLine = tokenizer.tokenizeLine;
 pub const lookupStemFallback = tokenizer.lookupStemFallback;
 pub const classifyDictFilename = tokenizer.classifyDictFilename;
 
+pub const default_dicts_dir: []const u8 = "/DICTS";
 pub const default_dict_path: []const u8 = "/DICTS/EN.RDIC";
 pub const default_ja_dict_path: []const u8 = "/DICTS/JA.RDIC";
+pub const max_full_def_len: usize = 1024;
+pub const max_scanned_dicts: usize = 16;
 pub const RDIC_MAGIC: [4]u8 = .{ 'R', 'D', 'I', 'C' };
 pub const RDIC_VERSION: u16 = 1;
 pub const RDIC_VERSION_V2: u16 = 2;
@@ -71,6 +74,167 @@ pub const max_def_len: usize = dict_popup.max_def_len;
 pub const max_stardict_key_len: usize = stardict_stream.max_stardict_key_len;
 pub const stardict_scan_chunk: usize = stardict_stream.stardict_scan_chunk;
 pub const max_router_packs: usize = 4;
+
+/// Full-length dictionary entry supporting `>= 1024 B` definitions (`RA8FW-2557`)
+/// without 192 B / 512 B truncation.
+pub const FullDictEntry = struct {
+    headword_buf: [max_word_len]u8 = @splat(0),
+    headword_len: u8 = 0,
+    reading_buf: [tokenizer.max_reading_len]u8 = @splat(0),
+    reading_len: u8 = 0,
+    pitch_accent: i8 = -1,
+    pos: dict_popup.PartOfSpeech = .unknown,
+    def_buf: [max_full_def_len]u8 = @splat(0),
+    def_len: u16 = 0,
+    found: bool = false,
+    was_stemmed: bool = false,
+
+    pub fn headword(self: *const FullDictEntry) []const u8 {
+        return self.headword_buf[0..self.headword_len];
+    }
+
+    pub fn reading(self: *const FullDictEntry) []const u8 {
+        return self.reading_buf[0..self.reading_len];
+    }
+
+    pub fn definition(self: *const FullDictEntry) []const u8 {
+        return self.def_buf[0..self.def_len];
+    }
+
+    pub fn fromSlices(
+        word: []const u8,
+        rd: []const u8,
+        pitch: i8,
+        pos: dict_popup.PartOfSpeech,
+        def: []const u8,
+        stemmed: bool,
+    ) FullDictEntry {
+        var e = FullDictEntry{
+            .pitch_accent = pitch,
+            .pos = pos,
+            .found = true,
+            .was_stemmed = stemmed,
+        };
+        e.headword_len = copyTrunc(&e.headword_buf, word);
+        e.reading_len = copyTrunc(&e.reading_buf, rd);
+        const dn = ui_gfx.utf8SafeLen(def[0..@min(def.len, max_full_def_len)]);
+        if (dn > 0) @memcpy(e.def_buf[0..dn], def[0..dn]);
+        e.def_len = @intCast(dn);
+        return e;
+    }
+
+    pub fn toDictEntry(self: *const FullDictEntry) dict_popup.DictEntry {
+        if (!self.found) return .{ .found = false };
+        return dict_popup.DictEntry.fromSlices(self.headword(), self.pos, self.definition(), self.was_stemmed);
+    }
+};
+
+/// Metadata for a discovered `/DICTS/*.RDIC` or StarDict pack (`RA8FW-2557`).
+pub const ScannedDictPack = struct {
+    path_buf: [64]u8 = @splat(0),
+    path_len: u8 = 0,
+    lang_buf: [8]u8 = @splat(0),
+    lang_len: u8 = 0,
+    format: DictPackFormat = .rdic,
+    file_size: u64 = 0,
+
+    pub fn path(self: *const ScannedDictPack) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    pub fn lang(self: *const ScannedDictPack) []const u8 {
+        return self.lang_buf[0..self.lang_len];
+    }
+};
+
+/// Zero-heap catalog for scanning `/DICTS/*.RDIC` and StarDict packs (`RA8FW-2557`).
+pub const DictCatalog = struct {
+    packs: [max_scanned_dicts]ScannedDictPack = @splat(.{}),
+    count: usize = 0,
+
+    pub fn init() DictCatalog {
+        return .{};
+    }
+
+    pub fn clear(self: *DictCatalog) void {
+        self.count = 0;
+    }
+
+    pub fn slice(self: *const DictCatalog) []const ScannedDictPack {
+        return self.packs[0..self.count];
+    }
+
+    pub fn registerFilename(self: *DictCatalog, dir: []const u8, filename: []const u8, file_size: u64) bool {
+        if (self.count >= max_scanned_dicts or file_size == 0) return false;
+        const info = classifyDictFilename(filename) orelse return false;
+        var p = ScannedDictPack{
+            .format = info.format,
+            .file_size = file_size,
+        };
+        var n: usize = 0;
+        const dlen = @min(dir.len, p.path_buf.len);
+        @memcpy(p.path_buf[0..dlen], dir[0..dlen]);
+        n += dlen;
+        if (n > 0 and p.path_buf[n - 1] != '/' and n < p.path_buf.len) {
+            p.path_buf[n] = '/';
+            n += 1;
+        }
+        const flen = @min(filename.len, p.path_buf.len - n);
+        @memcpy(p.path_buf[n .. n + flen], filename[0..flen]);
+        n += flen;
+        p.path_len = @intCast(n);
+        p.lang_len = copyTrunc(&p.lang_buf, info.lang());
+        self.packs[self.count] = p;
+        self.count += 1;
+        return true;
+    }
+};
+
+/// Self-contained zero-SDRAM streaming `.RDIC` slot (`2 KiB` block cache + `SdDict`)
+/// capable of serving 15-40 MiB WordNet / JMdict / Wiktionary packs via `ReadRangeHook`.
+pub const StreamingRdicSlot = struct {
+    block_src: BlockCacheChunkSource = undefined,
+    dict: SdDict = SdDict.init(),
+    path_buf: [64]u8 = @splat(0),
+    path_len: u8 = 0,
+    lang_buf: [8]u8 = @splat(0),
+    lang_len: u8 = 0,
+    active: bool = false,
+
+    pub fn init() StreamingRdicSlot {
+        return .{};
+    }
+
+    pub fn openStreaming(
+        self: *StreamingRdicSlot,
+        range_hook: ReadRangeHook,
+        file_size: u64,
+        pack_path: []const u8,
+    ) DictError!void {
+        self.close();
+        self.block_src = BlockCacheChunkSource.init(range_hook, file_size);
+        try self.dict.open(self.block_src.hook());
+        self.path_len = copyTrunc(&self.path_buf, pack_path);
+        const hdr_lang = self.dict.header.langCode();
+        self.lang_len = copyTrunc(&self.lang_buf, if (hdr_lang.len > 0) hdr_lang else "en");
+        self.active = true;
+    }
+
+    pub fn close(self: *StreamingRdicSlot) void {
+        self.dict.close();
+        self.path_len = 0;
+        self.lang_len = 0;
+        self.active = false;
+    }
+
+    pub fn lang(self: *const StreamingRdicSlot) []const u8 {
+        return self.lang_buf[0..self.lang_len];
+    }
+
+    pub fn path(self: *const StreamingRdicSlot) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+};
 
 pub const DictError = error{
     IoError,
@@ -222,6 +386,26 @@ pub const SdDict = struct {
             if (lookupJapaneseStemmed(self, norm, exactAdapter)) |hit| return hit;
         }
         return self.lookupLongestPrefixNorm(norm);
+    }
+
+    /// Full lookup returning up to `1024 B` definitions + kana reading & pitch (`RA8FW-2557`).
+    pub fn lookupFull(self: *SdDict, raw_word: []const u8) ?FullDictEntry {
+        if (!self.is_open) return null;
+        const hook = self.hook orelse return null;
+        var norm_buf: [max_word_len]u8 = @splat(0);
+        const norm = normalizeWord(raw_word, &norm_buf);
+        if (norm.len == 0) return null;
+
+        if (self.searchIndexRecord(hook, norm)) |rec| {
+            return self.loadFullEntry(hook, rec, norm, false);
+        }
+        if (self.lookup(norm)) |hit| {
+            if (self.searchIndexRecord(hook, hit.headword())) |rec| {
+                return self.loadFullEntry(hook, rec, hit.headword(), hit.was_stemmed);
+            }
+            return FullDictEntry.fromSlices(hit.headword(), "", -1, hit.pos, hit.definition(), hit.was_stemmed);
+        }
+        return null;
     }
 
     /// Rich lookup returning full 512 B definition + kana reading & pitch accent.
@@ -404,6 +588,33 @@ pub const SdDict = struct {
         }
         return RichDictEntry.fromSlices(matched_word, "", -1, rec.pos, buf[0..read_len], stemmed);
     }
+
+    fn loadFullEntry(
+        self: *SdDict,
+        hook: ReadChunkHook,
+        rec: IndexRecord,
+        matched_word: []const u8,
+        stemmed: bool,
+    ) ?FullDictEntry {
+        if (@as(u64, rec.def_offset) + @as(u64, rec.def_len) > @as(u64, self.header.data_size)) {
+            return null;
+        }
+        const cap: usize = max_full_def_len + tokenizer.max_reading_len + 2;
+        const read_len: usize = @min(@as(usize, rec.def_len), cap);
+        var buf: [cap]u8 = @splat(0);
+        if (read_len > 0) {
+            const abs_def: u64 = @as(u64, self.header.data_offset) + @as(u64, rec.def_offset);
+            if (!self.readChecked(hook, abs_def, buf[0..read_len])) return null;
+        }
+        if (self.header.usesRichPayload() and read_len >= 2) {
+            const rlen: usize = buf[0];
+            const pitch: i8 = @bitCast(buf[1]);
+            if (2 + rlen <= read_len) {
+                return FullDictEntry.fromSlices(matched_word, buf[2 .. 2 + rlen], pitch, rec.pos, buf[2 + rlen .. read_len], stemmed);
+            }
+        }
+        return FullDictEntry.fromSlices(matched_word, "", -1, rec.pos, buf[0..read_len], stemmed);
+    }
 };
 
 /// Multi-language cascading dictionary router over up to 4 mounted `.RDIC` /
@@ -439,6 +650,15 @@ pub const MultiDictRouter = struct {
             }
         }
         return false;
+    }
+
+    pub fn mountStreamingRdicSlot(self: *MultiDictRouter, slot: *StreamingRdicSlot) bool {
+        if (!slot.active) return false;
+        return self.mountRdic(slot.lang(), &slot.dict);
+    }
+
+    pub fn unmountAll(self: *MultiDictRouter) void {
+        @memset(&self.slots, .{});
     }
 
     pub fn mountStarDict(self: *MultiDictRouter, lang: []const u8, reader: *StarDictReader) bool {
@@ -497,6 +717,36 @@ pub const MultiDictRouter = struct {
             if (lookupStemFallback(raw_word)) |rich| return rich;
         }
         return null;
+    }
+
+    /// Full `>= 1024 B` lookup across all mounted streaming `.RDIC` / StarDict packs (`RA8FW-2557`).
+    pub fn lookupFull(self: *MultiDictRouter, raw_word: []const u8) ?FullDictEntry {
+        const want_cjk = tokenizer.containsCjkOrKana(raw_word);
+        for (&self.slots) |*s| {
+            if (s.kind == .none or s.isCjkLang() != want_cjk) continue;
+            if (lookupSlotFull(s, raw_word)) |hit| return hit;
+        }
+        for (&self.slots) |*s| {
+            if (s.kind == .none or s.isCjkLang() == want_cjk) continue;
+            if (lookupSlotFull(s, raw_word)) |hit| return hit;
+        }
+        if (self.enable_stem_fallback) {
+            if (lookupStemFallback(raw_word)) |rich| {
+                return FullDictEntry.fromSlices(rich.headword(), rich.reading(), rich.pitch_accent, rich.pos, rich.definition(), rich.was_stemmed);
+            }
+        }
+        return null;
+    }
+
+    fn lookupSlotFull(s: *const Slot, raw_word: []const u8) ?FullDictEntry {
+        return switch (s.kind) {
+            .none => null,
+            .rdic => if (s.rdic) |d| d.lookupFull(raw_word) else null,
+            .stardict => if (s.stardict) |r| blk: {
+                const rich = r.lookupRich(raw_word) orelse break :blk null;
+                break :blk FullDictEntry.fromSlices(rich.headword(), rich.reading(), rich.pitch_accent, rich.pos, rich.definition(), rich.was_stemmed);
+            } else null,
+        };
     }
 
     fn lookupSlot(s: *const Slot, raw_word: []const u8) ?dict_popup.DictEntry {
@@ -919,6 +1169,53 @@ test "sd_dict RA8FW-2410 RDIC v2 hash2 + rich reading/pitch + >512 KiB ranged st
     try std.testing.expectEqualStrings("omega", gr.reading());
     const h2o = router.lookup("H\xe2\x82\x82O") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, h2o.definition(), "water") != null);
+}
+
+test "RA8FW-2557 & RA8FW-2434: StreamingRdicSlot, DictCatalog, 1024B full definitions, and sd_dict_ja tests" {
+    std.testing.refAllDecls(sd_dict_ja);
+
+    var cat = DictCatalog.init();
+    try std.testing.expect(cat.registerFilename(default_dicts_dir, "EN.RDIC", 18 * 1024 * 1024));
+    try std.testing.expect(cat.registerFilename(default_dicts_dir, "JA.RDIC", 32 * 1024 * 1024));
+    try std.testing.expect(!cat.registerFilename(default_dicts_dir, "README.TXT", 128));
+    try std.testing.expectEqual(@as(usize, 2), cat.slice().len);
+    try std.testing.expectEqualStrings("/DICTS/EN.RDIC", cat.slice()[0].path());
+    try std.testing.expectEqualStrings("/DICTS/JA.RDIC", cat.slice()[1].path());
+
+    // Build a pack with a 900-byte definition (> 512 B) and stream via StreamingRdicSlot.
+    var long_def: [900]u8 = undefined;
+    @memset(&long_def, 'x');
+    @memcpy(long_def[0..14], "1. First sense");
+    @memcpy(long_def[885..900], "2. Final sense.");
+
+    const items = [_]TestPackItem{
+        .{ .word = "polysemy", .pos = .noun, .def = &long_def },
+    };
+    const pack = try buildTestRdicPack(std.testing.allocator, &items);
+    defer std.testing.allocator.free(pack);
+
+    const RangeCtx = struct {
+        data: []const u8,
+        fn read(ctx: ?*anyopaque, offset: u64, dst: []u8) usize {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            if (offset >= self.data.len) return 0;
+            const off: usize = @intCast(offset);
+            const n = @min(dst.len, self.data.len - off);
+            @memcpy(dst[0..n], self.data[off .. off + n]);
+            return n;
+        }
+    };
+    const rctx = RangeCtx{ .data = pack };
+    var slot = StreamingRdicSlot.init();
+    try slot.openStreaming(.{ .ctx = @ptrCast(@constCast(&rctx)), .read_range = RangeCtx.read }, pack.len, "/DICTS/EN.RDIC");
+
+    var router = MultiDictRouter.init();
+    try std.testing.expect(router.mountStreamingRdicSlot(&slot));
+    const full = router.lookupFull("polysemy") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 900), full.definition().len);
+    try std.testing.expect(std.mem.endsWith(u8, full.definition(), "2. Final sense."));
+    router.unmountAll();
+    try std.testing.expectEqual(@as(usize, 0), router.mountedCount());
 }
 
 const TestPackItem = struct {

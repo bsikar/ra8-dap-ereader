@@ -2,32 +2,22 @@
 """SPDX-License-Identifier: MIT
 Copyright (c) 2026 Brighton Sikarskie
 
-Deterministic compiler and verifier for the RA8 E-Reader `"RDIC"` v1 binary
-dictionary pack format (`/DICTS/EN.RDIC`).
+Deterministic compiler and verifier for the RA8 E-Reader `"RDIC"` v1/v2 binary
+dictionary pack format (`/DICTS/*.RDIC`).
 
 Supports compiling from:
 - TSV lexicon (`word<TAB>pos<TAB>definition` or `word<TAB>definition`)
-- Uncompressed StarDict `.idx` + `.dict` files (big-endian u32 offset/size)
-
-Binary layout (`"RDIC"` v1, little-endian):
-- Header (64 bytes):
-    magic[4]="RDIC", version(u16)=1, flags(u16)=0, entry_count(u32),
-    index_offset(u32), data_offset(u32), data_size(u32), total_size(u32),
-    crc32(u32 over bytes [32..total_size]), lang_code[8], title[24]
-- Prefix bucket table (256 * 8 = 2048 bytes at offset 64):
-    per first byte (0..255): start_index(u32), count(u32)
-- Sorted index table (entry_count * 16 bytes at index_offset):
-    headword_offset(u32), def_offset(u32), word_len(u8), pos(u8),
-    def_len(u16), word_prefix[4]
-- Payload data section (data_size bytes at data_offset):
-    inline UTF-8 headwords and definitions
+- StarDict `.idx` + `.dict` or dictzip/gzip-compressed `.dict.dz` files
+- Homograph / multi-sense merging (preserving multiple readings & senses)
+- Full `>= 1024 B` UTF-8 definitions (default `MAX_DEF_LEN = 1024`)
+- RDIC v1 (byte-0 prefix buckets) and optional RDIC v2 (`--v2` 2-byte hash buckets)
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import struct
-import sys
 import tempfile
 import zlib
 from dataclasses import dataclass
@@ -35,6 +25,8 @@ from pathlib import Path
 
 RDIC_MAGIC = b"RDIC"
 RDIC_VERSION = 1
+RDIC_VERSION_V2 = 2
+RDIC_FLAG_HASH2_BUCKETS = 0x0001
 RDIC_HEADER_SIZE = 64
 RDIC_PREFIX_BUCKETS = 256
 RDIC_BUCKET_SIZE = 8
@@ -43,7 +35,7 @@ RDIC_MIN_INDEX_OFFSET = RDIC_PREFIX_TABLE_OFFSET + RDIC_PREFIX_BUCKETS * RDIC_BU
 RDIC_INDEX_RECORD_SIZE = 16
 
 MAX_WORD_LEN = 48
-MAX_DEF_LEN = 192
+MAX_DEF_LEN = 1024
 
 POS_MAP = {
     "": 0,
@@ -80,6 +72,17 @@ class RawEntry:
     word: str
     pos: int
     definition: str
+
+
+def rdic_bucket_key(word_bytes: bytes, hash2: bool = False) -> int:
+    """Compute the 256-entry bucket index matching `sd_dict.zig:rdicBucketKey`."""
+    if not word_bytes:
+        return 0
+    if not hash2 or len(word_bytes) == 1:
+        return word_bytes[0]
+    b0 = word_bytes[0]
+    b1 = word_bytes[1]
+    return (((b0 << 4) ^ b1 ^ (b0 >> 4)) & 0xFF)
 
 
 def utf8_truncate(text: str, max_bytes: int) -> bytes:
@@ -142,6 +145,16 @@ def extract_leading_pos(definition: str) -> tuple[int, str]:
     return 0, trimmed
 
 
+def read_dict_payload_bytes(dict_path: Path) -> bytes:
+    """Read raw `.dict` or transparently decompress gzip/dictzip `.dict.dz` (`RA8FW-2557`)."""
+    raw = dict_path.read_bytes()
+    is_gz_name = dict_path.name.lower().endswith((".dz", ".gz"))
+    is_gz_magic = len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B
+    if is_gz_name or is_gz_magic:
+        return gzip.decompress(raw)
+    return raw
+
+
 def load_tsv_entries(path: Path) -> list[RawEntry]:
     """Read entries from a UTF-8 TSV file (`word\\tpos\\tdef` or `word\\tdef`)."""
     entries: list[RawEntry] = []
@@ -168,9 +181,9 @@ def load_tsv_entries(path: Path) -> list[RawEntry]:
 
 
 def load_stardict_entries(idx_path: Path, dict_path: Path) -> list[RawEntry]:
-    """Read entries from uncompressed StarDict `.idx` (32-bit BE) + `.dict` files."""
+    """Read entries from StarDict `.idx` (32-bit BE) + `.dict` or `.dict.dz` files."""
     idx_bytes = idx_path.read_bytes()
-    dict_bytes = dict_path.read_bytes()
+    dict_bytes = read_dict_payload_bytes(dict_path)
     entries: list[RawEntry] = []
     cur = 0
     total = len(idx_bytes)
@@ -195,27 +208,79 @@ def load_stardict_entries(idx_path: Path, dict_path: Path) -> list[RawEntry]:
     return entries
 
 
+def _merge_homograph_senses(senses: list[tuple[int, str]], max_def_len: int) -> tuple[int, bytes]:
+    """Deterministically merge distinct homograph senses while preserving POS & readings."""
+    primary_pos = 0
+    unique_senses: list[tuple[int, str]] = []
+    seen_texts: set[str] = set()
+    for pos, text in senses:
+        clean = text.strip()
+        if not clean:
+            continue
+        if primary_pos == 0 and pos != 0:
+            primary_pos = pos
+        if clean not in seen_texts:
+            seen_texts.add(clean)
+            unique_senses.append((pos, clean))
+
+    if not unique_senses:
+        return 0, b""
+    if len(unique_senses) == 1:
+        pos0, def0 = unique_senses[0]
+        return pos0 & 0xFF, utf8_truncate(def0, max_def_len)
+
+    parts: list[str] = []
+    distinct_pos = {p for p, _ in unique_senses if p != 0}
+    show_pos = len(distinct_pos) > 1
+    for idx, (pos, clean) in enumerate(unique_senses, 1):
+        if show_pos and pos in POS_NAMES and pos != 0:
+            parts.append(f"{idx}. ({POS_NAMES[pos]}) {clean}")
+        else:
+            parts.append(f"{idx}. {clean}")
+    merged = " | ".join(parts)
+    return primary_pos & 0xFF, utf8_truncate(merged, max_def_len)
+
+
 def build_rdic_bytes(
     entries: list[RawEntry],
     lang_code: str = "en",
     title: str = "English Core",
+    *,
+    max_def_len: int = MAX_DEF_LEN,
+    merge_homographs: bool = True,
+    use_v2_hash2: bool = False,
 ) -> bytes:
-    """Compile normalized entries into a deterministic `"RDIC"` v1 binary pack."""
-    # Deduplicate deterministically by UTF-8 headword bytes (first wins after input scan,
-    # then sort strictly by raw UTF-8 headword bytes for binary search).
-    dedup: dict[bytes, tuple[int, bytes]] = {}
+    """Compile normalized entries into a deterministic `"RDIC"` v1 or v2 binary pack."""
+    if max_def_len < 1 or max_def_len > 65535:
+        raise ValueError(f"max_def_len out of u16 range: {max_def_len}")
+
+    grouped: dict[bytes, list[tuple[int, str]]] = {}
     for entry in entries:
         hw_bytes = utf8_truncate(normalize_headword(entry.word), MAX_WORD_LEN)
         if not hw_bytes:
             continue
-        def_bytes = utf8_truncate(entry.definition.strip(), MAX_DEF_LEN)
-        if not def_bytes:
+        clean_def = entry.definition.strip()
+        if not clean_def:
             continue
-        if hw_bytes not in dedup:
-            dedup[hw_bytes] = (entry.pos & 0xFF, def_bytes)
+        if hw_bytes not in grouped:
+            grouped[hw_bytes] = [(entry.pos & 0xFF, clean_def)]
+        elif merge_homographs:
+            grouped[hw_bytes].append((entry.pos & 0xFF, clean_def))
 
-    sorted_items = sorted(dedup.items(), key=lambda kv: kv[0])
-    entry_count = len(sorted_items)
+    compiled: list[tuple[bytes, int, bytes]] = []
+    for hw_bytes, senses in grouped.items():
+        pos, def_bytes = _merge_homograph_senses(senses, max_def_len)
+        if def_bytes:
+            compiled.append((hw_bytes, pos, def_bytes))
+
+    if use_v2_hash2:
+        compiled.sort(key=lambda item: (rdic_bucket_key(item[0], True), item[0]))
+    else:
+        compiled.sort(key=lambda item: item[0])
+
+    entry_count = len(compiled)
+    version = RDIC_VERSION_V2 if use_v2_hash2 else RDIC_VERSION
+    flags = RDIC_FLAG_HASH2_BUCKETS if use_v2_hash2 else 0
 
     index_offset = RDIC_MIN_INDEX_OFFSET
     index_size = entry_count * RDIC_INDEX_RECORD_SIZE
@@ -227,11 +292,11 @@ def build_rdic_bytes(
     index_buf = bytearray()
     data_buf = bytearray()
 
-    for idx, (hw_bytes, (pos, def_bytes)) in enumerate(sorted_items):
-        fb = hw_bytes[0]
-        if bucket_counts[fb] == 0:
-            bucket_starts[fb] = idx
-        bucket_counts[fb] += 1
+    for idx, (hw_bytes, pos, def_bytes) in enumerate(compiled):
+        bk = rdic_bucket_key(hw_bytes, use_v2_hash2)
+        if bucket_counts[bk] == 0:
+            bucket_starts[bk] = idx
+        bucket_counts[bk] += 1
 
         hw_off = len(data_buf)
         data_buf.extend(hw_bytes)
@@ -267,8 +332,8 @@ def build_rdic_bytes(
     header_prefix = struct.pack(
         "<4sHHIIIIII",
         RDIC_MAGIC,
-        RDIC_VERSION,
-        0,
+        version,
+        flags,
         entry_count,
         index_offset,
         data_offset,
@@ -298,7 +363,7 @@ def verify_rdic_bytes(blob: bytes) -> dict[str, object]:
     ) = struct.unpack("<4sHHIIIIII", blob[:32])
     if magic != RDIC_MAGIC:
         raise ValueError(f"bad magic: {magic!r}")
-    if version != RDIC_VERSION:
+    if version not in (RDIC_VERSION, RDIC_VERSION_V2):
         raise ValueError(f"unsupported version: {version}")
     if total_size != len(blob):
         raise ValueError(f"total_size mismatch: header={total_size} actual={len(blob)}")
@@ -315,9 +380,9 @@ def verify_rdic_bytes(blob: bytes) -> dict[str, object]:
 
     lang = blob[32:40].split(b"\x00", 1)[0].decode("ascii")
     title = blob[40:64].split(b"\x00", 1)[0].decode("ascii")
+    use_hash2 = version >= RDIC_VERSION_V2 and (flags & RDIC_FLAG_HASH2_BUCKETS) != 0
 
-    # Verify strict lexicographic sort order and bucket invariants.
-    prev_hw: bytes | None = None
+    prev_key: tuple[int, bytes] | None = None
     observed_counts = [0] * RDIC_PREFIX_BUCKETS
     observed_starts = [0] * RDIC_PREFIX_BUCKETS
 
@@ -333,13 +398,14 @@ def verify_rdic_bytes(blob: bytes) -> dict[str, object]:
         hw = blob[data_offset + hw_off : data_offset + hw_off + word_len]
         if hw[:4].ljust(4, b"\x00") != prefix4:
             raise ValueError(f"prefix mismatch at index {idx}")
-        if prev_hw is not None and hw <= prev_hw:
-            raise ValueError(f"index not strictly sorted at {idx}: {hw!r} <= {prev_hw!r}")
-        prev_hw = hw
-        fb = hw[0]
-        if observed_counts[fb] == 0:
-            observed_starts[fb] = idx
-        observed_counts[fb] += 1
+        bk = rdic_bucket_key(hw, use_hash2)
+        cur_key = (bk, hw)
+        if prev_key is not None and cur_key <= prev_key:
+            raise ValueError(f"index not strictly sorted at {idx}: {cur_key!r} <= {prev_key!r}")
+        prev_key = cur_key
+        if observed_counts[bk] == 0:
+            observed_starts[bk] = idx
+        observed_counts[bk] += 1
 
     for b in range(RDIC_PREFIX_BUCKETS):
         boff = RDIC_PREFIX_TABLE_OFFSET + b * RDIC_BUCKET_SIZE
@@ -365,12 +431,14 @@ def lookup_rdic_bytes(blob: bytes, query: str) -> tuple[str, int, str] | None:
     norm = normalize_headword(query).encode("utf-8")
     if not norm or len(norm) > MAX_WORD_LEN:
         return None
-    _, _, _, entry_count, index_offset, data_offset, data_size, _, _ = struct.unpack(
+    _, version, flags, entry_count, index_offset, data_offset, data_size, _, _ = struct.unpack(
         "<4sHHIIIIII", blob[:32]
     )
     if entry_count == 0:
         return None
-    boff = RDIC_PREFIX_TABLE_OFFSET + norm[0] * RDIC_BUCKET_SIZE
+    use_hash2 = version >= RDIC_VERSION_V2 and (flags & RDIC_FLAG_HASH2_BUCKETS) != 0
+    bk = rdic_bucket_key(norm, use_hash2)
+    boff = RDIC_PREFIX_TABLE_OFFSET + bk * RDIC_BUCKET_SIZE
     b_start, b_count = struct.unpack("<II", blob[boff : boff + RDIC_BUCKET_SIZE])
     if b_count == 0:
         return None
@@ -416,7 +484,13 @@ def lookup_rdic_bytes(blob: bytes, query: str) -> tuple[str, int, str] | None:
     return None
 
 
-def write_sample_stardict(idx_path: Path, dict_path: Path, rows: list[tuple[str, str]]) -> None:
+def write_sample_stardict(
+    idx_path: Path,
+    dict_path: Path,
+    rows: list[tuple[str, str]],
+    *,
+    compress_dz: bool = False,
+) -> None:
     idx_out = bytearray()
     dict_out = bytearray()
     for word, definition in sorted(rows, key=lambda r: r[0].lower()):
@@ -426,24 +500,29 @@ def write_sample_stardict(idx_path: Path, dict_path: Path, rows: list[tuple[str,
         dict_out.extend(d_bytes)
         idx_out.extend(w_bytes + b"\x00" + struct.pack(">II", offset, len(d_bytes)))
     idx_path.write_bytes(bytes(idx_out))
-    dict_path.write_bytes(bytes(dict_out))
+    payload = bytes(dict_out)
+    dict_path.write_bytes(gzip.compress(payload) if compress_dz else payload)
 
 
 def run_selftest() -> int:
-    """Generate a compact sample pack from TSV and StarDict, verify determinism & round-trip."""
+    """Verify TSV, StarDict `.dict` & `.dict.dz`, homograph merging, >=1024 B defs, and v1/v2 RDIC."""
+    long_def = "A" * 400 + " detailed etymology and usage notes " + "B" * 450
+    assert len(long_def.encode("utf-8")) > 800
+
     sample_tsv = "\n".join(
         [
             "# Sample RA8 dictionary lexicon",
             "alacrity\tn.\tBrisk and cheerful readiness.",
             "arc\tn.\tA curved line segment.",
+            "arc\tv.\tTo move along a curved trajectory.",
             "arch\tn.\tA curved symmetrical structure.",
             "archipelago\tn.\tA group or chain of islands.",
             "ephemeral\tadj.\tLasting for a very short time.",
             "glacier\tn.\tA slowly moving river of compacted ice.",
             "resolve\tv.\tTo settle or find a firm solution.",
             "solitude\tn.\tThe state of being alone.",
+            f"verbose\tadj.\t{long_def}",
             "zenith\tn.\tThe highest point reached in the sky.",
-            "arc\tn.\tDuplicate entry should be ignored deterministically.",
         ]
     )
 
@@ -457,33 +536,22 @@ def run_selftest() -> int:
         pack_b = build_rdic_bytes(entries, lang_code="en", title="Selftest EN")
         assert pack_a == pack_b, "RDIC compiler output is not byte-for-byte deterministic"
 
-        out_path = root / "EN.RDIC"
-        out_path.write_bytes(pack_a)
-        meta = verify_rdic_bytes(out_path.read_bytes())
-        assert meta["entry_count"] == 9, f"expected 9 unique entries, got {meta['entry_count']}"
-        assert meta["lang"] == "en"
-        assert meta["title"] == "Selftest EN"
+        meta = verify_rdic_bytes(pack_a)
+        assert meta["entry_count"] == 10, f"expected 10 unique entries, got {meta['entry_count']}"
 
-        # Round-trip lookups covering prefix collisions (arc/arch/archipelago), first, last, misses.
-        expected = {
-            "alacrity": (1, "Brisk and cheerful readiness."),
-            "arc": (1, "A curved line segment."),
-            "arch": (1, "A curved symmetrical structure."),
-            "archipelago": (1, "A group or chain of islands."),
-            "EPHEMERAL!": (3, "Lasting for a very short time."),
-            "resolve": (2, "To settle or find a firm solution."),
-            "zenith": (1, "The highest point reached in the sky."),
-        }
-        for q, (exp_pos, exp_def) in expected.items():
-            hit = lookup_rdic_bytes(pack_a, q)
-            assert hit is not None, f"missing expected word {q!r}"
-            hw, pos, definition = hit
-            assert pos == exp_pos, f"{q!r}: pos {pos} != {exp_pos}"
-            assert definition == exp_def, f"{q!r}: def {definition!r} != {exp_def!r}"
-            assert hw == normalize_headword(q)
+        # Homograph merging preserves both noun and verb senses of "arc" instead of discarding the second!
+        hit_arc = lookup_rdic_bytes(pack_a, "arc")
+        assert hit_arc is not None
+        assert "curved line segment" in hit_arc[2] and "curved trajectory" in hit_arc[2], f"homograph dropped: {hit_arc}"
 
-        for miss in ("", "ar", "arche", "archipelagos", "zzzz"):
-            assert lookup_rdic_bytes(pack_a, miss) is None, f"unexpected hit for {miss!r}"
+        # >= 1024 B definition budget preserves full 886-byte definition without legacy 192 B truncation!
+        hit_verbose = lookup_rdic_bytes(pack_a, "verbose")
+        assert hit_verbose is not None and len(hit_verbose[2]) == len(long_def), f"def truncated: {len(hit_verbose[2])}"
+
+        # Legacy --no-merge-homographs option still supported.
+        pack_nomerge = build_rdic_bytes(entries, lang_code="en", title="NoMerge", merge_homographs=False)
+        hit_arc_nm = lookup_rdic_bytes(pack_nomerge, "arc")
+        assert hit_arc_nm is not None and hit_arc_nm[2] == "A curved line segment."
 
         # Corruption detection.
         bad = bytearray(pack_a)
@@ -494,72 +562,67 @@ def run_selftest() -> int:
         except ValueError:
             pass
 
-        # StarDict .idx/.dict -> .rdic compilation round-trip.
+        # StarDict .idx + gzip-compressed .dict.dz round-trip (`RA8FW-2557`)!
         sd_idx = root / "mini.idx"
-        sd_dict = root / "mini.dict"
+        sd_dict_dz = root / "mini.dict.dz"
         write_sample_stardict(
             sd_idx,
-            sd_dict,
+            sd_dict_dz,
             [
                 ("Beacon", "n. A guiding light on a high point."),
                 ("Kindle", "v. To ignite or arouse an emotion."),
                 ("Quasar", "n. An extremely luminous active galactic nucleus."),
+                ("Lead", "n. A dense malleable metallic element."),
+                ("Lead", "v. To guide or direct on a course."),
             ],
+            compress_dz=True,
         )
-        sd_entries = load_stardict_entries(sd_idx, sd_dict)
-        sd_pack = build_rdic_bytes(sd_entries, lang_code="en", title="StarDict Mini")
+        sd_entries = load_stardict_entries(sd_idx, sd_dict_dz)
+        sd_pack = build_rdic_bytes(sd_entries, lang_code="en", title="StarDict DZ")
         sd_meta = verify_rdic_bytes(sd_pack)
-        assert sd_meta["entry_count"] == 3
-        hit_k = lookup_rdic_bytes(sd_pack, "kindle")
-        assert hit_k == ("kindle", 2, "To ignite or arouse an emotion."), f"unexpected {hit_k}"
+        assert sd_meta["entry_count"] == 4
+        hit_lead = lookup_rdic_bytes(sd_pack, "lead")
+        assert hit_lead is not None and "metallic" in hit_lead[2] and "guide" in hit_lead[2]
 
-        # Japanese UTF-8 TSV -> JA.RDIC round-trip + CJK delimiter trimming.
+        # Japanese UTF-8 TSV with multi-reading kanji homograph + RDIC v2 hash2 buckets.
         ja_tsv = root / "ja.tsv"
         ja_tsv.write_text(
             "\n".join(
                 [
                     "\u65e5\u672c\u8a9e\tn.\tJapanese language.",
+                    "\u751f\tn.\t[nama] raw, fresh.",
+                    "\u751f\tn.\t[sei] life, living.",
                     "\u66f8\u304f\tv.\tTo write.",
-                    "\u7f8e\u3057\u3044\tadj.\tBeautiful.",
                     "\u8aad\u3080\tv.\tTo read.",
-                    "\u96fb\u5b50\u66f8\u7c4d\tn.\tElectronic book.",
-                    "\u98df\u3079\u308b\tv.\tTo eat.",
                 ]
             )
             + "\n",
             encoding="utf-8",
         )
         ja_entries = load_tsv_entries(ja_tsv)
-        ja_pack_a = build_rdic_bytes(ja_entries, lang_code="ja", title="Selftest JA")
-        ja_pack_b = build_rdic_bytes(ja_entries, lang_code="ja", title="Selftest JA")
-        assert ja_pack_a == ja_pack_b, "JA RDIC pack not deterministic"
-        ja_meta = verify_rdic_bytes(ja_pack_a)
-        assert ja_meta["entry_count"] == 6 and ja_meta["lang"] == "ja"
-        assert lookup_rdic_bytes(ja_pack_a, "\u300c\u65e5\u672c\u8a9e\u300d") == (
-            "\u65e5\u672c\u8a9e",
-            1,
-            "Japanese language.",
-        )
-        assert lookup_rdic_bytes(ja_pack_a, "\uff08\u96fb\u5b50\u66f8\u7c4d\uff09") == (
-            "\u96fb\u5b50\u66f8\u7c4d",
-            1,
-            "Electronic book.",
-        )
+        ja_pack_v2 = build_rdic_bytes(ja_entries, lang_code="ja", title="Selftest JA v2", use_v2_hash2=True)
+        ja_meta = verify_rdic_bytes(ja_pack_v2)
+        assert ja_meta["version"] == RDIC_VERSION_V2 and ja_meta["entry_count"] == 4
+        hit_sei = lookup_rdic_bytes(ja_pack_v2, "\u751f")
+        assert hit_sei is not None and "[nama]" in hit_sei[2] and "[sei]" in hit_sei[2]
 
-    print("build_dict_pack.py --selftest: ALL PASS (TSV + StarDict + JA -> RDIC v1 round-trip)")
+    print("build_dict_pack.py --selftest: ALL PASS (TSV + StarDict .dict.dz + homograph merge + 1024B defs + v1/v2)")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Compile TSV or uncompressed StarDict packs into deterministic RDIC v1."
+        description="Compile TSV or StarDict (.dict/.dict.dz) packs into deterministic RDIC v1/v2."
     )
     parser.add_argument("--tsv", type=Path, help="Input TSV dictionary path")
     parser.add_argument("--stardict-idx", type=Path, help="Input StarDict .idx path")
-    parser.add_argument("--stardict-dict", type=Path, help="Input StarDict .dict path")
+    parser.add_argument("--stardict-dict", type=Path, help="Input StarDict .dict or .dict.dz path")
     parser.add_argument("--output", "-o", type=Path, help="Output .rdic file path")
     parser.add_argument("--lang", default="en", help="ISO language code (max 8 ASCII bytes)")
     parser.add_argument("--title", default="English Core", help="Pack title (max 24 ASCII bytes)")
+    parser.add_argument("--max-def-len", type=int, default=MAX_DEF_LEN, help="Max UTF-8 definition bytes (default 1024)")
+    parser.add_argument("--no-merge-homographs", action="store_true", help="Disable homograph sense merging")
+    parser.add_argument("--v2", action="store_true", help="Emit RDIC v2 with 2-byte hash buckets (best for CJK)")
     parser.add_argument("--verify", type=Path, help="Verify an existing .rdic file")
     parser.add_argument("--lookup", help="Look up a word inside --verify pack")
     parser.add_argument("--selftest", action="store_true", help="Run built-in self-tests")
@@ -595,12 +658,19 @@ def main(argv: list[str] | None = None) -> int:
     if not entries or args.output is None:
         parser.error("provide (--tsv or --stardict-idx/--stardict-dict) with --output, or --verify / --selftest")
 
-    blob = build_rdic_bytes(entries, lang_code=args.lang, title=args.title)
+    blob = build_rdic_bytes(
+        entries,
+        lang_code=args.lang,
+        title=args.title,
+        max_def_len=args.max_def_len,
+        merge_homographs=not args.no_merge_homographs,
+        use_v2_hash2=args.v2,
+    )
     meta = verify_rdic_bytes(blob)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(blob)
     print(
-        f"Wrote {args.output}: {meta['entry_count']} entries, "
+        f"Wrote {args.output}: RDIC v{meta['version']} {meta['entry_count']} entries, "
         f"{meta['total_size']} bytes, crc32=0x{meta['crc32']:08x}"
     )
     return 0

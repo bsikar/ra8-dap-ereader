@@ -169,6 +169,7 @@ pub fn SystemHooks(comptime FullSystem: type) type {
             self.hw_services.sd_safe_ejected = true;
             self.hw_services.clearMountedMedia(&self.reader_app, &self.dap_app.inner);
             self.hw_services.pushStorageToApps(&self.runtime, &self.settings_app.inner, &self.camera_app.inner);
+            self.hw_services.publishMirror(&self.camera_app.inner, &self.launcher_app.inner);
             return true;
         }
 
@@ -179,6 +180,7 @@ pub fn SystemHooks(comptime FullSystem: type) type {
             self.hw_services.rebindIoPtrs();
             self.hw_services.sd_svc.mount(self.hw_services.sd_mount_opts) catch return false;
             self.hw_services.pushStorageToApps(&self.runtime, &self.settings_app.inner, &self.camera_app.inner);
+            self.hw_services.publishMirror(&self.camera_app.inner, &self.launcher_app.inner);
             return true;
         }
 

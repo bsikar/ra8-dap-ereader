@@ -117,7 +117,6 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\        *(.text.*apps.reader.render*)
         \\        *(.text.*apps.dap.render*)
         \\        *(.text.*apps.files.render*)
-        \\        *(.text.*apps.camera.render*)
         \\        *(.text.*apps.launcher.render*)
         \\    } > SDRAM_RODATA
         \\

@@ -7,6 +7,7 @@
 //! move folder picker, delete confirmation, and honest SD/error states.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
 const hooks = @import("root.zig");
 const bulk = @import("bulk.zig");
@@ -355,7 +356,7 @@ pub const FilesApp = struct {
     filtered_count: usize = 0,
     search_results: [features.max_search_results]SearchResult = @splat(.{}),
     search_result_count: usize = 0,
-    search_scan_buf: [16]FileEntry = @splat(.{}),
+    search_scan_buf: [if (builtin.os.tag == .freestanding) 8 else 16]FileEntry = @splat(.{}),
 
     clipboard: ClipboardState = .{},
     storage_free_bytes: u64 = 0,

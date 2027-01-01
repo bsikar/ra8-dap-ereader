@@ -5,6 +5,7 @@
 //! for the first-party rear camera app (RPi Cam 3 / IMX708 + DW9807).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
 const sensor = @import("sensor.zig");
 
@@ -12,7 +13,7 @@ pub const max_photos: usize = 64;
 pub const max_path_len: usize = 64;
 pub const min_free_kb_for_capture: u32 = 2048;
 pub const viewer_buf_bytes: usize = 20 * 1024;
-pub const thumb_cache_slots: usize = 8;
+pub const thumb_cache_slots: usize = if (builtin.os.tag == .freestanding) 6 else 8;
 pub const inline_thumb_w: u16 = 20;
 pub const inline_thumb_h: u16 = 15;
 pub const inline_thumb_bytes: usize = @as(usize, inline_thumb_w) * inline_thumb_h;

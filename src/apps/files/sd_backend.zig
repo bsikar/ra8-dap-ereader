@@ -7,6 +7,7 @@
 //! never imports `board`. Uses the mounted volume's own `io` as the `BlockIo`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const hooks = @import("root.zig");
 
 const FileError = hooks.FileError;
@@ -22,12 +23,13 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
 
     return struct {
         const Self = @This();
+        const list_cap: usize = if (builtin.os.tag == .freestanding) 192 else hooks.max_dir_entries;
 
         vol: ?VolPtr = null,
         block_io: ?BlockIo = null,
         on_mutated_ctx: ?*anyopaque = null,
         on_mutated_fn: ?*const fn (ctx: ?*anyopaque) void = null,
-        items: [hooks.max_dir_entries]Item = undefined,
+        items: [list_cap]Item = undefined,
         copy_scratch: [512]u8 = undefined,
 
         /// Register an optional callback invoked after every successful write/delete/rename/move/mkdir

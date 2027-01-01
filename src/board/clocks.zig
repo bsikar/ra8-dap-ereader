@@ -59,7 +59,7 @@ pub const usb_hub_osc = struct {
     pub const mcu_clock_dependency: bool = false;
 };
 
-/// Dual ultra-low-phase-noise audio master clock bank (`+3V3_AUDIO_DIG`).
+/// Dual ultra-low-phase-noise audio MCLK bank (`+3V3_AUDIO_DIG`).
 pub const audio_mclk = struct {
     pub const family_44k1_hz: u32 = 45_158_400;
     pub const family_48k_hz: u32 = 49_152_000;

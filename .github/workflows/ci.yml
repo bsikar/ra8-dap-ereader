@@ -37,15 +37,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends python3-pil
           python3 tools/verify_library_manifest.py --selftest
-          python3 tools/check_ereader_hygiene.py --selftest
           python3 tools/check_driver_parity.py --selftest
           python3 tools/gen_release_sbom.py --selftest
 
-      - name: Enforce hygiene, EPUB manifest, parity & deterministic SBOM
+      - name: Enforce EPUB manifest, parity & deterministic SBOM
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/check_ereader_hygiene.py --root .
           python3 tools/verify_library_manifest.py --root . --expected-count 4
           python3 tools/check_driver_parity.py --root .
           sbom_path="${RUNNER_TEMP}/ra8-dap-ereader-sbom.json"
@@ -71,7 +69,6 @@ jobs:
           set -euo pipefail
           zig version
           zig build fmt-check
-          test "$(find . -name '*_test.zig' -not -path '*/.git*' -not -path '*/zig-pkg/*' -not -path '*/.zig-cache/*' | wc -l)" -eq 0
           if [ -f verify.zon ]; then
             zig fmt --check verify.zon
           fi

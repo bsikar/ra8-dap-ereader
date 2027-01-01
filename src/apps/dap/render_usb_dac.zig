@@ -134,7 +134,7 @@ pub noinline fn drawUsbDacScreen(app: *const dap_app.DapApp, ctx: RenderCtx, lo:
     if (app.out_ctrl.xu316_fb_ppm >= 0) cw.writeByte('+');
     cw.writeInt(app.out_ctrl.xu316_fb_ppm);
     cw.writeSlice(" ppm)  |  Capture: ");
-    if (app.out_ctrl.uac2_profile == .audiophile_exclusive or app.out_ctrl.xu316_capture_rate_hz == 0) {
+    if (app.out_ctrl.uac2_profile == .hi_res_exclusive or app.out_ctrl.xu316_capture_rate_hz == 0) {
         cw.writeSlice("OFF (ADC Hi-Z)");
     } else {
         cw.writeUint(app.out_ctrl.xu316_capture_rate_hz / 1000);
@@ -147,7 +147,7 @@ pub noinline fn drawUsbDacScreen(app: *const dap_app.DapApp, ctx: RenderCtx, lo:
     var pw = ui_gfx.fmt.SliceWriter.init(&prof_buf);
     pw.writeSlice("Profile: ");
     pw.writeSlice(app.out_ctrl.uac2_profile.shortLabel());
-    pill(ctx, r.profile_pill, .caption, pw.written(), app.out_ctrl.uac2_profile == .audiophile_exclusive, th.accent, if (app.out_ctrl.uac2_profile == .audiophile_exclusive) th.accent_fg else th.bg);
+    pill(ctx, r.profile_pill, .caption, pw.written(), app.out_ctrl.uac2_profile == .hi_res_exclusive, th.accent, if (app.out_ctrl.uac2_profile == .hi_res_exclusive) th.accent_fg else th.bg);
 
     var st_buf: [40]u8 = undefined;
     var sw = ui_gfx.fmt.SliceWriter.init(&st_buf);

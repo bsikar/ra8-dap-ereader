@@ -3,8 +3,7 @@
 
 //! Cortex-M33 (CPU1) real-time audio I/O drivers, PCM/mic signal telemetry
 //! analyzers, SysTick/DWT monotonic clock, and cross-core RIIC0 bus-ownership
-//! guard split out of `src/cpu1_main.zig` to keep every production file well
-//! below the 1,000-line hygiene ceiling.
+//! guard split out of `src/cpu1_main.zig` for modularity.
 
 const std = @import("std");
 const builtin = @import("builtin");

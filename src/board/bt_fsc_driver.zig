@@ -146,13 +146,13 @@ pub const BtAudioRole = enum(u8) {
 };
 
 pub const BtI2sMode = enum(u8) {
-    slave_hiz = 0,
-    master_rx = 1,
+    peripheral_hiz = 0,
+    controller_rx = 1,
 
     pub fn atCfgValue(self: BtI2sMode) []const u8 {
         return switch (self) {
-            .slave_hiz => "0", // Slave / Hi-Z BCLK+LRCK so RA8P1 SSIE1 owns bus
-            .master_rx => "1", // Master only when AUDIO_SRC_SEL=01 (BT RX sink)
+            .peripheral_hiz => "0", // Peripheral / Hi-Z BCLK+LRCK so RA8P1 SSIE1 owns bus
+            .controller_rx => "1", // Controller only when AUDIO_SRC_SEL=01 (BT RX sink)
         };
     }
 };
@@ -394,7 +394,7 @@ pub const BtFscDriver = struct {
     rx_buf: [max_response_bytes]u8 = @splat(0),
     telemetry: BtTelemetry = .{},
     audio_role: BtAudioRole = .tx_source,
-    i2s_mode: BtI2sMode = .slave_hiz,
+    i2s_mode: BtI2sMode = .peripheral_hiz,
     a2dp_resample_48k: bool = false,
     paired_list_synced: bool = false,
     poll_pacer: radio_backoff.PollPacer = .{},
@@ -677,7 +677,7 @@ pub const BtFscDriver = struct {
         self.a2dp_resample_48k = enable;
     }
 
-    /// Configures U405 I2S clock ownership (`slave_hiz` prevents bus contention with SSIE1/XU316).
+    /// Configures U405 I2S clock ownership (`peripheral_hiz` prevents bus contention with SSIE1/XU316).
     pub fn setI2sMode(self: *BtFscDriver, mode: BtI2sMode) Error!void {
         var cmd_buf: [max_cmd_bytes]u8 = undefined;
         const cmd = std.fmt.bufPrint(&cmd_buf, "AT+I2SCFG={s}", .{mode.atCfgValue()}) catch return error.InvalidArgument;
@@ -685,10 +685,10 @@ pub const BtFscDriver = struct {
         self.i2s_mode = mode;
     }
 
-    /// Switches FSC-BT1058 A2DP role (`tx_source` vs `rx_sink`), always forcing slave/Hi-Z before role change.
+    /// Switches FSC-BT1058 A2DP role (`tx_source` vs `rx_sink`), always forcing peripheral/Hi-Z before role change.
     pub fn setAudioRole(self: *BtFscDriver, role: BtAudioRole) Error!void {
-        if (role == .tx_source and self.i2s_mode != .slave_hiz) {
-            try self.setI2sMode(.slave_hiz);
+        if (role == .tx_source and self.i2s_mode != .peripheral_hiz) {
+            try self.setI2sMode(.peripheral_hiz);
         }
         var cmd_buf: [max_cmd_bytes]u8 = undefined;
         const cmd = std.fmt.bufPrint(&cmd_buf, "AT+PROFILE={s}", .{role.atProfileMask()}) catch return error.InvalidArgument;
@@ -1152,22 +1152,22 @@ test "BtFscDriver honors clock-based timeout and inter-poll pacing on slow UART"
     try std.testing.expectEqual(@as(u64, 30), slow.now_us / 1000 - before_ms);
 }
 
-test "FSC-BT1058 supports PLIST delete, 48 kHz resampler disable, I2S slave/Hi-Z guard, and role switch" {
+test "FSC-BT1058 supports PLIST delete, 48 kHz resampler disable, I2S peripheral/Hi-Z guard, and role switch" {
     var mock: MockBtUart = .{};
     var drv = BtFscDriver.init(mock.transport());
 
     try drv.setA2dpResample48k(false);
     try std.testing.expect(!drv.a2dp_resample_48k);
-    try drv.setI2sMode(.slave_hiz);
-    try std.testing.expectEqual(BtI2sMode.slave_hiz, drv.i2s_mode);
+    try drv.setI2sMode(.peripheral_hiz);
+    try std.testing.expectEqual(BtI2sMode.peripheral_hiz, drv.i2s_mode);
     try drv.setAudioRole(.rx_sink);
     try std.testing.expectEqual(BtAudioRole.rx_sink, drv.audio_role);
-    try drv.setI2sMode(.master_rx);
-    try std.testing.expectEqual(BtI2sMode.master_rx, drv.i2s_mode);
-    // Switching back to TX source forces U405 I2S back to slave/Hi-Z first.
+    try drv.setI2sMode(.controller_rx);
+    try std.testing.expectEqual(BtI2sMode.controller_rx, drv.i2s_mode);
+    // Switching back to TX source forces U405 I2S back to peripheral/Hi-Z first.
     try drv.setAudioRole(.tx_source);
     try std.testing.expectEqual(BtAudioRole.tx_source, drv.audio_role);
-    try std.testing.expectEqual(BtI2sMode.slave_hiz, drv.i2s_mode);
+    try std.testing.expectEqual(BtI2sMode.peripheral_hiz, drv.i2s_mode);
 
     try drv.deletePaired("00:11:22:33:44:55");
     try std.testing.expectError(error.InvalidArgument, drv.deletePaired("bad-addr"));

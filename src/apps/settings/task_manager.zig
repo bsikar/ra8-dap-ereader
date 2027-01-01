@@ -1059,7 +1059,7 @@ test "TaskManager honest defaults, TaskControlHook dispatch, and interactive tou
 test "TaskManager renders all 3 tabs across epaper_light with verified contrast and zero OOB" {
     var app = TaskManagerApp.init();
     _ = app.registerTask(TaskEntry.init("reader", "E-Book Reader", .built_in, .active, 96, 420, true));
-    _ = app.registerTask(TaskEntry.init("dap", "Audiophile DAP", .built_in, .paused, 128, 125, true));
+    _ = app.registerTask(TaskEntry.init("dap", "DAP Player", .built_in, .paused, 128, 125, true));
     _ = app.registerTask(TaskEntry.init("calc_fw", "Calc.fwapp", .fwapp, .suspended, 32, 18, true));
     app.updateCpuTelemetry(22, 78, .playing);
     app.updatePowerTelemetry(.{

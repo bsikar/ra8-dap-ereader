@@ -2645,7 +2645,7 @@ progress {
       } else if (state.paused || !state.connected) {
         audioCardBadge.textContent = "Paused";
       } else if (audioState.deviceMuted || audioState.browserVolume <= 0) {
-        audioCardBadge.textContent = "Muted · " + rateStr;
+        audioCardBadge.textContent = "Muted - " + rateStr;
       } else {
         audioCardBadge.textContent = rateStr;
       }

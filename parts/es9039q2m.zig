@@ -29,7 +29,7 @@ pub const reg = struct {
     pub const sys_config: u8 = 0x00;
     pub const sys_mode_config: u8 = 0x01;
     pub const dac_clock_config: u8 = 0x02;
-    pub const master_clock_config: u8 = 0x03;
+    pub const mclk_config: u8 = 0x03;
     pub const input_select: u8 = 0x39;
     pub const tdm_config: u8 = 0x3A;
     pub const volume_ch1: u8 = 0x4A;
@@ -129,7 +129,7 @@ pub const Es9039q2m = struct {
     reg_sys_config: u8 = 0x00,
     reg_sys_mode: u8 = 0x00,
     reg_dac_clock: u8 = 15,
-    reg_master_clock: u8 = 0x00,
+    reg_mclk: u8 = 0x00,
     reg_input_select: u8 = 0x00,
     reg_tdm_config: u8 = 0x00,
     reg_vol_ch1: u8 = 0x40,
@@ -451,7 +451,7 @@ pub const Es9039q2m = struct {
             },
             reg.sys_mode_config => self.reg_sys_mode = val,
             reg.dac_clock_config => self.reg_dac_clock = val,
-            reg.master_clock_config => self.reg_master_clock = val,
+            reg.mclk_config => self.reg_mclk = val,
             reg.input_select => self.reg_input_select = val,
             reg.tdm_config => self.reg_tdm_config = val,
             reg.volume_ch1 => self.reg_vol_ch1 = val,
@@ -478,7 +478,7 @@ pub const Es9039q2m = struct {
             reg.sys_config => self.reg_sys_config,
             reg.sys_mode_config => self.reg_sys_mode,
             reg.dac_clock_config => self.reg_dac_clock,
-            reg.master_clock_config => self.reg_master_clock,
+            reg.mclk_config => self.reg_mclk,
             reg.input_select => self.reg_input_select,
             reg.tdm_config => self.reg_tdm_config,
             reg.volume_ch1 => self.reg_vol_ch1,

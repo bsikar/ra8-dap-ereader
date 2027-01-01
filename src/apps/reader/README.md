@@ -30,8 +30,8 @@ First-party E-Reader application module for [bsikar/ra8-dap-ereader](https://git
 | `cbz_decoder.zig` | Zero-heap CBZ image-page decompression and 16-gray panel rasterization pipeline. |
 | `cbz_pages.zig` | CBZ archive page-table discovery and natural-order sorting helpers. |
 | `jpeg_gray_decoder.zig` | Zero-heap baseline JPEG-to-4-bit-grayscale decoder for CBZ/manga pages and cover art. |
-| `sync_protocol.zig` | Pure-Zig OPDS 1.2 Atom XML parser, float-free KOSync JSON progress encode/decode & conflict reconciliation, and 6-digit PIN LAN drop chunked receiver with SHA-256 verification. |
-| `zip_reader.zig` | Zero-heap ZIP central directory parser and pure-Zig RFC 1951 raw DEFLATE (stored/fixed/dynamic Huffman) entry reader with IEEE CRC-32 verification, tested directly against real EPUBs in `content/library/`. |
+| `sync_protocol.zig` | Zero-heap OPDS 1.2 Atom XML parser, float-free KOSync JSON progress encode/decode & conflict reconciliation, and 6-digit PIN LAN drop chunked receiver with SHA-256 verification. |
+| `zip_reader.zig` | Zero-heap ZIP central directory parser and RFC 1951 raw DEFLATE (stored/fixed/dynamic Huffman) entry reader with IEEE CRC-32 verification, tested directly against real EPUBs in `content/library/`. |
 | `search.zig` | Zero-heap in-book full-text search over XHTML/plain chapters with tag stripping, entity decode, whole-word matching, page mapping, and context snippets. |
 | `dict_popup.zig` | Offline dictionary popup with built-in sorted lexicon, inflection stemmer fallback, pluggable external `DictBackend` vtable, history stack, and `fw_os.Canvas` card rendering. |
 | `sd_dict.zig` | Zero-heap microSD `"RDIC"` v1 (`/DICTS/EN.RDIC`) binary dictionary backend with 256-entry prefix buckets, 16-slot LRU cache, and uncompressed StarDict `.idx`/`.dict` reader. |

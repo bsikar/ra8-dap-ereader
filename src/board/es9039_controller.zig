@@ -6,7 +6,7 @@
 //! isolator + mute-relay break-before-make guard for `bsikar/ra8-dap-ereader`.
 //!
 //! Re-exported from `src/board/audio_dsp_pro.zig` to keep `src/board/root.zig`
-//! stable while staying well below the 1,000-line production hygiene cap.
+//! modular and concise.
 
 const std = @import("std");
 

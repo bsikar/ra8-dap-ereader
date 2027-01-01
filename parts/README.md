@@ -46,7 +46,7 @@ pin-edge IRQs), while `emu/` hosts E2E boot, soak, and MCP test harnesses.
 | :--- | :--- | :--- | :--- | :--- |
 | `MAX17261` | `max17261.zig` | `I2C_PWR` (`RIIC2` @ `0x36`) | `GAUGE_ALERT_N` (`P005`/IRQ10) | 2S fuel gauge (SoC, pack mV, cell delta, cycles, health, Coulomb tick) |
 | `2x TPS25751S` | `tps25751s.zig` | `I2C_PWR` (`RIIC2` @ `0x20`, `0x21`) | `PD_PWR_GOOD` (`P411`), `PD_B_PWR_GOOD` (`PC05`), `PD_INT_N` (`P002`), `PD_B_INT_N` (`P312`), `WET_PORT_FAULT_N` (`P006`), `WET_PORT_B_FAULT_N` (`PC12`), `VBUS_DET` (`P408`), `USB_OTG_A/B_EN` (`PC09/PC08`) | Dual USB-C PD + wet-port controllers; Port A proxies `BQ25798` via `I2Cr`/`I2Cw` 4CC |
-| `BQ25798` | `bq25798.zig` | `I2C_PD_LOCAL` (`0x6B` via `RIIC2@0x20`) | `CHG_CE_N` (`P308`), `CHG_INT_N` (`P004`/IRQ9), `CHG_STAT` (`P413`) | 2S NVDC buck-boost charger isolated from MCU multi-master traffic |
+| `BQ25798` | `bq25798.zig` | `I2C_PD_LOCAL` (`0x6B` via `RIIC2@0x20`) | `CHG_CE_N` (`P308`), `CHG_INT_N` (`P004`/IRQ9), `CHG_STAT` (`P413`) | 2S NVDC buck-boost charger isolated from MCU multi-controller traffic |
 | `TMP1075` | `tmp1075.zig` | `I2C_PWR` (`RIIC2` @ `0x49`) | `AUDIO_THERM_ALERT_N` (`P108`) | Audio hot-zone thermal sensor with hardware alert |
 | `OPT4001` | `opt4001.zig` | `I2C_SENS` (`RIIC0` @ `0x44`) | `ALS_INT_N` (`P011`/IRQ16) | Ambient light sensor with 4-bit measurement CRC |
 | `LIS2DTW12` | `lis2dtw12.zig` | `I2C_SENS` (`RIIC0` @ `0x18`) | `SENS_INT1` (`P306`/IRQ28) | 3-axis accelerometer (orientation, freefall, impact) |

@@ -81,11 +81,11 @@ pub fn RadioHooks(
             if (!ensureBtReady(self)) return false;
             if (rx_sink_active) {
                 self.bt_drv.setAudioRole(.rx_sink) catch return false;
-                self.bt_drv.setI2sMode(.master_rx) catch return false;
+                self.bt_drv.setI2sMode(.controller_rx) catch return false;
                 board.xu316_driver.setAudioSourceMux(self.mmio, .bt_rx_sink);
             } else {
                 board.xu316_driver.setAudioSourceMux(self.mmio, .ra8p1_ssie1);
-                self.bt_drv.setI2sMode(.slave_hiz) catch return false;
+                self.bt_drv.setI2sMode(.peripheral_hiz) catch return false;
                 self.bt_drv.setAudioRole(.tx_source) catch return false;
             }
             return true;
@@ -96,8 +96,8 @@ pub fn RadioHooks(
         pub fn syncBtPairedList(self: *Owner, sapp: *SettingsMod.SettingsApp) usize {
             if (!ensureBtReady(self)) return 0;
             _ = self.bt_drv.setA2dpResample48k(false) catch {};
-            if (self.bt_drv.i2s_mode != .slave_hiz) {
-                _ = self.bt_drv.setI2sMode(.slave_hiz) catch {};
+            if (self.bt_drv.i2s_mode != .peripheral_hiz) {
+                _ = self.bt_drv.setI2sMode(.peripheral_hiz) catch {};
             }
             const n = self.bt_drv.queryPairedList(&bt_paired_scratch) catch return 0;
             self.bt_drv.paired_list_synced = true;
@@ -1261,17 +1261,17 @@ test "hw_radio_hooks preserves paired BT devices on rescan, syncs AT+PLIST, guar
     try std.testing.expectEqual(@as(?i8, -49), sapp.bt.devices[0].rssi_dbm);
     try std.testing.expectEqualStrings("112233445566", sapp.bt.devices[1].addr());
 
-    // BT RX sink mux guard sets AUDIO_SRC_SEL=01 and switches back to SSIE1 + slave/Hi-Z on TX.
+    // BT RX sink mux guard sets AUDIO_SRC_SEL=01 and switches back to SSIE1 + peripheral/Hi-Z on TX.
     mock.sci5_repeat_reply = true;
     mock.setSci5Reply("OK\r\n");
     try std.testing.expect(Hooks.setBtAudioMuxGuarded(&owner, true));
     try std.testing.expect(mock.pinOutHigh(board.gpio.audio.src_sel0));
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.src_sel1));
-    try std.testing.expectEqual(board.bt_fsc_driver.BtI2sMode.master_rx, owner.bt_drv.i2s_mode);
+    try std.testing.expectEqual(board.bt_fsc_driver.BtI2sMode.controller_rx, owner.bt_drv.i2s_mode);
 
     mock.setSci5Reply("OK\r\nOK\r\nOK\r\nOK\r\n");
     try std.testing.expect(Hooks.setBtAudioMuxGuarded(&owner, false));
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.src_sel0));
     try std.testing.expect(mock.pinOutHigh(board.gpio.audio.src_sel1));
-    try std.testing.expectEqual(board.bt_fsc_driver.BtI2sMode.slave_hiz, owner.bt_drv.i2s_mode);
+    try std.testing.expectEqual(board.bt_fsc_driver.BtI2sMode.peripheral_hiz, owner.bt_drv.i2s_mode);
 }

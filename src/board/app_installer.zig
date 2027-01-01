@@ -674,6 +674,13 @@ pub const InstalledAppRegistry = struct {
         self.entries[self.count] = .{};
     }
 
+    pub fn setPermissions(self: *InstalledAppRegistry, app_id: []const u8, bits: u64) InstallError!void {
+        const idx = self.findIndex(app_id) orelse return error.NotFound;
+        const mask = PermissionsMask.fromBits(bits);
+        if (mask.hasUnknownBits()) return error.UnknownPermissions;
+        self.entries[idx].permissions = mask;
+    }
+
     /// Encodes registry + `allow_dev_packages` policy into versioned CRC-32 `/STATE/APPS.BIN`.
     pub fn encodeState(self: *const InstalledAppRegistry, out: *[STATE_WIRE_SIZE]u8) void {
         @memset(out, 0);

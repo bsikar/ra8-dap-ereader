@@ -141,6 +141,27 @@ pub const FrontlightStateRecord = struct {
     auto_enabled: bool = false,
 };
 
+/// Persisted UI, display, clock, and radio convenience preferences (optional `"ui"` section, v1-compatible).
+pub const UiStateRecord = struct {
+    theme_preset: u8 = 0, // 0=epaper_light, 1=epaper_dark, 2=hc_light, 3=hc_dark
+    simple_mode: bool = true,
+    vol_0_100: bool = true,
+    temp_fahrenheit: bool = false,
+    clock_24h: bool = true,
+    tz_offset_min: i16 = 0,
+    wifi_country_idx: u8 = 0,
+    oobe_done: bool = false,
+    airplane_mode: bool = false,
+    rotation_locked: bool = false,
+    orientation: u8 = 0,
+    refresh_pref: u8 = 1,
+    gc16_cadence: u8 = 6,
+    sleep_mode: u8 = 0,
+    vcom_mv: i16 = -1500,
+    gamma_idx: u8 = 1,
+    pin_enabled: bool = false,
+};
+
 /// Single unified device state container persisted atomically at `/STATE/DEVICE.JSN`.
 pub const DeviceState = struct {
     has_reader: bool = false,
@@ -153,6 +174,8 @@ pub const DeviceState = struct {
     power: PowerStateRecord = .{},
     has_frontlight: bool = false,
     frontlight: FrontlightStateRecord = .{},
+    has_ui: bool = false,
+    ui: UiStateRecord = .{},
 
     /// Encodes all populated subsystems into compact RFC 8259 JSON (zero heap).
     pub noinline fn encode(self: *const DeviceState, out: []u8) StateError![]const u8 {
@@ -224,6 +247,30 @@ pub const DeviceState = struct {
             pos = try appendKvU64(out, pos, ",\"warm\":", @min(fl.warm_pct, 100));
             pos = try appendKvBool(out, pos, ",\"en\":", fl.enabled);
             pos = try appendKvBool(out, pos, ",\"auto\":", fl.auto_enabled);
+            pos = try appendStr(out, pos, "}");
+        }
+
+        if (self.has_ui) {
+            const u = &self.ui;
+            pos = try appendKvU64(out, pos, ",\"ui\":{\"theme\":", u.theme_preset);
+            pos = try appendKvBool(out, pos, ",\"simple\":", u.simple_mode);
+            pos = try appendKvBool(out, pos, ",\"v100\":", u.vol_0_100);
+            pos = try appendKvBool(out, pos, ",\"tf\":", u.temp_fahrenheit);
+            pos = try appendKvBool(out, pos, ",\"c24\":", u.clock_24h);
+            pos = try appendStr(out, pos, ",\"tz\":");
+            pos = try appendI64(out, pos, u.tz_offset_min);
+            pos = try appendKvU64(out, pos, ",\"cc\":", u.wifi_country_idx);
+            pos = try appendKvBool(out, pos, ",\"oobe\":", u.oobe_done);
+            pos = try appendKvBool(out, pos, ",\"air\":", u.airplane_mode);
+            pos = try appendKvBool(out, pos, ",\"rlk\":", u.rotation_locked);
+            pos = try appendKvU64(out, pos, ",\"ori\":", u.orientation);
+            pos = try appendKvU64(out, pos, ",\"ref\":", u.refresh_pref);
+            pos = try appendKvU64(out, pos, ",\"gc16\":", u.gc16_cadence);
+            pos = try appendKvU64(out, pos, ",\"slp\":", u.sleep_mode);
+            pos = try appendStr(out, pos, ",\"vcom\":");
+            pos = try appendI64(out, pos, u.vcom_mv);
+            pos = try appendKvU64(out, pos, ",\"gam\":", u.gamma_idx);
+            pos = try appendKvBool(out, pos, ",\"pin\":", u.pin_enabled);
             pos = try appendStr(out, pos, "}");
         }
 
@@ -327,6 +374,29 @@ pub const DeviceState = struct {
                 .auto_enabled = parseJsonBool(flobj, "auto") orelse false,
             };
             parsed.has_frontlight = true;
+        }
+
+        if (try extractJsonObject(trimmed, "ui")) |uobj| {
+            parsed.ui = .{
+                .theme_preset = parseJsonU8(uobj, "theme") orelse 0,
+                .simple_mode = parseJsonBool(uobj, "simple") orelse true,
+                .vol_0_100 = parseJsonBool(uobj, "v100") orelse true,
+                .temp_fahrenheit = parseJsonBool(uobj, "tf") orelse false,
+                .clock_24h = parseJsonBool(uobj, "c24") orelse true,
+                .tz_offset_min = std.math.clamp(parseJsonI16(uobj, "tz") orelse 0, -720, 840),
+                .wifi_country_idx = parseJsonU8(uobj, "cc") orelse 0,
+                .oobe_done = parseJsonBool(uobj, "oobe") orelse false,
+                .airplane_mode = parseJsonBool(uobj, "air") orelse false,
+                .rotation_locked = parseJsonBool(uobj, "rlk") orelse false,
+                .orientation = @min(parseJsonU8(uobj, "ori") orelse 0, 3),
+                .refresh_pref = @min(parseJsonU8(uobj, "ref") orelse 1, 2),
+                .gc16_cadence = std.math.clamp(parseJsonU8(uobj, "gc16") orelse 6, 1, 20),
+                .sleep_mode = @min(parseJsonU8(uobj, "slp") orelse 0, 4),
+                .vcom_mv = std.math.clamp(parseJsonI16(uobj, "vcom") orelse -1500, -3000, -500),
+                .gamma_idx = @min(parseJsonU8(uobj, "gam") orelse 1, 2),
+                .pin_enabled = parseJsonBool(uobj, "pin") orelse false,
+            };
+            parsed.has_ui = true;
         }
 
         out.* = parsed;
@@ -804,4 +874,38 @@ test "DeviceState roundtrips frontlight, scroll_y_px, and auto_open_last_book wi
     try std.testing.expect(!legacy.has_frontlight);
     try std.testing.expectEqual(@as(u32, 0), legacy.reader.scroll_y_px);
     try std.testing.expect(!legacy.reader.auto_open_last_book);
+    try std.testing.expect(!legacy.has_ui);
+}
+
+test "DeviceState roundtrips optional ui preferences section (theme, TZ, OOBE, VCOM, rotation)" {
+    var st = DeviceState{
+        .has_ui = true,
+        .ui = .{
+            .theme_preset = 1,
+            .simple_mode = false,
+            .vol_0_100 = false,
+            .temp_fahrenheit = true,
+            .clock_24h = false,
+            .tz_offset_min = -480,
+            .wifi_country_idx = 3,
+            .oobe_done = true,
+            .airplane_mode = true,
+            .rotation_locked = true,
+            .orientation = 2,
+            .refresh_pref = 0,
+            .gc16_cadence = 10,
+            .sleep_mode = 3,
+            .vcom_mv = -1650,
+            .gamma_idx = 2,
+            .pin_enabled = true,
+        },
+    };
+    var buf: [max_json_bytes]u8 = undefined;
+    const enc = try st.encode(&buf);
+    const dec = try DeviceState.decode(enc);
+    try std.testing.expect(dec.has_ui);
+    try std.testing.expectEqual(@as(u8, 1), dec.ui.theme_preset);
+    try std.testing.expectEqual(@as(i16, -480), dec.ui.tz_offset_min);
+    try std.testing.expectEqual(@as(i16, -1650), dec.ui.vcom_mv);
+    try std.testing.expect(dec.ui.oobe_done and dec.ui.airplane_mode and dec.ui.temp_fahrenheit);
 }

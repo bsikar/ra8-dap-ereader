@@ -18,8 +18,9 @@ pub const cpu0_default_stack_bytes: u32 = cpu0_default_stack_size;
 pub const cpu1_default_stack_size: u32 = linker_contract.cpu1_default_stack_size;
 pub const cpu1_default_stack_bytes: u32 = cpu1_default_stack_size;
 /// Top 1 MiB of external 64 MiB SDRAM (`0x6BF0_0000..0x6C00_0000`) reserved for
-/// CPU0 read-only assets/tables (staged from NOR_FONTS_UI by MCUboot on hardware
-/// and via ELF PT_LOAD in emulator), keeping MRAM_APP_A strictly for executable code.
+/// CPU0 read-only assets/tables and cold UI renderer code (`.text_ui_xip`,
+/// staged from NOR_FONTS_UI by MCUboot on hardware and via ELF PT_LOAD in
+/// emulator), keeping MRAM_APP_A within its 896 KiB budget with headroom.
 pub const sdram_rodata_size: u32 = 1024 * 1024;
 pub const sdram_rodata_base: u32 = linker_contract.sdram_app_assets_cache.base + linker_contract.sdram_app_assets_cache.size - sdram_rodata_size;
 
@@ -109,6 +110,15 @@ pub const ra8p1_cpu0_m85_ld: []const u8 = blk: {
         \\    {
         \\        KEEP(*(.vectors))
         \\    } > MRAM_APP_A
+        \\
+        \\    .text_ui_xip : ALIGN(4)
+        \\    {
+        \\        *(.text.*apps.settings.render*)
+        \\        *(.text.*apps.reader.render*)
+        \\        *(.text.*apps.dap.render*)
+        \\        *(.text.*apps.files.render*)
+        \\        *(.text.*apps.launcher.render*)
+        \\    } > SDRAM_RODATA
         \\
         \\    .text : ALIGN(4)
         \\    {

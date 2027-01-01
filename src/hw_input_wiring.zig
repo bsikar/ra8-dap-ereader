@@ -16,6 +16,7 @@ const ui_gfx = @import("ui_gfx");
 const board = @import("board");
 const launcher_layout = @import("apps/launcher/layout.zig");
 const launcher_shade_render = @import("apps/launcher/shade_render.zig");
+const overlays = @import("hw_input_overlays.zig");
 
 const tg = board.touch_gestures;
 const be = board.button_ergonomics;
@@ -270,6 +271,7 @@ pub fn InputWiring(comptime FwOs: type) type {
         overlay_playing: bool = false,
         overlay_vol_half_db: i16 = -40,
         overlay_vol_muted: bool = false,
+        overlay_vol_0_100: bool = true,
         overlay_title_buf: [64]u8 = @splat(0),
         overlay_title_len: u8 = 0,
         last_move_ms: u64 = 0,
@@ -316,7 +318,54 @@ pub fn InputWiring(comptime FwOs: type) type {
                     _ = self.power_ux.noteActivity(now_ms);
                 }
             }
-            const batch = if (sample) |s| blk: {
+            // Transform TT21100 coordinates into active logical orientation (`RA8FW-2380`).
+            const mapped_sample: ?TouchSample = if (sample) |s| blk_rot: {
+                var out = s;
+                if (s.down and comptime @hasField(@TypeOf(sys.*), "hw_services")) {
+                    if (comptime @hasField(@TypeOf(sys.hw_services), "orient_mgr")) {
+                        if (comptime @hasField(@TypeOf(sys.hw_services.orient_mgr), "current")) {
+                            const orient = sys.hw_services.orient_mgr.current;
+                            if (orient != .deg_0) {
+                                const p0 = board.orientation_mgr.transformTouchCoord(
+                                    s.x,
+                                    s.y,
+                                    board.epd_port9_driver.panel_width,
+                                    board.epd_port9_driver.panel_height,
+                                    orient,
+                                );
+                                out.x = p0.x;
+                                out.y = p0.y;
+                                if (s.has_second) {
+                                    const p1 = board.orientation_mgr.transformTouchCoord(
+                                        s.x2,
+                                        s.y2,
+                                        board.epd_port9_driver.panel_width,
+                                        board.epd_port9_driver.panel_height,
+                                        orient,
+                                    );
+                                    out.x2 = p1.x;
+                                    out.y2 = p1.y;
+                                }
+                            }
+                        }
+                    }
+                }
+                break :blk_rot out;
+            } else null;
+
+            // Interactive App Switcher modal tap intercept (`RA8FW-2529`): prevents invisible input traps.
+            if (comptime @hasField(@TypeOf(sys.runtime.apps), "switcher_open")) {
+                if (sys.runtime.apps.switcher_open) {
+                    if (mapped_sample) |ms| {
+                        if (ms.down) {
+                            return self.handleAppSwitcherTap(sys, ms.x, ms.y);
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            const batch = if (mapped_sample) |s| blk: {
                 if (!s.down) break :blk self.gestures.feedMulti(null, null, now_ms);
                 const c0 = tg.ContactPoint{
                     .x = s.x,
@@ -334,6 +383,17 @@ pub fn InputWiring(comptime FwOs: type) type {
                 break :blk self.gestures.feedMulti(c0, c1, now_ms);
             } else self.gestures.tick(now_ms);
             return self.routeGestures(sys, batch);
+        }
+
+        fn handleAppSwitcherTap(self: *Self, sys: anytype, x: u16, y: u16) bool {
+            _ = self;
+            return overlays.handleAppSwitcherTap(sys, x, y);
+        }
+
+        /// Draw the interactive App Switcher modal overlay when `switcher_open` is active (`RA8FW-2529`).
+        pub noinline fn drawSwitcherOverlayIfOpen(self: *Self, sys: anytype, fb: []u8) void {
+            _ = self;
+            overlays.drawSwitcherOverlayIfOpen(sys, fb);
         }
 
         fn pushTouchEvent(sys: anytype, action: FwOs.TouchAction, x: u16, y: u16, dx: i16, dy: i16, scale_permille: u16) bool {
@@ -584,6 +644,7 @@ pub fn InputWiring(comptime FwOs: type) type {
                 sys.launcher_app.inner.syncAudioVolume(hdb, vol.muted);
                 self.overlay_vol_half_db = hdb;
                 self.overlay_vol_muted = vol.muted;
+                self.overlay_vol_0_100 = sh.volume_display_0_100;
                 self.overlay_playing = (sys.dap_app.inner.playback == .playing);
                 const t = if (sys.dap_app.inner.currentTrack()) |tr| tr.title() else "";
                 const tn = @min(t.len, self.overlay_title_buf.len);
@@ -691,60 +752,7 @@ pub fn InputWiring(comptime FwOs: type) type {
 
         /// Render the editorial E-Ink sleep screen directly into the active framebuffer via `ui_gfx.sleep_screen`.
         pub fn renderSleepScreen(self: *Self, sys: anytype) void {
-            if (!@hasField(@TypeOf(sys.runtime.compositor), "framebuffer")) return;
-            const fb = sys.runtime.compositor.framebuffer orelse return;
-            const w = board.epd_port9_driver.panel_width;
-            const h = board.epd_port9_driver.panel_height;
-            if (fb.len < ui_gfx.Surface.bytesPerRow(w, .gray4) * h) return;
-            const CanvasWrap = struct {
-                const Format = enum(u8) { gray4_packed = 0, gray8 = 1 };
-                const CRect = struct { x: u16, y: u16, w: u16, h: u16 };
-                pixels: ?[]u8,
-                fb_width: u16,
-                fb_height: u16,
-                format: Format = .gray4_packed,
-                viewport: CRect,
-                pub fn markDirty(_: *@This(), _: CRect) void {}
-            };
-            var model = ui_gfx.sleep_screen.SleepScreenModel{ .mode = .book_cover };
-            if (@hasField(@TypeOf(sys.*), "reader_app")) {
-                if (sys.reader_app.ctrl.engine.book_open) {
-                    if (sys.reader_app.ctrl.shelf.findBook(sys.reader_app.ctrl.engine.book_id)) |b| {
-                        model.book_title = b.title();
-                        model.book_author = b.author();
-                    }
-                    model.current_page = sys.reader_app.ctrl.engine.current_page + 1;
-                    model.total_pages = sys.reader_app.ctrl.engine.total_pages;
-                }
-            }
-            var np_status_buf: [64]u8 = undefined;
-            if (@hasField(@TypeOf(sys.*), "dap_app")) {
-                const dap_playing = sys.dap_app.inner.playback == .playing;
-                const dap_active = if (sys.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "dap") else false;
-                if (dap_playing or (dap_active and model.book_title.len == 0)) {
-                    if (sys.dap_app.inner.currentTrack()) |tr| {
-                        model.book_title = tr.title();
-                        model.book_author = tr.artist();
-                        var sw = ui_gfx.fmt.SliceWriter.init(&np_status_buf);
-                        sw.writeSlice("NOW PLAYING | ");
-                        sw.writeSlice(tr.codec.label());
-                        sw.writeSlice(" | ");
-                        sw.writeSlice(sys.dap_app.inner.out_ctrl.route.label());
-                        model.status_line = sw.written();
-                    }
-                }
-            }
-            if (@hasField(@TypeOf(sys.*), "last_telemetry")) {
-                if (sys.last_telemetry.soc_pct) |soc| model.battery_pct = soc else model.show_battery = false;
-                model.battery_charging = sys.last_telemetry.isCharging();
-            }
-            var canvas = CanvasWrap{
-                .pixels = fb,
-                .fb_width = w,
-                .fb_height = h,
-                .viewport = .{ .x = 0, .y = 0, .w = w, .h = h },
-            };
-            _ = ui_gfx.sleep_screen.renderToCanvas(&canvas, &model);
+            if (!overlays.renderSleepScreen(sys)) return;
             self.sleep_screen_rendered = true;
             self.requestCleanRefresh(sys);
         }
@@ -869,7 +877,7 @@ pub fn InputWiring(comptime FwOs: type) type {
             self.renderSleepScreen(sys);
         }
 
-        fn enterManualSleep(self: *Self, sys: anytype, now_ms: u64) void {
+        pub fn enterManualSleep(self: *Self, sys: anytype, now_ms: u64) void {
             _ = self.power_ux.requestManualSleep(now_ms);
             self.commitSleepTransition(sys);
         }
@@ -913,20 +921,21 @@ pub fn InputWiring(comptime FwOs: type) type {
             const w = board.epd_port9_driver.panel_width;
             const h = board.epd_port9_driver.panel_height;
             if (fb.len < ui_gfx.Surface.bytesPerRow(w, .gray4) * h) return;
-            const th = &ui_gfx.Theme.epaper_light;
+            const th = ui_gfx.theme.activeTheme();
             if (self.overlay_shade_open and h > 40) {
                 var root_s = ui_gfx.Surface.init(w, h, fb, .gray4);
                 var sub_s = root_s.subSurface(ui_gfx.Rect.init(0, 40, w, h -| 40));
                 const sctx = ui_gfx.RenderCtx{ .surf = &sub_s, .theme = th };
                 const slo = launcher_layout.Layout.compute(sub_s.width(), sub_s.height(), th.pad_screen);
                 launcher_shade_render.drawHoldLockPill(sctx, &slo, self.pocket_hold.isLocked());
-                launcher_shade_render.drawMediaVolumeStrip(
+                launcher_shade_render.drawMediaVolumeStripEx(
                     sctx,
                     &slo,
                     self.overlay_playing,
                     self.overlay_title_buf[0..self.overlay_title_len],
                     self.overlay_vol_half_db,
                     self.overlay_vol_muted,
+                    self.overlay_vol_0_100,
                 );
             }
             const hud = &self.buttons.volume_hud;
@@ -935,7 +944,12 @@ pub fn InputWiring(comptime FwOs: type) type {
             var surf = ui_gfx.Surface.init(w, h, fb, .gray4);
             ui_gfx.fillRoundedRect(&surf, hud_rect, 44, th.ink);
             var db_buf: [24]u8 = undefined;
-            const db = if (hud.muted) "Muted" else hud.formatDb(&db_buf);
+            const db = if (hud.muted)
+                "Muted"
+            else if (self.overlay_vol_0_100)
+                launcher_shade_render.formatVolume(&db_buf, hud.volume_half_db, false, true)
+            else
+                hud.formatDb(&db_buf);
             var line_buf: [64]u8 = undefined;
             const line = joinHud(&line_buf, db, hud.outputLabel());
             ui_gfx.drawTextAligned(&surf, .sans_24, hud_rect, line, .center, th.bg, th.ink);

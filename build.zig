@@ -315,6 +315,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu0_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu1_mod })).step);
 
+    // Third-party `.fwapp` v3 SDK example unit tests (`RA8FW-2388`).
+    const hello_fwapp_mod = b.createModule(.{
+        .root_source_file = b.path("examples/hello_fwapp/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hello_fwapp_mod })).step);
+
     // Freestanding Cortex-M85 (cpu0) & Cortex-M33 (cpu1) compile verification.
     const m85_target = b.resolveTargetQuery(.{
         .cpu_arch = .thumb,
@@ -468,6 +476,7 @@ pub fn build(b: *std.Build) void {
             b.path("parts"),
             b.path("emu"),
             b.path("tests"),
+            b.path("examples/hello_fwapp"),
         },
         .check = true,
     });

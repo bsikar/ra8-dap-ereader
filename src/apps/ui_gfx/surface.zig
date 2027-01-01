@@ -580,7 +580,7 @@ pub fn renderAdapterFrame(
     const hint = inner.consumeRefreshHint();
     if (hint == .none) return .none;
     var surf = Surface.fromFwOsCanvas(canvas);
-    const theme: *const @import("theme.zig").Theme = &@import("theme.zig").Theme.epaper_light;
+    const theme: *const @import("theme.zig").Theme = @import("theme.zig").activeTheme();
     _ = draw_fn(inner, .{ .surf = &surf, .theme = theme });
     surf.commitToFwOsCanvas(canvas);
     return mapRefreshHint(Os.RefreshMode, hint);

@@ -10,6 +10,7 @@ const settings_app = @import("app.zig");
 const device = @import("device.zig");
 const system = @import("system.zig");
 const layout = @import("layout.zig");
+const interaction = @import("interaction.zig");
 const render = @import("render.zig");
 
 const Rect = ui_gfx.Rect;
@@ -77,9 +78,10 @@ pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx
                 render.drawStatusBadge(ctx, badge_r, "Mounted", true);
             }
             render.drawPillBtn(ctx, lo.storage_eject_pill, .caption, "Eject", false, th.bg);
+        } else if (app.storage.sd_present) {
+            render.drawPillBtn(ctx, lo.storage_eject_pill, .caption, "Remount", true, th.bg);
         } else {
-            const pill_lbl = if (!app.storage.sd_present) "Absent" else "Ejected";
-            render.drawStatusBadge(ctx, lo.storage_eject_pill, pill_lbl, false);
+            render.drawStatusBadge(ctx, lo.storage_eject_pill, "Absent", false);
         }
     }
 
@@ -166,16 +168,21 @@ pub noinline fn drawStorage(app: *const settings_app.SettingsApp, ctx: RenderCtx
         const cb = lo.storage_clear_caches_btn;
         const has_caches = app.storage.sd_caches_mib > 0;
         render.drawPillBtn(ctx, cb, if (lo.compact) .caption else .body, "Clear Caches", has_caches, th.bg);
+        const msc_r = interaction.storageUsbMscRect(lo);
+        if (!msc_r.isEmpty()) {
+            render.drawPillBtn(ctx, msc_r, .caption, if (app.storage.usb_msc_active) "USB Drive: ON" else "USB Drive (MSC)", app.storage.usb_msc_active, th.bg);
+        }
         const status = app.storageStatusMessage();
         const right_x: u16 = cb.right() +| 16;
-        if (lo.viewport.w > right_x +| lo.pad +| 60) {
-            const msg_w: u16 = lo.viewport.w -| (right_x +| lo.pad);
+        const right_end: u16 = if (!msc_r.isEmpty()) msc_r.x -| 12 else lo.viewport.w -| lo.pad;
+        if (right_end > right_x +| 60) {
+            const msg_w: u16 = right_end -| right_x;
             if (status.len > 0) {
                 render.txt(ctx, Rect.init(right_x, cb.y, msg_w, cb.h), .caption, status, .left, th.ink, th.bg);
             } else {
                 var cbuf: [20]u8 = undefined;
                 var hbf: BufFmt = .{};
-                hbf.str("Reclaimable caches: ");
+                hbf.str("Caches: ");
                 hbf.str(device.StorageInfo.formatSizeMib(app.storage.sd_caches_mib, &cbuf));
                 render.txt(ctx, Rect.init(right_x, cb.y, msg_w, cb.h), .caption, hbf.slice(), .left, th.muted, th.bg);
             }
@@ -223,7 +230,7 @@ pub noinline fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx
     render.txt(ctx, Rect.init(bn.x +| 72, bn.y +| 40, bn.w -| 260, 36), .body, tier_lbl, .left, th.ink, th.surface);
     if (bn.w > 340) {
         var pk: [16]u8 = undefined;
-        render.txt(ctx, Rect.init(bn.right() -| 200, bn.y +| 20, 180, 52), .display, device.ThermalTelemetry.formatOptTempC(app.thermal.peakTempDc(), &pk), .right, th.ink, th.surface);
+        render.txt(ctx, Rect.init(bn.right() -| 200, bn.y +| 20, 180, 52), .display, device.ThermalTelemetry.formatOptTemp(app.thermal.peakTempDc(), app.clock.temp_fahrenheit, &pk), .right, th.ink, th.surface);
     }
 
     const temps = [_]struct { lbl: []const u8, sub: []const u8, dc: ?i16 }{
@@ -239,7 +246,7 @@ pub noinline fn drawThermal(app: *const settings_app.SettingsApp, ctx: RenderCtx
         render.txt(ctx, Rect.init(cr.x +| 20, cr.y +| 12, cr.w -| 190, 30), .body, row.lbl, .left, th.ink, th.bg);
         if (cr.h >= 92) render.txt(ctx, Rect.init(cr.x +| 20, cr.y +| 42, cr.w -| 190, 22), .caption, row.sub, .left, th.muted, th.bg);
         var tbuf: [16]u8 = undefined;
-        render.txt(ctx, Rect.init(cr.right() -| 176, cr.y +| 14, 156, 36), .body, device.ThermalTelemetry.formatOptTempC(row.dc, &tbuf), .right, if (row.dc != null) th.ink else th.muted, th.bg);
+        render.txt(ctx, Rect.init(cr.right() -| 176, cr.y +| 14, 156, 36), .body, device.ThermalTelemetry.formatOptTemp(row.dc, app.clock.temp_fahrenheit, &tbuf), .right, if (row.dc != null) th.ink else th.muted, th.bg);
         const pm: u16 = if (row.dc) |dc| blk: {
             const clamped_dc: i32 = std.math.clamp(@as(i32, dc), 0, 800);
             break :blk @intCast((@as(u32, @intCast(clamped_dc)) * 1000) / 800);
@@ -264,8 +271,22 @@ pub noinline fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
     const sc = lo.ota_status_card;
     ui_gfx.drawCardElevated(ctx.surf, sc, th.radius_card, th.surface, th.border, th.card_elevation);
     ui_gfx.drawIcon(ctx.surf, .ota, sc.x +| 20, sc.y +| 16, 32, th.ink, th.surface);
-    render.txt(ctx, Rect.init(sc.x +| 64, sc.y +| 14, sc.w -| 84, 36), .body, lbl, .left, th.ink, th.surface);
-    render.drawTelemetryBar(ctx, Rect.init(sc.x +| 20, sc.y +| 68, sc.w -| 40, 24), @as(u16, @min(app.ota.download_pct, 100)) * 10, true, null);
+    var ota_hdr: BufFmt = .{};
+    ota_hdr.str(lbl);
+    if (app.ota.state == .update_available and app.ota.availableVersion().len > 0) {
+        ota_hdr.str(": v");
+        ota_hdr.str(app.ota.availableVersion());
+        if (app.ota.image_size_kb > 0) {
+            ota_hdr.str(" (");
+            ota_hdr.u32Dec(app.ota.image_size_kb);
+            ota_hdr.str(" KB)");
+        }
+    }
+    render.txt(ctx, Rect.init(sc.x +| 64, sc.y +| 12, sc.w -| 84, 34), .body, ota_hdr.slice(), .left, th.ink, th.surface);
+    if (app.ota.state == .failed and app.ota.last_error != .none) {
+        render.txt(ctx, Rect.init(sc.x +| 64, sc.y +| 44, sc.w -| 84, 22), .caption, app.ota.last_error.label(), .left, th.ink_soft, th.surface);
+    }
+    render.drawTelemetryBar(ctx, Rect.init(sc.x +| 20, sc.y +| 74, sc.w -| 40, 24), @as(u16, @min(app.ota.download_pct, 100)) * 10, true, null);
 
     if (app.ota.last_error != .none) {
         render.txt(ctx, Rect.init(sc.x +| 20, sc.bottom() -| 30, sc.w -| 40, 24), .caption, app.ota.last_error.label(), .left, th.danger, th.surface);
@@ -287,6 +308,10 @@ pub noinline fn drawOta(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
             else => "Check / Apply",
         };
         render.drawPillBtn(ctx, lo.ota_action_btn, .body, btn_lbl, true, th.bg);
+    }
+    const dfu_r = interaction.otaUsbDfuRect(lo);
+    if (!dfu_r.isEmpty()) {
+        render.drawPillBtn(ctx, dfu_r, .caption, "USB DFU Recovery", false, th.bg);
     }
 
     if (!lo.ota_safety_card.isEmpty()) {
@@ -411,34 +436,44 @@ pub noinline fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: Rend
     render.txt(ctx, lo.reset_desc, .body, "Erase user settings, Wi-Fi credentials, and pairing keys", .left, th.muted, th.bg);
 
     const kc = lo.reset_keep_sd_card;
+    const toggle_locked = app.reset.stage == .final_confirmation or app.reset.stage == .erasing;
     ui_gfx.drawCardElevated(ctx.surf, kc, th.radius_card, th.surface, th.border, 1);
-    render.txt(ctx, Rect.init(kc.x +| 20, kc.y, kc.w -| 140, kc.h), .body, "Keep microSD Media", .left, th.ink, th.surface);
-    if (!lo.reset_keep_sd_toggle.isEmpty()) ui_gfx.drawToggle(ctx.surf, lo.reset_keep_sd_toggle.x, lo.reset_keep_sd_toggle.y, app.reset.keep_sd_media, th.accent, th.surface);
+    render.txt(
+        ctx,
+        Rect.init(kc.x +| 20, kc.y +| 8, kc.w -| 140, 30),
+        .body,
+        "Keep microSD Media",
+        .left,
+        if (toggle_locked) th.muted else th.ink,
+        th.surface,
+    );
+    if (toggle_locked) {
+        render.txt(ctx, Rect.init(kc.x +| 20, kc.y +| 38, kc.w -| 140, 20), .caption, "Locked during final confirmation", .left, th.muted, th.surface);
+    }
+    if (!lo.reset_keep_sd_toggle.isEmpty()) {
+        ui_gfx.drawToggle(ctx.surf, lo.reset_keep_sd_toggle.x, lo.reset_keep_sd_toggle.y, app.reset.keep_sd_media, if (toggle_locked) th.muted else th.accent, th.surface);
+    }
 
     const modal_open = app.reset.stage == .warning_prompt or app.reset.stage == .final_confirmation or app.reset.stage == .unavailable;
     if (!modal_open and !lo.reset_action_btn.isEmpty()) {
-        render.drawPillBtn(ctx, lo.reset_action_btn, .body, "Begin Factory Reset", true, th.bg);
+        ui_gfx.chrome.drawDangerBadge(ctx, lo.reset_action_btn, "Begin Factory Reset");
     }
 
     if (modal_open and !lo.reset_modal.isEmpty()) {
         const mr = lo.reset_modal;
-        ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.danger, 3);
-        ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 3, th.danger);
-        ui_gfx.drawIcon(ctx.surf, .reset, mr.x +| (mr.w / 2) -| 18, mr.y +| 20, 36, th.danger, th.surface);
         const prompt = switch (app.reset.stage) {
             .warning_prompt => "PROCEED TO FACTORY RESET?",
             .final_confirmation => "FINAL CONFIRM: ERASE NOW?",
             .unavailable => "RESET UNAVAILABLE",
             else => "",
         };
-        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 68, mr.w -| 40, 40), if (lo.compact) .body else .heading, prompt, .center, th.ink, th.surface);
         const sub = if (app.reset.stage == .unavailable)
-            (app.reset.last_error orelse "Hardware reset hook unavailable")
+            "Reset could not run here. Reboot to recovery or retry with SD mounted."
         else if (app.reset.keep_sd_media)
-            "microSD books and audio will be preserved"
+            "Settings, Wi-Fi, and BT keys will be erased; SD media preserved."
         else
-            "All internal settings and SD media will be wiped";
-        render.txt(ctx, Rect.init(mr.x +| 20, mr.y +| 116, mr.w -| 40, 34), .body, sub, .center, th.muted, th.surface);
+            "WARNING: All internal settings AND microSD media will be wiped!";
+        ui_gfx.chrome.drawDangerModalFrame(ctx, mr, prompt, sub);
         if (!lo.reset_modal_cancel.isEmpty() and !lo.reset_modal_confirm.isEmpty()) {
             render.drawPillBtn(ctx, lo.reset_modal_cancel, .caption, "Cancel", false, th.bg);
             const confirm_lbl = switch (app.reset.stage) {
@@ -446,7 +481,7 @@ pub noinline fn drawFactoryReset(app: *const settings_app.SettingsApp, ctx: Rend
                 .final_confirmation => "Erase Now",
                 else => "Dismiss",
             };
-            render.drawPillBtn(ctx, lo.reset_modal_confirm, .caption, confirm_lbl, true, th.surface);
+            render.drawPillBtn(ctx, lo.reset_modal_confirm, .caption, confirm_lbl, true, th.bg);
         }
     }
 }

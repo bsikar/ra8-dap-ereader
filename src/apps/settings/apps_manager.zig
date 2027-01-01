@@ -16,7 +16,7 @@ pub const Layout = render.Layout;
 pub const draw = render.draw;
 
 pub const max_user_apps: usize = 8;
-pub const max_scan_packages: usize = 12;
+pub const max_scan_packages: usize = 32;
 pub const max_app_id_len: usize = 31;
 pub const max_name_len: usize = 32;
 pub const max_version_len: usize = 16;
@@ -152,6 +152,8 @@ pub const HookError = error{
     SignatureRequired,
     InvalidSignature,
     CorruptPackage,
+    PayloadDigestMismatch,
+    BudgetExceeded,
     AbiMismatch,
     RegistryFull,
     CoreAppProtected,
@@ -195,7 +197,14 @@ pub const PackageReview = struct {
     author_len: u8 = 0,
     size_bytes: u32 = 0,
     permissions: PermissionsMask = .{},
+    granted_permissions: PermissionsMask = .{},
     signature_status: SignatureStatus = .dev_unsigned,
+    has_icon: bool = false,
+    icon_2bpp: [64]u8 = @splat(0),
+    is_upgrade: bool = false,
+    prev_version_buf: [max_version_len]u8 = @splat(0),
+    prev_version_len: u8 = 0,
+    prev_permissions: PermissionsMask = .{},
 
     pub fn init(
         path_str: []const u8,
@@ -210,6 +219,7 @@ pub const PackageReview = struct {
         var r = PackageReview{
             .size_bytes = size_bytes,
             .permissions = .{ .bits = perms_bits },
+            .granted_permissions = .{ .bits = perms_bits },
             .signature_status = sig_status,
         };
         r.path_len = copyTrunc(&r.path_buf, path_str);
@@ -234,6 +244,9 @@ pub const PackageReview = struct {
     pub fn author(self: *const PackageReview) []const u8 {
         return self.author_buf[0..self.author_len];
     }
+    pub fn prevVersion(self: *const PackageReview) []const u8 {
+        return self.prev_version_buf[0..self.prev_version_len];
+    }
 };
 
 pub const InstalledUserApp = struct {
@@ -248,6 +261,8 @@ pub const InstalledUserApp = struct {
     size_bytes: u32 = 0,
     permissions: PermissionsMask = .{},
     signature_status: SignatureStatus = .dev_unsigned,
+    has_icon: bool = false,
+    icon_2bpp: [64]u8 = @splat(0),
 
     pub fn init(
         app_id_str: []const u8,
@@ -293,6 +308,8 @@ pub const AppInstallerHook = struct {
     install_package: ?*const fn (ctx: ?*anyopaque, path: []const u8, allow_dev: bool, out: *InstalledUserApp) HookError!void = null,
     uninstall_app: ?*const fn (ctx: ?*anyopaque, app_id: []const u8) HookError!void = null,
     launch_app: ?*const fn (ctx: ?*anyopaque, app_id: []const u8) HookError!void = null,
+    set_allow_dev: ?*const fn (ctx: ?*anyopaque, allow: bool) void = null,
+    set_permissions: ?*const fn (ctx: ?*anyopaque, app_id: []const u8, perms: u64) HookError!void = null,
 };
 
 pub const StatusBanner = enum(u8) {
@@ -326,6 +343,7 @@ pub const StatusBanner = enum(u8) {
 pub const Modal = union(enum) {
     none,
     install_review: PackageReview,
+    app_details: usize,
     confirm_uninstall: struct {
         app_id_buf: [max_app_id_len]u8 = @splat(0),
         app_id_len: u8 = 0,
@@ -351,7 +369,11 @@ pub const HitResult = enum(u8) {
     installed_next_page,
     dev_mode_toggle,
     rescan_packages,
+    sd_prev_page,
+    sd_next_page,
     package_row,
+    app_details_open,
+    permission_toggle,
     modal_confirm,
     modal_cancel,
 };
@@ -363,6 +385,7 @@ pub const AppsManager = struct {
     user_apps: [max_user_apps]InstalledUserApp = @splat(.{}),
     user_app_count: usize = 0,
     installed_page: usize = 0,
+    sd_page: usize = 0,
     candidates: [max_scan_packages]PackageCandidate = @splat(.{}),
     candidate_count: usize = 0,
     modal: Modal = .none,
@@ -448,6 +471,9 @@ pub const AppsManager = struct {
     pub fn toggleAllowDevPackages(self: *AppsManager) void {
         self.allow_dev_packages = !self.allow_dev_packages;
         if (self.status == .signature_required and self.allow_dev_packages) self.clearStatus();
+        if (self.hook) |hook| {
+            if (hook.set_allow_dev) |set_fn| set_fn(hook.ctx, self.allow_dev_packages);
+        }
         self.needs_gc16 = false;
     }
     pub fn scanPackages(self: *AppsManager) void {
@@ -469,20 +495,69 @@ pub const AppsManager = struct {
         };
         self.sd_present = true;
         self.candidate_count = @min(n, max_scan_packages);
+        self.sd_page = 0;
         if (self.candidate_count == 0) self.setStatus(.no_packages, "Drop .fwapp files into /APPS/ and tap RESCAN") else self.clearStatus();
     }
     pub fn openPackageReview(self: *AppsManager, candidate_idx: usize) void {
         if (candidate_idx >= self.candidate_count) return;
         const cand = &self.candidates[candidate_idx];
+        self.openPackageReviewByPath(cand.path(), cand.size_bytes);
+    }
+
+    pub fn openPackageReviewByPath(self: *AppsManager, pkg_path: []const u8, fallback_size: u32) void {
         const hook = self.hook orelse return self.setStatus(.no_sd_card, "Installer service unavailable");
         const inspect_fn = hook.inspect_package orelse return self.setStatus(.install_failed, "Package inspector unavailable");
         var review = PackageReview{};
-        inspect_fn(hook.ctx, cand.path(), self.allow_dev_packages, &review) catch |err| return self.mapPackageError(err);
-        if (review.path_len == 0) review.path_len = copyTrunc(&review.path_buf, cand.path());
-        if (review.size_bytes == 0) review.size_bytes = cand.size_bytes;
+        inspect_fn(hook.ctx, pkg_path, true, &review) catch |err| return self.mapPackageError(err);
+        if (review.path_len == 0) review.path_len = copyTrunc(&review.path_buf, pkg_path);
+        if (review.size_bytes == 0) review.size_bytes = fallback_size;
+        if (review.granted_permissions.bits == 0 and review.permissions.bits != 0) {
+            review.granted_permissions = review.permissions;
+        }
+        for (self.user_apps[0..self.user_app_count]) |*existing| {
+            if (std.mem.eql(u8, existing.appId(), review.appId())) {
+                review.is_upgrade = true;
+                review.prev_version_len = copyTrunc(&review.prev_version_buf, existing.version());
+                review.prev_permissions = existing.permissions;
+                break;
+            }
+        }
+        self.tab = .install_from_sd;
         self.clearStatus();
         self.modal = .{ .install_review = review };
         self.needs_gc16 = true;
+    }
+
+    pub fn toggleReviewPermission(self: *AppsManager, perm: Permission) bool {
+        switch (self.modal) {
+            .install_review => |*rev| {
+                if (!rev.permissions.has(perm)) return false;
+                rev.granted_permissions.bits ^= perm.bit();
+                self.needs_gc16 = false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    pub fn openAppDetails(self: *AppsManager, user_idx: usize) void {
+        if (user_idx >= self.user_app_count) return;
+        self.modal = .{ .app_details = user_idx };
+        self.needs_gc16 = true;
+    }
+
+    pub fn toggleInstalledPermission(self: *AppsManager, user_idx: usize, perm: Permission) bool {
+        if (user_idx >= self.user_app_count) return false;
+        const app = &self.user_apps[user_idx];
+        const next_bits = app.permissions.bits ^ perm.bit();
+        if (self.hook) |hook| {
+            if (hook.set_permissions) |set_fn| {
+                set_fn(hook.ctx, app.appId(), next_bits) catch return false;
+            }
+        }
+        app.permissions.bits = next_bits;
+        self.needs_gc16 = false;
+        return true;
     }
     pub fn confirmInstallModal(self: *AppsManager) bool {
         const rev = switch (self.modal) {
@@ -500,6 +575,12 @@ pub const AppsManager = struct {
             self.mapPackageError(err);
             return false;
         };
+        if (rev.granted_permissions.bits != installed.permissions.bits) {
+            if (hook.set_permissions) |set_fn| {
+                set_fn(hook.ctx, installed.appId(), rev.granted_permissions.bits) catch {};
+            }
+            installed.permissions = rev.granted_permissions;
+        }
         _ = self.upsertUserApp(installed);
         self.modal = .none;
         self.setStatus(.installed_ok, installed.name());
@@ -518,7 +599,9 @@ pub const AppsManager = struct {
             error.RegistryFull => self.setStatus(.install_failed, "Maximum 8 user apps already installed"),
             error.CoreAppProtected => self.setStatus(.install_failed, "Package ID conflicts with a built-in app"),
             error.AbiMismatch => self.setStatus(.install_failed, "Package ABI incompatible with firmware"),
-            error.CorruptPackage => self.setStatus(.install_failed, "Corrupt .fwapp header or payload CRC-32"),
+            error.PayloadDigestMismatch => self.setStatus(.install_failed, "Payload SHA-256 digest mismatch"),
+            error.BudgetExceeded => self.setStatus(.install_failed, "Package exceeds sandbox RAM or flash budget"),
+            error.CorruptPackage => self.setStatus(.install_failed, "Corrupt .fwapp v3 header or payload SHA-256 digest"),
             else => self.setStatus(.install_failed, "Failed to install .fwapp package"),
         }
     }
@@ -577,9 +660,32 @@ pub fn handleTouch(mgr: *AppsManager, vw: u16, vh: u16, x: u16, y: u16) HitResul
             switch (mgr.modal) {
                 .install_review => _ = mgr.confirmInstallModal(),
                 .confirm_uninstall => _ = mgr.confirmUninstallModal(),
+                .app_details => mgr.dismissModal(),
                 .none => {},
             }
             return .modal_confirm;
+        }
+        if (mgr.modal == .install_review or mgr.modal == .app_details) {
+            const p_mask = switch (mgr.modal) {
+                .install_review => |r| r.permissions,
+                .app_details => PermissionsMask{ .bits = PermissionsMask.known_mask },
+                else => PermissionsMask{},
+            };
+            var chip_idx: usize = 0;
+            for (PermissionsMask.all) |perm| {
+                if (!p_mask.has(perm)) continue;
+                if (chip_idx >= 8) break;
+                const cr = lo.modalPermissionChipRect(chip_idx);
+                if (!cr.isEmpty() and cr.contains(x, y)) {
+                    switch (mgr.modal) {
+                        .install_review => _ = mgr.toggleReviewPermission(perm),
+                        .app_details => |u_idx| _ = mgr.toggleInstalledPermission(u_idx, perm),
+                        else => {},
+                    }
+                    return .permission_toggle;
+                }
+                chip_idx += 1;
+            }
         }
         return .none;
     }
@@ -624,8 +730,12 @@ pub fn handleTouch(mgr: *AppsManager, vw: u16, vh: u16, x: u16, y: u16) HitResul
                     mgr.requestUninstall(u_idx);
                     return .installed_uninstall;
                 }
-                _ = mgr.launchById(mgr.user_apps[u_idx].appId());
-                return .installed_launch;
+                if (lo.rowLaunchBtn(row_r, true).contains(x, y)) {
+                    _ = mgr.launchById(mgr.user_apps[u_idx].appId());
+                    return .installed_launch;
+                }
+                mgr.openAppDetails(u_idx);
+                return .app_details_open;
             }
             return .none;
         },
@@ -638,8 +748,22 @@ pub fn handleTouch(mgr: *AppsManager, vw: u16, vh: u16, x: u16, y: u16) HitResul
                 mgr.scanPackages();
                 return .rescan_packages;
             }
-            for (0..mgr.candidate_count) |idx| {
-                const pr = lo.packageRow(idx);
+            const per_page = lo.sdRowsPerPage();
+            const max_page = if (mgr.candidate_count == 0 or per_page == 0) 0 else (mgr.candidate_count - 1) / per_page;
+            if (mgr.sd_page > max_page) mgr.sd_page = max_page;
+            if (mgr.sd_page > 0 and lo.pager_prev.contains(x, y)) {
+                mgr.sd_page -= 1;
+                return .sd_prev_page;
+            }
+            if (mgr.sd_page < max_page and lo.pager_next.contains(x, y)) {
+                mgr.sd_page += 1;
+                return .sd_next_page;
+            }
+            const start = mgr.sd_page * per_page;
+            const end = @min(start + per_page, mgr.candidate_count);
+            var idx = start;
+            while (idx < end) : (idx += 1) {
+                const pr = lo.packageRow(idx - start);
                 if (pr.isEmpty()) break;
                 if (pr.contains(x, y)) {
                     mgr.openPackageReview(idx);

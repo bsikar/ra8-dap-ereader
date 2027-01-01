@@ -50,6 +50,16 @@ pub const IconKind = enum(u8) {
     chip,
     trash,
     close,
+    airplane,
+    lock,
+    rotate,
+    warning,
+    search,
+    mic,
+    mic_off,
+    volume,
+    clock,
+    shield,
 };
 
 /// Draws a battery icon with proportional charge fill (`pct` 0..100) and optional charging bolt.
@@ -354,6 +364,77 @@ pub fn drawIcon(surf: *Surface, kind: IconKind, x: u16, y: u16, size: u16, fg: C
         },
         .close => {
             prim.drawSegs16(surf, ix, iy, si, &.{ .{ 4, 4, 12, 12 }, .{ 12, 4, 4, 12 } }, t, fg, bg);
+        },
+        .airplane => {
+            prim.drawSegs16(surf, ix, iy, si, &.{
+                .{ 8, 2, 8, 14 },
+                .{ 2, 8, 14, 8 },
+                .{ 5, 13, 11, 13 },
+                .{ 6, 4, 8, 2 },
+                .{ 10, 4, 8, 2 },
+            }, @max(t, 2), fg, bg);
+        },
+        .lock => {
+            const bw: u16 = s * 2 / 3;
+            const bh: u16 = s * 7 / 16;
+            const bx: u16 = x +| (s -| bw) / 2;
+            const by: u16 = y +| s * 7 / 16;
+            prim.drawArcAA(surf, cx, by, @max(@divTrunc(si, 5), 4), @max(ti, 2), -90, 180, fg, bg);
+            prim.fillRoundedRect(surf, Rect.init(bx, by, bw, bh), 3, fg);
+            if (bh >= 8) {
+                prim.fillCircleAA(surf, cx, @as(i32, by) + @divTrunc(@as(i32, bh), 2), @max(@divTrunc(si, 12), 2), bg, fg);
+            }
+        },
+        .rotate => {
+            const rr = @max(@divTrunc(si * 3, 8), 4);
+            prim.drawArcAA(surf, cx, cy, rr, @max(ti, 2), -30, 275, fg, bg);
+            prim.drawSegs16(surf, ix, iy, si, &.{ .{ 11, 3, 14, 6 }, .{ 10, 7, 14, 6 } }, @max(t, 2), fg, bg);
+        },
+        .warning => {
+            prim.drawSegs16(surf, ix, iy, si, &.{
+                .{ 8, 2, 14, 14 },
+                .{ 14, 14, 2, 14 },
+                .{ 2, 14, 8, 2 },
+                .{ 8, 6, 8, 10 },
+            }, @max(t, 2), fg, bg);
+            prim.fillCircleAA(surf, cx, iy + @divTrunc(si * 12, 16), @max(@divTrunc(si, 14), 2), fg, bg);
+        },
+        .search => {
+            const rr = @max(@divTrunc(si * 9, 32), 4);
+            prim.strokeCircleAA(surf, ix + @divTrunc(si * 7, 16), iy + @divTrunc(si * 7, 16), rr, @max(ti, 2), fg, bg);
+            prim.drawSegs16(surf, ix, iy, si, &.{.{ 10, 10, 14, 14 }}, @max(t, 2), fg, bg);
+        },
+        .mic => {
+            const mw: u16 = @max(s / 4, 4);
+            const mh: u16 = @max(s * 3 / 8, 6);
+            prim.fillRoundedRect(surf, Rect.init(x +| (s -| mw) / 2, y +| s / 8, mw, mh), mw / 2, fg);
+            prim.drawArcAA(surf, cx, cy, @max(@divTrunc(si * 5, 16), 4), @max(ti - 1, 2), 90, 180, fg, bg);
+            prim.drawSegs16(surf, ix, iy, si, &.{ .{ 8, 11, 8, 14 }, .{ 5, 14, 11, 14 } }, @max(t -| 1, 2), fg, bg);
+        },
+        .mic_off => {
+            const mw: u16 = @max(s / 4, 4);
+            const mh: u16 = @max(s * 3 / 8, 6);
+            prim.strokeRoundedRect(surf, Rect.init(x +| (s -| mw) / 2, y +| s / 8, mw, mh), mw / 2, 1, fg);
+            prim.drawSegs16(surf, ix, iy, si, &.{ .{ 8, 11, 8, 14 }, .{ 5, 14, 11, 14 }, .{ 3, 3, 13, 13 } }, @max(t, 2), fg, bg);
+        },
+        .volume => {
+            prim.fillRoundedRect(surf, Rect.init(x +| s / 8, y +| s * 3 / 8, @max(s / 5, 3), @max(s / 4, 4)), 1, fg);
+            prim.fillTriangleAA(surf, ix + @divTrunc(si * 4, 16), cy, ix + @divTrunc(si * 9, 16), iy + @divTrunc(si * 3, 16), ix + @divTrunc(si * 9, 16), iy + @divTrunc(si * 13, 16), fg, bg);
+            prim.drawArcAA(surf, ix + @divTrunc(si * 9, 16), cy, @max(@divTrunc(si * 5, 16), 4), @max(ti - 1, 2), 45, 90, fg, bg);
+        },
+        .clock => {
+            prim.strokeCircleAA(surf, cx, cy, @max(@divTrunc(si * 3, 8), 4), @max(ti, 2), fg, bg);
+            prim.drawSegs16(surf, ix, iy, si, &.{ .{ 8, 4, 8, 8 }, .{ 8, 8, 11, 10 } }, @max(t -| 1, 2), fg, bg);
+        },
+        .shield => {
+            prim.drawSegs16(surf, ix, iy, si, &.{
+                .{ 8, 2, 13, 4 },
+                .{ 13, 4, 13, 9 },
+                .{ 13, 9, 8, 14 },
+                .{ 8, 14, 3, 9 },
+                .{ 3, 9, 3, 4 },
+                .{ 3, 4, 8, 2 },
+            }, @max(t, 2), fg, bg);
         },
     }
 }

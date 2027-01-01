@@ -54,6 +54,7 @@ pub fn Adapter(comptime Os: type) type {
                         },
                         .page_next => {
                             if (self.inner.section == .root_menu) {
+                                self.inner.nav_focus_visible = true;
                                 self.inner.menu_index = (self.inner.menu_index + 1) % menu_sections.len;
                                 self.inner.dirty_refresh = .fast_du;
                                 return true;
@@ -61,6 +62,14 @@ pub fn Adapter(comptime Os: type) type {
                             if (self.inner.section == .wifi and !self.inner.wifi_kb_open) {
                                 const lo = settings_layout.Layout.compute(ctx.viewport.w, ctx.viewport.h);
                                 if (self.inner.wifi.pageNext(lo.wifiVisibleRows())) {
+                                    self.inner.dirty_refresh = .fast_du;
+                                    return true;
+                                }
+                                return false;
+                            }
+                            if (self.inner.section == .bluetooth) {
+                                const lo = settings_layout.Layout.compute(ctx.viewport.w, ctx.viewport.h);
+                                if (self.inner.bt.pageNext(settings_interaction.btVisibleRows(&lo, self.inner.bt.device_count))) {
                                     self.inner.dirty_refresh = .fast_du;
                                     return true;
                                 }
@@ -85,6 +94,7 @@ pub fn Adapter(comptime Os: type) type {
                         },
                         .page_prev => {
                             if (self.inner.section == .root_menu) {
+                                self.inner.nav_focus_visible = true;
                                 self.inner.menu_index = (self.inner.menu_index + menu_sections.len - 1) % menu_sections.len;
                                 self.inner.dirty_refresh = .fast_du;
                                 return true;
@@ -92,6 +102,14 @@ pub fn Adapter(comptime Os: type) type {
                             if (self.inner.section == .wifi and !self.inner.wifi_kb_open) {
                                 const lo = settings_layout.Layout.compute(ctx.viewport.w, ctx.viewport.h);
                                 if (self.inner.wifi.pagePrev(lo.wifiVisibleRows())) {
+                                    self.inner.dirty_refresh = .fast_du;
+                                    return true;
+                                }
+                                return false;
+                            }
+                            if (self.inner.section == .bluetooth) {
+                                const lo = settings_layout.Layout.compute(ctx.viewport.w, ctx.viewport.h);
+                                if (self.inner.bt.pagePrev(settings_interaction.btVisibleRows(&lo, self.inner.bt.device_count))) {
                                     self.inner.dirty_refresh = .fast_du;
                                     return true;
                                 }
@@ -160,7 +178,7 @@ pub fn Adapter(comptime Os: type) type {
                         ui_gfx.surface.goHome(ctx);
                         return true;
                     }
-                    if (hit == .display_warm_slider or hit == .display_cool_slider) {
+                    if (hit == .display_warm_slider or hit == .display_cool_slider or hit == .display_control_action) {
                         ctx.setFrontlight(self.inner.display.frontlight_warm_pct, self.inner.display.frontlight_cool_pct);
                     }
                     return true;

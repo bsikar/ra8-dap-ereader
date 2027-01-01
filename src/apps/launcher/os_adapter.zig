@@ -42,6 +42,27 @@ pub fn Adapter(comptime Os: type) type {
             switch (ev) {
                 .button => |btn| {
                     if (!btn.pressed) return false;
+                    if (self.inner.oobe.active) {
+                        switch (btn.button) {
+                            .page_next, .play_pause => {
+                                _ = self.inner.oobe.nextStep();
+                                self.inner.dirty_refresh = .quality_gc16;
+                                return true;
+                            },
+                            .page_prev, .back => {
+                                _ = self.inner.oobe.prevStep();
+                                self.inner.dirty_refresh = .quality_gc16;
+                                return true;
+                            },
+                            .home => {
+                                self.inner.oobe.skip();
+                                self.inner.dirty_refresh = .quality_gc16;
+                                return true;
+                            },
+                            else => return false,
+                        }
+                    }
+                    self.inner.nav_focus_visible = true;
                     switch (btn.button) {
                         .page_next => {
                             self.inner.handleAction(.next_page);
@@ -108,7 +129,9 @@ pub fn Adapter(comptime Os: type) type {
                         ctx.requestRefresh(mode);
                     }
                     if (self.inner.consumeLaunchIntent()) |target_id| {
-                        ctx.launchApp(target_id) catch {};
+                        ctx.launchApp(target_id) catch {
+                            self.inner.rollbackFailedLaunch(target_id);
+                        };
                     }
                     return true;
                 },
@@ -167,7 +190,7 @@ pub fn Adapter(comptime Os: type) type {
             const h = canvas.height();
             if (w == 0 or h == 0) return false;
             var surf = ui_gfx.Surface.fromFwOsCanvas(canvas);
-            const ctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = &ui_gfx.Theme.epaper_light };
+            const ctx = ui_gfx.RenderCtx{ .surf = &surf, .theme = ui_gfx.theme.activeTheme() };
             const drawn = launcher_render.drawQuickShadeOverlay(&self.inner, ctx);
             if (drawn) surf.commitToFwOsCanvas(canvas);
             return drawn;

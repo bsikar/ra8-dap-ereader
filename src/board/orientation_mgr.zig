@@ -103,6 +103,33 @@ pub const Orientation = enum(u8) {
     }
 };
 
+/// Return logical `(w, h)` for a physical panel rotated by `orient`.
+pub fn logicalDimensions(panel_w: u16, panel_h: u16, orient: Orientation) struct { w: u16, h: u16 } {
+    return switch (orient) {
+        .deg_0, .deg_180 => .{ .w = panel_w, .h = panel_h },
+        .deg_90, .deg_270 => .{ .w = panel_h, .h = panel_w },
+    };
+}
+
+/// Transform raw TT21100 panel coordinates `(raw_x, raw_y)` into logical coordinates
+/// matching the active display `orient` (`RA8FW-2380`).
+pub fn transformTouchCoord(
+    raw_x: u16,
+    raw_y: u16,
+    panel_w: u16,
+    panel_h: u16,
+    orient: Orientation,
+) struct { x: u16, y: u16 } {
+    const cx = @min(raw_x, panel_w -| 1);
+    const cy = @min(raw_y, panel_h -| 1);
+    return switch (orient) {
+        .deg_0 => .{ .x = cx, .y = cy },
+        .deg_180 => .{ .x = (panel_w -| 1) -| cx, .y = (panel_h -| 1) -| cy },
+        .deg_90 => .{ .x = cy, .y = (panel_w -| 1) -| cx },
+        .deg_270 => .{ .x = (panel_h -| 1) -| cy, .y = cx },
+    };
+}
+
 /// Decodes one 14-bit left-justified little-endian LIS2DTW12 axis pair to milli-g.
 pub fn decodeLis2dtw12AxisMg(lo: u8, hi: u8, fs: FullScale) i32 {
     const signed: i16 = @bitCast(@as(u16, lo) | (@as(u16, hi) << 8));
@@ -800,4 +827,23 @@ test "pollLis2dtw12 yields cleanly when CPU1 holds Riic0BusLock" {
     defer lock.releaseCpu1(hw.bus());
     try std.testing.expectEqual(@as(?AccelSample, null), pollLis2dtw12(hw.bus()));
     try std.testing.expectEqual(@as(u32, 0), hw.starts);
+}
+
+test "RA8FW-2380: transformTouchCoord and logicalDimensions handle 0/90/180/270 rotations" {
+    const w: u16 = 1072;
+    const h: u16 = 1448;
+    try std.testing.expectEqual(@as(u16, 1072), logicalDimensions(w, h, .deg_0).w);
+    try std.testing.expectEqual(@as(u16, 1448), logicalDimensions(w, h, .deg_90).w);
+    const p0 = transformTouchCoord(100, 200, w, h, .deg_0);
+    try std.testing.expectEqual(@as(u16, 100), p0.x);
+    try std.testing.expectEqual(@as(u16, 200), p0.y);
+    const p180 = transformTouchCoord(100, 200, w, h, .deg_180);
+    try std.testing.expectEqual(@as(u16, 971), p180.x);
+    try std.testing.expectEqual(@as(u16, 1247), p180.y);
+    const p90 = transformTouchCoord(100, 200, w, h, .deg_90);
+    try std.testing.expectEqual(@as(u16, 200), p90.x);
+    try std.testing.expectEqual(@as(u16, 971), p90.y);
+    const p270 = transformTouchCoord(100, 200, w, h, .deg_270);
+    try std.testing.expectEqual(@as(u16, 1247), p270.x);
+    try std.testing.expectEqual(@as(u16, 100), p270.y);
 }

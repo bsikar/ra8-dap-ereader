@@ -69,6 +69,9 @@ pub const ogg_opus_decoder = @import("ogg_opus_decoder.zig");
 pub const m3u_parser = @import("m3u_parser.zig");
 pub const cover_art_decoder = @import("cover_art_decoder.zig");
 pub const audio_bookmarks = @import("audio_bookmarks.zig");
+pub const rtc_clock = @import("rtc_clock.zig");
+pub const usbhs_device = @import("usbhs_device.zig");
+pub const ota_updater = @import("ota_updater.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.
@@ -139,4 +142,7 @@ test {
     _ = usb_crossbar;
     _ = audio_fault_recovery;
     _ = autoeq_parser;
+    _ = rtc_clock;
+    _ = usbhs_device;
+    _ = ota_updater;
 }

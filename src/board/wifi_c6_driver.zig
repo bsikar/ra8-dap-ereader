@@ -883,6 +883,30 @@ pub const WifiC6Driver = struct {
         self.telemetry.clearLinkState();
     }
 
+    /// Set 2-letter ISO-3166 Wi-Fi regulatory country code (`AT+CWCOUNTRY=0,<CC>,1,13`, `RA8FW-2539`).
+    pub fn setCountryCode(self: *WifiC6Driver, cc: []const u8) Error!void {
+        if (cc.len != 2 or !std.ascii.isAlphabetic(cc[0]) or !std.ascii.isAlphabetic(cc[1])) {
+            return error.InvalidArgument;
+        }
+        var cmd_buf: [max_cmd_bytes]u8 = undefined;
+        const max_ch: u8 = if (std.ascii.eqlIgnoreCase(cc, "US") or std.ascii.eqlIgnoreCase(cc, "CA")) 11 else 13;
+        const cmd = std.fmt.bufPrint(&cmd_buf, "AT+CWCOUNTRY=0,\"{c}{c}\",1,{d}", .{
+            std.ascii.toUpper(cc[0]),
+            std.ascii.toUpper(cc[1]),
+            max_ch,
+        }) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+    }
+
+    /// Erase stored Wi-Fi credentials in ESP32-C6 NVS for Factory Reset (`RA8FW-2393`, `RA8FW-2521`).
+    pub fn eraseStoredCredentials(self: *WifiC6Driver) Error!void {
+        self.clearSavedCredentials();
+        self.was_connected = false;
+        _ = self.exchangeCommand("AT+LEAVE") catch {};
+        _ = try self.exchangeCommand("AT+RESTORE");
+        self.telemetry.clearLinkState();
+    }
+
     /// Non-throwing telemetry poller for UI/runtime loops.
     /// Returns clean all-`null`/disconnected `WifiTelemetry` whenever hardware is
     /// unattached or unresponsive (never returns fabricated fallback values).

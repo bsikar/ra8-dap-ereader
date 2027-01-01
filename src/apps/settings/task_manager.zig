@@ -206,6 +206,17 @@ pub const PowerTelemetry = struct {
         return @divTrunc(@as(i32, mv) * @as(i32, ma), 1000);
     }
 
+    /// Formats pack power directionally (`"1.85 W draw"` / `"+3.20 W chg"`) instead of raw `"-1852 mW"` (`RA8FW-2659`).
+    pub fn formatPackPowerDirectional(self: *const PowerTelemetry, buf: []u8) []const u8 {
+        const mw = self.packPowerMw() orelse return "-- W";
+        const abs_mw: u32 = @abs(mw);
+        const w_int = abs_mw / 1000;
+        const w_c = @min((abs_mw % 1000 + 5) / 10, 99);
+        if (mw > 25) return fmt_text.print(buf, "+{d}.{d:0>2} W chg", .{ w_int, w_c });
+        if (mw < -25) return fmt_text.print(buf, "{d}.{d:0>2} W draw", .{ w_int, w_c });
+        return "0.00 W idle";
+    }
+
     pub fn chargeVoltageMv(self: *const PowerTelemetry) u16 {
         return if (self.charge_limit_80_pct) 8200 else 8400;
     }
@@ -299,6 +310,10 @@ pub const TaskManagerApp = struct {
     cpu0_active_pct: ?u8 = null,
     cpu0_wfi_pct: ?u8 = null,
     audio_daemon_state: AudioDaemonState = .offline,
+    uptime_s: ?u64 = null,
+    fault_log_count: u8 = 0,
+    fault_log_entries: [4][48]u8 = @splat(@splat(0)),
+    fault_log_lens: [4]u8 = @splat(0),
 
     power: PowerTelemetry = .{},
     memory: MemoryTelemetry = .{},
@@ -474,6 +489,30 @@ pub const TaskManagerApp = struct {
         }
         self.setStatus("System caches flushed");
         return true;
+    }
+
+    pub fn stopAllBackground(self: *TaskManagerApp) usize {
+        var stopped: usize = 0;
+        for (0..self.task_count) |i| {
+            if (canStopTask(&self.tasks[i]) and self.tasks[i].state != .active) {
+                if (self.stopTask(i)) stopped += 1;
+            }
+        }
+        if (stopped > 0) self.setStatus("Stopped background apps");
+        return stopped;
+    }
+
+    pub fn recordFaultLog(self: *TaskManagerApp, msg: []const u8) void {
+        const slot: usize = if (self.fault_log_count < 4) self.fault_log_count else 3;
+        if (self.fault_log_count >= 4) {
+            for (0..3) |i| {
+                self.fault_log_entries[i] = self.fault_log_entries[i + 1];
+                self.fault_log_lens[i] = self.fault_log_lens[i + 1];
+            }
+        } else {
+            self.fault_log_count += 1;
+        }
+        self.fault_log_lens[slot] = copyTrunc(&self.fault_log_entries[slot], msg);
     }
 };
 

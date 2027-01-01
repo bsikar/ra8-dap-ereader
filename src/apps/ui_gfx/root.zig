@@ -29,6 +29,7 @@ pub const BAYER_4X4 = surface.BAYER_4X4;
 pub const bayerGray4 = surface.bayerGray4;
 
 pub const Theme = theme.Theme;
+pub const ThemePreset = theme.ThemePreset;
 pub const FontRole = theme.FontRole;
 pub const ui_scale_default_pct = theme.ui_scale_default_pct;
 pub const ui_scale_min_pct = theme.ui_scale_min_pct;
@@ -96,6 +97,7 @@ pub const attachedFallbackFont = font.attachedFallbackFont;
 pub const ChevronDir = primitives.ChevronDir;
 pub const fillRectDither = primitives.fillRectDither;
 pub const fillRectScrim = primitives.fillRectScrim;
+pub const fillRectSoftTint = primitives.fillRectSoftTint;
 pub const fillRoundedRect = primitives.fillRoundedRect;
 pub const fillRoundedRectDither = primitives.fillRoundedRectDither;
 pub const strokeRoundedRect = primitives.strokeRoundedRect;

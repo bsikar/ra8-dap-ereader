@@ -10,6 +10,7 @@ const ui_gfx = @import("ui_gfx");
 const registry = @import("registry.zig");
 const recent = @import("recent.zig");
 const quick_shade = @import("quick_shade.zig");
+const oobe_mod = @import("oobe.zig");
 
 pub const max_audio_text_len: usize = 64;
 pub const RadioControlHook = quick_shade.RadioControlHook;
@@ -19,8 +20,12 @@ pub const CleanRefreshHook = quick_shade.CleanRefreshHook;
 pub const MicMuteHook = quick_shade.MicMuteHook;
 pub const PocketHoldHook = quick_shade.PocketHoldHook;
 pub const AudioControlHook = quick_shade.AudioControlHook;
+pub const AirplaneModeHook = quick_shade.AirplaneModeHook;
+pub const DarkModeHook = quick_shade.DarkModeHook;
+pub const RotationLockHook = quick_shade.RotationLockHook;
 pub const ShadeAudioCmd = quick_shade.ShadeAudioCmd;
 pub const FrontlightPreset = quick_shade.FrontlightPreset;
+pub const OobeState = oobe_mod.OobeState;
 
 pub const AudioRouteChangeHook = struct {
     ctx: ?*anyopaque = null,
@@ -105,8 +110,13 @@ pub const Action = union(enum) {
     shade_frontlight_preset: quick_shade.FrontlightPreset,
     shade_toggle_wifi,
     shade_toggle_bt,
+    shade_toggle_airplane,
+    shade_toggle_dark_mode,
+    shade_toggle_rotation_lock,
     shade_toggle_mic_mute,
     shade_toggle_pocket_hold,
+    request_sleep,
+    open_oobe,
     shade_audio_prev,
     shade_audio_play_pause,
     shade_audio_next,
@@ -128,10 +138,13 @@ pub const LauncherApp = struct {
     reg: registry.AppRegistry = registry.AppRegistry.initWithFirstParty(),
     recent_feed: recent.RecentActivity = recent.RecentActivity.init(),
     shade: quick_shade.QuickShade = quick_shade.QuickShade.init(),
+    oobe: OobeState = .{},
     live_audio: LiveAudioStatus = .{},
     play_pause_hook: ?PlayPauseHook = null,
     audio_route_hook: ?AudioRouteChangeHook = null,
     pending_launch: LaunchIntent = .{},
+    nav_focus_visible: bool = false,
+    sleep_requested: bool = false,
     dirty_refresh: RefreshHint = .quality_gc16,
     now_s: ?u64 = null,
     last_timestamp_s: u64 = 0,
@@ -184,6 +197,38 @@ pub const LauncherApp = struct {
 
     pub fn attachAudioControlHook(self: *LauncherApp, hook: AudioControlHook) void {
         self.shade.attachAudioControlHook(hook);
+    }
+
+    pub fn attachAirplaneModeHook(self: *LauncherApp, hook: AirplaneModeHook) void {
+        self.shade.attachAirplaneModeHook(hook);
+    }
+
+    pub fn attachDarkModeHook(self: *LauncherApp, hook: DarkModeHook) void {
+        self.shade.attachDarkModeHook(hook);
+    }
+
+    pub fn attachRotationLockHook(self: *LauncherApp, hook: RotationLockHook) void {
+        self.shade.attachRotationLockHook(hook);
+    }
+
+    pub fn consumeSleepRequest(self: *LauncherApp) bool {
+        const req = self.sleep_requested;
+        self.sleep_requested = false;
+        return req;
+    }
+
+    /// Removes the most recent `.app_launch` entry if `launchApp` failed (e.g., unregistered `.fwapp`).
+    pub fn rollbackFailedLaunch(self: *LauncherApp, id: []const u8) void {
+        if (self.recent_feed.count == 0) return;
+        const top = &self.recent_feed.items[0];
+        if (top.kind == .app_launch and std.mem.eql(u8, top.appId(), id)) {
+            var i: usize = 1;
+            while (i < self.recent_feed.count) : (i += 1) {
+                self.recent_feed.items[i - 1] = self.recent_feed.items[i];
+            }
+            self.recent_feed.count -= 1;
+            self.dirty_refresh = .fast_du;
+        }
     }
 
     pub fn syncAudioVolume(self: *LauncherApp, volume_half_db: i16, muted: bool) void {
@@ -329,6 +374,28 @@ pub const LauncherApp = struct {
             .shade_toggle_bt => {
                 self.shade.toggleBt();
                 self.dirty_refresh = .fast_du;
+            },
+            .shade_toggle_airplane => {
+                self.shade.toggleAirplaneMode();
+                self.dirty_refresh = .fast_du;
+            },
+            .shade_toggle_dark_mode => {
+                self.shade.toggleDarkMode();
+                ui_gfx.theme.setDarkMode(self.shade.dark_mode);
+                self.dirty_refresh = .quality_gc16;
+            },
+            .shade_toggle_rotation_lock => {
+                self.shade.toggleRotationLock();
+                self.dirty_refresh = .fast_du;
+            },
+            .request_sleep => {
+                self.sleep_requested = true;
+                self.dirty_refresh = .quality_gc16;
+            },
+            .open_oobe => {
+                self.oobe.start();
+                self.shade.setOpen(false);
+                self.dirty_refresh = .quality_gc16;
             },
             .shade_toggle_mic_mute => {
                 self.shade.toggleMicMute();

@@ -35,22 +35,33 @@ pub const HitResult = enum(u8) {
     wifi_keyboard,
     wifi_page_prev,
     wifi_page_next,
+    wifi_country_cycle,
     wifi_ap_row,
     bt_toggle,
     bt_scan,
     bt_disconnect,
+    bt_unpair,
+    bt_page_prev,
+    bt_page_next,
     bt_device_row,
     bt_codec_pill,
+    bt_ldac_bitrate_pill,
     display_warm_slider,
     display_cool_slider,
     display_refresh_pill,
     display_refresh_swatch,
+    display_control_action,
     power_limit_80_toggle,
     storage_safe_eject,
+    storage_remount,
+    storage_usb_msc,
     storage_clear_caches,
     apps_action,
     task_manager_action,
     ota_action_button,
+    ota_usb_dfu,
+    root_quick_action,
+    about_toggle_specs,
     factory_reset_keep_sd_toggle,
     factory_reset_action,
     factory_reset_cancel,
@@ -74,6 +85,83 @@ pub fn wifiScanBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
     const bw: u16 = if (lo.compact) 80 else 124;
     if (tg.x <= tc.x +| bw +| 112) return .{};
     return ui_gfx.Rect.init(tg.x -| (bw +| 16), tc.y +| 14, bw, 40).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn wifiCountryBtnRect(lo: *const layout.Layout) ui_gfx.Rect {
+    const scan_r = wifiScanBtnRect(lo);
+    const tc = lo.wifi_toggle_card;
+    if (scan_r.isEmpty() or tc.w < 460) return .{};
+    const bw: u16 = if (lo.compact) 76 else 112;
+    if (scan_r.x <= tc.x +| bw +| 148) return .{};
+    return ui_gfx.Rect.init(scan_r.x -| (bw +| 10), scan_r.y, bw, scan_r.h).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn btDeviceActionRect(rr: ui_gfx.Rect) ui_gfx.Rect {
+    if (rr.isEmpty() or rr.w <= 340) return .{};
+    return ui_gfx.Rect.init(rr.right() -| 152, rr.y +| (rr.h -| 40) / 2, 136, 40);
+}
+
+pub fn btDeviceUnpairRect(rr: ui_gfx.Rect) ui_gfx.Rect {
+    const act = btDeviceActionRect(rr);
+    if (act.isEmpty() or rr.w <= 440) return .{};
+    const uw: u16 = if (rr.w >= 540) 104 else 82;
+    const gap: u16 = 8;
+    if (act.x <= rr.x +| 180 +| uw +| gap) return .{};
+    return ui_gfx.Rect.init(act.x -| (uw +| gap), act.y, uw, act.h);
+}
+
+pub fn btLdacBitrateRect(lo: *const layout.Layout, device_count: usize) ui_gfx.Rect {
+    const card = btCodecCardRect(lo, device_count);
+    if (card.isEmpty() or card.w < 300) return .{};
+    const bw: u16 = if (lo.compact) 112 else 156;
+    return ui_gfx.Rect.init(card.right() -| (bw +| 16), card.y +| 8, bw, 32);
+}
+
+pub fn btVisibleRows(lo: *const layout.Layout, device_count: usize) usize {
+    const codec_card = btCodecCardRect(lo, device_count);
+    if (lo.bt_dev_list.isEmpty()) return 0;
+    const limit_y: u16 = if (!codec_card.isEmpty()) codec_card.y -| 12 else lo.viewport.h;
+    if (limit_y <= lo.bt_dev_list.y + 72) return 0;
+    return @as(usize, (limit_y - lo.bt_dev_list.y - 72) / 82) + 1;
+}
+
+pub const DisplayControlsRects = struct {
+    gc16_row: ui_gfx.Rect = .{},
+    sleep_row: ui_gfx.Rect = .{},
+    pills_row1: [4]ui_gfx.Rect = @splat(.{}), // Theme, Rotate, Rot Lock, Sleep Mode
+    pills_row2: [4]ui_gfx.Rect = @splat(.{}), // FL On/Off, Auto-FL, VCOM+, Gamma
+};
+
+pub fn displayControlsRects(lo: *const layout.Layout) DisplayControlsRects {
+    var out = DisplayControlsRects{};
+    const sp = lo.disp_spec_card;
+    if (sp.isEmpty() or sp.h < 280) return out;
+    const inner = sp.insetXY(24, 20);
+    out.gc16_row = ui_gfx.Rect.init(inner.x, inner.y +| 76, inner.w, 60);
+    out.sleep_row = ui_gfx.Rect.init(inner.x, inner.y +| 146, inner.w, 60);
+    if (sp.h >= 380) {
+        const r1 = ui_gfx.Rect.init(inner.x, inner.y +| 222, inner.w, 52);
+        for (0..4) |i| out.pills_row1[i] = r1.gridCell(4, 1, @intCast(i), 0, 10, 0);
+    }
+    if (sp.h >= 450) {
+        const r2 = ui_gfx.Rect.init(inner.x, inner.y +| 286, inner.w, 52);
+        for (0..4) |i| out.pills_row2[i] = r2.gridCell(4, 1, @intCast(i), 0, 10, 0);
+    }
+    return out;
+}
+
+pub fn storageUsbMscRect(lo: *const layout.Layout) ui_gfx.Rect {
+    const cb = lo.storage_clear_caches_btn;
+    if (cb.isEmpty() or lo.viewport.w < cb.right() +| 220) return .{};
+    const bw: u16 = if (lo.compact) 168 else 236;
+    return ui_gfx.Rect.init(lo.viewport.w -| (lo.pad +| bw), cb.y, bw, cb.h).clamp(lo.viewport.w, lo.viewport.h);
+}
+
+pub fn otaUsbDfuRect(lo: *const layout.Layout) ui_gfx.Rect {
+    const ab = lo.ota_action_btn;
+    if (ab.isEmpty() or lo.viewport.w < ab.right() +| 240) return .{};
+    const bw: u16 = if (lo.compact) 160 else 240;
+    return ui_gfx.Rect.init(lo.viewport.w -| (lo.pad +| bw), ab.y, bw, ab.h).clamp(lo.viewport.w, lo.viewport.h);
 }
 
 pub fn wifiApActionRect(rr: ui_gfx.Rect) ui_gfx.Rect {
@@ -147,6 +235,7 @@ pub const TouchController = struct {
 
     pub fn handleTouchInViewport(app: *settings_app.SettingsApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         if (vw == 0 or vh == 0) return .none;
+        app.nav_focus_visible = false;
         if (app.section == .apps) return handleApps(app, vw, vh, input);
         if (app.section == .task_manager) return handleTaskManager(app, vw, vh, input);
         const lo = layout.Layout.compute(vw, vh);
@@ -165,6 +254,7 @@ pub const TouchController = struct {
             .power => handlePower(app, &lo, input),
             .storage => handleStorage(app, &lo, input),
             .ota => handleOta(app, &lo, input),
+            .about => handleAbout(app, &lo, input),
             .factory_reset => handleFactoryReset(app, &lo, input),
             else => .none,
         };
@@ -214,6 +304,19 @@ pub const TouchController = struct {
                 return .menu_row;
             }
         }
+        if (!lo.root_summary_card.isEmpty()) {
+            for (lo.root_summary_cells, 0..) |cell, idx| {
+                if (cell.contains(input.x, input.y)) {
+                    switch (idx) {
+                        0 => app.handleAction(.clock_toggle_simple_mode),
+                        1 => app.handleAction(.clock_cycle_tz),
+                        2 => app.handleAction(.clock_toggle_temp_unit),
+                        else => app.handleAction(.open_setup_wizard),
+                    }
+                    return .root_quick_action;
+                }
+            }
+        }
         return .none;
     }
 
@@ -254,6 +357,10 @@ pub const TouchController = struct {
         if (app.wifi.enabled and wifiScanBtnRect(lo).contains(input.x, input.y)) {
             app.handleAction(.wifi_scan);
             return .wifi_scan;
+        }
+        if (wifiCountryBtnRect(lo).contains(input.x, input.y)) {
+            app.handleAction(.wifi_cycle_country);
+            return .wifi_country_cycle;
         }
         const vis_rows = lo.wifiVisibleRows();
         app.wifi.clampScrollOffset(vis_rows);
@@ -328,20 +435,49 @@ pub const TouchController = struct {
             app.handleAction(.bt_scan);
             return .bt_scan;
         }
+        if (app.bt.active_codec == .ldac and btLdacBitrateRect(lo, app.bt.device_count).contains(input.x, input.y)) {
+            app.handleAction(.bt_cycle_ldac_bitrate);
+            return .bt_ldac_bitrate_pill;
+        }
         for (bt_codecs, 0..) |codec, c_idx| {
             if (btCodecPillRect(lo, app.bt.device_count, c_idx).contains(input.x, input.y)) {
                 app.handleAction(.{ .bt_select_codec = codec });
                 return .bt_codec_pill;
             }
         }
+        const vis_rows = btVisibleRows(lo, app.bt.device_count);
+        app.bt.clampScrollOffset(vis_rows);
+        if (vis_rows > 0 and app.bt.device_count > vis_rows) {
+            if (!lo.bt_prev_btn.isEmpty() and lo.bt_prev_btn.contains(input.x, input.y)) {
+                if (app.bt.pagePrev(vis_rows)) {
+                    app.dirty_refresh = .fast_du;
+                    return .bt_page_prev;
+                }
+                return .none;
+            }
+            if (!lo.bt_next_btn.isEmpty() and lo.bt_next_btn.contains(input.x, input.y)) {
+                if (app.bt.pageNext(vis_rows)) {
+                    app.dirty_refresh = .fast_du;
+                    return .bt_page_next;
+                }
+                return .none;
+            }
+        }
         const codec_card = btCodecCardRect(lo, app.bt.device_count);
-        for (0..app.bt.device_count) |idx| {
-            const rr = lo.btDeviceRow(idx);
+        var vis: usize = 0;
+        while (vis < vis_rows and app.bt.scroll_offset + vis < app.bt.device_count) : (vis += 1) {
+            const idx = app.bt.scroll_offset + vis;
+            const rr = lo.btDeviceRow(vis);
             if (rr.isEmpty()) break;
             if (!codec_card.isEmpty() and rr.bottom() +| 12 > codec_card.y) break;
             if (rr.contains(input.x, input.y)) {
                 app.handleAction(.{ .bt_select = idx });
-                if (app.bt.devices[idx].state == .connected) {
+                const dev = &app.bt.devices[idx];
+                if ((dev.state == .paired or dev.state == .connected) and btDeviceUnpairRect(rr).contains(input.x, input.y)) {
+                    app.handleAction(.bt_unpair_selected);
+                    return .bt_unpair;
+                }
+                if (dev.state == .connected) {
                     app.handleAction(.bt_disconnect);
                     return .bt_disconnect;
                 }
@@ -372,6 +508,57 @@ pub const TouchController = struct {
                     return .display_refresh_swatch;
                 }
             }
+            const dctrl = displayControlsRects(lo);
+            const gc_s = ui_gfx.chrome.stepperRowRects(dctrl.gc16_row);
+            if (gc_s.minus.contains(input.x, input.y)) {
+                app.handleAction(.{ .display_step_gc16_cadence = -1 });
+                return .display_control_action;
+            }
+            if (gc_s.plus.contains(input.x, input.y)) {
+                app.handleAction(.{ .display_step_gc16_cadence = 1 });
+                return .display_control_action;
+            }
+            const sl_s = ui_gfx.chrome.stepperRowRects(dctrl.sleep_row);
+            if (sl_s.minus.contains(input.x, input.y)) {
+                app.handleAction(.{ .display_step_sleep_timeout = -1 });
+                return .display_control_action;
+            }
+            if (sl_s.plus.contains(input.x, input.y)) {
+                app.handleAction(.{ .display_step_sleep_timeout = 1 });
+                return .display_control_action;
+            }
+            if (dctrl.pills_row1[0].contains(input.x, input.y)) {
+                app.handleAction(.display_cycle_theme);
+                return .display_control_action;
+            }
+            if (dctrl.pills_row1[1].contains(input.x, input.y)) {
+                app.handleAction(.display_rotate_cw);
+                return .display_control_action;
+            }
+            if (dctrl.pills_row1[2].contains(input.x, input.y)) {
+                app.handleAction(.display_toggle_rotation_lock);
+                return .display_control_action;
+            }
+            if (dctrl.pills_row1[3].contains(input.x, input.y)) {
+                app.handleAction(.display_cycle_sleep_mode);
+                return .display_control_action;
+            }
+            if (dctrl.pills_row2[0].contains(input.x, input.y)) {
+                app.handleAction(.display_toggle_frontlight);
+                return .display_control_action;
+            }
+            if (dctrl.pills_row2[1].contains(input.x, input.y)) {
+                app.handleAction(.display_toggle_auto_frontlight);
+                return .display_control_action;
+            }
+            if (dctrl.pills_row2[2].contains(input.x, input.y)) {
+                app.handleAction(.{ .display_step_vcom = 1 });
+                return .display_control_action;
+            }
+            if (dctrl.pills_row2[3].contains(input.x, input.y)) {
+                app.handleAction(.display_cycle_gamma);
+                return .display_control_action;
+            }
         }
         return .none;
     }
@@ -382,9 +569,27 @@ pub const TouchController = struct {
             app.handleAction(.storage_clear_caches);
             return .storage_clear_caches;
         }
-        if (app.storage.sd_mounted and !lo.storage_eject_pill.isEmpty() and lo.storage_eject_pill.contains(input.x, input.y)) {
-            app.handleAction(.storage_safe_eject_sd);
-            return .storage_safe_eject;
+        if (storageUsbMscRect(lo).contains(input.x, input.y)) {
+            app.handleAction(.storage_toggle_usb_msc);
+            return .storage_usb_msc;
+        }
+        if (!lo.storage_eject_pill.isEmpty() and lo.storage_eject_pill.contains(input.x, input.y)) {
+            if (app.storage.sd_mounted) {
+                app.handleAction(.storage_safe_eject_sd);
+                return .storage_safe_eject;
+            } else if (app.storage.sd_present) {
+                app.handleAction(.storage_remount_sd);
+                return .storage_remount;
+            }
+        }
+        return .none;
+    }
+
+    fn handleAbout(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
+        if (input.kind != .tap) return .none;
+        if (!lo.about_plate_card.isEmpty() and lo.about_plate_card.contains(input.x, input.y)) {
+            app.handleAction(.about_toggle_hw_specs);
+            return .about_toggle_specs;
         }
         return .none;
     }
@@ -398,7 +603,12 @@ pub const TouchController = struct {
     }
 
     fn handleOta(app: *settings_app.SettingsApp, lo: *const layout.Layout, input: TouchInput) HitResult {
-        if (input.kind == .tap and lo.ota_action_btn.contains(input.x, input.y)) {
+        if (input.kind != .tap) return .none;
+        if (otaUsbDfuRect(lo).contains(input.x, input.y)) {
+            app.handleAction(.storage_enter_usb_dfu);
+            return .ota_usb_dfu;
+        }
+        if (lo.ota_action_btn.contains(input.x, input.y)) {
             if (app.ota.state == .update_available) {
                 app.handleAction(.ota_apply);
             } else if (app.ota.state == .ready_to_reboot) {

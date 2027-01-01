@@ -88,6 +88,8 @@ pub const Layout = struct {
     shade_toggles: [4]Rect,
     shade_preset_band: Rect,
     shade_presets: [4]Rect,
+    shade_extra_band: Rect = .{},
+    shade_extra_pills: [3]Rect = .{ .{}, .{}, .{} },
     shade_media_strip: Rect = .{},
     shade_media_title: Rect = .{},
     shade_media_prev: Rect = .{},
@@ -309,17 +311,25 @@ pub const Layout = struct {
             shade_toggles[i] = shade_toggle_band.gridCell(4, 1, @intCast(i), 0, tile_gap, 0);
         }
 
-        const preset_y: u16 = shade_toggle_band.bottom() +| (if (compact) @as(u16, 10) else 16);
-        const preset_h: u16 = if (compact) 32 else 44;
+        const preset_y: u16 = shade_toggle_band.bottom() +| (if (compact) @as(u16, 6) else 10);
+        const preset_h: u16 = if (compact) 28 else 36;
         const shade_preset_band = Rect.init(tile_margin, preset_y, w -| (tile_margin *| 2), preset_h).clamp(w, shade_h);
         var shade_presets: [4]Rect = .{ .{}, .{}, .{}, .{} };
         for (0..4) |i| {
             shade_presets[i] = shade_preset_band.gridCell(4, 1, @intCast(i), 0, tile_gap, 0);
         }
 
-        const media_y: u16 = shade_preset_band.bottom() +| (if (compact) @as(u16, 8) else 12);
-        const media_h: u16 = if (compact) 44 else 56;
-        const shade_media_strip: Rect = if (media_y +| media_h +| 20 <= shade_h and w > tile_margin *| 2)
+        const extra_y: u16 = shade_preset_band.bottom() +| (if (compact) @as(u16, 6) else 8);
+        const extra_h: u16 = if (compact) 28 else 36;
+        const shade_extra_band = Rect.init(tile_margin, extra_y, w -| (tile_margin *| 2), extra_h).clamp(w, shade_h);
+        var shade_extra_pills: [3]Rect = .{ .{}, .{}, .{} };
+        for (0..3) |i| {
+            shade_extra_pills[i] = shade_extra_band.gridCell(3, 1, @intCast(i), 0, tile_gap, 0);
+        }
+
+        const media_y: u16 = shade_extra_band.bottom() +| (if (compact) @as(u16, 6) else 10);
+        const media_h: u16 = if (compact) 40 else 48;
+        const shade_media_strip: Rect = if (media_y +| media_h +| 16 <= shade_h and w > tile_margin *| 2)
             Rect.init(tile_margin, media_y, w -| (tile_margin *| 2), media_h)
         else
             .{};
@@ -430,6 +440,8 @@ pub const Layout = struct {
             .shade_toggles = shade_toggles,
             .shade_preset_band = shade_preset_band,
             .shade_presets = shade_presets,
+            .shade_extra_band = shade_extra_band,
+            .shade_extra_pills = shade_extra_pills,
             .shade_media_strip = shade_media_strip,
             .shade_media_title = shade_media_title,
             .shade_media_prev = shade_media_prev,

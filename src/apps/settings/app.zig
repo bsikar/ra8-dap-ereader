@@ -35,7 +35,7 @@ pub const Section = enum(u8) {
             .bluetooth => "Bluetooth",
             .display => "Display & Frontlight",
             .power => "Power & Battery",
-            .task_manager => "Task Manager",
+            .task_manager => "System Monitor",
             .storage => "Storage",
             .apps => "Apps",
             .thermal => "Thermal",
@@ -63,6 +63,10 @@ pub const RadioControlHook = connectivity.RadioControlHook;
 pub const AppInstallerHook = apps_manager.AppInstallerHook;
 pub const TaskControlHook = task_manager.TaskControlHook;
 pub const ClearCachesHook = device.ClearCachesHook;
+pub const DisplayControlHook = device.DisplayControlHook;
+pub const StorageControlHook = device.StorageControlHook;
+pub const ClockControlHook = device.ClockControlHook;
+pub const OtaControlHook = system.OtaControlHook;
 pub const ClockInfo = device.ClockInfo;
 pub const SystemNotice = device.SystemNotice;
 
@@ -87,6 +91,7 @@ pub const Action = union(enum) {
     wifi_join_selected: []const u8,
     wifi_disconnect,
     wifi_forget_selected,
+    wifi_cycle_country,
     bt_toggle,
     bt_toggle_discover,
     bt_scan,
@@ -95,14 +100,38 @@ pub const Action = union(enum) {
     bt_disconnect,
     bt_unpair_selected,
     bt_select_codec: connectivity.BtCodec,
+    bt_cycle_ldac_bitrate,
     display_cycle_refresh,
     display_set_refresh: device.RefreshPreference,
     display_set_warm: u8,
     display_set_cool: u8,
+    display_toggle_frontlight,
+    display_toggle_auto_frontlight,
     display_set_gc16_cadence: u8,
+    display_step_gc16_cadence: i8,
+    display_step_sleep_timeout: i8,
+    display_cycle_theme,
+    display_rotate_cw,
+    display_toggle_rotation_lock,
+    display_cycle_sleep_mode,
+    display_step_vcom: i8,
+    display_cycle_gamma,
     power_toggle_charge_limit_80,
     storage_safe_eject_sd,
+    storage_remount_sd,
+    storage_toggle_usb_msc,
+    storage_enter_usb_dfu,
     storage_clear_caches,
+    clock_step_hour: i8,
+    clock_step_minute: i8,
+    clock_cycle_tz,
+    clock_toggle_24h,
+    clock_toggle_temp_unit,
+    clock_toggle_simple_mode,
+    clock_toggle_pin_lock,
+    clock_sync_sntp,
+    open_setup_wizard,
+    about_toggle_hw_specs,
     ota_check,
     ota_apply,
     ota_commit_reboot,
@@ -147,6 +176,10 @@ pub const SettingsApp = struct {
     wifi_kb_error: ?[]const u8 = null,
     radio_hook: ?RadioControlHook = null,
     clear_caches_hook: ?ClearCachesHook = null,
+    display_hook: ?DisplayControlHook = null,
+    storage_hook: ?StorageControlHook = null,
+    clock_hook: ?ClockControlHook = null,
+    nav_focus_visible: bool = false,
     storage_status_buf: [64]u8 = @splat(0),
     storage_status_len: u8 = 0,
     dirty_refresh: RefreshHint = .quality_gc16,
@@ -194,6 +227,34 @@ pub const SettingsApp = struct {
 
     pub fn detachClearCachesHook(self: *SettingsApp) void {
         self.clear_caches_hook = null;
+    }
+
+    pub fn attachDisplayControlHook(self: *SettingsApp, hook: DisplayControlHook) void {
+        self.display_hook = hook;
+    }
+
+    pub fn attachStorageControlHook(self: *SettingsApp, hook: StorageControlHook) void {
+        self.storage_hook = hook;
+    }
+
+    pub fn attachClockControlHook(self: *SettingsApp, hook: ClockControlHook) void {
+        self.clock_hook = hook;
+    }
+
+    pub fn attachOtaControlHook(self: *SettingsApp, hook: OtaControlHook) void {
+        self.ota.attachHook(hook);
+    }
+
+    fn notifyDisplayChanged(self: *SettingsApp) void {
+        if (self.display_hook) |h| {
+            if (h.onDisplayChanged) |f| f(h.ctx, &self.display);
+        }
+    }
+
+    fn notifyClockUpdated(self: *SettingsApp) void {
+        if (self.clock_hook) |h| {
+            if (h.onClockUpdated) |f| f(h.ctx, &self.clock);
+        }
     }
 
     pub fn storageStatusMessage(self: *const SettingsApp) []const u8 {
@@ -362,6 +423,13 @@ pub const SettingsApp = struct {
                 self.wifi.forgetSelected();
                 self.dirty_refresh = .fast_du;
             },
+            .wifi_cycle_country => {
+                const cc = self.wifi.cycleCountryCode();
+                if (self.radio_hook) |hook| {
+                    if (hook.setWifiCountry) |cc_fn| _ = cc_fn(hook.ctx, cc);
+                }
+                self.dirty_refresh = .fast_du;
+            },
             .bt_toggle => {
                 const next = !self.bt.enabled;
                 if (self.radio_hook) |hook| {
@@ -431,12 +499,11 @@ pub const SettingsApp = struct {
             },
             .bt_unpair_selected => {
                 if (self.bt.selectedDevice()) |dev| {
-                    if (dev.state == .connected) {
-                        if (self.radio_hook) |hook| {
-                            if (hook.disconnectBt) |disc_fn| {
-                                _ = disc_fn(hook.ctx);
-                            }
+                    if (self.radio_hook) |hook| {
+                        if (dev.state == .connected) {
+                            if (hook.disconnectBt) |disc_fn| _ = disc_fn(hook.ctx);
                         }
+                        if (hook.unpairBt) |unpair_fn| _ = unpair_fn(hook.ctx, dev.connectTarget());
                     }
                 }
                 _ = self.bt.unpairSelected();
@@ -454,24 +521,93 @@ pub const SettingsApp = struct {
                 self.bt.selectCodec(codec);
                 self.dirty_refresh = .fast_du;
             },
+            .bt_cycle_ldac_bitrate => {
+                const next_br = self.bt.ldac_bitrate.next();
+                if (self.radio_hook) |hook| {
+                    if (hook.setLdacBitrate) |br_fn| {
+                        if (!br_fn(hook.ctx, next_br)) {
+                            self.dirty_refresh = .fast_du;
+                            return;
+                        }
+                    }
+                }
+                self.bt.ldac_bitrate = next_br;
+                self.dirty_refresh = .fast_du;
+            },
             .display_cycle_refresh => {
                 self.display.refresh_pref = self.display.refresh_pref.next();
+                self.notifyDisplayChanged();
                 self.dirty_refresh = .fast_du;
             },
             .display_set_refresh => |pref| {
                 self.display.refresh_pref = pref;
+                self.notifyDisplayChanged();
                 self.dirty_refresh = if (pref == .quality_gc16) .quality_gc16 else .fast_du;
             },
             .display_set_warm => |pct| {
                 self.display.setWarmPct(pct);
+                self.notifyDisplayChanged();
                 self.dirty_refresh = .fast_du;
             },
             .display_set_cool => |pct| {
                 self.display.setCoolPct(pct);
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_toggle_frontlight => {
+                self.display.toggleFrontlight();
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_toggle_auto_frontlight => {
+                self.display.auto_frontlight = !self.display.auto_frontlight;
+                self.notifyDisplayChanged();
                 self.dirty_refresh = .fast_du;
             },
             .display_set_gc16_cadence => |pages| {
                 self.display.setGc16Cadence(pages);
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_step_gc16_cadence => |dir| {
+                self.display.stepGc16Cadence(dir);
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_step_sleep_timeout => |dir| {
+                self.display.stepSleepTimeout(dir);
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_cycle_theme => {
+                self.display.cycleThemePreset();
+                ui_gfx.theme.setActivePreset(self.display.theme_preset);
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .quality_gc16;
+            },
+            .display_rotate_cw => {
+                self.display.rotateCw();
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .quality_gc16;
+            },
+            .display_toggle_rotation_lock => {
+                self.display.rotation_locked = !self.display.rotation_locked;
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_cycle_sleep_mode => {
+                self.display.cycleSleepMode();
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_step_vcom => |dir| {
+                self.display.stepVcomMv(dir);
+                self.notifyDisplayChanged();
+                self.dirty_refresh = .fast_du;
+            },
+            .display_cycle_gamma => {
+                self.display.cycleGamma();
+                self.notifyDisplayChanged();
                 self.dirty_refresh = .fast_du;
             },
             .power_toggle_charge_limit_80 => {
@@ -481,7 +617,50 @@ pub const SettingsApp = struct {
                 self.dirty_refresh = .fast_du;
             },
             .storage_safe_eject_sd => {
-                _ = self.storage.safeEjectSd();
+                if (self.storage_hook) |h| {
+                    if (h.ejectSd) |eject_fn| {
+                        if (!eject_fn(h.ctx)) {
+                            self.setStorageStatus("Safe eject failed");
+                            self.dirty_refresh = .fast_du;
+                            return;
+                        }
+                    }
+                }
+                if (self.storage.safeEjectSd()) self.setStorageStatus("microSD safely ejected");
+                self.dirty_refresh = .fast_du;
+            },
+            .storage_remount_sd => {
+                if (self.storage_hook) |h| {
+                    if (h.remountSd) |remount_fn| {
+                        if (!remount_fn(h.ctx)) {
+                            self.setStorageStatus("microSD remount failed");
+                            self.dirty_refresh = .fast_du;
+                            return;
+                        }
+                    }
+                }
+                if (self.storage.remountSd()) self.setStorageStatus("microSD remounted");
+                self.dirty_refresh = .fast_du;
+            },
+            .storage_toggle_usb_msc => {
+                const next = !self.storage.usb_msc_active;
+                if (self.storage_hook) |h| {
+                    if (h.toggleUsbMsc) |msc_fn| {
+                        if (!msc_fn(h.ctx, next)) {
+                            self.setStorageStatus("USB Drive mode unavailable");
+                            self.dirty_refresh = .fast_du;
+                            return;
+                        }
+                    }
+                }
+                self.storage.usb_msc_active = next;
+                self.setStorageStatus(if (next) "USB Drive (MSC) active" else "USB Drive (MSC) disconnected");
+                self.dirty_refresh = .fast_du;
+            },
+            .storage_enter_usb_dfu => {
+                if (self.storage_hook) |h| {
+                    if (h.enterUsbDfu) |dfu_fn| _ = dfu_fn(h.ctx);
+                }
                 self.dirty_refresh = .fast_du;
             },
             .storage_clear_caches => {
@@ -503,6 +682,58 @@ pub const SettingsApp = struct {
                 else
                     "Caches cleared (0 MB freed)";
                 self.setStorageStatus(msg);
+                self.dirty_refresh = .fast_du;
+            },
+            .clock_step_hour => |d| {
+                self.clock.stepHour(d);
+                self.notifyClockUpdated();
+                self.dirty_refresh = .fast_du;
+            },
+            .clock_step_minute => |d| {
+                self.clock.stepMinute(d);
+                self.notifyClockUpdated();
+                self.dirty_refresh = .fast_du;
+            },
+            .clock_cycle_tz => {
+                self.clock.cycleTzPreset(1);
+                self.notifyClockUpdated();
+                self.dirty_refresh = .fast_du;
+            },
+            .clock_toggle_24h => {
+                self.clock.clock_24h = !self.clock.clock_24h;
+                self.notifyClockUpdated();
+                self.dirty_refresh = .fast_du;
+            },
+            .clock_toggle_temp_unit => {
+                self.clock.temp_fahrenheit = !self.clock.temp_fahrenheit;
+                self.notifyClockUpdated();
+                self.dirty_refresh = .fast_du;
+            },
+            .clock_toggle_simple_mode => {
+                self.clock.simple_mode = !self.clock.simple_mode;
+                self.clock.volume_0_100 = self.clock.simple_mode;
+                self.notifyClockUpdated();
+                self.dirty_refresh = .quality_gc16;
+            },
+            .clock_toggle_pin_lock => {
+                self.clock.pin_enabled = !self.clock.pin_enabled;
+                self.notifyClockUpdated();
+                self.dirty_refresh = .fast_du;
+            },
+            .clock_sync_sntp => {
+                if (self.clock_hook) |h| {
+                    if (h.requestSntpSync) |sync_fn| _ = sync_fn(h.ctx);
+                }
+                self.dirty_refresh = .fast_du;
+            },
+            .open_setup_wizard => {
+                if (self.clock_hook) |h| {
+                    if (h.openSetupWizard) |oobe_fn| oobe_fn(h.ctx);
+                }
+                self.dirty_refresh = .quality_gc16;
+            },
+            .about_toggle_hw_specs => {
+                self.about.show_hw_specs = !self.about.show_hw_specs;
                 self.dirty_refresh = .fast_du;
             },
             .ota_check => {

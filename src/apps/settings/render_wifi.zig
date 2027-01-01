@@ -36,10 +36,22 @@ pub noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
     const th = ctx.theme;
     const tc = lo.wifi_toggle_card;
     const scan_r = interaction.wifiScanBtnRect(lo);
+    const cc_r = interaction.wifiCountryBtnRect(lo);
     ui_gfx.drawCardElevated(ctx.surf, tc, th.radius_card, th.surface, th.border, 1);
     ui_gfx.drawWifiIcon(ctx.surf, tc.x +| 16, tc.y +| 18, 32, app.wifi.connectedSignalBars(), th.ink, th.surface);
-    const wifi_title_end: u16 = if (app.wifi.enabled and !scan_r.isEmpty()) scan_r.x -| 8 else lo.wifi_toggle.x -| 12;
+    const wifi_title_end: u16 = if (!cc_r.isEmpty())
+        cc_r.x -| 8
+    else if (app.wifi.enabled and !scan_r.isEmpty())
+        scan_r.x -| 8
+    else
+        lo.wifi_toggle.x -| 12;
     txt(ctx, Rect.init(tc.x +| 60, tc.y, wifi_title_end -| (tc.x +| 60), tc.h), .body, "Wi-Fi", .left, th.ink, th.surface);
+    if (!cc_r.isEmpty()) {
+        var cc_bf: BufFmt = .{};
+        cc_bf.str("Reg: ");
+        cc_bf.str(app.wifi.countryCode());
+        drawPillBtn(ctx, cc_r, .caption, cc_bf.slice(), false, th.surface);
+    }
     if (app.wifi.enabled and !scan_r.isEmpty()) {
         drawPillBtn(ctx, scan_r, .caption, if (app.wifi.state == .scanning) "Scanning" else "Scan", app.wifi.state == .scanning, th.surface);
     }
@@ -168,8 +180,8 @@ pub noinline fn drawWifi(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
         const kb_bounds = interaction.wifiKeyboardBounds(lo);
         const banner_h: u16 = if (lo.compact) 46 else 56;
         const banner_y: u16 = kb_bounds.y -| banner_h;
-        if (banner_y > lo.header.bottom()) {
-            ui_gfx.fillRectScrim(ctx.surf, Rect.init(0, lo.header.bottom(), lo.viewport.w, banner_y -| lo.header.bottom()));
+        if (!th.no_dither and banner_y > lo.header.bottom()) {
+            ui_gfx.fillRectSoftTint(ctx.surf, Rect.init(0, lo.header.bottom(), lo.viewport.w, banner_y -| lo.header.bottom()), th.isDark());
         }
         const banner_r = Rect.init(0, banner_y, lo.viewport.w, banner_h).clamp(lo.viewport.w, lo.viewport.h);
         if (!banner_r.isEmpty()) {
@@ -244,8 +256,20 @@ pub noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderC
             txt(ctx, er.insetXY(20, 0), .body, msg, .center, th.muted, th.bg);
         }
     } else {
-        for (0..app.bt.device_count) |i| {
-            const rr = lo.btDeviceRow(i);
+        const vis_rows = interaction.btVisibleRows(lo, app.bt.device_count);
+        const max_off: usize = if (vis_rows > 0 and app.bt.device_count > vis_rows) app.bt.device_count - vis_rows else 0;
+        const start: usize = @min(app.bt.scroll_offset, max_off);
+        if (vis_rows > 0 and app.bt.device_count > vis_rows) {
+            if (!lo.bt_prev_btn.isEmpty() and !lo.bt_next_btn.isEmpty()) {
+                drawPillBtn(ctx, lo.bt_prev_btn, .caption, "< Prev", start > 0, th.bg);
+                drawPillBtn(ctx, lo.bt_next_btn, .caption, "Next >", start + vis_rows < app.bt.device_count, th.bg);
+            }
+            drawVerticalScrollbar(ctx, lo.bt_scrollbar, start, vis_rows, app.bt.device_count);
+        }
+        var vis: usize = 0;
+        while (vis < vis_rows and start + vis < app.bt.device_count) : (vis += 1) {
+            const i = start + vis;
+            const rr = lo.btDeviceRow(vis);
             if (rr.isEmpty()) break;
             if (!codec_card.isEmpty() and rr.bottom() +| 12 > codec_card.y) break;
             const dev = &app.bt.devices[i];
@@ -253,57 +277,79 @@ pub noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderC
             const row_bg = if (conn) th.surface else th.bg;
             ui_gfx.drawCardElevated(ctx.surf, rr, th.radius_card, row_bg, if (conn) th.border_strong else th.border, if (conn) th.card_elevation else 1);
             ui_gfx.drawIcon(ctx.surf, .bluetooth, rr.x +| 16, rr.y +| (rr.h -| 30) / 2, 30, th.ink, row_bg);
-            const pill_w: u16 = if (rr.w > 340) 156 else 0;
-            const show_bars = (rr.w > 420) and (conn or dev.rssi_dbm != null);
-            const bars_w: u16 = if (show_bars) 36 else 0;
-            const txt_w = rr.w -| (76 +| pill_w +| bars_w);
+            const act_r = interaction.btDeviceActionRect(rr);
+            const unpair_r = if (dev.state == .paired or dev.state == .connected) interaction.btDeviceUnpairRect(rr) else Rect{};
+            const right_edge: u16 = if (!unpair_r.isEmpty())
+                unpair_r.x -| 10
+            else if (!act_r.isEmpty())
+                act_r.x -| 10
+            else
+                rr.right() -| 14;
+            const txt_w = right_edge -| (rr.x +| 60);
             txt(ctx, Rect.init(rr.x +| 60, rr.y +| 8, txt_w, 32), .body, dev.name(), .left, th.ink, row_bg);
             var cbf: BufFmt = .{};
-            if (conn) {
-                cbf.str(dev.preferred_codec.label());
-                if (dev.bitrate_kbps) |kbps| {
-                    cbf.str(" ");
-                    cbf.u32Dec(kbps);
-                    cbf.str("k");
+            if (app.clock.simple_mode) {
+                cbf.str(switch (dev.state) {
+                    .connected => "Connected",
+                    .pairing => "Pairing...",
+                    .paired => "Paired",
+                    .discovered => "Available",
+                });
+                if (conn) {
+                    cbf.str(" \xC2\xB7 ");
+                    cbf.str(dev.preferred_codec.label());
+                }
+                if (dev.battery_pct) |bp| {
+                    cbf.str(" \xC2\xB7 Battery ");
+                    cbf.u32Dec(@min(bp, 100));
+                    cbf.str("%");
+                }
+            } else {
+                if (conn) {
+                    cbf.str(dev.preferred_codec.label());
+                    if (dev.bitrate_kbps) |kbps| {
+                        cbf.str(" ");
+                        cbf.u32Dec(kbps);
+                        cbf.str("k");
+                    }
+                }
+                if (dev.rssi_dbm) |r| {
+                    if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
+                    cbf.i32Dec(r);
+                    cbf.str(" dBm");
+                } else if (!conn) {
+                    cbf.str(if (dev.state == .paired) "Paired" else "Available");
+                }
+                if (dev.snr_db) |snr| {
+                    if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
+                    cbf.str("SNR ");
+                    cbf.u32Dec(snr);
+                    cbf.str(" dB");
+                }
+                if (dev.link_quality_pct) |lq| {
+                    if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
+                    cbf.str("LQ ");
+                    cbf.u32Dec(lq);
+                    cbf.str("%");
+                }
+                if (dev.battery_pct) |bp| {
+                    if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
+                    cbf.str("Bat ");
+                    cbf.u32Dec(@min(bp, 100));
+                    cbf.str("%");
                 }
             }
-            if (dev.rssi_dbm) |r| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.i32Dec(r);
-                cbf.str(" dBm");
-            } else if (!conn) {
-                cbf.str(if (dev.state == .paired) "Paired" else "Available");
-            }
-            if (dev.snr_db) |snr| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.str("SNR ");
-                cbf.u32Dec(snr);
-                cbf.str(" dB");
-            }
-            if (dev.link_quality_pct) |lq| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.str("LQ ");
-                cbf.u32Dec(lq);
-                cbf.str("%");
-            }
-            if (dev.battery_pct) |bp| {
-                if (cbf.len > 0) cbf.str(" \xC2\xB7 ");
-                cbf.str("Bat ");
-                cbf.u32Dec(@min(bp, 100));
-                cbf.str("%");
-            }
             txt(ctx, Rect.init(rr.x +| 60, rr.y +| 40, txt_w, 24), .caption, cbf.slice(), .left, th.muted, row_bg);
-            if (show_bars) {
-                drawSignalBars(ctx, rr.right() -| (pill_w +| bars_w +| 16), rr.y +| (rr.h -| 21) / 2, dev.signalBars());
+            if (!unpair_r.isEmpty()) {
+                drawPillBtn(ctx, unpair_r, .caption, "Unpair", false, row_bg);
             }
-            if (pill_w > 0) {
+            if (!act_r.isEmpty()) {
                 const st_lbl = switch (dev.state) {
                     .connected => "Disconnect",
                     .pairing => "Pairing...",
-                    .paired => "Connect",
-                    .discovered => "Connect",
+                    .paired, .discovered => "Connect",
                 };
-                drawPillBtn(ctx, Rect.init(rr.right() -| (pill_w +| 16), rr.y +| (rr.h -| 34) / 2, pill_w, 34), .caption, st_lbl, !conn, row_bg);
+                drawPillBtn(ctx, act_r, .caption, st_lbl, !conn, row_bg);
             }
         }
     }
@@ -312,7 +358,17 @@ pub noinline fn drawBluetooth(app: *const settings_app.SettingsApp, ctx: RenderC
         ui_gfx.drawCardElevated(ctx.surf, codec_card, th.radius_card, th.surface, th.border, 1);
         const pad_x: u16 = if (lo.compact) 12 else 16;
         txt(ctx, Rect.init(codec_card.x +| pad_x, codec_card.y +| 10, codec_card.w / 2, 24), .caption, "AUDIO CODEC", .left, th.muted, th.surface);
-        txt(ctx, Rect.init(codec_card.x +| codec_card.w / 2, codec_card.y +| 10, codec_card.w / 2 -| pad_x, 24), .caption, app.bt.active_codec.label(), .right, th.ink, th.surface);
+        if (app.bt.active_codec == .ldac) {
+            const br_r = interaction.btLdacBitrateRect(lo, app.bt.device_count);
+            if (!br_r.isEmpty()) {
+                var br_bf: BufFmt = .{};
+                br_bf.str("LDAC: ");
+                br_bf.str(app.bt.ldac_bitrate.label());
+                drawPillBtn(ctx, br_r, .caption, br_bf.slice(), false, th.surface);
+            }
+        } else {
+            txt(ctx, Rect.init(codec_card.x +| codec_card.w / 2, codec_card.y +| 10, codec_card.w / 2 -| pad_x, 24), .caption, app.bt.active_codec.label(), .right, th.ink, th.surface);
+        }
         for (interaction.bt_codecs, 0..) |codec, c_idx| {
             const pr = interaction.btCodecPillRect(lo, app.bt.device_count, c_idx);
             drawPillBtn(ctx, pr, .caption, codec.label(), app.bt.active_codec == codec, th.surface);

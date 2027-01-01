@@ -24,6 +24,15 @@ pub const RefreshPreference = enum(u8) {
         };
     }
 
+    pub fn plainLabel(self: RefreshPreference) []const u8 {
+        return switch (self) {
+            .quality_gc16 => "Crisp",
+            .balanced_gc4 => "Balanced",
+            .fast_du => "Fast",
+            .ultra_a2 => "Turbo",
+        };
+    }
+
     pub fn shortCode(self: RefreshPreference) []const u8 {
         return switch (self) {
             .quality_gc16 => "GC16",
@@ -79,28 +88,150 @@ pub const DisplaySettings = struct {
     pub const max_gc16_cadence: u8 = 30;
     pub const min_sleep_s: u16 = 30;
     pub const max_sleep_s: u16 = 3600;
+    pub const sleep_presets_s = [_]u16{ 60, 180, 300, 600, 1800, 3600 };
+    pub const min_vcom_mv: i16 = -2500;
+    pub const max_vcom_mv: i16 = -500;
 
     refresh_pref: RefreshPreference = .quality_gc16,
     gc16_cadence_pages: u8 = 6,
     frontlight_warm_pct: u8 = 35,
     frontlight_cool_pct: u8 = 35,
+    frontlight_enabled: bool = true,
+    saved_warm_pct: u8 = 35,
+    saved_cool_pct: u8 = 35,
+    auto_frontlight: bool = false,
     sleep_timeout_s: u16 = 300,
+    theme_preset: ui_gfx.ThemePreset = .epaper_light,
+    rotation_deg: u16 = 0,
+    rotation_locked: bool = false,
+    sleep_mode: ui_gfx.sleep_screen.SleepMode = .book_cover,
+    vcom_mv: i16 = -1500,
+    gamma_idx: u8 = 1,
+    owner_note_buf: [64]u8 = @splat(0),
+    owner_note_len: u8 = 0,
 
     pub fn setWarmPct(self: *DisplaySettings, pct: u8) void {
         self.frontlight_warm_pct = @min(pct, 100);
+        if (self.frontlight_warm_pct > 0) {
+            self.frontlight_enabled = true;
+            self.saved_warm_pct = self.frontlight_warm_pct;
+        }
     }
 
     pub fn setCoolPct(self: *DisplaySettings, pct: u8) void {
         self.frontlight_cool_pct = @min(pct, 100);
+        if (self.frontlight_cool_pct > 0) {
+            self.frontlight_enabled = true;
+            self.saved_cool_pct = self.frontlight_cool_pct;
+        }
+    }
+
+    pub fn toggleFrontlight(self: *DisplaySettings) void {
+        if (self.frontlight_enabled and (self.frontlight_warm_pct > 0 or self.frontlight_cool_pct > 0)) {
+            self.saved_warm_pct = self.frontlight_warm_pct;
+            self.saved_cool_pct = self.frontlight_cool_pct;
+            self.frontlight_warm_pct = 0;
+            self.frontlight_cool_pct = 0;
+            self.frontlight_enabled = false;
+        } else {
+            self.frontlight_warm_pct = if (self.saved_warm_pct == 0 and self.saved_cool_pct == 0) 35 else self.saved_warm_pct;
+            self.frontlight_cool_pct = if (self.saved_warm_pct == 0 and self.saved_cool_pct == 0) 35 else self.saved_cool_pct;
+            self.frontlight_enabled = true;
+        }
     }
 
     pub fn setGc16Cadence(self: *DisplaySettings, pages: u8) void {
         self.gc16_cadence_pages = std.math.clamp(pages, min_gc16_cadence, max_gc16_cadence);
     }
 
+    pub fn stepGc16Cadence(self: *DisplaySettings, dir: i8) void {
+        const next: i16 = @as(i16, self.gc16_cadence_pages) + (if (dir > 0) @as(i16, 1) else -1);
+        self.gc16_cadence_pages = @intCast(std.math.clamp(next, min_gc16_cadence, max_gc16_cadence));
+    }
+
     pub fn setSleepTimeout(self: *DisplaySettings, seconds: u16) void {
         self.sleep_timeout_s = std.math.clamp(seconds, min_sleep_s, max_sleep_s);
     }
+
+    pub fn stepSleepTimeout(self: *DisplaySettings, dir: i8) void {
+        var idx: usize = 0;
+        for (sleep_presets_s, 0..) |p, i| {
+            if (self.sleep_timeout_s >= p) idx = i;
+        }
+        if (dir > 0) {
+            if (idx + 1 < sleep_presets_s.len) idx += 1;
+        } else if (dir < 0) {
+            if (idx > 0) idx -= 1;
+        }
+        self.sleep_timeout_s = sleep_presets_s[idx];
+    }
+
+    pub fn formatSleepTimeout(seconds: u16, out: []u8) []const u8 {
+        if (seconds >= 3600) return "Never";
+        var w = ui_gfx.fmt.SliceWriter.init(out);
+        if (seconds >= 60 and (seconds % 60) == 0) {
+            w.writeUint(seconds / 60);
+            w.writeSlice(" min");
+        } else {
+            w.writeUint(seconds);
+            w.writeSlice(" sec");
+        }
+        return if (w.overflowed) out[0..0] else w.written();
+    }
+
+    pub fn cycleThemePreset(self: *DisplaySettings) void {
+        self.theme_preset = self.theme_preset.next();
+    }
+
+    pub fn rotateCw(self: *DisplaySettings) void {
+        self.rotation_deg = (self.rotation_deg + 90) % 360;
+    }
+
+    pub fn cycleSleepMode(self: *DisplaySettings) void {
+        const next_int: u8 = (@backingInt(self.sleep_mode) + 1) % 4;
+        self.sleep_mode = @fromBackingInt(@intCast(next_int));
+    }
+
+    pub fn sleepModeLabel(self: *const DisplaySettings) []const u8 {
+        return switch (self.sleep_mode) {
+            .book_cover => "Book Cover",
+            .minimal_card => "Minimal Clock",
+            .progress_focus => "Progress Ring",
+            .custom_message => "Owner Note",
+        };
+    }
+
+    pub fn stepVcomMv(self: *DisplaySettings, dir: i8) void {
+        const delta: i16 = if (dir > 0) 50 else -50;
+        self.vcom_mv = std.math.clamp(self.vcom_mv + delta, min_vcom_mv, max_vcom_mv);
+    }
+
+    pub fn cycleGamma(self: *DisplaySettings) void {
+        self.gamma_idx = (self.gamma_idx + 1) % 3;
+    }
+
+    pub fn gammaLabel(self: *const DisplaySettings) []const u8 {
+        return switch (self.gamma_idx) {
+            0 => "Soft",
+            1 => "Standard",
+            else => "Crisp",
+        };
+    }
+
+    pub fn ownerNote(self: *const DisplaySettings) []const u8 {
+        return self.owner_note_buf[0..self.owner_note_len];
+    }
+
+    pub fn setOwnerNote(self: *DisplaySettings, note: []const u8) void {
+        self.owner_note_len = ui_gfx.copyBounded(self.owner_note_buf.len, &self.owner_note_buf, note);
+    }
+};
+
+/// Zero-heap platform hook syncing Settings -> Display knobs to Reader, Compositor,
+/// PowerGovernor, EPD driver, OrientationManager, and `DEVICE.JSN` persistence (`RA8FW-2390`/`2559`).
+pub const DisplayControlHook = struct {
+    ctx: ?*anyopaque = null,
+    onDisplayChanged: ?*const fn (ctx: ?*anyopaque, disp: *const DisplaySettings) void = null,
 };
 
 pub const ChargeState = enum(u8) {
@@ -168,6 +299,7 @@ pub const PowerStatus = struct {
     health_pct: ?u8 = null,
     cycle_count: ?u16 = null,
     time_to_empty_min: ?u16 = null,
+    time_to_full_min: ?u16 = null,
     charge_state: ?ChargeState = null,
     charge_limit_80_pct: bool = false,
     pd_voltage: PdVoltage = .none,
@@ -175,6 +307,28 @@ pub const PowerStatus = struct {
     pd_watts: ?u16 = null,
     desktop_amp_capable: bool = false,
     usb_vbus_present: bool = false,
+    battery_bypass_active: bool = false,
+
+    pub fn packPowerMw(self: *const PowerStatus) ?i32 {
+        const mv = self.pack_mv orelse return null;
+        const ma = self.current_ma orelse return null;
+        return @divTrunc(@as(i32, mv) * @as(i32, ma), 1000);
+    }
+
+    /// Formats battery power directionally (`"+3.20 W chg"` / `"1.85 W draw"` / `"0.00 W idle"`).
+    pub fn formatDirectionalPower(mw_opt: ?i32, out: []u8) []const u8 {
+        const mw = mw_opt orelse return "-- W";
+        var w = ui_gfx.fmt.SliceWriter.init(out);
+        const abs_mw: u32 = @abs(mw);
+        if (mw > 25) w.writeByte('+');
+        const whole_w = abs_mw / 1000;
+        const centi_w = (abs_mw % 1000 + 5) / 10;
+        w.writeUint(whole_w);
+        w.writeByte('.');
+        w.writeUintPad(@min(centi_w, 99), 2, '0');
+        w.writeSlice(if (mw > 25) " W chg" else if (mw < -25) " W draw" else " W idle");
+        return if (w.overflowed) out[0..0] else w.written();
+    }
 
     pub fn isCharging(self: *const PowerStatus) bool {
         return if (self.charge_state) |cs| cs.isCharging() else false;
@@ -235,8 +389,27 @@ pub const ClearCachesHook = struct {
     clearCaches: ?*const fn (ctx: ?*anyopaque) bool = null,
 };
 
+/// Zero-heap platform hook for microSD eject, remount, USB MSC drive mode, and format (`RA8FW-2392`/`2387`).
+pub const StorageControlHook = struct {
+    ctx: ?*anyopaque = null,
+    ejectSd: ?*const fn (ctx: ?*anyopaque) bool = null,
+    remountSd: ?*const fn (ctx: ?*anyopaque) bool = null,
+    toggleUsbMsc: ?*const fn (ctx: ?*anyopaque, enable: bool) bool = null,
+    enterUsbDfu: ?*const fn (ctx: ?*anyopaque) bool = null,
+};
+
+/// Zero-heap platform hook for real RTC wall-clock, SNTP sync, and OOBE relaunch (`RA8FW-2383`/`2539`).
+pub const ClockControlHook = struct {
+    ctx: ?*anyopaque = null,
+    onClockUpdated: ?*const fn (ctx: ?*anyopaque, clock: *const ClockInfo) void = null,
+    requestSntpSync: ?*const fn (ctx: ?*anyopaque) bool = null,
+    openSetupWizard: ?*const fn (ctx: ?*anyopaque) void = null,
+};
+
 /// Human-readable RTC clock & timezone telemetry (`year == null` until RTC is synced/set).
 pub const ClockInfo = struct {
+    pub const tz_presets_min = [_]i16{ -480, -420, -360, -300, 0, 60, 120, 330, 480, 540 };
+
     year: ?u16 = null,
     month: u8 = 1,
     day: u8 = 1,
@@ -246,6 +419,70 @@ pub const ClockInfo = struct {
     tz_label_buf: [16]u8 = @splat(0),
     tz_label_len: u8 = 0,
     rtc_synced: bool = false,
+    clock_24h: bool = true,
+    temp_fahrenheit: bool = false,
+    simple_mode: bool = true,
+    volume_0_100: bool = true,
+    pin_enabled: bool = false,
+    pin_code: [4]u8 = .{ '0', '0', '0', '0' },
+
+    pub fn formatTimeShort(self: *const ClockInfo, out: []u8) []const u8 {
+        if (self.year == null) return "--:--";
+        var w = ui_gfx.fmt.SliceWriter.init(out);
+        const h24 = @min(self.hour, 23);
+        const min = @min(self.minute, 59);
+        if (self.clock_24h) {
+            w.writeUintPad(h24, 2, '0');
+            w.writeByte(':');
+            w.writeUintPad(min, 2, '0');
+        } else {
+            const h12: u8 = if (h24 % 12 == 0) 12 else h24 % 12;
+            w.writeUint(h12);
+            w.writeByte(':');
+            w.writeUintPad(min, 2, '0');
+            w.writeSlice(if (h24 >= 12) " PM" else " AM");
+        }
+        return if (w.overflowed) out[0..0] else w.written();
+    }
+
+    pub fn stepHour(self: *ClockInfo, delta: i8) void {
+        if (self.year == null) {
+            self.year = 2027;
+            self.month = 1;
+            self.day = 1;
+        }
+        const cur: i16 = @intCast(@min(self.hour, 23));
+        self.hour = @intCast(@mod(cur + delta, 24));
+        self.rtc_synced = true;
+    }
+
+    pub fn stepMinute(self: *ClockInfo, delta: i8) void {
+        if (self.year == null) {
+            self.year = 2027;
+            self.month = 1;
+            self.day = 1;
+        }
+        const cur: i16 = @intCast(@min(self.minute, 59));
+        self.minute = @intCast(@mod(cur + delta, 60));
+        self.rtc_synced = true;
+    }
+
+    pub fn cycleTzPreset(self: *ClockInfo, dir: i8) void {
+        var idx: usize = 4; // UTC default
+        for (tz_presets_min, 0..) |p, i| {
+            if (p == self.tz_offset_min) {
+                idx = i;
+                break;
+            }
+        }
+        if (dir >= 0) {
+            idx = (idx + 1) % tz_presets_min.len;
+        } else {
+            idx = (idx + tz_presets_min.len - 1) % tz_presets_min.len;
+        }
+        self.tz_offset_min = tz_presets_min[idx];
+        self.tz_label_len = 0;
+    }
 
     pub fn setTzLabel(self: *ClockInfo, label: []const u8) void {
         self.tz_label_len = ui_gfx.copyBounded(self.tz_label_buf.len, &self.tz_label_buf, label);
@@ -338,6 +575,7 @@ pub const StorageInfo = struct {
     sd_other_mib: u32 = 0,
     nor_total_mib: ?u32 = null,
     nor_used_mib: ?u32 = null,
+    usb_msc_active: bool = false,
 
     pub fn sdUsedMib(self: *const StorageInfo) u32 {
         if (!self.stats_valid or !self.sd_mounted) return 0;
@@ -381,6 +619,12 @@ pub const StorageInfo = struct {
     pub fn safeEjectSd(self: *StorageInfo) bool {
         if (!self.sd_mounted) return false;
         self.sd_mounted = false;
+        return true;
+    }
+
+    pub fn remountSd(self: *StorageInfo) bool {
+        if (!self.sd_present or self.sd_mounted) return false;
+        self.sd_mounted = true;
         return true;
     }
 };
@@ -440,6 +684,21 @@ pub const ThermalTelemetry = struct {
 
     pub fn formatOptTempC(temp_dc: ?i16, out: []u8) []const u8 {
         return if (temp_dc) |v| formatTempC(v, out) else "--.- C";
+    }
+
+    pub fn formatTempF(temp_dc: i16, out: []u8) []const u8 {
+        // F_tenths = (C_tenths * 9) / 5 + 320
+        const f_dc: i32 = @divTrunc(@as(i32, temp_dc) * 9, 5) + 320;
+        const clamped: i16 = @intCast(std.math.clamp(f_dc, std.math.minInt(i16), std.math.maxInt(i16)));
+        var w = ui_gfx.fmt.SliceWriter.init(out);
+        w.writeSignedDeci(clamped, false);
+        w.writeSlice(" F");
+        return if (w.overflowed) out[0..0] else w.written();
+    }
+
+    pub fn formatOptTemp(temp_dc: ?i16, fahrenheit: bool, out: []u8) []const u8 {
+        if (!fahrenheit) return formatOptTempC(temp_dc, out);
+        return if (temp_dc) |v| formatTempF(v, out) else "--.- F";
     }
 };
 

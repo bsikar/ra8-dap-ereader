@@ -20,6 +20,26 @@ pub const Theme = theme_mod.Theme;
 pub const FontRole = theme_mod.FontRole;
 pub const IconKind = icons.IconKind;
 
+pub const min_touch_compact_px: u16 = 44;
+pub const min_touch_standard_px: u16 = 56;
+pub const min_touch_full_px: u16 = 72;
+pub const min_touch_large_px: u16 = 96;
+
+/// Expands a control's interactive hitbox symmetrically outward to at least `min_px`
+/// along both axes while clamping safely within `[0, bounds_w) x [0, bounds_h)`.
+pub fn expandTouchHitbox(r: Rect, min_px: u16, bounds_w: u16, bounds_h: u16) Rect {
+    if (r.isEmpty()) return .{};
+    const target_w: u16 = @min(@max(r.w, min_px), bounds_w);
+    const target_h: u16 = @min(@max(r.h, min_px), bounds_h);
+    const dw: u16 = target_w -| r.w;
+    const dh: u16 = target_h -| r.h;
+    var x: u16 = r.x -| (dw / 2);
+    var y: u16 = r.y -| (dh / 2);
+    if (x +| target_w > bounds_w) x = bounds_w -| target_w;
+    if (y +| target_h > bounds_h) y = bounds_h -| target_h;
+    return Rect.init(x, y, target_w, target_h);
+}
+
 pub const StepperRects = struct {
     minus: Rect = .{},
     plus: Rect = .{},
@@ -140,11 +160,13 @@ pub fn drawModalFrame(ctx: RenderCtx, rect: Rect, title: []const u8, subtitle: ?
     if (r.w < 40 or r.h < 48) return;
 
     const th = ctx.theme;
-    prim.fillRectScrim(ctx.surf, Rect.init(0, 0, w, h));
+    if (!th.no_dither) {
+        prim.fillRectSoftTint(ctx.surf, Rect.init(0, 0, w, h), th.isDark());
+    }
 
     const rad = @min(th.radius_card, @min(r.w / 4, r.h / 4));
-    prim.drawCardElevated(ctx.surf, r, rad, th.bg, th.border_strong, th.card_elevation);
-    prim.strokeRoundedRect(ctx.surf, r, rad, 2, th.border_strong);
+    prim.drawCardElevated(ctx.surf, r, rad, th.bg, th.border_strong, if (th.no_dither) 0 else th.card_elevation);
+    prim.strokeRoundedRect(ctx.surf, r, rad, @max(th.border_width, 2), th.border_strong);
 
     const pad_x: u16 = @min(20, r.w / 6);
     const inner_w = r.w -| (pad_x * 2);
@@ -172,6 +194,88 @@ pub fn drawModalFrame(ctx: RenderCtx, rect: Rect, title: []const u8, subtitle: ?
 
     if (rule_y + 2 < r.bottom() and inner_w > 0) {
         prim.drawRule(ctx.surf, r.x +| pad_x, rule_y, inner_w, th.border, false);
+    }
+}
+
+/// Draws a high-visibility monochrome E-Ink danger badge (inverted solid pill + warning triangle)
+/// so destructive actions and critical alerts remain unmistakable without color.
+pub fn drawDangerBadge(ctx: RenderCtx, rect: Rect, label: []const u8) void {
+    const r = rect.clamp(ctx.surf.width(), ctx.surf.height());
+    if (r.w < 32 or r.h < 22) return;
+    const th = ctx.theme;
+    const rad = @min(th.radius_pill, r.h / 2);
+    prim.fillRoundedRect(ctx.surf, r, rad, th.accent);
+    prim.strokeRoundedRect(ctx.surf, r, rad, 2, th.border_strong);
+    const icon_sz: u16 = @min(@max(r.h -| 14, 14), 22);
+    const ix = r.x +| 10;
+    const iy = r.y +| (r.h -| icon_sz) / 2;
+    icons.drawIcon(ctx.surf, .warning, ix, iy, icon_sz, th.accent_fg, th.accent);
+    const lx = ix +| icon_sz +| 6;
+    if (label.len > 0 and lx + 8 < r.right()) {
+        const lbl_r = Rect.init(lx, r.y, r.right() -| (lx +| 8), r.h);
+        const sp = ctx.fontSpec(.caption);
+        font.drawTextAlignedPx(ctx.surf, sp.px_height, true, lbl_r, label, .center, th.accent_fg, th.accent);
+    }
+}
+
+/// Draws a double-stroked monochrome danger callout banner with an inverted warning badge header.
+pub fn drawDangerBanner(ctx: RenderCtx, rect: Rect, title: []const u8, body: []const u8) void {
+    const r = rect.clamp(ctx.surf.width(), ctx.surf.height());
+    if (r.w < 64 or r.h < 44) return;
+    const th = ctx.theme;
+    const rad = @min(th.radius_card, r.h / 3);
+    prim.fillRoundedRect(ctx.surf, r, rad, th.bg);
+    prim.strokeRoundedRect(ctx.surf, r, rad, 3, th.border_strong);
+    if (r.w > 14 and r.h > 14) {
+        prim.strokeRoundedRect(ctx.surf, r.inset(5), @min(rad -| 3, r.h / 4), 1, th.border_strong);
+    }
+    const icon_sz: u16 = @min(@as(u16, 26), r.h -| 18);
+    const ix = r.x +| 16;
+    const iy = r.y +| 14;
+    icons.drawIcon(ctx.surf, .warning, ix, iy, icon_sz, th.ink, th.bg);
+    const tx = ix +| icon_sz +| 10;
+    const tw = r.right() -| (tx +| 16);
+    if (title.len > 0 and tw > 16) {
+        const sp = ctx.fontSpec(.body);
+        font.drawTextAlignedPx(ctx.surf, sp.px_height, true, Rect.init(tx, r.y +| 10, tw, 30), title, .left, th.ink, th.bg);
+    }
+    if (body.len > 0 and tw > 16 and r.h >= 64) {
+        const csp = ctx.fontSpec(.caption);
+        _ = font.drawTextWrappedPx(ctx.surf, csp.px_height, false, Rect.init(tx, r.y +| 42, tw, r.h -| 50), body, .left, th.ink_soft, th.bg, 4);
+    }
+}
+
+/// Draws a destructive-action modal frame with double-stroke border and inverted danger header bar.
+pub fn drawDangerModalFrame(ctx: RenderCtx, rect: Rect, title: []const u8, subtitle: ?[]const u8) void {
+    const w = ctx.surf.width();
+    const h = ctx.surf.height();
+    const r = rect.clamp(w, h);
+    if (r.w < 48 or r.h < 64) return;
+    const th = ctx.theme;
+    if (!th.no_dither) {
+        prim.fillRectSoftTint(ctx.surf, Rect.init(0, 0, w, h), th.isDark());
+    }
+    const rad = @min(th.radius_card, @min(r.w / 4, r.h / 4));
+    prim.fillRoundedRect(ctx.surf, r, rad, th.bg);
+    prim.strokeRoundedRect(ctx.surf, r, rad, 3, th.border_strong);
+    if (r.w > 16 and r.h > 16) {
+        prim.strokeRoundedRect(ctx.surf, r.inset(5), @min(rad -| 3, r.h / 4), 1, th.border_strong);
+    }
+    const hdr_h: u16 = @min(@as(u16, 56), r.h / 2);
+    const hdr = Rect.init(r.x +| 8, r.y +| 8, r.w -| 16, hdr_h);
+    prim.fillRoundedRect(ctx.surf, hdr, @min(rad -| 4, hdr_h / 2), th.accent);
+    const icon_sz: u16 = @min(@as(u16, 26), hdr.h -| 12);
+    icons.drawIcon(ctx.surf, .warning, hdr.x +| 14, hdr.y +| (hdr.h -| icon_sz) / 2, icon_sz, th.accent_fg, th.accent);
+    const tx = hdr.x +| 14 +| icon_sz +| 10;
+    if (title.len > 0 and tx + 10 < hdr.right()) {
+        const sp = ctx.fontSpec(.body);
+        font.drawTextAlignedPx(ctx.surf, sp.px_height, true, Rect.init(tx, hdr.y, hdr.right() -| (tx +| 10), hdr.h), title, .left, th.accent_fg, th.accent);
+    }
+    if (subtitle) |sub| {
+        if (sub.len > 0 and hdr.bottom() + 26 < r.bottom()) {
+            const sub_sp = ctx.fontSpec(.caption);
+            font.drawTextAlignedPx(ctx.surf, sub_sp.px_height, false, Rect.init(r.x +| 18, hdr.bottom() +| 8, r.w -| 36, 26), sub, .left, th.ink_soft, th.bg);
+        }
     }
 }
 
@@ -549,6 +653,30 @@ test "chrome components render with 0 OOB and high contrast in epaper_light" {
         drawModalFrame(ctx, Rect.init(60, 160, 320, 180), "Confirm", null);
         drawEmptyState(ctx, Rect.init(20, 240, 240, 180), .book, "No Books", null, null, null);
 
+        try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    }
+}
+
+test "RA8FW-2533 & RA8FW-2534: monochrome danger chrome and expandTouchHitbox >=44px" {
+    const small = Rect.init(10, 10, 28, 28);
+    const expanded = expandTouchHitbox(small, min_touch_compact_px, 400, 400);
+    try std.testing.expect(expanded.w >= min_touch_compact_px and expanded.h >= min_touch_compact_px);
+    try std.testing.expect(expanded.contains(15, 15));
+
+    // Edge clamping stays inside bounds.
+    const edge = expandTouchHitbox(Rect.init(390, 390, 10, 10), min_touch_standard_px, 400, 400);
+    try std.testing.expectEqual(@as(u16, 400), edge.right());
+    try std.testing.expectEqual(@as(u16, 400), edge.bottom());
+    try std.testing.expectEqual(@as(u16, min_touch_standard_px), edge.w);
+
+    var fb: [(320 * 240) / 2]u8 = undefined;
+    var surf = Surface.init(320, 240, &fb, .gray4);
+    for ([_]Theme{ Theme.epaper_light, Theme.epaper_dark, Theme.high_contrast_light, Theme.high_contrast_dark }) |th| {
+        const ctx = RenderCtx{ .surf = &surf, .theme = &th };
+        surf.clear(th.bg);
+        drawDangerBadge(ctx, Rect.init(16, 12, 160, 36), "FACTORY RESET");
+        drawDangerBanner(ctx, Rect.init(16, 56, 288, 72), "Destructive Action", "Erases settings and media.");
+        drawDangerModalFrame(ctx, Rect.init(24, 24, 272, 192), "Confirm Reset", "Cannot be undone");
         try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
     }
 }

@@ -15,6 +15,34 @@ pub const max_name_len: usize = 40;
 pub const max_bt_addr_len: usize = 17;
 pub const max_ip_len: usize = 20;
 
+pub const LdacBitrate = enum(u8) {
+    abr = 0,
+    kbps_330 = 1,
+    kbps_660 = 2,
+    kbps_990 = 3,
+
+    pub fn label(self: LdacBitrate) []const u8 {
+        return switch (self) {
+            .abr => "Adaptive",
+            .kbps_330 => "330k",
+            .kbps_660 => "660k",
+            .kbps_990 => "990k",
+        };
+    }
+
+    pub fn next(self: LdacBitrate) LdacBitrate {
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
+    }
+};
+
+pub const wifi_country_codes = [_][2]u8{
+    .{ 'U', 'S' },
+    .{ 'E', 'U' },
+    .{ 'J', 'P' },
+    .{ 'G', 'B' },
+    .{ 'A', 'U' },
+};
+
 /// Zero-heap platform hook routing Settings Wi-Fi/BT UI actions to real
 /// `SCI0` (ESP32-C6) / `SCI5` (FSC-BT1058) AT commands and power pins.
 /// All callbacks are optional; unbound callbacks preserve honest local behavior.
@@ -24,11 +52,14 @@ pub const RadioControlHook = struct {
     scanWifi: ?*const fn (ctx: ?*anyopaque) bool = null,
     joinWifi: ?*const fn (ctx: ?*anyopaque, ssid: []const u8, passphrase: []const u8) bool = null,
     leaveWifi: ?*const fn (ctx: ?*anyopaque) bool = null,
+    setWifiCountry: ?*const fn (ctx: ?*anyopaque, country: []const u8) bool = null,
     toggleBt: ?*const fn (ctx: ?*anyopaque, enable: bool) bool = null,
     scanBt: ?*const fn (ctx: ?*anyopaque) bool = null,
     connectBt: ?*const fn (ctx: ?*anyopaque, addr_or_name: []const u8) bool = null,
     disconnectBt: ?*const fn (ctx: ?*anyopaque) bool = null,
+    unpairBt: ?*const fn (ctx: ?*anyopaque, addr_or_name: []const u8) bool = null,
     selectCodec: ?*const fn (ctx: ?*anyopaque, codec: BtCodec) bool = null,
+    setLdacBitrate: ?*const fn (ctx: ?*anyopaque, mode: LdacBitrate) bool = null,
 };
 
 pub const WifiSecurity = enum(u8) {
@@ -121,6 +152,16 @@ pub const WifiSettings = struct {
     snr_db: ?u8 = null,
     channel: ?u8 = null,
     link_rate_mbps: ?u16 = null,
+    country_idx: u8 = 0,
+
+    pub fn countryCode(self: *const WifiSettings) []const u8 {
+        return &wifi_country_codes[@min(self.country_idx, wifi_country_codes.len - 1)];
+    }
+
+    pub fn cycleCountryCode(self: *WifiSettings) []const u8 {
+        self.country_idx = @intCast((self.country_idx + 1) % wifi_country_codes.len);
+        return self.countryCode();
+    }
 
     pub fn init() WifiSettings {
         return .{};
@@ -439,7 +480,10 @@ pub const BluetoothSettings = struct {
     devices: [max_bt_devices]BtDevice = @splat(.{}),
     device_count: usize = 0,
     selected_index: usize = 0,
+    scroll_offset: usize = 0,
     active_codec: BtCodec = .ldac,
+    ldac_bitrate: LdacBitrate = .abr,
+    sink_mode_enabled: bool = false,
     rssi_dbm: ?i8 = null,
     tx_power_dbm: ?i8 = null,
     snr_db: ?u8 = null,
@@ -526,7 +570,33 @@ pub const BluetoothSettings = struct {
     pub fn clearDevices(self: *BluetoothSettings) void {
         self.device_count = 0;
         self.selected_index = 0;
+        self.scroll_offset = 0;
         self.clearRadioTelemetry();
+    }
+
+    pub fn clampScrollOffset(self: *BluetoothSettings, visible_rows: usize) void {
+        if (visible_rows == 0 or self.device_count <= visible_rows) {
+            self.scroll_offset = 0;
+            return;
+        }
+        const max_off = self.device_count - visible_rows;
+        if (self.scroll_offset > max_off) self.scroll_offset = max_off;
+    }
+
+    pub fn pagePrev(self: *BluetoothSettings, visible_rows: usize) bool {
+        self.clampScrollOffset(visible_rows);
+        if (visible_rows == 0 or self.scroll_offset == 0) return false;
+        self.scroll_offset = self.scroll_offset -| visible_rows;
+        return true;
+    }
+
+    pub fn pageNext(self: *BluetoothSettings, visible_rows: usize) bool {
+        self.clampScrollOffset(visible_rows);
+        if (visible_rows == 0 or self.device_count <= visible_rows) return false;
+        const max_off = self.device_count - visible_rows;
+        if (self.scroll_offset >= max_off) return false;
+        self.scroll_offset = @min(self.scroll_offset + visible_rows, max_off);
+        return true;
     }
 
     pub fn addDevice(

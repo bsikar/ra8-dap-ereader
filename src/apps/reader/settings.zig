@@ -14,18 +14,27 @@ pub const max_font_size_pt: u8 = 48;
 pub const default_font_size_pt: u8 = 16;
 
 pub const min_margin_px: u16 = 0;
-pub const max_margin_px: u16 = 120;
+pub const max_margin_px: u16 = 240;
 pub const default_margin_h_px: u16 = 48;
 pub const default_margin_v_px: u16 = 56;
 
 pub const min_line_spacing_pct: u16 = 100;
-pub const max_line_spacing_pct: u16 = 220;
+pub const max_line_spacing_pct: u16 = 250;
 pub const default_line_spacing_pct: u16 = 135;
 
 pub const min_para_spacing_px: u8 = 0;
-pub const max_para_spacing_px: u8 = 24;
+pub const max_para_spacing_px: u8 = 48;
 pub const default_para_spacing_px: u8 = 12;
 pub const step_para_spacing_px: u8 = 4;
+
+pub const min_letter_spacing_px: u8 = 0;
+pub const max_letter_spacing_px: u8 = 8;
+pub const default_letter_spacing_px: u8 = 0;
+
+pub const min_word_spacing_pct: u16 = 100;
+pub const max_word_spacing_pct: u16 = 220;
+pub const default_word_spacing_pct: u16 = 100;
+pub const step_word_spacing_pct: u16 = 15;
 
 pub const step_margin_h_min_px: u16 = 16;
 pub const step_margin_h_max_px: u16 = 120;
@@ -346,6 +355,8 @@ pub const ReaderSettings = struct {
     margins: Margins = .{},
     line_spacing_pct: u16 = default_line_spacing_pct,
     para_spacing_px: u8 = default_para_spacing_px,
+    letter_spacing_px: u8 = default_letter_spacing_px,
+    word_spacing_pct: u16 = default_word_spacing_pct,
     text_align: TextAlignment = .justified,
     footer_style: FooterStyle = .full,
     footer_info_mode: FooterInfoMode = .page_count,
@@ -385,6 +396,8 @@ pub const ReaderSettings = struct {
         self.margins = self.margins.clamped();
         self.line_spacing_pct = std.math.clamp(self.line_spacing_pct, min_line_spacing_pct, max_line_spacing_pct);
         self.para_spacing_px = std.math.clamp(self.para_spacing_px, min_para_spacing_px, max_para_spacing_px);
+        self.letter_spacing_px = std.math.clamp(self.letter_spacing_px, min_letter_spacing_px, max_letter_spacing_px);
+        self.word_spacing_pct = std.math.clamp(self.word_spacing_pct, min_word_spacing_pct, max_word_spacing_pct);
         self.frontlight.brightness_pct = @min(self.frontlight.brightness_pct, 100);
         self.frontlight.warmth_pct = @min(self.frontlight.warmth_pct, 100);
         self.gc16_cadence = @min(self.gc16_cadence, max_gc16_cadence);
@@ -487,6 +500,34 @@ pub const ReaderSettings = struct {
         self.dirty = true;
     }
 
+    pub fn stepLetterSpacing(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const next: i16 = @as(i16, self.letter_spacing_px) + (if (dir > 0) @as(i16, 1) else -1);
+        self.letter_spacing_px = @intCast(std.math.clamp(next, min_letter_spacing_px, max_letter_spacing_px));
+        self.dirty = true;
+    }
+
+    pub fn stepWordSpacing(self: *ReaderSettings, dir: i8) void {
+        if (dir == 0) return;
+        const delta: i32 = if (dir > 0) step_word_spacing_pct else -@as(i32, step_word_spacing_pct);
+        const next: i32 = @as(i32, self.word_spacing_pct) + delta;
+        self.word_spacing_pct = @intCast(std.math.clamp(next, min_word_spacing_pct, max_word_spacing_pct));
+        self.dirty = true;
+    }
+
+    /// One-tap Dyslexia-friendly reading preset (WCAG 1.4.12 spacing + ragged-left alignment + narrower column).
+    pub fn applyDyslexiaPreset(self: *ReaderSettings) void {
+        self.font_family = .dyslexic;
+        self.font_size_pt = @max(self.font_size_pt, 18);
+        self.setTextAlign(.left);
+        self.line_spacing_pct = 160;
+        self.para_spacing_px = 24;
+        self.letter_spacing_px = 2;
+        self.word_spacing_pct = 130;
+        self.margins = .{ .top = 72, .bottom = 72, .left = 120, .right = 120 };
+        self.dirty = true;
+    }
+
     pub fn setUniformMargins(self: *ReaderSettings, px: u16) void {
         const clamped = std.math.clamp(px, min_margin_px, max_margin_px);
         self.margins = .{ .top = clamped, .bottom = clamped, .left = clamped, .right = clamped };
@@ -551,7 +592,7 @@ pub const ReaderSettings = struct {
         const slice = std.fmt.bufPrint(
             out,
             "{{\"v\":{d},\"font\":\"{s}\",\"size\":{d},\"mt\":{d},\"mb\":{d},\"ml\":{d},\"mr\":{d}," ++
-                "\"ls\":{d},\"ps\":{d},\"align\":\"{s}\",\"footer\":\"{s}\",\"finfo\":\"{s}\"," ++
+                "\"ls\":{d},\"ps\":{d},\"lsp\":{d},\"wsp\":{d},\"align\":\"{s}\",\"footer\":\"{s}\",\"finfo\":\"{s}\"," ++
                 "\"sb\":{s},\"bold\":{s},\"dark\":{s},\"fl_p\":\"{s}\",\"fl_b\":{d},\"fl_w\":{d},\"gc16\":{d}," ++
                 "\"rtl\":{s},\"tap\":\"{s}\",\"just\":{s},\"prog\":{s},\"clk\":{s},\"crop\":{s}," ++
                 "\"du\":{s},\"a2\":{s}}}",
@@ -565,6 +606,8 @@ pub const ReaderSettings = struct {
                 norm.margins.right,
                 norm.line_spacing_pct,
                 norm.para_spacing_px,
+                norm.letter_spacing_px,
+                norm.word_spacing_pct,
                 norm.text_align.name(),
                 norm.footer_style.name(),
                 norm.footer_info_mode.name(),
@@ -617,6 +660,8 @@ pub const ReaderSettings = struct {
                 (parseJsonU8(trimmed, "ps") orelse return error.InvalidJson)
             else
                 default_para_spacing_px,
+            .letter_spacing_px = parseJsonU8(trimmed, "lsp") orelse default_letter_spacing_px,
+            .word_spacing_pct = parseJsonU16(trimmed, "wsp") orelse default_word_spacing_pct,
             .text_align = if (ver == SETTINGS_VERSION)
                 try TextAlignment.fromName(extractJsonStr(trimmed, "align") orelse return error.InvalidJson)
             else
@@ -1008,6 +1053,31 @@ test "ReaderSettings dirty tracking hooks and serialize/deserialize aliases" {
     const n = try s.serialize(&buf);
     const dec = try ReaderSettings.deserialize(buf[0..n]);
     try std.testing.expect(!dec.isDirty());
+    s.clearDirty();
+    try std.testing.expectEqual(s, dec);
+}
+
+test "RA8FW-2534: dyslexia spacing controls, expanded bounds, and 1-tap preset round-trip" {
+    var s = ReaderSettings.defaults();
+    s.applyDyslexiaPreset();
+    try std.testing.expectEqual(FontFamily.dyslexic, s.font_family);
+    try std.testing.expectEqual(TextAlignment.left, s.text_align);
+    try std.testing.expect(!s.isJustified());
+    try std.testing.expectEqual(@as(u8, 2), s.letter_spacing_px);
+    try std.testing.expectEqual(@as(u16, 130), s.word_spacing_pct);
+    try std.testing.expectEqual(@as(u16, 160), s.line_spacing_pct);
+    try std.testing.expectEqual(@as(u8, 24), s.para_spacing_px);
+
+    for (0..12) |_| s.stepLetterSpacing(1);
+    try std.testing.expectEqual(max_letter_spacing_px, s.letter_spacing_px);
+    for (0..12) |_| s.stepWordSpacing(1);
+    try std.testing.expectEqual(max_word_spacing_pct, s.word_spacing_pct);
+    s.setUniformMargins(240);
+    try std.testing.expectEqual(@as(u16, 240), s.margins.left);
+
+    var buf: [ENCODED_LEN]u8 = undefined;
+    const n = try s.encode(&buf);
+    const dec = try ReaderSettings.decode(buf[0..n]);
     s.clearDirty();
     try std.testing.expectEqual(s, dec);
 }

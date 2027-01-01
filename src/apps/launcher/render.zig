@@ -15,6 +15,7 @@ const launcher_app = @import("app.zig");
 const recent = @import("recent.zig");
 const registry = @import("registry.zig");
 const status_bar = @import("status_bar.zig");
+const oobe = @import("oobe.zig");
 
 const Color = ui_gfx.Color;
 const Rect = ui_gfx.Rect;
@@ -34,17 +35,17 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
     if (w == 0 or h == 0) {
         return .{ .shade_open = app.shade.open };
     }
+    if (app.oobe.active) {
+        oobe.draw(&app.oobe, ctx);
+        return .{ .shade_open = false };
+    }
     const lo = layout.Layout.compute(w, h, ctx.theme.pad_screen);
     const latest_book = findLatestActivity(app, .book_read);
     const latest_photo = findLatestActivity(app, .photo_capture);
-    // 0. Subtle top pull-down handle cue for Quick Controls
-    if (!lo.home_pull_handle.isEmpty()) {
-        ui_gfx.fillRoundedRect(ctx.surf, lo.home_pull_handle, 3, ctx.theme.border_strong);
-    }
-    // 1. 2x2 Tactile Core App Cards
+    // 1. 2x2 Tactile Core App Cards (only draw heavy HW focus ring when navigating via physical keys)
     var core_drawn: usize = 0;
     for (app.reg.entries[0..@min(app.reg.count, 4)], 0..) |*entry, i| {
-        const sel = (i == app.reg.selected_index);
+        const sel = app.nav_focus_visible and (i == app.reg.selected_index);
         drawCoreAppCard(app, ctx, lo.core_cards[i], lo.compact, entry, sel, latest_book, latest_photo);
         core_drawn += 1;
     }
@@ -66,7 +67,7 @@ pub fn draw(app: *const launcher_app.LauncherApp, ctx: RenderCtx) RenderStats {
     if (!lo.files_card.isEmpty()) {
         if (app.reg.findIndex("files")) |fidx| {
             const entry = &app.reg.entries[fidx];
-            drawFilesAppCard(ctx, lo.files_card, lo.compact, entry, fidx == app.reg.selected_index);
+            drawFilesAppCard(ctx, lo.files_card, lo.compact, entry, app.nav_focus_visible and fidx == app.reg.selected_index);
             core_drawn += 1;
         }
     }
@@ -296,12 +297,13 @@ fn drawFwappSection(
 ) usize {
     const th = ctx.theme;
     ui_gfx.drawRule(ctx.surf, lo.mid_header.x, lo.mid_rule_y, lo.mid_header.w, th.border, false);
-    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, "MPU SANDBOX APPS", .left, th.muted, th.bg);
+    const sec_lbl = if (app.shade.simple_mode) "INSTALLED APPS" else "MPU SANDBOX APPS";
+    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_left, sec_lbl, .left, th.muted, th.bg);
     if (!lo.mid_header_right.isEmpty()) {
         var cbuf: [24]u8 = undefined;
         var cw = ui_gfx.fmt.SliceWriter.init(&cbuf);
         cw.writeUint(fwapp_total);
-        cw.writeSlice(" .FWAPP");
+        cw.writeSlice(if (app.shade.simple_mode) " APPS" else " .FWAPP");
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.mid_header_right, cw.written(), .right, th.muted, th.bg);
     }
     var drawn: usize = 0;
@@ -310,7 +312,7 @@ fn drawFwappSection(
         if (drawn >= 3) break;
         const tile = lo.fwapp_tiles[drawn];
         if (!tile.isEmpty()) {
-            const sel = (idx == app.reg.selected_index);
+            const sel = app.nav_focus_visible and (idx == app.reg.selected_index);
             const bg = if (sel) th.surface else th.bg;
             ui_gfx.drawCardElevated(ctx.surf, tile, th.radius_card, bg, if (sel) th.border_strong else th.border, if (sel) th.card_elevation else 1);
             const inner = tile.insetXY(16, 14);
@@ -320,7 +322,10 @@ fn drawFwappSection(
             ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), s2.top, entry.version(), .left, th.muted, bg);
             const badge_r = s2.rest.splitBottom(@min(32, s2.rest.h)).bottom;
             const badge_w = @min(badge_r.w, 168);
-            const badge_txt = if (entry.signature_verified) "MPU VERIFIED" else "DEV UNSIGNED";
+            const badge_txt = if (app.shade.simple_mode)
+                (if (entry.signature_verified) "Verified" else "Dev Mode")
+            else
+                (if (entry.signature_verified) "MPU VERIFIED" else "DEV UNSIGNED");
             drawThemedPill(ctx, badge_r.splitLeft(badge_w).left, ctx.font(.caption), badge_txt, entry.signature_verified, bg);
         }
         drawn += 1;
@@ -487,10 +492,36 @@ fn recentItemIcon(item: *const recent.RecentItem) ui_gfx.IconKind {
 noinline fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: RenderCtx, lo: *const layout.Layout) void {
     const th = ctx.theme;
     if (lo.recent_header.isEmpty()) return;
+    const items = app.recent_feed.slice();
+    if (items.len == 0) {
+        // RA8FW-2657 & RA8FW-2647: hide dead "No recent activity" placeholder box and show
+        // compact, genuinely useful Quick Actions (Sleep / Setup Guide / Settings).
+        if (!lo.recent_empty.isEmpty()) {
+            ui_gfx.drawRule(ctx.surf, lo.recent_header.x, lo.recent_rule_y, lo.recent_header.w, th.border, false);
+            ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_left, "QUICK ACTIONS", .left, th.muted, th.bg);
+            const qbtns = interaction.emptyQuickActionRects(lo);
+            const labels = [_][]const u8{ "Sleep & Lock", "Setup Guide", "Settings" };
+            const qicons = [_]ui_gfx.IconKind{ .moon, .info, .settings };
+            for (qbtns, 0..) |r, i| {
+                if (r.isEmpty()) continue;
+                ui_gfx.fillRoundedRect(ctx.surf, r, th.radius_card, th.surface);
+                ui_gfx.strokeRoundedRect(ctx.surf, r, th.radius_card, 1, th.border_strong);
+                const isz: u16 = if (lo.compact) 18 else 22;
+                const ix = r.x +| 14;
+                const iy = r.y +| (r.h -| isz) / 2;
+                if (r.w > isz + 40) {
+                    ui_gfx.drawIcon(ctx.surf, qicons[i], ix, iy, isz, th.ink, th.surface);
+                    ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), Rect.init(ix +| isz +| 8, r.y, r.right() -| (ix +| isz +| 16), r.h), labels[i], .left, th.ink, th.surface);
+                } else {
+                    ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), r.insetXY(6, 0), labels[i], .center, th.ink, th.surface);
+                }
+            }
+        }
+        return;
+    }
     ui_gfx.drawRule(ctx.surf, lo.recent_header.x, lo.recent_rule_y, lo.recent_header.w, th.border, false);
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.recent_header_left, "RECENT ACTIVITY", .left, th.muted, th.bg);
-    const items = app.recent_feed.slice();
-    if (!lo.recent_header_right.isEmpty() and items.len > 0) {
+    if (!lo.recent_header_right.isEmpty()) {
         var rbuf: [24]u8 = undefined;
         var rw = ui_gfx.fmt.SliceWriter.init(&rbuf);
         rw.writeUint(items.len);
@@ -529,12 +560,6 @@ noinline fn drawRecentActivity(app: *const launcher_app.LauncherApp, ctx: Render
         } else {
             ui_gfx.drawTextAligned(ctx.surf, label_font, cur, item.label(), .left, th.ink, row_bg);
         }
-    }
-    if (items.len == 0 and !lo.recent_empty.isEmpty()) {
-        const er = lo.recent_empty;
-        ui_gfx.fillRoundedRect(ctx.surf, er, th.radius_card, th.surface);
-        ui_gfx.strokeRoundedRect(ctx.surf, er, th.radius_card, 1, th.border);
-        ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.caption) else ctx.font(.body), er.insetXY(16, 6), "No recent activity", .center, th.muted, th.surface);
     }
 }
 
@@ -639,13 +664,13 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
     const th = ctx.theme;
     const panel = lo.shade_panel;
     if (panel.isEmpty()) return;
-    // Sparse 31% Bayer scrim over viewport below QuickShade (including rounded bottom outer corners)
-    // + translucent blended drop shadow so Launcher stays softly legible underneath.
+    // Clean noise-free tint over viewport below QuickShade (no coarse checkerboard scrim - RA8FW-2648)
+    // + smooth drop border so underlying app stays cleanly readable.
     const shade_rad: u16 = @min(@as(u16, 24), panel.h / 4);
     const scrim_y: u16 = panel.bottom() -| shade_rad;
-    if (scrim_y < ctx.surf.height()) {
+    if (!th.no_dither and scrim_y < ctx.surf.height()) {
         const below_r = Rect.init(0, scrim_y, ctx.surf.width(), ctx.surf.height() - scrim_y);
-        ui_gfx.fillRectScrim(ctx.surf, below_r);
+        ui_gfx.primitives.fillRectSoftTint(ctx.surf, below_r, th.isDark());
     }
     if (!lo.shade_shadow.isEmpty()) {
         const sh = lo.shade_shadow.clamp(ctx.surf.width(), ctx.surf.height());
@@ -688,27 +713,37 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
         const is_sel = (app.shade.frontlight_warm_pct == ps.w and app.shade.frontlight_cool_pct == ps.c);
         drawThemedPill(ctx, pill_r, ctx.font(.caption), ps.label, is_sel, th.bg);
     }
+    // 3 Commuter / Accessibility Quick Pills (Airplane Mode, Dark Mode, Rotation Lock)
+    const extra_specs = [_]struct { label: []const u8, active: bool }{
+        .{ .label = if (app.shade.airplane_mode) "Airplane On" else "Airplane", .active = app.shade.airplane_mode },
+        .{ .label = if (app.shade.dark_mode) "Dark On" else "Dark Mode", .active = app.shade.dark_mode },
+        .{ .label = if (app.shade.rotation_locked) "Rot Locked" else "Auto Rotate", .active = app.shade.rotation_locked },
+    };
+    for (lo.shade_extra_pills, 0..) |pill_r, i| {
+        if (pill_r.isEmpty()) continue;
+        drawThemedPill(ctx, pill_r, ctx.font(.caption), extra_specs[i].label, extra_specs[i].active, th.bg);
+    }
     if (!lo.shade_handle.isEmpty()) {
         ui_gfx.fillRoundedRect(ctx.surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
     }
-    // Header title + centered Clean Refresh (GC16) pill + compact `x` close pill
+    // Header title + consistent Title Case quick action pills (`RA8FW-2648`)
     const hdr_bg = th.surface;
     ui_gfx.drawTextAligned(ctx.surf, if (lo.compact) ctx.font(.body) else ctx.font(.heading), lo.shade_title, "Quick Controls", .left, th.ink, hdr_bg);
     const mic_tile = interaction.micMuteTileRect(lo);
     if (!mic_tile.isEmpty()) {
         const muted = app.shade.mic_muted;
-        const m_lbl = if (muted) "MIC MUTED" else if (app.shade.mic_active) "MIC LIVE" else "MIC MUTE";
+        const m_lbl = if (muted) "Mic Muted" else if (app.shade.mic_active) "Mic Live" else "Mic Mute";
         drawThemedPill(ctx, mic_tile, ctx.font(.caption), m_lbl, muted or app.shade.mic_active, hdr_bg);
     }
     shade_render.drawHoldLockPill(ctx, lo, app.shade.pocket_hold_enabled);
-    shade_render.drawMediaVolumeStrip(ctx, lo, app.live_audio.playing, app.live_audio.title(), app.live_audio.volume_half_db, app.live_audio.volume_muted);
+    shade_render.drawMediaVolumeStripEx(ctx, lo, app.live_audio.playing, app.live_audio.title(), app.live_audio.volume_half_db, app.live_audio.volume_muted, app.shade.volume_display_0_100);
     const cr_tile = interaction.cleanRefreshTileRect(lo);
     if (!cr_tile.isEmpty()) {
         const cr_rad = @min(th.radius_pill, cr_tile.h / 2);
         ui_gfx.fillRoundedRect(ctx.surf, cr_tile, cr_rad, th.bg);
         ui_gfx.strokeRoundedRect(ctx.surf, cr_tile, cr_rad, 2, th.border_strong);
         const icon_sz: u16 = if (lo.compact) 16 else 20;
-        const cr_lbl = if (lo.compact) "CLEAN GC16" else "Clean Refresh";
+        const cr_lbl = if (lo.compact) "Clean Screen" else "Clean Refresh";
         const lbl_w = ui_gfx.measureText(ctx.font(.caption), cr_lbl);
         const gap_ic: u16 = 8;
         const group_w = @min(icon_sz +| gap_ic +| lbl_w, cr_tile.w -| 16);
@@ -778,8 +813,8 @@ noinline fn drawQuickShade(app: *const launcher_app.LauncherApp, ctx: RenderCtx,
             .is_wifi = false,
         },
         .{
-            .title = app.shade.refresh_mode.label(),
-            .sub = "REFRESH",
+            .title = if (app.shade.simple_mode) app.shade.refresh_mode.plainLabel() else app.shade.refresh_mode.label(),
+            .sub = if (app.shade.simple_mode) app.shade.refresh_mode.label() else "REFRESH",
             .icon = .refresh,
             .active = false,
             .is_wifi = false,

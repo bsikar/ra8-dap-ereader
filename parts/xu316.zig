@@ -156,7 +156,7 @@ pub const Xu316 = struct {
     error_code: u8 = 0,
     sidetone_cfg: u8 = 0x06, // HPF 120 Hz + auto-mute when mic muted, sidetone off
     sidetone_gain_db: i8 = -18,
-    uac2_profile: u8 = 0, // 0 = call_gaming_48k_duplex, 1 = audiophile_exclusive
+    uac2_profile: u8 = 0, // 0 = call_gaming_48k_duplex, 1 = hi_res_exclusive
     fb_ppm: i16 = 0,
     capture_rate: Uac2Rate = .pcm_48k,
     mic_muted: bool = false,

@@ -8,7 +8,7 @@
 //! Hardware-truth notes:
 //! - `0x4034_7000` is `MIPI_CSI2` and `0x4034_7400` is `VIN0` (HUM Ch 67, `ra8_hal/regs/{mipi_csi,vin}.zig`).
 //! - Both share module-stop bit `MSTPCRC[17]` (`hal_mmio.mstp.ungateMipiCsi`).
-//! - `VIN0` uses its own internal AXI bus-master DMA (`VNMB1..3`, 128-byte aligned),
+//! - `VIN0` uses its own internal AXI initiator DMA (`VNMB1..3`, 128-byte aligned),
 //!   NOT `DMAC0`. Target on-chip 2 MiB SRAM (`0x2200_0000`) for preview or pause EPD
 //!   during 12 MP full-res capture so CSI-2 + EPD + SDHI does not saturate 16-bit SDRAM.
 //! - Emulator `test-emu` uses `camera_ceu_driver.zig` (`CEU @ 0x4034_8000`) as the

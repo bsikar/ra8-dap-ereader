@@ -336,7 +336,7 @@ pub fn initRtcSubOsc(mmio: hal_mmio.MmioBus) void {
 }
 
 /// Select the 45.1584 MHz (44.1 kHz family) or 49.152 MHz (48 kHz family) audio
-/// master clock via `XU_CLK_SEL` (`P711/N15`), refusing live switches unless the
+/// MCLK via `XU_CLK_SEL` (`P711/N15`), refusing live switches unless the
 /// audio output path is muted (`audio_muted == true`) to prevent relay/DAC clicks.
 pub fn selectAudioMclk(
     mmio: hal_mmio.MmioBus,

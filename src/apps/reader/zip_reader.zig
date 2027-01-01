@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap ZIP central directory parser and RFC 1951 raw DEFLATE
+//! Zero-heap ZIP central directory parser and RFC 1951 raw DEFLATE
 //! (stored, fixed Huffman, and dynamic Huffman) entry reader with IEEE CRC-32
 //! integrity verification. Freestanding Cortex-M85 compatible.
 
@@ -383,7 +383,7 @@ pub fn resolveOpfHref(opf_path: []const u8, href: []const u8, out: []u8) ?[]cons
     return if (isSafeZipPath(joined)) joined else null;
 }
 
-/// Pure-Zig zero-heap RFC 1951 raw DEFLATE decompressor.
+/// Zero-heap RFC 1951 raw DEFLATE decompressor.
 pub noinline fn inflateRaw(src: []const u8, out: []u8) ZipError!usize {
     var br = BitReader{ .src = src };
     var out_pos: usize = 0;

@@ -9,7 +9,7 @@
 //! - Rear camera on `IIC1_CAM` is RPi Camera Module 3 (`SC1223`: Sony `IMX708` at `0x1A`
 //!   + Dongwoon `DW9807` VCM AF at `0x0C`), superseding `Pcam 5C / OV5640 (0x3C)`.
 //! - `BQ25798RQMR` (`0x6B`) sits on private `I2C_PD_LOCAL` behind `TPS25751` Port A (`0x20`)
-//!   `I2Cr`/`I2Cw` 4CC proxy (zero multi-master contention on `I2C_PWR`).
+//!   `I2Cr`/`I2Cw` 4CC proxy (zero multi-controller contention on `I2C_PWR`).
 //! - Power-gated I2C isolators: `U301` (`TPS651851`), `U304` (`TT21100`), `U328` (`IIC1_CAM`),
 //!   and `U424` (`ES9039Q2M`) are 0V-offset `TI PCA9306DCUR` switches, while `U404`
 //!   (`I2C_SENS` -> `+3V3_AUDIO_DIG` for `XU316`/`TLV320ADC5120` and upstream of `U424`)
@@ -46,7 +46,7 @@ pub const BusSpec = struct {
     kind: BusKind,
     mcu_peripheral: ?[]const u8,
     controller: []const u8,
-    multi_master: bool,
+    multi_controller: bool,
     speed_khz: u16,
     pullup_mv: u16,
     pullup_rail: []const u8,
@@ -106,7 +106,7 @@ pub const buses: [5]BusSpec = .{
         .kind = .private_controller_local,
         .mcu_peripheral = null,
         .controller = "TPS25751SRSMR (I2Cc)",
-        .multi_master = false,
+        .multi_controller = false,
         .speed_khz = 400,
         .pullup_mv = 3300,
         .pullup_rail = "TPS25751 LDO_3V3",
@@ -120,7 +120,7 @@ pub const buses: [5]BusSpec = .{
         .kind = .mcu_hardware_iic,
         .mcu_peripheral = "IIC2_A",
         .controller = "RA8P1 IIC2_A",
-        .multi_master = false,
+        .multi_controller = false,
         .speed_khz = 400,
         .pullup_mv = 3300,
         .pullup_rail = "+3V3_MCU",
@@ -134,7 +134,7 @@ pub const buses: [5]BusSpec = .{
         .kind = .mcu_hardware_iic,
         .mcu_peripheral = "IIC0_A",
         .controller = "RA8P1 IIC0_A",
-        .multi_master = false,
+        .multi_controller = false,
         .speed_khz = 400,
         .pullup_mv = 3300,
         .pullup_rail = "+3V3_MCU",
@@ -148,7 +148,7 @@ pub const buses: [5]BusSpec = .{
         .kind = .mcu_hardware_iic,
         .mcu_peripheral = "IIC1_A",
         .controller = "RA8P1 IIC1_A",
-        .multi_master = false,
+        .multi_controller = false,
         .speed_khz = 400,
         .pullup_mv = 3300,
         .pullup_rail = "+3V3_MCU",
@@ -162,7 +162,7 @@ pub const buses: [5]BusSpec = .{
         .kind = .private_controller_local,
         .mcu_peripheral = null,
         .controller = "TPS25751SRSMR Port B (U201B I2Cc)",
-        .multi_master = false,
+        .multi_controller = false,
         .speed_khz = 400,
         .pullup_mv = 3300,
         .pullup_rail = "U201B LDO_3V3",

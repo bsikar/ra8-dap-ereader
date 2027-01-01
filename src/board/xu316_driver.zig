@@ -328,24 +328,24 @@ pub const SidetoneLevel = enum(u8) {
 
 pub const Uac2Profile = enum(u8) {
     call_gaming_duplex = 0,
-    audiophile_exclusive = 1,
+    hi_res_exclusive = 1,
 
     pub fn label(self: Uac2Profile) []const u8 {
         return switch (self) {
             .call_gaming_duplex => "Call/Gaming 48k Duplex",
-            .audiophile_exclusive => "Audiophile Exclusive",
+            .hi_res_exclusive => "Hi-Res Exclusive",
         };
     }
 
     pub fn shortLabel(self: Uac2Profile) []const u8 {
         return switch (self) {
             .call_gaming_duplex => "Call 48k",
-            .audiophile_exclusive => "Exclusive",
+            .hi_res_exclusive => "Exclusive",
         };
     }
 
     pub fn toggle(self: Uac2Profile) Uac2Profile {
-        return if (self == .call_gaming_duplex) .audiophile_exclusive else .call_gaming_duplex;
+        return if (self == .call_gaming_duplex) .hi_res_exclusive else .call_gaming_duplex;
     }
 };
 
@@ -442,7 +442,7 @@ pub const Xu316Driver = struct {
         try self.ensureRails();
         try self.i2c_write(self.ctx, self.i2c_addr, reg.uac2_profile, @backingInt(profile));
         self.state.uac2_profile = profile;
-        if (profile == .audiophile_exclusive) self.state.capture_rate = .none;
+        if (profile == .hi_res_exclusive) self.state.capture_rate = .none;
     }
 
     pub fn setUsbDacActive(self: *Xu316Driver) Xu316Error!void {

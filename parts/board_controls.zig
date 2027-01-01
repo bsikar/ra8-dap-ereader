@@ -2,8 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Telemetry, safety-fault reporting, and runtime `Mounted.control` dispatch
-//! for `parts/board.zig` (`EreaderState`). Kept in its own file so every
-//! `.zig` source stays well under the 1000-line hygiene limit.
+//! for `parts/board.zig` (`EreaderState`).
 const std = @import("std");
 const ra8 = @import("ra8");
 

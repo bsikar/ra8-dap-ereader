@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap touch hit-testing, pinch-zoom preview hook, and
+//! Zero-heap touch hit-testing, pinch-zoom preview hook, and
 //! `fw_drv_camera` ISP/AE/JPEG contract adapter for the first-party rear Camera
 //! app (RPi Cam 3 SC1223 / Sony IMX708 + DW9807 + TPS61052).
 

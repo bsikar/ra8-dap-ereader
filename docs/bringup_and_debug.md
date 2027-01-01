@@ -107,11 +107,26 @@ zig build test-emu -Dwith-emu=true --fork /path/to/ra8-emulator
 zig build mcp -Dwith-emu=true --fork /path/to/ra8-emulator
 zig build mcp-http -Dwith-emu=true --fork /path/to/ra8-emulator
 
-# 6. Run repository parity, hygiene, SBOM, and EPUB library verification gates (plus --selftest)
+# 6. Run repository parity, SBOM, and EPUB library verification checks (plus --selftest)
 python3 tools/check_driver_parity.py --root . --fw-root /path/to/ra8-firmware
-python3 tools/check_ereader_hygiene.py --root .
 python3 tools/gen_release_sbom.py --root . --selftest
 python3 tools/verify_library_manifest.py --root . --expected-count 4
+```
+
+### Flashing & Debugging Real Silicon (`ra8_probe`)
+
+Use [`ra8_probe`](https://github.com/bsikar/ra8-probe) (`--target ra8p1`) over CMSIS-DAP or J-Link OB SWD (`DBG_SWDIO`/`DBG_SWCLK`) to flash freestanding MRAM ELFs, attach GDB, and stream non-halting RTT logs:
+
+```sh
+# Program and verify CPU0 (Cortex-M85) and CPU1 (Cortex-M33) MRAM images
+ra8_probe flash zig-out/bin/ra8_dap_ereader_cpu1_m33.elf --target ra8p1 --verify
+ra8_probe flash zig-out/bin/ra8_dap_ereader_cpu0_m85.elf --target ra8p1 --verify --reset --run
+
+# Start dual-core CM85 + CM33 GDB RSP server
+ra8_probe gdb --target ra8p1 --port 2331 --host 127.0.0.1
+
+# Stream non-halting RTT logs from CPU0
+ra8_probe rtt --target ra8p1 --elf zig-out/bin/ra8_dap_ereader_cpu0_m85.elf
 ```
 
 ### Live Virtual-Board Fault Injection (`parts/board.zig` `Mounted.control`)

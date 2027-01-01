@@ -41,9 +41,8 @@ zig build -Dwith-emu=true web
 ./zig-out/bin/ra8-dap-ereader-mcp --parts-dir parts --sd-image card.img --sd-writable
 ./zig-out/bin/ra8-dap-ereader-mcp --mcp-http --parts-dir parts --sd-image card.img --sd-writable
 
-# Parity, hygiene, SBOM, and EPUB fixture checks
+# Parity, SBOM, and EPUB fixture checks
 python3 tools/check_driver_parity.py --root . --fw-root ../ra8-firmware
-python3 tools/check_ereader_hygiene.py --root .
 python3 tools/gen_release_sbom.py --root . --selftest
 python3 tools/verify_library_manifest.py --root . --expected-count 4
 ```

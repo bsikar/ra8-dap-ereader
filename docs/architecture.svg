@@ -239,8 +239,8 @@
     <text x="46" y="794" fill="#57606a" font-size="8">+ synthetic stress_many_chapters.epub (96 manifest items &amp; 96 spine chapters)</text>
 
     <rect x="592" y="747" width="534" height="58" rx="5" fill="#fdfdfb" stroke="#1a7f37"/>
-    <text x="604" y="764" fill="#1a7f37" font-size="9" font-weight="bold">tools/ -- 4 Python Repository Verification Gates</text>
-    <text x="604" y="780" fill="#57606a" font-size="8">check_driver_parity.py | check_ereader_hygiene.py</text>
-    <text x="604" y="794" fill="#57606a" font-size="8">gen_release_sbom.py | verify_library_manifest.py</text>
+    <text x="604" y="764" fill="#1a7f37" font-size="9" font-weight="bold">tools/ -- 3 Python Repository Verification Tools</text>
+    <text x="604" y="780" fill="#57606a" font-size="8">check_driver_parity.py | gen_release_sbom.py</text>
+    <text x="604" y="794" fill="#57606a" font-size="8">verify_library_manifest.py</text>
   </g>
 </svg>

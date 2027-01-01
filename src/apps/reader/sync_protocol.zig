@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig OPDS 1.2 Atom XML feed parser, KOSync JSON progress encode/decode
+//! Zero-heap OPDS 1.2 Atom XML feed parser, KOSync JSON progress encode/decode
 //! + conflict reconciliation, and 6-digit PIN LAN drop chunked receiver with
 //! strict bounds checks, UTF-8 safe truncation, and SHA-256 verification hook.
 

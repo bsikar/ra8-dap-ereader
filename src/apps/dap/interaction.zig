@@ -39,7 +39,7 @@ pub const DsdTransportMode = enum(u8) {
 };
 
 pub const BtCodecProfileChoice = enum(u8) {
-    audiophile_hi_res,
+    hi_res,
     low_latency,
     compatibility_aac_sbc,
     sbc_only,
@@ -57,7 +57,7 @@ pub const HardwareDspControls = struct {
     thd_c3_ch1: i16 = 0,
     thd_c3_ch2: i16 = 0,
     dsd_mode: DsdTransportMode = .pcm,
-    bt_profile: BtCodecProfileChoice = .audiophile_hi_res,
+    bt_profile: BtCodecProfileChoice = .hi_res,
     wet_jack_locked: bool = false,
 };
 
@@ -863,12 +863,7 @@ pub fn AudioDriverPhase2Bridge(comptime AudioDrv: type) type {
         }
 
         pub fn mapBtProfile(choice: BtCodecProfileChoice) AudioDrv.bt_controller.CodecProfile {
-            return switch (choice) {
-                .audiophile_hi_res => .audiophile_hi_res,
-                .low_latency => .low_latency,
-                .compatibility_aac_sbc => .compatibility_aac_sbc,
-                .sbc_only => .sbc_only,
-            };
+            return @fromBackingInt(@intCast(@backingInt(choice)));
         }
 
         pub fn applyBtCodecProfile(bt_ctrl: *AudioDrv.bt_controller.BtAudioController, ctrl: *const HardwareDspControls) !void {

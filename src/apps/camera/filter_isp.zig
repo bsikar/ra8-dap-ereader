@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap Bayer RAW8 EV-bias & spectral monochrome optical filter
+//! Zero-heap Bayer RAW8 EV-bias & spectral monochrome optical filter
 //! processor and ROI contrast-detect autofocus scorer for the rear IMX708 camera.
 
 const std = @import("std");

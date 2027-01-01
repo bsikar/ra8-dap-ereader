@@ -12,7 +12,7 @@
 //! - Rev 1.1 `SSIE1_B` is half-duplex TX-only (`TLV320ADC5120` capture wires
 //!   exclusively to `XU316`), so there is no `AUDIO_SSI1_RX` DMA channel.
 //! - Rear `IMX708` camera uses `MIPI_CSI2` (`0x4034_7000`) -> `VIN0` (`0x4034_7400`),
-//!   which drives its own internal AXI bus-master DMA (`VNMB1..3`), not DMAC0.
+//!   which drives its own internal AXI initiator DMA (`VNMB1..3`), not DMAC0.
 
 const std = @import("std");
 const hal_mmio = @import("hal_mmio.zig");
@@ -26,7 +26,7 @@ pub const dtc0_base_addr: usize = 0x4000_AC00;
 pub const dtc1_base_addr: usize = 0x4000_BC00;
 pub const dtc_vector_slots: u16 = 96;
 
-/// `VIN0` (`0x4034_7400`) uses its own internal AXI bus-master DMA (`VNMB1..3`),
+/// `VIN0` (`0x4034_7400`) uses its own internal AXI initiator DMA (`VNMB1..3`),
 /// NOT `DMAC0`. (`0x4034_7000` is `MIPI_CSI2`.)
 pub const vin0_internal_axi_dma_base: usize = 0x4034_7400;
 

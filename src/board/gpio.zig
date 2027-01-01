@@ -206,8 +206,8 @@ pub const nor = struct {
 pub const internal_sd_nand = struct {
     pub const cs_n: Signal = .{ .name = "INT_SD_CS_N", .port = PortId.init(0xC, 0), .ball = Ball.init('M', 1), .active = .active_low };
     pub const sck: Signal = .{ .name = "INT_SD_SCK", .port = PortId.init(0xC, 2), .ball = Ball.init('L', 2), .active = .active_high };
-    pub const mosi: Signal = .{ .name = "INT_SD_MOSI", .port = PortId.init(0xC, 3), .ball = Ball.init('L', 1), .active = .active_high };
-    pub const miso: Signal = .{ .name = "INT_SD_MISO", .port = PortId.init(0xC, 4), .ball = Ball.init('L', 3), .active = .active_high };
+    pub const copi: Signal = .{ .name = "INT_SD_COPI", .port = PortId.init(0xC, 3), .ball = Ball.init('L', 1), .active = .active_high };
+    pub const cipo: Signal = .{ .name = "INT_SD_CIPO", .port = PortId.init(0xC, 4), .ball = Ball.init('L', 3), .active = .active_high };
 };
 
 pub const all_named_signals = [_]Signal{
@@ -222,7 +222,7 @@ pub const all_named_signals = [_]Signal{
     power.pd_b_int_n,       power.pd_pwr_good,      power.pd_b_pwr_good,    power.wet_port_fault_n, power.wet_port_b_fault_n, power.chg_ce_n,         power.chg_int_n,        power.chg_stat,
     power.gauge_alert_n,    microsd.cd_n,           microsd.pwr_en,         microsd.io_req,         microsd.ready,            radio.wifi_pwr_en,      radio.reset_req_n,      radio.boot,
     radio.data_ready,       radio.handshake,        buttons.power_button_n, buttons.page_prev_n,    buttons.page_next_n,      buttons.vol_down_n,     buttons.vol_up_n,       buttons.cover_int_n,
-    usb.portb_hub_en,       buttons.sens_int1,      buttons.als_int_n,      nor.int_n,              internal_sd_nand.cs_n,    internal_sd_nand.sck,   internal_sd_nand.mosi,  internal_sd_nand.miso,
+    usb.portb_hub_en,       buttons.sens_int1,      buttons.als_int_n,      nor.int_n,              internal_sd_nand.cs_n,    internal_sd_nand.sck,   internal_sd_nand.copi,  internal_sd_nand.cipo,
 };
 
 test "EPD D0..D7 and SPH share Port 9 for atomic DMAC PCNTR3 updates" {
@@ -266,8 +266,8 @@ test "Rev 1.1 ECO GPIO signals match pinmux ports, balls, and IRQ channels" {
     try std.testing.expect(usb.portb_hub_en.port.eql(PortId.init(0x8, 6)));
     try std.testing.expect(internal_sd_nand.cs_n.port.eql(PortId.init(0xC, 0)));
     try std.testing.expect(internal_sd_nand.sck.port.eql(PortId.init(0xC, 2)));
-    try std.testing.expect(internal_sd_nand.mosi.port.eql(PortId.init(0xC, 3)));
-    try std.testing.expect(internal_sd_nand.miso.port.eql(PortId.init(0xC, 4)));
+    try std.testing.expect(internal_sd_nand.copi.port.eql(PortId.init(0xC, 3)));
+    try std.testing.expect(internal_sd_nand.cipo.port.eql(PortId.init(0xC, 4)));
 
     // Cross-core GPIO safety: configureOutputSafe sets PODR via PCNTR3 before PDR,
     // and writePinAtomic never touches PCNTR1.
@@ -323,8 +323,8 @@ test "Rev 1.1 ECO GPIO signals match pinmux ports, balls, and IRQ channels" {
         usb.portb_hub_en,
         internal_sd_nand.cs_n,
         internal_sd_nand.sck,
-        internal_sd_nand.mosi,
-        internal_sd_nand.miso,
+        internal_sd_nand.copi,
+        internal_sd_nand.cipo,
     }) |sig| {
         const entry = sig.tryPinmuxEntry() orelse return error.TestUnexpectedResult;
         try std.testing.expect(entry.port.eql(sig.port));

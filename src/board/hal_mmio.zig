@@ -155,7 +155,7 @@ pub const riic = struct {
         mmio.write8(b + off_iccr1, 0);
         mmio.write8(b + off_iccr1, iccr1_iicrst);
         mmio.write8(b + off_iccr1, iccr1_ice | iccr1_iicrst);
-        // 2. Clock divider + bit-rate high/low + single-master feature enables.
+        // 2. Clock divider + bit-rate high/low + single-controller feature enables.
         mmio.write8(b + off_icmr1, (@as(u8, cks) << 4) | 0x08);
         mmio.write8(b + off_icbrl, icbrl | 0xE0);
         mmio.write8(b + off_icbrh, icbrh | 0xE0);

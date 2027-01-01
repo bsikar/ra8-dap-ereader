@@ -39,7 +39,7 @@ Hardware and firmware safety locks enforced across the RA8P1 E-Reader and DAP (`
 
 ## 5. 2S LiPo Charger, Pack Clamps, SoC Aging & Shipping Mode
 
-- **Bus Isolation:** `TI BQ25798RQMR` (`0x6B`) sits exclusively on private `I2C_PD_LOCAL` (`TPS25751` Port A `I2Cc` + `CAT24C512` `0x50`) with zero direct RA8P1 wiring, eliminating multi-master collisions and preserving dead-battery boot. Firmware accesses `BQ25798` solely through `TPS25751` `I2Ct` (`0x20`) `I2Cr`/`I2Cw` 4CC proxy commands.
+- **Bus Isolation:** `TI BQ25798RQMR` (`0x6B`) sits exclusively on private `I2C_PD_LOCAL` (`TPS25751` Port A `I2Cc` + `CAT24C512` `0x50`) with zero direct RA8P1 wiring, eliminating multi-controller collisions and preserving dead-battery boot. Firmware accesses `BQ25798` solely through `TPS25751` `I2Ct` (`0x20`) `I2Cr`/`I2Cw` 4CC proxy commands.
 - **Pack & Firmware Clamps (`fw_drv_power.{bq25798,max17261,soc_aging_model}`):**
   - 2S1P 3500 mAh pack (`7.4 V` nominal): `VSYS_MIN` clamped to `6000..8000 mV` (`VSYS` operating range `6.0..8.8 V`; never connect 5.5 V-max ICs such as `FSC-BT1058` directly to `VSYS`).
   - Charge voltage clamped to `6000..8400 mV` (`8200 mV` longevity target); charge current `50..2000 mA`; input current `100..3300 mA`; input voltage `3600..22000 mV`; termination current `40..1000 mA`.

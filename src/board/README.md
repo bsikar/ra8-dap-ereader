@@ -23,7 +23,7 @@ from [bsikar/ra8-hardware](https://github.com/bsikar/ra8-hardware):
   ball, port, signal, alternate function, direction, pull, drive class, IRQ
   channel (with deep-standby wake flag), and IO/external voltage domain.
 - `clocks.zig` -- 24 MHz main crystal, 32.768 kHz RTC sub-oscillator, dedicated
-  24 MHz `USB2512B` crystal, dual 45.1584/49.152 MHz audio master clock bank,
+  24 MHz `USB2512B` crystal, dual 45.1584/49.152 MHz audio MCLK bank,
   and RPi Cam 3 (`IMX708`) 24 MHz onboard XVCLK / 672 Mbps/lane CSI-2 budget.
 - `memory_map.zig` -- Reconciled RA8P1 CPU0 (Cortex-M85) / CPU1 (Cortex-M33)
   MRAM, SRAM, TCM, 64 MiB 16-bit SDRAM (`IS42S16320F-6BLI` at `0x6800_0000`),
@@ -61,7 +61,7 @@ from [bsikar/ra8-hardware](https://github.com/bsikar/ra8-hardware):
   and CRC-32 `NOINIT_CRASHLOG` (`0x220F_FF00`) fault capture.
 - `clock_tree_hw.zig` -- RA8P1 CGC bringup over `hal_mmio.MmioBus` (24 MHz
   XTAL, `PLL1`, 32.768 kHz `SOMCR.SODRV=0b10` RTC, and muted `XU_CLK_SEL`
-  audio master clock switching).
+  audio MCLK switching).
 - `sdram_ospi_init.zig` -- 64 MiB 16-bit `IS42S16320F-6BLI` SDRAMC init +
   walking-ones/address-alias self-test and `IS25LX512M-JHLE` OSPI0 CS1 JEDEC
   ID probe + XIP bringup.

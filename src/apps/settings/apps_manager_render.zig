@@ -79,7 +79,8 @@ pub const Layout = struct {
             lo.rescan_btn = Rect.init(lo.dev_toggle.x -| (rescan_w +| 14), lo.dev_card.y +| 16, rescan_w, 40);
         }
         lo.status_bar = Rect.init(pad, 228, card_w, 60).clamp(w, h);
-        if (h > 316) lo.sd_list_area = Rect.init(pad, 300, card_w, h -| 316);
+        const sd_bot: u16 = if (!lo.pager_bar.isEmpty()) lo.pager_bar.y -| 10 else h -| 16;
+        if (sd_bot > 300) lo.sd_list_area = Rect.init(pad, 300, card_w, sd_bot -| 300);
         const mw: u16 = @min(if (compact) w -| 32 else 760, w -| 32);
         const mh: u16 = @min(@as(u16, if (compact) 560 else 640), h -| 96);
         lo.modal_card = Rect.init((w -| mw) / 2, (h -| mh) / 2, mw, mh).clamp(w, h);
@@ -113,6 +114,24 @@ pub const Layout = struct {
         if (row.isEmpty() or row.w < 320) return .{};
         const bw: u16 = if (self.compact) 104 else 132;
         return Rect.init(row.right() -| (bw +| 14), row.y +| (row.h -| 38) / 2, bw, 38);
+    }
+
+    pub fn sdRowsPerPage(self: *const Layout) usize {
+        if (self.sd_list_area.isEmpty()) return 1;
+        const pitch: u16 = if (self.compact) 74 else 86;
+        return @max(@as(usize, self.sd_list_area.h / pitch), 1);
+    }
+
+    pub fn modalPermissionChipRect(self: *const Layout, idx: usize) Rect {
+        if (self.modal_card.isEmpty() or idx >= 8) return .{};
+        const inner = self.modal_card.insetXY(24, 20);
+        const grid_top = inner.y +| 252;
+        const grid_bot = self.modal_cancel_btn.y -| 62;
+        if (grid_bot <= grid_top + 36) return .{};
+        const grid = Rect.init(inner.x, grid_top, inner.w, grid_bot -| grid_top);
+        const cols: u16 = if (self.compact) 2 else 4;
+        const rows: u16 = if (self.compact) 4 else 2;
+        return grid.gridCell(cols, rows, @intCast(idx % cols), @intCast(idx / cols), 8, 8);
     }
 
     pub fn packageRow(self: *const Layout, idx: usize) Rect {
@@ -150,6 +169,7 @@ pub fn draw(mgr: *const AppsManager, ctx: RenderCtx) void {
     switch (mgr.modal) {
         .none => {},
         .install_review => |*rev| drawInstallReviewModal(mgr, rev, ctx, &lo),
+        .app_details => |u_idx| if (u_idx < mgr.user_app_count) drawAppDetailsModal(&mgr.user_apps[u_idx], ctx, &lo),
         .confirm_uninstall => |*c| drawUninstallModal(c.name(), c.appId(), ctx, &lo),
     }
 }
@@ -170,7 +190,16 @@ fn drawInstalledTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         const is_builtin = idx < builtin_apps.len;
         const row_bg = if (is_builtin) th.bg else th.surface;
         ui_gfx.drawCardElevated(ctx.surf, row, th.radius_card, row_bg, th.border, 1);
-        ui_gfx.drawIcon(ctx.surf, if (is_builtin) builtin_apps[idx].icon else .storage, row.x +| 14, row.y +| (row.h -| 28) / 2, 28, th.ink, row_bg);
+        if (is_builtin) {
+            ui_gfx.drawIcon(ctx.surf, builtin_apps[idx].icon, row.x +| 14, row.y +| (row.h -| 28) / 2, 28, th.ink, row_bg);
+        } else {
+            const u = &mgr.user_apps[idx - builtin_apps.len];
+            if (u.has_icon) {
+                blitIcon2bpp16(ctx, &u.icon_2bpp, row.x +| 12, row.y +| (row.h -| 32) / 2, row_bg);
+            } else {
+                ui_gfx.drawIcon(ctx.surf, .storage, row.x +| 14, row.y +| (row.h -| 28) / 2, 28, th.ink, row_bg);
+            }
+        }
 
         const launch_r = lo.rowLaunchBtn(row, !is_builtin);
         const text_x: u16 = row.x +| 54;
@@ -253,8 +282,15 @@ fn drawInstallSdTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         return;
     }
 
-    for (0..mgr.candidate_count) |idx| {
-        const pr = lo.packageRow(idx);
+    const per_page = lo.sdRowsPerPage();
+    const max_page = if (mgr.candidate_count == 0 or per_page == 0) 0 else (mgr.candidate_count - 1) / per_page;
+    const page = @min(mgr.sd_page, max_page);
+    const start = page * per_page;
+    const end = @min(start + per_page, mgr.candidate_count);
+
+    var idx = start;
+    while (idx < end) : (idx += 1) {
+        const pr = lo.packageRow(idx - start);
         if (pr.isEmpty()) break;
         const cand = &mgr.candidates[idx];
         ui_gfx.drawCardElevated(ctx.surf, pr, th.radius_card, th.surface, th.border, 1);
@@ -266,6 +302,31 @@ fn drawInstallSdTab(mgr: *const AppsManager, ctx: RenderCtx, lo: *const Layout) 
         const sub = fmt.print(&fbuf, "{s}  ({d} B)", .{ cand.path(), cand.size_bytes });
         txt(ctx, Rect.init(pr.x +| 54, pr.y +| 40, tw, 22), .caption, sub, .left, th.muted, th.surface);
         drawPillBtn(ctx, Rect.init(pr.right() -| (pill_w +| 14), pr.y +| (pr.h -| 38) / 2, pill_w, 38), .caption, "Review", false, th.surface);
+    }
+
+    if (!lo.pager_bar.isEmpty() and max_page > 0) {
+        ctx.surf.fillRect(lo.pager_bar, th.surface);
+        ui_gfx.drawRule(ctx.surf, 0, lo.pager_bar.y, lo.pager_bar.w, th.border_strong, false);
+        if (page > 0) drawPillBtn(ctx, lo.pager_prev, .caption, "Prev", false, th.bg);
+        if (page < max_page) drawPillBtn(ctx, lo.pager_next, .caption, "Next", false, th.bg);
+        var pbuf: [48]u8 = undefined;
+        const info = fmt.print(&pbuf, "{d} packages \xC2\xB7 Page {d}/{d}", .{ mgr.candidate_count, page + 1, max_page + 1 });
+        txt(ctx, lo.pager_bar.insetXY(164, 0), .caption, info, .center, th.ink, th.surface);
+    }
+}
+
+fn blitIcon2bpp16(ctx: RenderCtx, icon: *const [64]u8, dst_x: u16, dst_y: u16, bg: Color) void {
+    const th = ctx.theme;
+    const palette = [4]Color{ bg, Color.blend4(th.ink, bg, 5), Color.blend4(th.ink, bg, 10), th.ink };
+    for (0..16) |sy| {
+        for (0..16) |sx| {
+            const bit_idx = sy * 16 + sx;
+            const b = icon[bit_idx >> 2];
+            const shift: u3 = @intCast((3 - (bit_idx & 3)) * 2);
+            const px_val: u2 = @truncate(b >> shift);
+            const col = palette[px_val];
+            ctx.surf.fillRect(Rect.init(dst_x +| @as(u16, @intCast(sx * 2)), dst_y +| @as(u16, @intCast(sy * 2)), 2, 2), col);
+        }
     }
 }
 
@@ -283,9 +344,14 @@ fn drawInstallReviewModal(mgr: *const AppsManager, rev: *const PackageReview, ct
 
     var sz_buf: [24]u8 = undefined;
     const sz_str = fmt.print(&sz_buf, "{d} B", .{rev.size_bytes});
+    var ver_buf: [48]u8 = undefined;
+    const ver_str = if (rev.is_upgrade and rev.prevVersion().len > 0)
+        fmt.print(&ver_buf, "v{s} -> v{s} (Upgrade)", .{ rev.prevVersion(), rev.version() })
+    else
+        rev.version();
     const rows = [_]struct { k: []const u8, v: []const u8 }{
         .{ .k = "App ID", .v = rev.appId() },
-        .{ .k = "Version", .v = rev.version() },
+        .{ .k = "Version", .v = ver_str },
         .{ .k = "Size", .v = sz_str },
         .{ .k = "Author", .v = if (rev.author().len > 0) rev.author() else "Unknown" },
     };
@@ -298,9 +364,19 @@ fn drawInstallReviewModal(mgr: *const AppsManager, rev: *const PackageReview, ct
 
     const perm_y = inner.y +| 220;
     ui_gfx.drawRule(ctx.surf, inner.x, perm_y -| 8, inner.w, th.border, false);
-    txt(ctx, Rect.init(inner.x, perm_y, inner.w, 24), .caption, "REQUESTED PERMISSIONS", .left, th.muted, th.surface);
-    var pbuf: [160]u8 = undefined;
-    _ = ui_gfx.drawTextWrapped(ctx.surf, ctx.font(.body), Rect.init(inner.x, perm_y +| 30, inner.w, 120), rev.permissions.formatLabels(&pbuf), .left, th.ink, th.surface, 4);
+    txt(ctx, Rect.init(inner.x, perm_y, inner.w, 24), .caption, "PERMISSIONS (TAP TO GRANT / REVOKE)", .left, th.muted, th.surface);
+    var chip_idx: usize = 0;
+    for (apps_manager.PermissionsMask.all) |perm| {
+        if (!rev.permissions.has(perm)) continue;
+        if (chip_idx >= 8) break;
+        const cr = lo.modalPermissionChipRect(chip_idx);
+        const granted = rev.granted_permissions.has(perm);
+        drawPillBtn(ctx, cr, .caption, perm.label(), granted, th.surface);
+        chip_idx += 1;
+    }
+    if (chip_idx == 0) {
+        txt(ctx, Rect.init(inner.x, perm_y +| 32, inner.w, 32), .body, "None (Sandboxed)", .left, th.ink, th.surface);
+    }
 
     const warn_y = lo.modal_cancel_btn.y -| 56;
     if (rev.signature_status == .dev_unsigned and !mgr.allow_dev_packages) {
@@ -313,25 +389,55 @@ fn drawInstallReviewModal(mgr: *const AppsManager, rev: *const PackageReview, ct
 
     const can_install = rev.signature_status == .verified or (rev.signature_status == .dev_unsigned and mgr.allow_dev_packages);
     drawPillBtn(ctx, lo.modal_cancel_btn, .body, "Cancel", false, th.surface);
-    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "Install", can_install, th.surface);
+    drawPillBtn(ctx, lo.modal_confirm_btn, .body, if (rev.is_upgrade) "Upgrade" else "Install", can_install, th.surface);
+}
+
+fn drawAppDetailsModal(u: *const apps_manager.InstalledUserApp, ctx: RenderCtx, lo: *const Layout) void {
+    const th = ctx.theme;
+    const mr = lo.modal_card;
+    if (!th.no_dither) ui_gfx.fillRectSoftTint(ctx.surf, Rect.init(0, 0, ctx.surf.width(), ctx.surf.height()), th.isDark());
+    ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.border_strong, 3);
+    ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 2, th.border_strong);
+
+    const inner = mr.insetXY(24, 20);
+    txt(ctx, Rect.init(inner.x, inner.y, inner.w -| 160, 36), if (lo.compact) .body else .heading, u.name(), .left, th.ink, th.surface);
+    drawPillBtn(ctx, Rect.init(inner.right() -| 152, inner.y +| 2, 152, 34), .caption, u.signature_status.badge(), u.signature_status == .verified, th.surface);
+    ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 46, inner.w, th.border, false);
+
+    var sz_buf: [24]u8 = undefined;
+    const sz_str = fmt.print(&sz_buf, "{d} B", .{u.size_bytes});
+    const hw = inner.w / 2;
+    txt(ctx, Rect.init(inner.x, inner.y +| 60, hw, 30), .body, "App ID", .left, th.muted, th.surface);
+    txt(ctx, Rect.init(inner.x +| hw, inner.y +| 60, hw, 30), .body, u.appId(), .right, th.ink, th.surface);
+    txt(ctx, Rect.init(inner.x, inner.y +| 98, hw, 30), .body, "Version", .left, th.muted, th.surface);
+    txt(ctx, Rect.init(inner.x +| hw, inner.y +| 98, hw, 30), .body, u.version(), .right, th.ink, th.surface);
+    txt(ctx, Rect.init(inner.x, inner.y +| 136, hw, 30), .body, "Size", .left, th.muted, th.surface);
+    txt(ctx, Rect.init(inner.x +| hw, inner.y +| 136, hw, 30), .body, sz_str, .right, th.ink, th.surface);
+
+    const perm_y = inner.y +| 220;
+    ui_gfx.drawRule(ctx.surf, inner.x, perm_y -| 8, inner.w, th.border, false);
+    txt(ctx, Rect.init(inner.x, perm_y, inner.w, 24), .caption, "APP PERMISSIONS (TAP TO TOGGLE)", .left, th.muted, th.surface);
+    for (0..8) |idx| {
+        const perm = apps_manager.PermissionsMask.all[idx];
+        const cr = lo.modalPermissionChipRect(idx);
+        drawPillBtn(ctx, cr, .caption, perm.label(), u.permissions.has(perm), th.surface);
+    }
+
+    drawPillBtn(ctx, lo.modal_cancel_btn, .body, "Close", false, th.surface);
+    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "Done", true, th.surface);
 }
 
 fn drawUninstallModal(app_name: []const u8, app_id: []const u8, ctx: RenderCtx, lo: *const Layout) void {
     const th = ctx.theme;
     const mr = lo.modal_card;
-    ui_gfx.fillRectScrim(ctx.surf, Rect.init(0, 0, ctx.surf.width(), ctx.surf.height()));
-    ui_gfx.drawCardElevated(ctx.surf, mr, th.radius_card +| 4, th.surface, th.danger, 3);
-    ui_gfx.strokeRoundedRect(ctx.surf, mr, th.radius_card +| 4, 3, th.danger);
-
-    const inner = mr.insetXY(24, 28);
-    ui_gfx.drawIcon(ctx.surf, .reset, inner.x +| (inner.w / 2) -| 18, inner.y, 36, th.danger, th.surface);
-    txt(ctx, Rect.init(inner.x, inner.y +| 54, inner.w, 40), if (lo.compact) .body else .heading, "UNINSTALL APP?", .center, th.ink, th.surface);
-    txt(ctx, Rect.init(inner.x, inner.y +| 110, inner.w, 36), .body, app_name, .center, th.ink, th.surface);
+    ui_gfx.chrome.drawDangerModalFrame(ctx, mr, "UNINSTALL APP?", "This removes the app from your device.");
+    const inner = mr.insetXY(24, 96);
+    txt(ctx, Rect.init(inner.x, inner.y +| 24, inner.w, 36), .body, app_name, .center, th.ink, th.bg);
     var ibuf: [64]u8 = undefined;
     const sub = fmt.print(&ibuf, "Remove {s} from installed .fwapp registry?", .{app_id});
-    txt(ctx, Rect.init(inner.x, inner.y +| 154, inner.w, 34), .caption, sub, .center, th.muted, th.surface);
-    drawPillBtn(ctx, lo.modal_cancel_btn, .body, "Cancel", false, th.surface);
-    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "Uninstall", true, th.surface);
+    txt(ctx, Rect.init(inner.x, inner.y +| 68, inner.w, 34), .caption, sub, .center, th.muted, th.bg);
+    drawPillBtn(ctx, lo.modal_cancel_btn, .body, "Cancel", false, th.bg);
+    drawPillBtn(ctx, lo.modal_confirm_btn, .body, "Uninstall", true, th.bg);
 }
 
 fn txt(ctx: RenderCtx, r: Rect, role: ui_gfx.FontRole, s: []const u8, al: ui_gfx.TextAlign, fg: Color, bg: Color) void {

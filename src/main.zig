@@ -18,6 +18,7 @@ const in_place_init = @import("in_place_init.zig");
 pub const hw_services_mod = @import("hw_services.zig");
 pub const hw_input_wiring = @import("hw_input_wiring.zig");
 pub const hw_wavec_hooks = @import("hw_wavec_hooks.zig");
+pub const hw_sys_hooks = @import("hw_sys_hooks.zig");
 
 pub const firmware_name = "ra8-dap-ereader";
 pub const firmware_version = build_options.firmware_version;
@@ -177,10 +178,12 @@ const FullSystem = struct {
         fn flush(ptr: *anyopaque, f: fw_os.FrameFlush) void {
             const self: *FullSystem = @ptrCast(@alignCast(ptr));
             const fb = self.runtime.compositor.framebuffer orelse return;
+            self.renderGlobalStatusBar(fb);
             const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
             if (!on_launcher and self.launcher_app.inner.shade.open) {
                 self.renderQuickShadeOverlay(fb);
             }
+            self.input_wiring.drawSwitcherOverlayIfOpen(self, fb);
             self.input_wiring.drawOverlay(fb, self.hw_services.last_uptime_ms);
             const mmio = if (self.board_handles) |h| h.mmio else board.hal_mmio.HardwareMmio.bus();
             if (comptime use_emu_spi_display_bridge) {
@@ -281,6 +284,9 @@ const FullSystem = struct {
     boot_healthy_confirmed: bool = false,
     rtc_base_epoch_min: ?u64 = null,
     tz_offset_min: i16 = 0,
+    rtc_clock: board.rtc_clock.RtcClock = .{},
+    usbhs: board.usbhs_device.UsbhsController = .{},
+    usb_msc_active: bool = false,
 
     pub const healthy_boot_confirm_ms: u64 = 5_000;
 
@@ -314,6 +320,7 @@ const FullSystem = struct {
             .ctx = @ptrCast(self),
             .request_clean_refresh_fn = onQuickShadeCleanRefresh,
         });
+        hw_sys_hooks.SystemHooks(FullSystem).attach(self);
         initOsApps(&self.runtime.apps);
         initOsCompositor(&self.runtime.compositor);
         initOsServices(&self.runtime.services);
@@ -409,6 +416,10 @@ const FullSystem = struct {
     pub fn setClockAnchor(self: *FullSystem, epoch_min: ?u64, tz_offset_min: i16) void {
         self.rtc_base_epoch_min = epoch_min;
         self.tz_offset_min = std.math.clamp(tz_offset_min, -720, 840);
+        self.rtc_clock.setTzOffsetMin(self.tz_offset_min);
+        if (epoch_min) |em| {
+            self.rtc_clock.setEpoch(em * 60, self.hw_services.last_uptime_ms);
+        }
     }
 
     /// Compute status-bar `(hour, minute)` applying configured RTC anchor & timezone offset
@@ -441,97 +452,21 @@ const FullSystem = struct {
         return false;
     }
 
+    /// Render the crisp global 40px status bar (anti-aliased font + vector icons,
+    /// `"--:--"` when RTC is unset, active theme tokens) over the top chrome (`RA8FW-2644`).
+    pub noinline fn renderGlobalStatusBar(self: *const FullSystem, fb: []u8) void {
+        hw_sys_hooks.SystemHooks(FullSystem).renderGlobalStatusBar(self, fb);
+    }
+
     /// Render QuickShade as a true system overlay over any active app (without leaving it).
     pub noinline fn renderQuickShadeOverlay(self: *const FullSystem, fb: []u8) void {
-        const app = &self.launcher_app.inner;
         const vp_y: u16 = fw_os.STATUS_BAR_HEIGHT;
         const vp_h: u16 = fw_os.DISPLAY_HEIGHT -| vp_y;
         var root_surf = ui_gfx.Surface.init(fw_os.DISPLAY_WIDTH, fw_os.DISPLAY_HEIGHT, fb, .gray4);
         var surf = root_surf.subSurface(ui_gfx.Rect.init(0, vp_y, fw_os.DISPLAY_WIDTH, vp_h));
-        const th = ui_gfx.Theme.epaper_light;
-        const ctx: ui_gfx.RenderCtx = .{ .surf = &surf, .theme = &th };
-        const lo = launcher_mod.layout.Layout.compute(surf.width(), surf.height(), th.pad_screen);
-        const panel = lo.shade_panel;
-        if (panel.isEmpty()) return;
-
-        const shade_rad: u16 = @min(@as(u16, 24), panel.h / 4);
-        const scrim_y: u16 = panel.bottom() -| shade_rad;
-        if (scrim_y < surf.height()) {
-            ui_gfx.fillRectScrim(&surf, ui_gfx.Rect.init(0, scrim_y, surf.width(), surf.height() - scrim_y));
-        }
-        ui_gfx.fillRoundedRect(&surf, panel, shade_rad, th.bg);
-        ui_gfx.strokeRoundedRect(&surf, panel, shade_rad, 2, th.border_strong);
-        surf.fillRect(ui_gfx.Rect.init(panel.x, panel.y, panel.w, @min(shade_rad +| 4, panel.h)), th.bg);
-        if (!lo.shade_header_band.isEmpty()) {
-            ui_gfx.fillRectDither(&surf, lo.shade_header_band, th.surface.toGray8());
-            ui_gfx.drawRule(&surf, lo.margin_x, lo.shade_header_band.bottom(), panel.w -| (lo.margin_x *| 2), th.border, false);
-        }
-        if (!lo.shade_handle.isEmpty()) {
-            ui_gfx.fillRoundedRect(&surf, lo.shade_handle, lo.shade_handle.h / 2, th.muted);
-        }
-        ui_gfx.drawTextAligned(&surf, ctx.font(.heading), lo.shade_title, "Quick Controls", .left, th.ink, th.surface);
-
-        const cr_tile = launcher_mod.interaction.cleanRefreshTileRect(&lo);
-        if (!cr_tile.isEmpty()) {
-            const cr_rad = @min(th.radius_pill, cr_tile.h / 2);
-            ui_gfx.fillRoundedRect(&surf, cr_tile, cr_rad, th.bg);
-            ui_gfx.strokeRoundedRect(&surf, cr_tile, cr_rad, 2, th.border_strong);
-            ui_gfx.drawTextAligned(&surf, ctx.font(.caption), cr_tile, "Clean Refresh", .center, th.ink, th.bg);
-        }
-        const close_r = launcher_mod.interaction.shadeClosePillRect(&lo);
-        if (!close_r.isEmpty()) {
-            const c_rad = @min(th.radius_pill, close_r.h / 2);
-            ui_gfx.fillRoundedRect(&surf, close_r, c_rad, th.bg);
-            ui_gfx.strokeRoundedRect(&surf, close_r, c_rad, 2, th.border_strong);
-            ui_gfx.drawIcon(&surf, .close, close_r.x +| (close_r.w -| 18) / 2, close_r.y +| (close_r.h -| 18) / 2, 18, th.ink, th.bg);
-        }
-
-        ui_gfx.drawTextAligned(&surf, ctx.font(.caption), lo.shade_eyebrow_left, "FRONTLIGHT", .left, th.muted, th.bg);
-        const sliders = [_]struct {
-            lbl: []const u8,
-            pct: u8,
-            lbl_r: ui_gfx.Rect,
-            bar_r: ui_gfx.Rect,
-            pct_r: ui_gfx.Rect,
-        }{
-            .{ .lbl = "Warm", .pct = app.shade.frontlight_warm_pct, .lbl_r = lo.shade_warm_label, .bar_r = lo.shade_warm_slider, .pct_r = lo.shade_warm_pct },
-            .{ .lbl = "Cool", .pct = app.shade.frontlight_cool_pct, .lbl_r = lo.shade_cool_label, .bar_r = lo.shade_cool_slider, .pct_r = lo.shade_cool_pct },
-        };
-        for (sliders) |sl| {
-            ui_gfx.drawTextAligned(&surf, ctx.font(.body), sl.lbl_r, sl.lbl, .left, th.ink, th.bg);
-            if (!sl.bar_r.isEmpty()) {
-                const track_h: u16 = @min(@as(u16, 12), sl.bar_r.h);
-                const track_y: u16 = sl.bar_r.y +| (sl.bar_r.h -| track_h) / 2;
-                const track = ui_gfx.Rect.init(sl.bar_r.x, track_y, sl.bar_r.w, track_h);
-                ui_gfx.fillRoundedRect(&surf, track, track_h / 2, th.surface);
-                ui_gfx.strokeRoundedRect(&surf, track, track_h / 2, 1, th.border_strong);
-                const fill_w: u16 = @intCast((@as(u32, track.w) * sl.pct) / 100);
-                if (fill_w >= 4) {
-                    ui_gfx.fillRoundedRect(&surf, ui_gfx.Rect.init(track.x, track.y, fill_w, track.h), track_h / 2, th.accent);
-                }
-            }
-            var pct_buf: [8]u8 = undefined;
-            const pct_txt = ui_gfx.fmt.fmtPercent(&pct_buf, sl.pct);
-            ui_gfx.drawTextAligned(&surf, ctx.font(.caption), sl.pct_r, pct_txt, .right, th.muted, th.bg);
-        }
-
-        ui_gfx.drawRule(&surf, lo.margin_x, lo.shade_divider_y, panel.w -| (lo.margin_x *| 2), th.border, false);
-        const tiles = [_]struct { title: []const u8, sub: []const u8, active: bool }{
-            .{ .title = "Wi-Fi", .sub = if (app.shade.wifi_enabled) "ON" else "OFF", .active = app.shade.wifi_enabled },
-            .{ .title = "Bluetooth", .sub = if (app.shade.bt_enabled) "ON" else "OFF", .active = app.shade.bt_enabled },
-            .{ .title = app.shade.audio_route.label(), .sub = if (app.shade.desktop_amp_active) "HIGH GAIN" else "OUTPUT", .active = app.shade.desktop_amp_active },
-            .{ .title = app.shade.refresh_mode.label(), .sub = "REFRESH", .active = false },
-        };
-        for (tiles, 0..) |t, i| {
-            const r = lo.shade_toggles[i];
-            if (r.isEmpty()) continue;
-            const bg = if (t.active) th.accent else th.bg;
-            const fg = if (t.active) th.accent_fg else th.ink;
-            const border = if (t.active) th.accent else th.border_strong;
-            ui_gfx.drawCardElevated(&surf, r, th.radius_card, bg, border, if (t.active) th.card_elevation else 1);
-            ui_gfx.drawTextAligned(&surf, ctx.font(.body), ui_gfx.Rect.init(r.x +| 8, r.y +| 24, r.w -| 16, 28), t.title, .center, fg, bg);
-            ui_gfx.drawTextAligned(&surf, ctx.font(.caption), ui_gfx.Rect.init(r.x +| 8, r.y +| 58, r.w -| 16, 24), t.sub, .center, fg, bg);
-        }
+        const th = ui_gfx.theme.activeTheme();
+        const ctx: ui_gfx.RenderCtx = .{ .surf = &surf, .theme = th };
+        _ = launcher_mod.render.drawQuickShadeOverlay(&self.launcher_app.inner, ctx);
     }
 
     /// Route a viewport touch directly into the QuickShade system overlay when opened over another app.
@@ -677,10 +612,28 @@ const FullSystem = struct {
         if (self.telemetry_seq == 0) self.telemetry_seq = 1;
         hw.writeToIpcBridge(mmio, self.telemetry_seq);
 
-        // 1. Update fw_os status bar clock (configured RTC/TZ offset when available, else honest 00:00+ uptime).
-        const hm = self.computeClockHm(uptime_ms);
-        if (hm.hour != self.runtime.clock_hour or hm.minute != self.runtime.clock_minute) {
-            self.runtime.setClock(hm.hour, hm.minute);
+        // 1. Sync hardware RTC if not yet initialized, and update fw_os & Settings clock.
+        if (!self.rtc_clock.initialized) {
+            _ = self.rtc_clock.syncFromHardware(mmio, uptime_ms);
+        }
+        if (self.rtc_clock.nowDateTime(uptime_ms)) |dt| {
+            if (dt.hour != self.runtime.clock_hour or dt.minute != self.runtime.clock_minute) {
+                self.runtime.setClock(dt.hour, dt.minute);
+            }
+            var clk = self.settings_app.inner.clock;
+            clk.year = dt.year;
+            clk.month = dt.month;
+            clk.day = dt.day;
+            clk.hour = dt.hour;
+            clk.minute = dt.minute;
+            clk.tz_offset_min = self.rtc_clock.tz_offset_min;
+            clk.rtc_synced = true;
+            self.settings_app.inner.clock = clk;
+        } else {
+            const hm = self.computeClockHm(uptime_ms);
+            if (hm.hour != self.runtime.clock_hour or hm.minute != self.runtime.clock_minute) {
+                self.runtime.setClock(hm.hour, hm.minute);
+            }
         }
 
         // 2. Push live power telemetry into fw_os PowerService (drives top status bar battery %).
@@ -729,6 +682,8 @@ const FullSystem = struct {
         pwr.current_ma = hw.current_ma;
         pwr.health_pct = hw.health_pct;
         pwr.time_to_empty_min = hw.tte_min;
+        pwr.time_to_full_min = hw.ttf_min;
+        pwr.battery_bypass_active = hw.pd_connected and hw.charge_phase == .charge_done;
         pwr.charge_state = if (hw.charge_phase) |ph| switch (ph) {
             .not_charging => .discharging,
             .trickle, .precharge => .trickle,
@@ -755,6 +710,7 @@ const FullSystem = struct {
 
         var therm = self.settings_app.inner.thermal;
         therm.amp_temp_dc = hw.amp_temp_dc;
+        therm.board_temp_dc = hw.amp_temp_dc;
         therm.battery_temp_dc = hw.battery_temp_dc;
         therm.epd_pmic_temp_dc = hw.epd_pmic_temp_dc;
         const peak_opt = hw.peakTempDc();
@@ -775,6 +731,23 @@ const FullSystem = struct {
         env.se_jack_inserted = readHpJack35Inserted(mmio);
         env.bal_jack_inserted = readHpJack44Inserted(mmio, hp_jack_44_rev11_u459_active_high);
         _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
+
+        // 6. Keep Launcher live audio widget synced from DapApp even without CPU1 IPC (`RA8FW-2647`).
+        if (!self.audio_ipc_attached) {
+            const cur_tr = self.dap_app.inner.currentTrack();
+            self.launcher_app.inner.syncAudioStatus(.{
+                .playing = self.dap_app.inner.playback == .playing,
+                .title = if (cur_tr) |tr| tr.title() else "",
+                .artist = if (cur_tr) |tr| tr.artist() else "",
+                .route = switch (self.dap_app.inner.out_ctrl.route) {
+                    .se_3_5mm => .se_3_5mm,
+                    .bal_4_4mm => .bal_4_4mm,
+                    .bluetooth => .bluetooth,
+                    .usb_dac => .usb_dac,
+                },
+                .desktop_amp_active = self.dap_app.inner.out_ctrl.amp_mode == .desktop,
+            });
+        }
     }
 
     pub noinline fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {
@@ -797,24 +770,22 @@ const FullSystem = struct {
 
     pub noinline fn tick(self: *FullSystem, dt_ms: u32) fw_os.TickResult {
         self.tick_count +|= 1;
-        var on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
+        _ = self.settings_app.inner.ota.tick(dt_ms);
+        if (self.launcher_app.inner.sleep_requested) {
+            self.launcher_app.inner.sleep_requested = false;
+            self.input_wiring.enterManualSleep(self, self.hw_services.last_uptime_ms);
+        }
+        const on_launcher = if (self.runtime.apps.activeApp()) |a| std.mem.eql(u8, a.id, "launcher") else false;
         if (self.runtime.quick_shade_requested) {
             self.runtime.quick_shade_requested = false;
             const open_direct = self.input_wiring.open_shade_direct;
             self.input_wiring.open_shade_direct = false;
-            if (on_launcher or open_direct) {
-                // True system overlay: top-edge pull-down / Power hold opens QuickShade without calling goHome().
-                const fl = self.runtime.compositor.frontlight;
-                self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
-                self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
-                self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
-                self.runtime.compositor.dirty.markAll(.gc16);
-            } else {
-                // Status-bar tap outside Launcher exits to Home cleanly.
-                self.launcher_app.inner.handleAction(.shade_close);
-                self.runtime.goHome() catch {};
-                on_launcher = true;
-            }
+            // True system overlay (`RA8FW-2544`): NEVER calls goHome() when opening QuickShade.
+            const fl = self.runtime.compositor.frontlight;
+            self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
+            self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
+            self.launcher_app.inner.handleAction(if (open_direct) .shade_open else .shade_toggle);
+            self.runtime.compositor.dirty.markAll(.gc16);
         }
         self.runtime.compositor.setMiniPlayerSuppressed(on_launcher);
         return self.runtime.runTick(dt_ms);

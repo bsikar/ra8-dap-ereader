@@ -221,6 +221,50 @@ pub fn fillRectScrim(surf: *Surface, rect: Rect) void {
     }
 }
 
+/// Applies a clean, noise-free subtle luminance dim over `rect` for E-Ink overlays
+/// (such as QuickShade) without coarse checkerboard speckling.
+pub fn fillRectSoftTint(surf: *Surface, rect: Rect, dark_mode: bool) void {
+    const c = rect.clamp(surf.width(), surf.height());
+    if (c.isEmpty()) return;
+    surf.markDirtyLocal(c);
+    const buf = surf.pixels orelse return;
+    const gx0: usize = surf.clip.x +| c.x;
+    const gx1: usize = @min(gx0 + c.w, surf.fb_w);
+    if (gx0 >= gx1) return;
+    for (0..c.h) |dy_idx| {
+        const dy: u16 = @intCast(dy_idx);
+        const gy: usize = surf.clip.y +| c.y +| dy;
+        if (gy >= surf.fb_h) break;
+        const row_off = gy * surf.stride_bytes;
+        if (surf.format == .gray4) {
+            var x = gx0;
+            while (x < gx1) : (x += 1) {
+                const idx = row_off + (x >> 1);
+                if (idx >= buf.len) continue;
+                const shift: u3 = if ((x & 1) == 0) 4 else 0;
+                const mask: u8 = if ((x & 1) == 0) 0x0F else 0xF0;
+                const cur: u8 = (buf[idx] >> shift) & 0x0F;
+                const next: u8 = if (dark_mode)
+                    (if (cur >= 3) cur - 2 else cur)
+                else
+                    (if (cur >= 13) cur - 2 else if (cur >= 9) cur - 1 else cur);
+                buf[idx] = (buf[idx] & mask) | (next << shift);
+            }
+        } else {
+            var x = gx0;
+            while (x < gx1) : (x += 1) {
+                const idx = row_off + x;
+                if (idx >= buf.len) continue;
+                const cur = buf[idx];
+                buf[idx] = if (dark_mode)
+                    (if (cur >= 48) cur - 32 else cur)
+                else
+                    (if (cur >= 200) cur - 28 else if (cur >= 140) cur - 14 else cur);
+            }
+        }
+    }
+}
+
 /// Unified Q4 integer SDF rounded-rect fill/stroke rasterizer.
 /// Straight spans hit `surf.fillRect` (packed `.gray4` fast path); only the 4 symmetric
 /// corners run SDF coverage math, eliminating fill-through-border halos cleanly.

@@ -8,6 +8,7 @@
 const std = @import("std");
 const launcher_app = @import("app.zig");
 const layout = @import("layout.zig");
+const oobe = @import("oobe.zig");
 
 pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_down, swipe_up };
 
@@ -25,6 +26,7 @@ pub const HitResult = enum(u8) {
     shade_cool_slider,
     shade_toggle_tile,
     shade_preset_pill,
+    shade_extra_pill,
     shade_clean_refresh_tile,
     shade_mic_mute_tile,
     shade_hold_lock_tile,
@@ -41,7 +43,21 @@ pub const HitResult = enum(u8) {
     hero_book_launch,
     now_playing_launch,
     now_playing_play_pause,
+    quick_action_sleep,
+    quick_action_oobe,
+    oobe_handled,
 };
+
+/// Single-source-of-truth 3-button quick actions row displayed when Recent Activity is empty (`RA8FW-2647`/`2657`).
+pub fn emptyQuickActionRects(lo: *const layout.Layout) [3]layout.Rect {
+    if (lo.recent_empty.isEmpty()) return .{ .{}, .{}, .{} };
+    const gap: u16 = if (lo.compact) 8 else 16;
+    var out: [3]layout.Rect = .{ .{}, .{}, .{} };
+    for (0..3) |i| {
+        out[i] = lo.recent_empty.gridCell(3, 1, @intCast(i), 0, gap, 0);
+    }
+    return out;
+}
 
 /// Single-source-of-truth rect for the compact `x` dismiss pill in the QuickShade header.
 pub fn shadeClosePillRect(lo: *const layout.Layout) layout.Rect {
@@ -216,12 +232,37 @@ pub const TouchController = struct {
                     return .shade_preset_pill;
                 }
             }
+            for (lo.shade_extra_pills, 0..) |pill_r, slot| {
+                if (!pill_r.isEmpty() and pill_r.contains(px, py)) {
+                    switch (slot) {
+                        0 => app.handleAction(.shade_toggle_airplane),
+                        1 => app.handleAction(.shade_toggle_dark_mode),
+                        else => app.handleAction(.shade_toggle_rotation_lock),
+                    }
+                    return .shade_extra_pill;
+                }
+            }
         }
         return .none;
     }
 
     pub fn handleTouch(app: *launcher_app.LauncherApp, vw: u16, vh: u16, input: TouchInput) HitResult {
         if (vw == 0 or vh == 0) return .none;
+        app.nav_focus_visible = false;
+        if (app.oobe.active) {
+            if (input.kind != .tap) return .none;
+            const res = oobe.handleTouch(&app.oobe, vw, vh, input.x, input.y);
+            if (res == .none) return .none;
+            app.shade.simple_mode = app.oobe.simple_mode;
+            app.shade.volume_display_0_100 = app.oobe.volume_0_100;
+            app.shade.dark_mode = app.oobe.theme_preset.isDark();
+            const fl_presets = [_]launcher_app.FrontlightPreset{ .off, .night_warm, .reading_balanced, .daylight_cool };
+            if (app.oobe.step == 1) {
+                app.shade.applyFrontlightPreset(fl_presets[@min(app.oobe.frontlight_preset_idx, 3)]);
+            }
+            app.dirty_refresh = .quality_gc16;
+            return .oobe_handled;
+        }
         const lo = layout.Layout.computeDefault(vw, vh);
         const px: i32 = input.x;
         const py: i32 = input.y;
@@ -294,12 +335,28 @@ pub const TouchController = struct {
             return .now_playing_launch;
         }
 
-        // Recent Activity rows
-        for (lo.recent_rows, 0..) |row_r, ridx| {
-            if (ridx >= app.recent_feed.count) break;
-            if (row_r.contains(px, py)) {
-                app.handleAction(.{ .launch_recent_index = ridx });
-                return .recent_item_launch;
+        // Recent Activity rows (or Quick Actions bar when empty)
+        if (app.recent_feed.count == 0) {
+            const qbtns = emptyQuickActionRects(&lo);
+            if (qbtns[0].contains(px, py)) {
+                app.handleAction(.request_sleep);
+                return .quick_action_sleep;
+            }
+            if (qbtns[1].contains(px, py)) {
+                app.handleAction(.open_oobe);
+                return .quick_action_oobe;
+            }
+            if (qbtns[2].contains(px, py)) {
+                app.handleAction(.{ .launch_app_id = "settings" });
+                return .core_card_launch;
+            }
+        } else {
+            for (lo.recent_rows, 0..) |row_r, ridx| {
+                if (ridx >= app.recent_feed.count) break;
+                if (row_r.contains(px, py)) {
+                    app.handleAction(.{ .launch_recent_index = ridx });
+                    return .recent_item_launch;
+                }
             }
         }
 

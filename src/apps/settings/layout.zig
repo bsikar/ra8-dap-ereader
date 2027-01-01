@@ -48,6 +48,9 @@ pub const Layout = struct {
     bt_toggle: Rect = .{},
     bt_section_label: Rect = .{},
     bt_dev_list: Rect = .{},
+    bt_scrollbar: Rect = .{},
+    bt_prev_btn: Rect = .{},
+    bt_next_btn: Rect = .{},
 
     // Display & Frontlight
     disp_fl_card: Rect = .{},
@@ -187,7 +190,19 @@ pub const Layout = struct {
         lo.bt_toggle_card = Rect.init(pad, 82, card_w, 68).clamp(w, h);
         if (w >= 200 and h >= 140) lo.bt_toggle = Rect.init(toggle_x, 94, toggle_w, toggle_h).clamp(w, h);
         if (h > 190) lo.bt_section_label = Rect.init(pad, 166, card_w, 22).clamp(w, h);
-        if (h > 216) lo.bt_dev_list = Rect.init(pad, 194, card_w, h -| 210).clamp(w, h);
+        if (h > 216) {
+            const sb_w: u16 = if (card_w >= 260) 8 else 0;
+            const sb_gap: u16 = if (sb_w > 0) 8 else 0;
+            lo.bt_dev_list = Rect.init(pad, 194, card_w -| (sb_w +| sb_gap), h -| 210).clamp(w, h);
+            if (sb_w > 0 and lo.bt_dev_list.h >= 120) {
+                lo.bt_scrollbar = Rect.init(pad +| card_w -| sb_w, 194, sb_w, @min(lo.bt_dev_list.h, 480)).clamp(w, h);
+            }
+            const bt_btn_w: u16 = @min(@max(card_w / 5, 88), 132);
+            if (card_w >= bt_btn_w *| 2 +| 120 and !lo.bt_section_label.isEmpty()) {
+                lo.bt_next_btn = Rect.init(pad +| card_w -| bt_btn_w, 158, bt_btn_w, 34).clamp(w, h);
+                lo.bt_prev_btn = Rect.init(lo.bt_next_btn.x -| (bt_btn_w +| 8), 158, bt_btn_w, 34).clamp(w, h);
+            }
+        }
 
         // Display & Frontlight (consistent x=pad cards + preserved slider/swatch hitboxes)
         const s_pad: u16 = if (w >= 640) pad +| 16 else 20;
@@ -220,7 +235,7 @@ pub const Layout = struct {
             }
         }
         if (h >= 1050 and w > 240) {
-            lo.disp_spec_card = Rect.init(pad, 704, card_w, 336).clamp(w, h);
+            lo.disp_spec_card = Rect.init(pad, 704, card_w, @min(560, h -| 720)).clamp(w, h);
         }
 
         // Power & 2S Battery (preserves exact `hitToggle(304)` on 1072x1408)
@@ -241,7 +256,7 @@ pub const Layout = struct {
         const sd_target_h: u16 = if (compact) 384 else 432;
         lo.storage_sd_card = Rect.init(pad, 84, card_w, @min(sd_target_h, h -| 100)).clamp(w, h);
         if (lo.storage_sd_card.w > 320) {
-            lo.storage_eject_pill = Rect.init(lo.storage_sd_card.right() -| 168, lo.storage_sd_card.y +| 18, 148, 32).clamp(w, h);
+            lo.storage_eject_pill = Rect.init(lo.storage_sd_card.right() -| 168, lo.storage_sd_card.y +| 12, 148, 44).clamp(w, h);
         }
         lo.storage_sd_bar = Rect.init(pad +| 20, 158, w -| ((pad +| 20) * 2), 26).clamp(w, h);
         const clear_h: u16 = if (compact) 46 else 52;

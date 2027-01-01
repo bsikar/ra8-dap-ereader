@@ -16,6 +16,7 @@ const board = @import("board");
 const in_place_init = @import("in_place_init.zig");
 const media = @import("hw_media_hooks.zig");
 const power_tasks = @import("hw_power_tasks.zig");
+const sys_hooks = @import("hw_sys_hooks.zig");
 const rbook_opt = @import("hw_rbook_opt.zig");
 const camera_hw_capture = @import("apps/camera/hw_capture.zig");
 
@@ -71,6 +72,8 @@ fn mapInstallErr(err: board.app_installer.InstallError, comptime HookErr: type) 
         error.RegistryFull => HookErr.RegistryFull,
         error.CoreAppProtected => HookErr.CoreAppProtected,
         error.NotFound => HookErr.NotFound,
+        error.PayloadDigestMismatch => HookErr.PayloadDigestMismatch,
+        error.BudgetExceeded => HookErr.BudgetExceeded,
         error.TruncatedHeader,
         error.TruncatedPayload,
         error.InvalidMagic,
@@ -125,6 +128,7 @@ pub fn WaveCHooks(
         trusted_keystore: board.app_installer.TrustedKeystore = board.app_installer.TrustedKeystore.initWithReleaseKey(),
         fwapp_slot: board.app_installer.runner.Adapter(FwOs) = .{},
         power_gov: board.power_governor.PowerGovernor = board.power_governor.PowerGovernor.init(),
+        ota_updater: board.ota_updater.OtaUpdater = .{},
 
         dict: ReaderMod.SdDict = ReaderMod.SdDict.init(),
         dict_slice_src: ReaderMod.sd_dict.SliceChunkSource = .{ .data = &.{} },
@@ -208,7 +212,10 @@ pub fn WaveCHooks(
                 .install_package = appInstallPackage,
                 .uninstall_app = appUninstallApp,
                 .launch_app = appLaunchApp,
+                .set_allow_dev = appSetAllowDev,
+                .set_permissions = appSetPermissions,
             });
+            sys.settings_app.inner.attachOtaControlHook(sys_hooks.OtaBridge(Self, SettingsMod).hook(self));
             sys.settings_app.inner.attachTaskControlHook(.{
                 .ctx = @ptrCast(self),
                 .switch_app = taskSwitchApp,
@@ -310,6 +317,7 @@ pub fn WaveCHooks(
             if (sys.hw_services.sd_svc.readFile(board.app_installer.state_file_path, &self.apps_state_buf)) |n| {
                 if (self.app_registry.decodeStateInto(self.apps_state_buf[0..n])) |_| {
                     self.apps_state_loaded = true;
+                    sys.settings_app.inner.apps.allow_dev_packages = self.app_registry.allow_dev_packages;
                     for (self.app_registry.installedSlice()) |*inst| {
                         registerInLauncher(sys, inst);
                     }
@@ -502,6 +510,7 @@ pub fn WaveCHooks(
                 .other => {
                     if (media.endsWithIgnoreCase(path, ".FWAPP")) {
                         sys.settings_app.inner.openSection(.apps);
+                        sys.settings_app.inner.apps.openPackageReviewByPath(path, 0);
                         sys.runtime.launchApp("settings") catch return false;
                         return true;
                     }
@@ -628,6 +637,24 @@ pub fn WaveCHooks(
                 info.permissions.bits,
                 mapSigStatus(info.signature_status, SettingsMod.apps_manager.SignatureStatus),
             );
+            if (info.has_icon and info.icon_length >= 64 and info.icon_offset + 64 <= bytes.len) {
+                out.has_icon = true;
+                @memcpy(&out.icon_2bpp, bytes[info.icon_offset .. info.icon_offset + 64]);
+            }
+        }
+
+        fn appSetAllowDev(raw: ?*anyopaque, allow: bool) void {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return));
+            const sys = self.sys_ptr orelse return;
+            self.app_registry.allow_dev_packages = allow;
+            _ = self.saveAppsState(sys);
+        }
+
+        fn appSetPermissions(raw: ?*anyopaque, app_id: []const u8, perms: u64) AppErr!void {
+            const self: *Self = @ptrCast(@alignCast(raw orelse return AppErr.NotFound));
+            const sys = self.sys_ptr orelse return AppErr.NotFound;
+            self.app_registry.setPermissions(app_id, perms) catch |err| return mapInstallErr(err, AppErr);
+            _ = self.saveAppsState(sys);
         }
 
         fn appInstallPackage(

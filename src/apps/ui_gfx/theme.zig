@@ -26,6 +26,48 @@ pub const FontRole = enum(u8) {
     book_heading,
 };
 
+pub const ThemePreset = enum(u8) {
+    epaper_light = 0,
+    epaper_dark = 1,
+    high_contrast_light = 2,
+    high_contrast_dark = 3,
+
+    pub fn label(self: ThemePreset) []const u8 {
+        return switch (self) {
+            .epaper_light => "Light",
+            .epaper_dark => "Dark",
+            .high_contrast_light => "High Contrast Light",
+            .high_contrast_dark => "High Contrast Dark",
+        };
+    }
+
+    pub fn shortLabel(self: ThemePreset) []const u8 {
+        return switch (self) {
+            .epaper_light => "Light",
+            .epaper_dark => "Dark",
+            .high_contrast_light => "HC Light",
+            .high_contrast_dark => "HC Dark",
+        };
+    }
+
+    pub fn isDark(self: ThemePreset) bool {
+        return self == .epaper_dark or self == .high_contrast_dark;
+    }
+
+    pub fn isHighContrast(self: ThemePreset) bool {
+        return self == .high_contrast_light or self == .high_contrast_dark;
+    }
+
+    pub fn next(self: ThemePreset) ThemePreset {
+        return switch (self) {
+            .epaper_light => .epaper_dark,
+            .epaper_dark => .high_contrast_light,
+            .high_contrast_light => .high_contrast_dark,
+            .high_contrast_dark => .epaper_light,
+        };
+    }
+};
+
 pub const Theme = struct {
     bg: Color,
     surface: Color,
@@ -44,7 +86,9 @@ pub const Theme = struct {
     radius_pill: u16 = 36,
     pad_screen: u16 = 28,
     card_elevation: u8 = 2,
+    border_width: u16 = 1,
     prefer_borders: bool = true,
+    no_dither: bool = false,
     ui_scale_pct: u16 = ui_scale_default_pct,
 
     /// Returns a copy of `self` with `ui_scale_pct` clamped to `[100, 200]`.
@@ -114,7 +158,18 @@ pub const Theme = struct {
         return if (dark) &epaper_dark else &epaper_light;
     }
 
+    /// Returns the static preset palette for a `ThemePreset`.
+    pub fn forPreset(preset: ThemePreset) *const Theme {
+        return switch (preset) {
+            .epaper_light => &epaper_light,
+            .epaper_dark => &epaper_dark,
+            .high_contrast_light => &high_contrast_light,
+            .high_contrast_dark => &high_contrast_dark,
+        };
+    }
+
     /// Warm crisp monochrome E-Paper daylight theme (Kindle / Braun / Leica aesthetic).
+    /// `border = Color.slate` guarantees >= 3:1 WCAG 1.4.11 UI border contrast on white/paper_warm.
     pub const epaper_light = Theme{
         .bg = Color.white,
         .surface = Color.paper_warm,
@@ -122,7 +177,7 @@ pub const Theme = struct {
         .ink = Color.black,
         .ink_soft = Color.ink_soft,
         .muted = Color.dark_gray,
-        .border = Color.silver,
+        .border = Color.slate,
         .border_strong = Color.black,
         .accent = Color.black,
         .accent_fg = Color.white,
@@ -133,7 +188,9 @@ pub const Theme = struct {
         .radius_pill = 36,
         .pad_screen = 28,
         .card_elevation = 2,
+        .border_width = 1,
         .prefer_borders = true,
+        .no_dither = false,
         .ui_scale_pct = ui_scale_default_pct,
     };
 
@@ -156,10 +213,111 @@ pub const Theme = struct {
         .radius_pill = 36,
         .pad_screen = 28,
         .card_elevation = 2,
+        .border_width = 1,
         .prefer_borders = true,
+        .no_dither = false,
+        .ui_scale_pct = ui_scale_default_pct,
+    };
+
+    /// Maximum-contrast daylight E-Ink preset (pure 0/15 ink & paper, 2px borders, zero dither).
+    pub const high_contrast_light = Theme{
+        .bg = Color.white,
+        .surface = Color.white,
+        .surface_alt = Color.paper_warm,
+        .ink = Color.black,
+        .ink_soft = Color.black,
+        .muted = Color.ink_soft,
+        .border = Color.black,
+        .border_strong = Color.black,
+        .accent = Color.black,
+        .accent_fg = Color.white,
+        .track = Color.silver,
+        .danger = Color.black,
+        .shadow_tint = Color.black,
+        .radius_card = 10,
+        .radius_pill = 32,
+        .pad_screen = 28,
+        .card_elevation = 0,
+        .border_width = 2,
+        .prefer_borders = true,
+        .no_dither = true,
+        .ui_scale_pct = ui_scale_default_pct,
+    };
+
+    /// Maximum-contrast inverted E-Ink preset (pure white on pure black, 2px borders, zero dither).
+    pub const high_contrast_dark = Theme{
+        .bg = Color.black,
+        .surface = Color.black,
+        .surface_alt = Color.ink_soft,
+        .ink = Color.white,
+        .ink_soft = Color.white,
+        .muted = Color.paper_warm,
+        .border = Color.white,
+        .border_strong = Color.white,
+        .accent = Color.white,
+        .accent_fg = Color.black,
+        .track = Color.slate,
+        .danger = Color.white,
+        .shadow_tint = Color.white,
+        .radius_card = 10,
+        .radius_pill = 32,
+        .pad_screen = 28,
+        .card_elevation = 0,
+        .border_width = 2,
+        .prefer_borders = true,
+        .no_dither = true,
         .ui_scale_pct = ui_scale_default_pct,
     };
 };
+
+var g_active_preset: ThemePreset = .epaper_light;
+var g_active_ui_scale_pct: u16 = ui_scale_default_pct;
+var g_active_theme: Theme = Theme.epaper_light;
+
+fn rebuildActiveTheme() void {
+    g_active_theme = Theme.forPreset(g_active_preset).withUiScale(g_active_ui_scale_pct);
+}
+
+/// Returns the active global OS theme (honoring Dark Mode, High-Contrast Mode, and UI scale).
+pub fn activeTheme() *const Theme {
+    return &g_active_theme;
+}
+
+pub fn activePreset() ThemePreset {
+    return g_active_preset;
+}
+
+pub fn activeUiScalePct() u16 {
+    return g_active_ui_scale_pct;
+}
+
+pub fn setActivePreset(preset: ThemePreset) void {
+    g_active_preset = preset;
+    rebuildActiveTheme();
+}
+
+pub fn setActiveUiScale(scale_pct: u16) void {
+    g_active_ui_scale_pct = Theme.clampUiScale(scale_pct);
+    rebuildActiveTheme();
+}
+
+pub fn isDarkMode() bool {
+    return g_active_preset.isDark();
+}
+
+pub fn setDarkMode(dark: bool) void {
+    const hc = g_active_preset.isHighContrast();
+    g_active_preset = if (hc)
+        (if (dark) .high_contrast_dark else .high_contrast_light)
+    else
+        (if (dark) .epaper_dark else .epaper_light);
+    rebuildActiveTheme();
+}
+
+pub fn toggleDarkMode() bool {
+    setDarkMode(!isDarkMode());
+    return isDarkMode();
+}
 
 test "Theme.epaper_dark provides inverted night palette with high contrast" {
     try std.testing.expect(!Theme.epaper_light.isDark());
@@ -172,4 +330,30 @@ test "Theme.epaper_dark provides inverted night palette with high contrast" {
     const scaled = Theme.epaper_dark.withUiScale(150);
     try std.testing.expect(scaled.isDark());
     try std.testing.expectEqual(@as(u16, 150), scaled.ui_scale_pct);
+}
+
+test "RA8FW-2533: high-contrast themes, >=3:1 border contrast, and global activeTheme store" {
+    defer {
+        setActivePreset(.epaper_light);
+        setActiveUiScale(ui_scale_default_pct);
+    }
+    // epaper_light border (slate = #77) is strictly darker than old silver (#BB) for >=3:1 contrast.
+    try std.testing.expect(Theme.epaper_light.border.toGray8() <= 0x80);
+    try std.testing.expect(Theme.high_contrast_light.no_dither);
+    try std.testing.expectEqual(@as(u16, 2), Theme.high_contrast_light.border_width);
+    try std.testing.expectEqual(@as(u8, 0), Theme.high_contrast_light.card_elevation);
+    try std.testing.expect(Theme.high_contrast_dark.isDark());
+    try std.testing.expect(Theme.high_contrast_dark.no_dither);
+
+    setActiveUiScale(125);
+    setActivePreset(.high_contrast_light);
+    try std.testing.expectEqual(ThemePreset.high_contrast_light, activePreset());
+    try std.testing.expectEqual(@as(u16, 125), activeTheme().ui_scale_pct);
+    try std.testing.expect(!isDarkMode());
+
+    // Toggling dark mode preserves high-contrast flag.
+    try std.testing.expect(toggleDarkMode());
+    try std.testing.expectEqual(ThemePreset.high_contrast_dark, activePreset());
+    try std.testing.expect(activeTheme().isDark());
+    try std.testing.expectEqual(@as(u16, 125), activeTheme().ui_scale_pct);
 }

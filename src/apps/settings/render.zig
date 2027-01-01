@@ -190,7 +190,7 @@ fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section,
         .bluetooth => if (app.bt.connectedDevice()) |dev|
             dev.name()
         else if (app.bt.enabled) app.bt.active_codec.label() else "Off",
-        .display => app.display.refresh_pref.label(),
+        .display => if (app.clock.simple_mode) app.display.refresh_pref.plainLabel() else app.display.refresh_pref.label(),
         .power => blk: {
             if (app.power.soc_pct) |soc| {
                 bf.u32Dec(@min(soc, 100));
@@ -235,7 +235,7 @@ fn sectionValue(app: *const settings_app.SettingsApp, sec: settings_app.Section,
         },
         .thermal => blk: {
             var tbuf: [16]u8 = undefined;
-            bf.str(device.ThermalTelemetry.formatOptTempC(app.thermal.peakTempDc(), &tbuf));
+            bf.str(device.ThermalTelemetry.formatOptTemp(app.thermal.peakTempDc(), app.clock.temp_fahrenheit, &tbuf));
             if (app.thermal.tier) |tier| {
                 bf.str(" \xC2\xB7 ");
                 bf.str(tier.label());
@@ -307,7 +307,7 @@ noinline fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
     for (menu_sections, 0..) |sec, i| {
         const r = lo.menu_rows[i];
         if (r.isEmpty()) continue;
-        const sel = (i == app.menu_index);
+        const sel = app.nav_focus_visible and (i == app.menu_index);
         const row_bg = if (sel) th.surface else th.bg;
         ui_gfx.drawCardElevated(ctx.surf, r, th.radius_card, row_bg, if (sel) th.border_strong else th.border, if (sel) th.card_elevation else 1);
         if (sel and r.w > 64 and r.h > 24) {
@@ -316,20 +316,14 @@ noinline fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
 
         const icon_sz: u16 = if (r.h >= 72) 30 else 24;
         const icon_y: u16 = r.y +| (r.h -| icon_sz) / 2;
-        var cur_x: u16 = r.x +| 14;
-        if (r.w >= 320) {
-            var nbf: BufFmt = .{};
-            nbf.dec2(@intCast(i + 1));
-            txt(ctx, Rect.init(cur_x, r.y, 28, r.h), .caption, nbf.slice(), .center, th.muted, row_bg);
-            cur_x = cur_x +| 36;
-        }
+        var cur_x: u16 = r.x +| 18;
         switch (sec) {
             .wifi => ui_gfx.drawWifiIcon(ctx.surf, cur_x, icon_y, icon_sz, app.wifi.connectedSignalBars(), th.ink, row_bg),
             .power => ui_gfx.drawBatteryIcon(ctx.surf, cur_x, icon_y, icon_sz, @min(app.power.soc_pct orelse 0, 100), app.power.isCharging(), th.ink, row_bg),
             .display => ui_gfx.drawIcon(ctx.surf, .sun, cur_x, icon_y, icon_sz, th.ink, row_bg),
             else => ui_gfx.drawIcon(ctx.surf, sectionIcon(sec), cur_x, icon_y, icon_sz, th.ink, row_bg),
         }
-        cur_x = cur_x +| icon_sz +| 14;
+        cur_x = cur_x +| icon_sz +| 16;
 
         const chev_x: u16 = r.right() -| 34;
         const show_val = r.w >= 420;
@@ -344,49 +338,46 @@ noinline fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
         if (r.w > 96) ui_gfx.drawChevron(ctx.surf, chev_x, r.y +| (r.h -| 16) / 2, 16, .right, if (sel) th.ink else th.muted, row_bg);
     }
 
+    // RA8FW-2657 & RA8FW-2539: Replace redundant read-only SYSTEM OVERVIEW card with
+    // interactive Quick Preferences (Simple/Advanced Mode, Time Zone, Temp Units, Setup Guide).
     if (!lo.root_summary_card.isEmpty()) {
         const sr = lo.root_summary_card;
         ui_gfx.drawRule(ctx.surf, sr.x, lo.root_summary_label.y -| 12, sr.w, th.border, false);
-        txt(ctx, lo.root_summary_label, .caption, "SYSTEM OVERVIEW", .left, th.muted, th.bg);
+        txt(ctx, lo.root_summary_label, .caption, "QUICK PREFERENCES (TAP TO TOGGLE)", .left, th.muted, th.bg);
         ui_gfx.drawCardElevated(ctx.surf, sr, th.radius_card, th.surface, th.border, 1);
 
-        const soc_icon: u8 = @min(app.power.soc_pct orelse 0, 100);
-        var b0: BufFmt = .{};
-        if (app.power.soc_pct) |soc| {
-            b0.u32Dec(@min(soc, 100));
-            b0.str("%");
-        } else {
-            b0.str("--");
-        }
-        var b1: BufFmt = .{};
-        if (app.power.pack_mv) |mv| {
-            b1.u32Dec(mv);
-            b1.str(" mV");
-        } else {
-            b1.str("-- mV");
-        }
-        b1.str(" \xC2\xB7 ");
-        if (app.power.pd_watts) |pw| {
-            b1.u32Dec(pw);
-            b1.str("W");
-        } else {
-            b1.str("--");
-        }
-        var b2: [16]u8 = undefined;
+        var tz_buf: [20]u8 = undefined;
+        var tm_buf: [16]u8 = undefined;
         const cells = [_]struct { lbl: []const u8, val: []const u8, sub: []const u8, kind: ui_gfx.IconKind }{
-            .{ .lbl = "BATTERY", .val = b0.slice(), .sub = b1.slice(), .kind = .battery },
-            .{ .lbl = "WAVEFORM", .val = app.display.refresh_pref.shortCode(), .sub = app.display.refresh_pref.subtitle(), .kind = .sun },
-            .{ .lbl = "TEMPERATURE", .val = device.ThermalTelemetry.formatOptTempC(app.thermal.peakTempDc(), &b2), .sub = if (app.thermal.tier) |t| t.label() else "--", .kind = .thermal },
-            .{ .lbl = "FIRMWARE", .val = app.about.firmware_ver, .sub = if (app.about.active_slot == .bank_a) "Bank A" else "Bank B", .kind = .info },
+            .{
+                .lbl = "INTERFACE",
+                .val = if (app.clock.simple_mode) "Simple" else "Advanced",
+                .sub = if (app.clock.volume_0_100) "Vol 0-100" else "Vol dB",
+                .kind = .sliders,
+            },
+            .{
+                .lbl = "TIME ZONE",
+                .val = app.clock.formatTimezone(&tz_buf),
+                .sub = app.clock.formatTimeShort(&tm_buf),
+                .kind = .clock,
+            },
+            .{
+                .lbl = "UNITS",
+                .val = if (app.clock.temp_fahrenheit) "Fahrenheit" else "Celsius",
+                .sub = if (app.clock.clock_24h) "24-hour clock" else "12-hour clock",
+                .kind = .thermal,
+            },
+            .{
+                .lbl = "SETUP & HELP",
+                .val = "Wizard",
+                .sub = "First-time guide",
+                .kind = .info,
+            },
         };
         for (cells, 0..) |cell, idx| {
             const cr = lo.root_summary_cells[idx];
             if (idx > 0) ctx.surf.vline(cr.x, cr.y +| 20, cr.h -| 40, th.border);
-            if (idx == 0) {
-                ui_gfx.drawBatteryIcon(ctx.surf, cr.x +| 16, cr.y +| 16, 26, soc_icon, app.power.isCharging(), th.ink, th.surface);
-            } else {
-                ui_gfx.drawIcon(ctx.surf, cell.kind, cr.x +| 16, cr.y +| 16, 26, th.ink, th.surface);
-            }
+            ui_gfx.drawIcon(ctx.surf, cell.kind, cr.x +| 16, cr.y +| 16, 26, th.ink, th.surface);
             txt(ctx, Rect.init(cr.x +| 48, cr.y +| 16, cr.w -| 60, 26), .caption, cell.lbl, .left, th.muted, th.surface);
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 54, cr.w -| 32, 42), .heading, cell.val, .left, th.ink, th.surface);
             txt(ctx, Rect.init(cr.x +| 16, cr.y +| 104, cr.w -| 32, 26), .caption, cell.sub, .left, th.muted, th.surface);
@@ -394,15 +385,7 @@ noinline fn drawRootMenu(app: *const settings_app.SettingsApp, ctx: RenderCtx, l
 
         if (app.notice.isActive() and lo.viewport.h >= sr.bottom() +| 56) {
             const br = Rect.init(lo.pad, sr.bottom() +| 12, lo.viewport.w -| (lo.pad * 2), 48).clamp(lo.viewport.w, lo.viewport.h);
-            ui_gfx.drawCardElevated(ctx.surf, br, th.radius_card, th.surface, th.border_strong, 2);
-            ui_gfx.strokeRoundedRect(ctx.surf, br, th.radius_card, 2, th.border_strong);
-            var nbf: BufFmt = .{};
-            nbf.str(if (app.notice.safe_mode) "SAFE MODE ACTIVE" else "SYSTEM FAULT NOTICE");
-            if (app.notice.reason().len > 0) {
-                nbf.str(" \xC2\xB7 ");
-                nbf.str(app.notice.reason());
-            }
-            txt(ctx, br.insetXY(16, 4), .caption, nbf.slice(), .left, th.ink, th.surface);
+            ui_gfx.chrome.drawDangerBanner(ctx, br, if (app.notice.safe_mode) "SAFE MODE ACTIVE" else "SYSTEM FAULT NOTICE", app.notice.reason());
         }
     }
 }
@@ -522,37 +505,51 @@ noinline fn drawDisplay(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo
         }
     }
 
-    // Display Settings Summary Card
+    // Interactive Refresh, Sleep, Theme, Rotation, and Panel Tuning Card (`RA8FW-2390`/`2559`/`2380`/`2533`)
     if (!lo.disp_spec_card.isEmpty()) {
         const sp = lo.disp_spec_card;
         const inner = sp.insetXY(24, 20);
         const hw = inner.w / 2;
         ui_gfx.drawCardElevated(ctx.surf, sp, th.radius_card, th.surface, th.border, th.card_elevation);
-        txt(ctx, Rect.init(inner.x, inner.y, hw, 22), .caption, "REFRESH & SLEEP", .left, th.muted, th.surface);
+        txt(ctx, Rect.init(inner.x, inner.y, hw, 22), .caption, "REFRESH, SLEEP & DISPLAY CONTROLS", .left, th.muted, th.surface);
         var clk_buf: [48]u8 = undefined;
         txt(ctx, Rect.init(inner.x +| hw, inner.y, hw, 22), .caption, app.clock.formatDateTime(&clk_buf), .right, th.muted, th.surface);
-        txt(ctx, Rect.init(inner.x, inner.y +| 24, inner.w, 38), .heading, "1072 x 1448 \xC2\xB7 300 PPI", .left, th.ink, th.surface);
-        ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 68, inner.w, th.border, false);
+        txt(ctx, Rect.init(inner.x, inner.y +| 24, inner.w, 34), .body, "1072 x 1448 \xC2\xB7 300 PPI \xC2\xB7 16-Gray E-Ink", .left, th.ink, th.surface);
+        ui_gfx.drawRule(ctx.surf, inner.x, inner.y +| 64, inner.w, th.border, false);
 
-        txt(ctx, Rect.init(inner.x, inner.y +| 82, hw, 30), .body, "Grayscale Depth", .left, th.muted, th.surface);
-        txt(ctx, Rect.init(inner.x +| hw, inner.y +| 82, hw, 30), .body, "16-Level Monochrome", .right, th.ink, th.surface);
-
+        const dctrl = interaction.displayControlsRects(lo);
         var gbf: BufFmt = .{};
-        gbf.str("Every ");
         gbf.u32Dec(app.display.gc16_cadence_pages);
-        gbf.str(" Pages");
-        txt(ctx, Rect.init(inner.x, inner.y +| 128, hw, 30), .body, "GC16 Anti-Ghost Cadence", .left, th.muted, th.surface);
-        txt(ctx, Rect.init(inner.x +| hw, inner.y +| 128, hw, 30), .body, gbf.slice(), .right, th.ink, th.surface);
-        const cad_pm: u16 = @intCast((@as(u32, @min(app.display.gc16_cadence_pages, device.DisplaySettings.max_gc16_cadence)) * 1000) / device.DisplaySettings.max_gc16_cadence);
-        drawTelemetryBar(ctx, Rect.init(inner.x, inner.y +| 166, inner.w, 16), cad_pm, true, null);
+        gbf.str(" pages");
+        _ = ui_gfx.chrome.drawStepperRow(ctx, dctrl.gc16_row, if (app.clock.simple_mode) "Full Refresh Every" else "GC16 Anti-Ghost Cadence", gbf.slice());
 
-        var sbf: BufFmt = .{};
-        sbf.u32Dec(app.display.sleep_timeout_s);
-        sbf.str(" sec");
-        txt(ctx, Rect.init(inner.x, inner.y +| 206, hw, 30), .body, "Auto-Sleep Timeout", .left, th.muted, th.surface);
-        txt(ctx, Rect.init(inner.x +| hw, inner.y +| 206, hw, 30), .body, sbf.slice(), .right, th.ink, th.surface);
-        const slp_pm: u16 = @intCast((@as(u32, @min(app.display.sleep_timeout_s, device.DisplaySettings.max_sleep_s)) * 1000) / device.DisplaySettings.max_sleep_s);
-        drawTelemetryBar(ctx, Rect.init(inner.x, inner.y +| 244, inner.w, 16), slp_pm, false, null);
+        var sbuf: [20]u8 = undefined;
+        const sleep_str = device.DisplaySettings.formatSleepTimeout(app.display.sleep_timeout_s, &sbuf);
+        _ = ui_gfx.chrome.drawStepperRow(ctx, dctrl.sleep_row, "Auto-Sleep Timeout", sleep_str);
+
+        if (!dctrl.pills_row1[0].isEmpty()) {
+            var rot_bf: BufFmt = .{};
+            rot_bf.str("Rotate: ");
+            rot_bf.u32Dec(app.display.rotation_deg);
+            rot_bf.str(" deg");
+            drawPillBtn(ctx, dctrl.pills_row1[0], .caption, app.display.theme_preset.shortLabel(), app.display.theme_preset.isDark(), th.surface);
+            drawPillBtn(ctx, dctrl.pills_row1[1], .caption, rot_bf.slice(), app.display.rotation_deg != 0, th.surface);
+            drawPillBtn(ctx, dctrl.pills_row1[2], .caption, if (app.display.rotation_locked) "Rot Locked" else "Auto Rotate", app.display.rotation_locked, th.surface);
+            drawPillBtn(ctx, dctrl.pills_row1[3], .caption, app.display.sleepModeLabel(), false, th.surface);
+        }
+        if (!dctrl.pills_row2[0].isEmpty()) {
+            var vbf: BufFmt = .{};
+            vbf.str("VCOM ");
+            vbf.i32Dec(app.display.vcom_mv);
+            vbf.str("mV");
+            var gm_bf: BufFmt = .{};
+            gm_bf.str("Gamma: ");
+            gm_bf.str(app.display.gammaLabel());
+            drawPillBtn(ctx, dctrl.pills_row2[0], .caption, if (app.display.frontlight_enabled) "Light: On" else "Light: Off", app.display.frontlight_enabled, th.surface);
+            drawPillBtn(ctx, dctrl.pills_row2[1], .caption, if (app.display.auto_frontlight) "Auto Light" else "Manual Light", app.display.auto_frontlight, th.surface);
+            drawPillBtn(ctx, dctrl.pills_row2[2], .caption, vbf.slice(), false, th.surface);
+            drawPillBtn(ctx, dctrl.pills_row2[3], .caption, gm_bf.slice(), false, th.surface);
+        }
     }
 }
 
@@ -578,27 +575,25 @@ noinline fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: 
 
     if (hc.w > 460) {
         var mv_bf: BufFmt = .{};
+        var pw_buf: [24]u8 = undefined;
+        const pwr_str = device.PowerStatus.formatDirectionalPower(app.power.packPowerMw(), &pw_buf);
         if (app.power.pack_mv) |mv| {
             mv_bf.u32Dec(mv);
-            mv_bf.str(" mV");
-        } else {
-            mv_bf.str("-- mV");
+            mv_bf.str(" mV \xC2\xB7 ");
         }
-        mv_bf.str(" \xC2\xB7 ");
-        if (app.power.current_ma) |ma| {
-            if (charging and ma > 0) mv_bf.str("+");
-            mv_bf.i32Dec(ma);
-            mv_bf.str(" mA");
-        } else {
-            mv_bf.str("-- mA");
-        }
+        mv_bf.str(pwr_str);
         const mv_x: u16 = hc.x +| 80 +| soc_w +| 18;
         const pill_x: u16 = hc.right() -| 228;
         if (pill_x > mv_x + 24) {
             txt(ctx, Rect.init(mv_x, hc.y +| 24, pill_x -| (mv_x +| 12), 32), .body, mv_bf.slice(), .left, th.muted, th.surface);
         }
-        const cs_lbl = if (app.power.charge_state) |cs| cs.label() else "--";
-        drawPillBtn(ctx, Rect.init(pill_x, hc.y +| 18, 208, 38), .caption, cs_lbl, charging, th.surface);
+        const cs_lbl = if (app.power.battery_bypass_active)
+            "PD Bypass"
+        else if (app.power.charge_state) |cs|
+            cs.label()
+        else
+            "--";
+        drawPillBtn(ctx, Rect.init(pill_x, hc.y +| 18, 208, 38), .caption, cs_lbl, charging or app.power.battery_bypass_active, th.surface);
     }
 
     const sb = lo.power_soc_bar;
@@ -714,13 +709,12 @@ noinline fn drawPower(app: *const settings_app.SettingsApp, ctx: RenderCtx, lo: 
                 cy_bf.str("--");
             }
             var rt_bf: BufFmt = .{};
-            if (app.power.time_to_empty_min) |tte| {
-                rt_bf.u32Dec(tte / 60);
+            const time_min = if (charging) app.power.time_to_full_min else app.power.time_to_empty_min;
+            if (time_min) |tm| {
+                rt_bf.u32Dec(tm / 60);
                 rt_bf.str("h ");
-                rt_bf.u32Dec(tte % 60);
-                rt_bf.str("m (");
-                rt_bf.u32Dec(tte);
-                rt_bf.str(" min)");
+                rt_bf.u32Dec(tm % 60);
+                rt_bf.str("m");
             } else {
                 rt_bf.str(if (charging) "Charging" else "--");
             }

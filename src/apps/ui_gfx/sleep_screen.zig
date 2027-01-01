@@ -63,6 +63,18 @@ pub const SleepScreenModel = struct {
     cover: ?CoverBitmap = null,
     show_progress: bool = true,
     show_battery: bool = true,
+    /// Optional wall-clock time text (e.g. `"14:32"` or `"2:32 PM"`), rendered in header & clock card.
+    clock_time: []const u8 = "",
+    /// Optional wall-clock date text (e.g. `"Thu, Jan 1"`).
+    clock_date: []const u8 = "",
+    /// Optional audio playback indicator shown while music plays during sleep.
+    audio_playing: bool = false,
+    audio_title: []const u8 = "",
+    audio_artist: []const u8 = "",
+    /// Optional PIN lock badge / entry dots shown when screen lock is enabled.
+    pin_locked: bool = false,
+    pin_digits_entered: u8 = 0,
+    pin_error: bool = false,
 
     pub fn effectiveProgressPermille(self: *const SleepScreenModel) u16 {
         if (self.progress_permille > 0) return @min(self.progress_permille, 1000);
@@ -192,9 +204,9 @@ pub const SleepScreenLayout = struct {
     }
 };
 
-/// Renders the editorial light-only E-Ink sleep screen using `Theme.epaper_light`.
+/// Renders the E-Ink sleep screen using the active global theme (`theme_mod.activeTheme()`).
 pub fn render(surf: *Surface, model: *const SleepScreenModel) SleepScreenLayout {
-    return renderWithTheme(surf, &Theme.epaper_light, model);
+    return renderWithTheme(surf, theme_mod.activeTheme(), model);
 }
 
 /// Renders the sleep screen onto any `fw_os.Canvas`-compatible target with zero-copy adapter.
@@ -212,10 +224,10 @@ pub fn renderWithTheme(surf: *Surface, th: *const Theme, model: *const SleepScre
     const lo = SleepScreenLayout.compute(w, h, model.mode);
     if (w < 64 or h < 64) return lo;
 
-    // 1. Clean white paper background + subtle outer editorial border rule.
+    // 1. Clean paper/dark background + subtle outer editorial border rule.
     surf.fillRect(lo.bounds, th.bg);
     if (!lo.compact and w > 32 and h > 32) {
-        prim.strokeRoundedRect(surf, lo.bounds.insetXY(14, 14), 8, 1, Color.fromGray8(204));
+        prim.strokeRoundedRect(surf, lo.bounds.insetXY(14, 14), 8, th.border_width, th.border);
     }
 
     // 2. Top status header: subtle Sleep pill on left, Battery icon + % on right.
@@ -234,8 +246,36 @@ pub fn renderWithTheme(surf: *Surface, th: *const Theme, model: *const SleepScre
         drawProgressCard(surf, th, &lo, model);
     }
 
-    // 5. Optional custom status line and subtle bottom wake hint.
-    if (model.status_line.len > 0 and model.mode != .custom_message and !lo.status_rect.isEmpty()) {
+    // 5. Optional audio playback strip, PIN lock badge, custom status line, and subtle bottom wake hint.
+    if (model.pin_locked and !lo.status_rect.isEmpty()) {
+        var pin_buf: [64]u8 = undefined;
+        var pw = fmt.SliceWriter.init(&pin_buf);
+        pw.writeSlice(if (model.pin_error) "WRONG PIN  " else "PIN LOCKED  ");
+        var di: u8 = 0;
+        while (di < 4) : (di += 1) {
+            pw.writeSlice(if (di < model.pin_digits_entered) "* " else "_ ");
+        }
+        const badge_w: u16 = @min(@as(u16, 360), lo.status_rect.w);
+        const badge = Rect.init(lo.status_rect.x +| (lo.status_rect.w -| badge_w) / 2, lo.status_rect.y, badge_w, lo.status_rect.h);
+        prim.fillRoundedRect(surf, badge, @min(th.radius_pill, badge.h / 2), th.accent);
+        font.drawTextAligned(surf, th.font(.caption), badge.insetXY(12, 0), pw.written(), .center, th.accent_fg, th.accent);
+    } else if (model.audio_playing and !lo.status_rect.isEmpty()) {
+        var aud_buf: [96]u8 = undefined;
+        var aw = fmt.SliceWriter.init(&aud_buf);
+        aw.writeSlice("Playing: ");
+        aw.writeSlice(if (model.audio_title.len > 0) model.audio_title else "Audio");
+        if (model.audio_artist.len > 0) {
+            aw.writeSlice(" - ");
+            aw.writeSlice(model.audio_artist);
+        }
+        var clip_buf: [96]u8 = undefined;
+        const clipped = fmt.truncateEllipsis(&clip_buf, aw.written(), 56);
+        const pill_w: u16 = @min(@as(u16, 560), lo.status_rect.w);
+        const pill = Rect.init(lo.status_rect.x +| (lo.status_rect.w -| pill_w) / 2, lo.status_rect.y, pill_w, lo.status_rect.h);
+        prim.fillRoundedRect(surf, pill, @min(th.radius_pill, pill.h / 2), th.surface);
+        prim.strokeRoundedRect(surf, pill, @min(th.radius_pill, pill.h / 2), 1, th.border_strong);
+        font.drawTextAligned(surf, th.font(.caption), pill.insetXY(14, 0), clipped, .center, th.ink, th.surface);
+    } else if (model.status_line.len > 0 and model.mode != .custom_message and !lo.status_rect.isEmpty()) {
         var st_buf: [96]u8 = undefined;
         const clipped = fmt.truncateEllipsis(&st_buf, model.status_line, 64);
         font.drawTextAligned(surf, th.font(.body), lo.status_rect, clipped, .center, th.ink_soft, th.bg);
@@ -311,13 +351,27 @@ fn drawHeaderStrip(surf: *Surface, th: *const Theme, lo: *const SleepScreenLayou
         const icon_sz: u16 = @min(@as(u16, 16), lo.sleep_pill.h -| 6);
         const ix = lo.sleep_pill.x +| 10;
         const iy = lo.sleep_pill.y +| (lo.sleep_pill.h -| icon_sz) / 2;
-        icons.drawIcon(surf, .moon, ix, iy, icon_sz, th.ink_soft, th.surface);
-        const lbl = if (model.sleep_label.len > 0) model.sleep_label else "SLEEPING";
+        icons.drawIcon(surf, if (model.pin_locked) .lock else .moon, ix, iy, icon_sz, th.ink_soft, th.surface);
+        const lbl = if (model.pin_locked) "LOCKED" else if (model.sleep_label.len > 0) model.sleep_label else "SLEEPING";
         const lbl_x = ix +| icon_sz +| 6;
         if (lbl_x < lo.sleep_pill.right()) {
             const lbl_r = Rect.init(lbl_x, lo.sleep_pill.y, lo.sleep_pill.right() -| lbl_x -| 6, lo.sleep_pill.h);
             font.drawTextAligned(surf, th.font(.caption), lbl_r, lbl, .left, th.ink_soft, th.surface);
         }
+    }
+
+    // Center wall-clock time & date when supplied by real RTC.
+    if (model.clock_time.len > 0 and lo.battery_rect.x > lo.sleep_pill.right() + 24) {
+        const cx0 = lo.sleep_pill.right() +| 8;
+        const cw = lo.battery_rect.x -| (cx0 +| 8);
+        var clk_buf: [48]u8 = undefined;
+        var cw_w = fmt.SliceWriter.init(&clk_buf);
+        cw_w.writeSlice(model.clock_time);
+        if (model.clock_date.len > 0 and cw >= 180) {
+            cw_w.writeDotSep();
+            cw_w.writeSlice(model.clock_date);
+        }
+        font.drawTextAligned(surf, th.font(if (lo.compact) .caption else .body), Rect.init(cx0, lo.header_bar.y, cw, lo.header_bar.h), cw_w.written(), .center, th.ink, th.bg);
     }
 
     // Battery icon + percentage readout.
@@ -381,14 +435,18 @@ fn drawBookCoverBody(surf: *Surface, th: *const Theme, lo: *const SleepScreenLay
 
 fn drawGeometricCoverPlaceholder(surf: *Surface, th: *const Theme, r: Rect, model: *const SleepScreenModel) void {
     if (r.w < 32 or r.h < 32) return;
-    // Soft dithered warm-paper backdrop with classic book-spine groove and geometric frame.
-    prim.fillRectDither(surf, r, 236);
+    // Soft paper/dark backdrop with classic book-spine groove and geometric frame.
+    if (th.no_dither) {
+        surf.fillRect(r, th.surface_alt);
+    } else {
+        prim.fillRectDither(surf, r, th.surface_alt.toGray8());
+    }
     prim.strokeRoundedRect(surf, r, 6, 2, th.border_strong);
 
     const spine_x: u16 = r.x +| @max(r.w / 14, 10);
     if (spine_x + 4 < r.right()) {
-        surf.vline(spine_x, r.y +| 4, r.h -| 8, Color.fromGray8(170));
-        surf.vline(spine_x + 2, r.y +| 4, r.h -| 8, Color.fromGray8(250));
+        surf.vline(spine_x, r.y +| 4, r.h -| 8, th.border);
+        surf.vline(spine_x + 2, r.y +| 4, r.h -| 8, th.bg);
     }
 
     const plate = r.insetXY(@max(r.w / 8, 16), @max(r.h / 9, 18));
@@ -396,7 +454,7 @@ fn drawGeometricCoverPlaceholder(surf: *Surface, th: *const Theme, r: Rect, mode
         prim.fillRoundedRect(surf, plate, 6, th.bg);
         prim.strokeRoundedRect(surf, plate, 6, 1, th.border_strong);
         if (plate.w >= 40 and plate.h >= 40) {
-            prim.strokeRoundedRect(surf, plate.insetXY(6, 6), 4, 1, Color.fromGray8(187));
+            prim.strokeRoundedRect(surf, plate.insetXY(6, 6), 4, 1, th.border);
         }
 
         // Upper geometric motif: book icon + decorative horizontal double rule.
@@ -424,9 +482,9 @@ fn drawGeometricCoverPlaceholder(surf: *Surface, th: *const Theme, r: Rect, mode
 fn drawMinimalCardBody(surf: *Surface, th: *const Theme, lo: *const SleepScreenLayout, model: *const SleepScreenModel) void {
     prim.drawCard(surf, lo.cover_frame, th.radius_card, th.surface, th.border_strong, 2, false);
     if (lo.cover_inner.w >= 32 and lo.cover_inner.h >= 32) {
-        prim.strokeRoundedRect(surf, lo.cover_inner, 8, 1, Color.fromGray8(190));
+        prim.strokeRoundedRect(surf, lo.cover_inner, 8, 1, th.border);
     }
-    const title = if (model.book_title.len > 0) model.book_title else "Sleep Mode";
+    const title = if (model.book_title.len > 0) model.book_title else if (model.clock_time.len > 0) model.clock_time else "Sleep Mode";
     if (!lo.title_rect.isEmpty()) {
         _ = font.drawTextWrapped(surf, th.font(.heading), lo.title_rect, title, .center, th.ink, th.surface, 6);
     }
@@ -435,8 +493,9 @@ fn drawMinimalCardBody(surf: *Surface, th: *const Theme, lo: *const SleepScreenL
         const rw = lo.cover_inner.w / 3;
         prim.drawRule(surf, lo.cover_inner.x +| (lo.cover_inner.w -| rw) / 2, rule_y, rw, th.border_strong, true);
     }
-    if (model.book_author.len > 0 and !lo.author_rect.isEmpty()) {
-        font.drawTextAligned(surf, th.font(.book_body), lo.author_rect, model.book_author, .center, th.muted, th.surface);
+    const sub = if (model.book_author.len > 0) model.book_author else model.clock_date;
+    if (sub.len > 0 and !lo.author_rect.isEmpty()) {
+        font.drawTextAligned(surf, th.font(.book_body), lo.author_rect, sub, .center, th.muted, th.surface);
     }
 }
 
@@ -478,11 +537,15 @@ fn drawProgressFocusBody(surf: *Surface, th: *const Theme, lo: *const SleepScree
 fn drawCustomMessageBody(surf: *Surface, th: *const Theme, lo: *const SleepScreenLayout, model: *const SleepScreenModel) void {
     prim.drawCard(surf, lo.cover_frame, th.radius_card, th.bg, th.border_strong, 2, false);
     if (lo.cover_inner.w >= 28 and lo.cover_inner.h >= 28) {
-        prim.fillRectDither(surf, lo.cover_inner, 244);
+        if (th.no_dither) {
+            surf.fillRect(lo.cover_inner, th.surface);
+        } else {
+            prim.fillRectDither(surf, lo.cover_inner, th.surface.toGray8());
+        }
         prim.strokeRoundedRect(surf, lo.cover_inner, 6, 1, th.border);
         const msg = if (model.status_line.len > 0) model.status_line else if (model.book_title.len > 0) model.book_title else "Quietly resting.";
         const msg_r = lo.cover_inner.insetXY(18, 24);
-        _ = font.drawTextWrapped(surf, th.font(.heading), msg_r, msg, .center, th.ink, Color.fromGray8(244), 8);
+        _ = font.drawTextWrapped(surf, th.font(.heading), msg_r, msg, .center, th.ink, th.surface, 8);
     }
 }
 
@@ -616,4 +679,23 @@ test "sleep_screen headless portrait 1072x1448, landscape 1448x1072, placeholder
     var mock: MockCanvas = .{};
     _ = renderToCanvas(&mock, &model);
     try std.testing.expectEqual(@as(u32, 1), mock.dirty_calls);
+}
+
+test "RA8FW-2572 & RA8FW-2533: sleep screen renders wall-clock, audio strip, PIN lock, and dark theme" {
+    var fb: [540 * 720 / 2]u8 = @splat(0);
+    var surf = Surface.init(540, 720, &fb, .gray4);
+    const model = SleepScreenModel{
+        .mode = .minimal_card,
+        .clock_time = "14:32",
+        .clock_date = "Thu, Jan 1",
+        .audio_playing = true,
+        .audio_title = "Kind of Blue",
+        .audio_artist = "Miles Davis",
+        .pin_locked = true,
+        .pin_digits_entered = 2,
+        .battery_pct = 62,
+    };
+    _ = renderWithTheme(&surf, &Theme.epaper_dark, &model);
+    try std.testing.expectEqual(@as(u32, 0), surf.oob_writes);
+    try std.testing.expectEqual(@as(u4, 0), surf.getPixel(4, 4).toGray4());
 }

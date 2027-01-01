@@ -18,6 +18,15 @@ fn ungateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
     mmio.barrier();
 }
 
+fn gateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
+    mmio.write32(reg_addr, mmio.read32(reg_addr) | bit);
+    _ = mmio.read32(reg_addr);
+    mmio.barrier();
+}
+
+const scb_aircr_addr: usize = 0xE000_ED0C;
+const scb_aircr_sysresetreq: u32 = 0x05FA_0004;
+
 /// FSC-BT1058 3-stage Power-On Reset state machine (Rev 1.1 datasheet):
 /// 1. `wait_sys_ctrl`: `BT_PWR_EN=1, BT_RESET_N=0, BT_SYS_CTRL=0` for >= 100 ms.
 /// 2. `wait_reset_release`: `BT_PWR_EN=1, BT_SYS_CTRL=1, BT_RESET_N=0` for >= 25 ms (> 20 ms min).
@@ -261,6 +270,8 @@ pub fn RadioHooks(
                     _ = self.wifi_drv.leave() catch {};
                 }
                 board.wifi_c6_driver.powerOffSequence(self.mmio);
+                gateMstpBit(self.mmio, mstpcrb_addr, mstp_sci0_bit);
+                self.wifi_configured = false;
                 self.last_wifi.clearLinkState();
                 self.wifi_drv.telemetry.clearLinkState();
             }
@@ -339,12 +350,24 @@ pub fn RadioHooks(
                 if (ensureBtReady(self)) {
                     _ = self.bt_drv.disconnectA2dp() catch {};
                 }
+                if (self.dap_app_ptr) |dapp| {
+                    if (@hasField(@TypeOf(dapp.out_ctrl), "env") and @hasField(@TypeOf(dapp.out_ctrl.env), "bt_connected")) {
+                        dapp.out_ctrl.env.bt_connected = false;
+                    }
+                    if (@hasField(@TypeOf(dapp.*), "playback") and @hasField(@TypeOf(dapp.out_ctrl), "route")) {
+                        if (dapp.out_ctrl.route == .bluetooth and dapp.playback == .playing) {
+                            dapp.handleAction(.toggle_play_pause);
+                        }
+                    }
+                }
                 self.bt_por_stage = .idle;
                 self.bt_pwr_on_ms = 0;
                 self.bt_sys_ctrl_on_ms = 0;
                 sys.writeHigh(false);
                 rst.writeHigh(false);
                 pwr.writeHigh(false);
+                gateMstpBit(self.mmio, mstpcrb_addr, mstp_sci5_bit);
+                self.bt_configured = false;
                 self.mmio.barrier();
                 self.last_bt.clearLinkState();
                 self.bt_drv.telemetry.clearLinkState();
@@ -465,8 +488,30 @@ pub fn RadioHooks(
             return true;
         }
 
+        pub fn setWifiCountry(raw: ?*anyopaque, country: []const u8) bool {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
+            if (!ensureWifiReady(self)) return false;
+            self.wifi_drv.setCountryCode(country) catch return false;
+            return true;
+        }
+
+        pub fn unpairBt(raw: ?*anyopaque, addr_or_name: []const u8) bool {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
+            if (!ensureBtReady(self)) return false;
+            self.bt_drv.deletePaired(addr_or_name) catch return false;
+            return true;
+        }
+
+        pub fn setLdacBitrate(raw: ?*anyopaque, mode: anytype) bool {
+            const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
+            if (!ensureBtReady(self)) return false;
+            const q: board.bt_fsc_driver.LdacQuality = @fromBackingInt(@intCast(@backingInt(mode)));
+            self.bt_drv.setLdacBitrate(q) catch return false;
+            return true;
+        }
+
         pub fn settingsHook(self: *Owner) SettingsMod.RadioControlHook {
-            return .{
+            var hook = SettingsMod.RadioControlHook{
                 .ctx = @ptrCast(self),
                 .toggleWifi = toggleWifi,
                 .scanWifi = scanWifi,
@@ -478,6 +523,21 @@ pub fn RadioHooks(
                 .disconnectBt = disconnectBt,
                 .selectCodec = selectBtCodecSettings,
             };
+            if (comptime @hasField(SettingsMod.RadioControlHook, "setWifiCountry")) {
+                hook.setWifiCountry = setWifiCountry;
+            }
+            if (comptime @hasField(SettingsMod.RadioControlHook, "unpairBt")) {
+                hook.unpairBt = unpairBt;
+            }
+            if (comptime @hasField(SettingsMod.RadioControlHook, "setLdacBitrate")) {
+                const LdacFn = struct {
+                    fn call(r: ?*anyopaque, m: SettingsMod.connectivity.LdacBitrate) bool {
+                        return setLdacBitrate(r, m);
+                    }
+                };
+                hook.setLdacBitrate = LdacFn.call;
+            }
+            return hook;
         }
 
         pub fn launcherHook(self: *Owner) LauncherMod.RadioControlHook {
@@ -606,16 +666,51 @@ pub fn RadioHooks(
         }
 
         pub fn factoryResetWipe(raw: *anyopaque, keep_sd_media: bool) bool {
-            _ = keep_sd_media;
             const self: *Owner = @ptrCast(@alignCast(raw));
+            // 1. Erase stored Wi-Fi credentials & BT NVRAM bonds when radios are available, then power off.
+            if (ensureWifiReady(self)) {
+                _ = self.wifi_drv.eraseStoredCredentials() catch {};
+            }
+            _ = toggleWifi(@ptrCast(self), false);
+            if (ensureBtReady(self)) {
+                _ = self.bt_drv.clearAllBonds() catch {};
+            }
+            _ = toggleBt(@ptrCast(self), false);
+
+            // 2. Wipe /STATE/* files; when keep_sd_media == false also wipe user media directories.
             if (self.sd_svc.isMounted()) {
                 self.rebindIoPtrs();
                 _ = self.sd_svc.wipeStateFiles() catch return false;
+                if (!keep_sd_media and @hasDecl(@TypeOf(self.sd_svc), "listDir") and @hasDecl(@TypeOf(self.sd_svc), "deleteFile")) {
+                    const media_dirs = [_][]const u8{ "/BOOKS", "/MUSIC", "/DCIM", "/NOTES", "/APPS" };
+                    for (media_dirs) |dir| {
+                        var scratch: [32]board.sd_storage.MediaEntry = undefined;
+                        const items = self.sd_svc.listDir(dir, &scratch) catch continue;
+                        for (items) |*it| {
+                            if (it.is_dir) continue;
+                            var pbuf: [96]u8 = undefined;
+                            const nm = it.name();
+                            if (dir.len + 1 + nm.len <= pbuf.len) {
+                                @memcpy(pbuf[0..dir.len], dir);
+                                pbuf[dir.len] = '/';
+                                @memcpy(pbuf[dir.len + 1 .. dir.len + 1 + nm.len], nm);
+                                _ = self.sd_svc.deleteFile(pbuf[0 .. dir.len + 1 + nm.len]) catch {};
+                            }
+                        }
+                    }
+                }
                 self.sd_saves_count +|= 1;
             }
             self.sd_state_loaded_mask = 0;
             if (self.launcher_app_ptr) |lapp| lapp.recent_feed.clear();
             if (self.settings_app_ptr) |sapp| self.applySettingsStorage(sapp);
+
+            // 3. Trigger real Cortex-M85 NVIC_SystemReset on freestanding silicon (`RA8FW-2393`/`2521`).
+            if (builtin.os.tag == .freestanding) {
+                self.mmio.barrier();
+                self.mmio.write32(scb_aircr_addr, scb_aircr_sysresetreq);
+                self.mmio.barrier();
+            }
             return true;
         }
     };

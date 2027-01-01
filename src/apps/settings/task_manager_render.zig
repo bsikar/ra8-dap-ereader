@@ -119,8 +119,13 @@ fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) v
     const cnt_s = fmtBuf(&cnt_b, "{d}/{d} Active", .{ app.runningTaskCount(), app.task_count });
     txt(ctx, Rect.init(inner.right() -| 176, inner.y, 176, 30), .caption, cnt_s, .right, th.muted, th.surface);
 
-    var c1_b: [36]u8 = undefined;
-    const c1_s = fmtBuf(&c1_b, "CPU1 AudioDaemon: {s}", .{app.audio_daemon_state.label()});
+    var c1_b: [80]u8 = undefined;
+    var pw_b: [24]u8 = undefined;
+    const pw_s = app.power.formatPackPowerDirectional(&pw_b);
+    const c1_s = if (app.memory.sdram_used_kib) |sd_kib|
+        fmtBuf(&c1_b, "CPU1 Audio: {s} \xC2\xB7 SDRAM {d} MiB \xC2\xB7 {s}", .{ app.audio_daemon_state.label(), (sd_kib + 512) / 1024, pw_s })
+    else
+        fmtBuf(&c1_b, "CPU1 Audio: {s} \xC2\xB7 {s}", .{ app.audio_daemon_state.label(), pw_s });
 
     if (app.cpu0_active_pct) |act| {
         var cpu_b: [48]u8 = undefined;
@@ -184,12 +189,13 @@ fn drawTasksTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layout) v
         }
 
         var up_b: [16]u8 = undefined;
-        var meta_b: [56]u8 = undefined;
+        var meta_b: [64]u8 = undefined;
         const up_val = task.last_active_uptime_s orelse 0;
+        const role_lbl: []const u8 = if (task.kind == .fwapp) ".fwapp Sandbox" else "Built-in Subsystem";
         const meta_s = if (up_val > 0)
-            fmtBuf(&meta_b, "{s} \xC2\xB7 {d} KiB \xC2\xB7 Up {s}", .{ task.kind.label(), task.static_ram_kib, formatOptUptime(up_val, &up_b) })
+            fmtBuf(&meta_b, "{s} \xC2\xB7 {d} KiB \xC2\xB7 Up {s}", .{ role_lbl, task.static_ram_kib, formatOptUptime(up_val, &up_b) })
         else
-            fmtBuf(&meta_b, "{s} \xC2\xB7 {d} KiB", .{ task.kind.label(), task.static_ram_kib });
+            fmtBuf(&meta_b, "{s} \xC2\xB7 {d} KiB", .{ role_lbl, task.static_ram_kib });
         txt(ctx, Rect.init(info_x, title_r.bottom() +| (if (lo.compact) @as(u16, 4) else 10), info_w, 24), .caption, meta_s, .left, th.muted, row_bg);
 
         const btns = lo.taskRowButtons(vis);
@@ -226,8 +232,8 @@ fn drawPowerRailsTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layo
     const inner = hc.insetXY(18, 14);
     ui_gfx.drawBatteryIcon(ctx.surf, inner.x, inner.y +| 4, if (lo.compact) 32 else 44, @min(app.power.soc_pct orelse 0, 100), app.power.charging, th.ink, th.surface);
 
-    var mw_b: [20]u8 = undefined;
-    const mw_s = if (app.power.packPowerMw()) |mw| fmtBuf(&mw_b, "{d} mW", .{mw}) else "-- mW";
+    var mw_b: [24]u8 = undefined;
+    const mw_s = app.power.formatPackPowerDirectional(&mw_b);
     const val_x = inner.x +| (if (lo.compact) @as(u16, 42) else 56);
     txt(ctx, Rect.init(val_x, inner.y, inner.w -| (val_x -| inner.x +| 110), 44), if (lo.compact) .body else .display, mw_s, .left, th.ink, th.surface);
 
@@ -241,7 +247,8 @@ fn drawPowerRailsTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layo
     var det_b: [64]u8 = undefined;
     const mv_s = if (app.power.pack_mv) |mv| fmtBuf(&mv_b, "{d} mV", .{mv}) else "-- mV";
     const ma_s = if (app.power.current_ma) |ma| fmtBuf(&ma_b, "{d} mA", .{ma}) else "-- mA";
-    const det_s = fmtBuf(&det_b, "{s} \xC2\xB7 {s} \xC2\xB7 TTE {s}", .{ mv_s, ma_s, formatOptMinutes(app.power.tte_min, &tte_b) });
+    const time_tag: []const u8 = if (app.power.charging) "TTF" else "TTE";
+    const det_s = fmtBuf(&det_b, "{s} \xC2\xB7 {s} \xC2\xB7 {s} {s}", .{ mv_s, ma_s, time_tag, formatOptMinutes(app.power.tte_min, &tte_b) });
     txt(ctx, Rect.init(inner.x, inner.y +| (if (lo.compact) @as(u16, 48) else 66), inner.w, 28), if (lo.compact) .caption else .body, det_s, .left, th.muted, th.surface);
 
     const soc_pm: u16 = if (app.power.soc_pct) |s| @as(u16, @min(s, 100)) * 10 else 0;

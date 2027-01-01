@@ -31,6 +31,7 @@ const builtin = @import("builtin");
 const bsp_bindings = @import("bsp_bindings.zig");
 const dma_channels = @import("dma_channels.zig");
 const epd_dirty_rect = @import("epd_dirty_rect.zig");
+const epd_waveform_rot = @import("epd_waveform_rot.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const i2c = @import("i2c.zig");
@@ -415,6 +416,9 @@ pub const DirtyRect = epd_dirty_rect.DirtyRect;
 pub const computeDirtyRowBounds = epd_dirty_rect.computeDirtyRowBounds;
 pub const computeDirtyRect = epd_dirty_rect.computeDirtyRect;
 pub const syncPrevFramebufferRows = epd_dirty_rect.syncPrevFramebufferRows;
+pub const gamma_luts = epd_waveform_rot.gamma_luts;
+pub const WaveformTable = epd_waveform_rot.WaveformTable;
+pub const blitRotatedGray4 = epd_waveform_rot.blitRotatedGray4;
 
 /// Real-silicon 8-bit parallel direct-drive Port 9 EPD controller (`ED060KHE`).
 pub const EpdPort9Driver = struct {
@@ -423,6 +427,8 @@ pub const EpdPort9Driver = struct {
     dma_poll_limit: u32 = 32_768,
     strobe_hold_iters: u32 = default_strobe_hold_iters,
     vcom_mv: i16 = default_vcom_mv,
+    gamma_idx: u8 = 1, // 0=High Contrast, 1=Standard, 2=Soft
+    temp_zone_idx: u8 = 3, // default 20-25 C zone
     initialized: bool = false,
     frame_active: bool = false,
     dma_line_in_flight: bool = false,
@@ -434,6 +440,23 @@ pub const EpdPort9Driver = struct {
 
     pub fn init(mmio: hal_mmio.MmioBus) EpdPort9Driver {
         return .{ .mmio = mmio };
+    }
+
+    pub fn setVcomMv(self: *EpdPort9Driver, mv: i16) void {
+        self.vcom_mv = std.math.clamp(mv, -3000, -500);
+        if (bsp_bindings.HardwareRiicBus.init(self.mmio, .i2c_pwr)) |pwr| {
+            var bus = pwr;
+            _ = programTps651851Vcom(&bus, self.vcom_mv) catch {};
+        }
+    }
+
+    pub fn setGammaCurve(self: *EpdPort9Driver, idx: u8) void {
+        self.gamma_idx = @min(idx, 2);
+    }
+
+    pub fn selectTempZone(self: *EpdPort9Driver, temp_dc: i16) u8 {
+        self.temp_zone_idx = WaveformTable.selectTempZone(temp_dc);
+        return self.temp_zone_idx;
     }
 
     fn setPin(self: *const EpdPort9Driver, sig: gpio.Signal, high: bool) void {
@@ -1392,4 +1415,5 @@ test "EPD partial dirty-rect scanning skips identical rows, avoids no-op scans, 
     try std.testing.expect(!drv.dma_line_in_flight);
     try std.testing.expectEqual(@as(u32, 1), drv.lines_clocked);
     drv.endFrame();
+    _ = epd_waveform_rot;
 }

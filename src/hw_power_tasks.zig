@@ -403,12 +403,16 @@ pub fn syncTaskManager(
         board.power_governor.RailMask{};
     const rails_ui: SettingsMod.TaskRailMask = @bitCast(rails_hw.toU16());
     const hw = sys.last_telemetry;
-    // Sync real MAX17261 TTF (charging ETA), cycle_count, and 3-tier UVLO battery watchdog.
+    // Sync real MAX17261 TTF (charging ETA), TTE, cycle_count, bypass mode, and 3-tier UVLO battery watchdog.
     if (hw.cycle_count) |cc| {
         sys.settings_app.inner.power.cycle_count = cc;
     }
-    if (hw.isCharging() and hw.ttf_min != null) {
-        sys.settings_app.inner.power.time_to_empty_min = hw.ttf_min;
+    sys.settings_app.inner.power.time_to_empty_min = hw.tte_min;
+    if (@hasField(@TypeOf(sys.settings_app.inner.power), "time_to_full_min")) {
+        sys.settings_app.inner.power.time_to_full_min = hw.ttf_min;
+    }
+    if (@hasField(@TypeOf(sys.settings_app.inner.power), "battery_bypass_active")) {
+        sys.settings_app.inner.power.battery_bypass_active = hw.pd_connected and hw.charge_phase == .charge_done;
     }
     const wd_dec = power_gov.stepBatteryWatchdog(mmio, hw.soc_pct, hw.pack_mv, hw.isCharging());
     if (wd_dec.checkpoint_state and @hasField(@TypeOf(sys.*), "hw_services")) {

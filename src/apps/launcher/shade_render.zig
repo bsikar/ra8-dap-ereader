@@ -24,6 +24,23 @@ pub fn formatHalfDb(buf: []u8, half_db: i16, muted: bool) []const u8 {
     return w.written();
 }
 
+/// Converts half-dB attenuation (`-199..0`) into an intuitive `0..100` volume scale (`RA8FW-2539`).
+pub fn halfDbToPercent(half_db: i16) u8 {
+    if (half_db >= 0) return 100;
+    if (half_db <= -160) return 0;
+    const clamped: i32 = @as(i32, half_db) + 160;
+    return @intCast(@min((@as(u32, @intCast(clamped)) * 100 + 80) / 160, 100));
+}
+
+pub fn formatVolume(buf: []u8, half_db: i16, muted: bool, use_0_100: bool) []const u8 {
+    if (muted) return "Muted";
+    if (!use_0_100) return formatHalfDb(buf, half_db, false);
+    var w = ui_gfx.fmt.SliceWriter.init(buf);
+    w.writeSlice("Vol ");
+    w.writeUint(halfDbToPercent(half_db));
+    return w.written();
+}
+
 pub noinline fn drawHoldLockPill(ctx: RenderCtx, lo: *const layout.Layout, locked: bool) void {
     const r = interaction.holdLockTileRect(lo);
     if (r.isEmpty()) return;
@@ -34,9 +51,9 @@ pub noinline fn drawHoldLockPill(ctx: RenderCtx, lo: *const layout.Layout, locke
     ui_gfx.fillRoundedRect(ctx.surf, r, rad, fill);
     if (!locked) ui_gfx.strokeRoundedRect(ctx.surf, r, rad, 1, th.border_strong);
     const lbl = if (locked)
-        (if (lo.compact) "HOLD ON" else "HOLD LOCKED")
+        (if (lo.compact) "Hold On" else "Hold Locked")
     else
-        (if (lo.compact) "HOLD" else "HOLD LOCK");
+        (if (lo.compact) "Hold" else "Hold Lock");
     ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), r.insetXY(6, 0), lbl, .center, fg, fill);
 }
 
@@ -47,6 +64,18 @@ pub noinline fn drawMediaVolumeStrip(
     title: []const u8,
     vol_half_db: i16,
     muted: bool,
+) void {
+    drawMediaVolumeStripEx(ctx, lo, playing, title, vol_half_db, muted, false);
+}
+
+pub noinline fn drawMediaVolumeStripEx(
+    ctx: RenderCtx,
+    lo: *const layout.Layout,
+    playing: bool,
+    title: []const u8,
+    vol_half_db: i16,
+    muted: bool,
+    use_0_100: bool,
 ) void {
     const strip = lo.shade_media_strip;
     if (strip.isEmpty()) return;
@@ -67,12 +96,12 @@ pub noinline fn drawMediaVolumeStrip(
 
     if (!lo.shade_vol_label.isEmpty()) {
         var vbuf: [16]u8 = undefined;
-        const vtxt = formatHalfDb(&vbuf, vol_half_db, muted);
+        const vtxt = formatVolume(&vbuf, vol_half_db, muted, use_0_100);
         ui_gfx.drawTextAligned(ctx.surf, ctx.font(.caption), lo.shade_vol_label, vtxt, .center, th.ink, th.surface);
     }
 
     drawMiniBtn(ctx, lo.shade_vol_up, "V+", false);
-    drawMiniBtn(ctx, lo.shade_vol_mute, if (muted) "UNM" else "MUTE", muted);
+    drawMiniBtn(ctx, lo.shade_vol_mute, if (muted) "Unmute" else "Mute", muted);
 }
 
 fn drawMiniBtn(ctx: RenderCtx, r: Rect, label: []const u8, active: bool) void {

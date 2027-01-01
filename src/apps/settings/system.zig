@@ -20,6 +20,7 @@ pub const AboutInfo = struct {
     sdram_mib: u16 = 64,
     nor_mib: u16 = 64,
     uptime_s: ?u64 = null,
+    show_hw_specs: bool = false,
 
     pub fn formatUptime(uptime_s: ?u64, out: []u8) []const u8 {
         const s = uptime_s orelse return "--";
@@ -59,21 +60,34 @@ pub const OtaErrorReason = enum(u8) {
     signature_invalid,
     flash_write_error,
     check_timeout,
+    server_unavailable,
+    timeout,
 
     pub fn label(self: OtaErrorReason) []const u8 {
         return switch (self) {
             .none => "",
             .no_network => "Connect to Wi-Fi to check for updates",
-            .low_battery_guard => "Battery below 20% - charge before updating",
-            .download_error => "Download interrupted - retry on Wi-Fi",
-            .signature_invalid => "Update signature invalid - rejected",
-            .flash_write_error => "Flash write failed - current slot intact",
+            .low_battery_guard => "Charge battery to >= 20% or connect USB-C power",
+            .download_error => "Download interrupted; tap Check to retry",
+            .signature_invalid => "Firmware signature verification failed",
+            .flash_write_error => "MRAM Slot B write failed; active bank preserved",
             .check_timeout => "Update server unreachable - try again later",
+            .server_unavailable => "Update service unreachable or unconfigured",
+            .timeout => "Update check timed out; verify Wi-Fi connection",
         };
     }
 };
 
+pub const OtaControlHook = struct {
+    ctx: ?*anyopaque = null,
+    checkForUpdate: ?*const fn (ctx: ?*anyopaque, ota: *OtaController) bool = null,
+    startDownload: ?*const fn (ctx: ?*anyopaque, ota: *OtaController) bool = null,
+    commitAndReboot: ?*const fn (ctx: ?*anyopaque) bool = null,
+};
+
 pub const OtaController = struct {
+    pub const check_timeout_ms: u32 = 10_000;
+
     state: OtaState = .idle,
     last_error: OtaErrorReason = .none,
     available_ver_buf: [max_ver_len]u8 = @splat(0),
@@ -82,9 +96,29 @@ pub const OtaController = struct {
     download_pct: u8 = 0,
     check_elapsed_ms: u32 = 0,
     reboot_requested: bool = false,
+    hook: ?OtaControlHook = null,
 
     pub fn init() OtaController {
         return .{};
+    }
+
+    pub fn attachHook(self: *OtaController, hook: OtaControlHook) void {
+        self.hook = hook;
+    }
+
+    pub fn tick(self: *OtaController, dt_ms: u32) bool {
+        if (self.state != .checking) {
+            self.check_elapsed_ms = 0;
+            return false;
+        }
+        self.check_elapsed_ms +|= dt_ms;
+        if (self.check_elapsed_ms >= check_timeout_ms) {
+            self.state = .failed;
+            self.last_error = .timeout;
+            self.check_elapsed_ms = 0;
+            return true;
+        }
+        return false;
     }
 
     pub fn checkForUpdate(self: *OtaController, wifi_connected: bool) bool {
@@ -100,6 +134,17 @@ pub const OtaController = struct {
         self.state = .checking;
         self.check_elapsed_ms = 0;
         self.download_pct = 0;
+        if (self.hook) |h| {
+            if (h.checkForUpdate) |check_fn| {
+                if (!check_fn(h.ctx, self)) {
+                    if (self.state == .checking) {
+                        self.state = .failed;
+                        self.last_error = .server_unavailable;
+                    }
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
@@ -145,6 +190,17 @@ pub const OtaController = struct {
         self.last_error = .none;
         self.download_pct = 0;
         self.state = .downloading;
+        if (self.hook) |h| {
+            if (h.startDownload) |dl_fn| {
+                if (!dl_fn(h.ctx, self)) {
+                    if (self.state == .downloading) {
+                        self.state = .failed;
+                        self.last_error = .download_error;
+                    }
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
@@ -181,6 +237,11 @@ pub const OtaController = struct {
         }
         self.state = .rebooting;
         self.reboot_requested = true;
+        if (self.hook) |h| {
+            if (h.commitAndReboot) |rb_fn| {
+                _ = rb_fn(h.ctx);
+            }
+        }
         return true;
     }
 

@@ -42,6 +42,15 @@ pub const RefreshMode = enum(u8) {
         };
     }
 
+    pub fn plainLabel(self: RefreshMode) []const u8 {
+        return switch (self) {
+            .gc16 => "Crisp",
+            .gc4 => "Balanced",
+            .du => "Fast",
+            .a2 => "Turbo",
+        };
+    }
+
     pub fn next(self: RefreshMode) RefreshMode {
         return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
     }
@@ -127,6 +136,21 @@ pub const AudioControlHook = struct {
     on_cmd_fn: *const fn (ctx: ?*anyopaque, cmd: ShadeAudioCmd) void,
 };
 
+pub const AirplaneModeHook = struct {
+    ctx: ?*anyopaque = null,
+    set_airplane_fn: *const fn (ctx: ?*anyopaque, enabled: bool) void,
+};
+
+pub const DarkModeHook = struct {
+    ctx: ?*anyopaque = null,
+    set_dark_mode_fn: *const fn (ctx: ?*anyopaque, dark: bool) void,
+};
+
+pub const RotationLockHook = struct {
+    ctx: ?*anyopaque = null,
+    set_rotation_lock_fn: *const fn (ctx: ?*anyopaque, locked: bool) void,
+};
+
 pub const QuickShade = struct {
     open: bool = false,
     frontlight_warm_pct: u8 = 30,
@@ -151,6 +175,16 @@ pub const QuickShade = struct {
     pending_audio_cmd: ShadeAudioCmd = .none,
     pocket_hold_hook: ?PocketHoldHook = null,
     audio_ctrl_hook: ?AudioControlHook = null,
+    airplane_mode: bool = false,
+    saved_wifi_before_airplane: bool = false,
+    saved_bt_before_airplane: bool = false,
+    dark_mode: bool = false,
+    rotation_locked: bool = false,
+    simple_mode: bool = true,
+    volume_display_0_100: bool = true,
+    airplane_hook: ?AirplaneModeHook = null,
+    dark_mode_hook: ?DarkModeHook = null,
+    rotation_lock_hook: ?RotationLockHook = null,
 
     pub fn init() QuickShade {
         return .{};
@@ -217,6 +251,86 @@ pub const QuickShade = struct {
 
     pub fn attachAudioControlHook(self: *QuickShade, hook: AudioControlHook) void {
         self.audio_ctrl_hook = hook;
+    }
+
+    pub fn attachAirplaneModeHook(self: *QuickShade, hook: AirplaneModeHook) void {
+        self.airplane_hook = hook;
+    }
+
+    pub fn attachDarkModeHook(self: *QuickShade, hook: DarkModeHook) void {
+        self.dark_mode_hook = hook;
+    }
+
+    pub fn attachRotationLockHook(self: *QuickShade, hook: RotationLockHook) void {
+        self.rotation_lock_hook = hook;
+    }
+
+    /// One-tap Airplane Mode (`RA8FW-2544`): saves/restores `(wifi, bt)` states
+    /// while shutting down both radios when enabled. Bluetooth can still be
+    /// re-enabled manually during a flight without clearing Airplane Mode.
+    pub fn setAirplaneMode(self: *QuickShade, enabled: bool) void {
+        if (self.airplane_mode == enabled) return;
+        self.airplane_mode = enabled;
+        if (enabled) {
+            self.saved_wifi_before_airplane = self.wifi_enabled;
+            self.saved_bt_before_airplane = self.bt_enabled;
+            if (self.wifi_enabled) {
+                if (self.radio_hook) |hook| {
+                    if (hook.toggleWifi) |f| _ = f(hook.ctx, false);
+                }
+                self.wifi_enabled = false;
+            }
+            if (self.bt_enabled) {
+                if (self.radio_hook) |hook| {
+                    if (hook.toggleBt) |f| _ = f(hook.ctx, false);
+                }
+                self.bt_enabled = false;
+            }
+        } else {
+            if (self.saved_wifi_before_airplane and !self.wifi_enabled) {
+                var ok = true;
+                if (self.radio_hook) |hook| {
+                    if (hook.toggleWifi) |f| ok = f(hook.ctx, true);
+                }
+                if (ok) self.wifi_enabled = true;
+            }
+            if (self.saved_bt_before_airplane and !self.bt_enabled) {
+                var ok = true;
+                if (self.radio_hook) |hook| {
+                    if (hook.toggleBt) |f| ok = f(hook.ctx, true);
+                }
+                if (ok) self.bt_enabled = true;
+            }
+        }
+        if (self.airplane_hook) |hook| {
+            hook.set_airplane_fn(hook.ctx, enabled);
+        }
+    }
+
+    pub fn toggleAirplaneMode(self: *QuickShade) void {
+        self.setAirplaneMode(!self.airplane_mode);
+    }
+
+    pub fn setDarkMode(self: *QuickShade, dark: bool) void {
+        self.dark_mode = dark;
+        if (self.dark_mode_hook) |hook| {
+            hook.set_dark_mode_fn(hook.ctx, dark);
+        }
+    }
+
+    pub fn toggleDarkMode(self: *QuickShade) void {
+        self.setDarkMode(!self.dark_mode);
+    }
+
+    pub fn setRotationLocked(self: *QuickShade, locked: bool) void {
+        self.rotation_locked = locked;
+        if (self.rotation_lock_hook) |hook| {
+            hook.set_rotation_lock_fn(hook.ctx, locked);
+        }
+    }
+
+    pub fn toggleRotationLock(self: *QuickShade) void {
+        self.setRotationLocked(!self.rotation_locked);
     }
 
     pub fn setPocketHold(self: *QuickShade, locked: bool) void {
@@ -335,6 +449,10 @@ pub const QuickShade = struct {
             }
         }
         self.wifi_enabled = next;
+        if (next and self.airplane_mode) {
+            self.airplane_mode = false;
+            if (self.airplane_hook) |hook| hook.set_airplane_fn(hook.ctx, false);
+        }
     }
 
     pub fn toggleBt(self: *QuickShade) void {
@@ -633,4 +751,25 @@ test "quick_shade MicMuteHook toggles mic mute state and notifies callback" {
     try std.testing.expect(!shade.mic_muted);
     try std.testing.expectEqual(@as(u32, 2), rec.calls);
     try std.testing.expect(!rec.last_muted);
+}
+
+test "RA8FW-2544: Airplane Mode saves/restores radios and allows in-flight BT re-enable" {
+    var shade = QuickShade.init();
+    shade.toggleWifi();
+    shade.toggleBt();
+    try std.testing.expect(shade.wifi_enabled and shade.bt_enabled);
+
+    // Enable Airplane Mode -> both radios shut off, prior states saved.
+    shade.toggleAirplaneMode();
+    try std.testing.expect(shade.airplane_mode);
+    try std.testing.expect(!shade.wifi_enabled and !shade.bt_enabled);
+
+    // Commuter turns BT headphones back on mid-flight -> Airplane Mode stays active.
+    shade.toggleBt();
+    try std.testing.expect(shade.airplane_mode and shade.bt_enabled and !shade.wifi_enabled);
+
+    // Disable Airplane Mode -> Wi-Fi restores cleanly too.
+    shade.toggleAirplaneMode();
+    try std.testing.expect(!shade.airplane_mode);
+    try std.testing.expect(shade.wifi_enabled and shade.bt_enabled);
 }

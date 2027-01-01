@@ -670,6 +670,23 @@ pub const BtFscDriver = struct {
         return found;
     }
 
+    /// Clears ALL Bluetooth bonds from FSC-BT1058 NVRAM (`AT+PLIST=0`, `RA8FW-2393`, `RA8FW-2521`).
+    pub fn clearAllBonds(self: *BtFscDriver) Error!void {
+        self.clearLastPeerAddr();
+        self.was_connected = false;
+        self.paired_list_synced = false;
+        _ = self.exchangeCommand("AT+A2DPDISC") catch {};
+        _ = try self.exchangeCommand("AT+PLIST=0");
+        self.telemetry.clearLinkState();
+    }
+
+    /// Configures LDAC quality/bitrate preset (`AT+LDACQ=<0..3>`).
+    pub fn setLdacBitrate(self: *BtFscDriver, quality: LdacQuality) Error!void {
+        return self.setLdacQuality(quality);
+    }", .{@backingInt(quality)}) catch return error.InvalidArgument;
+        _ = try self.exchangeCommand(cmd);
+    }
+
     /// Configures FSC-BT1058 internal 48 kHz A2DP resampler (`AT+A2DPRES=0` disables
     /// forced 48 kHz resampling so 44.1/88.2/96 kHz LDAC stays bit-transparent).
     pub fn setA2dpResample48k(self: *BtFscDriver, enable: bool) Error!void {

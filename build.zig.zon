@@ -7,13 +7,13 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .ra8_firmware = .{
-            .url = "https://github.com/bsikar/ra8-firmware/archive/b308480e141d8e27af5c975d976f9a3fc323a84c.tar.gz",
-            .hash = "ra8_firmware-0.1.1-HagwjdhhPAl1hQ7BZszvUK3E8Z44nxF5ORKChL2DBSd9",
+            .url = "https://github.com/bsikar/ra8-firmware/archive/993f2fbd7e72b3f204b67ffbe074d29ed6820948.tar.gz",
+            .hash = "ra8_firmware-0.1.2-HagwjahgQAnt2ga4qAH3B5nzkEoaO7m5GciCEb8wJqeC",
             .lazy = true,
         },
         .ra8_emulator = .{
-            .url = "https://github.com/bsikar/ra8-emulator/archive/4f4e10df6bfb801c5ffefae005fe4d6ef39aba52.tar.gz",
-            .hash = "ra8_emulator-0.1.0-6kUoUyRbdgGqGDUonAmYSNBkA4h1iLYj9zYgLJo3svWz",
+            .url = "https://github.com/bsikar/ra8-emulator/archive/8f49c6d6fdb9249bcb36ae99a782c1ea1e8dd041.tar.gz",
+            .hash = "ra8_emulator-0.1.0-6kUoU5TKHgEiEHPzlhvKbcZ2WExFJYbxZPvl3msrdKF8",
             .lazy = true,
         },
         .fw_rpc = .{
@@ -27,13 +27,13 @@
             .lazy = true,
         },
         .fw_pdf = .{
-            .url = "https://github.com/bsikar/fw-pdf/archive/refs/tags/v0.1.1.tar.gz",
-            .hash = "fw_pdf-0.1.1-NcvFNoPqBQDgiVa5BI10KK0-rJsd-wJI9N0CR5iTiQVJ",
+            .url = "https://github.com/bsikar/fw-pdf/archive/refs/tags/v0.1.2.tar.gz",
+            .hash = "fw_pdf-0.1.2-NcvFNmgQBwDyPfFvW1AEvO8xZrw5KYd3qU_mF0i6UGaS",
             .lazy = true,
         },
         .fw_translate = .{
-            .url = "https://github.com/bsikar/fw-translate/archive/refs/tags/v0.2.0.tar.gz",
-            .hash = "fw_translate-0.2.0-tn8VG7DdCQAHfnX3IpMRcnIOtjaEFq9pYOUMKNrzgXX5",
+            .url = "https://github.com/bsikar/fw-translate/archive/refs/tags/v0.2.1.tar.gz",
+            .hash = "fw_translate-0.2.1-tn8VG0G5CABMZ6D8pysufIWLhH3Vz1QnaLMQsjeTn1Zd",
             .lazy = true,
         },
     },

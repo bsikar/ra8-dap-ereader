@@ -58,10 +58,12 @@ pub fn Adapter(comptime Os: type) type {
                                 self.inner.handleAction(.next_track);
                             } else if (self.inner.screen == .eq_editor) {
                                 self.inner.handleAction(.eq_select_next_band);
-                            } else if (self.inner.currentLibraryItemCount() > 12) {
-                                self.inner.handleAction(.lib_page_next);
-                            } else {
-                                self.inner.handleAction(.next_browse_tab);
+                            } else if (self.inner.screen == .library) {
+                                if (self.inner.currentLibraryItemCount() > 12) {
+                                    self.inner.handleAction(.lib_page_next);
+                                } else {
+                                    self.inner.handleAction(.next_browse_tab);
+                                }
                             }
                             return true;
                         },
@@ -72,10 +74,12 @@ pub fn Adapter(comptime Os: type) type {
                                 self.inner.handleAction(.prev_track);
                             } else if (self.inner.screen == .eq_editor) {
                                 self.inner.handleAction(.eq_select_prev_band);
-                            } else if (self.inner.currentLibraryItemCount() > 12) {
-                                self.inner.handleAction(.lib_page_prev);
-                            } else {
-                                self.inner.handleAction(.prev_browse_tab);
+                            } else if (self.inner.screen == .library) {
+                                if (self.inner.currentLibraryItemCount() > 12) {
+                                    self.inner.handleAction(.lib_page_prev);
+                                } else {
+                                    self.inner.handleAction(.prev_browse_tab);
+                                }
                             }
                             return true;
                         },

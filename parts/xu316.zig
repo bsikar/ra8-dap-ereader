@@ -30,6 +30,12 @@ pub const reg = struct {
     pub const clock_cfg: u8 = 0x06;
     pub const host_vol_atten: u8 = 0x07;
     pub const error_code: u8 = 0x08;
+    pub const sidetone_en: u8 = 0x09;
+    pub const sidetone_gain_db: u8 = 0x0A;
+    pub const uac2_profile: u8 = 0x0B;
+    pub const fb_ppm_lo: u8 = 0x0C;
+    pub const fb_ppm_hi: u8 = 0x0D;
+    pub const capture_rate: u8 = 0x0E;
 
     pub const status_ready_bit: u8 = 0x01;
     pub const status_usb_enum_bit: u8 = 0x02;
@@ -124,6 +130,11 @@ pub const Telemetry = struct {
     sample_rate_hz: u32,
     host_vol_half_db: u8,
     error_code: u8,
+    sidetone_enabled: bool = false,
+    sidetone_gain_db: i8 = -18,
+    uac2_profile: u8 = 0,
+    fb_ppm: i16 = 0,
+    capture_rate: Uac2Rate = .pcm_48k,
 };
 
 pub const Xu316 = struct {
@@ -143,6 +154,14 @@ pub const Xu316 = struct {
     clock_cfg: u8 = 0x03, // 49.152 MHz + usb_async_sof
     host_vol_atten: u8 = 0,
     error_code: u8 = 0,
+    sidetone_cfg: u8 = 0x06, // HPF 120 Hz + auto-mute when mic muted, sidetone off
+    sidetone_gain_db: i8 = -18,
+    uac2_profile: u8 = 0, // 0 = call_gaming_48k_duplex, 1 = audiophile_exclusive
+    fb_ppm: i16 = 0,
+    capture_rate: Uac2Rate = .pcm_48k,
+    mic_muted: bool = false,
+    sidetone_hpf_prev_in: i32 = 0,
+    sidetone_hpf_prev_out: i32 = 0,
 
     int_pending: bool = false,
     fault_lock_timeout: bool = false,
@@ -264,6 +283,12 @@ pub const Xu316 = struct {
             reg.clock_cfg => self.clock_cfg,
             reg.host_vol_atten => self.host_vol_atten,
             reg.error_code => self.error_code,
+            reg.sidetone_en => self.sidetone_cfg,
+            reg.sidetone_gain_db => @bitCast(self.sidetone_gain_db),
+            reg.uac2_profile => self.uac2_profile,
+            reg.fb_ppm_lo => @truncate(@as(u16, @bitCast(self.fb_ppm))),
+            reg.fb_ppm_hi => @truncate(@as(u16, @bitCast(self.fb_ppm)) >> 8),
+            reg.capture_rate => @backingInt(self.capture_rate),
             else => 0x00,
         };
     }
@@ -282,6 +307,12 @@ pub const Xu316 = struct {
                 reg.command => self.applyCommand(val),
                 reg.clock_cfg => self.clock_cfg = val,
                 reg.host_vol_atten => self.host_vol_atten = val,
+                reg.sidetone_en => self.sidetone_cfg = val,
+                reg.sidetone_gain_db => self.sidetone_gain_db = std.math.clamp(@as(i8, @bitCast(val)), -30, 0),
+                reg.uac2_profile => {
+                    self.uac2_profile = val & 0x01;
+                    self.capture_rate = if (self.uac2_profile == 1) .none else .pcm_48k;
+                },
                 else => {},
             }
         }
@@ -299,6 +330,29 @@ pub const Xu316 = struct {
         return dst.len;
     }
 
+    /// Low-latency (~1.0-1.5 ms) digital sidetone mixer inside XU316:
+    /// optional 120 Hz 1-pole HPF + -30..0 dB gain + auto-mute when mic muted, summed into I2S playback.
+    pub fn mixSidetoneSample(self: *Xu316, playback_sample: i32, adc_sample: i32) i32 {
+        const enabled = (self.sidetone_cfg & 0x01) != 0;
+        const hpf_en = (self.sidetone_cfg & 0x02) != 0;
+        const auto_mute = (self.sidetone_cfg & 0x04) != 0;
+        if (!enabled or (auto_mute and self.mic_muted)) return playback_sample;
+        var s: i32 = adc_sample;
+        if (hpf_en) {
+            const diff: i64 = @as(i64, s) - @as(i64, self.sidetone_hpf_prev_in) + @as(i64, self.sidetone_hpf_prev_out);
+            const y: i32 = @intCast(std.math.clamp(@divTrunc(diff * 252, 256), std.math.minInt(i32), std.math.maxInt(i32)));
+            self.sidetone_hpf_prev_in = s;
+            self.sidetone_hpf_prev_out = y;
+            s = y;
+        }
+        const atten_db: u8 = @intCast(std.math.clamp(-@as(i16, self.sidetone_gain_db), 0, 30));
+        const shifts: u5 = @intCast(@min(atten_db / 6, 15));
+        var scaled: i64 = s >> shifts;
+        if ((atten_db % 6) >= 3) scaled = @divTrunc(scaled * 724, 1024);
+        const sum: i64 = @as(i64, playback_sample) + scaled;
+        return @intCast(std.math.clamp(sum, std.math.minInt(i32), std.math.maxInt(i32)));
+    }
+
     pub fn telemetry(self: *const Xu316) Telemetry {
         const iso_ok = if (self.isolator) |iso| iso.isPassThrough() else true;
         return .{
@@ -314,6 +368,11 @@ pub const Xu316 = struct {
             .sample_rate_hz = self.rate.hz(),
             .host_vol_half_db = self.host_vol_atten,
             .error_code = self.error_code,
+            .sidetone_enabled = (self.sidetone_cfg & 0x01) != 0,
+            .sidetone_gain_db = self.sidetone_gain_db,
+            .uac2_profile = self.uac2_profile,
+            .fb_ppm = self.fb_ppm,
+            .capture_rate = self.capture_rate,
         };
     }
 };

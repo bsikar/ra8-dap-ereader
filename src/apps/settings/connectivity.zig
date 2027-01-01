@@ -333,7 +333,10 @@ pub const BtCodec = enum(u8) {
     aac,
     aptx,
     aptx_hd,
+    aptx_adaptive,
+    aptx_lossless,
     ldac,
+    unknown,
 
     pub fn label(self: BtCodec) []const u8 {
         return switch (self) {
@@ -341,8 +344,31 @@ pub const BtCodec = enum(u8) {
             .aac => "AAC",
             .aptx => "aptX",
             .aptx_hd => "aptX HD",
+            .aptx_adaptive => "aptX Adaptive",
+            .aptx_lossless => "aptX Lossless",
             .ldac => "LDAC",
+            .unknown => "--",
         };
+    }
+};
+
+pub const LdacQualityTier = enum(u8) {
+    abr,
+    hq_990,
+    std_660,
+    conn_330,
+
+    pub fn label(self: LdacQualityTier) []const u8 {
+        return switch (self) {
+            .abr => "ABR",
+            .hq_990 => "990k",
+            .std_660 => "660k",
+            .conn_330 => "330k",
+        };
+    }
+
+    pub fn next(self: LdacQualityTier) LdacQualityTier {
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 4));
     }
 };
 
@@ -403,8 +429,13 @@ pub const BtDevice = struct {
 
 pub const BluetoothSettings = struct {
     enabled: bool = false,
+    starting: bool = false,
     radio_attached: bool = false,
     discovering: bool = false,
+    ldac_quality: LdacQualityTier = .abr,
+    native_sample_rate: bool = true,
+    auto_reconnect: bool = true,
+    avrcp_abs_volume: bool = true,
     devices: [max_bt_devices]BtDevice = @splat(.{}),
     device_count: usize = 0,
     selected_index: usize = 0,

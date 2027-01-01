@@ -22,6 +22,11 @@ pub const AudioControlHook = quick_shade.AudioControlHook;
 pub const ShadeAudioCmd = quick_shade.ShadeAudioCmd;
 pub const FrontlightPreset = quick_shade.FrontlightPreset;
 
+pub const AudioRouteChangeHook = struct {
+    ctx: ?*anyopaque = null,
+    on_route_changed_fn: *const fn (ctx: ?*anyopaque, route: quick_shade.AudioRoute) void,
+};
+
 pub const PlayPauseHook = struct {
     ctx: ?*anyopaque = null,
     toggle_play_pause_fn: *const fn (ctx: ?*anyopaque) void,
@@ -125,6 +130,7 @@ pub const LauncherApp = struct {
     shade: quick_shade.QuickShade = quick_shade.QuickShade.init(),
     live_audio: LiveAudioStatus = .{},
     play_pause_hook: ?PlayPauseHook = null,
+    audio_route_hook: ?AudioRouteChangeHook = null,
     pending_launch: LaunchIntent = .{},
     dirty_refresh: RefreshHint = .quality_gc16,
     now_s: ?u64 = null,
@@ -190,6 +196,9 @@ pub const LauncherApp = struct {
 
     pub fn attachAudioPlayPauseHook(self: *LauncherApp, hook: PlayPauseHook) void {
         self.play_pause_hook = hook;
+    }
+    pub fn attachAudioRouteHook(self: *LauncherApp, hook: AudioRouteChangeHook) void {
+        self.audio_route_hook = hook;
     }
 
     pub fn detachAudioPlayPauseHook(self: *LauncherApp) void {
@@ -381,6 +390,9 @@ pub const LauncherApp = struct {
                 self.shade.cycleAudioRoute();
                 self.live_audio.route = self.shade.audio_route;
                 self.live_audio.desktop_amp_active = self.shade.desktop_amp_active;
+                if (self.audio_route_hook) |hook| {
+                    hook.on_route_changed_fn(hook.ctx, self.shade.audio_route);
+                }
                 self.dirty_refresh = .fast_du;
             },
             .shade_cycle_refresh_mode => {

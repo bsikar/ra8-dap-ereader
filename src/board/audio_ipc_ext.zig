@@ -59,7 +59,8 @@ pub const AudioDspExtIpc = extern struct {
     peq_q_milli: [dsp_pro.eq_band_count]u16 = .{ 707, 1414, 1414, 1414, 1414, 1414, 1414, 1414, 1414, 707 },
     peq_gain_tenth_db: [dsp_pro.eq_band_count]i16 = @splat(0),
     peq_kind: [dsp_pro.eq_band_count]u8 = .{ 2, 1, 1, 1, 1, 1, 1, 1, 1, 3 },
-    _pad1: [2]u8 = @splat(0),
+    balance_half_db: i8 = 0, // -20..+20 (-10.0..+10.0 dB in 0.5 dB steps)
+    mono_downmix: u8 = 0,
 
     pub fn dacFilter(self: *const AudioDspExtIpc) dsp_pro.DacFilterPreset {
         return @fromBackingInt(@as(u3, @truncate(self.dac_filter)));

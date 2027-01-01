@@ -634,6 +634,7 @@ test "settings exercises bluetooth, power 80% limit, storage eject, thermal, and
         .charge_state = .fast_charge,
         .pd_voltage = .v20,
         .pd_watts = 45,
+        .desktop_amp_capable = true,
     } });
     try std.testing.expect(s.power.charge_limit_80_pct);
     try std.testing.expect(s.power.desktop_amp_capable);

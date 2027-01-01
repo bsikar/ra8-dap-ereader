@@ -162,15 +162,15 @@ pub const ToastNotice = enum(u8) {
             .deleted => "DELETED",
             .opened => "OPENED",
             .cannot_open => "CANNOT OPEN",
-            .sd_not_mounted => "SD NOT MOUNTED",
-            .name_exists => "NAME EXISTS",
-            .dir_not_empty => "DIR NOT EMPTY",
-            .invalid_name => "INVALID NAME",
-            .not_found => "NOT FOUND",
-            .read_only => "READ ONLY",
-            .disk_full => "SD CARD FULL",
-            .io_failed => "IO FAILED",
-            .unsupported => "NOT SUPPORTED",
+            .sd_not_mounted => "SD card not inserted",
+            .name_exists => "Name already exists",
+            .dir_not_empty => "Folder is not empty",
+            .invalid_name => "Invalid file name",
+            .not_found => "File not found",
+            .read_only => "SD card is read-only",
+            .disk_full => "SD card is full",
+            .io_failed => "Could not read SD card",
+            .unsupported => "File type not supported",
             .bulk_empty => "No items selected",
             .optimize_ok => "Optimized",
             .optimize_low_space => "Low space: original kept",
@@ -962,7 +962,7 @@ test "files defaults honestly without attached hooks: no fabricated entries, SD 
 
     app.handleAction(.open_new_folder);
     try std.testing.expectEqual(ToastNotice.sd_not_mounted, app.toast);
-    try std.testing.expectEqualStrings("SD NOT MOUNTED", app.toast.label());
+    try std.testing.expectEqualStrings("SD card not inserted", app.toast.label());
     try std.testing.expectEqual(ModalState.none, app.modal);
 }
 
@@ -1485,7 +1485,7 @@ test "files single and bulk optimize enforce confirm-before-execute, error toast
 test "files pagination uses fast_du with 400ms GC16 settle, supports +/-5 page jump, 512 entries, and DiskFull toast" {
     try std.testing.expect(max_dir_entries >= 512);
     try std.testing.expectEqual(ToastNotice.disk_full, ToastNotice.fromFileError(error.DiskFull));
-    try std.testing.expectEqualStrings("SD CARD FULL", ToastNotice.disk_full.label());
+    try std.testing.expectEqualStrings("SD card is full", ToastNotice.disk_full.label());
     try std.testing.expectEqual(EntryKind.book, EntryKind.classify("scan.djvu", false));
 
     var app = FilesApp.init();

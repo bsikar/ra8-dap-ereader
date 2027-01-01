@@ -126,6 +126,8 @@ pub const BtRadioTelemetry = struct {
     codec: ?BtCodec = null,
     bitrate_kbps: ?u16 = null,
     peer_battery_pct: ?u8 = null,
+    ldac_quality_tier: u8 = 0,
+    avrcp_spk_vol: u8 = 64,
 };
 
 pub const Telemetry = struct {
@@ -178,6 +180,8 @@ pub const FscBt1058 = struct {
     link_quality_pct: ?u8 = null,
     bitrate_kbps: ?u16 = null,
     peer_battery_pct: ?u8 = null,
+    ldac_quality_tier: u8 = 0,
+    avrcp_spk_vol: u8 = 64,
 
     rx_line: [max_at_line_len]u8 = @splat(0),
     rx_len: usize = 0,
@@ -561,6 +565,30 @@ pub const FscBt1058 = struct {
         }
         if (std.mem.eql(u8, cmd, "AT+LINKSTAT")) {
             return self.formatLinkStatReply();
+        }
+        if (std.mem.startsWith(u8, cmd, "AT+LDACQ=")) {
+            const arg = cmd["AT+LDACQ=".len..];
+            const tier = std.fmt.parseInt(u8, arg, 10) catch return self.replyFmt("\r\nERROR\r\n", .{});
+            if (tier > 3) return self.replyFmt("\r\nERROR\r\n", .{});
+            self.ldac_quality_tier = tier;
+            if (self.isConnected() and self.active_codec == .ldac) {
+                self.bitrate_kbps = switch (tier) {
+                    1 => 330,
+                    2 => 660,
+                    3 => 990,
+                    else => 660,
+                };
+            }
+            return self.replyFmt("\r\nOK\r\n", .{});
+        }
+        if (std.mem.startsWith(u8, cmd, "AT+SPKVOL=")) {
+            const arg = cmd["AT+SPKVOL=".len..];
+            const v = std.fmt.parseInt(u8, arg, 10) catch return self.replyFmt("\r\nERROR\r\n", .{});
+            self.avrcp_spk_vol = @min(v, 127);
+            return self.replyFmt("\r\nOK\r\n", .{});
+        }
+        if (std.mem.startsWith(u8, cmd, "AT+TRACKINFO=")) {
+            return self.replyFmt("\r\nOK\r\n", .{});
         }
         if (std.mem.eql(u8, cmd, "AT+PLAYPAUSE") or
             std.mem.eql(u8, cmd, "AT+FORWARD") or

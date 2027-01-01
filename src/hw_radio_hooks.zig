@@ -157,22 +157,28 @@ pub fn RadioHooks(
         }
 
         fn mapSettingsBtCodecToDrv(c: SettingsMod.connectivity.BtCodec) board.bt_fsc_driver.BtCodec {
-            return switch (c) {
-                .sbc => .sbc,
-                .aac => .aac,
-                .aptx => .aptx,
-                .aptx_hd => .aptx_hd,
-                .ldac => .ldac,
-            };
+            const name = @tagName(c);
+            if (std.mem.eql(u8, name, "sbc")) return .sbc;
+            if (std.mem.eql(u8, name, "aac")) return .aac;
+            if (std.mem.eql(u8, name, "aptx")) return .aptx;
+            if (std.mem.eql(u8, name, "aptx_hd")) return .aptx_hd;
+            if (std.mem.eql(u8, name, "aptx_adaptive")) return .aptx_adaptive;
+            if (std.mem.eql(u8, name, "aptx_lossless")) return .aptx_lossless;
+            if (std.mem.eql(u8, name, "ldac")) return .ldac;
+            return .unknown;
         }
 
         fn mapDrvBtCodecToSettings(c: board.bt_fsc_driver.BtCodec) SettingsMod.connectivity.BtCodec {
+            const SCodec = SettingsMod.connectivity.BtCodec;
             return switch (c) {
                 .sbc => .sbc,
                 .aac => .aac,
                 .aptx => .aptx,
                 .aptx_hd => .aptx_hd,
-                .ldac, .aptx_adaptive, .aptx_lossless, .unknown => .ldac,
+                .aptx_adaptive => if (@hasField(SCodec, "aptx_adaptive")) .aptx_adaptive else .ldac,
+                .aptx_lossless => if (@hasField(SCodec, "aptx_lossless")) .aptx_lossless else .ldac,
+                .ldac => .ldac,
+                .unknown => if (@hasField(SCodec, "unknown")) .unknown else .ldac,
             };
         }
 
@@ -196,7 +202,8 @@ pub fn RadioHooks(
             if (!pwr or !rst or !sys) return false;
             if (!self.bt_configured) {
                 ungateMstpBit(self.mmio, mstpcrb_addr, mstp_sci5_bit);
-                _ = self.bt_sci.configure(0x19, false);
+                // RA8FW-2348: Enable hardware RTS/CTS flow control via U411/U413 level shifters.
+                _ = self.bt_sci.configure(0x19, true);
                 self.bt_configured = true;
             }
             self.bt_drv.attach(self.bt_sci.transport());
@@ -234,6 +241,11 @@ pub fn RadioHooks(
             sig.bt_rssi_dbm = self.last_bt.rssi_dbm;
             sig.bt_snr_db = self.last_bt.snr_db;
             sig.bt_bitrate_kbps = self.last_bt.bitrate_kbps;
+            const SigT = @TypeOf(sig);
+            if (@hasField(SigT, "bt_codec")) sig.bt_codec = if (self.last_bt.connected) self.last_bt.codec_kind else .unknown;
+            if (@hasField(SigT, "bt_sample_rate_hz")) sig.bt_sample_rate_hz = if (self.last_bt.connected) self.last_bt.sample_rate_hz else null;
+            if (@hasField(SigT, "bt_role")) sig.bt_role = self.bt_drv.audio_role;
+            if (@hasDecl(SigT, "setBtPeerName")) sig.setBtPeerName(if (self.last_bt.connected) self.last_bt.peerName() else null);
             dap_app.updateSignalTelemetry(sig);
         }
 
@@ -349,6 +361,13 @@ pub fn RadioHooks(
 
         pub fn scanBt(raw: ?*anyopaque) bool {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
+            if (self.bt_por_stage != .idle) {
+                self.bt_drv.pending_scan_after_por = true;
+                if (self.settings_app_ptr) |sapp| if (@hasField(@TypeOf(sapp.bt), "starting")) {
+                    sapp.bt.starting = true;
+                };
+                return true;
+            }
             if (!ensureBtReady(self)) return false;
             const peers = &bt_scan_scratch;
             const n = self.bt_drv.btScan(peers) catch return false;
@@ -378,8 +397,22 @@ pub fn RadioHooks(
 
         pub fn connectBt(raw: ?*anyopaque, addr_or_name: []const u8) bool {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
+            if (self.bt_por_stage != .idle) {
+                self.bt_drv.queuePendingConnect(addr_or_name);
+                if (self.settings_app_ptr) |sapp| if (@hasField(@TypeOf(sapp.bt), "starting")) {
+                    sapp.bt.starting = true;
+                };
+                return true;
+            }
             if (!ensureBtReady(self)) return false;
             self.bt_drv.connectA2dp(addr_or_name) catch return false;
+            if (self.bt_drv.lastPeerAddr()) |addr| {
+                if (@hasField(@TypeOf(self.*), "device_state")) {
+                    self.device_state.dap.setLastBtAddr(addr);
+                    self.device_state.has_dap = true;
+                    self.markDeviceStateDirty();
+                }
+            }
             self.last_bt = self.bt_drv.pollTelemetry();
             if (self.settings_app_ptr) |sapp| {
                 if (sapp.bt.selectedDevice()) |dev| {
@@ -507,21 +540,65 @@ pub fn RadioHooks(
                 self.last_wifi.clearLinkState();
             }
 
+            if (@hasField(@TypeOf(settings_app.bt), "starting")) settings_app.bt.starting = (self.bt_por_stage != .idle);
             if (ensureBtReady(self)) {
                 if (!self.bt_ver_polled) {
                     if (self.bt_drv.queryVersion()) |ver| {
                         settings_app.about.bt_fw_ver = ver;
                         self.bt_ver_polled = true;
                     } else |_| {}
+                    // RA8FW-2345: Disable forced 48 kHz resampler on BT init when native rate is ON.
+                    const want_native = if (@hasField(@TypeOf(settings_app.bt), "native_sample_rate")) settings_app.bt.native_sample_rate else true;
+                    _ = self.bt_drv.setA2dpResample48k(!want_native) catch {};
                 }
                 if (!self.bt_drv.paired_list_synced) {
                     _ = syncBtPairedList(self, settings_app);
+                }
+                // RA8FW-2348: Execute queued scan/connect or auto-reconnect once POR finishes.
+                if (self.bt_drv.pending_scan_after_por) {
+                    self.bt_drv.pending_scan_after_por = false;
+                    _ = scanBt(@ptrCast(self));
+                }
+                var pending_addr: [board.bt_fsc_driver.max_addr_len]u8 = undefined;
+                if (self.bt_drv.takePendingConnect(&pending_addr)) |addr| {
+                    _ = connectBt(@ptrCast(self), addr);
+                } else if (!self.bt_drv.auto_reconnect_attempted and (if (@hasField(@TypeOf(settings_app.bt), "auto_reconnect")) settings_app.bt.auto_reconnect else true) and !self.last_bt.connected) {
+                    self.bt_drv.auto_reconnect_attempted = true;
+                    if (@hasField(@TypeOf(self.*), "device_state")) {
+                        if (self.device_state.dap.lastBtAddr()) |saved_addr| {
+                            _ = self.bt_drv.connectA2dp(saved_addr) catch {};
+                        }
+                    }
+                }
+                // RA8FW-2346: Poll unsolicited AVRCP URCs and sync with DapApp.
+                switch (self.bt_drv.pollAvrcpUrcs()) {
+                    .spk_vol => |v| {
+                        const abs_en = if (@hasField(@TypeOf(settings_app.bt), "avrcp_abs_volume")) settings_app.bt.avrcp_abs_volume else true;
+                        if (abs_en and @hasField(@TypeOf(dap_app.*), "dsp_state") and @hasField(@TypeOf(dap_app.out_ctrl), "route")) {
+                            if (dap_app.out_ctrl.route == .bluetooth) {
+                                const step: u8 = @intCast((@as(u16, v) * 199) / 127);
+                                dap_app.dsp_state.volume.setStep(step);
+                                dap_app.dirty_refresh = .fast_du;
+                            }
+                        }
+                    },
+                    .play_state => |ps| {
+                        if (@hasField(@TypeOf(dap_app.*), "playback") and @hasDecl(@TypeOf(dap_app.*), "handleAction")) {
+                            if (ps == 1 and dap_app.playback != .playing) {
+                                dap_app.handleAction(.toggle_play_pause);
+                            } else if (ps == 2 and dap_app.playback == .playing) {
+                                dap_app.handleAction(.toggle_play_pause);
+                            }
+                        }
+                    },
+                    else => {},
                 }
                 self.last_bt = self.bt_drv.pollTelemetry();
                 if (!settings_app.bt.enabled) settings_app.bt.setEnabled(true);
                 if (self.launcher_app_ptr) |lapp| lapp.shade.bt_enabled = true;
                 pushBtTelemetry(self, settings_app, dap_app);
             } else {
+                self.bt_drv.auto_reconnect_attempted = false;
                 self.last_bt.clearLinkState();
             }
 
@@ -925,7 +1002,9 @@ test "RadioHooks manages Wi-Fi and BT power, scan, connect, 110 ms BT holdoff, c
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
     try std.testing.expectEqual(BtPorStage.wait_sys_ctrl, owner.bt_por_stage);
-    try std.testing.expect(!Hooks.scanBt(@ptrCast(&owner)));
+    // RA8FW-2348: Scan tap during 125 ms POR queues pending_scan_after_por without prematurely ungating SCI5.
+    try std.testing.expect(Hooks.scanBt(@ptrCast(&owner)));
+    try std.testing.expect(owner.bt_drv.pending_scan_after_por);
     try std.testing.expectEqual(mstp_sci5_bit, mock.mstpcrb & mstp_sci5_bit);
 
     // Duplicate toggleBt(true) mid-POR must NOT prematurely release sys_ctrl or reset_n.
@@ -946,7 +1025,8 @@ test "RadioHooks manages Wi-Fi and BT power, scan, connect, 110 ms BT holdoff, c
     try std.testing.expectEqual(BtPorStage.wait_reset_release, owner.bt_por_stage);
     try std.testing.expect(mock.pinOutHigh(board.gpio.audio.bt_sys_ctrl));
     try std.testing.expect(!mock.pinOutHigh(board.gpio.audio.bt_reset_n));
-    try std.testing.expect(!Hooks.scanBt(@ptrCast(&owner)));
+    try std.testing.expect(Hooks.scanBt(@ptrCast(&owner)));
+    try std.testing.expect(owner.bt_drv.pending_scan_after_por);
 
     // +24 ms after sys=1: still holding rst=0.
     Hooks.pollRadios(&owner, &rt, 1124, &sapp, &dapp);

@@ -21,6 +21,53 @@ pub const Screen = enum(u8) {
     eq_editor,
     output_amp,
     recorder,
+    usb_dac,
+};
+pub const ActiveDrawer = enum(u8) { none, queue, overflow, filter_picker, dual_jack };
+pub const SleepTimerMode = enum(u8) {
+    off,
+    min_15,
+    min_30,
+    min_45,
+    min_60,
+    min_90,
+    end_of_track,
+
+    pub fn next(self: SleepTimerMode) SleepTimerMode {
+        return @fromBackingInt(@intCast((@backingInt(self) + 1) % 7));
+    }
+
+    pub fn label(self: SleepTimerMode) []const u8 {
+        return switch (self) {
+            .off => "Off",
+            .min_15 => "15 min",
+            .min_30 => "30 min",
+            .min_45 => "45 min",
+            .min_60 => "60 min",
+            .min_90 => "90 min",
+            .end_of_track => "End of Track",
+        };
+    }
+
+    pub fn toBoardPreset(self: SleepTimerMode) @import("board").dap_extras.SleepPreset {
+        return switch (self) {
+            .off => .off,
+            .min_15 => .min_15,
+            .min_30 => .min_30,
+            .min_45 => .min_45,
+            .min_60 => .min_60,
+            .min_90 => .min_90,
+            .end_of_track => .end_of_track,
+        };
+    }
+};
+pub const RouteProfile = struct {
+    volume_step: u8 = dsp.VolumeControl.default_safe_step,
+    max_volume_lock: u8 = dsp.VolumeControl.max_step,
+    high_gain: bool = false,
+    amp_mode: output.AmpMode = .portable,
+    eq_preset: dsp.EqPreset = .flat,
+    dac_filter: dsp.DacFilterPreset = .linear_phase_fast_apodizing,
 };
 pub const TrackModal = enum(u8) { none, action_sheet, track_info };
 pub const SafetyConfirmModal = output.SafetyConfirmModal;
@@ -169,6 +216,32 @@ pub const Action = union(enum) {
     open_group_action_sheet: struct { kind: lib_nav_mod.GroupTargetKind, name: []const u8, id: u16, fallback_track_id: u32 },
     dismiss_track_error,
     skip_failed_track,
+    open_drawer: ActiveDrawer,
+    close_drawer,
+    queue_jump_index: usize,
+    queue_remove_index: usize,
+    queue_clear,
+    cycle_sleep_timer,
+    ab_loop_tap,
+    toggle_favorite,
+    adjust_balance: i8,
+    reset_balance,
+    toggle_mono_downmix,
+    set_user_max_vol_lock: u8,
+    eq_reset_flat,
+    eq_save_custom,
+    eq_freq_step: bool,
+    eq_q_step: bool,
+    eq_cycle_kind,
+    cycle_sidetone,
+    toggle_uac2_profile,
+    cycle_usb_data_port,
+    toggle_desk_meters,
+    rearm_amp_oc,
+    recorder_start_auto_gain,
+    recorder_toggle_headset_mic,
+    recorder_play_clip: usize,
+    recorder_delete_clip: usize,
 };
 pub const DapApp = struct {
     pub const app_id: []const u8 = "dap";
@@ -181,7 +254,16 @@ pub const DapApp = struct {
     selected_index: usize = 0,
     track_modal: TrackModal = .none,
     safety_modal: SafetyConfirmModal = .none,
+    active_drawer: ActiveDrawer = .none,
+    queue_scroll_offset: usize = 0,
     modal_track_id: u32 = 0,
+    sleep_timer_mode: SleepTimerMode = .off,
+    sleep_timer: @import("board").dap_extras.SleepTimer = .{},
+    ab_loop: @import("board").dap_extras.AbLoopState = .{},
+    route_profiles: [4]RouteProfile = @splat(.{}),
+    favorite_ids: [32]u32 = @splat(0),
+    favorite_count: usize = 0,
+    meter_last_refresh_ms: u32 = 0,
     lib_page_offset: usize = 0,
     lib: library.MusicLibrary = library.MusicLibrary.init(),
     dsp_state: dsp.DspState = dsp.DspState.init(),
@@ -471,8 +553,11 @@ pub const DapApp = struct {
             },
             .eq_select_next_band, .eq_select_prev_band, .eq_adjust_band, .toggle_eq, .cycle_crossfeed, .cycle_loudness, .cycle_dac_filter, .select_dac_filter, .toggle_thd_comp, .adjust_thd_c2, .adjust_thd_c3, .adjust_rg_preamp => _ = app_helpers.handleDspOrRecorderAction(self, action),
             .select_output_route => |route| {
+                self.saveCurrentRouteProfile();
                 const res = self.out_ctrl.setRoute(route);
                 if (res.accepted) {
+                    self.restoreRouteProfile(route);
+                    if (route == .usb_dac) self.screen = .usb_dac;
                     const is_se = (self.out_ctrl.effectiveAnalogRoute() == .se_3_5mm);
                     self.dsp_state.volume.syncRouteCap(is_se, self.out_ctrl.hearing_cap_enabled, self.out_ctrl.fixed_line_out);
                     self.emit(.{ .kind = .set_output_route, .route = route, .amp_mode = self.out_ctrl.amp_mode });
@@ -567,12 +652,33 @@ pub const DapApp = struct {
                 self.track_load_error_title_len = 0;
                 self.advanceTrack(false);
             },
+            else => _ = app_helpers.handleExtendedAction(self, action),
         }
+    }
+
+    pub fn activeFaultBannerText(self: *const DapApp) ?[]const u8 {
+        return app_helpers.activeFaultBannerText(self);
+    }
+    pub fn sleepTimerLabel(self: *const DapApp) []const u8 {
+        return self.sleep_timer_mode.label();
+    }
+    pub fn abLoopLabel(self: *const DapApp) []const u8 {
+        return app_helpers.abLoopLabel(self);
+    }
+    pub fn isCurrentTrackFavorite(self: *const DapApp) bool {
+        return app_helpers.isCurrentTrackFavorite(self);
+    }
+    pub fn saveCurrentRouteProfile(self: *DapApp) void {
+        app_helpers.saveCurrentRouteProfile(self);
+    }
+    pub fn restoreRouteProfile(self: *DapApp, route: output.OutputRoute) void {
+        app_helpers.restoreRouteProfile(self, route);
     }
     pub fn tick(self: *DapApp, dt_ms: u32) void {
         if (self.recorder.backend_attached and self.recorder.state == .recording) {
             self.recorder.tick(dt_ms, null);
         }
+        app_helpers.tickSleepTimer(self, dt_ms);
         if (self.playback != .playing or self.queue_len == 0) return;
         if (self.gapless.sample_clock_active) return;
         const next_pos: u64 = @as(u64, self.position_ms) + dt_ms;
@@ -582,6 +688,10 @@ pub const DapApp = struct {
             return;
         }
         self.position_ms = @intCast(@min(next_pos, std.math.maxInt(u32)));
+        if (self.ab_loop.shouldSeekToA(self.position_ms)) |loop_a| {
+            self.seekTo(loop_a);
+            return;
+        }
         if (ev == .prebuffer_trigger) self.handleGaplessSeamEvent(ev);
         if (self.gapless_enabled and self.duration_ms > 5_000 and
             self.duration_ms - self.position_ms <= 5_000 and
@@ -595,8 +705,11 @@ pub const DapApp = struct {
         self.handleAction(.{ .update_signal = sig });
     }
     pub fn feedRecorderPeak(self: *DapApp, dt_ms: u32, measured_peak_tenths: i16) void {
-        if (!self.recorder.backend_attached or self.recorder.state != .recording) return;
-        self.recorder.tick(dt_ms, measured_peak_tenths);
+        if (!self.recorder.backend_attached) return;
+        if (self.recorder.state == .recording) {
+            self.recorder.tick(dt_ms, measured_peak_tenths);
+        }
+        self.recorder.feedStandbyPeak(dt_ms, measured_peak_tenths);
         self.dirty_refresh = .fast_du;
     }
     pub fn setEqBand(self: *DapApp, band: usize, half_db: i8) error{InvalidBand}!void {
@@ -635,7 +748,7 @@ pub const DapApp = struct {
     fn restoreNaturalOrder(self: *DapApp) void {
         queue_ops.restoreNaturalOrder(&self.queue, &self.natural_queue, self.queue_len, &self.queue_index);
     }
-    fn startCurrentTrack(self: *DapApp, seamless_gapless: bool) void {
+    pub fn startCurrentTrack(self: *DapApp, seamless_gapless: bool) void {
         const track = self.currentTrack() orelse {
             self.playback = .stopped;
             self.loaded_track = null;
@@ -713,6 +826,7 @@ pub const DapApp = struct {
     fn advanceTrack(self: *DapApp, from_eof: bool) void {
         if (self.queue_len == 0) return;
         self.persistCurrentAudiobookBookmark();
+        if (from_eof and app_helpers.handleSleepEndOfTrack(self)) return;
         if (self.repeat == .one and from_eof) {
             self.startCurrentTrack(self.gapless_enabled);
             return;
@@ -1328,4 +1442,82 @@ test "dap app enforces IEM hot-swap mute/pause/safe-floor, safety modals, fast_d
     try std.testing.expect(dap.dsp_state.volume.muted);
     try std.testing.expectEqual(output.AmpMode.portable, dap.out_ctrl.amp_mode);
     try std.testing.expect(dap.dsp_state.volume.step <= dsp.VolumeControl.safe_floor_step);
+}
+
+test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profiles, USB-DAC, recorder standby/clips, sleep/AB-loop, faults" {
+    var dap = DapApp.init();
+    try dap.lib.addTrack(.{ .id = 1, .title = "Track One", .artist = "Artist", .album = "Album", .duration_ms = 120_000 });
+    try dap.lib.addTrack(.{ .id = 2, .title = "Track Two", .artist = "Artist", .album = "Album", .duration_ms = 120_000 });
+    dap.handleAction(.{ .play_track_id = 1 });
+
+    // Per-output remembered profile & Max-Volume Lock (RA8FW-2368)
+    dap.handleAction(.{ .select_output_route = .se_3_5mm });
+    dap.handleAction(.{ .set_user_max_vol_lock = 140 });
+    dap.dsp_state.volume.setStep(150);
+    try std.testing.expectEqual(@as(u8, 140), dap.dsp_state.volume.step);
+    dap.handleAction(.{ .select_output_route = .bal_4_4mm });
+    dap.handleAction(.{ .select_output_route = .se_3_5mm });
+    try std.testing.expectEqual(@as(u8, 140), dap.dsp_state.volume.user_max_lock_step);
+
+    // Balance & Mono Downmix (RA8FW-2369)
+    dap.handleAction(.{ .adjust_balance = 4 });
+    try std.testing.expectEqual(@as(i8, 4), dap.dsp_state.balance_half_db);
+    dap.handleAction(.toggle_mono_downmix);
+    try std.testing.expect(dap.dsp_state.mono_downmix);
+    dap.handleAction(.reset_balance);
+    try std.testing.expectEqual(@as(i8, 0), dap.dsp_state.balance_half_db);
+
+    // PEQ Freq/Q/Type/Reset/Save & AutoEQ import (RA8FW-2558, RA8FW-2593, RA8FW-2649)
+    dap.handleAction(.{ .eq_freq_step = true });
+    dap.handleAction(.{ .eq_q_step = true });
+    dap.handleAction(.eq_cycle_kind);
+    try std.testing.expect(dap.dsp_state.peq_active);
+    dap.handleAction(.eq_save_custom);
+    try std.testing.expect(dap.dsp_state.has_saved_custom);
+    dap.handleAction(.eq_reset_flat);
+    try std.testing.expectEqual(dsp.EqPreset.flat, dap.dsp_state.preset);
+    try std.testing.expect(dap.dsp_state.importAutoEqTxt("HD800S", "Preamp: -6.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3.0 dB Q 1.41\n"));
+    try std.testing.expect(dap.dsp_state.peq_active);
+
+    // USB-DAC auto-enter, Sidetone, UAC2 profile, Data port (RA8FW-2328, RA8FW-2339, RA8FW-2340, RA8FW-2327)
+    dap.handleAction(.{ .select_output_route = .usb_dac });
+    try std.testing.expectEqual(Screen.usb_dac, dap.screen);
+    dap.handleAction(.cycle_sidetone);
+    dap.handleAction(.toggle_uac2_profile);
+    dap.handleAction(.cycle_usb_data_port);
+    try std.testing.expect(dap.out_ctrl.sidetone_level != .off);
+
+    // SleepTimer end_of_track & A-B Loop (RA8FW-2372)
+    dap.handleAction(.ab_loop_tap);
+    dap.position_ms = 20_000;
+    dap.handleAction(.ab_loop_tap);
+    try std.testing.expect(dap.ab_loop.active);
+    dap.sleep_timer_mode = .end_of_track;
+    dap.sleep_timer.setPreset(.end_of_track);
+    dap.advanceTrack(true);
+    try std.testing.expectEqual(PlaybackState.paused, dap.playback);
+
+    // Fault banner & OC Re-arm (RA8FW-2317, RA8FW-2540)
+    dap.out_ctrl.setFaultClass(.recoverable_desktop_oc);
+    try std.testing.expect(dap.activeFaultBannerText() != null);
+    dap.handleAction(.rearm_amp_oc);
+    try std.testing.expect(dap.activeFaultBannerText() == null);
+
+    // Recorder standby peak-hold/CLIP/Auto-Gain, TRRS toast, Saved Clips play/delete (RA8FW-2337, RA8FW-2341, RA8FW-2596)
+    dap.recorder.attachBackend(true);
+    dap.handleAction(.{ .recorder_select_source = .inline_trrs_ctia });
+    try std.testing.expect(dap.recorder.toastText() != null);
+    dap.handleAction(.recorder_toggle_headset_mic);
+    dap.handleAction(.{ .recorder_select_source = .inline_trrs_ctia });
+    try std.testing.expectEqual(output.MicSource.inline_trrs_ctia, dap.recorder.source);
+    dap.feedRecorderPeak(100, -2);
+    try std.testing.expect(dap.recorder.clip_latched);
+    dap.handleAction(.recorder_start);
+    dap.tick(2000);
+    dap.handleAction(.recorder_stop_save);
+    try std.testing.expectEqual(@as(usize, 1), dap.recorder.clip_count);
+    dap.handleAction(.{ .recorder_play_clip = 0 });
+    try std.testing.expect(dap.recorder.playing_clip_id != null);
+    dap.handleAction(.{ .recorder_delete_clip = 0 });
+    try std.testing.expectEqual(@as(usize, 0), dap.recorder.clip_count);
 }

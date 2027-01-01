@@ -60,6 +60,9 @@ pub const mp3_decoder = @import("mp3_decoder.zig");
 pub const rbook_format = @import("rbook_format.zig");
 pub const sd_stream_io = @import("sd_stream_io.zig");
 pub const xu316_driver = @import("xu316_driver.zig");
+pub const usb_crossbar = @import("usb_crossbar.zig");
+pub const audio_fault_recovery = @import("audio_fault_recovery.zig");
+pub const autoeq_parser = @import("autoeq_parser.zig");
 
 // Compile-time guarantee that every BSP table, IPC layout, partition contract,
 // generated linker script, and DMA channel assignment is consistent on import.
@@ -127,4 +130,7 @@ test {
     _ = rbook_format;
     _ = sd_stream_io;
     _ = xu316_driver;
+    _ = usb_crossbar;
+    _ = audio_fault_recovery;
+    _ = autoeq_parser;
 }

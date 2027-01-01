@@ -93,7 +93,20 @@ pub fn CameraOps(comptime Self: type, comptime FwOs: type, comptime CameraMod: t
                 if (self.cam_powered) stopCameraRails(self, uptime_ms);
                 return;
             }
-            if (self.cam_thermal_throttled) return;
+            if (self.cam_thermal_throttled) {
+                // Auto-resume after 10 s cooldown window and clear thermal banner.
+                if (uptime_ms -| self.cam_last_pwr_off_ms >= 10_000) {
+                    self.cam_thermal_throttled = false;
+                    if (@hasField(@TypeOf(camera_app.*), "notice")) {
+                        if (camera_app.notice == .camera_thermal_shutdown) {
+                            camera_app.notice = .none;
+                            camera_app.dirty_refresh = .fast_du;
+                        }
+                    }
+                } else {
+                    return;
+                }
+            }
 
             if (!self.cam_powered) {
                 if (!ext_powered) {
@@ -120,6 +133,10 @@ pub fn CameraOps(comptime Self: type, comptime FwOs: type, comptime CameraMod: t
             if (uptime_ms -| self.cam_pwr_on_ms >= cam_max_burst_ms) {
                 stopCameraRails(self, uptime_ms);
                 self.cam_thermal_throttled = true;
+                if (@hasField(@TypeOf(camera_app.*), "notice")) {
+                    camera_app.notice = .camera_thermal_shutdown;
+                    camera_app.dirty_refresh = .fast_du;
+                }
                 return;
             }
 

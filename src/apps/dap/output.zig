@@ -8,6 +8,7 @@
 //! immediately on thermal hot/critical trips.
 
 const std = @import("std");
+const board = @import("board");
 
 pub const OutputRoute = enum(u8) {
     se_3_5mm,
@@ -17,8 +18,8 @@ pub const OutputRoute = enum(u8) {
 
     pub fn label(self: OutputRoute) []const u8 {
         return switch (self) {
-            .se_3_5mm => "3.5mm SE",
-            .bal_4_4mm => "4.4mm BAL",
+            .se_3_5mm => "3.5mm Headphones (SE)",
+            .bal_4_4mm => "4.4mm Balanced",
             .bluetooth => "Bluetooth",
             .usb_dac => "USB-DAC",
         };
@@ -169,6 +170,26 @@ pub const AudioSignalTelemetry = struct {
     bt_rssi_dbm: ?i8 = null,
     bt_snr_db: ?u8 = null,
     bt_bitrate_kbps: ?u16 = null,
+    bt_codec: board.bt_fsc_driver.BtCodec = .unknown,
+    bt_sample_rate_hz: ?u32 = null,
+    bt_role: board.bt_fsc_driver.BtAudioRole = .tx_source,
+    bt_peer_name_buf: [24]u8 = @splat(0),
+    bt_peer_name_len: u8 = 0,
+
+    pub fn btPeerName(self: *const AudioSignalTelemetry) ?[]const u8 {
+        return if (self.bt_peer_name_len == 0) null else self.bt_peer_name_buf[0..self.bt_peer_name_len];
+    }
+
+    pub fn setBtPeerName(self: *AudioSignalTelemetry, name_opt: ?[]const u8) void {
+        @memset(&self.bt_peer_name_buf, 0);
+        if (name_opt) |nm| {
+            const n = @min(nm.len, self.bt_peer_name_buf.len);
+            @memcpy(self.bt_peer_name_buf[0..n], nm[0..n]);
+            self.bt_peer_name_len = @intCast(n);
+        } else {
+            self.bt_peer_name_len = 0;
+        }
+    }
 
     /// Returns measured SNR in tenths of dB (`snr_db_dc` if explicitly provided,
     /// otherwise `rms_dbfs_dc - noise_floor_dbfs_dc` clamped >= 0 when both are live).
@@ -200,14 +221,50 @@ pub const OutputController = struct {
     hearing_cap_enabled: bool = true,
     prev_se_jack: ?bool = null,
     prev_bal_jack: ?bool = null,
+    fault_class: board.audio_fault_recovery.FaultClass = .none,
+    sidetone_level: board.xu316_driver.SidetoneLevel = .off,
+    uac2_profile: board.xu316_driver.Uac2Profile = .call_gaming_duplex,
+    usb_data_port_pref: board.usb_crossbar.DataPortPref = .auto,
+    xu316_fb_ppm: i16 = 0,
+    xu316_playback_rate_hz: u32 = 48_000,
+    xu316_capture_rate_hz: u32 = 48_000,
+    xu316_format: board.xu316_driver.Uac2Format = .pcm_32,
+    desk_meters_enabled: bool = false,
+    auto_switch_on_jack: bool = true,
+    dual_jacks_prompt_pending: bool = false,
+    otg_overcurrent_fault: bool = false,
 
     pub fn init() OutputController {
         return .{};
     }
 
+    pub fn xu316FormatLabel(self: *const OutputController) []const u8 {
+        return self.xu316_format.label();
+    }
+
+    pub fn dualJacksDetected(self: *const OutputController) bool {
+        return self.env.se_jack_inserted and self.env.bal_jack_inserted;
+    }
+
+    pub fn setFaultClass(self: *OutputController, fc: board.audio_fault_recovery.FaultClass) void {
+        self.fault_class = fc;
+        if (fc == .recoverable_desktop_oc) {
+            self.amp_mode = .portable;
+        } else if (fc.isFatalLockout()) {
+            self.amp_mode = .portable;
+            self.emergency_muted = true;
+        }
+    }
+
     pub fn setWetJackMute(self: *OutputController, locked: bool) void {
         self.wet_jack_muted = locked;
-        self.emergency_muted = self.wet_jack_muted or self.thermal_muted;
+        if (locked) {
+            self.fault_class = .wet_jack;
+            self.amp_mode = .portable;
+        } else if (self.fault_class == .wet_jack) {
+            self.fault_class = .none;
+        }
+        self.emergency_muted = self.wet_jack_muted or self.thermal_muted or self.fault_class.isFatalLockout();
     }
 
     pub fn canEnableDesktop(self: *const OutputController) LockoutReason {
@@ -465,12 +522,33 @@ pub const OutputController = struct {
 pub const MicSource = enum(u8) {
     mems_im73a135,
     inline_trrs_ctia,
+    usb_otg_mic,
 
     pub fn label(self: MicSource) []const u8 {
         return switch (self) {
-            .mems_im73a135 => "Onboard MEMS",
-            .inline_trrs_ctia => "3.5mm Inline Mic",
+            .mems_im73a135 => "Built-in Mic",
+            .inline_trrs_ctia => "Headset Mic",
+            .usb_otg_mic => "USB-C Mic (OTG)",
         };
+    }
+
+    pub fn next(self: MicSource) MicSource {
+        return switch (self) {
+            .mems_im73a135 => .inline_trrs_ctia,
+            .inline_trrs_ctia => .usb_otg_mic,
+            .usb_otg_mic => .mems_im73a135,
+        };
+    }
+};
+
+pub const SavedClip = struct {
+    id: u32 = 0,
+    duration_ms: u32 = 0,
+    name_buf: [24]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    pub fn name(self: *const SavedClip) []const u8 {
+        return self.name_buf[0..self.name_len];
     }
 };
 
@@ -532,6 +610,20 @@ pub const MicRecorderStub = struct {
     peak_history_head: u8 = 0,
     last_clip_ms: u32 = 0,
     saved_clips: u32 = 0,
+    headset_mic_override: bool = false,
+    usb_otg_mic_ready: bool = false,
+    peak_hold_dbfs_tenths: ?i16 = null,
+    peak_hold_remaining_ms: u32 = 0,
+    clip_latched: bool = false,
+    auto_gain_active: bool = false,
+    auto_gain_elapsed_ms: u32 = 0,
+    auto_gain_max_peak_tenths: i16 = -960,
+    clips: [16]SavedClip = @splat(.{}),
+    clip_count: usize = 0,
+    selected_clip_index: usize = 0,
+    playing_clip_id: ?u32 = null,
+    toast_buf: [48]u8 = @splat(0),
+    toast_len: u8 = 0,
 
     pub fn init() MicRecorderStub {
         return .{};
@@ -573,9 +665,87 @@ pub const MicRecorderStub = struct {
         self.last_error = .none;
     }
 
+    pub fn toastText(self: *const MicRecorderStub) ?[]const u8 {
+        return if (self.toast_len == 0) null else self.toast_buf[0..self.toast_len];
+    }
+
+    pub fn setToast(self: *MicRecorderStub, msg: []const u8) void {
+        const n = @min(msg.len, self.toast_buf.len);
+        @memset(&self.toast_buf, 0);
+        @memcpy(self.toast_buf[0..n], msg[0..n]);
+        self.toast_len = @intCast(n);
+    }
+
+    pub fn clearClipLatch(self: *MicRecorderStub) void {
+        self.clip_latched = false;
+    }
+
+    pub fn setHeadsetMicOverride(self: *MicRecorderStub, enabled: bool) void {
+        self.headset_mic_override = enabled;
+        self.setInlineDetected(enabled);
+    }
+
+    pub fn startAutoGain(self: *MicRecorderStub) void {
+        self.auto_gain_active = true;
+        self.auto_gain_elapsed_ms = 0;
+        self.auto_gain_max_peak_tenths = -960;
+        self.clip_latched = false;
+        self.setToast("Auto-Gain: speak for 3s...");
+    }
+
+    /// Standby & active pre-roll VU metering with 2 s peak-hold, sticky CLIP, and 3 s Auto-Gain targeting -12 dBFS.
+    pub fn feedStandbyPeak(self: *MicRecorderStub, dt_ms: u32, measured_peak_tenths: i16) void {
+        if (!self.backend_attached or self.muted) return;
+        const clamped = std.math.clamp(measured_peak_tenths, -960, 0);
+        self.peak_dbfs_tenths = clamped;
+        self.peak_history[self.peak_history_head] = clamped;
+        self.peak_history_head = @intCast((@as(usize, self.peak_history_head) + 1) % history_len);
+        if (self.peak_history_count < history_len) self.peak_history_count += 1;
+
+        if (self.peak_hold_dbfs_tenths == null or clamped >= self.peak_hold_dbfs_tenths.?) {
+            self.peak_hold_dbfs_tenths = clamped;
+            self.peak_hold_remaining_ms = 2000;
+        } else if (self.peak_hold_remaining_ms > dt_ms) {
+            self.peak_hold_remaining_ms -= dt_ms;
+        } else {
+            self.peak_hold_dbfs_tenths = clamped;
+            self.peak_hold_remaining_ms = 2000;
+        }
+        if (clamped >= -5) self.clip_latched = true;
+
+        if (self.auto_gain_active) {
+            if (clamped > self.auto_gain_max_peak_tenths) self.auto_gain_max_peak_tenths = clamped;
+            self.auto_gain_elapsed_ms +|= dt_ms;
+            if (self.auto_gain_elapsed_ms >= 3000) {
+                self.auto_gain_active = false;
+                // Target -12.0 dBFS (-120 tenths)
+                const diff_db: i16 = @divTrunc(-120 - self.auto_gain_max_peak_tenths, 10);
+                const next_g: i16 = std.math.clamp(@as(i16, self.gain_db) + diff_db, 0, max_gain_db);
+                self.gain_db = @intCast(next_g);
+                self.setToast("Auto-Gain calibrated (-12 dBFS)");
+            }
+        }
+    }
+
+    pub fn deleteClip(self: *MicRecorderStub, idx: usize) bool {
+        if (idx >= self.clip_count) return false;
+        if (self.playing_clip_id != null and self.playing_clip_id.? == self.clips[idx].id) {
+            self.playing_clip_id = null;
+        }
+        var i = idx;
+        while (i + 1 < self.clip_count) : (i += 1) {
+            self.clips[i] = self.clips[i + 1];
+        }
+        self.clip_count -= 1;
+        if (self.selected_clip_index >= self.clip_count and self.clip_count > 0) {
+            self.selected_clip_index = self.clip_count - 1;
+        }
+        return true;
+    }
+
     pub fn setInlineDetected(self: *MicRecorderStub, detected: bool) void {
-        self.inline_mic_detected = detected;
-        if (!detected and self.source == .inline_trrs_ctia) {
+        self.inline_mic_detected = detected or self.headset_mic_override;
+        if (!self.inline_mic_detected and self.source == .inline_trrs_ctia) {
             self.source = .mems_im73a135;
         }
     }
@@ -703,6 +873,16 @@ pub const MicRecorderStub = struct {
             self.state = .saved;
             self.saved_clips +|= 1;
             self.last_error = .none;
+            var clip: SavedClip = .{ .id = self.saved_clips, .duration_ms = self.elapsed_ms };
+            const nm = std.fmt.bufPrint(&clip.name_buf, "REC_{d:0>4}.WAV", .{self.saved_clips}) catch "REC.WAV";
+            clip.name_len = @intCast(nm.len);
+            if (self.clip_count < self.clips.len) {
+                self.clips[self.clip_count] = clip;
+                self.clip_count += 1;
+            } else {
+                for (0..self.clips.len - 1) |ci| self.clips[ci] = self.clips[ci + 1];
+                self.clips[self.clips.len - 1] = clip;
+            }
             return true;
         }
         self.state = .idle;

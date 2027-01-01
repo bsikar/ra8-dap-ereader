@@ -15,6 +15,7 @@ const Rect = ui_gfx.Rect;
 
 pub const Layout = struct {
     viewport: Rect = .{},
+    body: Rect = .{},
     compact: bool = false,
 
     // Global chrome
@@ -64,6 +65,9 @@ pub const Layout = struct {
     np_vol_btns: [3]Rect = @splat(.{}),
     np_vol_fine_btns: [2]Rect = @splat(.{}),
     np_vol_path: Rect = .{},
+    np_seek_back_15: Rect = .{},
+    np_seek_fwd_15: Rect = .{},
+    np_overflow_pill: Rect = .{},
 
     // Screen 3: 10-Band Parametric EQ
     eq_pills: [4]Rect = @splat(.{}),
@@ -73,7 +77,8 @@ pub const Layout = struct {
     eq_info_card: Rect = .{},
     eq_fine_btns: [3]Rect = @splat(.{}),
     eq_preset_hdr: Rect = .{},
-    eq_presets: [8]Rect = @splat(.{}),
+    eq_presets: [9]Rect = @splat(.{}),
+    eq_peq_btns: [5]Rect = @splat(.{}), // Freq-/+, Q-/+, Type, Reset, Save
 
     // Screen 4: Output & Amp Stage
     amp_route_hdr: Rect = .{},
@@ -131,6 +136,7 @@ pub const Layout = struct {
         const bot_sp = top_sp.rest.splitBottom(nav_h);
         lo.nav_bar = bot_sp.bottom;
         const body = bot_sp.rest;
+        lo.body = body;
 
         computeHeader(&lo);
         for (0..5) |i| {
@@ -424,9 +430,11 @@ pub const Layout = struct {
         cur = s_tm.rest.splitTop(10).rest;
 
         const s_tr = cur.splitTop(56);
-        lo.np_prev = s_tr.top.gridCell(3, 1, 0, 0, 12, 0);
-        lo.np_play_pause = s_tr.top.gridCell(3, 1, 1, 0, 12, 0);
-        lo.np_next = s_tr.top.gridCell(3, 1, 2, 0, 12, 0);
+        lo.np_shuffle = s_tr.top.gridCell(5, 1, 0, 0, 6, 0);
+        lo.np_prev = s_tr.top.gridCell(5, 1, 1, 0, 6, 0);
+        lo.np_play_pause = s_tr.top.gridCell(5, 1, 2, 0, 6, 0);
+        lo.np_next = s_tr.top.gridCell(5, 1, 3, 0, 6, 0);
+        lo.np_repeat = s_tr.top.gridCell(5, 1, 4, 0, 6, 0);
         cur = s_tr.rest.splitTop(12).rest;
 
         if (cur.h >= 92) {
@@ -482,12 +490,16 @@ pub const Layout = struct {
                     lo.eq_fine_btns[2] = Rect.init(bx +| 232, card_y +| 36, 108, 52);
                 }
 
-                const grid_y: u16 = card_y +| 148;
-                if (grid_y +| 156 < nav_y and w >= 520) {
+                // PEQ Freq / Q / Type / Reset Flat / Save Custom strip inside bottom of eq_info_card
+                const peq_row = Rect.init(32, card_y +| 130, w -| 64, 34);
+                for (0..5) |pi| lo.eq_peq_btns[pi] = peq_row.gridCell(5, 1, @intCast(pi), 0, 10, 0);
+
+                const grid_y: u16 = card_y +| 172;
+                if (grid_y +| 128 < nav_y and w >= 520) {
                     lo.eq_preset_hdr = Rect.init(36, grid_y, 240, 22);
-                    const grid_area = Rect.init(32, grid_y +| 30, w -| 64, 114);
-                    for (0..8) |idx| {
-                        lo.eq_presets[idx] = grid_area.gridCell(4, 2, @intCast(idx % 4), @intCast(idx / 4), 16, 14);
+                    const grid_area = Rect.init(32, grid_y +| 26, w -| 64, @min(nav_y -| (grid_y +| 34), 114));
+                    for (0..9) |idx| {
+                        lo.eq_presets[idx] = grid_area.gridCell(3, 3, @intCast(idx % 3), @intCast(idx / 3), 12, 8);
                     }
                 }
             }
@@ -498,9 +510,12 @@ pub const Layout = struct {
         const inner = body.insetXY(14, 10);
         if (inner.w < 120 or inner.h < 180) return;
 
-        const sp_p = inner.splitTop(34);
-        lo.eq_pills[0] = sp_p.top.gridCell(2, 1, 0, 0, 10, 0);
-        lo.eq_pills[3] = sp_p.top.gridCell(2, 1, 1, 0, 10, 0);
+        const sp_p1 = inner.splitTop(32);
+        lo.eq_pills[0] = sp_p1.top.gridCell(2, 1, 0, 0, 8, 0);
+        lo.eq_pills[3] = sp_p1.top.gridCell(2, 1, 1, 0, 8, 0);
+        const sp_p = sp_p1.rest.splitTop(6).rest.splitTop(32);
+        lo.eq_pills[1] = sp_p.top.gridCell(2, 1, 0, 0, 8, 0);
+        lo.eq_pills[2] = sp_p.top.gridCell(2, 1, 1, 0, 8, 0);
 
         const after_p = sp_p.rest.splitTop(10).rest;
         const chart_h: u16 = @min(240, after_p.h / 2);

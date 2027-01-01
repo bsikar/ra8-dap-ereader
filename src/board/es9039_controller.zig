@@ -335,13 +335,32 @@ pub const Es9039Controller = struct {
         try self.endGuardedSwitch(was_muted);
     }
 
+    fn samePcmClockFamily(a: DacSampleRate, b: DacSampleRate) bool {
+        if (a.isDsd() or b.isDsd()) return false;
+        const a48 = switch (a) {
+            .pcm_48k, .pcm_96k, .pcm_192k, .pcm_384k, .pcm_768k => true,
+            else => false,
+        };
+        const b48 = switch (b) {
+            .pcm_48k, .pcm_96k, .pcm_192k, .pcm_384k, .pcm_768k => true,
+            else => false,
+        };
+        return a48 == b48;
+    }
+
     pub fn setFormatGuarded(self: *Es9039Controller, mode: DacInputMode, rate: DacSampleRate, depth: DacBitDepth) DacError!void {
         switch (mode) {
             .i2s_pcm, .lj_pcm, .rj_pcm => if (rate.isDsd()) return error.InvalidFormat,
             .dop => if (!rate.isDsd() or rate == .dsd512 or depth == .bits_16) return error.InvalidFormat,
             .dsd_native => if (!rate.isDsd()) return error.InvalidFormat,
         }
-        const was_muted = try self.beginGuardedSwitch();
+        const soft_ramp_only = (self.input_mode == mode) and samePcmClockFamily(self.sample_rate, rate);
+        const was_muted = if (soft_ramp_only) blk: {
+            try self.ensureIsolatorsReady();
+            const wm = self.muted;
+            if (!wm) try self.writeReg(es9039_reg.dac_mute, es9039_reg.mute_both_mask);
+            break :blk wm;
+        } else try self.beginGuardedSwitch();
         const gear: u8 = switch (rate) {
             .pcm_44k1, .pcm_48k => 2,
             .pcm_88k2, .pcm_96k, .pcm_176k4, .pcm_192k => 1,
@@ -363,7 +382,11 @@ pub const Es9039Controller = struct {
         self.input_mode = mode;
         self.sample_rate = rate;
         self.bit_depth = depth;
-        try self.endGuardedSwitch(was_muted);
+        if (soft_ramp_only) {
+            if (!was_muted) try self.writeReg(es9039_reg.dac_mute, 0x00);
+        } else {
+            try self.endGuardedSwitch(was_muted);
+        }
     }
 
     pub fn setThdCompGuarded(self: *Es9039Controller, cfg: ThdCompConfig) DacError!void {

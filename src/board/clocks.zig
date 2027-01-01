@@ -51,9 +51,9 @@ pub const sub_osc = struct {
     }
 };
 
-/// Dedicated 24.000 MHz crystal for the Microchip `USB2512B-AEZG` 2-port HS hub.
+/// Dedicated 24.000 MHz crystal for the Microchip `USB2513B-AEZG` 2-port HS hub.
 pub const usb_hub_osc = struct {
-    pub const consumer: []const u8 = "USB2512B-AEZG";
+    pub const consumer: []const u8 = "USB2513B-AEZG";
     pub const frequency_hz: u32 = 24_000_000;
     pub const supply_rail: []const u8 = "+3V3_USB";
     pub const mcu_clock_dependency: bool = false;

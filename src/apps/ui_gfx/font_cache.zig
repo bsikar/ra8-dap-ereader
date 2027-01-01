@@ -7,6 +7,7 @@
 //! with power-of-two open-addressing hash lookup and O(N) batch-age LRU eviction.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fw_ttf = @import("fw_ttf");
 const surface = @import("surface.zig");
 
@@ -15,9 +16,11 @@ pub const Color = surface.Color;
 pub const Rect = surface.Rect;
 
 /// Default bounded static LRU cache parameters (zero heap, lives in `.bss`).
-pub const cache_pool_bytes: usize = 24 * 1024;
-pub const cache_max_entries: usize = 192;
-pub const default_hash_buckets: usize = 256;
+/// On freestanding, `hw_wavec_hooks` binds the 320 KiB SDRAM cache at boot, so
+/// the static `.bss` fallback stays tiny to preserve `SRAM_CPU0` headroom.
+pub const cache_pool_bytes: usize = if (builtin.os.tag == .freestanding) 2 * 1024 else 24 * 1024;
+pub const cache_max_entries: usize = if (builtin.os.tag == .freestanding) 32 else 192;
+pub const default_hash_buckets: usize = if (builtin.os.tag == .freestanding) 64 else 256;
 
 /// SDRAM-backed CJK cache parameters (`RA8FW-2433` / `RA8FW-2551`).
 pub const sdram_max_entries: usize = 1024;

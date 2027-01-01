@@ -19,6 +19,7 @@ const power_tasks = @import("hw_power_tasks.zig");
 const sys_hooks = @import("hw_sys_hooks.zig");
 const rbook_opt = @import("hw_rbook_opt.zig");
 const camera_hw_capture = @import("apps/camera/hw_capture.zig");
+const reader_ext = @import("hw_wavec_reader_ext.zig");
 
 pub const Cpu0LoopPacer = power_tasks.Cpu0LoopPacer;
 pub const PowerStepResult = power_tasks.PowerStepResult;
@@ -38,7 +39,7 @@ pub const sdram_cbz_decode_size: usize = 1024 * 1024;
 pub const sdram_dict_pack_base: usize = sdram_cbz_decode_base + sdram_cbz_decode_size;
 pub const sdram_dict_pack_size: usize = 128 * 1024;
 pub const sdram_cjk_font_base: usize = sdram_dict_pack_base + sdram_dict_pack_size;
-pub const sdram_cjk_font_size: usize = 9 * 1024 * 1024;
+pub const sdram_cjk_font_size: usize = 8 * 1024 * 1024 + 256 * 1024;
 pub const sdram_glyph_cache_base: usize = sdram_cjk_font_base + sdram_cjk_font_size;
 pub const sdram_glyph_cache_size: usize = ui_gfx.sdram_glyph_cache_recommended_bytes;
 pub const sdram_fwapp_scratch_base: usize = sdram_glyph_cache_base + sdram_glyph_cache_size;
@@ -313,14 +314,7 @@ pub fn WaveCHooks(
             self.files_backend.setMutationCallback(@ptrCast(self), onFilesMutated);
             sys.files_app.inner.attachFsBackend(self.files_backend.hook());
 
-            if (vocabStorePtr()) |vs| {
-                const vbuf = sdramSlice(sdram_vocab_io_base, sdram_vocab_io_size);
-                if (vbuf.len > 0) {
-                    if (sys.hw_services.sd_svc.readFile(ReaderMod.vocab_builder.default_state_path, vbuf)) |vn| {
-                        _ = vs.parseText(vbuf[0..vn], null);
-                    } else |_| {}
-                }
-            }
+            reader_ext.loadVocabOnSdMount(ReaderMod, sys, sdram_vocab_store_base, sdram_vocab_store_size, sdram_vocab_io_base, sdram_vocab_io_size);
             self.reloadTrustedKeystore(sys);
             // Restore /STATE/APPS.BIN in-place (zero multi-KiB stack copy) and register tiles into Launcher.
             if (sys.hw_services.sd_svc.readFile(board.app_installer.state_file_path, &self.apps_state_buf)) |n| {
@@ -344,74 +338,23 @@ pub fn WaveCHooks(
                 } else |_| {}
             }
 
-            // Streaming SD offline dictionary (/DICTS/*.RDIC, no 512 KiB cap) + 19 MiB Pan-CJK .TTC/.TTF font mount.
-            if (builtin.os.tag == .freestanding) {
-                const dict_candidates = [_][]const u8{ ReaderMod.sd_dict.default_dict_path, "/DICTS/JA.RDIC" };
-                for (dict_candidates) |dp| {
-                    if (sys.hw_services.sd_svc.statFileSize(dp)) |dsz| {
-                        if (dsz > 0) {
-                            const pl = @min(dp.len, self.stream_dict_path_buf.len);
-                            @memcpy(self.stream_dict_path_buf[0..pl], dp[0..pl]);
-                            self.stream_dict_path_len = @intCast(pl);
-                            if (streamDictSlotPtr()) |slot| {
-                                slot.* = ReaderMod.sd_dict.StreamingRdicSlot.init();
-                                const rhook = ReaderMod.sd_dict.ReadRangeHook{ .ctx = @ptrCast(self), .read_range = readStreamDictRange };
-                                if (slot.openStreaming(rhook, dsz, dp)) |_| {
-                                    sys.reader_app.attachDictBackend(slot.dict.asDictBackend());
-                                    self.dict_mounted = true;
-                                    break;
-                                } else |_| {}
-                            }
-                        }
-                    } else |_| {}
-                }
-                const cjk_buf = sdramSlice(sdram_cjk_font_base, sdram_cjk_font_size);
-                const font_paths = [_][]const u8{
-                    ui_gfx.ttf_fallback.default_cjk_mincho_path,
-                    ui_gfx.ttf_fallback.default_cjk_gothic_path,
-                    ui_gfx.ttf_fallback.default_sd_path,
-                };
-                var font_len: ?usize = null;
-                for (font_paths) |fp| {
-                    font_len = sys.hw_services.sd_svc.readFile(fp, cjk_buf) catch null;
-                    if (font_len != null) break;
-                }
-                if (font_len == null) {
-                    const items = sys.hw_services.sd_svc.listDir(ui_gfx.ttf_fallback.default_sd_dir, &sys.hw_services.dir_entries_scratch) catch &.{};
-                    for (items) |*it| {
-                        if (it.is_dir) continue;
-                        const nm = it.name();
-                        if (!ui_gfx.ttf_fallback.isSupportedFontFilename(nm)) continue;
-                        var pbuf: [64]u8 = undefined;
-                        const full = media.joinDirAndFile(&pbuf, ui_gfx.ttf_fallback.default_sd_dir, nm) orelse continue;
-                        font_len = sys.hw_services.sd_svc.readFile(full, cjk_buf) catch null;
-                        if (font_len != null) break;
-                    }
-                }
-                if (font_len) |cn| {
-                    if (self.fallback_font.mountPreferredCjk(cjk_buf[0..cn], .jp)) |_| {
-                        ReaderMod.ReaderApp.attachFallbackFont(&self.fallback_font);
-                        ui_gfx.attachCjkMinchoFont(&self.fallback_font);
-                        self.cjk_mounted = true;
-                    } else |_| {}
-                }
-            }
+            reader_ext.mountDictAndCjkFontsOnSd(
+                ReaderMod,
+                self,
+                sys,
+                readStreamDictRange,
+                sdram_dict_pack_base,
+                sdram_dict_pack_size,
+                sdram_cjk_font_base,
+                sdram_cjk_font_size,
+            );
         }
 
         fn onSdUnmounted(self: *Self, sys: *Sys) void {
             self.files_backend.setMutationCallback(null, null);
             self.files_backend.unbind();
             self.rbook_host.invalidatePageCache();
-            if (self.dict_mounted) {
-                self.dict.close();
-                sys.reader_app.attachDictBackend(null);
-                self.dict_mounted = false;
-            }
-            if (self.cjk_mounted) {
-                ui_gfx.detachFallbackFont();
-                self.fallback_font.unmount();
-                self.cjk_mounted = false;
-            }
+            reader_ext.unmountDictAndCjkFonts(self, sys);
         }
 
         fn registerInLauncher(sys: *Sys, inst: *const board.app_installer.InstalledApp) void {
@@ -913,69 +856,26 @@ pub fn WaveCHooks(
             return true;
         }
 
-        fn streamDictSlotPtr() ?*ReaderMod.sd_dict.StreamingRdicSlot {
-            comptime {
-                if (@sizeOf(ReaderMod.sd_dict.StreamingRdicSlot) > sdram_dict_pack_size)
-                    @compileError("StreamingRdicSlot exceeds SDRAM_DICT_PACK window");
-            }
-            if (builtin.os.tag == .freestanding) return @ptrFromInt(sdram_dict_pack_base);
-            return null;
-        }
-
         fn vocabStorePtr() ?*ReaderMod.VocabStore {
-            comptime {
-                if (@sizeOf(ReaderMod.VocabStore) > sdram_vocab_store_size)
-                    @compileError("VocabStore exceeds SDRAM_VOCAB_STORE window");
-            }
-            if (builtin.os.tag == .freestanding) return @ptrFromInt(sdram_vocab_store_base);
-            return null;
+            return reader_ext.vocabStorePtr(ReaderMod, sdram_vocab_store_base, sdram_vocab_store_size);
         }
 
         fn onReaderVocabSave(raw: ?*anyopaque, popup: *const ReaderMod.dict_popup.DictPopup, book_title: []const u8, ts: u64) void {
             const self: *Self = @ptrCast(@alignCast(raw orelse return));
             const sys = self.sys_ptr orelse return;
-            const vs = vocabStorePtr() orelse return;
-            _ = vs.addOrUpdate(.{
-                .word = popup.queryWord(),
-                .pos = @fromBackingInt(@intCast(@backingInt(popup.entry.pos))),
-                .definition = popup.entry.definition(),
-                .book_title = book_title,
-                .timestamp_s = ts,
-                .context_snippet = popup.contextSnippet(),
-            }) catch |err| {
-                if (err != error.StoreFull) return;
-            };
-            if (!sys.hw_services.sd_svc.isMounted()) return;
-            const vbuf = sdramSlice(sdram_vocab_io_base, sdram_vocab_io_size);
-            if (vbuf.len == 0) return;
-            const txt = vs.formatAll(.tab, true, vbuf) catch return;
-            sys.hw_services.rebindIoPtrs();
-            _ = sys.hw_services.sd_svc.writeFileAtomic(board.sd_storage.dir_state, "VOCAB.TXT", txt) catch |err| {
-                sys.hw_services.recordStorageWriteFailure(err);
-                return;
-            };
-            if (vs.exportAnkiTsv(vbuf)) |anki_tsv| {
-                _ = sys.hw_services.sd_svc.writeFileAtomic("/VOCAB", "ANKI.TSV", anki_tsv) catch {};
-            } else |_| {}
-            sys.hw_services.refreshLowStorageWarning();
-            vs.dirty = false;
+            reader_ext.saveReaderVocabEntry(ReaderMod, sys, popup, book_title, ts, sdram_vocab_store_base, sdram_vocab_store_size, sdram_vocab_io_base, sdram_vocab_io_size);
         }
 
         fn readStreamDictRange(raw: ?*anyopaque, offset: u64, dst: []u8) usize {
             const self: *Self = @ptrCast(@alignCast(raw orelse return 0));
             const sys = self.sys_ptr orelse return 0;
-            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted() or self.stream_dict_path_len == 0) return 0;
-            sys.hw_services.rebindIoPtrs();
-            return sys.hw_services.sd_svc.readFileRange(self.stream_dict_path_buf[0..self.stream_dict_path_len], offset, dst) catch 0;
+            return reader_ext.readStreamDictRange(self, sys, offset, dst);
         }
 
         fn onReaderDeleteFile(raw: ?*anyopaque, path: []const u8) bool {
             const self: *Self = @ptrCast(@alignCast(raw orelse return false));
             const sys = self.sys_ptr orelse return false;
-            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return false;
-            sys.hw_services.rebindIoPtrs();
-            _ = sys.hw_services.sd_svc.deleteFile(path) catch return false;
-            return true;
+            return reader_ext.deleteReaderFile(sys, path);
         }
 
         fn wifiIsOnline(raw: ?*anyopaque) bool {
@@ -1003,19 +903,13 @@ pub fn WaveCHooks(
         fn probeVelaModelOnSd(raw: ?*anyopaque, path: []const u8) ReaderMod.translate_bridge.ModelFileStatus {
             const self: *Self = @ptrCast(@alignCast(raw orelse return .{}));
             const sys = self.sys_ptr orelse return .{};
-            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted()) return .{};
-            sys.hw_services.rebindIoPtrs();
-            var head: [96]u8 = undefined;
-            const res = sys.hw_services.sd_svc.readFileHead(path, &head) catch return .{};
-            return ReaderMod.translate_bridge.ModelFileStatus.fromHeaderPrefix(head[0..res.read], res.size);
+            return reader_ext.probeVelaModelOnSd(ReaderMod, sys, path);
         }
 
         fn readTranslateAssetOnSd(raw: ?*anyopaque, path: []const u8, dst: []u8) ?usize {
             const self: *Self = @ptrCast(@alignCast(raw orelse return null));
             const sys = self.sys_ptr orelse return null;
-            if (!sys.hw_services.attached or !sys.hw_services.sd_svc.isMounted() or dst.len == 0) return null;
-            sys.hw_services.rebindIoPtrs();
-            return sys.hw_services.sd_svc.readFile(path, dst) catch null;
+            return reader_ext.readTranslateAssetOnSd(sys, path, dst);
         }
 
         fn syncTaskManager(self: *Self, sys: *Sys, uptime_ms: u64) void {

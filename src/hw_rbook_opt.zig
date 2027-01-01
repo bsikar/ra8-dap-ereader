@@ -33,7 +33,7 @@ pub const sdram_stream_zip_io_size: usize = 1024 * 1024;
 pub const sdram_rbook_meta_base: usize = sdram_stream_zip_io_base + sdram_stream_zip_io_size;
 pub const sdram_rbook_meta_size: usize = 256 * 1024;
 pub const sdram_page_cache_slot_bytes: usize = 768 * 1024;
-pub const sdram_page_cache_slots: usize = 8;
+pub const sdram_page_cache_slots: usize = 6;
 pub const sdram_page_cache_base: usize = sdram_rbook_meta_base + sdram_rbook_meta_size;
 pub const sdram_page_cache_size: usize = sdram_page_cache_slots * sdram_page_cache_slot_bytes;
 pub const sdram_rbook_end: usize = sdram_page_cache_base + sdram_page_cache_size;
@@ -67,7 +67,7 @@ pub noinline fn detectStreamEpubRtl(
 }
 
 comptime {
-    if (sdram_rbook_end > assets_cache.base + assets_cache.size)
+    if (sdram_rbook_end > board.linker_scripts.sdram_rodata_base)
         @compileError("hw_rbook_opt SDRAM scratch overflows SDRAM_APP_ASSETS_CACHE");
     if (sdram_rbook_page_size < rbook.default_panel_gray4_bytes)
         @compileError("sdram_rbook_page_size must hold one 1072x1448 gray4 page");
@@ -877,8 +877,8 @@ test "hw_rbook_opt propagates OPF RTL flag and supports 256B nested temp paths" 
 test "hw_rbook_opt SDRAM layout separates stream_zip_io from rbook_io and reclaims 6 MiB page cache" {
     try std.testing.expect(sdram_stream_zip_io_base >= sdram_rbook_io_base + sdram_rbook_io_size);
     try std.testing.expect(sdram_page_cache_base >= sdram_rbook_meta_base + sdram_rbook_meta_size);
-    try std.testing.expectEqual(@as(usize, 8), sdram_page_cache_slots);
-    try std.testing.expectEqual(@as(usize, 6 * 1024 * 1024), sdram_page_cache_size);
+    try std.testing.expectEqual(@as(usize, 6), sdram_page_cache_slots);
+    try std.testing.expectEqual(@as(usize, 6 * 768 * 1024), sdram_page_cache_size);
     try std.testing.expect(sdram_rbook_end <= assets_cache.base + assets_cache.size);
     try std.testing.expectEqual(@as(usize, 1024), max_opt_pages);
 }

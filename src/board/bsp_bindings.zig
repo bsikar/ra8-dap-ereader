@@ -16,6 +16,7 @@
 //!   MUST route through `Tps25751ProxyI2cBus` (`I2Cr`/`I2Cw` 4CC proxy on `0x20`).
 
 const std = @import("std");
+const clock_tree_hw = @import("clock_tree_hw.zig");
 const gpio = @import("gpio.zig");
 const hal_mmio = @import("hal_mmio.zig");
 const i2c = @import("i2c.zig");
@@ -661,13 +662,13 @@ pub const HardwareRegBus = struct {
 pub const HardwareFrontlightPwm = struct {
     pub const Channel = enum(u1) { cool = 0, warm = 1 };
 
-    pub const gpt_clock_hz: u32 = 125_000_000;
+    pub const gpt_clock_hz: u32 = clock_tree_hw.default_pclkd_hz;
     pub const min_period_counts: u32 = 100;
     pub const max_freq_hz: u32 = gpt_clock_hz / min_period_counts;
 
     mmio: hal_mmio.MmioBus,
     channel: Channel,
-    period_counts: u32 = 10_000,
+    period_counts: u32 = gpt_clock_hz / 25_000,
     duty_counts: u32 = 0,
     last_duty_bps: u16 = 0,
 

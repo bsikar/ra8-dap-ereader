@@ -141,6 +141,18 @@ pub fn CameraHwBridge(comptime Sys: type) type {
                     .ctx = @ptrCast(sys),
                     .write_fn = onCaptureSinkWrite,
                 });
+                sys.camera_app.inner.attachPageLoader(.{
+                    .ctx = @ptrCast(sys),
+                    .load_page_fn = onLoadGalleryPage,
+                });
+                sys.camera_app.inner.attachPhotoRename(.{
+                    .ctx = @ptrCast(sys),
+                    .rename_photo_fn = onRenamePhoto,
+                });
+                sys.camera_app.inner.attachPhotoNote(.{
+                    .ctx = @ptrCast(sys),
+                    .attach_note_fn = onAttachNote,
+                });
             }
         }
 
@@ -246,7 +258,18 @@ pub fn CameraHwBridge(comptime Sys: type) type {
                 }
             }
 
-            const capture_bytes: usize = @as(usize, actual_w) * @as(usize, actual_h);
+            var capture_bytes: usize = @as(usize, actual_w) * @as(usize, actual_h);
+            if (req.zoom_permille > 1000) {
+                const cropped = camera.gallery_tools.cropRggbBayerInPlace(
+                    raw_ptr[0..capture_bytes],
+                    actual_w,
+                    actual_h,
+                    req.zoom_permille,
+                );
+                actual_w = cropped.w;
+                actual_h = cropped.h;
+                capture_bytes = @as(usize, actual_w) * @as(usize, actual_h);
+            }
             const tail_off = std.mem.alignForward(usize, capture_bytes, 64);
             const jpg_buf: []u8 = if (tail_off < sdram_cam_size and (sdram_cam_size - tail_off) >= 256 * 1024)
                 raw_ptr[tail_off..sdram_cam_size]
@@ -285,6 +308,93 @@ pub fn CameraHwBridge(comptime Sys: type) type {
             }
             if (hws.settings_app_ptr) |sapp| hws.applySettingsStorage(sapp);
             return kb;
+        }
+
+        fn onLoadGalleryPage(
+            raw: ?*anyopaque,
+            offset: usize,
+            out: []camera.PhotoEntry,
+        ) anyerror!camera.PhotoPageResult {
+            const sys: *Sys = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            const hws = &sys.hw_services;
+            if (!hws.attached or !hws.sd_svc.isMounted()) return error.SdNotMounted;
+            hws.rebindIoPtrs();
+
+            // Use non-aliasing SDRAM JPEG scratch (128 KiB -> >1500 entries) when freestanding,
+            // or a bounded stack buffer on host, to index well beyond 64 photos on microSD.
+            const EntryT = board.sd_storage.MediaEntry;
+            var host_list: if (builtin.os.tag == .freestanding) [0]EntryT else [256]EntryT = undefined;
+            const scratch_items: []EntryT = if (builtin.os.tag == .freestanding) blk: {
+                const jbuf = media_hooks.camJpegScratchBuf();
+                const lim = (jbuf.len / @sizeOf(EntryT)) * @sizeOf(EntryT);
+                const aligned: []align(@alignOf(EntryT)) u8 = @alignCast(jbuf[0..lim]);
+                break :blk std.mem.bytesAsSlice(EntryT, aligned);
+            } else host_list[0..];
+
+            const items = try hws.sd_svc.listCamera(scratch_items);
+            var max_id: u32 = 0;
+            for (items, 0..) |it, i| {
+                const pid = media_hooks.parseImgId(it.name()) orelse @as(u32, @intCast(i + 1));
+                if (pid > max_id) max_id = pid;
+            }
+            var loaded: usize = 0;
+            if (offset < items.len) {
+                const slice = items[offset..];
+                const lim = @min(slice.len, out.len);
+                for (slice[0..lim], 0..) |it, idx| {
+                    const nm = it.name();
+                    var pbuf: [camera.gallery.max_path_len]u8 = @splat(0);
+                    const full = media_hooks.joinDirAndFile(&pbuf, board.sd_storage.dir_camera, nm) orelse continue;
+                    const pid = media_hooks.parseImgId(nm) orelse @as(u32, @intCast(offset + idx + 1));
+                    var entry = camera.PhotoEntry{
+                        .id = pid,
+                        .path_len = @intCast(full.len),
+                        .size_kb = media_hooks.bytesToKbCeil(it.file_size),
+                    };
+                    @memcpy(entry.path_buf[0..full.len], full);
+                    out[loaded] = entry;
+                    loaded += 1;
+                }
+            }
+            return .{ .loaded = loaded, .total_count = items.len, .max_id = max_id };
+        }
+
+        fn onRenamePhoto(raw: ?*anyopaque, old_path: []const u8, new_name: []const u8) anyerror!void {
+            const sys: *Sys = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            const hws = &sys.hw_services;
+            if (!hws.attached or !hws.sd_svc.isMounted()) return error.SdNotMounted;
+            hws.rebindIoPtrs();
+            const slash = std.mem.lastIndexOfScalar(u8, old_path, '/');
+            const dir = if (slash) |idx| (if (idx == 0) "/" else old_path[0..idx]) else board.sd_storage.dir_camera;
+            const old_name = if (slash) |idx| old_path[idx + 1 ..] else old_path;
+            const fhook = sys.wavec_hooks.files_backend.hook();
+            const ren_fn = fhook.rename orelse return error.RenameUnavailable;
+            try ren_fn(fhook.ctx, dir, old_name, new_name);
+        }
+
+        fn onAttachNote(raw: ?*anyopaque, photo_path: []const u8, caption: []const u8) anyerror!void {
+            const sys: *Sys = @ptrCast(@alignCast(raw orelse return error.NotMounted));
+            const hws = &sys.hw_services;
+            if (!hws.attached or !hws.sd_svc.isMounted()) return error.SdNotMounted;
+            hws.rebindIoPtrs();
+
+            var note_buf: [2048]u8 = undefined;
+            var cur_len: usize = 0;
+            if (hws.sd_svc.readFile("/NOTES/CAM_NOTE.TXT", note_buf[0 .. note_buf.len - 256])) |rn| {
+                cur_len = rn;
+            } else |_| {}
+            var sw = @import("ui_gfx").fmt.SliceWriter.init(note_buf[cur_len..]);
+            sw.writeSlice("PHOTO: ");
+            sw.writeSlice(photo_path);
+            if (caption.len > 0) {
+                sw.writeSlice(" | ");
+                sw.writeSlice(caption);
+            }
+            sw.writeByte('\n');
+            const total_len = cur_len + sw.written().len;
+            _ = hws.sd_svc.ensureDir("/NOTES") catch {};
+            _ = hws.sd_svc.writeFileAtomic("/NOTES", "CAM_NOTE.TXT", note_buf[0..total_len]) catch |err| return err;
+            hws.sd_saves_count +|= 1;
         }
     };
 }

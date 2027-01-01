@@ -25,6 +25,7 @@ const cp = ra8.board.custom_part;
 const ssie = ra8.chip.periph.ssie;
 
 pub const max_elf_bytes = web_session_json.max_elf_bytes;
+pub const max_cam_image_bytes: usize = 8 * 1024 * 1024;
 pub const max_sd_file_bytes: usize = web_sd.max_sd_file_bytes;
 pub const max_sd_path_len: usize = web_sd.max_sd_path_len;
 pub const max_elf_name_len = web_session_json.max_elf_name_len;
@@ -76,9 +77,12 @@ pub const WebSession = struct {
 
     sd_image_path: ?[]u8 = null,
     sd_writable: bool = false,
+    sd_new_label_buf: [11]u8 = @splat(0),
+    sd_new_label_len: usize = 0,
     initial_sd_loaded: bool = false,
     sd_upload_mutex: std.Io.Mutex = .init,
     disk_sd: ?*web_sd.DiskCard = null,
+    cam_image_bytes: ?[]u8 = null,
 
     cpu0_insns_per_ms: u64 = 250_000,
     cpu1_insns_per_ms: u64 = 20_000,
@@ -125,6 +129,16 @@ pub const WebSession = struct {
         if (opts.sd_image_path) |p| {
             self.sd_image_path = try allocator.dupe(u8, p);
         }
+        if (opts.sd_new_spec) |spec| {
+            const raw_label = if (std.mem.indexOfScalar(u8, spec, ':')) |c| spec[c + 1 ..] else "EREADER";
+            const label = if (raw_label.len > 0) raw_label else "EREADER";
+            const n = @min(label.len, self.sd_new_label_buf.len);
+            @memcpy(self.sd_new_label_buf[0..n], label[0..n]);
+            self.sd_new_label_len = n;
+        }
+        if (opts.cam_image_path) |cp_path| {
+            self.cam_image_bytes = try readBoundedFileAlloc(allocator, opts.io, cp_path, max_cam_image_bytes);
+        }
 
         if (opts.cpu0_elf) |bytes| {
             try validateElfBytes(bytes);
@@ -153,7 +167,18 @@ pub const WebSession = struct {
         }
 
         if (self.sd_image_path) |p| {
-            self.disk_sd = try web_sd.DiskCard.open(allocator, opts.io, p, opts.sd_writable);
+            if (self.sd_new_label_len > 0) {
+                const label = self.sd_new_label_buf[0..self.sd_new_label_len];
+                self.disk_sd = web_sd.DiskCard.open(allocator, opts.io, p, true) catch |open_err| switch (open_err) {
+                    error.FileNotFound => try web_sd.DiskCard.createSparseFat32(allocator, opts.io, p, 64 * 1024 * 1024, label),
+                    else => return open_err,
+                };
+                try web_sd.formatStoreFat32(self.disk_sd.?.store(), label);
+                self.disk_sd.?.sync();
+                self.sd_writable = true;
+            } else {
+                self.disk_sd = try web_sd.DiskCard.open(allocator, opts.io, p, opts.sd_writable);
+            }
         }
         try self.rebootLocked();
         return self;
@@ -175,6 +200,7 @@ pub const WebSession = struct {
         if (self.cpu0_elf_bytes) |b| self.allocator.free(b);
         if (self.cpu1_elf_bytes) |b| self.allocator.free(b);
         if (self.sd_image_path) |p| self.allocator.free(p);
+        if (self.cam_image_bytes) |b| self.allocator.free(b);
         self.allocator.destroy(self.audio_tap);
         self.allocator.destroy(self.cpu1);
         self.allocator.destroy(self.registry);
@@ -264,34 +290,39 @@ pub const WebSession = struct {
         return self.stepMs(self.tick_ms);
     }
 
-    /// Inject a raw touch event on `0..1071 x 0..1447` (`TT21100` model).
-    pub fn injectTouch(self: *WebSession, action: TouchAction, x: u16, y: u16, pressure: u8) !void {
-        if (x >= panel_width or y >= panel_height) return error.InvalidTouchCoords;
+    /// Inject a raw touch event on `0..1071 x 0..1447` (`TT21100` model) for contact `id` (`0..9`).
+    pub fn injectTouchId(self: *WebSession, id: u8, action: TouchAction, x: u16, y: u16, pressure: u8) !void {
+        if (id >= board.ics.tt21100.max_contacts or x >= panel_width or y >= panel_height) return error.InvalidTouchCoords;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.injectTouchLocked(action, x, y, pressure);
+        try self.injectTouchLocked(id, action, x, y, pressure);
+    }
+
+    /// Inject a raw touch event on `0..1071 x 0..1447` (`TT21100` model, contact `id = 0`).
+    pub fn injectTouch(self: *WebSession, action: TouchAction, x: u16, y: u16, pressure: u8) !void {
+        return self.injectTouchId(0, action, x, y, pressure);
     }
 
     pub fn touchDown(self: *WebSession, x: u16, y: u16) !void {
-        return self.injectTouch(.down, x, y, 200);
+        return self.injectTouchId(0, .down, x, y, 200);
     }
 
     pub fn touchMove(self: *WebSession, x: u16, y: u16) !void {
-        return self.injectTouch(.move, x, y, 200);
+        return self.injectTouchId(0, .move, x, y, 200);
     }
 
     pub fn touchUp(self: *WebSession, x: u16, y: u16) !void {
-        return self.injectTouch(.up, x, y, 0);
+        return self.injectTouchId(0, .up, x, y, 0);
     }
 
-    /// Perform a press + bounded hold/drain + release tap at `(x, y)`.
-    pub fn touchTap(self: *WebSession, x: u16, y: u16, hold_ms: u32) !void {
-        if (x >= panel_width or y >= panel_height) return error.InvalidTouchCoords;
+    /// Perform a press + bounded hold/drain + release tap at `(x, y)` on contact `id`.
+    pub fn touchTapId(self: *WebSession, id: u8, x: u16, y: u16, hold_ms: u32) !void {
+        if (id >= board.ics.tt21100.max_contacts or x >= panel_width or y >= panel_height) return error.InvalidTouchCoords;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
         const st = try self.stateLocked();
-        try self.injectTouchLocked(.down, x, y, 200);
+        try self.injectTouchLocked(id, .down, x, y, 200);
 
         if (!self.paused) {
             const target_ms = @min(@max(hold_ms, self.tick_ms), 500);
@@ -302,7 +333,7 @@ pub const WebSession = struct {
             }
         }
 
-        try self.injectTouchLocked(.up, x, y, 0);
+        try self.injectTouchLocked(id, .up, x, y, 0);
 
         if (!self.paused) {
             var drain: usize = 0;
@@ -310,6 +341,32 @@ pub const WebSession = struct {
                 try self.stepMsUnlocked(self.tick_ms);
             }
         }
+    }
+
+    /// Perform a press + bounded hold/drain + release tap at `(x, y)`.
+    pub fn touchTap(self: *WebSession, x: u16, y: u16, hold_ms: u32) !void {
+        return self.touchTapId(0, x, y, hold_ms);
+    }
+
+    /// Load a binary (`P5`) or ASCII (`P2`) PGM image into the virtual `IMX708`
+    /// optical sensor (or pass an empty slice to revert to the synthetic scene).
+    pub fn loadCameraImage(self: *WebSession, bytes: []const u8) !void {
+        if (bytes.len > max_cam_image_bytes) return error.SdFileTooLarge;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const st = try self.stateLocked();
+        if (bytes.len == 0) {
+            st.imx708.clearHostPgm();
+            if (self.cam_image_bytes) |old| {
+                self.allocator.free(old);
+                self.cam_image_bytes = null;
+            }
+            return;
+        }
+        try st.imx708.loadHostPgm(bytes);
+        const dup = try self.allocator.dupe(u8, bytes);
+        if (self.cam_image_bytes) |old| self.allocator.free(old);
+        self.cam_image_bytes = dup;
     }
 
     /// Forward any `parts/board_controls.zig` command (`button.press`, `button.set`,
@@ -561,11 +618,18 @@ pub const WebSession = struct {
         const op = &(self.opened orelse return);
         const brd = op.board();
         const st = board.EreaderState.fromBoard(brd) orelse return;
+        const prev_unsafe = st.sd.unsafe_hot_eject_latched;
+        const prev_unsafe_cnt = st.sd.unsafe_hot_eject_count;
         if (self.disk_sd) |dc| {
             dc.resetBusState();
             st.sd.setCardPresent(false);
+            st.sd.unsafe_hot_eject_latched = prev_unsafe;
+            st.sd.unsafe_hot_eject_count = prev_unsafe_cnt;
             self.bindDiskSdToBoardLocked();
             st.syncInputsToGpio(&brd.pins);
+            if (!self.paused and self.cpu0_started) {
+                self.stepMsUnlocked(@min(self.tick_ms * 2, 20)) catch {};
+            }
             st.sd.setCardPresent(true);
             self.bindDiskSdToBoardLocked();
             st.syncInputsToGpio(&brd.pins);
@@ -573,8 +637,13 @@ pub const WebSession = struct {
             brd.host_card.state = .idle;
             brd.host_card.past_end = 0;
             st.sd.setCardPresent(false);
+            st.sd.unsafe_hot_eject_latched = prev_unsafe;
+            st.sd.unsafe_hot_eject_count = prev_unsafe_cnt;
             st.syncSdhiPresence();
             st.syncInputsToGpio(&brd.pins);
+            if (!self.paused and self.cpu0_started) {
+                self.stepMsUnlocked(@min(self.tick_ms * 2, 20)) catch {};
+            }
             st.sd.setCardPresent(true);
             st.sd.setBackingInfo(self.sd_image_path orelse "", self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
             st.syncSdhiPresence();
@@ -779,6 +848,18 @@ pub const WebSession = struct {
             st.sd.setBackingInfo("", self.sd_writable, if (sd_snap.present) @as(u64, brd.host_card.capacity()) * 512 else 0);
             st.syncSdhiPresence();
             st.syncInputsToGpio(&brd.pins);
+        } else if (!self.initial_sd_loaded and self.sd_new_label_len > 0) {
+            self.initial_sd_loaded = true;
+            _ = brd.host_card.img.resize(128 * 1024);
+            try web_sd.formatStoreFat32(.{ .mem_rw = &brd.host_card.img }, self.sd_new_label_buf[0..self.sd_new_label_len]);
+            brd.host_card.state = .idle;
+            st.sd.setCardPresent(true);
+            st.sd.setBackingInfo("", self.sd_writable, @as(u64, brd.host_card.capacity()) * 512);
+            st.syncSdhiPresence();
+            st.syncInputsToGpio(&brd.pins);
+        }
+        if (self.cam_image_bytes) |pgm| {
+            try st.imx708.loadHostPgm(pgm);
         }
 
         self.boot_generation +|= 1;
@@ -808,12 +889,12 @@ pub const WebSession = struct {
         }
     }
 
-    fn injectTouchLocked(self: *WebSession, action: TouchAction, x: u16, y: u16, pressure: u8) !void {
+    fn injectTouchLocked(self: *WebSession, id: u8, action: TouchAction, x: u16, y: u16, pressure: u8) !void {
         const op = &(self.opened orelse return error.NoSession);
         const brd = op.board();
         const mounted = if (brd.custom_part) |*p| p else return error.NoBoardState;
         if (!mounted.injectTouch(.{
-            .id = 0,
+            .id = id,
             .action = action.toCustomPart(),
             .x = x,
             .y = y,
@@ -1231,4 +1312,69 @@ test "web_session supports disk-backed sparse FAT32 SD image with streaming > 32
     const list = try ws.listSdFilesJsonAlloc(gpa);
     defer gpa.free(list);
     try std.testing.expect(std.mem.indexOf(u8, list, "BOOKS/big_manga.epub") != null);
+}
+
+test "web_session supports multi-touch contact IDs, camera PGM upload across reboot, and fault-free SD remount" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws = try WebSession.init(gpa, .{
+        .io = io,
+        .sd_new_spec = "fat32:MYBOOKS",
+        .cpu0_insns_per_ms = 200,
+        .tick_ms = 5,
+    });
+    defer ws.deinit();
+
+    {
+        ws.mutex.lockUncancelable(io);
+        defer ws.mutex.unlock(io);
+        const brd = ws.opened.?.board();
+        board.driveGpioOutput(&brd.pins, pins.tp_pwr_en, true);
+        board.driveGpioOutput(&brd.pins, pins.tp_xres_n, true);
+        board.driveGpioOutput(&brd.pins, pins.sd_pwr_en, true);
+        board.driveGpioOutput(&brd.pins, pins.sd_io_req, true);
+    }
+
+    // 1. Multi-touch simultaneous contacts (id=0 and id=1) for pinch gestures.
+    try ws.injectTouchId(0, .down, 300, 500, 200);
+    try ws.injectTouchId(1, .down, 700, 900, 200);
+    {
+        ws.mutex.lockUncancelable(io);
+        defer ws.mutex.unlock(io);
+        const st = board.EreaderState.fromBoard(ws.opened.?.board()).?;
+        try std.testing.expectEqual(@as(usize, 2), st.touch.activeCount());
+    }
+    try ws.injectTouchId(0, .up, 300, 500, 0);
+    try ws.injectTouchId(1, .cancel, 700, 900, 0);
+    try std.testing.expectError(error.InvalidTouchCoords, ws.injectTouchId(10, .down, 100, 100, 200));
+
+    // 2. Camera PGM image upload, persistence across reboot, invalid PGM rejection, and clear.
+    const pgm = "P5\n2 2\n255\n\x10\x40\x80\xF0";
+    try ws.loadCameraImage(pgm);
+    try ws.reboot();
+    {
+        ws.mutex.lockUncancelable(io);
+        defer ws.mutex.unlock(io);
+        const st = board.EreaderState.fromBoard(ws.opened.?.board()).?;
+        try std.testing.expect(st.imx708.hasHostPgm());
+    }
+    try std.testing.expectError(error.InvalidPgm, ws.loadCameraImage("NOT_A_PGM"));
+    try ws.loadCameraImage("");
+    {
+        ws.mutex.lockUncancelable(io);
+        defer ws.mutex.unlock(io);
+        const st = board.EreaderState.fromBoard(ws.opened.?.board()).?;
+        try std.testing.expect(!st.imx708.hasHostPgm());
+    }
+
+    // 3. Uploading an SD file while SD_PWR_EN is active does NOT falsely latch SD_UNSAFE_HOT_EJECT.
+    try ws.uploadSdFile("BOOKS/novel.epub", "hello-epub");
+    {
+        ws.mutex.lockUncancelable(io);
+        defer ws.mutex.unlock(io);
+        const st = board.EreaderState.fromBoard(ws.opened.?.board()).?;
+        try std.testing.expect(!st.sd.unsafe_hot_eject_latched);
+        try std.testing.expect(st.sd.card_present);
+    }
 }

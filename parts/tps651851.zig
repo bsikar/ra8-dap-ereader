@@ -11,6 +11,8 @@ const i2c = @import("i2c_bus.zig");
 
 pub const address: u7 = 0x68;
 pub const default_rev_id: u8 = 0x65;
+/// Typical TPS651851 HV charge-pump/boost ramp latency (`PWRUP` HIGH -> `PWRGOOD` HIGH, 15..20 ms on silicon).
+pub const default_hv_ramp_ns: u64 = 15_000_000;
 
 pub const reg = struct {
     pub const tmst_value: u8 = 0x00;
@@ -99,6 +101,11 @@ pub const Tps651851 = struct {
     reg_ptr: u8 = 0,
     seq_fault_count: u32 = 0,
     fault_nack: bool = false,
+    /// Optional silicon HV ramp latency (`default_hv_ramp_ns = 15 ms`). Zero keeps zero-tick unit tests instantaneous.
+    hv_ramp_delay_ns: u64 = 0,
+    hv_en_since_ns: u64 = 0,
+    last_tick_ns: u64 = 0,
+    hv_ramp_complete: bool = true,
 
     pub fn attachIsolator(self: *Tps651851, hook: i2c.IsolatorHook) void {
         self.isolator = hook;
@@ -121,13 +128,37 @@ pub const Tps651851 = struct {
         self.fault_nack = nack;
     }
 
+    pub fn setHvRampDelayNs(self: *Tps651851, delay_ns: u64) void {
+        self.hv_ramp_delay_ns = delay_ns;
+        if (delay_ns == 0) {
+            self.hv_ramp_complete = true;
+        } else if (self.isHvActive()) {
+            self.hv_ramp_complete = (self.last_tick_ns -| self.hv_en_since_ns) >= delay_ns;
+        }
+    }
+
+    pub fn tick(self: *Tps651851, now_ns: u64) void {
+        self.last_tick_ns = @max(self.last_tick_ns, now_ns);
+        if (self.isHvActive() and !self.hv_ramp_complete) {
+            if ((self.last_tick_ns -| self.hv_en_since_ns) >= self.hv_ramp_delay_ns) {
+                self.hv_ramp_complete = true;
+            }
+        }
+    }
+
     /// Update `PERIPH_5V_EN` (`P501`) alone while re-evaluating U301 isolation
     /// and HV rail collapse if 5V drops while EPD control pins are asserted.
     pub fn setPeriph5vEn(self: *Tps651851, en: bool) void {
-        self.setPins(en, self.wakeup_pin, self.pwrup_pin, self.vcom_ctrl_pin);
+        self.setPinsAt(en, self.wakeup_pin, self.pwrup_pin, self.vcom_ctrl_pin, self.last_tick_ns);
     }
 
     pub fn setPins(self: *Tps651851, periph_5v_en: bool, wakeup: bool, pwrup: bool, vcom_ctrl: bool) void {
+        self.setPinsAt(periph_5v_en, wakeup, pwrup, vcom_ctrl, self.last_tick_ns);
+    }
+
+    pub fn setPinsAt(self: *Tps651851, periph_5v_en: bool, wakeup: bool, pwrup: bool, vcom_ctrl: bool, now_ns: u64) void {
+        const was_hv = self.isHvActive();
+        self.last_tick_ns = @max(self.last_tick_ns, now_ns);
         if (!periph_5v_en and (wakeup or pwrup)) {
             self.seq_fault_count +|= 1;
         }
@@ -149,6 +180,13 @@ pub const Tps651851 = struct {
             // PWRUP falling edge while WAKEUP stays high returns PMIC to STANDBY.
             self.reg_enable &= ~enable_bits.active;
             self.reg_enable |= enable_bits.standby;
+        }
+        const now_hv = self.isHvActive();
+        if (!now_hv) {
+            self.hv_ramp_complete = (self.hv_ramp_delay_ns == 0);
+        } else if (!was_hv) {
+            self.hv_en_since_ns = self.last_tick_ns;
+            self.hv_ramp_complete = (self.hv_ramp_delay_ns == 0);
         }
     }
 
@@ -176,7 +214,7 @@ pub const Tps651851 = struct {
     }
 
     pub fn powerGoodByte(self: *const Tps651851) u8 {
-        if (!self.isHvActive()) return 0x00;
+        if (!self.isHvActive() or !self.hv_ramp_complete) return 0x00;
         var status: u8 = 0;
         const en = if (self.pwrup_pin) enable_bits.all_hv else self.reg_enable;
         if ((en & enable_bits.vpos_en) != 0) status |= pg_bits.vb_pg | pg_bits.vpos_pg;
@@ -265,9 +303,17 @@ pub const Tps651851 = struct {
     fn writeReg(self: *Tps651851, addr: u8, val: u8) void {
         switch (addr) {
             reg.enable => {
+                const was_hv = self.isHvActive();
                 self.reg_enable = val;
                 if ((val & enable_bits.standby) != 0) {
                     self.reg_enable &= ~enable_bits.active;
+                }
+                const now_hv = self.isHvActive();
+                if (!now_hv) {
+                    self.hv_ramp_complete = (self.hv_ramp_delay_ns == 0);
+                } else if (!was_hv) {
+                    self.hv_en_since_ns = self.last_tick_ns;
+                    self.hv_ramp_complete = (self.hv_ramp_delay_ns == 0);
                 }
             },
             reg.vadj => self.reg_vadj = val & 0x07,
@@ -487,4 +533,29 @@ test "TPS651851 latches, masks, and clears-on-read IRQ flags and saturates seq_f
     pmic.seq_fault_count = std.math.maxInt(u32);
     pmic.setPins(false, true, false, false);
     try std.testing.expectEqual(std.math.maxInt(u32), pmic.seq_fault_count);
+}
+
+test "TPS651851 models realistic 15 ms silicon HV ramp latency before asserting PWRGOOD" {
+    var pmic = Tps651851{};
+    pmic.setHvRampDelayNs(default_hv_ramp_ns);
+
+    pmic.setPinsAt(true, true, true, true, 1_000_000);
+    try std.testing.expect(pmic.isHvActive());
+    try std.testing.expect(!pmic.pwrgoodPin());
+    try std.testing.expectEqual(@as(u8, 0x00), pmic.powerGoodByte());
+
+    pmic.tick(1_000_000 + default_hv_ramp_ns - 1);
+    try std.testing.expect(!pmic.pwrgoodPin());
+
+    pmic.tick(1_000_000 + default_hv_ramp_ns);
+    try std.testing.expect(pmic.pwrgoodPin());
+    try std.testing.expectEqual(pg_bits.all_hv_good, pmic.powerGoodByte());
+
+    // Dropping PWRUP and re-enabling restarts the 15 ms ramp cleanly.
+    pmic.setPinsAt(true, true, false, false, 20_000_000);
+    try std.testing.expect(!pmic.pwrgoodPin());
+    pmic.setPinsAt(true, true, true, true, 25_000_000);
+    try std.testing.expect(!pmic.pwrgoodPin());
+    pmic.tick(25_000_000 + default_hv_ramp_ns);
+    try std.testing.expect(pmic.pwrgoodPin());
 }

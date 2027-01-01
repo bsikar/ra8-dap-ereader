@@ -253,6 +253,8 @@ pub fn build(b: *std.Build) void {
                 .path = "tests/dual_core_ipc_e2e.zig",
                 .imports = &.{
                     .{ .name = "board", .module = board_e2e_mod },
+                    .{ .name = "fw_rpc", .module = fw_rpc_mod },
+                    .{ .name = "fw_os_audio", .module = fw_os_audio_mod.? },
                     .{ .name = "fw_drv_power", .module = fw_drv_power_mod.? },
                     .{ .name = "fw_drv_audio", .module = fw_drv_audio_mod.? },
                     .{ .name = "fw_drv_rtc", .module = fw_drv_rtc_mod.? },
@@ -396,7 +398,11 @@ pub fn build(b: *std.Build) void {
 
     // Optional custom ra8-emulator BoardRegistry / MCP wiring (use with Zig 0.17.0 --fork).
     if (with_emu) {
-        const emu_optimize = if (optimize == .debug) .fast else optimize;
+        const emu_optimize = b.option(
+            std.builtin.OptimizeMode,
+            "emu-optimize",
+            "Optimization mode for emulator integration tests and MCP server (defaults to ReleaseSafe in Debug builds to keep safety checks)",
+        ) orelse (if (optimize == .debug) .safe else optimize);
         const ra8_dep = b.lazyDependency("ra8_emulator", .{
             .target = target,
             .optimize = emu_optimize,
@@ -434,18 +440,20 @@ pub fn build(b: *std.Build) void {
                 },
             });
 
-            const test_emu = b.step("test-emu", "Run custom ereader emulator board integration tests");
-            const run_parts_tests = b.addRunArtifact(b.addTest(.{ .root_module = parts_mod }));
-            const run_emu_tests = b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod }));
-            run_emu_tests.step.dependOn(fs_step);
-            test_emu.dependOn(&run_parts_tests.step);
-            test_emu.dependOn(&run_emu_tests.step);
-
             const mcp_exe = b.addExecutable(.{
                 .name = "ra8-dap-ereader-mcp",
                 .root_module = mcp_mod,
             });
-            b.installArtifact(mcp_exe);
+            const install_mcp = b.addInstallArtifact(mcp_exe, .{});
+            b.getInstallStep().dependOn(&install_mcp.step);
+
+            const test_emu = b.step("test-emu", "Run custom ereader emulator board integration tests");
+            const run_parts_tests = b.addRunArtifact(b.addTest(.{ .root_module = parts_mod }));
+            const run_emu_tests = b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod }));
+            run_emu_tests.step.dependOn(fs_step);
+            run_emu_tests.step.dependOn(&install_mcp.step);
+            test_emu.dependOn(&run_parts_tests.step);
+            test_emu.dependOn(&run_emu_tests.step);
 
             const mcp_step = b.step("mcp", "Run ra8-dap-ereader MCP server (stdio)");
             mcp_step.dependOn(&b.addRunArtifact(mcp_exe).step);

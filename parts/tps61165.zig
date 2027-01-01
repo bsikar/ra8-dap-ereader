@@ -15,7 +15,7 @@ pub const max_string_current_ma: u32 = 20; // R326/R327 = 10 Ohm (200 mV / 10 Oh
 pub const default_power_cap_mw: u32 = 650;
 pub const min_pwm_freq_hz: u32 = 6_500; // TI SLVS790E Sec. 9.2.1.2.2 EasyScale floor
 pub const max_pwm_freq_hz: u32 = 100_000;
-pub const default_gpt_pclk_hz: u32 = 125_000_000;
+pub const default_gpt_pclk_hz: u32 = 240_000_000;
 
 pub const Telemetry = struct {
     cool_permille: u16,
@@ -153,8 +153,8 @@ test "TPS61165Dual computes string power/CCT and flags flicker frequency and pow
 test "TPS61165Dual syncFromPwm derives live GPT10 frequency, duty clamping, stop behavior, and faults" {
     var fl = Tps61165Dual{};
 
-    // GPT10 @ 125 MHz, period = 5000 -> 25 kHz, 600 permille cool / 400 warm.
-    fl.syncFromPwm(true, 5_000, 600, 400, default_gpt_pclk_hz);
+    // GPT10 @ 240 MHz PCLKD, period = 9600 -> 25 kHz, 600 permille cool / 400 warm.
+    fl.syncFromPwm(true, 9_600, 600, 400, default_gpt_pclk_hz);
     try std.testing.expect(fl.pwm_running);
     try std.testing.expectEqual(@as(u32, 25_000), fl.pwm_freq_hz);
     try std.testing.expectEqual(@as(u16, 600), fl.cool_permille);
@@ -171,14 +171,14 @@ test "TPS61165Dual syncFromPwm derives live GPT10 frequency, duty clamping, stop
     try std.testing.expectEqual(@as(u32, 0), fl.pwm_freq_hz);
     try std.testing.expect(!fl.flicker_freq_fault);
 
-    // Out-of-window GPT10 period (125 MHz / 125_000 = 1 kHz < 6.5 kHz) flags flicker fault.
-    fl.syncFromPwm(true, 125_000, 250, 0, default_gpt_pclk_hz);
+    // Out-of-window GPT10 period (240 MHz / 240_000 = 1 kHz < 6.5 kHz) flags flicker fault.
+    fl.syncFromPwm(true, 240_000, 250, 0, default_gpt_pclk_hz);
     try std.testing.expectEqual(@as(u32, 1_000), fl.pwm_freq_hz);
     try std.testing.expect(fl.flicker_freq_fault);
 
     // Over-1000 permille inputs clamp cleanly and still evaluate power cap.
     fl.clearFaults();
-    fl.syncFromPwm(true, 5_000, 1500, 1500, default_gpt_pclk_hz);
+    fl.syncFromPwm(true, 9_600, 1500, 1500, default_gpt_pclk_hz);
     try std.testing.expectEqual(@as(u16, 1000), fl.cool_permille);
     try std.testing.expectEqual(@as(u16, 1000), fl.warm_permille);
     try std.testing.expect(fl.power_cap_fault);

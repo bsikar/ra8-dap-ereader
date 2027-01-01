@@ -82,7 +82,9 @@ pub fn Adapter(comptime Os: type) type {
                         },
                         .back => {
                             if (self.inner.screen == .gallery) {
-                                if (self.inner.gal.delete_confirm_pending) {
+                                if (self.inner.gal_rename_open) {
+                                    self.inner.handleAction(.gallery_cancel_rename);
+                                } else if (self.inner.gal.delete_confirm_pending) {
                                     self.inner.handleAction(.gallery_cancel_delete);
                                 } else {
                                     self.inner.handleAction(.open_viewfinder);

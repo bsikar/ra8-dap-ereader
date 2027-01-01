@@ -748,6 +748,14 @@ const FullSystem = struct {
                 .desktop_amp_active = self.dap_app.inner.out_ctrl.amp_mode == .desktop,
             });
         }
+
+        // 7. Push live board thermal state into CameraApp (flash lockout on warm/hot, rail shutdown on critical).
+        if (peak_opt != null or hw.therm_alert_active) {
+            const cam_therm = ([_]FullSystem.camera_mod.ThermalStatus{ .normal, .warm, .hot, .critical })[tier_idx];
+            if (cam_therm != self.camera_app.inner.sensor_ctrl.thermal) {
+                self.camera_app.inner.handleAction(.{ .update_thermal = cam_therm });
+            }
+        }
     }
 
     pub noinline fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {

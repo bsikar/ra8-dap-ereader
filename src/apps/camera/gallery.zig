@@ -5,13 +5,18 @@
 //! for the first-party rear camera app (RPi Cam 3 / IMX708 + DW9807).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
 const sensor = @import("sensor.zig");
 
 pub const max_photos: usize = 64;
-pub const max_path_len: usize = 48;
+pub const max_path_len: usize = 64;
 pub const min_free_kb_for_capture: u32 = 2048;
 pub const viewer_buf_bytes: usize = 20 * 1024;
+pub const thumb_cache_slots: usize = if (builtin.os.tag == .freestanding) 6 else 8;
+pub const inline_thumb_w: u16 = 20;
+pub const inline_thumb_h: u16 = 15;
+pub const inline_thumb_bytes: usize = @as(usize, inline_thumb_w) * inline_thumb_h;
 
 pub const PhotoPixels = struct {
     pixels: []const u8 = &.{},
@@ -78,6 +83,7 @@ pub const CaptureRequest = struct {
     flash_fired: bool,
     timestamp_s: u64,
     mono_filter: sensor.MonoFilter = .standard,
+    zoom_permille: u16 = 1000,
     /// Optional out-pointers filled by the capture sink with the TRUE encoded JPEG dimensions.
     out_actual_width: ?*u16 = null,
     out_actual_height: ?*u16 = null,
@@ -117,6 +123,56 @@ pub const PhotoDeleteHook = struct {
     delete_photo_fn: *const fn (?*anyopaque, []const u8) anyerror!u32,
 };
 
+pub const PhotoPageResult = struct {
+    loaded: usize = 0,
+    total_count: usize = 0,
+    max_id: u32 = 0,
+};
+
+/// Zero-heap paged `/DCIM/RA8CAM` indexer callback (`page_offset`, `out_entries` -> page window).
+pub const PhotoPageHook = struct {
+    ctx: ?*anyopaque = null,
+    load_page_fn: *const fn (?*anyopaque, usize, []PhotoEntry) anyerror!PhotoPageResult,
+};
+
+/// Zero-heap SD photo rename callback (`old_path`, `new_filename` -> void).
+pub const PhotoRenameHook = struct {
+    ctx: ?*anyopaque = null,
+    rename_photo_fn: *const fn (?*anyopaque, []const u8, []const u8) anyerror!void,
+};
+
+/// Zero-heap callback to attach a gallery photo & caption/OCR summary to Book Notes.
+pub const PhotoAttachNoteHook = struct {
+    ctx: ?*anyopaque = null,
+    attach_note_fn: *const fn (?*anyopaque, []const u8, []const u8) anyerror!void,
+};
+
+/// Optional external/NPU OCR extractor callback (`path`, `pixels`, `out_text` -> slice).
+pub const PhotoOcrHook = struct {
+    ctx: ?*anyopaque = null,
+    ocr_photo_fn: *const fn (?*anyopaque, []const u8, PhotoPixels, []u8) anyerror![]const u8,
+};
+
+pub const RenameError = error{
+    NoPhotoSelected,
+    SdNotMounted,
+    InvalidName,
+    RenameUnavailable,
+    RenameFailed,
+};
+
+pub const AttachNoteError = error{
+    NoPhotoSelected,
+    SdNotMounted,
+    AttachUnavailable,
+    AttachFailed,
+};
+
+pub const ThumbSlot = struct {
+    entry_id: u32 = 0,
+    pixels: [inline_thumb_bytes]u8 = @splat(0),
+};
+
 pub const Gallery = struct {
     entries: [max_photos]PhotoEntry = @splat(.{}),
     count: usize = 0,
@@ -136,6 +192,15 @@ pub const Gallery = struct {
     viewer_w: u16 = 0,
     viewer_h: u16 = 0,
     viewer_load_failed: bool = false,
+    filmstrip_offset: usize = 0,
+    page_offset: usize = 0,
+    total_sd_photos: usize = 0,
+    page_loader: ?PhotoPageHook = null,
+    photo_rename: ?PhotoRenameHook = null,
+    photo_attach_note: ?PhotoAttachNoteHook = null,
+    photo_ocr: ?PhotoOcrHook = null,
+    thumb_cache: [thumb_cache_slots]ThumbSlot = @splat(.{}),
+    thumb_cache_next: usize = 0,
 
     pub fn init() Gallery {
         return .{};
@@ -156,6 +221,225 @@ pub const Gallery = struct {
     pub fn attachViewerScratch(self: *Gallery, scratch: ?[]u8) void {
         self.viewer_scratch = scratch;
         self.clearViewer();
+    }
+
+    pub fn attachPageLoader(self: *Gallery, hook: ?PhotoPageHook) void {
+        self.page_loader = hook;
+    }
+
+    pub fn attachPhotoRename(self: *Gallery, hook: ?PhotoRenameHook) void {
+        self.photo_rename = hook;
+    }
+
+    pub fn attachPhotoNote(self: *Gallery, hook: ?PhotoAttachNoteHook) void {
+        self.photo_attach_note = hook;
+    }
+
+    pub fn attachPhotoOcr(self: *Gallery, hook: ?PhotoOcrHook) void {
+        self.photo_ocr = hook;
+    }
+
+    pub fn totalCount(self: *const Gallery) usize {
+        return @max(self.total_sd_photos, self.page_offset + self.count);
+    }
+
+    pub fn globalSelectedIndex(self: *const Gallery) usize {
+        return self.page_offset + self.selected_index;
+    }
+
+    pub fn remainingShots(self: *const Gallery, res: sensor.CaptureResolution) u32 {
+        if (!self.storage.sd_mounted or self.storage.free_kb < min_free_kb_for_capture) return 0;
+        const est = @max(res.estimatedJpegKb(), 1);
+        return self.storage.free_kb / est;
+    }
+
+    pub fn storeInlineThumb(self: *Gallery, entry_id: u32, pixels: []const u8, w: u16, h: u16) void {
+        if (entry_id == 0 or w == 0 or h == 0) return;
+        const need: usize = @as(usize, w) * h;
+        if (pixels.len < need) return;
+        var slot_idx: usize = self.thumb_cache_next % thumb_cache_slots;
+        for (&self.thumb_cache, 0..) |*sl, i| {
+            if (sl.entry_id == entry_id) {
+                slot_idx = i;
+                break;
+            }
+        } else {
+            self.thumb_cache_next = (slot_idx + 1) % thumb_cache_slots;
+        }
+        var slot = &self.thumb_cache[slot_idx];
+        slot.entry_id = entry_id;
+        for (0..inline_thumb_h) |dy| {
+            const sy: usize = (@as(usize, dy) * h) / inline_thumb_h;
+            const srow = sy * w;
+            const drow = dy * inline_thumb_w;
+            for (0..inline_thumb_w) |dx| {
+                const sx: usize = (@as(usize, dx) * w) / inline_thumb_w;
+                slot.pixels[drow + dx] = pixels[srow + sx];
+            }
+        }
+    }
+
+    pub fn thumbnailForId(self: *const Gallery, id: u32) ?PhotoPixels {
+        if (self.viewerPixelsForId(id)) |vp| return vp;
+        if (id != 0) {
+            for (&self.thumb_cache) |*sl| {
+                if (sl.entry_id == id) {
+                    return .{
+                        .pixels = &sl.pixels,
+                        .width = inline_thumb_w,
+                        .height = inline_thumb_h,
+                    };
+                }
+            }
+        }
+        for (self.entries[0..self.count]) |*e| {
+            if (e.id == id and e.hasThumbnail()) {
+                return .{
+                    .pixels = e.thumbnail.?,
+                    .width = e.thumb_w,
+                    .height = e.thumb_h,
+                };
+            }
+        }
+        return null;
+    }
+
+    pub fn syncFilmstripWindow(self: *Gallery, visible_slots: usize) void {
+        if (visible_slots == 0 or self.count <= visible_slots) {
+            self.filmstrip_offset = 0;
+            return;
+        }
+        if (self.selected_index < self.filmstrip_offset) {
+            self.filmstrip_offset = self.selected_index;
+        } else if (self.selected_index >= self.filmstrip_offset + visible_slots) {
+            self.filmstrip_offset = self.selected_index + 1 - visible_slots;
+        }
+        const max_off = self.count - visible_slots;
+        if (self.filmstrip_offset > max_off) self.filmstrip_offset = max_off;
+    }
+
+    pub fn scrollFilmstrip(self: *Gallery, delta: i32, visible_slots: usize) bool {
+        if (visible_slots == 0 or self.count == 0) return false;
+        if (delta < 0) {
+            if (self.filmstrip_offset > 0) {
+                const step: usize = @intCast(@min(-delta, @as(i32, @intCast(self.filmstrip_offset))));
+                self.filmstrip_offset -= step;
+                if (self.selected_index >= self.filmstrip_offset + visible_slots) {
+                    self.selected_index = self.filmstrip_offset + visible_slots - 1;
+                }
+                return true;
+            }
+            if (self.page_offset > 0 and self.page_loader != null) {
+                const prev_off = self.page_offset -| max_photos;
+                if (self.loadPage(prev_off)) {
+                    self.selected_index = if (self.count > 0) self.count - 1 else 0;
+                    self.syncFilmstripWindow(visible_slots);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (delta > 0) {
+            if (self.count > visible_slots and self.filmstrip_offset + visible_slots < self.count) {
+                const max_off = self.count - visible_slots;
+                const step: usize = @intCast(@min(delta, @as(i32, @intCast(max_off - self.filmstrip_offset))));
+                self.filmstrip_offset += step;
+                if (self.selected_index < self.filmstrip_offset) {
+                    self.selected_index = self.filmstrip_offset;
+                }
+                return true;
+            }
+            if (self.page_loader != null and self.page_offset + self.count < self.total_sd_photos) {
+                if (self.loadPage(self.page_offset + self.count)) {
+                    self.selected_index = 0;
+                    self.filmstrip_offset = 0;
+                    return true;
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /// Lazily populates inline thumbnails for visible filmstrip entries missing cached thumbs.
+    pub fn ensureVisibleThumbnailsLoaded(self: *Gallery, visible_slots: usize) void {
+        if (!self.storage.sd_mounted or self.count == 0 or visible_slots == 0) return;
+        const hook = self.photo_loader orelse return;
+        const scratch_slice: []u8 = if (self.viewer_scratch) |vs| blk: {
+            if (vs.len >= 128 * 1024) break :blk vs[vs.len / 2 ..];
+            break :blk &.{};
+        } else &.{};
+        if (scratch_slice.len < 4096) return;
+
+        const start = @min(self.filmstrip_offset, self.count);
+        const end = @min(start + visible_slots, self.count);
+        for (start..end) |idx| {
+            const e = &self.entries[idx];
+            if (self.thumbnailForId(e.id) != null) continue;
+            if (hook.load_photo_fn(hook.ctx, e.path(), scratch_slice)) |px| {
+                if (px.isValid()) {
+                    self.storeInlineThumb(e.id, px.pixels, px.width, px.height);
+                    if (e.width == 0 or e.height == 0) {
+                        e.width = px.width;
+                        e.height = px.height;
+                    }
+                }
+            } else |_| {}
+        }
+    }
+
+    pub fn loadPage(self: *Gallery, new_offset: usize) bool {
+        const hook = self.page_loader orelse return false;
+        if (!self.storage.sd_mounted) return false;
+        var tmp: [max_photos]PhotoEntry = @splat(.{});
+        const res = hook.load_page_fn(hook.ctx, new_offset, &tmp) catch return false;
+        const loaded = @min(res.loaded, max_photos);
+        if (loaded == 0 and new_offset > 0) return false;
+        self.clearViewer();
+        for (0..loaded) |i| self.entries[i] = tmp[i];
+        for (loaded..max_photos) |i| self.entries[i] = .{};
+        self.count = loaded;
+        self.page_offset = new_offset;
+        self.total_sd_photos = @max(res.total_count, new_offset + loaded);
+        if (res.max_id >= self.next_photo_id) self.next_photo_id = res.max_id +| 1;
+        self.selected_index = 0;
+        self.filmstrip_offset = 0;
+        return true;
+    }
+
+    /// Finds an existing gallery entry matching `path` (case-insensitively) or inserts
+    /// an external SD photo path (e.g. opened from Files Explorer outside `/DCIM/RA8CAM`).
+    pub fn openOrInsertExternalPath(self: *Gallery, path: []const u8) usize {
+        for (self.entries[0..self.count], 0..) |*e, idx| {
+            if (std.ascii.eqlIgnoreCase(e.path(), path)) {
+                self.selected_index = idx;
+                self.viewer_load_failed = false;
+                self.syncFilmstripWindow(6);
+                return idx;
+            }
+        }
+        const n = @min(path.len, max_path_len);
+        var entry = PhotoEntry{
+            .id = self.next_photo_id,
+            .path_len = @intCast(n),
+        };
+        @memcpy(entry.path_buf[0..n], path[0..n]);
+        self.next_photo_id = if (self.next_photo_id == std.math.maxInt(u32)) 1 else self.next_photo_id + 1;
+
+        if (self.count < max_photos) {
+            self.entries[self.count] = entry;
+            self.selected_index = self.count;
+            self.count += 1;
+        } else {
+            // Slide window slot 0..max_photos-1 to keep arbitrary opened file reachable.
+            var i: usize = 0;
+            while (i + 1 < max_photos) : (i += 1) self.entries[i] = self.entries[i + 1];
+            self.entries[max_photos - 1] = entry;
+            self.selected_index = max_photos - 1;
+        }
+        self.viewer_load_failed = false;
+        self.syncFilmstripWindow(6);
+        return self.selected_index;
     }
 
     pub fn clearViewer(self: *Gallery) void {
@@ -206,6 +490,7 @@ pub const Gallery = struct {
             self.selected_index = idx;
             self.viewer_load_failed = false;
         }
+        self.syncFilmstripWindow(6);
         return true;
     }
 
@@ -265,7 +550,9 @@ pub const Gallery = struct {
             entry.width = px.width;
             entry.height = px.height;
         }
-        return self.viewerPixels().?;
+        const vp = self.viewerPixels().?;
+        self.storeInlineThumb(entry.id, vp.pixels, vp.width, vp.height);
+        return vp;
     }
 
     /// Seeds the zero-heap viewer buffer with a freshly captured live preview frame
@@ -284,6 +571,7 @@ pub const Gallery = struct {
         self.viewer_w = w;
         self.viewer_h = h;
         self.viewer_load_failed = false;
+        self.storeInlineThumb(entry_id, dst[0..need], w, h);
     }
 
     pub fn cacheCapturedPreviewFiltered(
@@ -310,6 +598,7 @@ pub const Gallery = struct {
         self.viewer_w = w;
         self.viewer_h = h;
         self.viewer_load_failed = false;
+        self.storeInlineThumb(entry_id, dst[0..need], w, h);
     }
 
     fn writeUintZeroPad(w: *ui_gfx.fmt.SliceWriter, val: u64, min_width: usize) void {
@@ -364,13 +653,25 @@ pub const Gallery = struct {
         flash_fired: bool,
         timestamp_s: u64,
     ) CaptureError!*const PhotoEntry {
+        return self.saveCaptureEx(res, ev_thirds, mono_filter, flash_fired, timestamp_s, 1000);
+    }
+
+    pub fn saveCaptureEx(
+        self: *Gallery,
+        res: sensor.CaptureResolution,
+        ev_thirds: i8,
+        mono_filter: sensor.MonoFilter,
+        flash_fired: bool,
+        timestamp_s: u64,
+        zoom_permille: u16,
+    ) CaptureError!*const PhotoEntry {
         if (!self.storage.sd_mounted) return error.SdNotMounted;
         const sink = self.capture_sink orelse return error.CaptureUnavailable;
         const est_kb = res.estimatedJpegKb();
         if (self.storage.free_kb < min_free_kb_for_capture or self.storage.free_kb < est_kb) {
             return error.StorageFull;
         }
-        if (self.count >= max_photos) return error.GalleryFull;
+        if (self.count >= max_photos and self.page_loader == null) return error.GalleryFull;
 
         const id = self.next_photo_id;
         var actual_w: u16 = res.width();
@@ -395,6 +696,7 @@ pub const Gallery = struct {
             .flash_fired = flash_fired,
             .timestamp_s = timestamp_s,
             .mono_filter = mono_filter,
+            .zoom_permille = std.math.clamp(zoom_permille, 1000, 4000),
             .out_actual_width = &actual_w,
             .out_actual_height = &actual_h,
         });
@@ -412,12 +714,25 @@ pub const Gallery = struct {
         }
         entry.size_kb = written_kb;
         self.next_photo_id = if (id == std.math.maxInt(u32)) 1 else id + 1;
-        self.entries[self.count] = entry;
-        self.selected_index = self.count;
-        self.count += 1;
+
+        if (self.count >= max_photos) {
+            // Paged SD-backed gallery rolls window forward so capture #65+ succeeds cleanly.
+            var i: usize = 0;
+            while (i + 1 < max_photos) : (i += 1) self.entries[i] = self.entries[i + 1];
+            self.entries[max_photos - 1] = entry;
+            self.page_offset += 1;
+            self.selected_index = max_photos - 1;
+            self.total_sd_photos = @max(self.total_sd_photos + 1, self.page_offset + self.count);
+        } else {
+            self.entries[self.count] = entry;
+            self.selected_index = self.count;
+            self.count += 1;
+            self.total_sd_photos = @max(self.total_sd_photos + 1, self.page_offset + self.count);
+        }
+        self.syncFilmstripWindow(6);
         self.storage.free_kb -= written_kb;
         self.delete_confirm_pending = false;
-        return &self.entries[self.count - 1];
+        return &self.entries[self.selected_index];
     }
 
     pub fn current(self: *const Gallery) ?*const PhotoEntry {
@@ -429,14 +744,80 @@ pub const Gallery = struct {
         if (self.count == 0) return;
         self.delete_confirm_pending = false;
         self.viewer_load_failed = false;
-        self.selected_index = (self.selected_index + 1) % self.count;
+        if (self.selected_index + 1 < self.count) {
+            self.selected_index += 1;
+        } else if (self.page_loader != null and self.page_offset + self.count < self.total_sd_photos) {
+            if (!self.loadPage(self.page_offset + self.count)) {
+                self.selected_index = 0;
+            }
+        } else if (self.page_loader != null and self.page_offset > 0) {
+            if (!self.loadPage(0)) {
+                self.selected_index = 0;
+            }
+        } else {
+            self.selected_index = 0;
+        }
+        self.syncFilmstripWindow(6);
     }
 
     pub fn prevPhoto(self: *Gallery) void {
         if (self.count == 0) return;
         self.delete_confirm_pending = false;
         self.viewer_load_failed = false;
-        self.selected_index = (self.selected_index + self.count - 1) % self.count;
+        if (self.selected_index > 0) {
+            self.selected_index -= 1;
+        } else if (self.page_loader != null and self.page_offset > 0) {
+            const prev_off = self.page_offset -| max_photos;
+            if (self.loadPage(prev_off) and self.count > 0) {
+                self.selected_index = self.count - 1;
+            }
+        } else if (self.page_loader != null and self.total_sd_photos > self.count) {
+            const last_off = ((self.total_sd_photos - 1) / max_photos) * max_photos;
+            if (self.loadPage(last_off) and self.count > 0) {
+                self.selected_index = self.count - 1;
+            }
+        } else {
+            self.selected_index = self.count - 1;
+        }
+        self.syncFilmstripWindow(6);
+    }
+
+    pub fn renameSelected(self: *Gallery, new_name: []const u8) RenameError!void {
+        if (self.count == 0 or self.selected_index >= self.count) return error.NoPhotoSelected;
+        if (!self.storage.sd_mounted) return error.SdNotMounted;
+        if (new_name.len == 0 or new_name.len > 48) return error.InvalidName;
+        for (new_name) |ch| {
+            if (ch == '/' or ch == '\\' or ch < 0x20 or ch > 0x7E) return error.InvalidName;
+        }
+        const hook = self.photo_rename orelse return error.RenameUnavailable;
+        const entry = &self.entries[self.selected_index];
+        hook.rename_photo_fn(hook.ctx, entry.path(), new_name) catch |err| {
+            return switch (err) {
+                error.SdNotMounted, error.CardNotPresent, error.NotMounted, error.HotEjectLatched => error.SdNotMounted,
+                else => error.RenameFailed,
+            };
+        };
+        var out_buf: [max_path_len]u8 = @splat(0);
+        const old_full = entry.path();
+        const dir_end = if (std.mem.lastIndexOfScalar(u8, old_full, '/')) |idx| idx + 1 else 0;
+        if (dir_end + new_name.len > max_path_len) return error.InvalidName;
+        @memcpy(out_buf[0..dir_end], old_full[0..dir_end]);
+        @memcpy(out_buf[dir_end .. dir_end + new_name.len], new_name);
+        entry.path_buf = out_buf;
+        entry.path_len = @intCast(dir_end + new_name.len);
+    }
+
+    pub fn attachNoteForSelected(self: *Gallery, caption: []const u8) AttachNoteError!void {
+        if (self.count == 0 or self.selected_index >= self.count) return error.NoPhotoSelected;
+        if (!self.storage.sd_mounted) return error.SdNotMounted;
+        const hook = self.photo_attach_note orelse return error.AttachUnavailable;
+        const entry = &self.entries[self.selected_index];
+        hook.attach_note_fn(hook.ctx, entry.path(), caption) catch |err| {
+            return switch (err) {
+                error.SdNotMounted, error.CardNotPresent, error.NotMounted, error.HotEjectLatched => error.SdNotMounted,
+                else => error.AttachFailed,
+            };
+        };
     }
 
     pub fn requestDeleteSelected(self: *Gallery) bool {
@@ -478,13 +859,16 @@ pub const Gallery = struct {
         }
         self.entries[self.count - 1] = .{};
         self.count -= 1;
+        self.total_sd_photos -|= 1;
         self.storage.free_kb = updated_free_kb;
         self.delete_confirm_pending = false;
         if (self.count == 0) {
             self.selected_index = 0;
+            self.filmstrip_offset = 0;
         } else if (self.selected_index >= self.count) {
             self.selected_index = self.count - 1;
         }
+        self.syncFilmstripWindow(6);
         return updated_free_kb;
     }
 };
@@ -711,4 +1095,100 @@ test "RA8FW-2442: gallery records true encoded JPEG dimensions and mono filter r
     try std.testing.expectEqual(sensor.MonoFilter.red, entry.mono_filter);
     try std.testing.expectEqual(sensor.MonoFilter.red, sink.seen_filter);
     try std.testing.expectEqual(@as(i8, 3), sink.seen_ev);
+}
+
+test "RA8FW-2444: per-entry inline thumbnails persist across captures without wiping photo #1" {
+    var gal = Gallery.init();
+    gal.storage = .{ .sd_mounted = true, .free_kb = 100_000 };
+    gal.attachCaptureSink(.{ .write_fn = testCaptureSinkWrite });
+
+    const p1 = try gal.saveCapture(.binned_1536x864, 0, false, 100);
+    var f1: [32 * 24]u8 = @splat(0x40);
+    gal.cacheCapturedPreviewFiltered(p1.id, &f1, 32, 24, .standard, 0);
+
+    const p2 = try gal.saveCapture(.binned_1536x864, 0, false, 101);
+    var f2: [32 * 24]u8 = @splat(0xC0);
+    gal.cacheCapturedPreviewFiltered(p2.id, &f2, 32, 24, .standard, 0);
+
+    // Photo #1 thumbnail must still be retained via inline cache even after Photo #2 overwrote viewer_buf!
+    const t1 = gal.thumbnailForId(p1.id) orelse return error.TestUnexpectedResult;
+    const t2 = gal.thumbnailForId(p2.id) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(t1.pixels[0] < 0x80);
+    try std.testing.expect(t2.pixels[0] > 0x90);
+}
+
+test "RA8FW-2445: sliding filmstrip window, >64 paged SD indexing, external path open, rename & attach note" {
+    const Pager = struct {
+        total: usize = 72,
+        page_calls: u32 = 0,
+        renamed_to_buf: [64]u8 = @splat(0),
+        renamed_to_len: usize = 0,
+        note_calls: u32 = 0,
+
+        fn loadPage(raw: ?*anyopaque, offset: usize, out: []PhotoEntry) anyerror!PhotoPageResult {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return error.IoFailed));
+            self.page_calls += 1;
+            var loaded: usize = 0;
+            while (loaded < out.len and offset + loaded < self.total) : (loaded += 1) {
+                const id: u32 = @intCast(offset + loaded + 1);
+                var e = PhotoEntry{ .id = id, .width = 224, .height = 224, .size_kb = 24 };
+                const path = Gallery.formatCapturePath(&e.path_buf, id);
+                e.path_len = @intCast(path.len);
+                out[loaded] = e;
+            }
+            return .{ .loaded = loaded, .total_count = self.total, .max_id = @intCast(self.total) };
+        }
+
+        fn renameFn(raw: ?*anyopaque, _: []const u8, new_name: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return error.IoFailed));
+            const n = @min(new_name.len, self.renamed_to_buf.len);
+            @memcpy(self.renamed_to_buf[0..n], new_name[0..n]);
+            self.renamed_to_len = n;
+        }
+
+        fn attachFn(raw: ?*anyopaque, _: []const u8, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return error.IoFailed));
+            self.note_calls += 1;
+        }
+    };
+
+    var pager = Pager{};
+    var gal = Gallery.init();
+    gal.storage = .{ .sd_mounted = true, .free_kb = 512_000 };
+    gal.attachCaptureSink(.{ .write_fn = testCaptureSinkWrite });
+    gal.attachPageLoader(.{ .ctx = @ptrCast(&pager), .load_page_fn = Pager.loadPage });
+    gal.attachPhotoRename(.{ .ctx = @ptrCast(&pager), .rename_photo_fn = Pager.renameFn });
+    gal.attachPhotoNote(.{ .ctx = @ptrCast(&pager), .attach_note_fn = Pager.attachFn });
+
+    // Load page 0 (entries 1..64 of 72).
+    try std.testing.expect(gal.loadPage(0));
+    try std.testing.expectEqual(@as(usize, 64), gal.count);
+    try std.testing.expectEqual(@as(usize, 72), gal.totalCount());
+
+    // Selecting photo #10 slides filmstrip_offset to keep index 9 visible in 6-slot window.
+    try std.testing.expect(gal.selectPhoto(9));
+    try std.testing.expectEqual(@as(usize, 4), gal.filmstrip_offset);
+
+    // Advancing past index 63 loads page 1 (entries 65..72).
+    try std.testing.expect(gal.selectPhoto(63));
+    gal.nextPhoto();
+    try std.testing.expectEqual(@as(usize, 64), gal.page_offset);
+    try std.testing.expectEqual(@as(usize, 8), gal.count);
+    try std.testing.expectEqual(@as(u32, 65), gal.current().?.id);
+
+    // Saving capture #73 on paged SD-backed gallery rolls window cleanly without GalleryFull.
+    try std.testing.expect(gal.loadPage(0));
+    const saved = try gal.saveCaptureEx(.hd_2304x1296, 0, .document, false, 500, 2000);
+    try std.testing.expectEqual(@as(u32, 73), saved.id);
+    try std.testing.expectEqual(@as(usize, 1), gal.page_offset);
+
+    // External photo path outside /DCIM/RA8CAM opens cleanly and supports rename + note attach.
+    const ext_idx = gal.openOrInsertExternalPath("/PHOTOS/LECTURE_01.PNG");
+    try std.testing.expectEqualStrings("/PHOTOS/LECTURE_01.PNG", gal.entries[ext_idx].path());
+    try gal.renameSelected("WHITEBOARD.PNG");
+    try std.testing.expectEqualStrings("/PHOTOS/WHITEBOARD.PNG", gal.current().?.path());
+    try std.testing.expectEqualStrings("WHITEBOARD.PNG", pager.renamed_to_buf[0..pager.renamed_to_len]);
+    try gal.attachNoteForSelected("Lecture notes");
+    try std.testing.expectEqual(@as(u32, 1), pager.note_calls);
+    try std.testing.expect(gal.remainingShots(.hd_2304x1296) > 0);
 }

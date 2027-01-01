@@ -14,9 +14,40 @@ const ra8 = @import("ra8");
 const e2e = @import("e2e_boot.zig");
 const mcp_main = @import("mcp_main.zig");
 
-const default_mcp_http_bin = "/tmp/agy-prod/ra8-mcp-http-bin/bin/ra8_emulator";
+const default_mcp_http_bin = "zig-out/bin/ra8-dap-ereader-mcp";
 const test_token = "ra8-dap-ereader-e2e-token-0123456789abcdef";
 const max_http_response_bytes: usize = 1024 * 1024;
+
+fn hasLiveHttpRunner() bool {
+    return (@hasDecl(ra8, "serve") and @hasDecl(ra8.serve, "serveWithRegistry")) or
+        (@hasDecl(ra8, "mcp") and @hasDecl(ra8.mcp, "serveWithRegistry")) or
+        (@hasDecl(ra8, "mcp") and @hasDecl(ra8.mcp, "http_cli") and @hasDecl(ra8.mcp.http_cli, "serveWithRegistry"));
+}
+
+fn isCiEnv(gpa: std.mem.Allocator) bool {
+    if (std.testing.environ.getAlloc(gpa, "CI")) |val| {
+        gpa.free(val);
+        return true;
+    } else |_| return false;
+}
+
+fn resolveMcpHttpBin(gpa: std.mem.Allocator, io: std.Io) !?[]u8 {
+    if (std.testing.environ.getAlloc(gpa, "RA8_MCP_HTTP_BIN")) |env_path| {
+        if (fileExists(io, env_path)) return env_path;
+        gpa.free(env_path);
+        return error.MissingMcpHttpBinary;
+    } else |err| switch (err) {
+        error.EnvironmentVariableMissing => {},
+        else => return err,
+    }
+    if (hasLiveHttpRunner()) {
+        if (fileExists(io, default_mcp_http_bin)) {
+            return try gpa.dupe(u8, default_mcp_http_bin);
+        }
+        if (isCiEnv(gpa)) return error.MissingMcpHttpBinary;
+    }
+    return null;
+}
 
 const HttpResponse = struct {
     status: u16,
@@ -199,8 +230,12 @@ test "e2e mode-3 --mcp-http: live PR #2358 server serves well-known, 401 auth, i
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
-    if (!fileExists(io, default_mcp_http_bin)) return;
-    if (!fileExists(io, e2e.cpu0_elf_path)) return;
+    const mcp_bin = (try resolveMcpHttpBin(gpa, io)) orelse return;
+    defer gpa.free(mcp_bin);
+    if (!fileExists(io, e2e.cpu0_elf_path)) {
+        if (isCiEnv(gpa)) return error.MissingBootElf;
+        return;
+    }
 
     const port = try pickEphemeralLoopbackPort(io);
     const port_str = try std.fmt.allocPrint(gpa, "{d}", .{port});
@@ -209,7 +244,7 @@ test "e2e mode-3 --mcp-http: live PR #2358 server serves well-known, 401 auth, i
     defer gpa.free(allow_host);
 
     const argv = [_][]const u8{
-        default_mcp_http_bin,
+        mcp_bin,
         "serve",
         "--mcp-http",
         "--bind",

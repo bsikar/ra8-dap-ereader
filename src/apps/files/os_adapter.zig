@@ -51,6 +51,8 @@ pub fn Adapter(comptime Os: type) type {
                                 .none => {
                                     if (self.inner.bulk_mode) {
                                         self.inner.exitBulkMode();
+                                    } else if (self.inner.isSearchBarVisible()) {
+                                        self.inner.handleAction(.clear_search);
                                     } else if (!self.inner.isAtRoot()) {
                                         self.inner.handleAction(.navigate_up);
                                     } else {

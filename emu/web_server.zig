@@ -16,6 +16,7 @@ pub const panel_width = web_http.panel_width;
 pub const panel_height = web_http.panel_height;
 
 pub const max_elf_bytes: usize = 16 * 1024 * 1024;
+pub const max_cam_image_bytes: usize = 8 * 1024 * 1024;
 pub const max_sd_bytes: u64 = 32 * 1024 * 1024;
 pub const sd_stream_chunk_bytes: usize = 64 * 1024;
 pub const max_json_body_bytes: usize = 64 * 1024;
@@ -66,6 +67,7 @@ pub const SessionVTable = struct {
     listSdJson: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) SessionError![]u8,
     downloadSd: ?*const fn (ctx: *anyopaque, gpa: std.mem.Allocator, rel_path: []const u8) SessionError![]u8 = null,
     deleteSd: ?*const fn (ctx: *anyopaque, rel_path: []const u8) SessionError!void = null,
+    uploadCameraImage: ?*const fn (ctx: *anyopaque, bytes: []const u8) SessionError!void = null,
     reboot: *const fn (ctx: *anyopaque) SessionError!void,
     setPaused: *const fn (ctx: *anyopaque, paused: bool) SessionError!void,
     readAudio: *const fn (ctx: *anyopaque, since_seq: u64, out_pcm: []i16) SessionError!AudioChunk,
@@ -292,8 +294,21 @@ const ConnCtx = struct {
     }
 
     fn readBodyOrReply(self: *ConnCtx, max_len: usize, require_cl: bool) ?[]u8 {
+        return self.readBodyCommon(max_len, require_cl, false);
+    }
+
+    fn readBodyIdleOrReply(self: *ConnCtx, max_len: usize, require_cl: bool) ?[]u8 {
+        return self.readBodyCommon(max_len, require_cl, true);
+    }
+
+    fn readBodyCommon(self: *ConnCtx, max_len: usize, require_cl: bool, per_read_idle: bool) ?[]u8 {
         const guard: web_http.ReadGuard = .{ .io = self.io(), .stream = self.stream, .stopping = &self.server.stopping, .deadline = self.read_deadline };
-        return web_http.readExactBody(self.gpa(), guard, self.reader, self.req, self.body_prefix, max_len, require_cl) catch |err| {
+        const idle_ms = if (self.server.config.read_timeout_ms == 0) 15_000 else self.server.config.read_timeout_ms;
+        const res = if (per_read_idle)
+            web_http.readExactBodyIdle(self.gpa(), guard, idle_ms, self.reader, self.req, self.body_prefix, max_len, require_cl)
+        else
+            web_http.readExactBody(self.gpa(), guard, self.reader, self.req, self.body_prefix, max_len, require_cl);
+        return res catch |err| {
             if (err == error.ReadTimeout and self.server.stopping.load(.acquire)) return null;
             const st: struct { u16, []const u8, []const u8 } = switch (err) {
                 error.PayloadTooLarge => .{ 413, "Payload Too Large", "payload too large" },
@@ -355,6 +370,7 @@ const ConnCtx = struct {
             .control => self.serveControl(),
             .elf => self.serveElfUpload(),
             .sd_upload => self.serveSdUpload(),
+            .camera_image => self.serveCameraImage(),
             .reboot => self.serveSimpleAction(.reboot),
             .pause => self.serveSimpleAction(.pause),
             .@"resume" => self.serveSimpleAction(.@"resume"),
@@ -481,13 +497,27 @@ const ConnCtx = struct {
         const name = name_opt orelse if (slot == .cpu0) "cpu0.elf" else "cpu1.elf";
         if (!web_http.isSafeFileName(name)) return self.fail400("invalid elf name");
 
-        const body = self.readBodyOrReply(max_elf_bytes, true) orelse return;
+        const body = self.readBodyIdleOrReply(max_elf_bytes, true) orelse return;
         defer self.gpa().free(body);
         if (body.len < elf_magic.len or !std.mem.eql(u8, body[0..elf_magic.len], elf_magic)) return self.fail400("invalid ELF magic");
         self.server.session.loadElf(slot, name, body, reboot_now) catch |err| return self.failSession(err);
 
         var buf: [160]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"slot\":\"{s}\",\"bytes\":{d},\"rebooted\":{}}}", .{ slot.label(), body.len, reboot_now }) catch "{\"ok\":true}";
+        web_http.sendJson(self.io(), self.stream, 200, "OK", "", msg);
+    }
+
+    fn serveCameraImage(self: *ConnCtx) void {
+        const cam_fn = self.server.session.vtable.uploadCameraImage orelse return self.fail(501, "Not Implemented", "camera image upload unavailable");
+        if (!web_http.checkBinaryContentType(self.req)) return self.fail(415, "Unsupported Media Type", "expected raw PGM binary body");
+        const clear_req = web_http.parseBoolQuery(self.gpa(), self.req.query, "clear", false) catch return self.fail400("invalid clear parameter");
+        const body = self.readBodyIdleOrReply(max_cam_image_bytes, !clear_req) orelse return;
+        defer self.gpa().free(body);
+        const payload: []const u8 = if (clear_req) &.{} else body;
+        cam_fn(self.server.session.ctx, payload) catch |err| return self.failSession(err);
+        var buf: [160]u8 = undefined;
+        const source = if (payload.len == 0) "virtual-optics" else "host-pgm";
+        const msg = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"bytes\":{d},\"source\":\"{s}\"}}", .{ payload.len, source }) catch "{\"ok\":true}";
         web_http.sendJson(self.io(), self.stream, 200, "OK", "", msg);
     }
 

@@ -7,7 +7,7 @@
 //! - Desktop Balanced stage: `2x OPA1656 + 8x BUF634A` on `LT8582` (+/-8.5 V
 //!   low-Z or +/-12.0 V high-Z via `AUDIO_HP_RAIL_SEL`), enabled by
 //!   `AUDIO_DESK_EN` and hardware-interlocked by `AUDIO_OUT_SEL = 4.4mm`,
-//!   `AUDIO_FAULT_N` (`P008`), `TMP1075` `AUDIO_THERM_ALERT_N` (`P108`), and `MAIN_PWR_EN`.
+//!   `AUDIO_FAULT_N` (`P008`), `TMP1075` `AUDIO_THERM_ALERT_N` (`P805`/IRQ30), and `MAIN_PWR_EN`.
 //! - Relays `K404`/`K405` controlled by `AUDIO_OUT_SEL` (`PC15`) | `AUDIO_DESK_ACTIVE`,
 //!   anti-pop mute relays `K400`/`K401` controlled by `AUDIO_MUTE_RELAY_N` (`P600`) & `AUDIO_FAULT_N`,
 //!   stage relays `K402`/`K403` controlled by `AUDIO_DESK_ACTIVE`,

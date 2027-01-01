@@ -864,20 +864,19 @@ pub fn MediaHooks(
             const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
             if (!self.sd_svc.isMounted()) return error.SdNotMounted;
             self.rebindIoPtrs();
-            var nbuf: [12]u8 = undefined;
-            const fname = board.sd_storage.normalizeCameraPhotoName(path, &nbuf);
-            const n = try self.sd_svc.readFileToBuf(board.sd_storage.dir_camera, fname, dst);
-            if (n >= 2 and dst[0] == 0xFF and dst[1] == 0xD8) {
-                const jpg_scratch = camJpegScratchBuf();
-                const src_jpg = if (jpg_scratch.len >= n) blk: {
-                    @memcpy(jpg_scratch[0..n], dst[0..n]);
-                    break :blk jpg_scratch[0..n];
-                } else blk: {
-                    if (n >= dst.len) return error.BufferTooSmall;
-                    break :blk dst[0..n];
-                };
-                const img = try ReaderMod.cbz_decoder.decodeJpegToGray8(src_jpg, if (jpg_scratch.len >= n) dst else dst[n..]);
-                return .{ .pixels = img.pixels, .width = img.width, .height = img.height };
+            const n = if (path.len > 0 and path[0] == '/')
+                self.sd_svc.readFile(path, dst) catch blk: {
+                    var nbuf: [12]u8 = undefined;
+                    break :blk try self.sd_svc.readFileToBuf(board.sd_storage.dir_camera, board.sd_storage.normalizeCameraPhotoName(path, &nbuf), dst);
+                }
+            else blk: {
+                var nbuf: [12]u8 = undefined;
+                break :blk try self.sd_svc.readFileToBuf(board.sd_storage.dir_camera, board.sd_storage.normalizeCameraPhotoName(path, &nbuf), dst);
+            };
+            if (comptime @hasDecl(CameraMod, "gallery_tools")) {
+                if (try CameraMod.gallery_tools.decodeEncodedPhoto(ReaderMod, dst, n, camJpegScratchBuf())) |img| {
+                    return .{ .pixels = img.pixels, .width = img.width, .height = img.height };
+                }
             }
             const hdr = board.sd_storage.parsePgmHeader(dst[0..n]) orelse return error.CorruptState;
             const px_len: usize = @as(usize, hdr.width) * @as(usize, hdr.height);
@@ -889,11 +888,11 @@ pub fn MediaHooks(
             const self: *Owner = @ptrCast(@alignCast(raw orelse return error.NotMounted));
             if (!self.sd_svc.isMounted()) return error.SdNotMounted;
             self.rebindIoPtrs();
-            var nbuf: [12]u8 = undefined;
-            const fname = board.sd_storage.normalizeCameraPhotoName(path, &nbuf);
             var full_buf: [64]u8 = undefined;
-            const full_path = joinDirAndFile(&full_buf, board.sd_storage.dir_camera, fname) orelse
-                return error.InvalidPath;
+            const full_path = if (path.len > 0 and path[0] == '/') path else blk: {
+                var nbuf: [12]u8 = undefined;
+                break :blk joinDirAndFile(&full_buf, board.sd_storage.dir_camera, board.sd_storage.normalizeCameraPhotoName(path, &nbuf)) orelse return error.InvalidPath;
+            };
             _ = try self.sd_svc.deleteFile(full_path);
             self.sd_photos_count -|= 1;
             self.sd_saves_count +|= 1;
@@ -976,8 +975,12 @@ pub fn MediaHooks(
                 loaded += 1;
             }
             camera_app.gal.count = loaded;
+            if (comptime @hasField(@TypeOf(camera_app.gal), "total_sd_photos")) {
+                camera_app.gal.page_offset = 0;
+                camera_app.gal.total_sd_photos = @max(items.len, loaded);
+            }
             camera_app.gal.next_photo_id = max_id +| 1;
-            self.sd_photos_count = @intCast(loaded);
+            self.sd_photos_count = @intCast(items.len);
         }
     };
 }

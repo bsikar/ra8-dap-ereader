@@ -7,6 +7,7 @@
 //! never imports `board`. Uses the mounted volume's own `io` as the `BlockIo`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const hooks = @import("root.zig");
 
 const FileError = hooks.FileError;
@@ -22,12 +23,14 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
 
     return struct {
         const Self = @This();
+        const list_cap: usize = if (builtin.os.tag == .freestanding) 192 else hooks.max_dir_entries;
 
         vol: ?VolPtr = null,
         block_io: ?BlockIo = null,
         on_mutated_ctx: ?*anyopaque = null,
         on_mutated_fn: ?*const fn (ctx: ?*anyopaque) void = null,
-        items: [hooks.max_dir_entries]Item = undefined,
+        items: [list_cap]Item = undefined,
+        copy_scratch: [512]u8 = undefined,
 
         /// Register an optional callback invoked after every successful write/delete/rename/move/mkdir
         /// so the host can flush caches and refresh storage stats immediately.
@@ -52,9 +55,7 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
             self.block_io = null;
         }
 
-        /// Hook for `FilesApp.attachFileOps` / `FilesApp.attachFsBackend`. File
-        /// deletion reports `error.Unsupported` because `SdFileOps` only removes
-        /// empty directories.
+        /// Hook for `FilesApp.attachFileOps` / `FilesApp.attachFsBackend`.
         pub fn hook(self: *Self) hooks.FileOpsHook {
             return .{
                 .ctx = self,
@@ -64,6 +65,10 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
                 .delete_entry = deleteEntry,
                 .mkdir = mkdir,
                 .rmdir = rmdir,
+                .rmdir_recursive = if (comptime @hasDecl(Ops, "removeDirRecursive")) rmdirRecursive else null,
+                .copy_entry = if (comptime @hasDecl(Ops, "copyFileAtomic")) copyEntry else null,
+                .storage_space = if (comptime @hasDecl(Ops, "queryStorageSpace")) storageSpace else null,
+                .count_dir = if (comptime @hasDecl(Ops, "countDirEntries")) countDir else null,
             };
         }
 
@@ -86,7 +91,12 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
             const b = try boundOf(ctx);
             const n = @min(out.len, self.items.len);
             const got = Ops.listDirEntries(b.vol, b.io, dir_path, self.items[0..n], .name) catch |err| return mapErr(err);
-            for (got, 0..) |*it, i| out[i] = FileEntry.init(it.name(), it.size_bytes, it.is_dir);
+            for (got, 0..) |*it, i| {
+                var fe = FileEntry.init(it.name(), it.size_bytes, it.is_dir);
+                if (comptime @hasField(Item, "mod_date")) fe.mod_date = it.mod_date;
+                if (comptime @hasField(Item, "mod_time")) fe.mod_time = it.mod_time;
+                out[i] = fe;
+            }
             return got.len;
         }
 
@@ -114,12 +124,33 @@ pub fn SdFileOpsBackend(comptime Ops: type) type {
         fn rmdir(ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void {
             const self = try selfOf(ctx);
             const b = try boundOf(ctx);
-            if (comptime @hasDecl(Ops, "removeDirRecursive")) {
-                Ops.removeDirRecursive(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
-            } else {
-                Ops.removeEmptyDir(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
-            }
+            Ops.removeEmptyDir(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
             self.notifyMutated();
+        }
+
+        fn rmdirRecursive(ctx: ?*anyopaque, dir_path: []const u8, folder_name: []const u8) FileError!void {
+            const self = try selfOf(ctx);
+            const b = try boundOf(ctx);
+            Ops.removeDirRecursive(b.vol, b.io, dir_path, folder_name) catch |err| return mapErr(err);
+            self.notifyMutated();
+        }
+
+        fn copyEntry(ctx: ?*anyopaque, src_dir: []const u8, src_name: []const u8, dst_dir: []const u8, dst_name: []const u8) FileError!void {
+            const self = try selfOf(ctx);
+            const b = try boundOf(ctx);
+            Ops.copyFileAtomic(b.vol, b.io, src_dir, src_name, dst_dir, dst_name, &self.copy_scratch) catch |err| return mapErr(err);
+            self.notifyMutated();
+        }
+
+        fn storageSpace(ctx: ?*anyopaque) FileError!hooks.StorageSpace {
+            const b = try boundOf(ctx);
+            const sp = Ops.queryStorageSpace(b.vol, b.io) catch |err| return mapErr(err);
+            return .{ .free_bytes = sp.free_bytes, .total_bytes = sp.total_bytes };
+        }
+
+        fn countDir(ctx: ?*anyopaque, dir_path: []const u8) FileError!u16 {
+            const b = try boundOf(ctx);
+            return Ops.countDirEntries(b.vol, b.io, dir_path, hooks.max_dir_entries) catch |err| return mapErr(err);
         }
 
         fn deleteEntry(ctx: ?*anyopaque, dir_path: []const u8, entry_name: []const u8, is_dir: bool) FileError!void {
@@ -266,4 +297,79 @@ test "sd_backend bridges SdFileOps-shaped ops onto FileOpsHook with honest error
     app.refreshDir(true);
     try std.testing.expect(!app.sd_mounted);
     try std.testing.expectEqual(@as(usize, 0), app.entry_count);
+}
+
+test "sd_backend auto-wires optional removeDirRecursive, copyFileAtomic, queryStorageSpace, countDirEntries, and mod timestamps" {
+    const RichItem = struct {
+        name_buf: [16]u8 = @splat(0),
+        name_len: u8 = 0,
+        size_bytes: u32 = 0,
+        mod_date: u16 = 0,
+        mod_time: u16 = 0,
+        is_dir: bool = false,
+        fn name(self: *const @This()) []const u8 {
+            return self.name_buf[0..self.name_len];
+        }
+    };
+    const RichOps = struct {
+        const Error = MockOps.Error;
+        const Sort = MockOps.Sort;
+        const Space = struct { free_bytes: u64, total_bytes: u64 };
+        pub fn listDirEntries(vol: *MockVol, _: MockIo, _: []const u8, out: []RichItem, _: Sort) Error![]RichItem {
+            try vol.step();
+            out[0] = .{ .name_len = 5, .size_bytes = 0, .mod_date = ((2026 - 1980) << 9) | (4 << 5) | 12, .mod_time = (10 << 11), .is_dir = true };
+            @memcpy(out[0].name_buf[0..5], "BOOKS");
+            return out[0..1];
+        }
+        pub fn renameEntry(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8, _: []const u8) Error!void {
+            try vol.step();
+        }
+        pub fn moveEntry(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8, _: []const u8) Error!void {
+            try vol.step();
+        }
+        pub fn createDir(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8) Error!void {
+            try vol.step();
+        }
+        pub fn removeEmptyDir(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8) Error!void {
+            try vol.step();
+        }
+        pub fn removeDirRecursive(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8) Error!void {
+            vol.rmdir_calls += 1;
+            try vol.step();
+        }
+        pub fn copyFileAtomic(vol: *MockVol, _: MockIo, _: []const u8, _: []const u8, _: []const u8, _: []const u8, scratch: []u8) Error!void {
+            if (scratch.len == 0) return error.DiskFull;
+            try vol.step();
+        }
+        pub fn queryStorageSpace(vol: *MockVol, _: MockIo) Error!Space {
+            try vol.step();
+            return .{ .free_bytes = 1024, .total_bytes = 4096 };
+        }
+        pub fn countDirEntries(vol: *MockVol, _: MockIo, _: []const u8, _: u16) Error!u16 {
+            try vol.step();
+            return 7;
+        }
+    };
+
+    const Bridge = SdFileOpsBackend(RichOps);
+    var vol = MockVol{ .io = undefined };
+    vol.io = .{ .ptr = &vol, .isCardInserted = MockVol.cardInserted };
+    var bridge: Bridge = .{};
+    bridge.bind(&vol, vol.io);
+    const h = bridge.hook();
+
+    try std.testing.expect(h.rmdir_recursive != null);
+    try std.testing.expect(h.copy_entry != null);
+    try std.testing.expect(h.storage_space != null);
+    try std.testing.expect(h.count_dir != null);
+
+    var out: [2]FileEntry = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try h.list_dir.?(h.ctx, "/", &out));
+    try std.testing.expectEqual(@as(u16, ((2026 - 1980) << 9) | (4 << 5) | 12), out[0].mod_date);
+    try std.testing.expectEqual(@as(u16, 7), try h.count_dir.?(h.ctx, "/BOOKS"));
+    const sp = try h.storage_space.?(h.ctx);
+    try std.testing.expectEqual(@as(u64, 1024), sp.free_bytes);
+    try h.copy_entry.?(h.ctx, "/", "a.txt", "/BOOKS", "a.txt");
+    try h.rmdir_recursive.?(h.ctx, "/", "BOOKS");
+    try std.testing.expectEqual(@as(u32, 1), vol.rmdir_calls);
 }

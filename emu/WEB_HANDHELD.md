@@ -48,6 +48,8 @@ Key flags:
 | `--token <secret>` | *(none)* | Enable Bearer + `HttpOnly` cookie auth (strongly recommended off-loopback) |
 | `--sd-image <path>` | *(none)* | Mount a host FAT32 microSD `.img` file on `SDHI1` directly via disk-backed `pread`/`pwrite` (supports 4 GiB+ sparse images with zero RAM spike) |
 | `--sd-writable` | *(off)* | Allow direct disk-backed writes and streaming FAT32 uploads up to 4 GB (`4_000_000_000` bytes, capped by image capacity) on `--sd-image` |
+| `--sd-new <spec>` | *(none)* | Create/format a fresh FAT32 virtual microSD volume (e.g. `fat32:EREADER`) |
+| `--cam-image <path>` | *(none)* | Preload a host PGM grayscale frame into the virtual `IMX708` CEU camera sensor |
 | `--cpu0 <elf>` | *(none)* | Initial Cortex-M85 (`cpu0`) ELF image to boot |
 | `--cpu1 <elf>` | *(none)* | Optional Cortex-M33 (`cpu1`) companion ELF image |
 
@@ -101,27 +103,51 @@ run `python3 tools/push_elf_web.py --selftest` for an offline in-process test.
    `viewport-fit=cover`, `env(safe-area-inset-*)` padding, and `>= 44x44px`
    coarse-pointer touch targets so the virtual E-Ink bezel fills the screen
    cleanly without browser chrome overlap.
-3. **Interact with the E-Ink panel:**
-   Tap, long-press, or swipe directly on the `1072x1448` canvas. Pointer events
-   map directly to integer `0..1071 x 0..1447` `TT21100` touch coordinates
-   (`touch-action: none` is scoped strictly to the canvas). Frontlight cool/warm
+3. **Interact with the E-Ink panel & bezel:**
+   Tap, long-press, swipe, or multi-touch (up to 10 contacts, `TT21100` IDs `0..9`)
+   directly on the `1072x1448` canvas. On desktop, hold `Ctrl` + mouse wheel to
+   simulate a 2-finger pinch-zoom gesture at the cursor. Frontlight cool/warm
    tint updates automatically from `X-Frontlight-Cool` and `X-Frontlight-Warm`
    frame headers.
-4. **Use hardware buttons and sensors:**
+   - **Top bezel:** labels the front optical ambient light sensor **`ALS (OPT4001)`**
+     on the top-left and renders live virtual status LEDs (**`PWR`**, **`CHG`**,
+     **`FLASH`**, **`FAULT`**) on the top-right.
+   - **Bottom bezel edge:** mirrors the Rev 1.1 enclosure port layout with
+     clickable labels for **`4.4 BAL`** (4.4 mm balanced jack), **`3.5 SE`**
+     (3.5 mm single-ended + CTIA mic), recessed **`MIC`** (onboard MEMS microphone
+     with acoustic mesh guard cue), **`USB-C PD (>=20W)`** (Port 1 charging &
+     Desktop +/-12V HV supply), and **`USB-C DATA/DAC`** (Port 2 PC transfer &
+     XMOS XU316 USB-DAC).
+4. **Use hardware buttons, chords, shortcuts, and sensors:**
    - The bottom thumb bar provides quick access to `Page <`, `Page >`, `Vol -`,
-     `Vol +`, `Audio`, `Upload`, and `Controls`.
+     `Vol +`, `Shutter`, `Power` (tap 80 ms / hold >= 600 ms for 1500 ms), `Audio`,
+     `Upload`, and `Controls`. All 5 side buttons use `pointerdown`/`pointerup`
+     (`button.set`) so long-press works naturally.
+   - Click **`?`** in the top bar (or press `?` on the keyboard) to view the full
+     desktop Keyboard Shortcuts & Gestures legend (`ArrowLeft/Right`, `ArrowUp/Down`,
+     `+/-`, `C` shutter, `P`/`Shift+P` power, `G` GC16 Refresh chord, `K` Play/Pause
+     chord, `M` audio, `Space` pause/resume, `U` upload, `H` controls, `Ctrl+Wheel`
+     pinch). Modifier chords (`Ctrl`/`Meta`/`Alt`) are never hijacked.
    - Tap **Controls** to open the Hardware & Sensors slide-over drawer:
-     hardware button presses, power short (80 ms) / long (1500 ms) / cold cycle,
-     magnetic cover open/closed, 3.5 mm SE and 4.4 mm balanced headphone jacks,
-     microSD card presence, `OPT4001` ambient lux, `LIS2DTW12` orientation,
-     battery SoC, USB-PD contract (`0V`, `5V 3A`, `20V 3A`), audio zone
-     temperature, fault clearing, and live telemetry.
-5. **Upload firmware ELFs and SD card content:**
-   Tap **Upload** to hot-swap `cpu0.elf` / `cpu1.elf` (with optional automatic
-   reboot), upload `.epub`, `.cbz`, `.rbook`, `.flac`, `.mp3`, `.wav`, `.rdic`,
-   `.ttf`, or `.fwapp` files into `BOOKS/`, `MUSIC/`, `DICTS/`, `FONTS/`,
-   `APPS/`, or a custom subfolder, inspect
-   the live SD directory listing, or click **Reboot** / **Pause** / **Resume**.
+     holdable hardware buttons with a **Hold Mode** toggle + explicit chord buttons
+     (`GC16 Refresh (Prev+Next)`, `Play/Pause (Vol-+Vol+)`) and pinch simulators,
+     power short/long/cycle, Hall magnetic cover open/closed (decoupled from
+     accelerometer Face Up/Down), 3.5 mm SE and 4.4 mm balanced headphone jacks,
+     TRRS inline mic button & 1 kHz mic tone, microSD card presence, Ambient Light
+     Sensor (`OPT4001`), Orientation (`LIS2DTW12`), Battery SoC + Current slider
+     (`MAX17261`), dual USB-C ports (`USB-C PD` `0V/5V/9V/12V/15V/20V` + Port 2
+     Data/DAC `XU316` stream), all 4 thermal zones (Audio `TMP1075`, E-Ink panel
+     `TPS651851`, Board `LIS2DTW12`, Battery `MAX17261/BQ25798`), a collapsible
+     **Fault Injection & Radio Lab** (Wi-Fi/BT/wet-port/moisture/I2C/drop/AF),
+     fault clearing, and live telemetry.
+5. **Upload firmware ELFs, SD card content, and camera scenes:**
+   Tap **Upload** to hot-swap `cpu0.elf` / `cpu1.elf` (with per-read idle timeout
+   for slow links and optional automatic reboot), upload `.epub`, `.cbz`, `.rbook`,
+   `.flac`, `.mp3`, `.wav`, `.rdic`, `.ttf`, or `.fwapp` files into `BOOKS/`,
+   `MUSIC/`, `DICTS/`, `FONTS/`, `APPS/`, or a custom subfolder, upload any browser
+   photo (`.png`, `.jpg`, `.webp`, `.bmp`, or `.pgm`) into the virtual `IMX708`
+   camera sensor via `POST /api/camera/image`, inspect the live SD directory
+   listing, or click **Reboot** / **Pause** / **Resume**.
 6. **Enable live WebAudio:**
    Tap **Audio** in the bottom thumb bar. Because iOS Safari requires a direct
    user gesture to unlock `AudioContext`, audio starts muted until tapped and
@@ -194,10 +220,11 @@ or `Cookie: ra8_web_token=<token>`.
 | `GET /api/status` | *(none)* | `200 application/json` | Loaded ELF names/sizes, `paused`, `refresh_count`, `audio_seq`, telemetry items, active faults, SD summary (`present`, `mounted`, `capacity_bytes`, `file_count`, `total_bytes`, `max_upload_bytes`, `disk_backed`) |
 | `GET /api/frame` | Optional `?after=<gen>` | `200 image/png` or `304 Not Modified` | `1072x1448` grayscale PNG with headers `X-Epd-Refresh`, `X-Epd-Width`, `X-Epd-Height`, `X-Frontlight-Cool`, `X-Frontlight-Warm` |
 | `GET /api/events` | *(none)* | `200 text/event-stream` | Server-Sent Events pushing JSON refresh, telemetry, and `audio_seq` updates plus `: keepalive` comments |
-| `POST /api/touch` | JSON `{"action":"down"\|"move"\|"up"\|"tap","x":0..1071,"y":0..1447,"ms"?:u32}` | `200 application/json` | Injects `TT21100` panel touch event; out-of-range coordinates return `400` |
-| `POST /api/control` | JSON `{"cmd":"<knob>","arg":"<value>"}` | `200 application/json` | Dispatches any `parts/board_controls.zig` knob (`button.press`, `button.set`, `power.button_ms`, `power.cycle`, `als.lux`, `accel.orientation`, `cover.set`, `battery.set`, `pd.contract`, `amp.jack`, `thermal.temp_mc`, `sd.present`, `faults.clear`) |
-| `POST /api/elf` | `?slot=cpu0\|cpu1&name=<file>&reboot=0\|1`; raw ELF bytes | `200 application/json` | Hot-swaps `cpu0` or `cpu1` ELF (`<= 16 MiB`, requires `\x7fELF` magic; returns `400`/`413` on invalid magic/size) |
-| `POST /api/sd/upload` | `?path=<rel/path>`; raw file bytes | `200 application/json` | Streams a file in 64 KiB chunks into the virtual FAT32 microSD (`<= sd.max_upload_bytes`: `32 MiB` in-memory or up to `4 GB` on writable `--sd-image`; rejects `..`, leading `/`, `\`, NUL bytes) |
+| `POST /api/touch` | JSON `{"action":"down"\|"move"\|"up"\|"cancel"\|"tap","x":0..1071,"y":0..1447,"id"?:0..9,"ms"?:u32}` | `200 application/json` | Injects `TT21100` multi-touch event (up to 10 contact IDs `0..9`); out-of-range coordinates or IDs return `400` |
+| `POST /api/control` | JSON `{"cmd":"<knob>","arg":"<value>"}` | `200 application/json` | Dispatches any `parts/board_controls.zig` knob (`button.press`, `button.set`, `button.chord`, `power.button_ms`, `power.cycle`, `als.lux`, `accel.orientation`, `cover.set`, `battery.set`, `pd.contract`, `pd_b.contract`, `amp.jack`, `adc.headset_btn`, `adc.mic_tone`, `thermal.temp_mc`, `thermal.epd_temp_c`, `thermal.board_temp_mc`, `thermal.battery_temp_mc`, `sd.present`, `faults.clear`, etc.) |
+| `POST /api/elf` | `?slot=cpu0\|cpu1&name=<file>&reboot=0\|1`; raw ELF bytes | `200 application/json` | Hot-swaps `cpu0` or `cpu1` ELF (`<= 16 MiB`, per-read idle timeout, requires `\x7fELF` magic; returns `400`/`413` on invalid magic/size) |
+| `POST /api/sd/upload` | `?path=<rel/path>`; raw file bytes | `200 application/json` | Streams a file in 64 KiB chunks into the virtual FAT32 microSD (`<= sd.max_upload_bytes`: `32 MiB` in-memory or up to `4 GB` on writable `--sd-image`; rejects traversal with `400` and disk-full with `507 Insufficient Storage`) |
+| `POST /api/camera/image` | Optional `?clear=1`; raw binary `P5`/`P2` PGM bytes (`<= 8 MiB`) | `200 application/json` | Loads a host grayscale scene into the virtual `IMX708` CEU camera sensor (persists across reboots; empty body or `?clear=1` reverts to synthetic optics) |
 | `GET /api/sd/list` | *(none)* | `200 application/json` | Lists files and sizes currently stored on the virtual microSD |
 | `POST /api/reboot` | *(empty)* | `200 application/json` | Reboots the dual-core session using the currently loaded ELF images |
 | `POST /api/pause` | *(empty)* | `200 application/json` | Pauses the simulation pump without dropping state |

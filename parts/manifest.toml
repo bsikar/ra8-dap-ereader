@@ -95,7 +95,7 @@ source = "es9039q2m.zig"
 bus = "i2c:riic0@0x48+ssie:ssie1"
 mpn = "ESS ES9039Q2M"
 pins = "AUDIO_DIG_EN(P712),AUDIO_AUX_EN(P107),AUDIO_FAULT_N(P008/IRQ12-DS),SSIDATA1_B(P700),SSILRCK1_B(P701),SSIBCK1_B(P702)"
-isolator = "PCA9306DCUR (U404 + U424)"
+isolator = "TCA9617BDCUR (U404) + PCA9306DCUR (U424)"
 notes = "Reference stereo DAC on I2C_SENS (RIIC0) + SSIE1 TX PCM analyzer (RMS/peak/SNR/DC-fault)"
 
 [[part]]
@@ -104,8 +104,8 @@ kind = "custom"
 source = "tlv320adc5120.zig"
 bus = "i2c:riic0@0x4E+ssie:ssie1"
 mpn = "TI TLV320ADC5120IRTER"
-pins = "AUDIO_DIG_EN(P712),AUDIO_ADC_INT_N(P908),XU_I2S_BCK/LRCK/AUDIO_ADC_DATA(U400)"
-isolator = "PCA9306DCUR (U404)"
+pins = "AUDIO_DIG_EN(P712),AUDIO_ADC_INT_N(PC13/IRQ1),XU_I2S_BCK/LRCK/AUDIO_ADC_DATA(U400)"
+isolator = "TCA9617BDCUR (U404)"
 notes = "2-ch 120dB audio ADC on I2C_SENS (RIIC0); silicon PCM routes to XU316 (SSIE1 RX hook is emulator-bridge only)"
 
 [[part]]
@@ -124,7 +124,7 @@ source = "xu316.zig"
 bus = "i2c:riic0@0x42"
 mpn = "XMOS XU316-1024-QF60B-C24"
 pins = "XU_CORE_EN(PB00),XU_RESET_N(P710),XU_CLK_SEL(P711),XU_INT_N(P012/IRQ15),USB_HUB_RESET_N(PD07)"
-isolator = "PCA9306DCUR (U404)"
+isolator = "TCA9617BDCUR (U404)"
 notes = "USB Audio Class 2.0 (UAC2) bridge control target on I2C_SENS (RIIC0)"
 
 [[part]]
@@ -161,7 +161,7 @@ name = "pca9306"
 kind = "custom"
 source = "pca9306.zig"
 bus = "i2c:isolator"
-mpn = "TI PCA9306DCUR (U301/U304/U328/U404/U424)"
+mpn = "TI PCA9306DCUR (U301/U304/U328/U424) + TI TCA9617BDCUR (U404)"
 pins = "PERIPH_5V_EN(P501),TP_PWR_EN(P502),CAM_PWR_EN(P415),AUDIO_DIG_EN(P712),AUDIO_AUX_EN(P107)"
 notes = "Zero-back-power I2C bus isolators guarding PMIC, Touch, Camera, and Audio domains"
 
@@ -207,7 +207,7 @@ kind = "custom"
 source = "tmp1075.zig"
 bus = "i2c:riic2@0x49"
 mpn = "TI TMP1075DGKR"
-pins = "AUDIO_THERM_ALERT_N(P108)"
+pins = "AUDIO_THERM_ALERT_N(P805/IRQ30)"
 notes = "Audio hot-zone digital temperature sensor on I2C_PWR (RIIC2)"
 
 [[part]]

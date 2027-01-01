@@ -65,12 +65,12 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
     try std.testing.expect(fl_cool.setDutyBps(4000));
     try std.testing.expect(fl_warm.setDutyBps(7500));
     const gpt10 = hal_mmio.timers.gptBase(10) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 4000), pwm_trace.gtccra);
-    try std.testing.expectEqual(@as(u32, 7500), pwm_trace.gtccrb);
+    try std.testing.expectEqual(@as(u32, 3840), pwm_trace.gtccra);
+    try std.testing.expectEqual(@as(u32, 7200), pwm_trace.gtccrb);
     // Changing cool channel again must leave GTCCRB (warm) completely untouched!
     try std.testing.expect(fl_cool.setDutyBps(2000));
-    try std.testing.expectEqual(@as(u32, 2000), pwm_trace.gtccra);
-    try std.testing.expectEqual(@as(u32, 7500), pwm_trace.gtccrb);
+    try std.testing.expectEqual(@as(u32, 1920), pwm_trace.gtccra);
+    try std.testing.expectEqual(@as(u32, 7200), pwm_trace.gtccrb);
     // First write unlocked GTWP (0xA500), last write re-locked GTWP (0xA501).
     try std.testing.expectEqual(gpt10 + hal_mmio.timers.off_gtwp, pwm_trace.ops[0].addr);
     try std.testing.expectEqual(hal_mmio.timers.gtwp_unlock, pwm_trace.ops[0].val);
@@ -88,10 +88,10 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
     const bound_cool = fl_cool.bind(PwmTrait);
     try std.testing.expectError(error.InvalidFrequency, bound_cool.vtable.setFrequencyHz(bound_cool.ptr, 0));
     try std.testing.expectError(error.InvalidFrequency, bound_cool.vtable.setFrequencyHz(bound_cool.ptr, bsp_bindings.HardwareFrontlightPwm.max_freq_hz + 1));
-    try bound_cool.vtable.setFrequencyHz(bound_cool.ptr, 25_000); // period = 5000, 20% = 1000
-    try std.testing.expectEqual(@as(u32, 5000), fl_cool.period_counts);
-    try std.testing.expectEqual(@as(u32, 1000), pwm_trace.gtccra);
-    try std.testing.expectEqual(@as(u32, 7500), pwm_trace.gtccrb);
+    try bound_cool.vtable.setFrequencyHz(bound_cool.ptr, 40_000); // 240 MHz / 40 kHz = 6000, 20% = 1200
+    try std.testing.expectEqual(@as(u32, 6000), fl_cool.period_counts);
+    try std.testing.expectEqual(@as(u32, 1200), pwm_trace.gtccra);
+    try std.testing.expectEqual(@as(u32, 7200), pwm_trace.gtccrb);
 
     // 4. RIIC HUM Ch 39.3.2 reset/config ordering + read-address NACK detection & STOP.
     var riic_trace: TraceMmio = .{};

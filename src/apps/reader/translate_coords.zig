@@ -140,6 +140,8 @@ pub fn textSizeToPx(size: fw_translate.overlay.TextSize) u8 {
         .size_1 => 18,
         .ui_30 => 16,
         .ui_26, .default => 14,
+        .ui_20 => 12,
+        .ui_16 => 10,
     };
 }
 

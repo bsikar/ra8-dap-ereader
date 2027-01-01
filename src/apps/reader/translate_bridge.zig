@@ -119,7 +119,17 @@ pub fn nmtModelPathFor(src: overlay.Language) []const u8 {
         .ja_en => nmt_ja_en_model_path,
         .ko_en => nmt_ko_en_model_path,
         .zh_en => nmt_zh_en_model_path,
-        .none => default_nmt_model_path,
+        .none,
+        .es_en,
+        .fr_en,
+        .de_en,
+        .en_es,
+        .en_fr,
+        .en_de,
+        .en_ja,
+        .en_ko,
+        .en_zh,
+        => default_nmt_model_path,
     };
 }
 

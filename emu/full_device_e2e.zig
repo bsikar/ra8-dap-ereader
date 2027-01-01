@@ -878,9 +878,15 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     try tapAndSettle(sess, mounted, state, &started, false, 858, 156, 2); // BT SCAN
     try tapAndSettle(sess, mounted, state, &started, false, 536, 270, 2); // Device 0 -> AT+A2DPCONN
     try std.testing.expect(state.bt.isConnected());
-    try tapAndSettle(sess, mounted, state, &started, false, 734, 488, 1); // aptX HD pill
+    // 7-pill BT codec bar (SBC, AAC, aptX, aptX HD, aptX Adaptive, aptX Lossless, LDAC):
+    // pill centers at x = 109, 251, 393, 535, 677, 819, 961 (y = 488).
+    try tapAndSettle(sess, mounted, state, &started, false, 535, 488, 1); // aptX HD pill
     try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.aptx_hd, state.bt.active_codec);
-    try tapAndSettle(sess, mounted, state, &started, false, 932, 488, 1); // LDAC pill
+    try tapAndSettle(sess, mounted, state, &started, false, 677, 488, 1); // aptX Adaptive pill
+    try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.aptx_adaptive, state.bt.active_codec);
+    try tapAndSettle(sess, mounted, state, &started, false, 819, 488, 1); // aptX Lossless pill
+    try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.aptx_lossless, state.bt.active_codec);
+    try tapAndSettle(sess, mounted, state, &started, false, 961, 488, 1); // LDAC pill
     try std.testing.expectEqual(board.ics.fsc_bt1058.BtCodec.ldac, state.bt.active_codec);
     try maybeDumpStage8(state, "12_settings_bt_codecs");
 

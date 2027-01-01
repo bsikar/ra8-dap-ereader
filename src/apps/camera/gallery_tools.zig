@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap Camera & Gallery imaging utilities:
+//! Zero-heap Zig Camera & Gallery imaging utilities:
 //! - Aspect-ratio preserving letterbox/pillarbox geometry (`fitAspectRect`)
 //! - Digital zoom & pan crop rectangle math (`zoomCropRect`)
 //! - Bayer RGGB8 centered digital-zoom crop (`cropRggbBayerInPlace`)

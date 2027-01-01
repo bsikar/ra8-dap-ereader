@@ -225,7 +225,7 @@ pub fn draw(state: *const OobeState, ctx: RenderCtx) void {
         "Comfort & Buttons",
     };
     const subs = [_][]const u8{
-        "Choose simple everyday labels or audiophile readouts.",
+        "Choose simple everyday labels or technical audio readouts.",
         "Pick a comfortable paper look and frontlight preset.",
         "Set your Wi-Fi country (channels 1-14) and timezone.",
         "Right edge (top-bottom): Power, Vol+/-, Page </>, Shutter.",
@@ -240,7 +240,7 @@ pub fn draw(state: *const OobeState, ctx: RenderCtx) void {
 
     switch (sidx) {
         0 => {
-            drawOptionRow(ctx, lo.opt_rects[0], "Interface Mode", if (state.simple_mode) "Simple (Recommended)" else "Advanced / Audiophile", state.simple_mode);
+            drawOptionRow(ctx, lo.opt_rects[0], "Interface Mode", if (state.simple_mode) "Simple (Recommended)" else "Advanced / Technical", state.simple_mode);
             drawOptionRow(ctx, lo.opt_rects[1], "Volume Scale", if (state.volume_0_100) "0 - 100" else "Decibels (dB)", state.volume_0_100);
             drawOptionRow(ctx, lo.opt_rects[2], "Temperature Units", if (state.temp_fahrenheit) "Fahrenheit (F)" else "Celsius (C)", state.temp_fahrenheit);
             drawOptionRow(ctx, lo.opt_rects[3], "Clock Format", if (state.clock_24h) "24-Hour (14:30)" else "12-Hour (2:30 PM)", state.clock_24h);

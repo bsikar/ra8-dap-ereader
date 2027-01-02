@@ -84,6 +84,15 @@ pub fn validateAll() ValidationError!void {
 
         for (pinmux.entries[i + 1 ..]) |other| {
             if (std.mem.eql(u8, entry.signal, other.signal)) return error.DuplicateSignalName;
+            if (entry.schematic_signal_alias) |a| {
+                if (std.mem.eql(u8, a, other.signal)) return error.DuplicateSignalName;
+                if (other.schematic_signal_alias) |oa| {
+                    if (std.mem.eql(u8, a, oa)) return error.DuplicateSignalName;
+                }
+            }
+            if (other.schematic_signal_alias) |oa| {
+                if (std.mem.eql(u8, entry.signal, oa)) return error.DuplicateSignalName;
+            }
         }
 
         if (entry.irq) |irq| {
@@ -181,11 +190,12 @@ pub fn validateAll() ValidationError!void {
         return error.MemoryPinMismatch;
     }
 
-    // 6. Power rail GPIO enables must reference real pinmux signals.
-    for (power.rails) |rail| {
-        if (rail.enable_gpio) |sig_name| {
-            if (pinmux.findBySignal(sig_name) == null) return error.RailEnableSignalMissing;
-        }
+    // 6. Power rail enables & budget reconciliation (25 power_budget.json + 6 schematic sub-rails = 31).
+    try validatePowerRails(&power.rails);
+    if (power.countRailsByOrigin(.power_budget_json) != 25 or
+        power.countRailsByOrigin(.schematic_subrail) != 6)
+    {
+        return error.RailEnableSignalMissing;
     }
 
     // 7. EPD D0..D7 + EPD_SPH must all reside on Port 9 for atomic DMAC PCNTR3 updates.
@@ -307,6 +317,45 @@ pub fn validatePinSlice(entries: []const pinmux.PinMuxEntry) ValidationError!voi
     for (entries, 0..) |entry, i| {
         for (entries[i + 1 ..]) |other| {
             if (std.mem.eql(u8, entry.signal, other.signal)) return error.DuplicateSignalName;
+            if (entry.schematic_signal_alias) |a| {
+                if (std.mem.eql(u8, a, other.signal)) return error.DuplicateSignalName;
+                if (other.schematic_signal_alias) |oa| {
+                    if (std.mem.eql(u8, a, oa)) return error.DuplicateSignalName;
+                }
+            }
+            if (other.schematic_signal_alias) |oa| {
+                if (std.mem.eql(u8, entry.signal, oa)) return error.DuplicateSignalName;
+            }
+        }
+    }
+}
+
+pub fn validatePowerRails(rail_slice: []const power.RailSpec) ValidationError!void {
+    for (rail_slice, 0..) |rail, i| {
+        for (rail_slice[i + 1 ..]) |other| {
+            if (std.mem.eql(u8, rail.name, other.name)) return error.DuplicateSignalName;
+        }
+        switch (rail.enable_kind) {
+            .always_on_or_passive => {
+                if (rail.enable_gpio != null or rail.secondary_enable_gpio != null) {
+                    return error.RailEnableSignalMissing;
+                }
+            },
+            .mcu_gpio => {
+                const sig_name = rail.enable_gpio orelse return error.RailEnableSignalMissing;
+                if (pinmux.findBySignal(sig_name) == null) return error.RailEnableSignalMissing;
+                if (rail.secondary_enable_gpio) |sec_name| {
+                    if (pinmux.findBySignal(sec_name) == null) return error.RailEnableSignalMissing;
+                }
+            },
+            .board_supervisor_net => {
+                const net_name = rail.enable_gpio orelse return error.RailEnableSignalMissing;
+                if (!power.isBoardSupervisorEnable(net_name)) return error.RailEnableSignalMissing;
+                if (pinmux.findBySignal("POWER_KILL_N") == null) return error.RailEnableSignalMissing;
+                if (rail.secondary_enable_gpio) |sec_name| {
+                    if (pinmux.findBySignal(sec_name) == null) return error.RailEnableSignalMissing;
+                }
+            },
         }
     }
 }
@@ -467,4 +516,44 @@ test "validate fault injection: pin-mux signal/IRQ/coordinate conflicts and I2C 
     try std.testing.expectError(error.InvalidI2cAddress, validateI2cDevices(&.{bad_proxy}));
     bad_proxy.proxy_via_addr = 0x77; // valid 7-bit address but no device registered on I2C_PWR at 0x77
     try std.testing.expectError(error.InvalidI2cAddress, validateI2cDevices(&.{bad_proxy}));
+
+    // Schematic signal alias collision is rejected by validatePinSlice.
+    var alias_collision = pinmux.entries[1];
+    alias_collision.schematic_signal_alias = base_a.signal;
+    try std.testing.expectError(error.DuplicateSignalName, validatePinSlice(&.{ base_a, alias_collision }));
+
+    // Power rail validator rejects missing/unknown MCU enables, unknown supervisor nets,
+    // bogus secondary enables, unexpected enables on passive rails, and duplicate rail names.
+    try validatePowerRails(&power.rails);
+    const bad_mcu_en: power.RailSpec = .{ .name = "BAD_MCU", .regulator = "X", .enable_gpio = "NO_SUCH_PIN" };
+    try std.testing.expectError(error.RailEnableSignalMissing, validatePowerRails(&.{bad_mcu_en}));
+    const bad_sec_en: power.RailSpec = .{ .name = "BAD_SEC", .regulator = "X", .enable_gpio = "FL_COOL_PWM", .secondary_enable_gpio = "NO_SUCH_PIN" };
+    try std.testing.expectError(error.RailEnableSignalMissing, validatePowerRails(&.{bad_sec_en}));
+    const bad_sup_en: power.RailSpec = .{ .name = "BAD_SUP", .regulator = "X", .enable_gpio = "UNKNOWN_SUPERVISOR_NET", .enable_kind = .board_supervisor_net };
+    try std.testing.expectError(error.RailEnableSignalMissing, validatePowerRails(&.{bad_sup_en}));
+    const bad_passive: power.RailSpec = .{ .name = "BAD_AON", .regulator = "X", .enable_gpio = "SD_PWR_EN", .enable_kind = .always_on_or_passive };
+    try std.testing.expectError(error.RailEnableSignalMissing, validatePowerRails(&.{bad_passive}));
+    try std.testing.expectError(error.DuplicateSignalName, validatePowerRails(&.{ power.rails[0], power.rails[0] }));
+}
+
+test "board spec invariants match hardware BOM, power_budget.json, and ra8p1_pinmux.json" {
+    try std.testing.expectEqual(@as(usize, 199), pinmux.entries.len);
+    try std.testing.expectEqual(@as(usize, 17), i2c.devices.len);
+    try std.testing.expectEqual(@as(usize, 31), power.rails.len);
+
+    // Verify TPS2553DDBVR MPNs and key rail enable mappings.
+    try std.testing.expectEqualStrings("TPS2553DDBVR", power.findRail("PP5V_A").?.regulator);
+    try std.testing.expectEqualStrings("TPS2553DDBVR", power.findRail("PP5V_B").?.regulator);
+    try std.testing.expectEqualStrings("MAIN_PWR_EN", power.findRail("+3V3_SYS").?.enable_gpio.?);
+    try std.testing.expectEqualStrings("MAIN_PWR_EN", power.findRail("+1V8_SYS").?.enable_gpio.?);
+    try std.testing.expectEqualStrings("FLASH_STROBE", power.findRail("+3V3_FLASH").?.enable_gpio.?);
+    const fl = power.findRail("FL_LED_STRINGS").?;
+    try std.testing.expectEqualStrings("FL_COOL_PWM", fl.enable_gpio.?);
+    try std.testing.expectEqualStrings("FL_WARM_PWM", fl.secondary_enable_gpio.?);
+
+    // Verify PC03/PC04 netlist alias lookup resolves to exact ports and balls.
+    const mosi = pinmux.findBySignalOrSchematicAlias("INT_SD_MOSI") orelse return error.TestUnexpectedResult;
+    const miso = pinmux.findBySignalOrSchematicAlias("INT_SD_MISO") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(mosi.port.eql(mcu.PortId.init(0xC, 3)) and mosi.ball.eql(mcu.Ball.init('L', 1)));
+    try std.testing.expect(miso.port.eql(mcu.PortId.init(0xC, 4)) and miso.ball.eql(mcu.Ball.init('L', 3)));
 }

@@ -4,6 +4,11 @@
 //! Dual-port USB-C desk crossbar manager (`USB_PORT_SEL` PC10, `USB_PORTB_HUB_EN` P806,
 //! `USB_HUB_RESET_N` PD07, `USB_OTG_A_EN` PC09, `USB_OTG_B_EN` PC08, `USB_OTG_FAULT_N` PC11)
 //! plus freestanding USBHS Host UAC1/UAC2 Isochronous-IN microphone stack & descriptor parser.
+//!
+//! Hardware note: `U209A` (`PP5V_A`) and `U209B` (`PP5V_B`) are `TI TPS2553DDBVR` switches
+//! (active-HIGH `EN` via `USB_OTG_A_EN`/`USB_OTG_B_EN`, latch-off on overcurrent with wired-OR
+//! open-drain `USB_OTG_FAULT_N`). Clearing a hardware latch requires driving `EN` LOW before
+//! re-enabling after the fault condition is removed.
 
 const std = @import("std");
 const bsp_bindings = @import("bsp_bindings.zig");
@@ -207,11 +212,13 @@ pub const UsbCrossbarManager = struct {
 
         const fault_n = bsp_bindings.HardwareGpioPin.init(mmio, gpio.usb.otg_fault_n);
         const hs_ovr_n = bsp_bindings.HardwareGpioPin.init(mmio, gpio.usb.hs_ovrcura);
-        const otg_active = self.pins.otg_a_en or self.pins.otg_b_en or self.otg_host_requested;
+        const otg_active = self.pins.otg_a_en or self.pins.otg_b_en or self.otg_host_requested or
+            (self.port_b_mic_passthrough_requested and port_a.plug_present and port_b.plug_present);
         if (otg_active and (!fault_n.readHigh() or !hs_ovr_n.readHigh())) {
             self.otg_overcurrent_fault = true;
             self.otg_host_requested = false;
             self.overcurrent_count +|= 1;
+            // TPS2553DDBVR latch-off recovery requires driving EN LOW on both U209A and U209B.
             self.applyPins(mmio, pinsForMode(.idle));
             self.mode = .idle;
             return true;
@@ -494,6 +501,39 @@ test "UsbCrossbarManager routes Port B PC data when Port A is 65W PD brick and t
     try std.testing.expect(mgr.updateAndApply(mmio, port_a, port_b));
     try std.testing.expect(mgr.otg_overcurrent_fault);
     try std.testing.expectEqual(CrossbarMode.idle, mgr.mode);
+    try std.testing.expect(!mgr.pins.otg_b_en);
+
+    // TPS2553DDBVR latch-off recovery: while USB_OTG_FAULT_N remains LOW, clearing software fault
+    // and re-requesting OTG (or Port B mic passthrough) must keep EN LOW and re-latch fault.
+    mgr.clearOvercurrentFault();
+    mgr.setOtgHostRequested(true);
+    try std.testing.expect(mgr.updateAndApply(mmio, port_a, port_b));
+    try std.testing.expect(mgr.otg_overcurrent_fault);
+    try std.testing.expectEqual(CrossbarMode.idle, mgr.mode);
+    try std.testing.expect(!mgr.pins.otg_a_en and !mgr.pins.otg_b_en);
+
+    // Once EN LOW has reset the TPS2553DDBVR latch and USB_OTG_FAULT_N returns HIGH, OTG recovers.
+    mmio.write32(portc_pcntr2, @as(u32, 1) << gpio.usb.otg_fault_n.port.pin);
+    mgr.clearOvercurrentFault();
+    mgr.setOtgHostRequested(true);
+    try std.testing.expect(mgr.updateAndApply(mmio, port_a, port_b));
+    try std.testing.expect(!mgr.otg_overcurrent_fault);
+    try std.testing.expectEqual(CrossbarMode.standalone_otg_host_b, mgr.mode);
+    try std.testing.expect(mgr.pins.otg_b_en);
+
+    // Port B mic passthrough also enforces USB_OTG_FAULT_N gating before asserting USB_OTG_B_EN.
+    mgr.setOtgHostRequested(false);
+    mgr.port_b_mic_passthrough_requested = true;
+    try std.testing.expect(mgr.updateAndApply(mmio, port_a, port_b));
+    try std.testing.expectEqual(CrossbarMode.port_b_mic_passthrough, mgr.mode);
+    mmio.write32(portc_pcntr2, 0);
+    try std.testing.expect(mgr.updateAndApply(mmio, port_a, port_b));
+    try std.testing.expect(mgr.otg_overcurrent_fault);
+    try std.testing.expectEqual(CrossbarMode.idle, mgr.mode);
+    try std.testing.expect(!mgr.pins.otg_b_en);
+    mgr.clearOvercurrentFault();
+    try std.testing.expect(mgr.updateAndApply(mmio, port_a, port_b));
+    try std.testing.expect(mgr.otg_overcurrent_fault);
     try std.testing.expect(!mgr.pins.otg_b_en);
 }
 

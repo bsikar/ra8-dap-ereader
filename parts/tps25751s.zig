@@ -139,7 +139,7 @@ pub const Tps25751s = struct {
         }
     }
 
-    /// Update `PERIPH_5V_EN` (`P501`) powering `U209A`/`U209B` (`TPS2553` OTG 5V input).
+    /// Update `PERIPH_5V_EN` (`P501`) powering `U209A`/`U209B` (`TPS2553DDBVR` OTG 5V input).
     pub fn setPeriph5vEn(self: *Tps25751s, en: bool) void {
         self.periph_5v_en = en;
     }

@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const mcu = @import("mcu.zig");
+const power = @import("power.zig");
 
 pub const Ball = mcu.Ball;
 pub const PortId = mcu.PortId;
@@ -69,6 +70,7 @@ pub const DeviceSpec = struct {
     isolator: ?[]const u8 = null,
     proxy_via_bus: ?BusId = null,
     proxy_via_addr: ?u7 = null,
+    bom_class: power.BomClass = .pcba_smt,
 };
 
 pub const addr = struct {
@@ -182,13 +184,13 @@ pub const devices: [17]DeviceSpec = .{
     .{ .bus = .i2c_pwr, .name = "Audio Hot-Zone Temp Sensor", .mpn = "TMP1075DGKR", .address_7bit = addr.tmp1075, .bus_voltage_mv = 3300, .power_domain = "+3V3_MCU", .power_gated = false },
     .{ .bus = .i2c_pwr, .name = "EPD HV PMIC", .mpn = "TPS651851RSLR", .address_7bit = addr.tps651851, .alt_address_7bit = addr.tps651851_alt_factory, .bus_voltage_mv = 3300, .power_domain = "+5V0_PERIPH / +3V3_SYS", .power_gated = true, .enable_signal = "PERIPH_5V_EN", .isolator = "TI PCA9306DCUR (U301)" },
     .{ .bus = .i2c_sens, .name = "3-Axis Accelerometer", .mpn = "LIS2DTW12TR", .address_7bit = addr.lis2dtw12, .bus_voltage_mv = 3300, .power_domain = "+3V3_MCU", .power_gated = false },
-    .{ .bus = .i2c_sens, .name = "Capacitive Touch Controller", .mpn = "TT21100-56LQI44", .address_7bit = addr.tt21100, .bus_voltage_mv = 1800, .power_domain = "VDD_TOUCH_1V8", .power_gated = true, .enable_signal = "TP_PWR_EN", .isolator = "TI PCA9306DCUR (U304)" },
+    .{ .bus = .i2c_sens, .name = "Capacitive Touch Controller", .mpn = "TT21100-56LQI44", .address_7bit = addr.tt21100, .bus_voltage_mv = 1800, .power_domain = "VDD_TOUCH_1V8", .power_gated = true, .enable_signal = "TP_PWR_EN", .isolator = "TI PCA9306DCUR (U304)", .bom_class = .off_board_fpc_module },
     .{ .bus = .i2c_sens, .name = "USB Audio Bridge Control Target", .mpn = "XU316-1024-QF60B-C24", .address_7bit = addr.xu316_ctrl, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI TCA9617BDCUR (U404)" },
     .{ .bus = .i2c_sens, .name = "Ambient Light Sensor", .mpn = "OPT4001DTSR", .address_7bit = addr.opt4001, .bus_voltage_mv = 3300, .power_domain = "+3V3_MCU", .power_gated = false },
     .{ .bus = .i2c_sens, .name = "Stereo Reference Audio DAC", .mpn = "ES9039Q2M", .address_7bit = addr.es9039q2m, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG / +3V3_DAC_AVCC", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .secondary_enable_signal = "AUDIO_AUX_EN", .isolator = "TI TCA9617BDCUR (U404) + PCA9306DCUR (U424)" },
     .{ .bus = .i2c_sens, .name = "2-Ch 120dB Audio ADC", .mpn = "TLV320ADC5120IRTER", .address_7bit = addr.tlv320adc5120, .alt_address_7bit = addr.tlv320adc5120_alt, .bus_voltage_mv = 3300, .power_domain = "+3V3_AUDIO_DIG", .power_gated = true, .enable_signal = "AUDIO_DIG_EN", .isolator = "TI TCA9617BDCUR (U404)" },
-    .{ .bus = .iic1_cam, .name = "Rear 12MP PDAF Camera Sensor", .mpn = "Sony IMX708 (RPi Cam 3 SC1223)", .address_7bit = addr.imx708, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)" },
-    .{ .bus = .iic1_cam, .name = "Rear Camera VCM Autofocus Actuator", .mpn = "Dongwoon DW9807", .address_7bit = addr.dw9807_vcm, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V/2.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)" },
+    .{ .bus = .iic1_cam, .name = "Rear 12MP PDAF Camera Sensor", .mpn = "Sony IMX708 (RPi Cam 3 SC1223)", .address_7bit = addr.imx708, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)", .bom_class = .off_board_fpc_module },
+    .{ .bus = .iic1_cam, .name = "Rear Camera VCM Autofocus Actuator", .mpn = "Dongwoon DW9807", .address_7bit = addr.dw9807_vcm, .bus_voltage_mv = 1800, .power_domain = "CAM_3V3 (onboard 1.8V/2.8V LDO)", .power_gated = true, .enable_signal = "CAM_PWR_EN", .isolator = "TI PCA9306DCUR (U328)", .bom_class = .off_board_fpc_module },
     .{ .bus = .i2c_pdb_local, .name = "TPS25751 Port B Patch EEPROM (U202B)", .mpn = "CAT24C512WI-GT3", .address_7bit = addr.cat24c512_port_b, .bus_voltage_mv = 3300, .power_domain = "U201B LDO_3V3", .power_gated = false },
 };
 
@@ -265,4 +267,19 @@ test "i2c registry lookups match hardware buses and addresses" {
     for ([_]BusId{ .i2c_pd_local, .i2c_pwr, .i2c_sens, .iic1_cam, .i2c_pdb_local }) |bid| {
         try std.testing.expectEqual(bid, busSpec(bid).id);
     }
+
+    // Off-board FPC modules (TT21100, IMX708, DW9807) are tagged separately from PCBA SMT BOM ICs.
+    var smt_count: usize = 0;
+    var fpc_count: usize = 0;
+    for (devices) |dev| {
+        switch (dev.bom_class) {
+            .pcba_smt => smt_count += 1,
+            .off_board_fpc_module => fpc_count += 1,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 14), smt_count);
+    try std.testing.expectEqual(@as(usize, 3), fpc_count);
+    try std.testing.expectEqual(power.BomClass.off_board_fpc_module, findDevice(.i2c_sens, addr.tt21100).?.bom_class);
+    try std.testing.expectEqual(power.BomClass.off_board_fpc_module, cam.bom_class);
+    try std.testing.expectEqual(power.BomClass.off_board_fpc_module, findDevice(.iic1_cam, addr.dw9807_vcm).?.bom_class);
 }

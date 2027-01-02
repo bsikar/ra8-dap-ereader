@@ -2,12 +2,12 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Static zero-conflict RA8P1 DMAC0 (`0x4000_A000`, CPU0 Cortex-M85),
-//! DMAC1 (`0x4000_B000`, CPU1 Cortex-M33), and DTC0 (`0x4000_AC00`, 96 slots)
+//! DMAC1 (`0x4000_A400`, CPU1 Cortex-M33), and DTC0 (`0x4000_AC00`, 96 slots)
 //! channel assignment table covering EPD, OSPI0 NOR, SDHI0 Wi-Fi, SDHI1 microSD,
 //! SPI/blit, SSI1 audio TX, RIIC0/1/2 I2C, SCI0/SCI5 UARTs, and GPT10 frontlight.
 //!
 //! Hardware-truth notes:
-//! - CPU1 `AUDIO_SSI1_TX` owns `DMAC1 Ch 0` (`0x4000_B000`) exclusively so M85
+//! - CPU1 `AUDIO_SSI1_TX` owns `DMAC1 Ch 0` (`0x4000_A400`) exclusively so M85
 //!   `DMAC0` EPD bursts never contend with M33 real-time audio FIFO service.
 //! - `SSIE1_B` is half-duplex TX-only (`TLV320ADC5120` capture wires
 //!   exclusively to `XU316`), so there is no `AUDIO_SSI1_RX` DMA channel.
@@ -18,12 +18,12 @@ const std = @import("std");
 const hal_mmio = @import("hal_mmio.zig");
 
 pub const dmac0_base_addr: usize = 0x4000_A000;
-pub const dmac1_base_addr: usize = 0x4000_B000;
+pub const dmac1_base_addr: usize = 0x4000_A400;
 pub const dmac_channel_stride: usize = 0x40;
 pub const dmac_channel_count: u8 = 8;
 
 pub const dtc0_base_addr: usize = 0x4000_AC00;
-pub const dtc1_base_addr: usize = 0x4000_BC00;
+pub const dtc1_base_addr: usize = 0x4000_AC80;
 pub const dtc_vector_slots: u16 = 96;
 
 /// `VIN0` (`0x4034_7400`) uses its own internal AXI initiator DMA (`VNMB1..3`),
@@ -277,7 +277,8 @@ test "static DMAC0 (CPU0), DMAC1 (CPU1), and DTC0 tables have zero conflicts and
     try std.testing.expectEqual(DmacController.dmac1, ssi_tx.controller);
     try std.testing.expectEqual(@as(u8, 0), ssi_tx.channel);
     try std.testing.expectEqual(CoreOwner.cpu1_m33, ssi_tx.owner);
-    try std.testing.expectEqual(@as(usize, 0x4000_B000), ssi_tx.channelRegBase());
+    try std.testing.expectEqual(@as(usize, 0x4000_A400), ssi_tx.channelRegBase());
+    try std.testing.expectEqual(@as(usize, 0x4000_AC80), dtc1_base_addr);
 
     // Bogus AUDIO_SSI1_RX and VIN0 channels must be absent (VIN0 uses internal AXI DMA @ 0x4034_7400).
     try std.testing.expectEqual(@as(?DmacAssignment, null), findDmacByName("AUDIO_SSI1_RX"));

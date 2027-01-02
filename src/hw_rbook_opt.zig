@@ -12,17 +12,17 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ui_gfx = @import("ui_gfx");
 const board = @import("board");
-const wavec = @import("hw_wavec_hooks.zig");
+const app_hooks = @import("hw_app_hooks.zig");
 const media = @import("hw_media_hooks.zig");
 
 const rbook = board.rbook_format;
 const assets_cache = board.linker_contract.sdram_app_assets_cache;
 
-/// Non-aliasing SDRAM scratch windows in `SDRAM_APP_ASSETS_CACHE` after Wave C scratch.
+/// Non-aliasing SDRAM scratch windows in `SDRAM_APP_ASSETS_CACHE` after app scratch.
 /// Eliminates the `sdram_rbook_io` aliasing hazard by giving streaming EPUB/CBZ its own
 /// dedicated `sdram_stream_zip_io` window, and reclaims 6.0 MiB of the previously stranded
 /// 8.53 MiB SDRAM tail for an 8-slot decoded `gray4` page cache (`N+1`/`N-1` instant flips).
-pub const sdram_rbook_page_base: usize = wavec.sdram_wavec_end;
+pub const sdram_rbook_page_base: usize = app_hooks.sdram_app_scratch_end;
 pub const sdram_rbook_page_size: usize = 1024 * 1024;
 pub const sdram_rbook_scratch_base: usize = sdram_rbook_page_base + sdram_rbook_page_size;
 pub const sdram_rbook_scratch_size: usize = 1024 * 1024;
@@ -571,8 +571,8 @@ pub fn RbookAndStreamHost(
             const raw_page = sdramSlice(sdram_rbook_page_base, sdram_rbook_page_size);
             const enc_scratch = sdramSlice(sdram_rbook_scratch_base, sdram_rbook_scratch_size);
             const io_buf = sdramSlice(sdram_rbook_io_base, sdram_rbook_io_size);
-            const gray8_buf = sdramSlice(wavec.sdram_cbz_gray8_base, wavec.sdram_cbz_gray8_size);
-            const decode_buf = sdramSlice(wavec.sdram_cbz_decode_base, wavec.sdram_cbz_decode_size);
+            const gray8_buf = sdramSlice(app_hooks.sdram_cbz_gray8_base, app_hooks.sdram_cbz_gray8_size);
+            const decode_buf = sdramSlice(app_hooks.sdram_cbz_decode_base, app_hooks.sdram_cbz_decode_size);
             if (raw_page.len < rbook.default_panel_gray4_bytes or enc_scratch.len < 65536 or io_buf.len == 0) {
                 return OptErr.BackendUnavailable;
             }

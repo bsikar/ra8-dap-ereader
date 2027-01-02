@@ -273,7 +273,7 @@ pub const UsbCrossbarManager = struct {
 };
 
 /// Lightweight zero-heap USBHS Host UAC1/UAC2 Isochronous-IN + HID control state machine
-/// for standalone portable USB-C microphone recording (`RA8FW-2342`).
+/// for standalone portable USB-C microphone recording.
 pub const UacHostState = enum(u8) {
     detached = 0,
     enumerating = 1,
@@ -296,12 +296,6 @@ pub const UacMicDescriptor = struct {
 };
 
 pub const UsbHostUacMic = struct {
-    pub const usbhs_base: usize = 0x400B_0000;
-    pub const usbhs_off_syscfg: usize = 0x00;
-    pub const syscfg_usbe: u16 = 1 << 0;
-    pub const syscfg_drpd: u16 = 1 << 5;
-    pub const syscfg_dcfm: u16 = 1 << 6;
-
     state: UacHostState = .detached,
     desc: UacMicDescriptor = .{},
     hid_muted: bool = false,
@@ -311,23 +305,6 @@ pub const UsbHostUacMic = struct {
 
     pub fn init() UsbHostUacMic {
         return .{};
-    }
-
-    /// Configure RA8P1 USBHS into Host Controller mode (`DCFM=1, DRPD=1, USBE=1`) after ungating.
-    pub fn enableHostController(self: *UsbHostUacMic, mmio: hal_mmio.MmioBus) bool {
-        const fault_n = bsp_bindings.HardwareGpioPin.init(mmio, gpio.usb.otg_fault_n);
-        if (!fault_n.readHigh()) {
-            self.state = .overcurrent_fault;
-            self.overcurrent_trips +|= 1;
-            return false;
-        }
-        hal_mmio.clock_mstp.ungateUsbhs(mmio);
-        mmio.write16(usbhs_base + usbhs_off_syscfg, syscfg_usbe | syscfg_drpd | syscfg_dcfm);
-        mmio.barrier();
-        if (self.state == .detached or self.state == .overcurrent_fault) {
-            self.state = .enumerating;
-        }
-        return true;
     }
 
     pub fn pollOvercurrent(self: *UsbHostUacMic, mmio: hal_mmio.MmioBus) bool {

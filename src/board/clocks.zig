@@ -103,7 +103,7 @@ pub const camera_clock = struct {
 };
 
 /// On-chip RA8P1 bus clock limits & bringup lock status.
-/// Exact PLL1/PLL2 divider registers are TBD pending silicon bringup (`tbds.zig`).
+/// Exact PLL1/PLL2 divider registers are TBD pending silicon bringup.
 pub const ra8p1_limits = struct {
     pub const iic_fast_mode_hz: u32 = 400_000;
     pub const sdram_sdclk_port: PortId = PortId.init(0xA, 15);

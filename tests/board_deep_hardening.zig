@@ -1,32 +1,33 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Track D deep bringup, register-sequence, power-tree rail-sequencing,
+//! Deep bringup, register-sequence, power-tree rail-sequencing,
 //! DMA/OSPI/SDRAM timing, clock-tree PLL bounds, and dual-core handoff
 //! fault-injection property tests for `src/board/`.
 
 const std = @import("std");
-const board_init = @import("board_init.zig");
-const board_selftest = @import("board_selftest.zig");
-const bringup = @import("bringup.zig");
-const bsp_bindings = @import("bsp_bindings.zig");
-const clock_tree_hw = @import("clock_tree_hw.zig");
-const clocks = @import("clocks.zig");
-const dma_channels = @import("dma_channels.zig");
-const gpio = @import("gpio.zig");
-const hal_mmio = @import("hal_mmio.zig");
-const i2c = @import("i2c.zig");
-const ipc_layout = @import("ipc_layout.zig");
-const linker_contract = @import("linker_contract.zig");
-const memory_map = @import("memory_map.zig");
-const pinmux = @import("pinmux.zig");
-const power = @import("power.zig");
-const power_modes = @import("power_modes.zig");
-const sdram_ospi_init = @import("sdram_ospi_init.zig");
-const startup = @import("startup.zig");
+const board = @import("board");
+const board_init = board.board_init;
+const board_selftest = board.board_selftest;
+const bringup = board.bringup;
+const bsp_bindings = board.bsp_bindings;
+const clock_tree_hw = board.clock_tree_hw;
+const clocks = board.clocks;
+const dma_channels = board.dma_channels;
+const gpio = board.gpio;
+const hal_mmio = board.hal_mmio;
+const i2c = board.i2c;
+const ipc_layout = board.ipc_layout;
+const linker_contract = board.linker_contract;
+const memory_map = board.memory_map;
+const pinmux = board.pinmux;
+const power = board.power;
+const power_modes = board.power_modes;
+const sdram_ospi_init = board.sdram_ospi_init;
+const startup = board.startup;
 
 test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Port 9 EPD PCNTR3" {
-    // 1. Exhaustive 512-state Port 9 EPD strobe property: all 256 data bytes x SPH in {0, 1}.
+    // Exhaustive 512-state Port 9 EPD strobe property: all 256 data bytes x SPH in {0, 1}.
     const p9_non_epd: u16 =
         (@as(u16, 1) << 5) | (@as(u16, 1) << 6) | (@as(u16, 1) << 7) |
         (@as(u16, 1) << 8) | (@as(u16, 1) << 9);
@@ -43,7 +44,7 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
         }
     }
 
-    // 2. PWPR + PWPRS 9-write unlock/write/lock sequence property (HUM Ch 20.2.5-20.2.6).
+    // PWPR + PWPRS 9-write unlock/write/lock sequence property (HUM Ch 20.2.5-20.2.6).
     var trace: TraceMmio = .{};
     hal_mmio.port_io.writePfs(trace.bus(), gpio.epd.d0.port, 0x0001_0004);
     try std.testing.expectEqual(@as(usize, 9), trace.len);
@@ -58,7 +59,7 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
     try std.testing.expectEqual(hal_mmio.port_io.pwprs_addr, trace.ops[7].addr);
     try std.testing.expectEqual(@as(u32, hal_mmio.port_io.pwpr_b0wi), trace.ops[8].val);
 
-    // 3. GPT10 cool & warm frontlight channels NEVER clobber each other across duty/freq updates.
+    // GPT10 cool & warm frontlight channels NEVER clobber each other across duty/freq updates.
     var pwm_trace: TraceMmio = .{};
     var fl_cool = bsp_bindings.HardwareFrontlightPwm.init(pwm_trace.bus(), .cool);
     var fl_warm = bsp_bindings.HardwareFrontlightPwm.init(pwm_trace.bus(), .warm);
@@ -93,7 +94,7 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
     try std.testing.expectEqual(@as(u32, 1200), pwm_trace.gtccra);
     try std.testing.expectEqual(@as(u32, 7200), pwm_trace.gtccrb);
 
-    // 4. RIIC HUM Ch 39.3.2 reset/config ordering + read-address NACK detection & STOP.
+    // RIIC HUM Ch 39.3.2 reset/config ordering + read-address NACK detection & STOP.
     var riic_trace: TraceMmio = .{};
     try std.testing.expect(hal_mmio.riic.configureController(riic_trace.bus(), 2, 1, 0x10, 0x0F, true));
     const riic2 = hal_mmio.riic.base(2) orelse return error.TestUnexpectedResult;
@@ -109,7 +110,7 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
     try std.testing.expectError(error.Nack, pwr_bus.read(i2c.addr.tps25751_port_a, &rx_buf));
     try std.testing.expectEqual(hal_mmio.riic.iccr2_sp, @as(u8, @truncate(nack_read_trace.ops[nack_read_trace.len - 1].val)));
 
-    // 5. HardwareRegBus rejects usize addition overflow cleanly without panicking.
+    // HardwareRegBus rejects usize addition overflow cleanly without panicking.
     const RegBusTrait = struct {
         ptr: *anyopaque,
         vtable: *const struct {
@@ -183,7 +184,7 @@ test "power-tree rail-sequencing DAG and pinmux enable-GPIO contract" {
 }
 
 test "DMA, SDRAM, and OSPI0 CS1 timing and window-bounds property tests" {
-    // 1. DMA channel ownership & alignment contract (DMAC0 = CPU0, DMAC1 Ch 0 = CPU1 AUDIO_SSI1_TX).
+    // DMA channel ownership & alignment contract (DMAC0 = CPU0, DMAC1 Ch 0 = CPU1 AUDIO_SSI1_TX).
     try dma_channels.validateAll();
     var seen_cpu1: u8 = 0;
     for (dma_channels.dmac_channels) |ch| {
@@ -195,7 +196,7 @@ test "DMA, SDRAM, and OSPI0 CS1 timing and window-bounds property tests" {
     }
     try std.testing.expectEqual(@as(u8, 1), seen_cpu1);
 
-    // 2. SDRAMC IS42S16320F-6BLI timing envelope validation.
+    // SDRAMC IS42S16320F-6BLI timing envelope validation.
     const good_sdram: sdram_ospi_init.SdramTimingSpec = .{ .sdclk_hz = 120_000_000 };
     try good_sdram.validate();
     try std.testing.expectError(error.InvalidSdramTiming, (sdram_ospi_init.SdramTimingSpec{ .sdclk_hz = 0 }).validate());
@@ -204,7 +205,7 @@ test "DMA, SDRAM, and OSPI0 CS1 timing and window-bounds property tests" {
     try std.testing.expectError(error.InvalidSdramTiming, (sdram_ospi_init.SdramTimingSpec{ .sdclk_hz = 100_000_000, .trc_cycles = 8 }).validate());
     try std.testing.expectError(error.InvalidSdramTiming, (sdram_ospi_init.SdramTimingSpec{ .sdclk_hz = 100_000_000, .refresh_interval_ns = 7_813 }).validate());
 
-    // 3. runSdramWalkingOnes strictly rejects out-of-window, unaligned, and overflowing windows.
+    // runSdramWalkingOnes strictly rejects out-of-window, unaligned, and overflowing windows.
     var mem_trace: TraceMmio = .{};
     try std.testing.expectError(error.InvalidSdramTestWindow, sdram_ospi_init.runSdramWalkingOnes(mem_trace.bus(), memory_map.sdram.base - 4, 64));
     try std.testing.expectError(error.InvalidSdramTestWindow, sdram_ospi_init.runSdramWalkingOnes(mem_trace.bus(), memory_map.sdram.base + 2, 64));
@@ -214,14 +215,14 @@ test "DMA, SDRAM, and OSPI0 CS1 timing and window-bounds property tests" {
     // Zero MMIO writes must have occurred when rejected!
     try std.testing.expectEqual(@as(usize, 0), mem_trace.len);
 
-    // 4. OSPI0 CS1 IS25LX512M-JHLE SDR & DTR timing envelope validation.
+    // OSPI0 CS1 IS25LX512M-JHLE SDR & DTR timing envelope validation.
     try (sdram_ospi_init.OspiTimingSpec{ .sclk_hz = 133_000_000, .dtr_mode = false, .dummy_cycles = 8 }).validate();
     try (sdram_ospi_init.OspiTimingSpec{ .sclk_hz = 100_000_000, .dtr_mode = true, .dummy_cycles = 16 }).validate();
     try std.testing.expectError(error.InvalidOspiTiming, (sdram_ospi_init.OspiTimingSpec{ .sclk_hz = 100_000_001, .dtr_mode = true, .dummy_cycles = 16 }).validate());
     try std.testing.expectError(error.InvalidOspiTiming, (sdram_ospi_init.OspiTimingSpec{ .sclk_hz = 80_000_000, .dtr_mode = true, .dummy_cycles = 8 }).validate());
     try std.testing.expectError(error.InvalidOspiAddrBytes, (sdram_ospi_init.OspiTimingSpec{ .sclk_hz = 80_000_000, .addr_bytes = 2 }).validate());
 
-    // 5. JEDEC ID single-byte corruption matrix across manufacturer, type, and capacity.
+    // JEDEC ID single-byte corruption matrix across manufacturer, type, and capacity.
     for ([_]u32{ 0x001A_5A00, 0x001A_009D, 0x0000_5A9D }) |bad_jedec| {
         var ospi_trace: TraceMmio = .{ .ospi_jedec_word = bad_jedec };
         try std.testing.expectError(
@@ -232,7 +233,7 @@ test "DMA, SDRAM, and OSPI0 CS1 timing and window-bounds property tests" {
 }
 
 test "clock-tree PLL1 bounds, PRCR relock-on-error, and audio MCLK safety" {
-    // 1. Valid RA8P1 PLL1 targets: 24 MHz / 1 * 40 = 960 MHz VCO -> 480 MHz CPU0, 240 MHz CPU1, 120 MHz SDCLK.
+    // Valid RA8P1 PLL1 targets: 24 MHz / 1 * 40 = 960 MHz VCO -> 480 MHz CPU0, 240 MHz CPU1, 120 MHz SDCLK.
     const c_480 = try (clock_tree_hw.Pll1Dividers{ .p_div = 1, .m_mul = 40, .q_div = 2, .r_div = 4, .s_div = 8 }).validate();
     try std.testing.expectEqual(@as(u32, 24_000_000), c_480.pfd_hz);
     try std.testing.expectEqual(@as(u64, 960_000_000), c_480.vco_hz);
@@ -240,7 +241,7 @@ test "clock-tree PLL1 bounds, PRCR relock-on-error, and audio MCLK safety" {
     try std.testing.expectEqual(@as(u32, 240_000_000), c_480.cpu1_hz);
     try std.testing.expectEqual(@as(u32, 120_000_000), c_480.sdclk_hz);
 
-    // 2. Boundary rejections: bad P/M/Q, VCO < 160 MHz, VCO > 2000 MHz, CPU1 > 250 MHz, SDCLK > 120 MHz.
+    // Boundary rejections: bad P/M/Q, VCO < 160 MHz, VCO > 2000 MHz, CPU1 > 250 MHz, SDCLK > 120 MHz.
     try std.testing.expectError(error.InvalidPllDividers, (clock_tree_hw.Pll1Dividers{ .p_div = 0 }).validate());
     try std.testing.expectError(error.InvalidPllDividers, (clock_tree_hw.Pll1Dividers{ .p_div = 4 }).validate()); // PFD = 6 MHz < 8 MHz
     try std.testing.expectError(error.InvalidPllDividers, (clock_tree_hw.Pll1Dividers{ .m_mul = 19 }).validate());
@@ -250,7 +251,7 @@ test "clock-tree PLL1 bounds, PRCR relock-on-error, and audio MCLK safety" {
     try std.testing.expectError(error.BusClockExceedsLimit, (clock_tree_hw.Pll1Dividers{ .p_div = 1, .m_mul = 40, .q_div = 2, .r_div = 3, .s_div = 8 }).validate()); // CPU1 = 320 MHz > 250 MHz
     try std.testing.expectError(error.BusClockExceedsLimit, (clock_tree_hw.Pll1Dividers{ .p_div = 1, .m_mul = 40, .q_div = 2, .r_div = 4, .s_div = 7 }).validate()); // SDCLK = 137 MHz > 120 MHz
 
-    // 3. PRCR ALWAYS re-locks on every CGC failure path.
+    // PRCR ALWAYS re-locks on every CGC failure path.
     var fail_mosc: TraceMmio = .{ .fail_mosc = true };
     try std.testing.expectError(error.MainOscTimeout, clock_tree_hw.initMainOscAndPll1(fail_mosc.bus(), .{ .poll_limit = 2 }));
     try std.testing.expectEqual(clock_tree_hw.prcr_lock_all, fail_mosc.prcr);
@@ -259,7 +260,7 @@ test "clock-tree PLL1 bounds, PRCR relock-on-error, and audio MCLK safety" {
     try std.testing.expectError(error.Pll1LockTimeout, clock_tree_hw.initMainOscAndPll1(fail_pll.bus(), .{ .poll_limit = 2 }));
     try std.testing.expectEqual(clock_tree_hw.prcr_lock_all, fail_pll.prcr);
 
-    // 4. Audio MCLK sample-rate family mapping & mute-enforcement.
+    // Audio MCLK sample-rate family mapping & mute-enforcement.
     for ([_]u32{ 44_100, 88_200, 176_400, 352_800 }) |sr| {
         try std.testing.expectEqual(@as(?clocks.audio_mclk.Family, .family_44k1), clocks.audio_mclk.familyForSampleRate(sr));
     }
@@ -272,12 +273,12 @@ test "clock-tree PLL1 bounds, PRCR relock-on-error, and audio MCLK safety" {
 }
 
 test "dual-core handoff fault injection and HUM DPSIER2/DPSIER3 wake-bit verification" {
-    // 1. Verify HUM Ch 11.2.24-25 DPSIER2.DRTCAIE (bit 3) and DPSIER3.DUSBHSIE (bit 1).
+    // Verify HUM Ch 11.2.24-25 DPSIER2.DRTCAIE (bit 3) and DPSIER3.DUSBHSIE (bit 1).
     const r = power_modes.WakeRouting.fromPolicyMask(power_modes.PolicyWakeMask.deep_sleep_default, .deep_software_standby);
     try std.testing.expectEqual(@as(u8, 1 << 3), r.dpsier[2] & power_modes.dpsier2_rtc_alarm);
     try std.testing.expectEqual(@as(u8, 1 << 1), r.dpsier[3] & power_modes.dpsier3_usbhs_vbus);
 
-    // 2. CoreId mismatch fails closed on both CPU0 and CPU1 init entrypoints.
+    // CoreId mismatch fails closed on both CPU0 and CPU1 init entrypoints.
     var hw: TraceMmio = .{};
     try std.testing.expectError(
         error.StartupFailed,
@@ -288,7 +289,7 @@ test "dual-core handoff fault injection and HUM DPSIER2/DPSIER3 wake-bit verific
         board_init.initCpu1Board(hw.bus(), .{ .core_config = startup.defaultCpu0Config() }),
     );
 
-    // 3. Aligned but out-of-partition CPU1 VTOR (0x0000_0000 and 0x2200_0000) fails closed with rollback.
+    // Aligned but out-of-partition CPU1 VTOR (0x0000_0000 and 0x2200_0000) fails closed with rollback.
     for ([_]u32{ 0x0000_0000, 0x2200_0000, linker_contract.mram_cpu1_audio_dsp.base + linker_contract.mram_cpu1_audio_dsp.size }) |bad_vtor| {
         var bhw: TraceMmio = .{ .auto_board_ready = true };
         const res = try board_init.initCpu0Board(bhw.bus(), .{ .cpu1_vtor_addr = bad_vtor, .run_selftest = false });
@@ -298,7 +299,7 @@ test "dual-core handoff fault injection and HUM DPSIER2/DPSIER3 wake-bit verific
         try std.testing.expectEqual(board_init.cpu_ctrl.waitcr_cpuwait, bhw.cpu1_waitcr);
     }
 
-    // 4. CPU1 boot orders safe-mute GPIO writes STRICTLY BEFORE XU_CLK_SEL MCLK switch.
+    // CPU1 boot orders safe-mute GPIO writes STRICTLY BEFORE XU_CLK_SEL MCLK switch.
     var cpu1_hw: TraceMmio = .{ .auto_board_ready = true };
     cpu1_hw.mailbox_words[0] = ipc_layout.mailbox_magic;
     const cpu1 = try board_init.initCpu1Board(cpu1_hw.bus(), .{ .initial_mclk_family = .family_48k });

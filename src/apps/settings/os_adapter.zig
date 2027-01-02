@@ -219,7 +219,7 @@ pub fn Adapter(comptime Os: type) type {
     };
 }
 
-const MockOs = ui_gfx.mock_os.MockOs;
+const MockOs = @import("mock_os").MockOs;
 
 test "settings os_adapter opens sections by tap, updates frontlight via AppContext, and cancels reset on suspend" {
     var adapter = Adapter(MockOs){};

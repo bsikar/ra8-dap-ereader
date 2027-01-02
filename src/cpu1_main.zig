@@ -12,7 +12,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const board = @import("board");
 pub const daemon_core = "cortex-m33";
-pub const full_stack_enabled = build_options.has_fw_libs;
 pub const audio_signal_mirror_magic = board.ipc_layout.audio_signal_mirror_magic;
 pub const audio_signal_mirror_offset = board.ipc_layout.audio_signal_mirror_offset;
 pub const unmeasured_i16 = board.ipc_layout.unmeasured_i16;
@@ -35,12 +34,7 @@ pub const Riic0BusLock = cpu1_audio_io.Riic0BusLock;
 pub const riic0_lock_magic = cpu1_audio_io.riic0_lock_magic;
 pub const riic0_lock_addr = cpu1_audio_io.riic0_lock_addr;
 pub const riic0LockPtr = cpu1_audio_io.riic0LockPtr;
-pub const AudioCore = if (full_stack_enabled) FullAudioCore else MinimalAudioCore;
-const MinimalAudioCore = struct {
-    pub fn init() MinimalAudioCore {
-        return .{};
-    }
-};
+pub const AudioCore = FullAudioCore;
 const FullAudioCore = struct {
     pub const fw_rpc = @import("fw_rpc");
     pub const fw_os_audio = @import("fw_os_audio");
@@ -391,7 +385,7 @@ const FullAudioCore = struct {
         const ring = self.pcm_ring orelse return;
         const ctrl = ring.ctrl;
         if (ctrl.magic != pcm_staging_magic) return;
-        // RA8FW-2151: Never run SSIE1 TX or re-enable AUDIO_DIG_EN/AUDIO_AUX_EN while faulted!
+        // Never run SSIE1 TX or re-enable AUDIO_DIG_EN/AUDIO_AUX_EN while faulted!
         if (self.isFaultLocked(mmio)) {
             if (self.ssie1.tx_enabled or self.ssie1.rx_enabled) self.ssie1.setDirections(mmio, false, false);
             if (builtin.os.tag == .freestanding) {
@@ -825,7 +819,7 @@ pub fn bootCpu1() callconv(.c) noreturn {
     if (cpu1_data_init_sentinel != 0x5241_3831) {
         trapCpu1Fault(.hard_fault);
     }
-    if (full_stack_enabled) {
+    {
         // Enable Armv8-M FPU (CP10/CP11) before any VFP/f64 init runs.
         const mmio = board.hal_mmio.HardwareMmio.bus();
         mmio.write32(board.startup.scb_cpacr_addr, mmio.read32(board.startup.scb_cpacr_addr) | board.startup.cpacr_fpu_full_access);
@@ -978,8 +972,6 @@ test "cpu1 daemon metadata and IPC/audio clock alignment" {
 }
 
 test "full cpu1 audio core wires AudioDaemon, RPC IPC round-trip, and safe muted amp startup" {
-    if (!full_stack_enabled) return;
-
     const fw_os_audio = FullAudioCore.fw_os_audio;
     const MockHw = struct {
         muted: bool = true,
@@ -1086,8 +1078,6 @@ test "full cpu1 audio core wires AudioDaemon, RPC IPC round-trip, and safe muted
 }
 
 test "cpu1 fault injection: initHardware errors log fault and thermal critical demotes desktop then recovers" {
-    if (!full_stack_enabled) return;
-
     const fw_os_audio = FullAudioCore.fw_os_audio;
     const StubBus = struct {
         fn bus(self: *@This()) board.hal_mmio.MmioBus {
@@ -1167,8 +1157,6 @@ test "cpu1 fault injection: initHardware errors log fault and thermal critical d
 }
 
 test "cpu1 SSIE1 TX/RX FIFO, MSTPCRC ungate, live SNR/DC-fault/mic VU, and ABI parity with dap/drivers" {
-    if (!full_stack_enabled) return;
-
     const dap_drivers = @import("apps/dap/drivers.zig");
     try std.testing.expectEqual(@sizeOf(dap_drivers.AudioSignalIpcMirror), @sizeOf(AudioSignalIpcMirror));
     try std.testing.expectEqual(@sizeOf(dap_drivers.PcmStagingCtrl), @sizeOf(PcmStagingCtrl));
@@ -1311,8 +1299,6 @@ test "cpu1 SSIE1 TX/RX FIFO, MSTPCRC ungate, live SNR/DC-fault/mic VU, and ABI p
 }
 
 test "makeEs9039Controller wires real i2c_read and bounded non-blocking mock delayMs" {
-    if (!full_stack_enabled) return;
-
     const MockEsBus = struct {
         port_in: [16]u32 = @splat(0),
         port_out: [16]u32 = @splat(0),
@@ -1422,8 +1408,6 @@ test "makeEs9039Controller wires real i2c_read and bounded non-blocking mock del
 }
 
 test "TelemetryIpcBridge seqlock rejects odd/torn reads and hardware thermal alert folds back amp even when CPU0 stalls" {
-    if (!full_stack_enabled) return;
-
     const fw_os_audio = FullAudioCore.fw_os_audio;
     var core: FullAudioCore = undefined;
     core.initInPlace(fw_os_audio.AmpHardware.noop(), null);
@@ -1475,8 +1459,6 @@ test "TelemetryIpcBridge seqlock rejects odd/torn reads and hardware thermal ale
 }
 
 test "pumpAudioIo peek-before-pop preserves stereo frames on FIFO write failure and generation drain works cleanly" {
-    if (!full_stack_enabled) return;
-
     const FlakyFifoBus = struct {
         fsr_reads: u32 = 0,
         fail_second_check: bool = true,
@@ -1558,8 +1540,6 @@ test "pumpAudioIo peek-before-pop preserves stereo frames on FIFO write failure 
 }
 
 test "Cpu1Clock tracks real SysTick/DWT elapsed ms and shouldWaitForInterrupt gates idle WFI" {
-    if (!full_stack_enabled) return;
-
     const ClockMockBus = struct {
         dwt_cyccnt: u32 = 0,
         systick_csr: u32 = 0,
@@ -1626,8 +1606,6 @@ test "Cpu1Clock tracks real SysTick/DWT elapsed ms and shouldWaitForInterrupt ga
 }
 
 test "AudioSignalIpcMirror seqlock writes odd-barrier-payload-barrier-even-barrier and AudioIpcMirror emits barriers" {
-    if (!full_stack_enabled) return;
-
     const EventKind = enum { write32, barrier };
     const Event = struct { kind: EventKind, addr: usize = 0, val: u32 = 0 };
     const TraceBus = struct {
@@ -1714,8 +1692,6 @@ test "AudioSignalIpcMirror seqlock writes odd-barrier-payload-barrier-even-barri
 }
 
 test "syncDspProFromDaemon mirrors live EQ, BS2B crossfeed, and loudness into dsp_pro without resetting on volume change" {
-    if (!full_stack_enabled) return;
-
     var core: FullAudioCore = undefined;
     core.initInPlace(FullAudioCore.fw_os_audio.AmpHardware.noop(), null);
 
@@ -1753,8 +1729,6 @@ test "syncDspProFromDaemon mirrors live EQ, BS2B crossfeed, and loudness into ds
 }
 
 test "serviceEs9039Dac defers when AUDIO_AUX_EN=0, backs off on RIIC0 contention, and initializes once rails enable" {
-    if (!full_stack_enabled) return;
-
     const MockDacBus = struct {
         port_in: [16]u32 = @splat(0),
         port_out: [16]u32 = @splat(0),
@@ -1835,7 +1809,7 @@ test "serviceEs9039Dac defers when AUDIO_AUX_EN=0, backs off on RIIC0 contention
     core.initInPlace(FullAudioCore.fw_os_audio.AmpHardware.noop(), null);
     var dac = FullAudioCore.makeEs9039Controller(&mmio);
 
-    // 1. At boot, AUDIO_AUX_EN=0 -> deferred cleanly with zero RIIC0 bus writes.
+    // At boot, AUDIO_AUX_EN=0 -> deferred cleanly with zero RIIC0 bus writes.
     mock.setPinHigh(board.gpio.audio.dig_en, true);
     mock.setPinHigh(board.gpio.audio.aux_en, false);
     try std.testing.expect(!core.serviceEs9039Dac(&dac));
@@ -1843,7 +1817,7 @@ test "serviceEs9039Dac defers when AUDIO_AUX_EN=0, backs off on RIIC0 contention
     try std.testing.expect(!core.es_dac_initialized);
     try std.testing.expectEqual(@as(u32, 0), mock.i2c_writes);
 
-    // 2. Rails turn on while RIIC0 is busy (CPU0 transfer active) -> backs off with I2cBusError.
+    // Rails turn on while RIIC0 is busy (CPU0 transfer active) -> backs off with I2cBusError.
     mock.setPinHigh(board.gpio.audio.aux_en, true);
     mock.iccr2_val = board.hal_mmio.riic.iccr2_bbsy;
     core.now_ms = 100;
@@ -1851,7 +1825,7 @@ test "serviceEs9039Dac defers when AUDIO_AUX_EN=0, backs off on RIIC0 contention
     try std.testing.expectEqual(board.audio_dsp_pro.DacError.I2cBusError, core.es_dac_last_err.?);
     try std.testing.expectEqual(@as(u32, 0), mock.i2c_writes);
 
-    // 3. Once backoff elapses and RIIC0 is idle -> initSafeMuted succeeds cleanly!
+    // Once backoff elapses and RIIC0 is idle -> initSafeMuted succeeds cleanly!
     mock.iccr2_val = 0;
     core.now_ms = 160;
     try std.testing.expect(core.serviceEs9039Dac(&dac));
@@ -1860,7 +1834,7 @@ test "serviceEs9039Dac defers when AUDIO_AUX_EN=0, backs off on RIIC0 contention
     try std.testing.expect(mock.i2c_writes > 0);
     try std.testing.expectEqual(Riic0BusLock.owner_none, lock.owner);
 
-    // 4. Rail power-drop marks DAC uninitialized so it re-inits when rails return.
+    // Rail power-drop marks DAC uninitialized so it re-inits when rails return.
     mock.setPinHigh(board.gpio.audio.aux_en, false);
     try std.testing.expect(!core.serviceEs9039Dac(&dac));
     try std.testing.expect(!core.es_dac_initialized);
@@ -1872,8 +1846,6 @@ test "serviceEs9039Dac defers when AUDIO_AUX_EN=0, backs off on RIIC0 contention
 }
 
 test "serviceEs9039DacWithBus wires selectAudioMclk, setFormatGuarded, setFilterGuarded, and switchOutputRouteGuarded (M1)" {
-    if (!full_stack_enabled) return;
-
     const MockM1Bus = struct {
         port_in: [16]u32 = @splat(0),
         port_out: [16]u32 = @splat(0),
@@ -2024,9 +1996,7 @@ test "serviceEs9039DacWithBus wires selectAudioMclk, setFormatGuarded, setFilter
     try std.testing.expect(mock.outHigh(board.gpio.audio.desk_en));
 }
 
-test "RA8FW-2151: pumpAudioIo refuses TX and drains ring when hw_fault_latched or watchdog faulted" {
-    if (!full_stack_enabled) return;
-
+test "pumpAudioIo refuses TX and drains ring when hw_fault_latched or watchdog faulted" {
     const DummyBus = struct {
         tx_writes: u32 = 0,
         fn bus(self: *@This()) board.hal_mmio.MmioBus {
@@ -2069,8 +2039,6 @@ test "RA8FW-2151: pumpAudioIo refuses TX and drains ring when hw_fault_latched o
 }
 
 test "USB-DAC mode unmutes ES9039Q2M when local SD stopped, switches SRC_SEL=00, and applies DSD native" {
-    if (!full_stack_enabled) return;
-
     const MuxMock = struct {
         port_out: [16]u32 = @splat(0),
         port_in: [16]u32 = @splat(0xFFFF),
@@ -2151,7 +2119,6 @@ test "USB-DAC mode unmutes ES9039Q2M when local SD stopped, switches SRC_SEL=00,
 }
 
 test "AudioDspExtIpc wires true 10-band EQ, headroom preamp, ReplayGain/EBU R128, DAC filter/THD, and mic mute on CPU1" {
-    if (!full_stack_enabled) return;
     var core: AudioCore = undefined;
     core.initInPlace(AudioCore.fw_os_audio.AmpHardware.noop(), null);
 
@@ -2203,7 +2170,6 @@ test "AudioDspExtIpc wires true 10-band EQ, headroom preamp, ReplayGain/EBU R128
 }
 
 test "cpu1 pumpAudioIo preserves DSP delay state across format-matched gapless boundary" {
-    if (!full_stack_enabled) return;
     const TestSsieMmio = struct {
         tx_writes: u32 = 0,
         fn r8(_: *anyopaque, _: usize) u8 {

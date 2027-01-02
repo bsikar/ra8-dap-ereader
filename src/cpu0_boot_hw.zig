@@ -263,7 +263,6 @@ pub const FreestandingClock = struct {
     }
 };
 
-const full_stack_enabled = build_options.has_fw_libs;
 const use_emu_spi_display_bridge = @hasDecl(build_options, "emu_bridges") and build_options.emu_bridges;
 const diag_fb_gray4_bytes: usize = 1072 * 1448 / 2;
 
@@ -350,7 +349,6 @@ pub fn renderDiagnosticBanner(
     line2: []const u8,
     footer: []const u8,
 ) void {
-    if (comptime !full_stack_enabled) return;
     const ui_gfx = @import("ui_gfx");
     const fw_os = @import("fw_os");
     var surf = ui_gfx.Surface.init(fw_os.DISPLAY_WIDTH, fw_os.DISPLAY_HEIGHT, fb, .gray4);
@@ -388,7 +386,7 @@ pub fn renderAndFlushFaultBanner(
     pc: u32,
     cfsr: u32,
 ) void {
-    if (!full_stack_enabled or builtin.os.tag != .freestanding) return;
+    if (builtin.os.tag != .freestanding) return;
     const fb_ptr: [*]u8 = @ptrFromInt(board.linker_contract.sdram_epd_fb_front.base);
     const fb = fb_ptr[0..diag_fb_gray4_bytes];
     var l1: [96]u8 = undefined;
@@ -410,7 +408,7 @@ pub fn renderAndFlushInitError(
     line1: []const u8,
     line2: []const u8,
 ) void {
-    if (!full_stack_enabled or builtin.os.tag != .freestanding) return;
+    if (builtin.os.tag != .freestanding) return;
     const fb_ptr: [*]u8 = @ptrFromInt(board.linker_contract.sdram_epd_fb_front.base);
     const fb = fb_ptr[0..diag_fb_gray4_bytes];
     renderDiagnosticBanner(fb, title, line1, line2, "Hold Power button to restart.");

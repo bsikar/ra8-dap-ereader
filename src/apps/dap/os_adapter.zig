@@ -159,7 +159,7 @@ pub fn Adapter(comptime Os: type) type {
     };
 }
 
-const MockOs = ui_gfx.mock_os.MockOs;
+const MockOs = @import("mock_os").MockOs;
 
 test "dap os_adapter routes buttons, seek taps, screen bar, and renders all screens cleanly" {
     var adapter = Adapter(MockOs){};

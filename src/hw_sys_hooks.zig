@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! System-level Settings, QuickShade, Global Status Bar, USBHS MSC/DFU, and
-//! A/B MRAM OTA hook bindings split out of `src/main.zig` and `src/hw_wavec_hooks.zig`.
+//! A/B MRAM OTA hook bindings split out of `src/main.zig` and `src/hw_app_hooks.zig`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -269,7 +269,7 @@ pub fn SystemHooks(comptime FullSystem: type) type {
     };
 }
 
-/// OTA controller bridge helpers split out of `src/hw_wavec_hooks.zig` (`RA8FW-2387`).
+/// OTA controller bridge helpers split out of `src/hw_app_hooks.zig`.
 pub fn OtaBridge(comptime Owner: type, comptime SettingsMod: type) type {
     return struct {
         pub fn hook(owner: *Owner) SettingsMod.system.OtaControlHook {

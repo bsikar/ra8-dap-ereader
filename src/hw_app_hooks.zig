@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Brighton Sikarskie
 
-//! Modular Wave C runtime wiring for `src/main.zig` (zero heap, zero `std.fmt`):
+//! Modular app runtime wiring for `src/main.zig` (zero heap, zero `std.fmt`):
 //! - Files Explorer (`SdFileOpsBackend` + `OpenFileHook` routing books/audio/images/.fwapp)
 //! - `.fwapp` v3 Ed25519 App Installer/Manager (`board.app_installer` + `/STATE/APPS.BIN` + Launcher)
 //! - Task Manager & Power Governor (`board.power_governor` + `BQ25798` 8200 mV `I2Cw` + rails + AGT0)
@@ -19,7 +19,7 @@ const power_tasks = @import("hw_power_tasks.zig");
 const sys_hooks = @import("hw_sys_hooks.zig");
 const rbook_opt = @import("hw_rbook_opt.zig");
 const camera_hw_capture = @import("apps/camera/hw_capture.zig");
-const reader_ext = @import("hw_wavec_reader_ext.zig");
+const reader_ext = @import("hw_reader_ext.zig");
 
 pub const Cpu0LoopPacer = power_tasks.Cpu0LoopPacer;
 pub const PowerStepResult = power_tasks.PowerStepResult;
@@ -52,11 +52,11 @@ pub const sdram_translate_asset_base: usize = sdram_vocab_io_base + sdram_vocab_
 pub const sdram_translate_asset_size: usize = 4 * 1024 * 1024;
 pub const sdram_translate_work_base: usize = sdram_translate_asset_base + sdram_translate_asset_size;
 pub const sdram_translate_work_size: usize = 2 * 1024 * 1024;
-pub const sdram_wavec_end: usize = sdram_translate_work_base + sdram_translate_work_size;
+pub const sdram_app_scratch_end: usize = sdram_translate_work_base + sdram_translate_work_size;
 
 comptime {
-    if (sdram_wavec_end > assets_cache.base + assets_cache.size)
-        @compileError("Wave C SDRAM scratch overflows SDRAM_APP_ASSETS_CACHE");
+    if (sdram_app_scratch_end > assets_cache.base + assets_cache.size)
+        @compileError("app SDRAM scratch overflows SDRAM_APP_ASSETS_CACHE");
 }
 
 fn sdramSlice(base: usize, size: usize) []u8 {
@@ -106,7 +106,7 @@ fn mapSigStatus(st: board.app_installer.SignatureStatus, comptime Dst: type) Dst
     };
 }
 
-pub fn WaveCHooks(
+pub fn AppHooks(
     comptime Sys: type,
     comptime FwOs: type,
     comptime FwDrvComms: type,
@@ -883,7 +883,7 @@ pub fn WaveCHooks(
             return sys.hw_services.last_wifi.connected;
         }
 
-        /// Monotonic clock for blocking Wi-Fi HTTP/AT loops (RA8FW-2154):
+        /// Monotonic clock for blocking Wi-Fi HTTP/AT loops:
         /// samples live hardware AGT0 when available and strictly advances so blocking HTTP
         /// deadlines NEVER freeze on a stale cached `last_uptime_ms`.
         fn wifiNowMs(raw: ?*anyopaque) u64 {
@@ -931,7 +931,7 @@ pub fn WaveCHooks(
     };
 }
 
-test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without aliasing camera capture" {
+test "hw_app_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without aliasing camera capture" {
     _ = power_tasks;
     _ = rbook_opt;
     _ = camera_hw_capture;
@@ -939,7 +939,7 @@ test "hw_wavec_hooks SDRAM scratch map fits SDRAM_APP_ASSETS_CACHE without alias
     const assets = board.linker_contract.sdram_app_assets_cache;
     try std.testing.expect(sdram_cbz_io_base >= cam.base + cam.size);
     try std.testing.expect(sdram_cbz_io_base >= assets.base);
-    try std.testing.expect(sdram_wavec_end <= assets.base + assets.size);
+    try std.testing.expect(sdram_app_scratch_end <= assets.base + assets.size);
     try std.testing.expect(sdram_translate_work_base >= sdram_translate_asset_base + sdram_translate_asset_size);
     try std.testing.expectEqual(@as(usize, 0), sdram_cjk_font_base % 16);
     try std.testing.expectEqual(@as(usize, 0), sdram_translate_asset_base % 16);

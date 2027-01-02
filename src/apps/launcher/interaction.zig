@@ -6,17 +6,13 @@
 //! 4-angle orientation rotation dispatcher matching `fw_drv_display.blit`.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const launcher_app = @import("app.zig");
 const layout = @import("layout.zig");
 const oobe = @import("oobe.zig");
 
-pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_down, swipe_up };
-
-pub const TouchInput = struct {
-    kind: TouchKind,
-    x: u16,
-    y: u16,
-};
+pub const TouchKind = ui_gfx.TouchKind;
+pub const TouchInput = ui_gfx.TouchInput;
 
 pub const HitResult = enum(u8) {
     none,
@@ -48,7 +44,7 @@ pub const HitResult = enum(u8) {
     oobe_handled,
 };
 
-/// Single-source-of-truth 3-button quick actions row displayed when Recent Activity is empty (`RA8FW-2647`/`2657`).
+/// Single-source-of-truth 3-button quick actions row displayed when Recent Activity is empty.
 pub fn emptyQuickActionRects(lo: *const layout.Layout) [3]layout.Rect {
     if (lo.recent_empty.isEmpty()) return .{ .{}, .{}, .{} };
     const gap: u16 = if (lo.compact) 8 else 16;

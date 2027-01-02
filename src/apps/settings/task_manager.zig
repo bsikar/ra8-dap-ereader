@@ -206,7 +206,7 @@ pub const PowerTelemetry = struct {
         return @divTrunc(@as(i32, mv) * @as(i32, ma), 1000);
     }
 
-    /// Formats pack power directionally (`"1.85 W draw"` / `"+3.20 W chg"`) instead of raw `"-1852 mW"` (`RA8FW-2659`).
+    /// Formats pack power directionally (`"1.85 W draw"` / `"+3.20 W chg"`) instead of raw `"-1852 mW"`.
     pub fn formatPackPowerDirectional(self: *const PowerTelemetry, buf: []u8) []const u8 {
         const mw = self.packPowerMw() orelse return "-- W";
         const abs_mw: u32 = @abs(mw);
@@ -259,13 +259,8 @@ pub const TaskControlHook = struct {
     flush_caches: ?*const fn (*anyopaque) bool = null,
 };
 
-pub const TouchKind = enum(u8) { tap, drag };
-
-pub const TouchInput = struct {
-    kind: TouchKind,
-    x: u16,
-    y: u16,
-};
+pub const TouchKind = ui_gfx.TouchKind;
+pub const TouchInput = ui_gfx.TouchInput;
 
 pub const HitResult = enum(u8) {
     none,

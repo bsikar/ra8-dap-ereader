@@ -41,8 +41,6 @@ First-party E-Reader application module for [bsikar/ra8-dap-ereader](https://git
 | `stats.zig` | Zero-heap reading session timer, rolling WPM estimator, daily reading-goal progress, multi-day streak tracker, book completion ETA, and RFC 8259 JSON snapshot persistence. |
 | `export_notes.zig` | Zero-heap RFC 8259 JSON and structured Markdown export/import round-trip for bookmarks, highlights, and notes with exact UTF-8 & escape handling. |
 | `app.zig` | `fw_os.App` vtable adapter (`ReaderApp`) mapping `fw_os.Event` inputs, syncing frontlight & GC16 cadence to `fw_os.AppContext`, and rendering 16-gray E-Ink screens onto `fw_os.Canvas`. |
-| `epub_fuzz.zig` | Adversarial ZIP/EPUB/OPF/NCX/XHTML/OPDS/JSON hardening helpers (`HardeningPolicy`, `auditZipArchive`, `validateEntryLimits`) and deterministic fuzz/regression test suite covering zip-bombs, 32-bit offset wraparounds, Zip-Slip traversal, DEFLATE block floods, XML nesting DoS, and real-EPUB corpus mutation fuzzing. |
-| `deep_hardening.zig` | Deep reader integration & fault-injection test suite across JSON persistence, dictionaries, NPU probes, and streaming loaders. |
 | `root.zig` | Package facade re-exporting all sub-modules and `ReaderApp`. |
 
 ## Testing

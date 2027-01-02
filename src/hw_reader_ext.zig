@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! E-Reader SD asset helpers extracted from `hw_wavec_hooks.zig`: streaming
+//! E-Reader SD asset helpers extracted from `hw_app_hooks.zig`: streaming
 //! `.rdic` offline dictionary mount, Pan-CJK `.ttc`/`.ttf` font fallback,
 //! SDRAM-backed `VocabStore` persistence + Anki TSV export, book file delete,
 //! and Ethos-U55 Vela translation asset probes.

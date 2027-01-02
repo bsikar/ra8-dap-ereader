@@ -11,15 +11,8 @@ const cam_app = @import("app.zig");
 const cam_layout = @import("layout.zig");
 const cam_sensor = @import("sensor.zig");
 
-pub const TouchKind = enum(u8) { tap, drag, swipe_left, swipe_right, pinch };
-
-pub const TouchInput = struct {
-    kind: TouchKind,
-    x: u16 = 0,
-    y: u16 = 0,
-    scale_permille: u16 = 1000,
-    timestamp_s: u64 = 0,
-};
+pub const TouchKind = ui_gfx.TouchKind;
+pub const TouchInput = ui_gfx.TouchInput;
 
 pub const HitResult = enum(u8) {
     none,
@@ -586,7 +579,7 @@ test "camera interaction fault injection: zero zoom_permille, tiny frames, maxIn
     try std.testing.expect(ae_hi.exposure_lines > ae_lo.exposure_lines);
 }
 
-test "RA8FW-2597/2598/2650/2445: zoom pill, toggles, standby wake, backdrop modal dismiss, sliding strip & retry" {
+test "zoom pill, toggles, standby wake, backdrop modal dismiss, sliding strip & retry" {
     var cam = cam_app.CameraApp.init();
     var zoom = PreviewZoom{};
     var hooks = TestInteractionHooks{};
@@ -599,7 +592,7 @@ test "RA8FW-2597/2598/2650/2445: zoom pill, toggles, standby wake, backdrop moda
 
     const lo = cam_layout.Layout.compute(1072, 1408, &ui_gfx.Theme.epaper_light);
 
-    // Tapping read-only exposure telemetry must NOT cycle preview mode (RA8FW-2597).
+    // Tapping read-only exposure telemetry must NOT cycle preview mode.
     const pm_before = cam.sensor_ctrl.preview_mode;
     try std.testing.expectEqual(HitResult.none, TouchController.handleTouch(&cam, &zoom, 1072, 1408, .{
         .kind = .tap,

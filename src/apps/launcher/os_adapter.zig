@@ -220,7 +220,7 @@ pub fn Adapter(comptime Os: type) type {
     };
 }
 
-const MockOs = ui_gfx.mock_os.MockOs;
+const MockOs = @import("mock_os").MockOs;
 
 test "launcher os_adapter launches tile via AppContext and controls quick shade sliders and toggles" {
     var adapter = Adapter(MockOs){};

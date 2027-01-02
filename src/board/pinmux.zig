@@ -87,6 +87,10 @@ pub const PinMuxEntry = struct {
     irq: ?Irq,
     io_domain: IoDomain,
     external_domain: ExternalDomain,
+    /// Optional KiCad schematic/netlist alias when firmware uses modern SPI naming
+    /// (e.g. `INT_SD_COPI`/`COPI7_C` <-> schematic `INT_SD_MOSI`/`MOSI7_C`).
+    schematic_signal_alias: ?[]const u8 = null,
+    schematic_function_alias: ?[]const u8 = null,
 };
 
 pub const entries: [199]PinMuxEntry = .{
@@ -131,8 +135,8 @@ pub const entries: [199]PinMuxEntry = .{
     .{ .ball = Ball.init('K', 5), .port = PortId.init(0xC, 7), .signal = "SPARE_PC07", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('N', 4), .port = PortId.init(0xC, 6), .signal = "SPARE_PC06", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('L', 5), .port = PortId.init(0xC, 5), .signal = "PD_B_PWR_GOOD", .subsystem = .power_2s, .function = "GPIO_IN", .direction = .input, .pull = .none, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('L', 3), .port = PortId.init(0xC, 4), .signal = "INT_SD_CIPO", .subsystem = .internal_sd_nand, .function = "CIPO7_C", .direction = .input, .pull = .external_up, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
-    .{ .ball = Ball.init('L', 1), .port = PortId.init(0xC, 3), .signal = "INT_SD_COPI", .subsystem = .internal_sd_nand, .function = "COPI7_C", .direction = .output, .pull = .external_up, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
+    .{ .ball = Ball.init('L', 3), .port = PortId.init(0xC, 4), .signal = "INT_SD_CIPO", .subsystem = .internal_sd_nand, .function = "CIPO7_C", .direction = .input, .pull = .external_up, .drive = .input_hi_z, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3, .schematic_signal_alias = "INT_SD_MISO", .schematic_function_alias = "MISO7_C" },
+    .{ .ball = Ball.init('L', 1), .port = PortId.init(0xC, 3), .signal = "INT_SD_COPI", .subsystem = .internal_sd_nand, .function = "COPI7_C", .direction = .output, .pull = .external_up, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3, .schematic_signal_alias = "INT_SD_MOSI", .schematic_function_alias = "MOSI7_C" },
     .{ .ball = Ball.init('L', 2), .port = PortId.init(0xC, 2), .signal = "INT_SD_SCK", .subsystem = .internal_sd_nand, .function = "SCK7_C", .direction = .output, .pull = .none, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
     .{ .ball = Ball.init('M', 3), .port = PortId.init(0xC, 1), .signal = "SPARE_PC01", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .drive = .disabled, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .unused },
     .{ .ball = Ball.init('M', 1), .port = PortId.init(0xC, 0), .signal = "INT_SD_CS_N", .subsystem = .internal_sd_nand, .function = "SS7_C", .direction = .output, .pull = .external_up, .drive = .high, .irq = null, .io_domain = .v3v3_mcu, .external_domain = .v3v3 },
@@ -298,6 +302,26 @@ pub fn findBySignal(signal: []const u8) ?PinMuxEntry {
     return null;
 }
 
+/// Resolves either the canonical firmware signal name or its KiCad schematic/netlist
+/// alias (e.g. `INT_SD_MOSI` -> `PC03`/`L1` `INT_SD_COPI`, `INT_SD_MISO` -> `PC04`/`L3` `INT_SD_CIPO`).
+pub fn findBySignalOrSchematicAlias(signal: []const u8) ?PinMuxEntry {
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.signal, signal)) return entry;
+        if (entry.schematic_signal_alias) |alias| {
+            if (std.mem.eql(u8, alias, signal)) return entry;
+        }
+    }
+    return null;
+}
+
+pub fn schematicSignalName(entry: PinMuxEntry) []const u8 {
+    return entry.schematic_signal_alias orelse entry.signal;
+}
+
+pub fn schematicFunctionName(entry: PinMuxEntry) []const u8 {
+    return entry.schematic_function_alias orelse entry.function;
+}
+
 pub fn findByPort(port: PortId) ?PinMuxEntry {
     for (entries) |entry| {
         if (entry.port.eql(port)) return entry;
@@ -423,6 +447,21 @@ test "pinmux matches key hardware pins and IRQ parity against ra8p1_pinmux.json"
             try std.testing.expectEqual(@as(?Irq, null), by_port.irq);
         }
     }
+
+    // Verify PC03/PC04 schematic netlist aliases resolve cleanly alongside firmware names.
+    const pc03 = findBySignalOrSchematicAlias("INT_SD_MOSI") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(pc03.port.eql(PortId.init(0xC, 3)));
+    try std.testing.expect(pc03.ball.eql(Ball.init('L', 1)));
+    try std.testing.expectEqualStrings("INT_SD_COPI", pc03.signal);
+    try std.testing.expectEqualStrings("INT_SD_MOSI", schematicSignalName(pc03));
+    try std.testing.expectEqualStrings("MOSI7_C", schematicFunctionName(pc03));
+
+    const pc04 = findBySignalOrSchematicAlias("INT_SD_MISO") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(pc04.port.eql(PortId.init(0xC, 4)));
+    try std.testing.expect(pc04.ball.eql(Ball.init('L', 3)));
+    try std.testing.expectEqualStrings("INT_SD_CIPO", pc04.signal);
+    try std.testing.expectEqualStrings("INT_SD_MISO", schematicSignalName(pc04));
+    try std.testing.expectEqualStrings("MISO7_C", schematicFunctionName(pc04));
 
     // Verify collision-free IRQ ownership.
     try std.testing.expectEqualStrings("AUDIO_ADC_INT_N", findByIrq(1).?.signal);

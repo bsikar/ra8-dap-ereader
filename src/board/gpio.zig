@@ -203,6 +203,9 @@ pub const nor = struct {
     pub const int_n: Signal = .{ .name = "NOR_INT_N", .port = PortId.init(0x1, 5), .ball = Ball.init('N', 7), .active = .active_low, .irq_channel = 0 };
 };
 
+/// Internal SD NAND (`U108`, `SCI7_C`).
+/// KiCad schematic/netlist aliases: `PC03` (`L1`) = `INT_SD_MOSI` (`MOSI7_C`),
+/// `PC04` (`L3`) = `INT_SD_MISO` (`MISO7_C`).
 pub const internal_sd_nand = struct {
     pub const cs_n: Signal = .{ .name = "INT_SD_CS_N", .port = PortId.init(0xC, 0), .ball = Ball.init('M', 1), .active = .active_low };
     pub const sck: Signal = .{ .name = "INT_SD_SCK", .port = PortId.init(0xC, 2), .ball = Ball.init('L', 2), .active = .active_high };

@@ -129,12 +129,33 @@ test "register sequence property: PRCR, PWPR, GTWP, RIIC, MPU, and exhaustive Po
 }
 
 test "power-tree rail-sequencing DAG and pinmux enable-GPIO contract" {
-    // Every rail with an enable_gpio in power.rails must exist in pinmux.pins.
+    // Every rail enable must satisfy its EnableKind contract against pinmux / supervisor nets.
     for (power.rails) |rail| {
-        if (rail.enable_gpio) |sig_name| {
-            try std.testing.expect(pinmux.findBySignal(sig_name) != null);
+        switch (rail.enable_kind) {
+            .always_on_or_passive => {
+                try std.testing.expectEqual(@as(?[]const u8, null), rail.enable_gpio);
+                try std.testing.expectEqual(@as(?[]const u8, null), rail.secondary_enable_gpio);
+            },
+            .mcu_gpio => {
+                const sig_name = rail.enable_gpio orelse return error.TestUnexpectedResult;
+                try std.testing.expect(pinmux.findBySignal(sig_name) != null);
+                if (rail.secondary_enable_gpio) |sec_name| {
+                    try std.testing.expect(pinmux.findBySignal(sec_name) != null);
+                }
+            },
+            .board_supervisor_net => {
+                const net_name = rail.enable_gpio orelse return error.TestUnexpectedResult;
+                try std.testing.expect(power.isBoardSupervisorEnable(net_name));
+                try std.testing.expect(pinmux.findBySignal("POWER_KILL_N") != null);
+            },
         }
     }
+    try std.testing.expectEqual(@as(usize, 25), power.countRailsByOrigin(.power_budget_json));
+    try std.testing.expectEqual(@as(usize, 6), power.countRailsByOrigin(.schematic_subrail));
+    try std.testing.expectEqualStrings("TPS2553DDBVR", power.findRail("PP5V_A").?.regulator);
+    try std.testing.expectEqualStrings("TPS2553DDBVR", power.findRail("PP5V_B").?.regulator);
+    try std.testing.expectEqualStrings("FLASH_STROBE", power.findRail("+3V3_FLASH").?.enable_gpio.?);
+    try std.testing.expectEqualStrings("FL_WARM_PWM", power.findRail("FL_LED_STRINGS").?.secondary_enable_gpio.?);
 
     // Valid full bringup power-on ordering succeeds.
     const valid_on = [_][]const u8{

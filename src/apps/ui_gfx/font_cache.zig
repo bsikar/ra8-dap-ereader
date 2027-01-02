@@ -16,13 +16,13 @@ pub const Color = surface.Color;
 pub const Rect = surface.Rect;
 
 /// Default bounded static LRU cache parameters (zero heap, lives in `.bss`).
-/// On freestanding, `hw_wavec_hooks` binds the 320 KiB SDRAM cache at boot, so
+/// On freestanding, `hw_app_hooks` binds the 320 KiB SDRAM cache at boot, so
 /// the static `.bss` fallback stays tiny to preserve `SRAM_CPU0` headroom.
 pub const cache_pool_bytes: usize = if (builtin.os.tag == .freestanding) 2 * 1024 else 24 * 1024;
 pub const cache_max_entries: usize = if (builtin.os.tag == .freestanding) 32 else 192;
 pub const default_hash_buckets: usize = if (builtin.os.tag == .freestanding) 64 else 256;
 
-/// SDRAM-backed CJK cache parameters (`RA8FW-2433` / `RA8FW-2551`).
+/// SDRAM-backed CJK cache parameters.
 pub const sdram_max_entries: usize = 1024;
 pub const sdram_hash_buckets: usize = 2048;
 pub const sdram_recommended_bytes: usize = 320 * 1024;

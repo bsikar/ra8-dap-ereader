@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Hardware Camera Bridge for `RA8FW-2441` and `RA8FW-2442`:
+//! Hardware Camera Bridge:
 //! - Drives `TPS61052 @ 0x33` flash/torch (`<= 150 mA` torch, `<= 300 mA` strobe)
 //! - Drives `DW9807 @ 0x0C` 10-bit VCM autofocus sweep over `IIC1_CAM`
 //! - Applies `IMX708 @ 0x1A` coarse exposure/analog gain (`0x0202..0x0205`) for EV bias
@@ -367,7 +367,7 @@ pub fn CameraHwBridge(comptime Sys: type) type {
             const slash = std.mem.lastIndexOfScalar(u8, old_path, '/');
             const dir = if (slash) |idx| (if (idx == 0) "/" else old_path[0..idx]) else board.sd_storage.dir_camera;
             const old_name = if (slash) |idx| old_path[idx + 1 ..] else old_path;
-            const fhook = sys.wavec_hooks.files_backend.hook();
+            const fhook = sys.app_hooks.files_backend.hook();
             const ren_fn = fhook.rename orelse return error.RenameUnavailable;
             try ren_fn(fhook.ctx, dir, old_name, new_name);
         }
@@ -399,7 +399,7 @@ pub fn CameraHwBridge(comptime Sys: type) type {
     };
 }
 
-test "RA8FW-2442: selectCaptureDims respects 1.3/3/12 MP on silicon and honest 224x224 on CEU bridge" {
+test "selectCaptureDims respects 1.3/3/12 MP on silicon and honest 224x224 on CEU bridge" {
     const s1 = selectCaptureDims(.binned_1536x864, false);
     try std.testing.expectEqual(@as(u16, 1536), s1.width);
     try std.testing.expectEqual(@as(u16, 864), s1.height);
@@ -419,7 +419,7 @@ test "RA8FW-2442: selectCaptureDims respects 1.3/3/12 MP on silicon and honest 2
     try std.testing.expectEqual(board.camera_ceu_driver.preview_height, emu.height);
 }
 
-test "RA8FW-2442: encodeFilteredBayer8ToJpeg bakes EV bias and mono filter into real JFIF SOF0 output" {
+test "encodeFilteredBayer8ToJpeg bakes EV bias and mono filter into real JFIF SOF0 output" {
     const w: usize = 32;
     const h: usize = 24;
     var raw_std: [w * h]u8 = undefined;

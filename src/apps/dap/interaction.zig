@@ -18,13 +18,8 @@ const render_modals = @import("render_modals.zig");
 const render_usb_dac = @import("render_usb_dac.zig");
 const lib_nav_mod = @import("library_nav.zig");
 
-pub const TouchKind = enum(u8) { tap, drag, long_press, swipe_left, swipe_right, swipe_up, swipe_down };
-
-pub const TouchInput = struct {
-    kind: TouchKind,
-    x: u16,
-    y: u16,
-};
+pub const TouchKind = ui_gfx.TouchKind;
+pub const TouchInput = ui_gfx.TouchInput;
 
 pub const DacFilterPreset = dap_dsp.DacFilterPreset;
 
@@ -1172,7 +1167,7 @@ test "dap interaction drill-down, A-Z jump, whole-group long press, post-scrub s
     try dap.lib.addTrack(.{ .id = 12, .title = "Zeta", .artist = "Pink Floyd", .album = "DSOTM", .folder = "/MUSIC/ROCK", .duration_ms = 120_000 });
     const lo = dap_layout.Layout.compute(1072, 1344, false);
 
-    // 1. Tap Artist row 0 -> drills into artist_albums (does NOT rip to Now Playing).
+    // Tap Artist row 0 -> drills into artist_albums (does NOT rip to Now Playing).
     dap.screen = .library;
     dap.browse_tab = .artists;
     const r0 = lo.libraryRowHit(0);
@@ -1189,7 +1184,7 @@ test "dap interaction drill-down, A-Z jump, whole-group long press, post-scrub s
     try std.testing.expectEqual(dap_app.Screen.now_playing, dap.screen);
     try std.testing.expectEqual(@as(usize, 2), dap.queue_len);
 
-    // 2. Post-scrub swipe_left on Now Playing scrubber does NOT skip track!
+    // Post-scrub swipe_left on Now Playing scrubber does NOT skip track!
     const cur_tid = dap.currentTrack().?.id;
     try std.testing.expectEqual(HitResult.scrubber_seek, TouchController.handleTouch(&dap, 1072, 1344, .{
         .kind = .swipe_left,
@@ -1198,7 +1193,7 @@ test "dap interaction drill-down, A-Z jump, whole-group long press, post-scrub s
     }));
     try std.testing.expectEqual(cur_tid, dap.currentTrack().?.id);
 
-    // 3. Long-press Album row -> Add to Queue appends ALL tracks in the album.
+    // Long-press Album row -> Add to Queue appends ALL tracks in the album.
     dap.handleAction(.{ .open_screen = .library });
     dap.handleAction(.{ .select_browse_tab = .albums });
     const q_before = dap.queue_len;
@@ -1214,7 +1209,7 @@ test "dap interaction drill-down, A-Z jump, whole-group long press, post-scrub s
     }));
     try std.testing.expectEqual(q_before + 2, dap.queue_len);
 
-    // 4. Error banner Skip Next advances track and clears error.
+    // Error banner Skip Next advances track and clears error.
     dap.track_load_error = error.UnsupportedFormat;
     try std.testing.expectEqual(HitResult.error_banner_skip, TouchController.handleTouch(&dap, 1072, 1344, .{
         .kind = .tap,

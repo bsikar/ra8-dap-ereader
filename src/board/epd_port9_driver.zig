@@ -91,7 +91,8 @@ pub const elc_event_gpt13_overflow: u32 = 0x1FC;
 /// RA8P1 DMAC0 Channel 0 register map (`0x4000_A000`, HUM Ch 16).
 pub const dmac0_ch0 = struct {
     pub const base_addr: usize = dma_channels.dmac0_base_addr;
-    pub const dmast_addr: usize = dma_channels.dmac0_base_addr + 0x200;
+    /// RA8P1 `R_DMA.DMAST` (`0x4000_A800`, HUM Ch 16).
+    pub const dmast_addr: usize = 0x4000_A800;
     pub const off_dmsar: usize = 0x00;
     pub const off_dmdar: usize = 0x04;
     pub const off_dmcra: usize = 0x08;
@@ -633,7 +634,7 @@ pub const EpdPort9Driver = struct {
         self.setPin(gpio.epd.oeh, false);
         self.setPin(gpio.epd.leh, false);
 
-        // 1. Configure DMAC0 Ch 0: src = strobe buffer, dst = PORT9.PCNTR3 (0x4040_0128),
+        // Configure DMAC0 Ch 0: src = strobe buffer, dst = PORT9.PCNTR3 (0x4040_0128),
         //    and keep ICU DELSR0 linked to GPT13 counter overflow (clearing stale DELSR0.IR).
         self.mmio.write8(d.base_addr + d.off_dmcnt, 0);
         self.mmio.write8(d.base_addr + d.off_dmsts, 0);
@@ -911,6 +912,7 @@ pub const EpdPort9Driver = struct {
 };
 
 test "ED060KHE pixel packing and Port 9 scanline strobe masks preserve non-EPD pins" {
+    try std.testing.expectEqual(@as(usize, 0x4000_A800), dmac0_ch0.dmast_addr);
     try std.testing.expectEqual(@as(usize, 268), strobes_per_line);
     try std.testing.expectEqual(@as(usize, 536), gray4_bytes_per_line);
 
@@ -1238,7 +1240,7 @@ test "clockScanlineDma links ICU DELSR0 to GPT13 overflow, completes all beats d
     var strobes: [8]u32 = undefined;
     _ = try buildScanlineStrobes(&drive_bytes, &strobes);
 
-    // 1. Must NOT abort on iteration 0 when DMSTS.ACT == 0; must wait for all 8 beats to complete.
+    // Must NOT abort on iteration 0 when DMSTS.ACT == 0; must wait for all 8 beats to complete.
     try drv.clockScanlineDma(&strobes, 0x2200_2000);
     try std.testing.expectEqual(@as(u32, 8), hw.beats_transferred);
     try std.testing.expectEqual(@as(u32, 0), hw.dmcra);
@@ -1247,14 +1249,14 @@ test "clockScanlineDma links ICU DELSR0 to GPT13 overflow, completes all beats d
     try std.testing.expectEqual(@as(u8, 0), hw.dmcnt);
     try std.testing.expectEqual(@as(u32, 1), drv.lines_clocked);
 
-    // 2. Also completes via (DMCNT.DTE == 0 and DMCRAL == 0) even if DTIF is suppressed.
+    // Also completes via (DMCNT.DTE == 0 and DMCRAL == 0) even if DTIF is suppressed.
     hw.beats_transferred = 0;
     hw.suppress_dtif = true;
     try drv.clockScanlineDma(&strobes, 0x2200_2000);
     try std.testing.expectEqual(@as(u32, 8), hw.beats_transferred);
     try std.testing.expectEqual(@as(u32, 2), drv.lines_clocked);
 
-    // 3. Stalled DMA with DMSTS.ACT == 0 forever must return error.DmaTimeout (not false success).
+    // Stalled DMA with DMSTS.ACT == 0 forever must return error.DmaTimeout (not false success).
     hw.suppress_dtif = false;
     hw.stall_dma = true;
     hw.beats_transferred = 0;
@@ -1361,7 +1363,7 @@ test "EPD partial dirty-rect scanning skips identical rows, avoids no-op scans, 
     var cur_fb: [8 * gray4_bytes_per_line]u8 = @splat(0x77);
     var prev_fb: [8 * gray4_bytes_per_line]u8 = @splat(0x77);
 
-    // 1. Completely identical frames in fast/partial mode (mode=2) trigger ZERO panel scans.
+    // Completely identical frames in fast/partial mode (mode=2) trigger ZERO panel scans.
     drv.frames_completed = 0;
     drv.lines_clocked = 0;
     drv.rows_skipped_unchanged = 0;
@@ -1371,7 +1373,7 @@ test "EPD partial dirty-rect scanning skips identical rows, avoids no-op scans, 
     try std.testing.expectEqual(@as(u32, 8), drv.rows_skipped_unchanged);
     try std.testing.expectEqual(@as(?DirtyRect, null), try computeDirtyRect(&cur_fb, &prev_fb, 0, 8));
 
-    // 2. Dirty sub-rect on rows 2 and 5 (row 3..4 unchanged inside span): clocks ONLY rows 2 and 5!
+    // Dirty sub-rect on rows 2 and 5 (row 3..4 unchanged inside span): clocks ONLY rows 2 and 5!
     cur_fb[2 * gray4_bytes_per_line + 10] = 0x0F;
     cur_fb[5 * gray4_bytes_per_line + 20] = 0xF0;
     const rect = (try computeDirtyRect(&cur_fb, &prev_fb, 0, 8)).?;
@@ -1399,7 +1401,7 @@ test "EPD partial dirty-rect scanning skips identical rows, avoids no-op scans, 
     try std.testing.expectEqual(@as(u32, 0), drv.frames_completed);
     try std.testing.expectEqual(@as(u32, 0), drv.lines_clocked);
 
-    // 3. Non-blocking startScanlineDma / isScanlineDmaComplete / finishScanlineDma state machine.
+    // Non-blocking startScanlineDma / isScanlineDmaComplete / finishScanlineDma state machine.
     try drv.beginFrame(false);
     var drive_bytes: [4]u8 = .{ 0x55, 0xAA, 0x0F, 0xF0 };
     var strobes: [4]u32 = undefined;

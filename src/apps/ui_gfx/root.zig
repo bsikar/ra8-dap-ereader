@@ -23,7 +23,10 @@ pub const fmt = @import("fmt.zig");
 pub const chrome = @import("chrome.zig");
 pub const keyboard = @import("keyboard.zig");
 pub const sleep_screen = @import("sleep_screen.zig");
-pub const mock_os = @import("mock_os.zig");
+pub const ui_types = @import("ui_types.zig");
+pub const RefreshHint = ui_types.RefreshHint;
+pub const TouchKind = ui_types.TouchKind;
+pub const TouchInput = ui_types.TouchInput;
 
 pub const PixelFormat = surface.PixelFormat;
 pub const Color = surface.Color;

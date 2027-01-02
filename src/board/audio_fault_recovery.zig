@@ -2,13 +2,13 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Hardware audio safety & thermal controllers:
-//! 1. `AudioFaultRecovery` (RA8FW-2317): U453/U454 2.50 A OC-latch discharge
-//!    (`AUDIO_DESK_EN = 0` >= 25 ms via D416/C457) vs persistent U441/U442 DC-offset
-//!    classification + `AUDIO_AUX_PG` short fault latching.
-//! 2. `WetJackMonitor` (RA8FW-2333): `ADC120` `AN003`/`AN007` moisture sampling
-//!    (`500..2800 mV` wet window) inhibiting `K400/K401` and `AUDIO_DESK_EN`.
-//! 3. `Bq25798ThermalThrottle` (RA8FW-2320): Dynamic `ICHG` (`REG03..04`) thermal
-//!    capping during Desktop-HV / `.warm_throttle` / `>= 50 C` and Quiet Mic / Call Mode.
+//! - `AudioFaultRecovery`: U453/U454 2.50 A OC-latch discharge (`AUDIO_DESK_EN = 0`
+//!   >= 25 ms via D416/C457) vs persistent U441/U442 DC-offset classification and
+//!   `AUDIO_AUX_PG` short fault latching.
+//! - `WetJackMonitor`: RA8P1 `ADC_B` (`0x4033_8000`) `AN003`/`AN007` moisture
+//!   sampling (`500..2800 mV` wet window) inhibiting `K400/K401` and `AUDIO_DESK_EN`.
+//! - `Bq25798ThermalThrottle`: Dynamic `ICHG` (`REG03..04`) thermal capping during
+//!   Desktop-HV / `.warm_throttle` / `>= 50 C` and Quiet Mic / Call Mode.
 
 const std = @import("std");
 const bsp_bindings = @import("bsp_bindings.zig");
@@ -144,15 +144,33 @@ pub const AudioFaultRecovery = struct {
     }
 };
 
-/// `ADC120` wet-jack moisture guard sampling `AN003` (`JACK35_MOIST_ADC` P003) and
-/// `AN007` (`JACK44_MOIST_ADC` P007). Per hardware spec, `500..2800 mV` indicates
-/// conductive moisture across the TRRS/Pentaconn sense divider.
+/// RA8P1 `ADC_B` (`0x4033_8000`) wet-jack moisture guard sampling `AN003`
+/// (`JACK35_MOIST_ADC` P003) and `AN007` (`JACK44_MOIST_ADC` P007).
+/// Per hardware spec, `500..2800 mV` indicates conductive moisture across the
+/// TRRS/Pentaconn sense divider.
 pub const WetJackMonitor = struct {
-    pub const adc120_base: usize = 0x4023_2000;
-    pub const off_adcsr: usize = 0x00;
-    pub const off_adansa0: usize = 0x04;
-    pub const off_addr3: usize = 0x26;
-    pub const off_addr7: usize = 0x2E;
+    pub const adc_b_base: usize = 0x4033_8000;
+    pub const off_adclksr: usize = 0x0004;
+    pub const off_adsger: usize = 0x0048;
+    pub const off_adchcr0: usize = 0x0600;
+    pub const off_addopcrc0: usize = 0x060C;
+    pub const adchcr_stride: usize = 0x10;
+    pub const off_adstr0: usize = 0x0C20;
+    pub const off_adsr: usize = 0x0C80;
+    pub const off_adscanendsr: usize = 0x0D50;
+    pub const off_adscanendscr: usize = 0x0D54;
+    pub const off_addr0: usize = 0x2000;
+    pub const addr_stride: usize = 0x04;
+    pub const ch_jack35: u8 = 3; // AN003 (P003)
+    pub const ch_jack44: u8 = 7; // AN007 (P007)
+    pub const sgsel_group0: u32 = 1; // ADCHCR.SGSEL is 1-based (1 = scan group 0)
+    pub const group0_bit: u32 = 1 << 0;
+    pub const adclksr_clksr: u32 = 1 << 0;
+    pub const adsr_adact0: u32 = 1 << 0;
+    pub const addopcrc_fmt_mask: u32 = 0x0003_0000 | 0x0010_0000;
+    /// 12-bit conversion precision (`ADPRC = 2`) and unsigned output (`SIGNSEL = 1`).
+    pub const addopcrc_12bit_unsigned: u32 = (2 << 16) | (1 << 20);
+    pub const busy_wait_limit: u32 = 100_000;
     pub const vref_mv: u32 = 3300;
     pub const wet_min_mv: u16 = 500;
     pub const wet_max_mv: u16 = 2800;
@@ -206,12 +224,50 @@ pub const WetJackMonitor = struct {
         return self.inhibit_active;
     }
 
+    pub fn adchcrAddr(ch: u8) usize {
+        return adc_b_base + off_adchcr0 + @as(usize, ch) * adchcr_stride;
+    }
+
+    pub fn addopcrcAddr(ch: u8) usize {
+        return adc_b_base + off_addopcrc0 + @as(usize, ch) * adchcr_stride;
+    }
+
+    pub fn resultAddr(ch: u8) usize {
+        return adc_b_base + off_addr0 + @as(usize, ch) * addr_stride;
+    }
+
     pub fn pollAndGuard(self: *WetJackMonitor, mmio: hal_mmio.MmioBus) bool {
-        mmio.write16(adc120_base + off_adansa0, (1 << 3) | (1 << 7));
-        mmio.write16(adc120_base + off_adcsr, 1 << 15);
+        mmio.write32(adc_b_base + off_adsger, mmio.read32(adc_b_base + off_adsger) | group0_bit);
+        mmio.write32(adchcrAddr(ch_jack35), (@as(u32, ch_jack35) << 8) | sgsel_group0);
+        mmio.write32(adchcrAddr(ch_jack44), (@as(u32, ch_jack44) << 8) | sgsel_group0);
+        mmio.write32(
+            addopcrcAddr(ch_jack35),
+            (mmio.read32(addopcrcAddr(ch_jack35)) & ~addopcrc_fmt_mask) | addopcrc_12bit_unsigned,
+        );
+        mmio.write32(
+            addopcrcAddr(ch_jack44),
+            (mmio.read32(addopcrcAddr(ch_jack44)) & ~addopcrc_fmt_mask) | addopcrc_12bit_unsigned,
+        );
+        mmio.write32(adc_b_base + off_adscanendscr, group0_bit);
+        mmio.write32(adc_b_base + off_adstr0, group0_bit);
         mmio.barrier();
-        const raw35 = mmio.read16(adc120_base + off_addr3) & 0x0FFF;
-        const raw44 = mmio.read16(adc120_base + off_addr7) & 0x0FFF;
+
+        if ((mmio.read32(adc_b_base + off_adclksr) & adclksr_clksr) != 0) {
+            var wait_end: u32 = 0;
+            while (wait_end < busy_wait_limit) : (wait_end += 1) {
+                if ((mmio.read32(adc_b_base + off_adscanendsr) & group0_bit) != 0) {
+                    mmio.write32(adc_b_base + off_adscanendscr, group0_bit);
+                    break;
+                }
+            }
+        }
+        var wait_idle: u32 = 0;
+        while (wait_idle < busy_wait_limit) : (wait_idle += 1) {
+            if ((mmio.read32(adc_b_base + off_adsr) & adsr_adact0) == 0) break;
+        }
+
+        const raw35: u16 = @truncate(mmio.read32(resultAddr(ch_jack35)) & 0x0FFF);
+        const raw44: u16 = @truncate(mmio.read32(resultAddr(ch_jack44)) & 0x0FFF);
         const wet = self.evaluateMv(raw12ToMv(raw35), raw12ToMv(raw44));
         if (wet) {
             gpio.writePinAtomic(mmio, gpio.audio.mute_relay_n, false);
@@ -424,4 +480,28 @@ test "Bq25798ThermalThrottle enforces Desktop-HV, warm, hot, and Quiet Mic rules
     const enc = Bq25798ThermalThrottle.encodeIchg(500);
     try std.testing.expectEqual(@as(u8, 0x00), enc[0]);
     try std.testing.expectEqual(@as(u8, 0x32), enc[1]);
+}
+
+test "WetJackMonitor.pollAndGuard uses RA8P1 32-bit ADC_B registers at 0x4033_8000" {
+    var regs = TestMmio{};
+    const mmio = regs.bus();
+    var mon = WetJackMonitor.init();
+
+    try std.testing.expectEqual(@as(usize, 0x4033_8000), WetJackMonitor.adc_b_base);
+    try std.testing.expectEqual(@as(usize, 0x4033_8630), WetJackMonitor.adchcrAddr(WetJackMonitor.ch_jack35));
+    try std.testing.expectEqual(@as(usize, 0x4033_8670), WetJackMonitor.adchcrAddr(WetJackMonitor.ch_jack44));
+    try std.testing.expectEqual(@as(usize, 0x4033_A00C), WetJackMonitor.resultAddr(WetJackMonitor.ch_jack35));
+    try std.testing.expectEqual(@as(usize, 0x4033_A01C), WetJackMonitor.resultAddr(WetJackMonitor.ch_jack44));
+
+    // Seed AN003 = ~1650 mV (raw 2048 -> wet) and AN007 = 0 mV (dry).
+    mmio.write32(WetJackMonitor.resultAddr(WetJackMonitor.ch_jack35), 2048);
+    mmio.write32(WetJackMonitor.resultAddr(WetJackMonitor.ch_jack44), 0);
+
+    try std.testing.expect(!mon.pollAndGuard(mmio)); // 1st sample debouncing
+    try std.testing.expect(mon.pollAndGuard(mmio)); // 2nd consecutive wet sample trips inhibit
+    try std.testing.expect(mon.jack35_wet);
+    try std.testing.expect(!mon.jack44_wet);
+    try std.testing.expectEqual(@as(u32, 0x0301), mmio.read32(WetJackMonitor.adchcrAddr(WetJackMonitor.ch_jack35)));
+    try std.testing.expectEqual(@as(u32, 0x0701), mmio.read32(WetJackMonitor.adchcrAddr(WetJackMonitor.ch_jack44)));
+    try std.testing.expectEqual(WetJackMonitor.group0_bit, mmio.read32(WetJackMonitor.adc_b_base + WetJackMonitor.off_adstr0));
 }

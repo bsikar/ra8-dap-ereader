@@ -150,7 +150,7 @@ pub fn Adapter(comptime Os: type) type {
     };
 }
 
-const MockOs = ui_gfx.mock_os.MockOs;
+const MockOs = @import("mock_os").MockOs;
 
 fn testListDir(_: ?*anyopaque, dir_path: []const u8, out: []files_app.FileEntry) files_app.FileError!usize {
     if (std.mem.eql(u8, dir_path, "/BOOKS")) {

@@ -67,11 +67,7 @@ pub const AudioSyncUpdate = struct {
     desktop_amp_active: bool = false,
 };
 
-pub const RefreshHint = enum(u8) {
-    none,
-    fast_du,
-    quality_gc16,
-};
+pub const RefreshHint = ui_gfx.RefreshHint;
 
 pub const LaunchIntent = struct {
     app_id_buf: [registry.max_id_len]u8 = @splat(0),

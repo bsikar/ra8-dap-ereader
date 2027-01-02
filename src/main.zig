@@ -17,14 +17,12 @@ pub const cpu0_boot_hw = @import("cpu0_boot_hw.zig");
 const in_place_init = @import("in_place_init.zig");
 pub const hw_services_mod = @import("hw_services.zig");
 pub const hw_input_wiring = @import("hw_input_wiring.zig");
-pub const hw_wavec_hooks = @import("hw_wavec_hooks.zig");
+pub const hw_app_hooks = @import("hw_app_hooks.zig");
 pub const hw_sys_hooks = @import("hw_sys_hooks.zig");
 
 pub const firmware_name = "ra8-dap-ereader";
 pub const firmware_version = build_options.firmware_version;
-pub const full_stack_enabled = build_options.has_fw_libs;
-
-pub const System = if (full_stack_enabled) FullSystem else MinimalSystem;
+pub const System = FullSystem;
 
 /// Emulator-only SPI1 RLE EPD transport bridge (`0x4035_C100`, `MSTPCRB[18]`),
 /// paired with `parts/epd_spi_bridge.zig` when `-Demu-bridges=true` (or `-Dwith-emu=true`).
@@ -45,14 +43,6 @@ const streamGray4FrameOverEmuSpi1 = cpu0_boot_hw.streamGray4FrameOverEmuSpi1;
 /// Re-exported touch coordinate clamp & RIIC0 TT21100 packet reader from `hw_input_wiring.zig`.
 pub const clampTouchCoord = hw_input_wiring.clampTouchCoord;
 pub const readTt21100PacketRiic0 = hw_input_wiring.readTt21100PacketRiic0;
-
-const MinimalSystem = struct {
-    pub fn init(self: *MinimalSystem) !void {
-        _ = self;
-    }
-
-    pub fn deinit(_: *MinimalSystem) void {}
-};
 
 const FullSystem = struct {
     pub const fw_os = @import("fw_os");
@@ -240,7 +230,7 @@ const FullSystem = struct {
     camera_app: FullSystem.camera_mod.os_adapter.Adapter(fw_os) = .{},
     settings_app: settings_mod.os_adapter.Adapter(fw_os) = .{},
     files_app: files_mod.os_adapter.Adapter(fw_os) = .{},
-    wavec_hooks: hw_wavec_hooks.WaveCHooks(
+    app_hooks: hw_app_hooks.AppHooks(
         FullSystem,
         fw_os,
         fw_drv_comms,
@@ -329,7 +319,7 @@ const FullSystem = struct {
         _ = try self.runtime.registerApp(self.settings_app.asApp());
         _ = try self.runtime.registerApp(self.files_app.asApp());
         try self.runtime.launchApp("launcher");
-        self.wavec_hooks.attachAll(self);
+        self.app_hooks.attachAll(self);
         self.runtime.compositor.setMiniPlayerSuppressed(true);
         _ = self.flight_recorder.record(0, .system, .info, 0x0001, @intCast(linked_library_count), "cpu0_init");
     }
@@ -450,7 +440,7 @@ const FullSystem = struct {
     }
 
     /// Render the crisp global 40px status bar (anti-aliased font + vector icons,
-    /// `"--:--"` when RTC is unset, active theme tokens) over the top chrome (`RA8FW-2644`).
+    /// `"--:--"` when RTC is unset, active theme tokens) over the top chrome.
     pub noinline fn renderGlobalStatusBar(self: *const FullSystem, fb: []u8) void {
         hw_sys_hooks.SystemHooks(FullSystem).renderGlobalStatusBar(self, fb);
     }
@@ -609,7 +599,7 @@ const FullSystem = struct {
         if (self.telemetry_seq == 0) self.telemetry_seq = 1;
         hw.writeToIpcBridge(mmio, self.telemetry_seq);
 
-        // 1. Sync hardware RTC if not yet initialized, and update fw_os & Settings clock.
+        // Sync hardware RTC if not yet initialized, and update fw_os & Settings clock.
         if (!self.rtc_clock.initialized) {
             _ = self.rtc_clock.syncFromHardware(mmio, uptime_ms);
         }
@@ -633,7 +623,7 @@ const FullSystem = struct {
             }
         }
 
-        // 2. Push live power telemetry into fw_os PowerService (drives top status bar battery %).
+        // Push live power telemetry into fw_os PowerService (drives top status bar battery %).
         if (hw.soc_pct != null or hw.pack_mv != null or hw.pd_polled) {
             const pack_mv = hw.pack_mv orelse 0;
             _ = self.runtime.services.power.updateStatus(.{
@@ -656,7 +646,7 @@ const FullSystem = struct {
             self.reader_app.ctrl.battery_pct = soc;
         }
 
-        // 3. Push live thermal telemetry into fw_os ThermalService.
+        // Push live thermal telemetry into fw_os ThermalService.
         if (hw.amp_temp_dc != null or hw.battery_temp_dc != null or hw.therm_alert_active) {
             const amp_dc = hw.amp_temp_dc orelse 0;
             const bat_dc = hw.battery_temp_dc orelse 0;
@@ -668,7 +658,7 @@ const FullSystem = struct {
             _ = self.runtime.services.thermal.updateStatus(th);
         }
 
-        // 4. Push live telemetry into SettingsApp (power + thermal + uptime) and Launcher clock.
+        // Push live telemetry into SettingsApp (power + thermal + uptime) and Launcher clock.
         const uptime_s = uptime_ms / 1000;
         self.settings_app.inner.about.uptime_s = uptime_s;
         self.launcher_app.inner.setNowSeconds(uptime_s);
@@ -719,7 +709,7 @@ const FullSystem = struct {
             null;
         self.settings_app.inner.handleAction(.{ .update_thermal = therm });
 
-        // 5. Push live PD + thermal + headphone jack state into DapApp output controller.
+        // Push live PD + thermal + headphone jack state into DapApp output controller.
         var env = self.dap_app.inner.out_ctrl.env;
         env.board_temp_dc = hw.amp_temp_dc;
         env.pd_desktop_capable = hw.pd_polled and hw.pd_desktop_ready and !hw.therm_alert_active;
@@ -729,7 +719,7 @@ const FullSystem = struct {
         env.bal_jack_inserted = readHpJack44Inserted(mmio);
         _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
 
-        // 6. Keep Launcher live audio widget synced from DapApp even without CPU1 IPC (`RA8FW-2647`).
+        // Keep Launcher live audio widget synced from DapApp even without CPU1 IPC.
         if (!self.audio_ipc_attached) {
             const cur_tr = self.dap_app.inner.currentTrack();
             self.launcher_app.inner.syncAudioStatus(.{
@@ -746,7 +736,7 @@ const FullSystem = struct {
             });
         }
 
-        // 7. Push live board thermal state into CameraApp (flash lockout on warm/hot, rail shutdown on critical).
+        // Push live board thermal state into CameraApp (flash lockout on warm/hot, rail shutdown on critical).
         if (peak_opt != null or hw.therm_alert_active) {
             const cam_therm = ([_]FullSystem.camera_mod.ThermalStatus{ .normal, .warm, .hot, .critical })[tier_idx];
             if (cam_therm != self.camera_app.inner.sensor_ctrl.thermal) {
@@ -757,7 +747,7 @@ const FullSystem = struct {
 
     pub noinline fn attachHardwareServices(self: *FullSystem, mmio: board.hal_mmio.MmioBus) void {
         self.hw_services.attach(mmio, &self.runtime, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
-        self.wavec_hooks.attachAll(self);
+        self.app_hooks.attachAll(self);
     }
 
     pub noinline fn pollFastHardwareServices(self: *FullSystem, uptime_ms: u64) void {
@@ -766,7 +756,7 @@ const FullSystem = struct {
 
     pub noinline fn pollHardwareServices(self: *FullSystem, uptime_ms: u64) void {
         self.hw_services.poll(&self.runtime, uptime_ms, &self.settings_app.inner, &self.camera_app.inner, &self.dap_app.inner, &self.launcher_app.inner, &self.reader_app);
-        self.wavec_hooks.poll(self, uptime_ms);
+        self.app_hooks.poll(self, uptime_ms);
     }
 
     pub fn deinit(self: *FullSystem) void {
@@ -786,7 +776,7 @@ const FullSystem = struct {
             const open_direct = self.input_wiring.open_shade_direct;
             self.input_wiring.open_shade_direct = false;
             if (on_launcher or open_direct) {
-                // True system overlay (`RA8FW-2544`): top-edge pull-down / Power hold opens QuickShade without goHome().
+                // True system overlay: top-edge pull-down / Power hold opens QuickShade without goHome().
                 const fl = self.runtime.compositor.frontlight;
                 self.launcher_app.inner.shade.frontlight_warm_pct = fl.warm;
                 self.launcher_app.inner.shade.frontlight_cool_pct = fl.cool;
@@ -804,7 +794,7 @@ const FullSystem = struct {
     }
 
     pub fn launchApp(self: *FullSystem, id: []const u8) !void {
-        _ = self.wavec_hooks.prepareFwappLaunch(self, id);
+        _ = self.app_hooks.prepareFwappLaunch(self, id);
         try self.runtime.launchApp(id);
     }
 };
@@ -823,10 +813,7 @@ const cpu0SysTickHandler = cpu0_boot_hw.cpu0SysTickHandler;
 export fn ra8_cpu0_trap_fault_with_frame(kind_u8: u8, frame_sp: u32) callconv(.c) noreturn {
     const mmio = board.hal_mmio.HardwareMmio.bus();
     const kind: board.startup.FaultKind = std.enums.fromInt(board.startup.FaultKind, kind_u8) orelse .hard_fault;
-    const boot_count: u32 = if (full_stack_enabled)
-        (if (cpu0_system_storage.board_handles) |h| h.boot_control.total_boots else 0)
-    else
-        0;
+    const boot_count: u32 = if (cpu0_system_storage.board_handles) |h| h.boot_control.total_boots else 0;
     var pc: u32 = @truncate(@intFromPtr(&ra8_cpu0_trap_fault_with_frame));
     var lr: u32 = @truncate(@returnAddress());
     const sp: u32 = if (frame_sp != 0) frame_sp else cpu0_boot_hw.currentSp();
@@ -848,7 +835,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
     board.startup.writeMspLim(board.linker_contract.cpu0_stack_limit);
     cpu0_boot_hw.initCpu0RuntimeMemory();
     if (cpu0_data_init_sentinel != 0x5241_3830) trapCpu0Fault(.hard_fault);
-    if (full_stack_enabled) {
+    {
         const cpacr_mmio = board.hal_mmio.HardwareMmio.bus();
         cpacr_mmio.write32(board.startup.scb_cpacr_addr, cpacr_mmio.read32(board.startup.scb_cpacr_addr) | board.startup.cpacr_fpu_full_access);
         cpacr_mmio.barrier();
@@ -901,7 +888,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
         const cpu1_ready_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu1_ready");
         const cpu0_hb_addr = mb_base + @offsetOf(board.ipc_layout.MailboxHeader, "cpu0_heartbeat_ms");
 
-        var pacer: hw_wavec_hooks.Cpu0LoopPacer = .{};
+        var pacer: hw_app_hooks.Cpu0LoopPacer = .{};
         var last_audio_ipc_ms: u64 = cpu0_clock.now_ms;
         while (true) {
             const touch_ev = cpu0_system_storage.pollTouchHardwareAt(cpu0_clock.now_ms);
@@ -931,7 +918,7 @@ pub fn bootCpu0() callconv(.c) noreturn {
             mmio.write32(cpu0_hb_addr, @truncate(cpu0_clock.now_ms));
             _ = cpu0_system_storage.confirmBootHealthyIfReady(cpu0_clock.now_ms);
             pacer.accumulate(cpu0_clock.sampleDtMs(mmio, 0));
-            const slept_ms = cpu0_system_storage.wavec_hooks.stepPowerGovernor(&cpu0_system_storage, mmio, gov_dt_ms, cpu0_clock.now_ms, touch_ev or btn_ev);
+            const slept_ms = cpu0_system_storage.app_hooks.stepPowerGovernor(&cpu0_system_storage, mmio, gov_dt_ms, cpu0_clock.now_ms, touch_ev or btn_ev);
             if (slept_ms > 0) pacer.accumulate(cpu0_clock.noteSleepMs(mmio, slept_ms));
         }
     }
@@ -965,7 +952,7 @@ test {
     _ = in_place_init;
     _ = hw_services_mod;
     _ = hw_input_wiring;
-    _ = hw_wavec_hooks;
+    _ = hw_app_hooks;
 }
 
 test "HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard, and sticky-touch timeout" {
@@ -1065,7 +1052,7 @@ test "HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard,
     try std.testing.expect(tp_hw.saw_wait and tp_hw.saw_nack and tp_hw.saw_stop);
 
     // FullSystem enableTouchHardwareWithDelay enforces >= 10 ms settle and pollTouchHardwareAt clears sticky touch_down.
-    if (full_stack_enabled) {
+    {
         var sys: FullSystem = undefined;
         try sys.init();
         defer sys.deinit();
@@ -1097,8 +1084,6 @@ test "firmware identity and board BSP invariants" {
 }
 
 test "full cpu0 system wires active firmware libs, registers 6 apps, preserves 5 launcher tiles, and runs ticks" {
-    if (!full_stack_enabled) return;
-
     try std.testing.expectEqual(@as(usize, 5), FullSystem.linked_library_count);
 
     var sys: FullSystem = undefined;
@@ -1126,8 +1111,6 @@ test "full cpu0 system wires active firmware libs, registers 6 apps, preserves 5
 }
 
 test "cpu0 system fault injection: unknown app launch, initHardware failure/rollback, and re-init idempotency" {
-    if (!full_stack_enabled) return;
-
     var sys: FullSystem = undefined;
     try sys.init();
     defer sys.deinit();
@@ -1258,7 +1241,7 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
         fn bar(_: *anyopaque) void {}
     };
 
-    // 1. DWT_CYCCNT active @ 200 cycles/read: 2 ms @ 960 MHz = 1,920,000 cycles = 9,600 reads (> 4096 cap!).
+    // DWT_CYCCNT active @ 200 cycles/read: 2 ms @ 960 MHz = 1,920,000 cycles = 9,600 reads (> 4096 cap!).
     //    Start near 32-bit wraparound and with sub_cycles = 600,000 to verify wrap + full duration.
     var dwt_hw: MockClockHw = .{ .dwt_step = 200 };
     var clk: FreestandingClock = .{};
@@ -1275,7 +1258,7 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     try std.testing.expectEqual(@as(u64, 52), clk.now_ms);
     try std.testing.expect(clk.sub_cycles >= 600_000);
 
-    // 2. SysTick down-counter fallback when DWT is stopped (10 ms reload @ 960 MHz, 500 cycles/read).
+    // SysTick down-counter fallback when DWT is stopped (10 ms reload @ 960 MHz, 500 cycles/read).
     var syst_hw: MockClockHw = .{
         .dwt_step = 0,
         .syst_rvr = 9_600_000 - 1,
@@ -1291,7 +1274,7 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     try std.testing.expect(syst_hw.reads >= 5_760);
     try std.testing.expectEqual(syst_start_ms + 3, syst_clk.now_ms);
 
-    // 3. AGT0 (32.768 kHz LOCO) fallback when DWT and SysTick are stopped.
+    // AGT0 (32.768 kHz LOCO) fallback when DWT and SysTick are stopped.
     var agt_hw: MockClockHw = .{ .agt_cnt = 100, .agt_step = 8 };
     var agt_clk: FreestandingClock = .{};
     agt_clk.start(agt_hw.bus());
@@ -1300,7 +1283,7 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     try std.testing.expect(agt_clk.agt_seen and !agt_clk.dwt_seen and !agt_clk.systick_seen);
     try std.testing.expectEqual(agt_start_ms + 5, agt_clk.now_ms);
 
-    // 4. Unclocked stub MMIO bus: returns cleanly after bounded probe without skewing now_ms.
+    // Unclocked stub MMIO bus: returns cleanly after bounded probe without skewing now_ms.
     var stub_hw: MockClockHw = .{};
     var stub_clk: FreestandingClock = .{};
     stub_clk.start(stub_hw.bus());
@@ -1309,7 +1292,7 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
     try std.testing.expect(!stub_clk.hasHardwareClock());
     try std.testing.expectEqual(@as(u64, 123), stub_clk.now_ms);
 
-    // 5. noteSleepMs: real silicon (DWT paused during WFI, AGT0 advanced 10 ms) advances now_ms by 10;
+    // noteSleepMs: real silicon (DWT paused during WFI, AGT0 advanced 10 ms) advances now_ms by 10;
     //    emulator (DWT already advanced 10 ms alongside AGT0) never double-counts.
     dwt_hw.dwt_step = 0;
     const before_si = clk.now_ms;
@@ -1329,7 +1312,6 @@ test "FreestandingClock.delayMsWithMmio waits full DWT/SysTick/AGT0 duration (>4
 }
 
 test "FullSystem.tick accepts dt_ms=0 cleanly without fabricating elapsed time" {
-    if (!full_stack_enabled) return;
     var sys: FullSystem = undefined;
     try sys.init();
     defer sys.deinit();
@@ -1339,7 +1321,6 @@ test "FullSystem.tick accepts dt_ms=0 cleanly without fabricating elapsed time" 
 }
 
 test "serviceAudioIpc flushes pending volume/mute before stale SharedSnapshot sync" {
-    if (!full_stack_enabled) return;
     var sys: FullSystem = undefined;
     try sys.init();
     defer sys.deinit();
@@ -1441,7 +1422,6 @@ test "serviceAudioIpc flushes pending volume/mute before stale SharedSnapshot sy
 }
 
 test "pollHardwareTelemetry wraps telemetry_seq past u32 max and samples 3.5mm/4.4mm jack-detect GPIOs" {
-    if (!full_stack_enabled) return;
     var sys: FullSystem = undefined;
     try sys.init();
     defer sys.deinit();
@@ -1505,7 +1485,6 @@ test "pollHardwareTelemetry wraps telemetry_seq past u32 max and samples 3.5mm/4
 }
 
 test "RpcTransportGlue surfaces corrupted ring indices as BadMessage instead of silent hang" {
-    if (!full_stack_enabled) return;
     var pair: board.ipc_transport.LoopbackPair = .{};
     pair.init();
     var ch = pair.cpu0Channel();
@@ -1523,7 +1502,6 @@ test "RpcTransportGlue surfaces corrupted ring indices as BadMessage instead of 
 }
 
 test "QuickShade acts as true system overlay without calling goHome, and clock anchor applies TZ offset" {
-    if (!full_stack_enabled) return;
     var sys: FullSystem = undefined;
     try sys.init();
     defer sys.deinit();
@@ -1566,12 +1544,12 @@ test "QuickShade acts as true system overlay without calling goHome, and clock a
     try std.testing.expectEqual(@as(u8, 45), tz_hm.minute);
 }
 
-test "RA8FW-2554 + RA8FW-2441: FullSystem mounts/launches signed .fwapp without NotFound and camera AF/Flash settle cleanly" {
+test "FullSystem mounts/launches signed .fwapp without NotFound and camera AF/Flash settle cleanly" {
     var sys: FullSystem = undefined;
     try sys.init();
     defer sys.deinit();
 
-    // 1. Sideloaded Ed25519-signed .fwapp verifies with release publisher key, mounts into fw_os, and launches!
+    // Sideloaded Ed25519-signed .fwapp verifies with release publisher key, mounts into fw_os, and launches!
     const Ed25519 = std.crypto.sign.Ed25519;
     var rel_seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("ra8-dap-ereader-release-publisher-v1", &rel_seed, .{});
@@ -1592,18 +1570,18 @@ test "RA8FW-2554 + RA8FW-2441: FullSystem mounts/launches signed .fwapp without 
 
     const trust = board.app_installer.TrustMode{
         .allow_dev_packages = false,
-        .trusted_pubkey = sys.wavec_hooks.trusted_keystore.primaryKey(),
-        .extra_pubkeys = sys.wavec_hooks.trusted_keystore.keysSlice(),
+        .trusted_pubkey = sys.app_hooks.trusted_keystore.primaryKey(),
+        .extra_pubkeys = sys.app_hooks.trusted_keystore.keysSlice(),
     };
-    const inst = try sys.wavec_hooks.app_registry.installPackageFromPath(pkg, trust, "/APPS/HELLO.FWAPP");
+    const inst = try sys.app_hooks.app_registry.installPackageFromPath(pkg, trust, "/APPS/HELLO.FWAPP");
     try std.testing.expectEqual(board.app_installer.SignatureStatus.verified, inst.signature_status);
     try sys.launchApp("hello.fwapp");
     const fw_tick = sys.tick(16);
     try std.testing.expectEqualStrings("hello.fwapp", fw_tick.active_app_id);
-    try std.testing.expect(sys.wavec_hooks.fwapp_slot.runtime.executed);
-    try std.testing.expectEqual(@as(i32, 0), sys.wavec_hooks.fwapp_slot.runtime.last_rc);
+    try std.testing.expect(sys.app_hooks.fwapp_slot.runtime.executed);
+    try std.testing.expectEqual(@as(i32, 0), sys.app_hooks.fwapp_slot.runtime.last_rc);
 
-    // 2. Camera tap-to-focus completes bounded DW9807 sweep cleanly (never permanently frozen in focusing).
+    // Camera tap-to-focus completes bounded DW9807 sweep cleanly (never permanently frozen in focusing).
     try sys.launchApp("camera");
     sys.camera_app.inner.sensor_ctrl.attachBackend(true);
     sys.camera_app.inner.onEnter();

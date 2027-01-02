@@ -1,19 +1,18 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap RA8P1 USBHS (`0x4011_1000`, `MSTPCRB[12]`) device-mode controller
+//! Zero-heap RA8P1 USBHS (`0x4035_1000`, `MSTPCRB[12]`) device-mode controller
 //! implementing USB Mass Storage (BOT + SCSI transparent command set with safe
-//! microSD FATFS unmount/remount handoff) and USB DFU 1.1 recovery mode
-//! (`RA8FW-2387`).
+//! microSD FATFS unmount/remount handoff) and USB DFU 1.1 recovery mode.
 //!
 //! Hardware note: USBFS (`MSTPCRB[11]`) stays permanently module-stopped to
 //! prevent USBFS from hijacking `P814`/`P815` (`EPD_CKV`); host connectivity uses
-//! dedicated Port A `USBHS` (`0x4011_1000`).
+//! dedicated Port A `USBHS` (`0x4035_1000`).
 
 const std = @import("std");
 const hal_mmio = @import("hal_mmio.zig");
 
-pub const usbhs_base_addr: usize = 0x4011_1000;
+pub const usbhs_base_addr: usize = 0x4035_1000;
 pub const mstpcrb_addr: usize = 0x4020_3004;
 pub const mstp_usbhs_bit: u32 = @as(u32, 1) << 12;
 
@@ -381,7 +380,8 @@ pub const UsbhsController = struct {
     }
 };
 
-test "RA8FW-2387: UsbhsController exercises MSC SCSI BOT INQUIRY/READ_CAPACITY/READ_10/WRITE_10 and DFU 1.1" {
+test "UsbhsController exercises MSC SCSI BOT INQUIRY/READ_CAPACITY/READ_10/WRITE_10 and DFU 1.1" {
+    try std.testing.expectEqual(@as(usize, 0x4035_1000), usbhs_base_addr);
     const MockUsbHw = struct {
         mstpcrb: u32 = mstp_usbhs_bit,
         syscfg: u16 = 0,

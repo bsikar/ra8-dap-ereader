@@ -10,18 +10,8 @@ const files_app = @import("app.zig");
 const features = @import("features.zig");
 const files_layout = @import("layout.zig");
 
-pub const TouchKind = enum(u8) {
-    tap,
-    long_press,
-    swipe_left,
-    swipe_right,
-};
-
-pub const TouchInput = struct {
-    kind: TouchKind,
-    x: u16 = 0,
-    y: u16 = 0,
-};
+pub const TouchKind = ui_gfx.TouchKind;
+pub const TouchInput = ui_gfx.TouchInput;
 
 pub const HitResult = enum(u8) {
     none,
@@ -839,7 +829,7 @@ test "files TouchController bulk pagination (< / >), clipboard copy/paste across
     try std.testing.expectEqual(@as(u32, 1), opt.keep_calls);
     try std.testing.expectEqual(@as(u32, 0), opt.calls);
 
-    // Enter Bulk Mode -> compact `<` / `>` buttons paginate while staying in Bulk Mode (RA8FW-2599).
+    // Enter Bulk Mode -> compact `<` / `>` buttons paginate while staying in Bulk Mode.
     try std.testing.expectEqual(HitResult.breadcrumb_select, TouchController.handleTouch(&app, 1072, 1408, .{
         .kind = .tap,
         .x = centerX(lo.breadcrumb_select_pill),
@@ -860,7 +850,7 @@ test "files TouchController bulk pagination (< / >), clipboard copy/paste across
     }));
     try std.testing.expectEqual(@as(usize, 0), app.page_index);
 
-    // Bulk Copy -> navigate to /BOOKS -> persistent Clipboard Banner -> Paste Here (RA8FW-2646).
+    // Bulk Copy -> navigate to /BOOKS -> persistent Clipboard Banner -> Paste Here.
     try std.testing.expectEqual(HitResult.bulk_row_toggle, TouchController.handleTouch(&app, 1072, 1408, .{
         .kind = .tap,
         .x = centerX(lo.rows[1].card),
@@ -896,7 +886,7 @@ test "files TouchController bulk pagination (< / >), clipboard copy/paste across
     }));
     try std.testing.expect(!app.clipboard.isActive());
 
-    // Search pill -> type "dune" -> toggle All SD recursive search finds /BOOKS/Dune_Deep.EPUB (RA8FW-2643).
+    // Search pill -> type "dune" -> toggle All SD recursive search finds /BOOKS/Dune_Deep.EPUB.
     _ = TouchController.handleTouch(&app, 1072, 1408, .{ .kind = .tap, .x = centerX(lo.quick_jump_chips[0]), .y = centerY(lo.quick_jump_chips[0]) });
     try std.testing.expectEqual(HitResult.header_search, TouchController.handleTouch(&app, 1072, 1408, .{
         .kind = .tap,

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Brighton Sikarskie
 
 //! CPU0 power-governor pacing, low-power sleep entry, activity snapshot capture,
-//! and Task Manager telemetry projection extracted from `src/hw_wavec_hooks.zig`
+//! and Task Manager telemetry projection extracted from `src/hw_app_hooks.zig`
 //! (zero heap, zero `std.fmt`).
 
 const std = @import("std");
@@ -351,13 +351,13 @@ pub fn syncTaskManager(
     // Live SDRAM footprints owned by each active subsystem (replaces hardcoded fake KiB values).
     const reader_active = std.mem.eql(u8, active_id, "reader") or
         (if (@hasField(@TypeOf(sys.*), "reader_app")) sys.reader_app.ctrl.engine.book_open else false);
-    const page_cache_kib: u32 = if (@hasField(@TypeOf(sys.*), "wavec_hooks"))
-        sys.wavec_hooks.rbook_host.pageCacheUsedKib()
+    const page_cache_kib: u32 = if (@hasField(@TypeOf(sys.*), "app_hooks"))
+        sys.app_hooks.rbook_host.pageCacheUsedKib()
     else
         0;
     const reader_sdram_kib: u32 = (if (reader_active) @as(u32, 2048 + 3584) else 0) +
-        (if (@hasField(@TypeOf(sys.*), "wavec_hooks") and sys.wavec_hooks.cjk_mounted) @as(u32, 8192) else 0) +
-        (if (@hasField(@TypeOf(sys.*), "wavec_hooks") and sys.wavec_hooks.dict_mounted) @as(u32, 512) else 0) +
+        (if (@hasField(@TypeOf(sys.*), "app_hooks") and sys.app_hooks.cjk_mounted) @as(u32, 8192) else 0) +
+        (if (@hasField(@TypeOf(sys.*), "app_hooks") and sys.app_hooks.dict_mounted) @as(u32, 512) else 0) +
         page_cache_kib;
     const dap_sdram_kib: u32 = if (dap_playing or std.mem.eql(u8, active_id, "dap") or sys.hw_services.wav_streaming)
         @as(u32, 1024 + 2048 + 512 + 64 + 32 + 256)
@@ -665,7 +665,7 @@ test "buildActivitySnapshot populates desktop HV, USB-DAC, thermal foldback, and
     var gov = board.power_governor.PowerGovernor.init();
     gov.current_rails = board.power_governor.RailMask.all;
 
-    // 1. Portable playback + Wi-Fi scanning + BT discovering (neither connected yet) + USB-DAC route.
+    // Portable playback + Wi-Fi scanning + BT discovering (neither connected yet) + USB-DAC route.
     sys.settings_app.inner.wifi.enabled = true;
     sys.settings_app.inner.wifi.state = .scanning;
     sys.settings_app.inner.bt.enabled = true;
@@ -685,7 +685,7 @@ test "buildActivitySnapshot populates desktop HV, USB-DAC, thermal foldback, and
     try std.testing.expect(acts_port.desired_rails.wifi_c6);
     try std.testing.expect(acts_port.desired_rails.bt_1058);
 
-    // 2. Desktop HV requested under normal thermal tier -> disable_audio_desk_hv == false.
+    // Desktop HV requested under normal thermal tier -> disable_audio_desk_hv == false.
     sys.dap_app.inner.out_ctrl.route = .bal_4_4mm;
     sys.dap_app.inner.out_ctrl.amp_mode = .desktop;
     sys.dap_app.inner.out_ctrl.env.thermal_tier = .normal;
@@ -694,14 +694,14 @@ test "buildActivitySnapshot populates desktop HV, USB-DAC, thermal foldback, and
     try std.testing.expect(!snap_desk.usb_dac_active);
     try std.testing.expect(!gov.computeDesiredRails(snap_desk).disable_audio_desk_hv);
 
-    // 3. Thermal hot foldback disables Desktop HV request while preserving Portable audio playback.
+    // Thermal hot foldback disables Desktop HV request while preserving Portable audio playback.
     sys.dap_app.inner.out_ctrl.env.thermal_tier = .hot_disable_desktop_amp;
     const snap_hot = buildActivitySnapshot(&sys, 1200);
     try std.testing.expect(snap_hot.audio_playing);
     try std.testing.expect(!snap_hot.audio_desktop_hv_requested);
     try std.testing.expect(gov.computeDesiredRails(snap_hot).disable_audio_desk_hv);
 
-    // 4. Emergency thermal/wet-jack mute clears both audio_playing and audio_desktop_hv_requested.
+    // Emergency thermal/wet-jack mute clears both audio_playing and audio_desktop_hv_requested.
     sys.dap_app.inner.out_ctrl.env.thermal_tier = .normal;
     sys.dap_app.inner.out_ctrl.emergency_muted = true;
     const snap_em = buildActivitySnapshot(&sys, 1300);
@@ -709,7 +709,7 @@ test "buildActivitySnapshot populates desktop HV, USB-DAC, thermal foldback, and
     try std.testing.expect(snap_em.dap_idle);
     try std.testing.expect(!snap_em.audio_desktop_hv_requested);
 
-    // 5. Radios disabled -> wifi_enabled & bt_enabled false so sleepUnusedRails gates both off.
+    // Radios disabled -> wifi_enabled & bt_enabled false so sleepUnusedRails gates both off.
     sys.settings_app.inner.wifi.enabled = false;
     sys.settings_app.inner.wifi.state = .off;
     sys.settings_app.inner.bt.enabled = false;
@@ -886,7 +886,7 @@ test "runPowerGovernorStep sleeps every quiescent idle pass (no 31/32 busy-spin)
     var btn_start: u64 = 0;
     var btn_was: bool = false;
 
-    // 1. Prime idle_ms past balanced wfi_idle_threshold_ms (50 ms), then verify ALL 32/32
+    // Prime idle_ms past balanced wfi_idle_threshold_ms (50 ms), then verify ALL 32/32
     //    quiescent idle passes enter WFI (proving the old 31/32 busy-spin throttle is gone).
     const idle_snap: board.power_governor.ActivitySnapshot = .{ .user_idle_ms = 100 };
     var uptime: u64 = 1000;
@@ -928,7 +928,7 @@ test "runPowerGovernorStep sleeps every quiescent idle pass (no 31/32 busy-spin)
     try std.testing.expect(!busy_res.entered_wfi and !busy_res.entered_standby);
     try std.testing.expectEqual(@as(u32, 32), hw.wait_calls);
 
-    // 2. Closing Hall cover with audio inactive + CPU1 quiesced enters real RA8P1 LPSCR Software Standby
+    // Closing Hall cover with audio inactive + CPU1 quiesced enters real RA8P1 LPSCR Software Standby
     //    keeping AGT0 running, and cleanly restores LPSCR/SCR/SDRAM/MSTPCR on wake.
     hw.setPinHigh(board.gpio.buttons.cover_int_n, false); // active-LOW cover closed
     const sby_res = runPowerGovernorStep(
@@ -956,7 +956,7 @@ test "runPowerGovernorStep sleeps every quiescent idle pass (no 31/32 busy-spin)
     try std.testing.expectEqual(@as(u8, 0), hw.sdself);
     try std.testing.expectEqual(board.sdram_ospi_init.sdramc.kick, hw.sdrfen);
 
-    // 3. Opening Hall cover wakes cleanly without immediately re-entering WFI/Standby.
+    // Opening Hall cover wakes cleanly without immediately re-entering WFI/Standby.
     hw.setPinHigh(board.gpio.buttons.cover_int_n, true);
     const calls_before_wake = hw.wait_calls;
     const wake_res = runPowerGovernorStep(
@@ -975,7 +975,7 @@ test "runPowerGovernorStep sleeps every quiescent idle pass (no 31/32 busy-spin)
     try std.testing.expect(!wake_res.entered_wfi and !wake_res.entered_standby);
     try std.testing.expectEqual(calls_before_wake, hw.wait_calls);
 
-    // 4. Standby safety fallback: when CPU1 is active (not quiesced), fall back to Sleep WFI without touching LPSCR.
+    // Standby safety fallback: when CPU1 is active (not quiesced), fall back to Sleep WFI without touching LPSCR.
     hw.cpu1_magic_ack = board.ipc_layout.mailbox_magic;
     hw.cpu1_ready = 1;
     hw.setPinHigh(board.gpio.buttons.cover_int_n, false);
@@ -994,7 +994,7 @@ test "runPowerGovernorStep sleeps every quiescent idle pass (no 31/32 busy-spin)
     try std.testing.expect(cpu1_fb.entered_wfi and !cpu1_fb.entered_standby);
     try std.testing.expectEqual(board.power_modes.lpscr_lpmd_normal, hw.seen_lpscr_at_wait);
 
-    // 5. Standby safety fallback: when SDRAM self-refresh is unimplemented (SDSR stays 0),
+    // Standby safety fallback: when SDRAM self-refresh is unimplemented (SDSR stays 0),
     //    restore SDSELF=0/SDRFEN=kick cleanly and fall back to Sleep WFI.
     hw.cpu1_ready = 0;
     hw.sdram_ack_self_refresh = false;

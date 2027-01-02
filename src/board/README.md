@@ -38,9 +38,6 @@ from [bsikar/ra8-hardware](https://github.com/bsikar/ra8-hardware):
   TMP1075 board thermal tiers (`45 C` warm / `50 C` HV foldback / `60 C` critical,
   `55 C` continuous case ceiling, `125 C` silicon Tj), 1072x1448 Carta 1300 panel
   geometry, and all 31 power rails with regulator MPNs and enable GPIO links.
-- `tbds.zig` -- Explicit registry of `open_for_sample_receipt` hardware gates,
-  silicon bringup TBDs, and locked hardware constraints (such as RPi Cam 3
-  `IMX708` `0x1A` + `DW9807` `0x0C` and `BQ25798` proxy isolation).
 - `linker_contract.zig` -- Exact dual-core MRAM, ITCM, DTCM, SRAM, 64 MiB
   SDRAM, and 64 MiB Octal SPI NOR partition table (bootloader, A/B signed app
   slots, M33 audio DSP slot, shared IPC mailbox, triple 1072x1448 EPD
@@ -84,7 +81,6 @@ from [bsikar/ra8-hardware](https://github.com/bsikar/ra8-hardware):
   preservation), and crash-loop safe-mode orchestrator tying together
   startup, clocks, SDRAM/OSPI, DMA, low-power wake, MPU/IPC, bringup,
   selftest, and `bsp_bindings` handles for `main.zig` and `cpu1_main.zig`.
-- `deep_hardening.zig` -- Deep register-sequence, power-tree rail-ordering,
   DMA/OSPI/SDRAM timing, clock-tree PLL bounds, and dual-core handoff
   fault-injection property test suite.
 - `bringup.zig` -- Deterministic 10-step cold-boot sequencing state machine

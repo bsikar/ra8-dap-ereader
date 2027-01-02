@@ -15,9 +15,81 @@ pub const max_compression_ratio: u64 = 100;
 pub const zip_bomb_ratio_threshold_bytes: u32 = 64 * 1024;
 pub const max_deflate_blocks: usize = 4096;
 
-const EOCD_SIG: u32 = 0x0605_4b50;
-const CDH_SIG: u32 = 0x0201_4b50;
-const LFH_SIG: u32 = 0x0403_4b50;
+pub const eocd_sig: u32 = 0x0605_4b50;
+pub const cdh_sig: u32 = 0x0201_4b50;
+pub const lfh_sig: u32 = 0x0403_4b50;
+pub const local_header_len: usize = 30;
+pub const central_dir_header_len: usize = 46;
+const EOCD_SIG: u32 = eocd_sig;
+const CDH_SIG: u32 = cdh_sig;
+const LFH_SIG: u32 = lfh_sig;
+
+pub const LocalFileHeader = struct {
+    flags: u16,
+    method_raw: u16,
+    method: CompressionMethod,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    name_len: u16,
+    extra_len: u16,
+    data_offset_rel: usize,
+};
+
+/// Parses a 30-byte ZIP Local File Header (`PK\x03\x04`) and validates its signature.
+pub fn parseLocalFileHeader(hdr: []const u8) ZipError!LocalFileHeader {
+    if (hdr.len < local_header_len) return error.TruncatedArchive;
+    if (readU32Le(hdr, 0) != lfh_sig) return error.InvalidArchive;
+    const method_raw = readU16Le(hdr, 8);
+    const name_len = readU16Le(hdr, 26);
+    const extra_len = readU16Le(hdr, 28);
+    return .{
+        .flags = readU16Le(hdr, 6),
+        .method_raw = method_raw,
+        .method = @fromBackingInt(method_raw),
+        .compressed_size = readU32Le(hdr, 18),
+        .uncompressed_size = readU32Le(hdr, 22),
+        .name_len = name_len,
+        .extra_len = extra_len,
+        .data_offset_rel = local_header_len + @as(usize, name_len) + @as(usize, extra_len),
+    };
+}
+
+pub const CentralDirHeader = struct {
+    method_raw: u16,
+    method: CompressionMethod,
+    crc32: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    name_len: u16,
+    extra_len: u16,
+    comment_len: u16,
+    disk_start: u16,
+    local_header_offset: u32,
+    record_len: usize,
+};
+
+/// Parses a 46-byte ZIP Central Directory Header (`PK\x01\x02`) and validates its signature.
+pub fn parseCentralDirHeader(hdr: []const u8) ZipError!CentralDirHeader {
+    if (hdr.len < central_dir_header_len) return error.TruncatedArchive;
+    if (readU32Le(hdr, 0) != cdh_sig) return error.InvalidArchive;
+    const method_raw = readU16Le(hdr, 10);
+    const name_len = readU16Le(hdr, 28);
+    const extra_len = readU16Le(hdr, 30);
+    const comment_len = readU16Le(hdr, 32);
+    return .{
+        .method_raw = method_raw,
+        .method = @fromBackingInt(method_raw),
+        .crc32 = readU32Le(hdr, 16),
+        .compressed_size = readU32Le(hdr, 20),
+        .uncompressed_size = readU32Le(hdr, 24),
+        .name_len = name_len,
+        .extra_len = extra_len,
+        .comment_len = comment_len,
+        .disk_start = readU16Le(hdr, 34),
+        .local_header_offset = readU32Le(hdr, 42),
+        .record_len = central_dir_header_len + @as(usize, name_len) + @as(usize, extra_len) + @as(usize, comment_len),
+    };
+}
 const max_bits: usize = 15;
 
 pub const ZipError = error{
@@ -188,13 +260,10 @@ pub const ZipArchive = struct {
 
         const archive_len: u64 = archive_bytes.len;
         const lfh_off: u64 = entry.local_header_offset;
-        if (lfh_off + 30 > archive_len) return error.TruncatedArchive;
+        if (lfh_off + local_header_len > archive_len) return error.TruncatedArchive;
         const lfh_idx: usize = @intCast(lfh_off);
-        if (readU32Le(archive_bytes, lfh_idx) != LFH_SIG) return error.InvalidArchive;
-
-        const name_len: u64 = readU16Le(archive_bytes, lfh_idx + 26);
-        const extra_len: u64 = readU16Le(archive_bytes, lfh_idx + 28);
-        const data_start_u64: u64 = lfh_off + 30 + name_len + extra_len;
+        const lfh = try parseLocalFileHeader(archive_bytes[lfh_idx..]);
+        const data_start_u64: u64 = lfh_off + @as(u64, lfh.data_offset_rel);
         const comp_end_u64: u64 = data_start_u64 + @as(u64, entry.compressed_size);
         if (comp_end_u64 > archive_len) return error.TruncatedArchive;
 
@@ -710,23 +779,23 @@ test "zip_reader parses and inflates real Project Gutenberg EPUBs from content/l
         const archive = try ZipArchive.parse(raw);
         try std.testing.expect(archive.entry_count >= 5);
 
-        // 1. STORED entry: mimetype
+        // STORED entry: mimetype
         var mime_buf: [64]u8 = undefined;
         const mime = try archive.readEntryByName(raw, "mimetype", &mime_buf);
         try std.testing.expectEqualStrings("application/epub+zip", mime);
 
-        // 2. DEFLATE entry: META-INF/container.xml
+        // DEFLATE entry: META-INF/container.xml
         var cont_buf: [1024]u8 = undefined;
         const cont_xml = try archive.readEntryByName(raw, "META-INF/container.xml", &cont_buf);
         const opf_path = extractContainerRootfile(cont_xml) orelse return error.TestUnexpectedResult;
 
-        // 3. DEFLATE entry: OPF package + epub_adapter.parseOpf
+        // DEFLATE entry: OPF package + epub_adapter.parseOpf
         const opf_xml = try archive.readEntryByName(raw, opf_path, scratch);
         const pkg = try epub_mod.parseOpf(opf_xml);
         try std.testing.expect(std.mem.indexOf(u8, pkg.title(), tc.expected_title_substr) != null);
         try std.testing.expect(pkg.spine_count >= 3);
 
-        // 4. Inflate a real chapter XHTML from spine and reflow it cleanly!
+        // Inflate a real chapter XHTML from spine and reflow it cleanly!
         var ch_path_buf: [160]u8 = undefined;
         const ch_path = resolveOpfHref(opf_path, pkg.spine[0].href(), &ch_path_buf) orelse return error.TestUnexpectedResult;
         const ch_xhtml = try archive.readEntryByName(raw, ch_path, scratch);

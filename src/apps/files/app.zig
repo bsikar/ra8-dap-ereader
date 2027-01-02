@@ -229,11 +229,7 @@ pub const ToastNotice = enum(u8) {
     }
 };
 
-pub const RefreshHint = enum(u8) {
-    none,
-    fast_du,
-    quality_gc16,
-};
+pub const RefreshHint = ui_gfx.RefreshHint;
 
 pub const Action = union(enum) {
     refresh,

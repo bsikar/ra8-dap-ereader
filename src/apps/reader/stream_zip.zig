@@ -27,9 +27,7 @@ pub const ZipError = zip_mod.ZipError;
 pub const inflateRaw = zip_mod.inflateRaw;
 pub const ieeeCrc32 = zip_mod.ieeeCrc32;
 
-const EOCD_SIG: u32 = 0x0605_4b50;
-const CDH_SIG: u32 = 0x0201_4b50;
-const LFH_SIG: u32 = 0x0403_4b50;
+const EOCD_SIG: u32 = zip_mod.eocd_sig;
 const ZIP64_SENTINEL_16: u16 = 0xFFFF;
 const ZIP64_SENTINEL_32: u32 = 0xFFFF_FFFF;
 
@@ -298,30 +296,23 @@ fn readEntryDataImpl(
         return error.ScratchBufferTooSmall;
     }
 
-    var lfh: [30]u8 = undefined;
-    try readExact(hook, entry.local_header_offset, &lfh);
-    if (readU32Le(&lfh, 0) != LFH_SIG) return error.InvalidArchive;
+    var lfh_buf: [zip_mod.local_header_len]u8 = undefined;
+    try readExact(hook, entry.local_header_offset, &lfh_buf);
+    const lfh = try zip_mod.parseLocalFileHeader(&lfh_buf);
 
-    const flags = readU16Le(&lfh, 6);
-    if ((flags & 0x0001) != 0) return error.UnsupportedMethod;
+    if ((lfh.flags & 0x0001) != 0) return error.UnsupportedMethod;
+    if (lfh.method_raw != @backingInt(entry.method)) return error.InvalidArchive;
 
-    const lfh_method = readU16Le(&lfh, 8);
-    if (lfh_method != @backingInt(entry.method)) return error.InvalidArchive;
-
-    const lfh_comp_sz = readU32Le(&lfh, 18);
-    const lfh_uncomp_sz = readU32Le(&lfh, 22);
-    if (lfh_comp_sz == ZIP64_SENTINEL_32 or lfh_uncomp_sz == ZIP64_SENTINEL_32) {
+    if (lfh.compressed_size == ZIP64_SENTINEL_32 or lfh.uncompressed_size == ZIP64_SENTINEL_32) {
         return error.Zip64Unsupported;
     }
-    if ((flags & 0x0008) == 0) {
-        if (lfh_comp_sz != entry.compressed_size or lfh_uncomp_sz != entry.uncompressed_size) {
+    if ((lfh.flags & 0x0008) == 0) {
+        if (lfh.compressed_size != entry.compressed_size or lfh.uncompressed_size != entry.uncompressed_size) {
             return error.SizeMismatch;
         }
     }
 
-    const lfh_name_len: u64 = readU16Le(&lfh, 26);
-    const lfh_extra_len: u64 = readU16Le(&lfh, 28);
-    const header_total: u64 = 30 + lfh_name_len + lfh_extra_len;
+    const header_total: u64 = lfh.data_offset_rel;
     const data_start = std.math.add(u64, entry.local_header_offset, header_total) catch {
         return error.TruncatedArchive;
     };
@@ -496,21 +487,21 @@ const ParsedCdMeta = struct {
 };
 
 fn readNextCdEntry(reader: *ChunkReader, entry: *StreamZipEntry) StreamZipError!ParsedCdMeta {
-    if (reader.remaining() < 46) return error.TruncatedArchive;
+    if (reader.remaining() < zip_mod.central_dir_header_len) return error.TruncatedArchive;
 
-    var hdr: [46]u8 = undefined;
+    var hdr: [zip_mod.central_dir_header_len]u8 = undefined;
     try reader.readExactBytes(&hdr);
-    if (readU32Le(&hdr, 0) != CDH_SIG) return error.InvalidArchive;
+    const cdh = try zip_mod.parseCentralDirHeader(&hdr);
 
-    const method_raw = readU16Le(&hdr, 10);
-    const crc = readU32Le(&hdr, 16);
-    const comp_sz = readU32Le(&hdr, 20);
-    const uncomp_sz = readU32Le(&hdr, 24);
-    const name_len = readU16Le(&hdr, 28);
-    const extra_len = readU16Le(&hdr, 30);
-    const comment_len = readU16Le(&hdr, 32);
-    const disk_start = readU16Le(&hdr, 34);
-    const lfh_off = readU32Le(&hdr, 42);
+    const method_raw = cdh.method_raw;
+    const crc = cdh.crc32;
+    const comp_sz = cdh.compressed_size;
+    const uncomp_sz = cdh.uncompressed_size;
+    const name_len = cdh.name_len;
+    const extra_len = cdh.extra_len;
+    const comment_len = cdh.comment_len;
+    const disk_start = cdh.disk_start;
+    const lfh_off = cdh.local_header_offset;
 
     if (comp_sz == ZIP64_SENTINEL_32 or
         uncomp_sz == ZIP64_SENTINEL_32 or
@@ -799,7 +790,7 @@ test "stream_zip synthetic sparse 2 GiB archive succeeds with O(1) RAM and < 50 
     // Build real LFH + fixed-Huffman DEFLATE payload ("AAAAA") at > 1.9 GiB.
     var lfh_region: [30 + target_name.len + fixed_deflate_aaaaa.len]u8 = @splat(0);
     const target_crc = std.hash.Crc32.hash("AAAAA");
-    std.mem.writeInt(u32, lfh_region[0..4], LFH_SIG, .little);
+    std.mem.writeInt(u32, lfh_region[0..4], zip_mod.lfh_sig, .little);
     std.mem.writeInt(u16, lfh_region[8..10], @backingInt(CompressionMethod.deflate), .little);
     std.mem.writeInt(u32, lfh_region[14..18], target_crc, .little);
     std.mem.writeInt(u32, lfh_region[18..22], fixed_deflate_aaaaa.len, .little);
@@ -817,7 +808,7 @@ test "stream_zip synthetic sparse 2 GiB archive succeeds with O(1) RAM and < 50 
     for (0..entry_count) |i| {
         const off = i * rec_len;
         _ = std.fmt.bufPrint(&name_tmp, "manga/page_{d:0>4}.txt", .{i}) catch unreachable;
-        std.mem.writeInt(u32, cd_region[off..][0..4], CDH_SIG, .little);
+        std.mem.writeInt(u32, cd_region[off..][0..4], zip_mod.cdh_sig, .little);
         std.mem.writeInt(u16, cd_region[off + 10 ..][0..2], @backingInt(CompressionMethod.deflate), .little);
         std.mem.writeInt(u32, cd_region[off + 16 ..][0..4], target_crc, .little);
         std.mem.writeInt(u32, cd_region[off + 20 ..][0..4], fixed_deflate_aaaaa.len, .little);
@@ -942,7 +933,7 @@ test "stream_zip rejects corrupt CRC, truncated CD, ZIP64 sentinel, path travers
     const body = "integrity";
     const good_crc = std.hash.Crc32.hash(body);
 
-    // 1. Corrupt CRC rejected with CrcMismatch.
+    // Corrupt CRC rejected with CrcMismatch.
     {
         const items = [_]TestZipItem{.{
             .name = "ok.txt",
@@ -964,7 +955,7 @@ test "stream_zip rejects corrupt CRC, truncated CD, ZIP64 sentinel, path travers
         );
     }
 
-    // 2. Truncated Central Directory rejected with TruncatedArchive.
+    // Truncated Central Directory rejected with TruncatedArchive.
     {
         const items = [_]TestZipItem{.{
             .name = "ok.txt",
@@ -988,7 +979,7 @@ test "stream_zip rejects corrupt CRC, truncated CD, ZIP64 sentinel, path travers
         try std.testing.expectError(error.TruncatedArchive, StreamZipArchive.openInto(src.hook(), &archive));
     }
 
-    // 3. ZIP64 sentinels (0xFFFF and 0xFFFF_FFFF) rejected with Zip64Unsupported.
+    // ZIP64 sentinels (0xFFFF and 0xFFFF_FFFF) rejected with Zip64Unsupported.
     {
         var eocd_only: [22]u8 = @splat(0);
         std.mem.writeInt(u32, eocd_only[0..4], EOCD_SIG, .little);
@@ -1019,7 +1010,7 @@ test "stream_zip rejects corrupt CRC, truncated CD, ZIP64 sentinel, path travers
         try std.testing.expectError(error.Zip64Unsupported, StreamZipArchive.openInto(src3.hook(), &archive));
     }
 
-    // 4. Path traversal (`../evil`) rejected at openInto, findEntryByName, and readEntryData.
+    // Path traversal (`../evil`) rejected at openInto, findEntryByName, and readEntryData.
     {
         const items = [_]TestZipItem{.{
             .name = "../evil",
@@ -1049,7 +1040,7 @@ test "stream_zip rejects corrupt CRC, truncated CD, ZIP64 sentinel, path travers
         try std.testing.expectError(error.UnsafePath, readEntryData(src.hook(), &bad_entry, &scratch, &out));
     }
 
-    // 5. Zip-bomb ratio (> 100x above 64 KiB) and oversized uncompressed_size rejected.
+    // Zip-bomb ratio (> 100x above 64 KiB) and oversized uncompressed_size rejected.
     {
         var dummy_data: [64]u8 = @splat(0);
         var src = SliceSource.init(&dummy_data);
@@ -1120,7 +1111,7 @@ test "stream_zip 4096-entry virtual archive O(1)-RAM lookup and iteration" {
                     const idx: usize = @intCast(rel / rec_len);
                     const in_rec: usize = @intCast(rel % rec_len);
                     var rec: [rec_len]u8 = @splat(0);
-                    std.mem.writeInt(u32, rec[0..4], CDH_SIG, .little);
+                    std.mem.writeInt(u32, rec[0..4], zip_mod.cdh_sig, .little);
                     std.mem.writeInt(u16, rec[28..30], max_name_len, .little);
                     std.mem.writeInt(u32, rec[42..46], @intCast(idx * 64), .little);
                     _ = std.fmt.bufPrint(rec[46..rec_len], "p/img_{d:0>6}.jpg", .{idx}) catch unreachable;
@@ -1178,7 +1169,7 @@ fn buildTestZip(buf: []u8, items: []const TestZipItem, comment_len: u16) usize {
     for (items, 0..) |item, idx| {
         lfh_offsets[idx] = @intCast(p);
         @memset(buf[p .. p + 30], 0);
-        std.mem.writeInt(u32, buf[p..][0..4], LFH_SIG, .little);
+        std.mem.writeInt(u32, buf[p..][0..4], zip_mod.lfh_sig, .little);
         std.mem.writeInt(u16, buf[p + 8 ..][0..2], @backingInt(item.method), .little);
         std.mem.writeInt(u32, buf[p + 14 ..][0..4], item.crc32, .little);
         std.mem.writeInt(u32, buf[p + 18 ..][0..4], @intCast(item.compressed.len), .little);
@@ -1194,7 +1185,7 @@ fn buildTestZip(buf: []u8, items: []const TestZipItem, comment_len: u16) usize {
     const cd_off: u32 = @intCast(p);
     for (items, 0..) |item, idx| {
         @memset(buf[p .. p + 46], 0);
-        std.mem.writeInt(u32, buf[p..][0..4], CDH_SIG, .little);
+        std.mem.writeInt(u32, buf[p..][0..4], zip_mod.cdh_sig, .little);
         std.mem.writeInt(u16, buf[p + 10 ..][0..2], @backingInt(item.method), .little);
         std.mem.writeInt(u32, buf[p + 16 ..][0..4], item.crc32, .little);
         std.mem.writeInt(u32, buf[p + 20 ..][0..4], @intCast(item.compressed.len), .little);

@@ -724,7 +724,7 @@ test "surface Color blending, Bayer dithering, and gray4/gray8 clipping invarian
 }
 
 test "surface adapter helpers map refresh hints, descriptors, and frame rendering" {
-    const MockOs = @import("mock_os.zig").MockOs;
+    const MockOs = @import("mock_os").MockOs;
     const Hint3 = enum(u8) { none, fast_du, quality_gc16 };
     const Hint4 = enum(u8) { none, fast_du, ultra_a2, quality_gc16 };
     const ModeNoA2 = enum(u8) { none, du, gc16 };

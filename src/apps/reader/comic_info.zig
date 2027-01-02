@@ -260,17 +260,16 @@ fn probeWebpDims(bytes: []const u8) ?ImageDims {
 
 /// Probes real image width/height from a resident ZIP local entry without full decode.
 pub noinline fn probeResidentZipImageDims(archive: []const u8, entry_offset: u64, compressed_size: u32) ImageDims {
-    if (entry_offset > archive.len or archive.len - entry_offset < 30) return .{};
-    const lfh = archive[@intCast(entry_offset)..];
-    if (std.mem.readInt(u32, lfh[0..4], .little) != 0x0403_4b50) return .{};
-    const method = std.mem.readInt(u16, lfh[8..10], .little);
-    const data_start: u64 = 30 + @as(u64, std.mem.readInt(u16, lfh[26..28], .little)) + std.mem.readInt(u16, lfh[28..30], .little);
-    if (data_start + compressed_size > lfh.len) return .{};
-    const payload = lfh[@intCast(data_start)..][0..compressed_size];
-    if (method == 0) {
+    if (entry_offset > archive.len or archive.len - entry_offset < zip_mod.local_header_len) return .{};
+    const lfh_slice = archive[@intCast(entry_offset)..];
+    const lfh = zip_mod.parseLocalFileHeader(lfh_slice) catch return .{};
+    const data_start: u64 = lfh.data_offset_rel;
+    if (data_start + compressed_size > lfh_slice.len) return .{};
+    const payload = lfh_slice[@intCast(data_start)..][0..compressed_size];
+    if (lfh.method == .stored) {
         return probeImageDims(payload) orelse .{};
     }
-    if (method == 8) {
+    if (lfh.method == .deflate) {
         var hdr_buf: [2048]u8 = undefined;
         const n = inflatePrefix(payload, &hdr_buf);
         if (n > 0) return probeImageDims(hdr_buf[0..n]) orelse .{};
@@ -286,21 +285,18 @@ pub noinline fn probeStreamZipImageDims(
     comp_scratch: []u8,
     out_scratch: []u8,
 ) ImageDims {
-    var lfh: [30]u8 = undefined;
-    if (read_hook.readAt(entry_offset, &lfh) != 30) return .{};
-    if (std.mem.readInt(u32, lfh[0..4], .little) != 0x0403_4b50) return .{};
-    const method = std.mem.readInt(u16, lfh[8..10], .little);
-    const name_len: u64 = std.mem.readInt(u16, lfh[26..28], .little);
-    const extra_len: u64 = std.mem.readInt(u16, lfh[28..30], .little);
-    const data_off = std.math.add(u64, entry_offset, 30 + name_len + extra_len) catch return .{};
+    var lfh_buf: [zip_mod.local_header_len]u8 = undefined;
+    if (read_hook.readAt(entry_offset, &lfh_buf) != lfh_buf.len) return .{};
+    const lfh = zip_mod.parseLocalFileHeader(&lfh_buf) catch return .{};
+    const data_off = std.math.add(u64, entry_offset, lfh.data_offset_rel) catch return .{};
 
-    if (method == 0) {
+    if (lfh.method == .stored) {
         var hdr_buf: [4096]u8 = undefined;
         const want = @min(@as(usize, compressed_size), hdr_buf.len);
         const got = read_hook.readAt(data_off, hdr_buf[0..want]);
         return probeImageDims(hdr_buf[0..got]) orelse .{};
     }
-    if (method == 8 and compressed_size <= comp_scratch.len and out_scratch.len >= 64) {
+    if (lfh.method == .deflate and compressed_size <= comp_scratch.len and out_scratch.len >= 64) {
         const comp_len: usize = @intCast(compressed_size);
         if (read_hook.readAt(data_off, comp_scratch[0..comp_len]) != comp_len) return .{};
         const cap = @min(out_scratch.len, 4096);

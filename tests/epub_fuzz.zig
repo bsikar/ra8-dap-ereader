@@ -6,15 +6,16 @@
 //! freestanding zero-heap Zig (Cortex-M85 safe).
 
 const std = @import("std");
-const zip_mod = @import("zip_reader.zig");
-const epub_mod = @import("epub_adapter.zig");
-const catalog_mod = @import("catalog_scanner.zig");
-const cbz_mod = @import("cbz_adapter.zig");
-const reader_mod = @import("reader.zig");
-const search_mod = @import("search.zig");
-const sync_proto = @import("sync_protocol.zig");
-const export_mod = @import("export_notes.zig");
-const ann_mod = @import("annotations.zig");
+const reader_pkg = @import("reader");
+const zip_mod = reader_pkg.zip_reader;
+const epub_mod = reader_pkg.epub_adapter;
+const catalog_mod = reader_pkg.catalog_scanner;
+const cbz_mod = reader_pkg.cbz_adapter;
+const reader_mod = reader_pkg.reader;
+const search_mod = reader_pkg.search;
+const sync_proto = reader_pkg.sync_protocol;
+const export_mod = reader_pkg.export_notes;
+const ann_mod = reader_pkg.annotations;
 
 pub const HardeningPolicy = struct {
     max_entry_uncompressed_bytes: u32 = zip_mod.max_uncompressed_entry_bytes,
@@ -136,27 +137,27 @@ test "ZIP hardening rejects zip bombs, 32-bit offset overflows, path traversal, 
     var zip_buf: [512]u8 = @splat(0);
     var out_buf: [256]u8 = undefined;
 
-    // 1. Zip bomb exceeding MAX_UNCOMPRESSED_ENTRY_BYTES (e.g. 64 MiB declared).
+    // Zip bomb exceeding MAX_UNCOMPRESSED_ENTRY_BYTES (e.g. 64 MiB declared).
     const z1_len = buildSyntheticZip(&zip_buf, "bomb.xhtml", 8, "abc", 3, 64 * 1024 * 1024, 0, null);
     const a1 = try zip_mod.ZipArchive.parse(zip_buf[0..z1_len]);
     try std.testing.expectError(error.ZipBombDetected, a1.readEntryByName(zip_buf[0..z1_len], "bomb.xhtml", &out_buf));
 
-    // 2. Zip bomb exceeding 100:1 compression ratio above 64 KiB (512 KiB from 100 bytes).
+    // Zip bomb exceeding 100:1 compression ratio above 64 KiB (512 KiB from 100 bytes).
     const z2_len = buildSyntheticZip(&zip_buf, "ratio.xhtml", 8, "abc", 100, 512 * 1024, 0, null);
     const a2 = try zip_mod.ZipArchive.parse(zip_buf[0..z2_len]);
     try std.testing.expectError(error.ZipBombDetected, a2.readEntryByName(zip_buf[0..z2_len], "ratio.xhtml", &out_buf));
 
-    // 3. Zero-compressed-size DEFLATE claiming non-zero uncompressed output.
+    // Zero-compressed-size DEFLATE claiming non-zero uncompressed output.
     const z3_len = buildSyntheticZip(&zip_buf, "zero.xhtml", 8, "", 0, 128, 0, null);
     const a3 = try zip_mod.ZipArchive.parse(zip_buf[0..z3_len]);
     try std.testing.expectError(error.ZipBombDetected, a3.readEntryByName(zip_buf[0..z3_len], "zero.xhtml", &out_buf));
 
-    // 4. 32-bit wraparound local_header_offset = 0xFFFF_FFF0 (would overflow u32 on Cortex-M85!).
+    // 32-bit wraparound local_header_offset = 0xFFFF_FFF0 (would overflow u32 on Cortex-M85!).
     const z4_len = buildSyntheticZip(&zip_buf, "wrap.xhtml", 0, "hi", 2, 2, zip_mod.ieeeCrc32("hi"), 0xFFFF_FFF0);
     const a4 = try zip_mod.ZipArchive.parse(zip_buf[0..z4_len]);
     try std.testing.expectError(error.TruncatedArchive, a4.readEntryByName(zip_buf[0..z4_len], "wrap.xhtml", &out_buf));
 
-    // 5. Zip-Slip path traversal rejected in Central Directory, container.xml, and resolveOpfHref.
+    // Zip-Slip path traversal rejected in Central Directory, container.xml, and resolveOpfHref.
     const bad_paths = [_][]const u8{ "../evil.xhtml", "OEBPS/../../etc/passwd", "/abs/path.opf", "dir\\win.opf", "bad\x00name" };
     for (bad_paths) |bp| {
         try std.testing.expect(!zip_mod.isSafeZipPath(bp));
@@ -168,7 +169,7 @@ test "ZIP hardening rejects zip bombs, 32-bit offset overflows, path traversal, 
     var href_out: [64]u8 = undefined;
     try std.testing.expect(zip_mod.resolveOpfHref("OEBPS/content.opf", "../outside.xhtml", &href_out) == null);
 
-    // 6. DEFLATE empty-stored-block flood (> MAX_DEFLATE_BLOCKS) rejected cleanly.
+    // DEFLATE empty-stored-block flood (> MAX_DEFLATE_BLOCKS) rejected cleanly.
     const n_blocks = zip_mod.max_deflate_blocks + 8;
     const flood = try std.testing.allocator.alloc(u8, n_blocks * 5);
     defer std.testing.allocator.free(flood);
@@ -181,7 +182,7 @@ test "ZIP hardening rejects zip bombs, 32-bit offset overflows, path traversal, 
     }
     try std.testing.expectError(error.ZipBombDetected, zip_mod.inflateRaw(flood, &out_buf));
 
-    // 7. DEFLATE invalid back-reference distance before output start (fixed Huffman: sym 257 len=3, dist=1 at out_pos=0).
+    // DEFLATE invalid back-reference distance before output start (fixed Huffman: sym 257 len=3, dist=1 at out_pos=0).
     // Fixed Huffman: sym 257 is 7-bit code 0000001 (LSB-first: 0x40), followed by dist 0 (5 bits 00000).
     const bad_backref = [_]u8{ 0x03, 0x00, 0x00, 0x00 };
     _ = zip_mod.inflateRaw(&bad_backref, &out_buf) catch |err| {
@@ -190,7 +191,7 @@ test "ZIP hardening rejects zip bombs, 32-bit offset overflows, path traversal, 
 }
 
 test "EPUB XML/NCX/XHTML/pagination/CBZ/JSON hardening fixes prevent panics, O(N^2) DoS, and overflows" {
-    // 1. Deeply nested NCX (> MAX_XML_NESTING_DEPTH) rejected cleanly without O(N^2) DoS.
+    // Deeply nested NCX (> MAX_XML_NESTING_DEPTH) rejected cleanly without O(N^2) DoS.
     var ncx_buf: [4096]u8 = undefined;
     var npos: usize = 0;
     const hdr = "<ncx><navMap>";
@@ -204,7 +205,7 @@ test "EPUB XML/NCX/XHTML/pagination/CBZ/JSON hardening fixes prevent panics, O(N
     var toc: [16]epub_mod.TocNavPoint = undefined;
     try std.testing.expectError(error.MalformedTag, epub_mod.parseNcx(ncx_buf[0..npos], &toc));
 
-    // 2. HTML comments with '>' inside, CDATA, malformed numeric entities, and unterminated comment.
+    // HTML comments with '>' inside, CDATA, malformed numeric entities, and unterminated comment.
     const tricky_xhtml =
         \\<html><body>
         \\<!-- <p>hidden > secret</p> -->
@@ -220,12 +221,12 @@ test "EPUB XML/NCX/XHTML/pagination/CBZ/JSON hardening fixes prevent panics, O(N
     try std.testing.expect(std.mem.indexOf(u8, lines[0].text(), "hidden") == null);
     try std.testing.expect(std.mem.indexOf(u8, lines[0].text(), "Visible") != null);
 
-    // 3. Inverted PageSpan (start_byte > end_byte) returns 0 instead of slicing panic!
+    // Inverted PageSpan (start_byte > end_byte) returns 0 instead of slicing panic!
     var bad_pidx = epub_mod.ChapterPageIndex{ .page_count = 1 };
     bad_pidx.pages[0] = .{ .start_byte = 100, .end_byte = 10, .line_count = 1 };
     try std.testing.expectEqual(@as(usize, 0), try epub_mod.extractPageLines(tricky_xhtml, &bad_pidx, 0, .{}, &lines));
 
-    // 4. Extreme zero-dimension ReflowConfig does not divide-by-zero or panic.
+    // Extreme zero-dimension ReflowConfig does not divide-by-zero or panic.
     const zero_cfg = epub_mod.ReflowConfig{
         .viewport_w = 0,
         .viewport_h = 0,
@@ -236,7 +237,7 @@ test "EPUB XML/NCX/XHTML/pagination/CBZ/JSON hardening fixes prevent panics, O(N
     try std.testing.expect(zero_cfg.linesPerPage() >= 1);
     _ = epub_mod.indexChapterPages(tricky_xhtml, 0, zero_cfg);
 
-    // 5. extractAttr boundary check (android:id must not shadow id).
+    // extractAttr boundary check (android:id must not shadow id).
     const opf_attr =
         \\<package><metadata><dc:title>T</dc:title></metadata>
         \\<manifest><item android:id="wrong" id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
@@ -246,12 +247,12 @@ test "EPUB XML/NCX/XHTML/pagination/CBZ/JSON hardening fixes prevent panics, O(N
     try std.testing.expectEqualStrings("ch1", pkg.manifest[0].id());
     try std.testing.expectEqualStrings("ch1.xhtml", pkg.spine[0].href());
 
-    // 6. Search ignores HTML comments containing '>' and search term.
+    // Search ignores HTML comments containing '>' and search term.
     var srch = search_mod.InBookSearch.init();
     srch.startQuery("secret", .{});
     try std.testing.expectEqual(@as(usize, 0), srch.scanChapter(1, 0, tricky_xhtml, &pidx));
 
-    // 7. CBZ minimap huge pan overflow regression & arbitrary-length natural sort.
+    // CBZ minimap huge pan overflow regression & arbitrary-length natural sort.
     const huge_zoom = reader_mod.ZoomState{ .scale_pct = 200, .pan_x = 10_000_000, .pan_y = 10_000_000 };
     const nv = cbz_mod.CbzAdapter.normalizedMinimapViewport(huge_zoom, 1072, 1448);
     try std.testing.expect(nv.x_pm + nv.w_pm <= 1000);
@@ -266,12 +267,12 @@ test "EPUB XML/NCX/XHTML/pagination/CBZ/JSON hardening fixes prevent panics, O(N
     try std.testing.expectEqualStrings("img_99999999999999999999999991.jpg", cbz.pages[1].name());
     try std.testing.expectEqualStrings("img_99999999999999999999999992.jpg", cbz.pages[2].name());
 
-    // 8. export_notes JSON u16 ch overflow + unclosed array regressions.
+    // export_notes JSON u16 ch overflow + unclosed array regressions.
     var mgr = ann_mod.AnnotationManager.init();
     try std.testing.expectError(error.InvalidJson, export_mod.importJson("{\"book_id\":1,\"bookmarks\":[{\"ch\":999999,\"page\":1,\"label\":\"x\"}]}", &mgr));
     try std.testing.expectError(error.InvalidJson, export_mod.importJson("{\"book_id\":1,\"bookmarks\":[{\"ch\":0,\"page\":1}", &mgr));
 
-    // 9. OPDS self-closing <title/> skipped cleanly before real <title>.
+    // OPDS self-closing <title/> skipped cleanly before real <title>.
     const opds = "<feed><title/><title>Real Feed</title></feed>";
     const feed = try sync_proto.parseOpdsAtomFeed(opds);
     try std.testing.expectEqualStrings("Real Feed", feed.title());
@@ -349,7 +350,7 @@ test "deterministic PRNG fuzzing across ZIP, DEFLATE, OPF, NCX, XHTML, OPDS, JSO
 }
 
 test "adversarial EPUB3 entities, self-closing skipped containers, deeply nested XHTML, and malformed UTF-8" {
-    // 1. Strict XML 1.0 numeric entity validation rejects signs, underscores, empty hex, surrogates, and control chars.
+    // Strict XML 1.0 numeric entity validation rejects signs, underscores, empty hex, surrogates, and control chars.
     var ent_out: [8]u8 = undefined;
     const bad_entities = [_][]const u8{
         "",       "#",      "#x",       "#X",
@@ -365,7 +366,7 @@ test "adversarial EPUB3 entities, self-closing skipped containers, deeply nested
     try std.testing.expectEqual(@as(usize, 3), epub_mod.decodeEntity("#x2014", &ent_out));
     try std.testing.expect(std.unicode.utf8ValidateSlice(ent_out[0..3]));
 
-    // 2. Self-closing <script/> / <style/> / <head/> must NOT swallow the remaining chapter text.
+    // Self-closing <script/> / <style/> / <head/> must NOT swallow the remaining chapter text.
     const self_closing_xhtml = "<html><head/><script src=\"reader.js\"/><style/><body><p>Body survives self-closing tags.</p></body></html>";
     const sc_idx = epub_mod.indexChapterPages(self_closing_xhtml, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), sc_idx.page_count);
@@ -374,7 +375,7 @@ test "adversarial EPUB3 entities, self-closing skipped containers, deeply nested
     try std.testing.expect(sc_cnt >= 1);
     try std.testing.expectEqualStrings("Body survives self-closing tags.", sc_lines[0].text());
 
-    // 3. Malformed UTF-8 lead bytes before `<p>` must NOT swallow tags and output stays valid UTF-8.
+    // Malformed UTF-8 lead bytes before `<p>` must NOT swallow tags and output stays valid UTF-8.
     const bad_utf8_xhtml = "<html><body><p>pre\xE2<p>after\x80\xC0\xAFok</p></body></html>";
     const u_idx = epub_mod.indexChapterPages(bad_utf8_xhtml, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), u_idx.page_count);
@@ -386,7 +387,7 @@ test "adversarial EPUB3 entities, self-closing skipped containers, deeply nested
     }
     try std.testing.expect(std.mem.indexOf(u8, u_lines[1].text(), "after") != null);
 
-    // 4. Deeply nested XHTML (128 levels of <div><span>) reflows cleanly in O(N) time without stack overflow.
+    // Deeply nested XHTML (128 levels of <div><span>) reflows cleanly in O(N) time without stack overflow.
     var nested_buf: [4096]u8 = undefined;
     var npos: usize = 0;
     for (0..128) |_| {
@@ -410,7 +411,7 @@ test "adversarial EPUB3 entities, self-closing skipped containers, deeply nested
 }
 
 test "adversarial OPF duplicate manifest IDs, invalid spine refs, zero-byte and huge-page-count chapters" {
-    // 1. 70 duplicate manifest IDs must not evict real chapters; invalid/dangling spine idrefs leave manifest_index null.
+    // 70 duplicate manifest IDs must not evict real chapters; invalid/dangling spine idrefs leave manifest_index null.
     var opf_buf: [8192]u8 = undefined;
     var pos: usize = 0;
     const pre = "<package><metadata><dc:title>DupTest</dc:title></metadata><manifest>";
@@ -442,7 +443,7 @@ test "adversarial OPF duplicate manifest IDs, invalid spine refs, zero-byte and 
     try std.testing.expect(pkg.spine[1].manifest_index != null);
     try std.testing.expectEqualStrings("ch1.xhtml", pkg.spine[1].href());
 
-    // 2. Zero-byte and whitespace/tag-only chapters produce 0 pages and return PageOutOfRange cleanly.
+    // Zero-byte and whitespace/tag-only chapters produce 0 pages and return PageOutOfRange cleanly.
     const empty_idx = epub_mod.indexChapterPages("", 0, .{});
     try std.testing.expectEqual(@as(usize, 0), empty_idx.page_count);
     try std.testing.expectEqual(@as(u32, 0), empty_idx.pageForByteOffset(0));
@@ -451,7 +452,7 @@ test "adversarial OPF duplicate manifest IDs, invalid spine refs, zero-byte and 
     const ws_idx = epub_mod.indexChapterPages("<html><body><p>   \t\r\n  </p></body></html>", 0, .{});
     try std.testing.expectEqual(@as(usize, 0), ws_idx.page_count);
 
-    // 3. Huge chapter exceeding MAX_CHAPTER_PAGES truncates deterministically without OOB writes.
+    // Huge chapter exceeding MAX_CHAPTER_PAGES truncates deterministically without OOB writes.
     const big_p = "<p>Alpha beta gamma delta epsilon zeta eta theta iota kappa.</p>";
     const reps: usize = 350;
     const huge_xhtml = try std.testing.allocator.alloc(u8, big_p.len * reps);

@@ -6,23 +6,24 @@
 
 const std = @import("std");
 const os = @import("fw_os");
-const annotations_mod = @import("annotations.zig");
-const app_mod = @import("app.zig");
-const catalog_mod = @import("catalog_scanner.zig");
-const cbz_mod = @import("cbz_adapter.zig");
-const controller_mod = @import("controller.zig");
-const dict_mod = @import("dict_popup.zig");
-const epub_mod = @import("epub_adapter.zig");
-const export_mod = @import("export_notes.zig");
-const library_mod = @import("library.zig");
-const reader_mod = @import("reader.zig");
-const render_mod = @import("render.zig");
-const search_mod = @import("search.zig");
-const settings_mod = @import("settings.zig");
-const stats_mod = @import("stats.zig");
-const sync_mod = @import("sync.zig");
-const sync_proto = @import("sync_protocol.zig");
-const translate_mod = @import("translate_overlay.zig");
+const reader_pkg = @import("reader");
+const annotations_mod = reader_pkg.annotations;
+const app_mod = reader_pkg.app;
+const catalog_mod = reader_pkg.catalog_scanner;
+const cbz_mod = reader_pkg.cbz_adapter;
+const controller_mod = reader_pkg.controller;
+const dict_mod = reader_pkg.dict_popup;
+const epub_mod = reader_pkg.epub_adapter;
+const export_mod = reader_pkg.export_notes;
+const library_mod = reader_pkg.library;
+const reader_mod = reader_pkg.reader;
+const render_mod = reader_pkg.render;
+const search_mod = reader_pkg.search;
+const settings_mod = reader_pkg.settings;
+const stats_mod = reader_pkg.stats;
+const sync_mod = reader_pkg.sync;
+const sync_proto = reader_pkg.sync_protocol;
+const translate_mod = reader_pkg.translate_overlay;
 
 const LineCollector = struct {
     lines: [64]epub_mod.ReflowLine = undefined,
@@ -50,7 +51,7 @@ fn repeatBytes(comptime pattern: []const u8, comptime n: usize) [pattern.len * n
 }
 
 test "reflow soft hyphen (&shy;), ASCII hyphen breaks, CJK U+3000, and UTF-8 validity" {
-    // 1. Soft hyphen is stripped when the word fits on a line, and becomes visible '-' when broken.
+    // Soft hyphen is stripped when the word fits on a line, and becomes visible '-' when broken.
     const wide_cfg = epub_mod.ReflowConfig{
         .viewport_w = 800,
         .viewport_h = 1200,
@@ -77,14 +78,14 @@ test "reflow soft hyphen (&shy;), ASCII hyphen breaks, CJK U+3000, and UTF-8 val
     try std.testing.expectEqualStrings("Hello super-", col_shy.lines[0].text());
     try std.testing.expectEqualStrings("nova", col_shy.lines[1].text());
 
-    // 2. Hard ASCII hyphen breaks cleanly after '-' without orphaning leading '-'.
+    // Hard ASCII hyphen breaks cleanly after '-' without orphaning leading '-'.
     var col_hyph = LineCollector{};
     _ = epub_mod.streamReflowXhtml("<p>Read well-known</p>", narrow_cfg, col_hyph.sink());
     try std.testing.expectEqual(@as(usize, 2), col_hyph.count);
     try std.testing.expectEqualStrings("Read well-", col_hyph.lines[0].text());
     try std.testing.expectEqualStrings("known", col_hyph.lines[1].text());
 
-    // 3. CJK text with ideographic space U+3000 and 4-byte emoji stays 100% valid UTF-8 on every line.
+    // CJK text with ideographic space U+3000 and 4-byte emoji stays 100% valid UTF-8 on every line.
     const cjk_xhtml =
         "<p>\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x80\x80" ++
         "\xE6\xBC\xAB\xE7\x94\xBB\xE3\x83\xAA\xE3\x83\xBC\xE3\x83\x80\xE3\x83\xBC\xF0\x9F\x93\x96\xF0\x9F\x93\x96</p>";
@@ -250,7 +251,7 @@ test "stats overflow clamping, WPM ring-gap corruption rejection, and settings d
 }
 
 test "OPDS attributed tags, comments, numeric entities, KOSync JSON edge cases, and LAN drop overflow" {
-    // 1. OpdsBrowser.parseAtomFeed handles attributed tags, single quotes, myhref non-collision, and entities.
+    // OpdsBrowser.parseAtomFeed handles attributed tags, single quotes, myhref non-collision, and entities.
     var opds = sync_mod.OpdsBrowser.init();
     const xml =
         "<feed><entry_count>99</entry_count><title type=\"text\">Books &amp; Comics</title>" ++
@@ -266,7 +267,7 @@ test "OPDS attributed tags, comments, numeric entities, KOSync JSON edge cases, 
     try std.testing.expectEqualStrings("/dl/a.epub", opds.entries[0].href());
     try std.testing.expectEqual(sync_mod.OpdsEntryKind.acquisition, opds.entries[0].kind);
 
-    // 2. sync_protocol.parseOpdsAtomFeed ignores XML comments and decodes numeric entities.
+    // sync_protocol.parseOpdsAtomFeed ignores XML comments and decodes numeric entities.
     const proto_xml =
         "<feed><title>Cat &#38; Dog &#x2014; &#65;</title>" ++
         "<!-- <entry><title>Ghost</title><link rel=\"acquisition\" href=\"/ghost.epub\"/></entry> -->" ++
@@ -277,7 +278,7 @@ test "OPDS attributed tags, comments, numeric entities, KOSync JSON edge cases, 
     try std.testing.expectEqual(@as(usize, 1), feed.entry_count);
     try std.testing.expectEqualStrings("/real.epub", feed.entries[0].href());
 
-    // 3. KOSync JSON key shadowing, control-char escaping, trailing dot rejection, and \uXXXX decoding.
+    // KOSync JSON key shadowing, control-char escaping, trailing dot rejection, and \uXXXX decoding.
     const shadowed = "{\"device\":\"document\",\"document\":\"doc\\u0031\",\"percentage\":0.500,\"timestamp\":10}";
     const dec = try sync_proto.decodeKosyncJson(shadowed);
     try std.testing.expectEqualStrings("doc1", dec.document());
@@ -292,7 +293,7 @@ test "OPDS attributed tags, comments, numeric entities, KOSync JSON edge cases, 
         try std.testing.expect(c >= 0x20);
     }
 
-    // 4. LanDropItem u64 overflow guard + "." filename rejection + UsbMscRefresh rescan saturation.
+    // LanDropItem u64 overflow guard + "." filename rejection + UsbMscRefresh rescan saturation.
     const big_item = sync_mod.LanDropItem{
         .bytes_received = std.math.maxInt(u64) - 10,
         .bytes_total = std.math.maxInt(u64),
@@ -339,7 +340,7 @@ test "search self-closing skip tags, inline-tag continuity, whole-word peek, and
 }
 
 test "reader, library, CBZ, dict_popup, translate_overlay, controller, and render boundary resilience" {
-    // 1. ReaderEngine pan saturation, viewport_h=65535 longstrip step, and UTF-8 TOC truncation.
+    // ReaderEngine pan saturation, viewport_h=65535 longstrip step, and UTF-8 TOC truncation.
     var eng = reader_mod.ReaderEngine.init();
     const s = settings_mod.ReaderSettings.defaults();
     eng.viewport_h = std.math.maxInt(u16);
@@ -357,7 +358,7 @@ test "reader, library, CBZ, dict_popup, translate_overlay, controller, and rende
     try eng.addTocEntry(&cjk30, 0, 0, 0);
     try std.testing.expect(std.unicode.utf8ValidateSlice(eng.toc[0].title()));
 
-    // 2. LibraryShelf extreme layoutMetrics & removeBook selected_index reset.
+    // LibraryShelf extreme layoutMetrics & removeBook selected_index reset.
     var shelf = library_mod.LibraryShelf.init();
     for ([_]library_mod.ViewMode{ .grid, .list }) |vm| {
         shelf.setViewMode(vm);
@@ -373,18 +374,18 @@ test "reader, library, CBZ, dict_popup, translate_overlay, controller, and rende
     try shelf.removeBook(1);
     try std.testing.expectEqual(@as(usize, 0), shelf.selected_index);
 
-    // 3. CBZ UTF-8 safe filename truncation.
+    // CBZ UTF-8 safe filename truncation.
     var cbz = cbz_mod.CbzAdapter.init(true);
     try cbz.addPage(&cjk40, 0, 10, 1000, 1400);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cbz.pages[0].name()));
 
-    // 4. DictPopup extreme anchor clamping + narrow UTF-8 rendering.
+    // DictPopup extreme anchor clamping + narrow UTF-8 rendering.
     var popup = dict_mod.DictPopup.init(null);
     _ = popup.openForWord("glacier", std.math.maxInt(u16), std.math.maxInt(u16), 320, 240);
     try std.testing.expect(popup.bounds.x + popup.bounds.w <= 320);
     try std.testing.expect(popup.bounds.y + popup.bounds.h <= 240);
 
-    // 5. TranslateOverlay CJK UTF-8 truncation + backend confidence clamping.
+    // TranslateOverlay CJK UTF-8 truncation + backend confidence clamping.
     const cjk_b = translate_mod.TranslateOverlay.makeBubble(
         1,
         .{ .x = 10, .y = 10, .w = 100, .h = 60 },
@@ -397,7 +398,7 @@ test "reader, library, CBZ, dict_popup, translate_overlay, controller, and rende
     try std.testing.expect(std.unicode.utf8ValidateSlice(cjk_b.translatedText()));
     try std.testing.expectEqual(@as(u8, 100), cjk_b.confidence_pct);
 
-    // 6. Controller & Render extreme page_index=maxInt(usize), maxInt(u32) pages, huge zoom pan -> zero OOB/panic.
+    // Controller & Render extreme page_index=maxInt(usize), maxInt(u32) pages, huge zoom pan -> zero OOB/panic.
     var ctrl = controller_mod.ReaderController.init();
     _ = try ctrl.shelf.addBook(.{ .id = 1, .title = &cjk30, .format = .epub, .total_pages = std.math.maxInt(u32) });
     ctrl.shelf.page_index = std.math.maxInt(usize);
@@ -436,12 +437,12 @@ test "reader, library, CBZ, dict_popup, translate_overlay, controller, and rende
         try std.testing.expectEqual(@as(u32, 0), st.oob_draws);
     }
 
-    // 7. ReaderApp searchActiveChapter with total_pages == 0 does not underflow.
+    // ReaderApp searchActiveChapter with total_pages == 0 does not underflow.
     var app = app_mod.ReaderApp.create();
     app.ctrl.engine.total_pages = 0;
     try std.testing.expectEqual(@as(usize, 1), app.searchActiveChapter("glacier", .{}, "<p>glacier</p>"));
 
-    // 8. catalog_scanner BookCatalogEntry UTF-8 safe bookId32 non-zero check.
+    // catalog_scanner BookCatalogEntry UTF-8 safe bookId32 non-zero check.
     const cat = catalog_mod.BookCatalogEntry{ .book_id_64 = 0 };
     try std.testing.expectEqual(@as(u32, 1), cat.bookId32());
 }

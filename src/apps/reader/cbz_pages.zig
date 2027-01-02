@@ -537,14 +537,13 @@ pub const CbzPageRenderer = struct {
 /// `compressed_size` comes from the central directory (data-descriptor safe). SD hosts
 /// may pass a window read from the file starting at the local header with offset 0.
 pub noinline fn readLocalEntry(archive: []const u8, entry_offset: u64, compressed_size: u32, dst: []u8) DecodeError![]const u8 {
-    if (entry_offset > archive.len or archive.len - @as(usize, @intCast(entry_offset)) < 30) return error.TruncatedInput;
-    const lfh = archive[@intCast(entry_offset)..];
-    if (std.mem.readInt(u32, lfh[0..4], .little) != 0x0403_4b50) return error.IoFailed;
-    const method = std.mem.readInt(u16, lfh[8..10], .little);
-    const data_start: usize = 30 + @as(usize, std.mem.readInt(u16, lfh[26..28], .little)) + std.mem.readInt(u16, lfh[28..30], .little);
-    if (data_start > lfh.len or compressed_size > lfh.len - data_start) return error.TruncatedInput;
-    const payload = lfh[data_start..][0..compressed_size];
-    switch (method) {
+    if (entry_offset > archive.len or archive.len - @as(usize, @intCast(entry_offset)) < zip_mod.local_header_len) return error.TruncatedInput;
+    const lfh_slice = archive[@intCast(entry_offset)..];
+    const lfh = zip_mod.parseLocalFileHeader(lfh_slice) catch return error.IoFailed;
+    const data_start: usize = lfh.data_offset_rel;
+    if (data_start > lfh_slice.len or compressed_size > lfh_slice.len - data_start) return error.TruncatedInput;
+    const payload = lfh_slice[data_start..][0..compressed_size];
+    switch (lfh.method_raw) {
         0 => {
             if (payload.len > dst.len) return error.BufferTooSmall;
             @memcpy(dst[0..payload.len], payload);
@@ -572,16 +571,14 @@ pub noinline fn indexCbzArchiveWithMeta(cbz: *cbz_mod.CbzAdapter, archive_bytes:
     var cur: usize = @intCast(cd.central_dir_offset);
     const cd_end: usize = @min(archive_bytes.len, cur +| @as(usize, @intCast(cd.central_dir_size)));
     var seen: u32 = 0;
-    while (cur + 46 <= cd_end and seen < cd.total_records) : (seen += 1) {
-        if (std.mem.readInt(u32, archive_bytes[cur..][0..4], .little) != 0x0201_4b50) break;
-        const comp_sz = std.mem.readInt(u32, archive_bytes[cur + 20 ..][0..4], .little);
-        const name_len: usize = std.mem.readInt(u16, archive_bytes[cur + 28 ..][0..2], .little);
-        const extra_len: usize = std.mem.readInt(u16, archive_bytes[cur + 30 ..][0..2], .little);
-        const cmt_len: usize = std.mem.readInt(u16, archive_bytes[cur + 32 ..][0..2], .little);
-        const lfh_off = std.mem.readInt(u32, archive_bytes[cur + 42 ..][0..4], .little);
-        const rec_end = cur + 46 + name_len + extra_len + cmt_len;
+    while (cur + zip_mod.central_dir_header_len <= cd_end and seen < cd.total_records) : (seen += 1) {
+        const cdh = zip_mod.parseCentralDirHeader(archive_bytes[cur..cd_end]) catch break;
+        const comp_sz = cdh.compressed_size;
+        const name_len: usize = cdh.name_len;
+        const lfh_off = cdh.local_header_offset;
+        const rec_end = cur + cdh.record_len;
         if (rec_end > cd_end) break;
-        const name = archive_bytes[cur + 46 .. cur + 46 + name_len];
+        const name = archive_bytes[cur + zip_mod.central_dir_header_len .. cur + zip_mod.central_dir_header_len + name_len];
         cur = rec_end;
         if (name.len == 0 or name[name.len - 1] == '/') continue;
         if (comic_info_mod.isComicInfoName(name)) {
@@ -763,7 +760,7 @@ test "Gray4PageCache caches decoded CBZ spreads, supports N+1 prefetch, LRU evic
     try std.testing.expectEqual(calls_after_prefetch + 1, sd.calls);
 }
 
-test "RA8FW-2427 & RA8FW-2428: indexCbzArchiveWithMeta probes real image dims and parses ComicInfo.xml" {
+test "indexCbzArchiveWithMeta probes real image dims and parses ComicInfo.xml" {
     const img_data = "P5\n1200 1800\n255\n";
     const xml_data = "<ComicInfo><Series>Saga</Series><Manga>No</Manga></ComicInfo>";
     var zip_buf: [512]u8 = @splat(0);
@@ -827,7 +824,7 @@ test "RA8FW-2427 & RA8FW-2428: indexCbzArchiveWithMeta probes real image dims an
     try std.testing.expectEqualStrings("Saga", meta.series());
 }
 
-test "RA8FW-2423 & RA8FW-2424: WebP supported extension and honest decode error formatting" {
+test "WebP supported extension and honest decode error formatting" {
     try std.testing.expect(isSupportedImageName("001.webp"));
     try std.testing.expect(isSupportedImageName("page_02.WEBP"));
     try std.testing.expect(isKnownUnsupportedImageName("003.avif"));

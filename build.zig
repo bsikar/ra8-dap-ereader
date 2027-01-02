@@ -35,12 +35,16 @@ pub fn build(b: *std.Build) void {
     const fw_translate_mod = fw_translate_dep.module("fw_translate");
 
     const build_options = b.addOptions();
-    build_options.addOption(bool, "has_fw_libs", true);
     build_options.addOption([]const u8, "firmware_version", "0.1.0");
     build_options.addOption(bool, "emu_bridges", emu_bridges);
     const opts_mod = build_options.createModule();
 
     const test_step = b.step("test", "Run host unit and integration tests for ra8-dap-ereader");
+    const mock_os_mod = b.createModule(.{
+        .root_source_file = b.path("tests/mock_os.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const FwPathHelper = struct {
         fn resolve(builder: *std.Build, local_root: ?[]const u8, dep: ?*std.Build.Dependency, rel: []const u8) std.Build.LazyPath {
@@ -63,6 +67,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "fw_ttf", .module = fw_ttf_mod }},
     });
     ui_gfx_mod.addAnonymousImport("literata_latin1.ttf", .{ .root_source_file = literata_latin1_ttf });
+    ui_gfx_mod.addImport("mock_os", mock_os_mod);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui_gfx_mod })).step);
     const ui_gfx_fs_mod = b.createModule(.{
         .root_source_file = b.path("src/apps/ui_gfx/root.zig"),
@@ -118,6 +123,7 @@ pub fn build(b: *std.Build) void {
         }
         if (std.mem.startsWith(u8, root_path, "src/apps/")) {
             mod.addImport("ui_gfx", ui_gfx_mod);
+            mod.addImport("mock_os", mock_os_mod);
         }
         if (std.mem.eql(u8, root_path, "src/apps/dap/root.zig")) {
             mod.addImport("board", board_mod);
@@ -207,7 +213,28 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         launcher_e2e_mod.addImport("ui_gfx", ui_gfx_mod);
+        launcher_e2e_mod.addImport("mock_os", mock_os_mod);
         const e2e_specs = [_]struct { path: []const u8, imports: []const std.Build.Module.Import }{
+            .{
+                .path = "tests/board_deep_hardening.zig",
+                .imports = &.{
+                    .{ .name = "board", .module = board_e2e_mod },
+                },
+            },
+            .{
+                .path = "tests/reader_deep_hardening.zig",
+                .imports = &.{
+                    .{ .name = "reader", .module = reader_mod },
+                    .{ .name = "fw_os", .module = fw_os_mod.? },
+                    .{ .name = "ui_gfx", .module = ui_gfx_mod },
+                },
+            },
+            .{
+                .path = "tests/epub_fuzz.zig",
+                .imports = &.{
+                    .{ .name = "reader", .module = reader_mod },
+                },
+            },
             .{
                 .path = "tests/security_ota_e2e.zig",
                 .imports = &.{
@@ -302,6 +329,7 @@ pub fn build(b: *std.Build) void {
         cpu0_mod.addImport("fw_os_diagnostics", fw_os_diagnostics_mod.?);
         cpu0_mod.addImport("fw_drv_comms", fw_drv_comms_mod.?);
         cpu0_mod.addImport("ui_gfx", ui_gfx_mod);
+        cpu0_mod.addImport("mock_os", mock_os_mod);
         cpu0_mod.addImport("board", board_mod);
         cpu0_mod.addImport("fw_pdf", fw_pdf_mod);
         cpu0_mod.addImport("fw_translate", fw_translate_mod);
@@ -317,7 +345,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu0_mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu1_mod })).step);
 
-    // Third-party `.fwapp` v3 SDK example unit tests (`RA8FW-2388`).
+    // Third-party `.fwapp` v3 SDK example unit tests.
     const hello_fwapp_mod = b.createModule(.{
         .root_source_file = b.path("examples/hello_fwapp/main.zig"),
         .target = target,

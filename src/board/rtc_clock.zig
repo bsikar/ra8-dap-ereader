@@ -1,10 +1,9 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Real RA8P1 RTC wall-clock driver (`0x4020_7000`, BCD calendar registers),
+//! Real RA8P1 RTC wall-clock driver (`0x4020_2000`, BCD calendar registers),
 //! zero-heap Unix-epoch <-> civil calendar converter with signed timezone
-//! offset, and RFC 4330 SNTP UDP request/response parser (`RA8FW-2383`,
-//! `RA8FW-2539`).
+//! offset, and RFC 4330 SNTP UDP request/response parser.
 //!
 //! Honesty invariant: when the RTC has not been set (neither valid hardware
 //! calendar nor SNTP/manual anchor), `nowDateTime()` returns `null` and
@@ -15,7 +14,7 @@ const std = @import("std");
 const hal_mmio = @import("hal_mmio.zig");
 
 /// RA8P1 RTC peripheral base address (`R_RTC`, HUM Ch 25).
-pub const rtc_base_addr: usize = 0x4020_7000;
+pub const rtc_base_addr: usize = 0x4020_2000;
 pub const off_r64cnt: usize = 0x00;
 pub const off_rseccnt: usize = 0x02;
 pub const off_rmincnt: usize = 0x04;
@@ -220,7 +219,7 @@ pub fn parseSntpResponse(pkt: []const u8) ?u64 {
     return tx_secs - ntp_unix_epoch_delta;
 }
 
-/// Read RA8P1 hardware RTC calendar registers (`0x4020_7000`).
+/// Read RA8P1 hardware RTC calendar registers (`0x4020_2000`).
 /// Returns `null` when RTC is stopped (`RCR2.START == 0`) or registers are uninitialized/invalid.
 pub fn readHardwareRtc(mmio: hal_mmio.MmioBus) ?DateTime {
     const rcr2 = mmio.read8(rtc_base_addr + off_rcr2);
@@ -330,7 +329,8 @@ pub const RtcClock = struct {
     }
 };
 
-test "RA8FW-2383: RtcClock returns --:-- when unset, converts epoch/TZ/leap-year, and parses SNTP + hardware RTC" {
+test "RtcClock returns --:-- when unset, converts epoch/TZ/leap-year, and parses SNTP + hardware RTC" {
+    try std.testing.expectEqual(@as(usize, 0x4020_2000), rtc_base_addr);
     var clk: RtcClock = .{};
     var tbuf: [12]u8 = undefined;
     try std.testing.expectEqual(@as(?DateTime, null), clk.nowDateTime(123_456));

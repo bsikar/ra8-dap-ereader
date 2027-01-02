@@ -125,16 +125,13 @@ pub noinline fn readStreamCbzEntry(
     dst: []u8,
     comp_scratch: []u8,
 ) cbz_decoder.DecodeError![]const u8 {
-    var lfh: [30]u8 = undefined;
-    if (read_hook.readAt(entry_offset, &lfh) != 30) return error.TruncatedInput;
-    if (std.mem.readInt(u32, lfh[0..4], .little) != 0x0403_4b50) return error.IoFailed;
-    const method = std.mem.readInt(u16, lfh[8..10], .little);
-    const name_len: u64 = std.mem.readInt(u16, lfh[26..28], .little);
-    const extra_len: u64 = std.mem.readInt(u16, lfh[28..30], .little);
-    const data_off = std.math.add(u64, entry_offset, 30 + name_len + extra_len) catch return error.TruncatedInput;
+    var lfh_buf: [zip_mod.local_header_len]u8 = undefined;
+    if (read_hook.readAt(entry_offset, &lfh_buf) != lfh_buf.len) return error.TruncatedInput;
+    const lfh = zip_mod.parseLocalFileHeader(&lfh_buf) catch return error.IoFailed;
+    const data_off = std.math.add(u64, entry_offset, lfh.data_offset_rel) catch return error.TruncatedInput;
     const comp_len: usize = @intCast(compressed_size);
 
-    switch (method) {
+    switch (lfh.method_raw) {
         0 => {
             if (comp_len > dst.len) return error.BufferTooSmall;
             if (read_hook.readAt(data_off, dst[0..comp_len]) != comp_len) return error.TruncatedInput;

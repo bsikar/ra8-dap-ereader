@@ -7,6 +7,7 @@
 //! Output/Amp switcher with PD & thermal lockouts, and Mic Recorder stub.
 
 const std = @import("std");
+const ui_gfx = @import("ui_gfx");
 const library = @import("library.zig");
 const dsp = @import("dsp.zig");
 const output = @import("output.zig");
@@ -97,7 +98,7 @@ pub const GaplessStatus = enum(u8) {
         };
     }
 };
-pub const RefreshHint = enum(u8) { none, fast_du, quality_gc16 };
+pub const RefreshHint = ui_gfx.RefreshHint;
 pub const CoverArtHook = struct {
     track_id: u32 = 0,
     available: bool = false,
@@ -1454,7 +1455,7 @@ test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profil
     try dap.lib.addTrack(.{ .id = 2, .title = "Track Two", .artist = "Artist", .album = "Album", .duration_ms = 120_000 });
     dap.handleAction(.{ .play_track_id = 1 });
 
-    // Per-output remembered profile & Max-Volume Lock (RA8FW-2368)
+    // Per-output remembered profile & Max-Volume Lock
     dap.handleAction(.{ .select_output_route = .se_3_5mm });
     dap.handleAction(.{ .set_user_max_vol_lock = 140 });
     dap.dsp_state.volume.setStep(150);
@@ -1463,7 +1464,7 @@ test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profil
     dap.handleAction(.{ .select_output_route = .se_3_5mm });
     try std.testing.expectEqual(@as(u8, 140), dap.dsp_state.volume.user_max_lock_step);
 
-    // Balance & Mono Downmix (RA8FW-2369)
+    // Balance & Mono Downmix
     dap.handleAction(.{ .adjust_balance = 4 });
     try std.testing.expectEqual(@as(i8, 4), dap.dsp_state.balance_half_db);
     dap.handleAction(.toggle_mono_downmix);
@@ -1471,7 +1472,7 @@ test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profil
     dap.handleAction(.reset_balance);
     try std.testing.expectEqual(@as(i8, 0), dap.dsp_state.balance_half_db);
 
-    // PEQ Freq/Q/Type/Reset/Save & AutoEQ import (RA8FW-2558, RA8FW-2593, RA8FW-2649)
+    // PEQ Freq/Q/Type/Reset/Save & AutoEQ import
     dap.handleAction(.{ .eq_freq_step = true });
     dap.handleAction(.{ .eq_q_step = true });
     dap.handleAction(.eq_cycle_kind);
@@ -1483,7 +1484,7 @@ test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profil
     try std.testing.expect(dap.dsp_state.importAutoEqTxt("HD800S", "Preamp: -6.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3.0 dB Q 1.41\n"));
     try std.testing.expect(dap.dsp_state.peq_active);
 
-    // USB-DAC auto-enter, Sidetone, UAC2 profile, Data port (RA8FW-2328, RA8FW-2339, RA8FW-2340, RA8FW-2327)
+    // USB-DAC auto-enter, Sidetone, UAC2 profile, Data port
     dap.handleAction(.{ .select_output_route = .usb_dac });
     try std.testing.expectEqual(Screen.usb_dac, dap.screen);
     dap.handleAction(.cycle_sidetone);
@@ -1491,7 +1492,7 @@ test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profil
     dap.handleAction(.cycle_usb_data_port);
     try std.testing.expect(dap.out_ctrl.sidetone_level != .off);
 
-    // SleepTimer end_of_track & A-B Loop (RA8FW-2372)
+    // SleepTimer end_of_track & A-B Loop
     dap.handleAction(.ab_loop_tap);
     dap.position_ms = 20_000;
     dap.handleAction(.ab_loop_tap);
@@ -1501,13 +1502,13 @@ test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profil
     dap.advanceTrack(true);
     try std.testing.expectEqual(PlaybackState.paused, dap.playback);
 
-    // Fault banner & OC Re-arm (RA8FW-2317, RA8FW-2540)
+    // Fault banner & OC Re-arm
     dap.out_ctrl.setFaultClass(.recoverable_desktop_oc);
     try std.testing.expect(dap.activeFaultBannerText() != null);
     dap.handleAction(.rearm_amp_oc);
     try std.testing.expect(dap.activeFaultBannerText() == null);
 
-    // Recorder standby peak-hold/CLIP/Auto-Gain, TRRS toast, Saved Clips play/delete (RA8FW-2337, RA8FW-2341, RA8FW-2596)
+    // Recorder standby peak-hold/CLIP/Auto-Gain, TRRS toast, Saved Clips play/delete
     dap.recorder.attachBackend(true);
     dap.handleAction(.{ .recorder_select_source = .inline_trrs_ctia });
     try std.testing.expect(dap.recorder.toastText() != null);
@@ -1526,9 +1527,9 @@ test "w9-er-audio-hw-bt integration: PEQ/AutoEQ, balance/mono, per-output profil
     try std.testing.expectEqual(@as(usize, 0), dap.recorder.clip_count);
 }
 
-test "RA8FW-2361/2363/2364/2365/2366/2373 virtual CUE, audiobooks, genres, favs, search, queue, IPC ring, bitrate" {
+test "virtual CUE, audiobooks, genres, favs, search, queue, IPC ring, bitrate" {
     var dap = DapApp.init();
-    // 1. Real compressed bitrate vs uncompressed PCM (RA8FW-2373) & VBR duration math (RA8FW-2365)
+    // Real compressed bitrate vs uncompressed PCM & VBR duration math
     try dap.lib.addTrack(.{
         .id = 100,
         .title = "Compressed Song",
@@ -1557,7 +1558,7 @@ test "RA8FW-2361/2363/2364/2365/2366/2373 virtual CUE, audiobooks, genres, favs,
     try std.testing.expectEqual(@as(u32, 312_500), gapless_mod.resolveDurationMsForCodec(.mp3, 0, 5_000_000, 44_100, 2, 16, 128));
     try std.testing.expectEqual(@as(u32, 0), gapless_mod.resolveDurationMsForCodec(.flac, 0, 5_000_000, 44_100, 2, 16, 0));
 
-    // 2. Genres, Favorites, Search, Up-Next Queue, Playlist editor (RA8FW-2364)
+    // Genres, Favorites, Search, Up-Next Queue, Playlist editor
     var genres: [8][]const u8 = undefined;
     try std.testing.expectEqual(@as(usize, 2), dap.lib.collectUniqueGenres(&genres));
     var sids: [8]u32 = undefined;
@@ -1567,7 +1568,7 @@ test "RA8FW-2361/2363/2364/2365/2366/2373 virtual CUE, audiobooks, genres, favs,
     try std.testing.expectEqual(@as(usize, 1), dap.lib.collectFavorites(&sids));
     try std.testing.expectEqual(@as(u32, 100), sids[0]);
 
-    // 3. Virtual CUE track preserves virtual duration even when backing file is 45 min (RA8FW-2361)
+    // Virtual CUE track preserves virtual duration even when backing file is 45 min
     try dap.lib.addTrack(.{
         .id = 200,
         .title = "Track 02 (CUE)",
@@ -1598,7 +1599,7 @@ test "RA8FW-2361/2363/2364/2365/2366/2373 virtual CUE, audiobooks, genres, favs,
     try std.testing.expectEqual(@as(u32, 210_000), CueLoader.last_seek);
     dap.attachTrackLoader(null);
 
-    // 4. Audiobook -15s/+30s, speed 0.75x..2.0x, multi-timestamp bookmarks (RA8FW-2363)
+    // Audiobook -15s/+30s, speed 0.75x..2.0x, multi-timestamp bookmarks
     try dap.lib.addTrack(.{
         .id = 300,
         .title = "3-Hour Podcast",
@@ -1619,7 +1620,7 @@ test "RA8FW-2361/2363/2364/2365/2366/2373 virtual CUE, audiobooks, genres, favs,
     dap.handleAction(.{ .jump_audiobook_bookmark = 0 });
     try std.testing.expectEqual(@as(u32, 15_000), dap.position_ms);
 
-    // 5. Multi-slot IPC command queue does not drop route switch on rapid Vol+ (RA8FW-2366)
+    // Multi-slot IPC command queue does not drop route switch on rapid Vol+
     while (dap.popCommand() != null) {}
     dap.handleAction(.{ .select_output_route = .bal_4_4mm });
     dap.handleAction(.{ .volume_up = 2 });
@@ -1631,7 +1632,7 @@ test "RA8FW-2361/2363/2364/2365/2366/2373 virtual CUE, audiobooks, genres, favs,
     try std.testing.expectEqual(DaemonCommandKind.sync_dsp, dap.popCommand().?.kind);
     try std.testing.expect(!dap.hasPendingCommands());
 
-    // 6. Direct play_file_path hook (RA8FW-2373)
+    // Direct play_file_path hook
     const PathHook = struct {
         var opened_len: usize = 0;
         fn open(_: ?*anyopaque, _: *DapApp, path: []const u8) bool {

@@ -29,7 +29,6 @@ pub const catalog_scanner = @import("catalog_scanner.zig");
 pub const stats = @import("stats.zig");
 pub const export_notes = @import("export_notes.zig");
 pub const app = @import("app.zig");
-pub const epub_fuzz = @import("epub_fuzz.zig");
 pub const cbz_decoder = @import("cbz_decoder.zig");
 pub const jpeg_gray_decoder = @import("jpeg_gray_decoder.zig");
 pub const cbz_pages = @import("cbz_pages.zig");
@@ -132,8 +131,6 @@ pub const RbookHostHook = stream_book.RbookHostHook;
 pub const RbookOpenInfo = stream_book.RbookOpenInfo;
 pub const StateChangedHook = app.StateChangedHook;
 pub const app_descriptor = app.app_descriptor;
-pub const HardeningPolicy = epub_fuzz.HardeningPolicy;
-pub const auditZipArchive = epub_fuzz.auditZipArchive;
 
 test {
     _ = settings;
@@ -162,7 +159,6 @@ test {
     _ = stats;
     _ = export_notes;
     _ = app;
-    _ = epub_fuzz;
     _ = cbz_pages;
     _ = cbz_decoder;
     _ = jpeg_gray_decoder;
@@ -186,5 +182,4 @@ test {
     _ = guided_panels;
     _ = longstrip;
     _ = cbr_stream;
-    _ = @import("deep_hardening.zig");
 }

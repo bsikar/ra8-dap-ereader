@@ -14,13 +14,8 @@ const layout = @import("layout.zig");
 const apps_manager = @import("apps_manager.zig");
 const task_manager = @import("task_manager.zig");
 
-pub const TouchKind = enum(u8) { tap, drag };
-
-pub const TouchInput = struct {
-    kind: TouchKind,
-    x: u16,
-    y: u16,
-};
+pub const TouchKind = ui_gfx.TouchKind;
+pub const TouchInput = ui_gfx.TouchInput;
 
 pub const HitResult = enum(u8) {
     none,

@@ -164,7 +164,7 @@ pub fn Adapter(comptime Os: type) type {
     };
 }
 
-const MockOs = ui_gfx.mock_os.MockOs;
+const MockOs = @import("mock_os").MockOs;
 
 fn testAdapterSinkWrite(_: ?*anyopaque, req: @import("gallery.zig").CaptureRequest) @import("gallery.zig").CaptureError!u32 {
     return req.resolution.estimatedJpegKb();

@@ -85,7 +85,7 @@ To prevent mis-plugging high-voltage Desktop PD power, USB-DAC data cables, or p
 | Bottom Right | `USB-C DATA/DAC` (Port B) | Secondary USB-C data & `XMOS XU316` UAC2 Desktop USB-DAC / PC transfer (`TPS25751S @ 0x21`, `USB2512B` hub) |
 | Front Top-Left Bezel | `ALS` (`OPT4001`) | Ambient light sensor (`I2C_SENS @ 0x44`, `ALS_INT_N` `P011`) for auto-frontlight -- **not** a selfie camera or status LED |
 
-## 4. First-Article Silicon & Sample-Receipt Bring-Up Gates (`src/board/tbds.zig`)
+## 4. First-Article Silicon & Sample-Receipt Bring-Up Gates
 
 | Gate ID | Status | Bench Verification Action |
 | :--- | :--- | :--- |

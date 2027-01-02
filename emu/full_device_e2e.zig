@@ -864,7 +864,7 @@ test "Full Device E2E 4: Interactive Wi-Fi SCI0 & BT SCI5 AT controls, Settings 
     try tapAndSettle(sess, mounted, state, &started, false, 984, 156, 1); // Wi-Fi toggle ON
     try tapAndSettle(sess, mounted, state, &started, false, 858, 156, 2); // SCAN
     try std.testing.expect(state.wifi.scan_count >= 1);
-    // Updated Stage 10 Settings Wi-Fi/BT coords (matches feat/s10-ui-core-shell layout; see #2704/#2706).
+    // Settings Wi-Fi/BT toggle coordinates.
     try tapAndSettle(sess, mounted, state, &started, false, 960, 342, 2); // AP 0 CONNECT
     try std.testing.expectEqual(board.ics.esp32_c6.WifiState.connected, state.wifi.state);
     try maybeDumpStage8(state, "11_settings_wifi_interactive");

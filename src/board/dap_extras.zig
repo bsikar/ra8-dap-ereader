@@ -15,9 +15,7 @@
 const std = @import("std");
 const wav_parser = @import("wav_parser.zig");
 
-// ============================================================================
 // 1. Repeat Modes, A/B Loop, and Deterministic Seeded Shuffle Queue
-// ============================================================================
 
 pub const max_shuffle_tracks: usize = 256;
 
@@ -209,9 +207,7 @@ pub const ShuffleQueue = struct {
     }
 };
 
-// ============================================================================
 // 2. Persistent Favorites Playlist Store (`/STATE/FAVS.M3U`, Extended M3U)
-// ============================================================================
 
 pub const favs_file_path = "/STATE/FAVS.M3U";
 pub const favs_file_name = "FAVS.M3U";
@@ -385,9 +381,7 @@ pub const FavoritesStore = struct {
     }
 };
 
-// ============================================================================
 // 3. Sleep Timer (`off / 15 / 30 / 45 / 60 / 90 min / end_of_track`, 30s fade)
-// ============================================================================
 
 pub const default_sleep_fade_ms: u32 = 30_000;
 
@@ -503,9 +497,7 @@ pub const SleepTimer = struct {
     }
 };
 
-// ============================================================================
 // 4. Pocket Hold Lock State Machine
-// ============================================================================
 
 pub const HoldLockMode = enum(u8) {
     unlocked = 0,
@@ -617,9 +609,7 @@ pub const PocketHoldLock = struct {
     }
 };
 
-// ============================================================================
 // 5. Real `WavClipWriter` for `/RECORDINGS/REC_0001.WAV` (zero-heap RIFF/WAVE)
-// ============================================================================
 
 pub const recordings_dir = "/RECORDINGS";
 pub const wav_header_size: usize = 44;

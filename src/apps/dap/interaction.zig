@@ -937,7 +937,7 @@ test "dap interaction hits library tabs, rows, scrubber, transport, 10-band eq d
     try std.testing.expectEqual(HitResult.transport_play_pause, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 536, .y = bar_y + 92 }));
     try std.testing.expectEqual(dap_app.PlaybackState.paused, dap.playback);
 
-    // Stage 4/5 shuffle/repeat & volume console buttons on Now Playing.
+    // Shuffle/repeat & volume console buttons on Now Playing.
     try std.testing.expectEqual(HitResult.transport_shuffle, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 120, .y = bar_y + 92 }));
     try std.testing.expect(dap.shuffle);
     try std.testing.expectEqual(HitResult.transport_repeat, TouchController.handleTouch(&dap, 1072, 1344, .{ .kind = .tap, .x = 940, .y = bar_y + 92 }));

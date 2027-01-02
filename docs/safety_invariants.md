@@ -55,7 +55,7 @@ Hardware and firmware safety locks enforced across the RA8P1 E-Reader and DAP (`
 
 ## 7. Camera Power-Up & Reverse-Order Shutdown
 
-- **Hardware:** Rev 1.1 `RPi Cam 3` (`SC1223`: `Sony IMX708` @ `0x1A` + `DW9807` VCM @ `0x0C`) on dedicated `IIC1_CAM` behind `U328 PCA9306DCUR` (`VREF2 = EN` tied to `CAM_3V3` -> zero back-power when unpowered). `CAM_PWR_EN` (`P415`) gates both `CAM_3V3` (`TPS7A2033` off `+5V0_PERIPH`) and `+1V8_MIPI_HOST` (`LT3042` off `+3V3_MCU` -> RA8P1 `VCC18_MIPI`), plus hardware `PWUP = CAM_PWR_REQ AND MCU_RESET_N`. Flash/torch driver `TPS61052DRCT` (`0x33` on `I2C_PWR`) defaults to shutdown at POR (`FLASH_SYNC` and `ENVM` 100k pulled down).
+- **Hardware:** `RPi Cam 3` (`SC1223`: `Sony IMX708` @ `0x1A` + `DW9807` VCM @ `0x0C`) on dedicated `IIC1_CAM` behind `U328 PCA9306DCUR` (`VREF2 = EN` tied to `CAM_3V3` -> zero back-power when unpowered). `CAM_PWR_EN` (`P415`) gates both `CAM_3V3` (`TPS7A2033` off `+5V0_PERIPH`) and `+1V8_MIPI_HOST` (`LT3042` off `+3V3_MCU` -> RA8P1 `VCC18_MIPI`), plus hardware `PWUP = CAM_PWR_REQ AND MCU_RESET_N`. Flash/torch driver `TPS61052DRCT` (`0x33` on `I2C_PWR`) defaults to shutdown at POR (`FLASH_SYNC` and `ENVM` 100k pulled down).
 - **Sequencing (`fw_drv_camera.{imx708,dw9807,af_controller,fault_recovery}`):**
   - **Power-up:** Enable `CAM_PWR_EN` -> hold `PWUP` low `>= 100 ms` -> release `PWUP` high and wait `>= 50 ms` before first SCCB transaction -> verify chip ID `0x0708` -> clamp `DW9807` DAC strictly to `0..1023`.
   - **Reverse-order shutdown:** Stop CSI-2 streaming and disable `TPS61052` flash/torch -> park and power down `DW9807` VCM -> deassert `PWUP` -> disable `CAM_PWR_EN` (opens `U328` isolator so `IIC1_CAM` never back-powers sensor).

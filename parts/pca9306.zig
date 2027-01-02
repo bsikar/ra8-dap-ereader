@@ -1,6 +1,6 @@
 //! TI PCA9306DCUR virtual I2C bus isolator and power-sequencing guard.
 //!
-//! Reusable across all Rev 1.1 I2C isolation switches:
+//! Reusable across all board I2C isolation switches:
 //! - `U328` on `IIC1_CAM` gated by `CAM_PWR_EN` + `PERIPH_5V_EN` (`215 ms`:
 //!   `R374=220k`/`C367=1uF` holds `CAM_PWUP` LOW 119..163 ms + 50 ms SCCB settle)
 //! - `U301` on `I2C_PWR` gated by `PERIPH_5V_EN` (5 ms rail settle)
@@ -44,7 +44,7 @@ pub const Pca9306 = struct {
     rail_powered: bool = false,
     enabled_since_ns: u64 = 0,
     min_settle_ns: u64 = u328_cam_settle_ns,
-    /// Optional Rev 1 errata injection: models `TCA9617B` B-side `V_OLB` (~0.52 V) incompatibility
+    /// Optional fault injection: models `TCA9617B` B-side `V_OLB` (~0.52 V) incompatibility
     /// when paired with another static-offset buffer on the same segment.
     inject_volb_conflict: bool = false,
 
@@ -155,7 +155,7 @@ test "PCA9306 flags isolated I2C access violations and passes once powered" {
     try std.testing.expectEqual(@as(u32, 0), iso.settle_violation_count);
 }
 
-test "PCA9306 supports named Rev 1.1 isolator domains and saturates fault counters" {
+test "PCA9306 supports named isolator domains and saturates fault counters" {
     var pmic_iso = Pca9306.initNamed("U301_PMIC", u301_pmic_settle_ns);
     var tp_iso = Pca9306.initNamed("U304_TP", u304_tp_settle_ns);
     var audio_iso = Pca9306.initNamed("U404_AUDIO", u404_audio_settle_ns);

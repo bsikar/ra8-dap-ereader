@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Custom `ereader` (`ra8-dap-ereader`) board definition (`ra8.board.CustomPart`)
-//! layering the full Rev 1.1 hardware topology onto `ra8p1` via `MountHost` /
+//! layering the full hardware topology onto `ra8p1` via `MountHost` /
 //! `TickHost`:
 //! - Per-channel `RIIC0` (`I2C_SENS`), `RIIC1` (`IIC1_CAM`), `RIIC2` (`I2C_PWR`)
 //! - `SPI1` (`ED060KHE` 1072x1448 Carta 1300 EPD panel + RLE/partial bridge)
@@ -12,7 +12,7 @@
 //! - `SSIE1` TX PCM tap (`ES9039Q2M` RMS/peak/SNR/DC-fault) + RX (`TLV320ADC5120`)
 //! - `CEU` real `FrameSource` (`IMX708`/`DW9807`/`TPS61052` + optional host PGM)
 //! - `ADC_B` (`AN003`/`AN007`) passive jack moisture voltage injection
-//! - Full Rev 1.1 GPIO + `setPinInputWithIrq` ICU pin-edge IRQ propagation.
+//! - Full GPIO + `setPinInputWithIrq` ICU pin-edge IRQ propagation.
 const std = @import("std");
 const ra8 = @import("ra8");
 
@@ -39,7 +39,7 @@ const bus_line = ra8.components.sd_card.bus_line;
 pub const part_name = "ereader";
 pub const part_aliases = [_][]const u8{ "ereader-rev1", "ra8-dap-ereader" };
 
-/// Authoritative RA8P1 BGA-289 pin mapping from `src/board/pinmux.zig` (Rev 1.1).
+/// Authoritative RA8P1 BGA-289 pin mapping from `src/board/pinmux.zig`.
 /// Port indices: P0..P9 = 0..9, PA = 10, PB = 11, PC = 12, PD = 13.
 pub const Pin = struct {
     port: u8,
@@ -260,7 +260,7 @@ pub const EreaderState = struct {
     u404_audio_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initTca9617b("U404_AUDIO", ics.pca9306.u404_audio_settle_ns),
     u424_dac_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U424_DAC", ics.pca9306.u424_dac_settle_ns),
     cam_iso: ics.pca9306.Pca9306 = ics.pca9306.Pca9306.initNamed("U328_CAM", ics.pca9306.u328_cam_settle_ns),
-    /// Optional Rev 1 errata hook: models U316 output short forcing `AUDIO_FAULT_N` LOW until cleared.
+    /// Optional fault-injection hook: models U316 output short forcing `AUDIO_FAULT_N` LOW until cleared.
     u316_short_errata: bool = false,
     ov5640: ics.camera.Ov5640 = .{},
     imx708: ics.camera.Imx708 = .{},
@@ -332,7 +332,7 @@ pub const EreaderState = struct {
     pub fn syncSdhiPresence(self: *EreaderState) void {
         const ctrl = self.sdhi_ref orelse return;
         const card = self.host_card_ref orelse return;
-        // Gate SDHI1 bus visibility on Rev 1.1 U103/TMUX1511 IO enable (`SD_PWR_EN -> SD_READY`
+        // Gate SDHI1 bus visibility on U103/TMUX1511 IO enable (`SD_PWR_EN -> SD_READY`
         // + `SD_IO_REQ`) once firmware drives SD power GPIOs, while preserving host-only attach tests.
         if (self.sd.card_present and (!self.sd_gpio_configured or self.sd.ioEnabled())) {
             ctrl.card = bus_line.line(card);
@@ -552,7 +552,7 @@ pub const EreaderState = struct {
         self.pd_a.setPeriph5vEn(false);
         self.pd_b.setPeriph5vEn(false);
 
-        // Rev 1.1 hardware reset: gated rails and I2C isolators (U301/U304/U328/U424 PCA9306, U404 TCA9617B) start OFF
+        // Hardware reset: gated rails and I2C isolators (U301/U304/U328/U424 PCA9306, U404 TCA9617B) start OFF
         // (R283/R314 PERIPH_5V_EN PD, R315 TP_PWR_EN PD, R425/R427 AUDIO PD, R364 CAM PD).
         self.u301_epd_iso.setGate(false, false, 0);
         self.pmic.attachIsolator(ics.i2c_bus.IsolatorHook.fromWithClock(ics.pca9306.Pca9306, &self.u301_epd_iso, &self.now_ns));
@@ -572,7 +572,7 @@ pub const EreaderState = struct {
         self.imx708.attachFlash(&self.flash);
         self.dw9807.attachIsolator(&self.cam_iso);
 
-        // Camera starts isolated (CAM_PWR_EN=0) matching Rev 1.1 hardware reset.
+        // Camera starts isolated (CAM_PWR_EN=0) matching hardware reset.
         self.cam_iso.setGate(false, false, 0);
         self.ov5640.setPower(false);
         self.imx708.setPower(false);
@@ -596,7 +596,7 @@ pub const EreaderState = struct {
         self.dac.ext_clock_status_ptr = &self.xu316.status;
         self.dac.ext_clock_status_mask = ics.xu316.reg.status_clock_locked_bit;
 
-        // Per-channel RIIC1 (`IIC1_CAM`, ch 1): DW9807, IMX708, legacy OV5640 (unpopulated by default).
+        // Per-channel RIIC1 (`IIC1_CAM`, ch 1): DW9807, IMX708, optional OV5640 (unpopulated by default).
         try host.attachI2cChannel(1, makeRiicDevice(ics.camera.Dw9807, .iic1_cam, ics.camera.dw9807_address, &self.br_dw9807, &self.dw9807));
         try host.attachI2cChannel(1, makeRiicDevice(ics.camera.Imx708, .iic1_cam, ics.camera.imx708_address, &self.br_imx708, &self.imx708));
         try host.attachI2cChannel(1, makeRiicDevice(ics.camera.Ov5640, .iic1_cam, ics.camera.ov5640_address, &self.br_ov5640, &self.ov5640));
@@ -809,7 +809,7 @@ pub const vtable: cp.VTable = .{
 pub const part_spec: CustomPart = .{
     .name = part_name,
     .aliases = &part_aliases,
-    .label = "RA8P1 E-Reader & DAP (Rev 1.1)",
+    .label = "RA8P1 E-Reader & DAP (Rev 1.0)",
     .description = "Custom RA8P1 1072x1448 Carta 1300 EPD, ES9039Q2M/K404-K405 hybrid amp, SDHI1 FAT32, IMX708 CEU, and 2S USB-PD board",
     .base_mcu = "ra8p1",
     .panel_dims = .{
@@ -879,7 +879,7 @@ test "EreaderState.parseBoolArg strictly accepts 0/1/true/false and rejects garb
     try std.testing.expectError(error.InvalidArg, EreaderState.parseBoolArg("TRUE"));
 }
 
-test "ereader virtual board pin table matches Rev 1.1 ECO relocations" {
+test "ereader virtual board pin table matches hardware pinmux assignments" {
     try std.testing.expectEqual(Pin{ .port = 10, .pin = 7 }, pins.epd_oeh);
     try std.testing.expectEqual(Pin{ .port = 1, .pin = 10 }, pins.epd_leh);
     try std.testing.expectEqual(Pin{ .port = 8, .pin = 5 }, pins.audio_therm_alert_n);

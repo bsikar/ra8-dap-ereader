@@ -1,17 +1,17 @@
-# Rev 1.1 Virtual Hardware Parts (`parts/`)
+# Virtual Hardware Parts (`parts/`)
 
 Self-contained virtual hardware models and declarative board manifest for
-`bsikar/ra8-dap-ereader` (Rev 1.1 PCB on Renesas RA8P1 BGA-289).
+`bsikar/ra8-dap-ereader` (Rev 1.0 PCB on Renesas RA8P1 BGA-289).
 
 Individual IC models in `parts/*.zig` have zero dependency on `ra8-emulator` so
 each device compiles and runs standalone (`zig test parts/<ic>.zig`).
-`parts/board.zig` wires the complete Rev 1.1 bus topology into
+`parts/board.zig` wires the complete bus topology into
 `ra8.board.CustomPart` (`ereader`, aliases `ereader-rev1`, `ra8-dap-ereader`)
 using the `ra8-emulator` `MountHost`/`TickHost` peripheral hooks (`RIIC0/1/2`,
 `SPI1`, `SCI0`, `SCI5`, `SDHI1`, `CEU`, `SSIE1`, `GPT10`, `ADC_B`, and `GPIO`
 pin-edge IRQs), while `emu/` hosts E2E boot, soak, and MCP test harnesses.
 
-## Rev 1.1 Bus & Pin Map
+## Bus & Pin Map
 
 ### Display, Frontlight & Touch
 
@@ -64,7 +64,7 @@ zig test parts/sdcard.zig
 ### Passing `parts/` and a Persistent microSD Image
 
 `parts/manifest.toml` declares `[board]` (`name = "ra8-dap-ereader"`,
-`base_mcu = "ra8p1"`, `sd_writable = true`) and all 25 custom Rev 1.1 `[[part]]`
+`base_mcu = "ra8p1"`, `sd_writable = true`) and all 25 custom `[[part]]`
 entries in the exact schema parsed by
 [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator)
 (`ra8.board.parts_manifest`).
@@ -108,7 +108,7 @@ optional `sd_image` / `camera_image` / `sd_writable` defaults in `parts/manifest
 | `amp.jack` | `<se35 0\|1>,<bal44 0\|1>` | Insert/remove 3.5 mm SE and 4.4 mm balanced headphone plugs (`0,1`) |
 | `cam.af_target` | `<vcm 0..1023>` | Set `IMX708`/`DW9807` optical focus peak position (`640`) |
 | `cam.shutter` | `0\|1` | Press/release `CAM_SHUTTER_N` (`P909` / IRQ21-DS) shutter button (`1`) |
-| `cam.ov5640_populated` | `0\|1` | Toggle virtual `OV5640` legacy-sensor population test hook (`0`) |
+| `cam.ov5640_populated` | `0\|1` | Toggle virtual `OV5640` sensor population test hook (`0`) |
 | `button.press` | `<kind>[,<ms>]` | Timed press (`page_prev`, `page_next`, `vol_down`, `vol_up`, `cam_shutter`; default `80` ms) |
 | `button.set` | `<kind>,<0\|1>` | Hold or release a hardware button (`vol_up,1`) |
 | `power.button_ms` | `<duration_ms>` | Inject `LTC2954` pushbutton press duration in ms (`2000`) |

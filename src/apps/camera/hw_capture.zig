@@ -5,7 +5,7 @@
 //! - Drives `TPS61052 @ 0x33` flash/torch (`<= 150 mA` torch, `<= 300 mA` strobe)
 //! - Drives `DW9807 @ 0x0C` 10-bit VCM autofocus sweep over `IIC1_CAM`
 //! - Applies `IMX708 @ 0x1A` coarse exposure/analog gain (`0x0202..0x0205`) for EV bias
-//! - Performs resolution-accurate capture (`1536x864`, `2304x1296`, `4608x2592` on Rev 1.1
+//! - Performs resolution-accurate capture (`1536x864`, `2304x1296`, `4608x2592` on
 //!   MIPI CSI-2/VIN0 silicon; honest `224x224` on CEU emulator bridge) with EV bias and
 //!   spectral monochrome filters baked directly into saved JFIF JPEGs and true gallery dims.
 

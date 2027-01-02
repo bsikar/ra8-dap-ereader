@@ -82,7 +82,7 @@ pub const RailSpec = struct {
     enable_gpio: ?[]const u8,
 };
 
-/// All 31 Rev 1.1 power rails matching `bsikar/ra8-hardware` schematics.
+/// All 31 power rails matching `bsikar/ra8-hardware` schematics.
 pub const rails: [31]RailSpec = .{
     .{ .name = "VSYS", .regulator = "BQ25798RQMR", .enable_gpio = null },
     .{ .name = "+3V3_AON", .regulator = "TPS7A1633DGNR", .enable_gpio = null },
@@ -122,7 +122,7 @@ pub const RailDependency = struct {
     child: []const u8,
 };
 
-/// Canonical Rev 1.1 parent-before-child power-on ordering rules.
+/// Canonical parent-before-child power-on ordering rules.
 pub const rail_dependencies = [_]RailDependency{
     .{ .parent = "VSYS", .child = "+3V3_AON" },
     .{ .parent = "VSYS", .child = "+3V3_SYS" },
@@ -235,7 +235,7 @@ test "battery, thermal, and display safety bounds are consistent" {
     for ([_][]const u8{ "+3V3_DAC_AVCC", "+3V3_EPD_LOGIC", "VDD_TOUCH_1V8", "+2V5_MIC", "PP5V_A", "PP5V_B" }) |name| {
         try std.testing.expect(findRail(name) != null);
     }
-    // Verify corrected Rev 1.1 schematic parent-child edges.
+    // Verify schematic parent-child edges.
     const vdd_touch = findRail("VDD_TOUCH_1V8") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("TPS22950CDDCR", vdd_touch.regulator);
     try std.testing.expectEqualStrings("TP_PWR_EN", vdd_touch.enable_gpio.?);

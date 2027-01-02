@@ -1,6 +1,6 @@
-//! EMULATOR-BRIDGE SCOPE (`SPI1` vs Rev 1.1 Port-9 Direct Drive):
+//! EMULATOR-BRIDGE SCOPE (`SPI1` vs Port-9 Direct Drive):
 //! This module implements a synthetic emulator-only `SPI1` (`0x4035_C100`)
-//! guest-to-EPD RLE frame bridge. On Rev 1.1 silicon (`display_epd.kicad_sch`),
+//! guest-to-EPD RLE frame bridge. On silicon (`display_epd.kicad_sch`),
 //! the `ED060KHE` panel has NO `SPI1` wiring and NO external TCON; it is driven
 //! via a 17-signal 8-bit parallel direct-drive bus on `PORT9.PCNTR3`
 //! (`EPD_D0..D7` + `EPD_SPH`, atomically strobed via `DMAC0 Ch 0` + `GPT13A`

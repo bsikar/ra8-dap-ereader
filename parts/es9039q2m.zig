@@ -181,7 +181,7 @@ pub const Es9039q2m = struct {
         self.isolator = iso;
     }
 
-    /// Attach both cascaded Rev 1.1 audio I2C isolators (`U404` -> `U424`).
+    /// Attach both cascaded audio I2C isolators (`U404` -> `U424`).
     pub fn attachCascadedIsolators(self: *Es9039q2m, upstream_iso: *pca9306.Pca9306, downstream_iso: *pca9306.Pca9306) void {
         self.upstream_isolator = upstream_iso;
         self.isolator = downstream_iso;

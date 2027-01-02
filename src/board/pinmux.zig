@@ -50,7 +50,7 @@ pub const Direction = enum(u8) {
 };
 
 /// Pull resistor contract derived from board schematic notes.
-/// All 199 Rev 1.1 port entries reflect exact schematic pull resistors
+/// All 199 port entries reflect exact schematic pull resistors
 /// (`tbd_pin_config` retained only for enum backwards compatibility).
 pub const Pull = enum(u8) {
     none,
@@ -349,7 +349,7 @@ test "pinmux has exact 199 port balls and 27 active IRQs" {
     try std.testing.expectEqual(@as(usize, 14), countBySubsystem(.spare));
 }
 
-test "pinmux Rev 1.1 hardware audit invariants hold with zero TBD pull entries" {
+test "pinmux hardware audit invariants hold with zero TBD pull entries" {
     for (entries) |entry| {
         try std.testing.expect(entry.pull != .tbd_pin_config);
     }
@@ -372,7 +372,7 @@ test "pinmux Rev 1.1 hardware audit invariants hold with zero TBD pull entries" 
     try std.testing.expectEqual(Pull.none, findBySignal("SENS_INT1").?.pull);
 }
 
-test "pinmux matches Rev 1.1 ECO 13-pin parity contract against ra8p1_pinmux.json" {
+test "pinmux matches key hardware pins and IRQ parity against ra8p1_pinmux.json" {
     const ExpectedPin = struct {
         port: PortId,
         ball: Ball,
@@ -384,18 +384,18 @@ test "pinmux matches Rev 1.1 ECO 13-pin parity contract against ra8p1_pinmux.jso
         irq_ch: ?u8,
         external_domain: ExternalDomain,
     };
-    const rev11_eco_pins = [_]ExpectedPin{
-        // Relocated active signals (4)
+    const verified_pins = [_]ExpectedPin{
+        // EPD / audio active signals (4)
         .{ .port = PortId.init(0xA, 7), .ball = Ball.init('G', 4), .signal = "EPD_OEH", .subsystem = .epd, .function = "GTIOC7A", .direction = .output, .pull = .none, .irq_ch = null, .external_domain = .v3v3 },
         .{ .port = PortId.init(0x1, 10), .ball = Ball.init('C', 8), .signal = "EPD_LEH", .subsystem = .epd, .function = "GTIOC9B", .direction = .output, .pull = .none, .irq_ch = null, .external_domain = .v3v3_isolated_ioff },
         .{ .port = PortId.init(0x8, 5), .ball = Ball.init('P', 12), .signal = "AUDIO_THERM_ALERT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .open_drain_ext_up, .irq_ch = 30, .external_domain = .v3v3 },
         .{ .port = PortId.init(0xC, 13), .ball = Ball.init('J', 5), .signal = "AUDIO_ADC_INT_N", .subsystem = .audio, .function = "GPIO_IN", .direction = .input, .pull = .external_up, .irq_ch = 1, .external_domain = .v3v3 },
-        // Vacated legacy ports (4)
+        // Unassigned spare ports (4)
         .{ .port = PortId.init(0x5, 14), .ball = Ball.init('R', 14), .signal = "SPARE_P514", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
         .{ .port = PortId.init(0x8, 14), .ball = Ball.init('U', 16), .signal = "SPARE_P814", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
         .{ .port = PortId.init(0x1, 8), .ball = Ball.init('D', 8), .signal = "SPARE_P108", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
         .{ .port = PortId.init(0x9, 8), .ball = Ball.init('B', 13), .signal = "SPARE_P908", .subsystem = .spare, .function = "GPIO_SPARE", .direction = .nc_spare, .pull = .none, .irq_ch = null, .external_domain = .unused },
-        // Added internal SD NAND SCI7_C (4) + Port B hub mux (1)
+        // Internal SD NAND SCI7_C (4) + Port B hub mux (1)
         .{ .port = PortId.init(0xC, 0), .ball = Ball.init('M', 1), .signal = "INT_SD_CS_N", .subsystem = .internal_sd_nand, .function = "SS7_C", .direction = .output, .pull = .external_up, .irq_ch = null, .external_domain = .v3v3 },
         .{ .port = PortId.init(0xC, 2), .ball = Ball.init('L', 2), .signal = "INT_SD_SCK", .subsystem = .internal_sd_nand, .function = "SCK7_C", .direction = .output, .pull = .none, .irq_ch = null, .external_domain = .v3v3 },
         .{ .port = PortId.init(0xC, 3), .ball = Ball.init('L', 1), .signal = "INT_SD_COPI", .subsystem = .internal_sd_nand, .function = "COPI7_C", .direction = .output, .pull = .external_up, .irq_ch = null, .external_domain = .v3v3 },
@@ -403,7 +403,7 @@ test "pinmux matches Rev 1.1 ECO 13-pin parity contract against ra8p1_pinmux.jso
         .{ .port = PortId.init(0x8, 6), .ball = Ball.init('T', 14), .signal = "USB_PORTB_HUB_EN", .subsystem = .usb_pd, .function = "GPIO_OUT", .direction = .output, .pull = .external_down, .irq_ch = null, .external_domain = .v3v3 },
     };
 
-    for (rev11_eco_pins) |exp| {
+    for (verified_pins) |exp| {
         const by_port = findByPort(exp.port) orelse return error.TestUnexpectedResult;
         const by_sig = findBySignal(exp.signal) orelse return error.TestUnexpectedResult;
         try std.testing.expect(by_port.port.eql(by_sig.port));
@@ -424,7 +424,7 @@ test "pinmux matches Rev 1.1 ECO 13-pin parity contract against ra8p1_pinmux.jso
         }
     }
 
-    // Verify collision-free IRQ ownership after ECO relocations.
+    // Verify collision-free IRQ ownership.
     try std.testing.expectEqualStrings("AUDIO_ADC_INT_N", findByIrq(1).?.signal);
     try std.testing.expectEqualStrings("WET_PORT_FAULT_N", findByIrq(11).?.signal);
     try std.testing.expectEqualStrings("PAGE_NEXT_N", findByIrq(24).?.signal);

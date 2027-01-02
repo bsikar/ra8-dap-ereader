@@ -1,4 +1,4 @@
-//! Live `ra8p1` RIIC & GPIO board parity tests for Phase 4 virtual ICs:
+//! Live `ra8p1` RIIC & GPIO board parity tests for virtual ICs:
 //! `OPT4001` (`0x44`), `LIS2DTW12` (`0x18`), `XU316` (`0x42`), and `DRV5032`
 //! Hall cover (`COVER_INT_N` `P412`), exercised through `Mounted.control`,
 //! RIIC bus devices, GPIO pin levels, and `TelemetrySink` (`dropped == 0`).
@@ -27,7 +27,7 @@ fn riicWriteRead(
     dev.stop();
 }
 
-test "Phase 4 virtual ICs (OPT4001, LIS2DTW12, XU316, Hall cover) mount on ra8p1 RIIC/GPIO with zero dropped telemetry" {
+test "Virtual ICs (OPT4001, LIS2DTW12, XU316, Hall cover) mount on ra8p1 RIIC/GPIO with zero dropped telemetry" {
     var reg = try mcp_main.buildRegistry();
     const cpu0_elf = try e2e.loadBootElf(
         std.testing.allocator,
@@ -110,7 +110,7 @@ test "Phase 4 virtual ICs (OPT4001, LIS2DTW12, XU316, Hall cover) mount on ra8p1
     (board.EreaderState.fromBoard(brd) orelse return error.TestUnexpectedResult).syncInputsToGpio(&brd.pins);
     try std.testing.expect(brd.pins.pinLevel(pins.xu_int_n.port, pins.xu_int_n.pin));
 
-    // 5. Structured telemetry has all Phase 4 keys and ZERO dropped entries.
+    // 5. Structured telemetry has all expected keys and ZERO dropped entries.
     const sinfo = ra8.session.custom_part.sessionInfo(brd);
     try std.testing.expectEqual(@as(u32, 0), sinfo.telemetry.dropped);
     try std.testing.expectEqual(@as(u64, 240), (sinfo.telemetry.find("als", "lux") orelse return error.TestUnexpectedResult).value.uint);
@@ -181,7 +181,7 @@ test "Board RIIC/GPIO parity: TPS651851 PWRUP standby, TPS25751S INT_MASK1/4CC/B
     try std.testing.expect(st.cam_iso.hasViolation());
 }
 
-test "Full 25-part Rev 1.1 parity: all RIIC/UART/SPI/PWM/SDHI/GPIO parts, 15 ms TPS651851 ramp, U404 TCA9617B and U316 errata" {
+test "Full 25-part board parity: all RIIC/UART/SPI/PWM/SDHI/GPIO parts, 15 ms TPS651851 ramp, U404 TCA9617B and U316 faults" {
     var reg = try mcp_main.buildRegistry();
     const cpu0_elf = try e2e.loadBootElf(
         std.testing.allocator,
@@ -254,7 +254,7 @@ test "Full 25-part Rev 1.1 parity: all RIIC/UART/SPI/PWM/SDHI/GPIO parts, 15 ms 
     var adc_cfg: [1]u8 = undefined;
     try riicWriteRead(brd, ics.tlv320adc5120.address, &.{0x00}, &adc_cfg);
 
-    // 4. Rev 1 errata injection: U404 TCA9617B V_OLB conflict NACKs audio I2C; U316 short asserts AUDIO_FAULT_N LOW.
+    // 4. Fault injection: U404 TCA9617B V_OLB conflict NACKs audio I2C; U316 short asserts AUDIO_FAULT_N LOW.
     st.u404_audio_iso.inject_volb_conflict = true;
     try std.testing.expectError(error.Nack, riicWriteRead(brd, ics.es9039q2m.address, &.{ics.es9039q2m.reg.chip_id}, &dac_id));
     try std.testing.expect(st.u404_audio_iso.volb_errata_fault_count >= 1);

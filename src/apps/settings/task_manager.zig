@@ -100,7 +100,7 @@ pub const PowerProfile = enum(u8) {
     }
 };
 
-/// Bit-for-bit aligned with `board.power_governor.RailMask` for all 9 switchable Rev 1.1 rails.
+/// Bit-for-bit aligned with `board.power_governor.RailMask` for all 9 switchable rails.
 pub const RailMask = packed struct(u16) {
     epd_hv: bool = false,
     frontlight: bool = false,

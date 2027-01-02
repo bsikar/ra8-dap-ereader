@@ -659,7 +659,7 @@ pub const TouchController = struct {
     }
 };
 
-/// Real-time power budget, Rev 1.1 3.0A J201 cap status, and runtime view.
+/// Real-time power budget, 3.0A J201 cap status, and runtime view.
 pub const PowerBudgetView = struct {
     load_total_mw: u32 = 0,
     battery_draw_mw: u32 = 0,

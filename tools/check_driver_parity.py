@@ -55,7 +55,7 @@ I2C_PARITY_MAP: tuple[tuple[str, str, str], ...] = (
     ("tlv320adc5120_alt", "tlv320adc5120.zig", "broadcast_address"),
     ("imx708", "camera.zig", "imx708_address"),
     ("dw9807_vcm", "camera.zig", "dw9807_address"),
-    ("legacy_ov5640_unpopulated", "camera.zig", "ov5640_address"),
+    ("ov5640_unpopulated", "camera.zig", "ov5640_address"),
 )
 
 

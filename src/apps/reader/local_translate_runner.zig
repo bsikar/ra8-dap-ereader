@@ -59,7 +59,7 @@ pub const TranslateRangeHook = struct {
     }
 };
 
-/// Optional callback supplying source prose text (legacy hook; no longer uses dummy boxes).
+/// Optional callback supplying source prose text.
 pub const PageTextHook = struct {
     ctx: ?*anyopaque = null,
     read_page_text: *const fn (ctx: ?*anyopaque, book_id: u32, page_index: u32, out: []u8) usize,

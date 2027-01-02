@@ -72,7 +72,7 @@ Always unlock with `PRCR = 0xA502` and `VBTBER.VBAE = 0x08` before accessing `VB
 | `IIC1_CAM` | `RA8P1 IIC1_A` (`P512`/`P511`) | `DW9807` VCM (`0x0C`), `IMX708` (`0x1A`) | `U328 PCA9306` (`VREF2=EN` tied to `CAM_3V3`); `OV5640` (`0x3C`) unpopulated |
 | `I2C_PDB_LOCAL` | `TPS25751` Port B `I2Cc` | `CAT24C512` (`0x50`) | Private patch EEPROM for Port B |
 
-## 3b. External Port Map & Front Optical Sensor (Rev 1.1)
+## 3b. External Port Map & Front Optical Sensor
 
 To prevent mis-plugging high-voltage Desktop PD power, USB-DAC data cables, or probing the MEMS microphone pinhole:
 
@@ -96,8 +96,8 @@ To prevent mis-plugging high-voltage Desktop PD power, USB-DAC data cables, or p
 | `TBD-BT-01` | Open (sample receipt) | Measure `FSC-BT1058` peak 3.3 V TX current, `AT+VER` codec keys, and I2S phase vs `XU316` |
 | `TBD-CAM-01` | Open (sample receipt) | Verify `J304` FFC orientation for RPi Cam 3 (`IMX708` `0x1A`) and 24 MHz `XVCLK` PLL vs `VIN0` |
 | `TBD-CLK-01` | Pending silicon | Tune `PLL1`/`PLL2` dividers and `PmnPFS.DSCR` drive strength for SDRAM/OSPI0 on first-article silicon |
-| `DELTA-CAM-01` | Locked (Rev 1.1) | `IMX708` (`0x1A`) + `DW9807` (`0x0C`) + `TPS61052` (`0x33`) supersede `OV5640` (`0x3C`) + `LM3644` |
-| `DELTA-PWR-01` | Locked (Rev 1.1) | `BQ25798` (`0x6B`) behind `TPS25751` (`0x20`) proxy; `J201` battery discharge capped `<= 3.0 A` |
+| `DELTA-CAM-01` | Locked | `IMX708` (`0x1A`) + `DW9807` (`0x0C`) + `TPS61052` (`0x33`) rear camera and flash |
+| `DELTA-PWR-01` | Locked | `BQ25798` (`0x6B`) behind `TPS25751` (`0x20`) proxy; `J201` battery discharge capped `<= 3.0 A` |
 
 ## 5. Host, Freestanding & Virtual-Board Emulator Debugging
 

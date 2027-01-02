@@ -3,7 +3,7 @@
 //!
 //! Zero-heap freestanding RA8P1 battery-life power governor (`src/board/power_governor.zig`):
 //! - Three power profiles (`.performance`, `.balanced`, `.ultra_battery`)
-//! - Live `RailMask` (`packed struct(u16)`) for all 9 switchable Rev 1.1 hardware rails
+//! - Live `RailMask` (`packed struct(u16)`) for all 9 switchable hardware rails
 //! - Real `AGT0` active vs `WFI` sleep duty-cycle metering (`cpu0ActivePct() ?u8`, honest `null`)
 //! - Automatic unused-rail & `MSTPCR` (`CEU`, `GPT10`, `SCI0`, `SCI5`) clock-gating planner
 //! - Real `BQ25798` `80%` longevity charge-limit helper (`8200 mV` vs `8400 mV`, `I2Cw` reg `0x01`)
@@ -127,7 +127,7 @@ pub const ProfilePolicy = struct {
     wfi_idle_threshold_ms: u32,
 };
 
-/// Enumeration of all 9 switchable Rev 1.1 hardware power rails.
+/// Enumeration of all 9 switchable hardware power rails.
 pub const SwitchableRail = enum(u4) {
     epd_hv = 0,
     frontlight = 1,
@@ -170,7 +170,7 @@ pub const SwitchableRail = enum(u4) {
     }
 };
 
-/// Packed 16-bit live ON/OFF bitmask of all 9 switchable Rev 1.1 hardware rails.
+/// Packed 16-bit live ON/OFF bitmask of all 9 switchable hardware rails.
 pub const RailMask = packed struct(u16) {
     epd_hv: bool = false,
     frontlight: bool = false,
@@ -341,7 +341,7 @@ pub fn wakeMaskForAction(action: SleepAction) power_modes.PolicyWakeMask {
 }
 
 /// Zero-heap battery-life power governor coordinating profiles, AGT0 duty metering,
-/// Rev 1.1 rail/MSTPCR gating, BQ25798 80% longevity limit, sleep/wake FSM, and persistence.
+/// Hardware rail/MSTPCR gating, BQ25798 80% longevity limit, sleep/wake FSM, and persistence.
 pub const PowerGovernor = struct {
     profile: PowerProfile = .balanced,
     charge_limit_80_pct: bool = false,
@@ -350,7 +350,7 @@ pub const PowerGovernor = struct {
     custom_deep_standby_s: u16 = 0,
     frontlight_cap_override_permille: u16 = 0,
 
-    // Live hardware rail shadow & Rev 1.1 timing interlocks (500 ms C367 discharge, 215 ms CAM_PWUP)
+    // Live hardware rail shadow & timing interlocks (500 ms C367 discharge, 215 ms CAM_PWUP)
     current_rails: RailMask = .{},
     cam_pwr_on_ms: u64 = 0,
     cam_last_pwr_off_ms: u64 = 0,
@@ -547,7 +547,7 @@ pub const PowerGovernor = struct {
         }
     }
 
-    /// Compute desired Rev 1.1 hardware rails & `MSTPCR` clock-gating decisions from live activity.
+    /// Compute desired hardware rails & `MSTPCR` clock-gating decisions from live activity.
     pub fn computeDesiredRails(self: *const PowerGovernor, activity: ActivitySnapshot) RailActions {
         return self.planRails(activity, false);
     }
@@ -620,13 +620,13 @@ pub const PowerGovernor = struct {
         };
     }
 
-    /// Apply computed rail GPIO enables/disables in Rev 1.1 anti-back-powering & child-before-parent order
+    /// Apply computed rail GPIO enables/disables in anti-back-powering & child-before-parent order
     /// and program `MSTPCR` peripheral clock gates.
     pub fn applyRailActions(self: *PowerGovernor, mmio: hal_mmio.MmioBus, actions: RailActions) void {
         self.applyRailActionsAt(mmio, actions, self.last_rail_ms);
     }
 
-    /// Timestamped Rev 1.1 hardware-sequenced rail application enforcing:
+    /// Timestamped hardware-sequenced rail application enforcing:
     /// - Audio pre-drop anti-back-powering (`AUDIO_MUTE_RELAY_N=0`, `AUDIO_DESK_EN=0`, `XU_CLK_SEL=0`,
     ///   `AUDIO_SRC_SEL0/1=0`, `XU_RESET_N=0`) before dropping `aux_en`/`dig_en`/`xu_core_en`
     /// - Pop-free `AUDIO_MUTE_RELAY_N=0` when Desktop HV (`AUDIO_DESK_EN`/`AUDIO_HP_RAIL_SEL`)
@@ -638,7 +638,7 @@ pub const PowerGovernor = struct {
         self.last_rail_ms = now_ms;
         var applied_rails = actions.desired_rails;
 
-        // 1. Disable unused child rails before parent rails with Rev 1.1 anti-back-powering guards.
+        // 1. Disable unused child rails before parent rails with anti-back-powering guards.
         const dropping_audio_bus = actions.rails_to_disable.audio_amp or
             actions.rails_to_disable.audio_dig or
             actions.rails_to_disable.xu316;
@@ -687,7 +687,7 @@ pub const PowerGovernor = struct {
             writePortPin(mmio, gpio.microsd.pwr_en.port, false);
         }
 
-        // 2. Enable newly needed rails in Rev 1.1 parent-before-child order.
+        // 2. Enable newly needed rails in parent-before-child order.
         if (actions.rails_to_enable.sd_card) writePortPin(mmio, gpio.microsd.pwr_en.port, true);
         if (actions.rails_to_enable.wifi_c6) writePortPin(mmio, gpio.radio.wifi_pwr_en.port, true);
         if (actions.rails_to_enable.bt_1058) writePortPin(mmio, gpio.audio.bt_pwr_en.port, true);
@@ -1117,7 +1117,7 @@ test "Hall cover (P412) and power button (P303) sleep/wake FSM handles standby, 
     try std.testing.expectEqual(SleepState.awake, gov.sleep_state);
 }
 
-test "PowerGovernor.applyRailActionsAt enforces Rev 1.1 anti-back-powering, PERIPH_5V_EN, C367 500ms, and EPD_PWRGOOD" {
+test "PowerGovernor.applyRailActionsAt enforces anti-back-powering, PERIPH_5V_EN, C367 500ms, and EPD_PWRGOOD" {
     var gov = PowerGovernor.init();
     var hw: FakeGovernorMmio = .{};
 

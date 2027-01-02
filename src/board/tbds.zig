@@ -1,16 +1,16 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Honest registry of datasheet/bringup TBDs (`open_for_sample_receipt`) and
-//! Rev 1.1 hardware deltas from `bsikar/ra8-hardware`. Nothing here is invented;
-//! every item tracks a real hardware verification gate prior to production lock.
+//! Registry of datasheet/bringup TBDs (`open_for_sample_receipt`,
+//! `pending_silicon_bringup`) and locked hardware constraints from
+//! `bsikar/ra8-hardware`.
 
 const std = @import("std");
 
 pub const Status = enum(u8) {
     open_for_sample_receipt,
     pending_silicon_bringup,
-    rev1_1_delta_locked,
+    locked,
 };
 
 pub const TbdItem = struct {
@@ -66,14 +66,14 @@ pub const items = [_]TbdItem{
     .{
         .id = "DELTA-CAM-01",
         .subsystem = "camera",
-        .status = .rev1_1_delta_locked,
-        .summary = "Rear camera upgraded from Pcam 5C (OV5640 0x3C) to RPi Cam 3 (Sony IMX708 0x1A + DW9807 VCM 0x0C); flash TPS61052 (0x33) replaces LM3644 (0x63).",
+        .status = .locked,
+        .summary = "Rear camera is RPi Cam 3 (Sony IMX708 0x1A + DW9807 VCM 0x0C) with TPS61052 (0x33) flash/torch driver.",
     },
     .{
         .id = "DELTA-PWR-01",
         .subsystem = "power_2s",
-        .status = .rev1_1_delta_locked,
-        .summary = "BQ25798 (0x6B) moved to private I2C_PD_LOCAL behind TPS25751 Port A (0x20) I2Cr/I2Cw 4CC proxy; J201 caps battery discharge at <= 3.0 A.",
+        .status = .locked,
+        .summary = "BQ25798 (0x6B) sits on private I2C_PD_LOCAL behind TPS25751 Port A (0x20) I2Cr/I2Cw 4CC proxy; J201 caps battery discharge at <= 3.0 A.",
     },
 };
 
@@ -85,8 +85,8 @@ pub fn countByStatus(status: Status) usize {
     return n;
 }
 
-test "tbd registry tracks open sample gates and rev1.1 deltas explicitly" {
+test "tbd registry tracks open sample gates and locked hardware constraints" {
     try std.testing.expectEqual(@as(usize, 6), countByStatus(.open_for_sample_receipt));
     try std.testing.expectEqual(@as(usize, 1), countByStatus(.pending_silicon_bringup));
-    try std.testing.expectEqual(@as(usize, 2), countByStatus(.rev1_1_delta_locked));
+    try std.testing.expectEqual(@as(usize, 2), countByStatus(.locked));
 }

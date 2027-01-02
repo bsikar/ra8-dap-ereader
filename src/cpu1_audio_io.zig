@@ -284,7 +284,7 @@ pub fn pollAudioAuxPowerGood(mmio: board.hal_mmio.MmioBus, max_polls: u32) bool 
     return pg.readHigh();
 }
 
-/// Enforces Rev 1.1 safe audio HV rail enable sequence before asserting `AUDIO_DESK_EN` (`+/-12V0_HP`):
+/// Enforces safe audio HV rail enable sequence before asserting `AUDIO_DESK_EN` (`+/-12V0_HP`):
 /// 1. Drive `AUDIO_MUTE_RELAY_N = 0` (output muted).
 /// 2. Verify `AUDIO_AUX_EN = 1` and poll `AUDIO_AUX_PG` (`PC14`) high.
 /// 3. Verify `AUDIO_THERM_ALERT_N` and `AUDIO_FLT_N` are both unasserted (HIGH).
@@ -315,7 +315,7 @@ pub const AmpRailStage = enum(u8) {
     desktop_12v = 3,
 };
 
-/// Hardware-safe Rev 1.1 audio rail sequencer enforcing `AUDIO_MUTE_RELAY_N=0`,
+/// Hardware-safe audio rail sequencer enforcing `AUDIO_MUTE_RELAY_N=0`,
 /// `AUDIO_AUX_EN=1`, `AUDIO_AUX_PG` (`PC14`) polling, and `AUDIO_THERM_ALERT_N` /
 /// `AUDIO_FLT_N` fault checks before enabling `+/-12V0_HP` (`AUDIO_DESK_EN`).
 pub fn applyAmpRailStage(mmio: board.hal_mmio.MmioBus, stage: AmpRailStage, aux_pg_poll_limit: u32) bool {
@@ -518,7 +518,7 @@ pub fn applyGuardedFormatAndMclk(
     return applyGuardedInputFormatAndMclk(dac, mmio, current_family, .i2s_pcm, rate, depth);
 }
 
-/// Build an `Es9039Controller` guarded by Rev 1.1 `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424)
+/// Build an `Es9039Controller` guarded by `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424)
 /// and cross-core `Riic0BusLock` ownership + `RIIC0.ICCR2` busy verification.
 pub fn makeEs9039Controller(mmio_ptr: *const board.hal_mmio.MmioBus) board.audio_dsp_pro.Es9039Controller {
     const H = struct {
@@ -801,7 +801,7 @@ pub const Ssie1Hw = struct {
     /// Non-blocking stereo RX read from `SSIFRDR` (`0x4025_D11C`) when `REN == 1`.
     /// On silicon (`!build_options.emu_bridges`), strictly checks `SSIFSR.RDC >= 2`
     /// BEFORE popping `SSIFRDR` so a single-word arrival never splits an L/R stereo pair
-    /// and causes permanent channel desync (Rev 1.1 `TLV320ADC5120 SDOUT` routes to
+    /// and causes permanent channel desync (`TLV320ADC5120 SDOUT` routes to
     /// `XU316`, not `SSIE1_B`). Under `-Demu-bridges=true` (`-Dwith-emu=true`),
     /// `ra8-emulator`'s `ssie.zig` serves attached `rx_source` words on `SSIFRDR` reads
     /// with `RDC == 0`, so `RDC == 0` falls back to non-zero sample reads while `RDC == 1`
@@ -1073,7 +1073,7 @@ test "Ssie1Hw.tryReadStereoFrame checks SSIFSR.RDC >= 2 before popping SSIFRDR (
     var mock = MockRxBus{};
     var ssie = Ssie1Hw{ .initialized = true, .rx_enabled = true };
 
-    // RDC == 0 (idle / Rev 1.1 ADC routed to XU316): must NOT pop SSIFRDR.
+    // RDC == 0 (idle / ADC routed to XU316): must NOT pop SSIFRDR.
     mock.ssifsr = 0;
     try std.testing.expectEqual(@as(?[2]i32, null), ssie.tryReadStereoFrame(mock.bus()));
     try std.testing.expectEqual(@as(u32, 0), mock.rdr_reads);

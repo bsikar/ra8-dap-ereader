@@ -1,4 +1,4 @@
-//! Shared I2C/I3C bus primitives, Rev 1.1 bus IDs, isolator hooks, and stream
+//! Shared I2C/I3C bus primitives, board bus IDs, isolator hooks, and stream
 //! bridges for `bsikar/ra8-dap-ereader`.
 const std = @import("std");
 

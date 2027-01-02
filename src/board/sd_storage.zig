@@ -1397,7 +1397,7 @@ test "SdStorageService exercises real FAT32 BPB, FSInfo, ensureDir, atomic PGM/s
     try std.testing.expectEqual(@as(u32, 1), freed);
     try std.testing.expectEqual(free_before_del + 1, svc2.cached_free_clusters);
 
-    // Stage 13: statFileSize, multi-cluster readFileRange, temp random write, verifyRbook, abort, and commitTempSwap -> .RBOOK.
+    // Verify statFileSize, multi-cluster readFileRange, temp random write, verifyRbook, abort, and commitTempSwap -> .RBOOK.
     {
         const rbook_mod = @import("rbook_format.zig");
         _ = try svc2.ensureDir(dir_books);

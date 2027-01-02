@@ -1,5 +1,5 @@
 //! Automated dual-core virtual-twin fault-injection & soak test suite for
-//! `bsikar/ra8-dap-ereader` (`emu/` Phase 5).
+//! `bsikar/ra8-dap-ereader` (`emu/`).
 //!
 //! Exercises end-to-end fault injection, hardware safety interlocks, and clean
 //! recovery across:
@@ -346,7 +346,7 @@ test "fault soak 5: dual-core soak cycles + history_frames=240 rewind determinis
     _ = try sess_h.step(.cpu0);
     try std.testing.expectEqual(pc1, try sess_h.register(.cpu0, .pc));
 
-    // All Phase 4/5 RIIC devices stay alive after repeated rewinds.
+    // All RIIC devices stay alive after repeated rewinds.
     var rev: [1]u8 = undefined;
     try riicWriteRead(brd_h, ics.tps651851.address, &.{ics.tps651851.reg.revid}, &rev);
     try std.testing.expectEqual(ics.tps651851.default_rev_id, rev[0]);

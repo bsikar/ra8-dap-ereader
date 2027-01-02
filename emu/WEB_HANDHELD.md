@@ -44,7 +44,7 @@ Key flags:
 | `--web` | *(off)* | Start the Virtual Handheld HTTP/1.1 + SSE server |
 | `--bind <addr>` | `127.0.0.1` | Bind address (loopback by default; use a reverse proxy for remote TLS) |
 | `--port <port>` | `8080` | TCP listening port |
-| `--parts-dir <dir>` | `parts` | Path to Rev 1.1 `parts/` manifest and board model assets |
+| `--parts-dir <dir>` | `parts` | Path to `parts/` manifest and board model assets |
 | `--token <secret>` | *(none)* | Enable Bearer + `HttpOnly` cookie auth (strongly recommended off-loopback) |
 | `--sd-image <path>` | *(none)* | Mount a host FAT32 microSD `.img` file on `SDHI1` directly via disk-backed `pread`/`pwrite` (supports 4 GiB+ sparse images with zero RAM spike) |
 | `--sd-writable` | *(off)* | Allow direct disk-backed writes and streaming FAT32 uploads up to 4 GB (`4_000_000_000` bytes, capped by image capacity) on `--sd-image` |
@@ -112,7 +112,7 @@ run `python3 tools/push_elf_web.py --selftest` for an offline in-process test.
    - **Top bezel:** labels the front optical ambient light sensor **`ALS (OPT4001)`**
      on the top-left and renders live virtual status LEDs (**`PWR`**, **`CHG`**,
      **`FLASH`**, **`FAULT`**) on the top-right.
-   - **Bottom bezel edge:** mirrors the Rev 1.1 enclosure port layout with
+   - **Bottom bezel edge:** mirrors the enclosure port layout with
      clickable labels for **`4.4 BAL`** (4.4 mm balanced jack), **`3.5 SE`**
      (3.5 mm single-ended + CTIA mic), recessed **`MIC`** (onboard MEMS microphone
      with acoustic mesh guard cue), **`USB-C PD (>=20W)`** (Port 1 charging &

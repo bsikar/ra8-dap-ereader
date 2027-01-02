@@ -7,7 +7,7 @@
 //! Zero external dependency on `ra8` so `zig test parts/sdcard.zig` runs
 //! standalone without `-Dwith-emu=true`. `parts/board.zig` binds this model
 //! directly to `MountHost.sdhi` / `MountHost.host_card` (`ra8.components.sd_card`
-//! + `ra8.host.disk_file`) while enforcing Rev 1.1 rail/isolator power
+//! + `ra8.host.disk_file`) while enforcing board rail/isolator power
 //! sequencing and `SD_UNSAFE_HOT_EJECT` fault latching.
 
 const std = @import("std");
@@ -19,7 +19,7 @@ pub const max_backing_path: usize = 256;
 /// `U103` (`TPS3808G30`, `CT=Open`) `+3V3_SD` supervisor reset delay (12..28 ms, 20 ms typ).
 pub const default_ready_delay_ns: u64 = 20_000_000;
 
-/// Rev 1.1 RA8P1 microSD control and detect pin identifiers.
+/// RA8P1 microSD control and detect pin identifiers.
 pub const hardware_pins = struct {
     pub const sd_pwr_en = "P106";
     pub const sd_io_req = "P414";

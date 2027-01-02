@@ -28,16 +28,13 @@ pub const System = if (full_stack_enabled) FullSystem else MinimalSystem;
 
 /// Emulator-only SPI1 RLE EPD transport bridge (`0x4035_C100`, `MSTPCRB[18]`),
 /// paired with `parts/epd_spi_bridge.zig` when `-Demu-bridges=true` (or `-Dwith-emu=true`).
-/// Real Rev 1.1 silicon (`ED060KHE`, default `-Demu-bridges=false`) drives Port 9 directly
+/// Real silicon (`ED060KHE`, default `-Demu-bridges=false`) drives Port 9 directly
 /// via `board.epd_port9_driver.EpdPort9Driver` (`PORT9.PCNTR3` `0x4040_0128` + `GPT13A`
-/// + `DMAC0 Ch 0` + `GPIO_OUT` `P814`/`P514` `PMR=0`).
+/// + `DMAC0 Ch 0` + `GPIO_OUT` `P110`/`PA07` `PMR=0`).
 pub const use_emu_spi_display_bridge: bool = build_options.emu_bridges;
 pub const tp_pwr_settle_ms: u32 = 10;
 pub const touch_release_timeout_ms: u64 = board.touch_gestures.default_watchdog_timeout_ms;
-/// Rev 1.1 PCB uses inverting `U459` (`SN74LVC1G14DBVR`) on NC `J402` (`NBA1-24-001`),
-/// making `HP_JACK_DET_44_N` (`P010`) active-LOW (HIGH empty, LOW plugged), matching
-/// `parts/amp_relay.zig` and `board.gpio.audio.hp_jack_det_44_n`.
-pub const hp_jack_44_rev11_u459_active_high = cpu0_boot_hw.hp_jack_44_rev11_u459_active_high;
+/// `HP_JACK_DET_44_N` (`P010`, `U459` `SN74LVC1G14DBVR` inverting Schmitt) is active-LOW.
 pub const isHpJack44Inserted = cpu0_boot_hw.isHpJack44Inserted;
 pub const readHpJack44Inserted = cpu0_boot_hw.readHpJack44Inserted;
 pub const isHpJack35Inserted = cpu0_boot_hw.isHpJack35Inserted;
@@ -169,7 +166,7 @@ const FullSystem = struct {
         }
     };
 
-    /// EPD display flush sink: selects `board.epd_port9_driver.EpdPort9Driver` on Rev 1.1
+    /// EPD display flush sink: selects `board.epd_port9_driver.EpdPort9Driver` on
     /// silicon (`-Demu-bridges=false`, default) or the emulator `SPI1` RLE bridge
     /// (`parts/epd_spi_bridge.zig`) when `-Demu-bridges=true`.
     const SpiDisplaySinkGlue = struct {
@@ -652,7 +649,7 @@ const FullSystem = struct {
                 .cell2_mv = pack_mv - (pack_mv / 2),
             });
         }
-        // Sync live MAX17261 SoC into Reader footer (comptime-safe if @s10-reader-manga widens battery_pct to ?u8).
+        // Sync live MAX17261 SoC into Reader footer.
         if (@typeInfo(@TypeOf(self.reader_app.ctrl.battery_pct)) == .optional) {
             self.reader_app.ctrl.battery_pct = hw.soc_pct;
         } else if (hw.soc_pct) |soc| {
@@ -729,7 +726,7 @@ const FullSystem = struct {
         env.pd_watts = if (!hw.pd_polled) null else if (hw.pd_connected) (hw.pd_watts orelse 0) else 0;
         env.thermal_tier = ([_]@TypeOf(env.thermal_tier){ .normal, .warm_throttle, .hot_disable_desktop_amp, .critical_shutdown })[tier_idx];
         env.se_jack_inserted = readHpJack35Inserted(mmio);
-        env.bal_jack_inserted = readHpJack44Inserted(mmio, hp_jack_44_rev11_u459_active_high);
+        env.bal_jack_inserted = readHpJack44Inserted(mmio);
         _ = self.dap_app.inner.out_ctrl.updateEnvironment(env);
 
         // 6. Keep Launcher live audio widget synced from DapApp even without CPU1 IPC (`RA8FW-2647`).
@@ -971,13 +968,10 @@ test {
     _ = hw_wavec_hooks;
 }
 
-test "Rev 1.1 HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard, and sticky-touch timeout" {
-    // Rev 1.1 U459 (SN74LVC1G14 inverting) -> active-LOW default; legacy SN74LVC1G17 -> explicit true.
-    try std.testing.expect(!hp_jack_44_rev11_u459_active_high);
-    try std.testing.expect(isHpJack44Inserted(false, hp_jack_44_rev11_u459_active_high));
-    try std.testing.expect(!isHpJack44Inserted(true, hp_jack_44_rev11_u459_active_high));
-    try std.testing.expect(!isHpJack44Inserted(false, true));
-    try std.testing.expect(isHpJack44Inserted(true, true));
+test "HP_JACK_DET_44_N U459 polarity, touch clamping, RIIC0 RDRF/isolator guard, and sticky-touch timeout" {
+    // U459 (SN74LVC1G14 inverting) -> active-LOW.
+    try std.testing.expect(isHpJack44Inserted(false));
+    try std.testing.expect(!isHpJack44Inserted(true));
     try std.testing.expect(isHpJack35Inserted(false));
     try std.testing.expect(!isHpJack35Inserted(true));
     try std.testing.expectEqual(build_options.emu_bridges, use_emu_spi_display_bridge);
@@ -1487,7 +1481,7 @@ test "pollHardwareTelemetry wraps telemetry_seq past u32 max and samples 3.5mm/4
     };
 
     var hw: MockTelHw = .{};
-    // Both jacks unplugged: 3.5mm SE (U444) and 4.4mm BAL (Rev 1.1 U459 SN74LVC1G14) active-LOW -> HIGH.
+    // Both jacks unplugged: 3.5mm SE (U444) and 4.4mm BAL (U459 SN74LVC1G14) active-LOW -> HIGH.
     hw.port_in[board.gpio.audio.hp_jack_det_35_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_35_n.port.pin);
     hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
 

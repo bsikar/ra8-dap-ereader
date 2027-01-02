@@ -10,12 +10,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const board = @import("board");
 
-/// Rev 1.1 PCB uses inverting `U459` (`SN74LVC1G14DBVR`) on NC `J402` (`NBA1-24-001`),
-/// making `HP_JACK_DET_44_N` (`P010`) active-LOW (HIGH empty, LOW plugged), matching
-/// `parts/amp_relay.zig` and `board.gpio.audio.hp_jack_det_44_n` (`.active_low`).
-/// Set `rev11_u459_non_inverting = true` only on legacy boards populated with `SN74LVC1G17DBVR`.
-pub const hp_jack_44_rev11_u459_active_high: bool = false;
-
 const emu_spi1_base_addr: usize = 0x4035_C100;
 const emu_spi1_off_spdr: usize = 0x00;
 const emu_spi1_off_spcr: usize = 0x08;
@@ -26,16 +20,14 @@ const epd_spi_cmd_rle: u8 = 0xF2;
 const epd_spi_cmd_lit: u8 = 0xF3;
 const epd_spi_cmd_commit: u8 = 0xF4;
 
-/// Decode 4.4mm balanced headphone jack insertion (`HP_JACK_DET_44_N`, `P010`),
-/// accounting for Rev 1.1 `U459` (`SN74LVC1G14` inverting Schmitt -> active-LOW default)
-/// vs optional non-inverting `SN74LVC1G17` (`rev11_u459_non_inverting = true` -> active-HIGH).
-pub fn isHpJack44Inserted(pin_high: bool, rev11_u459_non_inverting: bool) bool {
-    return if (rev11_u459_non_inverting) pin_high else !pin_high;
+/// Decode 4.4mm balanced headphone jack insertion (`HP_JACK_DET_44_N`, `P010`, `U459` `SN74LVC1G14DBVR` active-LOW).
+pub fn isHpJack44Inserted(pin_high: bool) bool {
+    return !pin_high;
 }
 
-pub fn readHpJack44Inserted(mmio: board.hal_mmio.MmioBus, rev11_u459_non_inverting: bool) bool {
+pub fn readHpJack44Inserted(mmio: board.hal_mmio.MmioBus) bool {
     const high = board.bsp_bindings.HardwareGpioPin.init(mmio, board.gpio.audio.hp_jack_det_44_n).readHigh();
-    return isHpJack44Inserted(high, rev11_u459_non_inverting);
+    return isHpJack44Inserted(high);
 }
 
 /// Decode 3.5mm SE headphone jack insertion (`HP_JACK_DET_35_N`, `P009`, `U444` active-LOW).
@@ -487,13 +479,9 @@ pub fn startCpu0SysTick(mmio: board.hal_mmio.MmioBus) void {
 }
 
 test "jack-detect polarity helpers and SPI1 RLE/LIT display streamer" {
-    // Rev 1.1 U459 is inverting SN74LVC1G14DBVR (active-LOW): HIGH empty, LOW plugged.
-    try std.testing.expect(!hp_jack_44_rev11_u459_active_high);
-    try std.testing.expect(isHpJack44Inserted(false, hp_jack_44_rev11_u459_active_high));
-    try std.testing.expect(!isHpJack44Inserted(true, hp_jack_44_rev11_u459_active_high));
-    // Explicit non-inverting override (legacy SN74LVC1G17DBVR) remains selectable.
-    try std.testing.expect(!isHpJack44Inserted(false, true));
-    try std.testing.expect(isHpJack44Inserted(true, true));
+    // U459 (SN74LVC1G14DBVR) is inverting (active-LOW): HIGH empty, LOW plugged.
+    try std.testing.expect(isHpJack44Inserted(false));
+    try std.testing.expect(!isHpJack44Inserted(true));
     try std.testing.expect(isHpJack35Inserted(false));
     try std.testing.expect(!isHpJack35Inserted(true));
 
@@ -538,14 +526,14 @@ test "jack-detect polarity helpers and SPI1 RLE/LIT display streamer" {
     };
 
     var hw: MockSpiAndGpio = .{};
-    // Both pins HIGH: both 3.5mm SE (U444) and 4.4mm BAL (Rev 1.1 U459 SN74LVC1G14) active-LOW -> unplugged.
+    // Both pins HIGH: 3.5mm SE (U444) and 4.4mm BAL (U459 SN74LVC1G14) active-LOW -> unplugged.
     hw.port_in[board.gpio.audio.hp_jack_det_35_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_35_n.port.pin);
     hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] |= (@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
     try std.testing.expect(!readHpJack35Inserted(hw.bus()));
-    try std.testing.expect(!readHpJack44Inserted(hw.bus(), hp_jack_44_rev11_u459_active_high));
+    try std.testing.expect(!readHpJack44Inserted(hw.bus()));
     // Drive 4.4mm BAL pin LOW -> plugged.
     hw.port_in[board.gpio.audio.hp_jack_det_44_n.port.bank] &= ~(@as(u32, 1) << board.gpio.audio.hp_jack_det_44_n.port.pin);
-    try std.testing.expect(readHpJack44Inserted(hw.bus(), hp_jack_44_rev11_u459_active_high));
+    try std.testing.expect(readHpJack44Inserted(hw.bus()));
 
     // Stream mixed RLE + literal payload and check MSTPCRB ungate and protocol bytes.
     const fb = [_]u8{ 0xAA, 0xAA, 0xAA, 0xAA, 0x12, 0x34 };

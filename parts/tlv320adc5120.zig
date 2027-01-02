@@ -1,8 +1,8 @@
 //! TI TLV320ADC5120IRTER virtual 2-ch 120 dB audio capture ADC (`I2C_SENS`
 //! @ 0x4E, isolated via U404 TCA9617BDCUR gated by `AUDIO_DIG_EN`).
 //!
-//! EMULATOR-BRIDGE SCOPE (`U450` on `SSIE1 RX` vs Rev 1.1 `XU316` Wiring):
-//! On Rev 1.1 silicon (`audio_hp_guard_jacks_adc.kicad_sch`,
+//! EMULATOR-BRIDGE SCOPE (`U450` on `SSIE1 RX` vs `XU316` Wiring):
+//! On silicon (`audio_hp_guard_jacks_adc.kicad_sch`,
 //! `audio_digital.kicad_sch`), `U450` `SDOUT`/`BCLK`/`FSYNC` wire exclusively
 //! to `XU316` (`U400.9` `X1D00`, `XU_I2S_BCK`/`XU_I2S_LRCK`), NOT directly to
 //! RA8P1 `SSIE1_B` (`P700..702`, which is half-duplex TX to DAC mux `U408`/

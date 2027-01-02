@@ -7,7 +7,7 @@
 //! (`RA8FW-2387`).
 //!
 //! Hardware note: USBFS (`MSTPCRB[11]`) stays permanently module-stopped to
-//! preserve the Rev 1.1 EPD `P814`/`P815` workaround; host connectivity uses
+//! prevent USBFS from hijacking `P814`/`P815` (`EPD_CKV`); host connectivity uses
 //! dedicated Port A `USBHS` (`0x4011_1000`).
 
 const std = @import("std");

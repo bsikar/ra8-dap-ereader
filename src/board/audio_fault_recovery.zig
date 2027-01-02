@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Hardware audio safety & thermal controllers for Rev 1.1:
+//! Hardware audio safety & thermal controllers:
 //! 1. `AudioFaultRecovery` (RA8FW-2317): U453/U454 2.50 A OC-latch discharge
 //!    (`AUDIO_DESK_EN = 0` >= 25 ms via D416/C457) vs persistent U441/U442 DC-offset
 //!    classification + `AUDIO_AUX_PG` short fault latching.

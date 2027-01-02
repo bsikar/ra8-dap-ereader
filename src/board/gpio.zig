@@ -256,7 +256,7 @@ test "Signal.pinmuxEntry resolves canonical signals and falls back safely for sy
     try std.testing.expectEqual(@as(u8, 7), fb_irq.channel);
 }
 
-test "Rev 1.1 ECO GPIO signals match pinmux ports, balls, and IRQ channels" {
+test "GPIO signals match pinmux ports, balls, and IRQ channels" {
     try std.testing.expect(epd.oeh.port.eql(PortId.init(0xA, 7)));
     try std.testing.expect(epd.leh.port.eql(PortId.init(0x1, 10)));
     try std.testing.expect(audio.therm_alert_n.port.eql(PortId.init(0x8, 5)));

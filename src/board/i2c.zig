@@ -5,9 +5,9 @@
 //! Derived 100% read-only from `bsikar/ra8-hardware` `specs/ra8p1_pinmux.json` (v1.1.0)
 //! and `specs/specialty_modules.json` (v1.1.0).
 //!
-//! Rev 1.1 hardware facts reflected faithfully:
+//! Hardware notes:
 //! - Rear camera on `IIC1_CAM` is RPi Camera Module 3 (`SC1223`: Sony `IMX708` at `0x1A`
-//!   + Dongwoon `DW9807` VCM AF at `0x0C`), superseding `Pcam 5C / OV5640 (0x3C)`.
+//!   + Dongwoon `DW9807` VCM AF at `0x0C`).
 //! - `BQ25798RQMR` (`0x6B`) sits on private `I2C_PD_LOCAL` behind `TPS25751` Port A (`0x20`)
 //!   `I2Cr`/`I2Cw` 4CC proxy (zero multi-controller contention on `I2C_PWR`).
 //! - Power-gated I2C isolators: `U301` (`TPS651851`), `U304` (`TT21100`), `U328` (`IIC1_CAM`),
@@ -94,7 +94,7 @@ pub const addr = struct {
 
     pub const dw9807_vcm: u7 = 0x0C;
     pub const imx708: u7 = 0x1A;
-    pub const legacy_ov5640_unpopulated: u7 = 0x3C;
+    pub const ov5640_unpopulated: u7 = 0x3C;
 
     pub const cat24c512_port_b: u7 = 0x50;
 };
@@ -247,13 +247,13 @@ test "i2c registry lookups match hardware buses and addresses" {
     const cam_en = cam.enable_signal orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("CAM_PWR_EN", cam_en);
     try std.testing.expectEqual(@as(u16, 3300), busSpec(.iic1_cam).pullup_ohm);
-    try std.testing.expectEqual(@as(?DeviceSpec, null), findDevice(.iic1_cam, addr.legacy_ov5640_unpopulated));
+    try std.testing.expectEqual(@as(?DeviceSpec, null), findDevice(.iic1_cam, addr.ov5640_unpopulated));
 
     const dac = findDevice(.i2c_sens, addr.es9039q2m) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("AUDIO_DIG_EN", dac.enable_signal.?);
     try std.testing.expectEqualStrings("AUDIO_AUX_EN", dac.secondary_enable_signal.?);
 
-    // Verify Rev 1.1 isolator part assignments (U301/U304/U328/U424 PCA9306DCUR, U404 TCA9617BDCUR).
+    // Verify isolator part assignments (U301/U304/U328/U424 PCA9306DCUR, U404 TCA9617BDCUR).
     try std.testing.expectEqualStrings("TI PCA9306DCUR (U301)", pmic.isolator.?);
     try std.testing.expectEqualStrings("TI PCA9306DCUR (U304)", findDevice(.i2c_sens, addr.tt21100).?.isolator.?);
     try std.testing.expectEqualStrings("TI TCA9617BDCUR (U404)", findDevice(.i2c_sens, addr.xu316_ctrl).?.isolator.?);

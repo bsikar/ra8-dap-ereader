@@ -5,7 +5,7 @@
 //! - Real `SDHI1` + FAT32 microSD storage (`sdhi_mmio` + `sd_storage` + `fw_drv_comms`)
 //! - Delegates Reader/DAP/Camera SD hooks to `src/hw_media_hooks.zig`
 //! - Delegates interactive Wi-Fi/BT AT hooks & Factory Reset WipeHook to `src/hw_radio_hooks.zig`
-//! - Live `IMX708` (`RIIC1`) + `CEU` DMA preview capture with Rev 1.1 sequencing
+//! - Live `IMX708` (`RIIC1`) + `CEU` DMA preview capture with board power sequencing
 //!   (`PERIPH_5V_EN` -> `CAM_PWR_EN`, `>= 215 ms` `CAM_PWUP`, `<= 30 s` burst cap, `>= 500 ms` `C367` discharge)
 //! - Live `GPT10` PWM frontlight sync enforcing `<= 650 mW` combined cap (`R326/327 = 10 Ohm`, `20 mA`/string)
 //! - `TPS61052 @ 0x33` / `FLASH_STROBE` (`P206`) control enforcing `<= 300 mA` flash cap
@@ -19,7 +19,7 @@ const build_options = @import("build_options");
 const board = @import("board");
 
 /// Select emulator CEU camera bridge (`parts/camera.zig`) when `-Demu-bridges=true`.
-/// Rev 1.1 silicon (`-Demu-bridges=false`, default) has zero camera on CEU and binds
+/// Real silicon (`-Demu-bridges=false`, default) has zero camera on CEU and binds
 /// `IMX708` to 2-lane `MIPI_CSI2` (`0x4034_7000`) + `VIN0` (`0x4034_7400`).
 pub const use_emu_camera_bridge: bool = build_options.emu_bridges;
 const board_controls_mod = @import("hw_board_controls.zig");
@@ -175,7 +175,7 @@ pub fn HwServices(
         bt_sys_ctrl_on_ms: u64 = 0,
         last_bt: board.bt_fsc_driver.BtTelemetry = .{},
 
-        // Camera (RIIC1 IMX708 + Rev 1.1 MIPI CSI-2/VIN0 silicon driver or emulator CEU bridge)
+        // Camera (RIIC1 IMX708 + MIPI CSI-2/VIN0 silicon driver or emulator CEU bridge)
         cam_riic: board.bsp_bindings.HardwareRiicBus = undefined,
         cam_drv: if (use_emu_camera_bridge)
             board.camera_ceu_driver.CameraCeuDriver
@@ -194,7 +194,7 @@ pub fn HwServices(
         cam_captures_saved: u8 = 0,
         last_ae: board.camera_ceu_driver.AeTelemetry = .{},
 
-        // Ambient light (OPT4001 @ 0x44), accelerometer (LIS2DTW12 @ 0x18), and Stage 10 UX controllers
+        // Ambient light (OPT4001 @ 0x44), accelerometer (LIS2DTW12 @ 0x18), and input controllers
         fl_ctrl: board.frontlight_auto.FrontlightController = board.frontlight_auto.FrontlightController.init(40, 35),
         orient_mgr: board.orientation_mgr.OrientationManager = board.orientation_mgr.OrientationManager.init(.{}),
         last_als_mlux: ?u32 = null,
@@ -1560,7 +1560,7 @@ test "wakeMicAdcHardware enforces Riic0BusLock and only latches adc_woken when a
     try std.testing.expectEqual(@as(u32, 4), hw.tx_starts);
 }
 
-test "Rev 1.1 silicon default wires camera_mipi_vin instead of CEU and drains VIN0 on rail stop" {
+test "silicon default wires camera_mipi_vin instead of CEU and drains VIN0 on rail stop" {
     try std.testing.expectEqual(build_options.emu_bridges, use_emu_camera_bridge);
     if (comptime use_emu_camera_bridge) return;
 

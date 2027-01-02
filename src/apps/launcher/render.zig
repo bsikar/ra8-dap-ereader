@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Stage 5 concrete display-agnostic renderer for the Home Launcher (`ui_gfx`).
+//! Display-agnostic renderer for the Home Launcher (`ui_gfx`).
 //! Zero `anytype`, zero raw `u4` colors, zero hardcoded font sizes or radii:
 //! consumes `ui_gfx.RenderCtx`, semantic `Theme` tokens, baked 4-bit AA
 //! Liberation 2 fonts, and single-source-of-truth rects from `layout.zig`.

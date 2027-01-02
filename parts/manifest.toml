@@ -1,4 +1,4 @@
-# Declarative Rev 1.1 hardware manifest for bsikar/ra8-dap-ereader.
+# Declarative hardware manifest for bsikar/ra8-dap-ereader (Rev 1.0).
 # Parsed by ra8-emulator src/board/parts_manifest.zig via `--parts-dir parts`.
 # Bus topology matches src/board/i2c.zig and src/board/pinmux.zig (v1.1.0):
 #   riic0 = I2C_SENS (IIC0_A: P410 SCL / P409 SDA)

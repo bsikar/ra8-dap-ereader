@@ -330,7 +330,7 @@ pub const tmp1075_default_thigh_c: i8 = 75;
 pub const max17261_expected_dev_name: u16 = 0x4033;
 
 /// Encode RA8P1 `PmnPFS` register value from a `pinmux.PinMuxEntry` (HUM Ch 20).
-/// Encodes Rev 1.1 ECO assignments: `EPD_LEH` (`P110` `GTIOC9B`) & `EPD_OEH` (`PA07`
+/// Encodes board pinmux assignments: `EPD_LEH` (`P110` `GTIOC9B`) & `EPD_OEH` (`PA07`
 /// `GTIOC7A`) use `PSEL=0x03` (`PMR=1`), `INT_SD_*` (`PC00/PC02/PC03/PC04`) use `SCI7_C`
 /// (`PSEL=0x05`), `AUDIO_THERM_ALERT_N` (`P805` `IRQ30`) & `AUDIO_ADC_INT_N` (`PC13`
 /// `IRQ1`) set `ISEL=1`, `P408` (`VBUS_DET`) stays `ISEL=0`, and `POWER_KILL_N` (`P207`)
@@ -366,7 +366,7 @@ pub fn encodePinmuxPfs(entry: pinmux.PinMuxEntry) u32 {
     return (psel << 24) | (1 << 16) | isel | dscr | ncodr;
 }
 
-/// Apply full Rev 1.1 `PmnPFS` pinmux table at cold boot via the shared `hal_mmio.port_io`
+/// Apply full `PmnPFS` pinmux table at cold boot via the shared `hal_mmio.port_io`
 /// helpers: clears `VBTICTLR.VCH0..2INEN=0` for `SD_DAT0..2` (`P402..404`), writes every
 /// `PmnPFS` through `writePfs` (unlocks/re-locks BOTH `PWPR` `0x4040_0D0C` and `PWPRS`
 /// `0x4040_0D14`), sets `POWER_KILL_N` (`P207`) `NCODR=1`, and enforces `P814`/`P514`
@@ -631,7 +631,7 @@ const HardwareBringupCtx = struct {
             return .ok;
         }
         if (self.cfg.probes.initEpdHv) |f| return f(self.cfg.probes.ptr, self.mmio);
-        // Rev 1.1 order: PERIPH_5V_EN (+5V0_PERIPH/+3V3_EPD_LOGIC) -> settle -> EPD_WAKEUP -> EPD_PWRUP
+        // Order: PERIPH_5V_EN (+5V0_PERIPH/+3V3_EPD_LOGIC) -> settle -> EPD_WAKEUP -> EPD_PWRUP
         // -> timed EPD_PWRGOOD poll (>= 20 ms TPS651851 ramp) -> I2C VCOM (0x03/0x04) -> VCOM_CTRL.
         driveGpio(self.mmio, gpio.power.periph_5v_en, true);
         self.mmio.barrier();
@@ -873,7 +873,7 @@ pub fn initCpu0Board(mmio: hal_mmio.MmioBus, cfg: Cpu0InitConfig) BoardInitError
         return error.MpuLoadFailed;
     }
 
-    // 3. Apply full Rev 1.1 PmnPFS pinmux table FIRST while DPSBYCR.IOKEEP still holds
+    // 3. Apply full PmnPFS pinmux table FIRST while DPSBYCR.IOKEEP still holds
     //    output latches (prevents POWER_KILL_N / AUDIO_MUTE_RELAY_N glitches on Deep Standby
     //    wake), THEN clear IOKEEP/SBYCR/DPSIFR and ungate required MSTPCR peripherals.
     applyPinmuxTable(mmio);
@@ -954,7 +954,7 @@ pub fn initCpu1Board(mmio: hal_mmio.MmioBus, cfg: Cpu1InitConfig) BoardInitError
     const cpu1_regions = [_]ipc_layout.Pmsav8Region{ipc_layout.cpu1_ipc_mpu_region};
     if (!hal_mmio.pmsav8_mpu.loadRegions(mmio, &cpu1_regions, hal_mmio.pmsav8_mpu.default_mair0, hal_mmio.pmsav8_mpu.default_mair1)) return error.MpuLoadFailed;
 
-    // 3. Verify CPU1 exclusive DMAC1 Ch 0 ownership for SSI1 TX (Rev 1.1 SSIE1_B is TX-only, no RX DMA).
+    // 3. Verify CPU1 exclusive DMAC1 Ch 0 ownership for SSI1 TX (SSIE1_B is TX-only, no RX DMA).
     const ssi_tx = dma_channels.findDmacByName("AUDIO_SSI1_TX") orelse return error.DmaContractFailed;
     if (ssi_tx.owner != .cpu1_m33 or ssi_tx.controller != .dmac1) return error.DmaContractFailed;
 
@@ -1652,11 +1652,11 @@ test "hardwareProbes validates TPS25751S, MAX17261, and TMP1075 over RIIC2 and f
     try std.testing.expectEqual(bringup.StepOutcome{ .fault = .over_temperature_abort }, probes.checkThermalGate.?(probes.ptr, hot_fail.bus(), 55));
 }
 
-test "boot pinmux, MSTPCR ungating, IIC1_CAM FMPE, and touch >=10ms power sequence match Rev 1.1" {
+test "boot pinmux, MSTPCR ungating, IIC1_CAM FMPE, and touch >=10ms power sequence" {
     var hw: FakeBoardHw = .{};
     _ = try initCpu0Board(hw.bus(), .{});
 
-    // 1. VBTICTLR.VCH0..2INEN cleared; PWPR + PWPRS unlocked and re-locked; Rev 1.1 PFS workarounds applied.
+    // 1. VBTICTLR.VCH0..2INEN cleared; PWPR + PWPRS unlocked and re-locked; board PFS config applied.
     try std.testing.expectEqual(@as(u8, 0), hw.vbtictlr & sysc_regs.vbtictlr_vch_mask);
     try std.testing.expect(hw.pwpr_unlocked_seen and hw.pwprs_unlocked_seen);
     try std.testing.expectEqual(hal_mmio.port_io.pwpr_b0wi, hw.pwpr);
@@ -1667,18 +1667,18 @@ test "boot pinmux, MSTPCR ungating, IIC1_CAM FMPE, and touch >=10ms power sequen
         }
     }.get;
     try std.testing.expect((pfsOf(&hw, gpio.power.kill_n.port) & (1 << 6)) != 0); // P207 NCODR=1
-    // Rev 1.1 ECO: EPD_LEH (P110 GTIOC9B) & EPD_OEH (PA07 GTIOC7A) use GPT PSEL=0x03, PMR=1; vacated P814/P514 stay PMR=0.
+    // EPD_LEH (P110 GTIOC9B) & EPD_OEH (PA07 GTIOC7A) use GPT PSEL=0x03, PMR=1; spare P814/P514 stay PMR=0.
     try std.testing.expectEqual(@as(u32, (0x03 << 24) | (1 << 16)), pfsOf(&hw, gpio.epd.leh.port) & ((0x1F << 24) | (1 << 16)));
     try std.testing.expectEqual(@as(u32, (0x03 << 24) | (1 << 16)), pfsOf(&hw, gpio.epd.oeh.port) & ((0x1F << 24) | (1 << 16)));
-    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x8, 14)) & (1 << 16)) == 0); // vacated P814 PMR=0
-    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x5, 14)) & (1 << 16)) == 0); // vacated P514 PMR=0
-    // Rev 1.1 ECO: AUDIO_THERM_ALERT_N (P805 IRQ30) & AUDIO_ADC_INT_N (PC13 IRQ1) set ISEL=1; vacated P108/P908 & P408 stay ISEL=0.
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x8, 14)) & (1 << 16)) == 0); // spare P814 PMR=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x5, 14)) & (1 << 16)) == 0); // spare P514 PMR=0
+    // AUDIO_THERM_ALERT_N (P805 IRQ30) & AUDIO_ADC_INT_N (PC13 IRQ1) set ISEL=1; spare P108/P908 & P408 stay ISEL=0.
     try std.testing.expect((pfsOf(&hw, gpio.audio.therm_alert_n.port) & (1 << 14)) != 0); // P805 ISEL=1
     try std.testing.expect((pfsOf(&hw, gpio.audio.adc_int_n.port) & (1 << 14)) != 0); // PC13 ISEL=1
-    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x1, 8)) & (1 << 14)) == 0); // vacated P108 ISEL=0
-    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x9, 8)) & (1 << 14)) == 0); // vacated P908 ISEL=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x1, 8)) & (1 << 14)) == 0); // spare P108 ISEL=0
+    try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x9, 8)) & (1 << 14)) == 0); // spare P908 ISEL=0
     try std.testing.expect((pfsOf(&hw, mcu.PortId.init(0x4, 8)) & (1 << 14)) == 0); // P408 ISEL=0
-    // Rev 1.1 ECO: internal SD NAND (SCI7_C PSEL=0x05) & USB_PORTB_HUB_EN (P806 GPIO_OUT).
+    // Internal SD NAND (SCI7_C PSEL=0x05) & USB_PORTB_HUB_EN (P806 GPIO_OUT).
     try std.testing.expectEqual(@as(u32, (0x05 << 24) | (1 << 16)), pfsOf(&hw, gpio.internal_sd_nand.sck.port) & ((0x1F << 24) | (1 << 16)));
     try std.testing.expectEqual(@as(u32, 1 << 2), pfsOf(&hw, gpio.usb.portb_hub_en.port) & ((1 << 16) | (1 << 2)));
 

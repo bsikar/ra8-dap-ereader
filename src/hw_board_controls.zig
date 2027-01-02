@@ -5,7 +5,7 @@
 //! - `AudioRelaySequencer` (`>= 10 ms` mute settle before `K400..405` relay switching)
 //! - `DebouncedButton` mechanical switch debouncer
 //! - `TPS61052 @ 0x33` / `FLASH_STROBE` (`P206`) flash/torch controller (`<= 300 mA` cap)
-//! - `capFrontlightPower` (`<= 650 mW` Rev 1.1 dual TPS61165 combined cap)
+//! - `capFrontlightPower` (`<= 650 mW` dual TPS61165 combined cap)
 //! - `decodeFavoritesInto` in-place Extended M3U (`FAVS.M3U`) decoder
 //! - `OPT4001`, `LIS2DTW12`, and physical active-LOW input helpers
 //! - Anti-back-powering audio & EPD rail-drop guards.
@@ -17,13 +17,13 @@ const board = @import("board");
 pub const button_debounce_ms: u64 = 25;
 pub const relay_mute_settle_ms: u64 = 10; // >= 10 ms mute settle before K400..405 switching
 
-// Rev 1.1 dual TPS61165 frontlight parameters (R326/327 = 10 Ohm -> 20 mA max/string).
+// Dual TPS61165 frontlight parameters (R326/327 = 10 Ohm -> 20 mA max/string).
 pub const fl_cool_vf_mv: u32 = 21_000; // 7 white LEDs in series
 pub const fl_warm_vf_mv: u32 = 18_000; // 6 warm LEDs in series
 pub const fl_max_string_ma: u32 = 20;
 pub const fl_power_cap_mw: u32 = 650;
 
-// Rev 1.1 TPS61052 @ 0x33 rear camera flash/torch caps.
+// TPS61052 @ 0x33 rear camera flash/torch caps.
 pub const flash_max_ma: u16 = 300;
 pub const torch_max_ma: u16 = 200;
 
@@ -38,7 +38,7 @@ pub const decodeFavoritesInto = board.dap_extras.FavoritesStore.decodeInto;
 
 pub const FrontlightCapped = struct { cool_permille: u16, warm_permille: u16, total_power_mw: u32, capped: bool };
 
-/// Enforce the Rev 1.1 `650 mW` combined cool+warm frontlight power cap against
+/// Enforce the `650 mW` combined cool+warm frontlight power cap against
 /// `R326/327 = 10 Ohm` (`20 mA` max/string -> `420 mW` cool + `360 mW` warm = `780 mW` raw),
 /// scaling both channels proportionally to preserve correlated color temperature.
 pub fn capFrontlightPower(cool_pct: u8, warm_pct: u8) FrontlightCapped {

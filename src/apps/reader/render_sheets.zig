@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Stage 5B concrete `ui_gfx.RenderCtx` secondary sheets, drawers, and modals for
+//! `ui_gfx.RenderCtx` secondary sheets, drawers, and modals for
 //! the E-Reader: TOC drawer, Annotations drawer, Reading Settings sheet (typography,
 //! frontlight, margins, line spacing, E-Ink refresh mode, live serif preview),
 //! OPDS/LAN/KOSync Sync modal, and KOSync Progress Conflict modal.

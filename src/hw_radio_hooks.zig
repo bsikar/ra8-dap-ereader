@@ -27,7 +27,7 @@ fn gateMstpBit(mmio: board.hal_mmio.MmioBus, reg_addr: usize, bit: u32) void {
 const scb_aircr_addr: usize = 0xE000_ED0C;
 const scb_aircr_sysresetreq: u32 = 0x05FA_0004;
 
-/// FSC-BT1058 3-stage Power-On Reset state machine (Rev 1.1 datasheet):
+/// FSC-BT1058 3-stage Power-On Reset state machine (FSC-BT1058 datasheet):
 /// 1. `wait_sys_ctrl`: `BT_PWR_EN=1, BT_RESET_N=0, BT_SYS_CTRL=0` for >= 100 ms.
 /// 2. `wait_reset_release`: `BT_PWR_EN=1, BT_SYS_CTRL=1, BT_RESET_N=0` for >= 25 ms (> 20 ms min).
 /// 3. `idle`: release `BT_RESET_N=1` (`pwr=1, sys=1, rst=1`), radio ready for SCI5 AT traffic.
@@ -261,7 +261,7 @@ pub fn RadioHooks(
         pub fn toggleWifi(raw: ?*anyopaque, enable: bool) bool {
             const self: *Owner = @ptrCast(@alignCast(raw orelse return false));
             if (enable) {
-                // Rev 1.1 strapping: holds RADIO_UART_RTS (P604 / IO4) LOW >= 3 ms across
+                // Strapping: holds RADIO_UART_RTS (P604 / IO4) LOW >= 3 ms across
                 // C6_EN rising edge so {IO4, IO5} = 00 latches SDIO boot mode cleanly.
                 board.wifi_c6_driver.powerOnSequence(self.mmio, @ptrCast(self), wifiPowerDelayMs, .normal);
                 _ = ensureWifiReady(self);

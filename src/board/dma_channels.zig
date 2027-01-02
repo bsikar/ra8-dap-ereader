@@ -9,7 +9,7 @@
 //! Hardware-truth notes:
 //! - CPU1 `AUDIO_SSI1_TX` owns `DMAC1 Ch 0` (`0x4000_B000`) exclusively so M85
 //!   `DMAC0` EPD bursts never contend with M33 real-time audio FIFO service.
-//! - Rev 1.1 `SSIE1_B` is half-duplex TX-only (`TLV320ADC5120` capture wires
+//! - `SSIE1_B` is half-duplex TX-only (`TLV320ADC5120` capture wires
 //!   exclusively to `XU316`), so there is no `AUDIO_SSI1_RX` DMA channel.
 //! - Rear `IMX708` camera uses `MIPI_CSI2` (`0x4034_7000`) -> `VIN0` (`0x4034_7400`),
 //!   which drives its own internal AXI initiator DMA (`VNMB1..3`), not DMAC0.

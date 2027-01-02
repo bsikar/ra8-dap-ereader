@@ -282,7 +282,7 @@ fn drawPowerRailsTab(app: *const TaskManagerApp, ctx: RenderCtx, lo: *const Layo
         const rc = lo.rails_card;
         ui_gfx.drawCardElevated(ctx.surf, rc, th.radius_card, th.bg, th.border, 1);
         var hb: [36]u8 = undefined;
-        txt(ctx, Rect.init(rc.x +| 16, rc.y +| 12, rc.w -| 32, 24), .caption, fmtBuf(&hb, "REV 1.1 HARDWARE RAILS ({d}/9 ON)", .{app.power.rails.activeCount()}), .left, th.muted, th.bg);
+        txt(ctx, Rect.init(rc.x +| 16, rc.y +| 12, rc.w -| 32, 24), .caption, fmtBuf(&hb, "HARDWARE RAILS ({d}/9 ON)", .{app.power.rails.activeCount()}), .left, th.muted, th.bg);
 
         for (RailMask.labels, 0..) |lbl, idx| {
             const chip = lo.rail_chips[idx];

@@ -3,7 +3,7 @@
 //!
 //! Real-silicon Renesas RA8P1 `MIPI_CSI2` (`0x4034_7000`) + `VIN0` (`0x4034_7400`)
 //! capture driver and `Sony IMX708 @ 0x1A` 2-lane CSI-2 SCCB initialization helper
-//! for the Rev 1.1 Raspberry Pi Camera Module 3 (`SC1223`, 24 MHz onboard XVCLK).
+//! for the Raspberry Pi Camera Module 3 (`SC1223`, 24 MHz onboard XVCLK).
 //!
 //! Hardware-truth notes:
 //! - `0x4034_7000` is `MIPI_CSI2` and `0x4034_7400` is `VIN0` (HUM Ch 67, `ra8_hal/regs/{mipi_csi,vin}.zig`).
@@ -12,7 +12,7 @@
 //!   NOT `DMAC0`. Target on-chip 2 MiB SRAM (`0x2200_0000`) for preview or pause EPD
 //!   during 12 MP full-res capture so CSI-2 + EPD + SDHI does not saturate 16-bit SDRAM.
 //! - Emulator `test-emu` uses `camera_ceu_driver.zig` (`CEU @ 0x4034_8000`) as the
-//!   emulation transport bridge; real Rev 1.1 silicon binds to this module.
+//!   emulation transport bridge; real silicon binds to this module.
 
 const std = @import("std");
 const gpio = @import("gpio.zig");

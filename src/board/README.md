@@ -39,8 +39,8 @@ from [bsikar/ra8-hardware](https://github.com/bsikar/ra8-hardware):
   `55 C` continuous case ceiling, `125 C` silicon Tj), 1072x1448 Carta 1300 panel
   geometry, and all 31 power rails with regulator MPNs and enable GPIO links.
 - `tbds.zig` -- Explicit registry of `open_for_sample_receipt` hardware gates,
-  silicon bringup TBDs, and locked Rev 1.1 deltas (such as RPi Cam 3 `IMX708`
-  `0x1A` + `DW9807` `0x0C` superseding `OV5640` `0x3C`).
+  silicon bringup TBDs, and locked hardware constraints (such as RPi Cam 3
+  `IMX708` `0x1A` + `DW9807` `0x0C` and `BQ25798` proxy isolation).
 - `linker_contract.zig` -- Exact dual-core MRAM, ITCM, DTCM, SRAM, 64 MiB
   SDRAM, and 64 MiB Octal SPI NOR partition table (bootloader, A/B signed app
   slots, M33 audio DSP slot, shared IPC mailbox, triple 1072x1448 EPD

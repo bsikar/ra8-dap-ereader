@@ -718,7 +718,7 @@ const FullAudioCore = struct {
         }
         return self.es_dac_initialized;
     }
-    /// Build an `Es9039Controller` guarded by Rev 1.1 `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424)
+    /// Build an `Es9039Controller` guarded by `AUDIO_DIG_EN` (U404) + `AUDIO_AUX_EN` (U424)
     /// and cross-core `Riic0BusLock` ownership + `RIIC0.ICCR2` busy verification.
     pub const makeEs9039Controller = cpu1_audio_io.makeEs9039Controller;
     /// Publish `AudioIpcMirror` with explicit memory barriers ordering payload before

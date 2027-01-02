@@ -479,7 +479,7 @@ test "e2e 3: 25-rail deep-sleep leak audit, wake-storm suppression, and two-step
     }, clk.interface());
     try seq.bootCoreSequence(&pwr_ctrl);
 
-    // Core rails only -> passes Rev 1.1 deep_sleep 2000 uA leak budget.
+    // Core rails only -> passes deep_sleep 2000 uA leak budget.
     const clean_audit = sleep_wake.auditSleepLeakBudget(seq, .deep_sleep, 0, 3500, 7680);
     try std.testing.expect(clean_audit.allowed);
     try std.testing.expectEqual(@as(u8, 0), clean_audit.offending_rail_count);

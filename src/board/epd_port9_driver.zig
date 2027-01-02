@@ -4,7 +4,7 @@
 //! Real-silicon 8-bit parallel direct-drive Port 9 EPD driver for the
 //! `ED060KHE` Carta 1300 (`1072x1448`, 16-level grayscale) panel on Renesas RA8P1.
 //!
-//! Hardware transport (Rev 1.1 schematic `display_epd.kicad_sch`):
+//! Hardware transport (`display_epd.kicad_sch`):
 //! - Data + Horizontal Start Pulse: `PORT9.PCNTR3` (`0x4040_0128`) atomic
 //!   single-write 32-bit set/reset word driving `EPD_D0..D7` and `EPD_SPH` (`P904`)
 //!   without disturbing non-EPD Port 9 pins (`P900..P901`, `P905..P909`).
@@ -13,18 +13,17 @@
 //! - Line DMA engine: `DMAC0 Ch 0` (`0x4000_A000`, `MSTPCRA[22]`, 32-bit word
 //!   writes to fixed destination `0x4040_0128`, 268 words/line = 1072 / 4 pixels).
 //! - Gate/source control (`GPIO_OUT`, `PMR=0`):
-//!   - `EPD_OEH` (`P514`), `EPD_LEH` (`P814`), `EPD_CKV` (`P815`),
+//!   - `EPD_OEH` (`PA07`), `EPD_LEH` (`P110`), `EPD_CKV` (`P815`),
 //!     `EPD_SPV` (`P513`), `EPD_OEV` (`P715`), `EPD_XON` (`P714`),
 //!     `EPD_BORDER` (`P713`).
 //!
-//! Rev 1.1 Silicon Workaround (RA8P1 HUM s20.5.6 Table 20.5 & GPT13 contention):
-//! - Setting BOTH `P814PFS.PMR=1` (`EPD_LEH`) and `P815PFS.PMR=1` (`EPD_CKV`)
-//!   forces balls `U16`/`T16` to `USB_DP`/`USB_DM` regardless of `PSEL`.
-//! - `P515` (`EPD_CKH` ~20 MHz `GTIOC13A`) and `P514` (`EPD_OEH` 1 pulse/line
-//!   `GTIOC13B`) share `GPT13.GTPR`.
-//! - This driver strictly enforces `P814PFS.PMR=0` and `P514PFS.PMR=0` (`GPIO_OUT`),
-//!   keeps `USBFS` module-stopped (`MSTPCRB[11]=1`), and enables only `GPT13A`
-//!   (`GTIOR.OAE=1`, `GTIOR.OBE=0`).
+//! Silicon Pinmux Invariants (RA8P1 HUM s20.5.6 Table 20.5 & GPT13):
+//! - Setting BOTH `P814PFS.PMR=1` and `P815PFS.PMR=1` (`EPD_CKV`) forces balls
+//!   `U16`/`T16` to `USB_DP`/`USB_DM` regardless of `PSEL`; keep `USBFS`
+//!   module-stopped (`MSTPCRB[11]=1`).
+//! - In bit-banged Port 9 mode, `EPD_LEH` (`P110`) and `EPD_OEH` (`PA07`) stay
+//!   `PMR=0` (`GPIO_OUT`), and `GPT13` enables only `GPT13A` (`EPD_CKH`,
+//!   `GTIOR.OAE=1`, `GTIOR.OBE=0`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -337,8 +336,8 @@ fn writePfsDualUnlock(mmio: hal_mmio.MmioBus, p: mcu.PortId, pfs_val: u32) void 
     mmio.write8(pio.pwpr_addr, pio.pwpr_b0wi);
 }
 
-/// Configure Rev 1.1 EPD pinmux honoring the silicon errata workarounds:
-/// - `P814` (`EPD_LEH`) & `P514` (`EPD_OEH`) forced to `PMR=0` (`GPIO_OUT`)
+/// Configure EPD pinmux for direct-drive Port 9 mode:
+/// - `P110` (`EPD_LEH`) & `PA07` (`EPD_OEH`) configured as `PMR=0` (`GPIO_OUT`)
 /// - `P815` (`EPD_CKV`), `P513` (`EPD_SPV`), `P715` (`EPD_OEV`), `P714` (`EPD_XON`),
 ///   `P713` (`EPD_BORDER`) configured as `GPIO_OUT` (`PMR=0`)
 /// - `P515` (`EPD_CKH`) configured as `PMR=1` `GTIOC13A` (`PSEL=0x03`)
@@ -351,8 +350,8 @@ pub fn configureControlPinmux(mmio: hal_mmio.MmioBus) void {
 
     const gpio_out_med: u32 = pfs_pdr_out | pfs_dscr_med;
     const gpio_out_pins = [_]gpio.Signal{
-        gpio.epd.leh, // P814: MUST stay PMR=0 (Rev 1.1 USBFS hijack workaround)
-        gpio.epd.oeh, // P514: MUST stay PMR=0 (Rev 1.1 GPT13 contention workaround)
+        gpio.epd.leh, // P110: GPIO_OUT (PMR=0)
+        gpio.epd.oeh, // PA07: GPIO_OUT (PMR=0)
         gpio.epd.ckv, // P815: GPIO_OUT
         gpio.epd.spv, // P513: GPIO_OUT
         gpio.epd.oev, // P715: GPIO_OUT
@@ -376,14 +375,14 @@ pub fn configureControlPinmux(mmio: hal_mmio.MmioBus) void {
     mmio.barrier();
 }
 
-/// Verify Rev 1.1 `P814`/`P514` `PMR=0` & `USBFS` module-stop invariants directly
+/// Verify `EPD_LEH`/`EPD_OEH` `PMR=0` & `USBFS` module-stop invariants directly
 /// from `PmnPFS` and `MSTPCRB` MMIO registers.
-pub fn verifyRev11PmrInvariants(mmio: hal_mmio.MmioBus) bool {
-    const p814_pfs = mmio.read32(hal_mmio.port_io.pfsAddr(gpio.epd.leh.port));
-    const p514_pfs = mmio.read32(hal_mmio.port_io.pfsAddr(gpio.epd.oeh.port));
+pub fn verifyEpdPmrInvariants(mmio: hal_mmio.MmioBus) bool {
+    const leh_pfs = mmio.read32(hal_mmio.port_io.pfsAddr(gpio.epd.leh.port));
+    const oeh_pfs = mmio.read32(hal_mmio.port_io.pfsAddr(gpio.epd.oeh.port));
     const mstpcrb = mmio.read32(mstpcrb_addr);
-    if ((p814_pfs & pfs_pmr_periph) != 0) return false;
-    if ((p514_pfs & pfs_pmr_periph) != 0) return false;
+    if ((leh_pfs & pfs_pmr_periph) != 0) return false;
+    if ((oeh_pfs & pfs_pmr_periph) != 0) return false;
     if ((mstpcrb & mstp_usbfs_bit) == 0) return false;
     return true;
 }
@@ -575,11 +574,11 @@ pub const EpdPort9Driver = struct {
         self.mmio.write32(gpt13_base_addr + t.off_gtwp, t.gtwp_lock);
     }
 
-    /// Initialize pinmux (`P814`/`P514` `PMR=0`), ungate `DMAC0`/`GPT13`, program
+    /// Initialize pinmux (`EPD_LEH`/`EPD_OEH` `PMR=0`), ungate `DMAC0`/`GPT13`, program
     /// `GPT13A` (`EPD_CKH`), and set idle scanline control levels.
     pub fn configureHardware(self: *EpdPort9Driver) Error!void {
         configureControlPinmux(self.mmio);
-        if (!verifyRev11PmrInvariants(self.mmio)) return error.InvalidPmrInvariant;
+        if (!verifyEpdPmrInvariants(self.mmio)) return error.InvalidPmrInvariant;
         self.ungatePeripherals();
         // Link GPT13 counter overflow (ELC 0x1FC) to DMAC0 Ch 0 via ICU DELSR0 (0x4000_C280).
         self.mmio.write8(dmac0_ch0.base_addr + dmac0_ch0.off_dmcnt, 0);
@@ -600,10 +599,10 @@ pub const EpdPort9Driver = struct {
     }
 
     /// Start a vertical EPD scan frame (`EPD_SPV` active-LOW pulse clocked by `EPD_CKV`).
-    /// Fails closed if `EPD_PWRGOOD` (`P500`) is LOW or Rev 1.1 `PMR=0` invariants fail.
+    /// Fails closed if `EPD_PWRGOOD` (`P500`) is LOW or `PMR=0` invariants fail.
     pub fn beginFrame(self: *EpdPort9Driver, border_high: bool) Error!void {
         if (!self.readPin(gpio.epd.pwrgood)) return error.PowerNotGood;
-        if (!verifyRev11PmrInvariants(self.mmio)) return error.InvalidPmrInvariant;
+        if (!verifyEpdPmrInvariants(self.mmio)) return error.InvalidPmrInvariant;
         if (!self.initialized) try self.configureHardware();
 
         self.setPin(gpio.epd.xon, true);
@@ -679,7 +678,7 @@ pub const EpdPort9Driver = struct {
 
     /// Program `DMAC0 Ch 0` to stream `strobe_words` (`u32` `PORT9.PCNTR3` values)
     /// into `0x4040_0128`, run `GPT13A` (`EPD_CKH`), wait for DMA completion,
-    /// then execute the exact Rev 1.1 `GPIO_OUT` horizontal/vertical latch sequence:
+    /// then execute the `GPIO_OUT` horizontal/vertical latch sequence:
     /// `LEH` pulse (`P814`) -> `OEH` (`P514`) + `OEV` (`P715`) -> `CKV` (`P815`) -> clear.
     pub fn clockScanlineDma(self: *EpdPort9Driver, strobe_words: []const u32, src_dma_addr: u32) Error!void {
         try self.startScanlineDma(strobe_words, src_dma_addr);
@@ -886,7 +885,7 @@ pub const EpdPort9Driver = struct {
     /// Flush `row_count` packed 4-bpp gray4 scanlines (`gray4_bytes_per_line` bytes each)
     /// over `PORT9.PCNTR3` using the phase schedule for `mode`. Uses `clockScanlineDma`
     /// when `dma_strobe_buf != null and dma_strobe_addr != 0`, otherwise `clockScanlineDirect`.
-    /// Fails closed if `EPD_PWRGOOD` (`P500`) is LOW or Rev 1.1 `PMR=0` invariants fail.
+    /// Fails closed if `EPD_PWRGOOD` (`P500`) is LOW or `PMR=0` invariants fail.
     pub fn flushGray4Rows(
         self: *EpdPort9Driver,
         fb: []const u8,
@@ -899,7 +898,7 @@ pub const EpdPort9Driver = struct {
     }
 
     /// Flush a full `1072x1448` packed 4-bpp gray4 framebuffer (`776,128` bytes)
-    /// directly to the Rev 1.1 `ED060KHE` panel.
+    /// directly to the `ED060KHE` panel.
     pub fn flushGray4Framebuffer(
         self: *EpdPort9Driver,
         fb: []const u8,
@@ -948,25 +947,25 @@ test "ED060KHE pixel packing and Port 9 scanline strobe masks preserve non-EPD p
     }
 }
 
-test "Rev 1.1 P814/P514 PMR=0 workaround, USBFS module-stop, and GPT13A-only GTIOR invariants" {
+test "EPD_LEH/EPD_OEH PMR=0, USBFS module-stop, and GPT13A-only GTIOR invariants" {
     var hw: MockEpdHw = .{};
-    // Seed forbidden dual-PMR=1 state and cleared USBFS stop bit before init.
-    const p814_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.leh.port)).?;
-    const p514_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.oeh.port)).?;
-    const p515_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.ckh.port)).?;
-    hw.pfs_regs[p814_idx] = pfs_pmr_periph | pfs_psel_gpt;
-    hw.pfs_regs[p514_idx] = pfs_pmr_periph | pfs_psel_gpt;
+    // Seed forbidden PMR=1 state and cleared USBFS stop bit before init.
+    const leh_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.leh.port)).?;
+    const oeh_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.oeh.port)).?;
+    const ckh_idx = MockEpdHw.pfsIndex(hal_mmio.port_io.pfsAddr(gpio.epd.ckh.port)).?;
+    hw.pfs_regs[leh_idx] = pfs_pmr_periph | pfs_psel_gpt;
+    hw.pfs_regs[oeh_idx] = pfs_pmr_periph | pfs_psel_gpt;
     hw.mstpcrb = 0;
-    try std.testing.expect(!verifyRev11PmrInvariants(hw.bus()));
+    try std.testing.expect(!verifyEpdPmrInvariants(hw.bus()));
 
     var drv = EpdPort9Driver.init(hw.bus());
     try drv.configureHardware();
 
-    // P814 (EPD_LEH) and P514 (EPD_OEH) MUST be PMR=0 (GPIO_OUT); P515 (EPD_CKH) MUST be PMR=1 GPT13A.
-    try std.testing.expect(verifyRev11PmrInvariants(hw.bus()));
-    try std.testing.expectEqual(@as(u32, 0), hw.pfs_regs[p814_idx] & pfs_pmr_periph);
-    try std.testing.expectEqual(@as(u32, 0), hw.pfs_regs[p514_idx] & pfs_pmr_periph);
-    try std.testing.expect((hw.pfs_regs[p515_idx] & pfs_pmr_periph) != 0);
+    // EPD_LEH (P110) and EPD_OEH (PA07) MUST be PMR=0 (GPIO_OUT); EPD_CKH (P515) MUST be PMR=1 GPT13A.
+    try std.testing.expect(verifyEpdPmrInvariants(hw.bus()));
+    try std.testing.expectEqual(@as(u32, 0), hw.pfs_regs[leh_idx] & pfs_pmr_periph);
+    try std.testing.expectEqual(@as(u32, 0), hw.pfs_regs[oeh_idx] & pfs_pmr_periph);
+    try std.testing.expect((hw.pfs_regs[ckh_idx] & pfs_pmr_periph) != 0);
     // USBFS remains module-stopped, DMAC0 & GPT13 ungated, GPT13.GTIOR.OBE stays 0.
     try std.testing.expect((hw.mstpcrb & mstp_usbfs_bit) != 0);
     try std.testing.expectEqual(@as(u32, 0), hw.mstpcra & mstp_dmac0_bit);
@@ -974,9 +973,9 @@ test "Rev 1.1 P814/P514 PMR=0 workaround, USBFS module-stop, and GPT13A-only GTI
     try std.testing.expectEqual(@as(u32, 0), hw.gpt13_gtior & gpt13_gtior_obe_bit);
     try std.testing.expectEqual(gpt13_gtior_ckh_only, hw.gpt13_gtior);
 
-    // Violating P814 PMR=1 causes beginFrame to fail closed with InvalidPmrInvariant.
+    // Violating EPD_LEH PMR=1 causes beginFrame to fail closed with InvalidPmrInvariant.
     hw.setInputPin(gpio.epd.pwrgood, true);
-    hw.pfs_regs[p814_idx] = pfs_pmr_periph;
+    hw.pfs_regs[leh_idx] = pfs_pmr_periph;
     try std.testing.expectError(error.InvalidPmrInvariant, drv.beginFrame(false));
 }
 
@@ -1284,7 +1283,7 @@ test "flushGray4Rows drives direct and DMA Port 9 phases and fails closed on sho
     try std.testing.expect(!drv.frame_active);
     try std.testing.expectEqual(@as(u32, 1), drv.frames_completed);
     try std.testing.expectEqual(@as(u32, 2), drv.lines_clocked);
-    try std.testing.expect(verifyRev11PmrInvariants(hw.bus()));
+    try std.testing.expect(verifyEpdPmrInvariants(hw.bus()));
 
     var dma_buf: [strobes_per_line]u32 align(32) = @splat(0);
     hw.beats_transferred = 0;

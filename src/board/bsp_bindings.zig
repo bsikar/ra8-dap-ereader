@@ -180,7 +180,7 @@ pub const HardwareClock = struct {
     }
 };
 
-/// Freestanding RA8P1 RIIC0/1/2 controller enforcing Rev 1.1 `PCA9306` isolator
+/// Freestanding RA8P1 RIIC0/1/2 controller enforcing `PCA9306` isolator
 /// enable checks and blocking direct MCU access to private `BQ25798` (`0x6B`).
 pub const HardwareRiicBus = struct {
     mmio: hal_mmio.MmioBus,
@@ -238,7 +238,7 @@ pub const HardwareRiicBus = struct {
         break :blk out;
     };
 
-    /// Enforce Rev 1.1 hardware safety rules before issuing START on the physical bus.
+    /// Enforce hardware safety rules before issuing START on the physical bus.
     pub fn checkAccessPolicy(self: *const HardwareRiicBus, addr: u7) TransferError!void {
         if (!i2c.isValid7BitAddress(addr)) return error.Nack;
         if (self.bus_id == .i2c_pwr and addr == i2c.addr.bq25798) {

@@ -1,20 +1,20 @@
 # [bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader) Emulator Harness & MCP Server (`emu/`)
 
 Host test harnesses, dual-core E2E suites, and the `ra8-dap-ereader-mcp`
-entrypoint consuming the top-level Rev 1.1 virtual hardware catalog in
+entrypoint consuming the top-level virtual hardware catalog in
 [`parts/`](../parts/README.md) (`ereader`, aliases `ereader-rev1`,
 `ra8-dap-ereader`).
 
 ## Architecture
 
-- [`parts/`](../parts/README.md): Declarative Rev 1.1 virtual hardware
+- [`parts/`](../parts/README.md): Declarative virtual hardware
   (`parts/manifest.toml`, `parts/board.zig`, `parts/board_controls.zig`) with
   25 IC/panel models wired onto real RA8P1 buses (`RIIC0/1/2`, `SDHI1`,
   `SCI0`, `SCI5`, `SPI1`, `GPT10`, `CEU`, `SSIE1`, `ADC_B`, `GPIO/IRQ`).
 - `emu/driver_parity.zig`: Live `ra8p1` RIIC/GPIO parity suite proving
   `OPT4001`, `LIS2DTW12`, `DRV5032` Hall cover, and `XU316` match the
   mounted virtual hardware register contracts.
-- `emu/scenarios.zig`: End-to-end Rev 1.1 safety-invariant, real-bus, and
+- `emu/scenarios.zig`: End-to-end safety-invariant, real-bus, and
   recovery suites running through `ra8.session.openWithRegistry`.
 - `emu/e2e_boot.zig`: Live dual-core boot test loading compiled
   `zig-out/bin/ra8_dap_ereader_cpu0_m85.elf` (Cortex-M85) and

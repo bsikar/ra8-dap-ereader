@@ -1,25 +1,25 @@
 //! Rear Camera Subsystem Virtual Hardware (`IIC1_CAM` & `I2C_PWR`):
 //!
-//! EMULATOR-BRIDGE SCOPE (`CEU` vs Rev 1.1 `MIPI_CSI2`/`VIN0`):
-//! On Rev 1.1 silicon (`camera.kicad_sch`, `mcu_interfaces.kicad_sch`), `J304`
+//! EMULATOR-BRIDGE SCOPE (`CEU` vs silicon `MIPI_CSI2`/`VIN0`):
+//! On silicon (`camera.kicad_sch`, `mcu_interfaces.kicad_sch`), `J304`
 //! (`IMX708` RPi Cam 3 `SC1223`) wires strictly to dedicated 2-lane
 //! `MIPI_CSI2` (`0x4034_7000`) + `VIN0` (`0x4034_7400`) D-PHY balls
 //! (`MIPI_DL0/1_P/N`, `MIPI_CL_P/N`); zero parallel `CEU` (`0x4034_8000`,
 //! `VIO_*`) pins are wired. The `renderCeuFrame` / `CEU FrameSource` hook below
 //! is an emulator-only bridge until `ra8-emulator` models `MIPI_CSI2` + `VIN0`;
-//! do NOT treat `CEU` capture as valid Rev 1.1 silicon transport.
+//! do NOT treat `CEU` capture as valid silicon transport.
 //!
-//! - `Imx708` (`0x1A`): Rev 1.1 Raspberry Pi Camera Module 3 (Sony IMX708)
+//! - `Imx708` (`0x1A`): Raspberry Pi Camera Module 3 (Sony IMX708)
 //!   CSI-2 sensor (chip ID `0x0708`, standby/streaming, exposure/gain,
 //!   calibrated AF sharpness scoring peaking at `optimal_vcm_code`, and an
 //!   emulator-bridge optical frame provider `renderCeuFrame` + `loadHostPgm`
 //!   attachable to `ra8-emulator` `CEU` as a `FrameSource`).
-//! - `Ov5640` (`0x3C`): Optional legacy OV5640 SCCB/I2C sensor (unpopulated
-//!   by default on Rev 1.1; enable via `setPopulated(true)`).
-//! - `Dw9807` (`0x0C`): Rev 1.1 DW9807 10-bit VCM autofocus actuator.
-//! - `Tps61052` (`0x33`): Rev 1.1 TPS61052 rear flash/torch LED driver with
+//! - `Ov5640` (`0x3C`): Optional OV5640 SCCB/I2C sensor (unpopulated
+//!   by default; enable via `setPopulated(true)`).
+//! - `Dw9807` (`0x0C`): DW9807 10-bit VCM autofocus actuator.
+//! - `Tps61052` (`0x33`): TPS61052 rear flash/torch LED driver with
 //!   `FLASH_STROBE` (`P206`) hardware pin support.
-//! - `CameraSubsystem`: Rev 1.1 bundle uniting `PCA9306` (`U328`), `IMX708`,
+//! - `CameraSubsystem`: Bundle uniting `PCA9306` (`U328`), `IMX708`,
 //!   `OV5640`, `DW9807`, `TPS61052`, and `CAM_SHUTTER_N` (`P909`).
 const std = @import("std");
 const pca9306 = @import("pca9306.zig");
@@ -225,7 +225,7 @@ pub const Ov5640 = struct {
     pub const format_ctrl00: u16 = 0x4300;
     pub const pre_isp_test: u16 = 0x503D;
 
-    /// Rev 1.1 populates IMX708; OV5640 is unpopulated by default.
+    /// Board populates IMX708; OV5640 is unpopulated by default.
     populated: bool = false,
     cam_pwr_en: bool = true,
     isolator: ?*pca9306.Pca9306 = null,
@@ -830,7 +830,7 @@ pub const Telemetry = struct {
     frame_counter: u32,
 };
 
-/// Cohesive Rev 1.1 Rear Camera Subsystem uniting `PCA9306` (`U328`),
+/// Rear Camera Subsystem uniting `PCA9306` (`U328`),
 /// `IMX708` (`0x1A`), optional `OV5640` (`0x3C`), `DW9807` (`0x0C`),
 /// `TPS61052` (`0x33`, `FLASH_STROBE` P206), and `CAM_SHUTTER_N` (`P909`).
 pub const CameraSubsystem = struct {
@@ -924,7 +924,7 @@ fn nextPgmToken(bytes: []const u8, pos: *usize) ?[]const u8 {
     return bytes[start..pos.*];
 }
 
-test "OV5640 defaults unpopulated on Rev 1.1 and supports optional enable" {
+test "OV5640 defaults unpopulated and supports optional enable" {
     var ov = Ov5640{};
     try std.testing.expect(!ov.i2cAck());
     try std.testing.expectError(error.Nack, ov.i2cWrite(&.{ 0x30, 0x0A }));

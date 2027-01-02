@@ -1,6 +1,6 @@
 //! 6x Omron `G6K-2F-Y` (`K400..K405`) + Hybrid Headphone Amplifier Safety Monitor.
 //!
-//! Models the Rev 1.1 audio output relay matrix (`K400`/`K401` anti-pop mute,
+//! Models the audio output relay matrix (`K400`/`K401` anti-pop mute,
 //! `K402`/`K403` desktop/IEM stage select, `K404`/`K405` 3.5mm/4.4mm jack route),
 //! rail interlock, gain/source mux, jack detect, and passive moisture ADC matrix:
 //! - Portable/IEM stage: `OPA1622` on +/-5V0_AUDIO (`AUDIO_AUX_EN`, PG on `AUDIO_AUX_PG` PC14).
@@ -21,14 +21,14 @@ const std = @import("std");
 
 pub const max_faults: usize = 16;
 pub const adc_vref_mv: u16 = 3300;
-/// Rev 1.1 dry-empty passive moisture sense voltage:
+/// Dry-empty passive moisture sense voltage:
 /// J401 (3.5mm NC tip switch via R537=10k / muted R504=100R) reads 0..300 mV;
 /// J402 (4.4mm NC break switch B-TC to GND) reads 0 mV.
 pub const dry_empty_mv: u16 = 0;
 pub const dry_empty_35_mv: u16 = 300;
 pub const dry_empty_44_mv: u16 = 0;
 pub const dry_empty_max_mv: u16 = 300;
-/// Rev 1.1 dry-plugged passive moisture sense voltage (NC switch opens, 100k PU to +3V3_MCU).
+/// Dry-plugged passive moisture sense voltage (NC switch opens, 100k PU to +3V3_MCU).
 pub const dry_plug_mv: u16 = 3300;
 pub const wet_min_mv: u16 = 500;
 pub const wet_max_mv: u16 = 2800;

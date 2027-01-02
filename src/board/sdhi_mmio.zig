@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Freestanding Renesas RA8P1 SDHI0/SDHI1 MMIO register driver and
-//! `HardwareSdhiBlockIo` adapter for the Rev 1.1 microSD slot (`SDHI1` @
+//! `HardwareSdhiBlockIo` adapter for the microSD slot (`SDHI1` @
 //! `0x4025_2400`, `MSTPCRC` bit 11, `SD_PWR_EN` P106, `SD_IO_REQ` P414,
 //! `SD_CD_N` P406, `SD_READY` P407).
 //!

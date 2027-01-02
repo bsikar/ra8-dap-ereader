@@ -3,7 +3,7 @@
 //!
 //! Unified frontlight Brightness + Warmth controller for dual TI TPS61165DBVR
 //! boost LED strings (`FL_COOL_PWM` P810 GTIOC10A 7-LED string, `FL_WARM_PWM`
-//! P811 GTIOC10B 6-LED string) enforcing the strict Rev 1.1 `650 mW` combined
+//! P811 GTIOC10B 6-LED string) enforcing the `650 mW` combined
 //! power cap, paired with a TI OPT4001DTSR (`I2C_SENS` @ 0x44) ambient-light
 //! Auto-Brightness controller (integer EMA smoothing, hysteresis, dark-room
 //! floor, sunlight boost, manual override, and exact 0.4375 mlux/code CRC decode).
@@ -16,7 +16,7 @@ const ipc_layout = @import("ipc_layout.zig");
 const i2c = @import("i2c.zig");
 const power = @import("power.zig");
 
-// Rev 1.1 dual TPS61165DBVR electrical & PWM limits (`R326/R327 = 10 Ohm` -> 20 mA/string).
+// Dual TPS61165DBVR electrical & PWM limits (`R326/R327 = 10 Ohm` -> 20 mA/string).
 pub const COOL_LED_COUNT: u8 = power.display.cool_led_count;
 pub const WARM_LED_COUNT: u8 = power.display.warm_led_count;
 pub const COOL_VF_MV: u32 = 21_000; // 7 white LEDs in series (~3.0 V each)
@@ -24,7 +24,7 @@ pub const WARM_VF_MV: u32 = 18_000; // 6 warm LEDs in series (~3.0 V each)
 pub const MAX_STRING_CURRENT_MA: u32 = 20;
 pub const COOL_MAX_MW: u32 = (COOL_VF_MV * MAX_STRING_CURRENT_MA) / 1000; // 420 mW
 pub const WARM_MAX_MW: u32 = (WARM_VF_MV * MAX_STRING_CURRENT_MA) / 1000; // 360 mW
-pub const POWER_CAP_MW: u32 = 650; // Strict combined Rev 1.1 thermal/power cap
+pub const POWER_CAP_MW: u32 = 650; // Combined thermal/power cap
 pub const GPT_CLOCK_HZ: u32 = clock_tree_hw.default_pclkd_hz;
 pub const PWM_PERIOD_DEFAULT: u32 = GPT_CLOCK_HZ / 25_000; // 240 MHz PCLKD / 9600 = 25 kHz
 pub const MIN_PWM_FREQ_HZ: u32 = 6_500; // TI SLVS790E Sec. 9.2.1.2.2 EasyScale floor
@@ -45,7 +45,7 @@ pub const OPT4001_MLUX_DEN: u64 = 10_000;
 
 comptime {
     if (COOL_MAX_MW != 420 or WARM_MAX_MW != 360) {
-        @compileError("TPS61165 string max power mismatch with Rev 1.1 hardware");
+        @compileError("TPS61165 string max power mismatch with hardware spec");
     }
     if (POWER_CAP_MW != 650) {
         @compileError("Frontlight combined power cap must remain 650 mW");

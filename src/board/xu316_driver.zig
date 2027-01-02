@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! XMOS XU316-1024-QF60B-C24 UAC2 USB-DAC I2C control driver (`I2C_SENS` @ 0x42,
-//! behind U404 isolator gated by `AUDIO_DIG_EN`), Rev 1.1 power-on sequencing
+//! behind U404 isolator gated by `AUDIO_DIG_EN`), power-on sequencing
 //! (`AUDIO_DIG_EN -> XU_CORE_EN -> XU_RESET_N -> USB_HUB_RESET_N`), and
 //! `U408`/`U409` (`AUDIO_SRC_SEL0/1`) 4:1 digital I2S source-mux controller.
 
@@ -169,7 +169,7 @@ pub const Uac2Rate = enum(u8) {
     }
 };
 
-/// Rev 1.1 `U408`/`U409` (`SN74CB3Q3253`) 4:1 digital I2S input mux truth table
+/// `U408`/`U409` (`SN74CB3Q3253`) 4:1 digital I2S input mux truth table
 /// controlled by `AUDIO_SRC_SEL1` (`P305`) and `AUDIO_SRC_SEL0` (`P304`):
 /// - `00` = XMOS XU316 USB-DAC
 /// - `01` = FSC-BT1058 Bluetooth I2S RX
@@ -224,7 +224,7 @@ pub fn setAudioSourceMuxGuarded(
     }
 }
 
-/// Rev 1.1 XMOS XU316 & USB2513B hub power-on sequence:
+/// XMOS XU316 & USB2513B hub power-on sequence:
 /// `AUDIO_SRC_SEL=11` (mute), `XU_RESET_N=0`, `USB_HUB_RESET_N=0` ->
 /// `AUDIO_DIG_EN=1` -> wait >= 2 ms -> `XU_CORE_EN=1` -> wait >= 5 ms ->
 /// `XU_RESET_N=1` -> wait >= 2 ms -> `USB_HUB_RESET_N=1`.
@@ -259,7 +259,7 @@ pub fn powerOnSequence(
     mmio.barrier();
 }
 
-/// Safe Rev 1.1 XU316 & USB hub power-off sequence (leaves `AUDIO_DIG_EN` intact
+/// Safe XU316 & USB hub power-off sequence (leaves `AUDIO_DIG_EN` intact
 /// for local playback / BT unless caller drops all audio rails).
 pub fn powerOffSequence(mmio: hal_mmio.MmioBus) void {
     var hub_rst = bsp_bindings.HardwareGpioPin.init(mmio, gpio.usb.hub_reset_n);
@@ -274,7 +274,7 @@ pub fn powerOffSequence(mmio: hal_mmio.MmioBus) void {
     mmio.barrier();
 }
 
-/// Route Rev 1.1 USB HS crossbar (`USB_PORT_SEL` `PC10` / `USB_PORTB_HUB_EN` `P806`).
+/// Route USB HS crossbar (`USB_PORT_SEL` `PC10` / `USB_PORTB_HUB_EN` `P806`).
 pub fn selectUsbCrossbarPort(mmio: hal_mmio.MmioBus, use_port_b: bool) void {
     var port_sel = bsp_bindings.HardwareGpioPin.init(mmio, gpio.usb.port_sel);
     var portb_en = bsp_bindings.HardwareGpioPin.init(mmio, gpio.usb.portb_hub_en);

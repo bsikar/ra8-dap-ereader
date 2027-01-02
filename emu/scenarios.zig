@@ -1,4 +1,4 @@
-//! Automated Rev 1.1 end-to-end safety-invariant and recovery scenario suite
+//! Automated end-to-end safety-invariant and recovery scenario suite
 //! running live through `ra8.session.openWithRegistry` on `ra8p1` + `ereader`.
 const std = @import("std");
 const ra8 = @import("ra8");

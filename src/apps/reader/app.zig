@@ -1631,7 +1631,7 @@ test "ReaderApp Stage 10: double/triple-tap undo, empty-reading CTA, pagination 
     try std.testing.expect(app.ctrl.engine.zoom.isZoomed());
     try std.testing.expect(app.ctrl.engine.hud_visible);
 
-    // Opening Settings from HUD dismisses HUD so returning via < Back leaves HUD closed (fixes Stage 9 CBZ sequence).
+    // Opening Settings from HUD dismisses HUD so returning via < Back leaves HUD closed.
     try std.testing.expect(runtime.pushTouch(.{ .action = .tap, .x = 980, .y = 70 }));
     try std.testing.expectEqual(Screen.settings, app.ctrl.screen);
     try std.testing.expect(!app.ctrl.engine.hud_visible);
